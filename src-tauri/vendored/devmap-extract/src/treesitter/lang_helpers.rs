@@ -112,7 +112,9 @@ pub(super) fn js_unwrap_value(mut node: Node) -> Node {
             | "type_assertion"
     ) {
         let inner = if node.kind() == "type_assertion" {
-            node.named_child(node.named_child_count().saturating_sub(1))
+            u32::try_from(node.named_child_count().saturating_sub(1))
+                .ok()
+                .and_then(|idx| node.named_child(idx))
         } else {
             node.named_child(0)
         };
@@ -914,7 +916,7 @@ pub(super) fn member_access_receiver(node: Node, source: &str) -> Option<String>
     // Kotlin's `navigation_expression` has no fields: the object is the first
     // named child and the member the last (`task.label`, `a.b.c`).
     if parent.kind() == "navigation_expression" {
-        let count = parent.named_child_count();
+        let count = u32::try_from(parent.named_child_count()).ok()?;
         if count < 2
             || parent
                 .named_child(count - 1)
@@ -1302,6 +1304,7 @@ pub(super) fn rust_attribute_callback_refs(
         None
     });
     let mut stack = vec![node];
+    let mut walk_cursor = node.walk();
     while let Some(current) = stack.pop() {
         if current.kind() == "token_tree" {
             let mut cursor = current.walk();
@@ -1337,7 +1340,7 @@ pub(super) fn rust_attribute_callback_refs(
                 index += 1;
             }
         }
-        push_named_children(current, &mut stack);
+        push_named_children(current, &mut walk_cursor, &mut stack);
     }
 }
 
@@ -1600,6 +1603,7 @@ pub(super) fn go_method_sets(
         }
     };
     let mut worklist = vec![root];
+    let mut walk_cursor = root.walk();
     // Same stride idiom as `walk_tree`. This pass runs *after* the walk has
     // returned, over the whole tree again, and until now had no deadline at
     // all: a tree that the walk finished just inside its budget could spend
@@ -1686,7 +1690,7 @@ pub(super) fn go_method_sets(
             }
             _ => {}
         }
-        push_children(node, &mut worklist);
+        push_children(node, &mut walk_cursor, &mut worklist);
     }
     interface_methods.sort_by(|a, b| {
         (&a.method, a.param_count, &a.interface_name).cmp(&(
@@ -1794,6 +1798,7 @@ pub(super) fn ts_ambient_exemptions(
     let whole_file = crate::wiring::is_ambient_declaration(path);
     let mut ambient: Vec<(usize, usize)> = Vec::new();
     if !whole_file {
+        let mut cursor = root.walk();
         let mut stack = vec![root];
         while let Some(node) = stack.pop() {
             if walk_deadline_passed() {
@@ -1803,7 +1808,7 @@ pub(super) fn ts_ambient_exemptions(
                 ambient.push((node.start_byte(), node.end_byte()));
                 continue;
             }
-            push_children(node, &mut stack);
+            push_children(node, &mut cursor, &mut stack);
         }
         if ambient.is_empty() {
             return;
@@ -1849,19 +1854,32 @@ pub(super) fn rust_crate_private_scopes(
     wiring: &mut Vec<WiringAnnotation>,
 ) {
     let mut restricted: HashSet<usize> = HashSet::new();
+    let mut cursor = root.walk();
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         if walk_deadline_passed() {
             break;
         }
-        let mut cursor = node.walk();
-        if node.children(&mut cursor).any(|child| {
-            child.kind() == "visibility_modifier"
-                && get_node_text(child, source).starts_with("pub(")
-        }) {
-            restricted.insert(node.start_byte());
+        cursor.reset(node);
+        if cursor.goto_first_child() {
+            let mut is_restricted = false;
+            loop {
+                let child = cursor.node();
+                if !is_restricted
+                    && child.kind() == "visibility_modifier"
+                    && get_node_text(child, source).starts_with("pub(")
+                {
+                    is_restricted = true;
+                }
+                stack.push(child);
+                if !cursor.goto_next_sibling() {
+                    break;
+                }
+            }
+            if is_restricted {
+                restricted.insert(node.start_byte());
+            }
         }
-        push_children(node, &mut stack);
     }
     if restricted.is_empty() {
         return;
@@ -1949,7 +1967,7 @@ pub(super) fn hcl_block_address(node: Node, source: &str) -> Option<String> {
     }
     let mut parts = vec![get_node_text(block_type, source)];
     for index in 1..node.named_child_count() {
-        let child = node.named_child(index)?;
+        let child = node.named_child(u32::try_from(index).ok()?)?;
         if child.kind() != "string_lit" {
             break;
         }
@@ -2294,7 +2312,7 @@ fn previous_leaf(node: Node) -> Option<Node> {
             for _ in 0..MAX_SPECIFIER_LEAVES {
                 match leaf.child_count() {
                     0 => return Some(leaf),
-                    count => leaf = leaf.child(count - 1)?,
+                    count => leaf = leaf.child(u32::try_from(count - 1).ok()?)?,
                 }
             }
             return None;

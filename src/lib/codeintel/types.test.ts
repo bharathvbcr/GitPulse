@@ -234,19 +234,57 @@ describe("parseCodeintelResponse folds walk_incomplete at the boundary", () => {
 });
 
 describe("parseCodeintelStatus", () => {
+  const unverified = { fresh: null, reason: "missing" };
+  const verified = { fresh: true, generation_id: 1, verified_age_ms: 0 };
+
   it("throws on null", () => {
     expect(() => parseCodeintelStatus(null)).toThrow(/no payload/);
   });
 
   it("throws when available is true without db_path", () => {
-    expect(() => parseCodeintelStatus({ available: true })).toThrow(/without db_path/);
+    expect(() => parseCodeintelStatus({ available: true, source_freshness: verified })).toThrow(/without db_path/);
+  });
+
+  it("refuses a boolean or missing source_freshness on status", () => {
+    expect(() =>
+      parseCodeintelStatus({ available: true, db_path: "/x", source_freshness: true }),
+    ).toThrow(/source_freshness must be an object/);
+    expect(() =>
+      parseCodeintelStatus({ available: true, db_path: "/x" }),
+    ).toThrow(/source_freshness must be an object/);
+  });
+
+  it("accepts a 4-field SourceFreshness object and optional legacy source_freshness_verified", () => {
+    const parsed = parseCodeintelStatus({
+      available: true,
+      db_path: "/x",
+      source_freshness: {
+        fresh: false,
+        generation_id: 7,
+        reason: "working tree differs from indexed generation",
+        verified_age_ms: 0,
+      },
+      source_freshness_verified: false,
+    });
+    expect(parsed.source_freshness).toEqual({
+      fresh: false,
+      generation_id: 7,
+      reason: "working tree differs from indexed generation",
+      verified_age_ms: 0,
+    });
+    expect(parsed.source_freshness_verified).toBe(false);
   });
 
   it("accepts an unavailable status with an empty path", () => {
-    const parsed = parseCodeintelStatus({ available: false, reason: "missing" });
+    const parsed = parseCodeintelStatus({
+      available: false,
+      reason: "missing",
+      source_freshness: unverified,
+    });
     expect(parsed.available).toBe(false);
     expect(parsed.db_path).toBe("");
     expect(parsed.reason).toBe("missing");
+    expect(parsed.source_freshness).toEqual(unverified);
   });
 
   it("bounds its two prose fields, which are long in practice", () => {
@@ -254,6 +292,7 @@ describe("parseCodeintelStatus", () => {
     // characters; nothing caps what the backend may send.
     const parsed = parseCodeintelStatus({
       available: false,
+      source_freshness: unverified,
       reason: "y".repeat(5_000),
       freshness_reason: "z".repeat(5_000),
     });
@@ -268,17 +307,30 @@ describe("parseCodeintelStatus", () => {
       "analyzer freshness unverified: whether the stored payload is current cannot be decided " +
       "by this build: the answer is the compiled grammar version for \"markdown\", and this " +
       "binary was built without the parsing frontend. Build with `--features parse` to ask.";
-    expect(parseCodeintelStatus({ available: true, db_path: "/x", freshness_reason: real })
-      .freshness_reason).toBe(real);
+    expect(
+      parseCodeintelStatus({
+        available: true,
+        db_path: "/x",
+        source_freshness: verified,
+        freshness_reason: real,
+      }).freshness_reason,
+    ).toBe(real);
   });
 
   it("does not collapse an absent freshness_reason into null", () => {
     // "the backend said nothing" is not "the backend said null"; flattening
     // the two makes an unasked question look answered.
-    expect(parseCodeintelStatus({ available: true, db_path: "/x" }).freshness_reason).toBeUndefined();
     expect(
-      parseCodeintelStatus({ available: true, db_path: "/x", freshness_reason: null })
+      parseCodeintelStatus({ available: true, db_path: "/x", source_freshness: verified })
         .freshness_reason,
+    ).toBeUndefined();
+    expect(
+      parseCodeintelStatus({
+        available: true,
+        db_path: "/x",
+        source_freshness: verified,
+        freshness_reason: null,
+      }).freshness_reason,
     ).toBeNull();
   });
 });

@@ -155,12 +155,12 @@ Install and wire up the complete Waylode, DevCouncil, Manvi, and MCP toolchain o
    - Skip rebuilding `waylode-mcp` / `waylode-hook` from source if I already linked them from the packaged app via Settings -> Agents -> Connect in `~/.local/bin`.
 
 3. Install all DevCouncil components (`devmap`, `dcstore`, `dcverify`, `dcgrep`, `devcouncil`):
-   - If a local `DevCouncil` checkout is present, run `bash scripts/install.sh`; otherwise install from GitHub:
+   - If a local `DevCouncil` checkout is present (at or compatible with the pinned revision `1d82b1cf63bbdeef76866bcbe1dace41d69eba58`, verified by `bun run check:schema-parity`), run `bash scripts/install.sh`; otherwise install the compatible pinned revision from GitHub:
      ```sh
-     cargo install --git https://github.com/bharathvbcr/DevCouncil.git --locked --force devmap-cli
-     cargo install --git https://github.com/bharathvbcr/DevCouncil.git --locked --force --bin dcstore dc-store
-     cargo install --git https://github.com/bharathvbcr/DevCouncil.git --locked --force --bin dcverify dc-verify
-     cargo install --git https://github.com/bharathvbcr/DevCouncil.git --locked --force --bin dcgrep dc-grep
+     cargo install --git https://github.com/bharathvbcr/DevCouncil.git --rev 1d82b1cf63bbdeef76866bcbe1dace41d69eba58 --locked --force devmap-cli
+     cargo install --git https://github.com/bharathvbcr/DevCouncil.git --rev 1d82b1cf63bbdeef76866bcbe1dace41d69eba58 --locked --force --bin dcstore dc-store
+     cargo install --git https://github.com/bharathvbcr/DevCouncil.git --rev 1d82b1cf63bbdeef76866bcbe1dace41d69eba58 --locked --force --bin dcverify dc-verify
+     cargo install --git https://github.com/bharathvbcr/DevCouncil.git --rev 1d82b1cf63bbdeef76866bcbe1dace41d69eba58 --locked --force --bin dcgrep dc-grep
      ```
    - Then build the Go orchestrator from the side-by-side checkout. `go install …@latest` fails here because the module has a `replace` line:
      ```sh

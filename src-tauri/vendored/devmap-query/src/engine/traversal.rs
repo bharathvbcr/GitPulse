@@ -396,10 +396,15 @@ pub(super) fn refuse_ambiguous(target: &str, starts: &[(String, String)]) -> any
         .map(|(symbol, file)| node_id_of(file, symbol))
         .collect();
     if unique.len() > 1 {
-        let candidates: Vec<String> = unique.into_iter().collect();
+        let total = unique.len();
+        let cap = crate::params::MAX_LISTED_ALTERNATIVES;
+        let mut shown: Vec<String> = unique.into_iter().take(cap).collect();
+        if total > shown.len() {
+            shown.push(format!("… and {} more", total - cap));
+        }
         anyhow::bail!(
             "ambiguous symbol '{target}'; use an exact ID or file::symbol; candidates: {}",
-            candidates.join(", ")
+            shown.join(", ")
         );
     }
     Ok(())
@@ -437,6 +442,204 @@ pub fn traversal_starts(
         .collect()
 }
 
+pub(super) const MAX_NEAR_MATCH_CANDIDATES: usize = 3;
+
+/// Bounded Levenshtein edit distance between two short strings.
+///
+/// Returns `None` if the true edit distance exceeds `max_dist` or if either
+/// string is longer than 64 chars (keeping near-match scans strictly O(N)).
+pub(crate) fn bounded_levenshtein(a: &str, b: &str, max_dist: usize) -> Option<usize> {
+    let a_chars: Vec<char> = a.chars().collect();
+    let b_chars: Vec<char> = b.chars().collect();
+    if a_chars.len() > 64 || b_chars.len() > 64 {
+        return None;
+    }
+    if a_chars.len().abs_diff(b_chars.len()) > max_dist {
+        return None;
+    }
+    let mut prev: Vec<usize> = (0..=b_chars.len()).collect();
+    let mut curr = vec![0usize; b_chars.len() + 1];
+    for (i, &ca) in a_chars.iter().enumerate() {
+        curr[0] = i + 1;
+        let mut row_min = curr[0];
+        for (j, &cb) in b_chars.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            let val = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+            curr[j + 1] = val;
+            row_min = row_min.min(val);
+        }
+        if row_min > max_dist {
+            return None;
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    let dist = prev[b_chars.len()];
+    (dist <= max_dist).then_some(dist)
+}
+
+fn split_candidate_needle(target: &str) -> (Option<String>, String) {
+    let trimmed = target.trim();
+    match trimmed.rsplit_once("::") {
+        Some((prefix, sym)) if !sym.trim().is_empty() => (
+            Some(prefix.trim().to_lowercase()),
+            sym.trim().to_lowercase(),
+        ),
+        _ => (None, trimmed.to_lowercase()),
+    }
+}
+
+fn score_symbol_name(candidate: &str, sym_needle: &str) -> u32 {
+    if sym_needle.is_empty() || candidate.is_empty() {
+        return 0;
+    }
+    let sym_lower = candidate.to_lowercase();
+    let tail_lower = sym_lower
+        .rsplit("::")
+        .next()
+        .unwrap_or(&sym_lower)
+        .rsplit('.')
+        .next()
+        .unwrap_or(&sym_lower);
+    if sym_lower == sym_needle || tail_lower == sym_needle {
+        return 1000;
+    }
+    let needle_chars = sym_needle.chars().count();
+    let tail_chars = tail_lower.chars().count();
+    let len_penalty = u32::try_from(tail_chars.abs_diff(needle_chars).min(50)).unwrap_or(50);
+    if sym_lower.starts_with(sym_needle)
+        || tail_lower.starts_with(sym_needle)
+        || (tail_chars >= 3 && sym_needle.starts_with(tail_lower))
+    {
+        return 800u32.saturating_sub(len_penalty);
+    }
+    if (needle_chars >= 3 && (sym_lower.contains(sym_needle) || tail_lower.contains(sym_needle)))
+        || (tail_chars >= 3 && sym_needle.contains(tail_lower))
+    {
+        return 600u32.saturating_sub(len_penalty);
+    }
+    if needle_chars >= 3 {
+        let max_dist = (needle_chars / 3).clamp(1, 3);
+        let dist = bounded_levenshtein(tail_lower, sym_needle, max_dist)
+            .or_else(|| bounded_levenshtein(&sym_lower, sym_needle, max_dist));
+        if let Some(d) = dist {
+            return match d {
+                1 => 500u32.saturating_sub(len_penalty),
+                2 => 350u32.saturating_sub(len_penalty),
+                _ => 200u32.saturating_sub(len_penalty),
+            };
+        }
+    }
+    0
+}
+
+fn file_hint_bonus(file: &str, file_hint: Option<&str>) -> u32 {
+    let Some(hint) = file_hint else {
+        return 0;
+    };
+    if hint.is_empty() {
+        return 0;
+    }
+    let file_lower = file.to_lowercase();
+    if file_lower == hint || file_lower.ends_with(hint) || file_lower.contains(hint) {
+        100
+    } else {
+        0
+    }
+}
+
+fn top_scored_candidates(scores: std::collections::BTreeMap<String, u32>) -> Vec<String> {
+    let mut ranked: Vec<(u32, String)> =
+        scores.into_iter().map(|(id, score)| (score, id)).collect();
+    ranked.sort_by(|(sa, ia), (sb, ib)| sb.cmp(sa).then_with(|| ia.cmp(ib)));
+    ranked
+        .into_iter()
+        .take(MAX_NEAR_MATCH_CANDIDATES)
+        .map(|(_, id)| id)
+        .collect()
+}
+
+/// Up to three close `file::symbol` names from the in-memory edge index,
+/// bounded to distinct symbols already in memory and checking cancellation.
+pub(super) fn near_indexed_symbol_candidates(
+    index: &GenerationEdges,
+    target: &str,
+    cancel: &Cancel,
+) -> anyhow::Result<Vec<String>> {
+    let (file_hint, sym_needle) = split_candidate_needle(target);
+    if sym_needle.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut scores: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
+    let mut checked = 0usize;
+    for reverse in [false, true] {
+        for (symbol, group) in index.symbols(reverse) {
+            cancel.check_every(checked)?;
+            checked += 1;
+            let base = score_symbol_name(symbol, &sym_needle);
+            if base == 0 {
+                continue;
+            }
+            let mut seen_files: BTreeSet<&str> = BTreeSet::new();
+            for &id in group {
+                let file = if reverse {
+                    index.target_file(id)
+                } else {
+                    index.source_file(id)
+                };
+                if seen_files.insert(file) {
+                    let score = base + file_hint_bonus(file, file_hint.as_deref());
+                    let node_id = node_id_of(file, symbol);
+                    scores
+                        .entry(node_id)
+                        .and_modify(|s| *s = (*s).max(score))
+                        .or_insert(score);
+                }
+            }
+        }
+    }
+    Ok(top_scored_candidates(scores))
+}
+
+/// Up to three close `file::symbol` names from an in-memory edge slice,
+/// matching [`near_indexed_symbol_candidates`] for store/in-memory parity.
+pub(super) fn near_edge_symbol_candidates(edges: &[ResolvedEdge], target: &str) -> Vec<String> {
+    let (file_hint, sym_needle) = split_candidate_needle(target);
+    if sym_needle.is_empty() {
+        return Vec::new();
+    }
+    let mut scores: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
+    for edge in edges {
+        for (symbol, file) in [
+            (edge.source_symbol.as_str(), edge.source_file.as_str()),
+            (edge.target_symbol.as_str(), edge.target_file.as_str()),
+        ] {
+            let base = score_symbol_name(symbol, &sym_needle);
+            if base == 0 {
+                continue;
+            }
+            let score = base + file_hint_bonus(file, file_hint.as_deref());
+            let node_id = node_id_of(file, symbol);
+            scores
+                .entry(node_id)
+                .and_modify(|s| *s = (*s).max(score))
+                .or_insert(score);
+        }
+    }
+    top_scored_candidates(scores)
+}
+
+/// Plain-language miss reason for a symbol lookup on a built index.
+pub(super) fn symbol_not_indexed_reason(target: &str, candidates: &[String]) -> String {
+    if candidates.is_empty() {
+        format!("{target} is not indexed. Try devmap_search to find matching symbols.")
+    } else {
+        format!(
+            "{target} is not indexed. Close matches: {}. Try devmap_search to find matching symbols.",
+            candidates.join(", ")
+        )
+    }
+}
+
 /// One distance band of a [`BlastWalk`], before sampling or budgeting.
 ///
 /// `members` pairs each reached symbol with the file the reaching edge named,
@@ -468,11 +671,24 @@ pub(super) struct BlastWalk {
     pub(super) coverage_gap: Option<String>,
 }
 
+/// Reason attached to `ResolutionAvailability::Unavailable` when no target
+/// resolved to an indexed traversal start.
+pub(super) const NO_TARGET_MATCHED_REASON: &str = "no target matched an indexed traversal start";
+
 impl BlastWalk {
     /// Why the walk is a lower bound, or `None` when it ran to completion.
     pub(super) fn incomplete_reason(&self) -> Option<String> {
+        let unmatched = (!self.unresolved_seeds && !self.unmatched.is_empty()).then(|| {
+            format!(
+                "{} target(s) matched no indexed traversal start and were skipped",
+                self.unmatched.len()
+            )
+        });
         devmap_analyze::combine_reasons(
-            self.stop.reason(self.depth_cap, TRAVERSAL_MAX_NODES),
+            devmap_analyze::combine_reasons(
+                self.stop.reason(self.depth_cap, TRAVERSAL_MAX_NODES),
+                unmatched,
+            ),
             self.coverage_gap.clone(),
         )
     }
@@ -516,7 +732,7 @@ impl BlastWalk {
         );
         if self.unresolved_seeds {
             radius.layers.resolution = ResolutionAvailability::Unavailable {
-                reason: "no target matched an indexed traversal start".to_string(),
+                reason: NO_TARGET_MATCHED_REASON.to_string(),
             };
         }
         radius.layers.walk_incomplete = incomplete;
@@ -872,5 +1088,28 @@ mod tests {
             .expect_err("two distinct ids must be refused")
             .to_string();
         assert!(error.contains("a.rs::foo, b.rs::foo"), "{error}");
+    }
+
+    #[test]
+    fn refuse_ambiguous_caps_candidates_at_max_listed_alternatives() {
+        use super::refuse_ambiguous;
+        let starts: Vec<(String, String)> = (0..25)
+            .map(|i| ("run".to_string(), format!("src/f{i:02}.rs")))
+            .collect();
+        let error = refuse_ambiguous("run", &starts)
+            .expect_err("25 distinct ids must be refused")
+            .to_string();
+        assert!(error.contains("file::symbol"), "{error}");
+        assert!(error.contains("… and 5 more"), "{error}");
+        let listed = error.split("candidates: ").nth(1).expect("candidates list");
+        let entries: Vec<&str> = listed.split(", ").collect();
+        assert_eq!(
+            entries.len(),
+            crate::params::MAX_LISTED_ALTERNATIVES + 1,
+            "{error}"
+        );
+        assert!(error.contains("src/f00.rs::run"), "{error}");
+        assert!(error.contains("src/f19.rs::run"), "{error}");
+        assert!(!error.contains("src/f20.rs::run"), "{error}");
     }
 }

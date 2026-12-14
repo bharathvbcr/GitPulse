@@ -128,7 +128,7 @@ const PYTHON_NODE_KINDS: &[&str] = &[
 ];
 
 /// Every `SymbolKind` the extractor can emit, as its Python `NodeKind` value.
-fn node_kind_label(kind: SymbolKind) -> &'static str {
+pub(crate) fn node_kind_label(kind: SymbolKind) -> &'static str {
     match kind {
         SymbolKind::File => "file",
         SymbolKind::Module => "module",
@@ -166,6 +166,34 @@ fn node_kind_label(kind: SymbolKind) -> &'static str {
     }
 }
 
+/// Convert a stored `payload_nodes.kind` string (`SymbolKind::as_str()`) to the
+/// exported `code_graph.json` node kind label.
+pub(crate) fn node_kind_label_from_str(stored: &str) -> &'static str {
+    match stored {
+        "File" => node_kind_label(SymbolKind::File),
+        "Module" => node_kind_label(SymbolKind::Module),
+        "Class" => node_kind_label(SymbolKind::Class),
+        "Struct" => node_kind_label(SymbolKind::Struct),
+        "Enum" => node_kind_label(SymbolKind::Enum),
+        "Interface" => node_kind_label(SymbolKind::Interface),
+        "Trait" => node_kind_label(SymbolKind::Trait),
+        "Function" => node_kind_label(SymbolKind::Function),
+        "Method" => node_kind_label(SymbolKind::Method),
+        "Field" => node_kind_label(SymbolKind::Field),
+        "Variable" => node_kind_label(SymbolKind::Variable),
+        "Route" => node_kind_label(SymbolKind::Route),
+        "Endpoint" => node_kind_label(SymbolKind::Endpoint),
+        "EventSubscriber" => node_kind_label(SymbolKind::EventSubscriber),
+        "Dependency" => node_kind_label(SymbolKind::Dependency),
+        "Subsystem" => node_kind_label(SymbolKind::Subsystem),
+        "Community" => node_kind_label(SymbolKind::Community),
+        "MarkupAnchor" => node_kind_label(SymbolKind::MarkupAnchor),
+        "StyleRule" => node_kind_label(SymbolKind::StyleRule),
+        "Macro" => node_kind_label(SymbolKind::Macro),
+        _ => "property",
+    }
+}
+
 /// Every edge-kind string this writer can emit, in the order of [`EdgeKind`].
 ///
 /// `pub` so a query surface can validate a caller's relationship name against
@@ -197,7 +225,7 @@ pub const EDGE_KIND_LABELS: &[&str] = &[
 /// `GraphEdge.kind` is a free `str`, so this is not validated on import — which
 /// makes it easier to get silently wrong. `Extends` becoming `inherits` is the
 /// one non-identity rename and it is the name the Python resolver emits.
-fn edge_kind_label(kind: EdgeKind) -> &'static str {
+pub(crate) fn edge_kind_label(kind: EdgeKind) -> &'static str {
     match kind {
         EdgeKind::Imports => "imports",
         EdgeKind::Calls => "calls",
@@ -258,7 +286,7 @@ fn relative_qualname(symbol: &ExtractedSymbol, file_path: &str) -> String {
 /// `CommunityReport::members` is derived from clustering and a file can appear
 /// in more than one report; picking by sorted name rather than by iteration
 /// order is what keeps two cold builds byte-identical.
-fn community_by_file(analysis: &AnalysisSummary) -> BTreeMap<&str, &str> {
+pub(crate) fn community_by_file(analysis: &AnalysisSummary) -> BTreeMap<&str, &str> {
     let mut ordered: Vec<&_> = analysis.communities.iter().collect();
     ordered.sort_by(|left, right| {
         left.name
@@ -652,6 +680,159 @@ pub(crate) fn unwired_candidates(
         excluded_exempt,
         excluded_directory_unit,
     }
+}
+
+/// Lightweight per-file flags (`unwired`, `entry_roots`, `file_liveness`)
+/// computed by streaming `file_payloads` one row at a time (decoding only
+/// `wiring`) and reading `Store::generation_edges` directly — zero retained
+/// `Extraction` or `serde_json::Value` graph DOM.
+pub(crate) struct StoreFileFlags {
+    pub(crate) unwired: BTreeSet<String>,
+    pub(crate) entry_roots: BTreeSet<String>,
+    /// File path -> `(liveness_label, liveness_reason)`.
+    pub(crate) file_liveness: BTreeMap<String, (&'static str, String)>,
+}
+
+pub(crate) fn compute_store_file_flags(
+    store: &devmap_store::Store,
+    edge_index: Option<&devmap_store::GenerationEdges>,
+) -> anyhow::Result<StoreFileFlags> {
+    struct FileMeta {
+        path: String,
+        language: String,
+        liveness_candidate: bool,
+        parse_loss: bool,
+        has_imports_cap: bool,
+    }
+
+    let mut non_authoring_importers: BTreeSet<String> = BTreeSet::new();
+    let mut dynamic_forms: BTreeSet<String> = BTreeSet::new();
+    let mut entry_roots: BTreeSet<String> = BTreeSet::new();
+    let mut file_liveness: BTreeMap<String, (&'static str, String)> = BTreeMap::new();
+    let mut files: Vec<FileMeta> = Vec::new();
+
+    store.for_each_latest_file_wiring_until(
+        &mut || false,
+        |path, language, parse_outcome, engine, wiring| {
+            let is_test = wiring.iter().any(|w| w.kind == WiringKind::TestFile);
+            if wiring.iter().any(|w| {
+                matches!(
+                    w.kind,
+                    WiringKind::TestFile | WiringKind::Vendored | WiringKind::GeneratedFile
+                )
+            }) {
+                non_authoring_importers.insert(path.to_string());
+            }
+            if !is_test {
+                for w in wiring {
+                    if w.kind == WiringKind::DynamicImport {
+                        dynamic_forms.insert(w.target_symbol.clone());
+                    }
+                }
+            }
+            if wiring.iter().any(|w| {
+                matches!(
+                    w.kind,
+                    WiringKind::ScriptEntry
+                        | WiringKind::FrameworkDecorator
+                        | WiringKind::TargetRoot
+                        | WiringKind::ToolConfig
+                )
+            }) {
+                entry_roots.insert(path.to_string());
+            }
+
+            let liveness = devmap_extract::model::file_liveness_of(path, language, wiring);
+            let why = match &liveness {
+                devmap_extract::model::FileLiveness::NotCode { reason } => (*reason).to_string(),
+                devmap_extract::model::FileLiveness::Exempt { kind, reason } => {
+                    format!("{kind:?}: {reason}")
+                }
+                devmap_extract::model::FileLiveness::Candidate => String::new(),
+            };
+            let liveness_candidate =
+                matches!(liveness, devmap_extract::model::FileLiveness::Candidate);
+            file_liveness.insert(path.to_string(), (liveness.label(), why));
+
+            let is_parse_failure = matches!(parse_outcome, ParseOutcome::Failed { .. })
+                && !matches!(
+                    engine,
+                    devmap_extract::model::ExtractionEngine::NotApplicable { .. }
+                );
+            let parse_loss =
+                is_parse_failure || matches!(parse_outcome, ParseOutcome::Fallback { .. });
+            let has_imports_cap = devmap_extract::model::capabilities_of(language, engine)
+                .contains(Capability::Imports);
+            files.push(FileMeta {
+                path: path.to_string(),
+                language: language.to_string(),
+                liveness_candidate,
+                parse_loss,
+                has_imports_cap,
+            });
+        },
+    )?;
+
+    let mut depended_on_by_production: BTreeSet<String> = BTreeSet::new();
+    let mut imported_go_packages: BTreeSet<String> = BTreeSet::new();
+    if let Some(edge_index) = edge_index {
+        for eid in 0..edge_index.len() as u32 {
+            let kind = edge_index.kind(eid);
+            if matches!(
+                kind,
+                EdgeKind::Contains | EdgeKind::Defines | EdgeKind::MemberOf
+            ) {
+                continue;
+            }
+            if kind != EdgeKind::Imports
+                && confidence_millis(edge_index.confidence(eid)) < EXTRACTED_FLOOR_MILLIS
+            {
+                continue;
+            }
+            let src_file = edge_index.source_file(eid);
+            let dst_file = edge_index.target_file(eid);
+            if src_file == dst_file || non_authoring_importers.contains(src_file) {
+                continue;
+            }
+            if let Some(package_node) = dst_file.strip_prefix("package:") {
+                if let Some((directory, _)) = package_node.rsplit_once('/') {
+                    imported_go_packages.insert(directory.to_string());
+                }
+                continue;
+            }
+            if dst_file.starts_with("module:") {
+                continue;
+            }
+            depended_on_by_production.insert(dst_file.to_string());
+        }
+    }
+
+    let dynamic_refs: BTreeSet<&str> = dynamic_forms.iter().map(String::as_str).collect();
+    let mut unwired: BTreeSet<String> = BTreeSet::new();
+    for file in &files {
+        if depended_on_by_production.contains(file.path.as_str()) {
+            continue;
+        }
+        if file.language == "go" && !imported_go_packages.is_empty() {
+            let dir = file.path.rsplit_once('/').map_or("", |(d, _)| d);
+            if imported_go_packages.contains(dir) {
+                continue;
+            }
+        }
+        if reached_dynamically(&file.path, &dynamic_refs) {
+            continue;
+        }
+        if !file.liveness_candidate || file.parse_loss || !file.has_imports_cap {
+            continue;
+        }
+        unwired.insert(file.path.clone());
+    }
+
+    Ok(StoreFileFlags {
+        unwired,
+        entry_roots,
+        file_liveness,
+    })
 }
 
 /// Counters the artifact reports about its own completeness.

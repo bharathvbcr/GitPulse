@@ -7,23 +7,57 @@
 
 use crate::evidence::EvidencePack;
 use crate::model::{
-    AffectedTestsReport, BlastRadius, CloneReport, ExploreReport, LayeredImpact, Neighbors,
-    Response, SkeletonReport, SourceFreshness,
+    AffectedTestsReport, BlastRadius, CloneReport, ExploreReport, IndexState, LayeredImpact,
+    LiteralReport, Neighbors, RecoveryAction, Response, SkeletonReport, SourceFreshness,
 };
 
 pub(super) trait StoreVerdict {
     fn stamp(&mut self, verdict: &SourceFreshness);
+    fn stamp_index_health(&mut self, state: IndexState, recovery: Option<&RecoveryAction>);
+}
+
+fn apply_health(
+    current_state: &mut IndexState,
+    current_recovery: &mut Option<RecoveryAction>,
+    state: IndexState,
+    recovery: Option<&RecoveryAction>,
+) {
+    // Preserve an already-specific non-Ready state (e.g. Unbuilt from the
+    // pre-query readiness gate) rather than overwriting it with Ready.
+    if *current_state == IndexState::Ready || state != IndexState::Ready {
+        *current_state = state;
+        *current_recovery = if state.is_ready() {
+            None
+        } else {
+            recovery.cloned().or_else(|| current_recovery.clone())
+        };
+    } else if current_state.is_ready() {
+        *current_recovery = None;
+    }
 }
 
 impl<T> StoreVerdict for Response<T> {
     fn stamp(&mut self, verdict: &SourceFreshness) {
         self.source_freshness = verdict.clone();
     }
+
+    fn stamp_index_health(&mut self, state: IndexState, recovery: Option<&RecoveryAction>) {
+        apply_health(
+            &mut self.index_state,
+            &mut self.recovery_action,
+            state,
+            recovery,
+        );
+    }
 }
 
 impl StoreVerdict for BlastRadius {
     fn stamp(&mut self, verdict: &SourceFreshness) {
         self.layers.stamp(verdict);
+    }
+
+    fn stamp_index_health(&mut self, state: IndexState, recovery: Option<&RecoveryAction>) {
+        self.layers.stamp_index_health(state, recovery);
     }
 }
 
@@ -34,12 +68,24 @@ impl StoreVerdict for Vec<Neighbors> {
             neighbors.callees.stamp(verdict);
         }
     }
+
+    fn stamp_index_health(&mut self, state: IndexState, recovery: Option<&RecoveryAction>) {
+        for neighbors in self {
+            neighbors.callers.stamp_index_health(state, recovery);
+            neighbors.callees.stamp_index_health(state, recovery);
+        }
+    }
 }
 
 impl StoreVerdict for LayeredImpact {
     fn stamp(&mut self, verdict: &SourceFreshness) {
         self.edges.stamp(verdict);
         self.blast_radius.stamp(verdict);
+    }
+
+    fn stamp_index_health(&mut self, state: IndexState, recovery: Option<&RecoveryAction>) {
+        self.edges.stamp_index_health(state, recovery);
+        self.blast_radius.stamp_index_health(state, recovery);
     }
 }
 
@@ -52,6 +98,15 @@ impl StoreVerdict for ExploreReport {
         }
         self.blast_radius.stamp(verdict);
     }
+
+    fn stamp_index_health(&mut self, state: IndexState, recovery: Option<&RecoveryAction>) {
+        self.definitions.stamp_index_health(state, recovery);
+        for definition in &mut self.definitions.items {
+            definition.callers.stamp_index_health(state, recovery);
+            definition.callees.stamp_index_health(state, recovery);
+        }
+        self.blast_radius.stamp_index_health(state, recovery);
+    }
 }
 
 impl StoreVerdict for AffectedTestsReport {
@@ -59,17 +114,48 @@ impl StoreVerdict for AffectedTestsReport {
         self.tests.stamp(verdict);
         self.blast_radius.stamp(verdict);
     }
+
+    fn stamp_index_health(&mut self, state: IndexState, recovery: Option<&RecoveryAction>) {
+        self.tests.stamp_index_health(state, recovery);
+        self.blast_radius.stamp_index_health(state, recovery);
+    }
 }
 
 impl StoreVerdict for CloneReport {
     fn stamp(&mut self, verdict: &SourceFreshness) {
         self.groups.stamp(verdict);
     }
+
+    fn stamp_index_health(&mut self, state: IndexState, recovery: Option<&RecoveryAction>) {
+        self.groups.stamp_index_health(state, recovery);
+    }
 }
 
 impl StoreVerdict for SkeletonReport {
     fn stamp(&mut self, verdict: &SourceFreshness) {
         self.source_freshness = verdict.clone();
+    }
+
+    fn stamp_index_health(&mut self, state: IndexState, recovery: Option<&RecoveryAction>) {
+        apply_health(
+            &mut self.index_state,
+            &mut self.recovery_action,
+            state,
+            recovery,
+        );
+    }
+}
+
+impl StoreVerdict for LiteralReport {
+    fn stamp(&mut self, _verdict: &SourceFreshness) {}
+
+    fn stamp_index_health(&mut self, state: IndexState, recovery: Option<&RecoveryAction>) {
+        apply_health(
+            &mut self.index_state,
+            &mut self.recovery_action,
+            state,
+            recovery,
+        );
     }
 }
 
@@ -78,10 +164,18 @@ impl StoreVerdict for EvidencePack {
         self.source_freshness = verdict.clone();
         self.related_tests.stamp(verdict);
     }
+
+    fn stamp_index_health(&mut self, state: IndexState, recovery: Option<&RecoveryAction>) {
+        self.related_tests.stamp_index_health(state, recovery);
+    }
 }
 
 impl StoreVerdict for crate::model::PreviewReport {
     fn stamp(&mut self, verdict: &SourceFreshness) {
         self.broken_callers.stamp(verdict);
+    }
+
+    fn stamp_index_health(&mut self, state: IndexState, recovery: Option<&RecoveryAction>) {
+        self.broken_callers.stamp_index_health(state, recovery);
     }
 }

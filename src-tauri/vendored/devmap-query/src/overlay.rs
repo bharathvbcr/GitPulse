@@ -6,7 +6,7 @@
 
 use devmap_extract::model::Extraction;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 pub const CAS_TOMBSTONE: &str = "CAS_TOMBSTONE";
@@ -229,6 +229,21 @@ pub struct WorktreeOverlay {
     pub added_extractions: HashMap<String, Extraction>,
     /// Added or modified dependency edges in the worktree.
     pub delta_edges: Vec<OverlayEdge>,
+    /// Per-path tombstoned symbol qualified names so individual paths can be
+    /// re-patched or cleared without a full overlay rebuild.
+    #[serde(default)]
+    tombstoned_symbols_by_path: HashMap<String, Vec<String>>,
+    /// Reference counts for path-owned symbol tombstones (handles the edge case
+    /// where two paths ever tombstone the same qualified name).
+    #[serde(default)]
+    tombstoned_symbol_counts: HashMap<String, usize>,
+    /// Per-path delta edges tagged with an insertion sequence number matching
+    /// SQLite's `delta_edges ORDER BY id` order.
+    #[serde(default)]
+    delta_edges_by_path: HashMap<String, (u64, Vec<OverlayEdge>)>,
+    /// Monotonic sequence counter for `delta_edges_by_path`.
+    #[serde(default)]
+    delta_edges_seq: u64,
 }
 
 impl WorktreeOverlay {
@@ -242,6 +257,10 @@ impl WorktreeOverlay {
             modified_files: HashMap::new(),
             added_extractions: HashMap::new(),
             delta_edges: Vec::new(),
+            tombstoned_symbols_by_path: HashMap::new(),
+            tombstoned_symbol_counts: HashMap::new(),
+            delta_edges_by_path: HashMap::new(),
+            delta_edges_seq: 0,
         }
     }
 
@@ -300,6 +319,155 @@ impl WorktreeOverlay {
     /// Add an edge into the delta overlay.
     pub fn add_edge(&mut self, edge: OverlayEdge) {
         self.delta_edges.push(edge);
+    }
+
+    fn clear_path_tombstoned_symbols(&mut self, path: &str) {
+        let Some(old_syms) = self.tombstoned_symbols_by_path.remove(path) else {
+            return;
+        };
+        for sym in old_syms {
+            if let Some(count) = self.tombstoned_symbol_counts.get_mut(&sym) {
+                if *count <= 1 {
+                    self.tombstoned_symbol_counts.remove(&sym);
+                    self.tombstoned_symbols.remove(&sym);
+                } else {
+                    *count -= 1;
+                }
+            } else {
+                self.tombstoned_symbols.remove(&sym);
+            }
+        }
+    }
+
+    fn set_path_tombstoned_symbols(&mut self, path: &str, symbols: Vec<String>) {
+        self.clear_path_tombstoned_symbols(path);
+        if symbols.is_empty() {
+            return;
+        }
+        for sym in &symbols {
+            *self
+                .tombstoned_symbol_counts
+                .entry(sym.clone())
+                .or_insert(0) += 1;
+            self.tombstoned_symbols.insert(sym.clone());
+        }
+        self.tombstoned_symbols_by_path
+            .insert(path.to_string(), symbols);
+    }
+
+    /// Replace the tracked delta edges for `path` with `edges`, assigning the
+    /// next insertion sequence number so [`Self::rebuild_delta_edges`] matches
+    /// SQLite's `delta_edges ORDER BY id` order.
+    pub fn set_path_edges(&mut self, path: &str, edges: Vec<OverlayEdge>) {
+        if edges.is_empty() {
+            self.delta_edges_by_path.remove(path);
+        } else {
+            self.delta_edges_seq += 1;
+            let seq = self.delta_edges_seq;
+            self.delta_edges_by_path
+                .insert(path.to_string(), (seq, edges));
+        }
+    }
+
+    /// Append one edge belonging to `path` during initial snapshot loading
+    /// (where edges already arrive in `ORDER BY id` order).
+    pub fn append_snapshot_edge(&mut self, path: &str, edge: OverlayEdge) {
+        if let Some((_, list)) = self.delta_edges_by_path.get_mut(path) {
+            list.push(edge.clone());
+        } else {
+            self.delta_edges_seq += 1;
+            let seq = self.delta_edges_seq;
+            self.delta_edges_by_path
+                .insert(path.to_string(), (seq, vec![edge.clone()]));
+        }
+        self.delta_edges.push(edge);
+    }
+
+    /// Rebuild the flat `delta_edges` vector from per-path edges in sequence
+    /// order. Call once after a single-file or batch patch.
+    pub fn rebuild_delta_edges(&mut self) {
+        let mut entries: Vec<(u64, &Vec<OverlayEdge>)> = self
+            .delta_edges_by_path
+            .values()
+            .map(|(seq, edges)| (*seq, edges))
+            .collect();
+        entries.sort_unstable_by_key(|(seq, _)| *seq);
+        let total: usize = entries.iter().map(|(_, edges)| edges.len()).sum();
+        let mut flat = Vec::with_capacity(total);
+        for (_, edges) in entries {
+            flat.extend(edges.iter().cloned());
+        }
+        self.delta_edges = flat;
+    }
+
+    /// Incrementally patch `path` as an upserted (modified or added) file.
+    ///
+    /// Call [`Self::rebuild_delta_edges`] after finishing a single-file or
+    /// batch update so `self.delta_edges` reflects the updated per-path edges.
+    pub fn patch_upserted_file(
+        &mut self,
+        path: &str,
+        cas_hash: String,
+        extraction: Extraction,
+        base_symbols: Option<&BTreeSet<String>>,
+        edges: Vec<OverlayEdge>,
+    ) {
+        let pb = PathBuf::from(path);
+        self.tombstoned_files.remove(&pb);
+        self.modified_files.insert(pb, cas_hash);
+        let removed_syms: Vec<String> = match base_symbols {
+            Some(base_syms) if !base_syms.is_empty() => {
+                let current_symbols: HashSet<&str> = extraction
+                    .symbols
+                    .iter()
+                    .map(|s| s.qualified_name.as_str())
+                    .collect();
+                base_syms
+                    .iter()
+                    .filter(|sym| !current_symbols.contains(sym.as_str()))
+                    .cloned()
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+        self.set_path_tombstoned_symbols(path, removed_syms);
+        self.added_extractions.insert(path.to_string(), extraction);
+        self.set_path_edges(path, edges);
+    }
+
+    /// Incrementally patch `path` as a tombstoned (deleted) file.
+    ///
+    /// Call [`Self::rebuild_delta_edges`] after finishing a single-file or
+    /// batch update.
+    pub fn patch_tombstoned_file(
+        &mut self,
+        path: &str,
+        tombstone_marker: String,
+        base_symbols: Option<&BTreeSet<String>>,
+    ) {
+        let pb = PathBuf::from(path);
+        self.tombstoned_files.insert(pb.clone());
+        self.modified_files.insert(pb, tombstone_marker);
+        self.added_extractions.remove(path);
+        let removed_syms: Vec<String> = base_symbols
+            .map(|syms| syms.iter().cloned().collect())
+            .unwrap_or_default();
+        self.set_path_tombstoned_symbols(path, removed_syms);
+        self.delta_edges_by_path.remove(path);
+    }
+
+    /// Incrementally remove `path` from the overlay when it has been reverted
+    /// to match the base snapshot.
+    ///
+    /// Call [`Self::rebuild_delta_edges`] after finishing a single-file or
+    /// batch update.
+    pub fn clear_path(&mut self, path: &str) {
+        let pb = PathBuf::from(path);
+        self.tombstoned_files.remove(&pb);
+        self.modified_files.remove(&pb);
+        self.added_extractions.remove(path);
+        self.clear_path_tombstoned_symbols(path);
+        self.delta_edges_by_path.remove(path);
     }
 
     /// Query whether a file is deleted in this worktree overlay.

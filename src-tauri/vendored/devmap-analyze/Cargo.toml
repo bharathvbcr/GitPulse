@@ -17,7 +17,7 @@ anyhow = { version = "1.0" }
 # are already workspace dependencies built for `devmap-extract`, so nothing new
 # enters the tree; they are optional here so the `parse`-off shape an embedder
 # links stays free of grammars.
-tree-sitter = { version = "0.25", optional = true }
+tree-sitter = { version = "0.26", optional = true }
 tree-sitter-python = { version = "0.23", optional = true }
 
 [features]

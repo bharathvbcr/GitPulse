@@ -312,10 +312,12 @@ fn status_output_schema() -> Value {
         "type": "object",
         "properties": {
             "available": { "type": "boolean" },
+            "source_freshness": devmap_query::contract::source_freshness_schema(),
+            "source_freshness_verified": { "type": ["boolean", "null"] },
             "db_path": { "type": "string" },
             "reason": { "type": ["string", "null"] }
         },
-        "required": ["available", "db_path"]
+        "required": ["available", "source_freshness", "db_path"]
     })
 }
 

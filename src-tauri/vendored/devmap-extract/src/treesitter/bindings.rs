@@ -3,78 +3,170 @@ use super::*;
 /// Names a Python module declares public via `__all__`.
 ///
 /// `__all__` is the module's explicit export list, so a symbol named in it is
-/// public API by definition and must never be reported as dead code. Handles
-/// both `__all__ = [...]` and the `__all__ += [...]` accumulation form, and
-/// spans multiple lines because real modules wrap long lists.
-///
-/// Three things must *not* be read as a declaration, because each would publish
-/// a name the module never exported and so suppress a real dead-code finding:
-/// a longer identifier that merely ends in `__all__` (`my__all__ = [...]`), an
-/// occurrence inside a comment, and any occurrence not followed by an
-/// assignment. The first two were claimed by this comment but not implemented —
-/// the token was matched anywhere in the source, so `my__all__ = ["nope"]`
-/// exported `nope`.
-///
-/// Known limit: the comment test looks for `#` earlier on the same line, so a
-/// `#` inside a string literal preceding `__all__` on that same line would hide
-/// a real declaration. `__all__` sits on its own top-level line in practice.
-pub(super) fn python_all_exports(source: &str) -> std::collections::BTreeSet<String> {
+/// public API by definition and must never be reported as dead code. Walks
+/// module-scope syntax-tree nodes with an explicit stack — skipping
+/// `function_definition`, `class_definition`, and `lambda` bodies — so
+/// docstrings, comments, and nested scopes cannot publish module names, while
+/// type-annotated assignments (`__all__: list[str] = [...]`), `+=`
+/// accumulation, and module-level conditionals (`if TYPE_CHECKING:`) are all
+/// recognized.
+pub(super) fn python_all_exports(root: Node, source: &str) -> std::collections::BTreeSet<String> {
     let mut exported = std::collections::BTreeSet::new();
-    let mut line_start = 0usize;
-    for line in source.split_inclusive('\n') {
-        // `match_indices` walks non-overlapping matches left to right, so the
-        // scan cannot fail to advance. A hand-rolled cursor here previously made
-        // termination depend on the increment arithmetic being right — mutating
-        // that one expression hung the extractor instead of producing a wrong
-        // answer, which is a worse failure than any it was guarding.
-        for (at, matched) in line.match_indices("__all__") {
-            let searched = at + matched.len();
-            let before = &line[..at];
+    if root.kind() != "module" {
+        return exported;
+    }
 
-            // Stand-alone token only: not the tail of a longer identifier, and
-            // not inside a comment.
-            if before
-                .chars()
-                .next_back()
-                .is_some_and(|ch| ch.is_alphanumeric() || ch == '_')
-                || before.contains('#')
-            {
-                continue;
-            }
-
-            // The list itself may wrap across lines, so it is read from the
-            // whole source rather than from this line.
-            let after = &source[line_start + searched..];
-            let Some(open) = after.find(['[', '(']) else {
-                continue;
-            };
-            let assignment = after[..open].trim();
-            if !(assignment == "=" || assignment == "+=") {
-                continue;
-            }
-
-            let list = &after[open..];
-            let end = list.find([']', ')']).unwrap_or(list.len());
-            let mut chars = list[..end].chars();
-            while let Some(quote) = chars.next() {
-                if quote != '"' && quote != '\'' {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match node.kind() {
+            "function_definition" | "class_definition" | "lambda" => continue,
+            "assignment" => {
+                let is_all = node.child_by_field_name("left").is_some_and(|left| {
+                    left.kind() == "identifier" && get_node_text(left, source) == "__all__"
+                });
+                if is_all {
+                    let mut rhs = node.child_by_field_name("right");
+                    while let Some(current) = rhs {
+                        if current.kind() == "assignment" {
+                            rhs = current.child_by_field_name("right");
+                        } else {
+                            collect_python_all_strings(current, source, &mut exported);
+                            break;
+                        }
+                    }
                     continue;
                 }
-                let mut name = String::new();
-                for inner in chars.by_ref() {
-                    if inner == quote {
-                        break;
+            }
+            "augmented_assignment" => {
+                let is_all_plus_eq = node.child_by_field_name("left").is_some_and(|left| {
+                    left.kind() == "identifier" && get_node_text(left, source) == "__all__"
+                }) && node
+                    .child_by_field_name("operator")
+                    .is_some_and(|op| get_node_text(op, source) == "+=");
+                if is_all_plus_eq {
+                    if let Some(rhs) = node.child_by_field_name("right") {
+                        collect_python_all_strings(rhs, source, &mut exported);
                     }
-                    name.push(inner);
+                    continue;
                 }
-                if !name.is_empty() {
-                    exported.insert(name);
+            }
+            _ => {}
+        }
+
+        let mut cursor = node.walk();
+        let children: Vec<Node> = node.named_children(&mut cursor).collect();
+        stack.extend(children.into_iter().rev());
+    }
+
+    exported
+}
+
+/// Unwrap any enclosing `parenthesized_expression` nodes, ignoring inline comments.
+fn unwrap_python_parens(mut node: Node) -> Option<Node> {
+    while node.kind() == "parenthesized_expression" {
+        let mut cursor = node.walk();
+        let mut inner = node
+            .named_children(&mut cursor)
+            .filter(|child| child.kind() != "comment");
+        let first = inner.next()?;
+        if inner.next().is_some() {
+            return None;
+        }
+        node = first;
+    }
+    Some(node)
+}
+
+/// Extract the literal text of a Python `string` node (excluding f-strings with
+/// interpolations, bytes literals, and malformed strings).
+fn python_plain_string_text(node: Node, source: &str) -> Option<String> {
+    if node.kind() != "string" || node.has_error() {
+        return None;
+    }
+    let mut cursor = node.walk();
+    let mut content = String::new();
+    let mut saw_end = false;
+    for child in node.named_children(&mut cursor) {
+        match child.kind() {
+            "string_start" => {
+                let prefix = get_node_text(child, source);
+                if prefix.contains('b') || prefix.contains('B') {
+                    return None;
+                }
+            }
+            "string_content" => {
+                content.push_str(&get_node_text(child, source));
+            }
+            "string_end" => {
+                saw_end = true;
+            }
+            "interpolation" | "ERROR" => return None,
+            _ => return None,
+        }
+    }
+    saw_end.then_some(content)
+}
+
+/// Extract a static Python string literal from a `string`, `concatenated_string`,
+/// or parenthesized string expression.
+fn python_string_literal(node: Node, source: &str) -> Option<String> {
+    let node = unwrap_python_parens(node)?;
+    match node.kind() {
+        "string" => python_plain_string_text(node, source),
+        "concatenated_string" => {
+            if node.has_error() {
+                return None;
+            }
+            let mut combined = String::new();
+            let mut saw_part = false;
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                if child.kind() == "comment" {
+                    continue;
+                }
+                let part = python_plain_string_text(child, source)?;
+                combined.push_str(&part);
+                saw_part = true;
+            }
+            saw_part.then_some(combined)
+        }
+        _ => None,
+    }
+}
+
+/// Collect static string literal entries from a Python `__all__` right-hand side.
+fn collect_python_all_strings(
+    rhs: Node,
+    source: &str,
+    out: &mut std::collections::BTreeSet<String>,
+) {
+    let was_parenthesized = rhs.kind() == "parenthesized_expression";
+    let Some(container) = unwrap_python_parens(rhs) else {
+        return;
+    };
+    match container.kind() {
+        "list" | "tuple" | "expression_list" => {
+            let mut cursor = container.walk();
+            for child in container.named_children(&mut cursor) {
+                if child.kind() == "comment" {
+                    continue;
+                }
+                if let Some(name) = python_string_literal(child, source) {
+                    if !name.is_empty() {
+                        out.insert(name);
+                    }
                 }
             }
         }
-        line_start += line.len();
+        "string" | "concatenated_string" if was_parenthesized => {
+            if let Some(name) = python_string_literal(container, source) {
+                if !name.is_empty() {
+                    out.insert(name);
+                }
+            }
+        }
+        _ => {}
     }
-    exported
 }
 
 /// Whether a Python node executes in its module's namespace.
@@ -802,6 +894,7 @@ pub(super) fn module_binding_symbol(
         body_signature: None,
         declaration_hash: None,
         return_type: None,
+        php_namespace: None,
     }
 }
 

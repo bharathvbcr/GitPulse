@@ -146,9 +146,9 @@ describe("the stress harness stands in for the real IPC layer", () => {
 /**
  * The check above proves a field *name* appears; it cannot see that the value
  * has the wrong type. `source_freshness` is where that distinction bites,
- * because the same name is a boolean on `CodeintelStatus` and a mandatory
- * object on `CodeintelResponse` — and `parseSourceFreshness` throws on the
- * wrong one, turning the whole answer into a failed read.
+ * because both `CodeintelStatus` and `CodeintelResponse` require a structured
+ * `SourceFreshness` object — and `parseSourceFreshness` throws on a bare
+ * boolean, turning the whole answer into a failed read.
  *
  * That is not hypothetical either. `harness/paletteChecks.js` omitted the
  * object entirely, so every symbol search resolved as "Search failed" and the

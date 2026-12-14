@@ -31,6 +31,7 @@ pub(super) fn unparsed_extraction(
             body_signature: None,
             declaration_hash: None,
             return_type: None,
+            php_namespace: None,
         }],
         imports: Vec::new(),
         calls: Vec::new(),
@@ -42,6 +43,9 @@ pub(super) fn unparsed_extraction(
         go_package: None,
         jvm_package: None,
         scope_receivers: Vec::new(),
+        kotlin_lambda_spans: Vec::new(),
+        kotlin_fn_facts: Vec::new(),
+        kotlin_call_type_args: Vec::new(),
         swift_type_aliases: Vec::new(),
         go_build_constrained: false,
         go_interface_methods: Vec::new(),
@@ -73,6 +77,10 @@ pub(super) fn unparsed_extraction(
         csharp_usings: Vec::new(),
         csharp_namespace_scopes: Vec::new(),
         csharp_using_extracted: false,
+        py_facts: None,
+        csharp_project_root: None,
+        php_uses: Vec::new(),
+        php_namespace_scopes: Vec::new(),
     }
 }
 
@@ -81,7 +89,7 @@ pub(super) fn unavailable_extraction(path: &str, lang: &str, source: &str) -> Ex
     // with no linked grammar is a gap in coverage; a `.md` is not, and K5 is
     // the record of what conflating them cost — 294 of 1,310 files reported as
     // parse failures, all prose and data, hiding the 16 real ones.
-    let declarative = crate::fallback::applies_to(lang);
+    let declarative = crate::fallback::applies_to_file(lang, path);
     let scan = if declarative {
         // The language, not just the path: two of the languages this tier serves
         // — `css` and `html` — are read by `crate::markup` rather than by the
@@ -114,7 +122,7 @@ pub(super) fn unavailable_extraction(path: &str, lang: &str, source: &str) -> Ex
     // `k5_prose_formats_are_not_parse_failures_but_broken_files_still_are`
     // caught it. Finding nothing in a file that declares nothing is a completed
     // read, and it must not report what a failed one reports.
-    let recovered = recovered_count > 0 || crate::fallback::has_dedicated_reader(lang);
+    let recovered = recovered_count > 0 || crate::fallback::has_dedicated_reader_for(lang, path);
 
     // The `File` node, which this path used to omit entirely.
     //
@@ -153,6 +161,7 @@ pub(super) fn unavailable_extraction(path: &str, lang: &str, source: &str) -> Ex
         body_signature: None,
         declaration_hash: None,
         return_type: None,
+        php_namespace: None,
     });
     symbols.extend(scan.symbols);
     let mut diagnostics: Vec<String> = Vec::new();
@@ -262,10 +271,13 @@ pub(super) fn unavailable_extraction(path: &str, lang: &str, source: &str) -> Ex
             (false, true) => ParseOutcome::Failed {
                 reason: format!("no linked tree-sitter grammar for {lang}"),
             },
-            (false, false) => ParseOutcome::Failed {
+            // `Skipped`, not `Failed`, so the extraction cache admits it; the
+            // reason's prefix is what tells it apart from a deliberate skip.
+            // See `Extraction::is_declarationless_format`.
+            (false, false) => ParseOutcome::Skipped {
                 reason: format!(
-                    "{lang} is a prose/data format with no declarations to parse; \
-                     indexed as a File node"
+                    "{}{lang}; indexed as a File node",
+                    crate::model::DECLARATIONLESS_FORMAT_PREFIX
                 ),
             },
         },
@@ -302,6 +314,9 @@ pub(super) fn unavailable_extraction(path: &str, lang: &str, source: &str) -> Ex
         go_package: None,
         jvm_package: None,
         scope_receivers: Vec::new(),
+        kotlin_lambda_spans: Vec::new(),
+        kotlin_fn_facts: Vec::new(),
+        kotlin_call_type_args: Vec::new(),
         swift_type_aliases: Vec::new(),
         go_build_constrained: false,
         go_interface_methods: Vec::new(),
@@ -333,14 +348,19 @@ pub(super) fn unavailable_extraction(path: &str, lang: &str, source: &str) -> Ex
         csharp_usings: Vec::new(),
         csharp_namespace_scopes: Vec::new(),
         csharp_using_extracted: false,
+        py_facts: None,
+        csharp_project_root: None,
+        php_uses: Vec::new(),
+        php_namespace_scopes: Vec::new(),
     }
 }
 
-// The explicit worklist avoids stack overflow on adversarially deep syntax
-// while preserving tree-sitter's deterministic pre-order traversal.
+// Iterative `TreeCursor` traversal avoids stack overflow on adversarially deep
+// syntax while preserving tree-sitter's deterministic pre-order traversal and
+// reusing a single cursor allocation for the entire walk.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn walk_tree(
-    root: Node,
+pub(super) fn walk_tree<'tree>(
+    root: Node<'tree>,
     source: &str,
     lang: &str,
     file_symbol_name: &str,
@@ -350,12 +370,17 @@ pub(super) fn walk_tree(
     exports: &mut Vec<ExtractedExport>,
     references: &mut Vec<ExtractedReference>,
     wiring: &mut Vec<WiringAnnotation>,
+    mut site_nodes: Option<
+        &mut HashMap<(usize, usize), Node<'tree>, crate::parent_index::NodeIdBuildHasher>,
+    >,
     deadline: std::time::Instant,
 ) -> bool {
-    let mut worklist = vec![root];
+    let table = kind_table_for(lang);
+    let mut cursor = root.walk();
     let mut since_check = 0u32;
     let mut visited: usize = 0;
-    while let Some(node) = worklist.pop() {
+    'walk: loop {
+        let node = cursor.node();
         visited += 1;
         if visited > MAX_WALK_NODES {
             WALK_OVERRAN.with(|slot| slot.set(true));
@@ -380,25 +405,115 @@ pub(super) fn walk_tree(
                 return false;
             }
         }
-        extract_node(
-            node,
-            source,
-            lang,
-            file_symbol_name,
-            symbols,
-            imports,
-            calls,
-            exports,
-            references,
-            wiring,
-        );
-        // Beside `extract_node` rather than inside it: heritage is one decision
-        // that fifteen languages spell differently, and putting it in the
-        // per-language match would scatter it across every arm.
-        crate::heritage::push_heritage_references(node, source, lang, file_symbol_name, references);
-        push_children_reversed(node, &mut worklist);
+
+        let flags = table.map_or(flag::WALK_INTERESTING, |t| t.flags(node.kind_id()));
+        if (flags & flag::WALK_INTERESTING) != 0 {
+            let calls_before = calls.len();
+            let refs_before = references.len();
+
+            if (flags & flag::EXTRACT_NODE) != 0 {
+                extract_node(
+                    node,
+                    source,
+                    lang,
+                    file_symbol_name,
+                    symbols,
+                    imports,
+                    calls,
+                    exports,
+                    references,
+                    wiring,
+                );
+            }
+            if (flags & flag::NAME_REF_ANY) != 0 {
+                if let Some(t) = table {
+                    maybe_push_name_reference_with_table(
+                        node,
+                        flags,
+                        t,
+                        source,
+                        lang,
+                        file_symbol_name,
+                        references,
+                    );
+                } else {
+                    maybe_push_name_reference(node, source, lang, file_symbol_name, references);
+                }
+            }
+            // Beside `extract_node` rather than inside it: heritage is one decision
+            // that fifteen languages spell differently, and putting it in the
+            // per-language match would scatter it across every arm.
+            if (flags & flag::HERITAGE) != 0 {
+                crate::heritage::push_heritage_references(
+                    node,
+                    source,
+                    lang,
+                    file_symbol_name,
+                    references,
+                );
+            }
+
+            if let Some(cache) = site_nodes.as_deref_mut() {
+                if calls.len() > calls_before || references.len() > refs_before {
+                    let node_start = node.start_byte();
+                    let node_end = node.end_byte();
+                    let is_leaf = node.child_count() == 0;
+                    for call in &calls[calls_before..] {
+                        record_site_node(cache, node, node_start, node_end, is_leaf, &call.span);
+                    }
+                    for reference in &references[refs_before..] {
+                        if matches!(
+                            reference.kind,
+                            ReferenceKind::Name | ReferenceKind::Call | ReferenceKind::Constructor
+                        ) {
+                            record_site_node(
+                                cache,
+                                node,
+                                node_start,
+                                node_end,
+                                is_leaf,
+                                &reference.span,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        if cursor.goto_first_child() {
+            continue;
+        }
+        loop {
+            if cursor.goto_next_sibling() {
+                break;
+            }
+            if !cursor.goto_parent() {
+                break 'walk;
+            }
+        }
     }
     true
+}
+
+#[inline]
+fn record_site_node<'tree>(
+    cache: &mut HashMap<(usize, usize), Node<'tree>, crate::parent_index::NodeIdBuildHasher>,
+    node: Node<'tree>,
+    node_start: usize,
+    node_end: usize,
+    is_leaf: bool,
+    span: &Span,
+) {
+    let start = span.start_byte;
+    let end = span.end_byte;
+    if start >= end || start < node_start || end > node_end {
+        return;
+    }
+    if is_leaf && start == node_start && end == node_end {
+        cache.insert((start, end), node);
+    } else if let Some(found) = node.descendant_for_byte_range(start, end) {
+        cache.insert((start, end), found);
+    }
 }
 
 /// Nodes walked between deadline checks. See `walk_tree`.
@@ -446,9 +561,10 @@ pub(super) fn js_binding_clause(node: Node<'_>) -> Option<Node<'_>> {
     None
 }
 
-/// The local name a default import binds beside braced ones:
-/// `Card` in `import Card, { memo } from './x'`. The grammar puts the default
-/// as the first identifier of the `import_clause`.
+/// The local name a default import binds: `User` in `import User from './x'`,
+/// `import type User from './x'`, `import User, { memo } from './x'`, or
+/// `import User, * as ns from './x'`. The grammar puts the default as the
+/// first identifier of the `import_clause`.
 pub(super) fn js_default_import_local(node: Node<'_>, source: &str) -> Option<String> {
     let mut cursor = node.walk();
     let clause = node
@@ -456,7 +572,67 @@ pub(super) fn js_default_import_local(node: Node<'_>, source: &str) -> Option<St
         .find(|child| child.kind() == "import_clause")?;
     let mut inner = clause.walk();
     let first = clause.named_children(&mut inner).next()?;
-    (first.kind() == "identifier").then(|| get_node_text(first, source))
+    if first.kind() != "identifier" || first.is_missing() {
+        return None;
+    }
+    let name = get_node_text(first, source);
+    (!name.is_empty()).then_some(name)
+}
+
+/// The local name a namespace import binds: `ns` in `import * as ns from './x'`,
+/// `import type * as ns from './x'`, or `import User, * as ns from './x'`.
+pub(super) fn js_namespace_import_local(node: Node<'_>, source: &str) -> Option<String> {
+    let mut cursor = node.walk();
+    let clause = node
+        .named_children(&mut cursor)
+        .find(|child| child.kind() == "import_clause")?;
+    let mut inner = clause.walk();
+    let ns = clause
+        .named_children(&mut inner)
+        .find(|child| child.kind() == "namespace_import")?;
+    let mut ns_cursor = ns.walk();
+    let ident = ns
+        .named_children(&mut ns_cursor)
+        .find(|child| child.kind() == "identifier" && !child.is_missing())?;
+    let name = get_node_text(ident, source);
+    (!name.is_empty()).then_some(name)
+}
+
+/// The exported alias of a namespace re-export: `ns` in
+/// `export * as ns from './x'` or `export type * as ns from './x'`.
+pub(super) fn js_namespace_export_alias(node: Node<'_>, source: &str) -> Option<String> {
+    if node.kind() != "export_statement" {
+        return None;
+    }
+    let mut cursor = node.walk();
+    let ns = node
+        .named_children(&mut cursor)
+        .find(|child| child.kind() == "namespace_export")?;
+    let mut ns_cursor = ns.walk();
+    let target = ns
+        .named_children(&mut ns_cursor)
+        .find(|child| matches!(child.kind(), "identifier" | "string") && !child.is_missing())?;
+    let name = js_specifier_name(target, source);
+    (!name.is_empty()).then_some(name)
+}
+
+/// Whether an `export_statement` is a bare wildcard re-export (`export * from './x'`
+/// or `export type * from './x'`), as opposed to a `namespace_export` or a
+/// malformed `export * as ...` statement.
+pub(super) fn js_has_wildcard_export(node: Node<'_>) -> bool {
+    if node.kind() != "export_statement" {
+        return false;
+    }
+    let mut cursor = node.walk();
+    let mut has_star = false;
+    for child in node.children(&mut cursor) {
+        match child.kind() {
+            "*" if !child.is_missing() => has_star = true,
+            "namespace_export" | "as" => return false,
+            _ => {}
+        }
+    }
+    has_star
 }
 
 /// The local binding an `export default …` statement publishes, when the

@@ -26,9 +26,7 @@ pub const MAX_SCOPE_PATHS: usize = 32;
 pub const MAX_SCOPE_LANGUAGES: usize = 16;
 /// Most symbol kinds one name query accepts.
 pub const MAX_SCOPE_KINDS: usize = 16;
-/// Most entries a refusal lists as alternatives, so a repository with a
-/// thousand top-level directories cannot turn an error into a page.
-const MAX_LISTED_ALTERNATIVES: usize = 20;
+use crate::params::MAX_LISTED_ALTERNATIVES;
 
 /// Path prefixes and languages a ranking is restricted to, as the caller gave
 /// them after normalisation.
@@ -202,6 +200,11 @@ impl ResolvedScope {
     /// Whether `path` is one of the generation's in-scope files.
     pub fn contains(&self, path: &str) -> bool {
         self.files.contains(path)
+    }
+
+    /// The resolved set of in-scope repository-relative file paths.
+    pub(crate) fn files(&self) -> &HashSet<String> {
+        &self.files
     }
 }
 

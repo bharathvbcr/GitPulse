@@ -15,12 +15,13 @@ impl Resolver {
         self.path_module_bindings.clear();
         self.py_search_dirs.clear();
         self.rust_crate_roots.clear();
+        self.rust_crate_dep_roots.clear();
         self.rust_declared_roots.clear();
         self.rust_declared_libs.clear();
         self.rust_signatures.clear();
         self.unexported_symbols.clear();
         self.reexport_chains.clear();
-        self.reexport_glob_cutoff = None;
+        self.reexport_glob_cutoff.set(None);
         self.rust_restricted_reexports.clear();
         self.rust_restricted_module_globs.clear();
         self.rust_glob_collisions.clear();
@@ -49,7 +50,18 @@ impl Resolver {
         self.python_dynamic_all.clear();
         self.python_scoped_import_bindings.clear();
         self.python_ambiguous_scoped_imports.clear();
+        self.py_facts_extracted.clear();
+        self.py_local_rebindings.clear();
+        self.py_multi_bound_locals.clear();
+        self.py_callable_params.clear();
+        self.py_attr_assigns.clear();
+        self.py_tuple_unpacks.clear();
+        self.py_return_shapes.clear();
+        self.py_fixtures.clear();
+        self.py_fixture_functions.clear();
+        self.py_parametrized_params.clear();
         self.subtypes.clear();
+        self.ruby_mixin_includers.clear();
         self.import_bindings.clear();
         self.cstyle_included_files.clear();
         self.value_imports.clear();
@@ -78,6 +90,8 @@ impl Resolver {
         self.swift_module_by_file.clear();
         self.jvm_package_by_file.clear();
         self.swift_type_aliases.clear();
+        self.kotlin_fn_facts.clear();
+        self.kotlin_binding_type_args.clear();
         self.swift_unassigned_type_mentions.clear();
         self.swift_type_header_mentions.clear();
         self.jvm_package_symbols.clear();
@@ -107,24 +121,29 @@ impl Resolver {
         self.rust_blanket_methods.clear();
         self.cpp_index.clear();
         self.csharp_index.clear();
-        self.rust_crate_of_file = extractions
-            .iter()
-            .filter(|ext| LangFamily::from_lang(&ext.language) == LangFamily::Rust)
-            .map(|ext| {
-                (
-                    ext.file_path.clone(),
-                    super::rust_site_scope::rust_crate_key_in(
-                        &self.rust_manifest_crates,
-                        &ext.file_path,
-                    ),
-                )
-            })
-            .collect();
-        self.max_indexed_path_depth = extractions
-            .iter()
-            .map(|ext| ext.file_path.split('/').count())
-            .max()
-            .unwrap_or(0);
+        self.php_index.clear();
+        self.rust_crate_of_file.replace(
+            extractions
+                .iter()
+                .filter(|ext| LangFamily::from_lang(&ext.language) == LangFamily::Rust)
+                .map(|ext| {
+                    (
+                        ext.file_path.clone(),
+                        super::rust_site_scope::rust_crate_key_in(
+                            &self.rust_manifest_crates,
+                            &ext.file_path,
+                        ),
+                    )
+                })
+                .collect(),
+        );
+        self.max_indexed_path_depth.set(
+            extractions
+                .iter()
+                .map(|ext| ext.file_path.split('/').count())
+                .max()
+                .unwrap_or(0),
+        );
         self.unique_basename.clear();
         for ext in extractions {
             let basename = ext
@@ -159,6 +178,9 @@ impl Resolver {
         if !std::mem::take(&mut self.ts_projects_fresh) {
             self.ts_projects.clear();
             self.ts_workspaces.clear();
+        }
+        if !std::mem::take(&mut self.csharp_projects_fresh) {
+            self.csharp_projects.clear();
         }
 
         // Pass one establishes the complete file/symbol universe. Import
@@ -554,8 +576,16 @@ impl Resolver {
                 self.go_package_dirs_unvouched
                     .insert(Self::parent_dir(&ext.file_path));
             }
-            self.swift_type_aliases
-                .extend(ext.swift_type_aliases.iter().cloned());
+            for alias in &ext.swift_type_aliases {
+                self.swift_type_aliases
+                    .entry(alias.name.clone())
+                    .or_default()
+                    .push(alias.clone());
+            }
+            for fact in &ext.kotlin_fn_facts {
+                self.kotlin_fn_facts
+                    .insert((ext.file_path.clone(), fact.symbol.clone()), fact.clone());
+            }
             if family == LangFamily::Swift {
                 // A generic parameter's declaration is a `Type` reference like
                 // any other: `id<Item>(_ x: Item) -> Item` has one for the
@@ -692,7 +722,7 @@ impl Resolver {
         for files in files_by_dir.values_mut() {
             files.sort();
         }
-        self.files_by_dir = files_by_dir;
+        self.files_by_dir.replace(files_by_dir);
         let mut py_files_by_name: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for path in self
             .file_symbols
@@ -705,7 +735,7 @@ impl Resolver {
                 .or_default()
                 .push(path.clone());
         }
-        self.py_files_by_name = py_files_by_name;
+        self.py_files_by_name.replace(py_files_by_name);
         let mut py_package_parents: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for path in self.file_symbols.keys() {
             let Some(package_dir) = path.strip_suffix("/__init__.py") else {
@@ -723,7 +753,7 @@ impl Resolver {
                     .insert(parent);
             }
         }
-        self.py_package_parents = py_package_parents;
+        self.py_package_parents.replace(py_package_parents);
 
         // Which crate each indexed `src/lib.rs` or `src/main.rs` is the root
         // of, keyed by the name a `use` would spell. Built here for the same
@@ -784,6 +814,7 @@ impl Resolver {
         // directories do; a manifest's name outranks a directory's guess at
         // one, which is a convention and not a declaration.
         let mut manifest_claims: BTreeMap<String, Option<String>> = BTreeMap::new();
+        let mut manifest_src_by_dir: BTreeMap<String, String> = BTreeMap::new();
         for manifest in &self.rust_manifest_crates {
             let src_root = match &manifest.lib_path {
                 Some(lib) => {
@@ -804,6 +835,9 @@ impl Resolver {
                     src_root
                 }
             };
+            if !shared_lib_dirs.contains(&src_root) {
+                manifest_src_by_dir.insert(manifest.dir.clone(), src_root.clone());
+            }
             for name in &manifest.names {
                 // Two libraries rooted in one directory: the directory cannot
                 // say which root a name means.
@@ -818,11 +852,49 @@ impl Resolver {
         for dir in &shared_lib_dirs {
             declared_libs.remove(dir);
         }
-        self.rust_crate_roots = rust_crate_roots;
-        self.rust_declared_roots = declared_roots;
-        self.rust_declared_libs = declared_libs;
+        let mut rust_crate_dep_roots: BTreeMap<String, BTreeMap<String, Option<String>>> =
+            BTreeMap::new();
+        for manifest in &self.rust_manifest_crates {
+            let deps_map = rust_crate_dep_roots
+                .entry(manifest.dir.clone())
+                .or_default();
+            for dep in &manifest.dependencies {
+                let resolved_root: Option<String> = if dep.unresolved_inherited {
+                    None
+                } else if let Some(dep_path) = &dep.path {
+                    Self::normalize_rel(&dep_path.base, &dep_path.path)
+                        .and_then(|target_dir| manifest_src_by_dir.get(&target_dir).cloned())
+                } else if let Some(pkg) = dep.package.as_deref() {
+                    rust_crate_roots.get(pkg).and_then(Clone::clone)
+                } else {
+                    None
+                };
+                match resolved_root {
+                    Some(src_root) => {
+                        Self::claim_rust_crate_name(deps_map, dep.name.clone(), src_root);
+                    }
+                    None => {
+                        deps_map.insert(dep.name.clone(), None);
+                    }
+                }
+            }
+            // A crate's own tests (`tests/*.rs`) and binaries (`src/bin/*.rs`)
+            // import its own library by `[package] name` or `[lib] name`.
+            if let Some(own_src) = manifest_src_by_dir.get(&manifest.dir) {
+                for name in &manifest.names {
+                    deps_map
+                        .entry(name.clone())
+                        .or_insert_with(|| Some(own_src.clone()));
+                }
+            }
+        }
+        self.rust_crate_roots.replace(rust_crate_roots);
+        self.rust_crate_dep_roots.replace(rust_crate_dep_roots);
+        self.rust_declared_roots.replace(declared_roots);
+        self.rust_declared_libs.replace(declared_libs);
         self.index_cpp_extractions(extractions);
         self.index_csharp_extractions(extractions);
+        self.index_php_extractions(extractions);
         // Python packages this corpus indexes, by the name an absolute import
         // would spell: every directory holding an indexed `__init__.py`.
         let python_packages: BTreeSet<String> = self
@@ -884,45 +956,56 @@ impl Resolver {
         // Between the passes, and necessarily so: following a barrel needs the
         // complete symbol universe pass one builds, and pass two's import
         // bindings need the chains.
-        self.default_exports = extractions
-            .iter()
-            .filter_map(|ext| {
-                ext.exports
-                    .iter()
-                    .find(|export| {
-                        export.exported_name == "default" && export.module_specifier.is_none()
-                    })
-                    .and_then(|export| export.local_name.clone())
-                    .filter(|local| !local.is_empty() && local != "default")
-                    .map(|local| (ext.file_path.clone(), local))
-            })
-            .collect();
+        self.default_exports.replace(
+            extractions
+                .iter()
+                .filter_map(|ext| {
+                    ext.exports
+                        .iter()
+                        .find(|export| {
+                            export.exported_name == "default" && export.module_specifier.is_none()
+                        })
+                        .and_then(|export| export.local_name.clone())
+                        .filter(|local| !local.is_empty() && local != "default")
+                        .map(|local| (ext.file_path.clone(), local))
+                })
+                .collect(),
+        );
         // Build the root-down module/crate graph before reexport chains and
         // macro passes so `resolve_import_path` and visibility checks share one model.
         self.rust_module_graph = super::rust_site_scope::RustModuleGraph::build(
             extractions,
             &self.rust_manifest_crates,
-            &self.rust_site_scope,
+            self.rust_site_scope.as_untracked(),
         );
-        self.rust_restricted_claims = Self::collect_rust_restricted_claims(extractions);
+        self.rust_restricted_claims
+            .replace(Self::collect_rust_restricted_claims(extractions));
         let (chains, public_cutoff, glob_collisions) = self.compute_reexport_chains(extractions);
-        self.reexport_chains = chains;
-        self.rust_glob_collisions = glob_collisions;
+        self.reexport_chains.replace(chains);
+        self.rust_glob_collisions.replace(glob_collisions);
         self.demote_restricted_rust_chains();
         let restricted = self.compute_rust_restricted_reexports(extractions);
-        self.rust_restricted_reexports = restricted.hops;
-        self.rust_restricted_module_globs = restricted.module_globs;
-        self.rust_glob_collisions = restricted.collisions;
-        self.reexport_glob_cutoff = Self::merge_glob_cutoffs(public_cutoff, restricted.cutoff);
-        self.rust_module_globs = self.compute_rust_module_globs(extractions);
-        self.rust_opaque_publishers = self.compute_rust_opaque_publishers(extractions);
-        self.rust_scope_globs = self.compute_rust_scope_globs(extractions);
-        self.rust_scope_named = self.compute_rust_scope_named(extractions);
+        self.rust_restricted_reexports.replace(restricted.hops);
+        self.rust_restricted_module_globs
+            .replace(restricted.module_globs);
+        self.rust_glob_collisions.replace(restricted.collisions);
+        self.reexport_glob_cutoff
+            .set(Self::merge_glob_cutoffs(public_cutoff, restricted.cutoff));
+        self.rust_module_globs
+            .replace(self.compute_rust_module_globs(extractions));
+        self.rust_opaque_publishers
+            .replace(self.compute_rust_opaque_publishers(extractions));
+        self.rust_scope_globs
+            .replace(self.compute_rust_scope_globs(extractions));
+        self.rust_scope_named
+            .replace(self.compute_rust_scope_named(extractions));
         // After `rust_module_graph`: a `#[macro_use] mod m;` looks for its file
         // beside the declaring file, wherever that was loaded from.
-        self.rust_crate_macros = self.compute_rust_crate_macros(extractions);
+        self.rust_crate_macros
+            .replace(self.compute_rust_crate_macros(extractions));
         self.apply_rust_macro_facts(extractions);
-        self.rust_glob_names = self.compute_rust_glob_names(extractions);
+        self.rust_glob_names
+            .replace(self.compute_rust_glob_names(extractions));
 
         // Pass two resolves aliases and receiver hints against the complete
         // universe built above.
@@ -966,11 +1049,25 @@ impl Resolver {
             // an index gap however the ladder failed it, exactly as a
             // repo-relative one is. Filing it `External` printed live code's
             // only callers as "expected", and nothing vetoed the dead verdict.
+            let ext_rust_dep_roots = (ext.language == "rust")
+                .then(|| {
+                    devmap_extract::gomod::owning_rust_crate(
+                        &self.rust_manifest_crates,
+                        &ext.file_path,
+                    )
+                    .and_then(|m| self.rust_crate_dep_roots.get(&m.dir))
+                    .cloned()
+                })
+                .flatten();
             let names_an_indexed_package = |specifier: &str| {
                 let root = Self::path_root(specifier.trim_matches(|c| c == '\'' || c == '"'));
                 match ext.language.as_str() {
                     "python" => python_packages.contains(root),
-                    "rust" => rust_crates.contains(root),
+                    "rust" => match ext_rust_dep_roots.as_ref().and_then(|deps| deps.get(root)) {
+                        Some(Some(_)) => true,
+                        Some(None) => false,
+                        None => rust_crates.contains(root),
+                    },
                     "typescript" | "tsx" | "javascript" | "jsx" => {
                         let spec = specifier.trim_matches(|c| c == '\'' || c == '"');
                         spec.starts_with('@')
@@ -1449,7 +1546,7 @@ impl Resolver {
                         // the same population `swift_module_symbols` holds —
                         // so a method of some type cannot become a bare callee.
                         if let Some(module) = self.swift_module_named_by(&imp.module_specifier) {
-                            for ((owner, name), decls) in &self.swift_module_symbols {
+                            for ((owner, name), decls) in self.swift_module_symbols.iter() {
                                 if owner != module {
                                     continue;
                                 }
@@ -1614,6 +1711,71 @@ impl Resolver {
                         .or_default()
                         .push(encloser);
                 }
+                if let Some(facts) = ext.py_facts.as_ref().filter(|f| !f.capped) {
+                    self.py_facts_extracted.insert(ext.file_path.clone());
+                    for item in &facts.local_rebindings {
+                        self.py_local_rebindings.insert((
+                            ext.file_path.clone(),
+                            item.scope.clone(),
+                            item.name.clone(),
+                        ));
+                    }
+                    for item in &facts.multi_bound_locals {
+                        self.py_multi_bound_locals.insert((
+                            ext.file_path.clone(),
+                            item.scope.clone(),
+                            item.name.clone(),
+                        ));
+                    }
+                    for item in &facts.callable_params {
+                        self.py_callable_params.insert((
+                            ext.file_path.clone(),
+                            item.scope.clone(),
+                            item.name.clone(),
+                        ));
+                    }
+                    for item in &facts.attr_assigns {
+                        if let Some(scope) = &item.scope {
+                            self.py_attr_assigns
+                                .entry((ext.file_path.clone(), scope.clone(), item.target.clone()))
+                                .or_default()
+                                .push((item.receiver.clone(), item.attribute.clone()));
+                        }
+                    }
+                    for item in &facts.tuple_unpacks {
+                        if let Some(scope) = &item.scope {
+                            let arity = item.targets.len();
+                            for (index, target) in item.targets.iter().enumerate() {
+                                self.py_tuple_unpacks
+                                    .entry((ext.file_path.clone(), scope.clone(), target.clone()))
+                                    .or_default()
+                                    .push((item.callee.clone(), index, arity));
+                            }
+                        }
+                    }
+                    for item in &facts.return_shapes {
+                        self.py_return_shapes
+                            .entry((ext.file_path.clone(), item.function_qname.clone()))
+                            .or_default()
+                            .push(item.clone());
+                    }
+                    for item in &facts.pytest_fixtures {
+                        self.py_fixtures
+                            .entry((ext.file_path.clone(), item.fixture_name.clone()))
+                            .or_default()
+                            .push(item.function_qname.clone());
+                        self.py_fixture_functions
+                            .insert((ext.file_path.clone(), item.function_qname.clone()));
+                    }
+                    for item in &facts.pytest_parametrize {
+                        let entry = self
+                            .py_parametrized_params
+                            .entry((ext.file_path.clone(), item.target_qname.clone()))
+                            .or_insert_with(|| (BTreeSet::new(), false));
+                        entry.0.extend(item.param_names.iter().cloned());
+                        entry.1 |= item.opaque;
+                    }
+                }
             }
             // X42. The supertype table, read from the heritage references the
             // extractor emits. `enclosing_symbol` on one of these is the
@@ -1629,6 +1791,13 @@ impl Resolver {
                     reference.kind,
                     ReferenceKind::Heritage | ReferenceKind::HeritageInterface
                 ) {
+                    continue;
+                }
+                if family == LangFamily::Swift
+                    && self
+                        .resolve_heritage_source_symbol(ext, reference)
+                        .is_none()
+                {
                     continue;
                 }
                 let Some(subtype) = reference
@@ -1697,6 +1866,13 @@ impl Resolver {
                     .entry((family, supertype.to_string()))
                     .or_default()
                     .insert(subtype.to_string());
+                if family == LangFamily::Ruby && reference.kind == ReferenceKind::HeritageInterface
+                {
+                    self.ruby_mixin_includers
+                        .entry(supertype.to_string())
+                        .or_default()
+                        .insert(subtype.to_string());
+                }
             }
             // The type-kind symbols this file declares, by name and by
             // qualified name, for `is_type_scope` below. Built once per file:
@@ -1719,6 +1895,47 @@ impl Resolver {
                         continue;
                     }
                 }
+                if family == LangFamily::JsTs {
+                    if let Some(field) = receiver.strip_prefix("this.") {
+                        self.record_jsts_field_initializer(ext, reference, field);
+                        continue;
+                    }
+                }
+                // `@engine = Engine.new` in a Ruby class method: record the
+                // constructed type on the enclosing class so `@engine.tick()`
+                // and cross-file `ctx.engine.tick()` can resolve `engine`.
+                if family == LangFamily::Ruby && reference.kind == ReferenceKind::Constructor {
+                    if let Some(field) = receiver
+                        .strip_prefix('@')
+                        .filter(|f| !f.is_empty() && !f.starts_with('@'))
+                    {
+                        if let Some(owner) = reference
+                            .enclosing_symbol
+                            .as_deref()
+                            .and_then(|scope| self.declaring_type_of(&ext.file_path, scope))
+                            .map(str::to_string)
+                        {
+                            let file = ext.file_path.as_str();
+                            let owner_scope = format!("{file}::{owner}");
+                            let bare_key = format!("{file}:{owner_scope}:{field}");
+                            let sigil_key = format!("{file}:{owner_scope}:@{field}");
+                            let ty = reference.name.as_str();
+                            Self::bind_receiver(
+                                &mut self.scoped_receiver_types,
+                                &mut self.poisoned_receiver_keys,
+                                bare_key,
+                                ty,
+                            );
+                            Self::bind_receiver(
+                                &mut self.scoped_receiver_types,
+                                &mut self.poisoned_receiver_keys,
+                                sigil_key,
+                                ty,
+                            );
+                            continue;
+                        }
+                    }
+                }
                 // A Kotlin property initialized by a factory call names no type,
                 // but the factory's declaration does. `lazy` itself is the
                 // delegate, not the value.
@@ -1733,6 +1950,20 @@ impl Resolver {
                         self.field_initializers
                             .entry(format!("{}:{}:{}", ext.file_path, scope, receiver))
                             .or_insert(shape);
+                    }
+                    if let Some(scope) = reference.enclosing_symbol.as_deref() {
+                        if let Some(cta) = ext.kotlin_call_type_args.iter().find(|cta| {
+                            cta.start_byte == reference.span.start_byte
+                                || ext.calls.iter().any(|call| {
+                                    call.span.start_byte == cta.start_byte
+                                        && call.span.start_byte <= reference.span.start_byte
+                                        && reference.span.end_byte <= call.span.end_byte
+                                })
+                        }) {
+                            self.kotlin_binding_type_args
+                                .entry((ext.file_path.clone(), scope.to_string(), receiver.clone()))
+                                .or_insert_with(|| cta.clone());
+                        }
                     }
                 }
                 let is_type_scope = reference.enclosing_symbol.as_deref().is_some_and(|scope| {
@@ -1943,6 +2174,90 @@ impl Resolver {
                 );
             }
         }
+        // Swift static-property initializer (`private let m = Mgr.shared`):
+        // resolved after all files' `scoped_receiver_types` and `declared_types`
+        // are indexed so cross-file singletons type their target member (`sw.T4`).
+        for ext in extractions {
+            if LangFamily::from_lang(&ext.language) != LangFamily::Swift {
+                continue;
+            }
+            for reference in &ext.references {
+                if reference.kind != ReferenceKind::Name {
+                    continue;
+                }
+                let Some(local) = reference
+                    .assigned_to
+                    .as_deref()
+                    .filter(|name| !name.is_empty())
+                else {
+                    continue;
+                };
+                let Some(recv) = reference.receiver_expr.as_deref().filter(|r| {
+                    !Self::receiver_is_self(r)
+                        && Self::is_plain_ident(r)
+                        && r.starts_with(|c: char| c.is_ascii_uppercase())
+                }) else {
+                    continue;
+                };
+                let Some(scope) = reference.enclosing_symbol.as_deref() else {
+                    continue;
+                };
+                let Some(type_hits) = self.symbol_index.get(recv) else {
+                    continue;
+                };
+                let mut owner_files: Vec<&str> = type_hits
+                    .iter()
+                    .filter(|(path, kind, family, identity)| {
+                        *family == LangFamily::Swift
+                            && matches!(
+                                kind,
+                                SymbolKind::Class
+                                    | SymbolKind::Struct
+                                    | SymbolKind::Enum
+                                    | SymbolKind::Interface
+                            )
+                            && self.candidate_is_visible_from(
+                                LangFamily::Swift,
+                                &ext.file_path,
+                                path,
+                                identity,
+                            )
+                    })
+                    .map(|(path, _, _, _)| path.as_str())
+                    .collect();
+                owner_files.sort_unstable();
+                owner_files.dedup();
+                if owner_files.len() != 1 {
+                    continue;
+                }
+                let owner_file = owner_files[0];
+                let prop = reference.name.as_str();
+                let prop_type = [
+                    format!("{owner_file}:{owner_file}::{recv}:{prop}"),
+                    format!("{owner_file}:{recv}:{prop}"),
+                ]
+                .into_iter()
+                .find_map(|key| self.scoped_receiver_types.get(&key).cloned())
+                .or_else(|| {
+                    [
+                        format!("{owner_file}:{owner_file}::{recv}:{prop}@type"),
+                        format!("{owner_file}:{recv}:{prop}@type"),
+                    ]
+                    .into_iter()
+                    .find_map(|key| self.declared_types.get(&key))
+                    .and_then(|t| Self::admissible_nominal_type(t))
+                });
+                if let Some(prop_type) = prop_type {
+                    Self::bind_receiver(
+                        &mut self.scoped_receiver_types,
+                        &mut self.poisoned_receiver_keys,
+                        format!("{}:{}:{}", ext.file_path, scope, local),
+                        &prop_type,
+                    );
+                }
+            }
+        }
+        self.refresh_bucket_fingerprints();
     }
 
     /// Resolve every file.
@@ -2094,7 +2409,7 @@ impl Resolver {
                         if poisoned.contains(&key) {
                             continue;
                         }
-                        if Self::glob_name_collides(claimed, &key) {
+                        if claimed.contains(&key) {
                             collided.insert(key);
                             continue;
                         }
@@ -2305,7 +2620,7 @@ impl Resolver {
     /// non-indexed `from numpy import *` is where a bare `zeros` may come from,
     /// so it counts under [`STAR_IMPORT`] exactly as a named import does.
     pub(super) fn names_a_non_local_import(&self, file: &str, name: &str) -> bool {
-        let names = |imports: &BTreeMap<String, BTreeMap<String, String>>| {
+        let names = |imports: &deps::TrackedMap<String, BTreeMap<String, String>>| {
             imports.get(file).is_some_and(|imports| {
                 imports.contains_key(name) || imports.contains_key(STAR_IMPORT)
             })
@@ -3334,7 +3649,7 @@ impl Resolver {
         let cutoff = Self::expand_glob_hops_with_claims(
             &mut hops,
             &globs,
-            &self.rust_restricted_claims,
+            self.rust_restricted_claims.as_untracked(),
             &mut collisions,
             &glob_symbols,
             Self::REEXPORT_GLOB_MAX_HOPS,

@@ -53,6 +53,10 @@ regex = { version = "1.10" }
 # `open(2)` forever. Already a workspace dependency, linked by dc-grep and
 # devmap-cli, so nothing new enters the tree.
 libc = { version = "0.2" }
+# Workspace-level materialized index cache (`.devmap/workspace_index.sqlite`).
+# Already a workspace dependency built for devmap-store, so no new crate enters
+# the tree.
+rusqlite = { version = "0.41.1", features = ["bundled"] }
 
 [features]
 default = ["parse"]

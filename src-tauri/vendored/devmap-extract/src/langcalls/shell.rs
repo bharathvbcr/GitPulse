@@ -92,6 +92,7 @@ pub fn extract_shell_call(
         // through, and `split_call_target` can only produce one for grammars
         // with member access, which this is not.
         receiver_expr,
+        receiver_chain: None,
         span: node_span(node),
     });
 }

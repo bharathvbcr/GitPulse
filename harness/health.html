@@ -188,7 +188,8 @@
 
       const codeintelStatus = () => ({
         available: mode !== "unrun", is_fresh: true, freshness_reason: null,
-        source_freshness: true, analyzer_freshness: true, pending_count: 0,
+        source_freshness: mode === "unrun" ? { fresh: null, reason: "no code graph has been built here" } : { fresh: true, generation_id: 12, verified_age_ms: 0 },
+        source_freshness_verified: mode === "unrun" ? null : true, analyzer_freshness: true, pending_count: 0,
         db_path: "/fixture/.devcouncil/codeintel/devmap.sqlite", generation_id: 12,
         total_files: 2077, total_symbols: 28845, total_edges: 91971,
         reason: mode === "unrun" ? "no code graph has been built here" : null,

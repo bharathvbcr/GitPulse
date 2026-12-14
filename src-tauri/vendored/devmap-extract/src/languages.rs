@@ -768,6 +768,16 @@ pub fn detect_language(path: &Path) -> &'static str {
     {
         return "config";
     }
+    if matches!(filename, "Makefile" | "makefile" | "GNUmakefile")
+        || filename.starts_with("Makefile.")
+        || filename.starts_with("GNUmakefile.")
+    {
+        return "makefile";
+    }
+
+    if path.to_str().is_some_and(is_github_workflow_path) {
+        return "yaml";
+    }
 
     let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
     if let Some(spec) = find_spec_by_extension(ext) {
@@ -792,6 +802,7 @@ pub fn detect_language(path: &Path) -> &'static str {
             "html" | "htm" => "html",
             "css" | "scss" | "less" => "css",
             "sql" => "sql",
+            "mk" | "mak" => "makefile",
             "yaml" | "yml" => "yaml",
             "json" => "json",
             "toml" => "toml",
@@ -870,6 +881,7 @@ pub const NON_REGISTRY_CAPABILITIES: &[(&str, Capabilities, LivenessUnit)] = &[
     ("markdown", Capabilities::NONE, LivenessUnit::Data),
     ("json", Capabilities::NONE, LivenessUnit::Data),
     ("yaml", Capabilities::NONE, LivenessUnit::Data),
+    ("makefile", Capabilities::NONE, LivenessUnit::Data),
     ("toml", Capabilities::NONE, LivenessUnit::Data),
     // Not prose, and no longer `NONE`. `crate::markup` reads a page's markup and
     // a stylesheet's rules, and it reads *uses* as well as declarations — a
@@ -1043,6 +1055,27 @@ pub fn declared_language_ids() -> Vec<&'static str> {
     ids.sort_unstable();
     ids.dedup();
     ids
+}
+
+/// Whether `rel_path` names a single-level GitHub Actions workflow file
+/// (`.github/workflows/<name>.yml` or `.yaml`).
+pub fn is_github_workflow_path(rel_path: &str) -> bool {
+    let norm = rel_path.replace('\\', "/");
+    let mut trimmed = norm.as_str();
+    while let Some(rest) = trimmed.strip_prefix("./") {
+        trimmed = rest;
+    }
+    let Some(file_name) = trimmed.strip_prefix(".github/workflows/") else {
+        return false;
+    };
+    if file_name.is_empty() || file_name.contains('/') {
+        return false;
+    }
+    let lower = file_name.to_ascii_lowercase();
+    let stem = lower
+        .strip_suffix(".yaml")
+        .or_else(|| lower.strip_suffix(".yml"));
+    stem.is_some_and(|s| !s.is_empty())
 }
 
 /// Exact VCS and state directory names that are never source code (always
@@ -1908,5 +1941,82 @@ mod tests {
         assert_eq!(swift_module_of("Package.swift"), None);
         assert_eq!(swift_module_of("Main.swift"), None);
         assert_eq!(swift_module_of("src/lib.rs"), None);
+    }
+
+    #[test]
+    fn makefile_detection_covers_names_prefixes_and_extensions() {
+        for path in [
+            "Makefile",
+            "makefile",
+            "GNUmakefile",
+            "Makefile.in",
+            "Makefile.local",
+            "GNUmakefile.am",
+            "sub/Makefile",
+            "mk/rules.mk",
+            "defs.mak",
+        ] {
+            assert_eq!(detect_language(Path::new(path)), "makefile", "{path}");
+            assert!(is_indexable_source(path), "{path} must be indexable");
+        }
+        assert_eq!(liveness_unit_for_language("makefile"), LivenessUnit::Data);
+    }
+
+    #[test]
+    fn workflow_paths_are_single_level_and_only_vcs_state_and_tooling_dot_dirs_are_ignored() {
+        for valid in [
+            ".github/workflows/ci.yml",
+            ".github/workflows/release.YAML",
+            "./.github/workflows/build.yaml",
+            ".github\\workflows\\test.yml",
+        ] {
+            assert!(is_github_workflow_path(valid), "{valid} must match");
+            assert!(!is_ignored_path(valid), "{valid} must not be ignored");
+            assert!(is_indexable_source(valid), "{valid} must be indexable");
+        }
+
+        for rejected in [
+            ".github/workflows/.yml",
+            ".github/workflows/.yaml",
+            ".github/workflows/nested/ci.yml",
+            ".github/workflows/",
+            ".github/dependabot.yml",
+            ".github/CODEOWNERS",
+            ".git/workflows/ci.yml",
+            ".devcouncil/workflows/ci.yml",
+            "foo/.github/workflows/ci.yml",
+            "workflows/ci.yml",
+        ] {
+            assert!(
+                !is_github_workflow_path(rejected),
+                "{rejected} must not match workflow path"
+            );
+        }
+
+        // PathPolicy (owner ruling 2026-11-29): `.github` is neither VCS nor
+        // state nor an untracked tooling directory, so `is_ignored_path` (the
+        // policy without tracking context) admits every file under it; the
+        // shapes above that are not workflow files are admitted all the same.
+        for admitted in [
+            ".github/dependabot.yml",
+            ".github/CODEOWNERS",
+            ".github/workflows/nested/ci.yml",
+            ".github/workflows/.yml",
+        ] {
+            assert!(!is_ignored_path(admitted), "{admitted} must not be ignored");
+        }
+        // VCS and state directories stay excluded whatever their tracking, and
+        // an untracked tooling directory is excluded by policy.
+        for ignored in [
+            ".git/config",
+            ".jj/repo/store",
+            ".hg/store/data",
+            ".svn/entries",
+            ".devcouncil/codeintel/devmap.sqlite",
+            ".devmap/codeintel/devmap.sqlite",
+            ".cache/blob",
+        ] {
+            assert!(is_ignored_path(ignored), "{ignored} must stay ignored");
+        }
     }
 }

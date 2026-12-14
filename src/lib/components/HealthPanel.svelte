@@ -673,6 +673,7 @@
               available: false,
               db_path: "",
               reason: codegraphReadError,
+              source_freshness: { fresh: null },
             };
       if (deps.status === "fulfilled") {
         healthCache.set(repoPath, {
@@ -695,7 +696,12 @@
       deadSymbolsIncomplete = null;
       deadSymbolsReason = formatError(err);
       codegraphReadError = formatError(err);
-      codegraph = { available: false, db_path: "", reason: codegraphReadError };
+      codegraph = {
+        available: false,
+        db_path: "",
+        reason: codegraphReadError,
+        source_freshness: { fresh: null },
+      };
     } finally {
       if (guard.isLive()) loading = false;
     }

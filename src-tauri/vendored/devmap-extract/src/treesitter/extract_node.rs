@@ -66,6 +66,7 @@ pub(super) fn extract_node(
                             body_signature: None,
                             declaration_hash: None,
                             return_type: None,
+                            php_namespace: None,
                         });
                     }
                 }
@@ -140,6 +141,7 @@ pub(super) fn extract_node(
                         body_signature: None,
                         declaration_hash: None,
                         return_type: None,
+                        php_namespace: None,
                     });
                 }
             }
@@ -157,6 +159,7 @@ pub(super) fn extract_node(
                         body_signature: None,
                         declaration_hash: None,
                         return_type: None,
+                        php_namespace: None,
                     });
                 }
             }
@@ -246,6 +249,7 @@ pub(super) fn extract_node(
                             ),
                             callee_name,
                             receiver_expr,
+                            receiver_chain: None,
                             span,
                         });
                     }
@@ -278,6 +282,7 @@ pub(super) fn extract_node(
                         caller_symbol: enclosing_callable_qualified(node, source, file_symbol_name),
                         callee_name: "__enter__".to_string(),
                         receiver_expr: Some(class_name),
+                        receiver_chain: None,
                         span,
                     });
                 }
@@ -356,6 +361,7 @@ pub(super) fn extract_node(
                         body_signature: None,
                         declaration_hash: None,
                         return_type: None,
+                        php_namespace: None,
                     });
                 }
             }
@@ -414,6 +420,7 @@ pub(super) fn extract_node(
                                 body_signature: None,
                                 declaration_hash: None,
                                 return_type: None,
+                                php_namespace: None,
                             });
                         }
                     }
@@ -481,6 +488,7 @@ pub(super) fn extract_node(
                             body_signature: None,
                             declaration_hash: None,
                             return_type: None,
+                            php_namespace: None,
                         });
                     }
                 }
@@ -500,6 +508,7 @@ pub(super) fn extract_node(
                         body_signature: None,
                         declaration_hash: None,
                         return_type: None,
+                        php_namespace: None,
                     });
                 }
             }
@@ -518,6 +527,7 @@ pub(super) fn extract_node(
                         body_signature: None,
                         declaration_hash: None,
                         return_type: None,
+                        php_namespace: None,
                     });
                 }
             }
@@ -544,6 +554,7 @@ pub(super) fn extract_node(
                                     body_signature: None,
                                     declaration_hash: None,
                                     return_type: None,
+                                    php_namespace: None,
                                 });
                             }
                         }
@@ -565,6 +576,7 @@ pub(super) fn extract_node(
                         body_signature: None,
                         declaration_hash: None,
                         return_type: None,
+                        php_namespace: None,
                     });
                 }
             }
@@ -583,6 +595,7 @@ pub(super) fn extract_node(
                         body_signature: None,
                         declaration_hash: None,
                         return_type: None,
+                        php_namespace: None,
                     });
                 }
             }
@@ -606,59 +619,67 @@ pub(super) fn extract_node(
                 let mut local_names = vec![];
                 let mod_spec = find_string_child(node, source).unwrap_or_default();
 
-                if text.contains("import * as ") {
-                    if let Some(idx) = text.find("import * as ") {
-                        let rest = &text[idx + 12..];
-                        if let Some(from_idx) = rest.find(" from") {
-                            let ns_alias = rest[..from_idx].trim().to_string();
+                match node.kind() {
+                    "import_statement" => {
+                        if let Some(ns_alias) = js_namespace_import_local(node, source) {
                             alias = Some(ns_alias.clone());
                             imported_names.push("*".to_string());
                             local_names.push(ns_alias);
+                            if let Some(default_local) = js_default_import_local(node, source) {
+                                imported_names.push("default".to_string());
+                                local_names.push(default_local);
+                            }
+                        } else if let Some(clause) = js_binding_clause(node) {
+                            let (names, locals) = js_clause_bindings(clause, source);
+                            imported_names = names;
+                            local_names = locals;
+                            // `import Card, { memo } from './x'` binds the module's
+                            // default export beside its named ones. The braces were all
+                            // this branch read, so the default's local name was lost and
+                            // every use of it named a binding nothing declared.
+                            if let Some(default_local) = js_default_import_local(node, source) {
+                                imported_names.push("default".to_string());
+                                local_names.push(default_local);
+                            }
+                        } else if let Some(default_local) = js_default_import_local(node, source) {
+                            alias = Some(default_local);
                         }
                     }
-                } else if text.contains("export *") {
-                    imported_names.push("*".to_string());
-                    local_names.push("*".to_string());
-                    exports.push(ExtractedExport {
-                        exported_name: "*".to_string(),
-                        local_name: None,
-                        module_specifier: (!mod_spec.is_empty()).then(|| mod_spec.clone()),
-                        span: span.clone(),
-                    });
-                } else if let Some(clause) = js_binding_clause(node) {
-                    let (names, locals) = js_clause_bindings(clause, source);
-                    imported_names = names;
-                    local_names = locals;
-                    // `import Card, { memo } from './x'` binds the module's
-                    // default export beside its named ones. The braces were all
-                    // this branch read, so the default's local name was lost and
-                    // every use of it named a binding nothing declared.
-                    if let Some(default_local) = js_default_import_local(node, source) {
-                        imported_names.push("default".to_string());
-                        local_names.push(default_local);
-                    }
-                    if text.trim_start().starts_with("export") {
-                        for (local, exported) in imported_names.iter().zip(local_names.iter()) {
+                    "export_statement" => {
+                        if let Some(ns_alias) = js_namespace_export_alias(node, source) {
+                            imported_names.push("*".to_string());
+                            local_names.push(ns_alias.clone());
                             exports.push(ExtractedExport {
-                                exported_name: exported.clone(),
-                                local_name: Some(local.clone()),
+                                exported_name: ns_alias,
+                                local_name: Some("*".to_string()),
                                 module_specifier: (!mod_spec.is_empty()).then(|| mod_spec.clone()),
                                 span: span.clone(),
                             });
+                        } else if js_has_wildcard_export(node) {
+                            imported_names.push("*".to_string());
+                            local_names.push("*".to_string());
+                            exports.push(ExtractedExport {
+                                exported_name: "*".to_string(),
+                                local_name: None,
+                                module_specifier: (!mod_spec.is_empty()).then(|| mod_spec.clone()),
+                                span: span.clone(),
+                            });
+                        } else if let Some(clause) = js_binding_clause(node) {
+                            let (names, locals) = js_clause_bindings(clause, source);
+                            imported_names = names;
+                            local_names = locals;
+                            for (local, exported) in imported_names.iter().zip(local_names.iter()) {
+                                exports.push(ExtractedExport {
+                                    exported_name: exported.clone(),
+                                    local_name: Some(local.clone()),
+                                    module_specifier: (!mod_spec.is_empty())
+                                        .then(|| mod_spec.clone()),
+                                    span: span.clone(),
+                                });
+                            }
                         }
                     }
-                } else if text.trim_start().starts_with("import ") {
-                    let rest = text.trim_start().trim_start_matches("import ");
-                    if let Some(from_index) = rest.find(" from ") {
-                        let candidate = rest[..from_index].trim();
-                        if !candidate.is_empty()
-                            && candidate.chars().all(|character| {
-                                character.is_ascii_alphanumeric() || matches!(character, '_' | '$')
-                            })
-                        {
-                            alias = Some(candidate.to_string());
-                        }
-                    }
+                    _ => {}
                 }
 
                 // A module edge needs a module. Gating on `imported_names`
@@ -706,6 +727,7 @@ pub(super) fn extract_node(
                                 body_signature: None,
                                 declaration_hash: None,
                                 return_type: None,
+                                php_namespace: None,
                             });
                             Some(name)
                         }
@@ -801,6 +823,7 @@ pub(super) fn extract_node(
                             ),
                             callee_name,
                             receiver_expr,
+                            receiver_chain: None,
                             span,
                         });
                     }
@@ -879,6 +902,7 @@ pub(super) fn extract_node(
                                 ),
                                 callee_name,
                                 receiver_expr,
+                                receiver_chain: None,
                                 span,
                             });
                         }
@@ -912,6 +936,7 @@ pub(super) fn extract_node(
                             ),
                             callee_name,
                             receiver_expr,
+                            receiver_chain: None,
                             span,
                         });
                     }
@@ -964,6 +989,18 @@ pub(super) fn extract_node(
                             receiver_expr: None,
                         });
                     }
+                    if let Some(ret_ty) = node.child_by_field_name("return_type") {
+                        if let Some(qualifier) = rust_type_qualifier(ret_ty, source, 0) {
+                            references.push(ExtractedReference {
+                                name: qualifier,
+                                kind: ReferenceKind::TypeQualifier,
+                                span: node_span(ret_ty),
+                                enclosing_symbol: Some(qualified_name.clone()),
+                                assigned_to: None,
+                                receiver_expr: None,
+                            });
+                        }
+                    }
                     let entry_reason = rust_attribute_paths(node, source)
                         .iter()
                         .find_map(|path| crate::wiring::rust_attribute_entry_reason(path))
@@ -1010,6 +1047,7 @@ pub(super) fn extract_node(
                         body_signature: None,
                         declaration_hash: None,
                         return_type: None,
+                        php_namespace: None,
                     });
                 }
             }
@@ -1056,6 +1094,7 @@ pub(super) fn extract_node(
                         caller_symbol: caller.clone(),
                         callee_name,
                         receiver_expr,
+                        receiver_chain: None,
                         span: span.clone(),
                     });
                 }
@@ -1091,6 +1130,18 @@ pub(super) fn extract_node(
                             details: reason.to_string(),
                         });
                     }
+                    if let Some(ret_ty) = node.child_by_field_name("return_type") {
+                        if let Some(qualifier) = rust_type_qualifier(ret_ty, source, 0) {
+                            references.push(ExtractedReference {
+                                name: qualifier,
+                                kind: ReferenceKind::TypeQualifier,
+                                span: node_span(ret_ty),
+                                enclosing_symbol: Some(qualified_name.clone()),
+                                assigned_to: None,
+                                receiver_expr: None,
+                            });
+                        }
+                    }
                     symbols.push(ExtractedSymbol {
                         name: n,
                         qualified_name,
@@ -1116,6 +1167,7 @@ pub(super) fn extract_node(
                         body_signature: None,
                         declaration_hash: None,
                         return_type: None,
+                        php_namespace: None,
                     });
                 }
             }
@@ -1138,6 +1190,7 @@ pub(super) fn extract_node(
                         body_signature: None,
                         declaration_hash: None,
                         return_type: None,
+                        php_namespace: None,
                     });
                 }
             }
@@ -1166,6 +1219,7 @@ pub(super) fn extract_node(
                         body_signature: None,
                         declaration_hash: None,
                         return_type: None,
+                        php_namespace: None,
                     });
                 }
             }
@@ -1228,6 +1282,7 @@ pub(super) fn extract_node(
                             ),
                             callee_name: callee,
                             receiver_expr,
+                            receiver_chain: None,
                             span,
                         });
                     }
@@ -1249,6 +1304,27 @@ pub(super) fn extract_node(
             // and a scoped `crate::a::Service { … }` reduce to the bare type the
             // same way every other type position does, rather than recording
             // path text no symbol can match.
+            "let_declaration" => {
+                if let Some(ty_node) = node.child_by_field_name("type") {
+                    if let Some(qualifier) = rust_type_qualifier(ty_node, source, 0) {
+                        let binding = node
+                            .child_by_field_name("pattern")
+                            .and_then(|pattern| simple_binding_name(pattern, source));
+                        references.push(ExtractedReference {
+                            name: qualifier,
+                            kind: ReferenceKind::TypeQualifier,
+                            span: node_span(ty_node),
+                            enclosing_symbol: enclosing_callable_qualified(
+                                node,
+                                source,
+                                file_symbol_name,
+                            ),
+                            assigned_to: binding,
+                            receiver_expr: None,
+                        });
+                    }
+                }
+            }
             "struct_expression" => {
                 if let Some(name_node) = node.child_by_field_name("name") {
                     if let Some(constructed) = rust_type_name(name_node, source, 0) {
@@ -1417,6 +1493,7 @@ pub(super) fn extract_node(
                         body_signature: None,
                         declaration_hash: None,
                         return_type: None,
+                        php_namespace: None,
                     });
                 }
             }
@@ -1450,6 +1527,7 @@ pub(super) fn extract_node(
                         body_signature: None,
                         declaration_hash: None,
                         return_type: None,
+                        php_namespace: None,
                     });
                     if let Some(interface) = interface {
                         let mut cursor = interface.walk();
@@ -1481,6 +1559,7 @@ pub(super) fn extract_node(
                                 body_signature: None,
                                 declaration_hash: None,
                                 return_type: None,
+                                php_namespace: None,
                             });
                         }
                     }
@@ -1525,6 +1604,7 @@ pub(super) fn extract_node(
                         body_signature: None,
                         declaration_hash: None,
                         return_type: None,
+                        php_namespace: None,
                     });
                 }
             }
@@ -1607,6 +1687,7 @@ pub(super) fn extract_node(
                             ),
                             callee_name,
                             receiver_expr,
+                            receiver_chain: None,
                             span,
                         });
                     }
@@ -1642,6 +1723,7 @@ pub(super) fn extract_node(
                         caller_symbol: Some(caller),
                         callee_name,
                         receiver_expr: None,
+                        receiver_chain: None,
                         span: span.clone(),
                     });
                 }
@@ -1669,6 +1751,7 @@ pub(super) fn extract_node(
                         body_signature: None,
                         declaration_hash: None,
                         return_type: None,
+                        php_namespace: None,
                     });
                 }
             }
@@ -1770,6 +1853,7 @@ pub(super) fn extract_node(
                     body_signature: None,
                     declaration_hash: None,
                     return_type: None,
+                    php_namespace: None,
                 });
                 if c_family {
                     for extra in c_family_extra_declarations(node, source) {
@@ -1793,6 +1877,7 @@ pub(super) fn extract_node(
                             body_signature: None,
                             declaration_hash: None,
                             return_type: None,
+                            php_namespace: None,
                         });
                     }
                 }
@@ -1849,5 +1934,4 @@ pub(super) fn extract_node(
     // takes `c_family`, so the one position that serves every grammar — and
     // keeps serving one that gains a specialised arm later — is this one.
     let _ = crate::langfields::extract_field_type(lang, node, source, file_symbol_name, references);
-    maybe_push_name_reference(node, source, lang, file_symbol_name, references);
 }

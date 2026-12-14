@@ -477,6 +477,9 @@ export function pinReading(reader, devcouncil, head, checkout, file, parse) {
 
 /** The contract Manvi owns and GitPulse copies, relative to either checkout. */
 export const SERVE_CONTRACT = path.join("contracts", "serve.ops.schema.json");
+/** The task/lease contract DevCouncil owns (`backend/contracts/lease.schema.md`) and GitPulse copies (`contracts/lease.schema.md`). */
+export const LEASE_CONTRACT = path.join("contracts", "lease.schema.md");
+export const UPSTREAM_LEASE_CONTRACT = path.join("backend", "contracts", "lease.schema.md");
 
 /**
  * A copied contract against its owner's file, byte for byte. Unlike a schema
@@ -496,6 +499,25 @@ export function contractRow(reader, copy, ownerCheckout) {
   return readFileSync(copy, "utf8") === readFileSync(owned, "utf8")
     ? { reader, verdict: "match", detail: `identical to ${owned}` }
     : { reader, verdict: "stale", detail: `differs from ${owned}; copy Manvi's file over GitPulse's and update the Rust side to it` };
+}
+
+/**
+ * GitPulse's vendored `contracts/lease.schema.md` against DevCouncil's
+ * `backend/contracts/lease.schema.md`, byte for byte.
+ *
+ * @param {string} copy GitPulse's file
+ * @param {string | null} devcouncil DevCouncil's checkout, or null when not found
+ * @returns {Row}
+ */
+export function leaseContractRow(copy, devcouncil) {
+  const reader = "Waylode copy of DevCouncil's lease contract";
+  if (devcouncil === null) return { reader, verdict: "absent", detail: "no DevCouncil checkout found" };
+  const owned = path.join(devcouncil, UPSTREAM_LEASE_CONTRACT);
+  if (!existsSync(owned)) return { reader, verdict: "unverifiable", detail: `${owned} is missing` };
+  if (!existsSync(copy)) return { reader, verdict: "unverifiable", detail: `${copy} is missing` };
+  return readFileSync(copy, "utf8") === readFileSync(owned, "utf8")
+    ? { reader, verdict: "match", detail: `identical to ${owned}` }
+    : { reader, verdict: "stale", detail: `differs from ${owned}; run \`node scripts/vendor-crates.mjs --contracts\` to resync` };
 }
 
 /**
@@ -718,6 +740,7 @@ export async function collect({ app, timeoutMs, env = process.env }) {
 
   const rows = readings.map((reading) => judge(owner, reading));
   rows.push(contractRow("Waylode copy of Manvi's serve contract", path.join(REPO_ROOT, SERVE_CONTRACT), manvi));
+  rows.push(leaseContractRow(path.join(REPO_ROOT, LEASE_CONTRACT), devcouncil));
   rows.push(toolNamesRowAt(devcouncil, vendoredDevmapRev()));
   return { owner, ownerError: null, devcouncil, rows };
 }

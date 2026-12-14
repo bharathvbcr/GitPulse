@@ -543,7 +543,12 @@ fn collect_unresolved_handoffs(
 
 /// Render the code graph: one HTML file, no network.
 pub fn render_html(graph: &Value, options: &VizOptions) -> String {
-    let mut payload = build_payload(graph, options);
+    let payload = build_payload(graph, options);
+    render_html_from_payload(payload, options)
+}
+
+/// Render HTML directly from an already-built visualization payload.
+pub fn render_html_from_payload(mut payload: Value, options: &VizOptions) -> String {
     let truncated = payload["counts"]["nodes_truncated"]
         .as_bool()
         .unwrap_or(false);
@@ -579,6 +584,438 @@ pub fn render_html(graph: &Value, options: &VizOptions) -> String {
     // One shell, driven by `payload.view`: this view and the repo map differ in
     // what a node *is*, not in how the page works.
     crate::page::render_shell(&format!("{} — code graph", options.title), None, &payload)
+}
+
+/// Build the visualization payload directly from indexed SQLite tables and
+/// `Store::generation_edges`, ranking and capping nodes to `options.max_nodes`
+/// before constructing JSON objects — without calling `build_code_graph_value`.
+pub fn build_payload_from_store(
+    store: &devmap_store::Store,
+    options: &VizOptions,
+) -> anyhow::Result<Value> {
+    store
+        .latest_generation_id()?
+        .ok_or_else(|| anyhow::anyhow!("no committed generation: run `devmap build` first"))?;
+    let analysis = store
+        .latest_analysis()?
+        .ok_or_else(|| anyhow::anyhow!("no committed generation: run `devmap build` first"))?;
+    let edge_index = store.generation_edges()?;
+    let flags = crate::code_graph::compute_store_file_flags(store, edge_index.as_deref())?;
+    let repo_root = store.latest_repo_root()?;
+
+    let mut dead_rows: Vec<&_> = analysis
+        .dead_symbols
+        .iter()
+        .filter(|report| !report.is_exempt)
+        .collect();
+    dead_rows.sort_by(|left, right| {
+        left.file_path
+            .cmp(&right.file_path)
+            .then_with(|| left.symbol_name.cmp(&right.symbol_name))
+    });
+    let mut dead: BTreeMap<String, &'static str> = BTreeMap::new();
+    for report in dead_rows {
+        let id = format!("{}::{}", report.file_path, report.symbol_name);
+        dead.entry(id)
+            .or_insert_with(|| crate::code_graph::confidence_label(report.confidence));
+    }
+    let communities_by_file = crate::code_graph::community_by_file(&analysis);
+
+    struct VizNode {
+        id: String,
+        name: String,
+        path: String,
+        kind: &'static str,
+        language: String,
+        span_start: usize,
+        span_end: usize,
+        content_hash: u64,
+    }
+
+    let raw_nodes = store
+        .latest_graph_nodes_until(&mut || false)?
+        .unwrap_or_default();
+    let raw_routes = store
+        .latest_routes_until(&mut || false)?
+        .unwrap_or_default();
+
+    // Merge symbols + routes per file in exact `code_graph.rs` order (first
+    // wins on duplicate id).
+    let mut merged: Vec<VizNode> = Vec::with_capacity(raw_nodes.len() + raw_routes.len());
+    let mut seen_ids: std::collections::HashSet<String> =
+        std::collections::HashSet::with_capacity(raw_nodes.len() + raw_routes.len());
+    let mut ni = 0usize;
+    let mut ri = 0usize;
+    while ni < raw_nodes.len() || ri < raw_routes.len() {
+        let current_path: String = match (raw_nodes.get(ni), raw_routes.get(ri)) {
+            (Some(n), Some(r)) => {
+                if n.path <= r.path {
+                    n.path.clone()
+                } else {
+                    r.path.clone()
+                }
+            }
+            (Some(n), None) => n.path.clone(),
+            (None, Some(r)) => r.path.clone(),
+            (None, None) => break,
+        };
+        while let Some(n) = raw_nodes.get(ni) {
+            if n.path != current_path {
+                break;
+            }
+            ni += 1;
+            if seen_ids.insert(n.id.clone()) {
+                merged.push(VizNode {
+                    id: n.id.clone(),
+                    name: n.name.clone(),
+                    path: n.path.clone(),
+                    kind: crate::code_graph::node_kind_label_from_str(&n.kind),
+                    language: n.language.clone(),
+                    span_start: n.span_start,
+                    span_end: n.span_end,
+                    content_hash: n.content_hash,
+                });
+            }
+        }
+        while let Some(r) = raw_routes.get(ri) {
+            if r.path != current_path {
+                break;
+            }
+            ri += 1;
+            if seen_ids.insert(r.node_id.clone()) {
+                merged.push(VizNode {
+                    id: r.node_id.clone(),
+                    name: format!("{} {}", r.http_method, r.path_pattern),
+                    path: r.path.clone(),
+                    kind: crate::code_graph::node_kind_label(
+                        devmap_extract::model::SymbolKind::Route,
+                    ),
+                    language: r.language.clone(),
+                    span_start: r.span_start,
+                    span_end: r.span_end,
+                    content_hash: r.content_hash,
+                });
+            }
+        }
+    }
+    drop(seen_ids);
+    drop(raw_nodes);
+    drop(raw_routes);
+
+    // Index valid nodes by id and file nodes by path, matching `build_payload`.
+    let mut node_ids: BTreeMap<&str, Option<&VizNode>> = BTreeMap::new();
+    let mut invalid_nodes = 0usize;
+    for node in &merged {
+        if node.id.is_empty() || node.kind.is_empty() {
+            invalid_nodes += 1;
+            continue;
+        }
+        match node_ids.entry(node.id.as_str()) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(Some(node));
+            }
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                invalid_nodes += 1 + usize::from(entry.get().is_some());
+                entry.insert(None);
+            }
+        }
+    }
+    let node_ids: BTreeMap<&str, &VizNode> = node_ids
+        .into_iter()
+        .filter_map(|(id, node)| node.map(|node| (id, node)))
+        .collect();
+    let mut files: BTreeMap<&str, Option<&str>> = BTreeMap::new();
+    for (&id, &node) in &node_ids {
+        if node.kind == "file" {
+            let path = if node.path.is_empty() {
+                id
+            } else {
+                node.path.as_str()
+            };
+            files
+                .entry(path)
+                .and_modify(|owner| *owner = None)
+                .or_insert(Some(id));
+        }
+    }
+    let owner = |id: &str| -> Option<&str> {
+        let node = node_ids.get(id)?;
+        if node.kind == "file" {
+            Some(node.id.as_str())
+        } else {
+            files.get(node.path.as_str()).copied().flatten()
+        }
+    };
+
+    #[derive(Clone)]
+    struct Evidence<'a> {
+        confidence: Option<f64>,
+        resolution: &'a str,
+        count: usize,
+    }
+    let merge_ev = |previous: &mut Evidence<'_>, next: &Evidence<'_>| {
+        previous.confidence = previous
+            .confidence
+            .zip(next.confidence)
+            .map(|(a, b)| a.min(b));
+        if previous.resolution != next.resolution {
+            previous.resolution = "mixed";
+        }
+    };
+
+    let mut raw: BTreeMap<(&str, &str, &str), Evidence<'_>> = BTreeMap::new();
+    let mut invalid_edges = 0usize;
+    let mut duplicate_edges = 0usize;
+
+    if let Some(edge_index) = &edge_index {
+        let mut edge_keys: Vec<(
+            &str,
+            &str,
+            &'static str,
+            &'static str,
+            &'static str,
+            &'static str,
+        )> = Vec::new();
+        for eid in 0..edge_index.len() as u32 {
+            let kind_label = crate::code_graph::edge_kind_label(edge_index.kind(eid));
+            if !SYMBOL_EDGE_KINDS.contains(&kind_label)
+                && (options.symbols || !FILE_EDGE_KINDS.contains(&kind_label))
+            {
+                continue;
+            }
+            let res = edge_index.resolution(eid);
+            edge_keys.push((
+                edge_index.source_symbol(eid),
+                edge_index.target_symbol(eid),
+                kind_label,
+                crate::code_graph::confidence_label(edge_index.confidence(eid)),
+                res.kind.label(),
+                res.source.label(),
+            ));
+        }
+        edge_keys.sort_unstable();
+        edge_keys.dedup_by(|left, right| {
+            (left.0, left.1, left.2, left.3) == (right.0, right.1, right.2, right.3)
+        });
+
+        for (source, target, kind, _conf_label, resolution, _res_source) in edge_keys {
+            let (Some(a), Some(b)) = (node_ids.get(source), node_ids.get(target)) else {
+                invalid_edges += 1;
+                continue;
+            };
+            if options.symbols && (a.kind == "file" || b.kind == "file") {
+                continue;
+            }
+            // `code_graph.rs` emits confidence as a string label (`"extracted"`,
+            // etc.), which `build_payload`'s `as_f64()` reads as `None`.
+            let evidence = Evidence {
+                confidence: None,
+                resolution,
+                count: 1,
+            };
+            match raw.entry((source, target, kind)) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(evidence);
+                }
+                std::collections::btree_map::Entry::Occupied(mut entry) => {
+                    merge_ev(entry.get_mut(), &evidence);
+                    duplicate_edges += 1;
+                }
+            }
+        }
+    }
+
+    let mut projected: BTreeMap<(&str, &str, &str), Evidence<'_>> = BTreeMap::new();
+    let mut internal_edges = 0usize;
+    for ((source, target, kind), evidence) in raw {
+        let (source, target) = if options.symbols {
+            (source, target)
+        } else {
+            let (Some(a), Some(b)) = (owner(source), owner(target)) else {
+                invalid_edges += 1;
+                continue;
+            };
+            if a == b {
+                internal_edges += 1;
+                continue;
+            }
+            (a, b)
+        };
+        match projected.entry((source, target, kind)) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(evidence);
+            }
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                let previous = entry.get_mut();
+                merge_ev(previous, &evidence);
+                previous.count += evidence.count;
+            }
+        }
+    }
+
+    let mut degree: BTreeMap<&str, usize> = BTreeMap::new();
+    for &(source, target, _) in projected.keys() {
+        *degree.entry(source).or_default() += 1;
+        *degree.entry(target).or_default() += 1;
+    }
+
+    let mut candidates: Vec<&VizNode> = node_ids
+        .values()
+        .copied()
+        .filter(|node| (node.kind != "file") == options.symbols)
+        .collect();
+    let total_nodes = candidates.len();
+    candidates.sort_by(|a, b| {
+        degree
+            .get(b.id.as_str())
+            .unwrap_or(&0)
+            .cmp(degree.get(a.id.as_str()).unwrap_or(&0))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    candidates.truncate(options.max_nodes);
+
+    let shown: BTreeSet<&str> = candidates.iter().map(|n| n.id.as_str()).collect();
+
+    // Only compute `LineIndex` for surviving symbol nodes (never for file
+    // nodes, whose line is always 0).
+    let mut line_cache: BTreeMap<&str, Option<devmap_extract::model::LineIndex>> = BTreeMap::new();
+    let nodes: Vec<Value> = candidates
+        .iter()
+        .map(|node| {
+            let id = node.id.as_str();
+            let path = node.path.as_str();
+            let area = crate::artifacts::file_area(path);
+            let community = communities_by_file.get(path).copied().unwrap_or_default();
+            let mut node_flags = Vec::new();
+            if let Some(confidence) = dead.get(id) {
+                node_flags.push(json!({"flag": "dead", "confidence": confidence}));
+            }
+            if flags.unwired.contains(id) || flags.unwired.contains(path) {
+                node_flags.push(json!({"flag": "unwired"}));
+            }
+            if flags.entry_roots.contains(path) || flags.entry_roots.contains(id) {
+                node_flags.push(json!({"flag": "entry"}));
+            }
+            let (liveness, liveness_reason) = if node.kind == "file" {
+                flags
+                    .file_liveness
+                    .get(path)
+                    .map(|(l, r)| (*l, r.as_str()))
+                    .unwrap_or(("", ""))
+            } else {
+                ("", "")
+            };
+            let line = if node.kind == "file" {
+                0u64
+            } else {
+                let lines = line_cache.entry(path).or_insert_with(|| {
+                    devmap_extract::safe_fs::read_repo_source(
+                        repo_root.as_deref().map(std::path::Path::new),
+                        path,
+                        devmap_extract::MAX_SOURCE_BYTES,
+                    )
+                    .ok()
+                    .filter(|text| devmap_extract::source_identity(text) == node.content_hash)
+                    .map(|text| devmap_extract::model::LineIndex::new(&text))
+                });
+                match lines {
+                    Some(lines) => {
+                        let span = devmap_extract::model::Span {
+                            start_byte: node.span_start,
+                            end_byte: node.span_end,
+                        };
+                        crate::engine::byte_span_to_line_range_in(lines, &span).0 as u64
+                    }
+                    None => 0,
+                }
+            };
+            let mut obj = json!({
+                "id": id,
+                "name": if node.name.is_empty() { id } else { node.name.as_str() },
+                "kind": node.kind,
+                "path": path,
+                "area": area,
+                "community": community,
+                "language": node.language,
+                "liveness": liveness,
+                "liveness_reason": liveness_reason,
+                "line": line,
+                "degree": degree.get(id).copied().unwrap_or(0),
+                "flags": node_flags,
+            });
+            let doc = is_documentation(&obj);
+            obj["documentation"] = json!(doc);
+            obj
+        })
+        .collect();
+
+    let total_links = projected.len();
+    const MAX_LINKS: usize = 50_000;
+    let mut visible: Vec<_> = projected
+        .into_iter()
+        .filter(|((a, b, _), _)| shown.contains(a) && shown.contains(b))
+        .collect();
+    visible.sort_by(|(a_key, a), (b_key, b)| b.count.cmp(&a.count).then_with(|| a_key.cmp(b_key)));
+    visible.truncate(MAX_LINKS);
+    let links: Vec<Value> = visible
+        .into_iter()
+        .map(|((source, target, kind), evidence)| {
+            json!({
+                "source": source, "target": target, "kind": kind,
+                "confidence": evidence.confidence, "resolution": evidence.resolution,
+                "evidence_count": evidence.count,
+            })
+        })
+        .collect();
+
+    let mut communities: Map<String, Value> = Map::new();
+    for node in &nodes {
+        if let Some(name) = node.get("community").and_then(Value::as_str) {
+            if name.is_empty() {
+                continue;
+            }
+            let entry = communities.entry(name.to_string()).or_insert(json!(0));
+            *entry = json!(entry.as_u64().unwrap_or(0) + 1);
+        }
+    }
+
+    let unresolved = crate::map_preview::summarize_unresolved_handoffs(Vec::new());
+
+    Ok(json!({
+        "level": if options.symbols { "symbol" } else { "file" },
+        "nodes": nodes,
+        "links": links,
+        "counts": {
+            "nodes_shown": nodes.len(),
+            "nodes_total": total_nodes,
+            "nodes_truncated": total_nodes > nodes.len(),
+            "links_shown": links.len(),
+            "links_total": total_links,
+            "max_nodes": options.max_nodes,
+        },
+        "communities": communities,
+        "unresolved_handoffs": unresolved.listed,
+        "unresolved_handoffs_total": unresolved.total,
+        "unresolved_handoffs_by_subsystem": unresolved.by_subsystem,
+        "meta": {"projection": {
+            "scope": if options.symbols { "symbol relationships" } else { "cross-file dependencies" },
+            "invalid_nodes": invalid_nodes, "invalid_edges": invalid_edges,
+            "internal_edges_omitted": internal_edges, "duplicate_edges_merged": duplicate_edges,
+            "max_links": MAX_LINKS,
+        }},
+        "generation_id": Value::Null,
+    }))
+}
+
+/// Build the payload and render the self-contained HTML view directly from the
+/// store in a single pass.
+pub fn render_html_from_store(
+    store: &devmap_store::Store,
+    options: &VizOptions,
+) -> anyhow::Result<(String, Value)> {
+    let payload = build_payload_from_store(store, options)?;
+    let html = render_html_from_payload(payload.clone(), options);
+    Ok((html, payload))
 }
 
 /// What a page's script reads off its payload that the payload does not carry.

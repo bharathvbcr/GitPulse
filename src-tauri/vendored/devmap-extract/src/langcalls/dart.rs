@@ -48,6 +48,7 @@ fn call_site<'tree>(node: Node<'tree>, source: &str) -> Option<CallSite<'tree>> 
                 call: node,
                 name,
                 receiver,
+                receiver_chain: None,
                 kind: ReferenceKind::Call,
             })
         }
@@ -63,6 +64,7 @@ fn call_site<'tree>(node: Node<'tree>, source: &str) -> Option<CallSite<'tree>> 
                 call: node,
                 name,
                 receiver: scope,
+                receiver_chain: None,
                 kind: ReferenceKind::Constructor,
             })
         }
@@ -75,6 +77,7 @@ fn call_site<'tree>(node: Node<'tree>, source: &str) -> Option<CallSite<'tree>> 
                 call: node,
                 name,
                 receiver: cascade_receiver(node, source),
+                receiver_chain: None,
                 kind: ReferenceKind::Call,
             })
         }
@@ -115,7 +118,7 @@ fn type_target<'tree>(
     if type_node.kind() != "type" {
         return None;
     }
-    let count = type_node.named_child_count();
+    let count = u32::try_from(type_node.named_child_count()).ok()?;
     let name = type_node
         .named_child(count.checked_sub(1)?)
         .filter(|last| last.kind() == "type_identifier")?;

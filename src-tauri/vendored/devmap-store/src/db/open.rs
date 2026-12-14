@@ -16,10 +16,12 @@ impl Store {
     /// is parsed on first use. Refusing triggers outright is
     /// [`Self::reject_triggers`]; this is the second layer under it.
     pub(super) fn harden_connection(conn: &Connection) -> Result<()> {
-        conn.pragma_update(None, "trusted_schema", "OFF")
+        conn.pragma_update(None, "trusted_schema", "OFF")?;
+        super::install_sql_statement_tracer(conn);
+        Ok(())
     }
 
-    fn configure_connection(conn: &Connection) -> Result<()> {
+    pub(super) fn configure_connection(conn: &Connection) -> Result<()> {
         conn.busy_timeout(Self::BUSY_TIMEOUT)?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
 
@@ -140,7 +142,7 @@ impl Store {
     /// propagated — falling back to journal mode silently would leave readers
     /// blocking on every write, which is a performance cliff nobody would
     /// attribute to this.
-    fn enable_wal(conn: &Connection) -> Result<()> {
+    pub(super) fn enable_wal(conn: &Connection) -> Result<()> {
         const ATTEMPTS: usize = 10;
         // Switching the journal mode is a write. A read-only store is read in
         // whatever mode it was left in — WAL if the writer finished cleanly,
@@ -230,7 +232,20 @@ impl Store {
     /// [`Self::open_read_only`] with the connection's page cache and file
     /// mapping set to `memory` instead of [`ReaderMemory::CURRENT`].
     pub fn open_read_only_with<P: AsRef<Path>>(db_path: P, memory: ReaderMemory) -> Result<Self> {
-        Self::retrying_lost_races(|| Self::open_read_only_once(db_path.as_ref(), memory))
+        Self::retrying_lost_races(|| Self::open_read_only_once(db_path.as_ref(), memory, false))
+    }
+
+    /// Open an existing, current-schema store for a one-shot read-only probe
+    /// (such as `devmap doctor`) without creating `-wal` or `-shm` sidecars
+    /// when no `-wal` is already present.
+    ///
+    /// Unlike [`Self::open_read_only_with`], a checkpointed WAL store with no
+    /// `-wal` sidecar is opened via [`Self::open_owner_peek`] (immutable), so
+    /// probing never leaves sidecar files behind. When a `-wal` sidecar is
+    /// already present, a normal read-only connection is opened so uncheckpointed
+    /// frames are still visible.
+    pub fn open_read_only_probe<P: AsRef<Path>>(db_path: P, memory: ReaderMemory) -> Result<Self> {
+        Self::retrying_lost_races(|| Self::open_read_only_once(db_path.as_ref(), memory, true))
     }
 
     fn set_reader_memory(conn: &Connection, memory: ReaderMemory) -> Result<()> {
@@ -275,7 +290,7 @@ impl Store {
         })
     }
 
-    fn open_read_only_once(db_path: &Path, memory: ReaderMemory) -> Result<Self> {
+    fn open_read_only_once(db_path: &Path, memory: ReaderMemory, probe_only: bool) -> Result<Self> {
         let resolved = devmap_extract::safe_fs::resolve_file_alias(db_path)
             .map_err(|error| refusal(error.to_string()))?;
         let path = resolved.as_path();
@@ -303,11 +318,19 @@ impl Store {
         // The `Store` returned here is held by long-lived readers (the MCP
         // cache keeps one per path), so it is a plain read-only connection that
         // takes locks and follows a writer committing in place. `?immutable=1`
-        // disables change detection and must never back such a reader.
-        let mut conn = Connection::open_with_flags(
-            path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
+        // disables change detection and must never back such a reader. One-shot
+        // probes (`probe_only == true`, such as `devmap doctor`) use
+        // `open_owner_peek` so they never leave `-wal`/`-shm` sidecars behind
+        // on a checkpointed WAL store.
+        let mut conn = if probe_only {
+            Self::open_owner_peek(path)?
+        } else {
+            Connection::open_with_flags(
+                path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?
+        };
         Self::harden_connection(&conn)?;
         conn.busy_timeout(Self::BUSY_TIMEOUT)?;
         let first_read = conn.query_row("PRAGMA user_version", [], |row| row.get(0));
@@ -345,19 +368,28 @@ impl Store {
         Ok(Self {
             conn: Mutex::new(conn),
             edge_index: Mutex::new(None),
+            docstrings_cache: Mutex::new(None),
             generation_counts: Mutex::new(None),
             fts_reachable: Mutex::new(None),
             generation_analysis_status: Mutex::new(None),
             generation_checks: Mutex::new(GenerationChecks::default()),
-            source_freshness_cache: Mutex::new(None),
-            source_freshness_watcher_live: std::sync::atomic::AtomicBool::new(false),
+            source_freshness_cache: std::sync::Arc::new(Mutex::new(None)),
+            source_freshness_watcher_live: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                false,
+            )),
             lazy_source_verification: std::sync::atomic::AtomicBool::new(false),
             lazy_walk: Mutex::new(LazyWalk::default()),
             db_path: Some(path.to_path_buf()),
             read_only: true,
             full_text_damage,
             repo_root_override: None,
+            latest_extraction_for_path_calls: std::sync::atomic::AtomicU64::new(0),
         })
+    }
+
+    /// The file path this store was opened from, or `None` for an in-memory store.
+    pub fn db_path(&self) -> Option<&std::path::Path> {
+        self.db_path.as_deref()
     }
 
     /// Why the full-text index was found damaged when this store was opened
@@ -444,10 +476,22 @@ impl Store {
     }
 
     pub fn open<P: AsRef<Path>>(db_path: P) -> Result<Self> {
-        Self::retrying_lost_races(|| Self::open_once(db_path.as_ref()))
+        Self::retrying_lost_races(|| Self::open_once(db_path.as_ref(), false))
     }
 
-    fn open_once(db_path: &Path) -> Result<Self> {
+    /// Open a store read-write while tolerating corruption confined to the
+    /// full-text index (`nodes_fts` / `nodes_fts_config`).
+    ///
+    /// Used by `devmap repair --fts` after worktree ownership has been proven:
+    /// a damaged `nodes_fts_config` page causes strict `validate_schema` to fail
+    /// inside `PRAGMA table_info("nodes_fts")`, which would otherwise abort
+    /// before [`Store::repair_fts`] can run. Non-FTS schema corruption and
+    /// unreadable ownership records are still refused.
+    pub fn open_tolerating_full_text_damage<P: AsRef<Path>>(db_path: P) -> Result<Self> {
+        Self::retrying_lost_races(|| Self::open_once(db_path.as_ref(), true))
+    }
+
+    fn open_once(db_path: &Path, tolerate_full_text_damage: bool) -> Result<Self> {
         let resolved = devmap_extract::safe_fs::resolve_file_alias(db_path)
             .map_err(|error| refusal(error.to_string()))?;
         let path = resolved.as_path();
@@ -528,26 +572,38 @@ impl Store {
 
         Self::configure_connection(&conn)?;
         Self::enable_wal(&conn)?;
-        if !read_only {
-            Self::migrate(&mut conn, &store)?;
+        let full_text_damage = if !read_only {
+            if tolerate_full_text_damage {
+                Self::migrate_tolerating_full_text_damage(&mut conn, &store)?
+            } else {
+                Self::migrate(&mut conn, &store)?;
+                None
+            }
+        } else if tolerate_full_text_damage {
+            Self::validate_schema_naming_index_damage(&conn)?.map(|damage| damage.to_string())
         } else {
             Self::validate_schema(&conn)?;
-        }
+            None
+        };
         Ok(Self {
             conn: Mutex::new(conn),
             edge_index: Mutex::new(None),
+            docstrings_cache: Mutex::new(None),
             generation_counts: Mutex::new(None),
             fts_reachable: Mutex::new(None),
             generation_analysis_status: Mutex::new(None),
             generation_checks: Mutex::new(GenerationChecks::default()),
-            source_freshness_cache: Mutex::new(None),
-            source_freshness_watcher_live: std::sync::atomic::AtomicBool::new(false),
+            source_freshness_cache: std::sync::Arc::new(Mutex::new(None)),
+            source_freshness_watcher_live: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                false,
+            )),
             lazy_source_verification: std::sync::atomic::AtomicBool::new(false),
             lazy_walk: Mutex::new(LazyWalk::default()),
             db_path: Some(path.to_path_buf()),
             read_only,
-            full_text_damage: None,
+            full_text_damage,
             repo_root_override: None,
+            latest_extraction_for_path_calls: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -741,7 +797,7 @@ impl Store {
     /// [`Store::open`] report that file in its own words. A corrupt page is
     /// that proof, and it is returned as SQLite's corruption error so the
     /// caller can say the store was left where it is.
-    fn refuse_writes_when_owner_unreadable(path: &Path) -> Result<()> {
+    pub(super) fn refuse_writes_when_owner_unreadable(path: &Path) -> Result<()> {
         if !path.is_file() {
             return Ok(());
         }
@@ -1440,18 +1496,22 @@ impl Store {
         Ok(Self {
             conn: Mutex::new(conn),
             edge_index: Mutex::new(None),
+            docstrings_cache: Mutex::new(None),
             generation_counts: Mutex::new(None),
             fts_reachable: Mutex::new(None),
             generation_analysis_status: Mutex::new(None),
             generation_checks: Mutex::new(GenerationChecks::default()),
-            source_freshness_cache: Mutex::new(None),
-            source_freshness_watcher_live: std::sync::atomic::AtomicBool::new(false),
+            source_freshness_cache: std::sync::Arc::new(Mutex::new(None)),
+            source_freshness_watcher_live: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                false,
+            )),
             lazy_source_verification: std::sync::atomic::AtomicBool::new(false),
             lazy_walk: Mutex::new(LazyWalk::default()),
             db_path: Some(path.to_path_buf()),
             read_only: true,
             full_text_damage: None,
             repo_root_override,
+            latest_extraction_for_path_calls: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -1463,18 +1523,22 @@ impl Store {
         Ok(Self {
             conn: Mutex::new(conn),
             edge_index: Mutex::new(None),
+            docstrings_cache: Mutex::new(None),
             generation_counts: Mutex::new(None),
             fts_reachable: Mutex::new(None),
             generation_analysis_status: Mutex::new(None),
             generation_checks: Mutex::new(GenerationChecks::default()),
-            source_freshness_cache: Mutex::new(None),
-            source_freshness_watcher_live: std::sync::atomic::AtomicBool::new(false),
+            source_freshness_cache: std::sync::Arc::new(Mutex::new(None)),
+            source_freshness_watcher_live: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                false,
+            )),
             lazy_source_verification: std::sync::atomic::AtomicBool::new(false),
             lazy_walk: Mutex::new(LazyWalk::default()),
             db_path: None,
             read_only: false,
             full_text_damage: None,
             repo_root_override: None,
+            latest_extraction_for_path_calls: std::sync::atomic::AtomicU64::new(0),
         })
     }
 }

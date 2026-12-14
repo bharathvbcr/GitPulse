@@ -590,6 +590,7 @@ mod tests {
                 Unavailable::ImpactIncomplete {
                     depth: 3,
                     reached: 12,
+                    reason: None,
                 },
                 Unavailable::GraphEmpty {
                     reason: "unbuilt".into(),

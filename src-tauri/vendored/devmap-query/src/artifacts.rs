@@ -64,6 +64,116 @@ pub fn write_atomic(path: &Path, content: &[u8]) -> std::io::Result<bool> {
     write_atomic_once(path, content)
 }
 
+/// Stream bytes into a newly created sibling temporary file inside a pinned
+/// parent directory and atomically rename it onto `path`.
+///
+/// Enforces the exact same symlink and ownership boundaries as [`write_atomic`]
+/// (`preflight_write` + `PinnedDir`) without buffering the full document in
+/// memory. Returns the closure's value and the total byte count written.
+pub fn write_atomic_streaming<T, F>(path: &Path, write_fn: F) -> anyhow::Result<(T, usize)>
+where
+    F: FnOnce(&mut dyn std::io::Write) -> anyhow::Result<T>,
+{
+    use devmap_extract::safe_fs::{Access, Creation, PinnedDir};
+    use std::io::{BufWriter, Write};
+
+    struct CountingWriter<W> {
+        inner: W,
+        bytes: usize,
+    }
+    impl<W: Write> Write for CountingWriter<W> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let n = self.inner.write(buf)?;
+            self.bytes += n;
+            Ok(n)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    devmap_extract::safe_fs::preflight_write(path)?;
+    let parent = PinnedDir::open(path.parent().unwrap_or(Path::new(".")), true)?;
+    let target = path.file_name().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "artifact has no filename")
+    })?;
+
+    // Verify any existing target file is owned and not a symlink, matching `write_atomic`.
+    match parent.open_file(target, Access::Read, Creation::Never) {
+        Ok(existing) => existing.require_owned()?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+
+    let mut created = None;
+    for _ in 0..16 {
+        let stamp = WRITE_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut name = target.to_os_string();
+        name.push(format!(".{}.{}.tmp", std::process::id(), stamp));
+        match parent.open_file(&name, Access::ReadWrite, Creation::New) {
+            Ok(file) => {
+                created = Some((name, file));
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    let (temporary, file) = created.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "all 16 artifact temporary names already exist",
+        )
+    })?;
+
+    struct SafeFileWriter(devmap_extract::safe_fs::SafeFile);
+    impl Write for SafeFileWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.write_all(buf)?;
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let result = (|| -> anyhow::Result<(T, usize)> {
+        let mut writer = CountingWriter {
+            inner: BufWriter::with_capacity(64 * 1024, SafeFileWriter(file)),
+            bytes: 0,
+        };
+        let value = write_fn(&mut writer)?;
+        writer.flush()?;
+        let bytes = writer.bytes;
+        let SafeFileWriter(file) = writer.inner.into_inner().map_err(|err| err.into_error())?;
+        file.sync_all()?;
+        drop(file);
+        #[cfg(windows)]
+        {
+            let deadline = std::time::Instant::now() + WINDOWS_SHARING_DEADLINE;
+            loop {
+                match parent.rename_child(&temporary, target) {
+                    Ok(()) => break,
+                    Err(error)
+                        if is_sharing_violation(&error) && std::time::Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        parent.rename_child(&temporary, target)?;
+        Ok((value, bytes))
+    })();
+
+    if result.is_err() {
+        let _ = parent.remove_child(&temporary);
+    }
+    result
+}
+
 fn write_atomic_once(path: &Path, content: &[u8]) -> std::io::Result<bool> {
     use devmap_extract::safe_fs::{Access, Creation, PinnedDir};
     devmap_extract::safe_fs::preflight_write(path)?;

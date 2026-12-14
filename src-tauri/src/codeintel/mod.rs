@@ -256,9 +256,13 @@ pub struct CodeintelStatus {
     pub is_fresh: Option<bool>,
     #[serde(default)]
     pub freshness_reason: Option<String>,
-    /// Independent checks; null means this reader could not verify that facet.
-    #[serde(default)]
-    pub source_freshness: Option<bool>,
+    /// Whole-tree source freshness for the answered generation. Always an
+    /// object: `fresh: null` plus `reason` means the check did not run — never
+    /// confuse that with a verified stale/fresh bool.
+    pub source_freshness: SourceFreshness,
+    /// Legacy boolean compatibility alias during the v1 -> v2 deprecation window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_freshness_verified: Option<bool>,
     #[serde(default)]
     pub analyzer_freshness: Option<bool>,
     #[serde(default)]
@@ -1140,11 +1144,14 @@ pub fn finish_cancellable_query(token: Option<&str>) {
 
 /// An unavailable status, carrying the path we looked at and why we stopped.
 fn status_unavailable(db_path: String, reason: String) -> CodeintelStatus {
+    let source_freshness =
+        devmap_query::contract::status_source_freshness(None, None, Some(reason.clone()));
     CodeintelStatus {
         available: false,
         is_fresh: None,
         freshness_reason: Some(reason.clone()),
-        source_freshness: None,
+        source_freshness,
+        source_freshness_verified: None,
         analyzer_freshness: None,
         pending_count: None,
         db_path,
@@ -1231,11 +1238,18 @@ pub fn status(repo_path: &str) -> CodeintelStatus {
                 );
             };
 
+            let freshness_reason = summary.freshness_reason();
+            let source_freshness = devmap_query::contract::status_source_freshness(
+                summary.source_freshness,
+                Some(gen_id),
+                freshness_reason.clone(),
+            );
             CodeintelStatus {
                 available: true,
                 is_fresh: Some(summary.is_fresh()),
-                freshness_reason: summary.freshness_reason(),
-                source_freshness: summary.source_freshness,
+                freshness_reason,
+                source_freshness,
+                source_freshness_verified: summary.source_freshness,
                 analyzer_freshness: summary.analyzer_freshness,
                 pending_count: Some(summary.pending_count),
                 db_path: default_db_str,
@@ -1271,11 +1285,17 @@ pub fn status(repo_path: &str) -> CodeintelStatus {
                 && wt_fresh == Some(true)
                 && combined_reason.is_none();
 
+            let source_freshness = devmap_query::contract::status_source_freshness(
+                wt_fresh,
+                Some(gen_id),
+                combined_reason.clone(),
+            );
             CodeintelStatus {
                 available: true,
                 is_fresh: Some(is_fresh),
                 freshness_reason: combined_reason,
-                source_freshness: wt_fresh,
+                source_freshness,
+                source_freshness_verified: wt_fresh,
                 analyzer_freshness: summary.analyzer_freshness,
                 pending_count: Some(summary.pending_count),
                 db_path: db_str,
@@ -5166,7 +5186,12 @@ pub(crate) mod tests {
         // Matching source bytes must not carry them to `is_fresh`.
         let repo = freshness_audit_matching_source_fixture();
         let response = status(repo.path().to_str().unwrap());
-        assert_eq!(response.source_freshness, Some(true), "{response:?}");
+        assert_eq!(response.source_freshness.fresh, Some(true), "{response:?}");
+        assert_eq!(
+            response.source_freshness.generation_id,
+            response.generation_id
+        );
+        assert_eq!(response.source_freshness_verified, Some(true));
         assert_eq!(response.analyzer_freshness, Some(false));
         assert_eq!(response.is_fresh, Some(false));
         assert!(response
@@ -5185,7 +5210,13 @@ pub(crate) mod tests {
         let repo = freshness_audit_matching_source_fixture();
         stamp_current_payload_identity(repo.path());
         let response = status(repo.path().to_str().unwrap());
-        assert_eq!(response.source_freshness, Some(true), "{response:?}");
+        assert_eq!(response.source_freshness.fresh, Some(true), "{response:?}");
+        assert_eq!(
+            response.source_freshness.generation_id,
+            response.generation_id
+        );
+        assert_eq!(response.source_freshness.verified_age_ms, Some(0));
+        assert_eq!(response.source_freshness_verified, Some(true));
         assert_eq!(response.analyzer_freshness, Some(true), "{response:?}");
         assert_eq!(response.is_fresh, Some(true), "{response:?}");
     }
@@ -5198,12 +5229,15 @@ pub(crate) mod tests {
             .enqueue_pending_paths(&["src/caller.rs".to_string()])
             .unwrap();
         let response = status(repo.path().to_str().unwrap());
-        assert_eq!(response.source_freshness, None);
+        assert_eq!(response.source_freshness.fresh, None);
+        assert_eq!(response.source_freshness_verified, None);
         assert_eq!(response.analyzer_freshness, None);
         assert_eq!(response.is_fresh, Some(false));
         assert!(response.freshness_reason.unwrap().contains("pending"));
         let empty = status(git_repo().path().to_str().unwrap());
-        assert_eq!(empty.source_freshness, None);
+        assert_eq!(empty.source_freshness.fresh, None);
+        assert!(empty.source_freshness.reason.is_some());
+        assert_eq!(empty.source_freshness_verified, None);
         assert_eq!(empty.analyzer_freshness, None);
         assert!(!empty.available);
     }
@@ -5215,18 +5249,19 @@ pub(crate) mod tests {
         let path = repo.path().join("src/caller.rs");
         for iteration in 0..100 {
             std::fs::write(&path, format!("fn changed_{iteration}() {{}}\n")).unwrap();
-            assert_eq!(status(root).source_freshness, Some(false));
+            assert_eq!(status(root).source_freshness.fresh, Some(false));
             std::fs::write(&path, CALLER_SOURCE).unwrap();
-            assert_eq!(status(root).source_freshness, Some(true));
+            assert_eq!(status(root).source_freshness.fresh, Some(true));
             let new_path = repo.path().join("src/additional.rs");
             std::fs::write(&new_path, "fn added() {}\n").unwrap();
-            assert_eq!(status(root).source_freshness, Some(false));
+            assert_eq!(status(root).source_freshness.fresh, Some(false));
             std::fs::remove_file(new_path).unwrap();
             std::fs::remove_file(&path).unwrap();
-            assert_eq!(status(root).source_freshness, Some(false));
+            assert_eq!(status(root).source_freshness.fresh, Some(false));
             std::fs::write(&path, CALLER_SOURCE).unwrap();
             let current = status(root);
-            assert_eq!(current.source_freshness, Some(true));
+            assert_eq!(current.source_freshness.fresh, Some(true));
+            assert_eq!(current.source_freshness_verified, Some(true));
             assert_eq!(current.analyzer_freshness, Some(false));
             assert_eq!(current.is_fresh, Some(false));
         }

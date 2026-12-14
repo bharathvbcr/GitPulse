@@ -214,6 +214,30 @@ pub(crate) fn named_import(
     }
 }
 
+/// One import that binds a named symbol with an optional local alias.
+///
+/// PHP's `use App\Services\Billing as BillingSvc;` and grouped
+/// `use A\B\{C, D as AliasD};` record the namespace-qualified specifier, the
+/// imported bare symbol name, the local bound name, and the explicit alias.
+pub(crate) fn aliased_import(
+    raw: &str,
+    specifier: String,
+    imported_name: String,
+    alias: Option<String>,
+    span: crate::model::Span,
+) -> ExtractedImport {
+    let local_name = alias.clone().unwrap_or_else(|| imported_name.clone());
+    ExtractedImport {
+        raw_import: raw.to_string(),
+        module_specifier: specifier,
+        imported_names: vec![imported_name],
+        local_names: vec![local_name],
+        alias,
+        span,
+        path_load: None,
+    }
+}
+
 /// The first quoted string anywhere under `node`, within a bounded walk.
 ///
 /// Grammars disagree about how deeply a quoted path is nested under an import

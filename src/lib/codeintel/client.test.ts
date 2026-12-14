@@ -34,6 +34,8 @@ describe("codeintel client", () => {
   it("queries codeintel status", async () => {
     vi.mocked(invoke).mockResolvedValueOnce({
       available: true,
+      source_freshness: { fresh: true, generation_id: 1, verified_age_ms: 0 },
+      source_freshness_verified: true,
       db_path: "/repo/.devcouncil/codeintel/devmap.sqlite",
       generation_id: 1,
       total_files: 42,
@@ -46,6 +48,7 @@ describe("codeintel client", () => {
     expect(invoke).toHaveBeenCalledWith("cmd_codeintel_status", { repoPath: "/repo" });
     expect(status.available).toBe(true);
     expect(status.generation_id).toBe(1);
+    expect(status.source_freshness).toEqual({ fresh: true, generation_id: 1, verified_age_ms: 0 });
   });
 
   it("searches symbols with budget", async () => {

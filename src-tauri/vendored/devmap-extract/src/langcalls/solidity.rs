@@ -83,6 +83,7 @@ pub fn extract_solidity_call(
         caller_symbol,
         callee_name,
         receiver_expr: site.receiver.or(inner_receiver),
+        receiver_chain: None,
         span: node_span(node),
     });
 }

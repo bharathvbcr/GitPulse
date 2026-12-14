@@ -49,12 +49,14 @@ fn stale() -> Error {
         message:
             "the request expired or its run, task or repository changed; no permission was granted"
                 .into(),
+        cap: None,
     }
 }
 fn refuse(message: &str) -> Error {
     Error {
         code: "invalid_state",
         message: message.into(),
+        cap: None,
     }
 }
 pub(super) fn lower_hex(value: &str, lengths: &[usize]) -> bool {
@@ -168,6 +170,7 @@ fn owns(input: &Input<'_>, prior: &Input<'_>) -> Result<()> {
             return Err(Error {
                 code: "owner_mismatch",
                 message: "the decision callback belongs to another owner or session".into(),
+                cap: None,
             });
         }
     }
@@ -410,6 +413,7 @@ fn create(input: &Input<'_>, id: &str, revision: i64, now: i64) -> Result<()> {
         return Err(Error {
             code: "capacity_reached",
             message: "this run reached its bounded decision capacity".into(),
+            cap: None,
         });
     }
     let body:String=input.conn.query_row("SELECT json_object('id',?1,'revision',1,'run_id',?2,'task_id',?3,'source_revision',json_extract(?4,'$.source_revision'),'repository_id',?5,'repository_revision',?6,'owner_id',json_extract(?4,'$.owner_id'),'session_id',json_extract(?4,'$.session_id'),'cwd',json_extract(?4,'$.cwd'),'permission_mode',json_extract(?4,'$.permission_mode'),'policy_revision',1,'provider',json_extract(?4,'$.provider'),'provider_thread_id',?7,'provider_turn_id',?8,'protocol_request_id',?9,'kind',?10,'payload',?11,'payload_digest',?12,'created_at',?13,'updated_at',?13,'expires_at',?14,'state','pending','decision',NULL,'answer',NULL,'decided_at',NULL,'dispatched_at',NULL,'resolved_at',NULL,'reason','')",params![id,run_id,task,raw,repo,repo_revision,thread,turn,protocol,kind,payload,digest,now,expires],|r|r.get(0))?;

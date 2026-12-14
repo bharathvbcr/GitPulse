@@ -7690,7 +7690,12 @@ mod tests {
                 available: true,
                 is_fresh: Some(true),
                 freshness_reason: None,
-                source_freshness: Some(true),
+                source_freshness: devmap_query::contract::status_source_freshness(
+                    Some(true),
+                    Some(7),
+                    None,
+                ),
+                source_freshness_verified: Some(true),
                 analyzer_freshness: Some(true),
                 pending_count: Some(0),
                 db_path: "/repo/.devcouncil/codeintel/devmap.sqlite".to_string(),

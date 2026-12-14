@@ -125,6 +125,8 @@ pub fn semantic_snapshots(
     let resp = budget_take(out, req.token_budget, snapshot_tokens);
     let hidden = total.saturating_sub(resp.shown);
     Response {
+        index_state: resp.index_state,
+        recovery_action: resp.recovery_action,
         source_freshness: crate::model::SourceFreshness::unverified(
             "whole-tree source freshness was not checked for this answer",
         ),
@@ -138,6 +140,7 @@ pub fn semantic_snapshots(
         items: resp.items,
         resolution: resp.resolution,
         walk_incomplete: None,
+        honesty: crate::honesty::HonestySummary::default(),
         rungs: None,
         // A snapshot re-frames one answer's counters; it does not produce a
         // dead-code answer, so it carries neither cluster field.
@@ -148,6 +151,7 @@ pub fn semantic_snapshots(
         unresolved_namesakes: None,
         note: None,
         scope: None,
+        recovery: None,
     }
 }
 
@@ -172,6 +176,7 @@ mod tests {
             body_signature: None,
             declaration_hash: None,
             return_type: None,
+            php_namespace: None,
         }
     }
 

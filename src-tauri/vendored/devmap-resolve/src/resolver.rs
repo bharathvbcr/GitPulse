@@ -8,6 +8,8 @@ use devmap_extract::model::*;
 
 use crate::model::*;
 
+mod deps;
+use deps::{Fingerprint, TableId, TrackedMap, TrackedSet, TrackedValue, TrackedVec};
 mod gotypes;
 mod jsobjects;
 
@@ -107,6 +109,9 @@ struct GlobalCandidates {
     declarations: usize,
     /// Set when a budget degraded this set; see [`CandidateCap`].
     cap: Option<CandidateCap>,
+    /// Index bucket IDs read while computing this candidate set, replayed on
+    /// cache hits so every caller records the same cross-file dependencies.
+    deps: Vec<u64>,
 }
 
 /// How a resolution budget degraded one candidate set. Only ever built under
@@ -258,14 +263,96 @@ struct PySearchPath {
 }
 
 /// `(file, scope)` → local name → the `(file, declared name)` that import binds, or none.
-type ScopedImportBindings = BTreeMap<(String, String), BTreeMap<String, Option<(String, String)>>>;
+type ScopedImportBindings =
+    TrackedMap<(String, String), BTreeMap<String, Option<(String, String)>>>;
 
 /// `(file, parent scope, bare name)` → what that scope declares by that name.
-type ScopeChildren = BTreeMap<(String, String, String), Vec<(SymbolKind, Arc<str>)>>;
+type ScopeChildren = TrackedMap<(String, String, String), Vec<(SymbolKind, Arc<str>)>>;
+
+impl Fingerprint for SelectorDeclaration {
+    fn fingerprint(&self, h: &mut deps::DetHasher) {
+        self.file.fingerprint(h);
+        self.in_global_sheet.fingerprint(h);
+    }
+}
+
+impl Fingerprint for PySearchPath {
+    fn fingerprint(&self, h: &mut deps::DetHasher) {
+        self.entries.fingerprint(h);
+        self.vetoes.fingerprint(h);
+        self.veto_all.fingerprint(h);
+    }
+}
+
+impl Fingerprint for devmap_extract::model::PyReturnFact {
+    fn fingerprint(&self, h: &mut deps::DetHasher) {
+        deps::fingerprint_debug(self, h);
+    }
+}
+
+impl Fingerprint for devmap_extract::model::SwiftTypeAlias {
+    fn fingerprint(&self, h: &mut deps::DetHasher) {
+        deps::fingerprint_debug(self, h);
+    }
+}
+
+impl Fingerprint for devmap_extract::model::KotlinFnFact {
+    fn fingerprint(&self, h: &mut deps::DetHasher) {
+        deps::fingerprint_debug(self, h);
+    }
+}
+
+impl Fingerprint for devmap_extract::model::KotlinCallTypeArg {
+    fn fingerprint(&self, h: &mut deps::DetHasher) {
+        deps::fingerprint_debug(self, h);
+    }
+}
+
+impl Fingerprint for PythonImportBind {
+    fn fingerprint(&self, h: &mut deps::DetHasher) {
+        deps::fingerprint_debug(self, h);
+    }
+}
+
+impl Fingerprint for jsobjects::FileObjects {
+    fn fingerprint(&self, h: &mut deps::DetHasher) {
+        deps::fingerprint_debug(self, h);
+    }
+}
+
+impl Fingerprint for rust_site_scope::RustRestrictedHop {
+    fn fingerprint(&self, h: &mut deps::DetHasher) {
+        deps::fingerprint_debug(self, h);
+    }
+}
+
+impl Fingerprint for rust_site_scope::RustRestrictedGlobTarget {
+    fn fingerprint(&self, h: &mut deps::DetHasher) {
+        deps::fingerprint_debug(self, h);
+    }
+}
+
+impl Fingerprint for rust_site_scope::CrateMacros {
+    fn fingerprint(&self, h: &mut deps::DetHasher) {
+        deps::fingerprint_debug(self, h);
+    }
+}
+
+impl Fingerprint for rust_site_scope::RustFileScope {
+    fn fingerprint(&self, h: &mut deps::DetHasher) {
+        deps::fingerprint_debug(self, h);
+    }
+}
+
+impl Fingerprint for rust_site_scope::RustImplRecord {
+    fn fingerprint(&self, h: &mut deps::DetHasher) {
+        deps::fingerprint_debug(self, h);
+    }
+}
 
 pub struct Resolver {
-    symbol_index: BTreeMap<String, Vec<IndexedSymbol>>,
-    file_symbols: BTreeMap<String, Vec<String>>, // file_path -> symbol_names
+    symbol_index: TrackedMap<String, Vec<IndexedSymbol>>,
+    file_symbols: TrackedMap<String, Vec<String>>, // file_path -> symbol_names
     /// Markup and stylesheet declarations, by their selector-form name:
     /// `[data-add-repo]`, `.nav-heading`, `#repo-heading`, `--gap-x` -> the
     /// files that declare them, deduplicated and sorted.
@@ -278,7 +365,7 @@ pub struct Resolver {
     /// is not `fn menu`, and an edge between them is a fabrication, not a
     /// coarser answer. Kept apart, the only thing that can answer a selector is
     /// a markup or stylesheet declaration.
-    selector_symbols: BTreeMap<String, Vec<SelectorDeclaration>>,
+    selector_symbols: TrackedMap<String, Vec<SelectorDeclaration>>,
     /// Entry points a runtime dispatches by name — Metal `kernel`, `vertex` and
     /// `fragment` functions, plain or stamped by a macro — by bare name, to the
     /// files that declare them, deduplicated and sorted.
@@ -288,7 +375,7 @@ pub struct Resolver {
     /// naming `"reduce"` is not a reference to every `fn reduce`, and only a
     /// declaration the runtime itself looks up by name is a target a string can
     /// mean.
-    entry_names: BTreeMap<String, Vec<String>>,
+    entry_names: TrackedMap<String, Vec<String>>,
     /// Every indexed file, grouped by its parent directory, each group sorted.
     ///
     /// Three call sites answered "which files sit directly in this directory"
@@ -308,12 +395,12 @@ pub struct Resolver {
     /// the extractions so it holds exactly the population the scans walked —
     /// `file_symbols` takes an entry per extraction unconditionally, including
     /// files that declare no symbol.
-    files_by_dir: BTreeMap<String, Vec<String>>,
+    files_by_dir: TrackedMap<String, Vec<String>>,
     /// Indexed `.py` files grouped by file name, for the suffix rung of a
     /// Python path load (see [`Self::resolve_path_load`]). Built once, so a
     /// file of thousands of loads costs one lookup each rather than a scan of
     /// the corpus each.
-    py_files_by_name: BTreeMap<String, Vec<String>>,
+    py_files_by_name: TrackedMap<String, Vec<String>>,
     /// Per-file `(scope, local)` → the file a path-loaded Python module
     /// handle names (`module = module_from_spec(spec)` and friends).
     ///
@@ -321,11 +408,11 @@ pub struct Resolver {
     /// test**: a handle bound inside one function would bind the same name in
     /// every other function of the file. `scope` is the binding's
     /// `LocalBinding::scope` identity, `None` for a module global.
-    path_module_bindings: BTreeMap<String, BTreeMap<(Option<String>, String), String>>,
+    path_module_bindings: TrackedMap<String, BTreeMap<(Option<String>, String), String>>,
     /// Per-file `sys.path` entries of a Python file, resolved to
     /// repo-relative directories. Read only for that file — see
     /// [`Self::resolve_via_search_dirs`].
-    py_search_dirs: BTreeMap<String, PySearchPath>,
+    py_search_dirs: TrackedMap<String, PySearchPath>,
     /// Rust crate name, spelled as a `use` spells it, -> that crate's `src`
     /// root. `None` where two indexed crates claim the same name.
     ///
@@ -343,106 +430,115 @@ pub struct Resolver {
     /// workspace follows and the only bridge between the two spellings.
     /// Ambiguity abstains rather than picking, the same rule
     /// [`Self::unique_basename`] follows.
-    rust_crate_roots: BTreeMap<String, Option<String>>,
+    rust_crate_roots: TrackedMap<String, Option<String>>,
+    /// Per-crate dependency root maps keyed by owning manifest directory
+    /// (`RustCrateManifest::dir`), mapping each Cargo dependency's local code
+    /// spelling (`RustDependency::name`) to its target crate's source root
+    /// (`Some(src_root)`), or `None` when the dependency is external,
+    /// unresolved-inherited, or ambiguous. Checked before global
+    /// `rust_crate_roots` so `package = "..."` renames and `path = "..."`
+    /// targets resolve accurately without poisoning duplicate names.
+    rust_crate_dep_roots: TrackedMap<String, BTreeMap<String, Option<String>>>,
     /// The `Cargo.toml` packages the manifest pass read, so a crate is also
     /// known by the names its manifest gives it — `[package] name` and `[lib]
     /// name` — and not only by its directory. Set by
     /// [`Self::index_project_manifests`], which a caller runs before
     /// [`Self::index_extractions`]; that one builds `rust_crate_roots` from it.
-    rust_manifest_crates: Vec<devmap_extract::RustCrateManifest>,
+    rust_manifest_crates: TrackedVec<devmap_extract::RustCrateManifest>,
     /// Indexed crate root files a manifest places by hand (`[lib] path`,
     /// `[[bin]] path`), keyed by the directory each keeps its modules in.
     /// The path convention (`src/lib.rs`, `src/main.rs`) cannot see them: a
     /// library at `lib/core.rs` has no `src` ancestor to be relative to and a
     /// stem that reads as a leaf module. Built with `rust_crate_roots`.
-    rust_declared_roots: BTreeMap<String, BTreeSet<String>>,
+    rust_declared_roots: TrackedMap<String, BTreeSet<String>>,
     /// The library root file a manifest's `[lib] path` names, by the directory
     /// `rust_crate_roots` records for that crate — what a bare crate name is.
-    rust_declared_libs: BTreeMap<String, String>,
+    rust_declared_libs: TrackedMap<String, String>,
     /// The Python source roots each manifest declares, deepest directory
     /// first. Set by [`Self::index_project_manifests`]; read by
     /// [`Self::python_root_candidates`].
-    python_manifest_roots: Vec<devmap_extract::pyproject::PythonSourceRoots>,
+    python_manifest_roots: TrackedVec<devmap_extract::pyproject::PythonSourceRoots>,
     /// Top-level Python package name → the directories that hold a package of
     /// that name (`<dir>/<name>/__init__.py` indexed, `<dir>/__init__.py`
     /// not). The no-manifest fallback: a name held by exactly one directory
     /// is importable from it.
-    py_package_parents: BTreeMap<String, BTreeSet<String>>,
+    py_package_parents: TrackedMap<String, BTreeSet<String>>,
     /// The Swift targets the manifests declare; see [`Self::swift_modules_of`].
-    swift_targets: Vec<devmap_extract::SwiftTarget>,
+    swift_targets: TrackedVec<devmap_extract::SwiftTarget>,
     /// `(file, qualified name)` → the header a Rust function was declared
     /// with. Read by the rungs that type a binding from a return type or a
     /// closure parameter; see `devmap_extract::rustsig`.
-    rust_signatures: BTreeMap<(String, String), String>,
+    rust_signatures: TrackedMap<(String, String), String>,
     /// `(file, qualified name)` of every declaration the language hides from
     /// other files: a Swift `private`/`fileprivate`, a non-exported binding of
     /// a TS/JS module, a non-`pub` Rust item. Read by the bare-name rung so
     /// it never binds a name its caller cannot see (S2).
-    unexported_symbols: BTreeSet<(String, String)>,
+    unexported_symbols: TrackedSet<(String, String)>,
     /// `<file>::<exported name>` -> the file that declares it, for
     /// `export { x } from './m'`. See `compute_reexport_chains`.
-    reexport_chains: BTreeMap<String, String>,
+    reexport_chains: TrackedMap<String, String>,
     /// Set when the glob expansion behind `reexport_chains` or restricted
     /// Rust glob expansion stopped at `REEXPORT_GLOB_MAX_HOPS`, so the chains
     /// are a partial map. See [`Self::reexport_glob_cutoff`].
-    reexport_glob_cutoff: Option<ReexportGlobCutoff>,
+    reexport_glob_cutoff: TrackedValue<Option<ReexportGlobCutoff>>,
     /// Rust: `<file>::<local>` -> restricted re-export hop (`pub(crate)`,
     /// `pub(super)`, `pub(in path)`), plus demoted `pub use` hops over
     /// crate-/module-restricted declarations.
-    rust_restricted_reexports: BTreeMap<String, rust_site_scope::RustRestrictedHop>,
+    rust_restricted_reexports: TrackedMap<String, rust_site_scope::RustRestrictedHop>,
     /// Rust: `<file>` -> module files glob-imported with restricted visibility.
-    rust_restricted_module_globs: BTreeMap<String, Vec<rust_site_scope::RustRestrictedGlobTarget>>,
+    rust_restricted_module_globs:
+        TrackedMap<String, Vec<rust_site_scope::RustRestrictedGlobTarget>>,
     /// Rust: `<file>::<local>` keys where a restricted explicit `use` and a
     /// glob in the same file collide (or two globs publish different targets).
-    rust_glob_collisions: BTreeSet<String>,
+    rust_glob_collisions: TrackedSet<String>,
     /// Rust: `<file>::<local>` claimed by any restricted explicit `use`.
-    rust_restricted_claims: BTreeSet<String>,
+    rust_restricted_claims: TrackedSet<String>,
     /// Rust: demoted public-glob hops over restricted declarations.
-    rust_demoted_chains: BTreeMap<String, rust_site_scope::RustRestrictedHop>,
+    rust_demoted_chains: TrackedMap<String, rust_site_scope::RustRestrictedHop>,
     /// Rust: `<file>` -> the module files its `pub use m::*;` globs name. A
     /// module path segment that is no child of a file may be a module one of
     /// these publishes (see `rust_module_through_globs`).
-    rust_module_globs: BTreeMap<String, Vec<String>>,
+    rust_module_globs: TrackedMap<String, Vec<String>>,
     /// Rust files whose set of published names the index cannot be sure it
     /// holds whole: an item-position macro invocation, a partial parse, or a
     /// `pub use m::*;` whose source is not indexed.
-    rust_opaque_publishers: BTreeSet<String>,
+    rust_opaque_publishers: TrackedSet<String>,
     /// What could rebind a macro name, per crate (see `rust_site_scope::NO_MANIFEST`
     /// and `rust_site_scope::rust_crate_key_in` for what a crate is).
-    rust_crate_macros: BTreeMap<String, rust_site_scope::CrateMacros>,
+    rust_crate_macros: TrackedMap<String, rust_site_scope::CrateMacros>,
     /// The crate key of every indexed Rust file, so a call site's crate is one
     /// lookup rather than a scan of the manifests.
-    rust_crate_of_file: BTreeMap<String, String>,
+    rust_crate_of_file: TrackedMap<String, String>,
     /// For a glob import written in a block of a file's own module, keyed by
     /// `(file, import start byte)`: every name the glob might provide, with the
     /// one declaration it comes from (`None` when that is not one declaration).
     /// Present only when the index can prove the set whole.
-    rust_glob_names: BTreeMap<(String, usize), rust_site_scope::GlobNames>,
+    rust_glob_names: TrackedMap<(String, usize), rust_site_scope::GlobNames>,
     /// Root-down Rust crate-instance and module-parent graph (replaces `rust_path_modules`
     /// and `rust_crate_src_root`).
     rust_module_graph: rust_site_scope::RustModuleGraph,
     /// Rust: `<file>` -> the module files its `use m::*;` globs name, private
     /// ones included. A child module sees what its parent's private globs
     /// brought in, which `rust_module_globs` (the `pub use` surface) does not say.
-    rust_scope_globs: BTreeMap<String, Vec<String>>,
+    rust_scope_globs: TrackedMap<String, Vec<String>>,
     /// Rust: `<file>` -> `(name, file, name)` for each unaliased name its `use`
     /// lines import by name. The same child-module visibility as the globs above.
-    rust_scope_named: BTreeMap<String, Vec<(String, String)>>,
+    rust_scope_named: TrackedMap<String, Vec<(String, String)>>,
     /// `<file>` -> the local binding its `export default` publishes. What an
     /// importer's `import X from` and a barrel's `export { default } from` ask
     /// for by the name `default`; see `default_binding`.
-    default_exports: BTreeMap<String, String>,
-    receiver_types: BTreeMap<String, String>, // (file_path:var_name) -> ClassType
+    default_exports: TrackedMap<String, String>,
+    receiver_types: TrackedMap<String, String>, // (file_path:var_name) -> ClassType
     /// (file_path:enclosing_symbol:var_name) -> ClassType.
     ///
     /// A receiver variable belongs to one method, not to a whole file. Keying
     /// only by file let `func (s *A)` and `func (s *B)` in one file collide
     /// (SC9). Both maps refuse to answer once a key is claimed by two types.
-    scoped_receiver_types: BTreeMap<String, String>,
+    scoped_receiver_types: TrackedMap<String, String>,
     /// Keys claimed by more than one type, in either map. Never resolved:
     /// abstaining is correct, answering with the winner of a race is not.
-    poisoned_receiver_keys: BTreeSet<String>,
-    type_methods: BTreeMap<(LangFamily, String, String), Vec<(String, String)>>,
+    poisoned_receiver_keys: TrackedSet<String>,
+    type_methods: TrackedMap<(LangFamily, String, String), Vec<(String, String)>>,
     /// `(family, type name)` -> the type names it declares as supertypes.
     ///
     /// X42. Built from the `Heritage` / `HeritageInterface` references the
@@ -458,7 +554,7 @@ pub struct Resolver {
     /// namespace imprecision that map does not already carry — and the walk
     /// that reads it refuses to continue through a type name two files declare,
     /// where the chain stops being identifiable.
-    supertypes: BTreeMap<(LangFamily, String), BTreeSet<String>>,
+    supertypes: TrackedMap<(LangFamily, String), BTreeSet<String>>,
     /// `(file, subtype)` -> the bases that file's `class` statement writes, in
     /// source order, for Python only. A dotted base (`pkg.Base`) is one entry
     /// spelled with its dots, because it names a module's member and the last
@@ -469,23 +565,23 @@ pub struct Resolver {
     /// declares it, and its bases by the file's own imports, so this table is
     /// the per-declaration half the `pytypes` walk reads before it falls back
     /// to the flat one.
-    python_bases: BTreeMap<(String, String), Vec<String>>,
+    python_bases: TrackedMap<(String, String), Vec<String>>,
     /// `file` -> local name -> everything the file's Python imports bind that
     /// name to. A name bound to more than one thing is not a name the file
     /// can be read as meaning one module at a class statement.
-    python_import_binds: BTreeMap<String, BTreeMap<String, BTreeSet<PythonImportBind>>>,
+    python_import_binds: TrackedMap<String, BTreeMap<String, BTreeSet<PythonImportBind>>>,
     /// `(file, callable qualified name)` for every Python function or method a
     /// decorator may wrap. See [`pytypes::python_decorated_callables`].
-    python_decorated: BTreeSet<(String, String)>,
+    python_decorated: TrackedSet<(String, String)>,
     /// `(file, class name)` -> what each class of that name is written inside:
     /// `(enclosing identity, whether it is a callable)`. Read from the symbols'
     /// spans, because a class in a function and a class in a same-named class
     /// share one identity.
-    python_class_enclosers: BTreeMap<(String, String), Vec<(String, bool)>>,
+    python_class_enclosers: TrackedMap<(String, String), Vec<(String, bool)>>,
     /// The Python files whose `__all__` is not the literal list the extractor
     /// reads names from, so `from m import *` may take any name they bind. See
     /// [`pytypes::python_all_is_dynamic`].
-    python_dynamic_all: BTreeSet<String>,
+    python_dynamic_all: TrackedSet<String>,
     /// `(file, function or class qualified name)` -> what each import written
     /// in that scope binds its local name to; `None` when it resolved to no
     /// file or the scope imports the name from two places. The flat
@@ -495,22 +591,46 @@ pub struct Resolver {
     /// `(file, name)` that several functions import differently and the module
     /// does not import: the flat table holds one of them, so a read that no
     /// function's own scope answers has no binding.
-    python_ambiguous_scoped_imports: BTreeSet<(String, String)>,
+    python_ambiguous_scoped_imports: TrackedSet<(String, String)>,
+    /// Files for which uncapped `Extraction::py_facts` (schema v113+) was indexed.
+    py_facts_extracted: TrackedSet<String>,
+    /// `(file, scope, name)` for non-import local bindings inside a Python callable.
+    py_local_rebindings: TrackedSet<(String, String, String)>,
+    /// `(file, scope, name)` for locals with >1 binding site in a Python callable.
+    py_multi_bound_locals: TrackedSet<(String, String, String)>,
+    /// `(file, scope, name)` for parameter names declared on each Python callable.
+    py_callable_params: TrackedSet<(String, String, String)>,
+    /// `(file, scope, target)` -> `[(receiver, attribute)]` for `target = receiver.attribute`.
+    py_attr_assigns: TrackedMap<(String, String, String), Vec<(String, String)>>,
+    /// `(file, scope, target)` -> `[(callee, index, arity)]` for `a, b = callee(...)`.
+    #[allow(clippy::type_complexity)]
+    py_tuple_unpacks: TrackedMap<(String, String, String), Vec<(String, usize, usize)>>,
+    /// `(file, function_qname)` -> direct `return`/`yield` shapes.
+    py_return_shapes: TrackedMap<(String, String), Vec<devmap_extract::model::PyReturnFact>>,
+    /// `(file, fixture_name)` -> `[function_qname]` for `@pytest.fixture` definitions.
+    py_fixtures: TrackedMap<(String, String), Vec<String>>,
+    /// `(file, function_qname)` for callables decorated with `@pytest.fixture`.
+    py_fixture_functions: TrackedSet<(String, String)>,
+    /// `(file, target_qname)` -> `(param_names, opaque)` for `@pytest.mark.parametrize`.
+    py_parametrized_params: TrackedMap<(String, String), (BTreeSet<String>, bool)>,
     /// Reverse of [`Self::supertypes`]: `(family, type name)` → indexed subtypes.
     ///
     /// Built from the same heritage rows. X42's virtual-`self` guard walks this
     /// to see whether an indexed subtype overrides a method the enclosing type
     /// (or a base) uniquely declares — if so, a `ReceiverType` edge would claim
     /// a runtime target the subtype can steal.
-    subtypes: BTreeMap<(LangFamily, String), BTreeSet<String>>,
+    subtypes: TrackedMap<(LangFamily, String), BTreeSet<String>>,
+    /// Ruby module inclusion edges (`include M` / `prepend M` from `heritage.rs`):
+    /// `module name` → indexed classes/modules that include or prepend it.
+    ruby_mixin_includers: TrackedMap<String, BTreeSet<String>>,
     /// Per-file local import name → (target file, exported symbol) for import-scoped calls (G6).
-    import_bindings: BTreeMap<String, BTreeMap<String, (String, String)>>,
+    import_bindings: TrackedMap<String, BTreeMap<String, (String, String)>>,
     /// Indexed files each C-family file directly `#include`s / `#import`s.
     /// Unlike named-import languages, `#include "s.hpp"` imports every
     /// declaration in `s.hpp` rather than binding each type name in
     /// `import_bindings`, so `type_method_target` checks this set to
     /// corroborate `Type::static_method()` calls.
-    cstyle_included_files: BTreeMap<String, BTreeSet<String>>,
+    cstyle_included_files: TrackedMap<String, BTreeSet<String>>,
     /// `(importing file, local name)` → the `(file, name)` that **declares** the
     /// value a named import binds, for the subset of `import_bindings` that
     /// name a declared value rather than a module.
@@ -525,7 +645,7 @@ pub struct Resolver {
     /// known which branch chose the target — inferring it afterwards from
     /// `file_symbols` cannot tell `service.py` declaring `service` from the
     /// module `service` itself.
-    value_imports: BTreeMap<(String, String), (String, String)>,
+    value_imports: TrackedMap<(String, String), (String, String)>,
     /// `(file, name)` → the one indexed class a **module-scope** value is an
     /// instance of: `export const svc = new SvcClass()`, Python
     /// `service = Service()`.
@@ -537,16 +657,16 @@ pub struct Resolver {
     /// withdrawn when anything else in the file assigns the name. It is what a
     /// value import is typed by in another file, which is the whole shape of a
     /// singleton service: declared once, called everywhere else.
-    module_value_types: BTreeMap<(String, String), String>,
+    module_value_types: TrackedMap<(String, String), String>,
     /// Qualified names of the JS/TS module-scope values the extractor read as a
     /// literal — `export const LIMIT = 3`, `const SCOPE = 'project'`,
     /// `const TABLE = { a: 1 }`. Nothing a call could run: a `LIMIT()` is not a
     /// call to it. See `index_inert_values`.
-    inert_values: BTreeSet<String>,
+    inert_values: TrackedSet<String>,
     /// The JS/TS files that state an `export * from …`. `export *` forwards every
     /// name but `default` (ES 15.2.3.5); a file in this set is where a default
     /// import that found nothing is told why.
-    star_export_files: BTreeSet<String>,
+    star_export_files: TrackedSet<String>,
     /// `(file, name)` → the names a module-scope value's **own declaration**
     /// carries: the shorthand properties of `export const api = { get, post }`
     /// and the methods written inside `export const log = { info() {…} }`.
@@ -557,19 +677,19 @@ pub struct Resolver {
     /// instance is never a sibling `function helper` — but an object literal
     /// built from those functions is exactly that. Only a name the literal
     /// itself spells is admitted, so the coincidence stays refused.
-    module_value_members: BTreeMap<(String, String), BTreeSet<String>>,
+    module_value_members: TrackedMap<(String, String), BTreeSet<String>>,
     /// `file` → how each of its module-scope JS/TS const objects is built, in
     /// source order. Read only through [`Self::object_member_target`].
-    js_objects: BTreeMap<String, jsobjects::FileObjects>,
+    js_objects: TrackedMap<String, jsobjects::FileObjects>,
     /// `(file, qualified name)` → the return type a callable's declaration
     /// writes, as the extractor recorded it. What types a factory-built value;
     /// read only through [`Self::factory_return_type`].
-    return_types: BTreeMap<(String, String), String>,
+    return_types: TrackedMap<(String, String), String>,
     /// `(file, name)` → the initializer shape of a module-scope value built by
     /// a call that is not a class: `var r = NewRegistry()`, `export const s =
     /// createService()`. Resolved lazily, because the factory may be declared
     /// in a file indexed after this one.
-    module_value_factories: BTreeMap<(String, String), (LangFamily, String)>,
+    module_value_factories: TrackedMap<(String, String), (LangFamily, String)>,
     /// `file:scope:var` and `file:var` → the *declared* type name of a value,
     /// whether or not that type is indexed (SC25).
     ///
@@ -579,7 +699,7 @@ pub struct Resolver {
     /// no use to it. This map answers the opposite question: *what did the
     /// author write*, so a receiver typed by an external package can be
     /// recognised even though nothing about it is indexable.
-    declared_types: BTreeMap<String, String>,
+    declared_types: TrackedMap<String, String>,
     /// Per-file local import name → module specifier, for imports whose module
     /// resolved to **no indexed file** (SC18).
     ///
@@ -588,7 +708,7 @@ pub struct Resolver {
     /// resolution defects — the `strings` and `react` imports prove the corpus
     /// never contained them. Populated alongside `import_bindings` from the same
     /// walk, so a specifier lands in exactly one of the two maps.
-    external_imports: BTreeMap<String, BTreeMap<String, String>>,
+    external_imports: TrackedMap<String, BTreeMap<String, String>>,
     /// Per-file local import name → module specifier, for imports whose
     /// specifier is **relative** and whose target is not indexed.
     ///
@@ -602,7 +722,7 @@ pub struct Resolver {
     ///
     /// Kept as its own map rather than dropped, so the specifier survives as
     /// evidence in the ledger's reason string.
-    unindexed_local_imports: BTreeMap<String, BTreeMap<String, String>>,
+    unindexed_local_imports: TrackedMap<String, BTreeMap<String, String>>,
     /// Per-file set of **module-path roots** this file's imports name, split
     /// into the two halves `external_imports` and `unindexed_local_imports`
     /// already draw: outside the corpus, and repo-relative-but-unindexed.
@@ -616,21 +736,21 @@ pub struct Resolver {
     /// Consulted only for a receiver that is syntactically a path (it contains
     /// `::`), which is what keeps a local variable sharing a crate's name out
     /// of reach — a binding cannot contain `::`.
-    external_module_roots: BTreeMap<String, BTreeSet<String>>,
+    external_module_roots: TrackedMap<String, BTreeSet<String>>,
     /// The repo-relative half of the above. A path rooted here is an index gap,
     /// never `External`.
-    local_module_roots: BTreeMap<String, BTreeSet<String>>,
+    local_module_roots: TrackedMap<String, BTreeSet<String>>,
     /// (file, bare symbol name) → qualified name. Edge endpoints are graph
     /// identities, not bare words: emitting `open` instead of `app.py::open`
     /// makes an edge unjoinable to the node it names.
-    qualified_names: BTreeMap<(String, String), Option<Arc<str>>>,
+    qualified_names: TrackedMap<(String, String), Option<Arc<str>>>,
     /// `(file, qualified name)` identities that more than one callable of one
     /// container declares in that file: Kotlin, Swift, Java, C# and Scala
     /// overloads (`add(Int)` / `add(String)`), whose ids the extractor mints
     /// from the name alone. A call from inside one declaration of such an
     /// identity to the same identity cannot be told from a call to its sibling
     /// overload without the call's arity.
-    shared_identities: BTreeSet<(String, String)>,
+    shared_identities: TrackedSet<(String, String)>,
     /// `(file, qualified name)` → the symbol that declares it, with the file
     /// path standing for "declared at file level".
     ///
@@ -641,7 +761,7 @@ pub struct Resolver {
     /// `NameError` — at DETERMINISTIC, and handed `C.run` a fabricated caller
     /// that shields it from the dead-code pass. Answering "what declares this"
     /// is what makes the scope test possible.
-    symbol_parents: BTreeMap<(String, String), String>,
+    symbol_parents: TrackedMap<(String, String), String>,
     /// `(file, parent scope, bare name)` → what that scope declares by that name.
     ///
     /// The inverse of `symbol_parents`, keyed so the lexical walk asks one
@@ -649,7 +769,7 @@ pub struct Resolver {
     /// scope made a bare read cost O(types sharing the name): 2,000 types each
     /// declaring `id` retired 10.8x the instructions of 2,000 distinct names.
     scope_children: ScopeChildren,
-    go_modules: Vec<GoModule>,
+    go_modules: TrackedVec<GoModule>,
     /// Whether `go_modules` was supplied for the snapshot currently indexed.
     ///
     /// `index_go_modules` and `index_extractions` are two calls that together
@@ -668,13 +788,17 @@ pub struct Resolver {
     go_modules_fresh: bool,
     /// TypeScript / JavaScript project configs, deepest directory first: the
     /// `paths` / `baseUrl` mapping a non-relative specifier resolves through.
-    ts_projects: Vec<TsProject>,
+    ts_projects: TrackedVec<TsProject>,
     /// The `go_modules_fresh` contract, for `ts_projects` and `ts_workspaces`.
     ts_projects_fresh: bool,
     /// Workspace packages by the name an importer spells them, sorted by name.
-    ts_workspaces: Vec<devmap_extract::workspaces::WorkspacePackage>,
+    ts_workspaces: TrackedVec<devmap_extract::workspaces::WorkspacePackage>,
+    /// C# `.csproj` project manifests, deepest directory first.
+    csharp_projects: TrackedVec<devmap_extract::CSharpProjectManifest>,
+    /// The `go_modules_fresh` contract, for `csharp_projects`.
+    csharp_projects_fresh: bool,
     /// file_path → Go package identifier (`pkg` in `package pkg`).
-    go_package_by_file: BTreeMap<String, String>,
+    go_package_by_file: TrackedMap<String, String>,
     /// X45. `(directory, package clause, bare name)` → the **package-level**
     /// declarations of that name, as `(file, qualified name, kind)`.
     ///
@@ -685,22 +809,22 @@ pub struct Resolver {
     /// block. Holds only declarations whose parent is the file — a method is
     /// declared on its type, not in the package block, so a bare name cannot
     /// reach it.
-    go_package_symbols: BTreeMap<(String, String, String), Vec<PackageDecl>>,
+    go_package_symbols: TrackedMap<(String, String, String), Vec<PackageDecl>>,
     /// The unexported-selector rung's index: `(directory, package clause,
     /// method name)` → every concrete method of that **unexported** name the
     /// package declares, as `(file, qualified name)`. See
     /// [`Resolver::unexported_selector_target`].
-    go_package_methods: BTreeMap<(String, String, String), Vec<(String, String)>>,
+    go_package_methods: TrackedMap<(String, String, String), Vec<(String, String)>>,
     /// `(directory, package clause, name)` for every unexported struct field or
     /// interface method the package declares. A name here vetoes the rung: the
     /// selector may be the field or the interface method, not the concrete one.
-    go_package_member_vetoes: BTreeSet<(String, String, String)>,
+    go_package_member_vetoes: TrackedSet<(String, String, String)>,
     /// Directories holding a `.go` file whose extraction cannot vouch for the
     /// package's complete declaration set — not a clean parse, or no
     /// `go_member_names` (a payload cached before they were collected). A
     /// package here gets no unexported-selector answers at all: one unseen file
     /// could declare the second method or the vetoing field.
-    go_package_dirs_unvouched: BTreeSet<String>,
+    go_package_dirs_unvouched: TrackedSet<String>,
     /// Where a declaration may have been lost to the parse
     /// ([`ParseOutcome::may_have_lost_declarations`]): the path of every such
     /// file, and for a `.go` file also `go:<directory>`, since a Go package's
@@ -709,11 +833,11 @@ pub struct Resolver {
     /// only where every declaration that could be in scope was read.
     ///
     /// [`ParseOutcome::may_have_lost_declarations`]: devmap_extract::model::ParseOutcome::may_have_lost_declarations
-    declaration_loss_scopes: BTreeSet<String>,
+    declaration_loss_scopes: TrackedSet<String>,
     /// Go files carrying a build constraint (`//go:build`, `// +build` or a
     /// `_GOOS`/`_GOARCH` suffix), from [`Extraction::go_build_constrained`].
     /// Read by [`Resolver::go_build_variants`].
-    go_constrained_files: BTreeSet<String>,
+    go_constrained_files: TrackedSet<String>,
     /// The Go type model: declarations, signatures and imports by package.
     go_model: GoModel,
     /// file_path → Swift module name derived from the path.
@@ -721,25 +845,32 @@ pub struct Resolver {
     /// A Swift target is one unqualified namespace. Computed from the path
     /// (`Sources/<Name>/`, `app/MarkDevKit/…`) rather than from a build graph
     /// this kernel does not read. See `devmap_extract::languages::swift_module_of`.
-    swift_module_by_file: BTreeMap<String, Vec<String>>,
+    swift_module_by_file: TrackedMap<String, Vec<String>>,
     /// Kotlin/Java `package` header per file: every file of one package shares
     /// an unqualified namespace, test source sets included.
-    jvm_package_by_file: BTreeMap<String, String>,
-    /// Every name any Swift file declares with `typealias`; see
+    jvm_package_by_file: TrackedMap<String, String>,
+    /// Every `typealias` declared in Swift files, keyed by alias name; see
     /// [`Extraction::swift_type_aliases`].
-    swift_type_aliases: BTreeSet<String>,
+    swift_type_aliases: TrackedMap<String, Vec<devmap_extract::model::SwiftTypeAlias>>,
+    /// `(file, symbol qualified name)` -> Kotlin callee type-parameter,
+    /// `Class<T>`, and lambda-parameter facts (`Extraction::kotlin_fn_facts`).
+    kotlin_fn_facts: TrackedMap<(String, String), devmap_extract::model::KotlinFnFact>,
+    /// `(file, scope, local_or_field_name)` -> explicit call type arguments and
+    /// `Class<T>` arguments recorded on the Kotlin call initializing that binding.
+    kotlin_binding_type_args:
+        TrackedMap<(String, String, String), devmap_extract::model::KotlinCallTypeArg>,
     /// `(file, enclosing symbol, bare type name)` to how many `Type`
     /// references with no assigned name a Swift declaration makes of it. A
     /// callable that writes `-> Inner` makes one; a generic clause adds another.
-    swift_unassigned_type_mentions: BTreeMap<(String, String, String), u32>,
+    swift_unassigned_type_mentions: TrackedMap<(String, String, String), u32>,
     /// `(bare owner type, bare type name)` for every unassigned `Type`
     /// reference a Swift type declaration makes outside its members: where a
     /// generic parameter of the type (`Box<Element>`) is declared.
-    swift_type_header_mentions: BTreeSet<(String, String)>,
+    swift_type_header_mentions: TrackedSet<(String, String)>,
     /// `(package, declared name)` to the files of that package declaring it:
     /// what a Kotlin/Java `import a.b.name` is read against, because a
     /// top-level function or an extension is not in a file named for it.
-    jvm_package_symbols: BTreeMap<(String, String), BTreeSet<String>>,
+    jvm_package_symbols: TrackedMap<(String, String), BTreeSet<String>>,
     /// `package.Container.Chain.name` to every JVM declaration of that name;
     /// see [`jvm_tables`].
     jvm_decl_by_fqn: jvm_tables::FxMap<String, jvm_tables::RowList>,
@@ -748,7 +879,7 @@ pub struct Resolver {
     /// Declaration identity to its row.
     jvm_decl_index: std::collections::HashMap<Arc<str>, jvm_tables::FxMap<Arc<str>, usize>>,
     /// Packages with a file that was not cleanly parsed.
-    jvm_unsure_packages: BTreeSet<String>,
+    jvm_unsure_packages: TrackedSet<String>,
     /// Type rows per file, outermost first: the lexical chain a site sits in.
     jvm_file_types: std::collections::HashMap<Arc<str>, Vec<usize>>,
     /// Every package a JVM file declares.
@@ -784,19 +915,22 @@ pub struct Resolver {
     /// `{file}:{type}:{field}` to the call shape that initializes a Kotlin
     /// property (`val clock = Clock.create()`), for a field no type annotation
     /// types: its type is what the factory declares it returns.
-    field_initializers: BTreeMap<String, String>,
+    field_initializers: TrackedMap<String, String>,
     /// Gradle module directories named by `settings.gradle(.kts)` `include`
     /// statements, repo-relative: each holds `src/<set>/{java,kotlin}` roots.
-    gradle_module_dirs: Vec<String>,
+    gradle_module_dirs: TrackedVec<String>,
+    /// Composer manifests (`composer.json`), deepest directory first, carrying
+    /// PSR-4 and PSR-0 namespace-prefix-to-directory mappings.
+    composer_manifests: TrackedVec<devmap_extract::composer::ComposerManifest>,
     /// module name → every indexed file that constitutes it.
-    swift_module_files: BTreeMap<String, BTreeSet<String>>,
+    swift_module_files: TrackedMap<String, BTreeSet<String>>,
     /// `(module, bare name)` → the **file-level** declarations of that name.
     ///
     /// The index behind [`Resolver::same_swift_module_target`]. Keyed on the
     /// module rather than the directory because a Swift module is the target,
     /// not a folder: `app/MarkDevKit/Editor/Foo.swift` and
     /// `app/MarkDevKit/Core/Foo.swift` share one namespace.
-    swift_module_symbols: BTreeMap<(String, String), Vec<PackageDecl>>,
+    swift_module_symbols: TrackedMap<(String, String), Vec<PackageDecl>>,
     /// `(file, scope, name)` for every value a callable binds itself.
     ///
     /// `declared_types` can only answer for a binding that carries a *written
@@ -810,43 +944,43 @@ pub struct Resolver {
     /// A set rather than a map, because the question is membership: this scope
     /// binds this name. Nothing here claims to know the value's *type*, so it
     /// can never feed dispatch, and no confidently-wrong edge can come out of it.
-    scope_locals: BTreeSet<(String, String, String)>,
+    scope_locals: TrackedSet<(String, String, String)>,
     /// Per Rust file, the names of the inline `mod name { … }` blocks it
     /// declares. See `Extraction::rust_inline_modules`.
-    rust_inline_modules: BTreeMap<String, BTreeSet<String>>,
+    rust_inline_modules: TrackedMap<String, BTreeSet<String>>,
     /// Per Rust file, what its modules, declarations and imports let a call
     /// site see. See `rust_site_scope`.
-    rust_site_scope: BTreeMap<String, rust_site_scope::RustFileScope>,
+    rust_site_scope: TrackedMap<String, rust_site_scope::RustFileScope>,
     /// `(file, import start byte, local name)` -> the `(file, declared name)` that
     /// one Rust `use` binds. The file-wide bindings keep one answer per name; a
     /// `use` inside a block binds the same name to something else for that block.
-    rust_import_targets: BTreeMap<(String, usize, String), (String, String)>,
+    rust_import_targets: TrackedMap<(String, usize, String), (String, String)>,
     /// `(file, qualified name)` of the Rust bodies that sit under `#[cfg]`.
-    rust_cfg_bodies: BTreeSet<(String, String)>,
+    rust_cfg_bodies: TrackedSet<(String, String)>,
     /// Rust files whose payload predates the scope facts, and the reason each
     /// abstains (§13 Q1 ruling).
-    rust_interim_files: BTreeMap<String, &'static str>,
+    rust_interim_files: TrackedMap<String, &'static str>,
     /// Rungs switched off for this run by `DEVMAP_DISABLE_RUNG`, read once at
     /// construction. See [`RUNG_DISABLE_ENV`].
     disabled_rungs: BTreeSet<String>,
     /// `(file, owner's last path segment, method)` -> every impl or trait block
     /// that declares it (`R-inherent`).
-    rust_method_impls: BTreeMap<(String, String, String), Vec<rust_site_scope::RustImplRecord>>,
+    rust_method_impls: TrackedMap<(String, String, String), Vec<rust_site_scope::RustImplRecord>>,
     /// Rust files whose payload carries at least one `method_impls` row.
-    rust_impl_row_files: BTreeSet<String>,
+    rust_impl_row_files: TrackedSet<String>,
     /// Local names introduced by renamed Rust imports (`use a::Store as Db;`),
     /// used to guard `type_methods.contains_key` fast paths without missing aliases.
-    rust_aliased_names: BTreeSet<String>,
+    rust_aliased_names: TrackedSet<String>,
     /// `(file, local)` for any variable/parameter name starting with ASCII
     /// uppercase so `Type::assoc_fn` skips triple-`format!` local checks when absent.
-    uppercase_local_names: BTreeSet<(String, String)>,
+    uppercase_local_names: TrackedSet<(String, String)>,
     /// Rust type name → the type it `Deref`s to; `None` when two indexed
     /// `impl Deref` blocks disagree about a type of that name.
-    rust_deref_targets: BTreeMap<String, Option<String>>,
+    rust_deref_targets: TrackedMap<String, Option<String>>,
     /// Method name → every Rust method a blanket impl declares under that name
     /// (`T.describe` for `impl<T: Display> Describe for T`), as `(file,
     /// identity)`. See `Extraction::rust_blanket_impl_params`.
-    rust_blanket_methods: BTreeMap<String, Vec<(String, String)>>,
+    rust_blanket_methods: TrackedMap<String, Vec<(String, String)>>,
     /// Slash-separated components in the deepest path this resolver indexed.
     ///
     /// The module ladders in [`Self::resolve_import_path`] walk a specifier
@@ -863,7 +997,7 @@ pub struct Resolver {
     /// cannot match anything — skipping it removes no answer. Derived from the
     /// corpus rather than picked, so it cannot become a cap on what a real
     /// repository is allowed to contain.
-    max_indexed_path_depth: usize,
+    max_indexed_path_depth: TrackedValue<usize>,
     /// File basename -> the one indexed file with that basename, or `None`
     /// when two or more share it.
     ///
@@ -874,13 +1008,21 @@ pub struct Resolver {
     /// that establishes the file universe, and stores the *answer* rather than
     /// the candidates: `None` is the ambiguous case, so an ambiguous basename
     /// costs one entry rather than a growing list.
-    unique_basename: BTreeMap<String, Option<String>>,
+    unique_basename: TrackedMap<String, Option<String>>,
     /// Corpus-wide C++ namespace and symbol index for M2/M3 `using` and
     /// namespace lookup (`cpp_using.rs`).
     cpp_index: cpp_using::CppIndex,
     /// Corpus-wide C# namespace, type, and member index for `using` / `using static`
     /// / `using Alias = ...` / enclosing-namespace lookup (`csharp_using.rs`).
     csharp_index: csharp_using::CSharpIndex,
+    /// Corpus-wide PHP namespace, type, function, and member index
+    /// (`php_namespace.rs`).
+    php_index: php_namespace::PhpNamespaceIndex,
+    /// Deterministic fingerprints for every populated index bucket, built at
+    /// the end of [`Self::index_extractions`] and updated on post-index hooks.
+    bucket_fingerprints: deps::BucketMap,
+    /// Whether `bucket_fingerprints` has been built for the current snapshot.
+    fingerprints_built: bool,
 }
 
 impl Default for Resolver {
@@ -969,94 +1111,110 @@ impl Resolver {
 
     pub fn new() -> Self {
         Self {
-            symbol_index: BTreeMap::new(),
-            file_symbols: BTreeMap::new(),
-            selector_symbols: BTreeMap::new(),
-            entry_names: BTreeMap::new(),
-            files_by_dir: BTreeMap::new(),
-            py_files_by_name: BTreeMap::new(),
-            path_module_bindings: BTreeMap::new(),
-            py_search_dirs: BTreeMap::new(),
-            rust_crate_roots: BTreeMap::new(),
-            rust_manifest_crates: Vec::new(),
-            rust_declared_roots: BTreeMap::new(),
-            rust_declared_libs: BTreeMap::new(),
-            python_manifest_roots: Vec::new(),
-            py_package_parents: BTreeMap::new(),
-            swift_targets: Vec::new(),
-            rust_signatures: BTreeMap::new(),
-            unexported_symbols: BTreeSet::new(),
-            reexport_chains: BTreeMap::new(),
-            reexport_glob_cutoff: None,
-            rust_restricted_reexports: BTreeMap::new(),
-            rust_restricted_module_globs: BTreeMap::new(),
-            rust_glob_collisions: BTreeSet::new(),
-            rust_restricted_claims: BTreeSet::new(),
-            rust_demoted_chains: BTreeMap::new(),
-            rust_module_globs: BTreeMap::new(),
-            rust_opaque_publishers: BTreeSet::new(),
-            rust_crate_macros: BTreeMap::new(),
-            rust_crate_of_file: BTreeMap::new(),
-            rust_glob_names: BTreeMap::new(),
+            symbol_index: TrackedMap::new(TableId::SymbolIndex),
+            file_symbols: TrackedMap::new(TableId::FileSymbols),
+            selector_symbols: TrackedMap::new(TableId::SelectorSymbols),
+            entry_names: TrackedMap::new(TableId::EntryNames),
+            files_by_dir: TrackedMap::new(TableId::FilesByDir),
+            py_files_by_name: TrackedMap::new(TableId::PyFilesByName),
+            path_module_bindings: TrackedMap::new(TableId::PathModuleBindings),
+            py_search_dirs: TrackedMap::new(TableId::PySearchDirs),
+            rust_crate_roots: TrackedMap::new(TableId::RustCrateRoots),
+            rust_crate_dep_roots: TrackedMap::new(TableId::RustCrateDepRoots),
+            rust_manifest_crates: TrackedVec::new(TableId::RustManifestCrates),
+            rust_declared_roots: TrackedMap::new(TableId::RustDeclaredRoots),
+            rust_declared_libs: TrackedMap::new(TableId::RustDeclaredLibs),
+            python_manifest_roots: TrackedVec::new(TableId::PythonManifestRoots),
+            py_package_parents: TrackedMap::new(TableId::PyPackageParents),
+            swift_targets: TrackedVec::new(TableId::SwiftTargets),
+            rust_signatures: TrackedMap::new(TableId::RustSignatures),
+            unexported_symbols: TrackedSet::new(TableId::UnexportedSymbols),
+            reexport_chains: TrackedMap::new(TableId::ReexportChains),
+            reexport_glob_cutoff: TrackedValue::new(TableId::ReexportGlobCutoff, None),
+            rust_restricted_reexports: TrackedMap::new(TableId::RustRestrictedReexports),
+            rust_restricted_module_globs: TrackedMap::new(TableId::RustRestrictedModuleGlobs),
+            rust_glob_collisions: TrackedSet::new(TableId::RustGlobCollisions),
+            rust_restricted_claims: TrackedSet::new(TableId::RustRestrictedClaims),
+            rust_demoted_chains: TrackedMap::new(TableId::RustDemotedChains),
+            rust_module_globs: TrackedMap::new(TableId::RustModuleGlobs),
+            rust_opaque_publishers: TrackedSet::new(TableId::RustOpaquePublishers),
+            rust_crate_macros: TrackedMap::new(TableId::RustCrateMacros),
+            rust_crate_of_file: TrackedMap::new(TableId::RustCrateOfFile),
+            rust_glob_names: TrackedMap::new(TableId::RustGlobNames),
             rust_module_graph: rust_site_scope::RustModuleGraph::default(),
-            rust_scope_globs: BTreeMap::new(),
-            rust_scope_named: BTreeMap::new(),
-            default_exports: BTreeMap::new(),
-            receiver_types: BTreeMap::new(),
-            scoped_receiver_types: BTreeMap::new(),
-            poisoned_receiver_keys: BTreeSet::new(),
-            type_methods: BTreeMap::new(),
-            supertypes: BTreeMap::new(),
-            python_bases: BTreeMap::new(),
-            python_import_binds: BTreeMap::new(),
-            python_decorated: BTreeSet::new(),
-            python_class_enclosers: BTreeMap::new(),
-            python_dynamic_all: BTreeSet::new(),
-            python_scoped_import_bindings: BTreeMap::new(),
-            python_ambiguous_scoped_imports: BTreeSet::new(),
-            subtypes: BTreeMap::new(),
-            import_bindings: BTreeMap::new(),
-            cstyle_included_files: BTreeMap::new(),
-            value_imports: BTreeMap::new(),
-            module_value_types: BTreeMap::new(),
-            inert_values: BTreeSet::new(),
-            star_export_files: BTreeSet::new(),
-            module_value_members: BTreeMap::new(),
-            js_objects: BTreeMap::new(),
-            return_types: BTreeMap::new(),
-            module_value_factories: BTreeMap::new(),
-            declared_types: BTreeMap::new(),
-            external_imports: BTreeMap::new(),
-            unindexed_local_imports: BTreeMap::new(),
-            external_module_roots: BTreeMap::new(),
-            local_module_roots: BTreeMap::new(),
-            qualified_names: BTreeMap::new(),
-            shared_identities: BTreeSet::new(),
-            symbol_parents: BTreeMap::new(),
-            scope_children: BTreeMap::new(),
-            go_modules: Vec::new(),
+            rust_scope_globs: TrackedMap::new(TableId::RustScopeGlobs),
+            rust_scope_named: TrackedMap::new(TableId::RustScopeNamed),
+            default_exports: TrackedMap::new(TableId::DefaultExports),
+            receiver_types: TrackedMap::new(TableId::ReceiverTypes),
+            scoped_receiver_types: TrackedMap::new(TableId::ScopedReceiverTypes),
+            poisoned_receiver_keys: TrackedSet::new(TableId::PoisonedReceiverKeys),
+            type_methods: TrackedMap::new(TableId::TypeMethods),
+            supertypes: TrackedMap::new(TableId::Supertypes),
+            python_bases: TrackedMap::new(TableId::PythonBases),
+            python_import_binds: TrackedMap::new(TableId::PythonImportBinds),
+            python_decorated: TrackedSet::new(TableId::PythonDecorated),
+            python_class_enclosers: TrackedMap::new(TableId::PythonClassEnclosers),
+            python_dynamic_all: TrackedSet::new(TableId::PythonDynamicAll),
+            python_scoped_import_bindings: TrackedMap::new(TableId::PythonScopedImportBindings),
+            python_ambiguous_scoped_imports: TrackedSet::new(TableId::PythonAmbiguousScopedImports),
+            py_facts_extracted: TrackedSet::new(TableId::PyFactsExtracted),
+            py_local_rebindings: TrackedSet::new(TableId::PyLocalRebindings),
+            py_multi_bound_locals: TrackedSet::new(TableId::PyMultiBoundLocals),
+            py_callable_params: TrackedSet::new(TableId::PyCallableParams),
+            py_attr_assigns: TrackedMap::new(TableId::PyAttrAssigns),
+            py_tuple_unpacks: TrackedMap::new(TableId::PyTupleUnpacks),
+            py_return_shapes: TrackedMap::new(TableId::PyReturnShapes),
+            py_fixtures: TrackedMap::new(TableId::PyFixtures),
+            py_fixture_functions: TrackedSet::new(TableId::PyFixtureFunctions),
+            py_parametrized_params: TrackedMap::new(TableId::PyParametrizedParams),
+            subtypes: TrackedMap::new(TableId::Subtypes),
+            ruby_mixin_includers: TrackedMap::new(TableId::RubyMixinIncluders),
+            import_bindings: TrackedMap::new(TableId::ImportBindings),
+            cstyle_included_files: TrackedMap::new(TableId::CstyleIncludedFiles),
+            value_imports: TrackedMap::new(TableId::ValueImports),
+            module_value_types: TrackedMap::new(TableId::ModuleValueTypes),
+            inert_values: TrackedSet::new(TableId::InertValues),
+            star_export_files: TrackedSet::new(TableId::StarExportFiles),
+            module_value_members: TrackedMap::new(TableId::ModuleValueMembers),
+            js_objects: TrackedMap::new(TableId::JsObjects),
+            return_types: TrackedMap::new(TableId::ReturnTypes),
+            module_value_factories: TrackedMap::new(TableId::ModuleValueFactories),
+            declared_types: TrackedMap::new(TableId::DeclaredTypes),
+            external_imports: TrackedMap::new(TableId::ExternalImports),
+            unindexed_local_imports: TrackedMap::new(TableId::UnindexedLocalImports),
+            external_module_roots: TrackedMap::new(TableId::ExternalModuleRoots),
+            local_module_roots: TrackedMap::new(TableId::LocalModuleRoots),
+            qualified_names: TrackedMap::new(TableId::QualifiedNames),
+            shared_identities: TrackedSet::new(TableId::SharedIdentities),
+            symbol_parents: TrackedMap::new(TableId::SymbolParents),
+            scope_children: TrackedMap::new(TableId::ScopeChildren),
+            go_modules: TrackedVec::new(TableId::GoModules),
             go_modules_fresh: false,
-            ts_projects: Vec::new(),
+            ts_projects: TrackedVec::new(TableId::TsProjects),
             ts_projects_fresh: false,
-            ts_workspaces: Vec::new(),
-            go_package_by_file: BTreeMap::new(),
-            go_package_symbols: BTreeMap::new(),
-            go_package_methods: BTreeMap::new(),
-            go_package_member_vetoes: BTreeSet::new(),
-            go_package_dirs_unvouched: BTreeSet::new(),
-            declaration_loss_scopes: BTreeSet::new(),
-            go_constrained_files: BTreeSet::new(),
+            ts_workspaces: TrackedVec::new(TableId::TsWorkspaces),
+            csharp_projects: TrackedVec::new(TableId::CSharpProjects),
+            csharp_projects_fresh: false,
+            go_package_by_file: TrackedMap::new(TableId::GoPackageByFile),
+            go_package_symbols: TrackedMap::new(TableId::GoPackageSymbols),
+            go_package_methods: TrackedMap::new(TableId::GoPackageMethods),
+            go_package_member_vetoes: TrackedSet::new(TableId::GoPackageMemberVetoes),
+            go_package_dirs_unvouched: TrackedSet::new(TableId::GoPackageDirsUnvouched),
+            declaration_loss_scopes: TrackedSet::new(TableId::DeclarationLossScopes),
+            go_constrained_files: TrackedSet::new(TableId::GoConstrainedFiles),
             go_model: GoModel::default(),
-            swift_module_by_file: BTreeMap::new(),
-            jvm_package_by_file: BTreeMap::new(),
-            swift_type_aliases: BTreeSet::new(),
-            swift_unassigned_type_mentions: BTreeMap::new(),
-            swift_type_header_mentions: BTreeSet::new(),
-            jvm_package_symbols: BTreeMap::new(),
+            swift_module_by_file: TrackedMap::new(TableId::SwiftModuleByFile),
+            jvm_package_by_file: TrackedMap::new(TableId::JvmPackageByFile),
+            swift_type_aliases: TrackedMap::new(TableId::SwiftTypeAliases),
+            kotlin_fn_facts: TrackedMap::new(TableId::KotlinFnFacts),
+            kotlin_binding_type_args: TrackedMap::new(TableId::KotlinBindingTypeArgs),
+            swift_unassigned_type_mentions: TrackedMap::new(TableId::SwiftUnassignedTypeMentions),
+            swift_type_header_mentions: TrackedSet::new(TableId::SwiftTypeHeaderMentions),
+            jvm_package_symbols: TrackedMap::new(TableId::JvmPackageSymbols),
             jvm_decl_by_fqn: Default::default(),
             jvm_decl_rows: Vec::new(),
             jvm_decl_index: std::collections::HashMap::new(),
-            jvm_unsure_packages: BTreeSet::new(),
+            jvm_unsure_packages: TrackedSet::new(TableId::JvmUnsurePackages),
             jvm_file_types: std::collections::HashMap::new(),
             jvm_known_packages: std::collections::HashSet::new(),
             jvm_local_decls: std::collections::HashMap::new(),
@@ -1071,28 +1229,285 @@ impl Resolver {
             jvm_static_receiver_sites: std::collections::HashMap::new(),
             name_memo: std::sync::Mutex::new(std::collections::HashMap::new()),
             jvm_members: Default::default(),
-            field_initializers: BTreeMap::new(),
-            gradle_module_dirs: Vec::new(),
-            swift_module_files: BTreeMap::new(),
-            swift_module_symbols: BTreeMap::new(),
-            scope_locals: BTreeSet::new(),
-            rust_inline_modules: BTreeMap::new(),
-            rust_site_scope: BTreeMap::new(),
-            rust_import_targets: BTreeMap::new(),
-            rust_cfg_bodies: BTreeSet::new(),
-            rust_interim_files: BTreeMap::new(),
+            field_initializers: TrackedMap::new(TableId::FieldInitializers),
+            gradle_module_dirs: TrackedVec::new(TableId::GradleModuleDirs),
+            composer_manifests: TrackedVec::new(TableId::ComposerManifests),
+            swift_module_files: TrackedMap::new(TableId::SwiftModuleFiles),
+            swift_module_symbols: TrackedMap::new(TableId::SwiftModuleSymbols),
+            scope_locals: TrackedSet::new(TableId::ScopeLocals),
+            rust_inline_modules: TrackedMap::new(TableId::RustInlineModules),
+            rust_site_scope: TrackedMap::new(TableId::RustSiteScope),
+            rust_import_targets: TrackedMap::new(TableId::RustImportTargets),
+            rust_cfg_bodies: TrackedSet::new(TableId::RustCfgBodies),
+            rust_interim_files: TrackedMap::new(TableId::RustInterimFiles),
             disabled_rungs: Self::rungs_disabled_by_env(),
-            rust_method_impls: BTreeMap::new(),
-            rust_impl_row_files: BTreeSet::new(),
-            rust_aliased_names: BTreeSet::new(),
-            uppercase_local_names: BTreeSet::new(),
-            rust_deref_targets: BTreeMap::new(),
-            rust_blanket_methods: BTreeMap::new(),
-            max_indexed_path_depth: 0,
-            unique_basename: BTreeMap::new(),
+            rust_method_impls: TrackedMap::new(TableId::RustMethodImpls),
+            rust_impl_row_files: TrackedSet::new(TableId::RustImplRowFiles),
+            rust_aliased_names: TrackedSet::new(TableId::RustAliasedNames),
+            uppercase_local_names: TrackedSet::new(TableId::UppercaseLocalNames),
+            rust_deref_targets: TrackedMap::new(TableId::RustDerefTargets),
+            rust_blanket_methods: TrackedMap::new(TableId::RustBlanketMethods),
+            max_indexed_path_depth: TrackedValue::new(TableId::MaxIndexedPathDepth, 0),
+            unique_basename: TrackedMap::new(TableId::UniqueBasename),
             cpp_index: cpp_using::CppIndex::default(),
             csharp_index: csharp_using::CSharpIndex::default(),
+            php_index: php_namespace::PhpNamespaceIndex::default(),
+            bucket_fingerprints: deps::BucketMap::default(),
+            fingerprints_built: false,
         }
+    }
+
+    /// Returns `true` iff every recorded `(bucket_id, fingerprint)` pair in
+    /// `deps` matches this resolver's current index snapshot.
+    pub fn dependencies_match(&self, deps: &[(u64, u64)]) -> bool {
+        deps.iter()
+            .all(|&(bucket_id, expected)| self.bucket_fingerprint(bucket_id) == expected)
+    }
+
+    #[inline]
+    pub(super) fn bucket_fingerprint(&self, bucket_id: u64) -> u64 {
+        self.bucket_fingerprints
+            .get(&bucket_id)
+            .copied()
+            .unwrap_or(deps::ABSENT_FINGERPRINT)
+    }
+
+    /// Computes deterministic per-bucket and whole-table fingerprints for every
+    /// index table in this resolver.
+    pub(super) fn refresh_bucket_fingerprints(&mut self) {
+        let mut out = deps::BucketMap::default();
+        self.symbol_index.write_fingerprints(&mut out);
+        self.file_symbols.write_fingerprints(&mut out);
+        self.selector_symbols.write_fingerprints(&mut out);
+        self.entry_names.write_fingerprints(&mut out);
+        self.files_by_dir.write_fingerprints(&mut out);
+        self.py_files_by_name.write_fingerprints(&mut out);
+        self.path_module_bindings.write_fingerprints(&mut out);
+        self.py_search_dirs.write_fingerprints(&mut out);
+        self.rust_crate_roots.write_fingerprints(&mut out);
+        self.rust_crate_dep_roots.write_fingerprints(&mut out);
+        self.rust_manifest_crates.write_debug_fingerprint(&mut out);
+        self.rust_declared_roots.write_fingerprints(&mut out);
+        self.rust_declared_libs.write_fingerprints(&mut out);
+        self.python_manifest_roots.write_debug_fingerprint(&mut out);
+        self.py_package_parents.write_fingerprints(&mut out);
+        self.swift_targets.write_debug_fingerprint(&mut out);
+        self.rust_signatures.write_fingerprints(&mut out);
+        self.unexported_symbols.write_fingerprints(&mut out);
+        self.reexport_chains.write_fingerprints(&mut out);
+        self.reexport_glob_cutoff.write_debug_fingerprint(&mut out);
+        self.rust_restricted_reexports.write_fingerprints(&mut out);
+        self.rust_restricted_module_globs
+            .write_fingerprints(&mut out);
+        self.rust_glob_collisions.write_fingerprints(&mut out);
+        self.rust_restricted_claims.write_fingerprints(&mut out);
+        self.rust_demoted_chains.write_fingerprints(&mut out);
+        self.rust_module_globs.write_fingerprints(&mut out);
+        self.rust_opaque_publishers.write_fingerprints(&mut out);
+        self.rust_crate_macros.write_fingerprints(&mut out);
+        self.rust_crate_of_file.write_fingerprints(&mut out);
+        self.rust_glob_names.write_fingerprints(&mut out);
+        self.rust_module_graph.write_fingerprints(&mut out);
+        self.rust_scope_globs.write_fingerprints(&mut out);
+        self.rust_scope_named.write_fingerprints(&mut out);
+        self.default_exports.write_fingerprints(&mut out);
+        self.receiver_types.write_fingerprints(&mut out);
+        self.scoped_receiver_types.write_fingerprints(&mut out);
+        self.poisoned_receiver_keys.write_fingerprints(&mut out);
+        self.type_methods.write_fingerprints(&mut out);
+        self.supertypes.write_fingerprints(&mut out);
+        self.python_bases.write_fingerprints(&mut out);
+        self.python_import_binds.write_fingerprints(&mut out);
+        self.python_decorated.write_fingerprints(&mut out);
+        self.python_class_enclosers.write_fingerprints(&mut out);
+        self.python_dynamic_all.write_fingerprints(&mut out);
+        self.python_scoped_import_bindings
+            .write_fingerprints(&mut out);
+        self.python_ambiguous_scoped_imports
+            .write_fingerprints(&mut out);
+        self.py_facts_extracted.write_fingerprints(&mut out);
+        self.py_local_rebindings.write_fingerprints(&mut out);
+        self.py_multi_bound_locals.write_fingerprints(&mut out);
+        self.py_callable_params.write_fingerprints(&mut out);
+        self.py_attr_assigns.write_fingerprints(&mut out);
+        self.py_tuple_unpacks.write_fingerprints(&mut out);
+        self.py_return_shapes.write_fingerprints(&mut out);
+        self.py_fixtures.write_fingerprints(&mut out);
+        self.py_fixture_functions.write_fingerprints(&mut out);
+        self.py_parametrized_params.write_fingerprints(&mut out);
+        self.subtypes.write_fingerprints(&mut out);
+        self.ruby_mixin_includers.write_fingerprints(&mut out);
+        self.import_bindings.write_fingerprints(&mut out);
+        self.cstyle_included_files.write_fingerprints(&mut out);
+        self.value_imports.write_fingerprints(&mut out);
+        self.module_value_types.write_fingerprints(&mut out);
+        self.inert_values.write_fingerprints(&mut out);
+        self.star_export_files.write_fingerprints(&mut out);
+        self.module_value_members.write_fingerprints(&mut out);
+        self.js_objects.write_fingerprints(&mut out);
+        self.return_types.write_fingerprints(&mut out);
+        self.module_value_factories.write_fingerprints(&mut out);
+        self.declared_types.write_fingerprints(&mut out);
+        self.external_imports.write_fingerprints(&mut out);
+        self.unindexed_local_imports.write_fingerprints(&mut out);
+        self.external_module_roots.write_fingerprints(&mut out);
+        self.local_module_roots.write_fingerprints(&mut out);
+        self.qualified_names.write_fingerprints(&mut out);
+        self.shared_identities.write_fingerprints(&mut out);
+        self.symbol_parents.write_fingerprints(&mut out);
+        self.scope_children.write_fingerprints(&mut out);
+        self.go_modules.write_debug_fingerprint(&mut out);
+        self.ts_projects.write_debug_fingerprint(&mut out);
+        self.ts_workspaces.write_debug_fingerprint(&mut out);
+        self.csharp_projects.write_debug_fingerprint(&mut out);
+        self.go_package_by_file.write_fingerprints(&mut out);
+        self.go_package_symbols.write_fingerprints(&mut out);
+        self.go_package_methods.write_fingerprints(&mut out);
+        self.go_package_member_vetoes.write_fingerprints(&mut out);
+        self.go_package_dirs_unvouched.write_fingerprints(&mut out);
+        self.declaration_loss_scopes.write_fingerprints(&mut out);
+        self.go_constrained_files.write_fingerprints(&mut out);
+        self.go_model.write_fingerprints(&mut out);
+        self.swift_module_by_file.write_fingerprints(&mut out);
+        self.jvm_package_by_file.write_fingerprints(&mut out);
+        self.swift_type_aliases.write_fingerprints(&mut out);
+        self.kotlin_fn_facts.write_fingerprints(&mut out);
+        self.kotlin_binding_type_args.write_fingerprints(&mut out);
+        self.swift_unassigned_type_mentions
+            .write_fingerprints(&mut out);
+        self.swift_type_header_mentions.write_fingerprints(&mut out);
+        self.jvm_package_symbols.write_fingerprints(&mut out);
+        self.jvm_unsure_packages.write_fingerprints(&mut out);
+        self.write_jvm_tables_fingerprint(&mut out);
+        self.field_initializers.write_fingerprints(&mut out);
+        self.gradle_module_dirs.write_debug_fingerprint(&mut out);
+        self.composer_manifests.write_debug_fingerprint(&mut out);
+        self.swift_module_files.write_fingerprints(&mut out);
+        self.swift_module_symbols.write_fingerprints(&mut out);
+        self.scope_locals.write_fingerprints(&mut out);
+        self.rust_inline_modules.write_fingerprints(&mut out);
+        self.rust_site_scope.write_fingerprints(&mut out);
+        self.rust_import_targets.write_fingerprints(&mut out);
+        self.rust_cfg_bodies.write_fingerprints(&mut out);
+        self.rust_interim_files.write_fingerprints(&mut out);
+        self.rust_method_impls.write_fingerprints(&mut out);
+        self.rust_impl_row_files.write_fingerprints(&mut out);
+        self.rust_aliased_names.write_fingerprints(&mut out);
+        self.uppercase_local_names.write_fingerprints(&mut out);
+        self.rust_deref_targets.write_fingerprints(&mut out);
+        self.rust_blanket_methods.write_fingerprints(&mut out);
+        self.max_indexed_path_depth
+            .write_debug_fingerprint(&mut out);
+        self.unique_basename.write_fingerprints(&mut out);
+        self.cpp_index.write_fingerprints(&mut out);
+        self.csharp_index.write_fingerprints(&mut out);
+        self.php_index.write_fingerprints(&mut out);
+        self.bucket_fingerprints = out;
+        self.fingerprints_built = true;
+    }
+
+    fn write_jvm_tables_fingerprint(&self, out: &mut deps::BucketMap) {
+        use std::hash::Hash as _;
+        let mut h = deps::DetHasher::new();
+        self.jvm_decl_rows.len().hash(&mut h);
+        for row in &self.jvm_decl_rows {
+            deps::fingerprint_debug(row, &mut h);
+        }
+        let mut known_pkgs: Vec<&String> = self.jvm_known_packages.iter().collect();
+        known_pkgs.sort();
+        known_pkgs.len().hash(&mut h);
+        for pkg in known_pkgs {
+            pkg.fingerprint(&mut h);
+        }
+        let mut heritage_keys: Vec<usize> = self.jvm_heritage.keys().copied().collect();
+        heritage_keys.sort_unstable();
+        heritage_keys.len().hash(&mut h);
+        for k in heritage_keys {
+            k.hash(&mut h);
+            if let Some(v) = self.jvm_heritage.get(&k) {
+                v.fingerprint(&mut h);
+            }
+        }
+        let mut import_files: Vec<&Arc<str>> = self.jvm_imports.keys().collect();
+        import_files.sort();
+        import_files.len().hash(&mut h);
+        for f in import_files {
+            f.fingerprint(&mut h);
+            if let Some(v) = self.jvm_imports.get(f) {
+                deps::fingerprint_debug(v, &mut h);
+            }
+        }
+        let mut local_files: Vec<&Arc<str>> = self.jvm_local_decls.keys().collect();
+        local_files.sort();
+        local_files.len().hash(&mut h);
+        for f in local_files {
+            f.fingerprint(&mut h);
+            if let Some(v) = self.jvm_local_decls.get(f) {
+                deps::fingerprint_debug(v, &mut h);
+            }
+        }
+        let mut qual_files: Vec<&Arc<str>> = self.jvm_qualified_types.keys().collect();
+        qual_files.sort();
+        qual_files.len().hash(&mut h);
+        for f in qual_files {
+            f.fingerprint(&mut h);
+            if let Some(v) = self.jvm_qualified_types.get(f) {
+                deps::fingerprint_debug(v, &mut h);
+            }
+        }
+        let mut tp_files: Vec<&Arc<str>> = self.jvm_type_params.keys().collect();
+        tp_files.sort();
+        tp_files.len().hash(&mut h);
+        for f in tp_files {
+            f.fingerprint(&mut h);
+            if let Some(v) = self.jvm_type_params.get(f) {
+                deps::fingerprint_debug(v, &mut h);
+            }
+        }
+        let mut ctor_files: Vec<&Arc<str>> = self.jvm_ctor_type_spans.keys().collect();
+        ctor_files.sort();
+        ctor_files.len().hash(&mut h);
+        for f in ctor_files {
+            f.fingerprint(&mut h);
+            if let Some(v) = self.jvm_ctor_type_spans.get(f) {
+                deps::fingerprint_debug(v, &mut h);
+            }
+        }
+        let mut pre_q: Vec<&Arc<str>> = self.jvm_pre_qualifier_files.iter().collect();
+        pre_q.sort();
+        pre_q.len().hash(&mut h);
+        for f in pre_q {
+            f.fingerprint(&mut h);
+        }
+        let mut pre_adj: Vec<&Arc<str>> = self.jvm_pre_qualifier_adjacent.keys().collect();
+        pre_adj.sort();
+        pre_adj.len().hash(&mut h);
+        for f in pre_adj {
+            f.fingerprint(&mut h);
+            if let Some(v) = self.jvm_pre_qualifier_adjacent.get(f) {
+                v.fingerprint(&mut h);
+            }
+        }
+        let mut java_facts: Vec<&Arc<str>> = self.jvm_files_with_java_facts.iter().collect();
+        java_facts.sort();
+        java_facts.len().hash(&mut h);
+        for f in java_facts {
+            f.fingerprint(&mut h);
+        }
+        let mut static_recv: Vec<&Arc<str>> = self.jvm_static_receiver_sites.keys().collect();
+        static_recv.sort();
+        static_recv.len().hash(&mut h);
+        for f in static_recv {
+            f.fingerprint(&mut h);
+            if let Some(v) = self.jvm_static_receiver_sites.get(f) {
+                v.fingerprint(&mut h);
+            }
+        }
+        deps::put_fingerprint(
+            out,
+            deps::whole_bucket_id(TableId::JvmTables),
+            h.finish_non_zero(),
+        );
     }
 }
 
@@ -1143,8 +1558,10 @@ mod candidates;
 
 mod cpp_using;
 mod csharp_using;
+mod php_namespace;
 
 mod rust_modules;
+mod rust_type_route;
 
 mod rust_site_scope;
 use rust_site_scope::{RustOrigin, Site};

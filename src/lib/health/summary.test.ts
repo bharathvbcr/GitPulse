@@ -90,6 +90,7 @@ function codeScanning(
 
 const graph: CodeintelStatus = {
   available: true,
+  source_freshness: { fresh: true, generation_id: 1, verified_age_ms: 0 },
   db_path: "/fixture/devmap.sqlite",
   total_files: 10,
   total_symbols: 20,

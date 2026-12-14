@@ -908,7 +908,15 @@ pub struct UnresolvedReference {
     pub callee_name: String,
     /// Which edge family this row is about. See `UnresolvedKind`.
     pub kind: UnresolvedKind,
-    pub resolution: Resolution,
+    /// Shared via `Arc`, like [`ResolvedEdge::resolution`].
+    ///
+    /// `Resolution` carries large candidate-list variants; storing it behind an
+    /// `Arc` shrinks every `UnresolvedReference` row in memory and lets
+    /// `AmbiguousGlobal` / `CappedGlobal` / `Dispatch` ledger rows share the
+    /// `Arc<Resolution>` already built by the call ladder without deep-cloning.
+    /// Serde's `rc` feature serializes `Arc<T>` transparently as `T`, so the
+    /// on-disk JSON format is byte-identical.
+    pub resolution: Arc<Resolution>,
     /// Why this call has no edge. See `UnresolvedClass`.
     pub class: UnresolvedClass,
     /// The expression the call was made on, or `None` for a bare call.
@@ -1256,7 +1264,7 @@ impl ResolutionResult {
                 total,
                 limit,
                 ..
-            } = &row.resolution
+            } = row.resolution.as_ref()
             else {
                 continue;
             };

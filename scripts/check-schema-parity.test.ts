@@ -7,13 +7,16 @@ import { afterAll, describe, expect, it } from "vitest";
 import { wallClockBudget } from "../src/lib/testing/wallClock";
 import { readCliSchema } from "./check-vendor-schema.mjs";
 import {
+  LEASE_CONTRACT,
   SCHEMAS,
   SERVE_CONTRACT,
+  UPSTREAM_LEASE_CONTRACT,
   contractRow,
   devmapReading,
   gitpulseToolNames,
   jarvisPin,
   judge,
+  leaseContractRow,
   manviPin,
   parseArgs,
   pinReading,
@@ -606,4 +609,28 @@ process.stdin.on("data", (c) => {
       expect(row.detail).toContain("devmap-extract 91, DevCouncil writes 94");
     },
   );
+
+  it("verifies contracts/lease.schema.md parity against DevCouncil", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "waylode-lease-contract-"));
+    tempDirs.push(dir);
+    const localCopy = path.join(dir, "waylode", LEASE_CONTRACT);
+    const upstreamRoot = path.join(dir, "devcouncil");
+    const upstreamFile = path.join(upstreamRoot, UPSTREAM_LEASE_CONTRACT);
+    mkdirSync(path.dirname(localCopy), { recursive: true });
+    mkdirSync(path.dirname(upstreamFile), { recursive: true });
+
+    expect(leaseContractRow(localCopy, null).verdict).toBe("absent");
+    expect(leaseContractRow(localCopy, upstreamRoot).verdict).toBe("unverifiable");
+
+    writeFileSync(upstreamFile, "# Lease schema v2\n");
+    expect(leaseContractRow(localCopy, upstreamRoot).verdict).toBe("unverifiable");
+
+    writeFileSync(localCopy, "# Lease schema v1\n");
+    const stale = leaseContractRow(localCopy, upstreamRoot);
+    expect(stale.verdict).toBe("stale");
+    expect(stale.detail).toContain("vendor-crates.mjs --contracts");
+
+    writeFileSync(localCopy, "# Lease schema v2\n");
+    expect(leaseContractRow(localCopy, upstreamRoot).verdict).toBe("match");
+  });
 });

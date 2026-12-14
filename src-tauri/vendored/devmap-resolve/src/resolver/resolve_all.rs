@@ -44,7 +44,44 @@ use super::*;
 /// held through `Arc`/`Rc`/`Box` no longer binds the operand's method for a
 /// call the wrapper answers itself (`Arc::clone`), and a local bound by a
 /// clone has the type of what it cloned.
-pub const RESOLUTION_REUSE_EPOCH: &str = "9";
+/// 10: function-scoped Python imports resolve member calls and attribute reads
+/// when unshadowed, while `python_scope_lookup` checks local bindings and
+/// nested declarations before `python_scoped_import_bindings` so any local
+/// rebinding in the same scope still abstains.
+/// 11: gate Rust `receiver_type_method` lookup by crate visibility
+/// (`rust_member_hit_is_visible_from`) and external type scope (`@mod`
+/// qualifiers, qualified bindings, and `external_imports`) before the sole-hit
+/// return, with `one_cfg_identity` handling for same-file `#[cfg]` copies.
+/// (Its branch also stamped 10 over different rules, so the merge takes 11.)
+/// 12: virtual dispatch fan-out (`overriding_methods` -> `dispatch_through_interface`)
+/// and cross-file field typing (`field_type_through`) extended to Java, C#,
+/// C++ (`CStyle`), PHP, and Ruby. (Its branch stamped 10; the merge takes 12.)
+/// 13: project-scoped C# compilation model: `.csproj` `<Using>` / `<ImplicitUsings>`
+/// parsing and project-partitioned `global using` resolution (replacing the
+/// repo-wide fail-closed flag), plus C# `Task<T>` / `ValueTask<T>` awaitable
+/// return-type unwrapping and typed-local factory receiver resolution.
+/// (Its branch stamped 10; the merge takes 13.)
+/// 14: interface-only dispatch (`protocol_dispatch`) for Java, C#, CStyle, and
+/// PHP, dedicated Ruby mixin dispatch (`ruby_mixin_dispatch`) over module
+/// inclusion edges with test-only implementer filtering, structured Java/C#
+/// receiver chains (`ValueChain` vs `TypeQualifier`), and cross-file
+/// `field_type_through` admitting interface/trait/mixin owners and field
+/// types. It replaces 12's base-class `overriding_methods` fan-out for those
+/// five families, which stays Kotlin-only. (Its branch stamped 10; the merge
+/// takes 14.)
+/// 15: Composer `composer.json` PSR-4 / PSR-0 autoload manifests rewrite PHP
+/// namespace imports to candidate files (nearest manifest, longest prefix
+/// first) ahead of the static PHP roots, and PHP `$this->prop->m()` /
+/// `$param->m()` receivers type through `$`-sigil property and parameter
+/// fields. (Its branch did not bump; the merge takes 15.)
+/// 16: corpus-wide `PhpNamespaceIndex` (tracked tables `Php*`): PHP `use`
+/// imports resolve to the one file declaring the FQN before Composer and the
+/// static roots (abstaining on duplicate FQNs), and PHP type references,
+/// typed-receiver methods (interfaces and traits stay with
+/// `protocol_dispatch`), static calls, constructors and namespaced function
+/// calls bind through `use` aliases and the enclosing namespace. (Its branch
+/// did not bump; the merge takes 16.)
+pub const RESOLUTION_REUSE_EPOCH: &str = "16";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
@@ -63,7 +100,11 @@ pub const RESOLUTION_REUSE_EPOCH: &str = "9";
 /// zstd frame (`<sha256 of the path>.json.zst`). Before it, the blobs were
 /// plain JSON in `resolution-reuse-<epoch>`, 168 MB for this repository's
 /// 1,297 files.
-pub const RESOLUTION_REUSE_FORMAT: &str = "zst";
+/// `zst2`: adds `index_deps` (`Vec<(u64, u64)>` of recorded resolver index
+/// bucket IDs and their fingerprints) to [`ReusedFileResolution`] so cached
+/// files are validated against cross-file index changes instead of a manual
+/// affected-file closure.
+pub const RESOLUTION_REUSE_FORMAT: &str = "zst2";
 
 /// The reuse cache's directory name under the repository state directory.
 pub fn resolution_reuse_dir_name() -> String {
@@ -83,6 +124,9 @@ pub struct ReusedFileResolution {
     pub edges: Vec<ResolvedEdge>,
     pub unresolved: Vec<UnresolvedReference>,
     pub package_groups: BTreeMap<String, BTreeSet<String>>,
+    /// Sorted `(bucket_id, fingerprint)` pairs for every cross-file resolver
+    /// index bucket queried while resolving this file (including misses).
+    pub index_deps: Vec<(u64, u64)>,
 }
 
 /// What the global candidate cache charged during one pass.
@@ -148,7 +192,7 @@ impl Resolver {
         extractions: &[Extraction],
         limits: ResolutionLimits,
     ) -> Result<ResolutionResult, ResolutionLimitError> {
-        self.resolve_all_with_limits_reusing(extractions, limits, &BTreeMap::new())
+        self.resolve_all_with_limits_reusing(extractions, limits, BTreeMap::new())
             .map(|reuse| reuse.result)
     }
 
@@ -157,16 +201,20 @@ impl Resolver {
     ///
     /// An empty `reused` is [`Self::resolve_all_with_limits`]. A hash mismatch
     /// is a miss and the file is resolved. The post-pass still runs over every
-    /// file, reused or not, so analysis receives the full edge set. The serial
-    /// retry after a budget refusal sees the same `reused` map: which files
-    /// were cached must not depend on the thread count.
+    /// file, reused or not, so analysis receives the full edge set.
+    ///
+    /// `reused` is taken by ownership so cached `edges`, `unresolved`, and
+    /// `package_groups` are moved directly into the merged result without
+    /// cloning. Entries are only moved out during the final merge after the
+    /// per-file pass succeeds, so a serial retry under [`LimitPolicy::Degrade`]
+    /// sees the exact same `reused` map.
     pub fn resolve_all_with_limits_reusing(
         &self,
         extractions: &[Extraction],
         limits: ResolutionLimits,
-        reused: &BTreeMap<String, ReusedFileResolution>,
+        mut reused: BTreeMap<String, ReusedFileResolution>,
     ) -> Result<ResolveReuse, ResolutionLimitError> {
-        match self.resolve_pass(extractions, limits, false, reused) {
+        match self.resolve_pass(extractions, limits, false, &mut reused) {
             Err(refusal) if limits.on_exceed == LimitPolicy::Degrade => {
                 // A pool that cannot be built cannot give the deterministic
                 // order, so the budget's own refusal stands rather than a
@@ -174,7 +222,7 @@ impl Resolver {
                 let Ok(serial) = rayon::ThreadPoolBuilder::new().num_threads(1).build() else {
                     return Err(refusal);
                 };
-                serial.install(|| self.resolve_pass(extractions, limits, true, reused))
+                serial.install(|| self.resolve_pass(extractions, limits, true, &mut reused))
             }
             outcome => outcome,
         }
@@ -185,7 +233,7 @@ impl Resolver {
         extractions: &[Extraction],
         limits: ResolutionLimits,
         degrade: bool,
-        reused: &BTreeMap<String, ReusedFileResolution>,
+        reused: &mut BTreeMap<String, ReusedFileResolution>,
     ) -> Result<ResolveReuse, ResolutionLimitError> {
         let global_candidates = Mutex::new(GlobalCandidateCache {
             degrade,
@@ -215,19 +263,24 @@ impl Resolver {
             Vec<ResolvedEdge>,
             Vec<UnresolvedReference>,
             BTreeMap<String, BTreeSet<String>>,
+            Vec<(u64, u64)>,
         );
-        let per_file: Vec<FileResolution> = extractions
+        // Reborrow immutably for the parallel pass: reuse hits return `None`
+        // without cloning, leaving `reused` intact in case this pass returns
+        // `Err` and `resolve_all_with_limits_reusing` retries serially under
+        // `LimitPolicy::Degrade`.
+        let reused_ref: &BTreeMap<String, ReusedFileResolution> = reused;
+        let per_file: Vec<Option<FileResolution>> = extractions
             .par_iter()
-            .map(|ext| -> Result<FileResolution, ResolutionLimitError> {
-                if let Some(cached) = reused.get(&ext.file_path) {
-                    if cached.content_hash == ext.content_hash {
-                        return Ok((
-                            cached.edges.clone(),
-                            cached.unresolved.clone(),
-                            cached.package_groups.clone(),
-                        ));
+            .map(|ext| -> Result<Option<FileResolution>, ResolutionLimitError> {
+                if let Some(cached) = reused_ref.get(&ext.file_path) {
+                    if cached.content_hash == ext.content_hash
+                        && self.dependencies_match(&cached.index_deps)
+                    {
+                        return Ok(None);
                     }
                 }
+                let dep_guard = deps::DepRecordGuard::push();
                 let mut local_candidates: BTreeMap<(&str, bool), Arc<GlobalCandidates>> = BTreeMap::new();
                 let mut rust_cache = super::rust_site_scope::RustPathCache::default();
                 let mut edges: Vec<ResolvedEdge> = Vec::new();
@@ -357,12 +410,12 @@ impl Resolver {
                             source_symbol: ext.file_path.clone(),
                             callee_name: imp.module_specifier.clone(),
                             kind: UnresolvedKind::Import,
-                            resolution: Resolution::Unresolved {
+                            resolution: Arc::new(Resolution::Unresolved {
                                 reason: format!(
                                     "relative import {:?} in {} resolved to no indexed file",
                                     imp.module_specifier, ext.file_path
                                 ),
-                            },
+                            }),
                             class: UnresolvedClass::Unresolved,
                             receiver: None,
                             site: None,
@@ -450,9 +503,9 @@ impl Resolver {
                                     .unwrap_or_else(|| ext.file_path.clone()),
                                 callee_name: call.callee_name.clone(),
                                 kind: UnresolvedKind::Call,
-                                resolution: Resolution::Unresolved {
+                                resolution: Arc::new(Resolution::Unresolved {
                                     reason: format!("`{}` extracts no calls", ext.language),
-                                },
+                                }),
                                 class: UnresolvedClass::Unresolved,
                                 receiver: call.receiver_expr.clone(),
                                 site: Some(SiteBytes::of(&call.span)),
@@ -608,6 +661,7 @@ impl Resolver {
                     let mut go_class: Option<UnresolvedClass> = None;
                     let mut cpp_class: Option<UnresolvedClass> = None;
                     let mut csharp_class: Option<UnresolvedClass> = None;
+                    let mut php_class: Option<UnresolvedClass> = None;
                     // A Rust receiver typed to an indexed struct or enum that
                     // declares, derefs to, inherits and is blanket-supplied no
                     // member of this name (set by the typed-receiver rung).
@@ -743,14 +797,29 @@ impl Resolver {
                                     inner,
                                 )
                             });
-                        if let Some(class_type) = match call_result {
-                            Some(result_type) => result_type,
-                            None => self.receiver_type_for(
+                        let receiver_chain = call.receiver_chain.as_ref();
+                        let is_type_qualifier_chain = receiver_chain.is_some_and(|chain| {
+                            chain.kind == devmap_extract::model::ReceiverChainKind::TypeQualifier
+                        });
+                        if let Some(class_type) = if is_type_qualifier_chain {
+                            None
+                        } else if let Some(chain) = receiver_chain {
+                            self.resolve_structured_receiver_chain(
                                 &ext.file_path,
                                 call.caller_symbol.as_deref(),
-                                recv,
+                                chain,
                                 site_binding,
-                            ),
+                            )
+                        } else {
+                            match call_result {
+                                Some(result_type) => result_type,
+                                None => self.receiver_type_for(
+                                    &ext.file_path,
+                                    call.caller_symbol.as_deref(),
+                                    recv,
+                                    site_binding,
+                                ),
+                            }
                         }
                             .filter(|_| family.admits(family))
                             .and_then(|ty| {
@@ -776,13 +845,33 @@ impl Resolver {
                                     )
                                 })
                                 .and_then(Result::ok);
-                            let class_is_known = python_class.is_some();
+                            let mut class_is_known = python_class.is_some();
                             if let Some(Some(found)) = python_class {
                                 resolution = Some(Arc::new(Resolution::ReceiverType {
                                     target_symbol: found.symbol,
                                     target_file: found.file,
                                     receiver_type: found.declaring_type,
                                 }));
+                            }
+                            if family == LangFamily::Php && resolution.is_none() {
+                                match self.resolve_php_method_on_type(
+                                    ext,
+                                    call.span.start_byte,
+                                    &class_type,
+                                    &call.callee_name,
+                                ) {
+                                    php_namespace::PhpVerdict::Bind(found) => {
+                                        resolution = Some(Arc::new(found));
+                                        class_is_known = true;
+                                    }
+                                    php_namespace::PhpVerdict::Ambiguous { reason } => {
+                                        resolution =
+                                            Some(Arc::new(Resolution::Unresolved { reason }));
+                                        php_class = Some(UnresolvedClass::Unresolved);
+                                        class_is_known = true;
+                                    }
+                                    php_namespace::PhpVerdict::PassThrough => {}
+                                }
                             }
                             let key = (family, class_type.clone(), call.callee_name.clone());
                             let own = self
@@ -794,6 +883,7 @@ impl Resolver {
                                     site_binding,
                                     &class_type,
                                     &call.callee_name,
+                                    call.span.start_byte,
                                 )
                                 .filter(|_| !class_is_known);
                             // Swift: a method the type does not write is the one
@@ -801,7 +891,10 @@ impl Resolver {
                             // Rust: a method the impl does not write is the
                             // default body of a trait the type implements.
                             let inherited = (own.is_none()
-                                && matches!(family, LangFamily::Swift | LangFamily::Rust)
+                                && matches!(
+                                    family,
+                                    LangFamily::Swift | LangFamily::Rust | LangFamily::JsTs
+                                )
                                 && !self.type_methods.contains_key(&key))
                             .then(|| {
                                 self.inherited_method(family, &class_type, &call.callee_name)
@@ -856,12 +949,34 @@ impl Resolver {
                                     // fanning out from that text would reach a
                                     // namesake protocol's conformer (SwiftUI's
                                     // `View`): the chain gets the direct edge only.
-                                    LangFamily::Swift | LangFamily::Rust | LangFamily::JsTs => (!(family
+                                    LangFamily::Swift
+                                    | LangFamily::Rust
+                                    | LangFamily::JsTs
+                                    | LangFamily::Java
+                                    | LangFamily::CSharp
+                                    | LangFamily::CStyle
+                                    | LangFamily::Php => (!(family
                                         == LangFamily::Swift
                                         && Self::swift_call_chain_split(recv).is_some()))
                                     .then(|| self.protocol_dispatch(family, &ext.file_path, &class_type, &call.callee_name))
                                     .flatten()
                                     .map(|(direct, targets)| {
+                                            self.dispatch_through_interface(
+                                                ext,
+                                                call,
+                                                &mut edges,
+                                                &class_type,
+                                                direct,
+                                                targets,
+                                            )
+                                        }),
+                                    LangFamily::Ruby => self
+                                        .ruby_mixin_dispatch(
+                                            &ext.file_path,
+                                            &class_type,
+                                            &call.callee_name,
+                                        )
+                                        .map(|(direct, targets)| {
                                             self.dispatch_through_interface(
                                                 ext,
                                                 call,
@@ -1216,7 +1331,18 @@ impl Resolver {
                     // typed-receiver map cannot join them; the package headers
                     // and the member's own declaration can.
                     if resolution.is_none() && (family == LangFamily::Kotlin || ext.language == "java") {
-                        if let Some(recv) = call.receiver_expr.as_deref() {
+                        let qualified_recv = call
+                            .receiver_chain
+                            .as_ref()
+                            .filter(|chain| {
+                                chain.kind
+                                    == devmap_extract::model::ReceiverChainKind::TypeQualifier
+                            })
+                            .map(|chain| chain.segments.join("."));
+                        if let Some(recv) = qualified_recv
+                            .as_deref()
+                            .or(call.receiver_expr.as_deref())
+                        {
                             if let Some((target_file, target_symbol)) =
                                 self.jvm_qualified_member(&ext.file_path, recv, &call.callee_name)
                             {
@@ -1689,7 +1815,18 @@ impl Resolver {
                     // run before Rung 2d so aliases and namespace-qualified receivers
                     // bind cleanly instead of falling through to bare type lookup.
                     if resolution.is_none() && family == LangFamily::CSharp {
-                        if let Some(recv) = call.receiver_expr.as_deref() {
+                        let qualified_recv = call
+                            .receiver_chain
+                            .as_ref()
+                            .filter(|chain| {
+                                chain.kind
+                                    == devmap_extract::model::ReceiverChainKind::TypeQualifier
+                            })
+                            .map(|chain| chain.segments.join("."));
+                        if let Some(recv) = qualified_recv
+                            .as_deref()
+                            .or(call.receiver_expr.as_deref())
+                        {
                             match self.resolve_csharp_qualified_call(ext, call, recv) {
                                 csharp_using::CSharpQualifiedVerdict::Bind(found) => {
                                     resolution = Some(Arc::new(found));
@@ -1734,6 +1871,26 @@ impl Resolver {
                                 }
                                 csharp_using::CSharpBareVerdict::PassThrough => {}
                             }
+                        }
+                    }
+
+                    // 2c''''. PHP namespace / `use` alias / same-namespace call lookup
+                    // (`php_namespace.rs`, strictly `LangFamily::Php`).
+                    if resolution.is_none() && family == LangFamily::Php {
+                        let verdict = if let Some(recv) = call.receiver_expr.as_deref() {
+                            self.resolve_php_qualified_call(ext, call, recv)
+                        } else {
+                            self.resolve_php_bare_call(ext, call)
+                        };
+                        match verdict {
+                            php_namespace::PhpVerdict::Bind(found) => {
+                                resolution = Some(Arc::new(found));
+                            }
+                            php_namespace::PhpVerdict::Ambiguous { reason } => {
+                                resolution = Some(Arc::new(Resolution::Unresolved { reason }));
+                                php_class = Some(UnresolvedClass::Unresolved);
+                            }
+                            php_namespace::PhpVerdict::PassThrough => {}
                         }
                     }
 
@@ -2077,12 +2234,14 @@ impl Resolver {
                     // an in-repo member inherited through such a chain would
                     // otherwise have no edge at all.
                     //
-                    // Kotlin is parked (ft-87b28bb6f7ee8702a35b06117e7efc0b):
-                    // inside a lambda with receiver (`build { helper() }`,
-                    // `build(block: Other.() -> Unit)`) the bare call names
-                    // the lambda's receiver, and the extraction records no
-                    // lambda-literal spans, so the rung would bind the
-                    // enclosing class's member at ReceiverType 1.0 wrongly.
+                    // Kotlin bare member lookup is enabled outside lambda
+                    // literals (`!ext.in_kotlin_lambda`): inside a lambda with
+                    // receiver (`build { helper() }`) the bare call may name
+                    // the lambda's receiver, so lambda bodies abstain while
+                    // ordinary method bodies resolve inherited members (`kg.H1`)
+                    // via the JVM inheritance resolver (`resolve_name`), which
+                    // enforces private-member, multi-level overload, and
+                    // external-class-vs-interface soundness rules.
                     if resolution.is_none()
                         && family == LangFamily::Swift
                         && call.receiver_expr.is_none()
@@ -2113,6 +2272,48 @@ impl Resolver {
                                     target_file,
                                     receiver_type,
                                 }));
+                            }
+                        }
+                    }
+                    if resolution.is_none()
+                        && family == LangFamily::Kotlin
+                        && !ext.in_kotlin_lambda(call.span.start_byte)
+                        && call.receiver_expr.is_none()
+                        && ext
+                            .local_binding_at(call.span.start_byte, &call.callee_name)
+                            .is_none()
+                    {
+                        if let Some(caller) = call
+                            .caller_symbol
+                            .as_deref()
+                            .filter(|caller| {
+                                !self.scope_declares_local(&ext.file_path, caller, &call.callee_name)
+                            })
+                        {
+                            if self.self_type_at(&ext.file_path, LangFamily::Kotlin, caller).is_some() {
+                                let site = names::NameSite {
+                                    file: ext.file_path.as_str(),
+                                    language: "kotlin",
+                                    enclosing: Some(caller),
+                                    byte_offset: call.span.start_byte,
+                                    call: true,
+                                };
+                                if let names::NameVerdict::Decl(id) = self.resolve_name(
+                                    &site,
+                                    &call.callee_name,
+                                    names::Namespace::Method,
+                                ) {
+                                    if let Some(row_idx) = self.jvm_row_of(&id) {
+                                        let row = &self.jvm_decl_rows[row_idx];
+                                        if !row.container.is_empty() {
+                                            resolution = Some(Arc::new(Resolution::ReceiverType {
+                                                target_symbol: row.symbol.clone(),
+                                                target_file: id.file.to_string(),
+                                                receiver_type: row.container.to_string(),
+                                            }));
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -2257,16 +2458,33 @@ impl Resolver {
                         } else if candidates.declarations == 1 {
                             let (target_f, target_identity) = &candidates.rows[0];
                             // A Swift type nested in another type is named
-                            // bare only from inside that type; from anywhere
-                            // else the one namesake this rung found is not it.
+                            // bare only from inside that type; a Swift method
+                            // is reachable bare only from its owning type or a
+                            // subtype; and a declaration in another Swift
+                            // module is unreachable without sharing or
+                            // importing that module.
                             let out_of_scope = family == LangFamily::Swift
-                                && self.swift_nested_type_is_out_of_scope(
+                                && (self.swift_nested_type_is_out_of_scope(
                                     &ext.file_path,
                                     call.caller_symbol.as_deref(),
                                     target_f,
                                     target_identity,
-                                );
+                                ) || self.swift_method_is_out_of_scope(
+                                    &ext.file_path,
+                                    call.caller_symbol.as_deref(),
+                                    target_f,
+                                    target_identity,
+                                ) || self.swift_module_is_out_of_scope(
+                                    ext,
+                                    target_f,
+                                ));
+                            // Python has no implicit cross-file globals: an
+                            // unimported bare name never reaches a declaration
+                            // in another file, so UniqueGlobal must abstain.
+                            let python_cross_file =
+                                family == LangFamily::Python && target_f != &ext.file_path;
                             if !out_of_scope
+                                && !python_cross_file
                                 && !self.plain_c_caller_declines_method(
                                     family,
                                     devmap_extract::model::code_language_of(
@@ -2277,7 +2495,7 @@ impl Resolver {
                                     target_f,
                                     target_identity,
                                 )
-                                && !self.rust_unique_rung_declines(
+                                && !self.rust_call_unique_rung_declines(
                                     family,
                                     &ext.file_path,
                                     &call.callee_name,
@@ -2361,7 +2579,7 @@ impl Resolver {
                                     source_symbol: caller_sym.clone(),
                                     callee_name: call.callee_name.clone(),
                                     kind: UnresolvedKind::Call,
-                                    resolution: (**resolution).clone(),
+                                    resolution: Arc::clone(resolution),
                                     class: UnresolvedClass::Unresolved,
                                     receiver: call.receiver_expr.clone(),
                                     site: Some(SiteBytes::of(&call.span)),
@@ -2385,7 +2603,7 @@ impl Resolver {
                                         source_symbol: caller_sym.clone(),
                                         callee_name: call.callee_name.clone(),
                                         kind: UnresolvedKind::Call,
-                                        resolution: (**resolution).clone(),
+                                        resolution: Arc::clone(resolution),
                                         class: UnresolvedClass::Unresolved,
                                         receiver: call.receiver_expr.clone(),
                                         site: Some(SiteBytes::of(&call.span)),
@@ -2436,7 +2654,11 @@ impl Resolver {
                         } else if typed_member_absent {
                             UnresolvedClass::UnresolvedMember
                         } else {
-                            cpp_class.or(csharp_class).or(go_class).unwrap_or_else(|| {
+                            cpp_class
+                                .or(csharp_class)
+                                .or(php_class)
+                                .or(go_class)
+                                .unwrap_or_else(|| {
                                 match self.classify_unresolved(
                                     &ext.file_path,
                                     family,
@@ -2465,8 +2687,8 @@ impl Resolver {
                             callee_name: call.callee_name.clone(),
                             kind: UnresolvedKind::Call,
                             resolution: match resolution {
-                                Some(r) => (*r).clone(),
-                                None => Resolution::Unresolved {
+                                Some(r) => r,
+                                None => Arc::new(Resolution::Unresolved {
                                     // A JS/TS import that names something the module
                                     // withholds says so, instead of the bare ladder text.
                                     reason: self
@@ -2493,7 +2715,7 @@ impl Resolver {
                                                 call.callee_name, ext.file_path, family
                                             )
                                         }),
-                                },
+                                }),
                             },
                             class,
                             receiver: call.receiver_expr.clone(),
@@ -2604,9 +2826,9 @@ impl Resolver {
                                     .unwrap_or_else(|| ext.file_path.clone()),
                                 callee_name: reference.name.clone(),
                                 kind: UnresolvedKind::Call,
-                                resolution: Resolution::Unresolved {
+                                resolution: Arc::new(Resolution::Unresolved {
                                     reason: format!("`{}` extracts no calls", ext.language),
-                                },
+                                }),
                                 class: UnresolvedClass::Unresolved,
                                 receiver: reference.receiver_expr.clone(),
                                 site: Some(SiteBytes::of(&reference.span)),
@@ -2660,6 +2882,14 @@ impl Resolver {
                     if ext.language == "java"
                         && reference.kind == ReferenceKind::TypeQualifier
                         && self.java_type_qualifier_is_package_segment(ext, reference)
+                    {
+                        continue;
+                    }
+                    // A Rust `TypeQualifier` reference records the module path
+                    // prefix (`std::sync::mpsc`, `crate::foo`) for provenance
+                    // and qualified-type lookup; it names no type declaration
+                    // of its own and is not a failed attribution.
+                    if family == LangFamily::Rust && reference.kind == ReferenceKind::TypeQualifier
                     {
                         continue;
                     }
@@ -2802,6 +3032,22 @@ impl Resolver {
                             csharp_using::CSharpTypeRefVerdict::Bind(_)
                             | csharp_using::CSharpTypeRefVerdict::PassThrough => (None, None),
                         }
+                    } else if family == LangFamily::Php
+                        && matches!(
+                            reference.kind,
+                            ReferenceKind::Type
+                                | ReferenceKind::Heritage
+                                | ReferenceKind::HeritageInterface
+                                | ReferenceKind::Constructor
+                        )
+                    {
+                        match self.resolve_php_type_reference(ext, reference) {
+                            php_namespace::PhpVerdict::Ambiguous { reason } => {
+                                (Some(UnresolvedClass::Unresolved), Some(reason))
+                            }
+                            php_namespace::PhpVerdict::Bind(_)
+                            | php_namespace::PhpVerdict::PassThrough => (None, None),
+                        }
                     } else {
                         (None, None)
                     };
@@ -2810,7 +3056,7 @@ impl Resolver {
                         source_symbol,
                         callee_name: name.to_string(),
                         kind: UnresolvedKind::Reference,
-                        resolution: Resolution::Unresolved {
+                        resolution: Arc::new(Resolution::Unresolved {
                             reason: java_reason.or(csharp_ref_reason).unwrap_or_else(|| {
                                 format!(
                                     "no resolution rung matched {:?} reference {:?} in {} family {:?}{}",
@@ -2825,7 +3071,7 @@ impl Resolver {
                                     }
                                 )
                             }),
-                        },
+                        }),
                         class: csharp_ref_class.unwrap_or(class),
                         receiver: reference.receiver_expr.clone(),
                         site: Some(SiteBytes::of(&reference.span)),
@@ -2872,13 +3118,13 @@ impl Resolver {
                                 source_symbol: route_source.clone(),
                                 callee_name: entry.name.clone(),
                                 kind: UnresolvedKind::Route,
-                                resolution: Resolution::Unresolved {
+                                resolution: Arc::new(Resolution::Unresolved {
                                     reason: format!(
                                         "route middleware {:?} in {} comes from external \
                                          module {module:?}",
                                         entry.expression, ext.file_path
                                     ),
-                                },
+                                }),
                                 class: UnresolvedClass::External {
                                     module: module.clone(),
                                 },
@@ -2910,13 +3156,13 @@ impl Resolver {
                                 source_symbol: route_source.clone(),
                                 callee_name: entry.name.clone(),
                                 kind: UnresolvedKind::Route,
-                                resolution: Resolution::Unresolved {
+                                resolution: Arc::new(Resolution::Unresolved {
                                     reason: format!(
                                         "route middleware {:?} in {} bound to none of {} \
                                          same-family candidates",
                                         entry.expression, ext.file_path, candidate_count
                                     ),
-                                },
+                                }),
                                 class: UnresolvedClass::Unresolved,
                                 receiver: entry.qualifier.clone(),
                                 site: None,
@@ -2985,13 +3231,13 @@ impl Resolver {
                             source_symbol: route_source,
                             callee_name: route.handler_name.clone(),
                             kind: UnresolvedKind::Route,
-                            resolution: Resolution::Unresolved {
+                            resolution: Arc::new(Resolution::Unresolved {
                                 reason: format!(
                                     "route handler {:?} in {} bound to none of {} \
                                      same-family candidates",
                                     route.handler_name, ext.file_path, candidate_count
                                 ),
-                            },
+                            }),
                             class: UnresolvedClass::Unresolved,
                             receiver: None,
                             site: None,
@@ -3019,7 +3265,20 @@ impl Resolver {
                         Some(route.framework.clone()),
                     ));
                 }
-                Ok((edges, unresolved, package_groups))
+                // Record inert-value post-pass dependencies for every `Calls`
+                // edge so a target flipping inert <-> callable invalidates this
+                // file's cached resolution.
+                for edge in &edges {
+                    if edge.edge_kind == EdgeKind::Calls {
+                        let _ = self.inert_values.contains(edge.target_symbol.as_str());
+                    }
+                }
+                let index_deps: Vec<(u64, u64)> = dep_guard
+                    .finish_sorted()
+                    .into_iter()
+                    .map(|bucket_id| (bucket_id, self.bucket_fingerprint(bucket_id)))
+                    .collect();
+                Ok(Some((edges, unresolved, package_groups, index_deps)))
             })
             .collect::<Result<Vec<_>, _>>()?;
 
@@ -3034,33 +3293,61 @@ impl Resolver {
             }
         };
 
+        // Pre-size merged vectors once so merging reused and freshly resolved
+        // files does not trigger repeated doubling reallocations.
+        let mut total_edges = 0usize;
+        let mut total_unresolved = 0usize;
+        for (ext, per) in extractions.iter().zip(&per_file) {
+            match per {
+                None => {
+                    if let Some(cached) = reused.get(&ext.file_path) {
+                        total_edges += cached.edges.len();
+                        total_unresolved += cached.unresolved.len();
+                    }
+                }
+                Some((file_edges, file_unresolved, _, _)) => {
+                    total_edges += file_edges.len();
+                    total_unresolved += file_unresolved.len();
+                }
+            }
+        }
+
         // Snapshot freshly resolved files before the post-pass mutates the
         // merged edge list. `Arc` payloads are shared; the owned strings are
-        // copied. Reused files are not copied into `produced`.
+        // copied. Reused files are moved directly out of `reused` without
+        // cloning and are not copied into `produced`.
         let mut produced: BTreeMap<String, ReusedFileResolution> = BTreeMap::new();
-        let mut edges: Vec<ResolvedEdge> = Vec::new();
-        let mut unresolved: Vec<UnresolvedReference> = Vec::new();
+        let mut edges: Vec<ResolvedEdge> = Vec::with_capacity(total_edges);
+        let mut unresolved: Vec<UnresolvedReference> = Vec::with_capacity(total_unresolved);
         let mut package_groups: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for (ext, (file_edges, file_unresolved, file_packages)) in extractions.iter().zip(per_file)
-        {
-            let hit = reused
-                .get(&ext.file_path)
-                .is_some_and(|cached| cached.content_hash == ext.content_hash);
-            if !hit {
-                produced.insert(
-                    ext.file_path.clone(),
-                    ReusedFileResolution {
-                        content_hash: ext.content_hash,
-                        edges: file_edges.clone(),
-                        unresolved: file_unresolved.clone(),
-                        package_groups: file_packages.clone(),
-                    },
-                );
-            }
-            edges.extend(file_edges);
-            unresolved.extend(file_unresolved);
-            for (package, files) in file_packages {
-                package_groups.entry(package).or_default().extend(files);
+        for (ext, per) in extractions.iter().zip(per_file) {
+            match per {
+                None => {
+                    if let Some(cached) = reused.remove(&ext.file_path) {
+                        edges.extend(cached.edges);
+                        unresolved.extend(cached.unresolved);
+                        for (package, files) in cached.package_groups {
+                            package_groups.entry(package).or_default().extend(files);
+                        }
+                    }
+                }
+                Some((file_edges, file_unresolved, file_packages, index_deps)) => {
+                    produced.insert(
+                        ext.file_path.clone(),
+                        ReusedFileResolution {
+                            content_hash: ext.content_hash,
+                            edges: file_edges.clone(),
+                            unresolved: file_unresolved.clone(),
+                            package_groups: file_packages.clone(),
+                            index_deps,
+                        },
+                    );
+                    edges.extend(file_edges);
+                    unresolved.extend(file_unresolved);
+                    for (package, files) in file_packages {
+                        package_groups.entry(package).or_default().extend(files);
+                    }
+                }
             }
         }
 
@@ -3126,8 +3413,8 @@ impl Resolver {
         Ok(ResolveReuse {
             result: ResolutionResult {
                 edges,
-                receiver_types: self.receiver_types.clone(),
-                reexport_chains: self.reexport_chains.clone(),
+                receiver_types: self.receiver_types.as_untracked().clone(),
+                reexport_chains: self.reexport_chains.as_untracked().clone(),
                 unresolved,
             },
             produced,

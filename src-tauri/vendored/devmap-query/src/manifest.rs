@@ -21,6 +21,9 @@ const DEPENDENTS_CAP: usize = 1_024;
 const ENTRY_ROOT_CAP: usize = 20;
 /// Subsystems the lean manifest carries.
 const SUBSYSTEM_CAP: usize = 20;
+/// Subsystems the consumer manifest (`repo_map.json`) carries after
+/// production-file ranking and duplicate/root-area backfill.
+pub const CONSUMER_SUBSYSTEM_CAP: usize = 64;
 /// Important files the lean manifest carries.
 const IMPORTANT_FILE_CAP: usize = 15;
 
@@ -196,6 +199,96 @@ fn important_file_paths(extractions: &[Extraction]) -> Vec<String> {
     files.into_iter().map(|(_, path)| path).collect()
 }
 
+/// Deterministic dominant-directory projection of a Louvain community.
+struct CommunitySelection<'a> {
+    community: &'a CommunityReport,
+    area: String,
+    representative_path: String,
+    entry_points: Vec<String>,
+    prod_member_count: usize,
+    total_member_count: usize,
+}
+
+/// Select a community's dominant directory and representative production files.
+///
+/// Excludes test paths via `devmap_extract::languages::is_test_path` unless the
+/// community contains only tests. Prefers non-root directories whenever any
+/// non-root candidate exists, choosing the directory with the highest member
+/// count and breaking ties deterministically by shorter path length and then
+/// lexicographical order.
+fn select_community_representative(comm: &CommunityReport) -> Option<CommunitySelection<'_>> {
+    if comm.members.is_empty() {
+        return None;
+    }
+    let prod_members: Vec<&str> = comm
+        .members
+        .iter()
+        .map(String::as_str)
+        .filter(|path| !devmap_extract::languages::is_test_path(path))
+        .collect();
+    let prod_member_count = prod_members.len();
+    let total_member_count = comm.members.len();
+
+    let candidates: Vec<&str> = if prod_member_count > 0 {
+        prod_members
+    } else {
+        comm.members.iter().map(String::as_str).collect()
+    };
+
+    let mut by_area: BTreeMap<String, BTreeSet<&str>> = BTreeMap::new();
+    for path in candidates {
+        by_area.entry(file_area(path)).or_default().insert(path);
+    }
+
+    let has_non_root = by_area.keys().any(|area| area != ".");
+    let (area, dominant_members) = by_area
+        .into_iter()
+        .filter(|(area, _)| !has_non_root || area != ".")
+        .min_by(|(left_area, left_members), (right_area, right_members)| {
+            right_members
+                .len()
+                .cmp(&left_members.len())
+                .then_with(|| left_area.len().cmp(&right_area.len()))
+                .then_with(|| left_area.cmp(right_area))
+        })?;
+
+    let representative_path = (*dominant_members.iter().next()?).to_string();
+    let entry_points = dominant_members
+        .into_iter()
+        .take(2)
+        .map(str::to_string)
+        .collect();
+
+    Some(CommunitySelection {
+        community: comm,
+        area,
+        representative_path,
+        entry_points,
+        prod_member_count,
+        total_member_count,
+    })
+}
+
+/// Rank communities by production member count descending, then total member
+/// count descending, with total deterministic tie-breaking.
+fn ranked_communities(communities: &[CommunityReport]) -> Vec<CommunitySelection<'_>> {
+    let mut ranked: Vec<CommunitySelection<'_>> = communities
+        .iter()
+        .filter_map(select_community_representative)
+        .collect();
+    ranked.sort_by(|a, b| {
+        b.prod_member_count
+            .cmp(&a.prod_member_count)
+            .then_with(|| b.total_member_count.cmp(&a.total_member_count))
+            .then_with(|| a.area.cmp(&b.area))
+            .then_with(|| a.representative_path.cmp(&b.representative_path))
+            .then_with(|| a.community.members.cmp(&b.community.members))
+            .then_with(|| a.community.name.cmp(&b.community.name))
+            .then_with(|| a.community.community_id.cmp(&b.community.community_id))
+    });
+    ranked
+}
+
 fn lean_manifest(
     extractions: &[Extraction],
     analysis: &AnalysisSummary,
@@ -211,23 +304,15 @@ fn lean_manifest(
     entry_roots.truncate(ENTRY_ROOT_CAP);
     important_files.truncate(IMPORTANT_FILE_CAP);
 
-    let mut sorted_comms = analysis.communities.clone();
-    sorted_comms.sort_by(|a, b| {
-        b.members
-            .len()
-            .cmp(&a.members.len())
-            .then_with(|| a.members.cmp(&b.members))
-            .then_with(|| a.name.cmp(&b.name))
-    });
-
-    for comm in sorted_comms.into_iter().take(SUBSYSTEM_CAP) {
-        if let Some(first_member) = comm.members.first() {
-            subsystems.push(SubsystemEntry {
-                name: comm.name.clone(),
-                path: first_member.clone(),
-                entry_points: comm.members.iter().take(2).cloned().collect(),
-            });
-        }
+    for selection in ranked_communities(&analysis.communities)
+        .into_iter()
+        .take(SUBSYSTEM_CAP)
+    {
+        subsystems.push(SubsystemEntry {
+            name: selection.community.name.clone(),
+            path: selection.representative_path,
+            entry_points: selection.entry_points,
+        });
     }
 
     Manifest {
@@ -369,25 +454,37 @@ fn consumer_manifest_json(
         .map(|ext| ext.file_path.as_str())
         .collect();
     let mut seen_areas: BTreeSet<String> = BTreeSet::new();
-    let kept: Vec<(&SubsystemEntry, String)> = lean
-        .subsystems
-        .iter()
-        .filter_map(|entry| {
-            let area = file_area(&entry.path);
-            if area == "." || !seen_areas.insert(area.clone()) {
-                return None;
-            }
-            let prefix = format!("{area}/");
-            if !file_paths.iter().any(|path| path.starts_with(&prefix)) {
-                return None;
-            }
-            Some((entry, area))
-        })
-        .collect();
+    let mut kept: Vec<CommunitySelection<'_>> = Vec::new();
+    let mut subsystems_dropped_no_area = 0usize;
+    for selection in ranked_communities(&analysis.communities) {
+        if kept.len() >= CONSUMER_SUBSYSTEM_CAP {
+            break;
+        }
+        if selection.area == "." {
+            subsystems_dropped_no_area += 1;
+            continue;
+        }
+        let prefix = format!("{}/", selection.area);
+        let has_indexed_files = file_paths
+            .range(prefix.as_str()..)
+            .next()
+            .is_some_and(|path| path.starts_with(&prefix));
+        if !has_indexed_files {
+            subsystems_dropped_no_area += 1;
+            continue;
+        }
+        if !seen_areas.insert(selection.area.clone()) {
+            continue;
+        }
+        kept.push(selection);
+    }
     // The areas a consumer can resolve a path to, longest first — the order
     // `subsystem_map.area_for_path` matches in, so adjacency is computed in the
     // vocabulary the lookup will use rather than in a second one beside it.
-    let mut lookup_areas: Vec<String> = kept.iter().map(|(_, area)| area.clone()).collect();
+    let mut lookup_areas: Vec<String> = kept
+        .iter()
+        .map(|selection| selection.area.clone())
+        .collect();
     lookup_areas.sort_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
     let AreaCoupling {
         adjacency,
@@ -415,7 +512,8 @@ fn consumer_manifest_json(
         .collect();
     let subsystems: Vec<Value> = kept
         .iter()
-        .map(|(entry, area)| {
+        .map(|selection| {
+            let area = &selection.area;
             let coupled = adjacency.get(area);
             let total = coupled.map_or(0, BTreeMap::len);
             // Ranked by how many coupling edges run between the two areas, then
@@ -468,8 +566,8 @@ fn consumer_manifest_json(
             json!({
                 "area": area,
                 "summary": subsystem_summary(area, &area_files, &bucket_counts, extractions),
-                "entry_points": entry.entry_points,
-                "critical_files": [entry.path],
+                "entry_points": selection.entry_points,
+                "critical_files": [selection.representative_path],
                 "neighbors": names,
                 "handoff_paths": handoff_paths,
                 "role_files": buckets,
@@ -481,13 +579,11 @@ fn consumer_manifest_json(
             })
         })
         .collect();
-    // Two independent narrowings, reported as two numbers. `SUBSYSTEM_CAP` cuts
-    // the ranked communities; the filter above then drops the ones with no
-    // directory area to join against. `total - shown` alone would blame the cap
-    // for both, and a reader deciding whether to ask for a bigger map needs to
-    // know which one it was.
+    // Two independent narrowings, reported as two numbers. `CONSUMER_SUBSYSTEM_CAP`
+    // cuts the ranked communities after backfilling past root-only or unindexed
+    // areas; `dropped_no_area` counts communities skipped for having no real
+    // directory area while filling the cap.
     let subsystems_total = analysis.communities.len();
-    let subsystems_dropped_no_area = lean.subsystems.len().saturating_sub(subsystems.len());
     let important_files_total = important_file_paths(extractions).len();
 
     let (graph_degraded, graph_degraded_reason) = match &analysis.status {
@@ -2073,5 +2169,189 @@ mod tests {
         for path in [ours, theirs, unmarked, broken] {
             let _ = std::fs::remove_dir_all(path.parent().unwrap());
         }
+    }
+
+    fn community(id: u32, members: &[&str]) -> CommunityReport {
+        CommunityReport {
+            community_id: id,
+            name: format!("community-{id}"),
+            members: members.iter().map(|s| (*s).to_string()).collect(),
+            cohesion_score: 0.5,
+        }
+    }
+
+    #[test]
+    fn dominant_directory_selection_prefers_prod_count_then_shorter_path_then_lexicographical() {
+        // Community with a test file sorting alphabetically first, plus 1 file in
+        // `aaa/small` and 2 production files in `zzz/core`: must select `zzz/core`
+        // and production `critical_files`/`entry_points` inside `zzz/core`.
+        let mixed = community(
+            1,
+            &[
+                "aaa/a_test.py",
+                "aaa/small/one.py",
+                "zzz/core/alpha.py",
+                "zzz/core/beta.py",
+                "zzz/core/gamma.py",
+                "zzz/core/test_alpha.py",
+            ],
+        );
+        let sel = select_community_representative(&mixed).expect("selection");
+        assert_eq!(sel.area, "zzz/core");
+        assert_eq!(sel.representative_path, "zzz/core/alpha.py");
+        assert_eq!(
+            sel.entry_points,
+            vec![
+                "zzz/core/alpha.py".to_string(),
+                "zzz/core/beta.py".to_string()
+            ]
+        );
+        assert_eq!(sel.prod_member_count, 4);
+        assert_eq!(sel.total_member_count, 6);
+
+        // Tie on production count: shorter directory path wins even if lexicographically later.
+        let tie_len = community(
+            2,
+            &[
+                "aaa/very/long/dir/a.py",
+                "aaa/very/long/dir/b.py",
+                "pkg/x.py",
+                "pkg/y.py",
+            ],
+        );
+        let sel_len = select_community_representative(&tie_len).expect("selection");
+        assert_eq!(sel_len.area, "pkg");
+        assert_eq!(sel_len.representative_path, "pkg/x.py");
+
+        // Tie on both count and path length: lexicographically earlier area wins.
+        let tie_lex = community(3, &["pkg_b/a.py", "pkg_b/b.py", "pkg_a/c.py", "pkg_a/d.py"]);
+        let sel_lex = select_community_representative(&tie_lex).expect("selection");
+        assert_eq!(sel_lex.area, "pkg_a");
+        assert_eq!(sel_lex.representative_path, "pkg_a/c.py");
+    }
+
+    #[test]
+    fn test_only_communities_are_demoted_below_production_communities() {
+        let extractions = vec![
+            extract_file("tests/t1.py", "def test_1(): pass\n"),
+            extract_file("tests/t2.py", "def test_2(): pass\n"),
+            extract_file("tests/t3.py", "def test_3(): pass\n"),
+            extract_file("tests/t4.py", "def test_4(): pass\n"),
+            extract_file("core/app.py", "def run(): pass\n"),
+            extract_file("core/test_app.py", "def test_run(): pass\n"),
+        ];
+        let mut analysis = empty_analysis();
+        analysis.communities = vec![
+            // Larger total member count, but 0 production files.
+            community(
+                1,
+                &["tests/t1.py", "tests/t2.py", "tests/t3.py", "tests/t4.py"],
+            ),
+            // Smaller total member count, but 1 production file.
+            community(2, &["core/app.py", "core/test_app.py"]),
+        ];
+
+        let value = consumer_json(&extractions, &analysis, &[]);
+        let subs = value["subsystems"].as_array().expect("subsystems");
+        assert_eq!(subs.len(), 2);
+        assert_eq!(subs[0]["area"], "core");
+        assert_eq!(subs[0]["critical_files"], json!(["core/app.py"]));
+        assert_eq!(subs[0]["entry_points"], json!(["core/app.py"]));
+        assert_eq!(subs[1]["area"], "tests");
+        assert_eq!(subs[1]["critical_files"], json!(["tests/t1.py"]));
+        assert_eq!(
+            subs[1]["entry_points"],
+            json!(["tests/t1.py", "tests/t2.py"])
+        );
+    }
+
+    #[test]
+    fn consumer_manifest_backfills_duplicates_and_root_areas_beyond_lean_cap() {
+        let unique_count = CONSUMER_SUBSYSTEM_CAP + 5;
+        let mut extractions = Vec::new();
+        let mut communities = Vec::new();
+
+        // Root-only community with high member count: must be dropped and backfilled.
+        for name in ["root_a.py", "root_b.py", "root_c.py", "root_d.py"] {
+            extractions.push(extract_file(name, "def r(): pass\n"));
+        }
+        communities.push(community(
+            0,
+            &["root_a.py", "root_b.py", "root_c.py", "root_d.py"],
+        ));
+
+        // Duplicate-area community targeting `pkg000` with high member count:
+        // second community for `pkg000` must be backfilled without losing a slot.
+        for name in ["pkg000/dup_a.py", "pkg000/dup_b.py", "pkg000/dup_c.py"] {
+            extractions.push(extract_file(name, "def d(): pass\n"));
+        }
+        communities.push(community(
+            1,
+            &["pkg000/dup_a.py", "pkg000/dup_b.py", "pkg000/dup_c.py"],
+        ));
+
+        for i in 0..unique_count {
+            let a = format!("pkg{i:03}/a.py");
+            let b = format!("pkg{i:03}/b.py");
+            extractions.push(extract_file(&a, "def a(): pass\n"));
+            extractions.push(extract_file(&b, "def b(): pass\n"));
+            communities.push(CommunityReport {
+                community_id: (i + 2) as u32,
+                name: format!("community-{}", i + 2),
+                members: vec![a, b],
+                cohesion_score: 0.5,
+            });
+        }
+
+        let mut analysis = empty_analysis();
+        analysis.communities = communities;
+
+        // Lean manifest remains capped at SUBSYSTEM_CAP (20).
+        let lean = lean_manifest(&extractions, &analysis, freshness());
+        assert_eq!(lean.subsystems.len(), SUBSYSTEM_CAP);
+
+        // Consumer manifest decouples from lean_manifest and backfills to CONSUMER_SUBSYSTEM_CAP.
+        let value = consumer_json(&extractions, &analysis, &[]);
+        let subs = value["subsystems"].as_array().expect("subsystems");
+        assert_eq!(subs.len(), CONSUMER_SUBSYSTEM_CAP);
+        assert!(subs.len() > lean.subsystems.len());
+        let meta = &value["liveness_meta"]["subsystems"];
+        assert_eq!(meta["shown"], CONSUMER_SUBSYSTEM_CAP);
+        assert_eq!(meta["dropped_no_area"], 1);
+        assert_eq!(meta["truncated"], true);
+
+        // Every emitted area is unique and non-root.
+        let areas: BTreeSet<&str> = subs.iter().filter_map(|s| s["area"].as_str()).collect();
+        assert_eq!(areas.len(), CONSUMER_SUBSYSTEM_CAP);
+        assert!(!areas.contains("."));
+    }
+
+    #[test]
+    fn consumer_manifest_subsystem_ordering_is_byte_identical_across_input_permutations() {
+        let extractions = vec![
+            extract_file("alpha/a.py", "def a(): pass\n"),
+            extract_file("alpha/b.py", "def b(): pass\n"),
+            extract_file("beta/a.py", "def a(): pass\n"),
+            extract_file("beta/b.py", "def b(): pass\n"),
+            extract_file("gamma/a.py", "def a(): pass\n"),
+            extract_file("gamma/test_a.py", "def test_a(): pass\n"),
+        ];
+        let c1 = community(1, &["alpha/a.py", "alpha/b.py"]);
+        let c2 = community(2, &["beta/a.py", "beta/b.py"]);
+        let c3 = community(3, &["gamma/a.py", "gamma/test_a.py"]);
+
+        let mut analysis_a = empty_analysis();
+        analysis_a.communities = vec![c1.clone(), c2.clone(), c3.clone()];
+        let mut analysis_b = empty_analysis();
+        analysis_b.communities = vec![c3, c2, c1];
+
+        let fresh = freshness();
+        let (_, json_a) =
+            generate_manifest_with_edges(&extractions, &analysis_a, fresh.clone(), &[], None);
+        let (_, json_b) = generate_manifest_with_edges(&extractions, &analysis_b, fresh, &[], None);
+        assert_eq!(
+            json_a, json_b,
+            "consumer manifest must be byte-identical regardless of community input order"
+        );
     }
 }

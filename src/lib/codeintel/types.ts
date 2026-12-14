@@ -125,8 +125,10 @@ export interface CodeintelStatus {
   /** A stale generation can remain available for navigation. */
   is_fresh?: boolean | null;
   freshness_reason?: string | null;
-  /** Independent evidence; null or absent means unverified. */
-  source_freshness?: boolean | null;
+  /** Whole-tree source freshness for the answered generation; `fresh: null` plus `reason` means unverified. */
+  source_freshness: SourceFreshness;
+  /** Legacy boolean compatibility alias during the v1 -> v2 deprecation window. */
+  source_freshness_verified?: boolean;
   analyzer_freshness?: boolean | null;
   pending_count?: number | null;
   db_path: string;
@@ -439,6 +441,7 @@ export function parseCodeintelStatus(
   if (value.available && typeof value.db_path !== "string") {
     throw new Error(`${command} claimed availability without db_path`);
   }
+  const sourceFreshnessVerified = optionalBoolean(value.source_freshness_verified);
   return {
     available: value.available,
     is_fresh: optionalBoolean(value.is_fresh),
@@ -447,7 +450,10 @@ export function parseCodeintelStatus(
     // checked. Bounded here for the same reason `reason` is, so no panel has
     // to remember.
     freshness_reason: boundStatusReason(optionalString(value.freshness_reason)),
-    source_freshness: optionalBoolean(value.source_freshness),
+    source_freshness: parseSourceFreshness(value.source_freshness, command),
+    ...(typeof sourceFreshnessVerified === "boolean"
+      ? { source_freshness_verified: sourceFreshnessVerified }
+      : {}),
     analyzer_freshness: optionalBoolean(value.analyzer_freshness),
     pending_count: optionalFiniteNumber(value.pending_count),
     db_path: typeof value.db_path === "string" ? value.db_path : "",
