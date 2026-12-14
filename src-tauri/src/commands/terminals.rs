@@ -20,6 +20,7 @@ use crate::ipc_error::CommandError;
 #[allow(clippy::too_many_arguments)]
 pub async fn cmd_terminal_spawn(
     app: AppHandle,
+    window: tauri::Window,
     state: State<'_, crate::terminal::TerminalSessions>,
     repo_path: String,
     rows: u16,
@@ -37,6 +38,7 @@ pub async fn cmd_terminal_spawn(
     on_output: crate::terminal::OutputChannel,
 ) -> Result<crate::terminal::TerminalSpawned, IpcError> {
     let state = state.inner().clone();
+    let owner_window = window.label().to_string();
     off_thread(move || {
         // Judged first, before anything reads settings or spawns: a purpose
         // this build does not know is refused, never ignored. It selects the
@@ -157,6 +159,9 @@ pub async fn cmd_terminal_spawn(
                 return Err(error);
             }
         };
+        state
+            .window_sessions()
+            .register_owner(&spawned.id, &owner_window);
         Ok(spawned)
     })
     .await
@@ -242,13 +247,16 @@ pub async fn cmd_terminal_sessions(
 /// `on_output`. Refused for a session a tab still holds.
 #[tauri::command(async)]
 pub async fn cmd_terminal_attach(
+    window: tauri::Window,
     state: State<'_, crate::terminal::TerminalSessions>,
     session_id: String,
     rows: u16,
     cols: u16,
     on_output: crate::terminal::OutputChannel,
 ) -> Result<crate::terminal::TerminalSpawned, String> {
-    crate::terminal::control_async(&state, "terminal_attach", move |state| {
+    let owner_window = window.label().to_string();
+    let attached_id = session_id.clone();
+    let result = crate::terminal::control_async(&state, "terminal_attach", move |state| {
         crate::terminal::attach_session(
             state,
             &session_id,
@@ -257,7 +265,11 @@ pub async fn cmd_terminal_attach(
             crate::terminal::OutputSink::channel(on_output),
         )
     })
-    .await
+    .await?;
+    state
+        .window_sessions()
+        .register_owner(&attached_id, &owner_window);
+    Ok(result)
 }
 
 /// Feeds keystrokes into a live session's PTY, in the order the calls arrive.
@@ -441,6 +453,161 @@ pub async fn cmd_terminal_detach(
     .await
 }
 
+/// Atomically detaches the requested live terminal sessions from the calling
+/// window, transfers authoritative ownership to a newly created popout webview
+/// window, and issues a short-lived single-use handoff token.
+#[tauri::command(async)]
+pub async fn cmd_window_popout_terminal(
+    app: AppHandle,
+    window: tauri::Window,
+    state: State<'_, crate::terminal::TerminalSessions>,
+    repo_path: Option<String>,
+    sessions: Vec<crate::terminal::window_sessions::HandoffSessionMeta>,
+    split_layout: Option<String>,
+    title: Option<String>,
+) -> Result<crate::terminal::window_sessions::PopoutTerminalResult, String> {
+    let source_window = window.label().to_string();
+    let target_label = state.window_sessions().next_popout_label("terminal");
+
+    let mut detached_session_ids = Vec::with_capacity(sessions.len());
+    let mut live_sessions = Vec::with_capacity(sessions.len());
+    for meta in sessions {
+        let sid = meta.session_id.clone();
+        let was_live = crate::terminal::control_async(&state, "window_popout_detach", move |s| {
+            crate::terminal::detach_session(s, &sid)
+        })
+        .await?;
+        if was_live {
+            detached_session_ids.push(meta.session_id.clone());
+            live_sessions.push(meta);
+        }
+    }
+
+    let handoff_token = state.window_sessions().create_handoff(
+        &source_window,
+        &target_label,
+        repo_path.clone(),
+        live_sessions,
+        split_layout,
+        std::time::Instant::now(),
+    )?;
+
+    let url_path = crate::terminal::window_sessions::build_popout_app_path(
+        &handoff_token,
+        repo_path.as_deref(),
+    );
+    let resolved_title = title
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| {
+            match repo_path.as_deref().and_then(|p| {
+                p.split(['/', '\\'])
+                    .filter(|seg| !seg.is_empty())
+                    .next_back()
+            }) {
+                Some(leaf) => format!("Waylode Terminal — {leaf}"),
+                None => "Waylode Terminal".to_string(),
+            }
+        });
+
+    if let Err(err) = tauri::WebviewWindowBuilder::new(
+        &app,
+        &target_label,
+        tauri::WebviewUrl::App(url_path.into()),
+    )
+    .title(&resolved_title)
+    .inner_size(960.0, 620.0)
+    .build()
+    {
+        state.window_sessions().release_window(&target_label);
+        return Err(format!("Could not create popout terminal window: {err}"));
+    }
+
+    Ok(crate::terminal::window_sessions::PopoutTerminalResult {
+        window_label: target_label,
+        handoff_token,
+        detached_session_ids,
+    })
+}
+
+/// Claims a short-lived, single-use handoff token on behalf of the calling
+/// popout window, returning the exact session metadata and optional split
+/// layout transferred from the source window.
+#[tauri::command(async)]
+pub async fn cmd_window_claim_handoff(
+    window: tauri::Window,
+    state: State<'_, crate::terminal::TerminalSessions>,
+    token: String,
+) -> Result<crate::terminal::window_sessions::ClaimedHandoff, String> {
+    state
+        .window_sessions()
+        .claim_handoff(&token, window.label(), std::time::Instant::now())
+}
+
+/// Detaches sessions owned by the calling popout window, transfers ownership
+/// back to `"main"`, notifies `"main"` so those sessions become immediately
+/// available, and optionally closes the popout window.
+#[tauri::command(async)]
+pub async fn cmd_window_redock_terminal(
+    app: AppHandle,
+    window: tauri::Window,
+    state: State<'_, crate::terminal::TerminalSessions>,
+    session_ids: Option<Vec<String>>,
+    close_window: Option<bool>,
+) -> Result<crate::terminal::window_sessions::RedockTerminalResult, String> {
+    use tauri::Emitter;
+
+    let source_window = window.label().to_string();
+    let requested = session_ids.unwrap_or_default();
+    let candidates = state.window_sessions().redock_sessions(
+        &source_window,
+        crate::terminal::window_sessions::MAIN_WINDOW_LABEL,
+        &requested,
+    );
+
+    let mut redocked_session_ids = Vec::with_capacity(candidates.len());
+    for sid in candidates {
+        let detach_id = sid.clone();
+        if crate::terminal::control_async(&state, "window_redock_detach", move |s| {
+            crate::terminal::detach_session(s, &detach_id)
+        })
+        .await?
+        {
+            redocked_session_ids.push(sid);
+        }
+    }
+
+    if !redocked_session_ids.is_empty() {
+        let payload = crate::terminal::window_sessions::PopoutSessionsReturnedPayload {
+            source_window: source_window.clone(),
+            session_ids: redocked_session_ids.clone(),
+        };
+        if let Err(err) = app.emit_to(
+            crate::terminal::window_sessions::MAIN_WINDOW_LABEL,
+            crate::terminal::window_sessions::POPOUT_SESSIONS_RETURNED_EVENT,
+            payload,
+        ) {
+            log::warn!(
+                target: "terminal",
+                "failed to notify main window of redocked sessions: {err}"
+            );
+        }
+    }
+
+    if close_window.unwrap_or(false)
+        && source_window.starts_with(crate::terminal::window_sessions::POPOUT_WINDOW_PREFIX)
+    {
+        let _ = window.close();
+    }
+
+    Ok(crate::terminal::window_sessions::RedockTerminalResult {
+        target_window: crate::terminal::window_sessions::MAIN_WINDOW_LABEL.to_string(),
+        redocked_session_ids,
+    })
+}
+
 /// Kills a session's shell and frees its slot.
 ///
 /// A close waits out a hangup grace and polls for cleanup for seconds, which is
@@ -465,8 +632,11 @@ pub async fn cmd_terminal_kill(
         crate::terminal::kill_session(state, &kill_id, origin)
     })
     .await?;
-    if outcome == crate::terminal::KillOutcome::Killed && ledger.mark_user_closed(&session_id) {
-        ledger.emit_view(&app);
+    if outcome == crate::terminal::KillOutcome::Killed {
+        state.window_sessions().clear_owner(&session_id);
+        if ledger.mark_user_closed(&session_id) {
+            ledger.emit_view(&app);
+        }
     }
     Ok(outcome)
 }

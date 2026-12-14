@@ -664,6 +664,13 @@ pub fn run() {
             desktop::handle_menu_event(app, event.id().as_ref());
         })
         .on_window_event(|window, event| {
+            if matches!(event, tauri::WindowEvent::Destroyed)
+                && window
+                    .label()
+                    .starts_with(terminal::window_sessions::POPOUT_WINDOW_PREFIX)
+            {
+                terminal::window_sessions::handle_popout_window_destroyed(window);
+            }
             desktop::handle_window_event(window, event);
         })
         // A reload replaces the page that acknowledged terminal output while
@@ -936,6 +943,9 @@ pub fn run() {
             cmd_terminal_transcript,
             cmd_terminal_attach,
             cmd_terminal_detach,
+            cmd_window_popout_terminal,
+            cmd_window_claim_handoff,
+            cmd_window_redock_terminal,
             cmd_terminal_run,
             cmd_terminal_console_context,
             cmd_terminal_policy_preview,

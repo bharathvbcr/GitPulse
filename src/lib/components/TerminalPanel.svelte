@@ -94,7 +94,13 @@
   import type { TerminalRunResult } from "../terminal/runResult";
   import { isImeComposition } from "../keyboard/imeGuard";
   import { copyText } from "../desktop/clipboard";
-  import { openPopoutWindow } from "../windowing/popout";
+  import {
+    openPopoutWindow,
+    popoutTerminalWindow,
+    windowScopedSplitStorageKey,
+    type ClaimedHandoff,
+    type HandoffSessionMeta,
+  } from "../windowing/popout";
   import { describeError } from "../ui/copy/describeFailure";
   import TerminalSession from "./TerminalSession.svelte";
   import BrowserSession from "./BrowserSession.svelte";
@@ -252,6 +258,7 @@
     closeTab,
     cycleTab,
     initialState,
+    LAUNCHERS,
     launcherLabel,
     isHandoffCapableLauncher,
     openAttachedChildTab,
@@ -326,6 +333,9 @@
     onOpenExplorerPage,
     onCreateAgentWorktree,
     checkouts = [],
+    popoutMode = false,
+    windowLabel = null,
+    handoff = null,
   }: {
     repoPath?: string | null;
     /** False while another repository's panel (or a closed dock) is showing. */
@@ -381,6 +391,12 @@
      * only requests for its own checkout.
      */
     checkouts?: readonly (CheckoutTab & HostCandidate)[];
+    /** True when mounted inside a detached popout window (`PopoutShell`). */
+    popoutMode?: boolean;
+    /** Tauri window label used to scope persisted layout storage keys. */
+    windowLabel?: string | null;
+    /** Claimed backend handoff payload transferred from another window. */
+    handoff?: ClaimedHandoff | null;
   } = $props();
 
   type ExecutionEntry = ConsoleExecutionEntry;
@@ -452,7 +468,7 @@
     // The session limit is an agent default; read it before the first
     // session so the panel stops where the backend does.
     void loadAgentDefaults().catch(() => {});
-    const adoptionFallbackTimer = isTauri()
+    const adoptionFallbackTimer = isTauri() && !popoutMode
       ? setTimeout(() => {
           adoptionTimedOut = true;
         }, 1500)
@@ -580,7 +596,42 @@
     // below opens its tab, through the same admission as every other.
     return Boolean(requestFor(get(taskTerminalRequests), repoPath, pathOpts, checkouts));
   }
+  function buildHandoffInitialTabs(payload: ClaimedHandoff): { state: TabState; sessionToTab: Map<string, string> } {
+    let next: TabState = { tabs: [], activeId: null };
+    const sessionToTab = new Map<string, string>();
+    for (const meta of payload.sessions) {
+      const launcher = LAUNCHERS.find((l) => l.kind === meta.launcher)?.kind ?? "shell";
+      const attached = openAttachedChildTab(next, {
+        sessionId: meta.session_id,
+        launcher,
+        title: meta.title ?? null,
+        focus: next.tabs.length === 0,
+      });
+      if (!attached.id) continue;
+      next = attached.state;
+      if (meta.user_named && meta.name) {
+        next = renameTab(next, attached.id, meta.name);
+      } else if (meta.name) {
+        next = {
+          ...next,
+          tabs: next.tabs.map((tab) => (tab.id === attached.id ? { ...tab, name: meta.name } : tab)),
+        };
+      }
+      if (meta.pinned) {
+        next = toggleTabPinned(next, attached.id, true);
+      }
+      sessionToTab.set(meta.session_id, attached.id);
+    }
+    return { state: next, sessionToTab };
+  }
+  const initialHandoffHydration = untrack(() =>
+    popoutMode && handoff && handoff.sessions.length > 0 ? buildHandoffInitialTabs(handoff) : null,
+  );
   function initialTabs(): TabState {
+    if (initialHandoffHydration && initialHandoffHydration.state.tabs.length > 0) {
+      return initialHandoffHydration.state;
+    }
+    if (popoutMode) return initialState();
     if (requestWillOpenFirstTab()) return { tabs: [], activeId: null };
     // A reload leaves this repository's tabs saved by session id. Starting with
     // a fresh shell would hide them in Sessions; start empty and let the
@@ -590,7 +641,7 @@
   }
   /** The tab strip a reload left saved for this repository, if the host can still hold its sessions. */
   function savedStripToRestore() {
-    if (!isTauri()) return null;
+    if (popoutMode || !isTauri()) return null;
     const key = splitStorageKey(repoPath);
     if (!key) return null;
     try {
@@ -1125,7 +1176,80 @@
   });
 
   function splitStorageKey(path: string | null | undefined): string | null {
-    return path ? `gitpulse.terminal.splitLayout:${path}` : null;
+    return windowScopedSplitStorageKey(path, windowLabel);
+  }
+
+  async function handlePopoutTerminal() {
+    if (!isTauri()) {
+      await openPopoutWindow("terminal", repoPath);
+      return;
+    }
+    const currentActiveId = tabState.activeId;
+    const currentGroup = currentActiveId ? findGroupForPane(splitGroups, currentActiveId) : null;
+    const targetIds = currentGroup
+      ? leafPaneIds(currentGroup.tree)
+      : currentActiveId
+        ? [currentActiveId]
+        : [];
+    const targetTabs = targetIds
+      .map((id) => tabState.tabs.find((tab) => tab.id === id))
+      .filter((tab): tab is TerminalTab => Boolean(tab));
+
+    const backendIdOf = (tab: TerminalTab) => backendSessionIdByTabId[tab.id] || tab.attachSessionId;
+    const handoffSessions: HandoffSessionMeta[] = [];
+    for (const tab of targetTabs) {
+      const sid = backendIdOf(tab);
+      if (!sid) continue;
+      handoffSessions.push({
+        session_id: sid,
+        repo_path: tab.checkout ?? repoPath ?? "",
+        launcher: tab.launcher,
+        ...(tab.title ? { title: tab.title } : {}),
+        ...(tab.name ? { name: tab.name } : {}),
+        ...(tab.userNamed ? { user_named: true } : {}),
+        ...(tab.pinned ? { pinned: true } : {}),
+      });
+    }
+
+    let splitLayout: string | null = null;
+    if (currentGroup && handoffSessions.length > 1) {
+      const leaves: Record<string, PersistedSplitLeafMeta> = {};
+      targetTabs.forEach((tab, slotIndex) => {
+        const meta = leafMetaForTab(tab, slotIndex, backendIdOf(tab));
+        leaves[tab.id] = tab.title ? { ...meta, title: tab.title } : meta;
+      });
+      splitLayout = serializeSplitWorkspace([currentGroup], leaves, currentGroup.id);
+    }
+
+    try {
+      const result = await popoutTerminalWindow({
+        repoPath,
+        sessions: handoffSessions,
+        splitLayout,
+      });
+      const detachedSet = new Set(result.detached_session_ids);
+      if (detachedSet.size === 0) return;
+      const movedTabIds = targetTabs
+        .filter((tab) => {
+          const sid = backendIdOf(tab);
+          return Boolean(sid && detachedSet.has(sid));
+        })
+        .map((tab) => tab.id);
+      if (movedTabIds.length === 0) return;
+      for (const tabId of movedTabIds) {
+        sessions[tabId]?.handoff();
+      }
+      let nextState = tabState;
+      let nextGroups = splitGroups;
+      for (const tabId of movedTabIds) {
+        nextGroups = removePaneFromGroups(nextGroups, tabId);
+        nextState = closeTab(nextState, tabId);
+      }
+      splitGroups = nextGroups;
+      tabState = nextState;
+    } catch (err) {
+      sessionError = describeError(err, "terminal");
+    }
   }
 
   function applyPersistedLeafMeta(
@@ -1343,12 +1467,28 @@
 
   $effect(() => {
     const key = splitStorageKey(repoPath);
-    const readyToHydrate = !isTauri() || $detachedAdoptionSettled || adoptionTimedOut;
+    const readyToHydrate = popoutMode || !isTauri() || $detachedAdoptionSettled || adoptionTimedOut;
     const ids = new Set(tabState.tabs.map((tab) => tab.id));
     if (!key || !readyToHydrate || stripRestorePending || hydratedSplitForRepo === key || ids.size === 0) return;
     hydratedSplitForRepo = key;
     untrack(() => {
       if (splitGroups.length > 0) return;
+      if (popoutMode && handoff?.split_layout && initialHandoffHydration) {
+        const parsedHandoff = parsePersistedSplitWorkspace(handoff.split_layout);
+        if (parsedHandoff && parsedHandoff.groups.length > 0) {
+          const paneIdMap = new Map<string, string>();
+          for (const [leafId, meta] of Object.entries(parsedHandoff.leaves)) {
+            if (!meta.backendSessionId) continue;
+            const mapped = initialHandoffHydration.sessionToTab.get(meta.backendSessionId);
+            if (mapped) paneIdMap.set(leafId, mapped);
+          }
+          const restoredGroups = remapSplitGroups(parsedHandoff.groups, paneIdMap);
+          if (restoredGroups.length > 0) {
+            applyGroupsAndCoLocate(restoredGroups, tabState);
+            return;
+          }
+        }
+      }
       try {
         const stored = globalThis.localStorage?.getItem(key);
         const parsed = parsePersistedSplitWorkspace(stored);
@@ -5285,7 +5425,7 @@
     onFindSession={() => (sessionSearchOpen ? closeChrome() : openSessionSearch())}
     {expanded}
     {onToggleExpanded}
-    onPopout={() => void openPopoutWindow("terminal", repoPath)}
+    onPopout={popoutMode ? undefined : () => void handlePopoutTerminal()}
     {onClose}
     bind:overflowEl={sessionListTrigger}
     bind:menuOpen={dockMenuOpen}

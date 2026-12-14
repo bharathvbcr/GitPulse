@@ -2376,6 +2376,7 @@
   }
 
   export function restart() { void lifecycle?.restart(); }
+  export function handoff() { lifecycle?.handoff(); }
 
   /** Asks the person to trust the refused checkout, then starts again; a decline leaves the row as it was. */
   async function trustAndRestart() {

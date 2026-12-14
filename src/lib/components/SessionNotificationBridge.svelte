@@ -19,6 +19,7 @@
   import { createListenerTracker } from "../dom/listenerTracker";
   import { sessionByNativeId, terminalSessions } from "../terminal/sessionRegistry";
   import { adoptDetachedSessions } from "../terminal/detachedSessions";
+  import type { PopoutSessionsReturnedPayload } from "../windowing/popout";
   import { retryListing } from "../terminal/retryListing";
   import { repoStore } from "../stores/repoStore";
   import { focusTerminalSession } from "../terminal/sessionFocus";
@@ -99,6 +100,25 @@
       .catch(() => {
         missed = "Session notification clicks cannot be delivered. Open the terminal directly.";
       });
+    void listen<PopoutSessionsReturnedPayload>("waylode-popout-sessions-returned", (event) => {
+      const count = event.payload?.session_ids?.length ?? 0;
+      void adoptDetachedSessions({ familyOf: (path) => repoStore.familyOf(path) }).then(
+        (adopted) => {
+          const shown = adopted || count;
+          if (shown > 0) {
+            say(
+              `${shown === 1 ? "A popped-out terminal session" : `${shown} popped-out terminal sessions`} returned to the main window. Find ${shown === 1 ? "it" : "them"} under Sessions in the dock.`,
+              8000,
+            );
+          }
+        },
+        () => {
+          /* retryListing on next focus/reload will recover */
+        },
+      );
+    })
+      .then((unlisten) => listeners.track(unlisten))
+      .catch(() => {});
     // What each agent last asked for, for a task's Agents pane — and, once
     // listening, what stood while this page was not (start-up, a reload).
     void bindAttention(listen, sessionActivity, standingAttention, (error: unknown) =>

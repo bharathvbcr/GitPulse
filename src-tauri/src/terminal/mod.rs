@@ -41,6 +41,7 @@ mod sink;
 #[cfg(unix)]
 mod sync_scan;
 mod transcript;
+pub mod window_sessions;
 #[cfg(feature = "gui")]
 pub use events::AppEvents;
 pub use events::{SessionEnded, SessionEvents};
@@ -1221,6 +1222,8 @@ pub struct TerminalSessions {
     pub(crate) orchestration: Arc<orchestrate::OrchestrationRegistry>,
     /// Durable per-tab recovery ledger (`session_ledger`).
     pub(crate) session_ledger: Arc<session_ledger::SessionLedger>,
+    /// Multi-window PTY ownership and single-use popout handoff coordinator.
+    pub(crate) window_sessions: Arc<window_sessions::WindowSessionRegistry>,
     /// Direct handle to the backing unit-test engine when constructed with `Default`
     /// in unit tests, so white-box tests can inspect/poison internal engine state.
     #[cfg(test)]
@@ -1240,6 +1243,8 @@ pub struct TerminalSessions {
     pub(crate) orchestration: Arc<orchestrate::OrchestrationRegistry>,
     /// Durable per-tab recovery ledger (`session_ledger`).
     pub(crate) session_ledger: Arc<session_ledger::SessionLedger>,
+    /// Multi-window PTY ownership and single-use popout handoff coordinator.
+    pub(crate) window_sessions: Arc<window_sessions::WindowSessionRegistry>,
 }
 
 #[cfg(not(unix))]
@@ -1252,6 +1257,7 @@ impl Default for TerminalSessions {
             engine,
             incidents: Arc::default(),
             session_ledger: Arc::new(session_ledger::SessionLedger::in_memory()),
+            window_sessions: Arc::default(),
         }
     }
 }
@@ -1322,6 +1328,7 @@ impl Default for TerminalSessions {
             agent_meta,
             orchestration,
             session_ledger: Arc::new(session_ledger::SessionLedger::in_memory()),
+            window_sessions: Arc::default(),
             test_engine,
             _unit_host_dir: Some(unit_dir),
         }
@@ -1347,6 +1354,7 @@ struct SessionParts {
     leave_running: Arc<AtomicBool>,
     agent_meta: Arc<Mutex<HashMap<String, AgentSessionMeta>>>,
     session_ledger: Arc<session_ledger::SessionLedger>,
+    window_sessions: Arc<window_sessions::WindowSessionRegistry>,
     #[cfg(test)]
     test_engine: Engine,
     #[cfg(test)]
@@ -1367,6 +1375,7 @@ impl TerminalSessions {
                 leave_running: self.leave_running.clone(),
                 agent_meta: self.agent_meta.clone(),
                 session_ledger: self.session_ledger.clone(),
+                window_sessions: self.window_sessions.clone(),
                 #[cfg(test)]
                 test_engine: self.test_engine.clone(),
                 #[cfg(test)]
@@ -1391,6 +1400,7 @@ impl WeakTerminalSessions {
             agent_meta: rest.agent_meta.clone(),
             orchestration: self.orchestration.upgrade()?,
             session_ledger: rest.session_ledger.clone(),
+            window_sessions: rest.window_sessions.clone(),
             #[cfg(test)]
             test_engine: rest.test_engine.clone(),
             #[cfg(test)]
@@ -1423,6 +1433,11 @@ impl TerminalSessions {
     /// Durable per-tab recovery ledger for hosted agent & shell tabs.
     pub fn session_ledger(&self) -> &Arc<session_ledger::SessionLedger> {
         &self.session_ledger
+    }
+
+    /// Multi-window PTY ownership and handoff registry.
+    pub fn window_sessions(&self) -> &Arc<window_sessions::WindowSessionRegistry> {
+        &self.window_sessions
     }
 
     /// Marks every non-withdrawn running session as `AppQuit` before shutdown
@@ -1556,6 +1571,7 @@ impl TerminalSessions {
             agent_meta,
             orchestration,
             session_ledger: Arc::new(session_ledger::SessionLedger::in_memory()),
+            window_sessions: Arc::default(),
             #[cfg(test)]
             test_engine: Engine::default(),
             #[cfg(test)]
@@ -1585,6 +1601,7 @@ impl TerminalSessions {
             agent_meta,
             orchestration,
             session_ledger: Arc::new(session_ledger::SessionLedger::in_memory()),
+            window_sessions: Arc::default(),
             #[cfg(test)]
             test_engine: Engine::default(),
             #[cfg(test)]

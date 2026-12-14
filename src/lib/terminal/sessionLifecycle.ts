@@ -549,6 +549,16 @@ export function createSessionLifecycle(options: {
     },
     /** The user's Close: ends the process. A view going away uses `dispose`. */
     close,
+    /**
+     * Releases this view's frontend slot and input queue after the Rust host
+     * atomically transferred the PTY to another window, so the subsequent
+     * unmount `dispose()` does not detach or kill the transferred session.
+     */
+    handoff() {
+      disposed = true;
+      pendingSize = null;
+      release();
+    },
     isCurrent: (sessionId: string) => !disposed && id === sessionId,
     dispose() {
       disposed = true;

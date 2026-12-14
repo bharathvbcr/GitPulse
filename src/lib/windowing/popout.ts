@@ -1,10 +1,49 @@
 import { isTauri } from "../platform";
+import { invoke } from "../ipc/invoke";
 
 export type PopoutKind = "diff" | "terminal";
+
+export const POPOUT_SESSIONS_RETURNED_EVENT = "waylode-popout-sessions-returned";
+export const MAIN_WINDOW_LABEL = "main";
 
 export interface PopoutTarget {
   kind: PopoutKind;
   repoPath: string | null;
+  handoffToken?: string;
+}
+
+export interface HandoffSessionMeta {
+  session_id: string;
+  repo_path: string;
+  launcher: string;
+  title?: string;
+  name?: string;
+  user_named?: boolean;
+  pinned?: boolean;
+}
+
+export interface PopoutTerminalResult {
+  window_label: string;
+  handoff_token: string;
+  detached_session_ids: string[];
+}
+
+export interface ClaimedHandoff {
+  window_label: string;
+  source_window: string;
+  repo_path?: string;
+  sessions: HandoffSessionMeta[];
+  split_layout?: string;
+}
+
+export interface RedockTerminalResult {
+  target_window: string;
+  redocked_session_ids: string[];
+}
+
+export interface PopoutSessionsReturnedPayload {
+  source_window: string;
+  session_ids: string[];
 }
 
 export interface PopoutOpenResult {
@@ -17,6 +56,24 @@ export interface PopoutOpenResult {
 
 let popoutCounter = 0;
 
+/**
+ * Returns the localStorage key for persisted terminal tab-strip and split
+ * layouts, scoped by Tauri window label so main and popout windows never
+ * contend on the same storage key. Keeps the legacy key for `"main"` to
+ * preserve single-window reload restore compatibility.
+ */
+export function windowScopedSplitStorageKey(
+  repoPath: string | null | undefined,
+  windowLabel?: string | null,
+): string | null {
+  if (!repoPath) return null;
+  const trimmedLabel = windowLabel?.trim();
+  if (!trimmedLabel || trimmedLabel === MAIN_WINDOW_LABEL) {
+    return `gitpulse.terminal.splitLayout:${repoPath}`;
+  }
+  return `gitpulse.terminal.splitLayout:${trimmedLabel}:${repoPath}`;
+}
+
 export function parsePopoutQuery(search: string): PopoutTarget | null {
   if (!search) return null;
   const params = new URLSearchParams(search.startsWith("?") ? search.slice(1) : search);
@@ -24,7 +81,48 @@ export function parsePopoutQuery(search: string): PopoutTarget | null {
   if (rawKind !== "diff" && rawKind !== "terminal") return null;
   const rawRepo = params.get("repo");
   const repoPath = rawRepo && rawRepo.trim() ? rawRepo.trim() : null;
-  return { kind: rawKind, repoPath };
+  const rawHandoff = params.get("handoff");
+  const handoffToken = rawHandoff && rawHandoff.trim() ? rawHandoff.trim() : null;
+  return { kind: rawKind, repoPath, ...(handoffToken ? { handoffToken } : {}) };
+}
+
+export async function currentWindowLabel(): Promise<string> {
+  if (!isTauri()) return MAIN_WINDOW_LABEL;
+  try {
+    const { getCurrentWindow } = await import("@tauri-apps/api/window");
+    const label = getCurrentWindow().label;
+    return label && label.trim() ? label.trim() : MAIN_WINDOW_LABEL;
+  } catch {
+    return MAIN_WINDOW_LABEL;
+  }
+}
+
+export async function popoutTerminalWindow(params: {
+  repoPath: string | null;
+  sessions: HandoffSessionMeta[];
+  splitLayout?: string | null;
+  title?: string | null;
+}): Promise<PopoutTerminalResult> {
+  return invoke<PopoutTerminalResult>("cmd_window_popout_terminal", {
+    repoPath: params.repoPath,
+    sessions: params.sessions,
+    splitLayout: params.splitLayout ?? null,
+    title: params.title ?? null,
+  });
+}
+
+export async function claimTerminalHandoff(token: string): Promise<ClaimedHandoff> {
+  return invoke<ClaimedHandoff>("cmd_window_claim_handoff", { token });
+}
+
+export async function redockTerminalWindow(params?: {
+  sessionIds?: string[] | null;
+  closeWindow?: boolean;
+}): Promise<RedockTerminalResult> {
+  return invoke<RedockTerminalResult>("cmd_window_redock_terminal", {
+    sessionIds: params?.sessionIds ?? null,
+    closeWindow: params?.closeWindow ?? false,
+  });
 }
 
 export function buildPopoutUrl(kind: PopoutKind, repoPath: string | null, baseHref?: string): string {
