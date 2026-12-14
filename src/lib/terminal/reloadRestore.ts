@@ -223,6 +223,10 @@ export interface RestoredStrip {
   readonly state: TabState;
   /** Old saved tab id to the new tab id, for the split hydration to remap its leaves. */
   readonly idMap: ReadonlyMap<string, string>;
+  /** New ids of tabs that attach immediately (active tab and split leaves). */
+  readonly eager: ReadonlySet<string>;
+  /** Backend session ids of eager tabs whose adopted `detached:` records must be reclaimed immediately. */
+  readonly eagerSessionIds: readonly string[];
   /** New ids of tabs that mount their session only when first shown. */
   readonly deferred: ReadonlySet<string>;
 }
@@ -235,6 +239,8 @@ export interface RestoredStrip {
 export function buildRestoredStrip(plan: RestorePlan): RestoredStrip {
   let state: TabState = { tabs: [], activeId: null };
   const idMap = new Map<string, string>();
+  const eager = new Set<string>();
+  const eagerSessionIds: string[] = [];
   const deferred = new Set<string>();
   for (const entry of plan.tabs) {
     const parentSessionId = entry.meta.parentSessionId;
@@ -249,10 +255,15 @@ export function buildRestoredStrip(plan: RestorePlan): RestoredStrip {
     state = opened.state;
     if (!parentSessionId && entry.title) state = setTabTitle(state, opened.id, entry.title);
     idMap.set(entry.oldId, opened.id);
-    if (!entry.eager) deferred.add(opened.id);
+    if (entry.eager) {
+      eager.add(opened.id);
+      eagerSessionIds.push(entry.sessionId);
+    } else {
+      deferred.add(opened.id);
+    }
   }
   const activeId = plan.activeOldId ? (idMap.get(plan.activeOldId) ?? null) : null;
-  return { state: { ...state, activeId: activeId ?? state.activeId }, idMap, deferred };
+  return { state: { ...state, activeId: activeId ?? state.activeId }, idMap, eager, eagerSessionIds, deferred };
 }
 
 export type RestoreStep = "wait" | "open-fallback-shell" | "restore";

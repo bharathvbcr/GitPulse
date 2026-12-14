@@ -901,3 +901,52 @@ describe("a start the backend refuses because the repository is not trusted", ()
     }
   });
 });
+
+describe("atomic slot handoff on adoptingSessionId", () => {
+  it("replaces an adopted detached record at the exact session limit before spawn resolves", async () => {
+    const { setTerminalSessionLimit } = await import("./sessionLimit");
+    setTerminalSessionLimit(2);
+    try {
+      const registry = createSessionRegistry();
+      registry.adopt({ key: "detached:pty-1", repoPath: "/repo", label: "Shell", status: "Still running", sessionId: "pty-1", close: async () => {} });
+      registry.adopt({ key: "detached:pty-2", repoPath: "/repo", label: "Claude", status: "Still running", sessionId: "pty-2", close: async () => {} });
+
+      let resolveSpawn!: (v: { id: string; shell: string; cwd: string }) => void;
+      const transport = {
+        spawn: vi.fn(() => new Promise<{ id: string; shell: string; cwd: string }>((r) => { resolveSpawn = r; })),
+        write: vi.fn(async () => {}),
+        resize: vi.fn(async () => {}),
+        kill: vi.fn(async () => {}),
+        detach: vi.fn(async () => true),
+      };
+      const hooks = { state: vi.fn(), started: vi.fn(), output: vi.fn(), exit: vi.fn(), reset: vi.fn(), warning: vi.fn() };
+      const owner = createSessionLifecycle({
+        key: "tab-1",
+        repoPath: "/repo",
+        label: "Shell",
+        registry,
+        transport,
+        hooks,
+        adopting: () => true,
+        adoptingSessionId: () => "pty-1",
+        bus: { prepare: async () => () => {}, pendingCount: () => 0, openOutput: () => ({ channel: {}, bind: () => {}, release: () => {} }), subscribe: () => () => {} },
+      });
+
+      const startPromise = owner.start();
+      // Even while spawn() is still in flight, detached:pty-1 has already been
+      // atomically replaced by tab-1 with no double-counting or duplicate row.
+      expect(get(registry).map((r) => r.key).sort()).toEqual(["detached:pty-2", "tab-1"]);
+      expect(get(registry)).toHaveLength(2);
+
+      await flush();
+      resolveSpawn({ id: "pty-1", shell: "/bin/sh", cwd: "/repo" });
+      await startPromise;
+      expect(hooks.state).toHaveBeenLastCalledWith("running", undefined);
+      expect(get(registry).map((r) => r.key).sort()).toEqual(["detached:pty-2", "tab-1"]);
+      owner.dispose();
+      await flush();
+    } finally {
+      setTerminalSessionLimit(undefined);
+    }
+  });
+});

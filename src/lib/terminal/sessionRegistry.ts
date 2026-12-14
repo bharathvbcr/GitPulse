@@ -245,6 +245,34 @@ export function createSessionRegistry() {
       if (records.has(record.key)) throw new Error("This terminal already owns a session slot");
       return admit(record);
     },
+    /**
+     * Atomically replaces any existing record(s) for `sessionId` (such as an
+     * adopted `detached:` placeholder) with `record` in one step and a single
+     * publish, without double-counting against `currentSessionLimit()`.
+     *
+     * When a matching record is displaced, net slot usage does not increase so
+     * no capacity check is needed. When none is present, enforces
+     * `currentSessionLimit()` unless `allowOverLimit` is set (for attaching to
+     * an already-running host PTY whose placeholder was already reclaimed).
+     */
+    takeOver(record: TerminalSessionRecord, sessionId: string, options?: { allowOverLimit?: boolean }) {
+      if (records.has(record.key)) throw new Error("This terminal already owns a session slot");
+      const targetId = sessionId || record.sessionId || "";
+      let displaced = false;
+      if (targetId) {
+        for (const [key, other] of records) {
+          if (key !== record.key && other.sessionId === targetId) {
+            records.delete(key);
+            displaced = true;
+          }
+        }
+      }
+      if (!displaced && !options?.allowOverLimit) {
+        const limit = currentSessionLimit();
+        if (records.size >= limit) throw new SessionCapacityError(limit);
+      }
+      return admit(targetId ? { ...record, sessionId: targetId } : record);
+    },
   };
   function admit(record: TerminalSessionRecord) {
     records.set(record.key, record);

@@ -125,13 +125,15 @@ describe("planReloadRestore", () => {
 });
 
 describe("buildRestoredStrip", () => {
-  it("builds attach tabs in order, focuses the saved tab, and defers background ones", () => {
+  it("builds attach tabs in order, focuses the saved tab, exposes eager tabs/sessions, and defers background ones", () => {
     const s = strip([{ id: "tab-1", session: "a" }, { id: "tab-2", session: "b", launcher: "claude" }, { id: "tab-3", session: "c" }], "tab-2");
-    const built = buildRestoredStrip(plan(s, [fact("a", { title: "build" }), fact("b", { launcher: "claude" }), fact("c")]));
+    const built = buildRestoredStrip(plan(s, [fact("a", { title: "build" }), fact("b", { launcher: "claude" }), fact("c")], ["tab-2", "tab-3"]));
     expect(built.state.tabs.map((t) => t.attachSessionId)).toEqual(["a", "b", "c"]);
     expect(built.state.tabs.map((t) => t.launcher)).toEqual(["shell", "claude", "shell"]);
     expect(built.state.activeId).toBe(built.idMap.get("tab-2"));
-    expect([...built.deferred].sort()).toEqual([built.idMap.get("tab-1"), built.idMap.get("tab-3")].sort() as string[]);
+    expect([...built.eager].sort()).toEqual([built.idMap.get("tab-2"), built.idMap.get("tab-3")].sort() as string[]);
+    expect(built.eagerSessionIds).toEqual(["b", "c"]);
+    expect([...built.deferred]).toEqual([built.idMap.get("tab-1")]);
     expect(built.state.tabs[0].title).toBe("build");
   });
 
@@ -139,6 +141,8 @@ describe("buildRestoredStrip", () => {
     const built = buildRestoredStrip(plan(null, []));
     expect(built.state.tabs).toEqual([]);
     expect(built.state.activeId).toBeNull();
+    expect(built.eager.size).toBe(0);
+    expect(built.eagerSessionIds).toEqual([]);
   });
 });
 

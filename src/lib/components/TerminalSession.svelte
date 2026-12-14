@@ -2036,6 +2036,7 @@
       renderer: () => renderer,
       singleAttempt: !!taskRunId,
       adopting: () => !taskRunId && attachPending !== null,
+      adoptingSessionId: () => (!taskRunId ? attachPending : null),
       reveal: revealSelf,
       confirmClose: confirmCloseSelf,
       title,

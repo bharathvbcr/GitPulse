@@ -104,6 +104,12 @@ export function createSessionLifecycle(options: {
    * against the session ceiling.
    */
   adopting?: () => boolean;
+  /**
+   * Backend PTY session id being attached to on this start, when known before
+   * spawn. Lets the registry atomically replace any existing adopted `detached:`
+   * record for the same `sessionId` in one step without double-counting.
+   */
+  adoptingSessionId?: () => string | null | undefined;
   /** Panel-owned "bring this tab on screen"; see `TerminalSessionRecord.reveal`. */
   reveal?: () => void;
   /** Panel-owned question before a close; see `TerminalSessionRecord.confirmClose`. */
@@ -316,6 +322,7 @@ export function createSessionLifecycle(options: {
     let watchdog: ReturnType<typeof setTimeout> | null = null;
     let timedOut = false;
     try {
+      const adoptingId = options.adoptingSessionId?.() ?? null;
       if (!slot) {
         const record = {
           key: options.key, repoPath: options.repoPath, label: options.label, status: "starting", close,
@@ -332,7 +339,11 @@ export function createSessionLifecycle(options: {
           ...(options.childAlias ? { childAlias: options.childAlias } : {}),
         };
         try {
-          slot = options.adopting?.() ? registry.adopt(record) : registry.reserve(record);
+          if (adoptingId) {
+            slot = registry.takeOver(record, adoptingId, { allowOverLimit: true });
+          } else {
+            slot = options.adopting?.() ? registry.adopt(record) : registry.reserve(record);
+          }
         } catch (error) {
           // Every slot is taken. A caller that can wait for one takes the
           // refusal back (nothing started, nothing to report); anyone else
@@ -357,7 +368,7 @@ export function createSessionLifecycle(options: {
           : "Starting terminal timed out; awaiting native cleanup");
       }, 15000);
       // Asked before the spawn, which is what takes the pending attach.
-      const takingOver = Boolean(options.adopting?.());
+      const takingOver = Boolean(adoptingId) || Boolean(options.adopting?.());
       const spawned = await transport.spawn();
       clearTimeout(watchdog); watchdog = null;
       if (id && id !== spawned.id) throw new Error("Reconnect returned a different terminal. The existing session remains owned.");

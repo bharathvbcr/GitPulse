@@ -10,7 +10,7 @@
   import { hostPressure, resourceProfile } from "../stores/hostLoadStore";
   import { prewarmTabLimit } from "../resourceBudgets";
   import { closeWithConfirmation, sessionByNativeId, terminalSessions, type TerminalSessionRecord } from "../terminal/sessionRegistry";
-  import { terminalSessionLimit } from "../terminal/sessionLimit";
+  import { currentSessionLimit, terminalSessionLimit } from "../terminal/sessionLimit";
   import type { ResizeCause } from "../terminal/resizeLog";
   import { loadAgentDefaults } from "../stores/agentDefaultsStore";
   import type { PermissionMode } from "../terminal/agentDefaults";
@@ -150,6 +150,12 @@
     stripWorthWaitingFor,
     type AdoptedFact,
   } from "../terminal/reloadRestore";
+  import {
+    applyPersistedLeafMeta,
+    planSplitHydration,
+    remainingSessionBudget,
+    resolveSplitPersistence,
+  } from "../terminal/splitHydration";
   import { isTauri } from "../platform";
   import {
     describeEndState,
@@ -1023,7 +1029,9 @@
   function applyGroupsAndCoLocate(
     nextGroups: readonly SplitGroup[],
     nextTabState: TabState = tabState,
+    options?: { fromHydration?: boolean },
   ) {
+    if (!options?.fromHydration) preservePersistedGroupsForRepo = null;
     const validIds = new Set(nextTabState.tabs.map((tab) => tab.id));
     const normalized = normalizeSplitGroups(nextGroups, validIds);
     const coLocated = coLocateTabsForGroups(nextTabState.tabs, normalized);
@@ -1090,6 +1098,7 @@
    * `applyTabStripDrop` so the two cannot disagree.
    */
   function joinPair(tabId: string, target: PairJoinTarget) {
+    preservePersistedGroupsForRepo = null;
     zoomedPaneId = null;
     const outcome = applyTabStripDrop(tabState.tabs, splitGroups, {
       movingTabId: tabId,
@@ -1112,9 +1121,11 @@
   function moveTabInStrip(id: string, step: -1 | 1) {
     const moved = moveTabWithGroups(tabState.tabs, splitGroups, id, step);
     if (moved.tabs !== tabState.tabs) {
+      preservePersistedGroupsForRepo = null;
       tabState = { ...tabState, tabs: moved.tabs };
     }
     if (moved.groups !== splitGroups) {
+      preservePersistedGroupsForRepo = null;
       splitGroups = moved.groups;
     }
   }
@@ -1128,51 +1139,8 @@
     return path ? `gitpulse.terminal.splitLayout:${path}` : null;
   }
 
-  function applyPersistedLeafMeta(
-    state: TabState,
-    tabId: string,
-    meta: PersistedSplitLeafMeta | undefined,
-  ): TabState {
-    if (!meta) return state;
-    let next = state;
-    const current = next.tabs.find((tab) => tab.id === tabId);
-    if (!current) return next;
-    if (meta.launchName && !current.launchName) {
-      next = {
-        ...next,
-        tabs: next.tabs.map((tab) =>
-          tab.id === tabId
-            ? { ...tab, launchName: meta.launchName, ...(tab.name ? {} : { name: meta.launchName }) }
-            : tab,
-        ),
-      };
-    }
-    if (meta.userNamed && meta.name && !current.userNamed) {
-      next = renameTab(next, tabId, meta.name);
-    } else if (meta.name && !current.name && !current.userNamed) {
-      next = {
-        ...next,
-        tabs: next.tabs.map((tab) => (tab.id === tabId ? { ...tab, name: tab.name ?? meta.name } : tab)),
-      };
-    }
-    const latest = next.tabs.find((tab) => tab.id === tabId);
-    if (meta.title && latest && !latest.title) {
-      next = setTabTitle(next, tabId, meta.title);
-    }
-    if (meta.pinned) {
-      next = toggleTabPinned(next, tabId, true);
-    }
-    if (meta.kept) {
-      // By id: the restored pane is this tab, whatever its path is spelled as.
-      next = {
-        ...next,
-        tabs: next.tabs.map((tab) => (tab.id === tabId && tab.launcher === "file" ? { ...tab, kept: true } : tab)),
-      };
-    }
-    return next;
-  }
-
   let hydratedSplitForRepo: string | null = null;
+  let preservePersistedGroupsForRepo = $state<string | null>(null);
 
   /**
    * After a reload: the tabs this repository's dock had, taken over from the
@@ -1244,7 +1212,13 @@
           let next = built.state;
           for (const entry of plan.tabs) {
             const id = built.idMap.get(entry.oldId);
-            if (id) next = applyPersistedLeafMeta(next, id, entry.meta);
+            if (id) next = applyPersistedLeafMeta(next, id, entry.meta, { mode: "reload" });
+          }
+          // Reclaim adopted `detached:` records and their `adoptedDrops` exit
+          // watchers for every eager tab before committing `tabState`, so eager
+          // panes attach cleanly without double-counting against the session cap.
+          for (const sessionId of built.eagerSessionIds) {
+            reclaimAdoptedSession(sessionId);
           }
           // Tabs opened while the host was being listed (a request's, the fallback
           // shell) stay, after these; a request's tab keeps focus, the saved tab has it otherwise.
@@ -1353,118 +1327,38 @@
         const stored = globalThis.localStorage?.getItem(key);
         const parsed = parsePersistedSplitWorkspace(stored);
         if (!parsed || parsed.groups.length === 0) return;
-        const paneIdMap = new Map<string, string>();
-        // After a restore the saved ids belong to the old page; this page's
-        // tab-N ids are fresh, so identity would pair a leaf with whatever
-        // tab happens to carry the same number.
-        if (restoredIdMap) for (const [oldId, newId] of restoredIdMap) paneIdMap.set(oldId, newId);
-        else for (const id of ids) paneIdMap.set(id, id);
-        let nextState = tabState;
-        const usedCurrentTabs = new Set<string>();
-        const allPersistedLeaves = parsed.groups.flatMap((group) => leafPaneIds(group.tree));
-        for (const leafId of allPersistedLeaves) {
-          const mappedId = paneIdMap.get(leafId);
-          if (mappedId !== undefined && usedCurrentTabs.has(mappedId)) continue;
-          const meta = parsed.leaves[leafId];
-          if (mappedId !== undefined) {
-            usedCurrentTabs.add(mappedId);
-            nextState = applyPersistedLeafMeta(nextState, mappedId, meta);
-            continue;
-          }
-          if (!meta) continue;
-          if (meta.launcher === "file") {
-            if (meta.snippet) {
-              const openedSnippet = openSnippetTab(nextState, {
-                title: meta.snippet.title,
-                content: meta.snippet.content,
-                reuseExisting: false,
-                focus: false,
-              });
-              if (openedSnippet.id) {
-                nextState = applyPersistedLeafMeta(openedSnippet.state, openedSnippet.id, meta);
-                paneIdMap.set(leafId, openedSnippet.id);
-                usedCurrentTabs.add(openedSnippet.id);
-              }
-              continue;
+        const registered = get(terminalSessions);
+        const maxNewSessions = remainingSessionBudget({
+          sessionLimit: currentSessionLimit(),
+          registeredCount: registered.length,
+          registeredKeys: new Set(registered.map((record) => record.key)),
+          tabState,
+        });
+        const hydrated = planSplitHydration({
+          workspace: parsed,
+          tabState,
+          restoredIdMap,
+          browserSessions: $hostPlatform.browser_sessions,
+          reclaimAdopted: (sessionId) => {
+            const reclaimed = reclaimAdoptedSession(sessionId);
+            if (!reclaimed || !repoPath || !sameRepo(reclaimed.repoPath, repoPath, pathOpts)) {
+              return null;
             }
-            const opened = openFileTab(nextState, {
-              filePath: meta.filePath,
-              checkout: meta.checkout,
-              line: meta.revealLine ?? null,
-              column: meta.revealColumn ?? null,
-              reuseExisting: false,
-              focus: false,
-            });
-            if (opened.id) {
-              nextState = applyPersistedLeafMeta(opened.state, opened.id, meta);
-              paneIdMap.set(leafId, opened.id);
-              usedCurrentTabs.add(opened.id);
-            }
-            continue;
-          }
-          if (meta.launcher === "browser") {
-            if ($hostPlatform.browser_sessions) {
-              const opened = openBrowserTab(nextState, meta.url);
-              if (opened.id) {
-                nextState = applyPersistedLeafMeta(
-                  { ...opened.state, activeId: nextState.activeId ?? opened.id },
-                  opened.id,
-                  meta,
-                );
-                paneIdMap.set(leafId, opened.id);
-                usedCurrentTabs.add(opened.id);
-              }
-            }
-            continue;
-          }
-          if (meta.backendSessionId) {
-            const reclaimed = reclaimAdoptedSession(meta.backendSessionId);
-            if (reclaimed && repoPath && sameRepo(reclaimed.repoPath, repoPath, pathOpts)) {
-              const attached = openAttachedChildTab(nextState, {
-                sessionId: reclaimed.sessionId,
-                parentSessionId: meta.parentSessionId,
-                launcher: reclaimed.launcher,
-                title: meta.parentSessionId ? (reclaimed.title ?? null) : null,
-                focus: false,
-              });
-              if (attached.id) {
-                let hydrated = attached.state;
-                if (!meta.parentSessionId && reclaimed.title) {
-                  hydrated = setTabTitle(hydrated, attached.id, reclaimed.title);
-                }
-                nextState = applyPersistedLeafMeta(hydrated, attached.id, meta);
-                paneIdMap.set(leafId, attached.id);
-                usedCurrentTabs.add(attached.id);
-                continue;
-              }
-            }
-          }
-          // After a restore a session leaf whose session is gone has no tab; pairing
-          // it with any other tab of its launcher would split the wrong session.
-          if (restoredIdMap && meta.backendSessionId) continue;
-          const fallbackExisting = nextState.tabs.find(
-            (tab) => !usedCurrentTabs.has(tab.id) && tab.launcher === meta.launcher,
-          );
-          if (fallbackExisting) {
-            nextState = applyPersistedLeafMeta(nextState, fallbackExisting.id, meta);
-            paneIdMap.set(leafId, fallbackExisting.id);
-            usedCurrentTabs.add(fallbackExisting.id);
-          }
-        }
-        const restoredGroups = remapSplitGroups(parsed.groups, paneIdMap);
-        if (restoredGroups.length > 0) {
-          const targetGroup =
-            (parsed.activeGroupId
-              ? restoredGroups.find((group) => group.id === parsed.activeGroupId)
-              : null) ?? restoredGroups[0];
-          const preferredPane =
-            targetGroup.activePaneId ?? leafPaneIds(targetGroup.tree)[0];
-          if (preferredPane && parsed.activeGroupId !== null) {
-            nextState = activateTab(nextState, preferredPane);
-          }
-          applyGroupsAndCoLocate(restoredGroups, nextState);
-        } else if (nextState !== tabState) {
-          tabState = nextState;
+            return {
+              sessionId: reclaimed.sessionId,
+              launcher: reclaimed.launcher,
+              ...(reclaimed.title ? { title: reclaimed.title } : {}),
+            };
+          },
+          maxNewSessions,
+          maxStripTabs: MAX_STRIP_TABS,
+        });
+        preservePersistedGroupsForRepo =
+          !hydrated.complete || hydrated.groups.length === 0 ? key : null;
+        if (hydrated.groups.length > 0) {
+          applyGroupsAndCoLocate(hydrated.groups, hydrated.tabState, { fromHydration: true });
+        } else if (hydrated.tabState !== tabState) {
+          tabState = hydrated.tabState;
         }
       } catch {
         /* localStorage unavailable */
@@ -1526,7 +1420,8 @@
       backendIdOf,
       (tab) => tabStatuses[tab.id] === "exited",
     );
-    if (currentGroups.length === 0) {
+    const preserveSavedGroups = preservePersistedGroupsForRepo === key;
+    if (preserveSavedGroups || currentGroups.length === 0) {
       if (pendingSplitWrite?.key === key) {
         if (splitPersistTimer !== null) {
           clearTimeout(splitPersistTimer);
@@ -1534,13 +1429,27 @@
         }
         pendingSplitWrite = null;
       }
-      const stripOnly = composeWorkspaceWithStrip(null, strip);
+      let existingRaw: string | null = null;
+      if (preserveSavedGroups) {
+        try {
+          existingRaw = globalThis.localStorage?.getItem(key) ?? null;
+        } catch {
+          existingRaw = null;
+        }
+      }
+      const decision = resolveSplitPersistence({
+        existingRaw,
+        serializedGroups: null,
+        strip,
+        preserveSavedGroups,
+      });
+      if (!decision.shouldWrite) return;
       if (
         lastPersistedSplitKey !== key ||
-        lastPersistedSplitJson !== stripOnly ||
-        lastPersistedStructuralJson !== stripOnly
+        lastPersistedSplitJson !== decision.payload ||
+        lastPersistedStructuralJson !== decision.payload
       ) {
-        writeSplitStorage(key, stripOnly, stripOnly);
+        writeSplitStorage(key, decision.payload, decision.payload);
       }
       return;
     }
@@ -2861,6 +2770,7 @@
     const openedState = openTab(tabState, launcher, initialPrompt);
     const created = openedState.tabs.find((tab) => !tabState.tabs.includes(tab));
     if (!created) return null;
+    preservePersistedGroupsForRepo = null;
     tabState = openedState;
     if (autoWake) tabState = setTabAutoWake(tabState, created.id, true);
     if (purpose) tabState = setTabPurpose(tabState, created.id, purpose);
@@ -3227,6 +3137,7 @@
     if (ownerGroup && remainingSplitLeaves.length < 2 && inlineRenameGroupId === ownerGroup.id) {
       inlineRenameGroupId = null;
     }
+    preservePersistedGroupsForRepo = null;
     splitGroups = removePaneFromGroups(splitGroups, id);
     if (ownerGroup) {
       const rebalanced = removePaneAndReequalize(ownerGroup.tree, id);

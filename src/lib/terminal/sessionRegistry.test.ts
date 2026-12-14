@@ -401,3 +401,57 @@ describe("closeWithConfirmation origin", () => {
     expect(close).toHaveBeenLastCalledWith();
   });
 });
+
+describe("atomic slot handoff via takeOver", () => {
+  it("replaces an adopted detached record at the exact session limit in one publish without SessionCapacityError", () => {
+    const registry = createSessionRegistry();
+    setTerminalSessionLimit(2);
+    try {
+      const d1 = registry.adopt(record({ key: "detached:s-1", sessionId: "s-1", status: "Still running" }));
+      const d2 = registry.adopt(record({ key: "detached:s-2", sessionId: "s-2", status: "Still running" }));
+      expect(get(registry)).toHaveLength(2);
+
+      const snapshots: string[][] = [];
+      const stop = registry.subscribe((rows) => snapshots.push(rows.map((r) => r.key).sort()));
+      snapshots.length = 0;
+
+      const tab1 = registry.takeOver(record({ key: "tab-1", status: "starting" }), "s-1");
+      const tab2 = registry.takeOver(record({ key: "tab-2", status: "starting" }), "s-2");
+
+      // Single publish per handoff, zero duplicate rows, never exceeds limit.
+      expect(snapshots).toEqual([
+        ["detached:s-2", "tab-1"],
+        ["tab-1", "tab-2"],
+      ]);
+      expect(get(registry).map((r) => [r.key, r.sessionId]).sort()).toEqual([
+        ["tab-1", "s-1"],
+        ["tab-2", "s-2"],
+      ]);
+
+      // Old detached slot handles are harmless if released later.
+      d1.release();
+      d2.release();
+      expect(get(registry)).toHaveLength(2);
+
+      tab1.release();
+      tab2.release();
+      stop();
+    } finally {
+      setTerminalSessionLimit(undefined);
+    }
+  });
+
+  it("enforces session capacity when no matching record exists unless allowOverLimit is true", () => {
+    const registry = createSessionRegistry();
+    setTerminalSessionLimit(1);
+    try {
+      registry.reserve(record({ key: "tab-1", sessionId: "s-1" }));
+      expect(() => registry.takeOver(record({ key: "tab-2" }), "s-unknown")).toThrow(/All 1 terminal sessions/);
+      const over = registry.takeOver(record({ key: "tab-2" }), "s-unknown", { allowOverLimit: true });
+      expect(get(registry).map((r) => r.key).sort()).toEqual(["tab-1", "tab-2"]);
+      over.release();
+    } finally {
+      setTerminalSessionLimit(undefined);
+    }
+  });
+});

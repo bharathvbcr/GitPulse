@@ -404,3 +404,70 @@ describe("the adoption latches tell a failed listing from an empty one", () => {
     expect(get(detachedAdoptionFailed)).toBe(false);
   });
 });
+
+describe("reclaiming eager restored tabs at the exact session limit", () => {
+  it("releases detached slots and unsubscribes adoptedDrops exit watchers for every eager tab", async () => {
+    const { reclaimAdoptedSession } = await import("./detachedSessions");
+    const { buildRestoredStrip, planReloadRestore } = await import("./reloadRestore");
+    const { setTerminalSessionLimit } = await import("./sessionLimit");
+
+    setTerminalSessionLimit(3);
+    try {
+      const { registry, handlers, adopt } = setup([
+        row({ id: "s-1", launcher: "shell" }),
+        row({ id: "s-2", launcher: "claude" }),
+        row({ id: "s-3", launcher: "shell" }),
+      ]);
+      expect(await adopt()).toBe(3);
+      expect(get(registry)).toHaveLength(3);
+      expect(handlers.has("s-1")).toBe(true);
+      expect(handlers.has("s-2")).toBe(true);
+      expect(handlers.has("s-3")).toBe(true);
+
+      const plan = planReloadRestore({
+        strip: {
+          activeId: "tab-1",
+          order: ["tab-1", "tab-2", "tab-3"],
+          leaves: {
+            "tab-1": { launcher: "shell", slotIndex: 0, backendSessionId: "s-1" },
+            "tab-2": { launcher: "claude", slotIndex: 1, backendSessionId: "s-2" },
+            "tab-3": { launcher: "shell", slotIndex: 2, backendSessionId: "s-3" },
+          },
+        },
+        available: get(registry).map((r) => ({
+          sessionId: r.sessionId!,
+          repoPath: r.repoPath,
+          launcher: r.launcher!,
+        })),
+        belongsHere: (fact) => fact.repoPath === "/repos/app",
+        splitLeafIds: new Set(["tab-1", "tab-2"]),
+        maxTabs: 32,
+      });
+      const built = buildRestoredStrip(plan);
+      expect(built.eagerSessionIds).toEqual(["s-1", "s-2"]);
+
+      for (const sessionId of built.eagerSessionIds) {
+        const reclaimed = reclaimAdoptedSession(sessionId, registry);
+        expect(reclaimed?.sessionId).toBe(sessionId);
+      }
+
+      // Eager exit watchers were unsubscribed and adoptedDrops entries cleared.
+      expect(handlers.has("s-1")).toBe(false);
+      expect(handlers.has("s-2")).toBe(false);
+      // Deferred background tab stays adopted and watched until shown.
+      expect(handlers.has("s-3")).toBe(true);
+      expect(get(registry).map((r) => r.key)).toEqual(["detached:s-3"]);
+      // Calling reclaim again returns null (already removed from adoptedDrops/registry).
+      expect(reclaimAdoptedSession("s-1", registry)).toBeNull();
+
+      // Both eager tabs can now reserve slots at the exact limit with zero SessionCapacityError.
+      const slot1 = registry.reserve({ key: "tab-1", repoPath: "/repos/app", label: "Shell", status: "starting", close: async () => {} });
+      const slot2 = registry.reserve({ key: "tab-2", repoPath: "/repos/app", label: "Claude", status: "starting", close: async () => {} });
+      expect(get(registry).map((r) => r.key).sort()).toEqual(["detached:s-3", "tab-1", "tab-2"]);
+      slot1.release();
+      slot2.release();
+    } finally {
+      setTerminalSessionLimit(undefined);
+    }
+  });
+});
