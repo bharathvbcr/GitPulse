@@ -66,6 +66,224 @@ pub async fn write_async(
     }
 }
 
+/// Broadcasts keystrokes to multiple sessions through `waylode-ptyd` (or
+/// in-process on non-Unix), dropping any session awaiting prompt approval.
+pub async fn broadcast_write_async(
+    state: &TerminalSessions,
+    sessions: Vec<String>,
+    data: String,
+    binary: bool,
+) -> Result<super::BroadcastWriteReply, String> {
+    let bytes = if binary {
+        super::binary_input(&data)?
+    } else {
+        data.into_bytes()
+    };
+    if bytes.len() > super::MAX_PTY_INPUT_BYTES {
+        return Err(format!(
+            "Terminal broadcast input is {} bytes; the per-write limit is {}",
+            bytes.len(),
+            super::MAX_PTY_INPUT_BYTES
+        ));
+    }
+    #[cfg(unix)]
+    {
+        let host = state.host.clone();
+        control_async(state, "terminal_broadcast_write", move |_| {
+            host.broadcast_write_blocking(&sessions, &bytes)
+        })
+        .await
+    }
+    #[cfg(not(unix))]
+    {
+        let state_ref = state.clone();
+        control_async(state, "terminal_broadcast_write", move |_| {
+            let mut reply = super::BroadcastWriteReply::default();
+            if bytes.is_empty() || sessions.is_empty() {
+                return Ok(reply);
+            }
+            let mut seen = std::collections::HashSet::with_capacity(sessions.len());
+            for session in sessions {
+                if !seen.insert(session.clone()) {
+                    continue;
+                }
+                let Some(telemetry) = super::engine_session_telemetry(&state_ref.engine, &session)
+                else {
+                    reply.skipped.push(super::BroadcastSkipped {
+                        session,
+                        reason: super::BroadcastSkipReason::NotFound,
+                        detail: None,
+                    });
+                    continue;
+                };
+                if telemetry.ended {
+                    reply.skipped.push(super::BroadcastSkipped {
+                        session,
+                        reason: super::BroadcastSkipReason::Ended,
+                        detail: None,
+                    });
+                    continue;
+                }
+                if let Some(prompt) = telemetry.agent_prompt {
+                    reply.skipped.push(super::BroadcastSkipped {
+                        session,
+                        reason: super::BroadcastSkipReason::BlockedPermission,
+                        detail: prompt.detail,
+                    });
+                    continue;
+                }
+                match super::engine_write_pty_bytes(&state_ref.engine, &session, &bytes) {
+                    Ok(()) => reply.delivered.push(session),
+                    Err(err) => reply.skipped.push(super::BroadcastSkipped {
+                        session,
+                        reason: super::BroadcastSkipReason::WriteFailed,
+                        detail: Some(err),
+                    }),
+                }
+            }
+            Ok(reply)
+        })
+        .await
+    }
+}
+
+/// Lists saved split recipes from `waylode-ptyd`.
+pub async fn list_recipes_async(
+    state: &TerminalSessions,
+) -> Result<Vec<serde_json::Value>, String> {
+    #[cfg(unix)]
+    {
+        let host = state.host.clone();
+        control_async(state, "terminal_list_recipes", move |_| host.list_recipes()).await
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = state;
+        Ok(Vec::new())
+    }
+}
+
+/// Saves or updates a split recipe in `waylode-ptyd`.
+pub async fn save_recipe_async(
+    state: &TerminalSessions,
+    recipe: serde_json::Value,
+) -> Result<Vec<serde_json::Value>, String> {
+    #[cfg(unix)]
+    {
+        let host = state.host.clone();
+        control_async(state, "terminal_save_recipe", move |_| {
+            host.save_recipe(recipe)
+        })
+        .await
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (state, recipe);
+        Ok(Vec::new())
+    }
+}
+
+/// Deletes a saved split recipe in `waylode-ptyd`.
+pub async fn delete_recipe_async(
+    state: &TerminalSessions,
+    id: String,
+) -> Result<Vec<serde_json::Value>, String> {
+    #[cfg(unix)]
+    {
+        let host = state.host.clone();
+        control_async(state, "terminal_delete_recipe", move |_| {
+            host.delete_recipe(id)
+        })
+        .await
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (state, id);
+        Ok(Vec::new())
+    }
+}
+
+/// Replaces all saved split recipes in `waylode-ptyd`.
+pub async fn replace_recipes_async(
+    state: &TerminalSessions,
+    recipes: Vec<serde_json::Value>,
+) -> Result<Vec<serde_json::Value>, String> {
+    #[cfg(unix)]
+    {
+        let host = state.host.clone();
+        control_async(state, "terminal_replace_recipes", move |_| {
+            host.replace_recipes(recipes)
+        })
+        .await
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = state;
+        Ok(recipes)
+    }
+}
+
+/// Reads persisted split groups for `scope` from `waylode-ptyd`.
+pub async fn get_split_groups_async(
+    state: &TerminalSessions,
+    scope: String,
+) -> Result<Vec<serde_json::Value>, String> {
+    #[cfg(unix)]
+    {
+        let host = state.host.clone();
+        control_async(state, "terminal_get_split_groups", move |_| {
+            host.get_split_groups(scope)
+        })
+        .await
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (state, scope);
+        Ok(Vec::new())
+    }
+}
+
+/// Persists split groups for `scope` in `waylode-ptyd`.
+pub async fn save_split_groups_async(
+    state: &TerminalSessions,
+    scope: String,
+    groups: Vec<serde_json::Value>,
+) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        let host = state.host.clone();
+        control_async(state, "terminal_save_split_groups", move |_| {
+            host.save_split_groups(scope, groups)
+        })
+        .await
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (state, scope, groups);
+        Ok(())
+    }
+}
+
+/// Deletes persisted split groups for `scope` in `waylode-ptyd`.
+pub async fn delete_split_groups_async(
+    state: &TerminalSessions,
+    scope: String,
+) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        let host = state.host.clone();
+        control_async(state, "terminal_delete_split_groups", move |_| {
+            host.delete_split_groups(scope)
+        })
+        .await
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (state, scope);
+        Ok(())
+    }
+}
+
 /// Verifies unread peer messages exist in `agent_mailbox` (without claiming
 /// them) and that `"agy"` is the foreground process before writing
 /// [`super::PEER_WAKE_PROMPT`] on the session's input lane.

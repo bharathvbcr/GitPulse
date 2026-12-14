@@ -2060,6 +2060,11 @@ export type SplitChord =
   | "split-down"
   | "zoom-pane"
   | "unsplit"
+  | "swap-pane"
+  | "flip-split"
+  | "equalize-splits"
+  | "copy-mode"
+  | "toggle-broadcast"
   | "focus-left"
   | "focus-right"
   | "focus-up"
@@ -2079,6 +2084,12 @@ function altSplitKey(event: { key: string; code?: string }): SplitChord | null {
   if (event.key === "]" || event.code === "BracketRight") return "focus-next-pane";
   if (event.key === "[" || event.code === "BracketLeft") return "focus-prev-pane";
   if (event.key === "0" || event.code === "Digit0") return "unsplit";
+  const lower = event.key.toLowerCase();
+  if (lower === "s" || event.code === "KeyS") return "swap-pane";
+  if (lower === "f" || event.code === "KeyF") return "flip-split";
+  if (lower === "e" || event.code === "KeyE") return "equalize-splits";
+  if (lower === "v" || event.code === "KeyV") return "copy-mode";
+  if (lower === "b" || event.code === "KeyB") return "toggle-broadcast";
   const digitMatch =
     /^[1-8]$/.exec(event.key)?.[0] ??
     /^Digit([1-8])$/.exec(event.code ?? "")?.[1];
@@ -2087,6 +2098,15 @@ function altSplitKey(event: { key: string; code?: string }): SplitChord | null {
   }
   return null;
 }
+
+const NON_REPEATABLE_ALT_CHORDS: ReadonlySet<SplitChord> = new Set([
+  "unsplit",
+  "swap-pane",
+  "flip-split",
+  "equalize-splits",
+  "copy-mode",
+  "toggle-broadcast",
+]);
 
 function altShiftSplitKey(event: { key: string; code?: string }): SplitChord | null {
   if (event.code === "BracketRight" || event.key === "}" || event.key === "]") {
@@ -2137,7 +2157,7 @@ export function terminalSplitChord(
     if (event.metaKey && event.altKey && !event.ctrlKey) {
       if (event.shiftKey) return altShiftSplitKey(event);
       const hit = altSplitKey(event);
-      if (hit === "unsplit" && event.repeat) return "ignore";
+      if (hit && NON_REPEATABLE_ALT_CHORDS.has(hit) && event.repeat) return "ignore";
       return hit;
     }
     return null;
@@ -2154,7 +2174,7 @@ export function terminalSplitChord(
     if (event.altKey) {
       if (event.shiftKey) return altShiftSplitKey(event);
       const hit = altSplitKey(event);
-      if (hit === "unsplit" && event.repeat) return "ignore";
+      if (hit && NON_REPEATABLE_ALT_CHORDS.has(hit) && event.repeat) return "ignore";
       return hit;
     }
   }

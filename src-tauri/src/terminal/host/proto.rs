@@ -25,7 +25,10 @@ use std::io::{self, Read, Write};
 /// so its sessions cannot say "waiting on you": it is another protocol's host.
 /// 6 added `SpawnRequest.isolation` (`Option<IsolationSpawnSpec>`) for runtime
 /// isolation postures (`Native` / `Contained` / `Container`).
-pub const PROTOCOL: u32 = 6;
+/// 7 added daemon-enforced `BroadcastWrite` (checking protocol-5 `screen` /
+/// `Telemetry` prompt state before writing) and authoritative host-side split
+/// group and recipe CRUD requests.
+pub const PROTOCOL: u32 = 7;
 
 /// Longest JSON header accepted. A spawn request (argv and environment are
 /// bounded at 128 KiB each by `validate_pty_options`) is the largest a caller
@@ -157,6 +160,39 @@ pub enum Request {
     /// Returns orchestration lineage, session token hashes (RAM-only), telemetry,
     /// and `AgentSessionMeta` for live sessions held by `gitpulse-ptyd`.
     OrchestrationSnapshot,
+    /// Daemon-enforced broadcast write: the payload is the raw bytes to type
+    /// (bounded by `MAX_PAYLOAD_BYTES`), delivered only to target sessions that
+    /// are live and NOT awaiting user prompt input in protocol-5 screen/telemetry state.
+    BroadcastWrite {
+        sessions: Vec<String>,
+    },
+    /// Lists all saved split recipes persisted in the host's layout store.
+    ListRecipes,
+    /// Saves or updates a split recipe in the host's layout store.
+    SaveRecipe {
+        recipe: serde_json::Value,
+    },
+    /// Deletes a saved split recipe by id from the host's layout store.
+    DeleteRecipe {
+        id: String,
+    },
+    /// Replaces the full saved split recipe list in the host's layout store.
+    ReplaceRecipes {
+        recipes: Vec<serde_json::Value>,
+    },
+    /// Reads persisted split groups for `scope` from the host's layout store.
+    GetSplitGroups {
+        scope: String,
+    },
+    /// Persists split groups for `scope` in the host's layout store.
+    SaveSplitGroups {
+        scope: String,
+        groups: Vec<serde_json::Value>,
+    },
+    /// Removes persisted split groups for `scope` from the host's layout store.
+    DeleteSplitGroups {
+        scope: String,
+    },
 }
 
 /// A request with the id its reply will carry.
@@ -349,6 +385,8 @@ pub struct SpawnReply {
     pub process_error: Option<String>,
 }
 
+pub use super::super::{BroadcastSkipReason, BroadcastSkipped, BroadcastWriteReply};
+
 /// A session the host holds, as `list` reports it.
 pub type Listing = TerminalListing;
 /// What `attach` and `spawn` answer.
@@ -520,7 +558,7 @@ mod tests {
     /// named for the protocol.
     #[test]
     fn the_transcript_request_has_a_pinned_shape_and_lives_on_protocol_three() {
-        assert_eq!(PROTOCOL, 6);
+        assert_eq!(PROTOCOL, 7);
         assert_ne!(
             crate::terminal::host::socket_name(PROTOCOL),
             crate::terminal::host::socket_name(3)
@@ -798,5 +836,45 @@ mod tests {
         .unwrap();
         let back_iso: Envelope = serde_json::from_str(&wire_iso).unwrap();
         assert_eq!(back_iso.request, Request::Spawn { request: req_iso });
+    }
+
+    #[test]
+    fn protocol_seven_broadcast_and_layout_requests_round_trip() {
+        let mut wire = Vec::new();
+        let bcast = Envelope {
+            id: 42,
+            request: Request::BroadcastWrite {
+                sessions: vec!["term-1-a".into(), "term-1-b".into()],
+            },
+        };
+        write_frame(&mut wire, &bcast, b"ls -la\n").unwrap();
+        let mut input = wire.as_slice();
+        let (header, payload) = read_frame(&mut input).unwrap().unwrap();
+        assert_eq!(decode::<Envelope>(&header).unwrap(), bcast);
+        assert_eq!(payload, b"ls -la\n");
+
+        let reply = BroadcastWriteReply {
+            delivered: vec!["term-1-a".into()],
+            skipped: vec![BroadcastSkipped {
+                session: "term-1-b".into(),
+                reason: BroadcastSkipReason::BlockedPermission,
+                detail: Some("Run rm -rf?".into()),
+            }],
+        };
+        let encoded = serde_json::to_value(&reply).unwrap();
+        assert_eq!(
+            serde_json::from_value::<BroadcastWriteReply>(encoded).unwrap(),
+            reply
+        );
+
+        let save = Envelope {
+            id: 43,
+            request: Request::SaveSplitGroups {
+                scope: "/repo/demo".into(),
+                groups: vec![serde_json::json!({"id": "g1"})],
+            },
+        };
+        let text = serde_json::to_string(&save).unwrap();
+        assert_eq!(serde_json::from_str::<Envelope>(&text).unwrap(), save);
     }
 }

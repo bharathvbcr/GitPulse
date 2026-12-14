@@ -7926,7 +7926,6 @@ pub(crate) mod tests {
             host_key_set: vec!["SHA256:abc".into()],
             remote_dir: ".waylode-runner/worktrees/0123456789abcdef".into(),
             workspace: Workspace::Snapshot,
-            tmux_session: "wl-0123456789abcdef".into(),
             runner_session_id: Some("0123456789abcdef".into()),
         };
         let tab = spawn_with(
@@ -7990,7 +7989,6 @@ pub(crate) mod tests {
             host_key_set: vec!["SHA256:abc".into()],
             remote_dir: ".waylode-runner/worktrees/0123456789abcdef".into(),
             workspace: Workspace::Snapshot,
-            tmux_session: "wl-0123456789abcdef".into(),
             runner_session_id: None,
         };
         let parent = spawn_with(

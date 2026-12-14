@@ -326,39 +326,32 @@ fn check_session_id(sid: &str) -> Result<(), RunnerRefusal> {
     }
 }
 
-/// The remote command of a session's first tab: attaches to the tmux session or
-/// creates it, running `start.sh`. Only `start` uses it: a command that can
-/// create a session can also run the agent again. It is one tmux invocation on
-/// the runner's own socket that first starts the server and sets
-/// [`wire::TMUX_OPTIONS`], so they apply whether the server is new or not.
-pub fn attach_command(tmux: &str, sid: &str) -> Result<String, RunnerRefusal> {
+/// The remote command of a session's first tab: attaches to the `waylode-ptyd`
+/// session or creates it, running `start.sh`. Only `start` uses it: a command
+/// that can create a session can also run the agent again.
+pub fn attach_command(ptyd: &str, sid: &str) -> Result<String, RunnerRefusal> {
     check_session_id(sid)?;
-    let mut prelude = String::new();
-    for word in wire::tmux_server_prelude() {
-        prelude.push_str(&if word == ";" { sh_quote(";")? } else { word });
-        prelude.push(' ');
-    }
     Ok(format!(
-        "{} -L {} {prelude}new-session -A -s {} {} {}",
-        sh_quote(tmux)?,
-        wire::TMUX_SOCKET,
-        sh_quote(&wire::tmux_session(sid))?,
+        "{} --dir {} attach --session {} --command {} {}",
+        sh_quote(ptyd)?,
+        sh_quote(&wire::ptyd_dir())?,
+        sh_quote(&wire::ptyd_session(sid))?,
         sh_quote("/bin/sh")?,
         sh_quote(&format!("{}/start.sh", wire::session_dir(sid)))?
     ))
 }
 
-/// The remote command of every later tab: attaches to the session's tmux
-/// session and does nothing else. `attach-session` cannot create a session, so
-/// a session that ended in the meantime is an error in the tab, never a second
-/// run of the agent with the prompt sent again.
-pub fn reattach_command(tmux: &str, sid: &str) -> Result<String, RunnerRefusal> {
+/// The remote command of every later tab: attaches to the existing
+/// `waylode-ptyd` session (`--existing`) and does nothing else. It cannot
+/// create a session, so a session that ended in the meantime is an error in
+/// the tab, never a second run of the agent with the prompt sent again.
+pub fn reattach_command(ptyd: &str, sid: &str) -> Result<String, RunnerRefusal> {
     check_session_id(sid)?;
     Ok(format!(
-        "{} -L {} attach-session -t {}",
-        sh_quote(tmux)?,
-        wire::TMUX_SOCKET,
-        sh_quote(&wire::tmux_session(sid))?
+        "{} --dir {} attach --existing --session {}",
+        sh_quote(ptyd)?,
+        sh_quote(&wire::ptyd_dir())?,
+        sh_quote(&wire::ptyd_session(sid))?
     ))
 }
 
@@ -990,24 +983,27 @@ mod tests {
 
     #[test]
     fn a_session_tab_after_the_first_attaches_and_cannot_create() {
-        let first = attach_command("/usr/bin/tmux", "0123456789abcdef").unwrap();
-        let later = reattach_command("/usr/bin/tmux", "0123456789abcdef").unwrap();
-        assert!(first.contains("new-session -A"), "{first}");
+        let first = attach_command("/usr/local/bin/waylode-ptyd", "0123456789abcdef").unwrap();
+        let later = reattach_command("/usr/local/bin/waylode-ptyd", "0123456789abcdef").unwrap();
+        assert!(
+            first.contains("attach --session 'wl-0123456789abcdef' --command"),
+            "{first}"
+        );
         assert!(first.contains("start.sh"), "{first}");
         assert!(
-            later.contains("attach-session -t 'wl-0123456789abcdef'"),
+            later.contains("attach --existing --session 'wl-0123456789abcdef'"),
             "{later}"
         );
-        for forbidden in ["new-session", "start.sh", " sh ", "/bin/sh"] {
+        for forbidden in ["--command", "start.sh", " sh ", "/bin/sh", "tmux"] {
             assert!(!later.contains(forbidden), "{forbidden} in {later}");
         }
         // A tool path with shell syntax in it is data: one quoted word.
         assert_eq!(
-            reattach_command("/opt/tmux; rm -rf ~", "0123456789abcdef").unwrap(),
-            "'/opt/tmux; rm -rf ~' -L waylode attach-session -t 'wl-0123456789abcdef'"
+            reattach_command("/opt/waylode-ptyd; rm -rf ~", "0123456789abcdef").unwrap(),
+            "'/opt/waylode-ptyd; rm -rf ~' --dir '.waylode-runner/ptyd' attach --existing --session 'wl-0123456789abcdef'"
         );
         // An id is checked, not quoted.
-        assert!(reattach_command("/opt/tmux", "x'y").is_err());
+        assert!(reattach_command("/opt/waylode-ptyd", "x'y").is_err());
     }
 
     #[test]
@@ -1119,20 +1115,23 @@ mod tests {
 
     #[test]
     fn the_attach_command_quotes_every_word_and_names_no_person_text() {
-        let command = attach_command("/opt/homebrew/bin/tmux", "0123456789abcdef").unwrap();
+        let command = attach_command("/opt/homebrew/bin/waylode-ptyd", "0123456789abcdef").unwrap();
         assert_eq!(
             command,
-            "'/opt/homebrew/bin/tmux' -L waylode start-server ';' \
-             set-option -sq extended-keys on ';' set-option -sq focus-events on ';' \
-             set-option -sq set-clipboard on ';' set-option -gq allow-passthrough on ';' \
-             new-session -A -s 'wl-0123456789abcdef' '/bin/sh' \
+            "'/opt/homebrew/bin/waylode-ptyd' --dir '.waylode-runner/ptyd' \
+             attach --session 'wl-0123456789abcdef' --command '/bin/sh' \
              '.waylode-runner/sessions/0123456789abcdef/start.sh'"
         );
-        assert!(attach_command("/opt/tmux; rm -rf ~", "0123456789abcdef")
-            .unwrap()
-            .starts_with("'/opt/tmux; rm -rf ~' -L waylode "));
+        assert!(
+            attach_command("/opt/waylode-ptyd; rm -rf ~", "0123456789abcdef")
+                .unwrap()
+                .starts_with("'/opt/waylode-ptyd; rm -rf ~' --dir '.waylode-runner/ptyd' ")
+        );
         for bad_sid in ["x'y", "", "0123456789ABCDEF", "0123456789abcdef0"] {
-            assert!(attach_command("/opt/tmux", bad_sid).is_err(), "{bad_sid:?}");
+            assert!(
+                attach_command("/opt/waylode-ptyd", bad_sid).is_err(),
+                "{bad_sid:?}"
+            );
         }
     }
 }

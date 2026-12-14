@@ -11,8 +11,10 @@
 //! with a reason; when the first one's connection ends — it quit, crashed, or
 //! stopped reading for [`WRITE_DEADLINE`] — the next is welcome.
 
+use super::layouts::Layouts;
 use super::proto::{
-    self, Envelope, Hello, HostFrame, Request, Retired, WireEnded, WireNotice, PROTOCOL,
+    self, BroadcastSkipReason, BroadcastSkipped, BroadcastWriteReply, Envelope, Hello, HostFrame,
+    Request, Retired, WireEnded, WireNotice, PROTOCOL,
 };
 use super::receipts::Receipts;
 use super::transcripts::{ArmError, Limits, Transcripts};
@@ -376,6 +378,8 @@ struct Host {
     engine: Engine,
     link: Arc<Link>,
     receipts: Arc<Receipts>,
+    /// Authoritative persistent store for split groups and saved split recipes.
+    layouts: Arc<Layouts>,
     /// Each session's saved output, or why the store could not be opened: a
     /// host that cannot keep transcripts still holds terminals, and says so
     /// when asked rather than answering as if it had looked.
@@ -522,6 +526,19 @@ impl Host {
                 json(())
             }
             Request::OrchestrationSnapshot => json(engine::hosted_session_snapshot(&self.engine)),
+            Request::ListRecipes => json(self.layouts.list_recipes()),
+            Request::SaveRecipe { recipe } => json(self.layouts.save_recipe(recipe)?),
+            Request::DeleteRecipe { id } => json(self.layouts.delete_recipe(&id)?),
+            Request::ReplaceRecipes { recipes } => json(self.layouts.replace_recipes(recipes)?),
+            Request::GetSplitGroups { scope } => json(self.layouts.get_split_groups(&scope)),
+            Request::SaveSplitGroups { scope, groups } => {
+                self.layouts.save_split_groups(&scope, groups)?;
+                json(())
+            }
+            Request::DeleteSplitGroups { scope } => {
+                self.layouts.delete_split_groups(&scope)?;
+                json(())
+            }
             Request::Wakeups { session } => json(engine::reader_wakeups(&self.engine, &session)),
             Request::Size { session } => json(engine::pty_size(&self.engine, &session)?),
             Request::Hold { session } => {
@@ -550,6 +567,7 @@ impl Host {
             Request::Hello { .. }
             | Request::Retire
             | Request::Write { .. }
+            | Request::BroadcastWrite { .. }
             | Request::Resize { .. }
             | Request::Ack { .. }
             | Request::Background { .. }
@@ -600,6 +618,17 @@ impl Host {
                     let written = engine::write_pty_bytes(&host.engine, &session, &payload);
                     reply_to.reply(id, written.clone().map(|()| serde_json::Value::Null));
                     written
+                });
+                if let Err(error) = queued {
+                    conn.reply(id, Err(error));
+                }
+            }
+            Request::BroadcastWrite { sessions } => {
+                let (host, reply_to) = (self.clone(), conn.clone());
+                let queued = self.engine.control.spawn("host_broadcast_write", move || {
+                    let reply = broadcast_write_engine(&host.engine, &sessions, &payload);
+                    reply_to.reply(id, json(reply));
+                    Ok(())
                 });
                 if let Err(error) = queued {
                     conn.reply(id, Err(error));
@@ -697,6 +726,14 @@ fn operation_label(request: &Request) -> &'static str {
         Request::Telemetry { .. } => "host_telemetry",
         Request::SetAgentMeta { .. } => "host_agent_meta",
         Request::OrchestrationSnapshot => "host_orchestration_snapshot",
+        Request::BroadcastWrite { .. } => "host_broadcast_write",
+        Request::ListRecipes
+        | Request::SaveRecipe { .. }
+        | Request::DeleteRecipe { .. }
+        | Request::ReplaceRecipes { .. }
+        | Request::GetSplitGroups { .. }
+        | Request::SaveSplitGroups { .. }
+        | Request::DeleteSplitGroups { .. } => "host_layouts",
         Request::List => "host_list",
         _ => "host_control",
     }
@@ -704,6 +741,59 @@ fn operation_label(request: &Request) -> &'static str {
 
 fn json(value: impl Serialize) -> Result<serde_json::Value, String> {
     serde_json::to_value(value).map_err(|e| e.to_string())
+}
+
+/// Evaluates each target session's live protocol-5 prompt telemetry immediately
+/// before writing to its PTY master, dropping writes to sessions awaiting user
+/// prompt approval or already ended.
+pub(in crate::terminal) fn broadcast_write_engine(
+    engine: &Engine,
+    sessions: &[String],
+    payload: &[u8],
+) -> BroadcastWriteReply {
+    let mut reply = BroadcastWriteReply::default();
+    if payload.is_empty() || sessions.is_empty() {
+        return reply;
+    }
+    let mut seen = std::collections::HashSet::with_capacity(sessions.len());
+    for session in sessions {
+        if !seen.insert(session.as_str()) {
+            continue;
+        }
+        let Some(telemetry) = engine::session_telemetry(engine, session) else {
+            reply.skipped.push(BroadcastSkipped {
+                session: session.clone(),
+                reason: BroadcastSkipReason::NotFound,
+                detail: None,
+            });
+            continue;
+        };
+        if telemetry.ended {
+            reply.skipped.push(BroadcastSkipped {
+                session: session.clone(),
+                reason: BroadcastSkipReason::Ended,
+                detail: None,
+            });
+            continue;
+        }
+        if let Some(prompt) = telemetry.agent_prompt {
+            reply.skipped.push(BroadcastSkipped {
+                session: session.clone(),
+                reason: BroadcastSkipReason::BlockedPermission,
+                detail: prompt.detail,
+            });
+            continue;
+        }
+        match engine::write_pty_bytes(engine, session, payload) {
+            Ok(()) => reply.delivered.push(session.clone()),
+            Err(err) => reply.skipped.push(BroadcastSkipped {
+                session: session.clone(),
+                reason: BroadcastSkipReason::WriteFailed,
+                detail: Some(err),
+            }),
+        }
+    }
+    reply
 }
 
 /// Serves one connection until it ends.
@@ -894,6 +984,13 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
             return exit_code::FAILED;
         }
     };
+    let layouts = match Layouts::open(config.dir.join(super::LAYOUTS_DIR)) {
+        Ok(layouts) => Arc::new(layouts),
+        Err(error) => {
+            eprintln!("waylode-ptyd: {error}");
+            return exit_code::FAILED;
+        }
+    };
     let transcripts =
         Transcripts::open(config.dir.join(super::TRANSCRIPTS_DIR), Limits::default()).map(Arc::new);
     if let Err(error) = &transcripts {
@@ -924,6 +1021,7 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
         engine,
         link: Arc::default(),
         receipts,
+        layouts,
         transcripts,
         holds: Mutex::default(),
         retire: AtomicBool::new(false),
@@ -1496,5 +1594,211 @@ mod tests {
         payload.error = Some("PTY reader failed: x".into());
         mark_signalled(&mut payload, true);
         assert_eq!(payload.error.as_deref(), Some("PTY reader failed: x"));
+    }
+
+    /// Daemon integration test: `BroadcastWrite` drops writes to sessions with
+    /// an active protocol-5 prompt notice while delivering to unblocked sessions,
+    /// and layout/recipe CRUD persists across daemon restarts.
+    #[test]
+    fn broadcast_write_drops_blocked_prompt_sessions_and_layouts_persist_across_restart() {
+        use crate::terminal::host::proto::{
+            write_frame, BroadcastSkipReason, BroadcastWriteReply, Envelope, Request,
+        };
+        use crate::terminal::{AgentPrompt, Place, SpawnRequest};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo_dir = dir.path().join("repo");
+        std::fs::create_dir_all(&repo_dir).unwrap();
+        let init = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo_dir)
+            .status()
+            .expect("git init");
+        assert!(init.success(), "git init failed");
+        crate::test_support::trust_repo(&repo_dir);
+
+        let engine = crate::terminal::Engine::default();
+        let socket = dir
+            .path()
+            .join(crate::terminal::host::socket_name(super::PROTOCOL));
+        let serve_dir = dir.path().to_path_buf();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+
+        // Spawn two real PTY sessions inside the host engine, then mark one as
+        // awaiting permission prompt approval in protocol-5 telemetry.
+        let spawn_req = |id: &str| SpawnRequest {
+            session_id: id.into(),
+            place: Place::Task {
+                cwd: repo_dir.to_string_lossy().into_owned(),
+            },
+            rows: 24,
+            cols: 80,
+            program: Some("/bin/sh".into()),
+            args: Some(vec!["-c".into(), "cat >/dev/null".into()]),
+            env: None,
+            run_id: None,
+            parent_session_id: None,
+            child_launcher: None,
+            child_title: None,
+            token_hash_hex: None,
+            isolation: None,
+        };
+
+        let engine_for_test = engine.clone();
+        std::thread::spawn(move || {
+            let code = super::serve_for_unit_test(
+                super::ServeConfig {
+                    dir: serve_dir,
+                    idle_exit: Duration::from_secs(60),
+                    wakeups: None,
+                },
+                engine,
+            );
+            let _ = done_tx.send(code);
+        });
+        assert!(crate::test_support::env::wait_until(
+            Duration::from_secs(10),
+            || socket.exists()
+        ));
+
+        let mut stream = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        send_hello(&mut stream);
+        let hello = read_reply(&mut stream).unwrap();
+        assert!(hello.get("ok").is_some(), "hello failed: {hello:?}");
+
+        let call = |stream: &mut std::os::unix::net::UnixStream,
+                    id: u64,
+                    request: Request,
+                    payload: &[u8]|
+         -> serde_json::Value {
+            write_frame(stream, &Envelope { id, request }, payload).unwrap();
+            loop {
+                let frame = read_reply(stream).expect("expected reply");
+                if frame.get("kind").and_then(|v| v.as_str()) == Some("reply")
+                    && frame.get("id").and_then(|v| v.as_u64()) == Some(id)
+                {
+                    return frame;
+                }
+            }
+        };
+
+        let s1 = call(
+            &mut stream,
+            2,
+            Request::Spawn {
+                request: spawn_req("term-900-1"),
+            },
+            &[],
+        );
+        assert!(s1.get("ok").is_some(), "spawn s1 failed: {s1:?}");
+        let s2 = call(
+            &mut stream,
+            3,
+            Request::Spawn {
+                request: spawn_req("term-900-2"),
+            },
+            &[],
+        );
+        assert!(s2.get("ok").is_some(), "spawn s2 failed: {s2:?}");
+
+        // Flag s2 as awaiting a permission prompt in live protocol-5 telemetry.
+        {
+            let sessions = engine_for_test.lock_sessions();
+            let blocked = sessions.get("term-900-2").expect("blocked session");
+            let mut telemetry = blocked.telemetry.0.lock().unwrap();
+            telemetry.agent_prompt = Some(AgentPrompt {
+                kind: "permission".into(),
+                detail: Some("Allow bash: rm -rf /tmp/x?".into()),
+                since_ms: 1_700_000_000_000,
+            });
+        }
+
+        let bcast = call(
+            &mut stream,
+            4,
+            Request::BroadcastWrite {
+                sessions: vec![
+                    "term-900-1".into(),
+                    "term-900-2".into(),
+                    "term-900-3".into(),
+                ],
+            },
+            b"echo hi\n",
+        );
+        let reply: BroadcastWriteReply =
+            serde_json::from_value(bcast["ok"].clone()).expect("broadcast reply");
+        assert_eq!(reply.delivered, vec!["term-900-1".to_string()]);
+        assert_eq!(reply.skipped.len(), 2);
+        assert_eq!(reply.skipped[0].session, "term-900-2");
+        assert_eq!(
+            reply.skipped[0].reason,
+            BroadcastSkipReason::BlockedPermission
+        );
+        assert_eq!(
+            reply.skipped[0].detail.as_deref(),
+            Some("Allow bash: rm -rf /tmp/x?")
+        );
+        assert_eq!(reply.skipped[1].session, "term-900-3");
+        assert_eq!(reply.skipped[1].reason, BroadcastSkipReason::NotFound);
+
+        // Save recipe and split groups through protocol 7.
+        let recipe = serde_json::json!({
+            "id": "rec-1",
+            "name": "Dual Pane",
+            "tree": { "kind": "leaf", "slot": 0 },
+            "panes": [{ "slot": 0, "label": "Shell", "launcher": "shell" }],
+            "createdAt": 123
+        });
+        let saved_recipes = call(
+            &mut stream,
+            5,
+            Request::SaveRecipe {
+                recipe: recipe.clone(),
+            },
+            &[],
+        );
+        assert_eq!(saved_recipes["ok"].as_array().unwrap().len(), 1);
+
+        let groups = vec![serde_json::json!({
+            "id": "grp-1",
+            "tree": { "kind": "leaf", "paneId": "p1" },
+            "activePaneId": "p1"
+        })];
+        let saved_groups = call(
+            &mut stream,
+            6,
+            Request::SaveSplitGroups {
+                scope: "/repo/test".into(),
+                groups: groups.clone(),
+            },
+            &[],
+        );
+        assert!(saved_groups.get("ok").is_some());
+
+        // Stop sessions, retire host, and verify layouts survive a fresh host start.
+        let _ = call(&mut stream, 7, Request::StopAll, &[]);
+        drop(stream);
+        let mut retirer = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        write_frame(
+            &mut retirer,
+            &Envelope {
+                id: 1,
+                request: Request::Retire,
+            },
+            &[],
+        )
+        .unwrap();
+        let _ = read_reply(&mut retirer);
+        let _ = done_rx.recv_timeout(Duration::from_secs(10));
+
+        // Reopen layouts directly from ServeConfig.dir to confirm persistence.
+        let reopened = super::Layouts::open(dir.path().join(crate::terminal::host::LAYOUTS_DIR))
+            .expect("reopen layouts");
+        assert_eq!(reopened.list_recipes(), vec![recipe]);
+        assert_eq!(reopened.get_split_groups("/repo/test"), groups);
     }
 }

@@ -1,0 +1,96 @@
+#!/bin/sh
+# Test double for waylode-ptyd on remote runners. Used only by runner tests.
+#
+# State is one pid file per session under $HOME/.fake-ptyd. A session is live
+# while the pid in its file is. `attach --session <name> --command <cmd...>`
+# attaches to a live session or runs its command in the foreground.
+# `attach --existing --session <name>` attaches only to a live session.
+
+state="$HOME/.fake-ptyd"
+mkdir -p "$state"
+
+if [ "$1" = "--version" ]; then
+  echo "waylode-ptyd 0.2.0-beta.2 protocol 7"
+  exit 0
+fi
+
+dir=''
+if [ "$1" = "--dir" ]; then
+  dir=$2
+  shift 2
+fi
+
+cmd=$1
+shift
+
+alive() {
+  [ -f "$state/$1.pid" ] && kill -0 "$(cat "$state/$1.pid")" 2>/dev/null
+}
+
+case "$cmd" in
+  attach)
+    name=''
+    existing=0
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --existing) existing=1; shift ;;
+        --session) name=$2; shift 2 ;;
+        --command) shift; break ;;
+        *) shift ;;
+      esac
+    done
+    printf '%s\tattach\t%s\t%s\n' "$dir" "$name" "$existing" >> "$state/commands.log"
+    if alive "$name"; then
+      echo "attached $name"
+      exit 0
+    fi
+    if [ "$existing" = 1 ]; then
+      echo "session not found: $name" >&2
+      exit 1
+    fi
+    echo $$ > "$state/$name.pid"
+    "$@"
+    rc=$?
+    rm -f "$state/$name.pid"
+    exit $rc
+    ;;
+  list)
+    if [ -f "$HOME/.fake-ptyd-error" ]; then
+      cat "$HOME/.fake-ptyd-error" >&2
+      exit 1
+    fi
+    found=0
+    for f in "$state"/*.pid; do
+      [ -e "$f" ] || continue
+      name=$(basename "$f" .pid)
+      if alive "$name"; then
+        echo "$name"
+        found=1
+      fi
+    done
+    if [ "$found" = 0 ]; then
+      echo "no host running in $dir" >&2
+      exit 1
+    fi
+    ;;
+  kill)
+    name=''
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --session) name=$2; shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    if alive "$name"; then
+      kill "$(cat "$state/$name.pid")"
+      rm -f "$state/$name.pid"
+      exit 0
+    fi
+    echo "session not found: $name" >&2
+    exit 1
+    ;;
+  *)
+    echo "fake-waylode-ptyd: unsupported command $cmd" >&2
+    exit 2
+    ;;
+esac

@@ -12,6 +12,7 @@
 
 pub mod client;
 pub mod compat_v4;
+pub mod layouts;
 pub mod legacy;
 pub mod proto;
 mod receipts;
@@ -32,6 +33,8 @@ pub const LEGACY_BINARY_ENV: &str = "GITPULSE_PTYD";
 const RECEIPTS_DIR: &str = "receipts";
 /// Where each session's saved output lives inside the host directory.
 const TRANSCRIPTS_DIR: &str = "transcripts";
+/// Where persisted split groups and saved split recipes live inside the host directory.
+pub const LAYOUTS_DIR: &str = "layouts";
 
 /// The host directory in Waylode's config directory.
 pub fn default_dir() -> Option<PathBuf> {

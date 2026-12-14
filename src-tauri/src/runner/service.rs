@@ -769,33 +769,36 @@ impl RunnerService {
         Ok(())
     }
 
-    /// The tmux session names (`gp-<sid>` without the prefix) the runner holds.
-    fn list_tmux(
+    /// The `waylode-ptyd` session names (`wl-<sid>` without the prefix) the runner holds.
+    fn list_ptyd_sessions(
         &self,
         env: &SshEnv,
         alias: &str,
         tools: &Tools,
     ) -> Result<BTreeSet<String>, RunnerRefusal> {
         let remote = format!(
-            "{} -L {} list-sessions",
-            sh_quote(&tools.tmux)?,
-            wire::TMUX_SOCKET
+            "{} --dir {} list",
+            sh_quote(&tools.waylode_ptyd)?,
+            sh_quote(&wire::ptyd_dir())?,
         );
         let argv = ssh::batch_argv(env, alias, &remote)?;
         let run = ssh::run(env, &argv, None, KILL_TIMEOUT, ssh::MAX_OUTPUT)?;
         match run.status {
             0 => Ok(String::from_utf8_lossy(&run.stdout)
                 .lines()
-                .filter_map(|line| line.split(':').next())
-                .filter_map(wire::sid_of_tmux_session)
+                .filter_map(|line| line.split_whitespace().next())
+                .map(|token| token.trim_end_matches(':'))
+                .filter_map(wire::sid_of_ptyd_session)
                 .filter(|sid| is_session_id(sid))
                 .map(str::to_string)
                 .collect()),
-            1 if no_tmux_server(&run.stderr) => Ok(BTreeSet::new()),
+            1 if no_ptyd_host(&run.stderr) => Ok(BTreeSet::new()),
             _ => Err(run
-                .check("Listing tmux sessions")
+                .check("Listing waylode-ptyd sessions")
                 .err()
-                .unwrap_or_else(|| refuse(Code::RemoteFailed, "Listing tmux sessions failed."))),
+                .unwrap_or_else(|| {
+                    refuse(Code::RemoteFailed, "Listing waylode-ptyd sessions failed.")
+                })),
         }
     }
 
@@ -807,10 +810,10 @@ impl RunnerService {
         sid: &str,
     ) -> Result<StopFound, RunnerRefusal> {
         let remote = format!(
-            "{} -L {} kill-session -t {}",
-            sh_quote(&tools.tmux)?,
-            wire::TMUX_SOCKET,
-            sh_quote(&wire::tmux_session(sid))?
+            "{} --dir {} kill --session {}",
+            sh_quote(&tools.waylode_ptyd)?,
+            sh_quote(&wire::ptyd_dir())?,
+            sh_quote(&wire::ptyd_session(sid))?
         );
         let argv = ssh::batch_argv(env, alias, &remote)?;
         let run = match ssh::run(env, &argv, None, KILL_TIMEOUT, ssh::MAX_OUTPUT) {
@@ -823,7 +826,8 @@ impl RunnerService {
             255 => Ok(StopFound::Unreachable(
                 ssh::classify_failure(&run.stderr).message,
             )),
-            1 if no_tmux_server(&run.stderr)
+            1 if no_ptyd_host(&run.stderr)
+                || run.stderr.to_ascii_lowercase().contains("not found")
                 || run
                     .stderr
                     .to_ascii_lowercase()
@@ -832,10 +836,13 @@ impl RunnerService {
                 Ok(StopFound::NotRunning)
             }
             _ => Err(run
-                .check("Stopping the tmux session")
+                .check("Stopping the waylode-ptyd session")
                 .err()
                 .unwrap_or_else(|| {
-                    refuse(Code::RemoteFailed, "Stopping the tmux session failed.")
+                    refuse(
+                        Code::RemoteFailed,
+                        "Stopping the waylode-ptyd session failed.",
+                    )
                 })),
         }
     }
@@ -1974,7 +1981,7 @@ impl RunnerService {
         if !open {
             return Ok(Some(BTreeSet::new()));
         }
-        let live = match self.list_tmux(&self.env_for(&runner), &runner.alias, &tools) {
+        let live = match self.list_ptyd_sessions(&self.env_for(&runner), &runner.alias, &tools) {
             Ok(live) => live,
             Err(_) => return Ok(None),
         };
@@ -2137,8 +2144,8 @@ impl RunnerService {
     ) -> Result<TabSpec, RunnerRefusal> {
         let env = self.env_for(runner);
         let remote = match tab {
-            TabKind::First => ssh::attach_command(&tools.tmux, &session.id)?,
-            TabKind::Later => ssh::reattach_command(&tools.tmux, &session.id)?,
+            TabKind::First => ssh::attach_command(&tools.waylode_ptyd, &session.id)?,
+            TabKind::Later => ssh::reattach_command(&tools.waylode_ptyd, &session.id)?,
         };
         let mut args: Vec<String> = Vec::new();
         // `env -u` for every GITPULSE_* name the terminal sets and every one the
@@ -2174,7 +2181,6 @@ impl RunnerService {
                 session.id
             ),
             workspace: Workspace::Snapshot,
-            tmux_session: wire::tmux_session(&session.id),
             runner_session_id: Some(session.id.clone()),
         };
         Ok(TabSpec {
@@ -3565,7 +3571,7 @@ impl RunnerService {
         // answer is "unknown", never "go ahead": a tab that attached to nothing
         // would be an error there, but the person is told here, in words.
         let live = self
-            .list_tmux(&self.env_for(&runner), &runner.alias, &tools)
+            .list_ptyd_sessions(&self.env_for(&runner), &runner.alias, &tools)
             .map_err(|error| {
                 refuse(
                     Code::RunnerUnreachable,
@@ -3661,7 +3667,7 @@ impl RunnerService {
                 self.record_stop(&runner.id, sid, SessionState::Ended)?;
                 StopOutcome {
                     result: "stopped".into(),
-                    detail: "The tmux session was stopped.".into(),
+                    detail: "The waylode-ptyd session was stopped.".into(),
                 }
             }
             StopFound::NotRunning => {
@@ -3966,7 +3972,7 @@ impl RunnerService {
             .into());
         }
         // Cannot tell whether it runs: refuse rather than delete under it.
-        let live = self.list_tmux(&env, &runner.alias, &tools)?;
+        let live = self.list_ptyd_sessions(&env, &runner.alias, &tools)?;
         if live.contains(&session.id) {
             return Err(refuse(
                 Code::SessionRunning,
@@ -4086,15 +4092,14 @@ fn ended_session() -> RunnerError {
     .into()
 }
 
-/// Whether tmux's stderr says there is no tmux server, which is the answer
-/// "this runner holds no sessions". tmux also fails with `error connecting to
-/// <socket> (<reason>)`: only a socket that is not there (`No such file or
-/// directory`) is the same answer. Any other reason (`Permission denied`, a
-/// socket that is not a socket) means tmux could not be asked, which says
-/// nothing about the sessions and must never be counted as their absence.
-fn no_tmux_server(stderr: &str) -> bool {
+/// Whether `waylode-ptyd`'s stderr says there is no running host, which is the
+/// answer "this runner holds no sessions". Any other failure (`Permission
+/// denied`, a corrupt socket) means the host could not be asked and must never
+/// be counted as the sessions' absence.
+fn no_ptyd_host(stderr: &str) -> bool {
     let lower = stderr.to_ascii_lowercase();
     lower.contains("no server running on")
+        || lower.contains("no host running")
         || (lower.contains("error connecting to") && lower.contains("(no such file or directory)"))
 }
 

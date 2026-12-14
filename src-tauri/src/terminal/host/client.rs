@@ -969,6 +969,76 @@ impl HostClient {
         Ok(())
     }
 
+    /// Daemon-enforced broadcast write across `sessions`, dropping any session
+    /// with a standing prompt notice in protocol-5 telemetry.
+    pub fn broadcast_write_blocking(
+        &self,
+        sessions: &[String],
+        bytes: &[u8],
+    ) -> Result<crate::terminal::BroadcastWriteReply, String> {
+        let value = self.conn()?.call(
+            Request::BroadcastWrite {
+                sessions: sessions.to_vec(),
+            },
+            bytes,
+            CALL_DEADLINE,
+        )?;
+        let reply: crate::terminal::BroadcastWriteReply =
+            serde_json::from_value(value).map_err(|e| e.to_string())?;
+        for delivered in &reply.delivered {
+            self.inner.orchestration.note_input_with_origin(
+                delivered,
+                bytes,
+                crate::terminal::InputOrigin::Human,
+            );
+        }
+        Ok(reply)
+    }
+
+    /// Lists all saved split recipes from `waylode-ptyd`.
+    pub fn list_recipes(&self) -> Result<Vec<serde_json::Value>, String> {
+        self.call(Request::ListRecipes, CALL_DEADLINE)
+    }
+
+    /// Saves or updates a split recipe in `waylode-ptyd`.
+    pub fn save_recipe(&self, recipe: serde_json::Value) -> Result<Vec<serde_json::Value>, String> {
+        self.call(Request::SaveRecipe { recipe }, CALL_DEADLINE)
+    }
+
+    /// Deletes a saved split recipe by id in `waylode-ptyd`.
+    pub fn delete_recipe(&self, id: String) -> Result<Vec<serde_json::Value>, String> {
+        self.call(Request::DeleteRecipe { id }, CALL_DEADLINE)
+    }
+
+    /// Replaces the full saved split recipe list in `waylode-ptyd`.
+    pub fn replace_recipes(
+        &self,
+        recipes: Vec<serde_json::Value>,
+    ) -> Result<Vec<serde_json::Value>, String> {
+        self.call(Request::ReplaceRecipes { recipes }, CALL_DEADLINE)
+    }
+
+    /// Reads persisted split groups for `scope` from `waylode-ptyd`.
+    pub fn get_split_groups(&self, scope: String) -> Result<Vec<serde_json::Value>, String> {
+        self.call(Request::GetSplitGroups { scope }, CALL_DEADLINE)
+    }
+
+    /// Persists split groups for `scope` in `waylode-ptyd`.
+    pub fn save_split_groups(
+        &self,
+        scope: String,
+        groups: Vec<serde_json::Value>,
+    ) -> Result<(), String> {
+        self.call::<serde_json::Value>(Request::SaveSplitGroups { scope, groups }, CALL_DEADLINE)
+            .map(|_| ())
+    }
+
+    /// Deletes persisted split groups for `scope` in `waylode-ptyd`.
+    pub fn delete_split_groups(&self, scope: String) -> Result<(), String> {
+        self.call::<serde_json::Value>(Request::DeleteSplitGroups { scope }, CALL_DEADLINE)
+            .map(|_| ())
+    }
+
     /// Resizes `session`'s PTY and keeps the app's headless `vt100` parser in sync.
     pub fn resize_blocking(&self, session: &str, rows: u16, cols: u16) -> Result<(), String> {
         self.call::<serde_json::Value>(

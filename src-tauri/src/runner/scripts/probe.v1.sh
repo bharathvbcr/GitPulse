@@ -67,10 +67,13 @@ main() {
     emit git_upload_pack "$upload"
   fi
 
-  tmux_path=$(absolute "$(command -v tmux 2>/dev/null | one_line)")
-  emit tmux_path "$tmux_path"
-  if [ -n "$tmux_path" ]; then
-    emit tmux_version "$("$tmux_path" -V 2>/dev/null | one_line)"
+  waylode_ptyd_path=$(absolute "$(command -v waylode-ptyd 2>/dev/null | one_line)")
+  if [ -z "$waylode_ptyd_path" ] && [ -x "$HOME/.waylode/bin/waylode-ptyd" ]; then
+    waylode_ptyd_path="$HOME/.waylode/bin/waylode-ptyd"
+  fi
+  emit waylode_ptyd_path "$waylode_ptyd_path"
+  if [ -n "$waylode_ptyd_path" ]; then
+    emit waylode_ptyd_version "$("$waylode_ptyd_path" --version 2>/dev/null | one_line)"
   fi
 
   for tool in claude codex; do

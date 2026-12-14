@@ -84,7 +84,6 @@ pub enum Placement {
         host_key_set: Vec<String>,
         remote_dir: String,
         workspace: Workspace,
-        tmux_session: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         runner_session_id: Option<String>,
     },
@@ -321,7 +320,6 @@ mod tests {
             host_key_set: vec!["SHA256:abc".into()],
             remote_dir: ".waylode-runner/worktrees/0123456789abcdef".into(),
             workspace: Workspace::Snapshot,
-            tmux_session: "wl-0123456789abcdef".into(),
             runner_session_id: Some("0123456789abcdef".into()),
         }
     }

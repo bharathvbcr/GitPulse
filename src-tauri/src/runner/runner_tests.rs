@@ -58,7 +58,7 @@ const ALL_ON: GateConfig = GateConfig {
 
 const FAKE_SSH: &str = include_str!("testdata/fake-ssh");
 const FAKE_KEYSCAN: &str = include_str!("testdata/fake-ssh-keyscan");
-const FAKE_TMUX: &str = include_str!("testdata/fake-tmux");
+const FAKE_WAYLODE_PTYD: &str = include_str!("testdata/fake-waylode-ptyd");
 const FAKE_CLAUDE: &str = include_str!("testdata/fake-claude");
 const FAKE_DF: &str = include_str!("testdata/fake-df");
 const FAKE_LOGIN_SHELL: &str = include_str!("testdata/fake-login-shell");
@@ -302,7 +302,7 @@ impl World {
     /// A machine named `alias`: its login-shell PATH folder holds the fakes.
     fn machine(&self, alias: &str, df: &str) {
         let base = self.root().join("runners").join(alias);
-        write_exec(&base.join("bin/tmux"), FAKE_TMUX);
+        write_exec(&base.join("bin/waylode-ptyd"), FAKE_WAYLODE_PTYD);
         write_exec(&base.join("bin/claude"), FAKE_CLAUDE);
         write_exec(&base.join("bin/df"), df);
         write_exec(&base.join("bin/login-shell"), FAKE_LOGIN_SHELL);
@@ -461,7 +461,7 @@ impl World {
             .stdout(Stdio::null())
             .spawn_locked()
             .unwrap();
-        let state = self.home(alias).join(".fake-tmux");
+        let state = self.home(alias).join(".fake-ptyd");
         std::fs::create_dir_all(&state).unwrap();
         std::fs::write(state.join(format!("wl-{sid}.pid")), child.id().to_string()).unwrap();
         self.sleepers.push(child);
@@ -469,7 +469,7 @@ impl World {
 
     fn is_live(&self, alias: &str, sid: &str) -> bool {
         self.home(alias)
-            .join(".fake-tmux")
+            .join(".fake-ptyd")
             .join(format!("wl-{sid}.pid"))
             .exists()
     }
@@ -1531,7 +1531,9 @@ fn adding_a_runner_asks_natively_with_the_target_and_the_ungated_warning() {
         .as_deref()
         .unwrap()
         .ends_with("runners/mini/bin/claude"));
-    assert!(tools.tmux.ends_with("runners/mini/bin/tmux"));
+    assert!(tools
+        .waylode_ptyd
+        .ends_with("runners/mini/bin/waylode-ptyd"));
     assert_eq!(stored.origin, Origin::User);
     assert_eq!(stored.ssh, SshRef::user());
     // Adding the same alias again is refused.
@@ -1770,7 +1772,7 @@ fn stop_pending_session_is_stopped_on_tick() {
     let kills: Vec<_> = w
         .log()
         .into_iter()
-        .filter(|(_, c)| c.contains("kill-session"))
+        .filter(|(_, c)| c.contains(" kill --session "))
         .collect();
     assert_eq!(kills.len(), 1, "{kills:?}");
     assert!(
@@ -1859,14 +1861,17 @@ fn reconnect_attaches_a_live_session_and_refuses_an_ended_one() {
     // only attaches, so it cannot run the agent (or send its prompt) again.
     let later = spawner.last();
     let words = |tab: &TabSpec| tab.args.last().cloned().unwrap_or_default();
-    assert!(words(&first).contains("new-session -A"), "{first:?}");
+    assert!(
+        words(&first).contains(&format!("attach --session 'wl-{sid}' --command")),
+        "{first:?}"
+    );
     assert!(words(&first).contains("start.sh"), "{first:?}");
     assert!(
-        words(&later).contains(&format!("attach-session -t 'wl-{sid}'")),
+        words(&later).contains(&format!("attach --existing --session 'wl-{sid}'")),
         "{later:?}"
     );
     assert!(
-        !words(&later).contains("new-session") && !words(&later).contains("start.sh"),
+        !words(&later).contains("--command") && !words(&later).contains("start.sh"),
         "a reconnect must not be able to create the session: {later:?}"
     );
     assert_eq!(
@@ -2369,16 +2374,16 @@ fn the_tab_a_reconnect_opens_cannot_run_the_agent_again() {
     };
     // The session is not running (it never was, here): a later tab finds nothing
     // to attach to, and starts nothing.
-    let later = on_runner(super::ssh::reattach_command(&tools.tmux, &sid).unwrap());
+    let later = on_runner(super::ssh::reattach_command(&tools.waylode_ptyd, &sid).unwrap());
     assert!(!later.status.success());
     assert!(
-        String::from_utf8_lossy(&later.stderr).contains("can't find session"),
+        String::from_utf8_lossy(&later.stderr).contains("session not found"),
         "{}",
         String::from_utf8_lossy(&later.stderr)
     );
     assert!(!ran.exists(), "attaching must not run start.sh");
     // The first tab's command, for contrast, creates the session and runs it.
-    let first = on_runner(super::ssh::attach_command(&tools.tmux, &sid).unwrap());
+    let first = on_runner(super::ssh::attach_command(&tools.waylode_ptyd, &sid).unwrap());
     assert!(
         first.status.success(),
         "{}",
@@ -2387,11 +2392,11 @@ fn the_tab_a_reconnect_opens_cannot_run_the_agent_again() {
     assert!(ran.exists(), "the first tab's command runs the agent");
 }
 
-/// T-39 through the fake ssh and tmux: the first tab's command sends the
-/// option commands to the runner's socket, and to no other.
+/// Through the fake ssh and waylode-ptyd: the first tab's command attaches
+/// using the runner's isolated ptyd directory and session name.
 #[cfg(unix)]
 #[test]
-fn the_first_tab_sets_the_tmux_options_on_the_runner_socket_only() {
+fn the_first_tab_attaches_through_runner_ptyd_dir() {
     let w = World::new();
     let repo = laptop();
     let runner = w.add();
@@ -2403,7 +2408,7 @@ fn the_first_tab_sets_the_tmux_options_on_the_runner_socket_only() {
         known_hosts_file: None,
         control_dir: None,
     };
-    let remote = super::ssh::attach_command(&tools.tmux, &sid).unwrap();
+    let remote = super::ssh::attach_command(&tools.waylode_ptyd, &sid).unwrap();
     let argv = super::ssh::batch_argv(&env, "mini", &remote).unwrap();
     let out = Command::new(&env.ssh).args(argv).output_locked().unwrap();
     assert!(
@@ -2411,27 +2416,20 @@ fn the_first_tab_sets_the_tmux_options_on_the_runner_socket_only() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let log = std::fs::read_to_string(w.home("mini").join(".fake-tmux/commands.log")).unwrap();
+    let log = std::fs::read_to_string(w.home("mini").join(".fake-ptyd/commands.log")).unwrap();
     let lines: Vec<&str> = log.lines().collect();
     assert_eq!(
         lines,
-        [
-            "waylode\tstart-server",
-            "waylode\tset-option -sq extended-keys on",
-            "waylode\tset-option -sq focus-events on",
-            "waylode\tset-option -sq set-clipboard on",
-            "waylode\tset-option -gq allow-passthrough on",
-        ]
+        [format!(".waylode-runner/ptyd\tattach\twl-{sid}\t0")]
     );
-    // Running it again, as a start does against a server that already runs,
-    // sets them again.
+    // Running it again against the same runner attaches via the same dir.
     let again = Command::new(&env.ssh)
         .args(super::ssh::batch_argv(&env, "mini", &remote).unwrap())
         .output_locked()
         .unwrap();
     assert!(again.status.success());
-    let log = std::fs::read_to_string(w.home("mini").join(".fake-tmux/commands.log")).unwrap();
-    assert_eq!(log.lines().count(), 10, "{log}");
+    let log = std::fs::read_to_string(w.home("mini").join(".fake-ptyd/commands.log")).unwrap();
+    assert_eq!(log.lines().count(), 2, "{log}");
 }
 
 /// The probe reads Claude's sign-in from an exit code; a runner that is signed
@@ -2486,7 +2484,7 @@ fn a_signed_out_claude_runner_signs_in_first_and_every_other_state_goes_straight
         let argv = super::ssh::batch_argv(
             &env,
             "mini",
-            &super::ssh::attach_command(&tools.tmux, &sid).unwrap(),
+            &super::ssh::attach_command(&tools.waylode_ptyd, &sid).unwrap(),
         )
         .unwrap();
         let out = Command::new(&env.ssh).args(argv).output_locked().unwrap();
@@ -2752,7 +2750,7 @@ fn no_gitpulse_name_reaches_ssh_from_the_tab_or_from_gits_transport() {
     );
     // The fake was reached both ways: through git and through the tab.
     assert!(w.log().iter().any(|(_, c)| c.contains("receive-pack")));
-    assert!(w.log().iter().any(|(_, c)| c.contains("new-session")));
+    assert!(w.log().iter().any(|(_, c)| c.contains("attach --session")));
 }
 
 // ---------------------------------------------------------------- the real tmux
@@ -2818,7 +2816,7 @@ fn real_tmux_round_trip() {
     }
     let _server = KillServer {
         ssh: w.root().join("ssh"),
-        tmux: tools.tmux.clone(),
+        tmux: tools.waylode_ptyd.clone(),
     };
     let on_runner = |remote: &str| {
         Command::new(w.root().join("ssh"))
@@ -3354,7 +3352,7 @@ fn explicit_host_public_key_pins_under_application_support_space_path() {
     let fake_ssh = tmp.path().canonicalize().unwrap().join("ssh");
     write_exec(&fake_ssh, FAKE_SSH);
     let mini_dir = runners_dir.join("mini");
-    write_exec(&mini_dir.join("bin/tmux"), FAKE_TMUX);
+    write_exec(&mini_dir.join("bin/waylode-ptyd"), FAKE_WAYLODE_PTYD);
     write_exec(&mini_dir.join("bin/claude"), FAKE_CLAUDE);
     write_exec(&mini_dir.join("bin/df"), FAKE_DF);
     write_exec(&mini_dir.join("bin/login-shell"), FAKE_LOGIN_SHELL);
@@ -3615,25 +3613,25 @@ fn registry_tolerates_unknown_launcher_per_session() {
     assert!(registry::load(Some(&path)).is_err());
 }
 
-/// Spec 004 US1: only "no server running" means the runner holds no sessions.
-/// A tmux that cannot connect for another reason (a socket it may not open) is a
-/// check that could not run: no miss is recorded, so the session is never ended
-/// by it; and a session an earlier build wrongly ended is revived when tmux
-/// lists it again.
+/// Spec 004 US1: only "no host running" means the runner holds no sessions.
+/// A waylode-ptyd that cannot connect for another reason (a socket it may not
+/// open) is a check that could not run: no miss is recorded, so the session is
+/// never ended by it; and a session an earlier build wrongly ended is revived
+/// when waylode-ptyd lists it again.
 #[cfg(unix)]
 #[test]
-fn tmux_permission_denied_is_not_no_sessions() {
+fn ptyd_permission_denied_is_not_no_sessions() {
     let mut w = World::new();
     let repo = laptop();
     let runner = w.add();
     let sid = "1111111111111111";
     w.inject_session(&runner.id, sid, repo.path(), SessionState::Active);
     w.make_live("mini", sid);
-    let error_file = w.home("mini").join(".fake-tmux-error");
+    let error_file = w.home("mini").join(".fake-ptyd-error");
     std::fs::create_dir_all(w.home("mini")).unwrap();
     std::fs::write(
         &error_file,
-        "error connecting to /tmp/tmux-501/waylode (Permission denied)\n",
+        "error connecting to .waylode-runner/ptyd/host.sock (Permission denied)\n",
     )
     .unwrap();
 
@@ -3649,8 +3647,8 @@ fn tmux_permission_denied_is_not_no_sessions() {
     assert_eq!(w.session_state(sid), Some(SessionState::Active));
     assert_eq!(w.registry().runners[0].sessions[0].missed, 0);
 
-    // The same words with "no server running" are a real answer: no sessions.
-    std::fs::write(&error_file, "no server running on /tmp/tmux-501/waylode\n").unwrap();
+    // The same words with "no host running" are a real answer: no sessions.
+    std::fs::write(&error_file, "no host running in .waylode-runner/ptyd\n").unwrap();
     for _ in 0..4 {
         w.advance(60_000);
         w.service.sessions(None).unwrap();
@@ -3658,7 +3656,7 @@ fn tmux_permission_denied_is_not_no_sessions() {
     assert_eq!(w.session_state(sid), Some(SessionState::Ended));
     assert_eq!(w.registry().runners[0].sessions[0].missed, 3);
 
-    // tmux lists it again: it was running all along, so it is not ended.
+    // waylode-ptyd lists it again: it was running all along, so it is not ended.
     std::fs::remove_file(&error_file).unwrap();
     let listed = w.service.sessions(None).unwrap();
     assert_eq!(listed[0].liveness, "live");
@@ -4029,7 +4027,6 @@ fn a_runner_tab_carries_the_host_it_runs_on_as_its_placement() {
         host_key_set,
         remote_dir,
         workspace,
-        tmux_session,
         runner_session_id,
     } = tab.placement
     else {
@@ -4045,7 +4042,6 @@ fn a_runner_tab_carries_the_host_it_runs_on_as_its_placement() {
     assert_eq!(host_key_set, [HOST_KEY_FINGERPRINT]);
     assert_eq!(remote_dir, format!(".waylode-runner/worktrees/{sid}"));
     assert_eq!(workspace, Workspace::Snapshot);
-    assert_eq!(tmux_session, format!("wl-{sid}"));
     assert_eq!(runner_session_id.as_deref(), Some(sid.as_str()));
 }
 
@@ -4474,11 +4470,11 @@ fn the_mac_sign_in_reaches_the_agent_and_nothing_else() {
         "{}",
         writes[0].1
     );
-    let tmux =
-        std::fs::read_to_string(w.home("mini").join(".fake-tmux/commands.log")).unwrap_or_default();
+    let ptyd_log =
+        std::fs::read_to_string(w.home("mini").join(".fake-ptyd/commands.log")).unwrap_or_default();
     assert!(
-        !tmux.contains("environment") && !tmux.contains("OAUTH"),
-        "{tmux}"
+        !ptyd_log.contains("environment") && !ptyd_log.contains("OAUTH"),
+        "{ptyd_log}"
     );
 
     // Using the approval counts as use: its 90 days run from here.

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { terminalSplitChord } from "./splitTree";
 import { terminalTabChord } from "./tabs";
 import { terminalViewChord } from "./viewControls";
 import { terminalGuideShortcuts } from "./shortcutGuide";
@@ -85,5 +86,29 @@ describe("terminal guide shortcuts", () => {
     expect(win.find((r) => r.description === "Previous / next visible split pane")?.keys).toEqual(["Ctrl", "Alt", "[ / ]"]);
     expect(win.find((r) => r.description === "Jump directly to split pane 1–8")?.keys).toEqual(["Ctrl", "Alt", "1–8"]);
     expect(win.find((r) => r.description === "Close split view and keep active session")?.keys).toEqual(["Ctrl", "Alt", "0"]);
+
+    expect(mac.find((r) => r.description.startsWith("Swap active split pane"))?.keys).toEqual(["⌘", "⌥", "S"]);
+    expect(mac.find((r) => r.description.startsWith("Flip split orientation"))?.keys).toEqual(["⌘", "⌥", "F"]);
+    expect(mac.find((r) => r.description.startsWith("Equalize split pane"))?.keys).toEqual(["⌘", "⌥", "E"]);
+    expect(mac.find((r) => r.description.startsWith("Toggle local keyboard copy-mode"))?.keys).toEqual(["⌘", "⌥", "V"]);
+    expect(mac.find((r) => r.description.startsWith("Toggle safe broadcast input"))?.keys).toEqual(["⌘", "⌥", "B"]);
+
+    expect(win.find((r) => r.description.startsWith("Swap active split pane"))?.keys).toEqual(["Ctrl", "Alt", "S"]);
+    expect(win.find((r) => r.description.startsWith("Flip split orientation"))?.keys).toEqual(["Ctrl", "Alt", "F"]);
+    expect(win.find((r) => r.description.startsWith("Equalize split pane"))?.keys).toEqual(["Ctrl", "Alt", "E"]);
+    expect(win.find((r) => r.description.startsWith("Toggle local keyboard copy-mode"))?.keys).toEqual(["Ctrl", "Alt", "V"]);
+    expect(win.find((r) => r.description.startsWith("Toggle safe broadcast input"))?.keys).toEqual(["Ctrl", "Alt", "B"]);
+
+    // Verify classifier matches on macOS (including Option dead-key code fallback) and Linux/Windows
+    expect(terminalSplitChord({ ...chord, key: "ß", code: "KeyS", metaKey: true, altKey: true }, "macos")).toBe("swap-pane");
+    expect(terminalSplitChord({ ...chord, key: "ƒ", code: "KeyF", metaKey: true, altKey: true }, "macos")).toBe("flip-split");
+    expect(terminalSplitChord({ ...chord, key: "´", code: "KeyE", metaKey: true, altKey: true }, "macos")).toBe("equalize-splits");
+    expect(terminalSplitChord({ ...chord, key: "√", code: "KeyV", metaKey: true, altKey: true }, "macos")).toBe("copy-mode");
+    expect(terminalSplitChord({ ...chord, key: "∫", code: "KeyB", metaKey: true, altKey: true }, "macos")).toBe("toggle-broadcast");
+    expect(terminalSplitChord({ ...chord, key: "s", code: "KeyS", ctrlKey: true, altKey: true }, "linux")).toBe("swap-pane");
+    expect(terminalSplitChord({ ...chord, key: "f", code: "KeyF", ctrlKey: true, altKey: true }, "linux")).toBe("flip-split");
+    expect(terminalSplitChord({ ...chord, key: "e", code: "KeyE", ctrlKey: true, altKey: true }, "linux")).toBe("equalize-splits");
+    expect(terminalSplitChord({ ...chord, key: "v", code: "KeyV", ctrlKey: true, altKey: true }, "windows")).toBe("copy-mode");
+    expect(terminalSplitChord({ ...chord, key: "b", code: "KeyB", ctrlKey: true, altKey: true }, "windows")).toBe("toggle-broadcast");
   });
 });

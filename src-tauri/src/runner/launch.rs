@@ -332,7 +332,7 @@ mod tests {
             git: "/usr/bin/git".into(),
             git_receive_pack: "/usr/lib/git-core/git-receive-pack".into(),
             git_upload_pack: "/usr/lib/git-core/git-upload-pack".into(),
-            tmux: "/usr/bin/tmux".into(),
+            waylode_ptyd: "/usr/local/bin/waylode-ptyd".into(),
             claude: Some("/home/a/.local/bin/claude".into()),
             codex: Some("/usr/local/bin/codex".into()),
             login_path: "/usr/local/bin:/usr/bin".into(),
@@ -516,35 +516,22 @@ mod tests {
         .is_err());
     }
 
-    /// T-39: every option goes to the runner's own tmux server (`-L waylode`),
-    /// in the same invocation that starts or finds that server, so it applies
-    /// whether the server is new or already running, and the person's default
-    /// tmux server is never addressed. Written with the literal text, not the
-    /// constants, so a changed spelling shows up here.
     #[test]
-    fn runner_tmux_options_are_set_on_its_own_socket() {
-        let first = crate::runner::ssh::attach_command("/usr/bin/tmux", SID).unwrap();
+    fn runner_ptyd_attach_and_reattach_commands_use_runner_dir_without_tmux() {
+        let first = crate::runner::ssh::attach_command("/usr/local/bin/waylode-ptyd", SID).unwrap();
         assert_eq!(
             first,
-            "'/usr/bin/tmux' -L waylode start-server ';' \
-             set-option -sq extended-keys on ';' \
-             set-option -sq focus-events on ';' \
-             set-option -sq set-clipboard on ';' \
-             set-option -gq allow-passthrough on ';' \
-             new-session -A -s 'wl-0123456789abcdef' '/bin/sh' \
+            "'/usr/local/bin/waylode-ptyd' --dir '.waylode-runner/ptyd' \
+             attach --session 'wl-0123456789abcdef' --command '/bin/sh' \
              '.waylode-runner/sessions/0123456789abcdef/start.sh'"
         );
-        // One tmux invocation, and it names the runner's socket before any
-        // command: nothing in it can reach the default server.
-        let words: Vec<&str> = first.split(' ').collect();
-        assert_eq!(words.iter().filter(|w| w.contains("tmux")).count(), 1);
-        assert_eq!(words[1..3], ["-L", "waylode"]);
-        assert_eq!(words.iter().filter(|w| **w == "-L").count(), 1);
-        // The later tabs only attach: no option, no server start.
-        let later = crate::runner::ssh::reattach_command("/usr/bin/tmux", SID).unwrap();
+        assert!(!first.contains("tmux"));
+        let later =
+            crate::runner::ssh::reattach_command("/usr/local/bin/waylode-ptyd", SID).unwrap();
         assert_eq!(
             later,
-            "'/usr/bin/tmux' -L waylode attach-session -t 'wl-0123456789abcdef'"
+            "'/usr/local/bin/waylode-ptyd' --dir '.waylode-runner/ptyd' \
+             attach --existing --session 'wl-0123456789abcdef'"
         );
     }
 

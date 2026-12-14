@@ -109,7 +109,7 @@ pub struct Tools {
     pub git: String,
     pub git_receive_pack: String,
     pub git_upload_pack: String,
-    pub tmux: String,
+    pub waylode_ptyd: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -421,7 +421,7 @@ fn validate(file: &RunnersFile) -> Result<(), Unusable> {
                 &tools.git,
                 &tools.git_receive_pack,
                 &tools.git_upload_pack,
-                &tools.tmux,
+                &tools.waylode_ptyd,
             ]
             .into_iter()
             .chain(tools.claude.iter())
@@ -568,7 +568,7 @@ mod tests {
             git: "/usr/bin/git".into(),
             git_receive_pack: "/usr/lib/git-core/git-receive-pack".into(),
             git_upload_pack: "/usr/lib/git-core/git-upload-pack".into(),
-            tmux: "/usr/bin/tmux".into(),
+            waylode_ptyd: "/usr/local/bin/waylode-ptyd".into(),
             claude: Some("/home/a/.local/bin/claude".into()),
             codex: None,
             login_path: "/usr/local/bin:/usr/bin".into(),
@@ -686,7 +686,7 @@ mod tests {
             // A tool path that is not absolute.
             serde_json::to_string(&{
                 let mut file = sample();
-                file.runners[0].tools.as_mut().unwrap().tmux = "tmux".into();
+                file.runners[0].tools.as_mut().unwrap().waylode_ptyd = "waylode-ptyd".into();
                 file
             })
             .unwrap(),
@@ -855,7 +855,7 @@ mod tests {
             "git",
             "git_receive_pack",
             "git_upload_pack",
-            "tmux",
+            "waylode_ptyd",
             "claude",
             "codex",
             "login_path",

@@ -1,4 +1,6 @@
+import { invoke } from "@tauri-apps/api/core";
 import { writable } from "svelte/store";
+import { isTauri } from "../platform";
 import {
   clampSplitRatio,
   leaf,
@@ -33,8 +35,33 @@ export interface SavedSplitRecipe {
   readonly createdAt: number;
 }
 
-const STORAGE_KEY = "waylode.terminal.splitRecipes.v1";
 export const MAX_SAVED_SPLIT_RECIPES = 24;
+
+export interface SplitRecipesBackend {
+  list(): Promise<unknown>;
+  save(recipe: SavedSplitRecipe): Promise<unknown>;
+  remove(id: string): Promise<unknown>;
+  replaceAll(recipes: readonly SavedSplitRecipe[]): Promise<unknown>;
+}
+
+const tauriSplitRecipesBackend: SplitRecipesBackend = {
+  async list() {
+    if (!isTauri()) return [];
+    return invoke<unknown>("cmd_terminal_list_recipes");
+  },
+  async save(recipe) {
+    if (!isTauri()) return;
+    await invoke("cmd_terminal_save_recipe", { recipe });
+  },
+  async remove(id) {
+    if (!isTauri()) return;
+    await invoke("cmd_terminal_delete_recipe", { id });
+  },
+  async replaceAll(recipes) {
+    if (!isTauri()) return;
+    await invoke("cmd_terminal_replace_recipes", { recipes });
+  },
+};
 
 function isSupportedKind(kind: unknown): kind is TabKind {
   return typeof kind === "string" && kind.length > 0 && kind.length <= 32;
@@ -182,50 +209,48 @@ export function materializeRecipeTree(
   };
 }
 
-function readRecipes(): SavedSplitRecipe[] {
-  try {
-    const raw = globalThis.localStorage?.getItem(STORAGE_KEY);
-    return raw ? sanitizeSavedSplitRecipes(JSON.parse(raw)) : [];
-  } catch {
-    return [];
-  }
-}
-
-function writeRecipes(recipes: readonly SavedSplitRecipe[]): void {
-  try {
-    globalThis.localStorage?.setItem(STORAGE_KEY, JSON.stringify(recipes));
-  } catch {
-    // Ignore storage failures.
-  }
-}
-
-function createSplitRecipesStore() {
-  let list = readRecipes();
+export function createSplitRecipesStore(
+  backend: SplitRecipesBackend = tauriSplitRecipesBackend,
+) {
+  let list: SavedSplitRecipe[] = [];
   const { subscribe, set } = writable<SavedSplitRecipe[]>(list);
 
   function publish(next: SavedSplitRecipe[]) {
     list = next.slice(0, MAX_SAVED_SPLIT_RECIPES);
-    writeRecipes(list);
     set(list);
   }
 
   return {
     subscribe,
     getAll: () => list,
+    async hydrate(): Promise<SavedSplitRecipe[]> {
+      try {
+        const raw = await backend.list();
+        const clean = sanitizeSavedSplitRecipes(raw);
+        publish(clean);
+        return clean;
+      } catch {
+        return list;
+      }
+    },
     save(recipe: SavedSplitRecipe): void {
       const withoutDupName = list.filter((r) => r.name.toLowerCase() !== recipe.name.toLowerCase());
       publish([recipe, ...withoutDupName]);
+      void backend.save(recipe).catch(() => {});
     },
     remove(id: string): void {
       publish(list.filter((r) => r.id !== id));
+      void backend.remove(id).catch(() => {});
     },
     replaceAll(raw: unknown): SavedSplitRecipe[] {
       const clean = sanitizeSavedSplitRecipes(raw);
       publish(clean);
+      void backend.replaceAll(clean).catch(() => {});
       return clean;
     },
     clear(): void {
       publish([]);
+      void backend.replaceAll([]).catch(() => {});
     },
   };
 }

@@ -1068,4 +1068,48 @@ describe("insertChildSplitPane and removePaneAndReequalize", () => {
     expect(leafPaneIds(tree)).toHaveLength(MAX_SPLIT_PANES);
     expect(insertChildSplitPane(tree, "parent", "overflow", 1200, 800)).toBeNull();
   });
+
+  it("maps swap, flip, equalize, copy-mode, and broadcast chords on macOS, Linux, and Windows", async () => {
+    const { terminalSplitChord } = await import("./splitTree");
+    const cases: Array<{ key: string; macKey: string; code: string; expected: string }> = [
+      { key: "s", macKey: "ß", code: "KeyS", expected: "swap-pane" },
+      { key: "f", macKey: "ƒ", code: "KeyF", expected: "flip-split" },
+      { key: "e", macKey: "Dead", code: "KeyE", expected: "equalize-splits" },
+      { key: "v", macKey: "√", code: "KeyV", expected: "copy-mode" },
+      { key: "b", macKey: "∫", code: "KeyB", expected: "toggle-broadcast" },
+    ];
+
+    for (const c of cases) {
+      // macOS uses ⌘⌥ + physical key code (handles Option-modified glyph/dead key).
+      expect(
+        terminalSplitChord(
+          { key: c.macKey, code: c.code, ctrlKey: false, metaKey: true, altKey: true, shiftKey: false },
+          "macos",
+        ),
+      ).toBe(c.expected);
+      // Key repeat is suppressed for non-repeatable manipulation/toggle chords.
+      expect(
+        terminalSplitChord(
+          { key: c.macKey, code: c.code, ctrlKey: false, metaKey: true, altKey: true, shiftKey: false, repeat: true },
+          "macos",
+        ),
+      ).toBe("ignore");
+
+      // Linux and Windows use Ctrl+Alt + key.
+      for (const os of ["linux", "windows"]) {
+        expect(
+          terminalSplitChord(
+            { key: c.key, code: c.code, ctrlKey: true, metaKey: false, altKey: true, shiftKey: false },
+            os,
+          ),
+        ).toBe(c.expected);
+        expect(
+          terminalSplitChord(
+            { key: c.key, code: c.code, ctrlKey: true, metaKey: false, altKey: true, shiftKey: false, repeat: true },
+            os,
+          ),
+        ).toBe("ignore");
+      }
+    }
+  });
 });

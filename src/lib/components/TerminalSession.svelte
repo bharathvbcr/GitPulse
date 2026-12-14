@@ -352,6 +352,16 @@
     normalizeSelectedText,
     parseOsc52,
   } from "../terminal/copyActions";
+  import {
+    computeCopyModeRange,
+    enterCopyMode as createEnteredCopyMode,
+    exitCopyMode as createExitedCopyMode,
+    extractCopyModeText,
+    handleCopyModeKey,
+    INACTIVE_COPY_MODE,
+    type CopyModeState,
+    type CopyModeViewport,
+  } from "../terminal/copyMode";
   import { createOsc7Tracker, localHostnames } from "../terminal/localHostnames";
   import { createOsc7501Origin } from "../terminal/osc7501Origin";
   import { saveExport } from "../desktop/saveFile";
@@ -1701,6 +1711,15 @@
     // falls through to the shell untouched.
     created.attachCustomKeyEventHandler((event) => {
       if (event.type !== "keydown") return true;
+      if (copyModeState.active) {
+        if (onChord(event)) return false;
+        const consumed = processCopyModeKey(event);
+        if (consumed || (!event.metaKey && !event.altKey)) {
+          event.preventDefault();
+          event.stopPropagation();
+          return false;
+        }
+      }
       if (handleViewChord(event)) return false;
       return !onChord(event);
     });
@@ -2468,6 +2487,117 @@
       "Copied Markdown",
       "Couldn't copy terminal Markdown.",
     );
+  }
+
+  let copyModeState = $state<CopyModeState>(INACTIVE_COPY_MODE);
+
+  function copyModeViewport(): CopyModeViewport | null {
+    if (!term) return null;
+    const buffer = term.buffer.active;
+    return {
+      totalRows: Math.max(1, buffer.length),
+      cols: Math.max(1, term.cols),
+      visibleRows: Math.max(1, term.rows),
+    };
+  }
+
+  function syncCopyModeToTerminal(state: CopyModeState, scrollToRow?: number) {
+    if (!term) return;
+    if (!state.active) {
+      term.clearSelection();
+      hasActiveSelection = false;
+      return;
+    }
+    const range = computeCopyModeRange(state, term.cols);
+    if (range) {
+      if (range.lineWise) {
+        term.selectLines(range.startRow, range.endRow);
+      } else {
+        const length =
+          range.startRow === range.endRow
+            ? Math.max(1, range.endCol - range.startCol + 1)
+            : (term.cols - range.startCol) +
+              Math.max(0, range.endRow - range.startRow - 1) * term.cols +
+              (range.endCol + 1);
+        term.select(range.startCol, range.startRow, length);
+      }
+      hasActiveSelection = term.hasSelection();
+    } else {
+      term.select(state.cursor.col, state.cursor.row, 1);
+      hasActiveSelection = term.hasSelection();
+    }
+    if (typeof scrollToRow === "number") {
+      const top = term.buffer.active.viewportY;
+      const bottom = top + Math.max(0, term.rows - 1);
+      if (scrollToRow < top) {
+        term.scrollToLine(scrollToRow);
+      } else if (scrollToRow > bottom) {
+        term.scrollToLine(Math.max(0, scrollToRow - term.rows + 1));
+      }
+    }
+  }
+
+  function processCopyModeKey(event: KeyboardEvent): boolean {
+    if (!term || !copyModeState.active) return false;
+    const viewport = copyModeViewport();
+    if (!viewport) return false;
+    const action = handleCopyModeKey(copyModeState, event, viewport);
+    if (action.type === "noop") return false;
+    if (action.type === "update") {
+      copyModeState = action.state;
+      syncCopyModeToTerminal(action.state, action.scrollToRow);
+      return true;
+    }
+    if (action.type === "exit") {
+      copyModeState = action.state;
+      syncCopyModeToTerminal(action.state);
+      return true;
+    }
+    if (action.type === "yank") {
+      const buffer = term.buffer.active;
+      const text = extractCopyModeText(
+        action.range,
+        (row) => buffer.getLine(row)?.translateToString(true) ?? "",
+      );
+      copyModeState = action.state;
+      syncCopyModeToTerminal(action.state);
+      if (text) {
+        void copyAndFlash(text, "Copied from copy-mode", "Couldn't copy selection.");
+      }
+      return true;
+    }
+    return false;
+  }
+
+  export function enterCopyMode(): boolean {
+    if (!term) return false;
+    const viewport = copyModeViewport();
+    if (!viewport) return false;
+    const buffer = term.buffer.active;
+    const cursorRow = Math.min(viewport.totalRows - 1, buffer.baseY + buffer.cursorY);
+    const cursorCol = Math.min(viewport.cols - 1, buffer.cursorX);
+    copyModeState = createEnteredCopyMode({ row: cursorRow, col: cursorCol }, viewport);
+    syncCopyModeToTerminal(copyModeState, copyModeState.cursor.row);
+    term.focus();
+    return true;
+  }
+
+  export function exitCopyMode(): void {
+    if (!copyModeState.active) return;
+    copyModeState = createExitedCopyMode();
+    syncCopyModeToTerminal(copyModeState);
+  }
+
+  export function toggleCopyMode(): boolean {
+    if (copyModeState.active) {
+      exitCopyMode();
+      return false;
+    }
+    return enterCopyMode();
+  }
+
+  export function isCopyModeActive(): boolean {
+    return copyModeState.active;
   }
 
   export async function copyLastCommand(): Promise<boolean> {
@@ -3924,6 +4054,21 @@
       style="z-index: {LAYERS.SCROLL_CUE}"
       class="absolute top-1 inset-x-3 flex flex-col items-end gap-1 pointer-events-none *:pointer-events-auto"
     >
+      {#if copyModeState.active}
+        <div
+          role="status"
+          data-terminal-copy-mode
+          class="gp-card flex items-center gap-2 text-meta text-accent px-2.5 py-1 bg-surface shadow-lg w-fit"
+        >
+          <span class="font-mono font-semibold uppercase tracking-wide">
+            Copy Mode{copyModeState.selectionKind === "char" ? " · Visual" : copyModeState.selectionKind === "line" ? " · Line" : ""}
+          </span>
+          <span class="text-micro text-textMuted tabular-nums">
+            L{copyModeState.cursor.row + 1}:C{copyModeState.cursor.col + 1} · hjkl/arrows · v/V select · y yank · q exit
+          </span>
+          <button type="button" aria-label="Exit copy mode" class="gp-icon-btn" onclick={() => exitCopyMode()}><X size={12} /></button>
+        </div>
+      {/if}
       {#if warning}
         <!-- Compact like the find bar: capped at 28rem or the grid's width, whichever is less, and anchored
              to the corner. An unbreakable word (a URL) breaks anywhere rather than setting the card's

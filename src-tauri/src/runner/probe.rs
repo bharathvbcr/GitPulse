@@ -18,16 +18,21 @@ use super::types::{CheckStatus, ProbeCheck, RunnerProbe};
 use super::wire::{
     PROBE_CLAUDE_AUTH_EXIT, PROBE_CLAUDE_PLUGINS, PROBE_CLAUDE_PLUGIN_EXIT,
     PROBE_LOGIN_PATH_HELPERS, PROBE_WAYLODE_HOOK_PATH, PROBE_WAYLODE_HOOK_VERSION,
-    PROBE_WAYLODE_MCP_PATH, PROBE_WAYLODE_MCP_VERSION, RUNNER_DIR,
+    PROBE_WAYLODE_MCP_PATH, PROBE_WAYLODE_MCP_VERSION, PROBE_WAYLODE_PTYD_PATH,
+    PROBE_WAYLODE_PTYD_VERSION, RUNNER_DIR,
 };
 use std::collections::BTreeMap;
 
 pub const SCRIPT: &str = include_str!("scripts/probe.v1.sh");
 pub use super::wire::{PROBE_BEGIN as BEGIN, PROBE_END as END};
 
-/// Git needs 2.30 for what the scripts use; tmux 3.0 for `new-session -A`.
+/// Git needs 2.30 for what the scripts use; `waylode-ptyd` must speak at least
+/// protocol 7 (matching this build's wire protocol).
 const MIN_GIT: (u32, u32) = (2, 30);
-const MIN_TMUX: (u32, u32) = (3, 0);
+#[cfg(unix)]
+const MIN_PTYD_PROTOCOL: u32 = crate::terminal::host::PROTOCOL;
+#[cfg(not(unix))]
+const MIN_PTYD_PROTOCOL: u32 = 7;
 
 /// What the probe printed, by key.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -134,6 +139,18 @@ fn version_of(text: &str) -> Option<(u32, u32)> {
     None
 }
 
+/// Extracts the `protocol <N>` number from `waylode-ptyd --version` output
+/// (e.g. `waylode-ptyd 0.2.0-beta.2 protocol 7`).
+fn ptyd_protocol_of(text: &str) -> Option<u32> {
+    let mut tokens = text.split_whitespace();
+    while let Some(token) = tokens.next() {
+        if token.eq_ignore_ascii_case("protocol") {
+            return tokens.next()?.parse().ok();
+        }
+    }
+    None
+}
+
 fn check(id: &str, required: bool, status: CheckStatus, detail: impl Into<String>) -> ProbeCheck {
     ProbeCheck {
         id: id.into(),
@@ -225,72 +242,41 @@ pub fn evaluate(facts: &Facts, at: String) -> Evaluated {
     };
     checks.push(git_check);
 
-    checks.push(match (facts.get("tmux_path"), facts.get("tmux_version")) {
-        (None, _) => not_reported("tmux", true, "tmux"),
-        (Some(""), _) => check(
-            "tmux",
-            true,
-            CheckStatus::Fail,
-            "tmux was not found on the runner's login PATH.",
-        ),
-        (Some(_), None) => not_reported("tmux", true, "tmux's version"),
-        (Some(_), Some(version)) => match version_of(version) {
-            None => check(
-                "tmux",
-                true,
-                CheckStatus::NotRun,
-                format!("tmux's version could not be read from '{}'.", clip(version)),
-            ),
-            Some(found) if found < MIN_TMUX => check(
-                "tmux",
+    checks.push(
+        match (
+            facts.get(PROBE_WAYLODE_PTYD_PATH),
+            facts.get(PROBE_WAYLODE_PTYD_VERSION),
+        ) {
+            (None, _) => not_reported("waylode_ptyd", true, "waylode-ptyd"),
+            (Some(""), _) => check(
+                "waylode_ptyd",
                 true,
                 CheckStatus::Fail,
-                format!(
-                    "tmux {}.{} is older than {}.{}.",
-                    found.0, found.1, MIN_TMUX.0, MIN_TMUX.1
-                ),
+                "waylode-ptyd was not found on the runner's login PATH or ~/.waylode/bin.",
             ),
-            Some(_) => check("tmux", true, CheckStatus::Pass, clip(version)),
-        },
-    });
-
-    // The options the launch sets on the runner's tmux. Not required: a tmux
-    // that does not know one still starts the session.
-    checks.push(match facts.get("tmux_version").and_then(version_of) {
-        None => not_reported(
-            "tmux_options",
-            false,
-            "a tmux version to check the options against",
-        ),
-        Some(found) => {
-            let unknown = super::wire::tmux_options_unknown_to(found);
-            if unknown.is_empty() {
-                check(
-                    "tmux_options",
-                    false,
-                    CheckStatus::Pass,
-                    "This tmux knows every option Waylode sets on the runner's own server.",
-                )
-            } else {
-                let notes: Vec<String> = unknown
-                    .iter()
-                    .map(|name| format!("could not set {name}"))
-                    .collect();
-                check(
-                    "tmux_options",
-                    false,
+            (Some(_), None) => not_reported("waylode_ptyd", true, "waylode-ptyd's version"),
+            (Some(_), Some(version)) => match (version_of(version), ptyd_protocol_of(version)) {
+                (Some(_), Some(proto)) if proto < MIN_PTYD_PROTOCOL => check(
+                    "waylode_ptyd",
+                    true,
                     CheckStatus::Fail,
                     format!(
-                        "tmux {}.{} is too old: {}. The session still starts, but the agent's \
-                         keyboard or clipboard may differ from a local one.",
-                        found.0,
-                        found.1,
-                        notes.join(", ")
+                        "waylode-ptyd protocol {proto} is older than required protocol {MIN_PTYD_PROTOCOL}."
                     ),
-                )
-            }
-        }
-    });
+                ),
+                (Some(_), Some(_)) => check("waylode_ptyd", true, CheckStatus::Pass, clip(version)),
+                _ => check(
+                    "waylode_ptyd",
+                    true,
+                    CheckStatus::NotRun,
+                    format!(
+                        "waylode-ptyd's version or protocol could not be read from '{}'.",
+                        clip(version)
+                    ),
+                ),
+            },
+        },
+    );
 
     // At least one agent CLI.
     let claude = facts.get("claude_path");
@@ -637,7 +623,7 @@ fn tools_from(facts: &Facts) -> Result<Tools, String> {
         git: path("git_path")?,
         git_receive_pack: path("git_receive_pack")?,
         git_upload_pack: path("git_upload_pack")?,
-        tmux: path("tmux_path")?,
+        waylode_ptyd: path(PROBE_WAYLODE_PTYD_PATH)?,
         claude: optional("claude_path")?,
         codex: optional("codex_path")?,
         login_path,
@@ -671,8 +657,11 @@ mod tests {
             ("git_version", "git version 2.43.0"),
             ("git_receive_pack", "/usr/lib/git-core/git-receive-pack"),
             ("git_upload_pack", "/usr/lib/git-core/git-upload-pack"),
-            ("tmux_path", "/usr/bin/tmux"),
-            ("tmux_version", "tmux 3.4"),
+            ("waylode_ptyd_path", "/usr/local/bin/waylode-ptyd"),
+            (
+                "waylode_ptyd_version",
+                "waylode-ptyd 0.2.0-beta.2 protocol 7",
+            ),
             ("claude_path", "/home/a/.local/bin/claude"),
             ("claude_version", "2.1.0 (Claude Code)"),
             ("codex_path", ""),
@@ -702,7 +691,7 @@ mod tests {
         let e = eval(&good());
         assert!(e.probe.ready, "{:?}", e.probe.checks);
         let tools = e.tools.expect("a ready runner has tools");
-        assert_eq!(tools.tmux, "/usr/bin/tmux");
+        assert_eq!(tools.waylode_ptyd, "/usr/local/bin/waylode-ptyd");
         assert_eq!(tools.claude.as_deref(), Some("/home/a/.local/bin/claude"));
         assert_eq!(tools.codex, None, "an empty path is not a tool");
         assert_eq!(e.probe.free_bytes, Some(50 << 30));
@@ -710,7 +699,7 @@ mod tests {
 
     #[test]
     fn a_required_check_not_run_is_never_ready() {
-        for key in ["git_path", "tmux_path", "free_kib", "runner_dir"] {
+        for key in ["git_path", "waylode_ptyd_path", "free_kib", "runner_dir"] {
             let e = eval(&without(&good(), key));
             assert!(!e.probe.ready, "{key} missing must not be ready");
             assert!(e.tools.is_none());
@@ -742,15 +731,13 @@ mod tests {
         }
     }
 
-    /// T-39: a tmux too old to know an option is reported, by option, and never
-    /// fails the probe: the launch sets each option with `-q` and goes on.
     #[test]
-    fn a_tmux_too_old_for_an_option_is_reported_and_not_required() {
-        let with_tmux = |version: &'static str| -> Vec<(&'static str, &'static str)> {
+    fn waylode_ptyd_protocol_floor_is_required() {
+        let with_ptyd = |version: &'static str| -> Vec<(&'static str, &'static str)> {
             good()
                 .into_iter()
                 .map(|(k, v)| {
-                    if k == "tmux_version" {
+                    if k == "waylode_ptyd_version" {
                         (k, version)
                     } else {
                         (k, v)
@@ -758,51 +745,17 @@ mod tests {
                 })
                 .collect()
         };
-        let current = eval(&with_tmux("tmux 3.4"));
-        let check = |e: &Evaluated| {
-            e.probe
-                .checks
-                .iter()
-                .find(|c| c.id == "tmux_options")
-                .expect("the probe reports the tmux options")
-                .clone()
-        };
-        assert_eq!(check(&current).status, CheckStatus::Pass);
-        let old = eval(&with_tmux("tmux 3.0a"));
-        let found = check(&old);
-        assert!(!found.required);
-        assert_eq!(found.status, CheckStatus::Fail);
-        assert!(
-            found.detail.contains("could not set extended-keys"),
-            "{}",
-            found.detail
-        );
-        assert!(
-            found.detail.contains("could not set allow-passthrough"),
-            "{}",
-            found.detail
-        );
-        assert!(
-            !found.detail.contains("could not set set-clipboard"),
-            "{}",
-            found.detail
-        );
-        assert!(
-            old.probe.ready,
-            "an option is not a reason to refuse a runner"
-        );
-        let middle = check(&eval(&with_tmux("tmux 3.2a")));
-        assert!(middle.detail.contains("could not set allow-passthrough"));
-        assert!(
-            !middle.detail.contains("extended-keys"),
-            "{}",
-            middle.detail
-        );
-        // An unreadable version is not a pass.
-        assert_eq!(
-            check(&eval(&with_tmux("tmux next"))).status,
-            CheckStatus::NotRun
-        );
+        let current = eval(&with_ptyd("waylode-ptyd 0.2.0-beta.2 protocol 7"));
+        assert!(current.probe.ready);
+        assert_eq!(status(&current, "waylode_ptyd"), CheckStatus::Pass);
+
+        let old = eval(&with_ptyd("waylode-ptyd 0.2.0-beta.1 protocol 6"));
+        assert!(!old.probe.ready);
+        assert_eq!(status(&old, "waylode_ptyd"), CheckStatus::Fail);
+
+        let unreadable = eval(&with_ptyd("waylode-ptyd unknown"));
+        assert!(!unreadable.probe.ready);
+        assert_eq!(status(&unreadable, "waylode_ptyd"), CheckStatus::NotRun);
     }
 
     fn with_facts(extra: &[(&'static str, &'static str)]) -> Vec<(&'static str, &'static str)> {
@@ -986,17 +939,17 @@ mod tests {
             })
             .collect();
         assert_eq!(status(&eval(&old_git), "git"), CheckStatus::Fail);
-        let old_tmux: Vec<_> = good()
+        let old_ptyd: Vec<_> = good()
             .into_iter()
             .map(|(k, v)| {
-                if k == "tmux_version" {
-                    (k, "tmux 2.9a")
+                if k == "waylode_ptyd_version" {
+                    (k, "waylode-ptyd 0.2.0 protocol 6")
                 } else {
                     (k, v)
                 }
             })
             .collect();
-        assert_eq!(status(&eval(&old_tmux), "tmux"), CheckStatus::Fail);
+        assert_eq!(status(&eval(&old_ptyd), "waylode_ptyd"), CheckStatus::Fail);
         let tight: Vec<_> = good()
             .into_iter()
             .map(|(k, v)| {
@@ -1073,7 +1026,7 @@ mod tests {
                 .collect()
         };
         // A tool path must be absolute, and a login PATH must be there.
-        let e = eval(&with("tmux_path", "opt/tmux"));
+        let e = eval(&with("waylode_ptyd_path", "opt/waylode-ptyd"));
         assert!(!e.probe.ready, "a relative tool path is never ready");
         assert!(e.tools.is_none(), "an unusable path is never recorded");
         let paths = e
@@ -1083,7 +1036,11 @@ mod tests {
             .find(|c| c.id == "paths")
             .expect("the offending path is named");
         assert_eq!(paths.status, CheckStatus::Fail);
-        assert!(paths.detail.contains("tmux_path"), "{}", paths.detail);
+        assert!(
+            paths.detail.contains("waylode_ptyd_path"),
+            "{}",
+            paths.detail
+        );
         let e = eval(&with("login_path", ""));
         assert!(!e.probe.ready && e.tools.is_none());
     }
@@ -1092,12 +1049,12 @@ mod tests {
     /// owner carries them, so they are recorded, not refused.
     #[test]
     fn a_path_with_odd_characters_is_recorded() {
-        let odd_tmux = "/opt/tm ux;x/it's/zoë/tmux";
+        let odd_ptyd = "/opt/pt yd;x/it's/zoë/waylode-ptyd";
         let odd_login = "/home/zoë/bin:/a:$(b):/usr/bin";
         let facts: Vec<_> = good()
             .into_iter()
             .map(|(k, v)| match k {
-                "tmux_path" => (k, odd_tmux),
+                "waylode_ptyd_path" => (k, odd_ptyd),
                 "login_path" => (k, odd_login),
                 _ => (k, v),
             })
@@ -1105,7 +1062,7 @@ mod tests {
         let e = eval(&facts);
         assert!(e.probe.ready, "{:?}", e.probe.checks);
         let tools = e.tools.expect("recorded");
-        assert_eq!(tools.tmux, odd_tmux);
+        assert_eq!(tools.waylode_ptyd, odd_ptyd);
         assert_eq!(tools.login_path, odd_login);
     }
 

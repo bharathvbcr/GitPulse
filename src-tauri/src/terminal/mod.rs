@@ -23,7 +23,7 @@ pub mod host;
 pub mod incident;
 #[cfg(unix)]
 mod input;
-mod ipc;
+pub(crate) mod ipc;
 #[cfg(unix)]
 mod jobs;
 pub mod lifecycle;
@@ -531,6 +531,36 @@ pub struct AgentPrompt {
     pub detail: Option<String>,
     /// Unix milliseconds when the dialog was first seen.
     pub since_ms: u64,
+}
+
+/// Reason `waylode-ptyd` refused to deliver a `BroadcastWrite` to a target session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BroadcastSkipReason {
+    /// Session has a standing permission / approval prompt in protocol-5 telemetry.
+    BlockedPermission,
+    /// Session has already ended.
+    Ended,
+    /// Session id is not held by this host.
+    NotFound,
+    /// PTY write failed for this session.
+    WriteFailed,
+}
+
+/// One session skipped by a daemon-enforced broadcast write.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BroadcastSkipped {
+    pub session: String,
+    pub reason: BroadcastSkipReason,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Answer to a daemon-enforced broadcast write: per-session delivery and skip report.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BroadcastWriteReply {
+    pub delivered: Vec<String>,
+    pub skipped: Vec<BroadcastSkipped>,
 }
 
 /// `AgentPrompt::kind` of a command permission dialog.

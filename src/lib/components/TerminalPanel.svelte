@@ -90,6 +90,12 @@
     splitRecipesStore,
     type SavedSplitRecipe,
   } from "../terminal/splitRecipes";
+  import {
+    createBroadcastState,
+    planBroadcastTargets,
+    type BroadcastPaneDescriptor,
+    type DaemonBroadcastWriteReply,
+  } from "../terminal/broadcastInput";
   import { tokenizeCommand } from "../terminal/tokenize";
   import type { TerminalRunResult } from "../terminal/runResult";
   import { isImeComposition } from "../keyboard/imeGuard";
@@ -452,6 +458,7 @@
     // The session limit is an agent default; read it before the first
     // session so the panel stops where the backend does.
     void loadAgentDefaults().catch(() => {});
+    void splitRecipesStore.hydrate();
     const adoptionFallbackTimer = isTauri()
       ? setTimeout(() => {
           adoptionTimedOut = true;
@@ -873,16 +880,44 @@
   const splitIds = $derived(splitRoot ? visibleIds : null);
   const splitLayout = $derived(computeSplitLayout(splitRoot, activeId, zoomedPaneId));
   const allSplitLeafIds = $derived(splitRoot ? leafPaneIds(splitRoot) : []);
-  /** The panes broadcast could reach: terminal panes of the split, not file or browser panes. */
-  const broadcastEligible = $derived(
+  let daemonBroadcastBlocked = $state(0);
+  const broadcastDescriptors = $derived<BroadcastPaneDescriptor[]>(
     splitRoot
-      ? allSplitLeafIds.filter((id) => {
+      ? allSplitLeafIds.map((id) => {
           const tab = tabState.tabs.find((candidate) => candidate.id === id);
-          return tab && tab.launcher !== "file" && tab.launcher !== "browser";
+          const kind =
+            tab?.launcher === "file"
+              ? "file"
+              : tab?.launcher === "browser"
+                ? "browser"
+                : "terminal";
+          const agentState = effectiveAgentStatuses[id]?.state;
+          const state =
+            tabStatuses[id] === "exited"
+              ? "ended"
+              : agentState === "needs-input"
+                ? "blocked"
+                : agentState === "working"
+                  ? "working"
+                  : "idle";
+          return {
+            id,
+            kind,
+            state,
+            label: tab?.title ?? tab?.launchName,
+          };
         })
       : [],
   );
+  const broadcastPlan = $derived(
+    planBroadcastTargets(createBroadcastState({ enabled: broadcastInput }), broadcastDescriptors),
+  );
+  /** The panes broadcast could reach: live, unblocked terminal panes of the split. */
+  const broadcastEligible = $derived([...broadcastPlan.targets]);
   const broadcastTargets = $derived(broadcastInput ? broadcastEligible : []);
+  const broadcastBlockedCount = $derived(
+    Math.max(broadcastPlan.blockedCount, daemonBroadcastBlocked),
+  );
 
   // Broadcast turns off once fewer than two panes could receive it. The effect
   // never reads `broadcastInput` (it writes it, so a tracked read would make it
@@ -890,13 +925,41 @@
   $effect(() => {
     if (!splitRoot || broadcastEligible.length < 2) {
       broadcastInput = false;
+      daemonBroadcastBlocked = 0;
     }
   });
 
   function handlePanePtyInput(sourceTabId: string, data: string, binary: boolean) {
-    if (!broadcastInput || !splitRoot) return;
-    for (const targetId of broadcastTargets) {
-      if (targetId === sourceTabId) continue;
+    if (!broadcastInput || !splitRoot || data.length === 0) return;
+    const recipientTabIds = broadcastTargets.filter((targetId) => targetId !== sourceTabId);
+    if (recipientTabIds.length === 0) return;
+    if (isTauri()) {
+      const sessionIds: string[] = [];
+      const fallbackTabIds: string[] = [];
+      for (const targetId of recipientTabIds) {
+        const backendId = backendSessionIdByTabId[targetId];
+        if (backendId) sessionIds.push(backendId);
+        else fallbackTabIds.push(targetId);
+      }
+      if (sessionIds.length > 0) {
+        void invoke<DaemonBroadcastWriteReply>("cmd_terminal_broadcast_write", {
+          sessionIds,
+          data,
+          binary,
+        })
+          .then((reply) => {
+            daemonBroadcastBlocked = reply.skipped.filter(
+              (entry) => entry.reason === "blocked_permission",
+            ).length;
+          })
+          .catch(() => {});
+      }
+      for (const targetId of fallbackTabIds) {
+        sessions[targetId]?.sendRawInput(data, binary);
+      }
+      return;
+    }
+    for (const targetId of recipientTabIds) {
       sessions[targetId]?.sendRawInput(data, binary);
     }
   }
@@ -1347,6 +1410,22 @@
     const ids = new Set(tabState.tabs.map((tab) => tab.id));
     if (!key || !readyToHydrate || stripRestorePending || hydratedSplitForRepo === key || ids.size === 0) return;
     hydratedSplitForRepo = key;
+    if (isTauri()) {
+      void invoke<unknown[]>("cmd_terminal_get_split_groups", { scope: key })
+        .then((hostValues) => {
+          const hostValue = Array.isArray(hostValues) ? hostValues[0] : hostValues;
+          if (hostValue == null || splitGroups.length > 0 || splitStorageKey(repoPath) !== key) return;
+          const serialized = typeof hostValue === "string" ? hostValue : JSON.stringify(hostValue);
+          const parsed = parsePersistedSplitWorkspace(serialized);
+          if (!parsed || parsed.groups.length === 0) return;
+          const paneIdMap = new Map<string, string>();
+          if (restoredIdMap) for (const [oldId, newId] of restoredIdMap) paneIdMap.set(oldId, newId);
+          else for (const tab of tabState.tabs) paneIdMap.set(tab.id, tab.id);
+          const remapped = remapSplitGroups(parsed.groups, paneIdMap);
+          if (remapped.length > 0) applyGroupsAndCoLocate(remapped);
+        })
+        .catch(() => {});
+    }
     untrack(() => {
       if (splitGroups.length > 0) return;
       try {
@@ -1490,6 +1569,20 @@
     lastPersistedSplitKey = key;
     lastPersistedSplitJson = serialized;
     lastPersistedStructuralJson = structuralJson;
+    if (isTauri()) {
+      if (serialized) {
+        try {
+          void invoke("cmd_terminal_save_split_groups", {
+            scope: key,
+            groups: [JSON.parse(serialized)],
+          }).catch(() => {});
+        } catch {
+          /* ignore invalid JSON */
+        }
+      } else {
+        void invoke("cmd_terminal_delete_split_groups", { scope: key }).catch(() => {});
+      }
+    }
     try {
       if (serialized) globalThis.localStorage?.setItem(key, serialized);
       else globalThis.localStorage?.removeItem(key);
@@ -4261,7 +4354,21 @@
       else if (splitAction === "split-down") void splitActive("col");
       else if (splitAction === "zoom-pane") toggleZoomPane();
       else if (splitAction === "unsplit") closeSplit();
-      else if (splitAction === "focus-next-pane" || splitAction === "focus-prev-pane") {
+      else if (splitAction === "swap-pane") {
+        if (activeGroup) swapPaneInGroup(activeGroup.id, activeId);
+      } else if (splitAction === "flip-split") {
+        if (activeGroup) flipGroupOrientation(activeGroup.id, activeId);
+      } else if (splitAction === "equalize-splits") {
+        if (activeGroup) equalizeGroupSplits(activeGroup.id);
+      } else if (splitAction === "copy-mode") {
+        if (activeId) sessions[activeId]?.toggleCopyMode?.();
+      } else if (splitAction === "toggle-broadcast") {
+        if (splitRoot && broadcastEligible.length >= 2) {
+          broadcastInput = !broadcastInput;
+        } else {
+          broadcastInput = false;
+        }
+      } else if (splitAction === "focus-next-pane" || splitAction === "focus-prev-pane") {
         if (splitRoot) {
           if (zoomedPaneId) zoomedPaneId = null;
           const nextPane = cycleVisibleSplitPane(
@@ -7433,7 +7540,9 @@
         >
           <span class="flex items-center gap-1.5 font-semibold">
             <AlertTriangle size={12} class="shrink-0" />
-            <span>BROADCAST INPUT ACTIVE — keystrokes go to {broadcastTargets.length} panes in this split group</span>
+            <span>
+              BROADCAST INPUT ACTIVE — keystrokes go to {broadcastTargets.length} panes in this split group{#if broadcastBlockedCount > 0} ({broadcastBlockedCount} approval-blocked {broadcastBlockedCount === 1 ? "pane" : "panes"} excluded){/if}
+            </span>
           </span>
           <button
             type="button"

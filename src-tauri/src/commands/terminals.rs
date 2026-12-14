@@ -271,6 +271,82 @@ pub async fn cmd_terminal_write(
     crate::terminal::write_async(&state, session_id, data, binary.unwrap_or(false)).await
 }
 
+/// Daemon-enforced broadcast write across multiple sessions, dropping any
+/// session awaiting user prompt input in protocol-5 screen/telemetry state.
+#[tauri::command(async)]
+pub async fn cmd_terminal_broadcast_write(
+    state: State<'_, crate::terminal::TerminalSessions>,
+    session_ids: Vec<String>,
+    data: String,
+    binary: Option<bool>,
+) -> Result<crate::terminal::BroadcastWriteReply, String> {
+    crate::terminal::ipc::broadcast_write_async(&state, session_ids, data, binary.unwrap_or(false))
+        .await
+}
+
+/// Lists saved split-pane layout recipes from `waylode-ptyd`.
+#[tauri::command(async)]
+pub async fn cmd_terminal_list_recipes(
+    state: State<'_, crate::terminal::TerminalSessions>,
+) -> Result<Vec<serde_json::Value>, String> {
+    crate::terminal::ipc::list_recipes_async(&state).await
+}
+
+/// Saves or updates a split-pane layout recipe in `waylode-ptyd`.
+#[tauri::command(async)]
+pub async fn cmd_terminal_save_recipe(
+    state: State<'_, crate::terminal::TerminalSessions>,
+    recipe: serde_json::Value,
+) -> Result<Vec<serde_json::Value>, String> {
+    crate::terminal::ipc::save_recipe_async(&state, recipe).await
+}
+
+/// Deletes a saved split-pane layout recipe by id in `waylode-ptyd`.
+#[tauri::command(async)]
+pub async fn cmd_terminal_delete_recipe(
+    state: State<'_, crate::terminal::TerminalSessions>,
+    id: String,
+) -> Result<Vec<serde_json::Value>, String> {
+    crate::terminal::ipc::delete_recipe_async(&state, id).await
+}
+
+/// Replaces all saved split-pane layout recipes in `waylode-ptyd`.
+#[tauri::command(async)]
+pub async fn cmd_terminal_replace_recipes(
+    state: State<'_, crate::terminal::TerminalSessions>,
+    recipes: Vec<serde_json::Value>,
+) -> Result<Vec<serde_json::Value>, String> {
+    crate::terminal::ipc::replace_recipes_async(&state, recipes).await
+}
+
+/// Reads persisted split groups for `scope` from `waylode-ptyd`.
+#[tauri::command(async)]
+pub async fn cmd_terminal_get_split_groups(
+    state: State<'_, crate::terminal::TerminalSessions>,
+    scope: String,
+) -> Result<Vec<serde_json::Value>, String> {
+    crate::terminal::ipc::get_split_groups_async(&state, scope).await
+}
+
+/// Persists split groups for `scope` in `waylode-ptyd`.
+#[tauri::command(async)]
+pub async fn cmd_terminal_save_split_groups(
+    state: State<'_, crate::terminal::TerminalSessions>,
+    scope: String,
+    groups: Vec<serde_json::Value>,
+) -> Result<(), String> {
+    crate::terminal::ipc::save_split_groups_async(&state, scope, groups).await
+}
+
+/// Deletes persisted split groups for `scope` in `waylode-ptyd`.
+#[tauri::command(async)]
+pub async fn cmd_terminal_delete_split_groups(
+    state: State<'_, crate::terminal::TerminalSessions>,
+    scope: String,
+) -> Result<(), String> {
+    crate::terminal::ipc::delete_split_groups_async(&state, scope).await
+}
+
 /// Wakes an idle `agy` terminal tab when unread peer messages are waiting in
 /// `agent_mailbox`, without claiming mailbox envelopes upfront and only after
 /// verifying `"agy"` is the foreground process under the session's child mutex.

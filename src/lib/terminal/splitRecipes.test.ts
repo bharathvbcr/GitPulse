@@ -1,9 +1,12 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   captureSplitRecipe,
+  createSplitRecipesStore,
   materializeRecipeTree,
   sanitizeSavedSplitRecipes,
   splitRecipesStore,
+  type SavedSplitRecipe,
+  type SplitRecipesBackend,
 } from "./splitRecipes";
 import type { SplitNode } from "./splitTree";
 import type { TerminalTab } from "./tabs";
@@ -82,5 +85,74 @@ describe("splitRecipes", () => {
     expect(splitRecipesStore.getAll()).toHaveLength(1);
     splitRecipesStore.remove("r1");
     expect(splitRecipesStore.getAll()).toHaveLength(0);
+  });
+
+  it("persists through the host backend across store restarts without touching localStorage", async () => {
+    const getItemSpy = vi.fn();
+    const setItemSpy = vi.fn();
+    const originalDescriptor = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      value: { getItem: getItemSpy, setItem: setItemSpy },
+    });
+    try {
+      let hostRecipes: SavedSplitRecipe[] = [];
+      const backend: SplitRecipesBackend = {
+        list: async () => [...hostRecipes],
+        save: async (recipe) => {
+          hostRecipes = [
+            recipe,
+            ...hostRecipes.filter((r) => r.name.toLowerCase() !== recipe.name.toLowerCase()),
+          ];
+        },
+        remove: async (id) => {
+          hostRecipes = hostRecipes.filter((r) => r.id !== id);
+        },
+        replaceAll: async (recipes) => {
+          hostRecipes = [...recipes];
+        },
+      };
+
+      const first = createSplitRecipesStore(backend);
+      const recipe: SavedSplitRecipe = {
+        id: "r-host",
+        name: "Host Pair",
+        tree: {
+          kind: "branch",
+          direction: "row",
+          ratio: 0.5,
+          a: { kind: "leaf", slot: 0 },
+          b: { kind: "leaf", slot: 1 },
+        },
+        panes: [
+          { slot: 0, label: "Shell", launcher: "shell" },
+          { slot: 1, label: "Claude", launcher: "claude" },
+        ],
+        createdAt: 2000,
+      };
+      first.save(recipe);
+      await Promise.resolve();
+
+      // Simulate frontend restart: fresh store hydrates from host backend.
+      const second = createSplitRecipesStore(backend);
+      await second.hydrate();
+      expect(second.getAll()).toEqual([recipe]);
+
+      second.remove("r-host");
+      await Promise.resolve();
+
+      const third = createSplitRecipesStore(backend);
+      await third.hydrate();
+      expect(third.getAll()).toEqual([]);
+
+      expect(getItemSpy).not.toHaveBeenCalled();
+      expect(setItemSpy).not.toHaveBeenCalled();
+    } finally {
+      if (originalDescriptor) {
+        Object.defineProperty(globalThis, "localStorage", originalDescriptor);
+      } else {
+        delete (globalThis as Record<string, unknown>).localStorage;
+      }
+    }
   });
 });
