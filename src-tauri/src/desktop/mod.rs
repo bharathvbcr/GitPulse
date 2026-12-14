@@ -25,12 +25,14 @@ mod tray;
 #[cfg(target_os = "macos")]
 pub mod webcrash;
 pub mod webview_perf;
+pub mod windows;
 
 pub use hibernate::{
     cmd_idle_memory_status, cmd_main_hibernate, cmd_main_ready, cmd_webview_idle_hint,
 };
 pub use state::MenuState;
 pub use tray::build_tray_menu;
+pub use windows::{cmd_migrate_window_geometry, cmd_open_popout};
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -61,6 +63,7 @@ pub struct DesktopState {
     popover: popover::Presence,
     pub hibernation: hibernate::HibernationState,
     pub peer_wakes: peer_wake::PeerWakeQueue,
+    pub windows: windows::WindowRegistry,
 }
 
 #[derive(Clone, Serialize)]
@@ -153,6 +156,9 @@ pub fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, id: &str) {
 }
 
 pub fn handle_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
+    if matches!(event, WindowEvent::Moved(_) | WindowEvent::Resized(_)) {
+        windows::record_window_geometry(window);
+    }
     // A window that has just taken focus is on screen. (Losing focus says
     // nothing: the window may still be showing.)
     if matches!(event, WindowEvent::Focused(true)) && window.label() == "main" {
@@ -165,29 +171,47 @@ pub fn handle_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) 
             }
         }
     }
-    if matches!(event, WindowEvent::Destroyed) && window.label() == "main" {
+    if matches!(event, WindowEvent::Destroyed) {
         let app = window.app_handle();
+        let label = window.label();
         if let Some(desktop) = app.try_state::<DesktopState>() {
-            desktop.hibernation.set_main_ready(false);
-            let lifecycle = desktop.hibernation.lifecycle();
-            if lifecycle == hibernate::MainWindowLifecycle::Hibernating {
-                hibernate::complete_hibernated_transition(app);
-            } else if lifecycle != hibernate::MainWindowLifecycle::Waking
-                && lifecycle != hibernate::MainWindowLifecycle::Hibernated
-            {
-                desktop
-                    .hibernation
-                    .set_lifecycle(hibernate::MainWindowLifecycle::Hibernated);
-                crate::workbench::external_changes::note_main_window_on_screen(false);
-            }
-            if desktop.hibernation.take_wake_after_destroy() {
-                let wake_app = app.clone();
-                if let Err(error) = app.run_on_main_thread(move || {
-                    if let Err(err) = reveal_main(&wake_app) {
-                        log::warn!(target: "desktop", "Could not reveal main window after destroy: {err}");
+            desktop.windows.flush_geometry();
+            if label == "main" {
+                desktop.windows.unregister_window(label);
+                desktop.hibernation.set_main_ready(false);
+                let lifecycle = desktop.hibernation.lifecycle();
+                if lifecycle == hibernate::MainWindowLifecycle::Hibernating {
+                    hibernate::complete_hibernated_transition(app);
+                } else if lifecycle != hibernate::MainWindowLifecycle::Waking
+                    && lifecycle != hibernate::MainWindowLifecycle::Hibernated
+                {
+                    desktop
+                        .hibernation
+                        .set_lifecycle(hibernate::MainWindowLifecycle::Hibernated);
+                    crate::workbench::external_changes::note_main_window_on_screen(false);
+                }
+                if desktop.hibernation.take_wake_after_destroy() {
+                    let wake_app = app.clone();
+                    if let Err(error) = app.run_on_main_thread(move || {
+                        if let Err(err) = reveal_main(&wake_app) {
+                            log::warn!(target: "desktop", "Could not reveal main window after destroy: {err}");
+                        }
+                    }) {
+                        log::warn!(target: "desktop", "Could not schedule post-destroy wake: {error}");
                     }
-                }) {
-                    log::warn!(target: "desktop", "Could not schedule post-destroy wake: {error}");
+                }
+            } else if label == popover::LABEL {
+                desktop.windows.unregister_window(label);
+            } else if desktop.windows.is_popout(label) {
+                if let Some(entry) = desktop.windows.unregister_window(label) {
+                    let sessions: Vec<String> = entry.terminal_sessions.into_iter().collect();
+                    let detached = windows::detach_session_list(app, &sessions);
+                    if detached > 0 {
+                        log::info!(
+                            target: "terminal",
+                            "popout {label} destroyed; {detached} terminal session(s) detached"
+                        );
+                    }
                 }
             }
         }
@@ -320,13 +344,29 @@ pub fn handle_page_load<R: Runtime>(
     webview: &tauri::Webview<R>,
     payload: &tauri::webview::PageLoadPayload<'_>,
 ) {
-    if webview.label() != "main"
-        || !matches!(payload.event(), tauri::webview::PageLoadEvent::Started)
-    {
+    if !matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+        return;
+    }
+    let label = webview.label();
+    if label != "main" {
+        if webview
+            .app_handle()
+            .try_state::<DesktopState>()
+            .is_some_and(|desktop| desktop.windows.is_popout(label))
+        {
+            let detached = windows::detach_window_terminals(webview.app_handle(), label);
+            if detached > 0 {
+                log::info!(
+                    target: "terminal",
+                    "popout {label} reloaded; {detached} terminal session(s) detached"
+                );
+            }
+        }
         return;
     }
     if let Some(desktop) = webview.app_handle().try_state::<DesktopState>() {
         desktop.hibernation.set_main_ready(false);
+        let _ = desktop.windows.take_terminal_sessions("main");
     }
     exit::disarm(webview.app_handle(), "the main window's page is reloading");
     let sessions = webview.state::<crate::terminal::TerminalSessions>();
@@ -432,6 +472,9 @@ pub fn handle_run_event<R: Runtime>(app: &AppHandle<R>, event: &RunEvent) {
             }
         }
         RunEvent::Exit => {
+            if let Some(desktop) = app.try_state::<DesktopState>() {
+                desktop.windows.flush_geometry();
+            }
             // First: a launch from here on must wait for this process to be
             // gone and take over, not hand its request to one that is leaving.
             #[cfg(target_os = "macos")]
@@ -1785,7 +1828,12 @@ async fn await_menu_outcome(
 }
 
 #[tauri::command]
-pub async fn cmd_set_menu_state(app: AppHandle, presentation: MenuState) -> Result<(), String> {
+pub async fn cmd_set_menu_state(
+    window: Window,
+    app: AppHandle,
+    presentation: MenuState,
+) -> Result<(), String> {
+    windows::require_main_window(window.label())?;
     presentation.validate()?;
     let slot = std::sync::Arc::clone(&app.state::<DesktopState>().menu_slot);
     let handle = app.clone();
@@ -1801,13 +1849,23 @@ pub async fn cmd_set_menu_state(app: AppHandle, presentation: MenuState) -> Resu
     await_menu_outcome(receiver).await
 }
 
-#[tauri::command(async)]
-pub fn cmd_take_pending_open(state: State<DesktopState>) -> Option<String> {
+/// Takes any repository path queued before the main window mounted.
+/// Runtime-agnostic helper behind [`cmd_take_pending_open`].
+pub fn take_pending_open(state: &DesktopState) -> Option<String> {
     let mut pending = state
         .pending_open
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     pending.take()
+}
+
+#[tauri::command(async)]
+pub fn cmd_take_pending_open(
+    window: Window,
+    state: State<DesktopState>,
+) -> Result<Option<String>, String> {
+    windows::require_main_window(window.label())?;
+    Ok(take_pending_open(&state))
 }
 
 /// Records the recent-repository list and rebuilds the native menu from it.
@@ -1851,7 +1909,12 @@ pub fn recent_menu_entries<R: Runtime>(app: &AppHandle<R>) -> Vec<String> {
 }
 
 #[tauri::command(async)]
-pub async fn cmd_set_recent_menu(app: AppHandle, paths: Vec<String>) -> Result<(), String> {
+pub async fn cmd_set_recent_menu(
+    window: Window,
+    app: AppHandle,
+    paths: Vec<String>,
+) -> Result<(), String> {
+    windows::require_main_window(window.label())?;
     on_main_thread(app, move |app| set_recent_menu(app, paths)).await
 }
 
@@ -1864,8 +1927,10 @@ pub fn cmd_resolve_git_root(path: String) -> Result<String, String> {
 
 /// Arms close protection only after the frontend listener is installed.
 #[tauri::command(async)]
-pub fn cmd_set_exit_guard_ready(state: State<DesktopState>) {
+pub fn cmd_set_exit_guard_ready(window: Window, state: State<DesktopState>) -> Result<(), String> {
+    windows::require_main_window(window.label())?;
     state.exit.arm();
+    Ok(())
 }
 
 /// Completes a frontend-approved exit (see `exit::approve`). `terminals`
@@ -1879,10 +1944,12 @@ pub fn cmd_set_exit_guard_ready(state: State<DesktopState>) {
 /// process whatever this says.
 #[tauri::command(async)]
 pub fn cmd_exit_app(
+    window: Window,
     app: AppHandle,
     terminals: Option<String>,
     managed: Option<String>,
 ) -> Result<(), String> {
+    windows::require_main_window(window.label())?;
     let sessions = app.state::<crate::terminal::TerminalSessions>();
     // Both choices are validated before either is applied, so a refused
     // request changes nothing.
@@ -1915,8 +1982,14 @@ pub fn cmd_exit_app(
 
 /// The frontend acknowledges a quit request, or cancels it.
 #[tauri::command(async)]
-pub fn cmd_exit_request_answer(app: AppHandle, answer: exit::ExitAnswer) {
+pub fn cmd_exit_request_answer(
+    window: Window,
+    app: AppHandle,
+    answer: exit::ExitAnswer,
+) -> Result<(), String> {
+    windows::require_main_window(window.label())?;
     exit::answer(&app, answer);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2013,10 +2086,10 @@ mod tests {
                 .unwrap();
         let confirmations = Arc::new(Mutex::new(0));
         let received = Arc::clone(&confirmations);
-        app.listen(EXIT_REQUESTED_EVENT, move |_| {
+        main.listen(EXIT_REQUESTED_EVENT, move |_| {
             *received.lock().unwrap() += 1;
         });
-        cmd_set_exit_guard_ready(app.state::<DesktopState>());
+        app.state::<DesktopState>().exit.arm();
         assert!(
             request_window_close(&status.as_ref().window()),
             "dismissal must retain the reusable window"
@@ -2039,15 +2112,30 @@ mod tests {
     #[test]
     fn a_quit_is_handed_to_the_frontend_once_and_only_while_it_listens() {
         use std::sync::{Arc, Mutex};
-        use tauri::Listener;
+        use tauri::{Listener, WebviewUrl, WebviewWindowBuilder};
         let app = tauri::test::mock_builder()
             .manage(DesktopState::default())
             .build(crate::context())
             .unwrap();
+        let main = WebviewWindowBuilder::new(&app, "main", WebviewUrl::App("index.html".into()))
+            .build()
+            .unwrap();
+        let popout = WebviewWindowBuilder::new(
+            &app,
+            "waylode-popout-diff-1",
+            WebviewUrl::App("popout.html?popout=diff".into()),
+        )
+        .build()
+        .unwrap();
         let confirmations = Arc::new(Mutex::new(0));
         let received = Arc::clone(&confirmations);
-        app.listen(EXIT_REQUESTED_EVENT, move |_| {
+        main.listen(EXIT_REQUESTED_EVENT, move |_| {
             *received.lock().unwrap() += 1;
+        });
+        let popout_confirmations = Arc::new(Mutex::new(0));
+        let popout_received = Arc::clone(&popout_confirmations);
+        popout.listen(EXIT_REQUESTED_EVENT, move |_| {
+            *popout_received.lock().unwrap() += 1;
         });
         let handle = app.handle();
         let state = app.state::<DesktopState>();
@@ -2058,7 +2146,7 @@ mod tests {
         );
         assert_eq!(*confirmations.lock().unwrap(), 0);
 
-        cmd_set_exit_guard_ready(app.state::<DesktopState>());
+        state.exit.arm();
         assert_eq!(
             exit::begin(handle, exit::Origin::Internal),
             exit::Begin::Deferred
@@ -2069,6 +2157,11 @@ mod tests {
             "a repeated quit must not stack a second confirmation"
         );
         assert_eq!(*confirmations.lock().unwrap(), 1);
+        assert_eq!(
+            *popout_confirmations.lock().unwrap(),
+            0,
+            "exit confirmation must be routed strictly to main, never to popouts"
+        );
         exit::answer(handle, exit::ExitAnswer::Seen);
         exit::answer(handle, exit::ExitAnswer::Cancel);
         assert!(state.exit.take().is_none(), "a cancelled quit is settled");
@@ -2314,7 +2407,7 @@ mod tests {
         let handle = app.handle();
         assert_eq!(route_exit_requested(handle, None), exit::Begin::Proceed);
         assert_eq!(route_exit_requested(handle, Some(0)), exit::Begin::Proceed);
-        cmd_set_exit_guard_ready(app.state::<DesktopState>());
+        app.state::<DesktopState>().exit.arm();
         assert_eq!(
             route_exit_requested(handle, Some(0)),
             exit::Begin::Proceed,
@@ -2816,6 +2909,121 @@ mod tests {
         let _ = crate::terminal::kill_session(
             terminals.inner(),
             &spawned.id,
+            crate::terminal::KillOrigin::Unspecified,
+        );
+    }
+
+    #[test]
+    fn destroying_popout_detaches_only_its_registered_terminal_sessions() {
+        use tauri::{WebviewUrl, WebviewWindowBuilder};
+        let app = tauri::test::mock_builder()
+            .manage(DesktopState::default())
+            .manage(crate::terminal::TerminalSessions::default())
+            .build(crate::context())
+            .unwrap();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let init_status = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(dir.path())
+            .status()
+            .expect("git init");
+        assert!(init_status.success(), "git init must succeed");
+        crate::test_support::trust_repo(dir.path());
+        let repo = dir.path().to_string_lossy().into_owned();
+        let _main = WebviewWindowBuilder::new(&app, "main", WebviewUrl::App("index.html".into()))
+            .build()
+            .unwrap();
+        let popout = WebviewWindowBuilder::new(
+            &app,
+            "waylode-popout-terminal-42",
+            WebviewUrl::App("popout.html?popout=terminal".into()),
+        )
+        .build()
+        .unwrap();
+
+        let desktop = app.state::<DesktopState>();
+        desktop
+            .windows
+            .register_window("main", windows::WindowRole::Main);
+        desktop.windows.register_window(
+            "waylode-popout-terminal-42",
+            windows::WindowRole::Popout {
+                kind: windows::PopoutKind::Terminal,
+                repo_path: Some(repo.clone()),
+            },
+        );
+
+        let terminals = app.state::<crate::terminal::TerminalSessions>();
+        let main_sess = crate::terminal::spawn_session(
+            app.handle(),
+            terminals.inner(),
+            &repo,
+            80,
+            24,
+            None,
+            None,
+            None,
+            crate::terminal::OutputSink::from_fn(|_, _| Ok(())),
+        )
+        .expect("spawn main terminal");
+        let pop_sess = crate::terminal::spawn_session(
+            app.handle(),
+            terminals.inner(),
+            &repo,
+            80,
+            24,
+            None,
+            None,
+            None,
+            crate::terminal::OutputSink::from_fn(|_, _| Ok(())),
+        )
+        .expect("spawn popout terminal");
+
+        desktop
+            .windows
+            .attach_terminal_session("main", &main_sess.id);
+        desktop
+            .windows
+            .attach_terminal_session("waylode-popout-terminal-42", &pop_sess.id);
+
+        handle_window_event(&popout.as_ref().window(), &WindowEvent::Destroyed);
+
+        assert!(
+            desktop
+                .windows
+                .role_of("waylode-popout-terminal-42")
+                .is_none(),
+            "popout must be unregistered on Destroyed"
+        );
+        assert_eq!(
+            desktop.windows.terminal_sessions_for("main"),
+            vec![main_sess.id.clone()],
+            "main terminal ownership must remain intact"
+        );
+
+        let listed = crate::terminal::list_sessions(terminals.inner()).expect("list sessions");
+        let main_info = listed
+            .iter()
+            .find(|s| s.id == main_sess.id)
+            .expect("main listed");
+        let pop_info = listed
+            .iter()
+            .find(|s| s.id == pop_sess.id)
+            .expect("popout listed");
+        assert!(!main_info.detached, "main terminal must stay attached");
+        assert!(
+            pop_info.detached,
+            "popout terminal must be detached when popout closes"
+        );
+
+        let _ = crate::terminal::kill_session(
+            terminals.inner(),
+            &main_sess.id,
+            crate::terminal::KillOrigin::Unspecified,
+        );
+        let _ = crate::terminal::kill_session(
+            terminals.inner(),
+            &pop_sess.id,
             crate::terminal::KillOrigin::Unspecified,
         );
     }

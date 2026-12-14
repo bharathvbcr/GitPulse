@@ -354,6 +354,11 @@ fn ensure_window<R: Runtime>(app: &AppHandle<R>) -> Result<WebviewWindow<R>, Str
         // The window that won the race is the one to use.
         match builder.build() {
             Ok(window) => {
+                if let Some(desktop) = app.try_state::<DesktopState>() {
+                    desktop
+                        .windows
+                        .register_window(LABEL, super::windows::WindowRole::StatusPopover);
+                }
                 let handle = app.clone();
                 window.on_window_event(move |event| {
                     if matches!(event, WindowEvent::Focused(false)) {

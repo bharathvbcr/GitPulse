@@ -16,7 +16,7 @@ use std::process::Command;
 use tauri::Manager;
 use tempfile::TempDir;
 use waylode_lib::desktop::{
-    cmd_take_pending_open, handle_menu_event, queue_and_emit_open, DesktopState,
+    handle_menu_event, queue_and_emit_open, take_pending_open, DesktopState,
 };
 use waylode_lib::procguard::LockedSpawn;
 
@@ -130,7 +130,7 @@ fn a_delivered_open_event_leaves_nothing_queued_behind() {
 
     queue_and_emit_open(app.handle(), dir.path());
     assert!(
-        cmd_take_pending_open(app.state::<DesktopState>()).is_none(),
+        take_pending_open(&app.state::<DesktopState>()).is_none(),
         "a delivered open must not also sit in the fallback slot"
     );
 }
@@ -141,7 +141,7 @@ fn the_fallback_slot_hands_a_repository_over_exactly_once() {
     // must yield it once and then nothing, or a remount would reopen it.
     let app = mock_app();
     let state = app.state::<DesktopState>();
-    assert!(cmd_take_pending_open(state).is_none(), "starts empty");
+    assert!(take_pending_open(&state).is_none(), "starts empty");
 }
 
 #[test]
@@ -150,7 +150,7 @@ fn opening_a_path_that_is_not_a_repository_queues_nothing() {
     let app = mock_app();
     queue_and_emit_open(app.handle(), plain.path());
     assert!(
-        cmd_take_pending_open(app.state::<DesktopState>()).is_none(),
+        take_pending_open(&app.state::<DesktopState>()).is_none(),
         "a non-repository must not be queued as one"
     );
 }

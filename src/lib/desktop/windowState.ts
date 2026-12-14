@@ -17,6 +17,8 @@
  * the user cannot reach — the classic failure of naive window-state restore.
  */
 
+import { invoke } from "../ipc/invoke";
+
 const STORAGE_KEY = "gitpulse_window_state";
 
 /** Physical pixels, as Tauri reports and accepts them. */
@@ -138,6 +140,7 @@ export function shouldPersist(rect: WindowRect): boolean {
 export interface WindowStateStorage {
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
+  removeItem?(key: string): void;
 }
 
 export function readWindowState(storage: WindowStateStorage | null): WindowRect | null {
@@ -200,70 +203,42 @@ export function stampFullscreen(
 // --- Tauri wiring -----------------------------------------------------------
 
 /**
- * Restores the saved rect and starts recording changes.
+ * One-time migration of legacy `localStorage` (`gitpulse_window_state`) bounds
+ * into Rust's native geometry store, followed by native full-screen attribute
+ * tracking (`html[data-fullscreen]`).
  *
- * Returns a disposer. Outside Tauri it is a no-op, so callers wire it
- * unconditionally the way they do `syncWindowChrome`.
- *
- * Saves are debounced: a drag emits a move event per frame, and writing
- * localStorage on each one is both wasteful and pointless — only where the
- * drag ENDS matters.
+ * Window bounds restoration and move/resize persistence now live exclusively in
+ * Rust (`desktop::windows`), so the frontend never calls `setSize`,
+ * `setPosition`, `maximize`, or writes window bounds to `localStorage`.
  */
 export async function installWindowStatePersistence(
   isTauriHost: boolean,
   storage: WindowStateStorage | null =
     typeof localStorage === "undefined" ? null : localStorage,
-  debounceMs = 400,
 ): Promise<() => void> {
-  if (!isTauriHost || !storage) return () => {};
+  if (!isTauriHost) return () => {};
+
+  if (storage) {
+    try {
+      const raw = storage.getItem(STORAGE_KEY);
+      if (raw !== null) {
+        const legacy = parseWindowState(raw);
+        if (legacy) {
+          await invoke<boolean>("cmd_migrate_window_geometry", { bounds: legacy });
+        }
+        storage.removeItem?.(STORAGE_KEY);
+      }
+    } catch {
+      /* migration is best-effort; Rust falls back cleanly to default bounds */
+    }
+  }
 
   try {
-    const { getCurrentWindow, availableMonitors } = await import("@tauri-apps/api/window");
+    const { getCurrentWindow } = await import("@tauri-apps/api/window");
     const win = getCurrentWindow();
 
-    const monitors = (await availableMonitors()).map((monitor) => ({
-      x: monitor.position.x,
-      y: monitor.position.y,
-      width: monitor.size.width,
-      height: monitor.size.height,
-    }));
-
-    const restored = clampToMonitors(readWindowState(storage), monitors);
-    if (restored) {
-      const { PhysicalPosition, PhysicalSize } = await import("@tauri-apps/api/dpi");
-      await win.setSize(new PhysicalSize(restored.width, restored.height));
-      await win.setPosition(new PhysicalPosition(restored.x, restored.y));
-      // Maximize last: doing it before the size lands stores the wrong
-      // geometry as the un-maximize target.
-      if (restored.maximized) await win.maximize();
-    }
-
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const capture = async () => {
-      try {
-        const [size, position, maximized] = await Promise.all([
-          win.outerSize(),
-          win.outerPosition(),
-          win.isMaximized(),
-        ]);
-        writeWindowState(storage, {
-          x: position.x,
-          y: position.y,
-          width: size.width,
-          height: size.height,
-          maximized,
-        });
-      } catch {
-        /* the window can go away mid-capture during shutdown */
-      }
-    };
-    const schedule = () => {
-      if (timer !== undefined) clearTimeout(timer);
-      timer = setTimeout(() => void capture(), debounceMs);
-    };
-
     // Tauri has no full-screen event, but tao emits a resize on entering and
-    // leaving it, so the existing resize subscription asks `isFullscreen()`.
+    // leaving it, so the resize subscription asks `isFullscreen()`.
     // A failed read leaves the last stamp as it was: unknown is not "off".
     const readFullscreen = async () => {
       try {
@@ -273,23 +248,14 @@ export async function installWindowStatePersistence(
       }
     };
     const unlistenResize = await win.onResized(() => {
-      schedule();
       void readFullscreen();
     });
-    const unlistenMove = await win.onMoved(schedule);
     void readFullscreen();
 
     return () => {
-      if (timer !== undefined) clearTimeout(timer);
       unlistenResize();
-      unlistenMove();
-      // One final synchronous-ish capture so a quit inside the debounce window
-      // does not lose the last move.
-      void capture();
     };
   } catch {
-    // Window geometry needs a live Tauri window and its permissions; without
-    // them the app simply opens at its configured default, as before.
     return () => {};
   }
 }

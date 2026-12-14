@@ -733,11 +733,35 @@ pub fn build_main_window_with_visibility<R: Runtime>(
         }
     };
 
-    if let Some(geom) = app
-        .try_state::<super::DesktopState>()
-        .and_then(|desktop| desktop.hibernation.geometry())
-    {
-        apply_saved_geometry(app, &window, geom);
+    if let Some(desktop) = app.try_state::<super::DesktopState>() {
+        desktop
+            .windows
+            .register_window("main", super::windows::WindowRole::Main);
+        if let Some(geom) = desktop.hibernation.geometry() {
+            let bounds = super::windows::WindowBounds {
+                x: geom.x,
+                y: geom.y,
+                width: geom.width,
+                height: geom.height,
+                maximized: geom.maximized,
+                scale_factor: None,
+            };
+            super::windows::apply_clamped_bounds(
+                app,
+                &window,
+                bounds,
+                MIN_WINDOW_WIDTH,
+                MIN_WINDOW_HEIGHT,
+            );
+        } else {
+            super::windows::restore_window_bounds(
+                app,
+                &window,
+                "main",
+                MIN_WINDOW_WIDTH,
+                MIN_WINDOW_HEIGHT,
+            );
+        }
     }
 
     super::webview_perf::unlock_window_high_refresh_rate(&window);
@@ -769,38 +793,6 @@ pub fn build_main_window<R: Runtime>(
     wake_from_hibernation: bool,
 ) -> Result<WebviewWindow<R>, String> {
     build_main_window_with_visibility(app, wake_from_hibernation, true)
-}
-
-fn apply_saved_geometry<R: Runtime>(
-    app: &AppHandle<R>,
-    window: &WebviewWindow<R>,
-    geom: WindowGeometry,
-) {
-    if !geom.is_valid() {
-        return;
-    }
-    let Ok(monitors) = app.available_monitors() else {
-        return;
-    };
-    let visible_on_monitor = monitors.iter().any(|monitor| {
-        let pos = monitor.position();
-        let size = monitor.size();
-        geom.overlaps_monitor(pos.x, pos.y, size.width, size.height)
-    });
-    if !visible_on_monitor {
-        return;
-    }
-    if let Err(err) = window.set_size(tauri::PhysicalSize::new(geom.width, geom.height)) {
-        log::debug!(target: "desktop", "Could not restore hibernated window size: {err}");
-    }
-    if let Err(err) = window.set_position(tauri::PhysicalPosition::new(geom.x, geom.y)) {
-        log::debug!(target: "desktop", "Could not restore hibernated window position: {err}");
-    }
-    if geom.maximized {
-        if let Err(err) = window.maximize() {
-            log::debug!(target: "desktop", "Could not restore hibernated maximized state: {err}");
-        }
-    }
 }
 
 fn capture_geometry<R: Runtime>(window: &WebviewWindow<R>) -> Option<WindowGeometry> {
@@ -953,7 +945,12 @@ fn hibernate_main<R: Runtime>(
 }
 
 #[tauri::command(async)]
-pub async fn cmd_webview_idle_hint(app: AppHandle, low_memory: bool) -> Result<(), String> {
+pub async fn cmd_webview_idle_hint(
+    window: tauri::Window,
+    app: AppHandle,
+    low_memory: bool,
+) -> Result<(), String> {
+    super::windows::require_main_window(window.label())?;
     super::on_main_thread(app, move |app| {
         if let Some(window) = app.get_webview_window("main") {
             super::webview_perf::set_webview_idle_hint(&window, low_memory);
@@ -965,9 +962,11 @@ pub async fn cmd_webview_idle_hint(app: AppHandle, low_memory: bool) -> Result<(
 
 #[tauri::command(async)]
 pub async fn cmd_main_hibernate(
+    window: tauri::Window,
     app: AppHandle,
     snapshot: HibernationSnapshot,
 ) -> Result<bool, String> {
+    super::windows::require_main_window(window.label())?;
     if crate::tool_config::idle_memory_mode() == crate::tool_config::IdleMemoryMode::Off {
         return Ok(false);
     }
@@ -1003,7 +1002,8 @@ pub async fn cmd_main_hibernate(
 }
 
 #[tauri::command(async)]
-pub fn cmd_main_ready(app: AppHandle) -> Result<WakePayload, String> {
+pub fn cmd_main_ready(window: tauri::Window, app: AppHandle) -> Result<WakePayload, String> {
+    super::windows::require_main_window(window.label())?;
     Ok(main_ready(&app))
 }
 

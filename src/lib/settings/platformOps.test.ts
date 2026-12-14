@@ -90,7 +90,7 @@ describe("settings/platformOps & windowing/popout", () => {
     expect(parsePopoutQuery("?popout=unknown")).toBeNull();
 
     const url = buildPopoutUrl("diff", "/code/app", "http://localhost:1420/");
-    expect(url).toBe("http://localhost:1420/?popout=diff&repo=%2Fcode%2Fapp");
+    expect(url).toBe("http://localhost:1420/popout.html?popout=diff&repo=%2Fcode%2Fapp");
     expect(popoutWindowTitle("terminal", "/code/app")).toBe("Waylode Terminal — app");
 
     const createWebviewWindow = vi.fn().mockResolvedValue(undefined);

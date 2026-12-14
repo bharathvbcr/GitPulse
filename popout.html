@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <script src="/theme-boot.js"></script>
+    <link rel="icon" type="image/svg+xml" href="/waylode-mark.svg" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark light" />
+    <meta name="application-name" content="Waylode" />
+    <meta
+      name="description"
+      content="Waylode detached pop-out window for diff inspection or interactive terminal sessions."
+    />
+    <title>Waylode — Detached Window</title>
+  </head>
+  <body class="bg-background text-textPrimary overflow-hidden select-none font-sans antialiased">
+    <div
+      id="popout-root"
+      class="gp-shell h-screen w-screen flex flex-col bg-background text-textPrimary overflow-hidden font-sans relative"
+    ></div>
+    <noscript>Waylode detached window needs JavaScript.</noscript>
+    <script type="module" src="/src/popout.ts"></script>
+  </body>
+</html>
