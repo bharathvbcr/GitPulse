@@ -60,6 +60,7 @@ mod merge_conflicts_adv_tests;
 #[cfg(test)]
 mod merge_conflicts_tool_tests;
 pub mod page;
+pub mod profiles;
 pub mod prompts;
 pub mod resources;
 #[cfg(test)]
@@ -101,6 +102,7 @@ pub use a2a::{
     effective_call_budget_ms, CALL_BUDGET_ENV, DEFAULT_CALL_BUDGET_MS, LEGACY_CALL_BUDGET_ENV,
     MAX_WAIT_CALLS, MAX_WAIT_TIMEOUT_MS,
 };
+pub use profiles::{Profile, ProfileSet, ServerConfig};
 use validate::{tool_args, Spec, ToolArgs};
 
 /// Runs `read`, which resolves the calling session from the process environment, so that no
@@ -2866,41 +2868,57 @@ fn collision_risk_output() -> Value {
     )
 }
 
-/// Advertised tools, in a stable order so clients can cache the catalog.
-///
-/// Built once. The catalog is ~11 KB of `json!` and every `tools/call` used to
-/// rebuild all of it just to find one tool's `inputSchema` to validate against
-/// — measured at 68 µs per call, which is most of the cost of rejecting a bad
-/// argument. It is immutable and compiled in, so there is nothing to invalidate.
-pub fn tools() -> Vec<Value> {
-    let hide_devmap = suppress_devmap_tools();
-    let base: Vec<Value> = catalog()
-        .iter()
-        .filter(|entry| {
-            !hide_devmap
-                || !entry["name"]
-                    .as_str()
-                    .is_some_and(|n| devmap_parity::TOOL_NAMES.contains(&n))
-        })
-        .cloned()
-        .collect();
-    if !expose_legacy_aliases() {
-        return base;
-    }
-    let mut expanded = Vec::with_capacity(base.len() * 2);
-    expanded.extend(base.iter().cloned());
-    for entry in &base {
-        if let Some(name) = entry["name"].as_str() {
-            if let Some(rest) = name.strip_prefix(TOOL_PREFIX) {
-                let mut alias = entry.clone();
-                alias["name"] = json!(format!("{TOOL_ALIAS_PREFIX}{rest}"));
-                let desc = alias["description"].as_str().unwrap_or("");
-                alias["description"] = json!(format!("[DEPRECATED alias for {name}] {desc}"));
-                expanded.push(alias);
-            }
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CatalogProjectionKey {
+    profiles: profiles::ProfileSet,
+    full_schemas: bool,
+    compact_descriptions: bool,
+    expose_legacy: bool,
+    hide_devmap: bool,
+}
+
+/// Cached catalog projection for an explicit [`ServerConfig`] (honoring
+/// `WAYLODE_MCP_NO_DEVMAP`). Built once per unique configuration key and
+/// borrowed on every `tools/list` or manifest read without cloning 86
+/// `serde_json::Value` trees per request.
+pub fn cached_tools_for_config(config: &ServerConfig) -> std::sync::Arc<[Value]> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, OnceLock, RwLock};
+
+    static CACHE: OnceLock<RwLock<HashMap<CatalogProjectionKey, Arc<[Value]>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    let key = CatalogProjectionKey {
+        profiles: config.profiles.clone(),
+        full_schemas: config.full_schemas,
+        compact_descriptions: config.compact_descriptions,
+        expose_legacy: config.expose_legacy,
+        hide_devmap: suppress_devmap_tools(),
+    };
+    if let Ok(guard) = cache.read() {
+        if let Some(hit) = guard.get(&key) {
+            return Arc::clone(hit);
         }
     }
-    expanded
+    let built: Arc<[Value]> = Arc::from(profiles::wire_tools(catalog(), config, key.hide_devmap));
+    if let Ok(mut guard) = cache.write() {
+        guard.entry(key).or_insert_with(|| Arc::clone(&built));
+    }
+    built
+}
+
+/// Borrow the cached full-compatibility catalog (honoring `WAYLODE_MCP_NO_DEVMAP`
+/// and `WAYLODE_MCP_EXPOSE_LEGACY`) without deep-cloning 86 `Value` trees.
+pub(crate) fn cached_tools() -> std::sync::Arc<[Value]> {
+    cached_tools_for_config(&ServerConfig::legacy_full_compat())
+}
+
+/// Advertised full catalog, in a stable order so clients can cache it.
+///
+/// Backed by [`cached_tools`]; internal callers that only read the catalog
+/// (such as `tools/list` and `waylode://server/manifest`) borrow the cached
+/// projection directly instead of cloning all 86 `serde_json::Value` entries.
+pub fn tools() -> Vec<Value> {
+    cached_tools().to_vec()
 }
 
 /// The catalog itself, borrowed. Callers that only read it should use this and
@@ -5232,18 +5250,43 @@ fn list_result(
     Ok(cacheable(modern, envelope(modern, body), ttl_ms))
 }
 
+/// Paginated list result over a borrowed cached slice, avoiding a full-catalog
+/// `Vec<Value>` clone before pagination.
+fn list_result_borrowed(
+    modern: bool,
+    key: &str,
+    items: &[Value],
+    params: &Value,
+    list: &'static str,
+    ttl_ms: u64,
+) -> Result<Value, page::CursorError> {
+    let cursor = match params.get("cursor") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(text.as_str()),
+        Some(_) => return Err(page::CursorError::Malformed),
+    };
+    let paged = page::slice_borrowed(items, cursor, list)?;
+    let mut body = json!({ key: paged.items });
+    if let Some(next) = paged.next_cursor {
+        body["nextCursor"] = json!(next);
+    }
+    Ok(cacheable(modern, envelope(modern, body), ttl_ms))
+}
+
 /// A tool's successful result, fitted to `budget` bytes on the wire (see
-/// [`budget`]): the payload as `structuredContent` in the modern era, and its
-/// compact serialization in a text block in both.
-///
-/// The text is there because the spec asks for it ("a tool that returns
-/// structured content SHOULD also return the serialized JSON in a TextContent
-/// block") and legacy clients read nothing else. It is compact because
-/// pretty-printing cost a third again, and bounded in the modern era because
-/// carrying every large payload twice at full size did the rest. A payload too
-/// large to cut is a tool execution error that says so.
+/// [`budget`]): the payload as `structuredContent` in the modern era (when
+/// `full_schemas` is enabled), and its compact serialization in a text block.
 fn complete_tool_result(modern: bool, payload: Value, budget: usize) -> Value {
-    match budget::fit(modern, payload, budget) {
+    complete_tool_result_with_schemas(modern, true, payload, budget)
+}
+
+fn complete_tool_result_with_schemas(
+    modern: bool,
+    full_schemas: bool,
+    payload: Value,
+    budget: usize,
+) -> Value {
+    match budget::fit(modern && full_schemas, payload, budget) {
         Ok(fitted) => {
             let mut body = json!({
                 "content": [{ "type": "text", "text": fitted.text }],
@@ -8905,9 +8948,18 @@ pub fn accept(req: JsonRpcRequest, era: &mut Era) -> Accepted {
     })
 }
 
-/// Execute an accepted request. This is the half that reads git and SQLite, so
-/// the transport runs it under a deadline and a panic guard.
+/// Execute an accepted request using the full compatibility configuration.
+///
+/// The `waylode-mcp` server binary calls [`run_with_config`] with the active
+/// `--profile` / `WAYLODE_MCP_PROFILE` / `WAYLODE_MCP_FULL_SCHEMAS` configuration.
 pub fn run(ready: Ready) -> JsonRpcResponse {
+    run_with_config(ready, &ServerConfig::legacy_full_compat())
+}
+
+/// Execute an accepted request under an explicit [`ServerConfig`]. This is the
+/// half that reads git and SQLite for non-metadata methods, so the transport runs
+/// blocking methods under a deadline and a panic guard.
+pub fn run_with_config(ready: Ready, config: &ServerConfig) -> JsonRpcResponse {
     let Ready {
         id,
         modern,
@@ -8927,10 +8979,13 @@ pub fn run(ready: Ready) -> JsonRpcResponse {
         // legacy clients use it as a liveness check. Answering it in the legacy
         // era only keeps those working without inventing a modern method.
         "ping" if !modern => ok(id, json!({})),
-        "tools/list" => match paged("tools", tools(), "tools", TOOLS_TTL_MS) {
-            Ok(result) => ok(id, result),
-            Err(error) => invalid_params(id, error.message()),
-        },
+        "tools/list" => {
+            let projected = cached_tools_for_config(config);
+            match list_result_borrowed(modern, "tools", &projected, params, "tools", TOOLS_TTL_MS) {
+                Ok(result) => ok(id, result),
+                Err(error) => invalid_params(id, error.message()),
+            }
+        }
         "resources/list" => match paged("resources", resources::list(), "resources", LIST_TTL_MS) {
             Ok(result) => ok(id, result),
             Err(error) => invalid_params(id, error.message()),
@@ -9011,7 +9066,12 @@ pub fn run(ready: Ready) -> JsonRpcResponse {
                 Ok(payload) => {
                     let flags = inspector::extract_payload_flags(&payload);
                     let room = budget::tool_budget(&id);
-                    let completed = complete_tool_result(modern, payload, room);
+                    let completed = complete_tool_result_with_schemas(
+                        modern,
+                        config.full_schemas,
+                        payload,
+                        room,
+                    );
                     inspector::record_completed_call(
                         name,
                         repo_path_arg,
@@ -18403,6 +18463,164 @@ mod deferral_retry_tests {
         )
         .expect("decide held");
         assert_eq!(held["decision"]["allowed"], false, "{held}");
+    }
+
+    #[test]
+    fn default_wire_tools_list_in_legacy_era_is_12_core_tools_under_25kb_without_output_schema() {
+        let mut era = Era::Unknown;
+        let _ = accept(
+            request(
+                "initialize",
+                Some(json!(1)),
+                json!({ "protocolVersion": "2025-11-25" }),
+            ),
+            &mut era,
+        );
+        assert_eq!(era, Era::Legacy);
+
+        let Accepted::Ready(ready) =
+            accept(request("tools/list", Some(json!(2)), json!({})), &mut era)
+        else {
+            panic!("tools/list should be accepted as Ready");
+        };
+        let resp = run_with_config(ready, &ServerConfig::default_wire());
+        assert!(resp.error.is_none(), "{:?}", resp.error);
+        let result = resp.result.expect("tools/list result");
+        let tools = result["tools"].as_array().expect("tools array");
+        assert_eq!(tools.len(), 12, "default core profile has 12 tools");
+        for tool in tools {
+            assert!(
+                tool.get("outputSchema").is_none(),
+                "{} must omit outputSchema in default Era::Legacy",
+                tool["name"]
+            );
+            let desc = tool["description"].as_str().unwrap_or_default();
+            assert!(
+                desc.len() < profiles::MAX_WIRE_DESCRIPTION_BYTES,
+                "{} description is {} bytes",
+                tool["name"],
+                desc.len()
+            );
+        }
+        let wire_bytes = serde_json::to_string(&resp).unwrap().len();
+        assert!(
+            wire_bytes < 25_000,
+            "default tools/list wire payload is {wire_bytes} bytes (>= 25 KB)"
+        );
+    }
+
+    #[test]
+    fn non_core_canonical_tool_and_legacy_alias_route_and_validate_under_core_profile() {
+        let cfg = ServerConfig::default_wire();
+        assert!(
+            !cfg.profiles.contains_tool("waylode_worktree_radar"),
+            "waylode_worktree_radar is not in core profile"
+        );
+        // Bad argument type must still be caught by validate_arguments() against the full catalog.
+        let mut era = Era::Legacy;
+        let Accepted::Ready(bad) = accept(
+            request(
+                "tools/call",
+                Some(json!(1)),
+                json!({
+                    "name": "waylode_worktree_radar",
+                    "arguments": { "repo_path": 12345 }
+                }),
+            ),
+            &mut era,
+        ) else {
+            panic!("tools/call should be accepted");
+        };
+        let bad_resp = run_with_config(bad, &cfg);
+        assert!(bad_resp.error.is_none(), "validation error is in-band");
+        assert_eq!(bad_resp.result.as_ref().unwrap()["isError"], true);
+
+        // Calling a non-core canonical tool and its legacy alias with valid arguments routes normally
+        // (does NOT return -32602 Unknown tool).
+        for tool_name in ["waylode_worktree_radar", "gitpulse_worktree_radar"] {
+            let Accepted::Ready(ready) = accept(
+                request(
+                    "tools/call",
+                    Some(json!(2)),
+                    json!({
+                        "name": tool_name,
+                        "arguments": { "repo_path": "/nonexistent/waylode/test/repo" }
+                    }),
+                ),
+                &mut era,
+            ) else {
+                panic!("tools/call should be accepted");
+            };
+            let resp = run_with_config(ready, &cfg);
+            assert!(
+                resp.error.is_none(),
+                "{tool_name} must remain routable under core profile: {:?}",
+                resp.error
+            );
+        }
+    }
+
+    #[test]
+    fn catalog_projection_cache_reuses_same_arc_across_requests() {
+        let cfg = ServerConfig::default_wire();
+        let first = cached_tools_for_config(&cfg);
+        let second = cached_tools_for_config(&cfg);
+        assert!(
+            std::sync::Arc::ptr_eq(&first, &second),
+            "repeated catalog projections must borrow the same cached Arc<[Value]>"
+        );
+    }
+
+    #[test]
+    fn modern_mode_gates_output_schema_and_structured_content_on_full_schemas() {
+        let compact_cfg = ServerConfig::default_wire();
+        let full_cfg = ServerConfig {
+            profiles: ProfileSet::full(),
+            full_schemas: true,
+            compact_descriptions: false,
+            expose_legacy: false,
+        };
+        let meta = json!({
+            "io.modelcontextprotocol/protocolVersion": PROTOCOL_VERSION,
+            "io.modelcontextprotocol/clientCapabilities": {}
+        });
+
+        let mut era = Era::Unknown;
+        let Accepted::Ready(r1) = accept(
+            request("tools/list", Some(json!(1)), json!({ "_meta": meta })),
+            &mut era,
+        ) else {
+            panic!("modern tools/list ready");
+        };
+        let compact_resp = run_with_config(r1, &compact_cfg);
+        let compact_tools = compact_resp.result.unwrap()["tools"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert!(compact_tools
+            .iter()
+            .all(|t| t.get("outputSchema").is_none()));
+
+        let Accepted::Ready(r2) = accept(
+            request("tools/list", Some(json!(2)), json!({ "_meta": meta })),
+            &mut era,
+        ) else {
+            panic!("modern tools/list ready");
+        };
+        let full_resp = run_with_config(r2, &full_cfg);
+        let full_tools = full_resp.result.unwrap()["tools"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(full_tools.len(), 86);
+        assert!(full_tools.iter().all(|t| t.get("outputSchema").is_some()));
+
+        // Verify complete_tool_result_with_schemas omits structuredContent when full_schemas=false.
+        let without_sc =
+            complete_tool_result_with_schemas(true, false, json!({ "ok": true }), 65_536);
+        assert!(without_sc.get("structuredContent").is_none());
+        let with_sc = complete_tool_result_with_schemas(true, true, json!({ "ok": true }), 65_536);
+        assert_eq!(with_sc["structuredContent"], json!({ "ok": true }));
     }
 }
 

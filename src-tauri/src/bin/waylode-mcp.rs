@@ -48,7 +48,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use waylode_lib::mcp::resources;
-use waylode_lib::mcp::{self, Accepted, Era, JsonRpcRequest, JsonRpcResponse, Ready};
+use waylode_lib::mcp::{
+    self, Accepted, Era, JsonRpcRequest, JsonRpcResponse, ProfileSet, Ready, ServerConfig,
+};
 use waylode_lib::ndjson;
 
 /// Largest single JSON-RPC message accepted: [`mcp::MAX_FRAME_BYTES`], the
@@ -475,14 +477,38 @@ struct Pending {
 }
 
 /// The requests the watchdog holds deadlines for, and what wakes it.
-#[derive(Default)]
 struct Watchlist {
     queue: Mutex<Vec<Pending>>,
     /// Notified on every new entry, so the watchdog re-plans its sleep.
     changed: Condvar,
+    /// Ensures `mcp-watchdog` is lazily spawned at most once on the first
+    /// off-thread `dispatch()`.
+    watchdog_started: std::sync::Once,
+}
+
+impl Default for Watchlist {
+    fn default() -> Self {
+        Self {
+            queue: Mutex::new(Vec::new()),
+            changed: Condvar::new(),
+            watchdog_started: std::sync::Once::new(),
+        }
+    }
 }
 
 impl Watchlist {
+    /// Lazily spawn `mcp-watchdog` on the first off-thread dispatch.
+    fn ensure_watchdog(self: &Arc<Self>, wire: &Arc<Wire>) {
+        self.watchdog_started.call_once(|| {
+            spawn_watchdog(Arc::clone(self), Arc::clone(wire));
+        });
+    }
+
+    #[cfg(test)]
+    fn watchdog_is_started(&self) -> bool {
+        self.watchdog_started.is_completed()
+    }
+
     /// Registers `entry`; false when the lock is poisoned and it was not.
     fn push(&self, entry: Pending) -> bool {
         let Ok(mut queue) = self.queue.lock() else {
@@ -560,6 +586,35 @@ fn spawn_watchdog(watchlist: Arc<Watchlist>, wire: Arc<Wire>) {
     });
 }
 
+/// Pure in-memory JSON-RPC methods that never perform disk, git, or SQLite I/O
+/// and can execute inline on `read_loop()` without spawning an `mcp-request`
+/// worker thread or starting `mcp-watchdog`.
+fn is_inline_fast_path(method: &str) -> bool {
+    matches!(
+        method,
+        "tools/list"
+            | "ping"
+            | "resources/list"
+            | "resources/templates/list"
+            | "prompts/list"
+            | "server/discover"
+            | "notifications/initialized"
+    )
+}
+
+/// Execute an inline fast-path request under `catch_unwind`, returning the same
+/// JSON-RPC `-32603` error shape as [`Ready::panicked`] if it panics.
+fn run_inline<F>(ready: Ready, runner: F) -> JsonRpcResponse
+where
+    F: FnOnce(Ready) -> JsonRpcResponse,
+{
+    let panicked = ready.panicked();
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runner(ready))) {
+        Ok(response) => response,
+        Err(_) => panicked,
+    }
+}
+
 /// Run one accepted request on its own thread, under a panic guard.
 fn dispatch(
     ready: Ready,
@@ -567,7 +622,9 @@ fn dispatch(
     watchlist: Arc<Watchlist>,
     in_flight: Arc<AtomicUsize>,
     budget: Duration,
+    config: Arc<ServerConfig>,
 ) {
+    watchlist.ensure_watchdog(&wire);
     dispatch_with(
         |work| {
             waylode_lib::supervisor::spawn_once("mcp-request", "mcp request worker", work).map(drop)
@@ -577,6 +634,7 @@ fn dispatch(
         watchlist,
         in_flight,
         budget,
+        config,
     );
 }
 
@@ -589,6 +647,7 @@ fn dispatch_with(
     watchlist: Arc<Watchlist>,
     in_flight: Arc<AtomicUsize>,
     budget: Duration,
+    config: Arc<ServerConfig>,
 ) {
     let answered = Arc::new(AtomicBool::new(false));
     let timeout_response = ready.timed_out(budget);
@@ -611,7 +670,9 @@ fn dispatch_with(
         // Without this a panic anywhere under a tool call takes the whole
         // process with it, and the client sees a dead server rather than a
         // failed call. `install_panic_hook` only logs; it does not unwind.
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| mcp::run(ready)));
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            mcp::run_with_config(ready, &config)
+        }));
         let response = match outcome {
             Ok(response) => response,
             Err(_) => panicked,
@@ -882,13 +943,12 @@ impl Read for HostInput {
     }
 }
 
-fn serve(wire: Arc<Wire>) -> Stop {
+fn serve(wire: Arc<Wire>, config: Arc<ServerConfig>) -> Stop {
     let mut era = Era::Unknown;
     let budget = call_budget();
     let watchlist = Arc::new(Watchlist::default());
     let in_flight = Arc::new(AtomicUsize::new(0));
     let lifecycle = LifecycleGuard::live();
-    spawn_watchdog(Arc::clone(&watchlist), Arc::clone(&wire));
 
     let input = match HostInput::new(Arc::clone(&wire), lifecycle.clone()) {
         Ok(input) => input,
@@ -904,6 +964,7 @@ fn serve(wire: Arc<Wire>) -> Stop {
         &in_flight,
         budget,
         &lifecycle,
+        &config,
     );
     if wire.broken.load(Ordering::Relaxed) {
         return Stop::ClientGone;
@@ -948,6 +1009,7 @@ fn drain_in_flight(in_flight: &AtomicUsize, budget: Duration) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn read_loop<R: std::io::BufRead>(
     reader: &mut R,
     wire: &Arc<Wire>,
@@ -956,6 +1018,7 @@ fn read_loop<R: std::io::BufRead>(
     in_flight: &Arc<AtomicUsize>,
     budget: Duration,
     lifecycle: &LifecycleGuard,
+    config: &Arc<ServerConfig>,
 ) -> Stop {
     loop {
         if let Some(stop) = lifecycle.check_now() {
@@ -1009,6 +1072,12 @@ fn read_loop<R: std::io::BufRead>(
                     return Stop::ClientGone;
                 }
             }
+            Accepted::Ready(ready) if is_inline_fast_path(ready.method()) => {
+                let response = run_inline(ready, |r| mcp::run_with_config(r, config));
+                if !wire.send(&response) {
+                    return Stop::ClientGone;
+                }
+            }
             Accepted::Ready(ready) => {
                 // At capacity, wait for a slot rather than refusing outright:
                 // a client pipelining a burst of cheap reads is doing nothing
@@ -1037,6 +1106,7 @@ fn read_loop<R: std::io::BufRead>(
                     Arc::clone(watchlist),
                     Arc::clone(in_flight),
                     budget,
+                    Arc::clone(config),
                 );
                 // Workers write their own answers, so the main loop would never
                 // see a broken pipe on its own. Without this check a server
@@ -1117,10 +1187,17 @@ Stdout carries only the answer; warnings go to stderr. A terminal tool
 self-contained call (exec with keep_open=false, open_file) is useful there.
 
 OPTIONS:
-    -h, --help       Print this message
-    -V, --version    Print the version
+    --profile <list>   Composable MCP profiles for tools/list (default: core)
+    --full-schemas     Include outputSchema in tools/list and structuredContent
+    -h, --help         Print this message
+    -V, --version      Print the version
 
 ENVIRONMENT:
+    WAYLODE_MCP_PROFILE               Comma-separated profiles for tools/list
+                                      (core, worktrees, tasks, terminal, devmap,
+                                      agents, git, team, full; default: core).
+    WAYLODE_MCP_FULL_SCHEMAS=1        Include outputSchema in tools/list and
+                                      structuredContent in modern tools/call.
     WAYLODE_MCP_CALL_TIMEOUT_MS       Per-request deadline in ms (default 60000,
                                       at most 600000; zero or junk = default),
                                       and the default --timeout-ms of call/read
@@ -1185,12 +1262,21 @@ fn usage(agent: bool) -> String {
         .replace("{TRUST_PARAGRAPH}", paragraph)
 }
 
-/// What the command line asked for. Hosts pass no arguments, so any argument
-/// is a person at a terminal, and serving them would wait on a stdin nobody
-/// writes to — a `waylode-mcp --help` that never returns.
+/// Parsed flags for stdio serve mode.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct ServeOptions {
+    profile: Option<String>,
+    full_schemas: bool,
+}
+
+/// What the command line asked for. Hosts pass no arguments (or `--profile` /
+/// `--full-schemas`); any other argument is a person at a terminal, and serving
+/// them would wait on a stdin nobody writes to — a `waylode-mcp --help` that
+/// never returns.
 #[derive(Debug, PartialEq, Eq)]
 enum Invocation {
     Serve,
+    ServeWith(ServeOptions),
     Help,
     Version,
     /// A one-shot command ([`CLI_COMMANDS`]), with its whole argument list.
@@ -1198,14 +1284,63 @@ enum Invocation {
     Unknown(String),
 }
 
+fn parse_serve_options(args: &[String]) -> Result<ServeOptions, String> {
+    let mut opts = ServeOptions::default();
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--full-schemas" {
+            opts.full_schemas = true;
+        } else if arg == "--profile" {
+            let value = iter
+                .next()
+                .ok_or_else(|| "--profile requires a comma-separated list".to_string())?;
+            ProfileSet::parse(value)?;
+            opts.profile = Some(value.clone());
+        } else if let Some(value) = arg.strip_prefix("--profile=") {
+            ProfileSet::parse(value)?;
+            opts.profile = Some(value.to_owned());
+        } else {
+            return Err(format!("unexpected serve option {arg:?}"));
+        }
+    }
+    Ok(opts)
+}
+
 fn invocation(args: &[String]) -> Invocation {
     match args {
         [] => Invocation::Serve,
         [only] if only == "--help" || only == "-h" => Invocation::Help,
         [only] if only == "--version" || only == "-V" => Invocation::Version,
+        [first, ..]
+            if first == "--profile"
+                || first.starts_with("--profile=")
+                || first == "--full-schemas" =>
+        {
+            match parse_serve_options(args) {
+                Ok(opts) => Invocation::ServeWith(opts),
+                Err(err) => Invocation::Unknown(err),
+            }
+        }
         [first, ..] if CLI_COMMANDS.contains(&first.as_str()) => Invocation::Command(args.to_vec()),
         _ => Invocation::Unknown(args.join(" ")),
     }
+}
+
+fn resolve_server_config(opts: &ServeOptions) -> Result<ServerConfig, String> {
+    let mut cfg = ServerConfig::from_env()?;
+    if let Some(spec) = opts.profile.as_deref() {
+        cfg.profiles = ProfileSet::parse(spec)?;
+    }
+    if opts.full_schemas {
+        cfg.full_schemas = true;
+        cfg.compact_descriptions = false;
+    }
+    Ok(cfg)
+}
+
+enum StartupAction {
+    Serve(ServerConfig),
+    Command(Vec<String>),
 }
 
 /// `--version`: the version line, unchanged for whatever reads it, then the
@@ -1233,12 +1368,13 @@ fn utf8_arguments(
         .collect()
 }
 
-/// Answers a command line that is not a host's. Returns `None` to serve, or
-/// the arguments of a one-shot command for [`run_command`], which runs only
-/// after the process is set up as the server would be: logging, descriptor
-/// headroom and the signal handlers that take a tool's `git` children down
-/// with it when the caller's own timeout kills this process.
-fn answer_command_line() -> Option<Vec<String>> {
+/// Answers a command line that is not a host's. Returns [`StartupAction::Serve`]
+/// with the resolved [`ServerConfig`], or [`StartupAction::Command`] for
+/// [`run_one_shot`], which runs only after the process is set up as the server
+/// would be: logging, descriptor headroom and the signal handlers that take a
+/// tool's `git` children down with it when the caller's own timeout kills this
+/// process.
+fn answer_command_line() -> StartupAction {
     use std::io::Write;
     // Not `std::env::args()`, which panics on a non-Unicode argument (a Latin-1 directory
     // name on a Linux host) with status 101, outside the documented exit codes.
@@ -1253,8 +1389,21 @@ fn answer_command_line() -> Option<Vec<String>> {
         }
     };
     let text = match invocation(&args) {
-        Invocation::Serve => return None,
-        Invocation::Command(args) => return Some(args),
+        Invocation::Serve => match resolve_server_config(&ServeOptions::default()) {
+            Ok(cfg) => return StartupAction::Serve(cfg),
+            Err(err) => {
+                eprintln!("waylode-mcp: {err} (see --help)");
+                std::process::exit(2);
+            }
+        },
+        Invocation::ServeWith(opts) => match resolve_server_config(&opts) {
+            Ok(cfg) => return StartupAction::Serve(cfg),
+            Err(err) => {
+                eprintln!("waylode-mcp: {err} (see --help)");
+                std::process::exit(2);
+            }
+        },
+        Invocation::Command(args) => return StartupAction::Command(args),
         Invocation::Help => usage(waylode_lib::agent_env::running_under_current().is_some()),
         Invocation::Version => version_text(),
         Invocation::Unknown(given) => {
@@ -1284,13 +1433,21 @@ fn main() {
     waylode_lib::engine::process::run_process_with_shared_spawn_budget();
     // Both switches above only set a flag. Everything below logs, spawns or
     // arms a handler, and none of it applies to printing a usage line.
-    let command = answer_command_line();
-    waylode_lib::logging::init();
-    if command.is_some() {
-        // A one-shot caller reads stderr beside the answer, and the setup
-        // narration below is for a long-lived server's log. Warnings and
-        // errors still reach both the log file and stderr.
-        log::set_max_level(log::LevelFilter::Warn);
+    let action = answer_command_line();
+    match &action {
+        StartupAction::Serve(_) => {
+            // Suppress startup `info` stderr mirroring unless warnings, errors,
+            // or explicit debug logging occur, so `waylode-stderr` does not
+            // spawn during clean startup.
+            waylode_lib::logging::init_mcp_server();
+        }
+        StartupAction::Command(_) => {
+            waylode_lib::logging::init();
+            // A one-shot caller reads stderr beside the answer, and the setup
+            // narration below is for a long-lived server's log. Warnings and
+            // errors still reach both the log file and stderr.
+            log::set_max_level(log::LevelFilter::Warn);
+        }
     }
     waylode_lib::logging::install_panic_hook();
     // Same descriptor headroom the GUI takes: this server answers agent
@@ -1307,12 +1464,13 @@ fn main() {
     signals.log_setup();
     waylode_lib::procguard::containment().log_setup();
 
-    if let Some(args) = command {
-        exit_reaping(run_one_shot(&args));
-    }
+    let server_config = match action {
+        StartupAction::Command(args) => exit_reaping(run_one_shot(&args)),
+        StartupAction::Serve(config) => Arc::new(config),
+    };
 
     let wire = Arc::new(Wire::new());
-    let code = match serve(Arc::clone(&wire)) {
+    let code = match serve(Arc::clone(&wire), server_config) {
         Stop::EndOfInput => {
             log::info!(target: "mcp", "stdin closed; exiting");
             0
@@ -2544,6 +2702,7 @@ mod tests {
             Arc::clone(&watchlist),
             Arc::clone(&in_flight),
             Duration::from_secs(30),
+            Arc::new(ServerConfig::default_wire()),
         );
 
         let start = Instant::now();
@@ -3547,6 +3706,7 @@ mod cli_tests {
         let in_flight = Arc::new(AtomicUsize::new(0));
         let mut era = Era::Legacy;
         let mut cursor = io::Cursor::new(&req[..]);
+        let config = Arc::new(ServerConfig::default_wire());
         let stop = read_loop(
             &mut cursor,
             &wire,
@@ -3555,6 +3715,7 @@ mod cli_tests {
             &in_flight,
             Duration::from_secs(5),
             &lifecycle,
+            &config,
         );
         assert_eq!(stop, Stop::BinaryReplaced);
         drain_in_flight(&in_flight, Duration::from_secs(5));
@@ -3573,6 +3734,7 @@ mod cli_tests {
             &in_flight,
             Duration::from_secs(5),
             &parent_gone,
+            &config,
         );
         assert_eq!(stop2, Stop::ParentGone);
     }
@@ -3606,5 +3768,136 @@ mod cli_tests {
         };
         assert_eq!(eof_input.read(&mut buf).unwrap(), 0);
         drop(sender);
+    }
+
+    #[test]
+    fn inline_fast_path_executes_metadata_methods_without_starting_watchdog() {
+        let reqs = concat!(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":3,"method":"ping","params":{}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":4,"method":"resources/list","params":{}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":5,"method":"resources/templates/list","params":{}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":6,"method":"prompts/list","params":{}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":7,"method":"server/discover","params":{}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":8,"method":"notifications/initialized","params":{}}"#,
+            "\n"
+        );
+        let captured = CaptureBuf::default();
+        let wire = Arc::new(Wire::to(captured.clone()));
+        let watchlist = Arc::new(Watchlist::default());
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let lifecycle = LifecycleGuard::with_check(Duration::from_millis(50), || None);
+        let config = Arc::new(ServerConfig::default_wire());
+        let mut era = Era::Unknown;
+        let mut cursor = io::Cursor::new(reqs.as_bytes());
+
+        let stop = read_loop(
+            &mut cursor,
+            &wire,
+            &mut era,
+            &watchlist,
+            &in_flight,
+            Duration::from_secs(5),
+            &lifecycle,
+            &config,
+        );
+        assert_eq!(stop, Stop::EndOfInput);
+        assert!(
+            !watchlist.watchdog_is_started(),
+            "inline fast-path methods must not start mcp-watchdog"
+        );
+        assert_eq!(in_flight.load(Ordering::Acquire), 0);
+        let out = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        let lines: Vec<Value> = out
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("valid json-rpc response"))
+            .collect();
+        assert_eq!(lines.len(), 8, "all 8 requests answered inline");
+        let tools_list = &lines[1]["result"]["tools"];
+        assert_eq!(tools_list.as_array().unwrap().len(), 12);
+    }
+
+    #[test]
+    fn inline_fast_path_panic_returns_ready_panicked_shape() {
+        let req: JsonRpcRequest = serde_json::from_value(json!({
+            "jsonrpc": "2.0", "id": 42, "method": "tools/list"
+        }))
+        .unwrap();
+        let Accepted::Ready(ready) = mcp::accept(req, &mut Era::Legacy) else {
+            panic!("tools/list should be accepted as Ready");
+        };
+        let expected = ready.panicked();
+        let actual = run_inline(ready, |_| panic!("boom inside inline handler"));
+        assert_eq!(
+            serde_json::to_value(&actual).unwrap(),
+            serde_json::to_value(&expected).unwrap()
+        );
+        assert_eq!(actual.error.as_ref().unwrap()["code"], -32603);
+    }
+
+    #[test]
+    fn lazy_watchdog_starts_only_on_first_off_thread_dispatch() {
+        let captured = CaptureBuf::default();
+        let wire = Arc::new(Wire::to(captured));
+        let watchlist = Arc::new(Watchlist::default());
+        assert!(!watchlist.watchdog_is_started());
+
+        let in_flight = Arc::new(AtomicUsize::new(1));
+        let req: JsonRpcRequest = serde_json::from_value(json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "resources/read",
+            "params": { "uri": "waylode://server/does-not-exist" }
+        }))
+        .unwrap();
+        let Accepted::Ready(ready) = mcp::accept(req, &mut Era::Legacy) else {
+            panic!("resources/read should be accepted as Ready");
+        };
+        dispatch(
+            ready,
+            Arc::clone(&wire),
+            Arc::clone(&watchlist),
+            Arc::clone(&in_flight),
+            Duration::from_secs(5),
+            Arc::new(ServerConfig::default_wire()),
+        );
+        assert!(
+            watchlist.watchdog_is_started(),
+            "first off-thread dispatch must start mcp-watchdog"
+        );
+        drain_in_flight(&in_flight, Duration::from_secs(5));
+        // Signal wire broken so the lazily spawned watchdog exits promptly.
+        wire.mark_broken();
+    }
+
+    #[test]
+    fn cli_profile_and_full_schemas_flags_parse_for_serve_mode() {
+        let args = |xs: &[&str]| xs.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            invocation(&args(&["--profile", "core,worktrees"])),
+            Invocation::ServeWith(ServeOptions {
+                profile: Some("core,worktrees".into()),
+                full_schemas: false,
+            })
+        );
+        assert_eq!(
+            invocation(&args(&["--profile=full", "--full-schemas"])),
+            Invocation::ServeWith(ServeOptions {
+                profile: Some("full".into()),
+                full_schemas: true,
+            })
+        );
+        assert!(matches!(
+            invocation(&args(&["--profile", "bogus"])),
+            Invocation::Unknown(_)
+        ));
     }
 }

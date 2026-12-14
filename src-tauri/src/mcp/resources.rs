@@ -223,22 +223,30 @@ impl From<UriError> for ReadError {
 /// does not exist, because a client cannot tell that from a resource that
 /// exists and is blank — so a missing one is an error, not `[]`.
 pub fn read(target_uri: &str) -> Result<Vec<Value>, ReadError> {
-    let payload = match uri::parse(target_uri)? {
-        Target::Server(name) => server_document(&name)?,
+    match uri::parse(target_uri)? {
+        Target::Server(name) if name == "manifest" => {
+            let tools = super::cached_tools();
+            let manifest = build_manifest_document(&tools);
+            Ok(vec![text_content_serializable(target_uri, &manifest)])
+        }
+        Target::Server(name) => Ok(vec![text_content(target_uri, server_document(&name)?)]),
         Target::Repo { facet, path } => {
             // A facet answers to the same `mcp` family as the tool that serves
             // the document, so switching a family off closes both doors.
             if let Some(refusal) = crate::tool_config::mcp_resource_refusal(&facet) {
                 return Err(ReadError::NotFound(refusal));
             }
-            repo_facet(&facet, &path)?
+            Ok(vec![text_content(target_uri, repo_facet(&facet, &path)?)])
         }
-    };
-    Ok(vec![text_content(target_uri, payload)])
+    }
 }
 
 fn text_content(target_uri: &str, payload: Value) -> Value {
-    let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|error| {
+    text_content_serializable(target_uri, &payload)
+}
+
+fn text_content_serializable<T: serde::Serialize>(target_uri: &str, payload: &T) -> Value {
+    let text = serde_json::to_string_pretty(payload).unwrap_or_else(|error| {
         // Reachable if a backend ever produces a non-finite float, which
         // serde_json refuses to serialize. Saying so beats an empty document.
         json!({ "ok": false, "error": format!("result could not be serialized: {error}") })
@@ -285,58 +293,100 @@ fn extraction_schema_version() -> Option<u64> {
         .ok()
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ManifestDocument<'a> {
+    name: &'static str,
+    version: &'static str,
+    store_schema_version: i32,
+    dc_store_schema_version: u32,
+    workbench_schema_version: i64,
+    extraction_schema_version: Option<u64>,
+    stack_lease_format_version: u32,
+    protocol_version: &'static str,
+    legacy_versions: &'static [&'static str],
+    read_only: bool,
+    git_writes: bool,
+    writes: Vec<&'a str>,
+    capabilities: Value,
+    tools: &'a [Value],
+    resources: Vec<Value>,
+    resource_templates: Vec<Value>,
+    prompts: Vec<Value>,
+}
+
+/// Compute `readOnly`, `gitWrites`, and `writes` in a single pass over a
+/// borrowed catalog slice without cloning any tool entries.
+fn manifest_tool_flags(tools: &[Value]) -> (bool, bool, Vec<&str>) {
+    let mut read_only = true;
+    let mut git_writes = false;
+    let mut writes = Vec::new();
+    for tool in tools {
+        if tool["annotations"]["readOnlyHint"] != true {
+            read_only = false;
+            if let Some(name) = tool["name"].as_str() {
+                if matches!(
+                    name,
+                    "waylode_worktree_create"
+                        | "waylode_worktree_switch"
+                        | "waylode_worktree_isolate"
+                        | "waylode_worktree_prune"
+                        | "waylode_worktree_merge"
+                        | "waylode_worktree_merge_batch"
+                        | "waylode_worktree_commit"
+                        | "waylode_land_proposals"
+                        | "waylode_stack_restack"
+                        | "waylode_checkpoint_restore"
+                ) {
+                    git_writes = true;
+                }
+                writes.push(name);
+            }
+        }
+    }
+    (read_only, git_writes, writes)
+}
+
+fn build_manifest_document(tools: &[Value]) -> ManifestDocument<'_> {
+    let (read_only, git_writes, writes) = manifest_tool_flags(tools);
+    ManifestDocument {
+        name: super::SERVER_NAME,
+        version: super::server_version(),
+        store_schema_version: crate::codeintel::SUPPORTED_STORE_SCHEMA,
+        // The two dc-store schemas this build embeds, so a cross-app check
+        // can ask an installed binary rather than trust the source it
+        // might not have been built from (scripts/check-schema-parity.mjs).
+        dc_store_schema_version: dc_store::SCHEMA_VERSION,
+        workbench_schema_version: dc_store::workbench::WORKBENCH_SCHEMA,
+        extraction_schema_version: extraction_schema_version(),
+        // The stack-lease format this build reads and writes, so the parity
+        // check can ask the installed binary (devmap prints it in --version).
+        stack_lease_format_version: devmap_query::STACK_FORMAT_VERSION,
+        protocol_version: super::PROTOCOL_VERSION,
+        legacy_versions: super::LEGACY_VERSIONS,
+        // Derived from the tool annotations in a single pass, so it cannot
+        // claim "read-only" while a tool writes.
+        read_only,
+        // True whenever any advertised mutating tool writes to Git refs,
+        // index, or worktrees (excluding lane-bus/overlay metadata tools
+        // such as claim, release, send_message, and overlay_sync).
+        git_writes,
+        writes,
+        capabilities: super::capabilities(),
+        tools,
+        resources: list(),
+        resource_templates: templates(),
+        prompts: super::prompts::list(),
+    }
+}
+
 fn server_document(name: &str) -> Result<Value, ReadError> {
     match name {
-        "manifest" => Ok(json!({
-            "name": super::SERVER_NAME,
-            "version": super::server_version(),
-            "storeSchemaVersion": crate::codeintel::SUPPORTED_STORE_SCHEMA,
-            // The two dc-store schemas this build embeds, so a cross-app check
-            // can ask an installed binary rather than trust the source it
-            // might not have been built from (scripts/check-schema-parity.mjs).
-            "dcStoreSchemaVersion": dc_store::SCHEMA_VERSION,
-            "workbenchSchemaVersion": dc_store::workbench::WORKBENCH_SCHEMA,
-            "extractionSchemaVersion": extraction_schema_version(),
-            // The stack-lease format this build reads and writes, so the parity
-            // check can ask the installed binary (devmap prints it in --version).
-            "stackLeaseFormatVersion": devmap_query::STACK_FORMAT_VERSION,
-            "protocolVersion": super::PROTOCOL_VERSION,
-            "legacyVersions": super::LEGACY_VERSIONS,
-            // Derived from the tool annotations, so it cannot claim "read-only"
-            // while a tool writes. It said `true` after the task-board tools
-            // began writing the GitPulse task profile.
-            "readOnly": super::tools().iter().all(|tool| tool["annotations"]["readOnlyHint"] == true),
-            // True whenever any advertised mutating tool writes to Git refs,
-            // index, or worktrees (excluding lane-bus/overlay metadata tools
-            // such as claim, release, send_message, and overlay_sync).
-            "gitWrites": super::tools().iter().any(|tool| {
-                tool["annotations"]["readOnlyHint"] != true
-                    && tool["name"].as_str().is_some_and(|n| {
-                        matches!(
-                            n,
-                            "waylode_worktree_create"
-                                | "waylode_worktree_switch"
-                                | "waylode_worktree_isolate"
-                                | "waylode_worktree_prune"
-                                | "waylode_worktree_merge"
-                                | "waylode_worktree_merge_batch"
-                                | "waylode_worktree_commit"
-                                | "waylode_land_proposals"
-                                | "waylode_stack_restack"
-                                | "waylode_checkpoint_restore"
-                        )
-                    })
-            }),
-            "writes": super::tools().iter()
-                .filter(|tool| tool["annotations"]["readOnlyHint"] != true)
-                .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
-                .collect::<Vec<_>>(),
-            "capabilities": super::capabilities(),
-            "tools": super::tools(),
-            "resources": list(),
-            "resourceTemplates": templates(),
-            "prompts": super::prompts::list(),
-        })),
+        "manifest" => {
+            let tools = super::cached_tools();
+            let manifest = build_manifest_document(&tools);
+            serde_json::to_value(&manifest).map_err(|e| ReadError::Internal(e.to_string()))
+        }
         "health" => {
             let harness = crate::harness::HarnessStatus::probe();
             Ok(json!({
@@ -1315,5 +1365,24 @@ mod tests {
             "{fallback}"
         );
         assert_eq!(fallback["worktrees"]["ok"], true, "{fallback}");
+    }
+
+    #[test]
+    fn manifest_single_pass_flags_match_borrowed_catalog() {
+        let tools = super::super::cached_tools();
+        let (read_only, git_writes, writes) = manifest_tool_flags(&tools);
+        let contents = read("waylode://server/manifest").expect("manifest reads");
+        let parsed: Value =
+            serde_json::from_str(contents[0]["text"].as_str().unwrap()).expect("valid JSON");
+        assert_eq!(parsed["readOnly"], read_only);
+        assert_eq!(parsed["gitWrites"], git_writes);
+        let parsed_writes: Vec<&str> = parsed["writes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(parsed_writes, writes);
+        assert_eq!(parsed["tools"].as_array().unwrap().len(), tools.len());
     }
 }

@@ -906,6 +906,12 @@ pub(crate) struct RingLogger {
     /// loggers must not: `--nocapture` shares a pipe with the harness, and a
     /// timeout there injects "stderr mirror disabled" into the ring.
     mirror_stderr: bool,
+    /// Highest log level mirrored to stderr (`LevelFilter` as `usize`).
+    /// Defaults to `LevelFilter::Trace` (mirror everything) so existing binaries
+    /// are unchanged; `init_mcp_server` lowers this to `LevelFilter::Warn`
+    /// unless explicit debug logging is enabled, preventing `waylode-stderr`
+    /// from spawning on clean startup `info` lines.
+    stderr_max_level: Arc<AtomicUsize>,
     /// Entries dropped because this logger was entered again from inside
     /// itself (see [`InsideLogger`]). Shared with panic-hook clones.
     reentrant_drops: Arc<AtomicU64>,
@@ -922,6 +928,7 @@ impl RingLogger {
             stderr_failed: Arc::new(AtomicBool::new(false)),
             stderr: Arc::new(OnceLock::new()),
             mirror_stderr: false,
+            stderr_max_level: Arc::new(AtomicUsize::new(LevelFilter::Trace as usize)),
             reentrant_drops: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -932,6 +939,15 @@ impl RingLogger {
 
     fn set_max_level(&self, level: LevelFilter) {
         self.max_level.store(level as usize, Ordering::Relaxed);
+    }
+
+    fn stderr_max_level(&self) -> LevelFilter {
+        level_filter_from(self.stderr_max_level.load(Ordering::Relaxed))
+    }
+
+    fn set_stderr_max_level(&self, level: LevelFilter) {
+        self.stderr_max_level
+            .store(level as usize, Ordering::Relaxed);
     }
 
     fn push(&self, level: Level, line: String) {
@@ -955,7 +971,7 @@ impl RingLogger {
         if let Some(sink) = self.sink.as_ref() {
             sink.write_line(&line);
         }
-        if !self.mirror_stderr {
+        if !self.mirror_stderr || level > self.stderr_max_level() {
             return;
         }
         if self.stderr_failed.load(Ordering::Relaxed) {
@@ -1142,6 +1158,31 @@ pub fn init() {
     #[cfg(test)]
     {
         LOGGER.get_or_init(build_logger);
+    }
+}
+
+/// True only when `WAYLODE_LOG_LEVEL` (or legacy `GITPULSE_LOG_LEVEL`) was
+/// explicitly set in the environment to `debug` or `trace`.
+fn explicit_debug_logging() -> bool {
+    crate::env_compat::var_compat(LOG_LEVEL_ENV, LEGACY_LOG_LEVEL_ENV)
+        .as_deref()
+        .and_then(parse_level)
+        .is_some_and(|level| level >= LevelFilter::Debug)
+}
+
+/// [`init`] for `waylode-mcp` in long-lived server mode.
+///
+/// Startup `info` lines are still recorded in the ring buffer and any durable
+/// disk sink, but are not mirrored to stderr unless a `warn`/`error` occurs or
+/// explicit debug logging (`WAYLODE_LOG_LEVEL=debug|trace`) was requested. This
+/// keeps the lazy `waylode-stderr` worker thread from spawning during clean
+/// startup.
+pub fn init_mcp_server() {
+    init();
+    if !explicit_debug_logging() {
+        if let Some(logger) = LOGGER.get() {
+            logger.set_stderr_max_level(LevelFilter::Warn);
+        }
     }
 }
 
@@ -3068,5 +3109,21 @@ mod tests {
         assert!(is_first_party_module("wayloded::catchup"));
         assert!(is_first_party_module("waylode_lib::hooks"));
         assert!(!is_first_party_module("globset::something"));
+    }
+
+    #[test]
+    fn stderr_max_level_warn_records_info_without_spawning_stderr_worker() {
+        let mut logger = RingLogger::new(LevelFilter::Info);
+        logger.mirror_stderr = true;
+        logger.set_stderr_max_level(LevelFilter::Warn);
+
+        logger.write_entry(Level::Info, "setup", "startup info should stay quiet");
+        assert!(
+            logger.stderr.get().is_none(),
+            "info log must not lazily initialize waylode-stderr when stderr_max_level is Warn"
+        );
+        let tail = logger.snapshot_tail(10);
+        assert_eq!(tail.len(), 1, "info log still recorded in ring buffer");
+        assert!(tail[0].contains("startup info should stay quiet"));
     }
 }
