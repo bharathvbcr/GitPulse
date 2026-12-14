@@ -7,12 +7,19 @@ const { invoke } = vi.hoisted(() => ({
 vi.mock("../ipc/invoke", () => ({ invoke }));
 
 import {
+  captureTurnCheckpoint,
+  checkpointKeyOf,
+  defaultForkBranchName,
   diffTurnCheckpoint,
   filterTurnCheckpoints,
+  forkTurnCheckpoint,
   formatOmissionSummary,
   formatRelativeTurnTime,
+  getTurnCheckpointSettings,
+  isDirtyTreeRestoreError,
   listTurnCheckpoints,
   restoreTurnCheckpoint,
+  saveTurnCheckpointSettings,
   totalOmittedFiles,
   type Omissions,
   type TurnCheckpointSummary,
@@ -59,17 +66,51 @@ function sampleTurn(overrides: Partial<TurnCheckpointSummary> = {}): TurnCheckpo
 }
 
 describe("turnCheckpoints IPC wrappers", () => {
-  it("calls list, diff, and restore commands with exact parameter names", async () => {
+  it("calls list, diff, restore, capture, fork, and settings commands with exact parameter names", async () => {
     invoke.mockClear();
     await listTurnCheckpoints("/tmp/repo", 25);
+    await listTurnCheckpoints("/tmp/repo", 50, true);
     await diffTurnCheckpoint("/tmp/repo", "turn-001", "turn-000");
+    await diffTurnCheckpoint("/tmp/repo", "turn-001", null, {
+      checkpointRef: "refs/gitpulse/turns/other/turn-001",
+      againstRef: "refs/gitpulse/turns/other/turn-000",
+    });
     await restoreTurnCheckpoint("/tmp/repo", "refs/gitpulse/turns/key/001", {
       worktreePath: "/tmp/wt",
       force: true,
     });
+    await getTurnCheckpointSettings();
+    await saveTurnCheckpointSettings({ enabled: true });
+    await captureTurnCheckpoint("/tmp/repo", "Before refactor");
+    await forkTurnCheckpoint(
+      "/tmp/repo",
+      "refs/gitpulse/turns/key/001",
+      "checkpoint/try-1",
+      "/tmp/wt-fork",
+    );
     expect(invoke.mock.calls).toEqual([
-      ["cmd_list_turn_checkpoints", { repoPath: "/tmp/repo", limit: 25 }],
-      ["cmd_diff_turn_checkpoint", { repoPath: "/tmp/repo", id: "turn-001", against: "turn-000" }],
+      ["cmd_list_turn_checkpoints", { repoPath: "/tmp/repo", limit: 25, allBranches: false }],
+      ["cmd_list_turn_checkpoints", { repoPath: "/tmp/repo", limit: 50, allBranches: true }],
+      [
+        "cmd_diff_turn_checkpoint",
+        {
+          repoPath: "/tmp/repo",
+          id: "turn-001",
+          against: "turn-000",
+          checkpointRef: null,
+          againstRef: null,
+        },
+      ],
+      [
+        "cmd_diff_turn_checkpoint",
+        {
+          repoPath: "/tmp/repo",
+          id: "turn-001",
+          against: null,
+          checkpointRef: "refs/gitpulse/turns/other/turn-001",
+          againstRef: "refs/gitpulse/turns/other/turn-000",
+        },
+      ],
       [
         "cmd_restore_turn_checkpoint",
         {
@@ -79,11 +120,37 @@ describe("turnCheckpoints IPC wrappers", () => {
           force: true,
         },
       ],
+      ["cmd_turn_checkpoint_settings"],
+      ["cmd_turn_checkpoint_settings_save", { settings: { enabled: true } }],
+      ["cmd_capture_turn_checkpoint", { repoPath: "/tmp/repo", label: "Before refactor" }],
+      [
+        "cmd_fork_turn_checkpoint",
+        {
+          repoPath: "/tmp/repo",
+          checkpointRef: "refs/gitpulse/turns/key/001",
+          branchName: "checkpoint/try-1",
+          worktreePath: "/tmp/wt-fork",
+        },
+      ],
     ]);
   });
 });
 
 describe("turnCheckpoints helpers", () => {
+  it("extracts checkpoint keys, detects dirty-tree restore errors, and builds fork branch names", () => {
+    expect(checkpointKeyOf("refs/gitpulse/turns/abc123/turn-001")).toBe("abc123");
+    expect(checkpointKeyOf("refs/heads/main")).toBeNull();
+    expect(isDirtyTreeRestoreError("Refused: worktree has uncommitted changes; pass force=true")).toBe(
+      true,
+    );
+    expect(isDirtyTreeRestoreError("Repository not found")).toBe(false);
+    expect(defaultForkBranchName(sampleTurn({ id: "turn-001", branch: "feat/auth" }))).toBe(
+      "checkpoint/rn-001",
+    );
+    expect(defaultForkBranchName(sampleTurn({ id: "!!!", commit: "abcdef123456" }))).toBe(
+      "checkpoint/abcdef1",
+    );
+  });
   it("counts and formats guardrail omissions", () => {
     const omissions = baseOmissions({
       untracked_found: 5,

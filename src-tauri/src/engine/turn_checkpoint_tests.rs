@@ -1024,10 +1024,8 @@ fn gitpulse_state_nested_repos_and_symlinked_ignores_are_counted_not_captured() 
 
 // ── the app handler and the mailbox ──────────────────────────────────────────
 
-// The handler and its requests exist on macOS only (`desktop::instance`).
-#[cfg(target_os = "macos")]
-fn request(root: &Path, event: &str) -> crate::desktop::instance::Request {
-    crate::desktop::instance::Request::RecordTurnCheckpoint {
+fn request(root: &Path, event: &str) -> TurnCheckpointRequest {
+    TurnCheckpointRequest {
         id: "turn-test-1".into(),
         cwd: root.to_str().unwrap().into(),
         session_id: Some("sess-9".into()),
@@ -1038,12 +1036,10 @@ fn request(root: &Path, event: &str) -> crate::desktop::instance::Request {
 
 /// The handler with the setting on, without reading the developer's real
 /// `tools.json`.
-#[cfg(target_os = "macos")]
-fn serve_on(request: &crate::desktop::instance::Request) -> Result<serde_json::Value, String> {
+fn serve_on(request: &TurnCheckpointRequest) -> Result<serde_json::Value, String> {
     serve_turn_checkpoint_with(request, &|| true)
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn the_app_refuses_to_capture_when_the_setting_is_off() {
     let dir = init();
@@ -1086,7 +1082,6 @@ fn the_app_refuses_to_capture_when_the_setting_is_off() {
     assert_eq!(reply["outcome"], "captured", "{reply}");
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn every_attempt_that_reaches_the_app_leaves_one_ledger_row_with_its_outcome() {
     let dir = init();
@@ -1143,14 +1138,13 @@ fn every_attempt_that_reaches_the_app_leaves_one_ledger_row_with_its_outcome() {
         .contains("unborn"));
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn an_unknown_event_is_refused_by_the_handler() {
     let dir = init();
     assert!(serve_on(&request(dir.path(), "turn_middle")).is_err());
     assert!(request(dir.path(), "turn_middle").validate().is_err());
     assert!(request(dir.path(), "turn_end").validate().is_ok());
-    let relative = crate::desktop::instance::Request::RecordTurnCheckpoint {
+    let relative = TurnCheckpointRequest {
         id: "x".into(),
         cwd: "relative/path".into(),
         session_id: None,
@@ -1158,7 +1152,7 @@ fn an_unknown_event_is_refused_by_the_handler() {
         label: None,
     };
     assert!(relative.validate().is_err());
-    let oversized = crate::desktop::instance::Request::RecordTurnCheckpoint {
+    let oversized = TurnCheckpointRequest {
         id: "x".into(),
         cwd: dir.path().to_str().unwrap().into(),
         session_id: None,
@@ -1171,10 +1165,40 @@ fn an_unknown_event_is_refused_by_the_handler() {
 #[cfg(target_os = "macos")]
 mod mailbox {
     use super::*;
-    use crate::desktop::instance::{claim, reach_owner, Claim, SOCKET_FILE};
+    use crate::desktop::instance::{claim, reach_owner, Claim, Request, SOCKET_FILE};
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixStream;
     use std::sync::Arc;
+
+    fn instance_request(root: &Path, event: &str) -> Request {
+        Request::RecordTurnCheckpoint {
+            id: "turn-test-1".into(),
+            cwd: root.to_str().unwrap().into(),
+            session_id: Some("sess-9".into()),
+            event: event.into(),
+            label: Some("a label".into()),
+        }
+    }
+
+    fn serve_instance_on(request: &Request) -> Result<serde_json::Value, String> {
+        let Request::RecordTurnCheckpoint {
+            id,
+            cwd,
+            session_id,
+            event,
+            label,
+        } = request
+        else {
+            return Err("not a turn checkpoint request".into());
+        };
+        serve_on(&TurnCheckpointRequest {
+            id: id.clone(),
+            cwd: cwd.clone(),
+            session_id: session_id.clone(),
+            event: event.clone(),
+            label: label.clone(),
+        })
+    }
 
     fn primary(profile: &Path) -> crate::desktop::instance::Primary {
         match claim(profile, Duration::from_secs(2)) {
@@ -1187,19 +1211,25 @@ mod mailbox {
     fn the_owner_answers_a_request_on_its_connection_and_coalesces_a_second() {
         let profile = tempfile::tempdir().unwrap();
         let owner = primary(profile.path());
-        owner.attach_turn_checkpointer(Arc::new(serve_on));
+        owner.attach_turn_checkpointer(Arc::new(serve_instance_on));
         let dir = init();
         let root = std::fs::canonicalize(dir.path()).unwrap();
         let reply = reach_owner(profile.path(), Duration::from_secs(2))
             .expect("owner")
-            .record_turn_checkpoint(&request(&root, "turn_start"), Duration::from_secs(30))
+            .record_turn_checkpoint(
+                &instance_request(&root, "turn_start"),
+                Duration::from_secs(30),
+            )
             .unwrap();
         assert_eq!(reply["outcome"], "captured", "{reply}");
 
         let held = CaptureGuard::try_acquire(&root).unwrap();
         let reply = reach_owner(profile.path(), Duration::from_secs(2))
             .expect("owner")
-            .record_turn_checkpoint(&request(&root, "turn_end"), Duration::from_secs(30))
+            .record_turn_checkpoint(
+                &instance_request(&root, "turn_end"),
+                Duration::from_secs(30),
+            )
             .unwrap();
         assert_eq!(reply["outcome"], "coalesced", "{reply}");
         drop(held);
@@ -1214,7 +1244,10 @@ mod mailbox {
         let started = std::time::Instant::now();
         let err = reach_owner(profile.path(), Duration::from_secs(2))
             .expect("owner")
-            .record_turn_checkpoint(&request(dir.path(), "turn_start"), Duration::from_secs(10))
+            .record_turn_checkpoint(
+                &instance_request(dir.path(), "turn_start"),
+                Duration::from_secs(10),
+            )
             .unwrap_err();
         assert!(err.contains("not attached"), "{err}");
         assert!(started.elapsed() < crate::test_support::coverage_relaxed(Duration::from_secs(5)));
@@ -1227,7 +1260,7 @@ mod mailbox {
     fn an_owner_that_does_not_know_the_kind_refuses_without_hanging_or_dying() {
         let profile = tempfile::tempdir().unwrap();
         let owner = primary(profile.path());
-        owner.attach_turn_checkpointer(Arc::new(serve_on));
+        owner.attach_turn_checkpointer(Arc::new(serve_instance_on));
         let mut stream = UnixStream::connect(profile.path().join(SOCKET_FILE)).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(5)))
@@ -1253,7 +1286,10 @@ mod mailbox {
         let dir = init();
         let reply = reach_owner(profile.path(), Duration::from_secs(2))
             .expect("the owner survives")
-            .record_turn_checkpoint(&request(dir.path(), "turn_start"), Duration::from_secs(30))
+            .record_turn_checkpoint(
+                &instance_request(dir.path(), "turn_start"),
+                Duration::from_secs(30),
+            )
             .unwrap();
         assert_eq!(reply["outcome"], "captured");
     }
@@ -1444,5 +1480,103 @@ fn restore_turn_checkpoint_works_for_linked_worktree_without_detaching_head() {
     assert_eq!(
         git_ok(&wt, &["symbolic-ref", "-q", "HEAD"]),
         "refs/heads/other"
+    );
+}
+
+// ── cross-branch listing, diffing, and forking ───────────────────────────────
+
+#[test]
+fn list_and_diff_turn_checkpoints_scoped_support_all_branches() {
+    let main = init();
+    let parent = linked(&main);
+    let wt = parent.path().join("wt");
+    let rig = rig(5_000_000);
+
+    std::fs::write(main.path().join("tracked.txt"), "main-v1\n").unwrap();
+    let main_cp = take(&main, &rig.cfg);
+    assert_eq!(main_cp.outcome, CaptureOutcome::Captured);
+    let main_ref = main_cp.ref_name.unwrap();
+
+    std::fs::write(wt.join("tracked.txt"), "wt-v1\n").unwrap();
+    let wt_cp = capture_turn_checkpoint(
+        wt.to_str().unwrap(),
+        &CaptureRequest {
+            event: TurnEvent::TurnEnd,
+            session_id: Some("sess-wt"),
+            label: Some("wt edit"),
+        },
+        &rig.cfg,
+    );
+    assert_eq!(wt_cp.outcome, CaptureOutcome::Captured);
+    let wt_ref = wt_cp.ref_name.unwrap();
+
+    let active_only = list_turn_checkpoints_scoped(&path_of(&main), 20, false).unwrap();
+    assert_eq!(active_only.entries.len(), 1);
+    assert_eq!(active_only.entries[0].ref_name, main_ref);
+
+    let all = list_turn_checkpoints_scoped(&path_of(&main), 20, true).unwrap();
+    assert_eq!(all.entries.len(), 2, "{:?}", all.entries);
+    assert!(all.entries.iter().any(|e| e.ref_name == main_ref));
+    assert!(all.entries.iter().any(|e| e.ref_name == wt_ref));
+
+    // Diff the linked worktree checkpoint from the main repo using its full ref.
+    let diff = diff_turn_checkpoint_scoped(
+        &path_of(&main),
+        &wt_cp.id.unwrap(),
+        None,
+        Some(&wt_ref),
+        Some(&main_ref),
+    )
+    .unwrap();
+    assert!(diff.patch.contains("-main-v1"), "{}", diff.patch);
+    assert!(diff.patch.contains("+wt-v1"), "{}", diff.patch);
+}
+
+#[test]
+fn fork_turn_checkpoint_creates_branch_and_linked_worktree() {
+    let dir = init();
+    let root = dir.path();
+    let rig = rig(6_000_000);
+    std::fs::write(root.join("tracked.txt"), "forked-state\n").unwrap();
+    let captured = take(&dir, &rig.cfg);
+    assert_eq!(captured.outcome, CaptureOutcome::Captured);
+    let cp_ref = captured.ref_name.unwrap();
+    let cp_commit = captured.commit.unwrap();
+
+    // Branch-only fork.
+    let forked = fork_turn_checkpoint(root, &cp_ref, "checkpoint/try-branch", None).unwrap();
+    assert_eq!(forked.branch, "checkpoint/try-branch");
+    assert_eq!(forked.commit, cp_commit);
+    assert!(forked.worktree_path.is_none());
+    assert_eq!(
+        git_ok(root, &["rev-parse", "refs/heads/checkpoint/try-branch"]),
+        cp_commit
+    );
+
+    // Duplicate branch is refused.
+    let dup = fork_turn_checkpoint(root, &cp_ref, "checkpoint/try-branch", None).unwrap_err();
+    assert!(dup.contains("already exists"), "{dup}");
+
+    // Bad branch name is refused.
+    let bad = fork_turn_checkpoint(root, &cp_ref, "bad..name", None).unwrap_err();
+    assert!(!bad.is_empty());
+
+    // Fork into a linked worktree.
+    let wt_parent = tempfile::tempdir().unwrap();
+    let wt_path = wt_parent.path().join("forked-wt");
+    let forked_wt =
+        fork_turn_checkpoint(root, &cp_ref, "checkpoint/try-wt", Some(wt_path.as_path())).unwrap();
+    assert_eq!(forked_wt.branch, "checkpoint/try-wt");
+    assert_eq!(
+        forked_wt.worktree_path.as_deref(),
+        Some(wt_path.to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        std::fs::read_to_string(wt_path.join("tracked.txt")).unwrap(),
+        "forked-state\n"
+    );
+    assert_eq!(
+        git_ok(&wt_path, &["symbolic-ref", "-q", "HEAD"]),
+        "refs/heads/checkpoint/try-wt"
     );
 }

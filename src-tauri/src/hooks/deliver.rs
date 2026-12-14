@@ -508,7 +508,11 @@ fn antigravity_stop(
 ) -> Result<HookOutput, HookError> {
     match super::claim_stop_continuation(mailbox, input, trusted_root) {
         Ok(Some(continuation)) => Ok(continuation),
-        Ok(None) => Ok(HookOutput::silent()),
+        Ok(None) => {
+            // The turn really ended without a continuation.
+            let _ = super::turn_checkpoint::at_turn_end(input);
+            Ok(HookOutput::silent())
+        }
         Err(error @ (MailboxError::Insecure(_) | MailboxError::Io(_))) => Err(HookError::Failed(
             format!("deliver could not use the mailbox: {error}"),
         )),

@@ -354,6 +354,96 @@ pub async fn cmd_restore_turn_checkpoint(
 }
 
 #[tauri::command(async)]
+pub async fn cmd_capture_turn_checkpoint(
+    repo_path: String,
+    label: Option<String>,
+) -> Result<crate::engine::turn_checkpoint::CaptureResult, IpcError> {
+    off_thread(move || {
+        let repo = validate_repo(&repo_path)?;
+        crate::repository_trust::require(&repo)?;
+        let cfg = crate::engine::turn_checkpoint::CaptureConfig::production();
+        let clean_label = label.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let result = crate::engine::turn_checkpoint::capture_turn_checkpoint(
+            &repo_path,
+            &crate::engine::turn_checkpoint::CaptureRequest {
+                event: crate::engine::turn_checkpoint::TurnEvent::TurnEnd,
+                session_id: Some("manual"),
+                label: clean_label,
+            },
+            &cfg,
+        );
+        crate::ledger::record_turn_checkpoint_event(
+            &repo_path,
+            Some("manual"),
+            result.event.as_str(),
+            result.outcome.as_str(),
+            result.reason.as_deref(),
+            result.ref_name.as_deref(),
+            result.head.as_deref(),
+            &serde_json::json!({
+                "untracked_found": result.omissions.untracked_found,
+                "untracked_admitted": result.omissions.untracked_admitted,
+                "untracked_omitted": result.omissions.untracked_omitted(),
+                "env_files": result.omissions.env_files,
+                "secret_flagged": result.omissions.secret_flagged,
+                "unreadable_or_special": result.omissions.unreadable_or_special,
+                "too_large": result.omissions.too_large,
+                "nested_repos": result.omissions.nested_repos,
+                "tool_state": result.omissions.tool_state,
+                "wholesale": result.omissions.wholesale,
+                "wholesale_detail": result.omissions.wholesale_detail,
+                "cap_files": result.omissions.cap_files,
+                "cap_bytes": result.omissions.cap_bytes,
+                "found_bytes": result.omissions.found_bytes,
+                "pruned": result.pruned,
+                "prune_error": result.prune_error,
+            }),
+            cfg.now_ms,
+        );
+        Ok(result)
+    })
+    .await
+}
+
+#[tauri::command(async)]
+pub async fn cmd_fork_turn_checkpoint(
+    repo_path: String,
+    checkpoint_ref: String,
+    branch_name: String,
+    worktree_path: Option<String>,
+) -> Result<crate::engine::turn_checkpoint::TurnCheckpointFork, IpcError> {
+    off_thread(move || {
+        let wt_trimmed = worktree_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(wt) = wt_trimmed {
+            let argv = [
+                "git",
+                "worktree",
+                "add",
+                "-b",
+                branch_name.trim(),
+                wt,
+                &checkpoint_ref,
+            ];
+            let _ = guard(&repo_path, &argv)?;
+        } else {
+            let argv = ["git", "branch", branch_name.trim(), &checkpoint_ref];
+            let _ = guard(&repo_path, &argv)?;
+        }
+        crate::engine::turn_checkpoint::fork_turn_checkpoint(
+            std::path::Path::new(&repo_path),
+            &checkpoint_ref,
+            &branch_name,
+            wt_trimmed.map(std::path::Path::new),
+        )
+        .map_err(CommandError::from)
+    })
+    .await
+}
+
+#[tauri::command(async)]
 pub async fn cmd_non_standard_ref_inventory(
     repo_path: String,
 ) -> Result<crate::ops::NonStandardRefInventory, IpcError> {

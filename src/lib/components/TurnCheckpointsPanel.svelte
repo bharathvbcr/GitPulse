@@ -1,18 +1,36 @@
 <script lang="ts">
-  import { ArrowLeft, Filter, History, RefreshCw, ShieldAlert } from "@lucide/svelte";
+  import {
+    ArrowLeft,
+    Camera,
+    Filter,
+    GitBranch,
+    History,
+    RefreshCw,
+    RotateCcw,
+    ShieldAlert,
+  } from "@lucide/svelte";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { describeError } from "../ui/copy/describeFailure";
   import { shortHash } from "../format";
   import UnifiedPatchView from "./UnifiedPatchView.svelte";
   import {
+    captureTurnCheckpoint,
+    checkpointKeyOf,
+    defaultForkBranchName,
     diffTurnCheckpoint,
     filterTurnCheckpoints,
+    forkTurnCheckpoint,
     formatOmissionSummary,
     formatRelativeTurnTime,
+    getTurnCheckpointSettings,
+    isDirtyTreeRestoreError,
     listTurnCheckpoints,
+    restoreTurnCheckpoint,
+    saveTurnCheckpointSettings,
     totalOmittedFiles,
     type TurnCheckpointDiff,
     type TurnCheckpointList,
+    type TurnCheckpointSettings,
     type TurnCheckpointSummary,
   } from "../diff/turnCheckpoints";
 
@@ -26,6 +44,14 @@
   let loading = $state(false);
   let loadError = $state<string | null>(null);
   let query = $state("");
+  let allBranches = $state(false);
+
+  let settings = $state<TurnCheckpointSettings | null>(null);
+  let settingsSaving = $state(false);
+  let settingsError = $state<string | null>(null);
+
+  let capturing = $state(false);
+  let captureNotice = $state<{ tone: "ok" | "warn" | "danger"; text: string } | null>(null);
 
   let selected = $state<TurnCheckpointSummary | null>(null);
   let againstPrevious = $state(false);
@@ -33,19 +59,59 @@
   let diffLoading = $state(false);
   let diffError = $state<string | null>(null);
 
+  let restoring = $state(false);
+  let confirmDirtyRestore = $state(false);
+  let actionNotice = $state<{ tone: "ok" | "danger"; text: string } | null>(null);
+
+  let forkOpen = $state(false);
+  let forkMode = $state<"branch" | "worktree">("branch");
+  let forkBranchName = $state("");
+  let forkWorktreePath = $state("");
+  let forking = $state(false);
+
   let listGuard: AsyncGuard | null = null;
   let diffGuard: AsyncGuard | null = null;
 
   const filtered = $derived(filterTurnCheckpoints(listData?.entries ?? [], query));
 
-  function previousIdFor(turnId: string): string | null {
+  function previousEntryFor(entry: TurnCheckpointSummary): TurnCheckpointSummary | null {
     if (!listData) return null;
-    const idx = listData.entries.findIndex((item) => item.id === turnId);
-    if (idx === -1 || idx + 1 >= listData.entries.length) return null;
-    return listData.entries[idx + 1].id;
+    const idx = listData.entries.findIndex((item) => item.ref_name === entry.ref_name);
+    if (idx === -1) return null;
+    const key = checkpointKeyOf(entry.ref_name);
+    for (let i = idx + 1; i < listData.entries.length; i += 1) {
+      const candidate = listData.entries[i];
+      if (!key || checkpointKeyOf(candidate.ref_name) === key) {
+        return candidate;
+      }
+    }
+    return null;
   }
 
-  const previousTurnId = $derived(selected ? previousIdFor(selected.id) : null);
+  const previousTurn = $derived(selected ? previousEntryFor(selected) : null);
+
+  async function loadSettings() {
+    settingsError = null;
+    try {
+      settings = await getTurnCheckpointSettings();
+    } catch (err) {
+      settingsError = describeError(err, "history");
+    }
+  }
+
+  async function toggleEnabled() {
+    if (settingsSaving) return;
+    const nextEnabled = !(settings?.enabled ?? false);
+    settingsSaving = true;
+    settingsError = null;
+    try {
+      settings = await saveTurnCheckpointSettings({ enabled: nextEnabled });
+    } catch (err) {
+      settingsError = describeError(err, "history");
+    } finally {
+      settingsSaving = false;
+    }
+  }
 
   async function refresh() {
     if (!repoPath) {
@@ -58,10 +124,10 @@
     loading = true;
     loadError = null;
     try {
-      const next = await listTurnCheckpoints(repoPath, 60);
+      const next = await listTurnCheckpoints(repoPath, 60, allBranches);
       if (guard.isLive()) {
         listData = next;
-        if (selected && !next.entries.some((entry) => entry.id === selected?.id)) {
+        if (selected && !next.entries.some((entry) => entry.ref_name === selected?.ref_name)) {
           selected = null;
           diffData = null;
         }
@@ -73,11 +139,38 @@
     }
   }
 
+  async function handleCaptureNow() {
+    if (!repoPath || capturing) return;
+    capturing = true;
+    captureNotice = null;
+    try {
+      const result = await captureTurnCheckpoint(repoPath, "Manual checkpoint");
+      if (result.outcome === "captured") {
+        captureNotice = { tone: "ok", text: "Manual checkpoint captured." };
+        await refresh();
+      } else if (result.outcome === "unchanged") {
+        captureNotice = { tone: "warn", text: "Worktree matches the latest checkpoint." };
+      } else if (result.outcome === "coalesced") {
+        captureNotice = { tone: "warn", text: "A checkpoint capture is already running." };
+      } else {
+        captureNotice = {
+          tone: result.outcome === "skipped" ? "warn" : "danger",
+          text: result.reason ?? `Capture ${result.outcome}.`,
+        };
+      }
+    } catch (err) {
+      captureNotice = { tone: "danger", text: describeError(err, "history") };
+    } finally {
+      capturing = false;
+    }
+  }
+
   async function loadDiffForSelected(comparePrev: boolean) {
     if (!repoPath || !selected) return;
-    const prevId = previousIdFor(selected.id);
-    const against = comparePrev ? prevId : null;
-    if (against === null && selected.parent === null) {
+    const prev = previousEntryFor(selected);
+    const againstId = comparePrev ? (prev?.id ?? null) : null;
+    const againstRef = comparePrev ? (prev?.ref_name ?? null) : null;
+    if (againstId === null && selected.parent === null) {
       diffLoading = false;
       diffData = null;
       diffError = null;
@@ -89,7 +182,10 @@
     diffLoading = true;
     diffError = null;
     try {
-      const next = await diffTurnCheckpoint(repoPath, selected.id, against);
+      const next = await diffTurnCheckpoint(repoPath, selected.id, againstId, {
+        checkpointRef: selected.ref_name,
+        againstRef,
+      });
       if (guard.isLive()) diffData = next;
     } catch (err) {
       if (guard.isLive()) diffError = describeError(err, "diff");
@@ -100,10 +196,15 @@
 
   function selectTurn(entry: TurnCheckpointSummary) {
     selected = entry;
-    const hasPrev = previousIdFor(entry.id) !== null;
+    const hasPrev = previousEntryFor(entry) !== null;
     againstPrevious = hasPrev;
     diffData = null;
     diffError = null;
+    confirmDirtyRestore = false;
+    actionNotice = null;
+    forkOpen = false;
+    forkBranchName = defaultForkBranchName(entry);
+    forkWorktreePath = "";
     if (!hasPrev && entry.parent === null) {
       diffLoading = false;
       return;
@@ -116,6 +217,9 @@
     selected = null;
     diffData = null;
     diffError = null;
+    confirmDirtyRestore = false;
+    actionNotice = null;
+    forkOpen = false;
   }
 
   function setCompareMode(comparePrev: boolean) {
@@ -123,10 +227,82 @@
     void loadDiffForSelected(comparePrev);
   }
 
+  function setScope(nextAllBranches: boolean) {
+    if (allBranches === nextAllBranches) return;
+    allBranches = nextAllBranches;
+    void refresh();
+  }
+
+  async function handleRestore(force: boolean) {
+    if (!repoPath || !selected || restoring) return;
+    restoring = true;
+    actionNotice = null;
+    try {
+      const restored = await restoreTurnCheckpoint(repoPath, selected.ref_name, { force });
+      confirmDirtyRestore = false;
+      actionNotice = {
+        tone: "ok",
+        text: `Restored tracked files to ${shortHash(restored.commit)} (undo snapshot saved at ${restored.op_snapshot_ref}).`,
+      };
+      await refresh();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!force && isDirtyTreeRestoreError(msg)) {
+        confirmDirtyRestore = true;
+      } else {
+        confirmDirtyRestore = false;
+        actionNotice = { tone: "danger", text: describeError(err, "history") };
+      }
+    } finally {
+      restoring = false;
+    }
+  }
+
+  function toggleForkForm() {
+    if (!selected) return;
+    forkOpen = !forkOpen;
+    if (forkOpen && !forkBranchName.trim()) {
+      forkBranchName = defaultForkBranchName(selected);
+    }
+    actionNotice = null;
+  }
+
+  async function handleForkSubmit() {
+    if (!repoPath || !selected || forking) return;
+    const branch = forkBranchName.trim();
+    if (!branch) {
+      actionNotice = { tone: "danger", text: "Enter a branch name to fork this checkpoint." };
+      return;
+    }
+    const wtPath = forkMode === "worktree" ? forkWorktreePath.trim() : null;
+    if (forkMode === "worktree" && !wtPath) {
+      actionNotice = { tone: "danger", text: "Enter a target directory path for the new worktree." };
+      return;
+    }
+    forking = true;
+    actionNotice = null;
+    try {
+      const forked = await forkTurnCheckpoint(repoPath, selected.ref_name, branch, wtPath);
+      forkOpen = false;
+      actionNotice = {
+        tone: "ok",
+        text: forked.worktree_path
+          ? `Forked branch ${forked.branch} into worktree ${forked.worktree_path}.`
+          : `Created branch ${forked.branch} at ${shortHash(forked.commit)}.`,
+      };
+    } catch (err) {
+      actionNotice = { tone: "danger", text: describeError(err, "history") };
+    } finally {
+      forking = false;
+    }
+  }
+
   $effect(() => {
     void repoPath;
     backToList();
     listData = null;
+    captureNotice = null;
+    void loadSettings();
     void refresh();
     return () => {
       listGuard?.cancel();
@@ -185,7 +361,127 @@
         </div>
       </div>
 
-      {#if previousTurnId && selected.parent !== null}
+      <div class="flex flex-wrap items-center gap-1.5">
+        <button
+          type="button"
+          class="gp-btn text-micro!"
+          data-size="sm"
+          disabled={restoring}
+          onclick={() => void handleRestore(false)}
+        >
+          <RotateCcw size={11} />
+          <span>{restoring ? "Rewinding…" : "Rewind"}</span>
+        </button>
+        <button
+          type="button"
+          class="gp-btn text-micro!"
+          data-size="sm"
+          aria-expanded={forkOpen}
+          onclick={toggleForkForm}
+        >
+          <GitBranch size={11} />
+          <span>Fork</span>
+        </button>
+      </div>
+
+      {#if confirmDirtyRestore}
+        <div class="gp-notice space-y-1.5" data-tone="warn" role="alert">
+          <div class="text-micro">
+            Working tree has uncommitted changes. Overwrite tracked files? A pre-restore undo snapshot will be saved in <code>refs/gitpulse/ops/</code>.
+          </div>
+          <div class="flex items-center gap-1.5">
+            <button
+              type="button"
+              class="gp-btn text-micro!"
+              data-size="sm"
+              disabled={restoring}
+              onclick={() => void handleRestore(true)}
+            >
+              Confirm overwrite
+            </button>
+            <button
+              type="button"
+              class="gp-btn text-micro!"
+              data-size="sm"
+              disabled={restoring}
+              onclick={() => (confirmDirtyRestore = false)}
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      {/if}
+
+      {#if forkOpen}
+        <div class="rounded border border-border px-2 py-2 space-y-2">
+          <div class="gp-segmented p-0.5! inline-flex" role="group" aria-label="Fork target">
+            <button
+              type="button"
+              class="gp-seg-btn px-1.5! text-micro"
+              aria-pressed={forkMode === "branch"}
+              data-active={forkMode === "branch" ? "true" : "false"}
+              onclick={() => (forkMode = "branch")}
+            >
+              New branch
+            </button>
+            <button
+              type="button"
+              class="gp-seg-btn px-1.5! text-micro"
+              aria-pressed={forkMode === "worktree"}
+              data-active={forkMode === "worktree" ? "true" : "false"}
+              onclick={() => (forkMode = "worktree")}
+            >
+              New worktree
+            </button>
+          </div>
+          <div class="space-y-1.5">
+            <input
+              bind:value={forkBranchName}
+              type="text"
+              placeholder="Branch name (e.g. checkpoint/fix)"
+              aria-label="Fork branch name"
+              class="w-full rounded border border-border bg-background px-2 py-1 text-micro text-text outline-none"
+            />
+            {#if forkMode === "worktree"}
+              <input
+                bind:value={forkWorktreePath}
+                type="text"
+                placeholder="Worktree path (e.g. /path/to/new-worktree)"
+                aria-label="Fork worktree path"
+                class="w-full rounded border border-border bg-background px-2 py-1 text-micro text-text outline-none"
+              />
+            {/if}
+          </div>
+          <div class="flex items-center gap-1.5">
+            <button
+              type="button"
+              class="gp-btn text-micro!"
+              data-size="sm"
+              disabled={forking}
+              onclick={() => void handleForkSubmit()}
+            >
+              {forking ? "Forking…" : forkMode === "worktree" ? "Create worktree" : "Create branch"}
+            </button>
+            <button
+              type="button"
+              class="gp-btn text-micro!"
+              data-size="sm"
+              disabled={forking}
+              onclick={() => (forkOpen = false)}
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      {/if}
+
+      {#if actionNotice}
+        <div class="gp-notice text-micro" data-tone={actionNotice.tone} role="status">
+          {actionNotice.text}
+        </div>
+      {/if}
+
+      {#if previousTurn && selected.parent !== null}
         <div class="gp-segmented p-0.5! inline-flex" role="group" aria-label="Diff base">
           <button
             type="button"
@@ -220,7 +516,7 @@
         </div>
       {/if}
 
-      {#if !previousTurnId && selected.parent === null}
+      {#if !previousTurn && selected.parent === null}
         <div class="rounded border border-border px-2.5 py-2 text-micro text-textMuted">
           Initial checkpoint has no parent commit or earlier turn to diff against.
         </div>
@@ -244,7 +540,69 @@
       {/if}
     </div>
   {:else}
-    <div class="shrink-0 flex items-center gap-1 px-2 py-1.5">
+    <div class="shrink-0 flex items-center justify-between gap-1.5 px-2 py-1.5 bg-panel/40">
+      <div class="min-w-0 text-micro text-textMuted truncate">
+        {#if settings?.enabled}
+          <span class="text-ok font-medium">Auto-capture on</span>
+        {:else}
+          <span>Auto-capture off</span>
+        {/if}
+      </div>
+      <div class="shrink-0 flex items-center gap-1">
+        <button
+          type="button"
+          class="gp-btn text-micro!"
+          data-size="sm"
+          disabled={settingsSaving}
+          aria-pressed={settings?.enabled ?? false}
+          onclick={() => void toggleEnabled()}
+        >
+          {settings?.enabled ? "Disable" : "Enable"}
+        </button>
+        <button
+          type="button"
+          class="gp-btn text-micro!"
+          data-size="sm"
+          disabled={capturing}
+          onclick={() => void handleCaptureNow()}
+        >
+          <Camera size={11} />
+          <span>{capturing ? "Capturing…" : "Capture now"}</span>
+        </button>
+      </div>
+    </div>
+
+    {#if settingsError}
+      <div class="gp-notice m-1.5 text-micro" data-tone="danger" role="alert">{settingsError}</div>
+    {/if}
+
+    {#if captureNotice}
+      <div class="gp-notice m-1.5 text-micro" data-tone={captureNotice.tone} role="status">
+        {captureNotice.text}
+      </div>
+    {/if}
+
+    <div class="shrink-0 flex items-center gap-1.5 px-2 py-1.5">
+      <div class="gp-segmented p-0.5! inline-flex shrink-0" role="group" aria-label="Branch scope">
+        <button
+          type="button"
+          class="gp-seg-btn px-1.5! text-micro"
+          aria-pressed={!allBranches}
+          data-active={!allBranches ? "true" : "false"}
+          onclick={() => setScope(false)}
+        >
+          Active
+        </button>
+        <button
+          type="button"
+          class="gp-seg-btn px-1.5! text-micro"
+          aria-pressed={allBranches}
+          data-active={allBranches ? "true" : "false"}
+          onclick={() => setScope(true)}
+        >
+          All branches
+        </button>
+      </div>
       <Filter size={11} class="shrink-0 text-textMuted" />
       <input
         bind:value={query}
@@ -277,10 +635,16 @@
         <div class="flex flex-col items-center justify-center gap-1.5 p-4 text-center text-micro text-textMuted">
           <History size={16} />
           <span>{listData?.entries.length ? "No turns match filter." : "No turn checkpoints recorded yet."}</span>
-          <span class="opacity-75">Agent turn snapshots appear under <code>refs/gitpulse/turns/</code>.</span>
+          <span class="opacity-75">
+            {#if !settings?.enabled}
+              Enable auto-capture for agent turn hooks or click Capture now to snapshot manually.
+            {:else}
+              Agent turn snapshots appear under <code>refs/gitpulse/turns/</code>.
+            {/if}
+          </span>
         </div>
       {:else}
-        {#each filtered as entry (entry.id)}
+        {#each filtered as entry (entry.ref_name)}
           {@const omitted = totalOmittedFiles(entry.omissions)}
           <button
             type="button"

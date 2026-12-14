@@ -17,14 +17,13 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::HookInput;
-use crate::engine::turn_checkpoint::TurnEvent;
+use crate::engine::turn_checkpoint::{TurnCheckpointRequest, TurnEvent};
 
 /// How long a hook waits for the app's answer. Short: the agent is waiting. A
 /// capture that outlasts it finishes in the app and is recorded there.
 pub(super) const TURN_CHECKPOINT_APP_DEADLINE: Duration = Duration::from_millis(1000);
 
 /// The longest label sent to the app.
-#[cfg(target_os = "macos")]
 const MAX_LABEL_BYTES: usize = 1000;
 
 /// What one boundary call came to.
@@ -33,8 +32,7 @@ pub(super) enum Outcome {
     /// The setting is off (or unreadable): nothing was attempted.
     Disabled,
     /// The app answered: `captured`, `unchanged`, `coalesced`, `skipped` or
-    /// `failed`, with its reason. Built only where the app-side recorder exists.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    /// `failed`, with its reason.
     Answered {
         outcome: String,
         reason: Option<String>,
@@ -44,12 +42,12 @@ pub(super) enum Outcome {
     NotCaptured(String),
 }
 
-/// The turn is starting (`UserPromptSubmit`).
+/// The turn is starting (`UserPromptSubmit`, fresh `PreInvocation`, etc.).
 pub(super) fn at_turn_start(input: &HookInput) -> Outcome {
     at_boundary(input, TurnEvent::TurnStart)
 }
 
-/// The turn is really ending: a `Stop` that did not continue.
+/// The turn is really ending: a `Stop` or completion hook that did not continue.
 pub(super) fn at_turn_end(input: &HookInput) -> Outcome {
     at_boundary(input, TurnEvent::TurnEnd)
 }
@@ -75,14 +73,8 @@ fn at_boundary(input: &HookInput, event: TurnEvent) -> Outcome {
     outcome
 }
 
-#[cfg(target_os = "macos")]
 fn profile_dir(root: &str) -> Option<PathBuf> {
     super::scan_profile(root)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn profile_dir(_root: &str) -> Option<PathBuf> {
-    crate::tool_config::default_config_dir()
 }
 
 /// The boundary call with its profile directory, deadline and transport
@@ -96,7 +88,9 @@ fn at_boundary_in<R>(
     reach: R,
 ) -> Outcome
 where
-    R: FnOnce(PathBuf, AppRequest, Duration) -> Result<serde_json::Value, String> + Send + 'static,
+    R: FnOnce(PathBuf, TurnCheckpointRequest, Duration) -> Result<serde_json::Value, String>
+        + Send
+        + 'static,
 {
     let Some(dir) = dir else {
         return Outcome::Disabled;
@@ -104,61 +98,51 @@ where
     if !crate::tool_config::turn_checkpoint_settings_in(&dir).enabled {
         return Outcome::Disabled;
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (root, input, event, deadline, reach);
-        Outcome::NotCaptured("not captured: the app-side recorder is unavailable off macOS".into())
+    let label = (event == TurnEvent::TurnEnd).then(|| label_of(&input.last_assistant_message));
+    let request = TurnCheckpointRequest {
+        id: super::mailbox_id("turn"),
+        cwd: root.to_string(),
+        session_id: (!input.session_id.trim().is_empty()).then(|| input.session_id.clone()),
+        event: event.as_str().to_string(),
+        label: label.filter(|l| !l.is_empty()),
+    };
+    let answer = super::within_budget(deadline + Duration::from_millis(100), move || {
+        reach(dir, request, deadline)
+    });
+    match answer {
+        Some(Ok(reply)) => answered(&reply),
+        Some(Err(why)) => Outcome::NotCaptured(not_captured_reason(&why)),
+        None => Outcome::NotCaptured("not captured: the app missed its deadline".into()),
     }
-    #[cfg(target_os = "macos")]
-    {
-        let label = (event == TurnEvent::TurnEnd).then(|| label_of(&input.last_assistant_message));
-        let request = crate::desktop::instance::Request::RecordTurnCheckpoint {
-            id: super::mailbox_id("turn"),
-            cwd: root.to_string(),
-            session_id: (!input.session_id.trim().is_empty()).then(|| input.session_id.clone()),
-            event: event.as_str().to_string(),
-            label: label.filter(|l| !l.is_empty()),
-        };
-        let answer = super::within_budget(deadline + Duration::from_millis(100), move || {
-            reach(dir, request, deadline)
-        });
-        match answer {
-            Some(Ok(reply)) => answered(&reply),
-            Some(Err(why)) => Outcome::NotCaptured(not_captured_reason(&why)),
-            None => Outcome::NotCaptured("not captured: the app missed its deadline".into()),
+}
+
+fn reach_app(
+    dir: PathBuf,
+    request: TurnCheckpointRequest,
+    deadline: Duration,
+) -> Result<serde_json::Value, String> {
+    match crate::engine::turn_checkpoint_ipc::send_turn_checkpoint(&dir, &request, deadline) {
+        Ok(val) => Ok(val),
+        Err(primary_err) => {
+            #[cfg(target_os = "macos")]
+            {
+                if let Some(owner) = crate::desktop::instance::reach_owner(&dir, deadline) {
+                    let legacy = crate::desktop::instance::Request::RecordTurnCheckpoint {
+                        id: request.id,
+                        cwd: request.cwd,
+                        session_id: request.session_id,
+                        event: request.event,
+                        label: request.label,
+                    };
+                    return owner.record_turn_checkpoint(&legacy, deadline);
+                }
+            }
+            Err(primary_err)
         }
     }
 }
 
-/// What the hook sends the app. `desktop::instance` exists on macOS only, so
-/// elsewhere there is no request to build, and this says so in the type.
-#[cfg(target_os = "macos")]
-type AppRequest = crate::desktop::instance::Request;
-#[cfg(not(target_os = "macos"))]
-type AppRequest = std::convert::Infallible;
-
-#[cfg(target_os = "macos")]
-fn reach_app(
-    dir: PathBuf,
-    request: AppRequest,
-    deadline: Duration,
-) -> Result<serde_json::Value, String> {
-    crate::desktop::instance::reach_owner(&dir, deadline)
-        .ok_or_else(|| "no GitPulse app is answering".to_string())?
-        .record_turn_checkpoint(&request, deadline)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn reach_app(
-    _dir: PathBuf,
-    _request: AppRequest,
-    _deadline: Duration,
-) -> Result<serde_json::Value, String> {
-    Err("the app-side recorder is unavailable off macOS".into())
-}
-
 /// One redacted, control-free line of the agent's last words, bounded.
-#[cfg(target_os = "macos")]
 fn label_of(text: &str) -> String {
     let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
     let clean: String = crate::ledger::redact::text(line)
@@ -172,7 +156,6 @@ fn label_of(text: &str) -> String {
     clean[..end].to_string()
 }
 
-#[cfg(target_os = "macos")]
 fn answered(reply: &serde_json::Value) -> Outcome {
     match reply.get("outcome").and_then(serde_json::Value::as_str) {
         Some(outcome) => Outcome::Answered {
@@ -188,7 +171,6 @@ fn answered(reply: &serde_json::Value) -> Outcome {
 
 /// An owner that predates the request refuses its `kind` as a malformed
 /// frame; say that, rather than a parser's wording.
-#[cfg(target_os = "macos")]
 fn not_captured_reason(why: &str) -> String {
     if why.contains("unknown variant") {
         "not captured: app does not support checkpoints".to_string()
@@ -197,6 +179,6 @@ fn not_captured_reason(why: &str) -> String {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 #[path = "turn_checkpoint_tests.rs"]
 mod tests;

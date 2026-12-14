@@ -74,8 +74,6 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-// Only the macOS handler resolves a request's cwd to its repository root.
-#[cfg(target_os = "macos")]
 use crate::engine::git_cli::find_git_root;
 use crate::engine::git_cli::{
     git_captured, git_captured_with_stdin, git_text_capped, git_with_index, resolve_git_common_dir,
@@ -1333,21 +1331,50 @@ fn numstat(repo: &Path, base: &str, to: &str) -> Result<(usize, u64, u64, bool),
 
 /// Lists up to `limit` of this worktree's checkpoints, newest first.
 pub fn list_turn_checkpoints(repo_path: &str, limit: usize) -> Result<TurnCheckpointList, String> {
+    list_turn_checkpoints_scoped(repo_path, limit, false)
+}
+
+/// Lists up to `limit` checkpoints, newest first, either scoped to the active
+/// worktree `(branch, git_dir)` key (`all_branches == false`) or across all
+/// branches/worktrees in the repository (`all_branches == true`).
+pub fn list_turn_checkpoints_scoped(
+    repo_path: &str,
+    limit: usize,
+    all_branches: bool,
+) -> Result<TurnCheckpointList, String> {
     let repo = validate_repo_git_safe(repo_path).map_err(|e| e.message().to_string())?;
     let line = resolve_line(&repo)?;
-    let prefix = format!("{TURN_REF_PREFIX}{}/", line.key);
-    let tips = list_tips(&repo, &prefix)?;
+    let prefix = if all_branches {
+        TURN_REF_PREFIX.to_string()
+    } else {
+        format!("{TURN_REF_PREFIX}{}/", line.key)
+    };
+    let mut tips = list_tips(&repo, &prefix)?;
+    if all_branches {
+        tips.sort_by(|a, b| {
+            a.stamp_ms
+                .cmp(&b.stamp_ms)
+                .then_with(|| a.ref_name.cmp(&b.ref_name))
+        });
+    }
     let total = tips.len();
     let limit = limit.clamp(1, MAX_LIST_LIMIT);
-    // Newest first; one more than `limit` so the last listed has a baseline.
-    let window: Vec<&Tip> = tips.iter().rev().take(limit + 1).collect();
+    // Newest first.
+    let newest_indices: Vec<usize> = (0..tips.len()).rev().take(limit).collect();
     let mut entries = Vec::new();
-    for (position, tip) in window.iter().take(limit).enumerate() {
+    for tip_idx in newest_indices {
+        let tip = &tips[tip_idx];
         let contents = run_ok(&repo, &["cat-file", "commit", &tip.oid])?;
         let body = contents.split_once("\n\n").map_or("", |(_, body)| body);
         let parsed = parse_message(body);
         let (tree, parent) = commit_tree_and_parent(&repo, &tip.oid)?;
-        let base = match window.get(position + 1) {
+        // Baseline against the immediately preceding checkpoint in the same
+        // worktree key (not an unrelated branch), or the checkpoint's parent.
+        let prev_in_key = tips[..tip_idx]
+            .iter()
+            .rev()
+            .find(|candidate| candidate.key == tip.key);
+        let base = match prev_in_key {
             Some(previous) => previous.oid.clone(),
             None => match &parent {
                 Some(parent) => parent.clone(),
@@ -1431,14 +1458,39 @@ pub fn diff_turn_checkpoint(
     id: &str,
     against: Option<&str>,
 ) -> Result<TurnCheckpointDiff, String> {
+    diff_turn_checkpoint_scoped(repo_path, id, against, None, None)
+}
+
+/// Like [`diff_turn_checkpoint`], but also accepts explicit validated
+/// `refs/gitpulse/turns/...` ref names so checkpoints from other branches can
+/// be diffed safely.
+pub fn diff_turn_checkpoint_scoped(
+    repo_path: &str,
+    id: &str,
+    against: Option<&str>,
+    checkpoint_ref: Option<&str>,
+    against_ref: Option<&str>,
+) -> Result<TurnCheckpointDiff, String> {
     let repo = validate_repo_git_safe(repo_path).map_err(|e| e.message().to_string())?;
     let line = resolve_line(&repo)?;
-    let commit = resolve_checkpoint(&repo, &line.key, id)?;
-    let base = match against {
-        Some(other) => resolve_checkpoint(&repo, &line.key, other)?,
-        None => commit_tree_and_parent(&repo, &commit)?
-            .1
-            .ok_or("the checkpoint has no parent commit to compare with")?,
+    let commit = match checkpoint_ref.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(ref_name) => {
+            validate_turn_checkpoint_ref(ref_name)?;
+            resolve_exact_turn_ref(&repo, ref_name)?
+        }
+        None => resolve_checkpoint(&repo, &line.key, id)?,
+    };
+    let base = match against_ref.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(ref_name) => {
+            validate_turn_checkpoint_ref(ref_name)?;
+            resolve_exact_turn_ref(&repo, ref_name)?
+        }
+        None => match against {
+            Some(other) => resolve_checkpoint(&repo, &line.key, other)?,
+            None => commit_tree_and_parent(&repo, &commit)?
+                .1
+                .ok_or("the checkpoint has no parent commit to compare with")?,
+        },
     };
     let (patch, incomplete) = git_text_capped(
         &repo,
@@ -1682,40 +1734,166 @@ pub fn restore_turn_checkpoint(
     })
 }
 
+// ── fork ──────────────────────────────────────────────────────────────────────
+
+/// Result of forking a turn checkpoint into a new branch or linked worktree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnCheckpointFork {
+    pub checkpoint_ref: String,
+    pub commit: String,
+    pub branch: String,
+    pub worktree_path: Option<String>,
+}
+
+/// Forks a validated `refs/gitpulse/turns/*` checkpoint into a new local branch,
+/// or into a new linked worktree checked out on that new branch when
+/// `worktree_path` is provided. Never touches the active worktree's edits.
+pub fn fork_turn_checkpoint(
+    repo: &Path,
+    checkpoint_ref: &str,
+    branch_name: &str,
+    worktree_path: Option<&Path>,
+) -> Result<TurnCheckpointFork, String> {
+    validate_turn_checkpoint_ref(checkpoint_ref)?;
+    let branch = branch_name.trim();
+    if branch.is_empty() || branch.starts_with('-') {
+        return Err("branch name must be non-empty and cannot start with '-'".into());
+    }
+    let full_branch_ref = format!("refs/heads/{branch}");
+    validate_ref_name(&full_branch_ref).map_err(|e| e.message().to_string())?;
+
+    let repo_str = repo
+        .to_str()
+        .ok_or_else(|| "repository path is not valid UTF-8".to_string())?;
+    let repo_canon = validate_repo(repo_str).map_err(|e| e.message().to_string())?;
+
+    let lock = repo_mutation_lock(&repo_canon);
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let commit = resolve_exact_turn_ref(&repo_canon, checkpoint_ref)?;
+    let existing = run(
+        &repo_canon,
+        &["show-ref", "--verify", "--quiet", &full_branch_ref],
+    )?;
+    if existing.success {
+        return Err(format!("branch '{branch}' already exists"));
+    }
+
+    if let Some(wt) = worktree_path {
+        let wt_str = wt
+            .to_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "worktree path must be non-empty valid UTF-8".to_string())?;
+        if wt_str.starts_with('-') {
+            return Err("worktree path cannot start with '-'".into());
+        }
+        crate::engine::worktree::refuse_gitpulse_lane_target(wt_str)
+            .map_err(|e| e.message().to_string())?;
+        if Path::new(wt_str).exists() {
+            return Err(format!("worktree target '{wt_str}' already exists"));
+        }
+        run_ok(
+            &repo_canon,
+            &["worktree", "add", "-b", branch, wt_str, &commit],
+        )?;
+        Ok(TurnCheckpointFork {
+            checkpoint_ref: checkpoint_ref.to_string(),
+            commit,
+            branch: branch.to_string(),
+            worktree_path: Some(wt_str.to_string()),
+        })
+    } else {
+        run_ok(&repo_canon, &["branch", branch, &commit])?;
+        Ok(TurnCheckpointFork {
+            checkpoint_ref: checkpoint_ref.to_string(),
+            commit,
+            branch: branch.to_string(),
+            worktree_path: None,
+        })
+    }
+}
+
 // ── the app-side handler ──────────────────────────────────────────────────────
 
-/// Handles [`crate::desktop::instance::Request::RecordTurnCheckpoint`] inside
-/// the primary desktop process. The app owns the decision, not the hook: with
-/// `turn_checkpoints.enabled` off or unreadable the answer is `skipped`, and no
-/// git process runs, no ref is written and no ledger row is appended (the row
-/// needs the repository's address, which reads Git). Otherwise every attempt
-/// writes one ledger row naming its outcome; the reply carries the same result.
-#[cfg(target_os = "macos")]
-pub fn serve_turn_checkpoint(
-    request: &crate::desktop::instance::Request,
-) -> Result<serde_json::Value, String> {
+/// Maximum byte length of a [`TurnCheckpointRequest`] identifier or session id.
+pub const MAX_REQUEST_ID_BYTES: usize = 128;
+/// Maximum byte length of a [`TurnCheckpointRequest`] working directory path.
+pub const MAX_REQUEST_PATH_BYTES: usize = 4096;
+/// Maximum byte length of a [`TurnCheckpointRequest`] label.
+pub const MAX_REQUEST_LABEL_BYTES: usize = 1000;
+
+/// Platform-neutral request sent by `waylode-hook` to the running desktop app's
+/// local checkpoint recorder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnCheckpointRequest {
+    pub id: String,
+    pub cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    pub event: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+impl TurnCheckpointRequest {
+    /// Bounds and validates every field received over local IPC before any Git
+    /// process or filesystem read runs.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.id.is_empty()
+            || self.id.len() > MAX_REQUEST_ID_BYTES
+            || self.id.chars().any(char::is_control)
+        {
+            return Err("checkpoint request id is empty, too long or not printable".into());
+        }
+        if self.cwd.is_empty()
+            || self.cwd.len() > MAX_REQUEST_PATH_BYTES
+            || self.cwd.contains('\0')
+            || !Path::new(&self.cwd).is_absolute()
+        {
+            return Err("checkpoint cwd must be an absolute path".into());
+        }
+        if !matches!(self.event.as_str(), "turn_start" | "turn_end") {
+            return Err("checkpoint event must be turn_start or turn_end".into());
+        }
+        if let Some(sid) = self.session_id.as_deref() {
+            if sid.len() > MAX_REQUEST_ID_BYTES || sid.chars().any(char::is_control) {
+                return Err("checkpoint session_id is too long or not printable".into());
+            }
+        }
+        if self
+            .label
+            .as_deref()
+            .is_some_and(|l| l.len() > MAX_REQUEST_LABEL_BYTES)
+        {
+            return Err("checkpoint label is too long".into());
+        }
+        Ok(())
+    }
+}
+
+/// Handles a [`TurnCheckpointRequest`] inside the primary desktop process.
+///
+/// The app owns the decision, not the hook: with `turn_checkpoints.enabled` off
+/// or unreadable the answer is `skipped`, and no git process runs, no ref is
+/// written and no ledger row is appended. Untrusted repositories are also
+/// skipped. Otherwise every attempt writes one ledger row naming its outcome;
+/// the reply carries the same result.
+pub fn serve_turn_checkpoint(request: &TurnCheckpointRequest) -> Result<serde_json::Value, String> {
     serve_turn_checkpoint_with(request, &|| {
         crate::tool_config::turn_checkpoint_settings().enabled
     })
 }
 
 /// [`serve_turn_checkpoint`] with where the setting is read from passed in.
-#[cfg(target_os = "macos")]
 pub(crate) fn serve_turn_checkpoint_with(
-    request: &crate::desktop::instance::Request,
+    request: &TurnCheckpointRequest,
     enabled: &dyn Fn() -> bool,
 ) -> Result<serde_json::Value, String> {
-    let crate::desktop::instance::Request::RecordTurnCheckpoint {
-        cwd,
-        session_id,
-        event,
-        label,
-        ..
-    } = request
-    else {
-        return Err("not a turn-checkpoint request".into());
-    };
-    let event = TurnEvent::parse(event).ok_or("unknown turn checkpoint event")?;
+    request.validate()?;
+    let event = TurnEvent::parse(&request.event).ok_or("unknown turn checkpoint event")?;
     if !enabled() {
         return serde_json::to_value(CaptureResult::bare(
             CaptureOutcome::Skipped,
@@ -1724,22 +1902,30 @@ pub(crate) fn serve_turn_checkpoint_with(
         ))
         .map_err(|e| e.to_string());
     }
-    let root = find_git_root(Path::new(cwd))
+    let root = find_git_root(Path::new(&request.cwd))
         .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|| cwd.clone());
+        .unwrap_or_else(|| request.cwd.clone());
+    if let Err(err) = crate::repository_trust::require(Path::new(&root)) {
+        return serde_json::to_value(CaptureResult::bare(
+            CaptureOutcome::Skipped,
+            event,
+            Some(format!("repository is not trusted: {}", err.message())),
+        ))
+        .map_err(|e| e.to_string());
+    }
     let cfg = CaptureConfig::production();
     let result = capture_turn_checkpoint(
         &root,
         &CaptureRequest {
             event,
-            session_id: session_id.as_deref(),
-            label: label.as_deref(),
+            session_id: request.session_id.as_deref(),
+            label: request.label.as_deref(),
         },
         &cfg,
     );
     crate::ledger::record_turn_checkpoint_event(
         &root,
-        session_id.as_deref(),
+        request.session_id.as_deref(),
         result.event.as_str(),
         result.outcome.as_str(),
         result.reason.as_deref(),

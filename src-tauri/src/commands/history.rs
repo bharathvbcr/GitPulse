@@ -362,12 +362,17 @@ pub(super) fn rebase_planned_commands(
 pub async fn cmd_list_turn_checkpoints(
     repo_path: String,
     limit: Option<usize>,
+    all_branches: Option<bool>,
 ) -> Result<crate::engine::turn_checkpoint::TurnCheckpointList, IpcError> {
     off_thread(move || {
         let _ = validate_repo(&repo_path)?;
         let capped = limit.unwrap_or(50).clamp(1, 200);
-        crate::engine::turn_checkpoint::list_turn_checkpoints(&repo_path, capped)
-            .map_err(CommandError::from)
+        crate::engine::turn_checkpoint::list_turn_checkpoints_scoped(
+            &repo_path,
+            capped,
+            all_branches.unwrap_or(false),
+        )
+        .map_err(CommandError::from)
     })
     .await
 }
@@ -377,11 +382,19 @@ pub async fn cmd_diff_turn_checkpoint(
     repo_path: String,
     id: String,
     against: Option<String>,
+    checkpoint_ref: Option<String>,
+    against_ref: Option<String>,
 ) -> Result<crate::engine::turn_checkpoint::TurnCheckpointDiff, IpcError> {
     off_thread(move || {
         let _ = validate_repo(&repo_path)?;
-        crate::engine::turn_checkpoint::diff_turn_checkpoint(&repo_path, &id, against.as_deref())
-            .map_err(CommandError::from)
+        crate::engine::turn_checkpoint::diff_turn_checkpoint_scoped(
+            &repo_path,
+            &id,
+            against.as_deref(),
+            checkpoint_ref.as_deref(),
+            against_ref.as_deref(),
+        )
+        .map_err(CommandError::from)
     })
     .await
 }

@@ -124,8 +124,24 @@ pub fn establish() -> Launch {
                 }));
                 // Turn checkpoints (`refs/gitpulse/turns/*`) requested by the
                 // decide-only hook at turn boundaries, when the user enabled them.
-                primary.attach_turn_checkpointer(std::sync::Arc::new(|request| {
-                    crate::engine::turn_checkpoint::serve_turn_checkpoint(request)
+                primary.attach_turn_checkpointer(std::sync::Arc::new(|request| match request {
+                    Request::RecordTurnCheckpoint {
+                        id,
+                        cwd,
+                        session_id,
+                        event,
+                        label,
+                    } => {
+                        let req = crate::engine::turn_checkpoint::TurnCheckpointRequest {
+                            id: id.clone(),
+                            cwd: cwd.clone(),
+                            session_id: session_id.clone(),
+                            event: event.clone(),
+                            label: label.clone(),
+                        };
+                        crate::engine::turn_checkpoint::serve_turn_checkpoint(&req)
+                    }
+                    _ => Err("not a turn-checkpoint request".into()),
                 }));
                 let _ = PRIMARY.set(primary);
             }

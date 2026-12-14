@@ -653,6 +653,14 @@ pub fn run() {
                     desktop::queue_and_emit_open(app.handle(), std::path::Path::new(path));
                 }
             }
+            // Cross-platform peer-authenticated local recorder for turn checkpoints
+            // on macOS, Linux, and Windows (`waylode-hook` -> running desktop app).
+            if let Err(error) = engine::turn_checkpoint_ipc::start_default() {
+                log::warn!(
+                    target: "setup",
+                    "turn checkpoint recorder did not start: {error}"
+                );
+            }
             // Last, so a request another launch sent while this one started is
             // answered after the `--background` hide above rather than undone
             // by it, and after the notification worker it may need exists.
@@ -762,6 +770,10 @@ pub fn run() {
             cmd_list_turn_checkpoints,
             cmd_diff_turn_checkpoint,
             cmd_restore_turn_checkpoint,
+            cmd_capture_turn_checkpoint,
+            cmd_fork_turn_checkpoint,
+            cmd_turn_checkpoint_settings,
+            cmd_turn_checkpoint_settings_save,
             cmd_non_standard_ref_inventory,
             cmd_reset_preview,
             cmd_search_content,

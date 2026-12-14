@@ -121,3 +121,55 @@ fn restore_turn_checkpoint_and_non_standard_ref_inventory_commands_work() {
         .expect("query turn.checkpoint.restore event");
     assert!(count >= 1, "expected turn.checkpoint.restore ledger event");
 }
+
+#[test]
+fn capture_and_fork_turn_checkpoint_commands_work() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let repo = dir.path();
+    crate::test_support::git_in(repo, &["init", "-b", "main", "."]);
+    crate::test_support::git_in(repo, &["config", "user.name", "Tester"]);
+    crate::test_support::git_in(repo, &["config", "user.email", "test@example.com"]);
+    std::fs::write(repo.join("tracked.txt"), "v1\n").unwrap();
+    crate::test_support::git_in(repo, &["add", "tracked.txt"]);
+    crate::test_support::git_in(repo, &["commit", "-m", "init"]);
+    crate::test_support::trust_repo(repo);
+
+    std::fs::write(repo.join("tracked.txt"), "manual-capture\n").unwrap();
+    let repo_str = repo.to_str().unwrap().to_string();
+
+    let captured = tauri::async_runtime::block_on(cmd_capture_turn_checkpoint(
+        repo_str.clone(),
+        Some("Manual snapshot".into()),
+    ))
+    .expect("cmd_capture_turn_checkpoint");
+    assert_eq!(
+        captured.outcome,
+        crate::engine::turn_checkpoint::CaptureOutcome::Captured
+    );
+    let cp_ref = captured.ref_name.expect("checkpoint ref");
+
+    let forked = tauri::async_runtime::block_on(cmd_fork_turn_checkpoint(
+        repo_str.clone(),
+        cp_ref.clone(),
+        "checkpoint/from-cmd".into(),
+        None,
+    ))
+    .expect("cmd_fork_turn_checkpoint branch");
+    assert_eq!(forked.branch, "checkpoint/from-cmd");
+    assert!(forked.worktree_path.is_none());
+
+    let wt_parent = tempfile::tempdir().expect("wt tempdir");
+    let wt_path = wt_parent.path().join("cmd-fork-wt");
+    let forked_wt = tauri::async_runtime::block_on(cmd_fork_turn_checkpoint(
+        repo_str,
+        cp_ref,
+        "checkpoint/from-cmd-wt".into(),
+        Some(wt_path.to_string_lossy().into_owned()),
+    ))
+    .expect("cmd_fork_turn_checkpoint worktree");
+    assert_eq!(forked_wt.branch, "checkpoint/from-cmd-wt");
+    assert_eq!(
+        std::fs::read_to_string(wt_path.join("tracked.txt")).unwrap(),
+        "manual-capture\n"
+    );
+}

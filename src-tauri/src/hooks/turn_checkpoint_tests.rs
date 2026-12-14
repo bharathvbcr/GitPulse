@@ -30,7 +30,7 @@ fn probe() -> (
     Arc<AtomicBool>,
     impl FnOnce(
             PathBuf,
-            crate::desktop::instance::Request,
+            crate::engine::turn_checkpoint::TurnCheckpointRequest,
             Duration,
         ) -> Result<serde_json::Value, String>
         + Send
@@ -40,10 +40,7 @@ fn probe() -> (
     let flag = reached.clone();
     (reached, move |_dir, request, _deadline| {
         flag.store(true, Ordering::SeqCst);
-        assert!(matches!(
-            request,
-            crate::desktop::instance::Request::RecordTurnCheckpoint { .. }
-        ));
+        assert!(request.validate().is_ok(), "{request:?}");
         Ok(serde_json::json!({"outcome": "captured"}))
     })
 }
@@ -168,7 +165,7 @@ struct Wired {
     _env: crate::test_support::env::EnvBinding<'static>,
     _home: tempfile::TempDir,
     _profile: tempfile::TempDir,
-    _owner: crate::desktop::instance::Primary,
+    _server: crate::engine::turn_checkpoint_ipc::RecorderServer,
     _registered: Box<dyn std::any::Any>,
     _repo_dir: tempfile::TempDir,
     repo: PathBuf,
@@ -218,23 +215,22 @@ fn wired(enabled: bool, trusted: bool) -> Wired {
         format!(r#"{{"version":1,"turn_checkpoints":{{"enabled":{enabled}}}}}"#),
     )
     .unwrap();
-    let crate::desktop::instance::Claim::Primary(owner) =
-        crate::desktop::instance::claim(profile.path(), Duration::from_secs(2))
-    else {
-        panic!("expected to own the mailbox");
-    };
     // The app's own setting read is injected: this fixture's `tools.json` is
     // the hook's, and the developer's real one must not be consulted.
-    owner.attach_turn_checkpointer(std::sync::Arc::new(|request| {
-        crate::engine::turn_checkpoint::serve_turn_checkpoint_with(request, &|| true)
-    }));
+    let server = crate::engine::turn_checkpoint_ipc::RecorderServer::start(
+        profile.path(),
+        std::sync::Arc::new(|request| {
+            crate::engine::turn_checkpoint::serve_turn_checkpoint_with(request, &|| true)
+        }),
+    )
+    .expect("expected to start local recorder server");
     let registered: Box<dyn std::any::Any> =
         Box::new(super::super::test_apps::register(&repo, profile.path()));
     Wired {
         _env: env,
         _home: home,
         _profile: profile,
-        _owner: owner,
+        _server: server,
         _registered: registered,
         _repo_dir: repo_dir,
         repo,
@@ -368,4 +364,101 @@ fn a_disabled_setting_or_an_untrusted_repository_leaves_no_ref_and_no_ledger_row
         );
         assert_eq!(w.ledger_rows(), 0);
     }
+}
+
+#[test]
+fn unified_turn_checkpoint_boundary_maps_multi_agent_hosts() {
+    use super::super::{turn_checkpoint_boundary, HostKind};
+
+    let make = |host: HostKind, event: &str, invocation_num: Option<u64>| HookInput {
+        host,
+        hook_event_name: event.into(),
+        invocation_num,
+        ..HookInput::default()
+    };
+
+    // Claude Code
+    assert_eq!(
+        turn_checkpoint_boundary(&make(HostKind::Claude, "UserPromptSubmit", None)),
+        Some(TurnEvent::TurnStart)
+    );
+    assert_eq!(
+        turn_checkpoint_boundary(&make(HostKind::Claude, "PostToolUse", None)),
+        None
+    );
+
+    // Antigravity: only fresh PreInvocation (None, 0, or 1) starts a turn
+    assert_eq!(
+        turn_checkpoint_boundary(&make(HostKind::Antigravity, "PreInvocation", None)),
+        Some(TurnEvent::TurnStart)
+    );
+    assert_eq!(
+        turn_checkpoint_boundary(&make(HostKind::Antigravity, "PreInvocation", Some(1))),
+        Some(TurnEvent::TurnStart)
+    );
+    assert_eq!(
+        turn_checkpoint_boundary(&make(HostKind::Antigravity, "PreInvocation", Some(2))),
+        None
+    );
+
+    // Cursor
+    assert_eq!(
+        turn_checkpoint_boundary(&make(HostKind::Cursor, "beforeSubmitPrompt", None)),
+        Some(TurnEvent::TurnStart)
+    );
+    assert_eq!(
+        turn_checkpoint_boundary(&make(HostKind::Cursor, "stop", None)),
+        Some(TurnEvent::TurnEnd)
+    );
+    assert_eq!(
+        turn_checkpoint_boundary(&make(HostKind::Cursor, "afterAgentResponse", None)),
+        Some(TurnEvent::TurnEnd)
+    );
+
+    // Mavi / Manvi (default host kind with Mavi/Manvi event names)
+    for event in ["PromptStart", "TurnStart", "prompt_start", "turn_start"] {
+        assert_eq!(
+            turn_checkpoint_boundary(&make(HostKind::Claude, event, None)),
+            Some(TurnEvent::TurnStart),
+            "Mavi {event}"
+        );
+    }
+    for event in [
+        "TurnEnd",
+        "ResponseComplete",
+        "turn_end",
+        "response_complete",
+    ] {
+        assert_eq!(
+            turn_checkpoint_boundary(&make(HostKind::Claude, event, None)),
+            Some(TurnEvent::TurnEnd),
+            "Mavi {event}"
+        );
+    }
+}
+
+#[test]
+fn antigravity_fresh_pre_invocation_captures_turn_start_but_followup_does_not() {
+    let w = wired(true, true);
+    std::fs::write(w.repo.join("ag.txt"), "ag\n").unwrap();
+
+    // Continuation invocation (invocation_num = 2) is not a turn start.
+    let followup = HookInput {
+        host: super::super::HostKind::Antigravity,
+        invocation_num: Some(2),
+        ..w.input("PreInvocation")
+    };
+    let _ = super::super::run_peer_inbox(&followup);
+    assert!(w.checkpoints().is_empty());
+
+    // Fresh invocation (invocation_num = 1) captures turn_start.
+    let fresh = HookInput {
+        host: super::super::HostKind::Antigravity,
+        invocation_num: Some(1),
+        ..w.input("PreInvocation")
+    };
+    let _ = super::super::run_peer_inbox(&fresh);
+    let taken = w.checkpoints();
+    assert_eq!(taken.len(), 1, "{taken:?}");
+    assert_eq!(taken[0].event.as_deref(), Some("turn_start"));
 }

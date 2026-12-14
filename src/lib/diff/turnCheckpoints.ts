@@ -1,7 +1,19 @@
 /**
- * IPC helpers and pure formatters for `refs/gitpulse/turns/` checkpoint browsing.
+ * IPC helpers and pure formatters for `refs/gitpulse/turns/` checkpoint browsing,
+ * manual capture, guarded rewind, fork, and settings.
  */
 import { invoke } from "../ipc/invoke";
+
+/** Mirrors `TurnEvent` in src-tauri/src/engine/turn_checkpoint.rs. */
+export type TurnEvent = "turn_start" | "turn_end";
+
+/** Mirrors `CaptureOutcome` in src-tauri/src/engine/turn_checkpoint.rs. */
+export type CaptureOutcome = "captured" | "unchanged" | "coalesced" | "skipped" | "failed";
+
+/** Mirrors `TurnCheckpointSettings` in src-tauri/src/tool_config.rs. */
+export interface TurnCheckpointSettings {
+  enabled: boolean;
+}
 
 /** Mirrors `Omissions` in src-tauri/src/engine/turn_checkpoint.rs: what a checkpoint left out. */
 export interface Omissions {
@@ -18,6 +30,22 @@ export interface Omissions {
   cap_files: number;
   cap_bytes: number;
   found_bytes: number;
+}
+
+/** Mirrors `CaptureResult` in src-tauri/src/engine/turn_checkpoint.rs. */
+export interface CaptureResult {
+  outcome: CaptureOutcome;
+  event: TurnEvent;
+  reason: string | null;
+  key: string | null;
+  id: string | null;
+  ref_name: string | null;
+  commit: string | null;
+  tree: string | null;
+  head: string | null;
+  omissions: Omissions;
+  pruned: number;
+  prune_error: string | null;
 }
 
 export interface TurnCheckpointSummary {
@@ -67,19 +95,56 @@ export interface TurnCheckpointRestore {
   forced: boolean;
 }
 
+/** Mirrors `TurnCheckpointFork` in src-tauri/src/engine/turn_checkpoint.rs. */
+export interface TurnCheckpointFork {
+  checkpoint_ref: string;
+  commit: string;
+  branch: string;
+  worktree_path: string | null;
+}
+
+export async function getTurnCheckpointSettings(): Promise<TurnCheckpointSettings> {
+  return invoke<TurnCheckpointSettings>("cmd_turn_checkpoint_settings");
+}
+
+export async function saveTurnCheckpointSettings(
+  settings: TurnCheckpointSettings,
+): Promise<TurnCheckpointSettings> {
+  return invoke<TurnCheckpointSettings>("cmd_turn_checkpoint_settings_save", { settings });
+}
+
 export async function listTurnCheckpoints(
   repoPath: string,
   limit = 50,
+  allBranches = false,
 ): Promise<TurnCheckpointList> {
-  return invoke<TurnCheckpointList>("cmd_list_turn_checkpoints", { repoPath, limit });
+  return invoke<TurnCheckpointList>("cmd_list_turn_checkpoints", {
+    repoPath,
+    limit,
+    allBranches,
+  });
 }
 
 export async function diffTurnCheckpoint(
   repoPath: string,
   id: string,
   against: string | null = null,
+  options: { checkpointRef?: string | null; againstRef?: string | null } = {},
 ): Promise<TurnCheckpointDiff> {
-  return invoke<TurnCheckpointDiff>("cmd_diff_turn_checkpoint", { repoPath, id, against });
+  return invoke<TurnCheckpointDiff>("cmd_diff_turn_checkpoint", {
+    repoPath,
+    id,
+    against,
+    checkpointRef: options.checkpointRef ?? null,
+    againstRef: options.againstRef ?? null,
+  });
+}
+
+export async function captureTurnCheckpoint(
+  repoPath: string,
+  label: string | null = null,
+): Promise<CaptureResult> {
+  return invoke<CaptureResult>("cmd_capture_turn_checkpoint", { repoPath, label });
 }
 
 export async function restoreTurnCheckpoint(
@@ -93,6 +158,46 @@ export async function restoreTurnCheckpoint(
     checkpointRef,
     force: options.force ?? false,
   });
+}
+
+export async function forkTurnCheckpoint(
+  repoPath: string,
+  checkpointRef: string,
+  branchName: string,
+  worktreePath: string | null = null,
+): Promise<TurnCheckpointFork> {
+  return invoke<TurnCheckpointFork>("cmd_fork_turn_checkpoint", {
+    repoPath,
+    checkpointRef,
+    branchName,
+    worktreePath,
+  });
+}
+
+/** Extracts `<key>` from `refs/gitpulse/turns/<key>/<stamp>`, or null if malformed. */
+export function checkpointKeyOf(refName: string): string | null {
+  const prefix = "refs/gitpulse/turns/";
+  if (!refName.startsWith(prefix)) return null;
+  const rest = refName.slice(prefix.length);
+  const slash = rest.indexOf("/");
+  if (slash <= 0) return null;
+  return rest.slice(0, slash);
+}
+
+/** Detects a dirty-worktree refusal from `restore_turn_checkpoint`. */
+export function isDirtyTreeRestoreError(message: string): boolean {
+  const lower = message.toLowerCase();
+  return lower.includes("uncommitted changes") || lower.includes("became dirty");
+}
+
+/** Suggests a valid default branch name when forking a checkpoint. */
+export function defaultForkBranchName(entry: TurnCheckpointSummary): string {
+  const suffix = entry.id.replace(/[^a-zA-Z0-9_-]/g, "").slice(-6) || shortStampFallback(entry.commit);
+  return `checkpoint/${suffix}`;
+}
+
+function shortStampFallback(commit: string): string {
+  return commit.slice(0, 7) || "fork";
 }
 
 export function totalOmittedFiles(omissions: Omissions): number {
