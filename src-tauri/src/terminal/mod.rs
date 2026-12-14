@@ -2221,27 +2221,14 @@ fn default_shell() -> String {
 /// A closed set rather than "append `-l` to whatever `$SHELL` names": an
 /// unknown shell handed an unknown flag fails to start at all, and a terminal
 /// that will not open is strictly worse than one with a short `PATH`.
-const LOGIN_FLAG_SHELLS: &[&str] = &[
-    "zsh", "bash", "sh", "dash", "ksh", "mksh", "fish", "tcsh", "csh",
-];
-
-/// The login flag `shell` must be started with, or `None` to start it plain.
-///
-/// A GUI-launched macOS app inherits launchd's environment, not the user's, so
-/// none of the shell's startup files have run and `PATH` is the bare
-/// `/usr/bin:/bin:/usr/sbin:/sbin`. zsh reads `~/.zprofile` — where Homebrew's
-/// `brew shellenv` and the user's `export PATH=…` lines conventionally live —
-/// only for a LOGIN shell, so a plain interactive spawn produced a shell whose
-/// own `~/.zshrc` died on the first line that called an installed tool.
-/// Terminal.app, iTerm2 and VS Code all default to a login shell for exactly
-/// this reason. Interactivity needs no flag: both families read it off the tty,
-/// which a PTY session always has.
 fn login_flag(shell: &str) -> Option<&'static str> {
     if cfg!(windows) {
         return None;
     }
     let name = std::path::Path::new(shell).file_name()?.to_str()?;
-    LOGIN_FLAG_SHELLS.contains(&name).then_some("-l")
+    crate::engine::process::LOGIN_FLAG_SHELLS
+        .contains(&name)
+        .then_some("-l")
 }
 
 /// Terminal-identity variables the child needs that a GUI launch does not set.
@@ -2390,7 +2377,11 @@ fn build_pty_command(
         (Some(bin_dir), None) => std::env::join_paths([bin_dir.as_path()]).ok(),
         (None, other) => other,
     };
-    let resolved = resolve_spawn_program_with(shell, child_path.as_deref(), home.as_deref());
+    let caller_path = env
+        .and_then(|vars| env_lookup(vars, "PATH", cfg!(windows)))
+        .map(std::ffi::OsString::from);
+    let resolve_path = caller_path.as_deref().or(child_path.as_deref());
+    let resolved = resolve_spawn_program_with(shell, resolve_path, home.as_deref());
 
     let mut cmd = CommandBuilder::new(&resolved);
     // Only the user's own shell gets the login flag; an agent CLI handed `-l`
@@ -14374,6 +14365,50 @@ mod tests {
                 "{key} leaked from inherited environment"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn build_pty_command_resolves_agent_from_probed_login_shell_dir_and_caller_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = tempfile::tempdir().unwrap();
+        let probed_dir = home.path().join(".nvm/versions/node/v22.0.0/bin");
+        std::fs::create_dir_all(&probed_dir).unwrap();
+        let claude = probed_dir.join("claude");
+        std::fs::write(&claude, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let pty_env = gui_launch_env(home.path());
+        crate::engine::process::with_login_shell_path_for_test(vec![probed_dir.clone()], || {
+            let built = build_pty_command("claude", false, None, None, home.path(), &pty_env);
+            assert_eq!(built.resolved, claude.to_string_lossy());
+            let path_val = env_of(&built.cmd, "PATH").expect("merged PATH set");
+            let entries: Vec<std::path::PathBuf> = std::env::split_paths(&path_val).collect();
+            assert!(entries.contains(&probed_dir));
+        });
+
+        // Simulate an already-running waylode-ptyd whose own cache is empty,
+        // receiving a caller-injected PATH via Request::Spawn.
+        let mut caller_env = HashMap::new();
+        caller_env.insert(
+            "PATH".to_string(),
+            format!("/usr/bin:/bin:{}", probed_dir.display()),
+        );
+        crate::engine::process::with_login_shell_path_for_test(Vec::new(), || {
+            let built = build_pty_command(
+                "claude",
+                false,
+                None,
+                Some(&caller_env),
+                home.path(),
+                &pty_env,
+            );
+            assert_eq!(built.resolved, claude.to_string_lossy());
+            let path_val = env_of(&built.cmd, "PATH").expect("caller PATH preserved");
+            let entries: Vec<std::path::PathBuf> = std::env::split_paths(&path_val).collect();
+            assert!(entries.contains(&probed_dir));
+        });
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]

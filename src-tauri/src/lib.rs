@@ -399,6 +399,11 @@ pub fn run() {
                     log::warn!(target: "trust", "repository trust migration skipped: {error}", error = error.message());
                 }
             }
+            // Probe the user's login-shell PATH off the setup path so desktop
+            // launches discover version-managed CLIs (nvm, fnm, volta, mise,
+            // asdf, bun, pnpm) without delaying window creation.
+            #[cfg(unix)]
+            engine::process::start_login_shell_path_probe();
             // The cleaner and launch-at-login agents each record one fixed
             // executable path, rewritten only on a Settings save. Compare them
             // with the running app so a moved, translocated or older copy is

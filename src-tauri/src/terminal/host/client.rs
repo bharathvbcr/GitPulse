@@ -569,6 +569,43 @@ impl WeakHostClient {
     }
 }
 
+/// Injects the merged child `PATH` (inherited + probed login-shell + static
+/// fallbacks) into a `Request::Spawn` environment map when the caller did not
+/// supply an explicit `PATH`, so an already-running `waylode-ptyd` daemon
+/// started from an earlier session still resolves version-managed binaries and
+/// their `#!/usr/bin/env` interpreters.
+fn inject_merged_path_if_missing(request: &mut SpawnRequest) {
+    if request
+        .env
+        .as_ref()
+        .is_some_and(|env| env.contains_key("PATH"))
+    {
+        return;
+    }
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    if let Some(child_path) = crate::engine::process::extended_child_path(
+        std::env::var_os("PATH").as_deref(),
+        home.as_deref(),
+    ) {
+        request.env.get_or_insert_with(HashMap::new).insert(
+            "PATH".to_string(),
+            child_path.to_string_lossy().into_owned(),
+        );
+    }
+}
+
+/// Applies the merged child `PATH` to the `waylode-ptyd` launch command so a
+/// freshly started daemon inherits probed login-shell and fallback directories.
+fn apply_host_spawn_path(command: &mut std::process::Command) {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    if let Some(child_path) = crate::engine::process::extended_child_path(
+        std::env::var_os("PATH").as_deref(),
+        home.as_deref(),
+    ) {
+        command.env("PATH", child_path);
+    }
+}
+
 impl HostClient {
     pub(crate) fn downgrade(&self) -> WeakHostClient {
         WeakHostClient(Arc::downgrade(&self.inner))
@@ -850,11 +887,12 @@ impl HostClient {
     pub(crate) fn spawn(
         &self,
         events: Arc<dyn SessionEvents>,
-        request: SpawnRequest,
+        mut request: SpawnRequest,
         output: OutputSink,
         observer: Option<Arc<dyn SessionObserver>>,
     ) -> Result<super::super::Started, String> {
         self.set_events(events);
+        inject_merged_path_if_missing(&mut request);
         let conn = self.conn()?;
         let session = request.session_id.clone();
         // The run's claim names the session before the process exists, as it
@@ -2364,6 +2402,7 @@ impl Inner {
         };
         let mut command = std::process::Command::new(&binary);
         command.arg("--dir").arg(&self.config.dir);
+        apply_host_spawn_path(&mut command);
         if let Some(dir) = &self.config.log_dir {
             command.env(crate::logging::LOG_DIR_ENV, dir);
         }

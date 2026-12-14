@@ -1326,8 +1326,16 @@ pub(super) fn program(provider: &str) -> Result<String, WorkbenchError> {
         return Err(error("invalid_input", "Unsupported terminal provider."));
     }
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
-    let path = extended_child_path(std::env::var_os("PATH").as_deref(), home.as_deref());
-    let resolved = resolve_spawn_program_with(provider, path.as_deref(), home.as_deref());
+    let lookup = || {
+        let path = extended_child_path(std::env::var_os("PATH").as_deref(), home.as_deref());
+        resolve_spawn_program_with(provider, path.as_deref(), home.as_deref())
+    };
+    let mut resolved = lookup();
+    if !Path::new(&resolved).is_absolute() || !Path::new(&resolved).is_file() {
+        if crate::engine::process::refresh_login_shell_path_if_stale() {
+            resolved = lookup();
+        }
+    }
     if !Path::new(&resolved).is_absolute() || !Path::new(&resolved).is_file() {
         return Err(error(
             "not_installed",
@@ -4491,5 +4499,31 @@ mod hook_launch_tests {
             .unwrap();
             assert!(grok_spec.unwrap().owner.is_waylode_os_sandbox());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn program_resolves_provider_from_probed_login_shell_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let serial = crate::test_support::env::env_serial();
+        let dir = tempfile::tempdir().unwrap();
+        let empty_path = dir.path().join("empty-path");
+        let probed_dir = dir.path().join("nvm-v22-bin");
+        std::fs::create_dir_all(&empty_path).unwrap();
+        std::fs::create_dir_all(&probed_dir).unwrap();
+        let claude = probed_dir.join("claude");
+        std::fs::write(&claude, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("PATH", &empty_path)
+            .set("HOME", dir.path());
+        crate::engine::process::with_login_shell_path_for_test(vec![probed_dir], || {
+            assert_eq!(
+                super::program("claude").unwrap(),
+                claude.to_string_lossy().into_owned()
+            );
+        });
     }
 }

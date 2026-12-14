@@ -326,6 +326,10 @@ const ALLOWED_ENV_NAMES: &[(&str, &str)] = &[
         "HOSTNAME",
         "read-only host name the daemon's status report shows (falling back to /etc/hostname), no state location",
     ),
+    (
+        "SHELL",
+        "read-only login shell path used by the login-shell PATH probe and default terminal shell, no state location",
+    ),
 ];
 
 /// Every `const NAME: &str = "literal"` under `src`, by name. A name may be

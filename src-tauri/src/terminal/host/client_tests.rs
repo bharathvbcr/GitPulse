@@ -1011,3 +1011,72 @@ fn a_hello_answered_as_retiring_waits_for_the_host_to_go_and_starts_another() {
         client.trouble()
     );
 }
+
+#[test]
+fn waylode_ptyd_receives_merged_path_on_startup_and_spawn_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let probed_dir = dir.path().join("probed-nvm-bin");
+    std::fs::create_dir_all(&probed_dir).unwrap();
+
+    crate::engine::process::with_login_shell_path_for_test(vec![probed_dir.clone()], || {
+        // 1. Fresh daemon startup: start_host applies merged PATH to waylode-ptyd.
+        let mut cmd = std::process::Command::new("/nonexistent/waylode-ptyd");
+        apply_host_spawn_path(&mut cmd);
+        let host_path = cmd
+            .get_envs()
+            .find(|(key, _)| *key == std::ffi::OsStr::new("PATH"))
+            .and_then(|(_, val)| val)
+            .expect("waylode-ptyd startup command sets merged PATH");
+        let host_entries: Vec<PathBuf> = std::env::split_paths(host_path).collect();
+        assert!(
+            host_entries.contains(&probed_dir),
+            "waylode-ptyd startup PATH must contain probed login-shell dir"
+        );
+
+        // 2. Request::Spawn to an already-running daemon injects merged PATH
+        // when the caller omits PATH, and preserves an explicit caller PATH.
+        let mut req_without_path = SpawnRequest {
+            session_id: "term-1-1".into(),
+            place: crate::terminal::Place::Task {
+                cwd: dir.path().to_string_lossy().into_owned(),
+            },
+            rows: 24,
+            cols: 80,
+            program: Some("claude".into()),
+            args: None,
+            env: None,
+            run_id: None,
+            parent_session_id: None,
+            child_launcher: None,
+            child_title: None,
+            token_hash_hex: None,
+            isolation: None,
+        };
+        inject_merged_path_if_missing(&mut req_without_path);
+        let injected = req_without_path
+            .env
+            .as_ref()
+            .and_then(|env| env.get("PATH"))
+            .expect("Request::Spawn receives merged PATH when caller omits it");
+        let injected_entries: Vec<PathBuf> = std::env::split_paths(injected).collect();
+        assert!(
+            injected_entries.contains(&probed_dir),
+            "Request::Spawn PATH must contain probed login-shell dir"
+        );
+
+        let mut explicit_env = HashMap::new();
+        explicit_env.insert("PATH".into(), "/custom/only".into());
+        let mut req_with_path = req_without_path;
+        req_with_path.env = Some(explicit_env);
+        inject_merged_path_if_missing(&mut req_with_path);
+        assert_eq!(
+            req_with_path
+                .env
+                .as_ref()
+                .and_then(|env| env.get("PATH"))
+                .map(String::as_str),
+            Some("/custom/only"),
+            "explicit caller PATH must win"
+        );
+    });
+}

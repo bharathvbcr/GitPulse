@@ -290,15 +290,24 @@ fn claude_args(request: &StartRequest) -> Result<Vec<String>, String> {
 /// `program` resolved on the PATH a GUI launch can see, as an absolute path.
 fn resolve(program: &str) -> Result<(String, Option<std::ffi::OsString>), String> {
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
-    let path = crate::engine::process::extended_child_path(
-        std::env::var_os("PATH").as_deref(),
-        home.as_deref(),
-    );
-    let resolved = crate::engine::process::resolve_spawn_program_with(
-        program,
-        path.as_deref().or(std::env::var_os("PATH").as_deref()),
-        home.as_deref(),
-    );
+    let lookup = || {
+        let path = crate::engine::process::extended_child_path(
+            std::env::var_os("PATH").as_deref(),
+            home.as_deref(),
+        );
+        let resolved = crate::engine::process::resolve_spawn_program_with(
+            program,
+            path.as_deref().or(std::env::var_os("PATH").as_deref()),
+            home.as_deref(),
+        );
+        (resolved, path)
+    };
+    let (mut resolved, mut path) = lookup();
+    if !Path::new(&resolved).is_absolute() || !Path::new(&resolved).is_file() {
+        if crate::engine::process::refresh_login_shell_path_if_stale() {
+            (resolved, path) = lookup();
+        }
+    }
     if !Path::new(&resolved).is_absolute() || !Path::new(&resolved).is_file() {
         return Err(match program {
             "claude" => "Claude Code is not installed, or not on the PATH Waylode sees.".into(),
@@ -1233,5 +1242,32 @@ mod tests {
         assert_eq!(infos[0].size_bytes, Some(5));
         assert_eq!(infos[1].kind, "directory");
         assert_eq!(infos[1].name, "nested");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_finds_agent_from_probed_login_shell_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let serial = crate::test_support::env::env_serial();
+        let dir = tempfile::tempdir().unwrap();
+        let empty_path = dir.path().join("empty-path");
+        let probed_dir = dir.path().join("nvm-v22-bin");
+        std::fs::create_dir_all(&empty_path).unwrap();
+        std::fs::create_dir_all(&probed_dir).unwrap();
+        let claude = probed_dir.join("claude");
+        std::fs::write(&claude, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("PATH", &empty_path)
+            .set("HOME", dir.path());
+        crate::engine::process::with_login_shell_path_for_test(vec![probed_dir.clone()], || {
+            let (resolved, child_path) = super::resolve("claude").unwrap();
+            assert_eq!(resolved, claude.to_string_lossy());
+            let entries: Vec<PathBuf> =
+                std::env::split_paths(&child_path.expect("merged child PATH")).collect();
+            assert!(entries.contains(&probed_dir));
+        });
     }
 }
