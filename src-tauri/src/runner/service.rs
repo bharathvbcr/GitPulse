@@ -3992,7 +3992,7 @@ impl RunnerService {
         session_id: &str,
         expected_tip: &str,
         mode: MergeMode,
-        gate: &mut dyn FnMut(&str, &[&str]) -> Result<(), CommandError>,
+        mut gate: impl FnMut(&str, &[&str]) -> Result<(), CommandError>,
     ) -> Result<String, RunnerError> {
         self.gate_features(false)?;
         if !is_hex_oid(expected_tip) {

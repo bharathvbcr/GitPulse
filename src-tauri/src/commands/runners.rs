@@ -317,7 +317,7 @@ pub async fn cmd_runner_land_quarantine(
                 &session_id,
                 &expected_tip,
                 mode.unwrap_or_default(),
-                &mut |repo_path, args| {
+                |repo_path, args| {
                     let argv: Vec<&str> =
                         std::iter::once("git").chain(args.iter().copied()).collect();
                     fold.record(guard(repo_path, &argv)?);
