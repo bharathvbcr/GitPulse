@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isEditingElsewhere, isTerminalKeyTarget, shellOwnsKey } from "./terminalFocus";
+import { isEditingElsewhere, isTerminalKeyTarget, shellOwnsKey, shouldPreservePaneFocus } from "./terminalFocus";
 
 /** Just enough of an Element: `closest` answers for the selectors given. */
 function element(matches: string[]): { closest(selector: string): object | null } {
@@ -46,5 +46,27 @@ describe("a session that starts while the user types elsewhere", () => {
     expect(isEditingElsewhere({ tagName: "BUTTON" }, host)).toBe(false);
     expect(isEditingElsewhere(null, host)).toBe(false);
     expect(isEditingElsewhere({ tagName: "INPUT" }, null)).toBe(true);
+  });
+});
+
+describe("activating an inactive split pane", () => {
+  const matching = (predicate: (selector: string) => boolean) => ({
+    closest: (selector: string) => (predicate(selector) ? {} : null),
+  });
+
+  it("preserves focus for interactive or editable descendants outside .xterm", () => {
+    expect(shouldPreservePaneFocus(matching((s) => s.includes("textarea")))).toBe(true);
+    expect(shouldPreservePaneFocus(matching((s) => s.includes('[data-testid="agent-composer"]')))).toBe(true);
+    expect(shouldPreservePaneFocus(matching((s) => s.includes("[data-inline-rename]")))).toBe(true);
+    expect(shouldPreservePaneFocus(matching((s) => s.includes("button")))).toBe(true);
+    expect(shouldPreservePaneFocus({ closest: () => null, isContentEditable: true })).toBe(true);
+  });
+
+  it("hands focus to the terminal for clicks inside .xterm or non-interactive pane chrome", () => {
+    expect(shouldPreservePaneFocus(matching((s) => s === ".xterm" || s.includes("textarea")))).toBe(false);
+    expect(shouldPreservePaneFocus(matching(() => false))).toBe(false);
+    for (const odd of [null, undefined, 42, "x", {}]) {
+      expect(shouldPreservePaneFocus(odd)).toBe(false);
+    }
   });
 });

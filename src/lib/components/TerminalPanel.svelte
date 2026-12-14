@@ -93,6 +93,7 @@
   import { tokenizeCommand } from "../terminal/tokenize";
   import type { TerminalRunResult } from "../terminal/runResult";
   import { isImeComposition } from "../keyboard/imeGuard";
+  import { shouldPreservePaneFocus } from "../keyboard/terminalFocus";
   import { copyText } from "../desktop/clipboard";
   import { openPopoutWindow } from "../windowing/popout";
   import { describeError } from "../ui/copy/describeFailure";
@@ -2020,6 +2021,7 @@
       : "New browser session — a local dev server's page";
   }
   let focusTabStrip = false;
+  let preserveFocusOnReveal = false;
   const tabExtras = $derived.by(() => {
     const extras: Record<string, { status?: string; unread?: boolean; agentDetail?: string; groupLabel?: string }> = {};
     for (const tab of tabState.tabs) {
@@ -3181,8 +3183,9 @@
     tabState = activateTab(tabState, id);
   }
 
-  function selectTab(id: string, keepStripFocus = false) {
+  function selectTab(id: string, keepStripFocus = false, preserveFocus = false) {
     focusTabStrip = keepStripFocus;
+    preserveFocusOnReveal = preserveFocus;
     if (zoomedPaneId && zoomedPaneId !== id) zoomedPaneId = null;
     tabState = activateTab(tabState, id);
     const updatedGroups = recordGroupActivePane(splitGroups, id);
@@ -3981,7 +3984,7 @@
     terminalExplorerSidebar.toggle();
     if (activeId) {
       // The pane stayed on screen and only its box changed: a layout change, as the pane beside it reports.
-      void tick().then(() => revealTab(activeId, "observer"));
+      void tick().then(() => revealTab(activeId, "observer", { focus: false }));
     }
   }
 
@@ -4117,7 +4120,7 @@
       window.removeEventListener("pointercancel", finish);
       explorerResizing = false;
       terminalExplorerSidebar.setWidth(explorerSidebarWidth);
-      if (activeId) void tick().then(() => revealTab(activeId, "drag-settle"));
+      if (activeId) void tick().then(() => revealTab(activeId, "drag-settle", { focus: false }));
     };
 
     window.addEventListener("pointermove", onMove);
@@ -4225,10 +4228,10 @@
   }
 
   /** Brings a tab's session forward: the terminal's grid, the browser's page, or the file viewer. */
-  function revealTab(id: string, cause: ResizeCause = "reveal") {
+  function revealTab(id: string, cause: ResizeCause = "reveal", options?: { focus?: boolean }) {
     const session = sessions[id];
-    if (session) session.reveal(cause);
-    else (browsers[id] ?? filePanes[id])?.reveal();
+    if (session) session.reveal(cause, options);
+    else if (options?.focus !== false) (browsers[id] ?? filePanes[id])?.reveal();
   }
 
   /**
@@ -4328,7 +4331,12 @@
       closeChrome();
       event.preventDefault(); event.stopPropagation();
       if (sessionsWereOpen) restoreFocusTo(sessionListTrigger);
-      else if (activeId) revealTab(activeId);
+      else if (activeId) {
+        if (document.activeElement instanceof HTMLElement && document.activeElement !== document.body) {
+          document.activeElement.blur();
+        }
+        revealTab(activeId);
+      }
       return;
     }
     if (handleSectionChord(event)) return;
@@ -4379,6 +4387,8 @@
   const revealedId = $derived(visible && mode === "shell" ? activeId : null);
   $effect(() => {
     const id = revealedId;
+    const keepFocus = preserveFocusOnReveal;
+    preserveFocusOnReveal = false;
     if (!id) return;
     untrack(() => {
       if (unread.has(id)) unread = new Set([...unread].filter((key) => key !== id));
@@ -4391,7 +4401,7 @@
         return;
       }
       // Looked up once the tab has mounted, outside the effect's tracking.
-      revealTab(id);
+      revealTab(id, "reveal", { focus: !keepFocus });
       if (focusTabStrip) tabScroller?.querySelector<HTMLButtonElement>(`[id="terminal-tab-${id}"]`)?.focus();
       // Opening the Explorer with the reveal: the rail, not the pane, ends with focus.
       settleExplorerFocus();
@@ -7856,8 +7866,12 @@
             class:hidden={!isVisiblePane && !warming.has(tab.id)}
             class:invisible={!isVisiblePane && warming.has(tab.id)}
             inert={!isVisiblePane && warming.has(tab.id)}
-            onfocusin={() => { if (activeId !== tab.id) selectTab(tab.id); }}
-            onpointerdown={() => { if (splitRoot && activeId !== tab.id) selectTab(tab.id); }}
+            onfocusin={(event) => {
+              if (activeId !== tab.id) selectTab(tab.id, false, shouldPreservePaneFocus(event.target));
+            }}
+            onpointerdown={(event) => {
+              if (splitRoot && activeId !== tab.id) selectTab(tab.id, false, shouldPreservePaneFocus(event.target));
+            }}
             ondragover={(event) => {
               if (draggedTabId) {
                 if (draggedTabId === tab.id) return;

@@ -3211,6 +3211,146 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
       }
 
       /**
+       * Mounted interaction checks for single-owner reveal and guarded focus:
+       * 1) Switching tabs invokes TerminalSession.reveal() once, not twice.
+       * 2) Clicking/focusing AgentComposer in an inactive split pane activates
+       *    that pane with one reveal and keeps focus in the composer textarea.
+       * 3) Async updates and layout-only refits while an external <input> holds
+       *    focus do not steal focus to xterm.
+       * 4) Pressing Escape from panel chrome or AgentComposer still returns
+       *    focus to the terminal target.
+       */
+      async function runSplitFocus() {
+        const { results, check, stopped } = createChecks();
+        let externalInput = null;
+        try {
+          const claudeTab = () => visible("[data-terminal-tab]").find((tab) => tab.querySelector('[data-launcher-icon="claude"]'));
+          const shellTab = () => visible("[data-terminal-tab]").find((tab) => !tab.querySelector('[data-launcher-icon="claude"]'));
+          if (!claudeTab()) {
+            bypassDefaults = true;
+            button("New session type").click(); await wait();
+            visible('[aria-label="Session types"] [role="option"]').find((el) => el.textContent.trim() === "Claude")?.click(); await wait();
+            button("New Claude session").click();
+            const ack = await waitFor(() => visible('[data-testid="bypass-acknowledge"]')[0], 3000);
+            ack?.click();
+            await waitFor(() => claudeTab(), 3000);
+            bypassDefaults = false;
+          }
+          interfaceStore.setTerminalAgentComposer(true);
+          await wait(200);
+
+          const cTab = claudeTab();
+          const sTab = shellTab();
+          const claudeTabId = cTab?.getAttribute("data-terminal-tab");
+          const shellTabId = sTab?.getAttribute("data-terminal-tab");
+          if (!claudeTabId || !shellTabId) throw new Error(`Missing tabs for split-focus checks: shell=${shellTabId}, claude=${claudeTabId}`);
+
+          // 1) Single-reveal count on tab switch.
+          (sTab.querySelector('[role="tab"]') ?? sTab).click();
+          await wait(250);
+          const claudeHost = () => document.querySelector(`[data-pane-id="${claudeTabId}"] [data-terminal-session]`);
+          const revealsBeforeTabSwitch = Number(claudeHost()?.dataset.revealCount ?? "0");
+          (cTab.querySelector('[role="tab"]') ?? cTab).click();
+          await wait(250);
+          const revealsAfterTabSwitch = Number(claudeHost()?.dataset.revealCount ?? "0");
+          check("switching active tabs invokes TerminalSession.reveal() once instead of twice", () =>
+            revealsAfterTabSwitch === revealsBeforeTabSwitch + 1,
+            () => `before=${revealsBeforeTabSwitch}, after=${revealsAfterTabSwitch}`);
+
+          // 2) Split-pane AgentComposer click & focus preservation.
+          const openSplitBtn = await waitFor(() =>
+            document.querySelector(`[data-terminal-tab="${shellTabId}"] [data-testid="terminal-tab-open-in-split"]`),
+          );
+          if (!openSplitBtn) throw new Error("Missing open-in-split button for split-focus check");
+          openSplitBtn.click();
+          await waitFor(() => visible('[data-pane-id]').length >= 2, 3000);
+          await wait(200);
+
+          const shellPane = document.querySelector(`[data-pane-id="${shellTabId}"]`);
+          const claudePane = document.querySelector(`[data-pane-id="${claudeTabId}"]`);
+          const shellHost = shellPane?.querySelector("[data-terminal-session]");
+          if (!shellPane || !claudePane || !shellHost) throw new Error("Missing split panes");
+
+          // Make the shell pane active so the Claude pane is inactive.
+          shellHost.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true }));
+          await wait(250);
+          check("shell split pane is active before clicking inactive AgentComposer", () =>
+            shellPane.getAttribute("data-split-active") === "true" && claudePane.getAttribute("data-split-active") === "false");
+
+          const composerField = await waitFor(() => claudePane.querySelector('[data-testid="agent-composer-input"]'), 2000);
+          if (!composerField) throw new Error("Missing AgentComposer textarea in inactive split pane");
+          const revealsBeforeSplitClick = Number(claudeHost()?.dataset.revealCount ?? "0");
+          composerField.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true }));
+          composerField.focus();
+          composerField.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+          await wait(250);
+          const revealsAfterSplitClick = Number(claudeHost()?.dataset.revealCount ?? "0");
+          check("clicking AgentComposer in an inactive split pane activates that pane and keeps focus in the composer textarea", () =>
+            claudePane.getAttribute("data-split-active") === "true" && document.activeElement === composerField,
+            () => `active=${claudePane.getAttribute("data-split-active")}, focused=${document.activeElement?.getAttribute("data-testid") ?? document.activeElement?.className}`);
+          check("activating an inactive split pane via AgentComposer invokes reveal() once", () =>
+            revealsAfterSplitClick === revealsBeforeSplitClick + 1,
+            () => `before=${revealsBeforeSplitClick}, after=${revealsAfterSplitClick}`);
+
+          // 3) External input keeps focus across async updates and layout-only refits.
+          externalInput = document.createElement("input");
+          externalInput.type = "text";
+          externalInput.setAttribute("data-testid", "external-focus-probe");
+          externalInput.style.cssText = "position:fixed;top:4px;left:4px;z-index:200";
+          document.body.append(externalInput);
+          externalInput.focus();
+          await wait(50);
+          // Trigger a layout-only refit via the Explorer sidebar toggle while editing externally.
+          const explorerBtn = visible('[aria-label*="Explorer"]')[0] ?? visible('[title*="Explorer"]')[0];
+          if (explorerBtn) {
+            explorerBtn.click();
+            await wait(200);
+            explorerBtn.click();
+            await wait(200);
+          }
+          // Trigger a new background session spawn / async output while editing externally.
+          for (const id of sessions.keys()) {
+            await output(id, "async line during external edit\r\n");
+          }
+          await wait(200);
+          check("async terminal output and layout-only refits do not pull focus from an external input", () =>
+            document.activeElement === externalInput,
+            () => `activeElement=${document.activeElement?.tagName}:${document.activeElement?.className}`);
+          externalInput.remove();
+          externalInput = null;
+
+          // 4) Explicit Escape from panel chrome (tab options input) and AgentComposer restores terminal focus.
+          await dockMenu("dock-menu-tab-options");
+          await wait(100);
+          const tabNameInput = label("Terminal tab name");
+          tabNameInput?.focus();
+          tabNameInput?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+          await wait(200);
+          check("Escape from panel chrome returns focus to the active terminal", () =>
+            Boolean(claudeHost()?.contains(document.activeElement)),
+            () => `activeElement=${document.activeElement?.tagName}:${document.activeElement?.className}`);
+
+          composerField.focus();
+          await wait(50);
+          composerField.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+          await wait(150);
+          check("Escape from AgentComposer returns focus to the terminal", () =>
+            Boolean(claudeHost()?.contains(document.activeElement)),
+            () => `activeElement=${document.activeElement?.tagName}:${document.activeElement?.className}`);
+
+          check("no runtime errors", () => report.errors.length === 0, () => report.errors.join(" | "));
+        } catch (error) {
+          stopped(error);
+        } finally {
+          externalInput?.remove();
+          interfaceStore.setTerminalAgentComposer(false);
+        }
+        report.splitFocus = results;
+        showReport();
+        return results;
+      }
+
+      /**
        * Wait until a DOM/store predicate turns truthy so Chromium and WebKit
        * timing differences on layout, DragEvent, and OSC frames stay deterministic.
        */
@@ -5227,6 +5367,10 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           const composerOnly = await runComposer();
           document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results: composerOnly, errors: report.errors, diagnostics: "only=composer" }));
           if (params.has("report")) await fetch(params.get("report"), { method: "POST", body: document.documentElement.outerHTML });
+        } else if (params.get("only") === "split-focus") {
+          const splitFocusOnly = await runSplitFocus();
+          document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results: splitFocusOnly, errors: report.errors, diagnostics: "only=split-focus" }));
+          if (params.has("report")) await fetch(params.get("report"), { method: "POST", body: document.documentElement.outerHTML });
         } else if (params.get("only") === "warm") {
           const warmOnly = await runWarm();
           document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results: warmOnly, errors: report.errors, diagnostics: "only=warm" }));
@@ -5245,8 +5389,9 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
         const adopt = warm.length && warm.every((row) => row.pass) ? await timed("adopt", runAdopt) : [];
         const drain = adopt.length && adopt.every((row) => row.pass) ? await timed("drain", runMountDrain) : [];
         const composer = drain.length && drain.every((row) => row.pass) ? await timed("composer", runComposer) : [];
-        const zoom = composer.length && composer.every((row) => row.pass) ? await timed("winzoom", runWinZoomHosted) : { results: [], errors: [], diagnostics: "" };
-        const results = [...checks, ...stress, ...fit, ...sync.results, ...bypass, ...splitUx, ...warm, ...adopt, ...drain, ...composer, ...zoom.results];
+        const splitFocus = composer.length && composer.every((row) => row.pass) ? await timed("splitFocus", runSplitFocus) : [];
+        const zoom = splitFocus.length && splitFocus.every((row) => row.pass) ? await timed("winzoom", runWinZoomHosted) : { results: [], errors: [], diagnostics: "" };
+        const results = [...checks, ...stress, ...fit, ...sync.results, ...bypass, ...splitUx, ...warm, ...adopt, ...drain, ...composer, ...splitFocus, ...zoom.results];
         const diagnostics = `fitDrag ${JSON.stringify(report.fitDrag ?? null)}; sync ${JSON.stringify(sync.numbers)}; skipped in this engine ${JSON.stringify(report.skipped)}; dock churn ${JSON.stringify(report.churn ?? null)}; calm wait ms ${report.calmWaitMs ?? null} (clock moved ${report.calmJumpMs ?? 0} ms); widen ${JSON.stringify(report.widen ?? null)}; section ms ${JSON.stringify(stageMs)}`;
         document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results, errors: [...report.errors, ...zoom.errors], diagnostics: `${diagnostics}${zoom.diagnostics ? `; winzoom ${zoom.diagnostics}` : ""}` }));
         await flushProgress();

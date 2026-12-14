@@ -2744,8 +2744,11 @@
   /** Called by the panel when this tab becomes visible again. */
   /** `reveal` is deciding the renderer and fits right after; a swap inside it must not fit first. */
   let revealingGpu = false;
+  let revealCount = 0;
 
-  export function reveal(cause: ResizeCause = "reveal") {
+  export function reveal(cause: ResizeCause = "reveal", options?: { focus?: boolean }) {
+    revealCount += 1;
+    if (container) container.dataset.revealCount = String(revealCount);
     // Decide the renderer first, then measure: a pane shown after its GPU hold
     // ran out would otherwise be fitted at DOM metrics and again, a frame later,
     // at WebGL's, which is two PTY resizes and two repaints of a full-screen
@@ -2765,6 +2768,8 @@
     // once: the box has its real size by then, and the observer's own fit for
     // the same change finds the grid already right.
     fits.settle(undefined, cause);
+    const shouldFocus = options?.focus ?? true;
+    if (!shouldFocus || isEditingElsewhere(document.activeElement, container)) return;
     // The grid has no PTY behind it while the bypass prompt waits, so every
     // way back to this tab (Escape out of a menu, "View agent session", a
     // notification) lands on the prompt's safer answer instead.
@@ -3643,16 +3648,13 @@
   });
 
   /**
-   * A hidden container has no size, so xterm cannot lay out while inactive.
-   * Becoming active is therefore the moment to refit — the ResizeObserver
-   * fires too, but only once the browser has recomputed layout, and the
-   * terminal must not paint a stale grid in between.
+   * Clear any leftover hover label when this tab becomes inactive; `TerminalPanel`
+   * owns the single `reveal()` call when a tab becomes active.
    */
   $effect(() => {
-    if (active) reveal();
     // A hover label left over from before the switch names a link the pointer
     // is no longer on, in a tab that may not even be visible.
-    else {
+    if (!active) {
       hoveredLink = null;
       hoveredLinkRaw = null;
       hoveredLinkRange = null;
@@ -4057,7 +4059,11 @@
       disabled={exited}
       hold={composerHoldReason}
       submit={submitPrompt}
-      onLeave={() => term?.focus()}
+      onLeave={() => {
+        if (awaitingAcknowledgement) declineButton?.focus({ preventScroll: true });
+        else if (findOpen) findInput?.focus();
+        else term?.focus();
+      }}
     />
   {/if}
   {#if error || exited || spawning || shellPath || hoveredLink || renderer === "reset" || renderer === "lost"}

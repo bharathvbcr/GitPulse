@@ -521,12 +521,15 @@ describe("TerminalSession bypass prompt and status announcements", () => {
     }
   });
 
-  it("sends every way back to a waiting tab to the safer answer, not the grid", () => {
+  it("sends every way back to a waiting tab to the safer answer, not the grid, and guards focus when editing elsewhere", () => {
     // `reveal()` is the tab's one focus seam: the panel calls it after Escape
     // closes a menu, and the Sessions list and notifications call it through
     // the registry, while `active` and the prompt do not change.
     const start = source.indexOf("export function reveal(");
     const body = source.slice(start, source.indexOf("\n  }", start));
+    expect(body).toContain('export function reveal(cause: ResizeCause = "reveal", options?: { focus?: boolean })');
+    expect(body).toContain("const shouldFocus = options?.focus ?? true;");
+    expect(body).toContain("if (!shouldFocus || isEditingElsewhere(document.activeElement, container)) return;");
     const ask = body.indexOf("if (awaitingAcknowledgement) declineButton?.focus({ preventScroll: true });");
     expect(ask).toBeGreaterThan(-1);
     expect(ask).toBeLessThan(body.indexOf("findInput?.focus()"));
@@ -534,11 +537,11 @@ describe("TerminalSession bypass prompt and status announcements", () => {
     expect(body).toContain("else if (findOpen)");
   });
 
-  it("keeps each effect's comment on the effect it describes", () => {
-    // The refit comment sits directly on the effect that reveals the tab.
+  it("clears hover links when inactive without duplicating TerminalPanel's reveal()", () => {
     expect(source).toMatch(
-      /terminal must not paint a stale grid in between\.\n   \*\/\n  \$effect\(\(\) => \{\n    if \(active\) reveal\(\);/,
+      /owns the single `reveal\(\)` call when a tab becomes active\.\n   \*\/\n  \$effect\(\(\) => \{\n    \/\/ A hover label left over from before the switch names a link the pointer\n    \/\/ is no longer on, in a tab that may not even be visible\.\n    if \(!active\) \{/,
     );
+    expect(source).not.toMatch(/if \(active\) reveal\(\);/);
   });
 
   it("mounts one polite live region before any status text can land in it", () => {

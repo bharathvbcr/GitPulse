@@ -145,7 +145,7 @@ describe("TerminalPanel session ownership", () => {
   it("refits the visible session when its host is shown again", () => {
     const body = source.slice(source.indexOf("const revealedId = $derived"));
     expect(body).toContain('const revealedId = $derived(visible && mode === "shell" ? activeId : null);');
-    expect(body).toContain("revealTab(id)");
+    expect(body).toContain('revealTab(id, "reveal", { focus: !keepFocus })');
     expect(body).toContain('if (!visible || mode !== "shell" || activeId !== id) return;');
   });
 
@@ -163,7 +163,14 @@ describe("TerminalPanel session ownership", () => {
     expect(synchronous).toContain("untrack(() => {");
     const tracked = synchronous.replace(/untrack\(\(\) => \{[\s\S]*?\n    \}\);/, "");
     expect(tracked).not.toMatch(/\b(unread|sessions|browsers|visible|mode|activeId)\b/);
-    expect(effect.slice(effect.indexOf("void tick()"))).toContain("revealTab(id)");
+    expect(effect.slice(effect.indexOf("void tick()"))).toContain('revealTab(id, "reveal", { focus: !keepFocus })');
+  });
+
+  it("preserves focus on split-pane interactive descendants and layout-only refits", () => {
+    expect(source).toContain("if (activeId !== tab.id) selectTab(tab.id, false, shouldPreservePaneFocus(event.target));");
+    expect(source).toContain("if (splitRoot && activeId !== tab.id) selectTab(tab.id, false, shouldPreservePaneFocus(event.target));");
+    expect(source).toContain('revealTab(activeId, "observer", { focus: false })');
+    expect(source).toContain('revealTab(activeId, "drag-settle", { focus: false })');
   });
 
   it("holds no PTY lifecycle of its own", () => {

@@ -47,3 +47,29 @@ export function isEditingElsewhere(active: unknown, host: unknown): boolean {
   const contains = host && typeof host === "object" ? (host as { contains?: unknown }).contains : undefined;
   return !(typeof contains === "function" && (contains as (node: unknown) => boolean).call(host, active));
 }
+
+const INTERACTIVE_OUTSIDE_TERMINAL_SELECTOR = [
+  "input",
+  "textarea",
+  "select",
+  "button",
+  "a[href]",
+  '[contenteditable=""]',
+  '[contenteditable="true"]',
+  '[data-testid="agent-composer"]',
+  "[data-inline-rename]",
+].join(", ");
+
+/**
+ * The pointer or focus event landed on an interactive or editable descendant
+ * inside a pane wrapper, outside xterm's own surface (such as `AgentComposer`
+ * or an inline rename field). Activating the pane must keep focus there rather
+ * than pulling it into the terminal grid.
+ */
+export function shouldPreservePaneFocus(target: unknown): boolean {
+  const closest = closestOf(target);
+  if (!closest) return false;
+  if (closest(".xterm") !== null) return false;
+  if ((target as { isContentEditable?: unknown }).isContentEditable === true) return true;
+  return closest(INTERACTIVE_OUTSIDE_TERMINAL_SELECTOR) !== null;
+}
