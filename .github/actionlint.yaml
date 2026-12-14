@@ -1,0 +1,6 @@
+# actionlint configuration for GitPulse / Waylode workflows.
+# Custom labels registered on the dedicated Apple Silicon macOS perf runner
+# (see docs/MACOS_PERF_RUNNER.md and scripts/perf-lab/provision-macos-runner.sh).
+self-hosted-runner:
+  labels:
+    - perf-lab
