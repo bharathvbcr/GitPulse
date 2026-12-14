@@ -54,6 +54,12 @@
   } from "../../mavi/attachments";
   import type { MaviAttachmentDraft } from "../../mavi/types";
   import { openApprovals } from "../../mavi/reduce";
+  import {
+    TRIAGE_REQUEST_SELECTOR,
+    findTriageTarget,
+    resolveFocusedApprovalAction,
+    type MaviApprovalAction,
+  } from "../../mavi/triageRouting";
   import { collectChanges, hasAnyChange } from "../../mavi/changes";
   import { STATUS_LABEL, statusTone, targetLabel } from "../../mavi/threads";
   import { maviPrefs } from "../../mavi/prefs.svelte";
@@ -120,6 +126,7 @@
 
   let paneEl: HTMLElement | undefined = $state();
   let newThreadRef: ReturnType<typeof MaviNewThread> | undefined = $state();
+  let timelineRef: ReturnType<typeof MaviTimeline> | undefined = $state();
   let composerRef: ReturnType<typeof MaviComposer> | undefined = $state();
   let osDropActive = $state(false);
   let inAppDropActive = $state(false);
@@ -483,13 +490,13 @@
       if (cancelled || !paneEl) return;
       observer = new IntersectionObserver((entries) => {
         for (const entry of entries) {
-          const id = (entry.target as HTMLElement).dataset.request ?? "";
+          const id = (entry.target as HTMLElement).dataset.triageRequest ?? "";
           if (entry.isIntersecting) seen.add(id);
           else seen.delete(id);
         }
         onScreen = new Set(seen);
       });
-      for (const el of paneEl.querySelectorAll<HTMLElement>(".mavi-approval[data-request]")) observer.observe(el);
+      for (const el of paneEl.querySelectorAll<HTMLElement>(TRIAGE_REQUEST_SELECTOR)) observer.observe(el);
     });
     return () => {
       cancelled = true;
@@ -526,14 +533,20 @@
     onShowTurn(turn);
   }
 
-  /** Brings the first request off screen into view. Focus lands on the card, which answers nothing by itself. */
-  function reviewApproval() {
-    if (!paneEl) return;
-    const target =
-      [...paneEl.querySelectorAll<HTMLElement>(".mavi-approval[data-request]")].find((el) => !onScreen.has(el.dataset.request ?? "")) ??
-      paneEl.querySelector<HTMLElement>(".mavi-approval");
+  /** Brings the first request off screen (or a specific request) into view. Focus lands on the card, which answers nothing by itself. */
+  export function reviewApproval(requestId?: string) {
+    const target = findTriageTarget(paneEl, onScreen, requestId);
     target?.scrollIntoView({ block: "center", behavior: "smooth" });
     target?.focus({ preventScroll: true });
+  }
+
+  /** Handles `mavi.approve` / `mavi.deny` routed from `MaviView` to the focused pane. */
+  export function handleApprovalAction(action: MaviApprovalAction): boolean {
+    if (showNew || !record || !thread) return false;
+    return resolveFocusedApprovalAction(approvals, onScreen, {
+      scrollTo: (requestId) => reviewApproval(requestId),
+      execute: (requestId) => timelineRef?.handleApprovalAction(requestId, action) ?? false,
+    });
   }
 
   async function resume() {
@@ -742,6 +755,7 @@
     {:else if record && thread}
       {#key record.key}
         <MaviTimeline
+          bind:this={timelineRef}
           {thread}
           {root}
           {working}

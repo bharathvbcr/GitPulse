@@ -16,9 +16,17 @@
    * in Mavi preferences, and from any file chip or turn footer.
    */
   import { onMount } from "svelte";
+  import { ArrowRight, ShieldAlert } from "@lucide/svelte";
   import { toastStore } from "../../stores/toastStore";
   import { MAX_MAVI_PANES, maviStore } from "../../mavi/store.svelte";
   import { hasAnyChange } from "../../mavi/changes";
+  import {
+    collectPendingTriageItems,
+    createMaviKeymapRouter,
+    isMaviViewVisible,
+    selectNextPendingItem,
+    type PendingTriageItem,
+  } from "../../mavi/triageRouting";
   import {
     MAVI_CHANGES_WIDTH_BOUNDS,
     MAVI_CHAT_WIDTH_CSS,
@@ -168,16 +176,26 @@
     maviStore.init().catch((e) => (initError = e instanceof Error ? e.message : String(e)));
     // The threads in the panes count as seen only while this view is on
     // screen: the window visible, and not covered by an expanded terminal
-    // dock (which keeps the view mounted but inert underneath it).
-    const covered = () => !!viewEl?.closest("[inert]");
-    const visible = () => maviStore.setViewing(document.visibilityState === "visible" && !covered());
-    visible();
-    document.addEventListener("visibilitychange", visible);
+    // dock (which keeps the view mounted but inert underneath it) or hidden
+    // behind another global surface (such as Fleet).
+    const syncVisibility = () => {
+      const visibleNow = isMaviViewVisible(viewEl, document.visibilityState);
+      maviStore.setViewing(visibleNow);
+      return visibleNow;
+    };
+    syncVisibility();
+    document.addEventListener("visibilitychange", syncVisibility);
     const pane = viewEl?.closest(".gp-view");
-    const watch = typeof MutationObserver === "undefined" || !pane ? null : new MutationObserver(visible);
-    if (pane) watch?.observe(pane, { attributes: true, attributeFilter: ["inert"] });
+    const watch = typeof MutationObserver === "undefined" || !pane ? null : new MutationObserver(syncVisibility);
+    if (pane) watch?.observe(pane, { attributes: true, attributeFilter: ["inert", "style", "class", "hidden"] });
+    const stopKeymapRouter = createMaviKeymapRouter({
+      target: window,
+      isVisible: syncVisibility,
+      getFocusedPane: () => paneRefs[maviStore.focusedPaneId],
+    });
     return () => {
-      document.removeEventListener("visibilitychange", visible);
+      stopKeymapRouter();
+      document.removeEventListener("visibilitychange", syncVisibility);
       watch?.disconnect();
       maviStore.setViewing(false);
     };
@@ -233,6 +251,21 @@
   let root = $derived(record?.target.kind === "local" ? record.target.root : null);
   let hasChanges = $derived(thread ? hasAnyChange(thread) : false);
   let focusedComposing = $derived(!!composingPanes[maviStore.focusedPaneId]);
+  let pendingTriageItems = $derived(
+    collectPendingTriageItems(maviStore.panes, maviStore.timelines, maviStore.records),
+  );
+  let lastTriageRequestId: string | null = null;
+
+  function jumpToPendingItem(item: PendingTriageItem) {
+    lastTriageRequestId = item.requestId;
+    maviStore.focusPane(item.paneId);
+    paneRefs[item.paneId]?.reviewApproval(item.requestId);
+  }
+
+  function jumpToNextPending() {
+    const next = selectNextPendingItem(pendingTriageItems, maviStore.focusedPaneId, lastTriageRequestId);
+    if (next) jumpToPendingItem(next);
+  }
 
   let laneMax = $derived(MAVI_CHAT_WIDTH_CSS[maviPrefs.chatWidth]);
   let densityCss = $derived(MAVI_DENSITY_CSS[maviPrefs.density]);
@@ -343,6 +376,48 @@
     {#if initError}
       <p class="gp-notice gp-notice-error text-meta" role="alert">Mavi couldn't reach its host: {initError}</p>
     {/if}
+    {#if pendingTriageItems.length > 0}
+      <header
+        class="mavi-triage-bar flex items-center justify-between gap-2 shrink-0"
+        aria-label="Pending requests across panes"
+        data-testid="mavi-triage-bar"
+      >
+        <div class="flex items-center gap-2 min-w-0 flex-1 overflow-x-auto">
+          <span class="flex items-center gap-1.5 text-xs font-medium text-warn shrink-0" data-testid="mavi-triage-count">
+            <ShieldAlert size={14} aria-hidden="true" />
+            <span>{pendingTriageItems.length} pending across panes</span>
+          </span>
+          <span class="mavi-triage-divider shrink-0" aria-hidden="true"></span>
+          <div class="flex items-center gap-1.5 min-w-0">
+            {#each pendingTriageItems as item (item.requestId)}
+              <button
+                type="button"
+                class="gp-btn shrink-0"
+                data-size="sm"
+                data-testid="mavi-triage-item"
+                data-pane-id={item.paneId}
+                data-request-id={item.requestId}
+                onclick={() => jumpToPendingItem(item)}
+              >
+                <span class="mavi-triage-dot rounded-full shrink-0" aria-hidden="true"></span>
+                <span class="truncate max-w-44">{item.threadTitle}</span>
+                <span class="text-textMuted">· {item.kind === "question" ? "Question" : "Approval"}</span>
+              </button>
+            {/each}
+          </div>
+        </div>
+        <button
+          type="button"
+          class="gp-btn shrink-0"
+          data-size="sm"
+          data-testid="mavi-triage-next"
+          onclick={jumpToNextPending}
+        >
+          <span>Next pending</span>
+          <ArrowRight size={12} aria-hidden="true" />
+        </button>
+      </header>
+    {/if}
     <div class="flex-1 flex min-w-0 min-h-0 overflow-x-auto" data-testid="mavi-pane-row">
       {#each maviStore.panes as pane, index (pane.id)}
         <MaviPane
@@ -450,5 +525,21 @@
     max-width: 52cqi;
     min-height: 0;
     border-left: 1px solid var(--gp-edge-soft);
+  }
+  .mavi-triage-bar {
+    min-height: 36px;
+    padding: 5px 12px;
+    background: rgb(var(--c-warn) / 0.1);
+    border-bottom: 1px solid rgb(var(--c-warn) / 0.35);
+  }
+  .mavi-triage-divider {
+    width: 1px;
+    height: 14px;
+    background: rgb(var(--c-warn) / 0.25);
+  }
+  .mavi-triage-dot {
+    width: 6px;
+    height: 6px;
+    background: rgb(var(--c-warn));
   }
 </style>

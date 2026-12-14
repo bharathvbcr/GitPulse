@@ -941,13 +941,18 @@
           }
           return false;
         case "mavi.approve":
-        case "mavi.deny":
-          if (dispatchKeymapSurfaceAction(action)) return true;
+        case "mavi.deny": {
+          const maviVisible =
+            $interfaceStore.globalSurface === "repository" &&
+            $repoStore.activeTab === "mavi" &&
+            !viewCoveredByTerminal;
+          if (maviVisible && dispatchKeymapSurfaceAction(action)) return true;
           if (fromLeader) {
             toastStore.info("No active Mavi permission request.");
             return true;
           }
           return false;
+        }
         case "diff.next_file":
         case "diff.prev_file":
         case "diff.next_hunk":

@@ -11,13 +11,13 @@
    * screen reader starts at the request, but focus alone answers nothing.
    */
   import { onDestroy, tick } from "svelte";
-  import { ShieldQuestion, Check, X, Copy, LoaderCircle } from "@lucide/svelte";
+  import { ShieldQuestion, Check, X, Copy, LoaderCircle, ChevronDown, ChevronRight } from "@lucide/svelte";
   import type { ToolItem } from "../../mavi/types";
   import { hunksFromInput } from "../../mavi/changes";
   import { describeTool, isEditTool } from "../../mavi/rows";
+  import { buildJsonPayloadView, type MaviApprovalAction } from "../../mavi/triageRouting";
   import { createCopyFlash } from "../../desktop/clipboard";
   import { hostPlatform } from "../../stores/platformStore";
-  import { KEYMAP_ACTION_EVENT } from "../../stores/keymapStore";
   import { shortcutTextLabel } from "../../ui/platformCopy";
   import MaviHunks from "./MaviHunks.svelte";
 
@@ -42,16 +42,27 @@
   let note = $state("");
   let error = $state<string | null>(null);
   let copied = $state(false);
+  let jsonCopied = $state(false);
+  let jsonInspectorOpen = $state(false);
   let denyNoteEl: HTMLTextAreaElement | undefined = $state();
   const commandCopy = createCopyFlash((value) => (copied = value), 1600);
+  const jsonCopy = createCopyFlash((value) => (jsonCopied = value), 1600);
 
-  onDestroy(commandCopy.dispose);
+  onDestroy(() => {
+    commandCopy.dispose();
+    jsonCopy.dispose();
+  });
 
   let hunks = $derived(isEditTool(tool.name) ? hunksFromInput(tool) : []);
   let subject = $derived(describeTool(tool, root));
   let command = $derived(tool.name === "Bash" && typeof tool.input.command === "string" ? tool.input.command : null);
   let why = $derived(
     tool.name === "Bash" && typeof tool.input.description === "string" ? tool.input.description : null,
+  );
+  let jsonPayload = $derived(
+    tool.approval?.hiddenBytes === undefined && !command && !hunks.length && !isEditTool(tool.name)
+      ? buildJsonPayloadView(tool.input)
+      : null,
   );
 
   async function answer(decision: "allow" | "deny") {
@@ -72,6 +83,11 @@
   async function copyCommand() {
     if (!command) return;
     await commandCopy.copy(command);
+  }
+
+  async function copyRawJson() {
+    if (!jsonPayload) return;
+    await jsonCopy.copy(jsonPayload.raw);
   }
 
   function handleKeydown(event: KeyboardEvent) {
@@ -102,31 +118,21 @@
     }
   }
 
-  /** The keymap's `mavi.approve` / `mavi.deny` actions, answered as the buttons would. */
-  function onKeymapAction(rawEvent: Event) {
-    if (busy || rawEvent.defaultPrevented) return;
-    const action = (rawEvent as CustomEvent<{ action?: string }>).detail?.action;
+  /** Imperative entry point invoked by the focused `MaviPane` when routed from `MaviView`. */
+  export function handleAction(action: MaviApprovalAction): boolean {
+    if (busy) return false;
     if (action === "mavi.approve") {
-      rawEvent.preventDefault();
       void answer(denying ? "deny" : "allow");
-    } else if (action === "mavi.deny") {
-      rawEvent.preventDefault();
-      if (!denying) {
-        denying = true;
-        void tick().then(() => denyNoteEl?.focus());
-      } else {
-        void answer("deny");
-      }
+      return true;
     }
+    if (!denying) {
+      denying = true;
+      void tick().then(() => denyNoteEl?.focus());
+    } else {
+      void answer("deny");
+    }
+    return true;
   }
-
-  // Only registers the listener: the handler runs on events, outside this
-  // effect, so the state it reads and writes is never tracked here.
-  $effect(() => {
-    if (typeof window === "undefined") return;
-    window.addEventListener(KEYMAP_ACTION_EVENT, onKeymapAction);
-    return () => window.removeEventListener(KEYMAP_ACTION_EVENT, onKeymapAction);
-  });
 </script>
 
 <!-- Justified: Cmd/Ctrl+Enter, Cmd/Ctrl+Backspace and Escape on the card are
@@ -137,6 +143,7 @@
   class="mavi-approval gp-card overflow-hidden"
   aria-label="Permission request: {tool.name}"
   data-request={tool.approval?.requestId}
+  data-triage-request={tool.approval?.requestId}
   tabindex="-1"
   onkeydown={handleKeydown}
 >
@@ -150,6 +157,16 @@
     {/if}
     {#if tool.approval?.reason && tool.approval.reason !== subject}
       <span class="text-meta text-textMuted truncate ml-auto">{tool.approval.reason}</span>
+    {/if}
+    {#if jsonPayload}
+      <span
+        class="gp-chip shrink-0 font-mono"
+        class:ml-auto={!tool.approval?.reason || tool.approval.reason === subject}
+        data-tone="warn"
+        data-testid="mavi-json-size-badge"
+      >
+        {jsonPayload.sizeLabel}
+      </span>
     {/if}
   </header>
 
@@ -188,8 +205,59 @@
       <div class="mavi-proposed" class:mavi-proposed-compact={compact}>
         <MaviHunks {hunks} numbered={false} maxLines={compact ? 40 : 200} />
       </div>
-    {:else if !isEditTool(tool.name)}
-      <pre class="mavi-command font-mono text-meta select-text">{JSON.stringify(tool.input, null, 2).slice(0, 2000)}</pre>
+    {:else if jsonPayload}
+      <div class="flex flex-col gap-2">
+        {#if !jsonInspectorOpen}
+          <pre class="mavi-command font-mono text-meta select-text" data-testid="mavi-json-preview">{jsonPayload.preview}</pre>
+        {/if}
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex items-center gap-2 min-w-0">
+            {#if jsonPayload.truncated}
+              <span class="gp-chip shrink-0" data-tone="warn" data-testid="mavi-json-truncated-badge">
+                Truncated · {jsonPayload.raw.length.toLocaleString()} chars
+              </span>
+            {/if}
+          </div>
+          <button
+            type="button"
+            class="gp-btn"
+            data-variant="ghost"
+            data-size="sm"
+            aria-expanded={jsonInspectorOpen}
+            data-testid="mavi-json-inspect-toggle"
+            onclick={() => (jsonInspectorOpen = !jsonInspectorOpen)}
+          >
+            {#if jsonInspectorOpen}
+              <ChevronDown size={12} aria-hidden="true" /> Hide raw input
+            {:else}
+              <ChevronRight size={12} aria-hidden="true" /> Inspect input
+            {/if}
+          </button>
+        </div>
+        {#if jsonInspectorOpen}
+          <div class="mavi-json-inspector overflow-hidden flex flex-col" data-testid="mavi-json-inspector">
+            <div class="mavi-json-inspector-head flex items-center justify-between gap-2">
+              <span class="text-micro font-medium text-textMuted">Raw tool input</span>
+              <button
+                type="button"
+                class="gp-btn"
+                data-variant="ghost"
+                data-size="sm"
+                aria-label={jsonCopied ? "Copied raw tool input" : "Copy raw tool input"}
+                data-testid="mavi-json-copy-btn"
+                onclick={copyRawJson}
+              >
+                {#if jsonCopied}
+                  <Check size={12} class="text-ok" aria-hidden="true" /> Copied
+                {:else}
+                  <Copy size={12} aria-hidden="true" /> Copy
+                {/if}
+              </button>
+            </div>
+            <pre class="mavi-json-inspector-pre font-mono text-meta select-text" data-testid="mavi-json-inspector-content">{jsonPayload.raw}</pre>
+          </div>
+        {/if}
+      </div>
     {/if}
 
     {#if denying}
@@ -276,5 +344,23 @@
   }
   .mavi-proposed-compact {
     max-height: 9rem;
+  }
+  .mavi-json-inspector {
+    border-radius: var(--gp-r-sm);
+    border: 1px solid var(--gp-edge);
+    background: rgb(var(--c-bg) / 0.75);
+  }
+  .mavi-json-inspector-head {
+    padding: 4px 10px;
+    background: rgb(var(--c-surface) / 0.75);
+    border-bottom: 1px solid var(--gp-edge-soft);
+  }
+  .mavi-json-inspector-pre {
+    margin: 0;
+    padding: 8px 10px;
+    white-space: pre-wrap;
+    word-break: break-all;
+    max-height: 20rem;
+    overflow: auto;
   }
 </style>

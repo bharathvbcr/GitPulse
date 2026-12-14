@@ -50,6 +50,7 @@
     type ScrollMetrics,
   } from "../../mavi/scrollPin";
   import { LAYERS } from "../../ui/layers";
+  import type { MaviApprovalAction } from "../../mavi/triageRouting";
   import type { ThreadState, ThreadWorkSummary, TurnEndItem } from "../../mavi/types";
 
   let {
@@ -94,7 +95,12 @@
 
   let scroller: HTMLDivElement | undefined = $state();
   let lane: HTMLDivElement | undefined = $state();
+  const approvalRefs: Record<string, ReturnType<typeof MaviApproval> | undefined> = {};
   let pin = $state(createScrollPinState({ autoScroll: untrack(() => autoScroll) }));
+
+  export function handleApprovalAction(requestId: string, action: MaviApprovalAction): boolean {
+    return approvalRefs[requestId]?.handleAction(action) ?? false;
+  }
   let openThinking = $state<Record<string, boolean>>({});
 
   let rows = $derived(toRows(thread.items, root));
@@ -337,6 +343,7 @@
               />
             {:else}
               <MaviApproval
+                bind:this={approvalRefs[row.tool.approval!.requestId]}
                 tool={row.tool}
                 {root}
                 bypass={thread.permissionMode === "bypassPermissions" || thread.permissionMode === "bypass"}

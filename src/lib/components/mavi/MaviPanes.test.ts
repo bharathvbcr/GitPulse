@@ -3,14 +3,16 @@
  * entry, each with its own thread, header controls that only make sense with
  * more than one pane, and the pending shared context beside its composer.
  */
+import { readFileSync } from "node:fs";
 import { describe, expect, it, beforeEach } from "vitest";
 import { render } from "svelte/server";
 import MaviView from "./MaviView.svelte";
 import MaviSharedContextBar from "./MaviSharedContextBar.svelte";
 import { maviStore } from "../../mavi/store.svelte";
 import { emptyThread } from "../../mavi/reduce";
+import { collectPendingTriageItems, selectNextPendingItem } from "../../mavi/triageRouting";
 import type { ThreadRecord } from "../../mavi/threads";
-import type { MaviSummary } from "../../mavi/types";
+import type { MaviSummary, ToolItem } from "../../mavi/types";
 
 function record(key: string, title: string): ThreadRecord {
   return {
@@ -108,5 +110,106 @@ describe("MaviView split panes", () => {
     expect(html).toContain("work summary from “Map the parser”");
     expect(html).toContain("Tokenizer is the hot spot.");
     expect(render(MaviSharedContextBar, { props: { threadKey: "a" } }).body).not.toContain("Goes with your next message");
+  });
+
+  it("hides the cross-pane triage bar when zero pending requests exist and shows it when any pane has an open approval or question", () => {
+    maviStore.panes = [
+      { id: "p1", key: "a" },
+      { id: "p2", key: "b" },
+    ];
+    maviStore.focusedPaneId = "p2";
+
+    // Zero pending items -> triage bar hidden.
+    const cleanHtml = render(MaviView).body;
+    expect(cleanHtml).not.toContain('data-testid="mavi-triage-bar"');
+
+    // Add an open MaviQuestion to pane 1 (a) and an open MaviApproval to pane 2 (b).
+    const questionItem: ToolItem = {
+      kind: "tool",
+      id: "tool-q1",
+      turn: 1,
+      name: "AskUserQuestion",
+      input: {
+        questions: [
+          {
+            question: "How should macro nodes be traversed?",
+            header: "Traversal",
+            options: [{ label: "Inline", description: "Include expanded edges" }],
+            multiSelect: false,
+          },
+        ],
+      },
+      partialInput: "",
+      status: "running",
+      result: "",
+      patch: null,
+      parentId: null,
+      approval: { requestId: "req-q1", state: "open", reason: null },
+      background: false,
+      startedAt: null,
+    };
+    const approvalItem: ToolItem = {
+      kind: "tool",
+      id: "tool-a1",
+      turn: 1,
+      name: "WebFetch",
+      input: { url: "https://example.com" },
+      partialInput: "",
+      status: "running",
+      result: "",
+      patch: null,
+      parentId: null,
+      approval: { requestId: "req-a1", state: "open", reason: null },
+      background: false,
+      startedAt: null,
+    };
+    const threadA = emptyThread();
+    threadA.items.push(questionItem);
+    const threadB = emptyThread();
+    threadB.items.push(approvalItem);
+    maviStore.timelines = { a: threadA, b: threadB };
+
+    const triageHtml = render(MaviView).body;
+    expect(triageHtml).toContain('data-testid="mavi-triage-bar"');
+    expect(triageHtml).toContain("2 pending across panes");
+    expect(triageHtml).toContain("Map the parser");
+    expect(triageHtml).toContain("Question");
+    expect(triageHtml).toContain("Speed up the tokenizer");
+    expect(triageHtml).toContain("Approval");
+    expect(triageHtml).toContain('data-testid="mavi-triage-next"');
+    expect(triageHtml.indexOf('data-testid="mavi-triage-bar"')).toBeLessThan(
+      triageHtml.indexOf('data-testid="mavi-pane-row"'),
+    );
+
+    // Cross-pane jumping prefers an unfocused pane first, then cycles cleanly.
+    const items = collectPendingTriageItems(
+      [...maviStore.panes, { id: "p3", key: null }, { id: "p4", key: "missing" }],
+      maviStore.timelines,
+      maviStore.records,
+    );
+    expect(items).toHaveLength(2);
+    const firstJump = selectNextPendingItem(items, "p2", "req-stale");
+    expect(firstJump?.paneId).toBe("p1");
+    expect(firstJump?.requestId).toBe("req-q1");
+    const secondJump = selectNextPendingItem(items, "p1", firstJump?.requestId ?? null);
+    expect(secondJump?.paneId).toBe("p2");
+    expect(secondJump?.requestId).toBe("req-a1");
+    const wrapJump = selectNextPendingItem(items, "p2", secondJump?.requestId ?? null);
+    expect(wrapJump?.paneId).toBe("p1");
+    expect(selectNextPendingItem([], "p1", null)).toBeNull();
+    expect(selectNextPendingItem([items[1]!], "p2", null)?.requestId).toBe("req-a1");
+    expect(selectNextPendingItem(items, null, null)?.requestId).toBe("req-q1");
+  });
+
+  it("gates mavi.approve and mavi.deny in App.svelte on repository surface, mavi tab, and terminal overlay", () => {
+    const appSource = readFileSync(new URL("../../../App.svelte", import.meta.url), "utf8");
+    const approveBlock = appSource.slice(
+      appSource.indexOf('case "mavi.approve":'),
+      appSource.indexOf('case "diff.next_file":'),
+    );
+    expect(approveBlock).toContain('$interfaceStore.globalSurface === "repository"');
+    expect(approveBlock).toContain('$repoStore.activeTab === "mavi"');
+    expect(approveBlock).toContain("!viewCoveredByTerminal");
+    expect(approveBlock).toContain("No active Mavi permission request.");
   });
 });
