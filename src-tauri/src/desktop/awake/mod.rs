@@ -91,8 +91,9 @@ pub fn global() -> Arc<AwakeManager> {
         .clone()
 }
 
-/// Attaches the Tauri app handle, reconciles leftover `session.json` state,
-/// refreshes a stale LaunchAgent backstop if present, and starts the monitor loop.
+/// Attaches the Tauri app handle and schedules startup reconciliation,
+/// stale LaunchAgent backstop refresh, and monitor startup on a supervised
+/// background thread so main window creation is never blocked by native probes.
 #[cfg(feature = "gui")]
 pub fn init_and_start<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Arc<AwakeManager> {
     let manager = global();
@@ -106,14 +107,24 @@ pub fn init_and_start<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Arc<Awake
         });
     }));
 
-    if let Err(err) = backstop::refresh_if_stale() {
-        log::warn!(target: "awake", "backstop LaunchAgent refresh warning: {}", err.message());
-        manager.push_warning(err.message().to_string());
+    let manager_bg = Arc::clone(&manager);
+    if let Err(err) = crate::supervisor::spawn_once(
+        "awake-startup",
+        "Keep Awake startup reconcile",
+        move || {
+            if let Err(err) = backstop::refresh_if_stale() {
+                log::warn!(target: "awake", "backstop LaunchAgent refresh warning: {}", err.message());
+                manager_bg.push_warning(err.message().to_string());
+            }
+
+            manager_bg.reconcile_on_startup();
+            manager_bg.ensure_monitor_started();
+            manager_bg.publish_summary();
+        },
+    ) {
+        log::warn!(target: "awake", "Keep Awake startup reconcile did not start: {err}");
     }
 
-    manager.reconcile_on_startup();
-    manager.ensure_monitor_started();
-    manager.publish_summary();
     manager
 }
 
@@ -309,8 +320,16 @@ impl AwakeManager {
         }
     }
 
-    /// Reconciles leftover `session.json` state from a crash/reboot and probes foreign sleep overrides.
+    /// Reconciles leftover `session.json` state from a crash/reboot.
+    ///
+    /// When no persisted session exists (`Ok(None)`), skips `sleep_guard.probe_status()`
+    /// so cold launch does not spawn `/usr/bin/pmset` subprocesses unnecessarily.
     pub fn reconcile_on_startup(&self) {
+        let sleep_guard = platform_sleep_guard();
+        self.reconcile_on_startup_with(&sleep_guard);
+    }
+
+    fn reconcile_on_startup_with<S: SleepGuarding>(&self, sleep_guard: &S) {
         let config_dir = { self.lock_inner().config_dir.clone() };
         let dir = awake_dir(&config_dir);
         let lock = match RecoveryLockHandle::acquire_blocking(&config_dir) {
@@ -322,25 +341,13 @@ impl AwakeManager {
             }
         };
 
-        let current_boot = current_boot_session();
-        let sleep_guard = platform_sleep_guard();
-
         match load_state(&dir) {
             Ok(None) => {
-                let foreign = sleep_guard
-                    .probe_status()
-                    .ok()
-                    .is_some_and(|live| is_foreign_sleep_disabled(live, None));
                 drop(lock);
                 SESSION_ACTIVE.store(false, Ordering::Release);
-                if foreign {
-                    self.push_warning(
-                        "SleepDisabled is already set to 1 outside Waylode; Waylode will not overwrite foreign sleep configuration."
-                            .to_string(),
-                    );
-                }
             }
             Ok(Some(mut sess)) => {
+                let current_boot = current_boot_session();
                 let mut warnings = Vec::new();
                 let should_recover = sess.is_dirty()
                     || sess.owner_pid != std::process::id()
@@ -354,7 +361,7 @@ impl AwakeManager {
                     let outcome = Self::restore_session_hardware(
                         &mut sess,
                         &current_boot,
-                        &sleep_guard,
+                        sleep_guard,
                         &lock,
                         &mut warnings,
                         &mut disconnected_audio,
@@ -2659,5 +2666,41 @@ mod tests {
                 Some(EndOutcome::Restored)
             );
         }
+    }
+
+    #[test]
+    fn reconcile_on_startup_skips_pmset_probe_when_no_session_exists() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingGuard {
+            probes: AtomicUsize,
+        }
+
+        impl SleepGuarding for CountingGuard {
+            fn probe_status(&self) -> Result<sleep_guard::PmsetLiveStatus, SleepGuardError> {
+                self.probes.fetch_add(1, Ordering::SeqCst);
+                Ok(sleep_guard::PmsetLiveStatus::default())
+            }
+
+            fn run_command(
+                &self,
+                _pmset_cmd: PmsetCommand,
+                _lock: &RecoveryLockHandle,
+            ) -> Result<(), SleepGuardError> {
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = AwakeManager::new(dir.path().to_path_buf());
+        let guard = CountingGuard {
+            probes: AtomicUsize::new(0),
+        };
+        mgr.reconcile_on_startup_with(&guard);
+        assert_eq!(
+            guard.probes.load(Ordering::SeqCst),
+            0,
+            "reconcile_on_startup must not probe pmset when load_state returns Ok(None)"
+        );
     }
 }

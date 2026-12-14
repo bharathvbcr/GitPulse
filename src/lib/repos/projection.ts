@@ -129,6 +129,8 @@ export function createSession(
     tagsFailed: extras.tagsFailed ?? false,
     watch: extras.watch ?? WATCH_UNKNOWN,
     fetchedAt: extras.fetchedAt ?? null,
+    cachedSummary: extras.cachedSummary ?? null,
+    provisional: extras.provisional ?? false,
   };
 }
 
@@ -249,6 +251,20 @@ function projectTab(
 ): OpenRepoTab {
     const statuses = session?.statuses ?? [];
     const family = familyFromCommonDir(session?.commonDir, options);
+    const cached = session && !session.error && !session.trustRequired && !session.missing
+      ? session.cachedSummary
+      : null;
+    const useCachedCounts = session?.hasHydrated !== true && cached !== null;
+    const liveSync = session?.hasHydrated === true ? syncOf(session) : null;
+    const sync = liveSync ?? (cached ? cached.sync : null);
+    const fetchedAt =
+      session?.hasHydrated === true && session.fetchedAt !== null
+        ? session.fetchedAt
+        : session?.hasHydrated === true && cached === null
+          ? session.fetchedAt
+          : cached
+            ? cached.fetchedAt
+            : undefined;
     return {
       id: tab.id,
       path: tab.path,
@@ -261,18 +277,24 @@ function projectTab(
       familyRoot: family?.root ?? null,
       isActive,
       isBare: session?.isBare ?? false,
-      isDirty: statuses.some((file) => hasUnstagedChanges(file) || file.is_conflicted),
+      isDirty: useCachedCounts
+        ? cached.changedCount > 0 || cached.conflictedCount > 0
+        : statuses.some((file) => hasUnstagedChanges(file) || file.is_conflicted),
       isLoading: session?.isLoading ?? false,
       error: session?.error ?? null,
       trustRequired: session?.trustRequired === true,
       missing: session?.missing === true,
       currentBranch: session?.currentBranch ?? null,
-      conflictedCount: statuses.filter((file) => file.is_conflicted).length,
-      changedCount: new Set(statuses.map((file) => file.path)).size,
+      conflictedCount: useCachedCounts
+        ? cached.conflictedCount
+        : statuses.filter((file) => file.is_conflicted).length,
+      changedCount: useCachedCounts
+        ? cached.changedCount
+        : new Set(statuses.map((file) => file.path)).size,
       watch: session?.watch.status ?? "unknown",
-      countsKnown: session?.hasHydrated === true,
-      sync: session?.hasHydrated === true ? syncOf(session) : null,
-      fetchedAt: session?.hasHydrated === true ? session.fetchedAt : undefined,
+      countsKnown: session?.hasHydrated === true || cached !== null,
+      sync,
+      fetchedAt,
     };
 }
 

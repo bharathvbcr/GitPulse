@@ -385,19 +385,25 @@ pub fn run() {
                 let terminals = app.state::<terminal::TerminalSessions>().inner().clone();
                 procguard::set_shutdown_hook(move || teardown::run(&terminals));
             }
-            // Run synchronously after single-instance ownership is established
-            // and before hooks/MCP/terminals open, so filename migration never
-            // races live readers or revocations. Dual-read still finds any
-            // record past the cap, so a failure never blocks startup.
-            match repository_trust::persistent_root() {
-                Ok(root) => {
-                    if let Err(error) = repository_trust::migrate_store(&root) {
-                        log::warn!(target: "trust", "repository trust migration failed: {error}", error = error.message());
+            // Off the setup path: migration acquires `with_store_lock` and
+            // records a completion marker once a pass finishes below the
+            // 4,096-entry cap. Dual-read still finds any unmigrated record
+            // while migration runs, so startup never blocks on a store scan.
+            if let Err(error) = crate::supervisor::spawn_once(
+                "trust-store-migrate",
+                "repository trust migration",
+                || match repository_trust::persistent_root() {
+                    Ok(root) => {
+                        if let Err(error) = repository_trust::migrate_store(&root) {
+                            log::warn!(target: "trust", "repository trust migration failed: {error}", error = error.message());
+                        }
                     }
-                }
-                Err(error) => {
-                    log::warn!(target: "trust", "repository trust migration skipped: {error}", error = error.message());
-                }
+                    Err(error) => {
+                        log::warn!(target: "trust", "repository trust migration skipped: {error}", error = error.message());
+                    }
+                },
+            ) {
+                log::warn!(target: "trust", "repository trust migration did not start: {error}");
             }
             // The cleaner and launch-at-login agents each record one fixed
             // executable path, rewritten only on a Settings save. Compare them

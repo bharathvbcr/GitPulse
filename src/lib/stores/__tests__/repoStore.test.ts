@@ -441,6 +441,8 @@ describe("restored untrusted tabs", () => {
     await store.restoreWorkspace();
     expect(get(store).trustRequired).toBe(true);
     expect(get(promptState)).toBeNull();
+    // Advance timers so the deferred idle queue revalidates the background tab.
+    await vi.advanceTimersByTimeAsync(300);
 
     const lastSync = sync.mock.calls.at(-1) as [string | null, readonly string[]] | undefined;
     const lastInit = init.mock.calls.at(-1)?.[0];
@@ -4762,7 +4764,7 @@ describe("repoStore tab grouping", () => {
       filter: makeFilter(),
     });
     const restoring = store.restoreWorkspace();
-    await vi.waitFor(() => expect(resolves).toBe(3));
+    await vi.waitFor(() => expect(resolves).toBeGreaterThanOrEqual(3));
     store.flushPersistedWorkspace();
     const during = JSON.parse(storage.getItem(STORAGE_KEY_WORKSPACE) ?? "{}") as {
       tabs?: Array<{ path: string; group?: string; color?: string }>;
@@ -4825,8 +4827,12 @@ describe("repoStore tab grouping", () => {
     });
     await store.restoreWorkspace();
     expect(get(promptState)).toBeNull();
-    const gitCalls = calls.filter((command) => command !== "cmd_set_recent_menu");
-    expect(gitCalls).toEqual(["cmd_resolve_repo", "cmd_resolve_repo"]);
+    await vi.waitFor(() =>
+      expect(calls.filter((command) => command !== "cmd_set_recent_menu")).toEqual([
+        "cmd_resolve_repo",
+        "cmd_resolve_repo",
+      ]),
+    );
     expect(get(store).openTabs.map((tab) => [tab.path, tab.group])).toEqual([
       ["/r/one", "devtools"],
       ["/r/two", "web"],

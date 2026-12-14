@@ -27,6 +27,26 @@ export type ViewTab = "work" | "mavi" | "code" | "history" | "insights";
 
 export const VIEW_TABS: readonly ViewTab[] = ["work", "mavi", "code", "history", "insights"];
 
+export interface PersistedTabSummary {
+  /** Canonical repository path as last resolved by the backend. */
+  path: string;
+  name: string;
+  commonDir: string | null;
+  isBare: boolean;
+  currentBranch: string | null;
+  changedCount: number;
+  conflictedCount: number;
+  sync: { ahead: number; behind: number } | null;
+  fetchedAt: number | null;
+}
+
+/** Maximum total JSON bytes devoted to startup summaries across all tabs. */
+export const MAX_PERSISTED_SUMMARY_BYTES = 64 * 1024;
+const MAX_SUMMARY_PATH_LEN = 1024;
+const MAX_SUMMARY_NAME_LEN = 128;
+const MAX_SUMMARY_BRANCH_LEN = 256;
+const MAX_SUMMARY_COUNT = 1_000_000;
+
 export interface PersistedTab {
   path: string;
   pinned: boolean;
@@ -67,6 +87,12 @@ export interface PersistedTab {
   historyList?: "moves" | "suspects";
   searchQuery: string;
   selectedBranch: string | null;
+  /**
+   * Additive startup summary cache for instant tab-strip first paint before
+   * live `cmd_resolve_repo` and hydration run. Never treated as trusted
+   * authorization; older builds ignore this field without a version bump.
+   */
+  summary?: PersistedTabSummary;
 }
 
 export interface PersistedWorkspace {
@@ -523,6 +549,10 @@ export function savePersistedWorkspace(
     if (hasFutureBlob) {
       return true;
     }
+    const bounded: PersistedWorkspace = {
+      ...next,
+      tabs: enforceSummaryBudget(next.tabs, next.activePath, options),
+    };
     if (existing) {
       try {
         storage.setItem(STORAGE_KEY_WORKSPACE_BACKUP, JSON.stringify(existing));
@@ -530,7 +560,24 @@ export function savePersistedWorkspace(
         /* a failed backup must not block the primary write */
       }
     }
-    storage.setItem(STORAGE_KEY_WORKSPACE, JSON.stringify(next));
+    try {
+      storage.setItem(STORAGE_KEY_WORKSPACE, JSON.stringify(bounded));
+    } catch (err) {
+      if (!bounded.tabs.some((tab) => tab.summary !== undefined)) {
+        throw err;
+      }
+      // Quota fallback: drop startup summary caches and retry so core tabs,
+      // groups, and settings are never lost to summary size.
+      const stripped: PersistedWorkspace = {
+        ...bounded,
+        tabs: bounded.tabs.map((tab) => {
+          if (!tab.summary) return tab;
+          const { summary: _summary, ...rest } = tab;
+          return rest;
+        }),
+      };
+      storage.setItem(STORAGE_KEY_WORKSPACE, JSON.stringify(stripped));
+    }
     return true;
   } catch {
     /* quota / private mode — fail closed, keep in-memory state. The false
@@ -544,6 +591,24 @@ export function workspaceToPersisted(
   sessions: Record<
     string,
     {
+      path?: string;
+      name?: string;
+      commonDir?: string | null;
+      isBare?: boolean;
+      currentBranch?: string | null;
+      branches?: readonly {
+        name: string;
+        is_current?: boolean;
+        ahead_count?: number;
+        behind_count?: number;
+      }[];
+      statuses?: readonly { path: string; is_conflicted: boolean }[];
+      fetchedAt?: number | null;
+      hasHydrated?: boolean;
+      error?: string | null;
+      trustRequired?: boolean;
+      missing?: boolean;
+      cachedSummary?: PersistedTabSummary | null;
       activeTab?: ViewTab;
       viewSections?: Record<string, string>;
       searchQuery?: string;
@@ -561,6 +626,7 @@ export function workspaceToPersisted(
     tabs: ws.tabs.map((tab) => {
       const session = sessions[tab.id];
       const color = normalizeTabColor(tab.color);
+      const summary = summarizeSessionForPersist(tab.path, session);
       return {
         path: tab.path,
         pinned: tab.pinned,
@@ -574,6 +640,7 @@ export function workspaceToPersisted(
           : {}),
         searchQuery: session?.searchQuery ?? "",
         selectedBranch: session?.selectedBranch ?? null,
+        ...(summary ? { summary } : {}),
       };
     }),
     activePath: active?.path ?? null,
@@ -599,6 +666,7 @@ function sanitizePersisted(raw: Record<string, unknown>, options: PathIdentityOp
     if (seen.has(id)) continue;
     seen.add(id);
     const color = normalizeTabColor(record.color);
+    const summary = sanitizeTabSummary(record.summary);
     tabs.push({
       path,
       pinned: record.pinned === true,
@@ -618,6 +686,7 @@ function sanitizePersisted(raw: Record<string, unknown>, options: PathIdentityOp
       })(),
       searchQuery: typeof record.searchQuery === "string" ? record.searchQuery : "",
       selectedBranch: typeof record.selectedBranch === "string" ? record.selectedBranch : null,
+      ...(summary ? { summary } : {}),
     });
     if (tabs.length >= MAX_OPEN_TABS) break;
   }
@@ -730,6 +799,128 @@ function readJsonObject(raw: string | null): Record<string, unknown> | null {
   const parsed = readJsonValue(raw);
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
   return parsed as Record<string, unknown>;
+}
+
+function clampCount(value: unknown): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return 0;
+  return Math.min(Math.trunc(value), MAX_SUMMARY_COUNT);
+}
+
+/** Validates and bounds a persisted startup tab summary; returns undefined if invalid. */
+export function sanitizeTabSummary(raw: unknown): PersistedTabSummary | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const rec = raw as Record<string, unknown>;
+  const path = normalizeRepoPath(typeof rec.path === "string" ? rec.path : "");
+  if (!path || path.length > MAX_SUMMARY_PATH_LEN) return undefined;
+  const rawName = typeof rec.name === "string" ? rec.name.trim() : "";
+  if (!rawName) return undefined;
+  const name = rawName.slice(0, MAX_SUMMARY_NAME_LEN);
+  const rawCommonDir =
+    typeof rec.commonDir === "string" ? normalizeRepoPath(rec.commonDir) : null;
+  const commonDir =
+    rawCommonDir && rawCommonDir.length <= MAX_SUMMARY_PATH_LEN ? rawCommonDir : null;
+  const rawBranch = typeof rec.currentBranch === "string" ? rec.currentBranch.trim() : "";
+  const currentBranch = rawBranch ? rawBranch.slice(0, MAX_SUMMARY_BRANCH_LEN) : null;
+  let sync: { ahead: number; behind: number } | null = null;
+  if (rec.sync && typeof rec.sync === "object" && !Array.isArray(rec.sync)) {
+    const s = rec.sync as Record<string, unknown>;
+    if (typeof s.ahead === "number" && typeof s.behind === "number" && Number.isFinite(s.ahead) && Number.isFinite(s.behind)) {
+      sync = { ahead: clampCount(s.ahead), behind: clampCount(s.behind) };
+    }
+  }
+  const fetchedAt =
+    typeof rec.fetchedAt === "number" && Number.isFinite(rec.fetchedAt) && rec.fetchedAt >= 0
+      ? Math.trunc(rec.fetchedAt)
+      : null;
+  return {
+    path,
+    name,
+    commonDir,
+    isBare: rec.isBare === true,
+    currentBranch,
+    changedCount: clampCount(rec.changedCount),
+    conflictedCount: clampCount(rec.conflictedCount),
+    sync,
+    fetchedAt,
+  };
+}
+
+function summarizeSessionForPersist(
+  tabPath: string,
+  session: Parameters<typeof workspaceToPersisted>[1][string] | undefined,
+): PersistedTabSummary | undefined {
+  if (!session || session.error || session.trustRequired || session.missing) {
+    return undefined;
+  }
+  if (session.hasHydrated) {
+    const statuses = session.statuses ?? [];
+    const branches = session.branches ?? [];
+    const current = branches.find(
+      (item) => item.is_current || (session.currentBranch !== null && item.name === session.currentBranch),
+    );
+    const sync = current
+      ? { ahead: current.ahead_count ?? 0, behind: current.behind_count ?? 0 }
+      : (session.cachedSummary?.sync ?? null);
+    const fetchedAt =
+      typeof session.fetchedAt === "number"
+        ? session.fetchedAt
+        : (session.cachedSummary?.fetchedAt ?? null);
+    return sanitizeTabSummary({
+      path: session.path ?? tabPath,
+      name: session.name ?? tabPath.split(/[\\/]/).filter(Boolean).pop() ?? tabPath,
+      commonDir: session.commonDir ?? null,
+      isBare: session.isBare === true,
+      currentBranch: session.currentBranch ?? null,
+      changedCount: new Set(statuses.map((file) => file.path)).size,
+      conflictedCount: statuses.filter((file) => file.is_conflicted).length,
+      sync,
+      fetchedAt,
+    });
+  }
+  if (session.cachedSummary) {
+    return sanitizeTabSummary(session.cachedSummary);
+  }
+  return undefined;
+}
+
+/**
+ * Keeps total serialized summary size within `MAX_PERSISTED_SUMMARY_BYTES`,
+ * prioritizing the active tab first so `localStorage` quota is never exhausted.
+ */
+function enforceSummaryBudget(
+  tabs: readonly PersistedTab[],
+  activePath: string | null,
+  options: PathIdentityOptions,
+): PersistedTab[] {
+  const activeKey = activePath ? identityKey(activePath, options) : "";
+  const indices = tabs.map((_, i) => i);
+  if (activeKey) {
+    const activeIdx = tabs.findIndex((tab) => identityKey(tab.path, options) === activeKey);
+    if (activeIdx > 0) {
+      indices.splice(activeIdx, 1);
+      indices.unshift(activeIdx);
+    }
+  }
+  const kept = new Set<number>();
+  let usedBytes = 0;
+  for (const idx of indices) {
+    const summary = tabs[idx].summary ? sanitizeTabSummary(tabs[idx].summary) : undefined;
+    if (!summary) continue;
+    const size = JSON.stringify(summary).length;
+    if (usedBytes + size <= MAX_PERSISTED_SUMMARY_BYTES) {
+      usedBytes += size;
+      kept.add(idx);
+    }
+  }
+  return tabs.map((tab, idx) => {
+    if (!tab.summary) return tab;
+    if (kept.has(idx)) {
+      const sanitized = sanitizeTabSummary(tab.summary);
+      return sanitized ? { ...tab, summary: sanitized } : tab;
+    }
+    const { summary: _summary, ...rest } = tab;
+    return rest;
+  });
 }
 
 export { emptyWorkspace };

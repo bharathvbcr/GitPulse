@@ -101,6 +101,10 @@ const MAX_SESSION_GRANTS: usize = 4096;
 /// How many directory entries one migration pass examines. The rest are left
 /// in place and logged; dual-read still finds them.
 const MAX_MIGRATION_ENTRIES: usize = 4096;
+/// Dotfile marker written once a full migration pass completes below
+/// [`MAX_MIGRATION_ENTRIES`], so subsequent launches skip the directory scan.
+/// Starts with `.` so trust readers and listings ignore it.
+const MIGRATION_COMPLETE_MARKER: &str = ".migrated-fnv1a64-v1";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct DirectoryIdentity {
@@ -2220,6 +2224,10 @@ fn default_hasher_digest(path: &Path) -> u64 {
 /// repository's record is not replaced. The desktop calls this once, off the
 /// main thread. MCP and `gitpulsed` stay read-only and must not call it.
 pub fn migrate_store(root: &Path) -> Result<(), CommandError> {
+    let marker = root.join(MIGRATION_COMPLETE_MARKER);
+    if fs::symlink_metadata(&marker).is_ok_and(|meta| meta.is_file()) {
+        return Ok(());
+    }
     let entries = match fs::read_dir(root) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -2242,8 +2250,27 @@ pub fn migrate_store(root: &Path) -> Result<(), CommandError> {
     // 4096-entry cap), so a revoke waits for it rather than interleaving with
     // it, and the lock is not re-taken per record.
     if let Err(error) = with_store_lock(root, || {
+        if fs::symlink_metadata(&marker).is_ok_and(|meta| meta.is_file()) {
+            return Ok(());
+        }
         for path in &paths {
             migrate_entry(root, path);
+        }
+        if !stopped_early {
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&marker)
+            {
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => {
+                    log::warn!(
+                        target: "trust",
+                        "repository trust migration completion marker could not be written: {error}"
+                    );
+                }
+            }
         }
         Ok(())
     }) {
@@ -4886,6 +4913,51 @@ mod tests {
         }
         assert_eq!(renamed, MAX_MIGRATION_ENTRIES);
         assert_eq!(left, 1);
+        assert!(
+            !storage.path().join(MIGRATION_COMPLETE_MARKER).exists(),
+            "completion marker must not be written when a pass hits MAX_MIGRATION_ENTRIES"
+        );
+    }
+
+    #[test]
+    fn trust_persistence_migrate_store_writes_marker_and_skips_rescan() {
+        let repo = fixture();
+        let storage = tempfile::tempdir().unwrap();
+        let current = identity(repo.path().to_str().unwrap()).unwrap();
+        let previous = storage.path().join(default_hasher_record_name(
+            &current.common_dir.path,
+            ".repository.json",
+        ));
+        fs::write(
+            &previous,
+            serde_json::to_vec(&approval_for(&current)).unwrap(),
+        )
+        .unwrap();
+
+        migrate_store(storage.path()).unwrap();
+        let marker = storage.path().join(MIGRATION_COMPLETE_MARKER);
+        assert!(
+            marker.is_file(),
+            "completion marker should be written after a pass below MAX_MIGRATION_ENTRIES"
+        );
+
+        // Drop a new unmigrated-style file after the marker exists: a second
+        // migrate_store call must short-circuit on the marker without scanning.
+        let other = fixture();
+        let other_id = identity(other.path().to_str().unwrap()).unwrap();
+        let late = storage.path().join(default_hasher_record_name(
+            &other_id.common_dir.path,
+            ".repository.json",
+        ));
+        let stable_other = repository_record(storage.path(), &other_id.common_dir.path);
+        if late != stable_other {
+            fs::write(&late, serde_json::to_vec(&approval_for(&other_id)).unwrap()).unwrap();
+            migrate_store(storage.path()).unwrap();
+            assert!(
+                late.exists() && !stable_other.exists(),
+                "migrate_store must skip directory scan when completion marker is present"
+            );
+        }
     }
 
     /// How many times the cost of reading every record once a pass over the

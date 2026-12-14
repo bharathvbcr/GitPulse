@@ -3,7 +3,7 @@ import { type BranchInfo, type TagInfo } from "../branches/types";
 import { type FilterState } from "../stores/filterStore";
 import type { InvokeFn } from "../stores/graphStore";
 import { type WorkspaceTabs } from "./tabModel";
-import { type StorageLike, type ViewTab } from "./persist";
+import { type PersistedTabSummary, type StorageLike, type ViewTab } from "./persist";
 import { type GroupColor, type TabColor } from "./tabColors";
 import { type StashEntry } from "./stash";
 import { type WatchState, type WatchStatus } from "./watchState";
@@ -354,6 +354,17 @@ export interface RepoSession {
   watch: WatchState;
   /** Epoch ms of FETCH_HEAD mtime; null when absent or unread. */
   fetchedAt: number | null;
+  /**
+   * Startup summary seeded from persisted workspace before live revalidation
+   * completes. Cleared once full live hydration lands or if `cmd_resolve_repo`
+   * reports a missing path or refused trust.
+   */
+  cachedSummary: PersistedTabSummary | null;
+  /**
+   * True while a restored session has not yet been verified by live
+   * `cmd_resolve_repo` in this process. Never treated as trusted authorization.
+   */
+  provisional: boolean;
 }
 
 export interface RepoState {

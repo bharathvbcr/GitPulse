@@ -299,7 +299,9 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     const trusted = pathsTrustedForBackground(
       internal.workspace.tabs.map((tab) => ({
         path: tab.path,
-        trustRequired: internal.sessions[tab.id]?.trustRequired === true,
+        trustRequired:
+          internal.sessions[tab.id]?.trustRequired === true ||
+          internal.sessions[tab.id]?.provisional === true,
         missing: internal.sessions[tab.id]?.missing === true,
         parked: internal.sessions[tab.id]?.watch.status === "parked",
       })),

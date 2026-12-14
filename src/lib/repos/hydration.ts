@@ -638,6 +638,8 @@ export function createHydrationController(deps: HydrationDeps) {
         trustRequired: false,
         missing: false,
         hasHydrated: true,
+        provisional: false,
+        ...(facet === "all" ? { cachedSummary: null } : {}),
         ...(facet === "status" || facet === "all"
           ? { statusPollFailures: 0, statusUnavailableSince: null }
           : {}),
@@ -671,10 +673,13 @@ export function createHydrationController(deps: HydrationDeps) {
         return;
       }
       const message = describeError(err, "repo");
+      const refused = repositoryTrustRefused(err);
       deps.applyToSession(id, generation, {
         isLoading: false,
         error: message,
-        ...(repositoryTrustRefused(err) ? { trustRequired: true } : {}),
+        cachedSummary: null,
+        provisional: false,
+        ...(refused ? { trustRequired: true, currentBranch: null, commonDir: null } : {}),
       });
     } finally {
       if (statusController && statusControllers.get(id) === statusController) {
