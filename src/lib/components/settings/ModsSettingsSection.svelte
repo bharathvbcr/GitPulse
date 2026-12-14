@@ -45,7 +45,7 @@
         errorMsg = MOD_CHANGED_MESSAGE;
         return;
       }
-      await modStore.setEnabled(mod.manifest.id, true, mod.contentSha256);
+      await modStore.setEnabled(mod.folderName, true, mod.contentSha256);
     } catch (e) {
       errorMsg = e instanceof Error ? e.message : String(e);
     }
@@ -154,12 +154,15 @@
     </div>
   {:else}
     <div class="flex flex-col gap-2.5">
-      {#each $modStore.mods as mod (mod.manifest.id)}
+      {#each $modStore.mods as mod (mod.installDir)}
         <div class="gp-card p-4 flex flex-col gap-2">
           <div class="flex items-start justify-between gap-3">
             <div class="min-w-0">
               <div class="flex items-center gap-2 flex-wrap">
                 <span class="text-xs font-semibold text-textPrimary">{mod.manifest.name}</span>
+                {#if mod.folderName !== mod.manifest.id}
+                  <span class="gp-chip text-micro font-mono" data-tone="warn">{mod.folderName}</span>
+                {/if}
                 <span class="gp-chip text-micro">v{mod.manifest.version}</span>
                 <span class="gp-chip text-micro">Tier {mod.manifest.tier}</span>
                 {#if mod.active}
@@ -179,13 +182,13 @@
             <div class="flex items-center gap-2 shrink-0">
               <Checkbox
                 checked={mod.enabled}
-                disabled={busy}
-                ariaLabel="Enable mod {mod.manifest.name}"
+                disabled={busy || (!mod.enabled && Boolean(mod.error))}
+                ariaLabel="Enable mod {mod.manifest.name} ({mod.folderName})"
                 onchange={(next) => {
                   if (next) {
                     void enableShown(mod);
                   } else {
-                    void modStore.setEnabled(mod.manifest.id, false).catch((e) => {
+                    void modStore.setEnabled(mod.folderName, false).catch((e) => {
                       errorMsg = e instanceof Error ? e.message : String(e);
                     });
                   }
@@ -194,9 +197,12 @@
               <button
                 type="button"
                 class="gp-icon-btn text-textMuted hover:text-danger"
-                title="Uninstall {mod.manifest.name}"
+                title="Uninstall {mod.folderName}"
                 disabled={busy}
-                onclick={() => void modStore.uninstall(mod.manifest.id)}
+                onclick={() =>
+                  void modStore.uninstall(mod.folderName).catch((e) => {
+                    errorMsg = e instanceof Error ? e.message : String(e);
+                  })}
               >
                 <Trash2 size={13} />
               </button>
@@ -204,7 +210,7 @@
           </div>
 
           <!-- What turning the mod on approves: exactly these files, by hash. -->
-          <details class="text-micro" open={!mod.enabled} data-testid="mod-consent-{mod.manifest.id}">
+          <details class="text-micro" open={!mod.enabled} data-testid="mod-consent-{mod.folderName}">
             <summary class="cursor-pointer text-textMuted">What enabling approves</summary>
             <div class="mt-1 flex flex-col gap-1.5">
               <div>
@@ -218,7 +224,7 @@
                       class="mt-0.5 max-h-48 overflow-auto rounded-lg border border-edge bg-background/60 p-2 font-mono text-textMuted whitespace-pre"
                       tabindex="0"
                       aria-label="Full CSS of {mod.manifest.name}"
-                      data-testid="mod-css-{mod.manifest.id}">{mod.sanitizedCss}</pre>
+                      data-testid="mod-css-{mod.folderName}">{mod.sanitizedCss}</pre>
                   {:else}
                     <span class="text-textMuted"> — nothing in it would apply</span>
                   {/if}

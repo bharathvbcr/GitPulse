@@ -1547,19 +1547,33 @@ pub fn cmd_crash_safe_mode_status() -> SafeModeStatus {
     }
 }
 
+#[cfg(feature = "gui")]
+fn apply_crash_safe_mode_clear_to_mods<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    crash_loop: bool,
+    still_active: bool,
+) {
+    if crash_loop && !still_active {
+        use tauri::Manager as _;
+        if let Some(mods_state) = app.try_state::<crate::mods::ModsState>() {
+            mods_state.apply_safe_mode(app, false, None);
+        } else {
+            crate::mods::set_safe_mode(false, None);
+        }
+    }
+}
+
 /// "Start normally": forgets the loop and takes mods out of safe mode. What
 /// was skipped at startup comes back at the next launch.
 #[cfg(feature = "gui")]
 #[tauri::command(async)]
-pub async fn cmd_crash_safe_mode_clear() -> Result<SafeModeStatus, String> {
-    super::on_blocking_pool(|| {
+pub async fn cmd_crash_safe_mode_clear(app: tauri::AppHandle) -> Result<SafeModeStatus, String> {
+    super::on_blocking_pool(move || {
         let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
         let requested = crate::mods::safe_mode_requested_in_env_or_args(&args);
         let crash_loop = SAFE_MODE.swap(false, Ordering::SeqCst);
         let status = leave_crash_safe_mode(&pending_dir()?, requested.as_deref())?;
-        if crash_loop && !status.active {
-            crate::mods::set_safe_mode(false, None);
-        }
+        apply_crash_safe_mode_clear_to_mods(&app, crash_loop, status.active);
         Ok(status)
     })
     .await?
@@ -2889,5 +2903,27 @@ mod tests {
 
     fn lines(spec: &[&str]) -> Vec<String> {
         spec.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[cfg(feature = "gui")]
+    #[test]
+    fn crash_safe_mode_clear_restarts_mod_watcher() {
+        use tauri::Manager as _;
+
+        let _guard = crate::mods::safe_mode_test_lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tauri::test::mock_builder().build(crate::context()).unwrap();
+        app.manage(crate::mods::ModsState::with_root(tmp.path().to_path_buf()));
+
+        let mods_state = app.state::<crate::mods::ModsState>();
+        mods_state.apply_safe_mode(app.handle(), true, Some("crash loop".into()));
+        assert!(crate::mods::is_safe_mode());
+        assert!(mods_state.watcher.lock().unwrap().is_none());
+
+        apply_crash_safe_mode_clear_to_mods(app.handle(), true, false);
+        assert!(!crate::mods::is_safe_mode());
+        assert!(mods_state.watcher.lock().unwrap().is_some());
+
+        crate::mods::set_safe_mode(false, None);
     }
 }

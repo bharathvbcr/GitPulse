@@ -28,6 +28,9 @@ export function describeSlotNode(node: Readonly<Record<string, unknown>>): strin
  */
 export function unchangedSinceShown(shown: InstalledModView, fresh: ModsSnapshot): boolean {
   return fresh.mods.some(
-    (m) => m.manifest.id === shown.manifest.id && m.contentSha256 === shown.contentSha256,
+    (m) =>
+      m.folderName === shown.folderName &&
+      m.manifest.id === shown.manifest.id &&
+      m.contentSha256 === shown.contentSha256,
   );
 }

@@ -2,7 +2,7 @@ use super::{off_thread, CommandError, IpcError};
 use crate::mods::package::install_mod_from_source;
 use crate::mods::registry::ModsSnapshot;
 use crate::mods::watcher::EVENT_MODS_CHANGED;
-use crate::mods::{set_safe_mode, ModsState};
+use crate::mods::ModsState;
 use crate::tool_config::{self, ToolConfig};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -55,7 +55,7 @@ pub async fn cmd_mods_install(
 pub async fn cmd_mods_set_enabled(
     app: AppHandle,
     state: State<'_, ModsState>,
-    mod_id: String,
+    folder_name: String,
     enabled: bool,
     expected_sha256: Option<String>,
     disabled_features: Option<Vec<String>>,
@@ -66,7 +66,7 @@ pub async fn cmd_mods_set_enabled(
         let mut reg = registry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        reg.set_enabled(&mod_id, enabled, expected_sha256.as_deref())
+        reg.set_enabled(&folder_name, enabled, expected_sha256.as_deref())
             .map_err(CommandError::from)?;
         Ok(reg.snapshot(&disabled))
     })
@@ -79,7 +79,7 @@ pub async fn cmd_mods_set_enabled(
 pub async fn cmd_mods_uninstall(
     app: AppHandle,
     state: State<'_, ModsState>,
-    mod_id: String,
+    folder_name: String,
     disabled_features: Option<Vec<String>>,
 ) -> Result<ModsSnapshot, IpcError> {
     let registry = Arc::clone(&state.registry);
@@ -88,7 +88,7 @@ pub async fn cmd_mods_uninstall(
         let mut reg = registry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        reg.remove_mod(&mod_id).map_err(CommandError::from)?;
+        reg.remove_mod(&folder_name).map_err(CommandError::from)?;
         Ok(reg.snapshot(&disabled))
     })
     .await?;
@@ -100,7 +100,7 @@ pub async fn cmd_mods_uninstall(
 pub async fn cmd_mods_approve_consent(
     app: AppHandle,
     state: State<'_, ModsState>,
-    mod_id: String,
+    folder_name: String,
     sha256: String,
     disabled_features: Option<Vec<String>>,
 ) -> Result<ModsSnapshot, IpcError> {
@@ -110,13 +110,24 @@ pub async fn cmd_mods_approve_consent(
         let mut reg = registry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        reg.approve_consent(&mod_id, &sha256)
+        reg.approve_consent(&folder_name, &sha256)
             .map_err(CommandError::from)?;
         Ok(reg.snapshot(&disabled))
     })
     .await?;
     let _ = app.emit(EVENT_MODS_CHANGED, ());
     Ok(snap)
+}
+
+fn apply_safe_mode_command<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    state: &ModsState,
+    enabled: Option<bool>,
+    reason: Option<String>,
+) {
+    if let Some(on) = enabled {
+        state.apply_safe_mode(app, on, reason);
+    }
 }
 
 #[tauri::command(async)]
@@ -127,25 +138,16 @@ pub async fn cmd_mods_safe_mode(
     reason: Option<String>,
     disabled_features: Option<Vec<String>>,
 ) -> Result<ModsSnapshot, IpcError> {
-    let changed = if let Some(on) = enabled {
-        set_safe_mode(on, reason);
-        true
-    } else {
-        false
-    };
+    apply_safe_mode_command(&app, &state, enabled, reason);
     let registry = Arc::clone(&state.registry);
     let disabled = disabled_features.unwrap_or_default();
-    let snap = off_thread(move || {
+    off_thread(move || {
         let reg = registry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         Ok(reg.snapshot(&disabled))
     })
-    .await?;
-    if changed {
-        let _ = app.emit(EVENT_MODS_CHANGED, ());
-    }
-    Ok(snap)
+    .await
 }
 
 /// Preferences a person may carry to another machine. Protection modes (the
@@ -279,5 +281,35 @@ mod config_import_tests {
         let import = parse_config_import(&carried).unwrap();
         assert!(import.session_alerts.is_none());
         assert!(import.desktop_chrome.is_none() && import.notifications.is_none());
+    }
+
+    #[test]
+    fn cmd_mods_safe_mode_drops_and_restarts_mod_watcher() {
+        let _guard = crate::mods::safe_mode_test_lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tauri::test::mock_builder().build(crate::context()).unwrap();
+        let state = ModsState::with_root(tmp.path().to_path_buf());
+
+        // Normal start -> watcher running
+        apply_safe_mode_command(app.handle(), &state, Some(false), None);
+        assert!(!crate::mods::is_safe_mode());
+        assert!(state.watcher.lock().unwrap().is_some());
+
+        // Enter Safe Mode -> watcher dropped
+        apply_safe_mode_command(
+            app.handle(),
+            &state,
+            Some(true),
+            Some("Toggled from Settings".into()),
+        );
+        assert!(crate::mods::is_safe_mode());
+        assert!(state.watcher.lock().unwrap().is_none());
+
+        // Exit Safe Mode -> watcher recreated
+        apply_safe_mode_command(app.handle(), &state, Some(false), None);
+        assert!(!crate::mods::is_safe_mode());
+        assert!(state.watcher.lock().unwrap().is_some());
+
+        crate::mods::set_safe_mode(false, None);
     }
 }

@@ -1,9 +1,14 @@
 use super::css_sanitizer::{sanitize_mod_css, MAX_MOD_CSS_BYTES};
-use super::schema::{is_valid_mod_id, validate_manifest_json, ModManifest};
+use super::fs_guard::{
+    ensure_no_symlinks_under, is_valid_folder_name, read_capped_no_follow,
+    read_to_string_capped_no_follow, remove_folder_no_symlinks, SYMLINK_DISALLOWED_MSG,
+};
+use super::schema::{validate_manifest_json, ModManifest, MAX_MOD_MANIFEST_BYTES};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -20,6 +25,8 @@ struct PersistedModState {
 #[serde(rename_all = "camelCase")]
 pub struct InstalledModView {
     pub manifest: ModManifest,
+    /// Validated single-segment directory name under `mods_dir`.
+    pub folder_name: String,
     pub enabled: bool,
     pub active: bool,
     pub content_sha256: String,
@@ -78,15 +85,11 @@ pub fn compute_mod_content_hash(raw_manifest: &str, css: Option<&[u8]>) -> Strin
     out
 }
 
-/// Reads a mod's CSS once, at most one byte past the cap so an oversized file
-/// is seen as oversized without being read whole.
-fn read_css_capped(path: &Path) -> std::io::Result<Vec<u8>> {
-    use std::io::Read;
-    let mut bytes = Vec::new();
-    fs::File::open(path)?
-        .take(MAX_MOD_CSS_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    Ok(bytes)
+/// Reads a mod's CSS once without following symlinks, at most one byte past the
+/// cap so an oversized file is seen as oversized without being read whole.
+fn read_css_capped(dir: &Path, rel: &str) -> Result<Vec<u8>, String> {
+    read_capped_no_follow(dir, Path::new(rel), MAX_MOD_CSS_BYTES)
+        .map_err(|e| format!("Cannot read mod CSS file '{rel}': {e}"))
 }
 
 /// A mod's files, each read once.
@@ -98,9 +101,10 @@ struct ModFiles {
 
 fn read_mod_files(dir: &Path, raw: &str) -> Result<ModFiles, Vec<String>> {
     let manifest = validate_manifest_json(raw)?;
-    let css = manifest.css_file.as_ref().map(|rel| {
-        read_css_capped(&dir.join(rel)).map_err(|e| format!("Missing mod CSS file '{rel}': {e}"))
-    });
+    let css = manifest
+        .css_file
+        .as_ref()
+        .map(|rel| read_css_capped(dir, rel));
     let hash = compute_mod_content_hash(
         raw,
         css.as_ref()
@@ -112,6 +116,51 @@ fn read_mod_files(dir: &Path, raw: &str) -> Result<ModFiles, Vec<String>> {
         css,
         hash,
     })
+}
+
+fn fallback_error_view(
+    folder_name: String,
+    dir: &Path,
+    content_sha256: String,
+    error: String,
+) -> InstalledModView {
+    InstalledModView {
+        manifest: ModManifest {
+            schema: super::schema::MOD_SCHEMA_ID.into(),
+            id: folder_name.clone(),
+            name: folder_name.clone(),
+            version: "0.0.0".into(),
+            description: String::new(),
+            author: String::new(),
+            tier: 1,
+            requires_features: Vec::new(),
+            css_file: None,
+            palette_commands: Vec::new(),
+            slots: Vec::new(),
+        },
+        folder_name,
+        enabled: false,
+        active: false,
+        content_sha256,
+        needs_consent: false,
+        consent_reason: None,
+        sanitized_css: None,
+        css_bytes: None,
+        css_warnings: Vec::new(),
+        blocked_by_features: Vec::new(),
+        error: Some(error),
+        install_dir: dir.to_string_lossy().into_owned(),
+    }
+}
+
+fn append_error(slot: &mut Option<String>, msg: String) {
+    match slot {
+        Some(existing) => {
+            existing.push_str("; ");
+            existing.push_str(&msg);
+        }
+        None => *slot = Some(msg),
+    }
 }
 
 pub struct ModRegistry {
@@ -168,15 +217,61 @@ impl ModRegistry {
         Ok(())
     }
 
-    /// Content hash (manifest + CSS bytes) of the installed mod as it is on
-    /// disk right now: what enabling it would bind the person's consent to.
-    fn content_hash_on_disk(&self, mod_id: &str) -> Result<String, String> {
-        let dir = self.root_dir.join(mod_id);
-        let raw = fs::read_to_string(dir.join("manifest.json"))
-            .map_err(|e| format!("Cannot read mod '{mod_id}': {e}"))?;
-        read_mod_files(&dir, &raw)
-            .map(|files| files.hash)
-            .map_err(|errs| errs.join("; "))
+    /// Content hash (manifest + CSS bytes) of the installed mod in `folder_name`
+    /// as it is on disk right now: what enabling it would bind the person's
+    /// consent to. Rejects symlinks on the directory, manifest, and CSS path.
+    fn content_hash_on_disk(&self, folder_name: &str) -> Result<(ModManifest, String), String> {
+        if !is_valid_folder_name(folder_name) {
+            return Err("Invalid mod folder name".into());
+        }
+        let dir = ensure_no_symlinks_under(&self.root_dir, Path::new(folder_name))
+            .map_err(|e| format!("Cannot read mod '{folder_name}': {e}"))?;
+        let raw = read_to_string_capped_no_follow(
+            &dir,
+            Path::new("manifest.json"),
+            MAX_MOD_MANIFEST_BYTES,
+        )
+        .map_err(|e| format!("Cannot read mod '{folder_name}': {e}"))?;
+        let files = read_mod_files(&dir, &raw).map_err(|errs| errs.join("; "))?;
+        if let Some(Err(e)) = files.css {
+            return Err(e);
+        }
+        Ok((files.manifest, files.hash))
+    }
+
+    fn count_folders_with_manifest_id(&self, target_id: &str) -> usize {
+        let Ok(entries) = fs::read_dir(&self.root_dir) else {
+            return 0;
+        };
+        let mut count = 0usize;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.starts_with('.') || !is_valid_folder_name(name) {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                continue;
+            }
+            let Ok(raw) = read_to_string_capped_no_follow(
+                &path,
+                Path::new("manifest.json"),
+                MAX_MOD_MANIFEST_BYTES,
+            ) else {
+                continue;
+            };
+            if let Ok(manifest) = validate_manifest_json(&raw) {
+                if manifest.id == target_id {
+                    count += 1;
+                }
+            }
+        }
+        count
     }
 
     /// Turning a mod on is the person's consent to exactly the bytes on disk
@@ -186,51 +281,67 @@ impl ModRegistry {
     ///
     /// Enabling must carry the hash of the content the person was shown
     /// (`expected_hash`), and is refused when the files on disk no longer hash
-    /// to it: consent to old bytes never enables new ones.
+    /// to it, when `folder_name` does not match `manifest.id`, or when another
+    /// folder declares the same `manifest.id`.
     pub fn set_enabled(
         &mut self,
-        mod_id: &str,
+        folder_name: &str,
         enabled: bool,
         expected_hash: Option<&str>,
     ) -> Result<(), String> {
-        if !is_valid_mod_id(mod_id) {
-            return Err("Invalid mod id".into());
+        if !is_valid_folder_name(folder_name) {
+            return Err("Invalid mod folder name".into());
         }
         if enabled {
             let shown =
                 expected_hash.ok_or("Enabling a mod needs the content hash it was shown")?;
-            let hash = self.content_hash_on_disk(mod_id)?;
+            let (manifest, hash) = self.content_hash_on_disk(folder_name)?;
+            if folder_name != manifest.id {
+                return Err(format!(
+                    "Cannot enable mod in folder '{folder_name}': folder name does not match manifest id '{}'",
+                    manifest.id
+                ));
+            }
+            if self.count_folders_with_manifest_id(&manifest.id) > 1 {
+                return Err(format!(
+                    "Cannot enable mod '{}': duplicate mod id found in multiple folders",
+                    manifest.id
+                ));
+            }
             if hash != shown {
                 return Err("The mod changed since it was shown; review it again".into());
             }
             self.persisted
                 .consent_hashes
-                .insert(mod_id.to_string(), hash);
+                .insert(manifest.id.clone(), hash);
+            self.persisted.enabled.insert(manifest.id, true);
+        } else {
+            self.persisted
+                .enabled
+                .insert(folder_name.to_string(), false);
         }
-        self.persisted.enabled.insert(mod_id.to_string(), enabled);
         self.save_state()
     }
 
     /// Enables the mod for the content the person was shown (`sha256`). A hash
     /// that is no longer the content on disk is refused, so an approval of old
     /// bytes can never enable new ones.
-    pub fn approve_consent(&mut self, mod_id: &str, sha256: &str) -> Result<(), String> {
-        if !is_valid_mod_id(mod_id) || sha256.len() != 64 {
+    pub fn approve_consent(&mut self, folder_name: &str, sha256: &str) -> Result<(), String> {
+        if !is_valid_folder_name(folder_name) || sha256.len() != 64 {
             return Err("Invalid mod consent approval parameters".into());
         }
-        self.set_enabled(mod_id, true, Some(sha256))
+        self.set_enabled(folder_name, true, Some(sha256))
     }
 
-    pub fn remove_mod(&mut self, mod_id: &str) -> Result<(), String> {
-        if !is_valid_mod_id(mod_id) {
-            return Err("Invalid mod id".into());
+    /// Removes only the targeted `folder_name` after validating it as a single
+    /// normal path component and verifying it is not a symlink.
+    pub fn remove_mod(&mut self, folder_name: &str) -> Result<(), String> {
+        if !is_valid_folder_name(folder_name) {
+            return Err("Invalid mod folder name".into());
         }
-        let dir = self.root_dir.join(mod_id);
-        if dir.exists() {
-            fs::remove_dir_all(&dir).map_err(|e| e.to_string())?;
-        }
-        self.persisted.enabled.remove(mod_id);
-        self.persisted.consent_hashes.remove(mod_id);
+        remove_folder_no_symlinks(&self.root_dir, folder_name)?;
+        self.persisted.enabled.remove(folder_name);
+        self.persisted.consent_hashes.remove(folder_name);
         self.save_state()
     }
 
@@ -238,46 +349,115 @@ impl ModRegistry {
         let safe_mode = super::is_safe_mode();
         let safe_mode_reason = super::safe_mode_reason();
         let disabled_set: HashSet<&str> = disabled_features.iter().map(String::as_str).collect();
-        let mut mods = Vec::new();
+        let mut collected: Vec<(InstalledModView, bool)> = Vec::new();
+        let mut id_counts: HashMap<String, usize> = HashMap::new();
 
         if let Ok(entries) = fs::read_dir(&self.root_dir) {
-            let mut dirs: Vec<PathBuf> = entries
-                .filter_map(|e| e.ok().map(|entry| entry.path()))
-                .filter(|p| {
-                    p.is_dir()
-                        && p.file_name()
-                            .and_then(|n| n.to_str())
-                            .is_some_and(|n| !n.starts_with('.'))
+            let mut dirs: Vec<(String, PathBuf, fs::Metadata)> = entries
+                .filter_map(|e| e.ok())
+                .filter_map(|entry| {
+                    let path = entry.path();
+                    let name = path.file_name()?.to_str()?.to_string();
+                    if name.starts_with('.') || !is_valid_folder_name(&name) {
+                        return None;
+                    }
+                    let meta = fs::symlink_metadata(&path).ok()?;
+                    if meta.is_dir() || meta.file_type().is_symlink() {
+                        Some((name, path, meta))
+                    } else {
+                        None
+                    }
                 })
                 .collect();
-            dirs.sort();
+            dirs.sort_by(|a, b| a.0.cmp(&b.0));
 
-            for dir in dirs {
-                let manifest_path = dir.join("manifest.json");
-                if !manifest_path.exists() {
+            for (folder_name, dir, meta) in dirs {
+                if meta.file_type().is_symlink() {
+                    collected.push((
+                        fallback_error_view(
+                            folder_name,
+                            &dir,
+                            String::new(),
+                            SYMLINK_DISALLOWED_MSG.into(),
+                        ),
+                        false,
+                    ));
                     continue;
                 }
-                let Ok(raw) = fs::read_to_string(&manifest_path) else {
-                    continue;
+
+                let manifest_path = dir.join("manifest.json");
+                match fs::symlink_metadata(&manifest_path) {
+                    Ok(m) if m.file_type().is_symlink() => {
+                        collected.push((
+                            fallback_error_view(
+                                folder_name,
+                                &dir,
+                                String::new(),
+                                format!("{SYMLINK_DISALLOWED_MSG} (manifest.json)"),
+                            ),
+                            false,
+                        ));
+                        continue;
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) => {
+                        collected.push((
+                            fallback_error_view(
+                                folder_name,
+                                &dir,
+                                String::new(),
+                                format!("Cannot read manifest.json: {e}"),
+                            ),
+                            false,
+                        ));
+                        continue;
+                    }
+                }
+
+                let raw = match read_to_string_capped_no_follow(
+                    &dir,
+                    Path::new("manifest.json"),
+                    MAX_MOD_MANIFEST_BYTES,
+                ) {
+                    Ok(text) => text,
+                    Err(e) => {
+                        collected.push((
+                            fallback_error_view(
+                                folder_name,
+                                &dir,
+                                String::new(),
+                                format!("Cannot read manifest.json: {e}"),
+                            ),
+                            false,
+                        ));
+                        continue;
+                    }
                 };
+
                 match read_mod_files(&dir, &raw) {
                     Ok(ModFiles {
                         manifest,
                         css,
                         hash: content_sha256,
                     }) => {
-                        let approved = self
-                            .persisted
-                            .consent_hashes
-                            .get(&manifest.id)
-                            .map(String::as_str)
-                            == Some(content_sha256.as_str());
-                        let user_enabled = self
-                            .persisted
-                            .enabled
-                            .get(&manifest.id)
-                            .copied()
-                            .unwrap_or(false);
+                        *id_counts.entry(manifest.id.clone()).or_insert(0) += 1;
+
+                        let folder_matches_id = folder_name == manifest.id;
+                        let approved = folder_matches_id
+                            && self
+                                .persisted
+                                .consent_hashes
+                                .get(&manifest.id)
+                                .map(String::as_str)
+                                == Some(content_sha256.as_str());
+                        let user_enabled = folder_matches_id
+                            && self
+                                .persisted
+                                .enabled
+                                .get(&manifest.id)
+                                .copied()
+                                .unwrap_or(false);
                         // Off until the person turns it on, and off again when
                         // its content stops being what they turned on.
                         let changed_since_enabled = user_enabled && !approved;
@@ -290,13 +470,26 @@ impl ModRegistry {
                         let mut css_bytes = None;
                         let mut error = None;
 
+                        if !folder_matches_id {
+                            append_error(
+                                &mut error,
+                                format!(
+                                    "Mod folder '{folder_name}' does not match manifest id '{}'",
+                                    manifest.id
+                                ),
+                            );
+                        }
+
                         // The buffer that was hashed is the buffer that is sanitised.
                         match css {
                             None => {}
-                            Some(Err(e)) => error = Some(e),
+                            Some(Err(e)) => append_error(&mut error, e),
                             Some(Ok(bytes)) if bytes.len() > MAX_MOD_CSS_BYTES => {
                                 css_bytes = Some(bytes.len());
-                                error = Some("Mod CSS file exceeds 64 KiB limit".into());
+                                append_error(
+                                    &mut error,
+                                    "Mod CSS file exceeds 64 KiB limit".into(),
+                                );
                             }
                             Some(Ok(bytes)) => {
                                 css_bytes = Some(bytes.len());
@@ -312,7 +505,9 @@ impl ModRegistry {
                                         sanitized_css = Some(res.css);
                                         css_warnings = res.warnings;
                                     }
-                                    Err(e) => error = Some(format!("CSS rejected: {e}")),
+                                    Err(e) => {
+                                        append_error(&mut error, format!("CSS rejected: {e}"))
+                                    }
                                 }
                             }
                         }
@@ -324,64 +519,67 @@ impl ModRegistry {
                             .cloned()
                             .collect();
 
-                        let enabled = user_enabled && approved;
+                        let enabled = folder_matches_id && user_enabled && approved;
                         let active = !safe_mode
                             && enabled
                             && !needs_consent
                             && blocked_by_features.is_empty()
                             && error.is_none();
 
-                        mods.push(InstalledModView {
-                            manifest,
-                            enabled,
-                            active,
-                            content_sha256,
-                            needs_consent,
-                            consent_reason,
-                            sanitized_css,
-                            css_bytes,
-                            css_warnings,
-                            blocked_by_features,
-                            error,
-                            install_dir: dir.to_string_lossy().into_owned(),
-                        });
+                        collected.push((
+                            InstalledModView {
+                                manifest,
+                                folder_name,
+                                enabled,
+                                active,
+                                content_sha256,
+                                needs_consent,
+                                consent_reason,
+                                sanitized_css,
+                                css_bytes,
+                                css_warnings,
+                                blocked_by_features,
+                                error,
+                                install_dir: dir.to_string_lossy().into_owned(),
+                            },
+                            true,
+                        ));
                     }
                     Err(errs) => {
-                        let fallback_id = dir
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("invalid-mod")
-                            .to_string();
-                        mods.push(InstalledModView {
-                            manifest: ModManifest {
-                                schema: super::schema::MOD_SCHEMA_ID.into(),
-                                id: fallback_id.clone(),
-                                name: fallback_id,
-                                version: "0.0.0".into(),
-                                description: String::new(),
-                                author: String::new(),
-                                tier: 1,
-                                requires_features: Vec::new(),
-                                css_file: None,
-                                palette_commands: Vec::new(),
-                                slots: Vec::new(),
-                            },
-                            enabled: false,
-                            active: false,
-                            content_sha256: sha256_hex_bytes(raw.as_bytes()),
-                            needs_consent: false,
-                            consent_reason: None,
-                            sanitized_css: None,
-                            css_bytes: None,
-                            css_warnings: Vec::new(),
-                            blocked_by_features: Vec::new(),
-                            error: Some(errs.join("; ")),
-                            install_dir: dir.to_string_lossy().into_owned(),
-                        });
+                        collected.push((
+                            fallback_error_view(
+                                folder_name,
+                                &dir,
+                                sha256_hex_bytes(raw.as_bytes()),
+                                errs.join("; "),
+                            ),
+                            false,
+                        ));
                     }
                 }
             }
         }
+
+        let mods = collected
+            .into_iter()
+            .map(|(mut view, has_valid_manifest)| {
+                if has_valid_manifest && id_counts.get(&view.manifest.id).copied().unwrap_or(0) > 1
+                {
+                    view.enabled = false;
+                    view.active = false;
+                    view.needs_consent = false;
+                    view.consent_reason = None;
+                    append_error(
+                        &mut view.error,
+                        format!(
+                            "Duplicate mod id '{}' found in multiple folders",
+                            view.manifest.id
+                        ),
+                    );
+                }
+                view
+            })
+            .collect();
 
         ModsSnapshot {
             state_error: self.state_error.clone(),
@@ -651,5 +849,200 @@ mod tests {
                 view.error.is_some() || view.sanitized_css.as_deref().is_some_and(|c| c.is_empty())
             );
         }
+    }
+
+    fn write_mod_in_folder(root: &Path, folder: &str, id: &str, css: Option<&str>) -> PathBuf {
+        let dir = root.join(folder);
+        fs::create_dir_all(&dir).unwrap();
+        let mut manifest = serde_json::json!({
+            "schema": MOD_SCHEMA_ID,
+            "id": id,
+            "name": format!("Mod {id}"),
+            "version": "1.0.0",
+        });
+        if let Some(css_body) = css {
+            manifest["css_file"] = serde_json::json!("theme.css");
+            fs::write(dir.join("theme.css"), css_body).unwrap();
+        }
+        fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
+        dir
+    }
+
+    #[test]
+    fn uninstalling_a_renamed_or_duplicate_folder_leaves_the_canonical_mod_untouched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let canonical_dir = write_mod_in_folder(
+            tmp.path(),
+            "theme-mod",
+            "theme-mod",
+            Some(".gp-card { color: red }"),
+        );
+        let mut reg = ModRegistry::load(tmp.path());
+        enable(&mut reg, "theme-mod");
+        assert!(reg.snapshot(&[]).mods[0].active);
+
+        // User copies the mod into a duplicate folder with the same manifest.id.
+        let copy_dir = write_mod_in_folder(
+            tmp.path(),
+            "theme-mod-copy",
+            "theme-mod",
+            Some(".gp-card { color: blue }"),
+        );
+        // And also drops a renamed mod with a different id.
+        let renamed_dir = write_mod_in_folder(
+            tmp.path(),
+            "wrong-folder",
+            "other-mod",
+            Some(".gp-card { color: green }"),
+        );
+
+        let snap = reg.snapshot(&[]);
+        assert_eq!(snap.mods.len(), 3);
+
+        let canonical = snap
+            .mods
+            .iter()
+            .find(|m| m.folder_name == "theme-mod")
+            .unwrap();
+        let copy = snap
+            .mods
+            .iter()
+            .find(|m| m.folder_name == "theme-mod-copy")
+            .unwrap();
+        let renamed = snap
+            .mods
+            .iter()
+            .find(|m| m.folder_name == "wrong-folder")
+            .unwrap();
+
+        // Both duplicate folders are flagged and disabled; renamed folder is also flagged.
+        assert!(!canonical.active && !canonical.enabled);
+        assert!(canonical
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("Duplicate mod id"));
+        assert!(!copy.active && !copy.enabled);
+        assert!(copy.error.as_deref().unwrap().contains("Duplicate mod id"));
+        assert!(copy.error.as_deref().unwrap().contains("does not match"));
+        assert!(!renamed.active && !renamed.enabled);
+        assert!(renamed.error.as_deref().unwrap().contains("does not match"));
+
+        // Enabling any mismatched or duplicate folder is refused.
+        assert!(reg
+            .set_enabled("theme-mod", true, Some(&canonical.content_sha256))
+            .is_err());
+        assert!(reg
+            .set_enabled("theme-mod-copy", true, Some(&copy.content_sha256))
+            .is_err());
+        assert!(reg
+            .set_enabled("wrong-folder", true, Some(&renamed.content_sha256))
+            .is_err());
+
+        // Uninstall only the duplicate copy and the renamed folder.
+        reg.remove_mod("theme-mod-copy").unwrap();
+        reg.remove_mod("wrong-folder").unwrap();
+        assert!(!copy_dir.exists());
+        assert!(!renamed_dir.exists());
+        assert!(canonical_dir.exists());
+
+        // Canonical mod and its saved consent survive untouched and return to active.
+        let after = reg.snapshot(&[]);
+        assert_eq!(after.mods.len(), 1);
+        assert_eq!(after.mods[0].folder_name, "theme-mod");
+        assert!(after.mods[0].enabled);
+        assert!(after.mods[0].active);
+        assert!(after.mods[0].error.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn runtime_snapshot_enable_and_remove_reject_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.txt"), "keep-me").unwrap();
+        fs::write(
+            outside.join("manifest.json"),
+            serde_json::json!({
+                "schema": MOD_SCHEMA_ID,
+                "id": "linked-mod",
+                "name": "Linked Mod",
+                "version": "1.0.0"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(outside.join("theme.css"), ".gp-card { color: red }").unwrap();
+
+        let mods_root = tmp.path().join("mods");
+        fs::create_dir_all(&mods_root).unwrap();
+
+        // 1. Symlinked mod folder
+        symlink(&outside, mods_root.join("linked-mod")).unwrap();
+
+        // 2. Real folder with symlinked manifest.json
+        let linked_manifest = mods_root.join("linked-manifest");
+        fs::create_dir_all(&linked_manifest).unwrap();
+        symlink(
+            outside.join("manifest.json"),
+            linked_manifest.join("manifest.json"),
+        )
+        .unwrap();
+
+        // 3. Real folder with symlinked nested CSS subpath
+        let linked_css = mods_root.join("linked-css");
+        fs::create_dir_all(&linked_css).unwrap();
+        fs::write(
+            linked_css.join("manifest.json"),
+            serde_json::json!({
+                "schema": MOD_SCHEMA_ID,
+                "id": "linked-css",
+                "name": "Linked CSS",
+                "version": "1.0.0",
+                "css_file": "sub/theme.css"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        symlink(&outside, linked_css.join("sub")).unwrap();
+
+        let mut reg = ModRegistry::load(&mods_root);
+        let snap = reg.snapshot(&[]);
+        assert_eq!(snap.mods.len(), 3);
+        for view in &snap.mods {
+            assert!(!view.active && !view.enabled, "{}", view.folder_name);
+            assert!(
+                view.error.as_deref().unwrap_or("").contains("Symlinks"),
+                "{}: {:?}",
+                view.folder_name,
+                view.error
+            );
+        }
+
+        // Enabling any symlinked mod is refused.
+        let css_hash = snap
+            .mods
+            .iter()
+            .find(|m| m.folder_name == "linked-css")
+            .unwrap()
+            .content_sha256
+            .clone();
+        assert!(reg
+            .set_enabled("linked-mod", true, Some(&"0".repeat(64)))
+            .is_err());
+        assert!(reg
+            .set_enabled("linked-manifest", true, Some(&"0".repeat(64)))
+            .is_err());
+        assert!(reg
+            .set_enabled("linked-css", true, Some(&css_hash))
+            .is_err());
+
+        // Removing a symlinked mod folder is refused and leaves outside untouched.
+        let err = reg.remove_mod("linked-mod").unwrap_err();
+        assert!(err.contains("Symlinks"), "{err}");
+        assert!(outside.join("secret.txt").exists());
     }
 }

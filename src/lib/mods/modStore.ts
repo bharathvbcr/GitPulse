@@ -154,23 +154,23 @@ function createModStore() {
      * Turning a mod on carries the content hash the person was shown; the app
      * refuses it when the files have changed since.
      */
-    setEnabled: (modId: string, enabled: boolean, expectedSha256?: string) =>
+    setEnabled: (folderName: string, enabled: boolean, expectedSha256?: string) =>
       latest(() =>
         invoke<ModsSnapshot>("cmd_mods_set_enabled", {
-          modId,
+          folderName,
           enabled,
           expectedSha256: expectedSha256 ?? null,
           disabledFeatures: disabled(),
         }),
       ),
-    uninstall: (modId: string) =>
+    uninstall: (folderName: string) =>
       latest(() =>
-        invoke<ModsSnapshot>("cmd_mods_uninstall", { modId, disabledFeatures: disabled() }),
+        invoke<ModsSnapshot>("cmd_mods_uninstall", { folderName, disabledFeatures: disabled() }),
       ),
-    approveConsent: (modId: string, sha256: string) =>
+    approveConsent: (folderName: string, sha256: string) =>
       latest(() =>
         invoke<ModsSnapshot>("cmd_mods_approve_consent", {
-          modId,
+          folderName,
           sha256,
           disabledFeatures: disabled(),
         }),

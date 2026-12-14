@@ -2,8 +2,8 @@ import { describe, expect, it } from "vitest";
 import { MOD_CHANGED_MESSAGE, describeSlotNode, unchangedSinceShown } from "./consent";
 import type { InstalledModView, ModsSnapshot } from "./types";
 
-function view(id: string, sha: string): InstalledModView {
-  return { manifest: { id }, contentSha256: sha } as unknown as InstalledModView;
+function view(id: string, sha: string, folderName = id): InstalledModView {
+  return { manifest: { id }, folderName, contentSha256: sha } as unknown as InstalledModView;
 }
 function snap(...mods: InstalledModView[]): ModsSnapshot {
   return { mods } as unknown as ModsSnapshot;
@@ -26,10 +26,11 @@ describe("describeSlotNode", () => {
 });
 
 describe("unchangedSinceShown", () => {
-  it("is true only while the same id still has the shown hash", () => {
-    const shown = view("a", "h1");
-    expect(unchangedSinceShown(shown, snap(view("a", "h1")))).toBe(true);
-    expect(unchangedSinceShown(shown, snap(view("a", "h2")))).toBe(false);
+  it("is true only while the same folder and id still have the shown hash", () => {
+    const shown = view("a", "h1", "a");
+    expect(unchangedSinceShown(shown, snap(view("a", "h1", "a")))).toBe(true);
+    expect(unchangedSinceShown(shown, snap(view("a", "h2", "a")))).toBe(false);
+    expect(unchangedSinceShown(shown, snap(view("a", "h1", "a-copy")))).toBe(false);
     expect(unchangedSinceShown(shown, snap())).toBe(false);
     expect(MOD_CHANGED_MESSAGE).toBe("This mod changed; review it again");
   });

@@ -30,6 +30,8 @@ export interface ModManifest {
 
 export interface InstalledModView {
   readonly manifest: ModManifest;
+  /** Validated single-segment directory name under `modsDir`. */
+  readonly folderName: string;
   readonly enabled: boolean;
   readonly active: boolean;
   readonly contentSha256: string;

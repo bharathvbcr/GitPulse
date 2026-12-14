@@ -1,3 +1,4 @@
+use super::fs_guard::{copy_file_no_follow, read_to_string_capped_no_follow, reject_symlink};
 use super::schema::{is_safe_relative_path, validate_manifest_json, ModManifest};
 use crate::engine::git_writer::{CloneOptions, GitWriter};
 use std::fs;
@@ -124,27 +125,29 @@ fn copy_dir_no_symlinks(
     if depth > 6 {
         return Err("Mod directory nesting exceeds maximum depth (6)".into());
     }
+    let src_meta = reject_symlink(src)?;
+    if !src_meta.is_dir() {
+        return Err("Mod source must be a directory".into());
+    }
     fs::create_dir_all(dst).map_err(|e| e.to_string())?;
     for entry in fs::read_dir(src).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
-        let meta = entry.metadata().map_err(|e| e.to_string())?;
-        if meta.file_type().is_symlink() {
-            return Err("Symlinks are disallowed inside installed mods".into());
-        }
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
         if name_str == ".git" {
             continue;
         }
+        let entry_path = entry.path();
+        let meta = reject_symlink(&entry_path)?;
         let target = dst.join(&name);
         if meta.is_dir() {
-            copy_dir_no_symlinks(&entry.path(), &target, depth + 1, total_bytes)?;
+            copy_dir_no_symlinks(&entry_path, &target, depth + 1, total_bytes)?;
         } else {
             *total_bytes = total_bytes.saturating_add(meta.len() as usize);
             if *total_bytes > MAX_UNCOMPRESSED_BYTES {
                 return Err("Mod directory exceeds 2 MiB size limit".into());
             }
-            fs::copy(entry.path(), target).map_err(|e| e.to_string())?;
+            copy_file_no_follow(src, Path::new(&name), &target)?;
         }
     }
     Ok(())
@@ -245,22 +248,24 @@ fn check_tree_budget(root: &Path) -> Result<(), String> {
         if depth > 6 {
             return Err("Mod directory nesting exceeds maximum depth (6)".into());
         }
+        let dir_meta = reject_symlink(dir)?;
+        if !dir_meta.is_dir() {
+            return Err("Mod root must be a directory".into());
+        }
         for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
             let entry = entry.map_err(|e| e.to_string())?;
             let name = entry.file_name();
             if name == ".git" {
                 continue;
             }
-            let meta = entry.metadata().map_err(|e| e.to_string())?;
-            if meta.file_type().is_symlink() {
-                return Err("Symlinks are disallowed inside installed mods".into());
-            }
+            let entry_path = entry.path();
+            let meta = reject_symlink(&entry_path)?;
             *entries += 1;
             if *entries > MAX_TREE_ENTRIES {
                 return Err(format!("Mod has more than {MAX_TREE_ENTRIES} files"));
             }
             if meta.is_dir() {
-                walk(&entry.path(), depth + 1, entries, bytes)?;
+                walk(&entry_path, depth + 1, entries, bytes)?;
             } else {
                 *bytes = bytes.saturating_add(meta.len());
                 if *bytes > MAX_UNCOMPRESSED_BYTES as u64 {
@@ -270,7 +275,12 @@ fn check_tree_budget(root: &Path) -> Result<(), String> {
                     return Err("Mods may not use Git submodules".into());
                 }
                 if name == ".gitattributes" {
-                    let text = fs::read_to_string(entry.path()).unwrap_or_default();
+                    let text = read_to_string_capped_no_follow(
+                        dir,
+                        Path::new(&name),
+                        MAX_UNCOMPRESSED_BYTES,
+                    )
+                    .unwrap_or_default();
                     if text.to_ascii_lowercase().contains("filter=lfs") {
                         return Err("Mods may not use Git LFS".into());
                     }

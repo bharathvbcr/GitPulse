@@ -139,13 +139,7 @@ pub fn on_terminated<R: Runtime>(webview: &Webview<R>) {
     if label == "main" {
         super::exit::disarm(webview.app_handle(), "the main window's page crashed");
         if count > FREE {
-            crate::mods::set_safe_mode(
-                true,
-                Some(format!(
-                    "Auto-enabled Safe Mode after {count} crashes of '{label}' within {}s",
-                    WINDOW.as_secs()
-                )),
-            );
+            enter_webcrash_safe_mode(webview.app_handle(), &label, count);
         }
     }
     if delay.is_zero() {
@@ -165,6 +159,22 @@ pub fn on_terminated<R: Runtime>(webview: &Webview<R>) {
     if let Err(error) = spawned {
         log::error!(target: "desktop", "delayed reload did not start ({error}); reloading now");
         reload(webview);
+    }
+}
+
+fn enter_webcrash_safe_mode<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    label: &str,
+    count: usize,
+) {
+    let reason = Some(format!(
+        "Auto-enabled Safe Mode after {count} crashes of '{label}' within {}s",
+        WINDOW.as_secs()
+    ));
+    if let Some(mods_state) = app.try_state::<crate::mods::ModsState>() {
+        mods_state.apply_safe_mode(app, true, reason);
+    } else {
+        crate::mods::set_safe_mode(true, reason);
     }
 }
 
@@ -568,5 +578,23 @@ mod tests {
             .hibernation
             .set_lifecycle(super::super::hibernate::MainWindowLifecycle::Visible);
         assert!(!should_suppress_termination("main", Some(&state)));
+    }
+
+    #[test]
+    fn webcrash_safe_mode_drops_mod_watcher() {
+        let _guard = crate::mods::safe_mode_test_lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tauri::test::mock_builder().build(crate::context()).unwrap();
+        app.manage(crate::mods::ModsState::with_root(tmp.path().to_path_buf()));
+
+        let mods_state = app.state::<crate::mods::ModsState>();
+        mods_state.apply_safe_mode(app.handle(), false, None);
+        assert!(mods_state.watcher.lock().unwrap().is_some());
+
+        enter_webcrash_safe_mode(app.handle(), "main", FREE + 1);
+        assert!(crate::mods::is_safe_mode());
+        assert!(mods_state.watcher.lock().unwrap().is_none());
+
+        crate::mods::set_safe_mode(false, None);
     }
 }
