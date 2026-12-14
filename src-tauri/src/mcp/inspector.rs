@@ -379,7 +379,14 @@ fn validate_inspector_db_paths(db_path: &Path) -> Result<(), String> {
 fn open_inspector_db_rw(db_path: &Path) -> Result<Connection, String> {
     validate_inspector_db_paths(db_path)?;
     if let Some(parent) = db_path.parent() {
-        crate::fs_entry::ensure_private_dir(parent)?;
+        // Map the error to avoid propagating `meta.uid()` from `ensure_private_dir`
+        // into `log::warn!` (CodeQL `rust/cleartext-logging`).
+        crate::fs_entry::ensure_private_dir(parent).map_err(|_| {
+            format!(
+                "inspector state directory {} is unavailable or not private",
+                parent.display()
+            )
+        })?;
     }
     crate::fs_entry::precreate_private_file(db_path)?;
     validate_inspector_db_paths(db_path)?;
