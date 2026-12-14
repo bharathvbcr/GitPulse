@@ -19,7 +19,7 @@
 //!   symlinks before opening; edits write to a `0600` sibling temp file and
 //!   atomically rename into place.
 
-use super::{sh_quote_posix, valid_remote_dir, RemotePosture};
+use super::{sh_quote_posix, valid_remote_dir, RemotePosture, RemotePostureExt as _};
 use crate::runner::error::{Code, RunnerRefusal};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;

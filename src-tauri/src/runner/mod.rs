@@ -18,7 +18,7 @@ pub mod registry;
 pub mod service;
 pub mod ssh;
 pub mod transport;
-pub mod tunnel;
+pub use waylode_runner_transport::tunnel;
 pub mod types;
 pub mod wire;
 

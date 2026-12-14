@@ -64,6 +64,13 @@ pub async fn cmd_runner_list() -> Result<Vec<RunnerView>, IpcError> {
     off_thread(|| RunnerService::global().list().map_err(CommandError::from)).await
 }
 
+/// Live machine supervisor connection states for registered runners.
+#[tauri::command(async)]
+pub async fn cmd_runner_machine_states(
+) -> Result<Vec<crate::runner::transport::supervisor::MachineStatusSnapshot>, IpcError> {
+    off_thread(|| Ok(RunnerService::global().machine_statuses())).await
+}
+
 /// Registers an `~/.ssh/config` host alias as a runner with strict known_hosts pinning (no TOFU).
 #[tauri::command(async)]
 pub async fn cmd_runner_add(
@@ -250,6 +257,85 @@ pub async fn cmd_runner_reconnect<R: tauri::Runtime>(
         RunnerService::global()
             .reconnect(&session_id, &spawner)
             .map_err(CommandError::from)
+    })
+    .await
+}
+
+struct SignInExitObserver {
+    run_id: String,
+    runner_id: String,
+}
+
+impl crate::terminal::SessionObserver for SignInExitObserver {
+    fn run_id(&self) -> &str {
+        &self.run_id
+    }
+
+    fn before_spawn(&self, _session_id: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn started(
+        &self,
+        _session_id: &str,
+        _process: Result<(u32, String), String>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn spawn_failed(&self, _session_id: &str, _reason: &str) {
+        RunnerService::global().notify_signin_completed(&self.runner_id, None);
+    }
+
+    fn finished(&self, payload: &crate::terminal::TerminalExitPayload) {
+        RunnerService::global().notify_signin_completed(&self.runner_id, payload.exit_code);
+    }
+}
+
+/// Opens a user-visible interactive SSH sign-in PTY (`BatchMode=no`,
+/// `ControlMaster=yes`, `ControlPersist=600`) for a runner in `needs_login`
+/// and notifies its async machine supervisor actor on PTY exit so background
+/// reconnects resume immediately.
+#[tauri::command(async)]
+pub async fn cmd_runner_interactive_signin<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, TerminalSessions>,
+    runner_id: String,
+    repo_path: Option<String>,
+    rows: u16,
+    cols: u16,
+    on_output: OutputChannel,
+) -> Result<TerminalSpawned, IpcError> {
+    let state = state.inner().clone();
+    let output = crate::terminal::OutputSink::channel(on_output);
+    off_thread(move || {
+        let tab = RunnerService::global()
+            .interactive_signin_tab(&runner_id, repo_path.as_deref())
+            .map_err(CommandError::from)?;
+        let observer: std::sync::Arc<dyn crate::terminal::SessionObserver> =
+            std::sync::Arc::new(SignInExitObserver {
+                run_id: format!("runner-signin-{runner_id}"),
+                runner_id: runner_id.clone(),
+            });
+        crate::terminal::spawn_session_recorded_with_observer(
+            &app,
+            &state,
+            &tab.repo_path,
+            None,
+            rows,
+            cols,
+            Some(tab.program),
+            Some(tab.args),
+            None,
+            output,
+            crate::terminal::session_ledger::SpawnHints {
+                mode: tab.mode,
+                launcher: crate::terminal::session_identity::Launcher::from_name(&tab.launcher),
+                placement: Some(tab.placement),
+                ..Default::default()
+            },
+            Some(observer),
+        )
     })
     .await
 }

@@ -25,7 +25,7 @@
 pub mod auth_sock;
 pub mod config_parse;
 pub mod remote_ops;
-pub mod supervisor;
+pub use waylode_runner_transport::supervisor;
 pub mod via;
 
 use super::error::{Code, RunnerRefusal};
@@ -542,43 +542,17 @@ impl MachineIdentityIndex {
 // Unidirectional trust boundary & RemotePosture
 // ---------------------------------------------------------------------------
 
-/// Whether verified remote Manvi policy hooks are enforcing commands on the
-/// remote host.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RemotePosture {
-    /// Verified remote Manvi hooks are absent (default): badge is
-    /// `"Remote · Ungated"` and unattended modes (`bypass`, `preapproved`,
-    /// `auto_review`) are refused fail-closed.
-    #[default]
-    Ungated,
-    /// Verified remote Manvi hooks are active on the remote host.
-    Gated,
-}
+pub use waylode_runner_transport::RemotePosture;
 
-impl RemotePosture {
-    pub const fn from_verified_manvi_hooks(verified_remote_hooks_present: bool) -> Self {
-        if verified_remote_hooks_present {
-            Self::Gated
-        } else {
-            Self::Ungated
-        }
-    }
-
-    pub const fn badge_label(self) -> &'static str {
-        match self {
-            Self::Ungated => REMOTE_UNGATED_BADGE,
-            Self::Gated => REMOTE_GATED_BADGE,
-        }
-    }
-
-    pub const fn is_ungated(self) -> bool {
-        matches!(self, Self::Ungated)
-    }
-
+/// Waylode-specific policy helpers on [`RemotePosture`].
+pub trait RemotePostureExt {
     /// Refuses unattended permission modes (`bypass`, `preapproved`,
     /// `auto_review`) whenever the remote host is [`RemotePosture::Ungated`].
-    pub fn check_permission_mode(self, permission_mode: Option<&str>) -> Result<(), RunnerRefusal> {
+    fn check_permission_mode(self, permission_mode: Option<&str>) -> Result<(), RunnerRefusal>;
+}
+
+impl RemotePostureExt for RemotePosture {
+    fn check_permission_mode(self, permission_mode: Option<&str>) -> Result<(), RunnerRefusal> {
         if self.is_ungated() {
             crate::runner::launch::refuse_mode(permission_mode)
         } else {

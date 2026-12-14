@@ -6977,6 +6977,7 @@ dependencies = [
  "url",
  "vt100",
  "waylode-protocol",
+ "waylode-runner-transport",
  "windows-sys 0.61.2",
  "wry",
  "zeroize",
@@ -6999,6 +7000,17 @@ dependencies = [
  "thiserror 2.0.20",
  "x25519-dalek",
  "zeroize",
+]
+
+[[package]]
+name = "waylode-runner-transport"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "log",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

@@ -51,6 +51,7 @@
   import { recomputeWhileActive } from "../runtime/recomputeWhileActive";
   import GlobalCleaner from "./GlobalCleaner.svelte";
   import LazyView, { type ViewLoader } from "./LazyView.svelte";
+  import { openRunnerTerminalTab } from "../runners/sessionController";
   const loadRunnersPanel: ViewLoader = () => import("./runners/RunnersPanel.svelte");
   let cleanerOpen = $state(false);
   let runnersOpen = $state(false);
@@ -751,7 +752,11 @@
     {#if cleanerOpen}<div class="w-full max-h-[60vh] overflow-auto py-4"><GlobalCleaner /></div>{/if}
     {#if runnersOpen}
       <div class="w-full max-h-[70vh] overflow-auto py-2">
-        <LazyView load={loadRunnersPanel} name="Remote SSH Runners" props={{ active: active && runnersOpen }} />
+        <LazyView
+          load={loadRunnersPanel}
+          name="Remote SSH Runners"
+          props={{ active: active && runnersOpen, onOpenTerminalTab: openRunnerTerminalTab }}
+        />
       </div>
     {/if}
   </div>

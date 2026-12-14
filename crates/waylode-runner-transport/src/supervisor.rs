@@ -19,11 +19,10 @@
 //!   [`build_interactive_signin_command`] (`BatchMode=no`, `ControlMaster=yes`,
 //!   `ControlPersist=600` on a verified `0700` private socket directory).
 
-use super::{
-    format_known_hosts_option, scrubbed_env_names_from, valid_ssh_destination, RemotePosture,
-    HARD_SSH_OPTIONS, KEEPALIVE_SSH_OPTIONS,
+use crate::ssh_policy::{
+    control_dir_in, format_known_hosts_option, scrubbed_env_names_from, valid_ssh_destination,
+    RefusalCode, RemotePosture, TransportRefusal, HARD_SSH_OPTIONS, KEEPALIVE_SSH_OPTIONS,
 };
-use crate::runner::error::{Code, RunnerRefusal};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -183,6 +182,17 @@ impl HeartbeatWatchdog {
         HeartbeatVerdict::Healthy
     }
 
+    /// Exact timestamp (ms) when the next watchdog event (`SendKeepalive` or
+    /// `SilentLineDead`) becomes due.
+    pub fn next_deadline_ms(&self) -> u64 {
+        let silence_deadline = self.last_rx_at_ms.saturating_add(self.silence_timeout_ms);
+        let probe_deadline = match self.last_probe_sent_at_ms {
+            Some(sent) => sent.saturating_add(self.probe_interval_ms),
+            None => self.last_rx_at_ms.saturating_add(self.probe_interval_ms),
+        };
+        silence_deadline.min(probe_deadline)
+    }
+
     pub fn total_rx_bytes(&self) -> u64 {
         self.total_rx_bytes
     }
@@ -248,6 +258,16 @@ impl MachineSupervisor {
         self.posture = posture;
     }
 
+    /// Exact scheduled retry timestamp (ms), or `None` when connected or halted.
+    pub fn next_retry_at_ms(&self) -> Option<u64> {
+        self.next_retry_at_ms
+    }
+
+    /// Exact next heartbeat watchdog deadline (ms) while connected.
+    pub fn next_heartbeat_deadline_ms(&self) -> Option<u64> {
+        (self.state == MachineConnectionState::Connected).then(|| self.heartbeat.next_deadline_ms())
+    }
+
     /// Marks the machine as connecting at `now_ms`.
     pub fn begin_connect(&mut self, now_ms: u64) {
         self.state = MachineConnectionState::Connecting;
@@ -263,6 +283,17 @@ impl MachineSupervisor {
         self.auth_failures = 0;
         self.next_retry_at_ms = None;
         self.last_cause = None;
+        self.heartbeat.reset(now_ms);
+    }
+
+    /// Resets auth backoff after an interactive sign-in PTY completes so the
+    /// machine actor immediately resumes connection attempts.
+    pub fn on_interactive_signin_completed(&mut self, now_ms: u64) {
+        self.auth_failures = 0;
+        self.fast_retry_used = false;
+        self.last_cause = None;
+        self.state = MachineConnectionState::Connecting;
+        self.next_retry_at_ms = Some(now_ms);
         self.heartbeat.reset(now_ms);
     }
 
@@ -450,15 +481,15 @@ pub fn build_interactive_signin_command(
     control_dir_base: &Path,
     config_file: Option<&Path>,
     known_hosts_file: Option<&Path>,
-) -> Result<InteractiveSignInSpec, RunnerRefusal> {
+) -> Result<InteractiveSignInSpec, TransportRefusal> {
     if !valid_ssh_destination(destination) {
-        return Err(RunnerRefusal::new(
-            Code::InvalidConfig,
+        return Err(TransportRefusal::new(
+            RefusalCode::InvalidConfig,
             "Invalid SSH destination for interactive sign-in.",
         ));
     }
-    let verified_dir = crate::runner::ssh::control_dir_in(control_dir_base)
-        .map_err(|why| RunnerRefusal::new(Code::InvalidConfig, why))?;
+    let verified_dir = control_dir_in(control_dir_base)
+        .map_err(|why| TransportRefusal::new(RefusalCode::InvalidConfig, why))?;
     let control_path_pattern = format!("{}/%C", verified_dir.display());
 
     let mut argv: Vec<String> = Vec::new();
@@ -509,10 +540,10 @@ pub fn build_background_line_argv(
     existing_control_dir: Option<&Path>,
     config_file: Option<&Path>,
     known_hosts_file: Option<&Path>,
-) -> Result<Vec<String>, RunnerRefusal> {
+) -> Result<Vec<String>, TransportRefusal> {
     if !valid_ssh_destination(destination) {
-        return Err(RunnerRefusal::new(
-            Code::InvalidConfig,
+        return Err(TransportRefusal::new(
+            RefusalCode::InvalidConfig,
             "Invalid SSH destination for background reconnect line.",
         ));
     }
@@ -615,23 +646,19 @@ mod tests {
         let mut sup = MachineSupervisor::new("m4", RemotePosture::Ungated, 1_000);
         sup.on_connected(1_000);
 
-        // Within 15s: healthy.
         let (v, dec) = sup.poll_heartbeat(10_000);
         assert_eq!(v, HeartbeatVerdict::Healthy);
         assert!(dec.is_none());
 
-        // At 16s: send keepalive.
         let (v, dec) = sup.poll_heartbeat(16_000);
         assert_eq!(v, HeartbeatVerdict::SendKeepalive);
         assert!(dec.is_none());
 
-        // Bytes arrive -> resets timer.
         sup.observe_rx_bytes(42, 20_000);
         let (v, dec) = sup.poll_heartbeat(30_000);
         assert_eq!(v, HeartbeatVerdict::Healthy);
         assert!(dec.is_none());
 
-        // Zero bytes do NOT reset silence timer; at 20_000 + 60_000 = 80_000 -> dead!
         sup.observe_rx_bytes(0, 75_000);
         let (v, dec) = sup.poll_heartbeat(80_000);
         assert_eq!(
@@ -646,8 +673,6 @@ mod tests {
         assert!(dec.fast_retry);
     }
 
-    // Windows: the sharing socket lives in a `/tmp` folder, and connection
-    // sharing is not available off Unix (`control_dir_in`'s `not(unix)` arm).
     #[cfg(unix)]
     #[test]
     fn interactive_signin_uses_0700_control_master_while_background_never_does() {

@@ -3466,6 +3466,28 @@ pub fn spawn_session_recorded_isolated<R: tauri::Runtime>(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+#[cfg(feature = "gui")]
+pub(crate) fn spawn_session_recorded_with_observer<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    state: &TerminalSessions,
+    repo_path: &str,
+    start_dir: Option<&str>,
+    rows: u16,
+    cols: u16,
+    program: Option<String>,
+    args: Option<Vec<String>>,
+    env: Option<HashMap<String, String>>,
+    output: OutputSink,
+    hints: session_ledger::SpawnHints,
+    observer: Option<Arc<dyn SessionObserver>>,
+) -> Result<TerminalSpawned, CommandError> {
+    spawn_session_with_isolation(
+        app, state, repo_path, start_dir, rows, cols, program, args, env, output, observer, hints,
+        None,
+    )
+}
+
 /// Longest `start_dir` accepted over IPC, in bytes: PATH_MAX on both Unix hosts.
 const START_DIR_BYTES_CAP: usize = 4096;
 

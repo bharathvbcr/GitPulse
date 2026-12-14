@@ -585,6 +585,7 @@ pub fn run() {
                 }
             }
             crate::tool_install::set_app_handle(app.handle().clone());
+            crate::runner::service::set_app_handle(app.handle().clone());
             crate::devmap::set_build_progress_handle(app.handle().clone());
             if let Err(error) = storage::hygiene::global::start_scheduler() {
                 log::error!("Cleaner scheduler failed to start: {error}", error = error.message());
@@ -1093,6 +1094,8 @@ pub fn run() {
             cmd_tracker_import_jira,
             cmd_runner_status,
             cmd_runner_list,
+            cmd_runner_machine_states,
+            cmd_runner_interactive_signin,
             cmd_runner_add,
             cmd_runner_probe,
             cmd_runner_remove,

@@ -443,6 +443,10 @@
   import { isAdmitted, type TrustPreview } from "../repos/repositoryTrust";
   import { openTaskForRun } from "../workbench/taskOpen";
   import { noteAttempt } from "../terminal/taskLaunches";
+  import { ensureMachineStateListener, machineStates } from "../runners/machineStateStore";
+  import { runnerLabelOfPty, runnerSessionIdOfPty } from "../runners/tab";
+  import { listRunnerSessions, reconnectRunnerSession } from "../runners/client";
+  import { createRunnerReconnectController, openRunnerTerminalTab } from "../runners/sessionController";
   import { toastStore } from "../stores/toastStore";
   import { portal } from "../dom/portal";
   import { LAYERS } from "../ui/layers";
@@ -2402,6 +2406,84 @@
   const linkedRunId = $derived(taskRunId ?? resume?.runId ?? null);
   const startingLabel = $derived(`Starting ${launcherLabel(launcher)}…`);
   const endedLabel = $derived(resumeOffer ? "This session was ended by a signal." : "This session ended.");
+
+  const runnerSessionId = $derived(runnerSessionIdOfPty(attachSessionId));
+  const runnerLabel = $derived(runnerLabelOfPty(attachSessionId));
+  let runnerMachineId = $state<string | null>(null);
+  let resolvingRunnerMachineId = false;
+  const runnerReconnect = createRunnerReconnectController();
+  let prevRunnerExited = false;
+  let prevRunnerSpawning = false;
+
+  function resolveRunnerMachineId(sid: string): void {
+    if (resolvingRunnerMachineId) return;
+    resolvingRunnerMachineId = true;
+    void listRunnerSessions(null)
+      .then((list) => {
+        const found = list.find((s) => s.id === sid);
+        if (found) runnerMachineId = found.runner_id;
+      })
+      .catch(() => {
+        /* ignore lookup failures */
+      })
+      .finally(() => {
+        resolvingRunnerMachineId = false;
+      });
+  }
+
+  $effect(() => {
+    const sid = runnerSessionId;
+    if (!sid) return;
+    ensureMachineStateListener();
+    if (!runnerMachineId) resolveRunnerMachineId(sid);
+    const machineId = runnerMachineId;
+    const snap = machineId ? $machineStates[machineId] : null;
+    const isExited = exited;
+    const isSpawning = spawning;
+    const hasError = Boolean(error);
+
+    let shouldRestart = false;
+
+    if (prevRunnerSpawning && !isSpawning) {
+      if (!isExited && !hasError) {
+        runnerReconnect.dispatch({ type: "reattach_succeeded" });
+      } else {
+        runnerReconnect.dispatch({ type: "reattach_failed" });
+      }
+    }
+    prevRunnerSpawning = isSpawning;
+
+    if (snap) {
+      const step = runnerReconnect.dispatch({ type: "machine_state", state: snap.state });
+      if (step.shouldRestart) shouldRestart = true;
+    }
+
+    if (!prevRunnerExited && isExited) {
+      const step = runnerReconnect.dispatch({ type: "pty_exited" });
+      if (step.shouldRestart) shouldRestart = true;
+    }
+    prevRunnerExited = isExited;
+
+    if (shouldRestart && !isSpawning && !taskRunId) {
+      untrack(() => {
+        void reconnectRunnerSession({ sessionId: sid })
+          .then((term) => {
+            runnerReconnect.dispatch({ type: "reattach_succeeded" });
+            return openRunnerTerminalTab({
+              repoPath,
+              terminal: term,
+              launcher,
+              runnerLabel: runnerLabel ?? "runner",
+              runnerSessionId: sid,
+              title: runnerLabel ? `${launcher} · ${runnerLabel}` : `${launcher} · ${sid.slice(0, 8)}`,
+            });
+          })
+          .catch(() => {
+            runnerReconnect.dispatch({ type: "reattach_failed" });
+          });
+      });
+    }
+  });
   /** What the always-mounted live region says: spawning wins, as it does in the status row. */
   const statusAnnouncement = $derived(spawning ? startingLabel : !error && exited ? endedLabel : "");
 

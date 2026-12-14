@@ -474,6 +474,8 @@
     "allow-cmd-runner-mac-signin-token-save",
     "allow-cmd-runner-mac-signin-token-remove",
     "allow-cmd-runner-start",
+    "allow-cmd-runner-machine-states",
+    "allow-cmd-runner-interactive-signin",
     "allow-cmd-runner-reconnect",
     "allow-cmd-runner-sessions",
     "allow-cmd-runner-stop",

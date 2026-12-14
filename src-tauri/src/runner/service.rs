@@ -20,6 +20,15 @@ use super::registry::{
     self, Origin, ProvisionerRecord, Runner, RunnersFile, Session, SessionState, SshRef, Tools,
 };
 use super::ssh::{self, sh_quote, Run, SshEnv};
+use super::transport::supervisor::{
+    build_interactive_signin_command, classify_disconnect, DisconnectCause, MachineConnectionState,
+    MachineStatusSnapshot, MachineSupervisorRegistry,
+};
+use super::transport::RemotePosture;
+use super::tunnel::{
+    MachineStateListener, ProcessSpawner, RemoteTunnelConfig, RemoteWorkspaceClient,
+    SpawnedProcess, TunnelError,
+};
 use super::types::{
     ApprovalList, ApprovalView, CloudVmView, EndedApproval, ProvisionBudgetView, RunnerProbe,
     RunnerSession, RunnerStarted, RunnerStatus, RunnerView, SigninAccountView, StopOutcome,
@@ -37,6 +46,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
+use waylode_runner_transport::{RefusalCode, TransportCommandSpec};
 
 const CONFIG_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long the runners list waits for `ssh -G` of one host. The list is
@@ -62,6 +72,13 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 const SCRIPT_TIMEOUT: Duration = Duration::from_secs(180);
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const KILL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Per-host timeout when falling back to plain BYOK `list_tmux` in `sessions()`.
+const FALLBACK_LIVENESS_TIMEOUT: Duration = Duration::from_secs(5);
+/// Cooldown before retrying daemon tunnel discovery on a host where `waylode daemon`
+/// was absent (cleared immediately on `probe()`).
+const NON_DAEMON_RETRY_COOLDOWN_MS: i64 = 5 * 60 * 1000;
+/// Tauri event name emitted whenever a supervised machine changes connection state.
+pub const MACHINE_STATE_EVENT: &str = "runner-machine-state";
 /// How long the Mac waits for the agent's pane to open the token pipe.
 const MAC_SIGNIN_TIMEOUT: Duration = Duration::from_secs(20);
 /// The most a prompt may be.
@@ -151,6 +168,100 @@ pub struct StartRequest<'a> {
     pub signin_account: Option<&'a str>,
 }
 
+struct ProcguardTunnelSpawner;
+
+impl ProcessSpawner for ProcguardTunnelSpawner {
+    fn spawn_pipe(&self, spec: &TransportCommandSpec) -> Result<SpawnedProcess, TunnelError> {
+        let arg_refs: Vec<&str> = spec.args.iter().map(String::as_str).collect();
+        let mut cmd = crate::engine::process::build_capture_command(
+            &spec.program,
+            &arg_refs,
+            None,
+            &[],
+            None,
+            None,
+        );
+        super::transport::apply_no_window(&mut cmd);
+        for name in &spec.scrubbed_env {
+            cmd.env_remove(name);
+        }
+        cmd.stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+
+        let (mut child, registration) = crate::procguard::spawn(
+            &mut cmd,
+            "waylode-runner-tunnel",
+            crate::procguard::Ownership::Owned,
+        )
+        .map_err(|e| TunnelError::Transport {
+            message: format!("failed to spawn ssh tunnel: {e}"),
+            transient: true,
+        })?;
+
+        let stdin = child.stdin.take().ok_or_else(|| {
+            let _ = registration.stop_and_reap(&mut child, Duration::from_millis(500));
+            TunnelError::Transport {
+                message: "ssh tunnel child stdin unavailable".to_string(),
+                transient: true,
+            }
+        })?;
+        let stdout = child.stdout.take().ok_or_else(|| {
+            let _ = registration.stop_and_reap(&mut child, Duration::from_millis(500));
+            TunnelError::Transport {
+                message: "ssh tunnel child stdout unavailable".to_string(),
+                transient: true,
+            }
+        })?;
+        let stderr = child.stderr.take();
+
+        Ok(SpawnedProcess {
+            stdin,
+            stdout,
+            stderr,
+            reap_hook: Box::new(move || {
+                let _ = registration.stop_and_reap(&mut child, Duration::from_millis(500));
+            }),
+        })
+    }
+}
+
+fn procguard_tunnel_spawner() -> Arc<dyn ProcessSpawner> {
+    Arc::new(ProcguardTunnelSpawner)
+}
+
+enum TunnelLivenessOutcome {
+    Live(BTreeSet<String>),
+    FallbackToTmux,
+    Unreachable,
+}
+
+fn live_sids_from_ptyd(result: &crate::daemon::protocol::PtydSessionsResult) -> BTreeSet<String> {
+    let mut sids = BTreeSet::new();
+    for session in &result.sessions {
+        if let Some(sid) = session.id.strip_prefix("gp-") {
+            if is_session_id(sid) {
+                sids.insert(sid.to_string());
+                continue;
+            }
+        }
+        if is_session_id(&session.id) {
+            sids.insert(session.id.clone());
+        }
+    }
+    sids
+}
+
+#[cfg(feature = "gui")]
+static APP_HANDLE: OnceLock<tauri::AppHandle> = OnceLock::new();
+
+/// Installs the Tauri app handle so supervised machine state transitions emit
+/// `runner-machine-state` events to the webview.
+#[cfg(feature = "gui")]
+pub fn set_app_handle(handle: tauri::AppHandle) {
+    let _ = APP_HANDLE.set(handle);
+}
+
 struct Shared {
     deps: Deps,
     lock: Mutex<()>,
@@ -165,6 +276,14 @@ struct Shared {
     starting: Mutex<BTreeSet<String>>,
     /// The task attempts a start is running for now: one start per attempt.
     attempts: Mutex<BTreeSet<String>>,
+    /// Per-machine reconnect supervisor and heartbeat watchdog registry keyed by runner id.
+    supervisors: Arc<Mutex<MachineSupervisorRegistry>>,
+    /// Persistent `waylode daemon --serve-stdio` tunnels keyed by runner id.
+    tunnels: Mutex<BTreeMap<String, Arc<RemoteWorkspaceClient>>>,
+    /// Runners recently observed without `waylode daemon` (value = unix ms when marked).
+    non_daemon_runners: Mutex<BTreeMap<String, i64>>,
+    /// Optional per-service machine state listener (used by tests and custom hosts).
+    state_emitter: Mutex<Option<MachineStateListener>>,
     /// A test's stand-in for an OS that does not run remote runners, so the
     /// refusal is exercised on the platforms that do. Shared by every clone of
     /// the service, so a command run off the test's thread sees it too.
@@ -499,9 +618,362 @@ impl RunnerService {
                 in_flight: Mutex::new(BTreeSet::new()),
                 starting: Mutex::new(BTreeSet::new()),
                 attempts: Mutex::new(BTreeSet::new()),
+                supervisors: Arc::new(Mutex::new(MachineSupervisorRegistry::new())),
+                tunnels: Mutex::new(BTreeMap::new()),
+                non_daemon_runners: Mutex::new(BTreeMap::new()),
+                state_emitter: Mutex::new(None),
                 #[cfg(test)]
                 platform_forced_off: std::sync::atomic::AtomicBool::new(false),
             }),
+        }
+    }
+
+    /// Emits a machine state snapshot to the installed listener and Tauri webview.
+    fn emit_machine_state(&self, snapshot: MachineStatusSnapshot) {
+        let listener = self
+            .shared
+            .state_emitter
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(cb) = listener {
+            cb(snapshot.clone());
+        }
+        #[cfg(feature = "gui")]
+        if let Some(app) = APP_HANDLE.get() {
+            use tauri::Emitter as _;
+            let _ = app.emit(MACHINE_STATE_EVENT, &snapshot);
+        }
+    }
+
+    fn state_listener(&self) -> MachineStateListener {
+        let svc = self.clone();
+        Arc::new(move |snap| svc.emit_machine_state(snap))
+    }
+
+    fn now_ms_u64(&self) -> u64 {
+        u64::try_from(self.now_ms()).unwrap_or(0)
+    }
+
+    /// Builds a user-visible interactive sign-in `TabSpec` using
+    /// [`build_interactive_signin_command`] (`BatchMode=no`, `ControlMaster=yes`,
+    /// `ControlPersist=600` on a private `0700` socket directory).
+    pub fn interactive_signin_tab(
+        &self,
+        runner_id: &str,
+        repo_path: Option<&str>,
+    ) -> Result<TabSpec, RunnerError> {
+        self.gate(false)?;
+        let file = self.load()?;
+        let runner = Self::runner_in(&file, runner_id)?.clone();
+        let env = self.env_for(&runner);
+        let control_dir_base = env
+            .control_dir
+            .as_deref()
+            .and_then(|d| d.parent())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(std::env::temp_dir);
+        let spec = build_interactive_signin_command(
+            &env.ssh,
+            &runner.alias,
+            &control_dir_base,
+            env.config_file.as_deref(),
+            env.known_hosts_file.as_deref(),
+        )
+        .map_err(|r| refuse(Code::InvalidConfig, r.message))?;
+
+        let mut env_args: Vec<String> = Vec::new();
+        for name in &spec.scrubbed_env {
+            env_args.push("-u".to_string());
+            env_args.push(name.clone());
+        }
+        env_args.push(spec.ssh_program.to_string_lossy().into_owned());
+        env_args.extend(spec.argv);
+
+        let effective_repo_path = repo_path
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| {
+                std::env::var("HOME")
+                    .ok()
+                    .filter(|h| !h.is_empty())
+                    .unwrap_or_else(|| std::env::temp_dir().to_string_lossy().into_owned())
+            });
+
+        Ok(TabSpec {
+            repo_path: effective_repo_path,
+            program: "/usr/bin/env".to_string(),
+            args: env_args,
+            mode: Some("interactive_signin".to_string()),
+            runner: runner.label.clone(),
+            launcher: "ssh".to_string(),
+            placement: Placement::Ssh {
+                runner_id: runner.id.clone(),
+                host_alias: runner.alias.clone(),
+                resolved_target_hash: String::new(),
+                host_key_set: Vec::new(),
+                remote_dir: String::new(),
+                workspace: Workspace::Snapshot,
+                tmux_session: String::new(),
+                runner_session_id: None,
+            },
+        })
+    }
+
+    /// Notifies a runner's async supervisor actor (and registry) that its
+    /// interactive sign-in PTY exited so connection attempts resume immediately.
+    pub fn notify_signin_completed(&self, runner_id: &str, exit_code: Option<i32>) {
+        let existing = self
+            .shared
+            .tunnels
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(runner_id)
+            .cloned();
+        if let Some(client) = existing {
+            client.notify_signin_completed(exit_code);
+            return;
+        }
+        let now = self.now_ms_u64();
+        let snap = {
+            let mut reg = self
+                .shared
+                .supervisors
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let sup = reg.ensure_machine(runner_id, RemotePosture::Ungated, now);
+            sup.on_interactive_signin_completed(now);
+            sup.snapshot(now)
+        };
+        self.emit_machine_state(snap);
+    }
+
+    /// Returns the latest supervisor status snapshots for all tracked machines.
+    pub fn machine_statuses(&self) -> Vec<MachineStatusSnapshot> {
+        let now = self.now_ms_u64();
+        self.shared
+            .supervisors
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .all_snapshots(now)
+    }
+
+    /// Shuts down and removes any persistent daemon tunnel for `runner_id`,
+    /// reaping its SSH child process via `procguard`.
+    pub fn shutdown_runner_tunnel(&self, runner_id: &str) {
+        if let Some(client) = self
+            .shared
+            .tunnels
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(runner_id)
+        {
+            client.shutdown();
+        }
+        self.shared
+            .non_daemon_runners
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(runner_id);
+    }
+
+    /// Shuts down all persistent daemon tunnels (reaping every SSH child).
+    pub fn shutdown_tunnels(&self) {
+        let clients: Vec<Arc<RemoteWorkspaceClient>> = {
+            let mut guard = self
+                .shared
+                .tunnels
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            std::mem::take(&mut *guard).into_values().collect()
+        };
+        for client in clients {
+            client.shutdown();
+        }
+    }
+
+    fn is_non_daemon_cached(&self, runner_id: &str, now_ms: i64) -> bool {
+        self.shared
+            .non_daemon_runners
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(runner_id)
+            .is_some_and(|marked_at| {
+                now_ms.saturating_sub(*marked_at) < NON_DAEMON_RETRY_COOLDOWN_MS
+            })
+    }
+
+    fn mark_non_daemon(&self, runner_id: &str, now_ms: i64) {
+        self.shared
+            .non_daemon_runners
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(runner_id.to_string(), now_ms);
+    }
+
+    fn clear_non_daemon(&self, runner_id: &str) {
+        self.shared
+            .non_daemon_runners
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(runner_id);
+    }
+
+    fn tunnel_config_for(&self, runner: &Runner) -> RemoteTunnelConfig {
+        let env = self.env_for(runner);
+        let mut cfg = RemoteTunnelConfig::new(runner.alias.clone());
+        cfg.config_file = env.config_file;
+        cfg.known_hosts_file = env.known_hosts_file;
+        cfg.ssh_binary = Some(env.ssh);
+        cfg.control_dir = env.control_dir;
+        cfg.request_timeout = FALLBACK_LIVENESS_TIMEOUT;
+        cfg
+    }
+
+    fn record_fallback_connected(&self, runner_id: &str) {
+        let now = self.now_ms_u64();
+        let snap = {
+            let mut reg = self
+                .shared
+                .supervisors
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let sup = reg.ensure_machine(runner_id, RemotePosture::Ungated, now);
+            let prev = sup.state();
+            sup.on_connected(now);
+            (prev != MachineConnectionState::Connected).then(|| sup.snapshot(now))
+        };
+        if let Some(snap) = snap {
+            self.emit_machine_state(snap);
+        }
+    }
+
+    fn record_fallback_disconnected(&self, runner_id: &str, err: &RunnerRefusal) {
+        let now = self.now_ms_u64();
+        let cause = match err.code {
+            Code::SshAuthFailed => {
+                if err
+                    .message
+                    .to_ascii_lowercase()
+                    .contains("too many authentication failures")
+                {
+                    DisconnectCause::TooManyAuthFailures
+                } else {
+                    DisconnectCause::AuthDenied
+                }
+            }
+            Code::HostKeyUnknown | Code::HostKeyChanged | Code::HostKeyAlgorithm => {
+                DisconnectCause::HostKeyRejected
+            }
+            _ => classify_disconnect(&err.message, None),
+        };
+        let snap = {
+            let mut reg = self
+                .shared
+                .supervisors
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let sup = reg.ensure_machine(runner_id, RemotePosture::Ungated, now);
+            sup.on_disconnect(cause, now);
+            sup.snapshot(now)
+        };
+        self.emit_machine_state(snap);
+    }
+
+    /// Queries session liveness over an existing or newly opened persistent
+    /// `RemoteWorkspaceClient` tunnel when the runner is daemon-capable.
+    fn try_tunnel_liveness(&self, runner: &Runner) -> TunnelLivenessOutcome {
+        let existing = self
+            .shared
+            .tunnels
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&runner.id)
+            .cloned();
+
+        let client = if let Some(client) = existing {
+            client
+        } else {
+            let now = self.now_ms();
+            if self.is_non_daemon_cached(&runner.id, now) {
+                return TunnelLivenessOutcome::FallbackToTmux;
+            }
+            let daemon_capable = runner.last_probe.as_ref().is_some_and(|p| {
+                p.checks
+                    .iter()
+                    .any(|c| c.id == "waylode_tools" && c.status == super::types::CheckStatus::Pass)
+            });
+            if !daemon_capable {
+                return TunnelLivenessOutcome::FallbackToTmux;
+            }
+            let cfg = self.tunnel_config_for(runner);
+            match RemoteWorkspaceClient::connect_ssh_supervised(
+                cfg,
+                procguard_tunnel_spawner(),
+                runner.id.clone(),
+                RemotePosture::Ungated,
+                Arc::clone(&self.shared.supervisors),
+                Some(self.state_listener()),
+            ) {
+                Ok(client) => {
+                    let client = Arc::new(client);
+                    let mut tunnels = self
+                        .shared
+                        .tunnels
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if let Some(prev) = tunnels.insert(runner.id.clone(), Arc::clone(&client)) {
+                        prev.shutdown();
+                    }
+                    client
+                }
+                Err(TunnelError::Refused {
+                    code:
+                        RefusalCode::SshAuthFailed
+                        | RefusalCode::HostKeyUnknown
+                        | RefusalCode::HostKeyChanged
+                        | RefusalCode::HostKeyAlgorithm,
+                    ..
+                }) => {
+                    return TunnelLivenessOutcome::Unreachable;
+                }
+                Err(TunnelError::Protocol(_)) => {
+                    return TunnelLivenessOutcome::Unreachable;
+                }
+                Err(_) => {
+                    self.mark_non_daemon(&runner.id, now);
+                    return TunnelLivenessOutcome::FallbackToTmux;
+                }
+            }
+        };
+
+        match client.call_typed::<crate::daemon::protocol::PtydSessionsResult>(
+            "ptyd.list_sessions",
+            serde_json::Value::Null,
+            None,
+        ) {
+            Ok(res) if res.available => {
+                let live = live_sids_from_ptyd(&res);
+                TunnelLivenessOutcome::Live(live)
+            }
+            Ok(_) => TunnelLivenessOutcome::FallbackToTmux,
+            Err(TunnelError::Refused { .. } | TunnelError::Protocol(_)) => {
+                TunnelLivenessOutcome::Unreachable
+            }
+            Err(_) => {
+                let state = client.machine_snapshot().state;
+                if matches!(
+                    state,
+                    MachineConnectionState::NeedsLogin
+                        | MachineConnectionState::NeedsUpdate
+                        | MachineConnectionState::Unreachable
+                ) {
+                    TunnelLivenessOutcome::Unreachable
+                } else {
+                    TunnelLivenessOutcome::FallbackToTmux
+                }
+            }
         }
     }
 
@@ -1926,6 +2398,7 @@ impl RunnerService {
     /// Probes a registered runner again and stores what it found.
     pub fn probe(&self, runner_id: &str) -> Result<RunnerProbe, RunnerError> {
         self.gate(false)?;
+        self.clear_non_daemon(runner_id);
         let file = self.load()?;
         let runner = Self::runner_in(&file, runner_id)?.clone();
         let evaluated = self.probe_via(&self.env_for(&runner), &runner.alias)?;
@@ -1974,9 +2447,21 @@ impl RunnerService {
         if !open {
             return Ok(Some(BTreeSet::new()));
         }
-        let live = match self.list_tmux(&self.env_for(&runner), &runner.alias, &tools) {
-            Ok(live) => live,
-            Err(_) => return Ok(None),
+        let live = match self.try_tunnel_liveness(&runner) {
+            TunnelLivenessOutcome::Live(live) => live,
+            TunnelLivenessOutcome::Unreachable => return Ok(None),
+            TunnelLivenessOutcome::FallbackToTmux => {
+                match self.list_tmux(&self.env_for(&runner), &runner.alias, &tools) {
+                    Ok(live) => {
+                        self.record_fallback_connected(&runner.id);
+                        live
+                    }
+                    Err(err) => {
+                        self.record_fallback_disconnected(&runner.id, &err);
+                        return Ok(None);
+                    }
+                }
+            }
         };
         let now = self.now_ms();
         self.update(|file| {
@@ -2084,6 +2569,7 @@ impl RunnerService {
             let removed = file.runners.remove(pos);
             Ok((removed.ssh.known_hosts_file, removed.ssh.config_file))
         })?;
+        self.shutdown_runner_tunnel(runner_id);
         self.forget_approvals(runner_id);
         if let Some(path) = known_hosts_to_clean {
             self.remove_owned_known_hosts(&path);

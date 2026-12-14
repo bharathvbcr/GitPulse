@@ -3042,6 +3042,22 @@
         claimed.complete(err);
         return;
       }
+      if (claimed.attachTerminal) {
+        const attached = openAttachedChildTab(tabState, {
+          sessionId: claimed.attachTerminal.id,
+          launcher: claimed.launcher,
+          title: claimed.name ?? null,
+          focus: true,
+        });
+        if (!attached.id) {
+          claimed.complete(capacityTitleFor(claimed.launcher));
+          return;
+        }
+        focusTabStrip = false;
+        tabState = attached.state;
+        claimed.complete();
+        return;
+      }
       const createdId = newTab(
         claimed.launcher,
         claimed.prompt,

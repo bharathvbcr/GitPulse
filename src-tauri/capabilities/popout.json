@@ -402,6 +402,8 @@
     "allow-cmd-runner-probe",
     "allow-cmd-runner-remove",
     "allow-cmd-runner-start",
+    "allow-cmd-runner-machine-states",
+    "allow-cmd-runner-interactive-signin",
     "allow-cmd-runner-reconnect",
     "allow-cmd-runner-sessions",
     "allow-cmd-runner-stop",
