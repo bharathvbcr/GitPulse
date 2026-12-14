@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Check, Copy, Download, FileUp, Save, X } from "@lucide/svelte";
+  import { AlertTriangle, Check, Copy, Download, FileUp, Save, X } from "@lucide/svelte";
   import { interfaceStore } from "../stores/interfaceStore";
   import { themeStore } from "../stores/themeStore";
   import { copyText } from "../desktop/clipboard";
@@ -13,7 +13,11 @@
     themeToPatch,
   } from "../ui/appearance/themeFile";
   import { MAX_VSCODE_JSON_BYTES, MAX_VSIX_BYTES } from "../ui/appearance/vscodeTheme";
-  import type { GitPulseTheme } from "../ui/appearance/themeSchema";
+  import {
+    checkThemeHueClearance,
+    formatHueCollisionPairs,
+    type GitPulseTheme,
+  } from "../ui/appearance/themeSchema";
   import ThemeTile from "./ThemeTile.svelte";
 
   /**
@@ -35,8 +39,13 @@
 
   const prefs = $derived($interfaceStore);
   const theme = $derived($themeStore);
-  const active = $derived(prefs.customTheme);
+  const active = $derived(prefs.customThemeByAppearance[theme]);
   const chosenName = $derived(name.trim() === "" ? "My theme" : name.trim());
+  const hueCollisionSummary = $derived.by(() => {
+    if (!active) return "";
+    const check = checkThemeHueClearance(active);
+    return formatHueCollisionPairs(check.violations);
+  });
 
   function say(text: string) {
     failure = null;
@@ -100,7 +109,7 @@
       fail("import", "the theme", result.reason);
       return;
     }
-    interfaceStore.patchAppearance(themeToPatch(result.theme));
+    interfaceStore.patchAppearance(themeToPatch(result.theme, prefs));
     themeStore.setTheme(result.theme.appearance);
     // Kept on the shelf too, so it can be switched back to after trying another.
     const shelved = interfaceStore.saveTheme(result.theme);
@@ -230,6 +239,15 @@
       Copy JSON
     </button>
   </div>
+
+  {#if hueCollisionSummary}
+    <div class="gp-notice" data-tone="warn" role="status" data-hue-collision-warning>
+      <AlertTriangle size={14} class="shrink-0 mt-0.5" style="color: var(--gp-notice-ink)" aria-hidden="true" />
+      <div class="min-w-0 flex-1">
+        Hue collision detected: {hueCollisionSummary} (below 30° in OKLCH). Your imported colors were kept unchanged, and status icons remain active for clarity.
+      </div>
+    </div>
+  {/if}
 
   {#if failure}
     <div class="gp-notice" data-tone="danger" role="alert" data-theme-failure>

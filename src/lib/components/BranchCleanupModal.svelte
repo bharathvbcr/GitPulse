@@ -36,11 +36,14 @@
   } from "../branches/types";
   import {
     AlertCircle,
+    AlertTriangle,
     Archive,
     Check,
     Clock,
     GitBranch,
     GitMerge,
+    Info,
+    OctagonAlert,
     RefreshCw,
     RotateCcw,
     Search,
@@ -571,10 +574,16 @@
                       <span class="gp-chip" data-tone="neutral">protected</span>
                     {/if}
                     {#if branch.is_current_or_worktree}
-                      <span class="gp-chip" data-tone="warn">worktree in-use</span>
+                      <span class="gp-chip" data-tone="warn">
+                        <AlertTriangle size={10} class="shrink-0" aria-hidden="true" />
+                        worktree in-use
+                      </span>
                     {/if}
                     {#if branch.is_wip}
-                      <span class="gp-chip" data-tone="info">WIP</span>
+                      <span class="gp-chip" data-tone="info">
+                        <Info size={10} class="shrink-0" aria-hidden="true" />
+                        WIP
+                      </span>
                     {/if}
                   </div>
                   {#if branch.last_summary}
@@ -596,11 +605,13 @@
                     </span>
                   {:else}
                     <span class="gp-chip" data-tone="warn">
+                      <AlertTriangle size={10} class="shrink-0" aria-hidden="true" />
                       Unmerged
                     </span>
                   {/if}
                   {#if branch.upstream_gone && !branch.is_merged}
                     <span class="gp-chip" data-tone="danger" title="The upstream was deleted, but nothing shows this branch's commits reached the default branch">
+                      <OctagonAlert size={10} class="shrink-0" aria-hidden="true" />
                       Upstream gone
                     </span>
                   {/if}

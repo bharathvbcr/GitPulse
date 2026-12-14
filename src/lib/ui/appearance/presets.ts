@@ -45,7 +45,7 @@ const SOURCES: readonly PresetSource[] = [
     theme: {
       name: "Waylode Cobalt",
       appearance: "dark",
-      colors: { base: "#060a14", accent: "#38bdf8", contrast: 0.55 },
+      colors: { base: "#060a14", accent: "#38bdf8", contrast: 0.55, info: "#99abff" },
       field: { hues: ["#0c4a6e", "#1d4ed8", "#1e3a8a", "#0369a1"], gain: 0.65 },
     },
   },
@@ -71,7 +71,7 @@ const SOURCES: readonly PresetSource[] = [
     theme: {
       name: "VBCR Oxblood",
       appearance: "dark",
-      colors: { base: "#0c0608", accent: "#ef4444", contrast: 0.55 },
+      colors: { base: "#0c0608", accent: "#ef4444", contrast: 0.55, danger: "#f680c0" },
       field: { hues: ["#7f1d1d", "#991b1b", "#450a0a", "#630e0e"], gain: 0.6 },
     },
   },
@@ -84,7 +84,7 @@ const SOURCES: readonly PresetSource[] = [
     theme: {
       name: "Waylode Gilded",
       appearance: "dark",
-      colors: { base: "#0c0905", accent: "#fbbf24", contrast: 0.55 },
+      colors: { base: "#0c0905", accent: "#fbbf24", contrast: 0.55, warn: "#ff9b5a", danger: "#ff7b8c" },
       field: { hues: ["#78350f", "#92400e", "#451a03", "#b45309"], gain: 0.6 },
     },
   },
@@ -97,7 +97,7 @@ const SOURCES: readonly PresetSource[] = [
     theme: {
       name: "Neural HUD",
       appearance: "dark",
-      colors: { base: "#06101c", accent: "#4cc9ff", contrast: 0.55 },
+      colors: { base: "#06101c", accent: "#4cc9ff", contrast: 0.55, info: "#96acff" },
       field: { hues: ["#0b5f8a", "#0e8fa3", "#1d3f9e", "#0a6d7a"], gain: 0.8 },
     },
   },
@@ -110,7 +110,7 @@ const SOURCES: readonly PresetSource[] = [
     theme: {
       name: "Reactor",
       appearance: "dark",
-      colors: { base: "#0d0809", accent: "#5fe1ff", contrast: 0.55 },
+      colors: { base: "#0d0809", accent: "#5fe1ff", contrast: 0.55, info: "#86b1ff" },
       field: { hues: ["#8a1a1a", "#a8741c", "#127a99", "#6b1020"], gain: 0.7 },
     },
   },
@@ -136,7 +136,7 @@ const SOURCES: readonly PresetSource[] = [
     theme: {
       name: "Crimson",
       appearance: "dark",
-      colors: { base: "#080505", accent: "#ff4d4d", contrast: 0.5 },
+      colors: { base: "#080505", accent: "#ff4d4d", contrast: 0.5, danger: "#f680c0" },
       field: { hues: ["#7a0d0d", "#4a0808", "#9a1515", "#3a0606"], gain: 0.6 },
     },
   },
@@ -149,7 +149,7 @@ const SOURCES: readonly PresetSource[] = [
     theme: {
       name: "Phosphor",
       appearance: "dark",
-      colors: { base: "#030b06", accent: "#3dff8a", contrast: 0.5 },
+      colors: { base: "#030b06", accent: "#3dff8a", contrast: 0.5, ok: "#00d3c7" },
       field: { hues: ["#0b5a2a", "#0a3d1f", "#127a3a", "#06301a"], gain: 0.6 },
     },
   },
@@ -176,7 +176,7 @@ const SOURCES: readonly PresetSource[] = [
     theme: {
       name: "Amber CRT",
       appearance: "dark",
-      colors: { base: "#0c0700", accent: "#ffb000", contrast: 0.5 },
+      colors: { base: "#0c0700", accent: "#ffb000", contrast: 0.5, warn: "#c3ce5b" },
       field: { hues: ["#6b3f00", "#8a5200", "#4a2a00", "#a86400"], gain: 0.6 },
     },
   },
@@ -189,7 +189,7 @@ const SOURCES: readonly PresetSource[] = [
     theme: {
       name: "Blueprint",
       appearance: "dark",
-      colors: { base: "#071a33", accent: "#8fd0ff", contrast: 0.55 },
+      colors: { base: "#071a33", accent: "#8fd0ff", contrast: 0.55, info: "#a3acff" },
       field: { hues: ["#0b3d7a", "#12528f", "#0a2f5e", "#1a6aa8"], gain: 0.6 },
     },
   },
@@ -215,7 +215,7 @@ const SOURCES: readonly PresetSource[] = [
     theme: {
       name: "Arctic",
       appearance: "dark",
-      colors: { base: "#232a36", accent: "#7fc8d8", contrast: 0.5 },
+      colors: { base: "#232a36", accent: "#7fc8d8", contrast: 0.5, info: "#81b7ff" },
       field: { hues: ["#3b5a7a", "#4f7a8f", "#2e4560", "#5f6f8f"], gain: 0.5 },
     },
   },
@@ -228,7 +228,7 @@ const SOURCES: readonly PresetSource[] = [
     theme: {
       name: "Solar Dark",
       appearance: "dark",
-      colors: { base: "#04262e", accent: "#e0a500", contrast: 0.5 },
+      colors: { base: "#04262e", accent: "#e0a500", contrast: 0.5, warn: "#c0cf5d" },
       field: { hues: ["#0d5560", "#7a5a0a", "#124a6a", "#5a6a10"], gain: 0.5 },
     },
   },
@@ -241,7 +241,7 @@ const SOURCES: readonly PresetSource[] = [
     theme: {
       name: "Daylight",
       appearance: "light",
-      colors: { base: "#fafbfc", accent: "#0a63c9", contrast: 0.5 },
+      colors: { base: "#fafbfc", accent: "#0a63c9", contrast: 0.5, info: "#00697c" },
       field: { hues: ["#c9dcf5", "#d8e6f7", "#c4d4ec", "#e0ebf8"], gain: 0.5 },
     },
   },
@@ -268,7 +268,7 @@ const SOURCES: readonly PresetSource[] = [
     theme: {
       name: "Orbital",
       appearance: "dark",
-      colors: { base: "#05070d", accent: "#ffb36b", contrast: 0.55 },
+      colors: { base: "#05070d", accent: "#ffb36b", contrast: 0.55, warn: "#e1c841" },
       field: { hues: ["#8a4a1e", "#1e3a6a", "#a8642a", "#2a2f4a"], gain: 0.6 },
     },
   },
@@ -281,7 +281,7 @@ const SOURCES: readonly PresetSource[] = [
     theme: {
       name: "Neon City",
       appearance: "dark",
-      colors: { base: "#0d0518", accent: "#36e3ff", contrast: 0.55 },
+      colors: { base: "#0d0518", accent: "#36e3ff", contrast: 0.55, info: "#77b4ff" },
       field: { hues: ["#8a1a7a", "#13708a", "#4a1a8a", "#a8205a"], gain: 0.8 },
     },
   },
@@ -294,7 +294,7 @@ const SOURCES: readonly PresetSource[] = [
     theme: {
       name: "Hyperspace",
       appearance: "dark",
-      colors: { base: "#02030a", accent: "#8fb8ff", contrast: 0.55 },
+      colors: { base: "#02030a", accent: "#8fb8ff", contrast: 0.55, info: "#26cde7" },
       field: { hues: ["#1a2f8a", "#2a5aa8", "#101a5a", "#3a4ab0"], gain: 0.7 },
     },
   },
@@ -307,7 +307,7 @@ const SOURCES: readonly PresetSource[] = [
     theme: {
       name: "Paper",
       appearance: "light",
-      colors: { base: "#f6f1e7", accent: "#b4410f", contrast: 0.5 },
+      colors: { base: "#f6f1e7", accent: "#b4410f", contrast: 0.5, danger: "#9a2a51" },
       field: { hues: ["#f2c48d", "#e8a87c", "#d9b38c", "#f0d5a8"], gain: 0.5 },
     },
   },
@@ -340,10 +340,9 @@ export function themeSelectionPatch(
   current?: Pick<AppearancePrefs, "customThemeByAppearance">,
 ): Partial<AppearancePrefs> {
   return {
-    customTheme: theme,
     customThemeByAppearance: {
-      dark: current?.customThemeByAppearance?.dark ?? null,
-      light: current?.customThemeByAppearance?.light ?? null,
+      dark: current?.customThemeByAppearance.dark ?? null,
+      light: current?.customThemeByAppearance.light ?? null,
       [theme.appearance]: theme,
     },
     customAccent: "",
@@ -365,29 +364,32 @@ export function presetPatch(
   };
 }
 
-type ClearableFields = "customTheme" | "customThemeByAppearance" | "backdrop" | "materialIntensity" | "radiusScale" | "fontUi" | "fontMono";
+type ClearableFields = "customThemeByAppearance" | "backdrop" | "materialIntensity" | "radiusScale" | "fontUi" | "fontMono";
 
 export function clearThemePatch(
   current: Pick<AppearancePrefs, ClearableFields>,
   appearanceToClear?: Appearance,
 ): Partial<AppearancePrefs> {
-  const targetAppearance = appearanceToClear ?? current.customTheme?.appearance;
-  const theme =
-    (targetAppearance ? current.customThemeByAppearance?.[targetAppearance] : null) ??
-    current.customTheme;
+  const targetAppearance: Appearance | undefined =
+    appearanceToClear ??
+    (current.customThemeByAppearance.dark !== null
+      ? "dark"
+      : current.customThemeByAppearance.light !== null
+        ? "light"
+        : undefined);
+  const theme = targetAppearance ? current.customThemeByAppearance[targetAppearance] : null;
   if (theme === null) return {};
-  const stamped = themeToPatch(theme);
+  const stamped = themeToPatch(theme, current);
   const keptUnless = <K extends "radiusScale" | "fontUi" | "fontMono">(key: K): Partial<AppearancePrefs> =>
     stamped[key] !== undefined && current[key] === stamped[key] ? { [key]: APPEARANCE_DEFAULTS[key] } : {};
   const preset = THEME_PRESETS.find((candidate) => sameTheme(candidate.theme, theme));
   const appearance: Appearance | null = preset ? preset.theme.appearance : null;
   const nextByApp = {
-    dark: current.customThemeByAppearance?.dark ?? null,
-    light: current.customThemeByAppearance?.light ?? null,
+    dark: current.customThemeByAppearance.dark,
+    light: current.customThemeByAppearance.light,
     [theme.appearance]: null,
   };
   return {
-    customTheme: current.customTheme && sameTheme(current.customTheme, theme) ? null : current.customTheme,
     customThemeByAppearance: nextByApp,
     ...keptUnless("radiusScale"),
     ...keptUnless("fontUi"),
@@ -411,6 +413,10 @@ export interface ThemePreview {
   readonly text: string;
   readonly textMuted: string;
   readonly accent: string;
+  readonly ok: string;
+  readonly warn: string;
+  readonly danger: string;
+  readonly info: string;
 }
 
 const previews = new WeakMap<GitPulseTheme, ThemePreview>();
@@ -425,7 +431,17 @@ export function themePreview(theme: GitPulseTheme): ThemePreview {
   const known = previews.get(theme);
   if (known) return known;
   const result = deriveTokens(
-    { base: theme.colors.base, accent: theme.colors.accent, contrast: theme.colors.contrast ?? SHIPPED_CONTRAST },
+    {
+      base: theme.colors.base,
+      accent: theme.colors.accent,
+      contrast: theme.colors.contrast ?? SHIPPED_CONTRAST,
+      ...(theme.colors.ok === undefined ? {} : { ok: theme.colors.ok }),
+      ...(theme.colors.warn === undefined ? {} : { warn: theme.colors.warn }),
+      ...(theme.colors.danger === undefined ? {} : { danger: theme.colors.danger }),
+      ...(theme.colors.info === undefined ? {} : { info: theme.colors.info }),
+      ...(theme.colors.text === undefined ? {} : { text: theme.colors.text }),
+      ...(theme.colors.textMuted === undefined ? {} : { textMuted: theme.colors.textMuted }),
+    },
     theme.appearance,
   );
   const rgb = (triplet: string) => `rgb(${triplet})`;
@@ -437,6 +453,10 @@ export function themePreview(theme: GitPulseTheme): ThemePreview {
         text: rgb(result.tokens["--c-text"]),
         textMuted: rgb(result.tokens["--c-text-muted"]),
         accent: rgb(result.tokens["--c-accent"]),
+        ok: rgb(result.tokens["--c-ok"]),
+        warn: rgb(result.tokens["--c-warn"]),
+        danger: rgb(result.tokens["--c-danger"]),
+        info: rgb(result.tokens["--c-info"]),
       }
     : {
         bg: theme.colors.base,
@@ -445,6 +465,10 @@ export function themePreview(theme: GitPulseTheme): ThemePreview {
         text: theme.colors.accent,
         textMuted: theme.colors.accent,
         accent: theme.colors.accent,
+        ok: theme.colors.ok ?? theme.colors.accent,
+        warn: theme.colors.warn ?? theme.colors.accent,
+        danger: theme.colors.danger ?? theme.colors.accent,
+        info: theme.colors.info ?? theme.colors.accent,
       };
   previews.set(theme, preview);
   return preview;

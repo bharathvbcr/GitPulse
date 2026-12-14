@@ -13,6 +13,9 @@ import { VIEW_TABS } from "../repos/persist";
 import { viewNavItemFor } from "../views/viewNav";
 import { resetHostPlatformForTests } from "../stores/platformStore";
 import { MANVI_FOCUS_LIST } from "../ui/manviFocus";
+import { interfaceStore } from "../stores/interfaceStore";
+import { themeStore } from "../stores/themeStore";
+import { THEME_SCHEMA_ID, validateTheme } from "../ui/appearance/themeSchema";
 
 const source = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), "SettingsModal.svelte"),
@@ -922,5 +925,46 @@ describe("SettingsModal group pills and rail tooltips", () => {
     expect(fn).toContain("panelEl.contains(card)");
     const manvi = source.slice(source.indexOf("async function revealManviFocus"), source.indexOf("function groupTarget"));
     expect(manvi).toContain("revealCard(card)");
+  });
+});
+
+describe("SettingsModal appearance status cues and hue-collision warning", () => {
+  it("renders icon-paired semantic status preview pills in the Appearance panel", () => {
+    const appearance = panel(open(), "appearance");
+    expect(appearance).toContain("data-status-previews");
+    for (const [tone, label] of [
+      ["ok", "Ok"],
+      ["warn", "Warn"],
+      ["danger", "Danger"],
+      ["info", "Info"],
+    ] as const) {
+      const idx = appearance.indexOf(`data-tone="${tone}"`);
+      expect(idx, `missing ${tone} status preview pill`).toBeGreaterThan(-1);
+      const pill = appearance.slice(idx, appearance.indexOf("</span>", idx) + 20);
+      expect(pill).toContain("<svg");
+      expect(pill).toContain(label);
+    }
+  });
+
+  it("renders a non-blocking hue-collision warning banner when the active theme collides with status hues", () => {
+    const colliding = validateTheme({
+      schema: THEME_SCHEMA_ID,
+      name: "Colliding Red",
+      appearance: "dark",
+      colors: { base: "#121014", accent: "#e5484d" },
+    });
+    if (!colliding.ok) throw new Error("fixture invalid");
+    try {
+      interfaceStore.reset();
+      themeStore.setPreference("dark");
+      interfaceStore.applyTheme(colliding.theme);
+      const appearance = panel(open(), "appearance");
+      expect(appearance).toContain("data-hue-collision-warning");
+      expect(appearance).toContain("data-appearance-hue-collision-warning");
+      expect(appearance).toContain("30°");
+    } finally {
+      interfaceStore.reset();
+      themeStore.setPreference("system");
+    }
   });
 });

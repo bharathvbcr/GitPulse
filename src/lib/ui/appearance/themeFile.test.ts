@@ -49,15 +49,42 @@ describe("export then import", () => {
     expect(exported.theme.appearance).toBe("light");
   });
 
-  it("carries an applied theme's palette through, so it imports back to the same palette", () => {
+  it("carries an applied theme's palette, status overrides, syntax, and ansi through round-trip export", () => {
     const first = exportCurrentTheme(prefs(), "dark", "Seed");
     if (!first.ok) throw new Error("fixture");
-    const custom = { ...first.theme, colors: { ...first.theme.colors, base: "#101a2b", contrast: 0.6 } };
-    const again = exportCurrentTheme(prefs({ customTheme: custom }), "dark", "Again");
+    const custom = {
+      ...first.theme,
+      colors: {
+        ...first.theme.colors,
+        base: "#101a2b",
+        contrast: 0.6,
+        ok: "#00d3c7",
+        warn: "#c3ce5b",
+        danger: "#f680c0",
+        info: "#99abff",
+      },
+      syntax: { keyword: "#c792ea", string: "#c3e88d" },
+      ansi: { red: "#ff5370", blue: "#82aaff" },
+    };
+    const again = exportCurrentTheme(
+      prefs({ customThemeByAppearance: { dark: custom, light: null } }),
+      "dark",
+      "Again",
+    );
     expect(again.ok).toBe(true);
     if (!again.ok) return;
     expect(again.theme.colors.base).toBe("#101a2b");
     expect(again.theme.colors.contrast).toBe(0.6);
+    expect(again.theme.colors.ok).toBe("#00d3c7");
+    expect(again.theme.colors.warn).toBe("#c3ce5b");
+    expect(again.theme.colors.danger).toBe("#f680c0");
+    expect(again.theme.colors.info).toBe("#99abff");
+    expect(again.theme.syntax).toEqual({ keyword: "#c792ea", string: "#c3e88d" });
+    expect(again.theme.ansi).toEqual({ red: "#ff5370", blue: "#82aaff" });
+    const reimported = importThemeText(again.json);
+    expect(reimported.ok).toBe(true);
+    if (!reimported.ok) return;
+    expect(reimported.theme).toEqual(again.theme);
   });
 });
 
@@ -136,7 +163,36 @@ describe("themeToPatch", () => {
     expect(patch.fontUi).toBe("Inter");
     // "ui-monospace" is the file's word for the system monospace font.
     expect(patch.fontMono).toBe("");
-    expect(patch.customTheme).toBe(parsed.theme);
+    expect(patch.customThemeByAppearance?.dark).toBe(parsed.theme);
+    expect(patch.customThemeByAppearance?.light).toBeNull();
+  });
+
+  it("replaces an active preset in the same appearance slot without shadowing and preserves the other slot", () => {
+    const lightPreset = validateTheme({
+      schema: "waylode-theme/1",
+      name: "Light Slot",
+      appearance: "light",
+      colors: { base: "#fafbfc", accent: "#0a63c9" },
+    });
+    const darkPreset = validateTheme({
+      schema: "waylode-theme/1",
+      name: "Old Dark",
+      appearance: "dark",
+      colors: { base: "#060a14", accent: "#38bdf8" },
+    });
+    const imported = validateTheme({
+      schema: "waylode-theme/1",
+      name: "Imported Dark",
+      appearance: "dark",
+      colors: { base: "#14101f", accent: "#c08cff" },
+    });
+    if (!lightPreset.ok || !darkPreset.ok || !imported.ok) throw new Error("fixture");
+    const current = prefs({
+      customThemeByAppearance: { dark: darkPreset.theme, light: lightPreset.theme },
+    });
+    const next = { ...current, ...themeToPatch(imported.theme, current) };
+    expect(next.customThemeByAppearance.dark?.name).toBe("Imported Dark");
+    expect(next.customThemeByAppearance.light?.name).toBe("Light Slot");
   });
 
   it("applied, the imported palette reaches the plan", () => {

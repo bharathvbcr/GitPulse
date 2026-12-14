@@ -24,11 +24,13 @@ describe("interfaceStore theme presets and the theme shelf", () => {
     interfaceStore.setAccent("teal");
     interfaceStore.applyPreset(presetById("paper")!);
     const prefs = get(interfaceStore);
-    expect(prefs.customTheme?.name).toBe("Paper");
+    expect(prefs.customThemeByAppearance.light?.name).toBe("Paper");
+    expect(prefs.customThemeByAppearance.dark).toBeNull();
     expect(prefs.accent).toBe("blue");
     expect(prefs.backdrop).toBe("none");
     expect(themeStore.preference()).toBe("light");
     interfaceStore.applyPreset(presetById("neural-hud")!);
+    expect(get(interfaceStore).customThemeByAppearance.dark?.name).toBe("Neural HUD");
     expect(get(interfaceStore).backdrop).toBe("neural");
     expect(themeStore.preference()).toBe("dark");
   });
@@ -37,7 +39,7 @@ describe("interfaceStore theme presets and the theme shelf", () => {
     interfaceStore.setBackdrop("circuit");
     interfaceStore.applyTheme(theme("Mine", "light"));
     expect(get(interfaceStore).backdrop).toBe("circuit");
-    expect(get(interfaceStore).customTheme?.name).toBe("Mine");
+    expect(get(interfaceStore).customThemeByAppearance.light?.name).toBe("Mine");
     expect(themeStore.preference()).toBe("light");
   });
 
@@ -55,16 +57,16 @@ describe("interfaceStore theme presets and the theme shelf", () => {
 
   it("removing a preset takes back its wallpaper and material too", () => {
     interfaceStore.applyPreset(presetById("neural-hud")!);
-    interfaceStore.clearTheme();
+    interfaceStore.clearTheme("dark");
     let prefs = get(interfaceStore);
-    expect(prefs.customTheme).toBeNull();
+    expect(prefs.customThemeByAppearance.dark).toBeNull();
     expect(prefs.backdrop).toBe("none");
 
     interfaceStore.applyPreset(presetById("pure-black")!);
     expect(get(interfaceStore).materialIntensity.dark).toBe(1);
-    interfaceStore.clearTheme();
+    interfaceStore.clearTheme("dark");
     prefs = get(interfaceStore);
-    expect(prefs.customTheme).toBeNull();
+    expect(prefs.customThemeByAppearance.dark).toBeNull();
     expect(prefs.materialIntensity.dark).toBe(0);
   });
 
@@ -72,9 +74,9 @@ describe("interfaceStore theme presets and the theme shelf", () => {
     interfaceStore.applyPreset(presetById("neural-hud")!);
     interfaceStore.setBackdrop("hex");
     interfaceStore.setMaterialIntensity("dark", 0.4);
-    interfaceStore.clearTheme();
+    interfaceStore.clearTheme("dark");
     const prefs = get(interfaceStore);
-    expect(prefs.customTheme).toBeNull();
+    expect(prefs.customThemeByAppearance.dark).toBeNull();
     expect(prefs.backdrop).toBe("hex");
     expect(prefs.materialIntensity.dark).toBe(0.4);
   });
@@ -91,9 +93,9 @@ describe("interfaceStore theme presets and the theme shelf", () => {
     if (!checked.ok) throw new Error("fixture invalid");
     interfaceStore.setBackdrop("circuit");
     interfaceStore.patchAppearance(themeToPatch(checked.theme));
-    interfaceStore.clearTheme();
+    interfaceStore.clearTheme("dark");
     const prefs = get(interfaceStore);
-    expect(prefs.customTheme).toBeNull();
+    expect(prefs.customThemeByAppearance.dark).toBeNull();
     expect(prefs.backdrop).toBe("circuit");
     expect(prefs.radiusScale).toBe(APPEARANCE_DEFAULTS.radiusScale);
     expect(prefs.fontUi).toBe("");
@@ -130,6 +132,6 @@ describe("interfaceStore theme presets and the theme shelf", () => {
     const prefs = get(interfaceStore);
     expect(prefs.savedThemes.map((entry) => entry.name)).toEqual(["Keep me"]);
     expect(prefs.backdrop).toBe("none");
-    expect(prefs.customTheme).toBeNull();
+    expect(prefs.customThemeByAppearance).toEqual({ dark: null, light: null });
   });
 });

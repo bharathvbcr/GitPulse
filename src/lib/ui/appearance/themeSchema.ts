@@ -10,7 +10,15 @@
  * filters or font URLs. Unknown keys are reported and ignored; a few keys that
  * name a forbidden capability are errors rather than ignored.
  */
-import { formatHex, parseHex } from "../color/oklch";
+import { SHIPPED_CONTRAST, deriveTokens } from "../color/derive";
+import {
+  formatHex,
+  normalizeHue,
+  oklchToRgb,
+  parseHex,
+  rgbToOklch,
+  type Oklch,
+} from "../color/oklch";
 
 export const THEME_SCHEMA_ID = "waylode-theme/1";
 export const LEGACY_THEME_SCHEMA_ID = "gitpulse-theme/1";
@@ -426,4 +434,260 @@ export function exportTheme(inputs: Omit<GitPulseTheme, "schema">): ThemeExport 
   const checked = validateTheme(candidate);
   if (!checked.ok) return checked;
   return { ok: true, theme: checked.theme, json: JSON.stringify(checked.theme, null, 2) };
+}
+
+/** Tokens audited by `validateStatusHueClearance`. */
+export type StatusClearanceToken = "surface" | "ok" | "warn" | "danger" | "info" | "accent";
+
+export interface StatusHueClearanceOptions {
+  /** Minimum OKLCH hue angle separation (degrees) between chromatic status/accent tokens. */
+  readonly minHueSeparationDeg?: number;
+  /** Minimum OKLCH perceptual lightness delta (`|ΔL|`) from the surface (`colors.base`). */
+  readonly minSurfaceLightnessDelta?: number;
+  /** Minimum chroma at which a token is treated as chromatic for hue-angle comparison. */
+  readonly chromaticChromaFloor?: number;
+}
+
+export interface HueClearanceViolation {
+  readonly kind: "surface_lightness" | "hue_collision";
+  readonly pair: readonly [StatusClearanceToken, StatusClearanceToken];
+  readonly measured: number;
+  readonly minimum: number;
+  readonly message: string;
+}
+
+export interface StatusHueClearanceResult {
+  readonly ok: boolean;
+  readonly violations: readonly HueClearanceViolation[];
+  /** Copy of `colors` with colliding lightness/hue tokens separated and gamut-clamped. */
+  readonly adjustedColors: ThemeColors;
+}
+
+export const DEFAULT_MIN_HUE_SEPARATION_DEG = 30;
+export const DEFAULT_MIN_SURFACE_LIGHTNESS_DELTA = 0.22;
+export const DEFAULT_CHROMATIC_CHROMA_FLOOR = 0.04;
+
+const SEMANTIC_KEYS = ["ok", "warn", "danger", "info", "accent"] as const;
+type SemanticColorKey = (typeof SEMANTIC_KEYS)[number];
+
+/** Canonical fallback OKLCH target hues when resolving severe semantic collisions. */
+const PREFERRED_SEMANTIC_HUES: Readonly<Record<SemanticColorKey, number>> = {
+  ok: 150,
+  warn: 75,
+  danger: 20,
+  info: 236,
+  accent: 270,
+};
+
+/** Shortest angular distance in degrees `[0, 180]` on the OKLCH hue wheel. */
+export function hueAngleDistance(h1: number, h2: number): number {
+  const diff = Math.abs(normalizeHue(h1) - normalizeHue(h2));
+  return diff > 180 ? 360 - diff : diff;
+}
+
+function parseColorOklch(hex: string | undefined): Oklch | null {
+  if (!hex) return null;
+  const rgb = parseHex(hex);
+  return rgb ? rgbToOklch(rgb) : null;
+}
+
+function separateFromSurface(lch: Oklch, surfaceL: number, minDelta: number): Oklch {
+  if (Math.abs(lch.l - surfaceL) >= minDelta) return lch;
+  // Dark surfaces push status tokens lighter; light surfaces push them darker.
+  const targetL =
+    surfaceL < 0.5
+      ? Math.min(0.92, Math.max(surfaceL + minDelta + 0.04, 0.62))
+      : Math.max(0.18, Math.min(surfaceL - minDelta - 0.04, 0.48));
+  return { l: targetL, c: Math.max(lch.c, 0.08), h: lch.h };
+}
+
+function findClearedHue(
+  preferredHue: number,
+  lockedHues: readonly number[],
+  minSep: number,
+): number {
+  const isClear = (candidate: number): boolean =>
+    lockedHues.every((other) => hueAngleDistance(candidate, other) >= minSep);
+
+  const normalized = normalizeHue(preferredHue);
+  if (isClear(normalized)) return normalized;
+
+  // Search outward in 6-degree steps for the nearest non-colliding hue.
+  for (let step = 6; step <= 180; step += 6) {
+    const plus = normalizeHue(normalized + step);
+    if (isClear(plus)) return plus;
+    const minus = normalizeHue(normalized - step);
+    if (isClear(minus)) return minus;
+  }
+  return normalized;
+}
+
+/**
+ * Validates OKLCH perceptual lightness clearance against `colors.base` (surface)
+ * and hue-angle separation among `ok`, `warn`, `danger`, `info`, and `accent`
+ * tokens (for built-in presets and imported custom themes).
+ *
+ * Returns all detected violations together with an `adjustedColors` copy whose
+ * colliding tokens have been shifted cleanly away from one another inside sRGB.
+ */
+export function validateStatusHueClearance(
+  colors: ThemeColors,
+  options: StatusHueClearanceOptions = {},
+): StatusHueClearanceResult {
+  const minHueSep = options.minHueSeparationDeg ?? DEFAULT_MIN_HUE_SEPARATION_DEG;
+  const minSurfaceDelta = options.minSurfaceLightnessDelta ?? DEFAULT_MIN_SURFACE_LIGHTNESS_DELTA;
+  const chromaFloor = options.chromaticChromaFloor ?? DEFAULT_CHROMATIC_CHROMA_FLOOR;
+
+  const surface = parseColorOklch(colors.base);
+  if (!surface) {
+    return { ok: true, violations: [], adjustedColors: { ...colors } };
+  }
+
+  const parsed: Partial<Record<SemanticColorKey, Oklch>> = {};
+  for (const key of SEMANTIC_KEYS) {
+    const lch = parseColorOklch(colors[key]);
+    if (lch) parsed[key] = lch;
+  }
+
+  const violations: HueClearanceViolation[] = [];
+
+  // 1. Check perceptual lightness clearance between each semantic token and surface.
+  for (const key of SEMANTIC_KEYS) {
+    const token = parsed[key];
+    if (!token) continue;
+    const deltaL = Math.abs(token.l - surface.l);
+    if (deltaL < minSurfaceDelta) {
+      violations.push({
+        kind: "surface_lightness",
+        pair: ["surface", key],
+        measured: Number(deltaL.toFixed(3)),
+        minimum: minSurfaceDelta,
+        message: `${key} lightness delta (${deltaL.toFixed(2)}) is too close to surface (min ${minSurfaceDelta.toFixed(2)})`,
+      });
+    }
+  }
+
+  // 2. Check pairwise OKLCH hue-angle separation between chromatic semantic tokens.
+  for (let i = 0; i < SEMANTIC_KEYS.length; i += 1) {
+    const aKey = SEMANTIC_KEYS[i];
+    const a = parsed[aKey];
+    if (!a || a.c < chromaFloor) continue;
+    for (let j = i + 1; j < SEMANTIC_KEYS.length; j += 1) {
+      const bKey = SEMANTIC_KEYS[j];
+      const b = parsed[bKey];
+      if (!b || b.c < chromaFloor) continue;
+      const angle = hueAngleDistance(a.h, b.h);
+      if (angle < minHueSep) {
+        violations.push({
+          kind: "hue_collision",
+          pair: [aKey, bKey],
+          measured: Number(angle.toFixed(1)),
+          minimum: minHueSep,
+          message: `${aKey} and ${bKey} hues are only ${angle.toFixed(1)}° apart in OKLCH (min ${minHueSep}°)`,
+        });
+      }
+    }
+  }
+
+  if (violations.length === 0) {
+    return { ok: true, violations: [], adjustedColors: { ...colors } };
+  }
+
+  // Build an adjusted copy: preserve status semantics first (`danger`, `warn`, `ok`, `info`),
+  // shifting colliding tokens (especially `accent`) to the nearest clear OKLCH hue
+  // and ensuring every token maintains surface lightness separation after sRGB rounding.
+  const adjusted: { -readonly [K in keyof ThemeColors]: ThemeColors[K] } = { ...colors };
+  const lockedHues: number[] = [];
+  const resolutionOrder: readonly SemanticColorKey[] = ["danger", "warn", "ok", "info", "accent"];
+
+  for (const key of resolutionOrder) {
+    const original = parsed[key];
+    if (!original) continue;
+    let next = separateFromSurface(original, surface.l, minSurfaceDelta);
+    if (next.c >= chromaFloor) {
+      const collides = lockedHues.some((h) => hueAngleDistance(next.h, h) < minHueSep);
+      if (collides) {
+        const seed = key === "accent" ? next.h : PREFERRED_SEMANTIC_HUES[key];
+        // Add a small 2-degree safety margin for 8-bit sRGB rounding drift.
+        const clearedHue = findClearedHue(seed, lockedHues, minHueSep + 2);
+        next = { l: next.l, c: next.c, h: clearedHue };
+      }
+    }
+    const rgb = oklchToRgb(next);
+    const rounded = rgbToOklch(rgb);
+    adjusted[key] = formatHex(rgb);
+    if (rounded.c >= chromaFloor) {
+      lockedHues.push(rounded.h);
+    }
+  }
+
+  return {
+    ok: false,
+    violations,
+    adjustedColors: adjusted,
+  };
+}
+
+function tripletToHex(triplet: string): string {
+  const parts = triplet.split(" ").map(Number);
+  return formatHex([parts[0] ?? 0, parts[1] ?? 0, parts[2] ?? 0]);
+}
+
+/**
+ * Evaluates hue and surface-lightness clearance for a full theme after
+ * deriving any omitted status tokens through `deriveTokens`. Does not mutate
+ * the theme's colors.
+ */
+export function checkThemeHueClearance(
+  theme: Pick<GitPulseTheme, "appearance" | "colors">,
+  options: StatusHueClearanceOptions = {},
+): StatusHueClearanceResult {
+  const { colors } = theme;
+  const derived = deriveTokens(
+    {
+      base: colors.base,
+      accent: colors.accent,
+      contrast: colors.contrast ?? SHIPPED_CONTRAST,
+      ...(colors.ok === undefined ? {} : { ok: colors.ok }),
+      ...(colors.warn === undefined ? {} : { warn: colors.warn }),
+      ...(colors.danger === undefined ? {} : { danger: colors.danger }),
+      ...(colors.info === undefined ? {} : { info: colors.info }),
+      ...(colors.text === undefined ? {} : { text: colors.text }),
+      ...(colors.textMuted === undefined ? {} : { textMuted: colors.textMuted }),
+    },
+    theme.appearance,
+  );
+  if (!derived.ok) {
+    return validateStatusHueClearance(colors, options);
+  }
+  const effective: ThemeColors = {
+    ...colors,
+    base: tripletToHex(derived.tokens["--c-bg"]),
+    accent: tripletToHex(derived.tokens["--c-accent"]),
+    ok: tripletToHex(derived.tokens["--c-ok"]),
+    warn: tripletToHex(derived.tokens["--c-warn"]),
+    danger: tripletToHex(derived.tokens["--c-danger"]),
+    info: tripletToHex(derived.tokens["--c-info"]),
+  };
+  return validateStatusHueClearance(effective, options);
+}
+
+const CLEARANCE_TOKEN_LABELS: Readonly<Record<StatusClearanceToken, string>> = {
+  surface: "Surface",
+  ok: "Ok",
+  warn: "Warn",
+  danger: "Danger",
+  info: "Info",
+  accent: "Accent",
+};
+
+/** Human-readable list of colliding token pairs (e.g. `Accent / Danger (5.2°)`). */
+export function formatHueCollisionPairs(violations: readonly HueClearanceViolation[]): string {
+  return violations
+    .filter((v) => v.kind === "hue_collision")
+    .map((v) => {
+      const [a, b] = v.pair[1] === "accent" ? [v.pair[1], v.pair[0]] : v.pair;
+      return `${CLEARANCE_TOKEN_LABELS[a]} / ${CLEARANCE_TOKEN_LABELS[b]} (${v.measured.toFixed(1)}°)`;
+    })
+    .join(", ");
 }

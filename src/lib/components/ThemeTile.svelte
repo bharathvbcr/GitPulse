@@ -25,9 +25,16 @@
     style:border-color={c.border}
     style:opacity={backdrop ? 0.8 : 1}
   >
-    <span class="flex h-[18%] items-center gap-[3%] px-[5%]">
-      <span class="size-1 rounded-full" style:background-color={c.accent}></span>
-      <span class="h-[30%] w-1/3 rounded-full" style:background-color={c.textMuted}></span>
+    <span class="flex h-[18%] items-center justify-between gap-[3%] px-[5%]">
+      <span class="flex items-center gap-[3%] min-w-0 flex-1">
+        <span class="size-1 shrink-0 rounded-full" style:background-color={c.accent}></span>
+        <span class="h-[30%] w-1/3 rounded-full" style:background-color={c.textMuted}></span>
+      </span>
+      <span class="flex items-center gap-[2px] shrink-0">
+        <span class="h-1 w-1.5 rounded-full" style:background-color={c.ok}></span>
+        <span class="h-1 w-1.5 rounded-full" style:background-color={c.warn}></span>
+        <span class="h-1 w-1.5 rounded-full" style:background-color={c.danger}></span>
+      </span>
     </span>
     <span class="flex flex-1 gap-[4%] px-[5%] pb-[6%]">
       <span class="w-1/4 rounded-sm" style:background-color={c.surface}></span>

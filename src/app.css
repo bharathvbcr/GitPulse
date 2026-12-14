@@ -1117,7 +1117,7 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
     --c-on-warn: 3 3 6;
     --c-danger: 255 148 149;
     --c-on-danger: 3 3 6;
-    --c-info: 100 193 255;
+    --c-info: 88 196 255;
     --c-on-info: 3 3 6;
     /* "Could not determine": a neutral grey, deliberately not the disabled
        look and not a success green. */
@@ -1205,7 +1205,7 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
     --c-on-warn: 255 255 255;
     --c-danger: 157 52 59;
     --c-on-danger: 255 255 255;
-    --c-info: 0 100 149;
+    --c-info: 0 101 144;
     --c-on-info: 255 255 255;
     --c-unknown: 99 99 99;
     --c-on-unknown: 255 255 255;

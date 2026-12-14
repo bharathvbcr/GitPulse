@@ -16,6 +16,7 @@
     Sparkles,
     Loader,
     AlertTriangle,
+    OctagonAlert,
     Copy,
     Check,
     Bug,
@@ -452,10 +453,10 @@
               title={filtered
                 ? "The loaded graph does not draw this commit: the commit filter or the page size leaves it out. It stays selected because it was chosen from HEAD's moves or Suspects."
                 : "The loaded graph does not draw this commit. It was selected from HEAD's moves (the reflog); a reset or amend may have left it reachable only from there, or the page size leaves it out."}
-            >{filtered ? "Not in the loaded graph" : "Not in the graph"}</span>
+            ><AlertTriangle size={10} class="shrink-0" aria-hidden="true" />{filtered ? "Not in the loaded graph" : "Not in the graph"}</span>
           {/if}
           {#if suspect}
-            <span class="gp-chip shrink-0" data-tone="danger" title={suspect.title}>suspect #{suspect.rank}</span>
+            <span class="gp-chip shrink-0" data-tone="danger" title={suspect.title}><OctagonAlert size={10} class="shrink-0" aria-hidden="true" />suspect #{suspect.rank}</span>
           {/if}
           <button
             type="button"

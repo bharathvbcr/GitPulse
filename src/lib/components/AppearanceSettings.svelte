@@ -1,11 +1,16 @@
 <script lang="ts">
-  import { Check, RotateCcw } from "@lucide/svelte";
+  import { AlertTriangle, Check, Info, OctagonAlert, RotateCcw } from "@lucide/svelte";
   import { themeStore, type ThemePreference } from "../stores/themeStore";
   import { interfaceStore } from "../stores/interfaceStore";
   import { hostPlatform } from "../stores/platformStore";
   import { nativeRenderingBoot, nativeRenderingStatus, type FlagStatus } from "../desktop/nativeRendering";
   import { ACCENTS, accentSwatch } from "../ui/accents";
   import { parseHex } from "../ui/color/oklch";
+  import {
+    checkThemeHueClearance,
+    formatHueCollisionPairs,
+  } from "../ui/appearance/themeSchema";
+  import { SHIPPED_BASE_HEX, SHIPPED_CONTRAST } from "../ui/color/derive";
   import {
     CORNER_STYLES,
     FLOAT_BLUR_MAX,
@@ -162,12 +167,27 @@
   );
 
   // --- accent -----------------------------------------------------------------
+  const activeCustomTheme = $derived(prefs.customThemeByAppearance[theme]);
   const accent = $derived(resolveAccent(prefs, theme));
   // An imported theme brings its own accent; with the default preset still
   // selected, that accent is what draws, so no swatch may read as picked.
   const themeDrawsAccent = $derived(
-    prefs.customTheme !== null && prefs.customTheme.appearance === theme && prefs.customAccent === "" && prefs.accent === "blue",
+    activeCustomTheme !== null && activeCustomTheme.appearance === theme && prefs.customAccent === "" && prefs.accent === "blue",
   );
+  const appearanceHueCollisionSummary = $derived.by(() => {
+    const colors = activeCustomTheme
+      ? {
+          ...activeCustomTheme.colors,
+          accent: themeDrawsAccent ? activeCustomTheme.colors.accent : accent.resolved,
+        }
+      : {
+          base: SHIPPED_BASE_HEX[theme],
+          accent: accent.resolved,
+          contrast: SHIPPED_CONTRAST,
+        };
+    const check = checkThemeHueClearance({ appearance: theme, colors });
+    return formatHueCollisionPairs(check.violations);
+  });
   // Drafts follow the stored value, but only when that value itself changes:
   // reading the whole preference object here would reset a half-typed field on
   // every unrelated setting.
@@ -306,7 +326,27 @@
     hidden={!any(["theme", "theme-gallery", "wallpaper", "theme-file"])}
     data-group="theme"
   >
-    <h3 class="gp-label">Theme and wallpaper</h3>
+    <div class="flex flex-wrap items-center justify-between gap-2">
+      <h3 class="gp-label">Theme and wallpaper</h3>
+      <div class="flex flex-wrap items-center gap-1.5" aria-label="Status semantic previews" data-status-previews>
+        <span class="gp-chip" data-kind="label" data-tone="ok">
+          <Check size={12} class="shrink-0" aria-hidden="true" />
+          <span>Ok</span>
+        </span>
+        <span class="gp-chip" data-kind="label" data-tone="warn">
+          <AlertTriangle size={12} class="shrink-0" aria-hidden="true" />
+          <span>Warn</span>
+        </span>
+        <span class="gp-chip" data-kind="label" data-tone="danger">
+          <OctagonAlert size={12} class="shrink-0" aria-hidden="true" />
+          <span>Danger</span>
+        </span>
+        <span class="gp-chip" data-kind="label" data-tone="info">
+          <Info size={12} class="shrink-0" aria-hidden="true" />
+          <span>Info</span>
+        </span>
+      </div>
+    </div>
     <div data-setting="theme" hidden={!shown("theme")}>
       <SettingSegment
         ariaLabel="Theme appearance"
@@ -478,6 +518,14 @@
       {#each $appearanceNotes.filter((note) => note.id === "theme-refused" || note.id === "theme-other-mode") as note (note.id)}
         <p class="text-meta {note.tone === 'warn' ? 'text-warn' : 'text-textMuted'}" role="status">{note.text}</p>
       {/each}
+      {#if appearanceHueCollisionSummary}
+        <div class="gp-notice" data-tone="warn" role="status" data-appearance-hue-collision-warning>
+          <AlertTriangle size={14} class="shrink-0 mt-0.5" style="color: var(--gp-notice-ink)" aria-hidden="true" />
+          <div class="min-w-0 flex-1">
+            Hue collision detected: {appearanceHueCollisionSummary} (below 30° in OKLCH). Colors are kept unchanged, and status icons remain active for clarity.
+          </div>
+        </div>
+      {/if}
 
       <p class="text-micro text-textMuted">
         Tints selection, focus rings and the commit graph's current-row marker. Every color is checked against WCAG

@@ -76,10 +76,8 @@ export interface AppearancePrefs {
   readonly accent: AccentId;
   /** `#rrggbb`, or `""` for "use the preset". */
   readonly customAccent: string;
-  /** An imported theme; kept for backward compatibility with single-slot callers. */
-  readonly customTheme: GitPulseTheme | null;
   /** Per-appearance custom themes so System Auto keeps custom themes in both modes. */
-  readonly customThemeByAppearance?: Readonly<Record<Appearance, GitPulseTheme | null>>;
+  readonly customThemeByAppearance: Readonly<Record<Appearance, GitPulseTheme | null>>;
   /** A local family name, or `""` for the system font. */
   readonly fontUi: string;
   readonly fontMono: string;
@@ -113,7 +111,7 @@ export interface AppearancePrefs {
    * video plays. Only while the host has room for it (wallpaperMotion.ts).
    */
   readonly wallpaperMotion: boolean;
-  /** The reader's theme shelf. `customTheme` is the applied one; these are the ones kept. */
+  /** The reader's theme shelf. `customThemeByAppearance` holds the applied ones; these are the ones kept. */
   readonly savedThemes: readonly GitPulseTheme[];
   /** Brand mark geometry rendered by `<Logo>`. */
   readonly logoStyle: BrandLogoStyle;
@@ -130,7 +128,6 @@ export const SHIPPED_RADIUS_SCALE = 1;
 export const APPEARANCE_DEFAULTS: AppearancePrefs = {
   accent: DEFAULT_ACCENT,
   customAccent: "",
-  customTheme: null,
   customThemeByAppearance: { dark: null, light: null },
   fontUi: "",
   fontMono: "",
@@ -218,7 +215,7 @@ export function sanitizeAppearance(raw: Readonly<Record<string, unknown>>): Appe
   const custom = typeof raw.customAccent === "string" ? parseHex(raw.customAccent) : null;
   const fontUi = normalizeFamily(raw.fontUi);
   const fontMono = normalizeFamily(raw.fontMono);
-  const singleTheme = readTheme(raw.customTheme);
+  const legacyTheme = readTheme(raw.customTheme);
   const rawByApp =
     typeof raw.customThemeByAppearance === "object" && raw.customThemeByAppearance !== null
       ? (raw.customThemeByAppearance as Readonly<Record<string, unknown>>)
@@ -226,13 +223,12 @@ export function sanitizeAppearance(raw: Readonly<Record<string, unknown>>): Appe
   const darkTheme = readTheme(rawByApp.dark);
   const lightTheme = readTheme(rawByApp.light);
   const customThemeByAppearance: Record<Appearance, GitPulseTheme | null> = {
-    dark: darkTheme?.appearance === "dark" ? darkTheme : singleTheme?.appearance === "dark" ? singleTheme : null,
-    light: lightTheme?.appearance === "light" ? lightTheme : singleTheme?.appearance === "light" ? singleTheme : null,
+    dark: darkTheme?.appearance === "dark" ? darkTheme : legacyTheme?.appearance === "dark" ? legacyTheme : null,
+    light: lightTheme?.appearance === "light" ? lightTheme : legacyTheme?.appearance === "light" ? legacyTheme : null,
   };
   return {
     accent: isAccentId(raw.accent) ? raw.accent : APPEARANCE_DEFAULTS.accent,
     customAccent: custom ? formatHex(custom) : "",
-    customTheme: singleTheme,
     customThemeByAppearance,
     fontUi: fontUi ?? "",
     fontMono: fontMono ?? "",
@@ -447,23 +443,18 @@ export function planAppearance(prefs: AppearancePrefs, context: AppearanceContex
   }
 
   // Palette and accent. Resolve per-appearance custom theme first, falling back to
-  // single-slot `customTheme` and then to the highest-priority enabled Mod theme
-  // for this appearance.
-  const pairSlot = prefs.customThemeByAppearance?.[theme] ?? null;
-  const fallbackSingle = prefs.customTheme;
+  // the highest-priority enabled Mod theme for this appearance.
+  const otherTheme: Appearance = theme === "dark" ? "light" : "dark";
+  const pairSlot = prefs.customThemeByAppearance[theme] ?? null;
+  const otherSlot = prefs.customThemeByAppearance[otherTheme] ?? null;
   const modTheme = [...(context.modThemes ?? [])].reverse().find((t) => t.appearance === theme) ?? null;
-  const customTheme =
-    pairSlot && pairSlot.appearance === theme
-      ? pairSlot
-      : fallbackSingle !== null && fallbackSingle.appearance === theme
-        ? fallbackSingle
-        : modTheme;
+  const customTheme = pairSlot && pairSlot.appearance === theme ? pairSlot : modTheme;
   const themeActive = customTheme !== null && customTheme.appearance === theme;
-  if (customTheme === null && fallbackSingle !== null && fallbackSingle.appearance !== theme) {
+  if (customTheme === null && otherSlot !== null && otherSlot.appearance !== theme) {
     notes.push({
       id: "theme-other-mode",
       tone: "info",
-      text: `“${fallbackSingle.name}” draws in ${fallbackSingle.appearance} mode. This window is ${theme}, so it uses the built-in palette.`,
+      text: `“${otherSlot.name}” draws in ${otherSlot.appearance} mode. This window is ${theme}, so it uses the built-in palette.`,
     });
   }
   const requestedAccent =

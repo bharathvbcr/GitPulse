@@ -172,11 +172,11 @@ export const SHIPPED_BASE_HEX: Readonly<Record<Appearance, string>> = {
 export const BASE_CHROMA_CAP = 0.03;
 
 /**
- * [brief] Status hues in degrees (ok 150, warn 75, danger 20, info 240); the
+ * [brief] Status hues in degrees (ok 150, warn 75, danger 20, info 236); the
  * design spec fixes them, they are not measured. `unknown` has no hue of its
  * own: it takes the base hue at chroma 0.
  */
-export const STATUS_HUES = { ok: 150, warn: 75, danger: 20, info: 240 } as const;
+export const STATUS_HUES = { ok: 150, warn: 75, danger: 20, info: 236 } as const;
 
 /**
  * [brief] Spec text ladder, dark: text L 93, muted L 68, faint L 52. Faint sits

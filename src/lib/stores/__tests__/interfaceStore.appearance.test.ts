@@ -35,7 +35,8 @@ describe("appearance preferences", () => {
     const prefs = get(interfaceStore);
     expect(prefs.density).toBe("comfortable");
     expect(prefs.customAccent).toBe("");
-    expect(prefs.customTheme).toBeNull();
+    expect(prefs.customThemeByAppearance).toEqual({ dark: null, light: null });
+    expect("customTheme" in prefs).toBe(false);
     expect(prefs.radiusScale).toBe(1);
     expect(prefs.materialIntensity).toEqual({ light: 0, dark: 0 });
     expect(prefs.floatBlur).toBe(34);
@@ -170,5 +171,30 @@ describe("appearance preferences", () => {
     interfaceStore.resetAppearance();
     expect(get(interfaceStore).logoStyle).toBe("way-arc");
     expect(get(interfaceStore).logoPalette).toBe("cobalt");
+  });
+
+  it("migrates legacy stored customTheme into customThemeByAppearance and drops customTheme on save", async () => {
+    storage.setItem(
+      KEY,
+      JSON.stringify({
+        customTheme: {
+          schema: "waylode-theme/1",
+          name: "Legacy Dark",
+          appearance: "dark",
+          colors: { base: "#0b0e17", accent: "#809eff" },
+        },
+      }),
+    );
+    const { interfaceStore } = await fresh();
+    const prefs = get(interfaceStore);
+    expect(prefs.customThemeByAppearance.dark?.name).toBe("Legacy Dark");
+    expect(prefs.customThemeByAppearance.light).toBeNull();
+    expect("customTheme" in prefs).toBe(false);
+
+    interfaceStore.setDensity("compact");
+    interfaceStore.flush();
+    const persisted = JSON.parse(storage.getItem(KEY) ?? "{}") as Record<string, unknown>;
+    expect("customTheme" in persisted).toBe(false);
+    expect((persisted.customThemeByAppearance as { dark?: { name?: string } })?.dark?.name).toBe("Legacy Dark");
   });
 });

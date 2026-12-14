@@ -1,13 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { deriveTokens, SHIPPED_CONTRAST } from "../color/derive";
+import { accentFor, DEFAULT_ACCENT } from "../accents";
+import { deriveTokens, SHIPPED_BASE_HEX, SHIPPED_CONTRAST } from "../color/derive";
 import { TEXT_MIN } from "../color/guard";
-import { contrastRatio } from "../color/oklch";
+import { contrastRatio, formatHex, parseHex } from "../color/oklch";
 import { APPEARANCE_DEFAULTS, planAppearance, type AppearancePrefs } from "./apply";
 import { isBackdropId } from "./backdrops";
 import { derivedPalette, measureFloor, shippedPalette, worstContrast } from "./materialModel";
 import { THEME_PRESETS, presetById, presetPatch, sameTheme, themeSelectionPatch } from "./presets";
-import { validateTheme } from "./themeSchema";
-import { parseHex } from "../color/oklch";
+import { checkThemeHueClearance, DEFAULT_MIN_HUE_SEPARATION_DEG, validateTheme } from "./themeSchema";
 
 /**
  * Every built-in preset, checked the way an imported theme is: it validates,
@@ -63,8 +63,7 @@ describe.each(THEME_PRESETS.map((preset) => [preset.id, preset] as const))("pres
   it("derives a full palette in its own appearance with no refusal", () => {
     const result = deriveTokens(
       {
-        base: preset.theme.colors.base,
-        accent: preset.theme.colors.accent,
+        ...preset.theme.colors,
         contrast: preset.theme.colors.contrast ?? SHIPPED_CONTRAST,
       },
       preset.theme.appearance,
@@ -76,6 +75,17 @@ describe.each(THEME_PRESETS.map((preset) => [preset.id, preset] as const))("pres
     const muted = result.tokens["--c-text-muted"].split(" ").map(Number) as [number, number, number];
     expect(contrastRatio(text, bg)).toBeGreaterThanOrEqual(TEXT_MIN);
     expect(contrastRatio(muted, bg)).toBeGreaterThanOrEqual(TEXT_MIN);
+  });
+
+  it("clears the 30-degree OKLCH hue threshold between accent and every status role", () => {
+    const clearance = checkThemeHueClearance(preset.theme, {
+      minHueSeparationDeg: DEFAULT_MIN_HUE_SEPARATION_DEG,
+    });
+    const hueViolations = clearance.violations.filter((v) => v.kind === "hue_collision");
+    expect(
+      hueViolations,
+      hueViolations.map((v) => v.message).join("; "),
+    ).toEqual([]);
   });
 
   it("applies without a refusal note, switching nothing the window must undo", () => {
@@ -100,8 +110,7 @@ describe.each(THEME_PRESETS.map((preset) => [preset.id, preset] as const))("pres
     expect(plan.materialFloor).toBeLessThanOrEqual(1);
     const result = deriveTokens(
       {
-        base: preset.theme.colors.base,
-        accent: preset.theme.colors.accent,
+        ...preset.theme.colors,
         contrast: preset.theme.colors.contrast ?? SHIPPED_CONTRAST,
       },
       preset.theme.appearance,
@@ -150,7 +159,7 @@ describe("a wallpaper is any picture under the veil", () => {
     let palette;
     if (preset) {
       const result = deriveTokens(
-        { base: preset.theme.colors.base, accent: preset.theme.colors.accent, contrast: preset.theme.colors.contrast ?? SHIPPED_CONTRAST },
+        { ...preset.theme.colors, contrast: preset.theme.colors.contrast ?? SHIPPED_CONTRAST },
         entry.appearance,
       );
       if (!result.ok) throw new Error("derive refused");
@@ -182,6 +191,30 @@ describe("a wallpaper is any picture under the veil", () => {
     }
     expect(worst).toBeGreaterThanOrEqual(TEXT_MIN);
   });
+});
+
+describe("shipped built-in palettes hue clearance", () => {
+  it.each(["dark", "light"] as const)(
+    "shipped %s palette clears the 30-degree OKLCH hue threshold",
+    (appearance) => {
+      const clearance = checkThemeHueClearance(
+        {
+          appearance,
+          colors: {
+            base: SHIPPED_BASE_HEX[appearance],
+            accent: formatHex(accentFor(DEFAULT_ACCENT).rgb[appearance]),
+            contrast: SHIPPED_CONTRAST,
+          },
+        },
+        { minHueSeparationDeg: DEFAULT_MIN_HUE_SEPARATION_DEG },
+      );
+      const hueViolations = clearance.violations.filter((v) => v.kind === "hue_collision");
+      expect(
+        hueViolations,
+        hueViolations.map((v) => v.message).join("; "),
+      ).toEqual([]);
+    },
+  );
 });
 
 describe("applying from the gallery", () => {

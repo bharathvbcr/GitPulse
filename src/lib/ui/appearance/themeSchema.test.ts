@@ -1,8 +1,13 @@
 import { describe, expect, it } from "vitest";
 import {
+  DEFAULT_MIN_HUE_SEPARATION_DEG,
   MAX_KEYS_PER_OBJECT,
   THEME_SCHEMA_ID,
+  checkThemeHueClearance,
   exportTheme,
+  formatHueCollisionPairs,
+  hueAngleDistance,
+  validateStatusHueClearance,
   validateTheme,
   type GitPulseTheme,
 } from "./themeSchema";
@@ -427,5 +432,87 @@ describe("exportTheme", () => {
   it("does not let a caller override the schema id", () => {
     const exported = exportTheme({ ...inputs, schema: "other" } as Omit<GitPulseTheme, "schema">);
     expect(exported.ok && exported.theme.schema).toBe(THEME_SCHEMA_ID);
+  });
+});
+
+describe("validateStatusHueClearance and hue helpers", () => {
+  it("computes shortest circular hue distance across the 0°/360° wraparound", () => {
+    expect(hueAngleDistance(10, 350)).toBeCloseTo(20, 6);
+    expect(hueAngleDistance(355, 5)).toBeCloseTo(10, 6);
+    expect(hueAngleDistance(0, 180)).toBeCloseTo(180, 6);
+    expect(hueAngleDistance(200, 170)).toBeCloseTo(30, 6);
+  });
+
+  it("flags an accent colliding with a status hue within 30° OKLCH", () => {
+    const result = validateStatusHueClearance({
+      base: "#0b0e17",
+      accent: "#e5484d",
+      ok: "#3dd68c",
+      warn: "#ffb224",
+      danger: "#ff5c6c",
+      info: "#58c4ff",
+    });
+    expect(result.ok).toBe(false);
+    const collision = result.violations.find(
+      (v) => v.kind === "hue_collision" && v.pair.includes("accent") && v.pair.includes("danger"),
+    );
+    expect(collision).toBeDefined();
+    expect(collision!.measured).toBeLessThan(DEFAULT_MIN_HUE_SEPARATION_DEG);
+  });
+
+  it("flags status-vs-status hue collisions including info", () => {
+    const result = validateStatusHueClearance({
+      base: "#0b0e17",
+      accent: "#b57bff",
+      ok: "#3dd68c",
+      warn: "#ffb224",
+      danger: "#ff5c6c",
+      info: "#45d495",
+    });
+    expect(result.ok).toBe(false);
+    expect(
+      result.violations.some((v) => v.kind === "hue_collision" && v.pair.includes("ok") && v.pair.includes("info")),
+    ).toBe(true);
+  });
+
+  it("passes when accent and all four status tokens are separated by at least 30°", () => {
+    const result = validateStatusHueClearance({
+      base: "#0b0e17",
+      accent: "#809eff",
+      ok: "#3dd68c",
+      warn: "#ffb224",
+      danger: "#ff5c6c",
+      info: "#58c4ff",
+    });
+    expect(result.ok).toBe(true);
+    expect(result.violations).toEqual([]);
+  });
+
+  it("allows an achromatic accent without flagging a hue collision", () => {
+    const result = validateStatusHueClearance({
+      base: "#0b0e17",
+      accent: "#e5e7eb",
+      ok: "#3dd68c",
+      warn: "#ffb224",
+      danger: "#ff5c6c",
+      info: "#58c4ff",
+    });
+    expect(result.ok).toBe(true);
+    expect(result.violations).toEqual([]);
+  });
+
+  it("checks a full theme via checkThemeHueClearance and formats collision pairs", () => {
+    const colliding = validateTheme({
+      schema: THEME_SCHEMA_ID,
+      name: "Red Accent",
+      appearance: "dark",
+      colors: { base: "#121014", accent: "#e5484d" },
+    });
+    if (!colliding.ok) throw new Error("fixture invalid");
+    const report = checkThemeHueClearance(colliding.theme);
+    expect(report.ok).toBe(false);
+    const formatted = formatHueCollisionPairs(report.violations);
+    expect(formatted).toContain("Accent");
+    expect(formatted).toContain("Danger");
   });
 });

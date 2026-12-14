@@ -761,6 +761,7 @@ const RETIRED_PREF_KEYS = new Set<string>([
   "showWalkthroughButton",
   "showHeaderActionLabels",
   "fleetOpen",
+  "customTheme",
 ]);
 const UNSAFE_OBJECT_KEYS = new Set<string>(["__proto__", "constructor", "prototype"]);
 const MAX_PRESERVED_UNKNOWN_KEYS = 64;
@@ -791,6 +792,8 @@ function sanitizeCoachMarks(value: unknown): Record<string, boolean> {
 function freshDefaults(): InterfacePrefs {
   return {
     ...DEFAULTS,
+    customThemeByAppearance: { dark: null, light: null },
+    materialIntensity: { ...DEFAULTS.materialIntensity },
     hiddenViews: [...DEFAULTS.hiddenViews],
     hiddenSections: [],
     viewOrder: [...VIEW_TABS],
@@ -1167,7 +1170,7 @@ function createInterfaceStore() {
      * Takes the theme out of force, with whatever it stamped that is still as it
      * left it: a preset's wallpaper and material, any theme's corner scale and fonts.
      */
-    clearTheme: () => patch((prefs) => clearThemePatch(prefs)),
+    clearTheme: (appearance?: Appearance) => patch((prefs) => clearThemePatch(prefs, appearance)),
     /** Applies several appearance fields at once (an imported theme), as one save. */
     patchAppearance: (changes: Partial<AppearancePrefs>) => patch(changes),
     /**
@@ -1204,7 +1207,7 @@ function createInterfaceStore() {
     },
     /** Applies a theme from the reader's shelf, in its own appearance. The wallpaper is left as it is. */
     applyTheme: (theme: GitPulseTheme) => {
-      patch(themeSelectionPatch(theme));
+      patch((prefs) => themeSelectionPatch(theme, prefs));
       themeStore.setTheme(theme.appearance);
     },
     /** Puts `theme` on the shelf. A full shelf refuses rather than dropping someone's theme. */
