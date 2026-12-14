@@ -133,7 +133,7 @@ const ALLOWED: &[(&str, &str)] = &[
     ),
     (
         "src/harness/anthropic_account.rs",
-        "Manvi's `anthropic-account which --json`, which names the registry \
+        "Manvi's `manvi account which --json`, which names the registry \
          account and workspace without touching the Keychain: its single \
          `Command` runs with `env_clear()` and HOME pinned, and is handed to \
          `git_cli::run_bounded_capped` with a 10s timeout and a 16 KiB cap. \

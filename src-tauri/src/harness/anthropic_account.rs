@@ -23,8 +23,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::engine::process::{find_external_tool_with, run_bounded_capped};
 
-/// The launcher Manvi installs beside `manvi`.
-pub(crate) const PROGRAM: &str = "anthropic-account";
+/// The Manvi binary that embeds `manvi account` subcommands.
+pub(crate) const PROGRAM: &str = "manvi";
 /// The registry, in the home directory.
 pub(crate) const REGISTRY: &str = ".anthropic-accounts";
 /// The variable that names an account for one launch. A person's shell may
@@ -115,15 +115,14 @@ pub(crate) fn try_detect_with(
     let Some(program) = find_external_tool_with(PROGRAM, path_var, Some(home.as_os_str())) else {
         return Ok(Detection::Broken(format!(
             "{} exists but `{PROGRAM}` is not on PATH or in ~/.local/bin, so GitPulse cannot \
-             pair its key with its workspace. Reinstall Manvi's tools.",
+             pair its key with its workspace. Reinstall Manvi.",
             registry.display()
         )));
     };
     let program = PathBuf::from(program);
     let mut command = Command::new(&program);
     command
-        .arg("which")
-        .arg("--json")
+        .args(["account", "which", "--json"])
         .args(selector_args(home))
         .env_clear();
     for name in ["HOME", "USER", "LOGNAME", "TMPDIR"] {
@@ -135,12 +134,12 @@ pub(crate) fn try_detect_with(
     command.env("HOME", home).current_dir(home);
     let run = match run_bounded_capped(
         command,
-        "anthropic-account which",
+        "manvi account which",
         WHICH_TIMEOUT,
         None,
         OUTPUT_CAP,
     )
-    .and_then(|run| run.require_complete("anthropic-account which"))
+    .and_then(|run| run.require_complete("manvi account which"))
     {
         Ok(run) => run,
         Err(error) if error.origin() == Some(crate::ipc_error::IpcErrorKind::DeferredUnderLoad) => {
@@ -164,7 +163,7 @@ pub(crate) fn try_detect_with(
     if !run.success {
         let stderr = String::from_utf8_lossy(&run.stderr).trim().to_string();
         return Ok(Detection::Broken(format!(
-            "`{} which` failed: {}",
+            "`{} account which` failed: {}",
             program.display(),
             if stderr.is_empty() {
                 "no message"
@@ -180,7 +179,7 @@ pub(crate) fn try_detect_with(
             account,
         }),
         Err(why) => Ok(Detection::Broken(format!(
-            "`{} which --json`: {why}",
+            "`{} account which --json`: {why}",
             program.display()
         ))),
     }
@@ -226,7 +225,7 @@ fn selector_args(home: &Path) -> [OsString; 2] {
 }
 
 /// Turns `command` (a fresh `Command::new(program)`) into
-/// `anthropic-account exec --no-fallback --credential-fd --repo <home> -- <binary>`.
+/// `manvi account exec --no-fallback --credential-fd --repo <home> -- <binary>`.
 ///
 /// `--credential-fd` (which requires `--no-fallback`): the launcher passes the
 /// key to `<binary>` on an inherited pipe named by `MANVI_CREDENTIAL_FD` and
@@ -240,7 +239,7 @@ fn selector_args(home: &Path) -> [OsString; 2] {
 /// credit. That keeps the one-credential promise the sidecar makes.
 pub(crate) fn exec_prefix(command: &mut Command, home: &Path, binary: &str) {
     command
-        .args(["exec", "--no-fallback", "--credential-fd"])
+        .args(["account", "exec", "--no-fallback", "--credential-fd"])
         .args(selector_args(home))
         .arg("--")
         .arg(binary)
@@ -312,7 +311,7 @@ mod tests {
         let args = std::fs::read_to_string(home.path().join("args")).unwrap();
         assert_eq!(
             args,
-            format!("which|--json|--repo|{}|", home.path().display())
+            format!("account|which|--json|--repo|{}|", home.path().display())
         );
         let env = std::fs::read_to_string(home.path().join("env")).unwrap();
         assert_eq!(env, "unset", "ANTHROPIC_ACCOUNT must not reach `which`");
@@ -373,7 +372,7 @@ mod tests {
 
     #[test]
     fn exec_prefix_hands_over_one_organisation_and_the_binary() {
-        let mut command = Command::new("/opt/anthropic-account");
+        let mut command = Command::new("/opt/manvi");
         command.env(ACCOUNT_ENV, "alt");
         exec_prefix(&mut command, Path::new("/Users/u"), "/opt/manvi");
         command.args(["serve", "--posture", "host"]);
@@ -384,6 +383,7 @@ mod tests {
         assert_eq!(
             args,
             [
+                "account",
                 "exec",
                 "--no-fallback",
                 "--credential-fd",

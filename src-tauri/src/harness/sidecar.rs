@@ -4884,7 +4884,7 @@ done
             model: "claude-sonnet-5-5".into(),
         };
         let account = ClaudeCredential::Account {
-            program: PathBuf::from("/opt/bin/anthropic-account"),
+            program: PathBuf::from("/opt/bin/manvi"),
             home: PathBuf::from("/Users/someone"),
         };
         let command = sidecar_command(
@@ -4895,15 +4895,16 @@ done
         );
         assert_eq!(
             command.get_program(),
-            std::ffi::OsStr::new("/opt/bin/anthropic-account")
+            std::ffi::OsStr::new("/opt/bin/manvi")
         );
         let args: Vec<String> = command
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert_eq!(
-            &args[..9],
+            &args[..10],
             [
+                "account",
                 "exec",
                 "--no-fallback",
                 "--credential-fd",
@@ -5094,7 +5095,7 @@ done
         let bin = home.join(".local/bin");
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::write(home.join(".anthropic-accounts"), "main wrkspc_01\n").unwrap();
-        let launcher = bin.join("anthropic-account");
+        let launcher = bin.join("manvi");
         std::fs::write(
             &launcher,
             "#!/bin/sh\nprintf '{\"account\":\"main\",\"source\":\"default\",\"workspace\":\"wrkspc_01\"}'\n",
@@ -5132,7 +5133,7 @@ done
             let bin = home.join(".local/bin");
             std::fs::create_dir_all(&bin).unwrap();
             std::fs::write(home.join(".anthropic-accounts"), "main wrkspc_01\n").unwrap();
-            let launcher = bin.join("anthropic-account");
+            let launcher = bin.join("manvi");
             std::fs::write(&launcher, "#!/bin/sh\nprintf '{\"account\":\"main\",\"source\":\"default\",\"workspace\":\"wrkspc_01\"}'\n").unwrap();
             std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
             let old = manvi_version_script(

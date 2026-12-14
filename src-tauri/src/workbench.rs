@@ -1818,6 +1818,7 @@ mod tests {
         executable(
             &bin.join(crate::harness::anthropic_account::PROGRAM),
             r#"#!/bin/sh
+if [ "$1" = account ]; then shift; fi
 case "$1" in
   which) printf '{"account":"main","source":"default","registry":"r","fallback":null,"workspace":"wrkspc_01Test"}\n' ;;
   exec) while [ "$1" != "--" ]; do shift; done; shift; exec "$@" ;;

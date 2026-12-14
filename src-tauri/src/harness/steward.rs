@@ -6682,7 +6682,7 @@ mod tests {
         fs::write(home.join(".anthropic-accounts"), "main wrkspc_01\n").unwrap();
 
         // 4. Valid ~/.anthropic-accounts launcher -> promotes to `ready` with account name!
-        let acct_bin = bin.join("anthropic-account");
+        let acct_bin = bin.join("manvi");
         fs::write(
             &acct_bin,
             "#!/bin/sh\nprintf '{\"account\":\"main\",\"source\":\"default\",\"workspace\":\"wrkspc_01\"}'\n",
