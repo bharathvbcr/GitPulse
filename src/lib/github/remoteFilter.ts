@@ -70,9 +70,289 @@ export function prFacetCounts(
   return counts;
 }
 
-/** Text a pull request query is matched against: number, title and both refs. */
+/** Text a pull request query is matched against: number, title, refs, author, labels, reviewers, assignees. */
 export function prSearchText(pr: PullRequestInfo): string {
-  return `#${pr.number} ${pr.title} ${pr.head_ref} ${pr.base_ref}`.toLowerCase();
+  const parts = [
+    `#${pr.number}`,
+    pr.title,
+    pr.head_ref,
+    pr.base_ref,
+    pr.author ?? "",
+    ...(pr.labels ?? []),
+    ...(pr.review_requests ?? []),
+    ...(pr.assignees ?? []),
+  ];
+  return parts.join(" ").toLowerCase();
+}
+
+export type PrSearchState = "open" | "closed" | "merged" | "all";
+
+export interface PrQueryPreset {
+  readonly id: string;
+  readonly label: string;
+  readonly query: string;
+  /** True when the preset requires a remote `gh pr list --search` call. */
+  readonly remote: boolean;
+}
+
+export const PR_QUERY_PRESETS: readonly PrQueryPreset[] = [
+  { id: "review-requested", label: "Review requested", query: "review-requested:@me", remote: true },
+  { id: "my-prs", label: "My PRs", query: "author:@me", remote: true },
+  { id: "approved", label: "Approved", query: "review:approved", remote: false },
+  { id: "changes-requested", label: "Changes requested", query: "review:changes_requested", remote: false },
+  { id: "merged", label: "Merged", query: "is:merged", remote: true },
+  { id: "closed", label: "Closed", query: "is:closed", remote: true },
+] as const;
+
+export interface ParsedPrQuery {
+  readonly raw: string;
+  readonly terms: readonly string[];
+  readonly authors: readonly string[];
+  readonly reviewers: readonly string[];
+  readonly labels: readonly string[];
+  readonly reviews: readonly string[];
+  readonly isDraft: boolean | null;
+  readonly state: PrSearchState;
+  /** True when the query contains qualifiers that cannot be evaluated purely on the loaded open PRs. */
+  readonly requiresRemote: boolean;
+  /** `--state` argument for `gh pr list`. */
+  readonly remoteState: PrSearchState;
+  /** `--search` argument for `gh pr list`, with state-only `is:open|closed|merged` qualifiers stripped. */
+  readonly remoteSearch: string;
+}
+
+/** Tokenize a GitHub search query, preserving quoted strings (e.g. `label:"good first issue"`). */
+function tokenizePrQuery(query: string): string[] {
+  const tokens: string[] = [];
+  let current = "";
+  let inQuotes = false;
+  for (let i = 0; i < query.length; i++) {
+    const ch = query[i];
+    if (ch === '"') {
+      inQuotes = !inQuotes;
+      current += ch;
+    } else if (!inQuotes && /\s/.test(ch)) {
+      if (current.length > 0) {
+        tokens.push(current);
+        current = "";
+      }
+    } else {
+      current += ch;
+    }
+  }
+  if (current.length > 0) tokens.push(current);
+  return tokens;
+}
+
+function unquote(value: string): string {
+  const trimmed = value.trim();
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    return trimmed.slice(1, -1);
+  }
+  return trimmed;
+}
+
+function stripLeadingAt(value: string): string {
+  return value.startsWith("@") ? value.slice(1) : value;
+}
+
+/**
+ * Pure parser for GitHub-style PR search queries.
+ *
+ * Evaluates local qualifiers (`author:`, `reviewer:`, `review-requested:`,
+ * `label:`, `review:`, `is:draft`, `-is:draft`) against loaded open PRs, and
+ * flags remote execution when `@me`, `is:closed`, or `is:merged` is present.
+ */
+export function parsePrQuery(query: string): ParsedPrQuery {
+  const raw = query.trim();
+  if (raw === "") {
+    return {
+      raw: "",
+      terms: [],
+      authors: [],
+      reviewers: [],
+      labels: [],
+      reviews: [],
+      isDraft: null,
+      state: "open",
+      requiresRemote: false,
+      remoteState: "open",
+      remoteSearch: "",
+    };
+  }
+
+  const tokens = tokenizePrQuery(raw);
+  const terms: string[] = [];
+  const authors: string[] = [];
+  const reviewers: string[] = [];
+  const labels: string[] = [];
+  const reviews: string[] = [];
+  const remoteTokens: string[] = [];
+  let isDraft: boolean | null = null;
+  let state: PrSearchState = "open";
+  let requiresRemote = false;
+
+  for (const token of tokens) {
+    const negated = token.startsWith("-");
+    const body = negated ? token.slice(1) : token;
+    const colon = body.indexOf(":");
+    if (colon <= 0 || colon === body.length - 1) {
+      const term = unquote(token).toLowerCase();
+      if (term !== "") terms.push(term);
+      remoteTokens.push(token);
+      continue;
+    }
+
+    const key = body.slice(0, colon).toLowerCase();
+    const rawVal = body.slice(colon + 1);
+    const val = unquote(rawVal);
+    const lowerVal = val.toLowerCase();
+
+    if (lowerVal === "@me") {
+      requiresRemote = true;
+    }
+
+    switch (key) {
+      case "author":
+        if (!negated && val !== "") authors.push(stripLeadingAt(lowerVal));
+        remoteTokens.push(token);
+        break;
+      case "reviewer":
+      case "review-requested":
+        if (!negated && val !== "") reviewers.push(stripLeadingAt(lowerVal));
+        remoteTokens.push(token);
+        break;
+      case "label":
+        if (!negated && val !== "") labels.push(lowerVal);
+        remoteTokens.push(token);
+        break;
+      case "review":
+        if (!negated && val !== "") reviews.push(lowerVal.replace(/-/g, "_"));
+        remoteTokens.push(token);
+        break;
+      case "is":
+        if (lowerVal === "draft") {
+          isDraft = !negated;
+          remoteTokens.push(token);
+        } else if (!negated && lowerVal === "merged") {
+          state = "merged";
+          requiresRemote = true;
+        } else if (!negated && lowerVal === "closed") {
+          state = "closed";
+          requiresRemote = true;
+        } else if (!negated && lowerVal === "open") {
+          state = "open";
+        } else if (!negated && lowerVal === "all") {
+          state = "all";
+          requiresRemote = true;
+        } else {
+          remoteTokens.push(token);
+        }
+        break;
+      case "state":
+        if (!negated && (lowerVal === "merged" || lowerVal === "closed" || lowerVal === "all")) {
+          state = lowerVal;
+          requiresRemote = true;
+        } else if (!negated && lowerVal === "open") {
+          state = "open";
+        } else {
+          remoteTokens.push(token);
+        }
+        break;
+      default: {
+        // Unrecognized qualifier (e.g. `assignee:@me`, `involves:alice`, `created:>2026-01-01`)
+        // is forwarded verbatim to remote search; treat as free text locally only if not `@me`.
+        remoteTokens.push(token);
+        if (lowerVal !== "@me") {
+          const term = unquote(token).toLowerCase();
+          if (term !== "") terms.push(term);
+        }
+        break;
+      }
+    }
+  }
+
+  return {
+    raw,
+    terms,
+    authors,
+    reviewers,
+    labels,
+    reviews,
+    isDraft,
+    state,
+    requiresRemote,
+    remoteState: state,
+    remoteSearch: remoteTokens.join(" ").trim(),
+  };
+}
+
+/** True when the UI should offer an explicit remote `gh pr list --search` action. */
+export function shouldOfferRemoteSearch(parsed: ParsedPrQuery, prsTruncated: boolean): boolean {
+  return parsed.requiresRemote || (prsTruncated && parsed.raw !== "");
+}
+
+function matchesReviewQualifier(pr: PullRequestInfo, qualifier: string): boolean {
+  const decision = (pr.review_decision ?? "").trim().toUpperCase();
+  switch (qualifier) {
+    case "approved":
+      return decision === "APPROVED";
+    case "changes_requested":
+      return decision === "CHANGES_REQUESTED";
+    case "required":
+    case "review_required":
+      return decision === "REVIEW_REQUIRED";
+    case "none":
+      return decision === "" && (pr.first_review_at ?? "").trim() === "";
+    default:
+      return decision.toLowerCase() === qualifier;
+  }
+}
+
+/** Evaluates a parsed query locally against one pull request. */
+export function matchesPrQuery(pr: PullRequestInfo, parsed: ParsedPrQuery): boolean {
+  if (parsed.raw === "") return true;
+
+  if (parsed.isDraft !== null && pr.is_draft !== parsed.isDraft) {
+    return false;
+  }
+
+  if (parsed.state !== "all") {
+    const prState = (pr.state ?? "OPEN").trim().toUpperCase();
+    if (parsed.state === "merged" && prState !== "MERGED") return false;
+    if (parsed.state === "closed" && prState !== "CLOSED") return false;
+    if (parsed.state === "open" && prState !== "OPEN") return false;
+  }
+
+  const author = (pr.author ?? "").trim().toLowerCase();
+  for (const expected of parsed.authors) {
+    if (expected === "me") continue;
+    if (author !== expected) return false;
+  }
+
+  const prReviewers = (pr.review_requests ?? []).map((r) => r.trim().toLowerCase());
+  for (const expected of parsed.reviewers) {
+    if (expected === "me") continue;
+    if (!prReviewers.includes(expected)) return false;
+  }
+
+  const prLabels = (pr.labels ?? []).map((l) => l.trim().toLowerCase());
+  for (const expected of parsed.labels) {
+    if (!prLabels.includes(expected)) return false;
+  }
+
+  for (const expected of parsed.reviews) {
+    if (!matchesReviewQualifier(pr, expected)) return false;
+  }
+
+  if (parsed.terms.length > 0) {
+    const haystack = prSearchText(pr);
+    for (const term of parsed.terms) {
+      if (!haystack.includes(term)) return false;
+    }
+  }
+
+  return true;
 }
 
 /** Open pull requests narrowed by facet and query, in payload order. */
@@ -81,10 +361,8 @@ export function filterPullRequests(
   facet: PrFacet,
   query: string,
 ): PullRequestInfo[] {
-  const needle = query.trim().toLowerCase();
-  return pullRequests.filter(
-    (pr) => prInFacet(pr, facet) && (needle === "" || prSearchText(pr).includes(needle)),
-  );
+  const parsed = parsePrQuery(query);
+  return pullRequests.filter((pr) => prInFacet(pr, facet) && matchesPrQuery(pr, parsed));
 }
 
 /** Text an issue query is matched against: number, title, author and labels. */

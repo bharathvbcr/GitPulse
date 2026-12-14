@@ -202,6 +202,24 @@ export interface PullRequestInfo {
   is_cross_repository?: boolean;
   /** Login of the head repository's owner; empty when gh did not report it. */
   head_owner?: string;
+  /** Login of the pull request author; empty when gh did not report it. */
+  author?: string;
+  /** Label names attached to the pull request. */
+  labels?: string[];
+  /** Logins or team slugs requested to review the pull request. */
+  review_requests?: string[];
+  /** Logins assigned to the pull request. */
+  assignees?: string[];
+  /** RFC 3339 timestamp when the pull request was closed; empty when open. */
+  closed_at?: string;
+  /** RFC 3339 timestamp when the pull request was merged; empty when unmerged. */
+  merged_at?: string;
+}
+
+/** Mirrors `PullRequestSearchReport` in src-tauri/src/github/mod.rs. */
+export interface PullRequestSearchReport {
+  pull_requests: PullRequestInfo[];
+  truncated: boolean;
 }
 
 /** Mirrors `PullRequestDetail` in src-tauri/src/github/mod.rs (`gh pr view`). */

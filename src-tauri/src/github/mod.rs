@@ -64,6 +64,31 @@ pub struct PullRequestInfo {
     /// Login of the head repository's owner; empty when gh did not say.
     #[serde(default)]
     pub head_owner: String,
+    /// Login of the pull request author; empty when gh did not report it.
+    #[serde(default)]
+    pub author: String,
+    /// Label names attached to the pull request.
+    #[serde(default)]
+    pub labels: Vec<String>,
+    /// Logins or team slugs requested to review the pull request.
+    #[serde(default)]
+    pub review_requests: Vec<String>,
+    /// Logins assigned to the pull request.
+    #[serde(default)]
+    pub assignees: Vec<String>,
+    /// RFC 3339 timestamp when the pull request was closed; empty when open.
+    #[serde(default)]
+    pub closed_at: String,
+    /// RFC 3339 timestamp when the pull request was merged; empty when unmerged.
+    #[serde(default)]
+    pub merged_at: String,
+}
+
+/// Wire payload of `cmd_github_search_pull_requests`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestSearchReport {
+    pub pull_requests: Vec<PullRequestInfo>,
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -745,6 +770,28 @@ struct GhPullRequest {
     review_decision: Option<String>,
     #[serde(default)]
     reviews: Option<Vec<GhReview>>,
+    #[serde(default)]
+    author: Option<GhOwner>,
+    #[serde(default)]
+    labels: Vec<GhLabel>,
+    #[serde(rename = "reviewRequests", default)]
+    review_requests: Vec<GhReviewRequest>,
+    #[serde(default)]
+    assignees: Vec<GhOwner>,
+    #[serde(rename = "closedAt", default)]
+    closed_at: Option<String>,
+    #[serde(rename = "mergedAt", default)]
+    merged_at: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhReviewRequest {
+    #[serde(default)]
+    login: Option<String>,
+    #[serde(default)]
+    slug: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1129,6 +1176,80 @@ fn validate_outbox_idempotency_key(key: &str) -> Result<(), String> {
 /// result is flagged instead of silently looking complete.
 const PR_DISPLAY_LIMIT: usize = 50;
 
+/// Upper bound on a `gh pr list --search` query string.
+const MAX_PR_SEARCH_QUERY_CHARS: usize = 256;
+
+fn validate_pr_search_args(state: &str, search: &str) -> Result<(&'static str, String), String> {
+    let normalized_state = match state.trim().to_ascii_lowercase().as_str() {
+        "open" => "open",
+        "closed" => "closed",
+        "merged" => "merged",
+        "all" => "all",
+        _ => {
+            return Err("Pull request state must be one of: open, closed, merged, all".into());
+        }
+    };
+    let trimmed = search.trim();
+    if trimmed.is_empty() && normalized_state == "open" {
+        return Err("Search query must not be empty when state is open".into());
+    }
+    if trimmed.chars().count() > MAX_PR_SEARCH_QUERY_CHARS {
+        return Err(format!(
+            "Search query exceeds the {MAX_PR_SEARCH_QUERY_CHARS} character limit"
+        ));
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || BIDI_OVERRIDE_CHARS.contains(&c))
+    {
+        return Err("Search query contains unsupported control or bidirectional characters".into());
+    }
+    Ok((normalized_state, trimmed.to_string()))
+}
+
+fn pr_search_leading_args(state: &str, search: &str, fetch_limit: &str) -> Vec<String> {
+    let mut args = vec![
+        "pr".to_string(),
+        "list".to_string(),
+        "--state".to_string(),
+        state.to_string(),
+        "--limit".to_string(),
+        fetch_limit.to_string(),
+        "--json".to_string(),
+        "number,title,state,headRefName,baseRefName,url,isDraft,statusCheckRollup,createdAt,updatedAt,reviewDecision,reviews,isCrossRepository,headRepositoryOwner,author,labels,reviewRequests,assignees,closedAt,mergedAt".to_string(),
+    ];
+    if !search.is_empty() {
+        args.push("--search".to_string());
+        args.push(search.to_string());
+    }
+    args
+}
+
+pub fn search_pull_requests(
+    repo_path: &str,
+    state: &str,
+    search: &str,
+) -> Result<PullRequestSearchReport, CommandError> {
+    let (valid_state, valid_search) =
+        validate_pr_search_args(state, search).map_err(CommandError::from)?;
+    let repo = validate_repo(repo_path)?;
+    let remote = discover_github_remote(repo_path)?
+        .ok_or_else(|| CommandError::from("No GitHub remote configured"))?;
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    let fetch_limit = (PR_DISPLAY_LIMIT + 1).to_string();
+    let args = pr_search_leading_args(valid_state, &valid_search, &fetch_limit);
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let stdout = run_gh(&remote, &arg_refs, Duration::from_secs(30), Some(&repo))?;
+    let (pull_requests, truncated) =
+        parse_pr_list(&stdout, PR_DISPLAY_LIMIT).map_err(CommandError::from)?;
+    Ok(PullRequestSearchReport {
+        pull_requests,
+        truncated,
+    })
+}
+
 fn list_pull_requests(
     remote: &GitHubRepoRef,
 ) -> Result<(Vec<PullRequestInfo>, bool), CommandError> {
@@ -1146,7 +1267,7 @@ fn list_pull_requests(
             // Every name here is verified against `gh pr list --json` with no
             // arguments, which prints the valid set. A field gh does not know
             // fails the WHOLE listing, not just that column.
-            "number,title,state,headRefName,baseRefName,url,isDraft,statusCheckRollup,createdAt,updatedAt,reviewDecision,reviews,isCrossRepository,headRepositoryOwner",
+            "number,title,state,headRefName,baseRefName,url,isDraft,statusCheckRollup,createdAt,updatedAt,reviewDecision,reviews,isCrossRepository,headRepositoryOwner,author,labels,reviewRequests,assignees,closedAt,mergedAt",
         ],
         Duration::from_secs(45),
         None,
@@ -1233,6 +1354,35 @@ fn parse_pr_list(
                 .head_repository_owner
                 .map(|o| o.login)
                 .unwrap_or_default(),
+            author: pr
+                .author
+                .map(|a| a.login.trim().to_string())
+                .unwrap_or_default(),
+            labels: pr
+                .labels
+                .into_iter()
+                .map(|l| l.name.trim().to_string())
+                .filter(|name| !name.is_empty())
+                .collect(),
+            review_requests: pr
+                .review_requests
+                .into_iter()
+                .filter_map(|req| {
+                    req.login
+                        .or(req.slug)
+                        .or(req.name)
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                })
+                .collect(),
+            assignees: pr
+                .assignees
+                .into_iter()
+                .map(|a| a.login.trim().to_string())
+                .filter(|login| !login.is_empty())
+                .collect(),
+            closed_at: pr.closed_at.unwrap_or_default(),
+            merged_at: pr.merged_at.unwrap_or_default(),
         })
         .collect();
     Ok((prs, truncated))
@@ -6430,5 +6580,99 @@ mod non_ascii_tail_tests {
         assert_eq!(capped.total_bytes, huge.len());
         assert!(capped.patch.len() <= MAX_PR_DIFF_BYTES);
         assert!(capped.patch.ends_with('é'));
+    }
+
+    #[test]
+    fn validate_pr_search_args_enforces_state_length_and_safe_chars() {
+        assert_eq!(
+            validate_pr_search_args("open", "  author:@me  ").unwrap(),
+            ("open", "author:@me".to_string())
+        );
+        assert_eq!(
+            validate_pr_search_args("MERGED", "").unwrap(),
+            ("merged", String::new())
+        );
+        assert_eq!(
+            validate_pr_search_args("closed", "label:bug").unwrap(),
+            ("closed", "label:bug".to_string())
+        );
+        assert_eq!(
+            validate_pr_search_args("all", "review-requested:@me").unwrap(),
+            ("all", "review-requested:@me".to_string())
+        );
+
+        assert!(validate_pr_search_args("draft", "foo").is_err());
+        assert!(validate_pr_search_args("open", "   ").is_err());
+        assert!(validate_pr_search_args("open", "bad\nquery").is_err());
+        assert!(validate_pr_search_args("open", "bad\0query").is_err());
+        assert!(validate_pr_search_args("open", "bad\u{202E}query").is_err());
+        let oversized = "a".repeat(MAX_PR_SEARCH_QUERY_CHARS + 1);
+        assert!(validate_pr_search_args("open", &oversized).is_err());
+
+        // Validation rejects before touching git or gh.
+        assert!(search_pull_requests("/nonexistent/repo", "invalid", "foo").is_err());
+        assert!(search_pull_requests("/nonexistent/repo", "open", "   ").is_err());
+        assert!(search_pull_requests("/nonexistent/repo", "open", "a\x07b").is_err());
+    }
+
+    #[test]
+    fn pr_search_leading_args_passes_search_as_single_arg_when_non_empty() {
+        let with_search = pr_search_leading_args("merged", "author:alice label:bug", "51");
+        assert_eq!(
+            &with_search[..7],
+            ["pr", "list", "--state", "merged", "--limit", "51", "--json"]
+        );
+        assert_eq!(with_search.len(), 10);
+        assert_eq!(with_search[8], "--search");
+        assert_eq!(with_search[9], "author:alice label:bug");
+
+        let state_only = pr_search_leading_args("closed", "", "51");
+        assert_eq!(state_only.len(), 8);
+        assert!(!state_only.iter().any(|arg| arg == "--search"));
+    }
+
+    #[test]
+    fn parse_pr_list_extracts_triage_metadata_fields() {
+        let json = br#"[
+            {
+                "number": 42,
+                "title": "Add search DSL",
+                "state": "MERGED",
+                "headRefName": "feat/search",
+                "baseRefName": "main",
+                "url": "https://github.com/acme/app/pull/42",
+                "isDraft": false,
+                "statusCheckRollup": [{"conclusion": "SUCCESS"}],
+                "createdAt": "2026-09-01T10:00:00Z",
+                "updatedAt": "2026-09-02T10:00:00Z",
+                "reviewDecision": "APPROVED",
+                "reviews": [{"submittedAt": "2026-09-01T12:00:00Z", "state": "APPROVED"}],
+                "isCrossRepository": false,
+                "headRepositoryOwner": {"login": "alice"},
+                "author": {"login": "alice"},
+                "labels": [{"name": "bug"}, {"name": "  priority  "}, {"name": ""}],
+                "reviewRequests": [
+                    {"login": "bob"},
+                    {"slug": "core-team"},
+                    {"name": "Fallback Team"}
+                ],
+                "assignees": [{"login": "carol"}],
+                "closedAt": "2026-09-02T09:59:00Z",
+                "mergedAt": "2026-09-02T09:59:00Z"
+            }
+        ]"#;
+        let (prs, truncated) = parse_pr_list(json, 50).unwrap();
+        assert!(!truncated);
+        assert_eq!(prs.len(), 1);
+        let pr = &prs[0];
+        assert_eq!(pr.author, "alice");
+        assert_eq!(pr.labels, vec!["bug", "priority"]);
+        assert_eq!(
+            pr.review_requests,
+            vec!["bob", "core-team", "Fallback Team"]
+        );
+        assert_eq!(pr.assignees, vec!["carol"]);
+        assert_eq!(pr.closed_at, "2026-09-02T09:59:00Z");
+        assert_eq!(pr.merged_at, "2026-09-02T09:59:00Z");
     }
 }

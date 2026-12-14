@@ -6,13 +6,17 @@ import {
   filterPullRequests,
   filterReleases,
   issueSearchText,
+  matchesPrQuery,
+  parsePrQuery,
   PR_FACETS,
+  PR_QUERY_PRESETS,
   prFacetCounts,
   prInFacet,
   prIsFailing,
   prSearchText,
   relativeAge,
   runsOnBranch,
+  shouldOfferRemoteSearch,
 } from "./remoteFilter";
 
 const NOW = Date.parse("2026-09-04T12:00:00Z");
@@ -126,6 +130,103 @@ describe("filterPullRequests", () => {
 
   it("treats a whitespace query as no query", () => {
     expect(filterPullRequests(rows, "all", "  ")).toHaveLength(2);
+  });
+});
+
+describe("parsePrQuery and local DSL filtering", () => {
+  const richRows = [
+    pr(10, {
+      title: "Fix crash in parser",
+      author: "alice",
+      labels: ["bug", "good first issue"],
+      review_requests: ["bob", "core-team"],
+      assignees: ["alice"],
+      review_decision: "APPROVED",
+      is_draft: false,
+    }),
+    pr(11, {
+      title: "WIP refactor",
+      author: "bob",
+      labels: ["chore"],
+      review_requests: ["alice"],
+      review_decision: "CHANGES_REQUESTED",
+      is_draft: true,
+    }),
+    pr(12, {
+      title: "Docs update",
+      author: "carol",
+      labels: ["docs"],
+      review_requests: [],
+      review_decision: "REVIEW_REQUIRED",
+      first_review_at: "",
+      is_draft: false,
+    }),
+  ];
+
+  it("evaluates author, reviewer, label, review, and is:draft qualifiers locally", () => {
+    expect(filterPullRequests(richRows, "all", "author:alice").map((p) => p.number)).toEqual([10]);
+    expect(filterPullRequests(richRows, "all", "author:@Alice").map((p) => p.number)).toEqual([10]);
+    expect(filterPullRequests(richRows, "all", "reviewer:bob").map((p) => p.number)).toEqual([10]);
+    expect(filterPullRequests(richRows, "all", "review-requested:core-team").map((p) => p.number)).toEqual([10]);
+    expect(filterPullRequests(richRows, "all", 'label:"good first issue"').map((p) => p.number)).toEqual([10]);
+    expect(filterPullRequests(richRows, "all", "label:bug parser").map((p) => p.number)).toEqual([10]);
+    expect(filterPullRequests(richRows, "all", "review:approved").map((p) => p.number)).toEqual([10]);
+    expect(filterPullRequests(richRows, "all", "review:changes_requested").map((p) => p.number)).toEqual([11]);
+    expect(filterPullRequests(richRows, "all", "review:required").map((p) => p.number)).toEqual([12]);
+    expect(filterPullRequests(richRows, "all", "is:draft").map((p) => p.number)).toEqual([11]);
+    expect(filterPullRequests(richRows, "all", "-is:draft").map((p) => p.number)).toEqual([10, 12]);
+  });
+
+  it("flags @me, is:merged, and is:closed for remote execution and strips state tokens from remoteSearch", () => {
+    const me = parsePrQuery("review-requested:@me");
+    expect(me.requiresRemote).toBe(true);
+    expect(me.remoteState).toBe("open");
+    expect(me.remoteSearch).toBe("review-requested:@me");
+
+    const myPrs = parsePrQuery("author:@me");
+    expect(myPrs.requiresRemote).toBe(true);
+    expect(myPrs.remoteState).toBe("open");
+    expect(myPrs.remoteSearch).toBe("author:@me");
+
+    const merged = parsePrQuery("is:merged author:alice");
+    expect(merged.requiresRemote).toBe(true);
+    expect(merged.remoteState).toBe("merged");
+    expect(merged.remoteSearch).toBe("author:alice");
+
+    const mergedOnly = parsePrQuery("is:merged");
+    expect(mergedOnly.requiresRemote).toBe(true);
+    expect(mergedOnly.remoteState).toBe("merged");
+    expect(mergedOnly.remoteSearch).toBe("");
+
+    const closed = parsePrQuery("is:closed label:bug");
+    expect(closed.requiresRemote).toBe(true);
+    expect(closed.remoteState).toBe("closed");
+    expect(closed.remoteSearch).toBe("label:bug");
+  });
+
+  it("keeps plain text and local qualifiers local unless prs_truncated is true", () => {
+    const local = parsePrQuery("author:alice label:bug");
+    expect(local.requiresRemote).toBe(false);
+    expect(shouldOfferRemoteSearch(local, false)).toBe(false);
+    expect(shouldOfferRemoteSearch(local, true)).toBe(true);
+    expect(shouldOfferRemoteSearch(parsePrQuery(""), true)).toBe(false);
+  });
+
+  it("matches merged and closed states when evaluating remote results", () => {
+    const mergedPr = pr(20, { state: "MERGED", author: "alice" });
+    expect(matchesPrQuery(mergedPr, parsePrQuery("is:merged author:alice"))).toBe(true);
+    expect(matchesPrQuery(mergedPr, parsePrQuery("is:closed"))).toBe(false);
+  });
+
+  it("exposes the six triage presets", () => {
+    expect(PR_QUERY_PRESETS.map((p) => p.label)).toEqual([
+      "Review requested",
+      "My PRs",
+      "Approved",
+      "Changes requested",
+      "Merged",
+      "Closed",
+    ]);
   });
 });
 

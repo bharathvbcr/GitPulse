@@ -71,8 +71,8 @@ function rustCommands(): Map<string, CommandParams> {
       const ident = param.slice(0, colon).trim();
       const type = param.slice(colon + 1).trim();
       // Injected by Tauri rather than sent by the caller.
-      if (/^(AppHandle|State<|Window<|Webview)/.test(type)) continue;
-      if (["app", "state", "window"].includes(ident)) continue;
+      if (/(?:^|::)(AppHandle|State<|Window<|Webview)/.test(type)) continue;
+      if (["app", "window"].includes(ident)) continue;
       (type.startsWith("Option<") ? optional : required).add(snakeToCamel(ident));
     }
     commands.set(name, { required, optional });

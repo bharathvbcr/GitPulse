@@ -64,7 +64,8 @@
       const pr = (number, extra = {}) => ({
         number, title: `PR ${number}`, state: "OPEN", head_ref: `topic-${number}`, base_ref: "main",
         url: `https://github.com/acme/app/pull/${number}`, is_draft: false, ci_status: "success",
-        created_at: iso(600 + number), updated_at: iso(60), review_decision: "APPROVED", first_review_at: iso(300), ...extra,
+        created_at: iso(600 + number), updated_at: iso(60), review_decision: "APPROVED", first_review_at: iso(300),
+        author: "ada", labels: [], review_requests: [], assignees: [], closed_at: "", merged_at: "", ...extra,
       });
       const withOutcome = (r) => ({ ...r, outcome: outcomeFor(r.status, r.conclusion) });
       const run = (id, extra = {}) => withOutcome({
@@ -94,11 +95,11 @@
         [A]: {
           available: true, cli_present: true, host: "github.com", owner: "acme", repo: "app", html_url: "https://github.com/acme/app",
           pull_requests: [
-            pr(1, { review_decision: "", first_review_at: "" }),
-            pr(2, { ci_status: "failure" }),
-            pr(3, { is_draft: true }),
-            pr(4),
-            pr(5, { ci_status: "failure" }),
+            pr(1, { review_decision: "", first_review_at: "", author: "grace", labels: ["bug"] }),
+            pr(2, { ci_status: "failure", review_decision: "CHANGES_REQUESTED", author: "ada", labels: ["ci"] }),
+            pr(3, { is_draft: true, author: "linus" }),
+            pr(4, { author: "ada", labels: ["search"] }),
+            pr(5, { ci_status: "failure", author: "grace" }),
           ],
           prs_truncated: true,
           issues: [issue(11), issue(12), issue(13), issue(14), issue(15)], issues_truncated: true, issues_error: null,
@@ -196,10 +197,41 @@
           return structuredClone(contexts[a.repoPath]);
         },
         cmd_github_pr_view: (a) => ({
-          number: a.number, title: `PR ${a.number}`, state: "OPEN", url: `https://github.com/acme/app/pull/${a.number}`, is_draft: false,
+          number: a.number, title: `PR ${a.number}`, state: a.number === 901 ? "MERGED" : "OPEN", url: `https://github.com/acme/app/pull/${a.number}`, is_draft: false,
           author: "ada", head_ref: `topic-${a.number}`, base_ref: "main", head_oid: "c".repeat(40), body: "Adds repository search.", body_truncated: false,
           additions: 12, deletions: 3, changed_files: 2, mergeable: "MERGEABLE", merge_state: "CLEAN", review_decision: "APPROVED", ci_status: "success",
         }),
+        cmd_github_search_pull_requests: (a) => {
+          if (a.state === "merged") {
+            return {
+              pull_requests: [
+                pr(901, {
+                  title: "Ship search query DSL",
+                  state: "MERGED",
+                  author: "alice",
+                  labels: ["feature", "search"],
+                  review_decision: "APPROVED",
+                  merged_at: iso(120),
+                  closed_at: iso(120),
+                }),
+              ],
+              truncated: false,
+            };
+          }
+          return {
+            pull_requests: [
+              pr(902, {
+                title: "Review queue PR",
+                state: "OPEN",
+                author: "bob",
+                labels: ["triage"],
+                review_decision: "REVIEW_REQUIRED",
+                review_requests: ["me"],
+              }),
+            ],
+            truncated: false,
+          };
+        },
         // A merge takes the pull request out of the next listing, as on GitHub.
         cmd_github_pr_action: (a) => {
           if (a.action.kind === "merge") contexts[A].pull_requests = contexts[A].pull_requests.filter((p) => p.number !== a.action.number);
@@ -417,6 +449,33 @@
           button("Clear filter").click();
           await settle();
           check("Clear filter brings every pull request back", () => prCards() === 5);
+
+          // ---- GitHub search DSL: local filtering vs explicit remote search ----
+          const searchCallsBefore = count("cmd_github_search_pull_requests");
+          await input($('input[aria-label="Filter pull requests"]', stage), "author:grace label:bug");
+          check("local DSL qualifiers filter open PRs immediately with zero IPC calls", () =>
+            prCards() === 1 && text().includes("#1 PR 1") && count("cmd_github_search_pull_requests") === searchCallsBefore);
+          button("Merged").click();
+          await until(() => text().includes("#901 Ship search query DSL"));
+          await settle();
+          check("clicking Merged preset invokes cmd_github_search_pull_requests once and renders merged badge and metadata", () =>
+            count("cmd_github_search_pull_requests") === searchCallsBefore + 1 &&
+            lastArgs("cmd_github_search_pull_requests")?.state === "merged" &&
+            text().includes("@alice") && text().includes("merged"));
+          buttonLabelled("Show details for pull request #901").click();
+          await until(() => $(`[data-pr-detail="901"]`, stage)?.textContent.includes("by ada"));
+          check("PullRequestDetail opens for a PR returned by remote search", () =>
+            !!$(`[data-pr-detail="901"]`, stage));
+          // Submitting the same Merged query again hits the in-memory cache (no second IPC call).
+          button("Merged").click();
+          await settle();
+          check("identical remote search hits the in-memory cache without a second IPC call", () =>
+            count("cmd_github_search_pull_requests") === searchCallsBefore + 1);
+          button("Clear").click();
+          await settle();
+          check("Clear exits remote search and restores the open pull requests", () =>
+            prCards() === 5 && text().includes("Open pull requests"));
+
           await input($('input[aria-label="Filter issues"]', stage), "zzz");
           check("an issue filter matching nothing says so instead of 'No open issues'", () =>
             text().includes("No issue matches this filter") && !text().includes("No open issues"));

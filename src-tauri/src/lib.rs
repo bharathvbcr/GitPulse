@@ -831,6 +831,7 @@ pub fn run() {
             cmd_github_checkout_pr,
             cmd_github_open_pr_worktree,
             cmd_github_pr_view,
+            cmd_github_search_pull_requests,
             cmd_github_pr_diff,
             cmd_github_pr_action,
             cmd_github_workflows,

@@ -6,7 +6,12 @@
     openHours,
     summarizeVelocity,
   } from "../github/prVelocity";
-  import type { WorkflowsReport, GitHubContext } from "../github/types";
+  import type {
+    WorkflowsReport,
+    GitHubContext,
+    PullRequestInfo,
+    PullRequestSearchReport,
+  } from "../github/types";
   import { notePullRequests } from "../github/pullRequestReads";
 
 
@@ -16,6 +21,19 @@
   // refresh them in place.
   const ctxCache = createRepoPanelCache<GitHubContext>();
   const workflowsCache = createRepoPanelCache<WorkflowsReport>();
+  /** In-memory cache of explicit `cmd_github_search_pull_requests` answers keyed by (repo, state, search). */
+  const prSearchCache = new Map<string, PullRequestSearchReport>();
+
+  function prSearchCacheKey(repo: string, state: string, search: string): string {
+    return `${repo}\0${state}\0${search}`;
+  }
+
+  function clearPrSearchCacheFor(repo: string): void {
+    const prefix = `${repo}\0`;
+    for (const key of prSearchCache.keys()) {
+      if (key.startsWith(prefix)) prSearchCache.delete(key);
+    }
+  }
 </script>
 
 <script lang="ts">
@@ -90,12 +108,17 @@
     filterIssues,
     filterPullRequests,
     filterReleases,
+    parsePrQuery,
     PR_FACET_LABELS,
     PR_FACETS,
+    PR_QUERY_PRESETS,
     prFacetCounts,
     relativeAge,
     runsOnBranch,
+    shouldOfferRemoteSearch,
     type PrFacet,
+    type PrQueryPreset,
+    type PrSearchState,
   } from "../github/remoteFilter";
   import { formatError } from "../ui/formatError";
   import { describeFailure } from "../ui/copy/describeFailure";
@@ -218,6 +241,14 @@
      number and the rows under it cannot disagree. */
   let prFacet = $state<PrFacet>("all");
   let prQuery = $state("");
+  let remoteSearchActive = $state(false);
+  let remoteSearchLoading = $state(false);
+  let remoteSearchError = $state<string | null>(null);
+  let remoteSearchResults = $state<PullRequestInfo[]>([]);
+  let remoteSearchTruncated = $state(false);
+  let remoteSearchState = $state<PrSearchState>("open");
+  let remoteSearchQuery = $state("");
+  let remoteSearchInflight: AsyncGuard | null = null;
   let issueQuery = $state("");
   /**
    * Latest release only, by default. The backend fetches up to fifty and the
@@ -240,8 +271,16 @@
   /** Collapses the CI:local report without discarding it. */
   let ciReportOpen = $state(true);
 
-  const prCounts = $derived(prFacetCounts(ctx?.pull_requests ?? []));
-  const visiblePrs = $derived(filterPullRequests(ctx?.pull_requests ?? [], prFacet, prQuery));
+  const parsedPrQuery = $derived(parsePrQuery(prQuery));
+  const offerRemoteSearch = $derived(
+    shouldOfferRemoteSearch(parsedPrQuery, ctx?.prs_truncated ?? false),
+  );
+  const prCounts = $derived(prFacetCounts(remoteSearchActive ? remoteSearchResults : (ctx?.pull_requests ?? [])));
+  const visiblePrs = $derived(
+    remoteSearchActive
+      ? filterPullRequests(remoteSearchResults, prFacet, "")
+      : filterPullRequests(ctx?.pull_requests ?? [], prFacet, prQuery),
+  );
   const visibleIssues = $derived(filterIssues(ctx?.issues ?? [], issueQuery));
   /**
    * The canonical run list for everything on screen.
@@ -295,7 +334,10 @@
   const compactRunRows = $derived(useCompactRows(previewedRuns.length));
   /** True when a filter is on and has hidden every row that was fetched. */
   const prsNarrowedToNothing = $derived(
-    (ctx?.pull_requests.length ?? 0) > 0 && visiblePrs.length === 0,
+    !remoteSearchActive && (ctx?.pull_requests.length ?? 0) > 0 && visiblePrs.length === 0,
+  );
+  const remoteSearchEmpty = $derived(
+    remoteSearchActive && !remoteSearchLoading && visiblePrs.length === 0,
   );
   const issuesNarrowedToNothing = $derived(
     (ctx?.issues.length ?? 0) > 0 && visibleIssues.length === 0,
@@ -303,7 +345,9 @@
   const releasesNarrowedToNothing = $derived(
     (ctx?.releases.length ?? 0) > 0 && visibleReleases.length === 0,
   );
-  const prFilterOn = $derived(prFacet !== "all" || prQuery.trim() !== "");
+  const prFilterOn = $derived(
+    prFacet !== "all" || prQuery.trim() !== "" || remoteSearchActive || remoteSearchError !== null,
+  );
 
   /** When the context on screen was fetched; drives the staleness stamp. */
   let fetchedAt = $state<number | null>(null);
@@ -427,6 +471,116 @@
   function clearPrFilter() {
     prFacet = "all";
     prQuery = "";
+    remoteSearchInflight?.cancel();
+    remoteSearchActive = false;
+    remoteSearchLoading = false;
+    remoteSearchError = null;
+    remoteSearchResults = [];
+    remoteSearchTruncated = false;
+    remoteSearchState = "open";
+    remoteSearchQuery = "";
+  }
+
+  function handlePrQueryInput() {
+    if (remoteSearchActive && prQuery.trim() !== remoteSearchQuery) {
+      remoteSearchInflight?.cancel();
+      remoteSearchActive = false;
+      remoteSearchLoading = false;
+      remoteSearchResults = [];
+      remoteSearchTruncated = false;
+    }
+    if (remoteSearchError) remoteSearchError = null;
+  }
+
+  async function submitPrSearch(overrideQuery?: string) {
+    const repo = $repoStore.currentPath;
+    if (!repo) return;
+    const queryText = (overrideQuery ?? prQuery).trim();
+    const parsed = parsePrQuery(queryText);
+    if (!parsed.requiresRemote && !(ctx?.prs_truncated ?? false)) {
+      remoteSearchActive = false;
+      remoteSearchError = null;
+      return;
+    }
+    if (parsed.remoteState === "open" && parsed.remoteSearch === "") {
+      remoteSearchActive = false;
+      remoteSearchError = null;
+      return;
+    }
+
+    const cacheKey = prSearchCacheKey(repo, parsed.remoteState, parsed.remoteSearch);
+    const cached = prSearchCache.get(cacheKey);
+    if (cached) {
+      remoteSearchInflight?.cancel();
+      remoteSearchResults = cached.pull_requests;
+      remoteSearchTruncated = cached.truncated;
+      remoteSearchState = parsed.remoteState;
+      remoteSearchQuery = queryText;
+      remoteSearchActive = true;
+      remoteSearchError = null;
+      remoteSearchLoading = false;
+      return;
+    }
+
+    remoteSearchInflight?.cancel();
+    const guard = createAsyncGuard();
+    remoteSearchInflight = guard;
+    remoteSearchLoading = true;
+    remoteSearchError = null;
+    try {
+      const report = await invoke<PullRequestSearchReport>("cmd_github_search_pull_requests", {
+        repoPath: repo,
+        state: parsed.remoteState,
+        search: parsed.remoteSearch,
+      });
+      if (!guard.isLive() || $repoStore.currentPath !== repo) return;
+      prSearchCache.set(cacheKey, report);
+      remoteSearchResults = report.pull_requests;
+      remoteSearchTruncated = report.truncated;
+      remoteSearchState = parsed.remoteState;
+      remoteSearchQuery = queryText;
+      remoteSearchActive = true;
+    } catch (err) {
+      if (!guard.isLive() || $repoStore.currentPath !== repo) return;
+      remoteSearchError = formatError(err);
+    } finally {
+      if (guard.isLive()) remoteSearchLoading = false;
+    }
+  }
+
+  function applyPrPreset(preset: PrQueryPreset) {
+    prQuery = preset.query;
+    prFacet = "all";
+    remoteSearchError = null;
+    if (preset.remote) {
+      void submitPrSearch(preset.query);
+    } else {
+      remoteSearchInflight?.cancel();
+      remoteSearchActive = false;
+      remoteSearchLoading = false;
+      remoteSearchResults = [];
+      remoteSearchTruncated = false;
+    }
+  }
+
+  function handlePrQueryKeydown(event: KeyboardEvent) {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      void submitPrSearch();
+    }
+  }
+
+  function reviewDecisionBadge(decision: string): { label: string; tone: "ok" | "danger" | "warn" } | null {
+    switch (decision.trim().toUpperCase()) {
+      case "APPROVED":
+        return { label: "approved", tone: "ok" };
+      case "CHANGES_REQUESTED":
+        return { label: "changes requested", tone: "danger" };
+      case "REVIEW_REQUIRED":
+        return { label: "review required", tone: "warn" };
+      default:
+        return null;
+    }
   }
 
   function emptyContext(error: string): GitHubContext {
@@ -575,6 +729,7 @@
     if (!repo) return;
     actionNotice = null;
     actionError = null;
+    clearPrSearchCacheFor(repo);
     await Promise.all([loadFor(repo), loadWorkflowsFor(repo)]);
   }
 
@@ -596,13 +751,18 @@
 
   // A pull request that has left the list (merged, closed, no longer fetched)
   // must not leave its detail open for the next one to inherit the number.
-  // Judged against the fetched list, not the filtered one: narrowing the list
-  // hides a row without forgetting which detail the reader had open.
+  // Judged against the fetched list and active remote search results, not the
+  // filtered list: narrowing hides a row without forgetting which detail was
+  // open, and active remote-search or merged results stay expanded across refreshes.
   $effect(() => {
     const open = ctx?.pull_requests;
-    if (!open) return;
+    const searched = remoteSearchActive ? remoteSearchResults : null;
+    if (!open && !searched) return;
     untrack(() => {
-      if (expandedPr !== null && !open.some((p) => p.number === expandedPr)) expandedPr = null;
+      if (expandedPr === null) return;
+      const inOpen = open?.some((p) => p.number === expandedPr) ?? false;
+      const inSearch = searched?.some((p) => p.number === expandedPr) ?? false;
+      if (!inOpen && !inSearch) expandedPr = null;
     });
   });
 
@@ -611,6 +771,7 @@
       inflight?.cancel();
       workflowsInflight?.cancel();
       ciInflight?.cancel();
+      remoteSearchInflight?.cancel();
     };
   });
 
@@ -1171,9 +1332,25 @@
       <div class="@4xl:col-span-2 space-y-5 min-w-0">
         <section>
           <div class="flex items-center justify-between gap-3 mb-2">
-            <h3 class="gp-label">Open pull requests</h3>
+            <h3 class="gp-label">
+              {#if remoteSearchActive}
+                {#if remoteSearchState === "merged"}
+                  Merged pull requests
+                {:else if remoteSearchState === "closed"}
+                  Closed pull requests
+                {:else}
+                  Pull request search
+                {/if}
+              {:else}
+                Open pull requests
+              {/if}
+            </h3>
             <div class="flex items-center gap-2">
-              {#if prFilterOn}
+              {#if remoteSearchActive}
+                <span class="text-meta text-textMuted font-mono">
+                  {visiblePrs.length} {visiblePrs.length === 1 ? "result" : "results"}
+                </span>
+              {:else if prFilterOn}
                 <span class="text-meta text-textMuted font-mono">
                   {visiblePrs.length} of {ctx.pull_requests.length}
                 </span>
@@ -1197,66 +1374,86 @@
               onCancel={() => (creatingPr = false)}
             />
           {/if}
-          {#if ctx.prs_error && ctx.pull_requests.length === 0}
+          {#if ctx.prs_error && ctx.pull_requests.length === 0 && !remoteSearchActive}
             <div class="gp-notice" data-tone="unknown" role="status">
               Pull request listing unavailable: {ctx.prs_error}
             </div>
-          {:else if ctx.pull_requests.length === 0 && !ctx.prs_truncated}
-            <EmptyState icon={GitPullRequest} title="No open pull requests" compact />
-          {:else if ctx.pull_requests.length === 0}
-            <EmptyState icon={GitPullRequest} title="No open pull requests shown" compact />
           {:else}
-            <!-- Median rather than mean: one PR left open for a year should not
-                 become the headline number for the queue. Drafts are excluded
-                 because they are not waiting on anyone. -->
-            <div class="mb-2 text-meta text-textMuted font-mono flex flex-wrap gap-x-3">
-              <span title="Median time the {velocity.considered} non-draft open pull requests have been open">
-                median open {formatAge(velocity.medianOpenHours)}
-              </span>
-              <span title="Median time from opening to the first submitted review, across pull requests that have one">
-                median to first review {formatAge(velocity.medianFirstReviewHours)}
-              </span>
-              <span title="Longest-open non-draft pull request">
-                oldest {formatAge(velocity.oldestOpenHours)}
-              </span>
-            </div>
+            {#if !remoteSearchActive && ctx.pull_requests.length > 0}
+              <!-- Median rather than mean: one PR left open for a year should not
+                   become the headline number for the queue. Drafts are excluded
+                   because they are not waiting on anyone. -->
+              <div class="mb-2 text-meta text-textMuted font-mono flex flex-wrap gap-x-3">
+                <span title="Median time the {velocity.considered} non-draft open pull requests have been open">
+                  median open {formatAge(velocity.medianOpenHours)}
+                </span>
+                <span title="Median time from opening to the first submitted review, across pull requests that have one">
+                  median to first review {formatAge(velocity.medianFirstReviewHours)}
+                </span>
+                <span title="Longest-open non-draft pull request">
+                  oldest {formatAge(velocity.oldestOpenHours)}
+                </span>
+              </div>
+            {/if}
 
             <!-- The queue's own counts, as the way into it. "4 awaiting
                  review" used to be a number the reader then had to go find. -->
             <div class="mb-2 flex flex-wrap items-center gap-2">
-              <div class="gp-segmented" class:gp-liquid-tabs={macos} role="tablist" aria-label="Pull request filter">
-                {#each PR_FACETS as candidate (candidate)}
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={prFacet === candidate}
-                    data-active={prFacet === candidate ? "true" : "false"}
-                    disabled={candidate !== "all" && prCounts[candidate] === 0}
-                    onclick={() => (prFacet = candidate)}
-                    class="gp-seg-btn disabled:opacity-40 disabled:cursor-default"
-                  >
-                    {#if macos && prFacet === candidate}
-                      <span
-                        class="gp-liquid-selection gp-gpu"
-                        aria-hidden="true"
-                        in:receiveSelection={{ key: "pr-facet" }}
-                        out:sendSelection={{ key: "pr-facet" }}
-                      ></span>
-                    {/if}
-                    <span>{PR_FACET_LABELS[candidate]}<span class="ml-1 font-mono text-micro opacity-70">{prCounts[candidate]}</span></span>
-                  </button>
-                {/each}
-              </div>
+              {#if ctx.pull_requests.length > 0 || remoteSearchActive}
+                <div class="gp-segmented" class:gp-liquid-tabs={macos} role="tablist" aria-label="Pull request filter">
+                  {#each PR_FACETS as candidate (candidate)}
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={prFacet === candidate}
+                      data-active={prFacet === candidate ? "true" : "false"}
+                      disabled={candidate !== "all" && prCounts[candidate] === 0}
+                      onclick={() => (prFacet = candidate)}
+                      class="gp-seg-btn disabled:opacity-40 disabled:cursor-default"
+                    >
+                      {#if macos && prFacet === candidate}
+                        <span
+                          class="gp-liquid-selection gp-gpu"
+                          aria-hidden="true"
+                          in:receiveSelection={{ key: "pr-facet" }}
+                          out:sendSelection={{ key: "pr-facet" }}
+                        ></span>
+                      {/if}
+                      <span>{PR_FACET_LABELS[candidate]}<span class="ml-1 font-mono text-micro opacity-70">{prCounts[candidate]}</span></span>
+                    </button>
+                  {/each}
+                </div>
+              {/if}
               <label class="relative flex-1 min-w-44">
                 <Search size={12} class="absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted pointer-events-none" />
                 <input
                   class="gp-field w-full pl-7!"
                   type="search"
-                  placeholder="Filter by number, title or branch"
+                  placeholder="Filter or query (author:@me, label:bug, is:merged)"
                   aria-label="Filter pull requests"
                   bind:value={prQuery}
+                  oninput={handlePrQueryInput}
+                  onkeydown={handlePrQueryKeydown}
                 />
               </label>
+              {#if offerRemoteSearch}
+                <button
+                  type="button"
+                  class="gp-btn flex items-center gap-1"
+                  data-size="sm"
+                  disabled={remoteSearchLoading}
+                  onclick={() => void submitPrSearch()}
+                  title="Search all pull requests on GitHub (Enter)"
+                >
+                  {#if remoteSearchLoading}
+                    <LoaderCircle size={12} class="animate-spin" />
+                    Searching…
+                  {:else}
+                    <Search size={12} />
+                    Search GitHub
+                  {/if}
+                </button>
+              {/if}
               {#if prFilterOn}
                 <button type="button" class="gp-btn" data-size="sm" onclick={clearPrFilter}>
                   Clear
@@ -1264,19 +1461,62 @@
               {/if}
             </div>
 
-            {#if prsNarrowedToNothing}
+            <div class="mb-2.5 flex flex-wrap items-center gap-1.5" role="group" aria-label="Pull request query presets">
+              {#each PR_QUERY_PRESETS as preset (preset.id)}
+                <button
+                  type="button"
+                  class="gp-chip cursor-pointer"
+                  data-tone={prQuery.trim() === preset.query ? "accent" : "neutral"}
+                  disabled={remoteSearchLoading && preset.remote}
+                  onclick={() => applyPrPreset(preset)}
+                  title={preset.query}
+                >
+                  {preset.label}
+                </button>
+              {/each}
+            </div>
+
+            {#if remoteSearchError}
+              <div class="gp-notice mb-2" data-tone="danger" role="status">
+                Pull request search failed: {remoteSearchError}
+              </div>
+            {/if}
+
+            {#if remoteSearchLoading}
+              <div class="space-y-2" aria-busy="true">
+                <Skeleton variant="text" count={2} height="2.5rem" />
+              </div>
+            {:else if !remoteSearchActive && ctx.pull_requests.length === 0 && !ctx.prs_truncated}
+              <EmptyState icon={GitPullRequest} title="No open pull requests" compact />
+            {:else if !remoteSearchActive && ctx.pull_requests.length === 0}
+              <EmptyState icon={GitPullRequest} title="No open pull requests shown" compact />
+            {:else if remoteSearchEmpty}
+              <EmptyState
+                icon={Search}
+                title="No pull requests matched on GitHub"
+                hint="Query: {remoteSearchQuery || remoteSearchState}"
+                compact
+                action={{ label: "Clear filter", onClick: clearPrFilter }}
+              />
+            {:else if prsNarrowedToNothing}
               <!-- A filter matching nothing is not a repository with no open
                    pull requests, and must not borrow its wording. -->
               <EmptyState
                 icon={Search}
                 title="No pull request matches this filter"
-                hint="{ctx.pull_requests.length} open pull requests are loaded."
+                hint={parsedPrQuery.requiresRemote
+                  ? "Press Enter or click Search GitHub to query GitHub."
+                  : `${ctx.pull_requests.length} open pull requests are loaded.`}
                 compact
-                action={{ label: "Clear filter", onClick: clearPrFilter }}
+                action={parsedPrQuery.requiresRemote
+                  ? { label: "Search GitHub", onClick: () => void submitPrSearch() }
+                  : { label: "Clear filter", onClick: clearPrFilter }}
               />
             {:else}
               <div class="space-y-2">
                 {#each visiblePrs as pr (pr.number)}
+                  {@const decision = reviewDecisionBadge(pr.review_decision)}
+                  {@const prStateUpper = pr.state.trim().toUpperCase()}
                   <div class="gp-card p-3.5 transition-colors hover:border-accent/35">
                   <div class="flex items-start justify-between gap-3">
                     <div class="min-w-0">
@@ -1284,22 +1524,42 @@
                         <GitPullRequest size={14} class="text-accent shrink-0" />
                         <span class="truncate">#{pr.number} {pr.title}</span>
                         <FreshnessBadge freshness={prHeadFreshness($freshnessStore.byRevision, pr)} />
+                        {#if prStateUpper === "MERGED"}
+                          <span class="gp-chip" data-tone="accent">merged</span>
+                        {:else if prStateUpper === "CLOSED"}
+                          <span class="gp-chip" data-tone="neutral">closed</span>
+                        {/if}
                         {#if pr.is_draft}
                           <span class="gp-chip" data-tone="neutral">draft</span>
                         {/if}
+                        {#if decision}
+                          <span class="gp-chip" data-tone={decision.tone}>{decision.label}</span>
+                        {/if}
+                        {#each pr.labels ?? [] as label, idx (`${label}-${idx}`)}
+                          <span class="gp-chip" data-tone="neutral">{label}</span>
+                        {/each}
                       </div>
                       <div class="mt-1 text-meta text-textMuted font-mono">
+                        {#if pr.author}
+                          <span class="mr-2">@{pr.author}</span>
+                        {/if}
                         {pr.head_ref} → {pr.base_ref}
                         <span class="{ciClass(pr.ci_status)} ml-2">CI {pr.ci_status}</span>
-                        <span class="ml-2" title="Open for {formatAge(openHours(pr, velocityNow))}">
-                          open {formatAge(openHours(pr, velocityNow))}
-                        </span>
-                        {#if hoursToFirstReview(pr) !== null}
-                          <span class="ml-2 text-ok" title="First review came {formatAge(hoursToFirstReview(pr))} after opening">
-                            reviewed +{formatAge(hoursToFirstReview(pr))}
+                        {#if prStateUpper === "MERGED" && pr.merged_at}
+                          <span class="ml-2">merged {relativeAge(pr.merged_at, velocityNow)}</span>
+                        {:else if prStateUpper === "CLOSED" && pr.closed_at}
+                          <span class="ml-2">closed {relativeAge(pr.closed_at, velocityNow)}</span>
+                        {:else}
+                          <span class="ml-2" title="Open for {formatAge(openHours(pr, velocityNow))}">
+                            open {formatAge(openHours(pr, velocityNow))}
                           </span>
-                        {:else if !pr.is_draft}
-                          <span class="ml-2 text-warn" title="No review submitted yet">awaiting review</span>
+                          {#if hoursToFirstReview(pr) !== null}
+                            <span class="ml-2 text-ok" title="First review came {formatAge(hoursToFirstReview(pr))} after opening">
+                              reviewed +{formatAge(hoursToFirstReview(pr))}
+                            </span>
+                          {:else if !pr.is_draft}
+                            <span class="ml-2 text-warn" title="No review submitted yet">awaiting review</span>
+                          {/if}
                         {/if}
                       </div>
                     </div>
@@ -1361,7 +1621,9 @@
                 {/each}
               </div>
             {/if}
-            {#if ctx.prs_truncated}
+            {#if remoteSearchActive && remoteSearchTruncated}
+              <div class="mt-2 text-warn text-meta">Showing {remoteSearchResults.length} matching pull requests; refine your query to see older matches.</div>
+            {:else if !remoteSearchActive && ctx.prs_truncated}
               <div class="mt-2 text-warn text-meta">Showing {ctx.pull_requests.length} pull requests; more open PRs exist. This is not complete coverage.</div>
             {/if}
           {/if}

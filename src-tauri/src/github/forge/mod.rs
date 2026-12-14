@@ -117,7 +117,13 @@ impl From<ForgePullRequest> for PullRequestInfo {
             review_decision: String::new(),
             first_review_at: String::new(),
             is_cross_repository: false,
-            head_owner: pr.author,
+            head_owner: pr.author.clone(),
+            author: pr.author,
+            labels: Vec::new(),
+            review_requests: Vec::new(),
+            assignees: Vec::new(),
+            closed_at: String::new(),
+            merged_at: String::new(),
         }
     }
 }

@@ -190,6 +190,17 @@ pub async fn cmd_github_pr_view(
     off_thread(move || crate::github::view_pull_request(&repo_path, number)).await
 }
 
+/// On-demand pull request search (`gh pr list --state <state> --search <query>`).
+/// Read-only and ungated, invoked only on explicit user submit.
+#[tauri::command(async)]
+pub async fn cmd_github_search_pull_requests(
+    repo_path: String,
+    state: String,
+    search: String,
+) -> Result<crate::github::PullRequestSearchReport, IpcError> {
+    off_thread(move || crate::github::search_pull_requests(&repo_path, &state, &search)).await
+}
+
 #[tauri::command(async)]
 pub async fn cmd_github_pr_diff(
     repo_path: String,
