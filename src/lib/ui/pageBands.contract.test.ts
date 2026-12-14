@@ -148,8 +148,8 @@ describe("the status bar sits on the window's ground", () => {
     expect(footer).not.toMatch(/\bbg-surface(\/\d+)?\b/);
   });
 
-  it("clears the macOS glass fill, restores the plate under reduced transparency and drops the sheen", () => {
-    expect(css).toMatch(/html\.macos \.gp-glass\.gp-status-bar \{\s*background-color: transparent;\s*\}/);
+  it("uses the scalable chrome scrim, restores the plate under reduced transparency and drops the sheen", () => {
+    expect(css).toMatch(/html\.macos \.gp-glass\.gp-status-bar \{\s*background-color: var\(--mac-chrome-fill\);\s*\}/);
     expect(css).toMatch(/html\.macos \.gp-glass\.gp-status-bar \{\s*background-color: rgb\(var\(--c-bg\)\);\s*\}/);
     expect(css).toMatch(/html\.macos\[data-transparency="reduced"\] \.gp-glass\.gp-status-bar \{\s*background-color: rgb\(var\(--c-bg\)\);\s*\}/);
     expect(css).toMatch(/html\.macos \.gp-glass\.gp-status-bar \{\s*background-image: none;\s*box-shadow: none;\s*\}/);

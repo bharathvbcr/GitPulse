@@ -7,6 +7,7 @@ import {
   MANAGED_ATTRIBUTES,
   MANAGED_VARS,
   MATERIAL_FLOOR,
+  MATERIAL_TIER_FLOORS,
   SHIPPED_FIELD,
   WALLPAPER_INTENSITY_RANGE,
   backdropDim,
@@ -62,9 +63,15 @@ afterEach(() => {
 });
 
 describe("planAppearance: defaults", () => {
-  it("changes nothing a fresh install does not already draw", () => {
+  it("clamps shallow glass tiers to their safe floors while keeping workspace panes at default", () => {
     const plan = planAppearance(prefs(), mac);
-    expect(plan.vars).toEqual({});
+    expect(plan.vars).toEqual({
+      "--gp-material-chrome": String(MATERIAL_TIER_FLOORS.dark.chrome),
+      "--gp-material-sidebar": String(MATERIAL_TIER_FLOORS.dark.sidebar),
+      "--gp-material-glass": String(MATERIAL_TIER_FLOORS.dark.glass),
+      "--gp-material-plate": String(MATERIAL_TIER_FLOORS.dark.plate),
+    });
+    expect(plan.vars["--gp-material"]).toBeUndefined();
     expect(plan.accentOverride).toBeNull();
     expect(plan.transparencyReduced).toBe(false);
     expect(plan.attributes).toEqual({
@@ -97,28 +104,64 @@ describe("planAppearance: float blur", () => {
 });
 
 describe("planAppearance: material intensity", () => {
-  it("never draws thinner than the measured floor, and says so", () => {
+  it("clamps each tier to its measured floor in light mode while keeping workspace translucent", () => {
     const plan = planAppearance(prefs({ materialIntensity: both(0) }), macLight);
-    expect(Number(plan.vars["--gp-material"])).toBeCloseTo(MATERIAL_FLOOR.light, 5);
+    expect(plan.vars["--gp-material"]).toBeUndefined();
+    expect(Number(plan.vars["--gp-material-chrome"])).toBeCloseTo(MATERIAL_TIER_FLOORS.light.chrome, 5);
+    expect(Number(plan.vars["--gp-material-sidebar"])).toBeCloseTo(MATERIAL_TIER_FLOORS.light.sidebar, 5);
+    expect(Number(plan.vars["--gp-material-glass"])).toBeCloseTo(MATERIAL_TIER_FLOORS.light.glass, 5);
+    expect(Number(plan.vars["--gp-material-plate"])).toBeCloseTo(MATERIAL_TIER_FLOORS.light.plate, 5);
     expect(plan.notes.map((note) => note.id)).toContain("material-floor");
   });
 
-  it("lets the dark theme sit at the shipped alphas with no note", () => {
+  it("clamps shallow dark tiers to their floors while letting workspace sit at 0", () => {
     const plan = planAppearance(prefs({ materialIntensity: both(0) }), mac);
     expect(plan.vars["--gp-material"]).toBeUndefined();
-    expect(plan.notes).toEqual([]);
+    expect(Number(plan.vars["--gp-material-chrome"])).toBeCloseTo(MATERIAL_TIER_FLOORS.dark.chrome, 5);
+    expect(Number(plan.vars["--gp-material-sidebar"])).toBeCloseTo(MATERIAL_TIER_FLOORS.dark.sidebar, 5);
+    expect(Number(plan.vars["--gp-material-glass"])).toBeCloseTo(MATERIAL_TIER_FLOORS.dark.glass, 5);
+    expect(Number(plan.vars["--gp-material-plate"])).toBeCloseTo(MATERIAL_TIER_FLOORS.dark.plate, 5);
+    expect(plan.notes.map((note) => note.id)).toContain("material-floor");
   });
 
-  it("passes a higher intensity through unchanged", () => {
-    expect(planAppearance(prefs({ materialIntensity: both(0.6) }), mac).vars["--gp-material"]).toBe("0.6");
+  it("passes a higher intensity through unchanged and clears the floor note once above every tier floor", () => {
+    const mid = planAppearance(prefs({ materialIntensity: both(0.6) }), mac);
+    expect(mid.vars["--gp-material"]).toBe("0.6");
+    expect(mid.vars["--gp-material-plate"]).toBe("0.6");
+    expect(mid.vars["--gp-material-glass"]).toBe("0.6");
+    expect(mid.vars["--gp-material-sidebar"]).toBe("0.6");
+    // Chrome floor in dark is 0.65, so 0.6 still clamps chrome.
+    expect(mid.vars["--gp-material-chrome"]).toBe(String(MATERIAL_TIER_FLOORS.dark.chrome));
+
+    const high = planAppearance(prefs({ materialIntensity: both(0.8) }), mac);
+    expect(high.vars["--gp-material"]).toBe("0.8");
+    expect(high.vars["--gp-material-chrome"]).toBe("0.8");
+    expect(high.notes.map((note) => note.id)).not.toContain("material-floor");
+
     expect(planAppearance(prefs({ materialIntensity: both(5) }), mac).vars["--gp-material"]).toBe("1");
+  });
+
+  it("registers every per-tier input hook in MANAGED_VARS and never writes output fill vars", () => {
+    for (const name of [
+      "--gp-material",
+      "--gp-material-chrome",
+      "--gp-material-sidebar",
+      "--gp-material-glass",
+      "--gp-material-plate",
+    ]) {
+      expect(MANAGED_VARS).toContain(name);
+    }
+    expect(MANAGED_VARS).not.toContain("--mac-chrome-fill");
+    expect(MANAGED_VARS).not.toContain("--mac-plate-fill");
   });
 });
 
 describe("material intensity is stored per appearance", () => {
-  it("lets light sit at its floor while dark keeps its own value", () => {
+  it("lets light sit at its tier floors while dark keeps its own value", () => {
     const stored = prefs({ materialIntensity: { light: 0, dark: 0.6 } });
-    expect(Number(planAppearance(stored, macLight).vars["--gp-material"])).toBeCloseTo(MATERIAL_FLOOR.light, 5);
+    const lightPlan = planAppearance(stored, macLight);
+    expect(lightPlan.vars["--gp-material"]).toBeUndefined();
+    expect(Number(lightPlan.vars["--gp-material-chrome"])).toBeCloseTo(MATERIAL_TIER_FLOORS.light.chrome, 5);
     expect(planAppearance(stored, mac).vars["--gp-material"]).toBe("0.6");
   });
 
@@ -300,9 +343,13 @@ describe("writeAppearance", () => {
     expect(root.values.get("--gp-material")).toBe("0.5");
     expect(root.attributes.get("data-density")).toBe("compact");
     writeAppearance(planAppearance(prefs(), mac), root);
-    expect(root.values.size).toBe(0);
+    expect(root.values.has("--gp-material")).toBe(false);
+    expect(root.values.get("--gp-material-chrome")).toBe(String(MATERIAL_TIER_FLOORS.dark.chrome));
     expect(root.attributes.has("data-float-blur")).toBe(false);
     expect(root.attributes.get("data-density")).toBe("comfortable");
+    // Switching to a non-native host clears all per-tier material vars.
+    writeAppearance(planAppearance(prefs(), elsewhere), root);
+    expect(root.values.size).toBe(0);
   });
 
   it("only ever touches the properties it declares", () => {
@@ -414,7 +461,9 @@ describe("installAppearance", () => {
     store.set(prefs({ materialIntensity: both(0) }));
     expect(root.values.has("--gp-material")).toBe(false);
     theme.set("light");
-    expect(Number(root.values.get("--gp-material"))).toBeCloseTo(MATERIAL_FLOOR.light, 5);
+    expect(root.values.has("--gp-material")).toBe(false);
+    expect(Number(root.values.get("--gp-material-chrome"))).toBeCloseTo(MATERIAL_TIER_FLOORS.light.chrome, 5);
+    expect(Number(root.values.get("--gp-material-sidebar"))).toBeCloseTo(MATERIAL_TIER_FLOORS.light.sidebar, 5);
     expect(get(appearanceNotes).map((note) => note.id)).toContain("material-floor");
     store.set(prefs({ reduceTransparency: true }));
     // The reader's choice reaches the bridge, which owns the attribute on the real document.
@@ -482,7 +531,7 @@ describe("the wallpaper", () => {
   it("draws the reader's image only once it is ready, and says so when it is gone", () => {
     const loading = planAppearance(prefs({ backdrop: "custom" }), { ...mac, customBackdrop: { status: "loading" } });
     expect(loading.vars["--gp-backdrop"]).toBeUndefined();
-    expect(loading.notes).toEqual([]);
+    expect(loading.notes.map((note) => note.id)).not.toContain("backdrop-missing");
     const ready = planAppearance(prefs({ backdrop: "custom" }), {
       ...mac,
       customBackdrop: { status: "ready", url: "blob:http://localhost/abc-123" },
@@ -560,19 +609,33 @@ describe("the wallpaper", () => {
   });
 });
 
-describe("the material floor follows the palette in force", () => {
-  it("uses the shipped floor with no theme, and a measured one with a theme", () => {
+describe("the material floor follows the palette and field in force", () => {
+  it("uses the shipped tier floors with default field, and recomputes when fieldHue or fieldLevel changes", () => {
     expect(planAppearance(prefs(), mac).materialFloor).toBe(MATERIAL_FLOOR.dark);
+    expect(planAppearance(prefs(), mac).tierFloors).toEqual(MATERIAL_TIER_FLOORS.dark);
     expect(planAppearance(prefs(), macLight).materialFloor).toBe(MATERIAL_FLOOR.light);
+    expect(planAppearance(prefs(), macLight).tierFloors).toEqual(MATERIAL_TIER_FLOORS.light);
+
+    // Rotating fieldHue on the default dark theme shifts the hue field luminance
+    // and triggers dynamic recalculation rather than returning static MATERIAL_TIER_FLOORS.
+    const rotated = planAppearance(prefs({ fieldHue: 60 }), mac);
+    expect(rotated.tierFloors.plate).toBeGreaterThan(MATERIAL_TIER_FLOORS.dark.plate);
+    expect(Number(rotated.vars["--gp-material-plate"])).toBe(rotated.tierFloors.plate);
+
+    // Turning fieldLevel off also recomputes over the zero-gain field.
+    const fieldOff = planAppearance(prefs({ fieldLevel: "off" }), mac);
+    expect(fieldOff.tierFloors).toBeDefined();
+    expect(fieldOff.tierFloors.chrome).toBeGreaterThan(0);
+
     // A pure black palette: its veil and plates are black, so over a white
-    // desktop the thin glass lifts the ground toward its muted ink. The
-    // shipped dark floor (0) would let the slider reach a stack that fails AA.
+    // desktop the thin glass lifts the ground toward its muted ink.
     const black = exportTheme({ name: "Black", appearance: "dark", colors: { base: "#000000", accent: "#d4d4d8" } });
     if (!black.ok) throw new Error("fixture invalid");
     const plan = planAppearance(prefs({ customTheme: black.theme, materialIntensity: both(0) }), mac);
-    expect(plan.materialFloor).toBeGreaterThan(MATERIAL_FLOOR.dark);
-    // And the window is held there, with the note the reader is owed.
-    expect(Number(plan.vars["--gp-material"])).toBe(plan.materialFloor);
+    expect(plan.tierFloors.plate).toBeGreaterThan(MATERIAL_TIER_FLOORS.dark.plate);
+    expect(plan.tierFloors.chrome).toBeGreaterThan(MATERIAL_TIER_FLOORS.dark.chrome);
+    expect(Number(plan.vars["--gp-material-plate"])).toBe(plan.tierFloors.plate);
+    expect(Number(plan.vars["--gp-material-chrome"])).toBe(plan.tierFloors.chrome);
     expect(plan.notes.map((note) => note.id)).toContain("material-floor");
   });
 });

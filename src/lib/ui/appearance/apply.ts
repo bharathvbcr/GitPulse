@@ -51,7 +51,7 @@ import {
 } from "../color/oklch";
 import { setUserTransparencyReduced } from "../transparencyPreference";
 import { DEFAULT_MONO_STACK, DEFAULT_UI_STACK, fontStack, normalizeFamily } from "./fonts";
-import { derivedPalette, measureFloor } from "./materialModel";
+import { SHIPPED_STACK, derivedPalette, measureTierFloors, shippedPalette, type TierFloors } from "./materialModel";
 import { ANSI_COLOR_KEYS, RADIUS_SCALE_RANGE, THEME_SYNTAX_KEYS, validateTheme, type AnsiColorKey, type GitPulseTheme } from "./themeSchema";
 import { backdropCssValue, builtinBackdropUrl, isBackdropId, isBuiltinBackdrop, type BackdropId } from "./backdrops";
 import {
@@ -176,10 +176,16 @@ export const SHIPPED_FIELD: Readonly<
   },
 };
 
-/** Lowest material intensity each appearance may draw at, measured by `materialModel.ts`. */
+/** Lowest per-tier material intensities each appearance may draw at, measured by `materialModel.ts`. */
+export const MATERIAL_TIER_FLOORS: Readonly<Record<Appearance, TierFloors>> = {
+  dark: measureTierFloors("dark").floors,
+  light: measureTierFloors("light").floors,
+};
+
+/** Lowest workspace material intensity each appearance may draw at (the Settings slider minimum). */
 export const MATERIAL_FLOOR: Readonly<Record<Appearance, number>> = {
-  dark: measureFloor("dark").floor,
-  light: measureFloor("light").floor,
+  dark: MATERIAL_TIER_FLOORS.dark.workspace,
+  light: MATERIAL_TIER_FLOORS.light.workspace,
 };
 
 export const CORNER_STYLES = [
@@ -360,11 +366,14 @@ export interface AppearancePlan {
   /** The reader's one-way transparency choice, forwarded to the bridge. */
   readonly transparencyReduced: boolean;
   /**
-   * The lowest material intensity this window may draw at: measured over the
-   * palette in force, so an applied theme gets its own floor rather than the
-   * shipped one. The settings slider reads it too.
+   * The lowest workspace material intensity this window may draw at: measured
+   * over the palette and field in force. The settings slider reads it as its
+   * minimum so shallow tiers can hold higher floors without clamping workspace
+   * panes opaque.
    */
   readonly materialFloor: number;
+  /** Independent 4.5:1 floors for chrome, sidebar, glass, plate, and workspace. */
+  readonly tierFloors: TierFloors;
   readonly notes: readonly AppearanceNote[];
 }
 
@@ -396,6 +405,10 @@ export const MANAGED_VARS: readonly string[] = [
   "--gp-font-mono",
   "--gp-radius-scale",
   "--gp-material",
+  "--gp-material-chrome",
+  "--gp-material-sidebar",
+  "--gp-material-glass",
+  "--gp-material-plate",
   "--gp-float-blur",
   "--mac-hue-a",
   "--mac-hue-b",
@@ -564,35 +577,67 @@ export function planAppearance(prefs: AppearancePrefs, context: AppearanceContex
   const fieldTheme = themeApplied && customTheme?.field ? customTheme.field : null;
   const hues = fieldTheme ? fieldTheme.hues.map((hex) => parseHex(hex) ?? shipped.hues[0]) : shipped.hues;
   const share = fieldTheme ? fieldTheme.gain : FIELD_GAIN[prefs.fieldLevel];
-  // The shipped palette's floor is measured once at load. An applied theme
-  // changes the veil, the surfaces and the inks, so its floor is measured over
-  // its own derived ladder: a theme is never held to a floor computed for a
-  // palette it does not draw.
-  const materialFloor =
-    appliedTokens === null
-      ? MATERIAL_FLOOR[theme]
-      : measureFloor(
+  // The shipped palette's default field floors are measured once at load.
+  // Rotating fieldHue, changing fieldLevel, or applying a theme changes the
+  // active ground, so recompute per-tier floors over the active palette/field.
+  const activeField = {
+    blobs: hues.map((hue) => rotateHue(hue as Rgb, prefs.fieldHue)),
+    gain: shipped.gain * share,
+  };
+  const tierFloors: TierFloors =
+    appliedTokens === null && prefs.fieldHue === 0 && prefs.fieldLevel === "vivid"
+      ? MATERIAL_TIER_FLOORS[theme]
+      : measureTierFloors(
           theme,
-          derivedPalette(theme, appliedTokens, {
-            blobs: hues.map((hue) => rotateHue(hue as Rgb, prefs.fieldHue)),
-            gain: shipped.gain * share,
-          }),
-        ).floor;
+          appliedTokens === null
+            ? {
+                ...shippedPalette(theme),
+                stack: {
+                  ...SHIPPED_STACK[theme],
+                  blobs: activeField.blobs,
+                  gain: activeField.gain,
+                },
+              }
+            : derivedPalette(theme, appliedTokens, activeField),
+        ).floors;
+  const materialFloor = tierFloors.workspace;
 
   // Material, float blur, background field: the `html.macos` tokens.
   attributes["data-float-blur"] = null;
   attributes["data-backdrop"] = null;
   attributes["data-backdrop-dim"] = null;
   if (context.nativeMaterial) {
-    const floor = materialFloor;
     const wanted = prefs.materialIntensity[theme];
-    const intensity = clamp(wanted, floor, 1);
+    const intensity = clamp(wanted, tierFloors.workspace, 1);
     if (intensity > 0) vars["--gp-material"] = String(Number(intensity.toFixed(3)));
-    if (wanted < floor) {
+    const tierVarMap = [
+      ["--gp-material-chrome", tierFloors.chrome],
+      ["--gp-material-sidebar", tierFloors.sidebar],
+      ["--gp-material-glass", tierFloors.glass],
+      ["--gp-material-plate", tierFloors.plate],
+    ] as const;
+    for (const [varName, tierFloor] of tierVarMap) {
+      const clamped = clamp(wanted, tierFloor, 1);
+      if (clamped > 0) vars[varName] = String(Number(clamped.toFixed(3)));
+    }
+    const maxTierFloor = Math.max(
+      tierFloors.chrome,
+      tierFloors.sidebar,
+      tierFloors.glass,
+      tierFloors.plate,
+      tierFloors.workspace,
+    );
+    if (wanted < tierFloors.workspace) {
       notes.push({
         id: "material-floor",
         tone: "info",
-        text: `Held at ${Math.round(floor * 100)}% in ${theme} mode: thinner glass would put text under 4.5:1 over some desktops.`,
+        text: `Held at ${Math.round(tierFloors.workspace * 100)}% in ${theme} mode: thinner glass would put text under 4.5:1 over some desktops.`,
+      });
+    } else if (wanted < maxTierFloor) {
+      notes.push({
+        id: "material-floor",
+        tone: "info",
+        text: `Chrome and shallow glass are held up to ${Math.round(maxTierFloor * 100)}% in ${theme} mode so text stays at 4.5:1 over any desktop.`,
       });
     }
 
@@ -662,6 +707,7 @@ export function planAppearance(prefs: AppearancePrefs, context: AppearanceContex
     accentOverride,
     transparencyReduced: context.nativeMaterial && prefs.reduceTransparency,
     materialFloor,
+    tierFloors,
     notes,
   };
 }

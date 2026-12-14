@@ -4,7 +4,7 @@ import { TEXT_MIN } from "../color/guard";
 import { contrastRatio } from "../color/oklch";
 import { APPEARANCE_DEFAULTS, planAppearance, type AppearancePrefs } from "./apply";
 import { isBackdropId } from "./backdrops";
-import { derivedPalette, measureFloor, shippedPalette, worstContrast } from "./materialModel";
+import { derivedPalette, measureTierFloors, shippedPalette, worstContrast, type TierIntensities } from "./materialModel";
 import { THEME_PRESETS, presetById, presetPatch, sameTheme, themeSelectionPatch } from "./presets";
 import { validateTheme } from "./themeSchema";
 import { parseHex } from "../color/oklch";
@@ -93,7 +93,7 @@ describe.each(THEME_PRESETS.map((preset) => [preset.id, preset] as const))("pres
     }
   });
 
-  it("has a material floor the slider can reach, and is readable over any desktop at it", () => {
+  it("has per-tier floors the window can reach, and is readable on all seven stacks over any desktop", () => {
     const prefs = applied(preset.id);
     const plan = planAppearance(prefs, { theme: preset.theme.appearance, nativeMaterial: true });
     expect(plan.materialFloor).toBeGreaterThanOrEqual(0);
@@ -112,11 +112,18 @@ describe.each(THEME_PRESETS.map((preset) => [preset.id, preset] as const))("pres
       blobs: field.hues.map((hex) => parseHex(hex)!),
       gain: (preset.theme.appearance === "dark" ? 1 : 0.5) * field.gain,
     });
-    const intensity = Math.max(preset.material, plan.materialFloor);
+    const wanted = preset.material;
+    const intensities: TierIntensities = {
+      chrome: Math.max(wanted, plan.tierFloors.chrome),
+      sidebar: Math.max(wanted, plan.tierFloors.sidebar),
+      glass: Math.max(wanted, plan.tierFloors.glass),
+      plate: Math.max(wanted, plan.tierFloors.plate),
+      workspace: Math.max(wanted, plan.tierFloors.workspace),
+    };
     for (const ink of [palette.text, palette.textMuted]) {
-      expect(worstContrast(preset.theme.appearance, intensity, ink, palette).ratio).toBeGreaterThanOrEqual(TEXT_MIN);
+      expect(worstContrast(preset.theme.appearance, intensities, ink, palette).ratio).toBeGreaterThanOrEqual(TEXT_MIN);
     }
-    expect(measureFloor(preset.theme.appearance, palette).floor).toBe(plan.materialFloor);
+    expect(measureTierFloors(preset.theme.appearance, palette).floors).toEqual(plan.tierFloors);
   });
 });
 
@@ -139,9 +146,14 @@ describe("a wallpaper is any picture under the veil", () => {
     ...THEME_PRESETS.map((preset) => ({ id: preset.id, prefs: applied(preset.id), appearance: preset.theme.appearance })),
   ];
 
-  it.each(cases.map((entry) => [entry.id, entry] as const))("%s stays readable over every picture", (_id, entry) => {
+  it.each(cases.map((entry) => [entry.id, entry] as const))("%s stays readable over every picture on all seven tiers", (_id, entry) => {
     const plan = planAppearance(entry.prefs, { theme: entry.appearance, nativeMaterial: true });
-    const t = Math.max(plan.materialFloor, entry.prefs.materialIntensity[entry.appearance]);
+    const wanted = entry.prefs.materialIntensity[entry.appearance];
+    const tChrome = Math.max(plan.tierFloors.chrome, wanted);
+    const tSidebar = Math.max(plan.tierFloors.sidebar, wanted);
+    const tGlass = Math.max(plan.tierFloors.glass, wanted);
+    const tPlate = Math.max(plan.tierFloors.plate, wanted);
+    const tWorkspace = Math.max(plan.tierFloors.workspace, wanted);
     const triplet = (key: string): [number, number, number] => {
       const value = plan.vars[key];
       return value === undefined ? (null as never) : (value.split(" ").map(Number) as [number, number, number]);
@@ -162,18 +174,23 @@ describe("a wallpaper is any picture under the veil", () => {
     }
     const p = palette ?? shippedPalette(entry.appearance);
     const { stack } = p;
-    const thick = (a: number) => a + (1 - a) * t;
+    const thick = (a: number, t: number) => a + (1 - a) * t;
     const mix = (c: readonly number[], a: number, under: readonly number[]) => c.map((v, i) => v * a + under[i] * (1 - a));
     let worst = Number.POSITIVE_INFINITY;
     for (const picture of pictures) {
       const shell = mix(p.shell, stack.veil, picture);
-      for (const blob of [null, ...stack.blobs]) {
-        const field = blob === null ? shell : mix(blob, stack.blobAlpha * stack.gain, shell);
-        const plate = mix(stack.plate.color, thick(stack.plate.alpha), field);
-        const panel = mix(stack.surface.color, thick(stack.surface.alpha), plate);
-        const inset = mix(stack.fillBg.color, thick(stack.fillBg.alpha), plate);
-        const hover = mix(stack.hover.color, thick(stack.hover.alpha), panel);
-        for (const ground of [panel, inset, hover]) {
+      const choices: (number | null)[] = [null, ...stack.blobs.map((_, index) => index)];
+      for (const blob of choices) {
+        const field =
+          blob === null ? shell : mix(stack.blobs[blob], (stack.blobAlphas[blob] ?? stack.blobAlphas[0]) * stack.gain, shell);
+        const chrome = mix(stack.chrome.color, thick(stack.chrome.alpha, tChrome), field);
+        const sidebar = mix(stack.sidebar.color, thick(stack.sidebar.alpha, tSidebar), field);
+        const glass = mix(stack.glass.color, thick(stack.glass.alpha, tGlass), field);
+        const plate = mix(stack.plate.color, thick(stack.plate.alpha, tPlate), field);
+        const panel = mix(stack.surface.color, thick(stack.surface.alpha, tWorkspace), plate);
+        const inset = mix(stack.fillBg.color, thick(stack.fillBg.alpha, tWorkspace), plate);
+        const hover = mix(stack.hover.color, thick(stack.hover.alpha, tWorkspace), panel);
+        for (const ground of [chrome, sidebar, glass, plate, panel, inset, hover]) {
           for (const ink of [p.text, p.textMuted]) {
             worst = Math.min(worst, contrastRatio(ink, ground as [number, number, number]));
           }

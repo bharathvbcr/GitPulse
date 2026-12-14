@@ -1609,13 +1609,21 @@ html.macos {
      fails AA. Chroma at the same luminance reads as more glass, not less. */
 
   /* `--gp-material` is the Settings → Appearance "material intensity" input
-     (0 = the alphas below, 1 = opaque). Only the input is ever written inline;
-     these OUTPUTS stay declared here, so the Reduce Transparency blocks that
-     redeclare them as opaque colours keep winning over a user setting. */
-  --mac-glass-fill: rgb(var(--c-surface) / calc(0.4 + 0.6 * var(--gp-material, 0)));
+     (0 = the alphas below, 1 = opaque). Per-tier input hooks (`--gp-material-chrome`,
+     `--gp-material-sidebar`, `--gp-material-glass`, `--gp-material-plate`) default
+     to `--gp-material` and let apply.ts clamp shallow tiers to their own 4.5:1
+     contrast floors without forcing workspace panes opaque. Only inputs are ever
+     written inline; these OUTPUTS stay declared here, so the Reduce Transparency
+     blocks that redeclare them as opaque colours keep winning over a user setting. */
+  --gp-material-chrome: var(--gp-material, 0);
+  --gp-material-sidebar: var(--gp-material, 0);
+  --gp-material-glass: var(--gp-material, 0);
+  --gp-material-plate: var(--gp-material, 0);
+  --mac-chrome-fill: rgb(var(--c-bg) / var(--gp-material-chrome, var(--gp-material, 0)));
+  --mac-glass-fill: rgb(var(--c-surface) / calc(0.4 + 0.6 * var(--gp-material-glass, var(--gp-material, 0))));
   /* The workspace plate. Denser than the chrome because dense text sits
      directly on it, thinner than opaque so the field carries under it. */
-  --mac-plate-fill: rgb(var(--c-bg) / calc(0.46 + 0.54 * var(--gp-material, 0)));
+  --mac-plate-fill: rgb(var(--c-bg) / calc(0.46 + 0.54 * var(--gp-material-plate, var(--gp-material, 0))));
   --mac-glass-edge: rgb(255 255 255 / 0.14);
   --mac-glass-sheen: rgb(255 255 255 / 0.05);
   --mac-glass-shade: rgb(0 0 0 / 0.22);
@@ -1659,8 +1667,8 @@ html.macos.light {
   --mac-hue-c: 168 136 252;
   --mac-hue-d: 240 122 186;
   --mac-hue-gain: 0.5;
-  --mac-glass-fill: rgb(255 255 255 / calc(0.58 + 0.42 * var(--gp-material, 0)));
-  --mac-plate-fill: rgb(255 255 255 / calc(0.6 + 0.4 * var(--gp-material, 0)));
+  --mac-glass-fill: rgb(255 255 255 / calc(0.58 + 0.42 * var(--gp-material-glass, var(--gp-material, 0))));
+  --mac-plate-fill: rgb(255 255 255 / calc(0.6 + 0.4 * var(--gp-material-plate, var(--gp-material, 0))));
   --mac-glass-edge: rgb(var(--c-border) / 0.24);
   --mac-glass-sheen: rgb(255 255 255 / 0.7);
   --mac-glass-shade: rgb(38 46 76 / 0.07);
@@ -2087,23 +2095,21 @@ html.macos .gp-welcome {
   background-color: transparent;
 }
 
-/* The title row and the view bar paint no fill: they are drawn straight on
-   the window's ground, the shell, and the sidebar and workspace float on that
-   same ground as cards. A fill of their own made the chrome a band across the
-   top of every page. The shell's veil (c-bg at 0.55 dark, 0.62 light) is
-   denser than the workspace plate (0.46 / 0.6), so the 12px labels keep at
-   least the contrast the page's own text has; the shared 40% chrome fill,
-   which let the hue field through, would not. */
+/* The title row and the view bar sit on the shell's ground and composite a
+   scalable `--c-bg` chrome scrim (`--mac-chrome-fill`) driven by
+   `--gp-material-chrome`. At intensity 0 it is clear; clamped to the measured
+   chrome floor it keeps primary and muted labels at >= 4.5:1 over any desktop
+   without adding specular sheen or borders. */
 html.macos .gp-glass.gp-repo-tabs {
-  background-color: transparent;
+  background-color: var(--mac-chrome-fill);
 }
 
-/* The status bar is the same chrome at the foot of the window: it paints no
-   band of its own and sits on the shell's ground like the two top rows. It has
-   its own class so the harnesses and contract tests that mean the top rows
-   (`gp-repo-tabs`) do not match it. */
+/* The status bar is the same chrome at the foot of the window: it shares the
+   scalable `--mac-chrome-fill` scrim with the top rows. It keeps its own class
+   so the harnesses and contract tests that mean the top rows (`gp-repo-tabs`)
+   do not match it. */
 html.macos .gp-glass.gp-status-bar {
-  background-color: transparent;
+  background-color: var(--mac-chrome-fill);
 }
 
 html.macos .gp-welcome-card {
@@ -2156,7 +2162,7 @@ html.macos .gp-sidebar {
    and the material slider keep winning: the slider term is the same one the
    fill uses, and the opaque blocks below sit later in the cascade. */
 html.macos.light .gp-sidebar {
-  background-color: rgb(var(--c-surface-hover) / calc(0.6 + 0.4 * var(--gp-material, 0)));
+  background-color: rgb(var(--c-surface-hover) / calc(0.6 + 0.4 * var(--gp-material-sidebar, var(--gp-material, 0))));
 }
 
 /* The floating (overlay) light panel is the same fill over a white workspace,

@@ -779,7 +779,7 @@ describe("macOS material", () => {
     expect(tokens).toContain("bg-background");
     expect(tokens.some((token) => token.startsWith("bg-surface"))).toBe(false);
     expect(tokens).not.toContain("gp-gpu");
-    expect(css).toMatch(/html\.macos \.gp-glass\.gp-status-bar \{\s*background-color: transparent;\s*\}/);
+    expect(css).toMatch(/html\.macos \.gp-glass\.gp-status-bar \{\s*background-color: var\(--mac-chrome-fill\);\s*\}/);
     expect(css).toMatch(/html\.macos \.gp-glass\.gp-status-bar \{\s*background-image: none;\s*box-shadow: none;\s*\}/);
   });
 
@@ -808,7 +808,7 @@ describe("macOS material", () => {
     // show the shell, whose veil is denser than the workspace plate, so tab
     // labels keep at least the page's own contrast.
     const rule = css.match(/html\.macos \.gp-glass\.gp-repo-tabs \{([^}]+)\}/)?.[1];
-    expect(rule).toMatch(/background-color:\s*transparent/);
+    expect(rule).toMatch(/background-color:\s*var\(--mac-chrome-fill\)/);
     const veil = (block: string) => Number(block.match(/--mac-shell-veil:\s*([\d.]+)/)?.[1]);
     const plate = (block: string) => Number(block.match(/--mac-plate-fill:\s*rgb\([^/]+\/\s*calc\(([\d.]+)/)?.[1]);
     const dark = css.slice(css.indexOf("--mac-shell-veil: 0.55") - 2000, css.indexOf("--mac-shell-veil: 0.55") + 2000);
