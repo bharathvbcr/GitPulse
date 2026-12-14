@@ -190,6 +190,39 @@ pub async fn cmd_github_pr_view(
     off_thread(move || crate::github::view_pull_request(&repo_path, number)).await
 }
 
+/// Explicitly walks open pull requests for the repository's forge (GitHub,
+/// GitLab, or Bitbucket) up to 500 items, persists them in the local SQLite
+/// index, prunes disappeared open PRs, and returns the indexed queue.
+///
+/// Read-only on the remote and strictly manual: invoked only when the user
+/// clicks "Sync full queue", never by background refresh timers.
+#[tauri::command(async)]
+pub async fn cmd_forge_sync_pr_index(
+    repo_path: String,
+) -> Result<crate::github::pr_index::PrIndexSyncResult, IpcError> {
+    off_thread(move || crate::github::pr_index::sync_pr_index_for_repo(&repo_path)).await
+}
+
+/// Queries the local SQLite pull request index by optional state, facet, and
+/// search text with zero network calls.
+#[tauri::command(async)]
+pub async fn cmd_forge_query_pr_index(
+    repo_path: String,
+    state: Option<String>,
+    facet: Option<String>,
+    query: Option<String>,
+) -> Result<crate::github::pr_index::PrIndexQueryResult, IpcError> {
+    off_thread(move || {
+        crate::github::pr_index::query_pr_index_for_repo(
+            &repo_path,
+            state.as_deref(),
+            facet.as_deref(),
+            query.as_deref(),
+        )
+    })
+    .await
+}
+
 #[tauri::command(async)]
 pub async fn cmd_github_pr_diff(
     repo_path: String,

@@ -6,6 +6,8 @@ import {
   filterPullRequests,
   filterReleases,
   issueSearchText,
+  mergePullRequests,
+  parsePrNumberQuery,
   PR_FACETS,
   prFacetCounts,
   prInFacet,
@@ -209,5 +211,52 @@ describe("relativeAge", () => {
 
   it("clamps a future timestamp rather than counting backwards", () => {
     expect(relativeAge("2027-01-01T00:00:00Z", NOW)).toBe("just now");
+  });
+});
+
+describe("parsePrNumberQuery", () => {
+  it("parses #number and bare number queries", () => {
+    expect(parsePrNumberQuery("#74")).toBe(74);
+    expect(parsePrNumberQuery(" 74 ")).toBe(74);
+    expect(parsePrNumberQuery("#1")).toBe(1);
+  });
+
+  it("ignores non-numeric, zero, or multi-word queries", () => {
+    expect(parsePrNumberQuery("")).toBeNull();
+    expect(parsePrNumberQuery("#0")).toBeNull();
+    expect(parsePrNumberQuery("0")).toBeNull();
+    expect(parsePrNumberQuery("fix #74")).toBeNull();
+    expect(parsePrNumberQuery("feat/worktree")).toBeNull();
+  });
+});
+
+describe("mergePullRequests", () => {
+  it("preserves indexed rows beyond a capped fresh slice while updating overlapping PRs", () => {
+    const indexed = [
+      pr(81, { title: "old 81" }),
+      pr(74, { title: "indexed 74" }),
+      pr(52, { title: "indexed 52" }),
+    ];
+    const fresh = [pr(81, { title: "fresh 81" }), pr(82, { title: "brand new 82" })];
+    const merged = mergePullRequests(indexed, fresh);
+    expect(merged.map((p) => p.number)).toEqual([82, 81, 74, 52]);
+    expect(merged.find((p) => p.number === 81)?.title).toBe("fresh 81");
+    expect(merged.find((p) => p.number === 74)?.title).toBe("indexed 74");
+  });
+
+  it("filters 250 indexed pull requests in well under 20ms", () => {
+    const many = Array.from({ length: 250 }, (_, i) =>
+      pr(i + 1, {
+        title: `PR title ${i + 1}`,
+        head_ref: `feat/branch-${i + 1}`,
+        ci_status: i % 5 === 0 ? "failure" : "success",
+        is_draft: i % 10 === 0,
+      }),
+    );
+    const start = performance.now();
+    const matched = filterPullRequests(many, "failing", "#76");
+    const elapsed = performance.now() - start;
+    expect(matched.map((p) => p.number)).toEqual([76]);
+    expect(elapsed).toBeLessThan(20);
   });
 });

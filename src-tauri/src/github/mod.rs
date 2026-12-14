@@ -9,6 +9,7 @@ pub mod avatars;
 pub mod ci_watch_playbook;
 pub mod forge;
 pub mod outcome;
+pub mod pr_index;
 pub mod pr_worktree;
 /// Used by the crash report's commands, which only the app registers.
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
@@ -1726,12 +1727,25 @@ fn capture_gh_api(
 /// Argv of a read-only `gh api graphql` call for this remote. Variables go in
 /// as `-f` (raw strings), never `-F`, which reads `@file` and guesses types.
 pub(crate) fn gh_graphql_args(remote: &GitHubRepoRef, query: &str) -> Vec<String> {
+    gh_graphql_args_with_vars(remote, query, &[])
+}
+
+/// Argv of a read-only `gh api graphql` call with extra raw string `-f` variables.
+pub(crate) fn gh_graphql_args_with_vars(
+    remote: &GitHubRepoRef,
+    query: &str,
+    extra_vars: &[(&str, &str)],
+) -> Vec<String> {
     let mut args: Vec<String> = vec!["api".to_string(), "graphql".to_string()];
     for (key, value) in [
         ("owner", remote.owner.as_str()),
         ("name", remote.name.as_str()),
         ("query", query),
     ] {
+        args.push("-f".to_string());
+        args.push(format!("{key}={value}"));
+    }
+    for &(key, value) in extra_vars {
         args.push("-f".to_string());
         args.push(format!("{key}={value}"));
     }
@@ -1746,6 +1760,363 @@ fn capture_gh_graphql(
     timeout: Duration,
 ) -> Result<CapturedOutput, CommandError> {
     capture_gh_args(&gh_graphql_args(remote, query), timeout)
+}
+
+/// Runs one read-only `gh api graphql` call with extra `-f` variables.
+fn capture_gh_graphql_with_vars(
+    remote: &GitHubRepoRef,
+    query: &str,
+    extra_vars: &[(&str, &str)],
+    timeout: Duration,
+) -> Result<CapturedOutput, CommandError> {
+    capture_gh_args(
+        &gh_graphql_args_with_vars(remote, query, extra_vars),
+        timeout,
+    )
+}
+
+const GITHUB_PR_INDEX_GRAPHQL_QUERY: &str = r#"query($owner: String!, $name: String!, $cursor: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(states: [OPEN], first: 100, after: $cursor, orderBy: {field: UPDATED_AT, direction: DESC}) {
+      totalCount
+      pageInfo {
+        hasNextPage
+        endCursor
+      }
+      nodes {
+        number
+        title
+        state
+        headRefName
+        baseRefName
+        url
+        isDraft
+        createdAt
+        updatedAt
+        reviewDecision
+        isCrossRepository
+        headRepositoryOwner { login }
+        commits(last: 1) {
+          nodes {
+            commit {
+              statusCheckRollup {
+                state
+              }
+            }
+          }
+        }
+        reviews(first: 10) {
+          nodes {
+            submittedAt
+          }
+        }
+      }
+    }
+  }
+}"#;
+
+#[derive(Debug, Deserialize)]
+struct GhGqlPrPageResponse {
+    data: Option<GhGqlPrRepoData>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhGqlPrRepoData {
+    repository: Option<GhGqlPrRepo>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhGqlPrRepo {
+    #[serde(rename = "pullRequests")]
+    pull_requests: Option<GhGqlPrConnection>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhGqlPrConnection {
+    #[serde(rename = "totalCount", default)]
+    total_count: u64,
+    #[serde(rename = "pageInfo")]
+    page_info: Option<GhGqlPageInfo>,
+    #[serde(default)]
+    nodes: Vec<Option<GhGqlPrNode>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhGqlPageInfo {
+    #[serde(rename = "hasNextPage", default)]
+    has_next_page: bool,
+    #[serde(rename = "endCursor")]
+    end_cursor: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhGqlOwner {
+    #[serde(default)]
+    login: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhGqlRollup {
+    #[serde(default)]
+    state: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhGqlCommitInner {
+    #[serde(rename = "statusCheckRollup")]
+    status_check_rollup: Option<GhGqlRollup>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhGqlCommitNode {
+    commit: Option<GhGqlCommitInner>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhGqlCommits {
+    #[serde(default)]
+    nodes: Vec<Option<GhGqlCommitNode>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhGqlReviewNode {
+    #[serde(rename = "submittedAt")]
+    submitted_at: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhGqlReviews {
+    #[serde(default)]
+    nodes: Vec<Option<GhGqlReviewNode>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhGqlPrNode {
+    number: u64,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    state: String,
+    #[serde(rename = "headRefName", default)]
+    head_ref_name: String,
+    #[serde(rename = "baseRefName", default)]
+    base_ref_name: String,
+    #[serde(default)]
+    url: String,
+    #[serde(rename = "isDraft", default)]
+    is_draft: bool,
+    #[serde(rename = "createdAt", default)]
+    created_at: String,
+    #[serde(rename = "updatedAt", default)]
+    updated_at: String,
+    #[serde(rename = "reviewDecision")]
+    review_decision: Option<String>,
+    #[serde(rename = "isCrossRepository", default)]
+    is_cross_repository: bool,
+    #[serde(rename = "headRepositoryOwner")]
+    head_repository_owner: Option<GhGqlOwner>,
+    commits: Option<GhGqlCommits>,
+    reviews: Option<GhGqlReviews>,
+}
+
+/// One parsed page from GitHub's GraphQL open pull requests query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GitHubGraphqlPrPage {
+    pub total_count: u64,
+    pub has_next_page: bool,
+    pub end_cursor: Option<String>,
+    pub pull_requests: Vec<PullRequestInfo>,
+}
+
+fn normalize_gql_rollup_state(state: &str) -> String {
+    match state.trim().to_ascii_uppercase().as_str() {
+        "SUCCESS" => "success".to_string(),
+        "FAILURE" | "ERROR" => "failure".to_string(),
+        "PENDING" | "EXPECTED" => "pending".to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Parses one `gh api graphql` open pull requests page into [`GitHubGraphqlPrPage`].
+pub(crate) fn parse_github_graphql_pr_page(raw: &str) -> Result<GitHubGraphqlPrPage, String> {
+    let parsed: GhGqlPrPageResponse =
+        serde_json::from_str(raw).map_err(|e| format!("Invalid GitHub GraphQL PR JSON: {e}"))?;
+    let conn = parsed
+        .data
+        .and_then(|d| d.repository)
+        .and_then(|r| r.pull_requests)
+        .ok_or_else(|| "GitHub GraphQL response missing repository.pullRequests".to_string())?;
+    let (has_next_page, end_cursor) = conn
+        .page_info
+        .map(|p| (p.has_next_page, p.end_cursor.filter(|c| !c.is_empty())))
+        .unwrap_or((false, None));
+
+    let pull_requests = conn
+        .nodes
+        .into_iter()
+        .flatten()
+        .map(|node| {
+            let ci_status = node
+                .commits
+                .and_then(|c| c.nodes.into_iter().flatten().next())
+                .and_then(|cn| cn.commit)
+                .and_then(|cm| cm.status_check_rollup)
+                .map(|r| normalize_gql_rollup_state(&r.state))
+                .unwrap_or_default();
+            let first_review_at = node
+                .reviews
+                .map(|r| {
+                    r.nodes
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|rn| rn.submitted_at)
+                        .filter(|s| !s.trim().is_empty())
+                        .min()
+                        .unwrap_or_default()
+                })
+                .unwrap_or_default();
+            PullRequestInfo {
+                number: node.number,
+                title: node.title,
+                state: if node.state.is_empty() {
+                    "OPEN".to_string()
+                } else {
+                    node.state
+                },
+                head_ref: node.head_ref_name,
+                base_ref: node.base_ref_name,
+                url: node.url,
+                is_draft: node.is_draft,
+                ci_status,
+                created_at: node.created_at,
+                updated_at: node.updated_at,
+                review_decision: node.review_decision.unwrap_or_default(),
+                first_review_at,
+                is_cross_repository: node.is_cross_repository,
+                head_owner: node
+                    .head_repository_owner
+                    .map(|o| o.login)
+                    .unwrap_or_default(),
+            }
+        })
+        .collect();
+
+    Ok(GitHubGraphqlPrPage {
+        total_count: conn.total_count,
+        has_next_page,
+        end_cursor,
+        pull_requests,
+    })
+}
+
+/// Walks open GitHub pull requests via `gh api graphql` cursor pagination up to `max_prs`.
+///
+/// Uses an incremental short-circuit on page 1 when the cached index already holds every
+/// open PR (`cached_indexed_count == total_count`) and the newest `updated_at` timestamp
+/// matches `cached_max_updated_at`, avoiding extra GraphQL pages when nothing changed.
+pub(crate) fn fetch_open_prs_graphql_paginated(
+    remote: &GitHubRepoRef,
+    max_prs: usize,
+    cached_indexed_count: usize,
+    cached_max_updated_at: Option<&str>,
+) -> Result<forge::ForgePrSyncBatch, CommandError> {
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    let cap = max_prs.max(1);
+    let mut collected: Vec<PullRequestInfo> = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut total_count: Option<u64> = None;
+    let mut truncated = false;
+    let mut page_num: usize = 0;
+
+    loop {
+        page_num += 1;
+        if page_num > 10 {
+            truncated = true;
+            break;
+        }
+        let extra: Vec<(&str, &str)> = cursor
+            .as_deref()
+            .map(|c| vec![("cursor", c)])
+            .unwrap_or_default();
+        let output = capture_gh_graphql_with_vars(
+            remote,
+            GITHUB_PR_INDEX_GRAPHQL_QUERY,
+            &extra,
+            Duration::from_secs(45),
+        )?;
+        if !output.success {
+            let stderr_text = String::from_utf8_lossy(&output.stderr);
+            let detail = stderr_text.trim();
+            let msg = if detail.is_empty() {
+                "gh api graphql failed while syncing pull requests".to_string()
+            } else {
+                bounded_error(detail.to_string())
+            };
+            return Err(CommandError::from(msg));
+        }
+        let stdout_text = String::from_utf8_lossy(&output.stdout);
+        let page = parse_github_graphql_pr_page(&stdout_text).map_err(CommandError::from)?;
+        total_count = Some(page.total_count);
+
+        // Incremental short-circuit on page 1: if the index already holds the full open
+        // queue and the most-recently-updated PR matches our cached watermark, skip pages 2..N.
+        if page_num == 1
+            && cached_indexed_count > 0
+            && cached_indexed_count as u64 == page.total_count
+            && page.total_count <= cap as u64
+        {
+            let newest = page.pull_requests.first().map(|pr| pr.updated_at.as_str());
+            if newest.is_some() && newest == cached_max_updated_at {
+                return Ok(forge::ForgePrSyncBatch {
+                    pull_requests: Vec::new(),
+                    total_open_count: Some(page.total_count),
+                    etag: newest.map(str::to_string),
+                    truncated: false,
+                    not_modified: true,
+                });
+            }
+        }
+
+        let page_len = page.pull_requests.len();
+        for pr in page.pull_requests {
+            if collected.len() >= cap {
+                truncated = true;
+                break;
+            }
+            collected.push(pr);
+        }
+
+        if collected.len() >= cap {
+            if page.has_next_page || page.total_count > collected.len() as u64 {
+                truncated = true;
+            }
+            break;
+        }
+        if !page.has_next_page || page_len == 0 {
+            break;
+        }
+        let Some(next_cursor) = page.end_cursor else {
+            break;
+        };
+        cursor = Some(next_cursor);
+    }
+
+    let watermark = collected
+        .iter()
+        .map(|pr| pr.updated_at.as_str())
+        .filter(|s| !s.is_empty())
+        .max()
+        .map(str::to_string);
+
+    Ok(forge::ForgePrSyncBatch {
+        pull_requests: collected,
+        total_open_count: total_count,
+        etag: watermark,
+        truncated,
+        not_modified: false,
+    })
 }
 
 fn capture_gh_args(args: &[String], timeout: Duration) -> Result<CapturedOutput, CommandError> {

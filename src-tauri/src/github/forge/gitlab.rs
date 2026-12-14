@@ -4,9 +4,11 @@
 //! with `GITLAB_TOKEN` / `GL_TOKEN` environment fallback. Zero proxy/relay coupling.
 
 use super::{
-    forge_http_request, lookup_forge_token, validate_https_api_base, ForgeIssue, ForgeKind,
-    ForgeNoteReceipt, ForgePipelineRun, ForgeProvider, ForgePullRequest, ForgeRepoRef,
+    forge_http_request, lookup_forge_token, validate_https_api_base, ForgeHttpResponse, ForgeIssue,
+    ForgeKind, ForgeNoteReceipt, ForgePipelineRun, ForgePrSyncBatch, ForgeProvider,
+    ForgePullRequest, ForgeRepoRef,
 };
+use crate::github::PullRequestInfo;
 use crate::ipc_error::CommandError;
 use http::Method;
 use serde::Deserialize;
@@ -14,6 +16,8 @@ use url::Url;
 
 pub const GITLAB_KEYCHAIN_SERVICE: &str = "com.gitpulse.desktop.forge.gitlab";
 const GITLAB_TOKEN_ENVS: &[&str] = &["GITLAB_TOKEN", "GL_TOKEN"];
+const GITLAB_PR_DISPLAY_LIMIT: usize = 30;
+const GITLAB_SYNC_PAGE_SIZE: usize = 100;
 
 /// GitLab REST v4 [`ForgeProvider`] implementation supporting gitlab.com and self-hosted GitLab.
 #[derive(Debug, Default, Clone)]
@@ -52,14 +56,25 @@ impl GitLabProvider {
         lookup_forge_token(GITLAB_KEYCHAIN_SERVICE, host, GITLAB_TOKEN_ENVS)
     }
 
-    fn get_json(&self, repo: &ForgeRepoRef, suffix: &str) -> Result<Vec<u8>, CommandError> {
+    fn get_response(
+        &self,
+        repo: &ForgeRepoRef,
+        suffix: &str,
+        if_none_match: Option<&str>,
+    ) -> Result<ForgeHttpResponse, CommandError> {
         let url = Self::project_endpoint(repo, suffix)?;
         let token = Self::auth_token(&repo.host);
         let mut headers = Vec::new();
         if let Some(ref tok) = token {
             headers.push(("PRIVATE-TOKEN", tok.as_str(), true));
         }
+        if let Some(etag) = if_none_match {
+            headers.push(("If-None-Match", etag, false));
+        }
         let resp = forge_http_request(Method::GET, url, &headers, None)?;
+        if resp.status == 304 && if_none_match.is_some() {
+            return Ok(resp);
+        }
         if resp.status == 401 || resp.status == 403 {
             return Err(CommandError::from(format!(
                 "GitLab authentication required for {} (HTTP {}). Store a token in Keychain or set GITLAB_TOKEN.",
@@ -72,7 +87,92 @@ impl GitLabProvider {
                 resp.status, repo.full_path
             )));
         }
-        Ok(resp.body)
+        Ok(resp)
+    }
+
+    fn get_json(&self, repo: &ForgeRepoRef, suffix: &str) -> Result<Vec<u8>, CommandError> {
+        Ok(self.get_response(repo, suffix, None)?.body)
+    }
+
+    /// Walks opened GitLab merge requests across pages up to `max_prs` (capped at 500 by caller).
+    /// Supports incremental ETag revalidation (`If-None-Match` -> HTTP 304) on page 1.
+    pub fn sync_open_pull_requests(
+        &self,
+        repo: &ForgeRepoRef,
+        max_prs: usize,
+        cached_etag: Option<&str>,
+    ) -> Result<ForgePrSyncBatch, CommandError> {
+        let cap = max_prs.max(1);
+        let mut collected: Vec<PullRequestInfo> = Vec::new();
+        let mut page: u32 = 1;
+        let mut first_etag: Option<String> = None;
+        let mut total_open_count: Option<u64> = None;
+        let mut truncated = false;
+
+        loop {
+            let suffix = format!(
+                "merge_requests?state=opened&order_by=updated_at&sort=desc&per_page={GITLAB_SYNC_PAGE_SIZE}&page={page}"
+            );
+            let resp =
+                self.get_response(repo, &suffix, if page == 1 { cached_etag } else { None })?;
+            if page == 1 && resp.status == 304 {
+                return Ok(ForgePrSyncBatch {
+                    pull_requests: Vec::new(),
+                    total_open_count: resp.x_total,
+                    etag: resp.etag.or_else(|| cached_etag.map(str::to_string)),
+                    truncated: false,
+                    not_modified: true,
+                });
+            }
+            if page == 1 {
+                first_etag = resp.etag.clone();
+            }
+            if total_open_count.is_none() {
+                total_open_count = resp.x_total;
+            }
+            let page_items = parse_gitlab_mrs(&resp.body)?;
+            let page_len = page_items.len();
+            for mr in page_items {
+                if collected.len() >= cap {
+                    truncated = true;
+                    break;
+                }
+                collected.push(PullRequestInfo::from(mr));
+            }
+            if collected.len() >= cap {
+                if resp.x_next_page.is_some()
+                    || total_open_count.is_some_and(|total| total > collected.len() as u64)
+                {
+                    truncated = true;
+                }
+                break;
+            }
+            if page_len == 0 {
+                break;
+            }
+            let Some(next_page_str) = resp.x_next_page else {
+                break;
+            };
+            let Ok(next_page) = next_page_str.parse::<u32>() else {
+                break;
+            };
+            if next_page <= page {
+                break;
+            }
+            page = next_page;
+        }
+
+        if total_open_count.is_none() && !truncated {
+            total_open_count = Some(collected.len() as u64);
+        }
+
+        Ok(ForgePrSyncBatch {
+            pull_requests: collected,
+            total_open_count,
+            etag: first_etag,
+            truncated,
+            not_modified: false,
+        })
     }
 }
 
@@ -85,8 +185,28 @@ impl ForgeProvider for GitLabProvider {
         &self,
         repo: &ForgeRepoRef,
     ) -> Result<Vec<ForgePullRequest>, CommandError> {
-        let body = self.get_json(repo, "merge_requests?state=opened&per_page=30")?;
-        parse_gitlab_mrs(&body)
+        let (prs, _) = self.list_pull_requests_with_truncation(repo)?;
+        Ok(prs)
+    }
+
+    fn list_pull_requests_with_truncation(
+        &self,
+        repo: &ForgeRepoRef,
+    ) -> Result<(Vec<ForgePullRequest>, bool), CommandError> {
+        let fetch_limit = GITLAB_PR_DISPLAY_LIMIT + 1;
+        let resp = self.get_response(
+            repo,
+            &format!("merge_requests?state=opened&per_page={fetch_limit}"),
+            None,
+        )?;
+        let mut prs = parse_gitlab_mrs(&resp.body)?;
+        let truncated = prs.len() > GITLAB_PR_DISPLAY_LIMIT
+            || resp.x_next_page.is_some()
+            || resp
+                .x_total
+                .is_some_and(|total| total > GITLAB_PR_DISPLAY_LIMIT as u64);
+        prs.truncate(GITLAB_PR_DISPLAY_LIMIT);
+        Ok((prs, truncated))
     }
 
     fn list_pipelines(&self, repo: &ForgeRepoRef) -> Result<Vec<ForgePipelineRun>, CommandError> {

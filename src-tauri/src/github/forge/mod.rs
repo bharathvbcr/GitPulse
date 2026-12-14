@@ -191,6 +191,16 @@ pub struct ForgeNoteReceipt {
     pub body: String,
 }
 
+/// Result of a paginated open-PR sync walk for a forge repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForgePrSyncBatch {
+    pub pull_requests: Vec<PullRequestInfo>,
+    pub total_open_count: Option<u64>,
+    pub etag: Option<String>,
+    pub truncated: bool,
+    pub not_modified: bool,
+}
+
 /// Common provider interface implemented by GitLab and Bitbucket (and extensible to GitHub).
 pub trait ForgeProvider: Send + Sync {
     fn kind(&self) -> ForgeKind;
@@ -198,6 +208,14 @@ pub trait ForgeProvider: Send + Sync {
         &self,
         repo: &ForgeRepoRef,
     ) -> Result<Vec<ForgePullRequest>, CommandError>;
+    /// Lists the initial open pull request page together with whether more open
+    /// pull requests exist beyond the returned slice.
+    fn list_pull_requests_with_truncation(
+        &self,
+        repo: &ForgeRepoRef,
+    ) -> Result<(Vec<ForgePullRequest>, bool), CommandError> {
+        self.list_pull_requests(repo).map(|prs| (prs, false))
+    }
     fn list_pipelines(&self, repo: &ForgeRepoRef) -> Result<Vec<ForgePipelineRun>, CommandError>;
     fn list_issues(&self, repo: &ForgeRepoRef) -> Result<Vec<ForgeIssue>, CommandError>;
     fn post_note(
@@ -412,14 +430,19 @@ pub fn load_non_github_forge_context(repo: &ForgeRepoRef) -> GitHubContext {
     };
 
     let mut warnings = Vec::new();
-    let (pull_requests, prs_error) = match provider.list_pull_requests(repo) {
-        Ok(prs) => (prs.into_iter().map(PullRequestInfo::from).collect(), None),
-        Err(err) => {
-            let msg = err.into_message();
-            warnings.push(format!("{} pull requests: {msg}", repo.kind.label()));
-            (Vec::new(), Some(msg))
-        }
-    };
+    let (pull_requests, prs_truncated, prs_error) =
+        match provider.list_pull_requests_with_truncation(repo) {
+            Ok((prs, truncated)) => (
+                prs.into_iter().map(PullRequestInfo::from).collect(),
+                truncated,
+                None,
+            ),
+            Err(err) => {
+                let msg = err.into_message();
+                warnings.push(format!("{} pull requests: {msg}", repo.kind.label()));
+                (Vec::new(), false, Some(msg))
+            }
+        };
     let (issues, issues_error) = match provider.list_issues(repo) {
         Ok(list) => (list.into_iter().map(IssueInfo::from).collect(), None),
         Err(err) => {
@@ -452,7 +475,7 @@ pub fn load_non_github_forge_context(repo: &ForgeRepoRef) -> GitHubContext {
         repo: repo.name.clone(),
         html_url: repo.html_url(),
         pull_requests,
-        prs_truncated: false,
+        prs_truncated,
         prs_error,
         issues,
         issues_truncated: false,
@@ -602,6 +625,9 @@ pub(crate) fn lookup_forge_token(
 pub(crate) struct ForgeHttpResponse {
     pub status: u16,
     pub body: Vec<u8>,
+    pub etag: Option<String>,
+    pub x_next_page: Option<String>,
+    pub x_total: Option<u64>,
 }
 
 pub(crate) fn forge_http_request(
@@ -637,6 +663,23 @@ pub(crate) fn forge_http_request(
             .await
             .map_err(|_| CommandError::from("Forge network request failed or timed out"))?;
         let status = resp.status().as_u16();
+        let etag = resp
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let x_next_page = resp
+            .headers()
+            .get("x-next-page")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let x_total = resp
+            .headers()
+            .get("x-total")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok());
         let mut buf = Vec::new();
         while let Some(chunk) = resp
             .chunk()
@@ -650,7 +693,13 @@ pub(crate) fn forge_http_request(
             }
             buf.extend_from_slice(&chunk);
         }
-        Ok(ForgeHttpResponse { status, body: buf })
+        Ok(ForgeHttpResponse {
+            status,
+            body: buf,
+            etag,
+            x_next_page,
+            x_total,
+        })
     };
 
     if let Ok(handle) = tokio::runtime::Handle::try_current() {

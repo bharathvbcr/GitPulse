@@ -6,7 +6,11 @@
     openHours,
     summarizeVelocity,
   } from "../github/prVelocity";
-  import type { WorkflowsReport, GitHubContext } from "../github/types";
+  import type {
+    WorkflowsReport,
+    GitHubContext,
+    PrIndexQueryResult,
+  } from "../github/types";
   import { notePullRequests } from "../github/pullRequestReads";
 
 
@@ -16,6 +20,7 @@
   // refresh them in place.
   const ctxCache = createRepoPanelCache<GitHubContext>();
   const workflowsCache = createRepoPanelCache<WorkflowsReport>();
+  const prIndexCache = createRepoPanelCache<PrIndexQueryResult>();
 </script>
 
 <script lang="ts">
@@ -46,6 +51,8 @@
     Search,
     X,
     ChevronDown,
+    Database,
+    RefreshCw,
   } from "@lucide/svelte";
   import { openExternal as openExternalUrl } from "../desktop/openExternal";
   import PullRequestDetail from "./github/PullRequestDetail.svelte";
@@ -90,6 +97,8 @@
     filterIssues,
     filterPullRequests,
     filterReleases,
+    mergePullRequests,
+    parsePrNumberQuery,
     PR_FACET_LABELS,
     PR_FACETS,
     prFacetCounts,
@@ -113,7 +122,13 @@
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import type { GitHubRunsReport } from "../github/types";
   import LazyMount from "./LazyMount.svelte";
-  import { discoverForgeRemote, forgeKindLabel, type ForgeRepoRef } from "../forge/client";
+  import {
+    discoverForgeRemote,
+    forgeKindLabel,
+    queryForgePrIndex,
+    syncForgePrIndex,
+    type ForgeRepoRef,
+  } from "../forge/client";
 
   const loadForgeImportModal = () => import("./forge/ForgeImportModal.svelte");
   let forgeModalOpen = $state(false);
@@ -161,7 +176,17 @@
   // Read once per render pass: a fresh Date.now() per row would make two PRs
   // opened in the same second disagree about their age.
   let velocityNow = $state(Date.now());
-  const velocity = $derived(summarizeVelocity(ctx?.pull_requests ?? [], velocityNow));
+  /** Local SQLite PR index snapshot hydrated on mount and updated on manual sync. */
+  let prIndex = $state<PrIndexQueryResult | null>(null);
+  let syncingPrIndex = $state(false);
+  let prSyncError = $state<string | null>(null);
+  let prIndexInflight: AsyncGuard | null = null;
+  /** PR number opened via direct lookup (`cmd_github_pr_view`) when unindexed or closed. */
+  let directLookupPr = $state<number | null>(null);
+  const allPrs = $derived(
+    mergePullRequests(prIndex?.pull_requests ?? [], ctx?.pull_requests ?? []),
+  );
+  const velocity = $derived(summarizeVelocity(allPrs, velocityNow));
   const prCreateUrl = $derived(
     pullRequestCreateUrl(
       ctx?.html_url ?? "",
@@ -240,9 +265,44 @@
   /** Collapses the CI:local report without discarding it. */
   let ciReportOpen = $state(true);
 
-  const prCounts = $derived(prFacetCounts(ctx?.pull_requests ?? []));
-  const visiblePrs = $derived(filterPullRequests(ctx?.pull_requests ?? [], prFacet, prQuery));
+  const prCounts = $derived(prFacetCounts(allPrs));
+  const visiblePrs = $derived(filterPullRequests(allPrs, prFacet, prQuery));
   const visibleIssues = $derived(filterIssues(ctx?.issues ?? [], issueQuery));
+  const prNumberQuery = $derived(parsePrNumberQuery(prQuery));
+  const prLookupCandidate = $derived(
+    prNumberQuery !== null && !visiblePrs.some((p) => p.number === prNumberQuery)
+      ? prNumberQuery
+      : null,
+  );
+  const totalOpenPrCount = $derived(prIndex?.meta.total_open_count ?? null);
+  const effectivePrsTruncated = $derived(
+    prIndex?.meta.last_sync_at
+      ? prIndex.meta.truncated ||
+          (totalOpenPrCount !== null && allPrs.length < totalOpenPrCount)
+      : (ctx?.prs_truncated ?? false),
+  );
+  const fullQueueIndexed = $derived(
+    allPrs.length > 0 &&
+      !effectivePrsTruncated &&
+      (Boolean(prIndex?.meta.last_sync_at) ||
+        (totalOpenPrCount !== null && allPrs.length >= totalOpenPrCount)),
+  );
+  const prCoverageLabel = $derived.by(() => {
+    const loaded = allPrs.length;
+    if (totalOpenPrCount !== null) {
+      if (loaded >= totalOpenPrCount && prIndex?.meta.last_sync_at) {
+        return `${loaded} of ${totalOpenPrCount} open PRs indexed locally`;
+      }
+      return `${loaded} of ${totalOpenPrCount} open PRs cached`;
+    }
+    if (effectivePrsTruncated) {
+      return `${loaded} open PRs cached (more open PRs exist)`;
+    }
+    if (prIndex?.meta.last_sync_at) {
+      return `${loaded} of ${loaded} open PRs indexed locally`;
+    }
+    return `${loaded} of ${loaded} open PRs cached`;
+  });
   /**
    * The canonical run list for everything on screen.
    *
@@ -295,7 +355,7 @@
   const compactRunRows = $derived(useCompactRows(previewedRuns.length));
   /** True when a filter is on and has hidden every row that was fetched. */
   const prsNarrowedToNothing = $derived(
-    (ctx?.pull_requests.length ?? 0) > 0 && visiblePrs.length === 0,
+    allPrs.length > 0 && visiblePrs.length === 0,
   );
   const issuesNarrowedToNothing = $derived(
     (ctx?.issues.length ?? 0) > 0 && visibleIssues.length === 0,
@@ -323,6 +383,9 @@
   });
   const fetchedAgo = $derived(
     fetchedAt === null ? "" : relativeAge(new Date(fetchedAt).toISOString(), clockTick),
+  );
+  const lastSyncedAgo = $derived(
+    prIndex?.meta.last_sync_at ? relativeAge(prIndex.meta.last_sync_at, clockTick) : "",
   );
 
   /**
@@ -427,6 +490,62 @@
   function clearPrFilter() {
     prFacet = "all";
     prQuery = "";
+    directLookupPr = null;
+  }
+
+  /** Hydrates locally indexed PRs from SQLite with zero network calls. */
+  async function loadPrIndexFor(repo: string) {
+    prIndexInflight?.cancel();
+    const guard = createAsyncGuard();
+    prIndexInflight = guard;
+    try {
+      const next = await queryForgePrIndex(repo, { state: "OPEN" });
+      if (!guard.isLive() || $repoStore.currentPath !== repo) return;
+      prIndex = next;
+      prIndexCache.set(repo, next);
+      if (next.pull_requests.length > 0) {
+        velocityNow = Date.now();
+      }
+    } catch {
+      // Local index is opportunistic; a failure degrades cleanly to the fetched slice.
+    }
+  }
+
+  /**
+   * Explicit manual full-queue sync (capped at 500 open PRs per repo).
+   * Never invoked by background refresh timers.
+   */
+  async function syncFullPrQueue() {
+    const repo = $repoStore.currentPath;
+    if (!repo || syncingPrIndex) return;
+    syncingPrIndex = true;
+    prSyncError = null;
+    try {
+      const result = await syncForgePrIndex(repo);
+      if ($repoStore.currentPath !== repo) return;
+      const snapshot: PrIndexQueryResult = {
+        pull_requests: result.pull_requests,
+        meta: result.meta,
+      };
+      prIndex = snapshot;
+      prIndexCache.set(repo, snapshot);
+      velocityNow = Date.now();
+    } catch (err) {
+      if ($repoStore.currentPath === repo) {
+        prSyncError = failure("sync", "the pull request queue", err);
+      }
+    } finally {
+      if ($repoStore.currentPath === repo) {
+        syncingPrIndex = false;
+      }
+    }
+  }
+
+  function handlePrSearchKeydown(event: KeyboardEvent) {
+    if (event.key === "Enter" && prLookupCandidate !== null) {
+      event.preventDefault();
+      directLookupPr = prLookupCandidate;
+    }
   }
 
   function emptyContext(error: string): GitHubContext {
@@ -599,7 +718,7 @@
   // Judged against the fetched list, not the filtered one: narrowing the list
   // hides a row without forgetting which detail the reader had open.
   $effect(() => {
-    const open = ctx?.pull_requests;
+    const open = allPrs;
     if (!open) return;
     untrack(() => {
       if (expandedPr !== null && !open.some((p) => p.number === expandedPr)) expandedPr = null;
@@ -610,6 +729,7 @@
     return () => {
       inflight?.cancel();
       workflowsInflight?.cancel();
+      prIndexInflight?.cancel();
       ciInflight?.cancel();
     };
   });
@@ -638,7 +758,7 @@
   const freshness = freshnessStore.consumer("pull-requests");
   $effect(() => {
     const repo = $currentRepoPath;
-    const prs = ctx?.pull_requests ?? [];
+    const prs = allPrs;
     const base = defaultBranchName;
     if (!repo || prs.length === 0) return;
     void freshness.load(repo, prRevisions(prs), base);
@@ -658,6 +778,10 @@
       // the fetches below then refresh it in place.
       ctx = ctxCache.get(repo ?? "") ?? null;
       workflows = workflowsCache.get(repo ?? "") ?? null;
+      prIndex = prIndexCache.get(repo ?? "") ?? null;
+      prSyncError = null;
+      syncingPrIndex = false;
+      directLookupPr = null;
       // A hydrated context is from whenever it was fetched, not from now; the
       // refetch below stamps it. Narrowing does not survive a repository or
       // branch switch either — rows missing for a reason that scrolled away
@@ -682,18 +806,22 @@
       if (!repo) {
         inflight?.cancel();
         workflowsInflight?.cancel();
+        prIndexInflight?.cancel();
         ciInflight?.cancel();
         loading = false;
         workflowsLoading = false;
         return undefined;
       }
+      void loadPrIndexFor(repo);
       void loadFor(repo, false);
       void loadWorkflowsFor(repo);
       const startedCtx = inflight;
       const startedWf = workflowsInflight;
+      const startedIdx = prIndexInflight;
       return () => {
         if (inflight === startedCtx) startedCtx?.cancel();
         if (workflowsInflight === startedWf) startedWf?.cancel();
+        if (prIndexInflight === startedIdx) startedIdx?.cancel();
       };
     });
   });
@@ -1175,7 +1303,7 @@
             <div class="flex items-center gap-2">
               {#if prFilterOn}
                 <span class="text-meta text-textMuted font-mono">
-                  {visiblePrs.length} of {ctx.pull_requests.length}
+                  {visiblePrs.length} of {allPrs.length}
                 </span>
               {/if}
               <button
@@ -1197,15 +1325,53 @@
               onCancel={() => (creatingPr = false)}
             />
           {/if}
-          {#if ctx.prs_error && ctx.pull_requests.length === 0}
+          {#if ctx.prs_error && allPrs.length === 0}
             <div class="gp-notice" data-tone="unknown" role="status">
               Pull request listing unavailable: {ctx.prs_error}
             </div>
-          {:else if ctx.pull_requests.length === 0 && !ctx.prs_truncated}
+          {:else if allPrs.length === 0 && !effectivePrsTruncated}
             <EmptyState icon={GitPullRequest} title="No open pull requests" compact />
-          {:else if ctx.pull_requests.length === 0}
+          {:else if allPrs.length === 0}
             <EmptyState icon={GitPullRequest} title="No open pull requests shown" compact />
           {:else}
+            <!-- Local-index coverage bar: displays cached/indexed queue coverage,
+                 last manual sync timestamp, and the explicit Sync full queue trigger. -->
+            <div
+              class="mb-2 flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg bg-surface border border-edge"
+              data-pr-index-bar
+            >
+              <div class="flex items-center gap-2 min-w-0 text-meta text-textPrimary">
+                <Database size={13} class={effectivePrsTruncated ? "text-warn shrink-0" : "text-ok shrink-0"} />
+                <span
+                  aria-hidden="true"
+                  class="w-2 h-2 rounded-full shrink-0 {effectivePrsTruncated ? 'bg-warn' : 'bg-ok'}"
+                ></span>
+                <span class="truncate">
+                  {prCoverageLabel}{#if lastSyncedAgo} · Last synced {lastSyncedAgo}{/if}
+                </span>
+              </div>
+              <button
+                type="button"
+                class="gp-btn flex items-center gap-1.5 shrink-0"
+                data-size="sm"
+                disabled={syncingPrIndex}
+                onclick={() => void syncFullPrQueue()}
+              >
+                {#if syncingPrIndex}
+                  <LoaderCircle size={12} class="animate-spin" />
+                  <span>Syncing…</span>
+                {:else}
+                  <RefreshCw size={12} />
+                  <span>Sync full queue</span>
+                {/if}
+              </button>
+            </div>
+            {#if prSyncError}
+              <div class="gp-notice mb-2" data-tone="danger" role="status">
+                {prSyncError}
+              </div>
+            {/if}
+
             <!-- Median rather than mean: one PR left open for a year should not
                  become the headline number for the queue. Drafts are excluded
                  because they are not waiting on anyone. -->
@@ -1219,6 +1385,9 @@
               <span title="Longest-open non-draft pull request">
                 oldest {formatAge(velocity.oldestOpenHours)}
               </span>
+              {#if fullQueueIndexed}
+                <span class="text-textPrimary">Full queue ({allPrs.length} open PRs)</span>
+              {/if}
             </div>
 
             <!-- The queue's own counts, as the way into it. "4 awaiting
@@ -1252,9 +1421,10 @@
                 <input
                   class="gp-field w-full pl-7!"
                   type="search"
-                  placeholder="Filter by number, title or branch"
+                  placeholder={prIndex?.meta.last_sync_at ? `Filter all ${allPrs.length} indexed PRs by number, title or branch` : "Filter by number, title or branch"}
                   aria-label="Filter pull requests"
                   bind:value={prQuery}
+                  onkeydown={handlePrSearchKeydown}
                 />
               </label>
               {#if prFilterOn}
@@ -1264,17 +1434,62 @@
               {/if}
             </div>
 
+            {#if directLookupPr !== null && $repoStore.currentPath}
+              <div class="gp-card p-3.5 mb-2 border-accent/35" data-direct-pr-lookup>
+                <div class="flex items-center justify-between gap-2 mb-2">
+                  <div class="flex items-center gap-2 text-textPrimary font-medium">
+                    <GitPullRequest size={14} class="text-accent shrink-0" />
+                    <span>PR #{directLookupPr}</span>
+                    <span class="gp-chip" data-tone="neutral">direct lookup</span>
+                  </div>
+                  <button
+                    type="button"
+                    class="gp-icon-btn"
+                    aria-label="Close direct pull request lookup"
+                    onclick={() => (directLookupPr = null)}
+                  >
+                    <X size={14} />
+                  </button>
+                </div>
+                <PullRequestDetail
+                  repoPath={$repoStore.currentPath}
+                  number={directLookupPr}
+                  slug="{ctx.owner}/{ctx.repo}"
+                  locked={prActionsLocked}
+                  onChanged={(message) => void reloadThenNotice(message)}
+                  onCheckedOut={(message) => void checkedOutInPlace(message)}
+                  onWorktreeOpened={(message) => openedInWorktree(message)}
+                  onBusyChange={(busy) => (detailBusy = busy)}
+                />
+              </div>
+            {/if}
+
             {#if prsNarrowedToNothing}
               <!-- A filter matching nothing is not a repository with no open
                    pull requests, and must not borrow its wording. -->
               <EmptyState
                 icon={Search}
                 title="No pull request matches this filter"
-                hint="{ctx.pull_requests.length} open pull requests are loaded."
+                hint="{allPrs.length} open pull requests are loaded."
                 compact
-                action={{ label: "Clear filter", onClick: clearPrFilter }}
+                action={prLookupCandidate !== null
+                  ? { label: `Look up PR #${prLookupCandidate}`, onClick: () => (directLookupPr = prLookupCandidate) }
+                  : { label: "Clear filter", onClick: clearPrFilter }}
               />
             {:else}
+              {#if prLookupCandidate !== null && directLookupPr !== prLookupCandidate}
+                <div class="mb-2 flex items-center justify-between gap-2 px-3 py-1.5 rounded-lg bg-surface border border-edge text-meta text-textMuted">
+                  <span>PR #{prLookupCandidate} is not in the current list.</span>
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-size="sm"
+                    onclick={() => (directLookupPr = prLookupCandidate)}
+                  >
+                    Look up PR #{prLookupCandidate}
+                  </button>
+                </div>
+              {/if}
               <div class="space-y-2">
                 {#each visiblePrs as pr (pr.number)}
                   <div class="gp-card p-3.5 transition-colors hover:border-accent/35">
@@ -1361,8 +1576,8 @@
                 {/each}
               </div>
             {/if}
-            {#if ctx.prs_truncated}
-              <div class="mt-2 text-warn text-meta">Showing {ctx.pull_requests.length} pull requests; more open PRs exist. This is not complete coverage.</div>
+            {#if effectivePrsTruncated}
+              <div class="mt-2 text-warn text-meta">Showing {allPrs.length} pull requests; more open PRs exist. This is not complete coverage.</div>
             {/if}
           {/if}
         </section>

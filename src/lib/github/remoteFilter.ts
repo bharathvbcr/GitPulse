@@ -87,6 +87,41 @@ export function filterPullRequests(
   );
 }
 
+/**
+ * Parses a direct pull-request number query such as `#74` or `74`.
+ * Returns null for anything else so general text queries do not trigger direct lookups.
+ */
+export function parsePrNumberQuery(query: string): number | null {
+  const trimmed = query.trim();
+  const match = /^#?([1-9]\d{0,7})$/.exec(trimmed);
+  if (!match) return null;
+  const parsed = Number.parseInt(match[1], 10);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+}
+
+/**
+ * Merges locally indexed pull requests with a fresh (possibly capped) context slice.
+ *
+ * Fresh rows overwrite stale copies of the same PR number, while indexed rows beyond
+ * the capped slice remain visible so routine refreshes never regress a full-queue sync
+ * back to the 50-PR display cap.
+ */
+export function mergePullRequests(
+  indexed: readonly PullRequestInfo[],
+  fresh: readonly PullRequestInfo[],
+): PullRequestInfo[] {
+  if (indexed.length === 0) return [...fresh];
+  if (fresh.length === 0) return [...indexed];
+  const byNumber = new Map<number, PullRequestInfo>();
+  for (const pr of indexed) {
+    byNumber.set(pr.number, pr);
+  }
+  for (const pr of fresh) {
+    byNumber.set(pr.number, pr);
+  }
+  return [...byNumber.values()].sort((a, b) => b.number - a.number);
+}
+
 /** Text an issue query is matched against: number, title, author and labels. */
 export function issueSearchText(issue: IssueInfo): string {
   return `#${issue.number} ${issue.title} ${issue.author} ${issue.labels.join(" ")}`.toLowerCase();

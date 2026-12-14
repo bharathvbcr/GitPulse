@@ -116,6 +116,20 @@ describe("GitHubPanel silent background refresh", () => {
   it("drops a background answer for a repository that is no longer open", () => {
     const body = source.slice(source.indexOf("async function refreshQuietly"), source.indexOf("/** A failed refresh over data already on screen"));
     expect(body).toContain("if ($repoStore.currentPath !== repo || loading) return;");
+    // Guardrail: background refresh must never trigger multi-page full-queue sync.
+    expect(body).not.toContain("syncFullPrQueue");
+    expect(body).not.toContain("syncForgePrIndex");
+    expect(body).not.toContain("cmd_forge_sync_pr_index");
+  });
+
+  it("wires local-index coverage bar, manual Sync full queue button, and direct PR lookup fallback", () => {
+    expect(source).toContain("data-pr-index-bar");
+    expect(source).toContain("Sync full queue");
+    expect(source).toContain("Last synced");
+    expect(source).toContain("syncForgePrIndex");
+    expect(source).toContain("queryForgePrIndex");
+    expect(source).toContain("data-direct-pr-lookup");
+    expect(source).toContain("Look up PR #");
   });
 });
 

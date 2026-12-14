@@ -154,6 +154,8 @@
       let tasksMode = "ok";
       /** Tasks the fixture workbench holds, per repository id. */
       const taskStore = [];
+      /** Local SQLite PR index fixture per repository path. */
+      const prIndexStore = {};
       const repoId = (path) => `repo-${path.split("/").pop()}`;
       const workbenchPage = (items) => JSON.stringify({ ok: true, items, total: items.length, shown: items.length, has_more: false, next_cursor: null });
 
@@ -165,6 +167,40 @@
         cmd_forge_discover: (a) => {
           const c = contexts[a.repoPath];
           return c ? { kind: "git_hub", host: c.host, owner: c.owner, name: c.repo, full_path: `${c.owner}/${c.repo}` } : null;
+        },
+        cmd_forge_query_pr_index: (a) => {
+          const c = contexts[a.repoPath];
+          const key = c ? `${c.host}:${c.owner}/${c.repo}` : "";
+          const stored = prIndexStore[a.repoPath];
+          if (stored) return structuredClone(stored);
+          return {
+            pull_requests: [],
+            meta: { repo_key: key, indexed_count: 0, total_open_count: null, last_sync_at: null, etag: null, truncated: false },
+          };
+        },
+        cmd_forge_sync_pr_index: (a) => {
+          const c = contexts[a.repoPath];
+          const key = c ? `${c.host}:${c.owner}/${c.repo}` : "";
+          const extra = [
+            pr(74, { title: "Add worktree cleanup guard", head_ref: "feat/worktree-guard", ci_status: "failure", review_decision: "", first_review_at: "" }),
+            pr(52, { title: "Support self-hosted GitLab subgroups", head_ref: "feat/gitlab-subgroups", ci_status: "success" }),
+          ];
+          const all = [...(c?.pull_requests ?? []), ...extra];
+          const result = {
+            pull_requests: all,
+            meta: {
+              repo_key: key,
+              indexed_count: all.length,
+              total_open_count: all.length,
+              last_sync_at: new Date().toISOString(),
+              etag: "etag-sync-1",
+              truncated: false,
+            },
+            pruned_count: 0,
+            incremental_hit: false,
+          };
+          prIndexStore[a.repoPath] = { pull_requests: result.pull_requests, meta: result.meta };
+          return structuredClone(result);
         },
         cmd_get_status: () => [],
         cmd_list_tags: () => ({ tags: [], truncated: false }),
@@ -882,6 +918,49 @@
           await input($('input[aria-label="Release tag"]', releases()), "v3.0.2");
           check("a typed release message survives a tag edit, even one starting with Release", () =>
             $('input[aria-label="Release message"]', releases())?.value === "Release notes: login hotfix");
+
+          // ---- Local SQLite PR index: direct PR lookup & manual Sync full queue --------------
+          const prSection = () => section("Open pull requests");
+          const prSearchInput = () => $('input[aria-label="Filter pull requests"]', prSection());
+          check("local-index coverage bar renders with Sync full queue button", () =>
+            !!$("[data-pr-index-bar]", prSection()) && !!button("Sync full queue", prSection()));
+          check("no multi-page sync ran automatically before clicking Sync full queue", () =>
+            count("cmd_forge_sync_pr_index") === 0);
+
+          // Before sync, searching #74 offers direct lookup via cmd_github_pr_view.
+          await input(prSearchInput(), "#74");
+          await settle();
+          check("searching an unindexed PR number offers direct lookup", () =>
+            !!button("Look up PR #74", prSection()));
+          const viewsBeforeLookup = count("cmd_github_pr_view");
+          button("Look up PR #74", prSection()).click();
+          await until(() => count("cmd_github_pr_view") > viewsBeforeLookup);
+          await settle();
+          check("direct lookup fetches PR #74 via cmd_github_pr_view", () =>
+            lastArgs("cmd_github_pr_view")?.number === 74 && !!$("[data-direct-pr-lookup]", prSection()));
+          button("Clear", prSection()).click();
+          await settle();
+
+          // Explicit click on Sync full queue walks remaining pages and updates counts & coverage.
+          button("Sync full queue", prSection()).click();
+          await until(() => count("cmd_forge_sync_pr_index") === 1);
+          await until(() => words(prSection()).includes("indexed locally"));
+          await settle();
+          check("Sync full queue indexes extra PRs, shows Last synced and full queue coverage", () =>
+            words(prSection()).includes("indexed locally") &&
+            words(prSection()).includes("Last synced") &&
+            words(prSection()).includes("Full queue") &&
+            words(prSection()).includes("Add worktree cleanup guard"));
+
+          // Searching #74 after sync matches locally with zero network round trips.
+          const viewsAfterSync = count("cmd_github_pr_view");
+          await input(prSearchInput(), "#74");
+          await settle();
+          check("searching #74 after sync matches locally with zero cmd_github_pr_view calls", () =>
+            words(prSection()).includes("Add worktree cleanup guard") &&
+            count("cmd_github_pr_view") === viewsAfterSync);
+          button("Clear", prSection()).click();
+          await settle();
 
           check("no window.open anywhere", () => windowOpens.length === 0);
           check("every IPC call had a fixture", () => unexpected.length === 0);

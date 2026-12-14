@@ -1,5 +1,9 @@
 import { invoke } from "../ipc/invoke";
-import type { GitHubContext } from "../github/types";
+import type {
+  GitHubContext,
+  PrIndexQueryResult,
+  PrIndexSyncResult,
+} from "../github/types";
 import { taskWrite, type Task, type TaskDraft, type TaskStatus } from "../workbench/client";
 
 /** Mirrors Rust `ForgeKind` (`#[serde(rename_all = "snake_case")]`). */
@@ -78,6 +82,30 @@ export function postForgeNote(
     repo,
     prNumber,
     body,
+  });
+}
+
+/**
+ * Explicitly walks open pull requests for the repository's configured forge
+ * (up to 500 items), persists them in SQLite, and prunes disappeared rows.
+ * Only call on explicit user action ("Sync full queue").
+ */
+export function syncForgePrIndex(repoPath: string): Promise<PrIndexSyncResult> {
+  return invoke<PrIndexSyncResult>("cmd_forge_sync_pr_index", { repoPath });
+}
+
+/**
+ * Queries the local SQLite pull request index with zero network calls.
+ */
+export function queryForgePrIndex(
+  repoPath: string,
+  options?: { state?: string; facet?: string; query?: string },
+): Promise<PrIndexQueryResult> {
+  return invoke<PrIndexQueryResult>("cmd_forge_query_pr_index", {
+    repoPath,
+    state: options?.state ?? null,
+    facet: options?.facet ?? null,
+    query: options?.query ?? null,
   });
 }
 

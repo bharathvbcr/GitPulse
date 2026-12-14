@@ -244,6 +244,30 @@ export type PrAction =
   | { kind: "review"; number: number; verdict: PrReviewVerdict; body: string }
   | { kind: "merge"; number: number; method: PrMergeMethod; delete_branch: boolean; head_oid: string };
 
+/** Mirrors `PrIndexMeta` in src-tauri/src/github/pr_index.rs field for field. */
+export interface PrIndexMeta {
+  repo_key: string;
+  indexed_count: number;
+  total_open_count: number | null;
+  last_sync_at: string | null;
+  etag: string | null;
+  truncated: boolean;
+}
+
+/** Mirrors `PrIndexSyncResult` in src-tauri/src/github/pr_index.rs field for field. */
+export interface PrIndexSyncResult {
+  pull_requests: PullRequestInfo[];
+  meta: PrIndexMeta;
+  pruned_count: number;
+  incremental_hit: boolean;
+}
+
+/** Mirrors `PrIndexQueryResult` in src-tauri/src/github/pr_index.rs field for field. */
+export interface PrIndexQueryResult {
+  pull_requests: PullRequestInfo[];
+  meta: PrIndexMeta;
+}
+
 /**
  * The full context payload. Declared inside GitHubPanel until `check:types`
  * grew `extends` resolution and could read it here, next to the base whose
