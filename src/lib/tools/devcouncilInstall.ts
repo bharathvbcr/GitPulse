@@ -9,6 +9,10 @@ import type { InstallRung } from "./externalTools";
 
 export const PUBLIC_DEVCOUNCIL_GIT = "https://github.com/bharathvbcr/DevCouncil.git";
 export const PUBLIC_MANVI_GIT = "https://github.com/bharathvbcr/Manvi.git";
+/** Pinned DevCouncil release tag synced from release-compat.json (empty until first compatible release is pinned). */
+export const PUBLIC_DEVMAP_RELEASE_TAG = "";
+/** Pinned DevCouncil commit SHA synced alongside src-tauri/src/tool_install/mod.rs PUBLIC_DEVMAP_REV. */
+export const PUBLIC_DEVMAP_REV = "5266e2c5e76f68af2d48f415d596c378f3d62d9a";
 export const MANVI_GO_INSTALL_LATEST =
   "go install github.com/bharathvbcr/Manvi/manvi/cmd/manvi@latest";
 

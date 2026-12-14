@@ -1,0 +1,110 @@
+name: Sync DevCouncil Pin
+
+# Fail closed: top-level permissions are read-only. Only the sync job requests
+# write access to create a reviewable pull request (never pushes to main).
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Published DevCouncil release tag (e.g. v0.3.0)"
+        required: true
+        type: string
+      update_vendor_commit:
+        description: "Also update DevCouncil origin.commit entries in src-tauri/vendored/VENDOR.json"
+        required: false
+        default: true
+        type: boolean
+  repository_dispatch:
+    types:
+      - devcouncil-release
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  sync-devcouncil-pin:
+    name: Sync DevCouncil release pin
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+
+      - name: Sync pins from DevCouncil release-compat.json
+        id: sync
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag || github.event.client_payload.tag }}
+          UPDATE_VENDOR: ${{ inputs.update_vendor_commit != false && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+          case "$INPUT_TAG" in
+            v[0-9]*.[0-9]*.[0-9]*) ;;
+            *)
+              printf 'ERROR: invalid DevCouncil release tag: %s\n' "$INPUT_TAG" >&2
+              exit 1
+              ;;
+          esac
+          args=(--tag "$INPUT_TAG")
+          if [ "$UPDATE_VENDOR" = "true" ]; then
+            args+=(--update-vendor-commit)
+          fi
+          summary="$(node scripts/sync-devcouncil-pin.mjs "${args[@]}")"
+          printf '%s\n' "$summary"
+          commit="$(jq -r '.commit' <<<"$summary")"
+          {
+            echo "tag=${INPUT_TAG}"
+            echo "commit=${commit}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Open or update pin-sync pull request
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.sync.outputs.tag }}
+          RELEASE_COMMIT: ${{ steps.sync.outputs.commit }}
+        run: |
+          set -euo pipefail
+          branch="chore/sync-devcouncil-${RELEASE_TAG}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$branch"
+          git add src-tauri/src/tool_install/release.rs \
+            src-tauri/src/tool_install/mod.rs \
+            src/lib/tools/devcouncilInstall.ts \
+            src-tauri/vendored/VENDOR.json
+          if git diff --cached --quiet; then
+            echo "Pins already match ${RELEASE_TAG}; nothing to open."
+            exit 0
+          fi
+          git commit -s -m "chore(pins): sync DevCouncil to ${RELEASE_TAG}"
+          auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          git -c "http.https://github.com/.extraheader=${auth_header}" push --force-with-lease origin "HEAD:refs/heads/${branch}"
+          body=$(cat <<EOF
+          Automated DevCouncil pin sync from published release **${RELEASE_TAG}** (\`${RELEASE_COMMIT}\`).
+
+          - Verified \`release-compat.json\` store schema against \`MIN_READER_SCHEMA_VERSION\`
+          - Updated compile-time \`PINNED_RELEASES\` SHA-256 digests in \`src-tauri/src/tool_install/release.rs\`
+          - Updated \`PUBLIC_DEVMAP_REV\` in \`src-tauri/src/tool_install/mod.rs\` and \`src/lib/tools/devcouncilInstall.ts\`
+          - Updated DevCouncil origin commit in \`src-tauri/vendored/VENDOR.json\`
+          EOF
+          )
+          if gh pr view "$branch" >/dev/null 2>&1; then
+            gh pr edit "$branch" --title "chore(pins): sync DevCouncil to ${RELEASE_TAG}" --body "$body"
+          else
+            gh pr create --base main --head "$branch" --title "chore(pins): sync DevCouncil to ${RELEASE_TAG}" --body "$body"
+          fi
