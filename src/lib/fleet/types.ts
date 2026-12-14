@@ -15,6 +15,9 @@
  */
 
 import type { AgentSummary } from "../insights/types";
+import type { RepoPrSummary } from "../github/prLookup";
+
+export type { RepoPrSummary };
 
 /* ── Wire: cmd_fleet_snapshot ────────────────────────────────────────────── */
 
@@ -391,6 +394,8 @@ export interface FleetRow {
 
   /* Tier 1 — one cheap sweep. */
   readonly work: Cell<{ worktrees: number; agentSessions: number; agentKinds: string[] }>;
+  /** Passive cached pull request summary from `pullRequestReads`. */
+  readonly prs: Cell<RepoPrSummary>;
   readonly activity: Cell<number>;
   /** Commit rhythm over the sweep's window. Rides along with Tier 1. */
   readonly commits: Cell<CommitsCellValue>;

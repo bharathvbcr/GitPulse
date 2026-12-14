@@ -75,6 +75,7 @@
     Clock,
     FolderGit2,
     GitBranch,
+    GitPullRequest,
     HardDrive,
     LayoutGrid,
     ArrowDownToLine,
@@ -91,6 +92,8 @@
     X,
   } from "@lucide/svelte";
   import { repoStore } from "../stores/repoStore";
+  import { pullRequestReads } from "../github/pullRequestReads";
+  import { openPullRequestInRemote } from "../github/prNavigation";
   import { interfaceStore } from "../stores/interfaceStore";
   import { toastStore } from "../stores/toastStore";
   import { fleetStore } from "../fleet/fleetStore";
@@ -197,6 +200,7 @@
           snapshot: $fleetStore.snapshot,
           snapshotError: $fleetStore.snapshotError,
           scanFailures: $fleetStore.scanFailures,
+          pullRequestReads: $pullRequestReads,
           now: Date.now(),
         }),
     ),
@@ -370,6 +374,7 @@
     { key: "changes", label: "Changes", align: "right" },
     { key: "sync", label: "Sync", align: "right" },
     { key: "work", label: "Work", align: "right" },
+    { key: "prs", label: "Pull Requests", align: "right" },
     { key: "commits", label: "Commits", align: "right" },
     { key: "activity", label: "Activity", align: "right" },
     { key: "loc", label: "Lines", align: "right" },
@@ -591,6 +596,10 @@
     if (!(await repoStore.openRepo(row.path))) return;
     setAgentsRepositoryScope(row.path);
     interfaceStore.setGlobalSurface("agents");
+  }
+
+  async function openPrs(row: FleetRow) {
+    await openPullRequestInRemote(row.path);
   }
 
   async function removeRow(row: FleetRow | undefined) {
@@ -1221,6 +1230,38 @@
                         >{agentSessionsLabel(row.work.value.agentSessions)}</button
                       >
                     {/if}
+                  {/if}
+                </FleetCell>
+              </td>
+              {/if}
+
+              {#if !hiddenColumns.has("prs")}
+              <td class="{cellPad} align-top">
+                <FleetCell cell={row.prs} label="Pull Requests">
+                  {#if row.prs.kind === "read"}
+                    {@const summary = row.prs.value}
+                    <button
+                      type="button"
+                      class="inline-flex items-center gap-1 text-textPrimary hover:text-accent hover:underline cursor-pointer"
+                      data-testid="fleet-open-prs"
+                      title={`${plural(summary.open, "open pull request")}${summary.failingCi > 0 ? `, ${summary.failingCi} failing CI` : ""}${summary.changesRequested > 0 ? `, ${summary.changesRequested} changes requested` : ""}${summary.approved > 0 ? `, ${summary.approved} approved` : ""}. Open Remote.`}
+                      onclick={(e) => {
+                        e.stopPropagation();
+                        void openPrs(row);
+                      }}
+                    >
+                      <GitPullRequest size={10} class="shrink-0" />
+                      <span>{summary.open}</span>
+                      {#if summary.failingCi > 0}
+                        <span class="text-micro text-danger">{summary.failingCi}✗</span>
+                      {/if}
+                      {#if summary.changesRequested > 0}
+                        <span class="text-micro text-warn">{summary.changesRequested}!</span>
+                      {/if}
+                      {#if summary.approved > 0}
+                        <span class="text-micro text-ok">{summary.approved}✓</span>
+                      {/if}
+                    </button>
                   {/if}
                 </FleetCell>
               </td>

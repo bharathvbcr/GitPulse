@@ -21,6 +21,7 @@
   import { probeFor } from "../agents/repoAttention";
   import { isCaseInsensitiveFs } from "../repos/paths";
   import { pullRequestReads } from "../github/pullRequestReads";
+  import { openPullRequestInRemote } from "../github/prNavigation";
   import {
     branchPullRequest,
     fetchGlance,
@@ -49,11 +50,16 @@
       now,
     ),
   );
-  const pullRequest = $derived.by(() => {
+  const matchedPullRequest = $derived.by(() => {
     const read = repoPath ? $pullRequestReads.get(repoPath) : undefined;
     if (!read) return null;
-    return pullRequestGlance(branchPullRequest(read.prs, $repoStore.currentBranch), read.at, now);
+    const pr = branchPullRequest(read.prs, $repoStore.currentBranch);
+    if (!pr) return null;
+    return { pr, readAt: read.at };
   });
+  const pullRequest = $derived(
+    matchedPullRequest ? pullRequestGlance(matchedPullRequest.pr, matchedPullRequest.readAt, now) : null,
+  );
   // Before a repository's metadata is read its stash is empty and its fetch
   // null (repos/projection.ts), so neither chip shows until there is a read.
   const fetched = $derived(fetchGlance($repoStore.fetchedAt, now));
@@ -109,15 +115,36 @@
      gap either. -->
 <div
   bind:this={strip}
-  class="flex h-5 min-w-0 shrink-[1000] flex-wrap items-center gap-x-2 overflow-hidden"
+  class="flex h-5 min-w-0 shrink-[1000] flex-wrap items-center gap-x-1.5 overflow-hidden"
   class:hidden={!overlap && !pullRequest && !fetched && !stash}
   data-glance-strip
   data-tauri-drag-region
 >
+  {#if pullRequest && matchedPullRequest}
+    <button
+      type="button"
+      class="gp-chip shrink-0 cursor-pointer"
+      data-kind="count"
+      data-tone={pullRequest.tone}
+      data-glance="pull-request"
+      aria-label="{pullRequest.label}. Open in Remote"
+      title={pullRequest.label}
+      onclick={() => {
+        if (repoPath && matchedPullRequest) {
+          void openPullRequestInRemote(repoPath, matchedPullRequest.pr.number);
+        }
+      }}
+    >
+      <GitPullRequest size={12} aria-hidden="true" />
+      <span class="font-mono tabular-nums" aria-hidden="true">{pullRequest.text}</span>
+    </button>
+  {/if}
+
   {#if overlap}
     <button
       type="button"
       class="gp-chip shrink-0 cursor-pointer"
+      data-kind="count"
       data-tone={overlap.tone}
       data-glance="overlap"
       aria-label={overlap.label}
@@ -129,25 +156,11 @@
     </button>
   {/if}
 
-  {#if pullRequest}
-    <button
-      type="button"
-      class="gp-chip shrink-0 cursor-pointer"
-      data-tone={pullRequest.tone}
-      data-glance="pull-request"
-      aria-label="{pullRequest.label}. Open in Work"
-      title={pullRequest.label}
-      onclick={() => repoStore.setActiveTab("work", "remote")}
-    >
-      <GitPullRequest size={12} aria-hidden="true" />
-      <span class="font-mono tabular-nums" aria-hidden="true">{pullRequest.text}</span>
-    </button>
-  {/if}
-
   {#if fetched}
     <button
       type="button"
       class="gp-chip shrink-0 cursor-pointer"
+      data-kind="count"
       data-tone={fetched.tone}
       data-glance="fetch"
       aria-label={fetched.label}
@@ -160,7 +173,7 @@
   {/if}
 
   {#if stash}
-    <span class="gp-chip shrink-0" data-tone={stash.tone} data-glance="stash" title={stash.label}>
+    <span class="gp-chip shrink-0" data-kind="count" data-tone={stash.tone} data-glance="stash" title={stash.label}>
       <Archive size={12} aria-hidden="true" />
       <span class="font-mono tabular-nums" aria-hidden="true">{stash.text}</span>
       <span class="sr-only">{stash.label}</span>

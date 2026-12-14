@@ -25,6 +25,7 @@ export type SortKey =
   | "changes"
   | "sync"
   | "work"
+  | "prs"
   | "activity"
   | "commits"
   | "loc"
@@ -56,6 +57,7 @@ const FIRST_DIRECTION: Readonly<Record<SortKey, SortDirection>> = {
   changes: "desc",
   sync: "desc",
   work: "desc",
+  prs: "desc",
   activity: "desc",
   commits: "desc",
   loc: "desc",
@@ -76,6 +78,7 @@ export const HIDEABLE_COLUMNS: readonly SortKey[] = [
   "changes",
   "sync",
   "work",
+  "prs",
   "commits",
   "activity",
   "loc",
@@ -137,6 +140,8 @@ function amountOf(row: FleetRow, key: SortKey): number {
       return row.work.kind === "read"
         ? row.work.value.worktrees + row.work.value.agentSessions
         : 0;
+    case "prs":
+      return row.prs.kind === "read" ? row.prs.value.open : 0;
     case "activity":
       return row.activity.kind === "read" ? row.activity.value : 0;
     case "commits":
@@ -163,6 +168,8 @@ export function cellOf(row: FleetRow, key: SortKey): Cell<unknown> | null {
       return row.sync;
     case "work":
       return row.work;
+    case "prs":
+      return row.prs;
     case "activity":
       return row.activity;
     case "commits":

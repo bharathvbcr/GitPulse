@@ -41,6 +41,9 @@
   import EmptyState from "./EmptyState.svelte";
   import FreshnessBadge from "./FreshnessBadge.svelte";
   import { freshnessStore } from "../provenance/store";
+  import { pullRequestReads } from "../github/pullRequestReads";
+  import { describePullRequestBadge, indexPullRequestsByBranch } from "../github/prLookup";
+  import { openPullRequestInRemote } from "../github/prNavigation";
   import {
     buildRowOffsets,
     clampScrollTopToOffsets,
@@ -77,6 +80,7 @@
     GitBranch,
     GitCompare,
     GitMerge,
+    GitPullRequest,
     MoreHorizontal,
     Pencil,
     Plus,
@@ -98,6 +102,8 @@
 
   let query = $state("");
   let debouncedQuery = $state("");
+  const prRead = $derived($currentRepoPath ? $pullRequestReads.get($currentRepoPath) : undefined);
+  const prsByBranch = $derived(indexPullRequestsByBranch(prRead));
   const applyFilter = debounce((q: string) => (debouncedQuery = q), FILTER_DEBOUNCE_MS);
 
   // Row heights follow the density store AND the row-layout preference, so
@@ -1048,6 +1054,8 @@
     branch.commits_ahead_of_base === 0 &&
     !branch.is_current &&
     !branch.is_default}
+  {@const branchPr = !branch.is_remote ? prsByBranch.get(branch.name) : undefined}
+  {@const prBadge = branchPr && prRead ? describePullRequestBadge(branchPr, prRead.at, Date.now()) : null}
   <div
     class="gp-cv-row relative w-full flex items-center gap-1.5 group {ROW_MOTION} select-none border-y border-transparent bg-clip-padding ring-1 ring-inset {multiLine
       ? 'rounded-2xl'
@@ -1120,7 +1128,7 @@
                the author's ellipsis — the normal way this line gives up
                width — ends before the fade and stays crisp. -->
           <span
-            class="w-full flex items-center gap-1 min-w-0 min-h-lh text-micro overflow-hidden pr-2.5"
+            class="w-full flex items-center gap-1 min-w-0 min-h-lh text-micro overflow-hidden {prBadge ? 'pr-14' : 'pr-2.5'}"
             style="mask-image: linear-gradient(to right, black calc(100% - 10px), transparent); -webkit-mask-image: linear-gradient(to right, black calc(100% - 10px), transparent);"
           >
             {@render branchNumbers(branch, statsMissing)}
@@ -1166,8 +1174,48 @@
           {@render branchActions(branch, true)}
         </span>
       </div>
+      {#if prBadge && branchPr}
+        <div class="absolute right-2 {rowLines === 3 ? 'top-[22px]' : 'bottom-[3px]'} flex items-center">
+          <button
+            type="button"
+            class="gp-chip shrink-0 cursor-pointer"
+            data-kind="count"
+            data-size="inline"
+            data-tone={prBadge.tone}
+            data-testid="branch-pr-badge"
+            aria-label="{prBadge.label}. Open in Remote"
+            title={prBadge.label}
+            onclick={(e) => {
+              e.stopPropagation();
+              if ($currentRepoPath) void openPullRequestInRemote($currentRepoPath, branchPr.number);
+            }}
+          >
+            <GitPullRequest size={10} aria-hidden="true" />
+            <span class="font-mono tabular-nums" aria-hidden="true">{prBadge.text}</span>
+          </button>
+        </div>
+      {/if}
     {:else}
       <div class="flex items-center gap-1 shrink-0 opacity-90">
+        {#if prBadge && branchPr}
+          <button
+            type="button"
+            class="gp-chip shrink-0 cursor-pointer"
+            data-kind="count"
+            data-size="inline"
+            data-tone={prBadge.tone}
+            data-testid="branch-pr-badge"
+            aria-label="{prBadge.label}. Open in Remote"
+            title={prBadge.label}
+            onclick={(e) => {
+              e.stopPropagation();
+              if ($currentRepoPath) void openPullRequestInRemote($currentRepoPath, branchPr.number);
+            }}
+          >
+            <GitPullRequest size={10} aria-hidden="true" />
+            <span class="font-mono tabular-nums" aria-hidden="true">{prBadge.text}</span>
+          </button>
+        {/if}
         {@render branchNumbers(branch, statsMissing)}
         <BranchHealthDot {branch} />
         <FreshnessBadge freshness={$freshnessStore.byRevision[branch.tip_commit_id] ?? null} compact />

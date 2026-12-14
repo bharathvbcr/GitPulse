@@ -152,3 +152,14 @@ describe("GitHubPanel live-poll lifecycle contracts", () => {
     expect(source).toContain("driver.dispose()");
   });
 });
+
+describe("GitHubPanel PR deep-link consumption", () => {
+  it("expands the queued PR, clears hiding filters, clears the target, and scrolls the card into view", () => {
+    expect(source).toContain("pendingPullRequestTarget");
+    expect(source).toContain("clearPendingPullRequestTarget");
+    expect(source).toContain("expandedPr = pending.prNumber;");
+    expect(source).toContain("if (hiddenByFilter) clearPrFilter();");
+    expect(source).toContain("data-pr-number={pr.number}");
+    expect(source).toContain('document\n            .querySelector<HTMLElement>(`[data-pr-number="${prNumber}"]`)\n            ?.scrollIntoView?.({ block: "nearest" });');
+  });
+});

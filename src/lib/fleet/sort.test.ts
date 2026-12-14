@@ -33,6 +33,7 @@ function row(overrides: Partial<FleetRow> = {}): FleetRow {
     sync: UNSCANNED,
     watchWarning: null,
     work: UNSCANNED,
+    prs: UNSCANNED,
     activity: UNSCANNED,
     commits: UNSCANNED,
     loc: UNSCANNED,
@@ -221,8 +222,33 @@ describe("hiddenFailures", () => {
     // whose they are.
     expect(HIDEABLE_COLUMNS).not.toContain("repository");
     expect(HIDEABLE_COLUMNS).not.toContain("severity");
-    for (const key of ["changes", "sync", "work", "commits", "activity", "loc", "storage", "health", "coverage"] as SortKey[]) {
+    for (const key of ["changes", "sync", "work", "prs", "commits", "activity", "loc", "storage", "health", "coverage"] as SortKey[]) {
       expect(HIDEABLE_COLUMNS, key).toContain(key);
     }
+  });
+
+  it("sorts prs by open count and sinks unscanned repositories in both directions", () => {
+    const none = row({ path: "/none", label: "none", prs: UNSCANNED });
+    const zero = row({
+      path: "/zero",
+      label: "zero",
+      prs: readCell({ open: 0, failingCi: 0, changesRequested: 0, approved: 0, readAt: 10 }, 10),
+    });
+    const busy = row({
+      path: "/busy",
+      label: "busy",
+      prs: readCell({ open: 4, failingCi: 1, changesRequested: 1, approved: 2, readAt: 10 }, 10),
+    });
+    expect(sortRows([none, zero, busy], { key: "prs", direction: "desc" }).map((r) => r.label)).toEqual([
+      "busy",
+      "zero",
+      "none",
+    ]);
+    expect(sortRows([none, zero, busy], { key: "prs", direction: "asc" }).map((r) => r.label)).toEqual([
+      "zero",
+      "busy",
+      "none",
+    ]);
+    expect(nextSort(DEFAULT_SORT, "prs").direction).toBe("desc");
   });
 });

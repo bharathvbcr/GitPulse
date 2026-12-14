@@ -37,6 +37,7 @@
     AlertTriangle,
     GitMerge,
     GitFork,
+    GitPullRequest,
     Globe,
     RefreshCw,
     ChevronLeft,
@@ -66,6 +67,12 @@
   import { hostedClaude, resolveClaudeForkSource, resolveTranscriptAnswer } from "../terminal/hostedClaude";
   import { checkTranscripts } from "../terminal/transcripts";
   import { terminalLaunchRequests } from "../terminal/launchRequests";
+  import { pullRequestReads } from "../github/pullRequestReads";
+  import { describePullRequestBadge, indexPullRequestsByBranch } from "../github/prLookup";
+  import { openPullRequestInRemote } from "../github/prNavigation";
+
+  const prRead = $derived($currentRepoPath ? $pullRequestReads.get($currentRepoPath) : undefined);
+  const prsByBranch = $derived(indexPullRequestsByBranch(prRead));
 
 
   let worktrees = $state<WorktreeInfo[]>([]);
@@ -1391,6 +1398,29 @@
               class="truncate text-micro font-mono text-textMuted"
             >{wt.branch ?? (wt.is_detached ? wt.head.slice(0, 7) : "")}</span>
           </span>
+          {#if removingPath !== wt.path}
+            {@const wtPr = wt.branch ? prsByBranch.get(wt.branch) : undefined}
+            {@const prBadge = wtPr && prRead ? describePullRequestBadge(wtPr, prRead.at, Date.now()) : null}
+            {#if prBadge && wtPr}
+              <button
+                type="button"
+                class="gp-chip shrink-0 cursor-pointer"
+                data-kind="count"
+                data-size="inline"
+                data-tone={prBadge.tone}
+                data-testid="worktree-pr-badge"
+                aria-label="{prBadge.label}. Open in Remote"
+                title={prBadge.label}
+                onclick={(e) => {
+                  e.stopPropagation();
+                  if ($currentRepoPath) void openPullRequestInRemote($currentRepoPath, wtPr.number);
+                }}
+              >
+                <GitPullRequest size={10} aria-hidden="true" />
+                <span class="font-mono tabular-nums" aria-hidden="true">{prBadge.text}</span>
+              </button>
+            {/if}
+          {/if}
           {#if removingPath === wt.path}
             <!--
               The armed confirm reads here, under the trash button that armed

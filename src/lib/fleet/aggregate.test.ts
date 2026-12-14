@@ -26,6 +26,7 @@ function row(overrides: Partial<FleetRow> = {}): FleetRow {
     sync: UNSCANNED,
     watchWarning: null,
     work: UNSCANNED,
+    prs: UNSCANNED,
     activity: UNSCANNED,
     commits: UNSCANNED,
     loc: UNSCANNED,

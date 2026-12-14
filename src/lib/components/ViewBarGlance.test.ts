@@ -57,8 +57,8 @@ describe("ViewBarGlance", () => {
 
   it("orders the chips by priority, so the ones the strip hides first are last", () => {
     const at = (name: string) => source.indexOf(`data-glance="${name}"`);
-    expect(at("overlap")).toBeLessThan(at("pull-request"));
-    expect(at("pull-request")).toBeLessThan(at("fetch"));
+    expect(at("pull-request")).toBeLessThan(at("overlap"));
+    expect(at("overlap")).toBeLessThan(at("fetch"));
     expect(at("fetch")).toBeLessThan(at("stash"));
     // Hidden whole and out of the tab order, never clipped mid-chip.
     expect(source).toContain("chip.inert = out;");
@@ -88,7 +88,7 @@ describe("ViewBarGlance", () => {
     expect(glance()).not.toContain('data-glance="pull-request"');
     repo.update((s) => ({ ...s, currentBranch: "feat/cache", currentPath: "/r/elsewhere" }));
     expect(glance()).not.toContain('data-glance="pull-request"');
-    expect(source).toContain('repoStore.setActiveTab("work", "remote")');
+    expect(source).toContain("openPullRequestInRemote(repoPath, matchedPullRequest.pr.number)");
   });
 
   it("shows overlapping files from the snapshot the Agents sweep already took, dated by that sweep, opening Agents", () => {

@@ -740,3 +740,78 @@ describe("the loc cell carries its language breakdown", () => {
     expect(cell.value.languages).toEqual([]);
   });
 });
+
+describe("pull requests column", () => {
+  it("stays UNSCANNED when a repository has no cached pullRequestReads entry", () => {
+    const rows = buildFleetRows(
+      inputs({
+        open: [facts("/repo/a")],
+        recents: [{ path: "/repo/b", label: "b" }],
+        pullRequestReads: new Map(),
+      }),
+    );
+    expect(rows[0].prs).toEqual({ kind: "unscanned" });
+    expect(rows[1].prs).toEqual({ kind: "unscanned" });
+  });
+
+  it("populates a read cell with open, failing CI, changes-requested, and approved counts", () => {
+    const readAt = NOW - 60_000;
+    const rows = buildFleetRows(
+      inputs({
+        open: [facts("/repo/a"), facts("/repo/b")],
+        pullRequestReads: new Map([
+          [
+            "/repo/a",
+            {
+              at: readAt,
+              prs: [
+                {
+                  number: 10,
+                  title: "Fix build",
+                  state: "OPEN",
+                  head_ref: "fix/build",
+                  base_ref: "main",
+                  url: "https://example.test/pr/10",
+                  is_draft: false,
+                  ci_status: "failure",
+                  created_at: "",
+                  updated_at: "",
+                  review_decision: "CHANGES_REQUESTED",
+                  first_review_at: "",
+                },
+                {
+                  number: 11,
+                  title: "Docs",
+                  state: "OPEN",
+                  head_ref: "docs",
+                  base_ref: "main",
+                  url: "https://example.test/pr/11",
+                  is_draft: false,
+                  ci_status: "success",
+                  created_at: "",
+                  updated_at: "",
+                  review_decision: "APPROVED",
+                  first_review_at: "",
+                },
+              ],
+            },
+          ],
+        ]),
+      }),
+    );
+    expect(rows[0].prs).toEqual({
+      kind: "read",
+      at: readAt,
+      partial: false,
+      delta: undefined,
+      value: {
+        open: 2,
+        failingCi: 1,
+        changesRequested: 1,
+        approved: 1,
+        readAt,
+      },
+    });
+    expect(rows[1].prs).toEqual({ kind: "unscanned" });
+  });
+});

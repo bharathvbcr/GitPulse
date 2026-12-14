@@ -21,8 +21,13 @@
 <script lang="ts">
   import { keyedList } from "../ui/eachKeys";
   import { SvelteSet } from "svelte/reactivity";
-  import { untrack } from "svelte";
+  import { tick, untrack } from "svelte";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
+  import {
+    clearPendingPullRequestTarget,
+    pendingPullRequestTarget,
+  } from "../github/prNavigation";
+  import { isCaseInsensitiveFs, sameRepo } from "../repos/paths";
   import { graphStore } from "../stores/graphStore";
   import { interfaceStore } from "../stores/interfaceStore";
   import { filterStore } from "../stores/filterStore";
@@ -604,6 +609,41 @@
     untrack(() => {
       if (expandedPr !== null && !open.some((p) => p.number === expandedPr)) expandedPr = null;
     });
+  });
+
+  // Consume a deep-link target from Branches, Worktrees, Work, or ViewBarGlance:
+  // expand the target PR, clear any active facet/search filter that hides it,
+  // and scroll its card into view.
+  const prNavPathOpts = { caseInsensitive: isCaseInsensitiveFs() };
+  $effect(() => {
+    const pending = $pendingPullRequestTarget;
+    const repo = $currentRepoPath;
+    const currentCtx = ctx;
+    const isLoading = loading;
+    if (!pending || !repo || !sameRepo(pending.repoPath, repo, prNavPathOpts)) return;
+    if (!currentCtx) return;
+
+    const match = currentCtx.pull_requests.some((p) => p.number === pending.prNumber);
+    if (match) {
+      untrack(() => {
+        expandedPr = pending.prNumber;
+        const hiddenByFilter =
+          (prFacet !== "all" || prQuery.trim() !== "") &&
+          !filterPullRequests(currentCtx.pull_requests, prFacet, prQuery).some(
+            (p) => p.number === pending.prNumber,
+          );
+        if (hiddenByFilter) clearPrFilter();
+        clearPendingPullRequestTarget();
+        const prNumber = pending.prNumber;
+        void tick().then(() => {
+          document
+            .querySelector<HTMLElement>(`[data-pr-number="${prNumber}"]`)
+            ?.scrollIntoView?.({ block: "nearest" });
+        });
+      });
+    } else if (!isLoading) {
+      untrack(() => clearPendingPullRequestTarget());
+    }
   });
 
   $effect(() => {
@@ -1277,7 +1317,10 @@
             {:else}
               <div class="space-y-2">
                 {#each visiblePrs as pr (pr.number)}
-                  <div class="gp-card p-3.5 transition-colors hover:border-accent/35">
+                  <div
+                    class="gp-card p-3.5 transition-colors hover:border-accent/35"
+                    data-pr-number={pr.number}
+                  >
                   <div class="flex items-start justify-between gap-3">
                     <div class="min-w-0">
                       <div class="flex items-center gap-2 text-textPrimary font-medium flex-wrap">

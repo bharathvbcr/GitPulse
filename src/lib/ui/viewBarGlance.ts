@@ -19,6 +19,7 @@
  */
 import type { CollisionRisk } from "../insights/types";
 import type { PullRequestInfo } from "../github/types";
+import { isOpenLocalPullRequest } from "../github/prLookup";
 import { formatAge } from "../storage/format";
 
 /** A fetch older than this tints the chip: the remote view is a day behind. */
@@ -87,7 +88,7 @@ export function branchPullRequest(
   branch: string | null,
 ): PullRequestInfo | null {
   if (!branch) return null;
-  return prs.find((pr) => pr.head_ref === branch && !pr.is_cross_repository && pr.state.toUpperCase() !== "CLOSED" && pr.state.toUpperCase() !== "MERGED") ?? null;
+  return prs.find((pr) => pr.head_ref === branch && isOpenLocalPullRequest(pr)) ?? null;
 }
 
 const CI: Record<string, { tone: GlanceTone; words: string }> = {
