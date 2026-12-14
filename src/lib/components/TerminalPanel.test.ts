@@ -28,6 +28,12 @@ const headerSource = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), "DockHeader.svelte"),
   "utf8",
 );
+// Split-layout hydration planning moved out of the panel into splitHydration.ts;
+// the assertions that used to read that logic from the panel read it from here.
+const splitHydrationSource = readFileSync(
+  join(dirname(fileURLToPath(import.meta.url)), "../terminal/splitHydration.ts"),
+  "utf8",
+);
 
 describe("TerminalPanel source contracts & safety hygiene", () => {
   // Rendered in harness/terminal.html: a Console command runs once,
@@ -657,7 +663,7 @@ describe("TerminalPanel session failures are visible in Shell mode", () => {
     expect(source).toContain("activityAttentionLabel($sessionActivity");
     expect(source).toContain('choice?.mode === "blocked"');
     expect(source).toContain("all 8 split panes are pinned");
-    expect(source).toContain("title: meta.parentSessionId ? (reclaimed.title ?? null) : null");
+    expect(splitHydrationSource).toContain("title: meta.parentSessionId ? (reclaimed.title ?? null) : null");
     expect(source).toContain("restoreFocusAfterInlineRename(");
   });
 
@@ -797,7 +803,9 @@ describe("TerminalPanel reload restore wiring", () => {
     const hydrate = source.indexOf("stripRestorePending || hydratedSplitForRepo === key");
     expect(restore).toBeGreaterThan(-1);
     expect(hydrate).toBeGreaterThan(restore);
-    expect(source).toContain("if (restoredIdMap) for (const [oldId, newId] of restoredIdMap) paneIdMap.set(oldId, newId);");
+    expect(source).toContain("planSplitHydration({");
+    expect(source).toContain("restoredIdMap,");
+    expect(splitHydrationSource).toContain("for (const [oldId, newId] of restoredIdMap)");
     expect(source).toContain("planReloadRestore({");
     expect(source).toContain("composeWorkspaceWithStrip(");
   });
