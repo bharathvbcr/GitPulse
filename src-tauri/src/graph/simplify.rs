@@ -175,6 +175,8 @@ mod tests {
             author_name: "dev".to_string(),
             author_email: "dev@example.com".to_string(),
             summary: format!("commit {id}"),
+            path_at_commit: None,
+            line_patch: None,
         }
     }
 

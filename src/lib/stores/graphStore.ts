@@ -415,6 +415,8 @@ function rowSignature(row: SignatureRow): string {
     row.is_merge ? "1" : "0",
     row.is_root ? "1" : "0",
     row.is_mainline ? "1" : "0",
+    row.path_at_commit ?? "",
+    row.line_patch ?? "",
   ].join("|");
 }
 

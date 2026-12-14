@@ -43,6 +43,10 @@ export interface VisualCommitRow {
    * before the flag existed (fixtures, older payloads) omit it.
    */
   is_mainline?: boolean;
+  /** Historical path of the followed file at this commit when `follow:true` is active. */
+  path_at_commit?: string;
+  /** Line-evolution unified diff patch when `lines:` (`git log -L`) is active. */
+  line_patch?: string;
 }
 
 export interface GraphRenderConfig {

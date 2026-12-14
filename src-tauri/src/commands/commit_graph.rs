@@ -392,14 +392,23 @@ fn hash_of(parts: impl std::hash::Hash) -> u64 {
     hasher.finish()
 }
 
-/// The hash of the arguments a page is asked for.
+/// The hash of the arguments a page is asked for, including all structured
+/// [`CommitFilter`] fields (`path`, `follow`, `pickaxe`, `regex`, `lines`, etc.)
+/// so `graph_token` invalidates whenever any filter token changes.
 pub(super) fn view_key(
     repo_path: &str,
     max_commits: usize,
     query: Option<&str>,
     ref_scope: RefScope,
 ) -> u64 {
-    hash_of((repo_path, max_commits, query, ref_scope == RefScope::All))
+    let filter = query.map(CommitFilter::parse).unwrap_or_default();
+    hash_of((
+        repo_path,
+        max_commits,
+        query,
+        &filter,
+        ref_scope == RefScope::All,
+    ))
 }
 
 /// The hash of the ref tips a page starts from, or `None` when the page cannot
@@ -450,6 +459,8 @@ fn window_key(
         commit.author_name.hash(&mut hasher);
         commit.author_email.hash(&mut hasher);
         commit.summary.hash(&mut hasher);
+        commit.path_at_commit.hash(&mut hasher);
+        commit.line_patch.hash(&mut hasher);
     }
     let mainline = resolve_mainline_hint(refs, default_branch, head_id);
     mainline.tips.hash(&mut hasher);
@@ -559,7 +570,7 @@ pub(super) fn commit_graph_page(
             .as_deref()
             .map(CommitFilter::parse)
             .unwrap_or_default();
-        let path_filter = filter.path.clone();
+        let history_query = crate::engine::git_reader::HistoryQuery::from_filter(&filter);
         // History is the long pole; HEAD and ref decorations are independent of
         // it, so they run concurrently instead of serializing three walks behind
         // one another on a large repository.
@@ -613,7 +624,7 @@ pub(super) fn commit_graph_page(
                 skip.unwrap_or(0),
                 fetch_limit,
                 revision.as_deref(),
-                path_filter.as_deref(),
+                &history_query,
                 ref_scope,
             )
         };

@@ -204,9 +204,7 @@
       historyNote =
         history.status === "error"
           ? `Couldn't read this file's history: ${history.message}`
-          : history.status === "unsupported"
-            ? history.reason
-            : null;
+          : null;
     } finally {
       if (guard.isLive()) isLoadingCommits = false;
     }

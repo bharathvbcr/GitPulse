@@ -303,6 +303,17 @@
       </span>
     {/if}
 
+    {#if row.path_at_commit}
+      <span
+        class="gp-chip shrink-0 font-mono max-w-[14rem] truncate"
+        data-tone="info"
+        data-row-path-at-commit
+        title="File path at this commit: {row.path_at_commit}"
+      >
+        {row.path_at_commit}
+      </span>
+    {/if}
+
     {#if refs.length > 0}
       <!-- The refs give way as a group, and a chip is whole or gone, never
            cut: the strip wraps onto lines it clips, so a chip that does not

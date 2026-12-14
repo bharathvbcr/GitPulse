@@ -335,8 +335,12 @@ pub async fn cmd_get_file_blame(
     repo_path: String,
     file_path: String,
     revision: Option<String>,
+    options: Option<crate::engine::git_reader::BlameOptions>,
 ) -> Result<Vec<BlameLine>, IpcError> {
-    off_thread(move || GitReader::get_file_blame(&repo_path, &file_path, revision.as_deref())).await
+    off_thread(move || {
+        GitReader::get_file_blame(&repo_path, &file_path, revision.as_deref(), options)
+    })
+    .await
 }
 
 #[tauri::command(async)]

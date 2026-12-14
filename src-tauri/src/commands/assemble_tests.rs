@@ -119,6 +119,8 @@ fn commit(id: &str, parents: &[&str], author: &str, summary: &str) -> RawCommitN
         author_name: author.to_string(),
         author_email: format!("{}@example.com", author.to_lowercase()),
         summary: summary.to_string(),
+        path_at_commit: None,
+        line_patch: None,
     }
 }
 

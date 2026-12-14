@@ -22,6 +22,13 @@ export interface BlameLine {
   previous_path?: string;
 }
 
+/** Optional flags forwarded to `git blame --porcelain` (`engine::git_reader::BlameOptions`). */
+export interface BlameOptions {
+  ignore_whitespace?: boolean;
+  detect_moves?: boolean;
+  detect_copies?: boolean;
+}
+
 /** What a file-tree delete removed (Rust `git_writer::DeleteOutcome`). */
 export interface DeleteOutcome {
   path: string;

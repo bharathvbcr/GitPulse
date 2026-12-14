@@ -213,6 +213,95 @@ pub struct BlameLine {
     pub previous_path: Option<String>,
 }
 
+/// Optional flags forwarded to `git blame --porcelain`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlameOptions {
+    /// Pass `-w` to ignore whitespace changes when attributing lines.
+    #[serde(default)]
+    pub ignore_whitespace: bool,
+    /// Pass `-M` to detect moved or copied lines within the same file.
+    #[serde(default)]
+    pub detect_moves: bool,
+    /// Pass `-C` to detect lines moved or copied from other files.
+    #[serde(default)]
+    pub detect_copies: bool,
+}
+
+/// Structured git-level history query derived from [`crate::analyzer::filter::CommitFilter`].
+///
+/// Default unfiltered queries and plain `path:` queries preserve aligned chunk
+/// caching and `--parents` parent rewriting. Investigation modes (`--follow`,
+/// `-S`, `-G`, `-L`) bypass chunk caching and disable `--parents`; `--follow`
+/// and `-L` also enforce a single-revision walk (defaulting to `HEAD`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HistoryQuery {
+    pub path: Option<String>,
+    pub follow: bool,
+    pub pickaxe: Option<String>,
+    pub regex: Option<String>,
+    pub lines: Option<crate::analyzer::filter::LineRangeFilter>,
+}
+
+impl HistoryQuery {
+    pub fn from_filter(filter: &crate::analyzer::filter::CommitFilter) -> Self {
+        Self {
+            path: filter.path.clone(),
+            follow: filter.follow,
+            pickaxe: filter.pickaxe.clone(),
+            regex: filter.regex.clone(),
+            lines: filter.lines.clone(),
+        }
+    }
+
+    pub fn for_path(path: Option<&str>) -> Self {
+        Self {
+            path: path.map(String::from),
+            ..Self::default()
+        }
+    }
+
+    /// True when `--follow` will actually be emitted (requires a single path and no `-L`).
+    pub fn is_follow_active(&self) -> bool {
+        self.follow && self.path.is_some() && self.lines.is_none()
+    }
+
+    /// True when git requires a single-revision walk (`--follow` or `-L`).
+    pub fn requires_single_revision(&self) -> bool {
+        self.is_follow_active() || self.lines.is_some()
+    }
+
+    /// True when aligned chunk caching and `--parents` parent rewriting must be bypassed.
+    pub fn bypasses_chunk_cache(&self) -> bool {
+        self.is_follow_active()
+            || self.pickaxe.is_some()
+            || self.regex.is_some()
+            || self.lines.is_some()
+    }
+
+    /// True when `git log` emits trailing per-commit data (`--name-only` or `-L` patch).
+    pub fn emits_extended_records(&self) -> bool {
+        self.is_follow_active() || self.lines.is_some()
+    }
+}
+
+impl From<Option<&str>> for HistoryQuery {
+    fn from(path: Option<&str>) -> Self {
+        Self::for_path(path)
+    }
+}
+
+impl From<&HistoryQuery> for HistoryQuery {
+    fn from(query: &HistoryQuery) -> Self {
+        query.clone()
+    }
+}
+
+impl From<&crate::analyzer::filter::CommitFilter> for HistoryQuery {
+    fn from(filter: &crate::analyzer::filter::CommitFilter) -> Self {
+        Self::from_filter(filter)
+    }
+}
+
 /// Diff text plus whether it was cut at [`budget::MAX_DIFF_BYTES`].
 ///
 /// A bare `String` could not say that what it carries is a prefix, so a
@@ -993,22 +1082,39 @@ impl GitReader {
         skip: usize,
         max_count: usize,
         revision: Option<&str>,
-        path: Option<&str>,
+        query: impl Into<HistoryQuery>,
         scope: RefScope,
     ) -> Result<Vec<RawCommitNode>, CommandError> {
+        let query: HistoryQuery = query.into();
         let repo = validate_repo_git_safe(repo_path)?;
         let count = Self::page_count_limit(max_count);
         let skipped = skip.min(Self::MAX_HISTORY_COMMITS);
         // History reads Git objects, not today's filesystem. A historical
         // file may now be a dangling link or live below a replaced directory.
         // Lexical confinement and a literal pathspec bound the object query.
-        let spec = match path {
+        let spec = match query.path.as_deref() {
             Some(file_path) => {
                 sandbox_join(&repo, file_path)?;
                 Some(literal_pathspec(file_path))
             }
             None => None,
         };
+        if let Some(ref lines) = query.lines {
+            sandbox_join(&repo, &lines.path)?;
+        }
+        if query.bypasses_chunk_cache() {
+            let mut commits = Self::history_investigation_walk(
+                &repo,
+                skipped,
+                count,
+                revision,
+                spec.as_deref(),
+                &query,
+                scope,
+            )?;
+            mark_shallow_boundary(&repo, &mut commits)?;
+            return Ok(commits);
+        }
         let chunk = history_chunk_size();
         // Each kept chunk is `chunk` rows plus the first row of the next one.
         // The graph asks for cap + 1 rows (the has_more probe), and a window
@@ -1088,6 +1194,42 @@ impl GitReader {
         Ok(commits)
     }
 
+    /// One `git log` walk for investigation modes (`--follow`, `-S`, `-G`, `-L`).
+    ///
+    /// Bypasses aligned chunk caching and uses `git_text_capped` so `-L` patch
+    /// output respects byte budgets and `ReadScope` cancellation.
+    fn history_investigation_walk(
+        repo: &Path,
+        skip: usize,
+        count: usize,
+        revision: Option<&str>,
+        spec: Option<&str>,
+        query: &HistoryQuery,
+        scope: RefScope,
+    ) -> Result<Vec<RawCommitNode>, CommandError> {
+        let argv = history_log_args(skip, count, revision, spec, query, scope)?;
+        let args: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let (stdout, _cut) = git_text_capped(repo, &args, history_walk_cap())?;
+        if query.emits_extended_records() {
+            return Ok(parse_extended_history_output(
+                &stdout,
+                query.is_follow_active(),
+                query.lines.is_some(),
+            ));
+        }
+        let mut commits = Vec::new();
+        for record in stdout.split('\x00') {
+            let record = record.trim_matches('\n');
+            if record.is_empty() {
+                continue;
+            }
+            if let Some(node) = parse_history_record(record) {
+                commits.push(node);
+            }
+        }
+        Ok(commits)
+    }
+
     /// One `git log` page: `count` commits after `skip`, parsed. Each distinct
     /// (skip, count) is its own kept answer in [`ref_cache`].
     fn history_chunk(
@@ -1099,7 +1241,8 @@ impl GitReader {
         scope: RefScope,
         run: &ChunkRun<'_>,
     ) -> Result<Vec<RawCommitNode>, CommandError> {
-        let argv = history_log_args(skip, count, revision, spec, scope)?;
+        let plain = HistoryQuery::default();
+        let argv = history_log_args(skip, count, revision, spec, &plain, scope)?;
         let args: Vec<&str> = argv.iter().map(String::as_str).collect();
         // The graph, the history list and the AI context ask for the same
         // page at once after a change; queued identical walks share a child.
@@ -1115,7 +1258,7 @@ impl GitReader {
                 // one walk from here to the window's last chunk answers all.
                 let wire = run.chunk.saturating_add(1);
                 let rows = run.last_start + wire - skip;
-                let long = history_log_args(skip, rows, revision, spec, scope)?;
+                let long = history_log_args(skip, rows, revision, spec, &plain, scope)?;
                 let long: Vec<&str> = long.iter().map(String::as_str).collect();
                 let (text, cut) = git_cli::git_text_capped_shared(repo, &long, history_walk_cap())?;
                 let mut pieces =
@@ -1485,10 +1628,12 @@ impl GitReader {
         repo_path: &str,
         file_path: &str,
         revision: Option<&str>,
+        options: Option<BlameOptions>,
     ) -> Result<Vec<BlameLine>, CommandError> {
+        let options = options.unwrap_or_default();
         let repo = validate_repo_git_safe(repo_path)?;
         if let Some(revision) = revision {
-            return blame_at_revision(&repo, file_path, revision);
+            return blame_at_revision(&repo, file_path, revision, options);
         }
         // Canonical join resolves existing prefixes through symlinks so a
         // symlinked directory cannot redirect the read outside the repository;
@@ -1511,11 +1656,11 @@ impl GitReader {
         // for every line). This Vec-only API cannot label a prefix as
         // incomplete, so hitting the cap must fail visibly instead of
         // returning partial data.
-        let result = git_text_capped(
-            &repo,
-            &["blame", "--porcelain", "--", file_path],
-            budget::MAX_BLAME_BYTES,
-        );
+        let mut blame_args = vec!["blame", "--porcelain"];
+        push_blame_option_args(&mut blame_args, options);
+        blame_args.push("--");
+        blame_args.push(file_path);
+        let result = git_text_capped(&repo, &blame_args, budget::MAX_BLAME_BYTES);
         let (stdout, incomplete) = match result {
             Ok(result) => result,
             Err(error) => {
@@ -5623,10 +5768,13 @@ fn history_log_args(
     count: usize,
     revision: Option<&str>,
     spec: Option<&str>,
+    query: &HistoryQuery,
     scope: RefScope,
 ) -> Result<Vec<String>, CommandError> {
     let mut args: Vec<String> = Vec::new();
-    if spec.is_some() {
+    let follow_active = query.is_follow_active();
+    let lines_active = query.lines.is_some();
+    if spec.is_some() || lines_active {
         // Path bytes reach us raw rather than octal-escaped, matching the
         // pathspec we hand back to git.
         args.extend(["-c", "core.quotepath=off"].map(String::from));
@@ -5637,11 +5785,24 @@ fn history_log_args(
         format!("--skip={skip}"),
         "--topo-order".to_string(),
     ]);
-    if spec.is_some() {
-        // Parent rewriting only. `--parents` prepends parent oids to the
-        // DEFAULT log line; with a custom `--format` it adds no fields, so
-        // the record layout below is untouched.
+    if spec.is_some() && !query.bypasses_chunk_cache() {
+        // Parent rewriting only for plain path-limited walks. `--parents`
+        // prepends parent oids to the DEFAULT log line; with a custom
+        // `--format` it adds no fields, so the record layout below is untouched.
+        // Incompatible with `--follow` and `-L` (and bypassed for `-S`/`-G`).
         args.push("--parents".to_string());
+    }
+    if follow_active {
+        args.push("--follow".to_string());
+        args.push("--name-only".to_string());
+    }
+    if let Some(ref pattern) = query.pickaxe {
+        args.push("-S".to_string());
+        args.push(pattern.clone());
+    }
+    if let Some(ref pattern) = query.regex {
+        args.push("-G".to_string());
+        args.push(pattern.clone());
     }
     // Subjects may legally contain any byte except NUL, so the RECORD
     // terminator is %x00 — a hostile subject can no longer split the
@@ -5651,8 +5812,20 @@ fn history_log_args(
     // and parsing works from the RIGHT (see [`parse_history_record`]),
     // so such a byte can only truncate the one field it landed in —
     // never shift id, parents or timestamp.
-    args.push("--format=format:%H%x01%P%x01%ct%x01%s%x01%an%x01%ae%x00".to_string());
-    if let Some(rev) = revision {
+    if query.emits_extended_records() {
+        args.push("--format=format:%x1e%H%x01%P%x01%ct%x01%s%x01%an%x01%ae%x00".to_string());
+    } else {
+        args.push("--format=format:%H%x01%P%x01%ct%x01%s%x01%an%x01%ae%x00".to_string());
+    }
+    if let Some(ref lines) = query.lines {
+        args.push("-L".to_string());
+        args.push(format!("{},{}:{}", lines.start, lines.end, lines.path));
+    }
+    if query.requires_single_revision() {
+        let rev = revision.unwrap_or("HEAD");
+        validate_ref_name(rev)?;
+        args.push(rev.to_string());
+    } else if let Some(rev) = revision {
         validate_ref_name(rev)?;
         args.push(rev.to_string());
     } else {
@@ -5667,9 +5840,11 @@ fn history_log_args(
                 .map(|arg| (*arg).to_string()),
         );
     }
-    if let Some(spec) = spec {
-        args.push("--".to_string());
-        args.push(spec.to_string());
+    if !lines_active {
+        if let Some(spec) = spec {
+            args.push("--".to_string());
+            args.push(spec.to_string());
+        }
     }
     Ok(args)
 }
@@ -5874,7 +6049,66 @@ fn parse_history_record(record: &str) -> Option<RawCommitNode> {
         author_name,
         author_email,
         summary,
+        path_at_commit: None,
+        line_patch: None,
     })
+}
+
+/// True when `rest` begins with a 40- or 64-character hex commit OID followed
+/// by `\x01` (our record header separator). Guards extended-record splitting
+/// against literal `\x1e` bytes appearing inside `-L` diff patches or commit
+/// messages.
+fn starts_with_oid_field(rest: &str) -> bool {
+    let Some((oid, _)) = rest.split_once('\x01') else {
+        return false;
+    };
+    (oid.len() == 40 || oid.len() == 64) && oid.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Parses `git log` output produced with sentinel format
+/// `%x1e%H%x01%P%x01%ct%x01%s%x01%an%x01%ae%x00` followed by per-commit
+/// `--name-only` path lines (when `capture_path` is true) or `-L` unified
+/// diff hunks (when `capture_patch` is true).
+fn parse_extended_history_output(
+    stdout: &str,
+    capture_path: bool,
+    capture_patch: bool,
+) -> Vec<RawCommitNode> {
+    let mut starts: Vec<usize> = Vec::new();
+    for (idx, _) in stdout.match_indices('\x1e') {
+        let at_line_start = idx == 0 || stdout.as_bytes()[idx - 1] == b'\n';
+        if at_line_start && starts_with_oid_field(&stdout[idx + 1..]) {
+            starts.push(idx);
+        }
+    }
+
+    let mut commits = Vec::with_capacity(starts.len());
+    for (pos, &start) in starts.iter().enumerate() {
+        let end = starts.get(pos + 1).copied().unwrap_or(stdout.len());
+        let chunk = &stdout[start + 1..end];
+        let Some((header, trailing)) = chunk.split_once('\x00') else {
+            continue;
+        };
+        let Some(mut node) = parse_history_record(header.trim_matches('\n')) else {
+            continue;
+        };
+        if capture_path {
+            let path = trailing
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .map(String::from);
+            node.path_at_commit = path;
+        }
+        if capture_patch {
+            let patch = trailing.trim_matches('\n');
+            if !patch.is_empty() {
+                node.line_patch = Some(patch.to_string());
+            }
+        }
+        commits.push(node);
+    }
+    commits
 }
 
 /// Returns a synthesized git-shaped new-file diff when `file_path` is
@@ -6508,12 +6742,25 @@ fn parse_status_records(bytes: &[u8]) -> Vec<RawStatusRecord> {
     records
 }
 
+fn push_blame_option_args<'a>(args: &mut Vec<&'a str>, options: BlameOptions) {
+    if options.ignore_whitespace {
+        args.push("-w");
+    }
+    if options.detect_moves {
+        args.push("-M");
+    }
+    if options.detect_copies {
+        args.push("-C");
+    }
+}
+
 /// [`GitReader::get_file_blame`] at a revision: peel to a commit oid, then
 /// blame the path as recorded in that commit.
 fn blame_at_revision(
     repo: &Path,
     file_path: &str,
     revision: &str,
+    options: BlameOptions,
 ) -> Result<Vec<BlameLine>, CommandError> {
     crate::engine::git_writer::validate_oid_or_revision(revision)?;
     // Lexical containment only: the path is read from a tree object, never
@@ -6527,11 +6774,12 @@ fn blame_at_revision(
         .map_err(|_| format!("Blame unavailable: '{revision}' does not name a commit"))?;
     // Same literal-path note as the working-tree form: `git blame` takes a
     // path, not a pathspec, and rejects `:(literal)` magic.
-    let (stdout, incomplete) = git_text_capped(
-        repo,
-        &["blame", "--porcelain", oid, "--", file_path],
-        budget::MAX_BLAME_BYTES,
-    )?;
+    let mut blame_args = vec!["blame", "--porcelain"];
+    push_blame_option_args(&mut blame_args, options);
+    blame_args.push(oid);
+    blame_args.push("--");
+    blame_args.push(file_path);
+    let (stdout, incomplete) = git_text_capped(repo, &blame_args, budget::MAX_BLAME_BYTES)?;
     if let Some(reason) = incomplete {
         return Err(format!("Blame unavailable: {}", reason.describe()).into());
     }
@@ -12047,7 +12295,7 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
                     blame_json(&new),
                     "{file} at {revision:?}: --porcelain differs from --line-porcelain"
                 );
-                let shipped = GitReader::get_file_blame(path, file, revision).unwrap();
+                let shipped = GitReader::get_file_blame(path, file, revision, None).unwrap();
                 assert_eq!(
                     blame_json(&shipped),
                     blame_json(&old),
@@ -12081,19 +12329,19 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
             moved.contains("\nfilename old.txt\n") && moved.contains("\nfilename moved.txt\n"),
             "the filename changes inside one file's blame: {moved}"
         );
-        let story = GitReader::get_file_blame(path, "story.txt", None).unwrap();
+        let story = GitReader::get_file_blame(path, "story.txt", None, None).unwrap();
         let authors: HashSet<&str> = story.iter().map(|l| l.author_name.as_str()).collect();
         assert_eq!(authors, HashSet::from(["Ann", "Bob", "Cy"]));
-        let latin = GitReader::get_file_blame(path, "latin.txt", None).unwrap();
+        let latin = GitReader::get_file_blame(path, "latin.txt", None, None).unwrap();
         // Git re-encodes the byte on its way out, so this names the author
         // whole; the lossy decode of a truly invalid name is the same call
         // for both parsers (they read the same `&str`).
         assert!(latin[0].author_name.starts_with("Ren"), "{:?}", latin[0]);
-        let crlf = GitReader::get_file_blame(path, "crlf.txt", None).unwrap();
+        let crlf = GitReader::get_file_blame(path, "crlf.txt", None, None).unwrap();
         assert_eq!(crlf[0].content, "one", "CRLF is stripped as it always was");
-        let nonl = GitReader::get_file_blame(path, "nonl.txt", None).unwrap();
+        let nonl = GitReader::get_file_blame(path, "nonl.txt", None, None).unwrap();
         assert_eq!(nonl[1].content, "last without newline");
-        assert!(GitReader::get_file_blame(path, "empty.txt", None)
+        assert!(GitReader::get_file_blame(path, "empty.txt", None, None)
             .unwrap()
             .is_empty());
     }
@@ -12256,7 +12504,7 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
             "the old format is past the cap for this file: {} bytes",
             old.0.len()
         );
-        let lines = GitReader::get_file_blame(path, "big.txt", Some("HEAD"))
+        let lines = GitReader::get_file_blame(path, "big.txt", Some("HEAD"), None)
             .expect("a 40,000-line one-commit file is under the bound");
         assert_eq!(lines.len(), 40_000);
         assert_eq!(lines[0].line_no, 1);
@@ -12276,7 +12524,7 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
         let dir = one_commit_big_file(200_000, 10, "Test User", "big");
         let path = dir.path().to_str().unwrap();
         for revision in [Some("HEAD"), None] {
-            let error = GitReader::get_file_blame(path, "big.txt", revision)
+            let error = GitReader::get_file_blame(path, "big.txt", revision, None)
                 .expect_err("a blame over the IPC budget must not be returned");
             let message = error.message();
             assert!(
@@ -12287,7 +12535,8 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
         // The same payload is accepted below the bound.
         let small = one_commit_big_file(50_000, 10, "Test User", "big");
         let lines =
-            GitReader::get_file_blame(small.path().to_str().unwrap(), "big.txt", None).unwrap();
+            GitReader::get_file_blame(small.path().to_str().unwrap(), "big.txt", None, None)
+                .unwrap();
         assert_eq!(lines.len(), 50_000);
         assert!(blame_json(&lines).len() < budget::MAX_BLAME_BYTES);
     }
@@ -12299,7 +12548,7 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
     fn blame_over_the_porcelain_cap_is_refused_for_size_never_partial() {
         let dir = one_commit_big_file(120_000, 100, "Test User", "big");
         let path = dir.path().to_str().unwrap();
-        let error = GitReader::get_file_blame(path, "big.txt", Some("HEAD"))
+        let error = GitReader::get_file_blame(path, "big.txt", Some("HEAD"), None)
             .expect_err("a blame over the cap must not be returned");
         let message = error.message();
         assert!(
@@ -20398,5 +20647,167 @@ mod relocated_cli_cycle_tests {
     ] {
         assert!(!head_is_unborn(dir.path(), err), "{err}");
     }
+    }
+
+    #[test]
+    fn blame_options_ignore_whitespace_and_detect_moves_and_copies() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        let path = root.to_str().unwrap();
+        git_in(root, &["init", "-q", "-b", "main"]);
+        git_in(root, &["config", "user.name", "Alice"]);
+        git_in(root, &["config", "user.email", "alice@example.com"]);
+
+        std::fs::write(
+            root.join("alpha.txt"),
+            "fn alpha() {\n    let x = 1;\n    let y = 2;\n    let z = x + y;\n    println!(\"{z}\");\n}\n",
+        )
+        .unwrap();
+        git_in(root, &["add", "alpha.txt"]);
+        git_in(
+            root,
+            &[
+                "commit",
+                "-q",
+                "--author=Alice <alice@example.com>",
+                "-m",
+                "initial",
+            ],
+        );
+
+        // Reformat whitespace as Bob
+        std::fs::write(
+            root.join("alpha.txt"),
+            "fn alpha() {\n        let x = 1;\n    let y = 2;\n    let z = x + y;\n    println!(\"{z}\");\n}\n",
+        )
+        .unwrap();
+        git_in(root, &["add", "alpha.txt"]);
+        git_in(
+            root,
+            &[
+                "commit",
+                "-q",
+                "--author=Bob <bob@example.com>",
+                "-m",
+                "reformat whitespace",
+            ],
+        );
+
+        // Without -w, line 2 is attributed to Bob; with -w, it returns to Alice (both working-tree and HEAD)
+        let plain = GitReader::get_file_blame(path, "alpha.txt", None, None).unwrap();
+        assert_eq!(plain[1].author_name, "Bob");
+
+        let opts_w = Some(BlameOptions {
+            ignore_whitespace: true,
+            detect_moves: false,
+            detect_copies: false,
+        });
+        let wt_w = GitReader::get_file_blame(path, "alpha.txt", None, opts_w).unwrap();
+        assert_eq!(wt_w[1].author_name, "Alice");
+        let rev_w = GitReader::get_file_blame(path, "alpha.txt", Some("HEAD"), opts_w).unwrap();
+        assert_eq!(rev_w[1].author_name, "Alice");
+
+        // Exercise -M and -C options cleanly in both modes
+        let opts_mc = Some(BlameOptions {
+            ignore_whitespace: true,
+            detect_moves: true,
+            detect_copies: true,
+        });
+        let wt_mc = GitReader::get_file_blame(path, "alpha.txt", None, opts_mc).unwrap();
+        assert_eq!(wt_mc.len(), 6);
+        let rev_mc = GitReader::get_file_blame(path, "alpha.txt", Some("HEAD"), opts_mc).unwrap();
+        assert_eq!(rev_mc.len(), 6);
+    }
+
+    #[test]
+    fn history_query_supports_follow_pickaxe_regex_and_line_range() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        let path = root.to_str().unwrap();
+        git_in(root, &["init", "-q", "-b", "main"]);
+        git_in(root, &["config", "user.name", "Alice"]);
+        git_in(root, &["config", "user.email", "alice@example.com"]);
+
+        std::fs::write(
+            root.join("old name.txt"),
+            "alpha\nbeta\n-special-flag\ndelta\n",
+        )
+        .unwrap();
+        git_in(root, &["add", "."]);
+        git_in(root, &["commit", "-q", "-m", "add old name"]);
+
+        std::fs::rename(root.join("old name.txt"), root.join("new name.txt")).unwrap();
+        std::fs::write(
+            root.join("new name.txt"),
+            "alpha\nbeta-updated\n-special-flag\ndelta\n",
+        )
+        .unwrap();
+        git_in(root, &["add", "."]);
+        git_in(root, &["commit", "-q", "-m", "rename and update"]);
+
+        // 1. --follow tracks across rename and populates path_at_commit
+        let follow_q = HistoryQuery {
+            path: Some("new name.txt".to_string()),
+            follow: true,
+            ..HistoryQuery::default()
+        };
+        let followed =
+            GitReader::read_commit_history_paged(path, 0, 10, None, &follow_q, RefScope::Named)
+                .unwrap();
+        assert_eq!(followed.len(), 2);
+        assert_eq!(followed[0].path_at_commit.as_deref(), Some("new name.txt"));
+        assert_eq!(followed[1].path_at_commit.as_deref(), Some("old name.txt"));
+
+        // 2. -S pickaxe works even with a leading dash pattern
+        let pickaxe_q = HistoryQuery {
+            pickaxe: Some("-special-flag".to_string()),
+            ..HistoryQuery::default()
+        };
+        let picked =
+            GitReader::read_commit_history_paged(path, 0, 10, None, &pickaxe_q, RefScope::Named)
+                .unwrap();
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].summary, "add old name");
+
+        // 3. -G regex matches line edits
+        let regex_q = HistoryQuery {
+            regex: Some("beta-updated".to_string()),
+            ..HistoryQuery::default()
+        };
+        let regexed =
+            GitReader::read_commit_history_paged(path, 0, 10, None, &regex_q, RefScope::Named)
+                .unwrap();
+        assert_eq!(regexed.len(), 1);
+        assert_eq!(regexed[0].summary, "rename and update");
+
+        // 4. -L line range returns commits with line_patch diffs
+        let lines_q = HistoryQuery {
+            lines: Some(crate::analyzer::filter::LineRangeFilter {
+                start: 1,
+                end: 3,
+                path: "new name.txt".to_string(),
+            }),
+            ..HistoryQuery::default()
+        };
+        let lined =
+            GitReader::read_commit_history_paged(path, 0, 10, None, &lines_q, RefScope::Named)
+                .unwrap();
+        assert_eq!(lined.len(), 2);
+        assert!(
+            lined[0]
+                .line_patch
+                .as_deref()
+                .is_some_and(|p| p.contains("+beta-updated")),
+            "expected line_patch with +beta-updated, got {:?}",
+            lined[0].line_patch
+        );
+        assert!(
+            lined[1]
+                .line_patch
+                .as_deref()
+                .is_some_and(|p| p.contains("+-special-flag")),
+            "expected line_patch with +-special-flag, got {:?}",
+            lined[1].line_patch
+        );
     }
 }

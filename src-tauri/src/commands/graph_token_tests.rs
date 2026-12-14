@@ -633,3 +633,39 @@ fn a_token_in_the_old_48_character_format_is_refused() {
         assert!(!answer.rows.is_empty());
     });
 }
+
+#[test]
+fn view_key_distinguishes_structured_investigation_filter_fields() {
+    let base = view_key("/repo", 100, Some(r#"path:"src/main.rs""#), RefScope::Named);
+    let with_follow = view_key(
+        "/repo",
+        100,
+        Some(r#"path:"src/main.rs" follow:true"#),
+        RefScope::Named,
+    );
+    let with_pickaxe = view_key(
+        "/repo",
+        100,
+        Some(r#"path:"src/main.rs" pickaxe:"needle""#),
+        RefScope::Named,
+    );
+    let with_regex = view_key(
+        "/repo",
+        100,
+        Some(r#"path:"src/main.rs" regex:"fn\s+main""#),
+        RefScope::Named,
+    );
+    let with_lines = view_key(
+        "/repo",
+        100,
+        Some(r#"lines:"1,10:src/main.rs""#),
+        RefScope::Named,
+    );
+    let keys = [base, with_follow, with_pickaxe, with_regex, with_lines];
+    let unique: std::collections::HashSet<u64> = keys.into_iter().collect();
+    assert_eq!(
+        unique.len(),
+        keys.len(),
+        "each investigation filter variant must produce a distinct view_key"
+    );
+}

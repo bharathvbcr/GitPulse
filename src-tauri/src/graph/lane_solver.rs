@@ -11,6 +11,12 @@ pub struct RawCommitNode {
     pub author_name: String,
     pub author_email: String,
     pub summary: String,
+    /// Historical path of the followed file at this commit when `follow:true` is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_at_commit: Option<String>,
+    /// Line-evolution unified diff patch when `lines:` (`git log -L`) is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_patch: Option<String>,
 }
 
 /// The parent id of a commit whose real parents are known to exist but were not
@@ -61,6 +67,12 @@ pub struct VisualCommitRow {
     /// existed deserializable.
     #[serde(default)]
     pub is_mainline: bool,
+    /// Historical path of the followed file at this commit when `follow:true` is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_at_commit: Option<String>,
+    /// Line-evolution unified diff patch when `lines:` (`git log -L`) is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line_patch: Option<String>,
 }
 
 /// The column the mainline is pinned to for the whole window.
@@ -663,6 +675,8 @@ impl LaneSolver {
                 is_merge: commit.parent_ids.len() > 1,
                 is_root: commit.parent_ids.is_empty(),
                 is_mainline: seg_of_row[i] == MAINLINE_SEGMENT,
+                path_at_commit: commit.path_at_commit.clone(),
+                line_patch: commit.line_patch.clone(),
             });
         }
 
@@ -683,6 +697,8 @@ mod tests {
             author_name: "Developer".to_string(),
             author_email: "dev@example.com".to_string(),
             summary: format!("Commit {}", id),
+            path_at_commit: None,
+            line_patch: None,
         }
     }
 

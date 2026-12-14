@@ -75,7 +75,14 @@
    */
   const COMMIT_OVERSCAN = 8;
   import { LAYERS } from "../ui/layers";
-  import { GitCommit, Loader } from "@lucide/svelte";
+  import { GitCommit, History, Loader, Regex, Search, X } from "@lucide/svelte";
+  import {
+    buildLinesToken,
+    buildPickaxeToken,
+    buildRegexToken,
+    hasLinesFilter,
+    upsertFilterToken,
+  } from "../graph/filterQuery";
   import CommitRow from "./CommitRow.svelte";
   import EmptyState from "./EmptyState.svelte";
   import GraphNodeTooltip from "./GraphNodeTooltip.svelte";
@@ -83,6 +90,46 @@
   import GraphClipNotice from "./GraphClipNotice.svelte";
 
   let isLoadingMore = $state(false);
+  type ActiveTokenHelper = "pickaxe" | "regex" | "lines" | null;
+  let activeTokenHelper = $state<ActiveTokenHelper>(null);
+  let tokenInput = $state("");
+  let linesStart = $state("1");
+  let linesEnd = $state("40");
+  let linesPath = $state("");
+
+  function openTokenHelper(kind: Exclude<ActiveTokenHelper, null>) {
+    if (activeTokenHelper === kind) {
+      activeTokenHelper = null;
+      return;
+    }
+    activeTokenHelper = kind;
+    tokenInput = "";
+    if (kind === "lines" && !linesPath && $repoStore.selectedFilePath) {
+      linesPath = $repoStore.selectedFilePath;
+    }
+  }
+
+  function applyTokenHelper(event: Event) {
+    event.preventDefault();
+    const current = $filterStore.searchQuery;
+    if (activeTokenHelper === "pickaxe") {
+      const term = tokenInput.trim();
+      if (!term) return;
+      filterStore.setSearch(upsertFilterToken(current, "pickaxe:", buildPickaxeToken(term)));
+    } else if (activeTokenHelper === "regex") {
+      const pattern = tokenInput.trim();
+      if (!pattern) return;
+      filterStore.setSearch(upsertFilterToken(current, "regex:", buildRegexToken(pattern)));
+    } else if (activeTokenHelper === "lines") {
+      const path = linesPath.trim();
+      const start = Number.parseInt(linesStart, 10);
+      const end = Number.parseInt(linesEnd, 10);
+      if (!path || !Number.isFinite(start) || !Number.isFinite(end) || start < 1 || end < start) return;
+      filterStore.setSearch(upsertFilterToken(current, "lines:", buildLinesToken(start, end, path)));
+    }
+    activeTokenHelper = null;
+    tokenInput = "";
+  }
 
   let loadMoreLabel = $derived.by(() => {
     const next = nextLoadLimit($graphStore.maxCommits);
@@ -171,6 +218,17 @@
   // identical reloads (signature check), which is what keeps the strip cache
   // alive between watcher refreshes.
   let filteredRows = $derived($graphStore.rows);
+  let linesFilterActive = $derived(
+    hasLinesFilter($filterStore.searchQuery) || filteredRows.some((r) => Boolean(r.line_patch)),
+  );
+  let activeLinePatchRow = $derived.by(() => {
+    if (!linesFilterActive) return null;
+    const selected = filteredRows.find((r) => r.id === currentId && Boolean(r.line_patch));
+    return selected ?? filteredRows.find((r) => Boolean(r.line_patch)) ?? null;
+  });
+  let linePatchLines = $derived(
+    activeLinePatchRow?.line_patch ? activeLinePatchRow.line_patch.split("\n") : [],
+  );
   // Commits Graph's Suspects list ranked, chipped on their rows here.
   let suspectByCommit = $derived(suspectMarks($suspectsQuery, $currentRepoPath));
 
@@ -932,7 +990,104 @@
   });
 </script>
 
-<div bind:this={root} class="flex-1 flex overflow-hidden relative bg-background">
+<div class="flex-1 flex flex-col min-h-0 overflow-hidden bg-background">
+  <!-- Investigation filter token helpers (`pickaxe:`, `regex:`, `lines:`) -->
+  <div class="px-3 py-1 flex flex-wrap items-center gap-1.5 bg-surface/40 text-micro font-sans shrink-0">
+    <span class="text-textMuted">Filter:</span>
+    <button
+      type="button"
+      class="gp-btn px-1.5! text-micro flex items-center gap-1 {activeTokenHelper === 'pickaxe' ? 'text-accent bg-accent/15 border-accent!' : 'text-textMuted'}"
+      data-size="sm"
+      data-filter-helper="pickaxe"
+      onclick={() => openTokenHelper("pickaxe")}
+      title="Search commits that added or removed a literal string (-S)"
+    >
+      <Search size={10} />
+      <span>pickaxe:</span>
+    </button>
+    <button
+      type="button"
+      class="gp-btn px-1.5! text-micro flex items-center gap-1 {activeTokenHelper === 'regex' ? 'text-accent bg-accent/15 border-accent!' : 'text-textMuted'}"
+      data-size="sm"
+      data-filter-helper="regex"
+      onclick={() => openTokenHelper("regex")}
+      title="Search commits whose patch matches a regular expression (-G)"
+    >
+      <Regex size={10} />
+      <span>regex:</span>
+    </button>
+    <button
+      type="button"
+      class="gp-btn px-1.5! text-micro flex items-center gap-1 {activeTokenHelper === 'lines' ? 'text-accent bg-accent/15 border-accent!' : 'text-textMuted'}"
+      data-size="sm"
+      data-filter-helper="lines"
+      onclick={() => openTokenHelper("lines")}
+      title="Trace the evolution of a line range in a file (-L)"
+    >
+      <History size={10} />
+      <span>lines:</span>
+    </button>
+    {#if activeTokenHelper === "pickaxe" || activeTokenHelper === "regex"}
+      <form onsubmit={applyTokenHelper} class="flex items-center gap-1.5 ml-1">
+        <input
+          type="text"
+          bind:value={tokenInput}
+          placeholder={activeTokenHelper === "pickaxe" ? "String added/removed…" : "Regex pattern…"}
+          aria-label={activeTokenHelper === "pickaxe" ? "Pickaxe search string" : "Regex search pattern"}
+          class="rounded border border-edge bg-surface text-textPrimary outline-none focus:border-accent text-micro font-mono px-2 py-0.5 w-48"
+        />
+        <button type="submit" class="gp-btn" data-size="sm">Apply</button>
+        <button
+          type="button"
+          class="gp-btn px-1!"
+          data-variant="ghost"
+          data-size="sm"
+          aria-label="Cancel filter helper"
+          onclick={() => (activeTokenHelper = null)}
+        >
+          <X size={11} />
+        </button>
+      </form>
+    {:else if activeTokenHelper === "lines"}
+      <form onsubmit={applyTokenHelper} class="flex flex-wrap items-center gap-1.5 ml-1">
+        <input
+          type="number"
+          min="1"
+          bind:value={linesStart}
+          aria-label="Start line"
+          class="rounded border border-edge bg-surface text-textPrimary outline-none focus:border-accent text-micro font-mono px-1.5 py-0.5 w-16"
+        />
+        <span class="text-textMuted">–</span>
+        <input
+          type="number"
+          min="1"
+          bind:value={linesEnd}
+          aria-label="End line"
+          class="rounded border border-edge bg-surface text-textPrimary outline-none focus:border-accent text-micro font-mono px-1.5 py-0.5 w-16"
+        />
+        <input
+          type="text"
+          bind:value={linesPath}
+          placeholder="path/to/file.rs"
+          aria-label="File path for line range"
+          class="rounded border border-edge bg-surface text-textPrimary outline-none focus:border-accent text-micro font-mono px-2 py-0.5 w-48"
+        />
+        <button type="submit" class="gp-btn" data-size="sm">Apply</button>
+        <button
+          type="button"
+          class="gp-btn px-1!"
+          data-variant="ghost"
+          data-size="sm"
+          aria-label="Cancel line range helper"
+          onclick={() => (activeTokenHelper = null)}
+        >
+          <X size={11} />
+        </button>
+      </form>
+    {/if}
+  </div>
+
+<div bind:this={root} class="flex-1 flex overflow-hidden relative bg-background min-h-0">
   <!-- Loading and error states live above the panes: a graph load on a huge
        repository is seconds of work, and "nothing happened" is not an
        acceptable answer for it. -->
@@ -1102,4 +1257,19 @@
        same graph context the pointer tooltip shows, merge destination and
        author stats included, so none of it is pointer-only. -->
   <div class="sr-only" role="status" aria-live="polite">{focusAnnouncement}</div>
+</div>
+{#if activeLinePatchRow && linePatchLines.length > 0}
+  <section
+    data-testid="line-evolution-patch"
+    aria-label="Line evolution patch for {activeLinePatchRow.id.slice(0, 7)}"
+    class="max-h-56 overflow-auto bg-surface px-3 py-2 font-mono text-micro shrink-0"
+  >
+    <div class="flex items-center justify-between gap-2 pb-1 font-sans text-micro text-textMuted">
+      <span>
+        Line evolution · <span class="font-mono text-accent">{activeLinePatchRow.id.slice(0, 7)}</span> — {activeLinePatchRow.summary}
+      </span>
+    </div>
+    <pre class="m-0 whitespace-pre select-text leading-relaxed">{#each linePatchLines as line, idx (idx)}<span class="block {line.startsWith('+') && !line.startsWith('+++') ? 'text-ok bg-ok/10' : line.startsWith('-') && !line.startsWith('---') ? 'text-danger bg-danger/10' : line.startsWith('@@') ? 'text-accent' : 'text-textPrimary'}">{line}</span>{/each}</pre>
+  </section>
+{/if}
 </div>

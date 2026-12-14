@@ -74,7 +74,7 @@
     return registerPageSearch("history:graph", {
       kind: "filter",
       label: "Filter commits",
-      placeholder: "Filter commits by message, author or path (author:alice, feat:)…",
+      placeholder: 'Filter commits (author:, path:"…", follow:true, pickaxe:"…", regex:"…", lines:"1,40:file")…',
       query: () => $filterStore.searchQuery,
       setQuery: (next) => filterStore.setSearch(next),
       chip: () =>

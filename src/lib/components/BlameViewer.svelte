@@ -1,11 +1,13 @@
 <script lang="ts">
   import { untrack } from "svelte";
-  import type { BlameLine } from "../files/types";
+  import type { BlameLine, BlameOptions } from "../files/types";
   import { densityStore } from "../stores/densityStore";
   import { rowHeight } from "../ui/density";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
+  import { filterStore } from "../stores/filterStore";
+  import { buildLinesToken } from "../graph/filterQuery";
   import { invoke } from "../ipc/invoke";
-  import { Bug, CornerLeftUp, FileCode, Search, Undo2, X } from "@lucide/svelte";
+  import { Bug, CornerLeftUp, FileCode, History, Search, Undo2, X } from "@lucide/svelte";
   import { openSuspectsFor } from "../codeintel/openSuspects";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { coverageHitClass } from "../coverage/format";
@@ -95,9 +97,21 @@
    * the working tree. The path differs from the selected file once a step
    * crosses a rename, which is why it travels with the revision.
    */
-  type BlameTarget = { repo: string; path: string; revision: string | null };
+  type BlameTarget = { repo: string; path: string; revision: string | null; options: BlameOptions };
   let running: BlameTarget | null = null;
   let queued: BlameTarget | null = null;
+  /** Blame flag toggles (`-w`, `-M`, `-C`) forwarded to `cmd_get_file_blame`. */
+  let ignoreWhitespace = $state(false);
+  let detectMoves = $state(false);
+  let detectCopies = $state(false);
+  const blameOptions = $derived<BlameOptions>({
+    ignore_whitespace: ignoreWhitespace,
+    detect_moves: detectMoves,
+    detect_copies: detectCopies,
+  });
+  function blameOptionsKey(opts: BlameOptions): string {
+    return `${opts.ignore_whitespace ? 1 : 0}${opts.detect_moves ? 1 : 0}${opts.detect_copies ? 1 : 0}`;
+  }
   /**
    * The steps taken back through history from the selected file, newest
    * last. Empty means the working tree is shown. Owned per selection: picking
@@ -112,13 +126,24 @@
   let requestCount = 0;
   let loadedSubject: string | null = null;
 
-  async function loadBlameFor(repo: string, path: string, revision: string | null = null) {
+  async function loadBlameFor(
+    repo: string,
+    path: string,
+    revision: string | null = null,
+    options: BlameOptions = blameOptions,
+  ) {
     if (!repo || !path) return;
-    const subject = `${repo}\u0000${path}\u0000${revision ?? ""}`;
+    const optsKey = blameOptionsKey(options);
+    const subject = `${repo}\u0000${path}\u0000${revision ?? ""}\u0000${optsKey}`;
     if (running) {
       // One IPC pair at a time, plus the latest requested refresh. Content
       // storms cannot cancel/restart the same slow request indefinitely.
-      if (running.repo !== repo || running.path !== path || running.revision !== revision) {
+      if (
+        running.repo !== repo ||
+        running.path !== path ||
+        running.revision !== revision ||
+        blameOptionsKey(running.options) !== optsKey
+      ) {
         inflight?.cancel();
         if (loadedSubject !== subject) {
           blameLines = [];
@@ -129,7 +154,7 @@
           coverageFailed = false;
         }
       }
-      queued = { repo, path, revision };
+      queued = { repo, path, revision, options };
       if (loadedSubject !== subject || blameLines.length === 0) {
         isLoading = true;
       }
@@ -137,7 +162,7 @@
       coverageFailed = false;
       return;
     }
-    running = { repo, path, revision };
+    running = { repo, path, revision, options };
     detailScope.update(repo, "blame", { blame: ++requestCount });
     inflight?.cancel();
     const guard = createAsyncGuard();
@@ -155,6 +180,7 @@
           repoPath: repo,
           filePath: path,
           revision,
+          options,
         }),
         // Coverage describes the working tree; a historical blame has none,
         // and that is not a failed lookup.
@@ -204,8 +230,43 @@
       running = null;
       const next = queued;
       queued = null;
-      if (next && !disposed) void loadBlameFor(next.repo, next.path, next.revision);
+      if (next && !disposed) void loadBlameFor(next.repo, next.path, next.revision, next.options);
     }
+  }
+
+  function toggleBlameFlag(flag: "w" | "M" | "C") {
+    if (flag === "w") ignoreWhitespace = !ignoreWhitespace;
+    else if (flag === "M") detectMoves = !detectMoves;
+    else detectCopies = !detectCopies;
+    const repo = $repoStore.currentPath;
+    const path = $repoStore.selectedFilePath;
+    if (!repo || !path) return;
+    const at = atRevision;
+    void loadBlameFor(repo, at?.path ?? path, at?.revision ?? null, {
+      ignore_whitespace: ignoreWhitespace,
+      detect_moves: detectMoves,
+      detect_copies: detectCopies,
+    });
+  }
+
+  function openLineHistory(startLine: number, endLine: number) {
+    const activePath = atRevision?.path ?? filePath;
+    if (!activePath) return;
+    filterStore.setSearch(buildLinesToken(startLine, endLine, activePath));
+    repoStore.setHistoryList("commits");
+    repoStore.setActiveTab("history", "graph");
+  }
+
+  function blockEndLine(startIndex: number): number {
+    const head = visibleLines[startIndex];
+    if (!head) return 1;
+    let end = head.line_no;
+    for (let i = startIndex + 1; i < visibleLines.length; i += 1) {
+      const row = visibleLines[i];
+      if (!row || row.commit_id !== head.commit_id || row.line_no !== end + 1) break;
+      end = row.line_no;
+    }
+    return end;
   }
 
   /**
@@ -620,6 +681,59 @@
          down to nothing. -->
     <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-meta text-textMuted min-w-0 max-w-full">
       {#if filePath}
+        <div class="flex items-center gap-1 shrink-0" role="group" aria-label="Blame options">
+          <button
+            type="button"
+            data-blame-flag="w"
+            aria-pressed={ignoreWhitespace}
+            onclick={() => toggleBlameFlag("w")}
+            class="gp-btn px-1.5! font-mono text-micro {ignoreWhitespace ? 'text-accent bg-accent/15 border-accent!' : 'text-textMuted'}"
+            data-size="sm"
+            title="Ignore whitespace changes (-w)"
+          >
+            -w
+          </button>
+          <button
+            type="button"
+            data-blame-flag="M"
+            aria-pressed={detectMoves}
+            onclick={() => toggleBlameFlag("M")}
+            class="gp-btn px-1.5! font-mono text-micro {detectMoves ? 'text-accent bg-accent/15 border-accent!' : 'text-textMuted'}"
+            data-size="sm"
+            title="Detect moved or copied lines within this file (-M)"
+          >
+            -M
+          </button>
+          <button
+            type="button"
+            data-blame-flag="C"
+            aria-pressed={detectCopies}
+            onclick={() => toggleBlameFlag("C")}
+            class="gp-btn px-1.5! font-mono text-micro {detectCopies ? 'text-accent bg-accent/15 border-accent!' : 'text-textMuted'}"
+            data-size="sm"
+            title="Detect lines moved or copied from other files (-C)"
+          >
+            -C
+          </button>
+        </div>
+        {#if blameLines.length > 0}
+          <button
+            type="button"
+            data-blame-line-history-toolbar
+            onclick={() => {
+              const target = highlightedLineNo ?? 1;
+              const end = Math.min(blameLines.length, target + 29);
+              openLineHistory(target, end);
+            }}
+            class="gp-btn px-1.5! text-micro flex items-center gap-1 shrink-0 text-textMuted"
+            data-variant="ghost"
+            data-size="sm"
+            title="Open line-range history (git log -L) in History"
+          >
+            <History size={11} />
+            <span>Lines</span>
+          </button>
+        {/if}
         <div class="flex min-w-0 shrink items-center gap-1">
           <FindField
             bind:this={blameFindFieldRef}
@@ -901,6 +1015,19 @@
                     aria-label="Blame the parent of commit {shortHash(line.commit_id)}"
                     onclick={() => stepToParent(line)}
                   ><CornerLeftUp size={11} /></button>
+                {:else}
+                  <span class="w-4 shrink-0"></span>
+                {/if}
+                {#if !grouped}
+                  {@const endLine = blockEndLine(index)}
+                  <button
+                    type="button"
+                    data-blame-line-history
+                    class="w-4 shrink-0 flex items-center justify-center text-faint hover:text-accent focus-visible:text-accent"
+                    title="Trace lines {line.line_no}–{endLine} in History (git log -L)"
+                    aria-label="Trace lines {line.line_no} to {endLine} in History"
+                    onclick={() => openLineHistory(line.line_no, endLine)}
+                  ><History size={11} /></button>
                 {:else}
                   <span class="w-4 shrink-0"></span>
                 {/if}
