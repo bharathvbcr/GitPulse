@@ -4,8 +4,9 @@
 //! with `GITLAB_TOKEN` / `GL_TOKEN` environment fallback. Zero proxy/relay coupling.
 
 use super::{
-    forge_http_request, lookup_forge_token, validate_https_api_base, ForgeIssue, ForgeKind,
-    ForgeNoteReceipt, ForgePipelineRun, ForgeProvider, ForgePullRequest, ForgeRepoRef,
+    forge_http_request, lookup_forge_token, validate_https_api_base, CreatePrParams, ForgeIssue,
+    ForgeKind, ForgeNoteReceipt, ForgePipelineRun, ForgeProvider, ForgePullRequest, ForgeRepoRef,
+    UpdatePrParams,
 };
 use crate::ipc_error::CommandError;
 use http::Method;
@@ -89,6 +90,14 @@ impl ForgeProvider for GitLabProvider {
         parse_gitlab_mrs(&body)
     }
 
+    fn list_merged_pull_requests(
+        &self,
+        repo: &ForgeRepoRef,
+    ) -> Result<Vec<ForgePullRequest>, CommandError> {
+        let body = self.get_json(repo, "merge_requests?state=merged&per_page=30")?;
+        parse_gitlab_mrs(&body)
+    }
+
     fn list_pipelines(&self, repo: &ForgeRepoRef) -> Result<Vec<ForgePipelineRun>, CommandError> {
         let body = self.get_json(repo, "pipelines?per_page=20")?;
         parse_gitlab_pipelines(&body)
@@ -127,6 +136,101 @@ impl ForgeProvider for GitLabProvider {
         }
         parse_gitlab_note(&resp.body)
     }
+
+    fn create_pull_request(
+        &self,
+        repo: &ForgeRepoRef,
+        params: &CreatePrParams,
+    ) -> Result<ForgePullRequest, CommandError> {
+        let title = params.title.trim();
+        if title.is_empty() {
+            return Err(CommandError::from(
+                "GitLab merge request title cannot be empty",
+            ));
+        }
+        let token = Self::auth_token(&repo.host).ok_or_else(|| {
+            CommandError::from(format!(
+                "Creating a GitLab merge request on {} requires a token in Keychain or GITLAB_TOKEN",
+                repo.host
+            ))
+        })?;
+        let url = Self::project_endpoint(repo, "merge_requests")?;
+        let effective_title = if params.draft && !title.starts_with("Draft:") {
+            format!("Draft: {title}")
+        } else {
+            title.to_string()
+        };
+        let payload = serde_json::json!({
+            "source_branch": params.head,
+            "target_branch": params.base,
+            "title": effective_title,
+            "description": params.body,
+        });
+        let headers = [("PRIVATE-TOKEN", token.as_str(), true)];
+        let resp = forge_http_request(Method::POST, url, &headers, Some(&payload))?;
+        if !(200..300).contains(&resp.status) {
+            return Err(CommandError::from(format!(
+                "GitLab merge request creation failed with HTTP {}",
+                resp.status
+            )));
+        }
+        parse_gitlab_mr(&resp.body)
+    }
+
+    fn update_pull_request(
+        &self,
+        repo: &ForgeRepoRef,
+        mr_iid: u64,
+        params: &UpdatePrParams,
+    ) -> Result<ForgePullRequest, CommandError> {
+        if mr_iid == 0 {
+            return Err(CommandError::from("Invalid GitLab merge request IID"));
+        }
+        if params.base.is_none() && params.title.is_none() && params.body.is_none() {
+            return Err(CommandError::from(
+                "GitLab merge request update requires at least one field",
+            ));
+        }
+        let token = Self::auth_token(&repo.host).ok_or_else(|| {
+            CommandError::from(format!(
+                "Updating a GitLab merge request on {} requires a token in Keychain or GITLAB_TOKEN",
+                repo.host
+            ))
+        })?;
+        let url = Self::project_endpoint(repo, &format!("merge_requests/{mr_iid}"))?;
+        let mut obj = serde_json::Map::new();
+        if let Some(ref base) = params.base {
+            obj.insert("target_branch".to_string(), serde_json::json!(base));
+        }
+        if let Some(ref title) = params.title {
+            obj.insert("title".to_string(), serde_json::json!(title.trim()));
+        }
+        if let Some(ref body) = params.body {
+            obj.insert("description".to_string(), serde_json::json!(body));
+        }
+        let payload = serde_json::Value::Object(obj);
+        let headers = [("PRIVATE-TOKEN", token.as_str(), true)];
+        let resp = forge_http_request(Method::PUT, url, &headers, Some(&payload))?;
+        if !(200..300).contains(&resp.status) {
+            return Err(CommandError::from(format!(
+                "GitLab merge request update failed with HTTP {}",
+                resp.status
+            )));
+        }
+        parse_gitlab_mr(&resp.body)
+    }
+
+    fn get_pull_request_body(
+        &self,
+        repo: &ForgeRepoRef,
+        mr_iid: u64,
+    ) -> Result<String, CommandError> {
+        if mr_iid == 0 {
+            return Err(CommandError::from("Invalid GitLab merge request IID"));
+        }
+        let body = self.get_json(repo, &format!("merge_requests/{mr_iid}"))?;
+        parse_gitlab_mr_description(&body)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -160,6 +264,8 @@ struct GitLabMrRaw {
     author: Option<GitLabUser>,
     #[serde(default)]
     detailed_merge_status: String,
+    #[serde(default)]
+    description: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -203,25 +309,38 @@ struct GitLabNoteRaw {
     body: String,
 }
 
+fn map_gitlab_mr(mr: GitLabMrRaw) -> ForgePullRequest {
+    ForgePullRequest {
+        number: mr.iid,
+        title: mr.title,
+        state: normalize_gitlab_mr_state(&mr.state),
+        head_ref: mr.source_branch,
+        base_ref: mr.target_branch,
+        url: mr.web_url,
+        is_draft: mr.draft || mr.work_in_progress,
+        ci_status: mr.detailed_merge_status,
+        created_at: mr.created_at,
+        updated_at: mr.updated_at,
+        author: mr.author.map(|u| u.username).unwrap_or_default(),
+    }
+}
+
+pub fn parse_gitlab_mr(bytes: &[u8]) -> Result<ForgePullRequest, CommandError> {
+    let raw: GitLabMrRaw = serde_json::from_slice(bytes)
+        .map_err(|e| CommandError::from(format!("Invalid GitLab MR JSON: {e}")))?;
+    Ok(map_gitlab_mr(raw))
+}
+
+pub fn parse_gitlab_mr_description(bytes: &[u8]) -> Result<String, CommandError> {
+    let raw: GitLabMrRaw = serde_json::from_slice(bytes)
+        .map_err(|e| CommandError::from(format!("Invalid GitLab MR JSON: {e}")))?;
+    Ok(raw.description.unwrap_or_default())
+}
+
 pub fn parse_gitlab_mrs(bytes: &[u8]) -> Result<Vec<ForgePullRequest>, CommandError> {
     let raw: Vec<GitLabMrRaw> = serde_json::from_slice(bytes)
         .map_err(|e| CommandError::from(format!("Invalid GitLab MR JSON: {e}")))?;
-    Ok(raw
-        .into_iter()
-        .map(|mr| ForgePullRequest {
-            number: mr.iid,
-            title: mr.title,
-            state: normalize_gitlab_mr_state(&mr.state),
-            head_ref: mr.source_branch,
-            base_ref: mr.target_branch,
-            url: mr.web_url,
-            is_draft: mr.draft || mr.work_in_progress,
-            ci_status: mr.detailed_merge_status,
-            created_at: mr.created_at,
-            updated_at: mr.updated_at,
-            author: mr.author.map(|u| u.username).unwrap_or_default(),
-        })
-        .collect())
+    Ok(raw.into_iter().map(map_gitlab_mr).collect())
 }
 
 pub fn parse_gitlab_pipelines(bytes: &[u8]) -> Result<Vec<ForgePipelineRun>, CommandError> {

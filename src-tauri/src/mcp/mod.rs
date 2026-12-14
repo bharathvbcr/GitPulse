@@ -2357,6 +2357,38 @@ tool_args! {
 }
 
 tool_args! {
+    struct StackSubmitArgs {
+        repo_path: String = repo_spec(),
+        branch: Option<String> = Spec::bytes(
+            "Optional branch name to limit submission to its stack lineage",
+            1,
+            256,
+        ),
+        draft: Option<bool> = Spec::flag("Create new pull requests as drafts (default: false)"),
+        push_before_create: Option<bool> = Spec::flag(
+            "Push local stack branches before opening or updating PRs (default: true)",
+        ),
+        dry_run: Option<bool> = Spec::flag(
+            "When true, return the deterministic submit plan without pushing or mutating PRs",
+        ),
+    }
+}
+
+tool_args! {
+    struct StackSyncArgs {
+        repo_path: String = repo_spec(),
+        branch: Option<String> = Spec::bytes(
+            "Optional branch name to limit post-merge sync to its stack lineage",
+            1,
+            256,
+        ),
+        dry_run: Option<bool> = Spec::flag(
+            "When true, return the deterministic post-merge sync plan without mutating git or PRs",
+        ),
+    }
+}
+
+tool_args! {
     struct CheckpointRestoreArgs {
         repo_path: String = repo_spec(),
         checkpoint_ref: Option<String> = Spec::bytes(
@@ -4945,6 +4977,44 @@ fn build_tools() -> Vec<Value> {
             }),
             false,
         ),
+        mutating_tool(
+            "waylode_stack_submit",
+            "Submit a stacked branch chain (push, open/retarget PRs, backfill nav tables)",
+            "Unified Rust stack submission engine: computes a deterministic plan (or previews it when dry_run: true), pushes diverged branches with --force-with-lease --force-if-includes, creates missing PRs, retargets drifted bases, and runs Pass 2 table backfill across GitHub, GitLab, and Bitbucket",
+            StackSubmitArgs::properties(),
+            &StackSubmitArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "repo_path": { "type": "string" },
+                    "dry_run": { "type": "boolean" },
+                    "plan": { "type": ["object", "null"] },
+                    "result": { "type": ["object", "null"] }
+                },
+                "required": ["ok", "repo_path", "dry_run"]
+            }),
+            false,
+        ),
+        mutating_tool(
+            "waylode_stack_sync",
+            "Sync a stack after parent PR merges (retarget, restack, push, refresh tables)",
+            "Unified Rust post-merge stack sync engine: detects merged parent PRs (or previews with dry_run: true), retargets child PRs to the grandparent or default branch, updates stack parent metadata, restacks descendants under repo_mutation_lock, force-with-lease pushes, and refreshes stack navigation tables",
+            StackSyncArgs::properties(),
+            &StackSyncArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "repo_path": { "type": "string" },
+                    "dry_run": { "type": "boolean" },
+                    "plan": { "type": ["object", "null"] },
+                    "result": { "type": ["object", "null"] }
+                },
+                "required": ["ok", "repo_path", "dry_run"]
+            }),
+            false,
+        ),
         destructive_tool(
             "waylode_checkpoint_restore",
             "Restore a turn checkpoint or undo a Git op snapshot",
@@ -7257,6 +7327,8 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         "waylode_land_proposals" => handle_land_proposals(parse(name, arguments)?),
         "waylode_stack_info" => handle_stack_info(parse(name, arguments)?),
         "waylode_stack_restack" => handle_stack_restack(parse(name, arguments)?),
+        "waylode_stack_submit" => handle_stack_submit(parse(name, arguments)?),
+        "waylode_stack_sync" => handle_stack_sync(parse(name, arguments)?),
         "waylode_checkpoint_restore" => handle_checkpoint_restore(parse(name, arguments)?),
         "waylode_worktree_commit" => handle_worktree_commit(parse(name, arguments)?),
         name if name.starts_with("devmap_") => {
@@ -8488,6 +8560,85 @@ fn handle_stack_restack(a: StackRestackArgs) -> Result<Value, String> {
         "onto": a.onto,
         "upstream": upstream,
         "output": output,
+    }))
+}
+
+fn handle_stack_submit(a: StackSubmitArgs) -> Result<Value, String> {
+    crate::repository_trust::require(std::path::Path::new(&a.repo_path))
+        .map_err(CommandError::into_message)?;
+    let _repo =
+        crate::engine::git_cli::validate_repo(&a.repo_path).map_err(CommandError::into_message)?;
+    let dry_run = a.dry_run.unwrap_or(false);
+    if dry_run {
+        let plan = crate::stack::plan_stack_submit(&a.repo_path, a.branch.as_deref())
+            .map_err(CommandError::into_message)?;
+        return Ok(json!({
+            "ok": true,
+            "repo_path": a.repo_path,
+            "dry_run": true,
+            "plan": plan,
+            "result": Value::Null,
+        }));
+    }
+    let options = crate::stack::StackSubmitOptions {
+        branch: a.branch,
+        draft: a.draft.unwrap_or(false),
+        push_before_create: a.push_before_create.unwrap_or(true),
+        titles: std::collections::HashMap::new(),
+        // MCP never bypasses secret scanning.
+        allow_secrets: false,
+    };
+    let gate = |repo: &str, argv: &[&str]| -> Result<(), CommandError> {
+        crate::harness::guard_command(repo, argv)
+            .map(|_| ())
+            .map_err(CommandError::from)
+    };
+    let result = crate::stack::execute_stack_submit(&a.repo_path, &options, &gate, |_| {})
+        .map_err(CommandError::into_message)?;
+    Ok(json!({
+        "ok": result.ok,
+        "repo_path": a.repo_path,
+        "dry_run": false,
+        "plan": Value::Null,
+        "result": result,
+    }))
+}
+
+fn handle_stack_sync(a: StackSyncArgs) -> Result<Value, String> {
+    crate::repository_trust::require(std::path::Path::new(&a.repo_path))
+        .map_err(CommandError::into_message)?;
+    let _repo =
+        crate::engine::git_cli::validate_repo(&a.repo_path).map_err(CommandError::into_message)?;
+    let dry_run = a.dry_run.unwrap_or(false);
+    if dry_run {
+        let plan = crate::stack::plan_stack_sync(&a.repo_path, a.branch.as_deref())
+            .map_err(CommandError::into_message)?;
+        return Ok(json!({
+            "ok": true,
+            "repo_path": a.repo_path,
+            "dry_run": true,
+            "plan": plan,
+            "result": Value::Null,
+        }));
+    }
+    let options = crate::stack::StackSyncOptions {
+        branch: a.branch,
+        // MCP never bypasses secret scanning.
+        allow_secrets: false,
+    };
+    let gate = |repo: &str, argv: &[&str]| -> Result<(), CommandError> {
+        crate::harness::guard_command(repo, argv)
+            .map(|_| ())
+            .map_err(CommandError::from)
+    };
+    let result = crate::stack::execute_stack_sync(&a.repo_path, &options, &gate, |_| {})
+        .map_err(CommandError::into_message)?;
+    Ok(json!({
+        "ok": result.ok,
+        "repo_path": a.repo_path,
+        "dry_run": false,
+        "plan": Value::Null,
+        "result": result,
     }))
 }
 
@@ -15670,6 +15821,8 @@ mod tests {
             ("waylode_land_proposals", LandProposalsArgs),
             ("waylode_stack_info", StackInfoArgs),
             ("waylode_stack_restack", StackRestackArgs),
+            ("waylode_stack_submit", StackSubmitArgs),
+            ("waylode_stack_sync", StackSyncArgs),
             ("waylode_checkpoint_restore", CheckpointRestoreArgs),
             ("waylode_worktree_commit", WorktreeCommitArgs),
             ("waylode_codeintel_search", SearchArgs),
@@ -15824,6 +15977,8 @@ mod tests {
                 ("waylode_land_proposals", LandProposalsArgs),
                 ("waylode_stack_info", StackInfoArgs),
                 ("waylode_stack_restack", StackRestackArgs),
+                ("waylode_stack_submit", StackSubmitArgs),
+                ("waylode_stack_sync", StackSyncArgs),
                 ("waylode_checkpoint_restore", CheckpointRestoreArgs),
                 ("waylode_worktree_commit", WorktreeCommitArgs),
                 ("waylode_codeintel_search", SearchArgs),

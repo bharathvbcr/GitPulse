@@ -222,6 +222,75 @@ pub async fn cmd_github_pr_action(
     .await
 }
 
+/// Computes a deterministic stack submission plan (force-with-lease pushes,
+/// PR creations, and automatic base retargets) from local git state and forge PRs.
+#[tauri::command(async)]
+pub async fn cmd_stack_submit_plan(
+    repo_path: String,
+    branch: Option<String>,
+) -> Result<crate::stack::StackSubmitPlan, IpcError> {
+    off_thread(move || crate::stack::plan_stack_submit(&repo_path, branch.as_deref())).await
+}
+
+/// Executes unified two-pass stack submission (push, create/retarget PRs, then
+/// backfill stack navigation tables) with per-command policy gating and streamed
+/// step progress.
+#[tauri::command(async)]
+pub async fn cmd_stack_submit(
+    repo_path: String,
+    options: crate::stack::StackSubmitOptions,
+    on_progress: tauri::ipc::Channel<crate::stack::StackStepProgress>,
+) -> Result<Guarded<crate::stack::StackSubmitResult>, IpcError> {
+    off_thread(move || {
+        let fold = VerdictFold::default();
+        let gate = |repo: &str, argv: &[&str]| -> Result<(), CommandError> {
+            let verdict = guard(repo, argv).map_err(CommandError::from)?;
+            fold.record(verdict);
+            Ok(())
+        };
+        let output = crate::stack::execute_stack_submit(&repo_path, &options, &gate, |progress| {
+            let _ = on_progress.send(progress);
+        })?;
+        let policy = fold.finish().unwrap_or_else(no_git_verdict);
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
+/// Computes a deterministic post-merge stack synchronization plan (merged parent
+/// detection, child PR retargeting, local restacks, pushes, and table refreshes).
+#[tauri::command(async)]
+pub async fn cmd_stack_sync_plan(
+    repo_path: String,
+    branch: Option<String>,
+) -> Result<crate::stack::StackSyncPlan, IpcError> {
+    off_thread(move || crate::stack::plan_stack_sync(&repo_path, branch.as_deref())).await
+}
+
+/// Executes post-merge stack synchronization under `repo_mutation_lock` with
+/// per-command policy gating and streamed step progress.
+#[tauri::command(async)]
+pub async fn cmd_stack_sync(
+    repo_path: String,
+    options: crate::stack::StackSyncOptions,
+    on_progress: tauri::ipc::Channel<crate::stack::StackStepProgress>,
+) -> Result<Guarded<crate::stack::StackSyncResult>, IpcError> {
+    off_thread(move || {
+        let fold = VerdictFold::default();
+        let gate = |repo: &str, argv: &[&str]| -> Result<(), CommandError> {
+            let verdict = guard(repo, argv).map_err(CommandError::from)?;
+            fold.record(verdict);
+            Ok(())
+        };
+        let output = crate::stack::execute_stack_sync(&repo_path, &options, &gate, |progress| {
+            let _ = on_progress.send(progress);
+        })?;
+        let policy = fold.finish().unwrap_or_else(no_git_verdict);
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
 /// The repository's Actions workflows (`gh workflow list`). A separate,
 /// lazily-loaded command rather than another section of
 /// [`cmd_github_context`]: that call already serializes four gh round trips,

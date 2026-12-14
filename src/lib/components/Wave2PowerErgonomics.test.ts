@@ -54,11 +54,17 @@ describe("Wave-2 Power Ergonomics UI wiring", () => {
   it("renders Submit / Sync Stack button and preview wiring in CodeStackViewer", () => {
     const { body } = render(CodeStackViewer);
     expect(body).toContain('data-testid="stack-submit-sync-btn"');
+    expect(body).toContain('data-testid="stack-sync-merged-btn"');
     const src = read("CodeStackViewer.svelte");
     expect(src).toContain('data-testid="stack-submit-preview"');
     expect(src).toContain('data-testid="stack-submit-execute-btn"');
-    expect(src).toContain("planStackPrChain");
-    expect(src).toContain("buildStackNavigationTable");
+    expect(src).toContain('data-testid="stack-sync-execute-btn"');
+    expect(src).toContain("cmd_stack_submit_plan");
+    expect(src).toContain("cmd_stack_submit");
+    expect(src).toContain("cmd_stack_sync_plan");
+    expect(src).toContain("cmd_stack_sync");
+    expect(src).not.toContain("manualBaseUpdates");
+    expect(src).not.toContain("Copy cmd");
   });
 
   it("wires Split Recipes, Broadcast Input warning banner, and raised agent scrollback cap", () => {

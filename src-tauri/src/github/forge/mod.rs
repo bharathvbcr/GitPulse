@@ -191,10 +191,32 @@ pub struct ForgeNoteReceipt {
     pub body: String,
 }
 
-/// Common provider interface implemented by GitLab and Bitbucket (and extensible to GitHub).
+/// Parameters for creating a pull request / merge request on a forge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreatePrParams {
+    pub head: String,
+    pub base: String,
+    pub title: String,
+    pub body: String,
+    pub draft: bool,
+}
+
+/// Parameters for updating an existing pull request / merge request on a forge.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdatePrParams {
+    pub base: Option<String>,
+    pub title: Option<String>,
+    pub body: Option<String>,
+}
+
+/// Common provider interface implemented by GitHub, GitLab, and Bitbucket.
 pub trait ForgeProvider: Send + Sync {
     fn kind(&self) -> ForgeKind;
     fn list_pull_requests(
+        &self,
+        repo: &ForgeRepoRef,
+    ) -> Result<Vec<ForgePullRequest>, CommandError>;
+    fn list_merged_pull_requests(
         &self,
         repo: &ForgeRepoRef,
     ) -> Result<Vec<ForgePullRequest>, CommandError>;
@@ -206,6 +228,212 @@ pub trait ForgeProvider: Send + Sync {
         pr_number: u64,
         body: &str,
     ) -> Result<ForgeNoteReceipt, CommandError>;
+    fn create_pull_request(
+        &self,
+        repo: &ForgeRepoRef,
+        params: &CreatePrParams,
+    ) -> Result<ForgePullRequest, CommandError>;
+    fn update_pull_request(
+        &self,
+        repo: &ForgeRepoRef,
+        pr_number: u64,
+        params: &UpdatePrParams,
+    ) -> Result<ForgePullRequest, CommandError>;
+    fn get_pull_request_body(
+        &self,
+        repo: &ForgeRepoRef,
+        pr_number: u64,
+    ) -> Result<String, CommandError>;
+}
+
+/// GitHub [`ForgeProvider`] backed by the local `gh` CLI and `harness::guard_command`.
+#[derive(Debug, Clone)]
+pub struct GitHubForgeProvider {
+    repo_path: String,
+}
+
+impl GitHubForgeProvider {
+    pub fn new(repo_path: impl Into<String>) -> Self {
+        Self {
+            repo_path: repo_path.into(),
+        }
+    }
+
+    fn to_github_ref(repo: &ForgeRepoRef) -> crate::github::GitHubRepoRef {
+        crate::github::GitHubRepoRef {
+            host: repo.host.clone(),
+            owner: repo.owner.clone(),
+            name: repo.name.clone(),
+        }
+    }
+
+    fn map_pr_info(pr: PullRequestInfo) -> ForgePullRequest {
+        ForgePullRequest {
+            number: pr.number,
+            title: pr.title,
+            state: pr.state,
+            head_ref: pr.head_ref,
+            base_ref: pr.base_ref,
+            url: pr.url,
+            is_draft: pr.is_draft,
+            ci_status: pr.ci_status,
+            created_at: pr.created_at,
+            updated_at: pr.updated_at,
+            author: pr.head_owner,
+        }
+    }
+
+    /// Parses a GitHub pull request number from `gh pr create` stdout URL
+    /// (e.g. `https://github.com/owner/repo/pull/42`).
+    pub fn parse_pr_number_from_url(output: &str) -> Option<(u64, String)> {
+        let url = output
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|line| line.starts_with("https://") || line.starts_with("http://"))?;
+        let (_, tail) = url.rsplit_once("/pull/")?;
+        let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+        let number = digits.parse::<u64>().ok().filter(|&n| n > 0)?;
+        Some((number, url.to_string()))
+    }
+}
+
+impl ForgeProvider for GitHubForgeProvider {
+    fn kind(&self) -> ForgeKind {
+        ForgeKind::GitHub
+    }
+
+    fn list_pull_requests(
+        &self,
+        repo: &ForgeRepoRef,
+    ) -> Result<Vec<ForgePullRequest>, CommandError> {
+        let remote = Self::to_github_ref(repo);
+        let (prs, _) = crate::github::list_pull_requests_with_state(&remote, "open")?;
+        Ok(prs
+            .into_iter()
+            .filter(|pr| !pr.is_cross_repository)
+            .map(Self::map_pr_info)
+            .collect())
+    }
+
+    fn list_merged_pull_requests(
+        &self,
+        repo: &ForgeRepoRef,
+    ) -> Result<Vec<ForgePullRequest>, CommandError> {
+        let remote = Self::to_github_ref(repo);
+        let (prs, _) = crate::github::list_pull_requests_with_state(&remote, "merged")?;
+        Ok(prs
+            .into_iter()
+            .filter(|pr| !pr.is_cross_repository)
+            .map(Self::map_pr_info)
+            .collect())
+    }
+
+    fn list_pipelines(&self, _repo: &ForgeRepoRef) -> Result<Vec<ForgePipelineRun>, CommandError> {
+        Ok(Vec::new())
+    }
+
+    fn list_issues(&self, _repo: &ForgeRepoRef) -> Result<Vec<ForgeIssue>, CommandError> {
+        Ok(Vec::new())
+    }
+
+    fn post_note(
+        &self,
+        _repo: &ForgeRepoRef,
+        _pr_number: u64,
+        _body: &str,
+    ) -> Result<ForgeNoteReceipt, CommandError> {
+        Err(CommandError::from(
+            "Use PrAction::Review for GitHub pull request comments",
+        ))
+    }
+
+    fn create_pull_request(
+        &self,
+        repo: &ForgeRepoRef,
+        params: &CreatePrParams,
+    ) -> Result<ForgePullRequest, CommandError> {
+        let remote = Self::to_github_ref(repo);
+        let action = crate::github::PrAction::Create {
+            title: params.title.clone(),
+            body: params.body.clone(),
+            base: params.base.clone(),
+            draft: params.draft,
+        };
+        let argv = crate::github::pr_action_argv(&remote, &action, Some(&params.head))?;
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        crate::harness::guard_command(&self.repo_path, &refs).map_err(CommandError::from)?;
+        let stdout = crate::github::run_pr_action(&self.repo_path, &argv)?;
+        if let Some((number, url)) = Self::parse_pr_number_from_url(&stdout) {
+            return Ok(ForgePullRequest {
+                number,
+                title: params.title.clone(),
+                state: "OPEN".to_string(),
+                head_ref: params.head.clone(),
+                base_ref: params.base.clone(),
+                url,
+                is_draft: params.draft,
+                ci_status: String::new(),
+                created_at: String::new(),
+                updated_at: String::new(),
+                author: String::new(),
+            });
+        }
+        // Fallback: look up the newly created PR by head branch.
+        let open = self.list_pull_requests(repo)?;
+        open.into_iter()
+            .find(|pr| pr.head_ref == params.head)
+            .ok_or_else(|| {
+                CommandError::from(format!(
+                    "Created pull request for '{}' but could not resolve its PR number",
+                    params.head
+                ))
+            })
+    }
+
+    fn update_pull_request(
+        &self,
+        repo: &ForgeRepoRef,
+        pr_number: u64,
+        params: &UpdatePrParams,
+    ) -> Result<ForgePullRequest, CommandError> {
+        let remote = Self::to_github_ref(repo);
+        let action = crate::github::PrAction::Edit {
+            number: pr_number,
+            base: params.base.clone(),
+            body: params.body.clone(),
+            title: params.title.clone(),
+        };
+        let argv = crate::github::pr_action_argv(&remote, &action, None)?;
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        crate::harness::guard_command(&self.repo_path, &refs).map_err(CommandError::from)?;
+        let _ = crate::github::run_pr_action(&self.repo_path, &argv)?;
+        Ok(ForgePullRequest {
+            number: pr_number,
+            title: params.title.clone().unwrap_or_default(),
+            state: "OPEN".to_string(),
+            head_ref: String::new(),
+            base_ref: params.base.clone().unwrap_or_default(),
+            url: format!("{}/pull/{pr_number}", repo.html_url()),
+            is_draft: false,
+            ci_status: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+            author: String::new(),
+        })
+    }
+
+    fn get_pull_request_body(
+        &self,
+        repo: &ForgeRepoRef,
+        pr_number: u64,
+    ) -> Result<String, CommandError> {
+        let remote = Self::to_github_ref(repo);
+        let repo_canon = validate_repo(&self.repo_path)?;
+        let detail =
+            crate::github::view_pull_request_on_remote(&remote, Some(&repo_canon), pr_number)?;
+        Ok(detail.body)
+    }
 }
 
 /// Classifies a hostname into a [`ForgeKind`], supporting GitHub, GitLab (including

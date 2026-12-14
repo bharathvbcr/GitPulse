@@ -1129,9 +1129,15 @@ fn validate_outbox_idempotency_key(key: &str) -> Result<(), String> {
 /// result is flagged instead of silently looking complete.
 const PR_DISPLAY_LIMIT: usize = 50;
 
-fn list_pull_requests(
+pub(crate) fn list_pull_requests_with_state(
     remote: &GitHubRepoRef,
+    state: &str,
 ) -> Result<(Vec<PullRequestInfo>, bool), CommandError> {
+    if !matches!(state, "open" | "closed" | "merged" | "all") {
+        return Err(CommandError::from(format!(
+            "Unsupported pull request state filter: {state}"
+        )));
+    }
     let fetch_limit = (PR_DISPLAY_LIMIT + 1).to_string();
     let stdout = run_gh(
         remote,
@@ -1139,7 +1145,7 @@ fn list_pull_requests(
             "pr",
             "list",
             "--state",
-            "open",
+            state,
             "--limit",
             &fetch_limit,
             "--json",
@@ -1152,6 +1158,12 @@ fn list_pull_requests(
         None,
     )?;
     parse_pr_list(&stdout, PR_DISPLAY_LIMIT).map_err(CommandError::from)
+}
+
+fn list_pull_requests(
+    remote: &GitHubRepoRef,
+) -> Result<(Vec<PullRequestInfo>, bool), CommandError> {
+    list_pull_requests_with_state(remote, "open")
 }
 
 #[derive(Debug, Deserialize)]
@@ -2910,25 +2922,37 @@ fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
     })
 }
 
+/// Reads one pull request on an already-discovered remote with `gh pr view`.
+pub(crate) fn view_pull_request_on_remote(
+    remote: &GitHubRepoRef,
+    repo: Option<&Path>,
+    number: u64,
+) -> Result<PullRequestDetail, CommandError> {
+    if number == 0 {
+        return Err("Invalid pull request number".into());
+    }
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    let number = number.to_string();
+    let stdout = run_gh(
+        remote,
+        &pr_view_leading_args(&number),
+        Duration::from_secs(45),
+        repo,
+    )?;
+    parse_pr_view(&stdout).map_err(CommandError::from)
+}
+
 /// Reads one pull request with `gh pr view`. Read-only, like the listings.
 pub fn view_pull_request(repo_path: &str, number: u64) -> Result<PullRequestDetail, CommandError> {
     if number == 0 {
         return Err("Invalid pull request number".into());
     }
     let repo = validate_repo(repo_path)?;
-    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
-        return Err(reason.into());
-    }
     let remote = discover_github_remote(repo_path)?
         .ok_or_else(|| "No GitHub remote configured".to_string())?;
-    let number = number.to_string();
-    let stdout = run_gh(
-        &remote,
-        &pr_view_leading_args(&number),
-        Duration::from_secs(45),
-        Some(&repo),
-    )?;
-    parse_pr_view(&stdout).map_err(CommandError::from)
+    view_pull_request_on_remote(&remote, Some(&repo), number)
 }
 
 /// Cap on inline pull request unified-diff payloads returned to the WebView.
@@ -3040,6 +3064,16 @@ pub enum PrAction {
         delete_branch: bool,
         head_oid: String,
     },
+    /// Edits an existing pull request's base branch, body, and/or title (`gh pr edit`).
+    Edit {
+        number: u64,
+        #[serde(default)]
+        base: Option<String>,
+        #[serde(default)]
+        body: Option<String>,
+        #[serde(default)]
+        title: Option<String>,
+    },
 }
 
 /// The exact argv a [`PrAction`] runs, program name included — the single
@@ -3141,6 +3175,33 @@ pub fn pr_action_argv(
             );
             if *delete_branch {
                 args.push("--delete-branch".into());
+            }
+        }
+        PrAction::Edit {
+            number,
+            base,
+            body,
+            title,
+        } => {
+            if *number == 0 {
+                return Err("Invalid pull request number".into());
+            }
+            if base.is_none() && body.is_none() && title.is_none() {
+                return Err("Pull request edit requires at least one field to update".into());
+            }
+            args.extend(["edit".to_string(), number.to_string()]);
+            if let Some(ref b) = base {
+                crate::engine::git_writer::validate_ref_name(b)
+                    .map_err(|e| e.wrap(|e| format!("Base branch: {e}")))?;
+                args.extend(["--base".to_string(), b.clone()]);
+            }
+            if let Some(ref t) = title {
+                validate_gh_title("Pull request", t)?;
+                args.extend(["--title".to_string(), t.trim().to_string()]);
+            }
+            if let Some(ref b) = body {
+                validate_gh_body("Pull request", b)?;
+                args.extend(["--body".to_string(), b.clone()]);
             }
         }
     }

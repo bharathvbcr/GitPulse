@@ -11,6 +11,13 @@
   import type {
     StackHierarchyPayload,
     StackedBranchNode,
+    StackStepProgress,
+    StackSubmitOptions,
+    StackSubmitPlan,
+    StackSubmitResult,
+    StackSyncOptions,
+    StackSyncPlan,
+    StackSyncResult,
   } from "../stack/types";
   import {
     cascadePlan,
@@ -27,6 +34,7 @@
   import { harnessStore, type Guarded } from "../stores/harnessStore";
   import { askConfirm } from "../stores/modalStore";
   import Checkbox from "./Checkbox.svelte";
+  import { Channel } from "@tauri-apps/api/core";
   import { invoke } from "../ipc/invoke";
   import {
     Layers,
@@ -41,15 +49,7 @@
     Check,
     X,
   } from "@lucide/svelte";
-  import {
-    buildStackNavigationTable,
-    planStackPrChain,
-    upsertStackNavigationBody,
-    type StackPrPlan,
-  } from "../stack/submitStack";
-  import { invalidateGitHubContext, readGitHubContext } from "../ipc/githubContext";
-  import type { GitHubContext, PrAction } from "../github/types";
-  import { copyText } from "../desktop/clipboard";
+  import { invalidateGitHubContext } from "../ipc/githubContext";
   import { toastStore } from "../stores/toastStore";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { reportPanelError } from "../diagnostics/report";
@@ -115,14 +115,16 @@
     }),
   );
 
-  // 1-Click Submit / Sync Stack chained PRs state.
+  // Unified Rust Submit / Sync Stack state.
   let submitModalOpen = $state(false);
+  let submitMode = $state<"submit" | "sync">("submit");
   let submitLoading = $state(false);
   let submitSyncing = $state(false);
   let submitError = $state<string | null>(null);
   let submitProgress = $state<string | null>(null);
   let submitNotice = $state<string | null>(null);
-  let stackPrPlan = $state<StackPrPlan | null>(null);
+  let stackSubmitPlan = $state<StackSubmitPlan | null>(null);
+  let stackSyncPlan = $state<StackSyncPlan | null>(null);
   let stackPrTitles = $state<Record<string, string>>({});
   let stackPrDraft = $state(false);
   let pushBeforeCreate = $state(true);
@@ -131,111 +133,178 @@
     stackNodes.some((node) => node.parent_branch_name !== null),
   );
 
-  async function openSubmitStackPreview() {
+  async function openStackModal(mode: "submit" | "sync") {
     const repoPath = $repoStore.currentPath;
     if (!repoPath || !hasSubmittableStack) return;
+    submitMode = mode;
     submitModalOpen = true;
     submitLoading = true;
     submitError = null;
     submitNotice = null;
+    const branch = $repoStore.currentBranch || null;
     try {
-      let existingPrs: GitHubContext["pull_requests"] = [];
-      try {
-        const ctx = await readGitHubContext<GitHubContext>(repoPath);
-        existingPrs = ctx.pull_requests ?? [];
-        if (ctx.prs_error) submitNotice = `GitHub PR lookup partial: ${ctx.prs_error}`;
-      } catch {
-        submitNotice = "Could not fetch open GitHub PRs; preview assumes no PRs exist yet.";
+      if (mode === "submit") {
+        const plan = await invoke<StackSubmitPlan>("cmd_stack_submit_plan", {
+          repoPath,
+          branch,
+        });
+        stackSubmitPlan = plan;
+        const titles: Record<string, string> = {};
+        for (const item of plan.items) {
+          titles[item.branch] = item.suggested_title;
+        }
+        stackPrTitles = titles;
+        if (plan.warnings.length > 0) {
+          submitNotice = plan.warnings.join(" · ");
+        }
+      } else {
+        const plan = await invoke<StackSyncPlan>("cmd_stack_sync_plan", {
+          repoPath,
+          branch,
+        });
+        stackSyncPlan = plan;
+        if (plan.warnings.length > 0) {
+          submitNotice = plan.warnings.join(" · ");
+        }
       }
-      const plan = planStackPrChain(
-        stackNodes,
-        stackDefaultBranch ?? "main",
-        $repoStore.branches,
-        existingPrs,
-        $repoStore.currentBranch || null,
-      );
-      stackPrPlan = plan;
-      const titles: Record<string, string> = {};
-      for (const item of plan.items) {
-        titles[item.branch] = item.suggestedTitle;
-      }
-      stackPrTitles = titles;
+    } catch (err) {
+      submitError = reportPanelError("stack", err);
     } finally {
       submitLoading = false;
     }
   }
 
-  async function executeSubmitStack() {
+  async function runStackOperation(allowSecrets = false): Promise<boolean> {
     const repoPath = $repoStore.currentPath;
-    const plan = stackPrPlan;
-    if (!repoPath || !plan || submitSyncing) return;
-    // Pushes go to the repository this started on, even if the tab changes mid-run.
-    const target = repoStore.captureTarget() ?? undefined;
+    if (!repoPath || submitSyncing) return false;
     submitSyncing = true;
     submitError = null;
     submitNotice = null;
-    let createdCount = 0;
-    let pushedCount = 0;
-    const manualBaseUpdates: string[] = [];
+    const branch = $repoStore.currentBranch || null;
+    const onProgress = new Channel<StackStepProgress>();
+    onProgress.onmessage = (ev) => {
+      submitProgress = ev.total > 0 ? `[${ev.completed + 1}/${ev.total}] ${ev.message}` : ev.message;
+    };
 
     try {
-      for (const item of plan.items) {
-        if (pushBeforeCreate && item.needsPush) {
-          submitProgress = `Pushing ${item.branch}…`;
-          // Through the store, which files the policy verdict and the action
-          // with the harness and offers a push past a secret-scan refusal.
-          const pushed = await repoStore.push(undefined, item.branch, false, target);
-          if (!pushed.ok) throw pushed.cause ?? new Error(pushed.error ?? `Failed to push ${item.branch}.`);
-          pushedCount += 1;
-        }
-        if (item.action === "create") {
-          submitProgress = `Creating PR for ${item.branch} → ${item.baseBranch}…`;
-          if ($repoStore.currentBranch !== item.branch) {
-            const outcome = await repoStore.checkoutBranch(item.branch);
-            if (!outcome.ok) {
-              throw new Error(`Failed to check out ${item.branch} before opening PR.`);
-            }
+      if (submitMode === "submit") {
+        const options: StackSubmitOptions = {
+          branch,
+          draft: stackPrDraft,
+          push_before_create: pushBeforeCreate,
+          titles: stackPrTitles,
+          allow_secrets: allowSecrets,
+        };
+        const res = await invoke<Guarded<StackSubmitResult>>("cmd_stack_submit", {
+          repoPath,
+          options,
+          onProgress,
+        });
+        harnessStore.recordVerdict(res.policy, repoPath);
+        harnessStore.recordAction({
+          repoPath,
+          kind: "stack-submit",
+          label: `stack submit (${res.output.root_branch})`,
+          ok: res.output.ok,
+          verdict: res.policy,
+        });
+        invalidateGitHubContext(repoPath);
+        await repoStore.refresh();
+        await loadStack(repoPath);
+        if (!res.output.ok) {
+          const completed = res.output.completed_steps.length;
+          const partial =
+            completed > 0
+              ? ` Completed ${completed} step(s) before failing on ${res.output.failed_branch ?? "stack"}.`
+              : "";
+          const msg = `${res.output.error ?? "Stack submission failed."}${partial}`;
+          submitError = msg;
+          if (res.output.secret_scan_blocked && !allowSecrets) {
+            toastStore.error(
+              msg,
+              { label: "Push anyway", onClick: async () => runStackOperation(true) },
+              0,
+            );
           }
-          const navTable = buildStackNavigationTable(plan, item.branch);
-          const action: PrAction = {
-            kind: "create",
-            title: (stackPrTitles[item.branch] ?? item.suggestedTitle).trim() || item.branch,
-            body: upsertStackNavigationBody("", navTable),
-            base: item.baseBranch,
-            draft: stackPrDraft,
-          };
-          const res: Guarded<string> = await invoke("cmd_github_pr_action", { repoPath, action });
-          harnessStore.recordVerdict(res.policy, repoPath);
-          harnessStore.recordAction({
-            repoPath,
-            kind: "pr-create",
-            label: `pr create ${item.branch} -> ${item.baseBranch}`,
-            ok: true,
-            verdict: res.policy,
-          });
-          createdCount += 1;
-        } else if (item.action === "update_base" && item.existingPr) {
-          manualBaseUpdates.push(
-            `gh pr edit ${item.existingPr.number} --base ${item.baseBranch}`,
-          );
+          return false;
         }
+        const summary = [
+          res.output.pushed_count > 0 ? `Pushed ${res.output.pushed_count} branch(es)` : null,
+          res.output.created_count > 0 ? `Created ${res.output.created_count} PR(s)` : null,
+          res.output.retargeted_count > 0
+            ? `Retargeted ${res.output.retargeted_count} PR base(s)`
+            : null,
+          res.output.backfilled_count > 0
+            ? `Updated ${res.output.backfilled_count} stack table(s)`
+            : null,
+        ]
+          .filter(Boolean)
+          .join(" · ");
+        submitNotice = summary || "Stack is already in sync.";
+        toastStore.info(submitNotice);
+        return true;
+      } else {
+        const options: StackSyncOptions = {
+          branch,
+          allow_secrets: allowSecrets,
+        };
+        const res = await invoke<Guarded<StackSyncResult>>("cmd_stack_sync", {
+          repoPath,
+          options,
+          onProgress,
+        });
+        harnessStore.recordVerdict(res.policy, repoPath);
+        harnessStore.recordAction({
+          repoPath,
+          kind: "stack-sync",
+          label: `stack sync (${res.output.root_branch})`,
+          ok: res.output.ok,
+          verdict: res.policy,
+        });
+        invalidateGitHubContext(repoPath);
+        await repoStore.refresh();
+        await loadStack(repoPath);
+        if (!res.output.ok) {
+          const completed = res.output.completed_steps.length;
+          const partial =
+            completed > 0
+              ? ` Completed ${completed} step(s) before failing on ${res.output.failed_branch ?? "stack"}.`
+              : "";
+          const msg = `${res.output.error ?? "Stack sync failed."}${partial}`;
+          submitError = msg;
+          if (res.output.secret_scan_blocked && !allowSecrets) {
+            toastStore.error(
+              msg,
+              { label: "Push anyway", onClick: async () => runStackOperation(true) },
+              0,
+            );
+          }
+          return false;
+        }
+        const summary = [
+          res.output.merged_branches.length > 0
+            ? `Merged: ${res.output.merged_branches.join(", ")}`
+            : null,
+          res.output.retargeted_count > 0
+            ? `Retargeted ${res.output.retargeted_count} PR(s)`
+            : null,
+          res.output.restacked_count > 0
+            ? `Restacked ${res.output.restacked_count} branch(es)`
+            : null,
+          res.output.pushed_count > 0 ? `Pushed ${res.output.pushed_count} branch(es)` : null,
+          res.output.backfilled_count > 0
+            ? `Refreshed ${res.output.backfilled_count} stack table(s)`
+            : null,
+        ]
+          .filter(Boolean)
+          .join(" · ");
+        submitNotice = summary || "Stack is already synced with merged parents.";
+        toastStore.info(submitNotice);
+        return true;
       }
-      invalidateGitHubContext(repoPath);
-      await repoStore.refresh();
-      await loadStack(repoPath);
-      const summary = [
-        pushedCount > 0 ? `Pushed ${pushedCount} branch(es)` : null,
-        createdCount > 0 ? `Created ${createdCount} chained PR(s)` : null,
-        manualBaseUpdates.length > 0
-          ? `Retarget existing PR bases with: ${manualBaseUpdates.join(" && ")}`
-          : null,
-      ]
-        .filter(Boolean)
-        .join(" · ");
-      submitNotice = summary || "Stack is already in sync.";
-      toastStore.info(submitNotice);
     } catch (err) {
-      submitError = reportPanelError("stack", err);
+      submitError = describeFailure({ verb: submitMode, object: "the stack" }, err).headline;
+      return false;
     } finally {
       submitSyncing = false;
       submitProgress = null;
@@ -454,16 +523,28 @@
     <div class="flex items-center gap-1.5 shrink-0">
       <button
         type="button"
-        onclick={() => void openSubmitStackPreview()}
+        onclick={() => void openStackModal("submit")}
         disabled={isLoading || restackingKey !== null || !hasSubmittableStack}
         data-testid="stack-submit-sync-btn"
         class="gp-btn"
         data-variant="primary"
         data-size="sm"
-        title="Compute branch chain, preview PR creation/updates, and submit chained PRs"
+        title="Compute branch chain, preview force-with-lease pushes and PR actions, and submit chained PRs"
       >
         <Send size={12} />
-        <span>Submit / Sync Stack</span>
+        <span>Submit Stack</span>
+      </button>
+      <button
+        type="button"
+        onclick={() => void openStackModal("sync")}
+        disabled={isLoading || restackingKey !== null || !hasSubmittableStack}
+        data-testid="stack-sync-merged-btn"
+        class="gp-btn"
+        data-size="sm"
+        title="Detect merged parent PRs, retarget child PRs, restack descendants, and push"
+      >
+        <RefreshCw size={12} />
+        <span>Sync Stack</span>
       </button>
       <button onclick={() => loadStack()} disabled={isLoading || restackingKey !== null} class="gp-btn shrink-0">
         <RefreshCw size={13} class={isLoading ? "animate-spin" : ""} />
@@ -670,7 +751,7 @@
       <div class="flex items-center justify-between gap-2">
         <h3 class="gp-label flex items-center gap-1.5">
           <Send size={12} class="text-accent" />
-          <span>Submit / Sync Stack Preview</span>
+          <span>{submitMode === "submit" ? "Submit Stack Preview" : "Sync Stack After Merge"}</span>
         </h3>
         <button
           type="button"
@@ -685,31 +766,33 @@
 
       {#if submitLoading}
         <Skeleton variant="text" count={3} />
-      {:else if stackPrPlan && stackPrPlan.items.length > 0}
+      {:else if submitMode === "submit" && stackSubmitPlan && stackSubmitPlan.items.length > 0}
         <div class="text-meta font-mono text-textMuted">
-          Chain: {stackPrPlan.rootBranch} ← {stackPrPlan.items.map((i) => i.branch).join(" ← ")}
+          Chain: {stackSubmitPlan.root_branch} ← {stackSubmitPlan.items.map((i) => i.branch).join(" ← ")}
         </div>
 
         <div class="space-y-2">
-          {#each stackPrPlan.items as item (item.branch)}
+          {#each stackSubmitPlan.items as item (item.branch)}
             <div class="rounded-lg bg-background p-2.5 space-y-1.5">
               <div class="flex items-center justify-between gap-2 flex-wrap">
                 <span class="font-mono text-xs text-textPrimary">
-                  {item.branch} <span class="text-textMuted">→ {item.baseBranch}</span>
+                  {item.branch} <span class="text-textMuted">→ {item.base_branch}</span>
                 </span>
                 <div class="flex items-center gap-1.5">
-                  {#if item.needsPush}
-                    <span class="gp-chip font-mono" data-tone="warn">push</span>
+                  {#if item.needs_push}
+                    <span class="gp-chip font-mono" data-tone="warn">
+                      {item.force_push ? "force-with-lease" : "push"}
+                    </span>
                   {/if}
                   {#if item.action === "create"}
                     <span class="gp-chip font-mono" data-tone="accent">create PR</span>
                   {:else if item.action === "update_base"}
                     <span class="gp-chip font-mono" data-tone="warn">
-                      retarget #{item.existingPr?.number} ({item.existingPr?.base_ref} → {item.baseBranch})
+                      auto-retarget #{item.existing_pr?.number} ({item.existing_pr?.base_ref} → {item.base_branch})
                     </span>
                   {:else}
                     <span class="gp-chip font-mono" data-tone="ok">
-                      <Check size={10} /> #{item.existingPr?.number} in sync
+                      <Check size={10} /> #{item.existing_pr?.number} in sync
                     </span>
                   {/if}
                 </div>
@@ -721,18 +804,6 @@
                   aria-label="PR title for {item.branch}"
                   bind:value={stackPrTitles[item.branch]}
                 />
-              {:else if item.action === "update_base" && item.existingPr}
-                <div class="flex items-center gap-2 text-micro text-textMuted font-mono">
-                  <span class="truncate">gh pr edit {item.existingPr.number} --base {item.baseBranch}</span>
-                  <button
-                    type="button"
-                    class="gp-btn shrink-0"
-                    data-size="sm"
-                    onclick={() => void copyText(`gh pr edit ${item.existingPr?.number} --base ${item.baseBranch}`)}
-                  >
-                    Copy cmd
-                  </button>
-                </div>
               {/if}
             </div>
           {/each}
@@ -742,7 +813,7 @@
           <Checkbox
             checked={pushBeforeCreate}
             onchange={(next) => (pushBeforeCreate = next)}
-            label="Push unpushed branches first"
+            label="Push diverged and unpushed branches first"
           />
           <Checkbox
             checked={stackPrDraft}
@@ -772,10 +843,85 @@
             data-size="sm"
             disabled={submitSyncing}
             data-testid="stack-submit-execute-btn"
-            onclick={() => void executeSubmitStack()}
+            onclick={() => void runStackOperation(false)}
           >
             <Send size={11} />
-            <span>{submitSyncing ? "Syncing stack…" : "Execute Stack Sync"}</span>
+            <span>{submitSyncing ? "Submitting stack…" : "Submit Stack"}</span>
+          </button>
+        </div>
+      {:else if submitMode === "sync" && stackSyncPlan}
+        <div class="space-y-2 text-meta">
+          {#if stackSyncPlan.merged_branches.length > 0}
+            <div class="font-mono text-textPrimary">
+              Merged parent PRs: {stackSyncPlan.merged_branches.join(", ")}
+            </div>
+          {/if}
+          {#if stackSyncPlan.retargets.length > 0}
+            <div class="space-y-1">
+              <div class="gp-label">PR Base Retargets</div>
+              {#each stackSyncPlan.retargets as step (step.branch)}
+                <div class="rounded-lg bg-background p-2 font-mono text-xs flex items-center justify-between gap-2">
+                  <span>{step.branch}</span>
+                  <span class="gp-chip" data-tone="warn">
+                    {step.pr_number ? `#${step.pr_number} ` : ""}{step.old_base} → {step.new_base}
+                  </span>
+                </div>
+              {/each}
+            </div>
+          {/if}
+          {#if stackSyncPlan.restacks.length > 0}
+            <div class="space-y-1">
+              <div class="gp-label">Local Restacks</div>
+              {#each stackSyncPlan.restacks as step (step.branch)}
+                <div class="rounded-lg bg-background p-2 font-mono text-xs">
+                  {step.branch} → onto {step.onto}
+                </div>
+              {/each}
+            </div>
+          {/if}
+          {#if stackSyncPlan.pushes.length > 0}
+            <div class="space-y-1">
+              <div class="gp-label">Safe Pushes</div>
+              {#each stackSyncPlan.pushes as step (step.branch)}
+                <div class="rounded-lg bg-background p-2 font-mono text-xs flex items-center justify-between gap-2">
+                  <span>{step.branch}</span>
+                  <span class="gp-chip" data-tone="warn">
+                    {step.force_push ? "force-with-lease" : "push"}
+                  </span>
+                </div>
+              {/each}
+            </div>
+          {/if}
+          {#if stackSyncPlan.retargets.length === 0 && stackSyncPlan.restacks.length === 0 && stackSyncPlan.pushes.length === 0}
+            <p class="text-textMuted">No merged parents or drifted bases detected.</p>
+          {/if}
+        </div>
+
+        {#if submitProgress}
+          <div class="gp-notice" data-tone="info" role="status">{submitProgress}</div>
+        {/if}
+        {#if submitNotice}
+          <div class="gp-notice" data-tone="info" role="status">{submitNotice}</div>
+        {/if}
+        {#if submitError}
+          <div class="gp-notice" data-tone="danger">{submitError}</div>
+        {/if}
+
+        <div class="flex items-center justify-end gap-2">
+          <button type="button" class="gp-btn" data-size="sm" onclick={() => (submitModalOpen = false)}>
+            Close
+          </button>
+          <button
+            type="button"
+            class="gp-btn"
+            data-variant="primary"
+            data-size="sm"
+            disabled={submitSyncing}
+            data-testid="stack-sync-execute-btn"
+            onclick={() => void runStackOperation(false)}
+          >
+            <RefreshCw size={11} class={submitSyncing ? "animate-spin" : ""} />
+            <span>{submitSyncing ? "Syncing stack…" : "Sync Stack"}</span>
           </button>
         </div>
       {:else}
