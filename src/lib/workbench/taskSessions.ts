@@ -325,21 +325,31 @@ export function orderMonitored<T extends Pick<MonitoredAttempt, "run" | "tone">>
   return [...rows].sort((a, b) => rank(a.tone) - rank(b.tone) || b.run.created_at - a.run.created_at);
 }
 
-/** A task's working agents in one line: how many, how many need you, the most urgent. */
-export interface TaskAgentSummary { working: number; asking: number; tone: GlanceTone | null }
+/** A task's working agents in one line: how many, how many need you, the most urgent, and its primary run. */
+export interface TaskAgentSummary { working: number; asking: number; tone: GlanceTone | null; primaryRun: TaskRun | null }
 
 /**
  * The working attempts of every task, summarised per task. `runs` may hold
  * attempts that no longer hold a checkout; they are not counted.
  */
 export function taskAgentSummaries(runs: readonly TaskRun[], context: MonitorContext): Map<string, TaskAgentSummary> {
+  const rank = (tone: GlanceTone | null) => (tone === null ? 99 : GLANCE_RANK[tone]);
   const out = new Map<string, TaskAgentSummary>();
   for (const run of runs) {
     if (!runHoldsCheckout(run, context.clock)) continue;
     const { tone } = monitorAttempt(run, context);
-    const current = out.get(run.task_id) ?? { working: 0, asking: 0, tone: null };
-    const urgent = current.tone === null || (tone !== null && GLANCE_RANK[tone] < GLANCE_RANK[current.tone]) ? tone : current.tone;
-    out.set(run.task_id, { working: current.working + 1, asking: current.asking + (asksForReader(tone) ? 1 : 0), tone: urgent });
+    const current = out.get(run.task_id) ?? { working: 0, asking: 0, tone: null, primaryRun: null };
+    const currentRank = rank(current.tone);
+    const nextRank = rank(tone);
+    const takesLead = current.primaryRun === null
+      || nextRank < currentRank
+      || (nextRank === currentRank && run.created_at > current.primaryRun.created_at);
+    out.set(run.task_id, {
+      working: current.working + 1,
+      asking: current.asking + (asksForReader(tone) ? 1 : 0),
+      tone: takesLead ? tone : current.tone,
+      primaryRun: takesLead ? run : current.primaryRun,
+    });
   }
   return out;
 }

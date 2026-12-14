@@ -82,7 +82,7 @@ let mergeFailSource = "";
 let workspaceGets = 0, failWorkspaceGet = false;
 /** What `attention.list` answers: the inbox's rows, as the store writes them. Empty unless a check sets it. */
 let attentionRows = [];
-let failList = false, corruptSave = false, loseSave = false, holdSave = false, releaseSave, holdSearch = false, heldSearch = [], holdGet = false, releaseGet;
+let failList = false, failCatalog = false, corruptSave = false, loseSave = false, holdSave = false, releaseSave, holdSearch = false, heldSearch = [], holdGet = false, releaseGet;
 /** Hold the catalog read a background refresh starts with, and any next-page task read, to open the gap between them. */
 // The board's automatic read of the rest of its tasks asks 200 at a time from
 // a cursor; a reload asks 30 at a time. These hold or fail only the former.
@@ -129,6 +129,7 @@ const missingCheckouts = new Set(), uncheckableCheckouts = new Set();
 let uncheckableProbes = 0;
 // What `repoStore.openRepo` asks the host for, answered the way an empty,
 // healthy repository would. Only the tab-group checks open tabs.
+let fixtureBranches = [];
 const fixtureRepoCommands = {
   cmd_note_tab_activated: () => null,
   cmd_verify_status_enabled: () => verifyOptIn,
@@ -146,7 +147,7 @@ const fixtureRepoCommands = {
     return a.path;
   },
   cmd_watch_repo: () => null, cmd_unwatch_repo: () => null, cmd_set_recent_menu: () => null,
-  cmd_list_branches: () => [], cmd_get_status: () => [], cmd_list_tags: () => ({ tags: [], truncated: false }),
+  cmd_list_branches: () => fixtureBranches, cmd_get_status: () => [], cmd_list_tags: () => ({ tags: [], truncated: false }),
   cmd_stash_list: () => ({ entries: [], truncated: false }),
   cmd_branch_stats: () => ({ updates: [], capped: false, compute_failures: 0, compared_to: "main" }),
   cmd_workspace_sync: () => ({ repos: [] }),
@@ -233,7 +234,7 @@ mockIPC(async (cmd, args) => {
     if (refuse) throw {code: "busy", message: "Task storage is busy"};
   }
   switch (args.method) {
-    case "repositories.list": { const result = JSON.stringify(page(repos)); return holdCatalog ? new Promise(resolve => heldCatalog.push(() => resolve(result))) : result; }
+    case "repositories.list": { if (failCatalog) throw {code: "store_error", message: "Fixture catalog offline"}; const result = JSON.stringify(page(repos)); return holdCatalog ? new Promise(resolve => heldCatalog.push(() => resolve(result))) : result; }
     case "repositories.get": return JSON.stringify({ok:true, item: repos.find(repo => repo.id === input.id)});
     case "runs.list": {
       if (boardRunsFail) throw {code:"store_error", message:"Fixture runs are unavailable"};
@@ -3429,6 +3430,8 @@ if (params.has("check")) {
       await wait(() => !root.querySelector('[data-testid="repository-relink-uncertain"]'));
       check("the retry reuses the request and relinks once", relinkCalls.length === 3 && relinkCalls[1].requestId === relinkCalls[2].requestId
         && repos.find(repo => repo.id === "repo-0").revision === 3);
+      // Restore repo-0's fixture checkout identity so later "GitPulse fixture" checks initialize cleanly.
+      repos.find(repo => repo.id === "repo-0").identity_key = "local:/fixture/GitPulse/.git";
       await click("Global fixture"); await settle(200);
     } catch (error) { check(`the repository relink checks ran to the end (${error.message})`, false); }
 
@@ -4920,6 +4923,7 @@ if (params.has("check")) {
 
       // -- A locked part is never pre-ticked, and cannot be applied.
       proposalStep = "locked";
+      await click("Global fixture"); await wait(() => card("task-3"));
       tasks = tasks.map(item => item.id === "task-3" ? {...item, locked_fields: ["acceptance_criteria"]} : item);
       refineCriteria = ["A criterion on a locked list"];
       card("task-3").click(); await wait(editor);
@@ -4940,6 +4944,141 @@ if (params.has("check")) {
       check("an expired pending suggestion does not block Ask", (await askState(pendingFor("expired-1", nowSeconds - 60))) === false);
     } catch (error) { check(`the proposals checks ran to the end (${error.message} at ${proposalStep}; refine error: ${editor()?.querySelector('[data-testid="task-refine-error"]')?.textContent ?? "none"}; refine message: ${editor()?.querySelector('[data-testid="task-refine-message"]')?.textContent ?? "none"}; apply calls: ${JSON.stringify(proposalCalls.filter(call => call.method === "proposals.apply").map(call => call.reviewed_related.length))})`, false); if (editor()) { await click("Close task details").catch(() => {}); } }
     relatedCount = 0; failGetTaskId = "";
+
+    // ---- Init failure guard, card worktree/branch jump, and compact chrome --
+    let chromeStep = "init-failure";
+    try {
+      // 1. Failed initialization shows Tasks unavailable + Try again without empty columns or duplicate banner.
+      // The board is currently on Global fixture, so switch to GitPulse fixture to trigger initialize().
+      failCatalog = true;
+      await click("GitPulse fixture");
+      await wait(() => root.textContent.includes("Tasks unavailable") && root.textContent.includes("Fixture catalog offline"));
+      check("failed initialization shows EmptyState with catalogError and Try again, without empty columns or duplicate banner",
+        !root.querySelector('[data-testid="task-columns"]')
+        && !root.querySelector(".banner.error")
+        && Boolean(button("Try again", root)));
+      failCatalog = false;
+      button("Try again", root).click();
+      await wait(() => Boolean(card("task-1")));
+      check("Try again on init failure recovers the board", Boolean(card("task-1")));
+      await click("Global fixture");
+      await wait(() => Boolean(card("task-1")) && Boolean(card("task-3")));
+
+      // 2. Card worktree/branch context and direct session jump (board + list).
+      chromeStep = "card-run-context";
+      const refreshBoard = async () => { root.querySelector('button[aria-label="Refresh"]').click(); await settle(200); };
+      const wtPath = "/fixture/GitPulse/.gitpulse/worktrees/fix-retry-a1b2";
+      const nowSec = Math.floor(Date.now() / 1000);
+      boardRuns = [{
+        id: "jump-run-1",
+        revision: 1,
+        updated_at: nowSec,
+        kind: "external_terminal",
+        task_id: "task-1",
+        source_revision: 1,
+        task_title: "Keep repository tasks in sync",
+        repository_id: repos[0].id,
+        provider: "codex",
+        permission_mode: "ask",
+        state: "running",
+        cwd: wtPath,
+        created_at: nowSec,
+        expires_at: nowSec + 600,
+        session_id: null,
+        exit_code: null,
+        reason: "",
+        outcome_uncertain: false,
+      }];
+      await refreshBoard();
+      await wait(() => card("task-1")?.querySelector('[data-testid="card-session-jump"]'));
+      const card1 = card("task-1");
+      const wtEl = card1.querySelector('[data-testid="card-run-worktree"]');
+      const branchEl = card1.querySelector('[data-testid="card-run-branch"]');
+      const jumpBtn = card1.querySelector('[data-testid="card-session-jump"]');
+      check("active run card renders worktree label without branch when checkout tab is closed and avoids nested button",
+        card1.tagName !== "BUTTON"
+        && card1.getAttribute("role") === "button"
+        && wtEl?.textContent.trim() === "fix-retry-a1b2"
+        && !branchEl
+        && jumpBtn?.tagName === "BUTTON");
+
+      // Clicking jump with no live terminal session falls back to openAttemptCheckout without opening editor.
+      // Return a current branch from cmd_list_branches so the opened checkout tab populates currentBranch.
+      fixtureBranches = [{ name: "feat/retry-loop", is_current: true, is_remote: false, tip_commit_id: "0123456789abcdef0123456789abcdef01234567", ahead_count: 0, behind_count: 0, upstream: null, is_default: false, is_gone: false, last_commit_timestamp: 0, last_author: "", last_summary: "" }];
+      interfaceStore.setGlobalSurface("tasks");
+      jumpBtn.click();
+      await wait(() => get(interfaceStore).globalSurface === "repository");
+      check("session jump falls back to openAttemptCheckout without opening the task editor",
+        get(interfaceStore).globalSurface === "repository" && !editor());
+      interfaceStore.setGlobalSurface("tasks");
+
+      // When checkout tab is open with currentBranch, card displays both worktree and branch.
+      await wait(() => card("task-1")?.querySelector('[data-testid="card-run-branch"]')?.textContent.trim() === "feat/retry-loop");
+      check("card displays worktree and branch when checkout tab is open",
+        card("task-1")?.querySelector('[data-testid="card-run-worktree"]')?.textContent.trim() === "fix-retry-a1b2"
+        && card("task-1")?.querySelector('[data-testid="card-run-branch"]')?.textContent.trim() === "feat/retry-loop");
+
+      // List row also shows worktree/branch context and session jump.
+      await click("List");
+      await wait(() => root.querySelector('[data-task-list]'));
+      check("list row displays worktree, branch, and session jump button",
+        card("task-1")?.tagName !== "BUTTON"
+        && card("task-1")?.querySelector('[data-testid="card-run-worktree"]')?.textContent.trim() === "fix-retry-a1b2"
+        && card("task-1")?.querySelector('[data-testid="card-run-branch"]')?.textContent.trim() === "feat/retry-loop"
+        && Boolean(card("task-1")?.querySelector('[data-testid="card-session-jump"]')));
+      await click("Board");
+      await wait(() => root.querySelector('[data-task-column="backlog"]'));
+
+      // Clean up run & checkout tab.
+      fixtureBranches = [];
+      boardRuns = [];
+      await refreshBoard();
+      await wait(() => !root.querySelector('[data-testid="card-run-context"]'));
+      await repoStore.removeRepo(wtPath);
+
+      // 3. Chrome density: single filter tray, combined hidden status line, bottom-docked selection bar.
+      chromeStep = "chrome-density";
+      await click("Filters");
+      await wait(() => root.querySelector('[data-testid="task-filter-tray"]'));
+      const filterTray = root.querySelector('[data-testid="task-filter-tray"]');
+      check("facets and query-bar share a single collapsible filter tray",
+        Boolean(filterTray?.querySelector(".facets")) && Boolean(filterTray?.querySelector('[data-testid="task-query-bar"]')));
+      await click("Filters");
+      await wait(() => !root.querySelector('[data-testid="task-filter-tray"]'));
+
+      // Combined hidden repository + hidden column status line.
+      interfaceStore.toggleTaskRepositoryHidden("repo-1");
+      interfaceStore.toggleTaskColumn("backlog");
+      await wait(() => root.querySelector('[data-testid="task-hidden-status"]'));
+      const hiddenStatus = root.querySelector('[data-testid="task-hidden-status"]');
+      check("hidden repository and hidden column notices combine into one status line",
+        root.querySelectorAll(".hidden-note").length === 1
+        && Boolean(hiddenStatus?.querySelector('[data-testid="task-hidden-repository-note"]'))
+        && Boolean(hiddenStatus?.querySelector('[data-testid="task-hidden-columns"]')));
+      interfaceStore.showAllTaskRepositories();
+      interfaceStore.showAllTaskColumns();
+      await wait(() => !root.querySelector('[data-testid="task-hidden-status"]'));
+
+      // Bottom-docked floating selection bar does not push columns down.
+      const boardMainRect = root.querySelector(".board-main").getBoundingClientRect();
+      const columnsTopBefore = root.querySelector('[data-testid="task-columns"]').getBoundingClientRect().top;
+      card("task-1").dispatchEvent(new MouseEvent("click", { bubbles: true, ctrlKey: true }));
+      card("task-2").dispatchEvent(new MouseEvent("click", { bubbles: true, ctrlKey: true }));
+      await wait(() => root.querySelector(".selection"));
+      const columnsTopAfter = root.querySelector('[data-testid="task-columns"]').getBoundingClientRect().top;
+      const selectionRect = root.querySelector(".selection").getBoundingClientRect();
+      check("selection bar docks at bottom of board-main without pushing columns down",
+        Math.abs(columnsTopAfter - columnsTopBefore) <= 1
+        && selectionRect.top > columnsTopAfter
+        && selectionRect.bottom <= boardMainRect.bottom + 1);
+      await click("Clear task selection");
+      await wait(() => !root.querySelector(".selection"));
+    } catch (error) {
+      failCatalog = false;
+      fixtureBranches = [];
+      boardRuns = [];
+      check(`init guard, card context, and chrome checks ran to the end (${error.message} at ${chromeStep})`, false);
+    }
 
     check(`no runtime errors or unconfigured fixture requests occurred${crashes.length || unknown.length ? ` (${[...crashes, ...unknown].join("; ")})` : ""}`, crashes.length === 0 && unknown.length === 0);
   } catch(error) { results.push({name:error.message, stack:error.stack, pass:false}); }

@@ -5,7 +5,7 @@
   import { createResizeObservation } from "../dom/observeResize";
   import { onMount, tick, untrack } from "svelte";
   import { invoke } from "../ipc/invoke";
-  import { AlertTriangle, Archive, ArrowDownWideNarrow, ArrowUpDown, Bot, Check, CircleAlert, CircleQuestionMark, ListFilter, ChevronDown, ChevronRight, ChevronUp, Clipboard, CornerDownRight, Ellipsis, Eye, EyeOff, FolderSync, Import, Inbox, LayoutGrid, List, Merge, PanelLeft, Plus, RefreshCw, Search, Sparkles, SquarePen, Trash2, Undo2, X } from "@lucide/svelte";
+  import { AlertTriangle, Archive, ArrowDownWideNarrow, ArrowUpDown, Bot, Check, CircleAlert, CircleQuestionMark, GitBranch, ListFilter, ChevronDown, ChevronRight, ChevronUp, Clipboard, CornerDownRight, Ellipsis, Eye, EyeOff, FolderSync, Import, Inbox, LayoutGrid, List, Merge, PanelLeft, Plus, RefreshCw, Search, Sparkles, SquarePen, Terminal, Trash2, Undo2, X } from "@lucide/svelte";
   import { isMacOS } from "../platform";
   import { createListenerTracker } from "../dom/listenerTracker";
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
@@ -24,7 +24,7 @@
   import {
     explainError, getTask, getTaskBrief, getWorkspace, listAttention, listRepositories, listTasks, listWorkspaces, newID, organizeTasks, putTask, registerRepository, restoreDeletedTask, suggestTasks, WorkbenchError,
     NAVIGATOR_PAGE_SIZE, STATUSES, subscribeWorkbenchChanges, STATUS_LABELS, TASK_PAGE_SIZE, taskDraft, taskWrite,
-    type Page, type Repository, type Scope, type Task, type TaskCard, type TaskDraft, type TaskListFilter, type TaskOrganization, type TaskStatus, type TaskSuggestions, type Workspace, type WorkspaceCard,
+    type Page, type Repository, type Scope, type Task, type TaskCard, type TaskDraft, type TaskListFilter, type TaskOrganization, type TaskRun, type TaskStatus, type TaskSuggestions, type Workspace, type WorkspaceCard,
   } from "../workbench/client";
   import { addableOpenTabs, attachRepositories, openAddActionLabel, openMembershipCandidates, pickerSelectionIds } from "../workbench/openMembership";
   import { quickAddRefusal, taskCreation } from "../workbench/taskCreation";
@@ -61,6 +61,8 @@
   import { joinAgentCopies, MAX_AGENT_COPY_TASKS, wrapSavedBriefForAgent } from "../workbench/taskCompose";
   import { createBoardAgents } from "../workbench/boardAgents";
   import { taskAgentSummaries, type TaskAgentSummary } from "../workbench/taskSessions";
+  import { summarizeCheckout } from "../terminal/checkoutLabel";
+  import { openAttemptCheckout, showAttemptTerminal } from "../workbench/taskTerminal";
   import { terminalSessions } from "../terminal/sessionRegistry";
   import { attemptNotices, taskTerminalRequests } from "../terminal/taskLaunches";
   import { checkTasksReadiness, type ReadinessCheck } from "../workbench/readiness";
@@ -1231,6 +1233,26 @@
     const working = `${floor}${summary.working} ${summary.working === 1 ? "agent" : "agents"} working`;
     return summary.asking ? `${working} · ${summary.asking} ${summary.asking === 1 ? "needs" : "need"} you` : working;
   }
+  function hasLiveTerminalSession(runId: string): boolean {
+    return $terminalSessions.some((record) => record.taskRunId === runId || record.continuesRunId === runId);
+  }
+  async function jumpToRunSession(run: TaskRun) {
+    try {
+      if (hasLiveTerminalSession(run.id)) {
+        const outcome = await showAttemptTerminal(run);
+        if (outcome.kind === "failed") {
+          error = failure("open", "the agent terminal", outcome.reason);
+        }
+      } else {
+        const opened = await openAttemptCheckout(run);
+        if (!opened) {
+          error = `Couldn't open ${run.cwd}. Try again.`;
+        }
+      }
+    } catch (cause) {
+      error = failure("open", "the agent checkout", cause);
+    }
+  }
   onMount(() => {
     const listeners = createListenerTracker();
     const changed = () => { scheduleRefresh(); };
@@ -1874,6 +1896,7 @@
   $effect(() => { if (!active) untrack(cancelDrag); });
   function onCardPointerDown(e: PointerEvent, card: TaskCard) {
     if (opening) return;
+    if (e.target instanceof Element && e.target.closest("button")) return;
     if (e.button !== 0 || busy || menu || press || reorderLocked) return;
     const target = e.currentTarget as HTMLElement;
     press = { card, pointerId: e.pointerId, x: e.clientX, y: e.clientY, grab: grabPoint({ x: e.clientX, y: e.clientY }, target.getBoundingClientRect()), target };
@@ -1998,6 +2021,7 @@
     // focus, so the editor recorded <body> as its opener and returned focus
     // there on close. The same refusal is made here instead.
     if (opening) return;
+    if (e.target !== e.currentTarget && e.target instanceof Element && e.target.closest("button")) return;
     if (isContextMenuKey(e)) {
       e.preventDefault();
       e.stopPropagation();
@@ -2010,6 +2034,15 @@
       e.preventDefault();
       selected = toggleSelection(selected, card.id);
       selectionAnchor = card.id;
+      return;
+    }
+    if ((e.key === "Enter" || e.key === " ") && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      e.preventDefault();
+      if (selected.size > 0) {
+        selected = new Set();
+        selectionAnchor = null;
+      }
+      void openTask(card.id);
       return;
     }
     if (e.key === "Delete" || e.key === "Backspace") {
@@ -2709,13 +2742,43 @@
     <button type="button" class="gp-icon-btn" aria-label={`New task in ${STATUS_LABELS[status]}`} title={creation.blocked ?? creation.caveat ?? `New task in ${STATUS_LABELS[status]}`} disabled={!creation.allowed} onclick={() => void createTask(status)}><Plus size={11} /></button>
   </span>
 {/snippet}
+{#snippet runContext(summary: TaskAgentSummary, inline = false)}
+  {@const run = summary.primaryRun}
+  {#if run}
+    {@const info = summarizeCheckout(run.cwd, $repoStore.openTabs, pathOpts)}
+    {@const worktree = info.label.checkout ?? info.label.repository}
+    {@const liveTerminal = hasLiveTerminalSession(run.id)}
+    <div class="run-context" class:run-context-inline={inline} data-testid="card-run-context">
+      <span class="run-context-meta" title={info.currentBranch ? `${worktree} · ${info.currentBranch} (${run.cwd})` : `${worktree} (${run.cwd})`}>
+        <GitBranch size={11} aria-hidden="true" />
+        <span class="run-context-label" data-testid="card-run-worktree">{worktree}</span>
+        {#if info.currentBranch}
+          <span class="run-context-sep" aria-hidden="true">·</span>
+          <span class="run-context-branch" data-testid="card-run-branch">{info.currentBranch}</span>
+        {/if}
+      </span>
+      <button
+        type="button"
+        class="gp-icon-btn run-jump"
+        data-size="sm"
+        data-testid="card-session-jump"
+        aria-label={liveTerminal ? "Open agent terminal" : "Open agent checkout"}
+        title={liveTerminal ? `Open terminal in ${worktree}` : `Open checkout ${worktree}`}
+        onpointerdown={(e) => e.stopPropagation()}
+        onclick={(e) => { e.stopPropagation(); void jumpToRunSession(run); }}
+        onkeydown={(e) => { if (e.key === "Enter" || e.key === " ") e.stopPropagation(); }}
+      ><Terminal size={12} aria-hidden="true" /></button>
+    </div>
+  {/if}
+{/snippet}
 {#snippet boardCard(card: TaskCard, status: TaskStatus)}
   {@const face = cardFace(card, repoName)}
   {@const chrome = cardChrome(card, now)}
   {@const agents = agentsByTask.get(card.id)}
   {@const flag = checkoutFlag(checkouts.get(card.primary_repository_id))}
-  <button
-    type="button"
+  <div
+    role="button"
+    tabindex="0"
     class="card bg-surface"
     class:dragging={drag?.card.id === card.id}
     class:selected={selected.has(card.id)}
@@ -2739,7 +2802,7 @@
       <h3>{face.title}{#if selected.has(card.id)}<span class="sr-only">, selected</span>{/if}</h3>
       {#if openCardIds.has(card.id)}<span class="gp-chip open-mark" data-kind="label" data-tone="accent">Open</span>{/if}
     </div>
-    {#if agents}<span class="agents-host" data-testid="card-agents" data-tone={agents.tone ?? undefined} data-asking={agents.asking || undefined}><span class="gp-chip agents-mark" data-kind="label" data-tone={agents.asking ? "warn" : agents.tone === "error" ? "danger" : "neutral"} title={agentsTitle(agents)}><Bot size={11} aria-hidden="true" />{agents.working}{$boardAgents.complete ? "" : "+"}<span class="sr-only"> {agents.working === 1 ? "agent" : "agents"} working</span>{#if agents.asking}<span class="asking"> · {agents.asking} {agents.asking === 1 ? "needs" : "need"} you</span>{/if}</span></span>{/if}
+    {#if agents}<span class="agents-host" data-testid="card-agents" data-tone={agents.tone ?? undefined} data-asking={agents.asking || undefined}><span class="gp-chip agents-mark" data-kind="label" data-tone={agents.asking ? "warn" : agents.tone === "error" ? "danger" : "neutral"} title={agentsTitle(agents)}><Bot size={11} aria-hidden="true" />{agents.working}{$boardAgents.complete ? "" : "+"}<span class="sr-only"> {agents.working === 1 ? "agent" : "agents"} working</span>{#if agents.asking}<span class="asking"> · {agents.asking} {agents.asking === 1 ? "needs" : "need"} you</span>{/if}</span></span>{@render runContext(agents)}{/if}
     {#if flag}<span class="gp-chip checkout-note" data-kind="label" data-tone="warn" data-testid="card-checkout" title={flag.detail}><AlertTriangle size={10} aria-hidden="true" /> {flag.label}</span>{/if}
     {#if verdicts.get(card.id)}<CardVerdict verdict={verdicts.get(card.id)!} />{/if}
     {@render lineageMarks(card)}
@@ -2754,15 +2817,16 @@
     {/if}
     {#if face.labels.length && cardFields.has("labels")}<div class="labels">{#each face.labels as label}<span class="gp-chip" data-kind="label" data-tone="neutral">{label}</span>{/each}{#if chrome.extraLabels}<span class="gp-chip" data-kind="label" data-tone="neutral">+{chrome.extraLabels}</span>{/if}</div>{/if}
     {@render matchHint(card)}
-  </button>
+  </div>
 {/snippet}
 {#snippet listRow(card: TaskCard)}
   {@const face = cardFace(card, repoName)}
   {@const chrome = cardChrome(card, now)}
   {@const agents = agentsByTask.get(card.id)}
   {@const flag = checkoutFlag(checkouts.get(card.primary_repository_id))}
-  <button
-    type="button"
+  <div
+    role="button"
+    tabindex="0"
     class="row gp-card"
     class:selected={selected.has(card.id)}
     class:open={openCardIds.has(card.id)}
@@ -2780,7 +2844,7 @@
   >
     <span class="status">{STATUS_LABELS[card.status]}</span>
     <span class="row-title">{face.title}</span>{#if selected.has(card.id)}<span class="sr-only">, selected</span>{/if}
-    {#if agents}<span class="agents-host" data-testid="card-agents" data-tone={agents.tone ?? undefined} data-asking={agents.asking || undefined}><span class="gp-chip agents-mark" data-kind="label" data-tone={agents.asking ? "warn" : agents.tone === "error" ? "danger" : "neutral"} title={agentsTitle(agents)}><Bot size={11} aria-hidden="true" />{agents.working}{$boardAgents.complete ? "" : "+"}<span class="sr-only"> {agents.working === 1 ? "agent" : "agents"} working</span>{#if agents.asking}<span class="asking"> · {agents.asking} {agents.asking === 1 ? "needs" : "need"} you</span>{/if}</span></span>{/if}
+    {#if agents}<span class="agents-host" data-testid="card-agents" data-tone={agents.tone ?? undefined} data-asking={agents.asking || undefined}><span class="gp-chip agents-mark" data-kind="label" data-tone={agents.asking ? "warn" : agents.tone === "error" ? "danger" : "neutral"} title={agentsTitle(agents)}><Bot size={11} aria-hidden="true" />{agents.working}{$boardAgents.complete ? "" : "+"}<span class="sr-only"> {agents.working === 1 ? "agent" : "agents"} working</span>{#if agents.asking}<span class="asking"> · {agents.asking} {agents.asking === 1 ? "needs" : "need"} you</span>{/if}</span></span>{@render runContext(agents, true)}{/if}
     {#if flag}<span class="gp-chip checkout-note" data-kind="label" data-tone="warn" data-testid="card-checkout" title={flag.detail}>{flag.label}</span>{/if}
     {#if verdicts.get(card.id)}<CardVerdict verdict={verdicts.get(card.id)!} />{/if}
     {@render lineageMarks(card)}
@@ -2790,7 +2854,7 @@
     {#if chrome.owner && cardFields.has("owner")}<span class="muted">{chrome.owner}</span>{/if}
     {#if dueLabel(chrome.due) && cardFields.has("due")}<span class="gp-chip due" data-kind="label" data-tone={chrome.due === "overdue" ? "danger" : "warn"} data-due={chrome.due}>{dueLabel(chrome.due)}</span>{/if}
     {@render matchHint(card)}
-  </button>
+  </div>
 {/snippet}
 {#snippet readinessMark(card: TaskCard)}
   {@const check = readiness.get(card.id)}
@@ -3032,7 +3096,7 @@
       </div>
     {/if}
   {/if}
-  <main class="board-main">
+  <main class="board-main" class:has-selection={selected.size > 0}>
     <PageHeader {title} level={1}>
       {#snippet leading()}
         {#if !repositoryPath}
@@ -3108,64 +3172,117 @@
         </div>
       {/snippet}
     </PageHeader>
-    {#if initialized && (showFilters || filtering)}
-      <div class="facets" aria-label="Organize tasks">
-        <select class="gp-select" aria-label="Filter by priority" bind:value={facet.priority}>
-          <option value="all">All priorities</option>
-          <option value={0}>Urgent</option>
-          <option value={1}>High</option>
-          <option value={2}>Normal</option>
-          <option value={3}>Low</option>
-        </select>
-        <select class="gp-select" aria-label="Filter by type" bind:value={facet.kind}>
-          <option value="all">All types</option>
-          {#each facetOptions.kinds as kind}<option value={kind}>{kind}</option>{/each}
-        </select>
-        <select class="gp-select" aria-label="Filter by owner" bind:value={facet.owner}>
-          <option value="all">All owners</option>
-          <option value="">Unassigned</option>
-          {#each facetOptions.owners as owner}<option value={owner}>{owner}</option>{/each}
-        </select>
-        <select class="gp-select" aria-label="Filter by label" bind:value={facet.label}>
-          <option value="all">All labels</option>
-          {#each facetOptions.labels as label}<option value={label}>{label}</option>{/each}
-        </select>
-        <select class="gp-select" aria-label="Filter by severity" bind:value={facet.severity}>
-          <option value="all">Any severity</option>
-          <option value="">No severity</option>
-          {#each facetOptions.severities as severity}<option value={severity}>{severity}</option>{/each}
-        </select>
-        <select class="gp-select" aria-label="Filter by due date" bind:value={facet.due}>
-          <option value="all">Any due date</option>
-          <option value="overdue">Overdue</option>
-          <option value="soon">Due soon</option>
-          <option value="none">No due date</option>
-        </select>
-        <select class="gp-select" aria-label="Filter by status" data-testid="task-filter-status" value={statusControl ?? "several"} disabled={statusControl === null}
-          title={statusControl === null ? "The search holds several statuses or an exclusion; change them there." : undefined}
-          onchange={(event) => { search = setQueryControl(search, "status", event.currentTarget.value ? `status:${event.currentTarget.value}` : ""); }}>
-          <option value="">Any status</option>
-          <option value="open">Not done</option>
-          {#each STATUSES as status}<option value={status}>{STATUS_LABELS[status]}</option>{/each}
-          {#if statusControl === null}<option value="several" disabled>Several, set in the search</option>{/if}
-        </select>
-        <label class="range" title={rangeControl === null ? "The search holds several date ranges; change them there." : "Tasks due on or between these days"}>Due
-          <input class="gp-field" type="date" aria-label="Due on or after" data-testid="task-filter-due-from" value={rangeEnds[0]} max={rangeEnds[1] || undefined} disabled={rangeControl === null}
-            onchange={(event) => setDueRange(event.currentTarget.value, rangeEnds[1])} />
-          to
-          <input class="gp-field" type="date" aria-label="Due on or before" data-testid="task-filter-due-to" value={rangeEnds[1]} min={rangeEnds[0] || undefined} disabled={rangeControl === null}
-            onchange={(event) => setDueRange(rangeEnds[0], event.currentTarget.value)} />
-        </label>
-        <!-- A repository's own board already shows only its tasks, so the
-             select is offered there only while a filter carried over from
-             another board is still on — never as an invisible constraint. -->
-        {#if (scope.kind !== "repository" && facetRepositories.length) || facet.repository !== "all"}
-          <select class="gp-select" aria-label="Filter by repository" data-testid="task-filter-repository" bind:value={facet.repository}>
-            <option value="all">All repositories</option>
-            {#each facetRepositories as repo (repo.id)}<option value={repo.id}>{repo.name}</option>{/each}
-          </select>
+    {#if initialized && (showFilters || filtering || showSearchHelp)}
+      <div class="filter-tray" data-testid="task-filter-tray">
+        {#if showFilters || filtering}
+          <div class="facets" aria-label="Organize tasks">
+            <select class="gp-select" aria-label="Filter by priority" bind:value={facet.priority}>
+              <option value="all">All priorities</option>
+              <option value={0}>Urgent</option>
+              <option value={1}>High</option>
+              <option value={2}>Normal</option>
+              <option value={3}>Low</option>
+            </select>
+            <select class="gp-select" aria-label="Filter by type" bind:value={facet.kind}>
+              <option value="all">All types</option>
+              {#each facetOptions.kinds as kind}<option value={kind}>{kind}</option>{/each}
+            </select>
+            <select class="gp-select" aria-label="Filter by owner" bind:value={facet.owner}>
+              <option value="all">All owners</option>
+              <option value="">Unassigned</option>
+              {#each facetOptions.owners as owner}<option value={owner}>{owner}</option>{/each}
+            </select>
+            <select class="gp-select" aria-label="Filter by label" bind:value={facet.label}>
+              <option value="all">All labels</option>
+              {#each facetOptions.labels as label}<option value={label}>{label}</option>{/each}
+            </select>
+            <select class="gp-select" aria-label="Filter by severity" bind:value={facet.severity}>
+              <option value="all">Any severity</option>
+              <option value="">No severity</option>
+              {#each facetOptions.severities as severity}<option value={severity}>{severity}</option>{/each}
+            </select>
+            <select class="gp-select" aria-label="Filter by due date" bind:value={facet.due}>
+              <option value="all">Any due date</option>
+              <option value="overdue">Overdue</option>
+              <option value="soon">Due soon</option>
+              <option value="none">No due date</option>
+            </select>
+            <select class="gp-select" aria-label="Filter by status" data-testid="task-filter-status" value={statusControl ?? "several"} disabled={statusControl === null}
+              title={statusControl === null ? "The search holds several statuses or an exclusion; change them there." : undefined}
+              onchange={(event) => { search = setQueryControl(search, "status", event.currentTarget.value ? `status:${event.currentTarget.value}` : ""); }}>
+              <option value="">Any status</option>
+              <option value="open">Not done</option>
+              {#each STATUSES as status}<option value={status}>{STATUS_LABELS[status]}</option>{/each}
+              {#if statusControl === null}<option value="several" disabled>Several, set in the search</option>{/if}
+            </select>
+            <label class="range" title={rangeControl === null ? "The search holds several date ranges; change them there." : "Tasks due on or between these days"}>Due
+              <input class="gp-field" type="date" aria-label="Due on or after" data-testid="task-filter-due-from" value={rangeEnds[0]} max={rangeEnds[1] || undefined} disabled={rangeControl === null}
+                onchange={(event) => setDueRange(event.currentTarget.value, rangeEnds[1])} />
+              to
+              <input class="gp-field" type="date" aria-label="Due on or before" data-testid="task-filter-due-to" value={rangeEnds[1]} min={rangeEnds[0] || undefined} disabled={rangeControl === null}
+                onchange={(event) => setDueRange(rangeEnds[0], event.currentTarget.value)} />
+            </label>
+            <!-- A repository's own board already shows only its tasks, so the
+                 select is offered there only while a filter carried over from
+                 another board is still on — never as an invisible constraint. -->
+            {#if (scope.kind !== "repository" && facetRepositories.length) || facet.repository !== "all"}
+              <select class="gp-select" aria-label="Filter by repository" data-testid="task-filter-repository" bind:value={facet.repository}>
+                <option value="all">All repositories</option>
+                {#each facetRepositories as repo (repo.id)}<option value={repo.id}>{repo.name}</option>{/each}
+              </select>
+            {/if}
+            {#if filtering}<button type="button" class="gp-btn" onclick={() => { facet = emptyFacet(); search = ""; }}>Clear filters</button>{/if}
+          </div>
         {/if}
-        {#if filtering}<button type="button" class="gp-btn" onclick={() => { facet = emptyFacet(); search = ""; }}>Clear filters</button>{/if}
+        <div class="query-bar" data-testid="task-query-bar">
+          <div class="quick-filters" role="group" aria-label="Quick filters">
+            {#each QUICK_FILTERS as quick (quick.filter)}
+              {@const on = queryHas(parsedQuery, quick.filter)}
+              <button type="button" class="gp-btn quick" data-size="sm" aria-pressed={on} data-active={on} title={on ? `Remove ${quick.filter}` : `Add ${quick.filter} to the search`} onclick={() => { search = toggleQueryTerm(search, quick.filter); }}>{quick.label}</button>
+            {/each}
+          </div>
+          {#if parsedQuery.terms.length}
+            <ul class="query-chips" aria-label="Search filters">
+              {#each queryChips(parsedQuery) as term (`${term.start}:${term.raw}`)}
+                <li class="gp-chip query-term" data-kind="removable" class:negated={term.negated}><span>{term.raw}</span><button type="button" class="gp-icon-btn" data-size="sm" aria-label={`Remove filter ${term.raw}`} onclick={() => { search = removeQueryTerm(search, term); }}><X size={10} /></button></li>
+              {/each}
+            </ul>
+          {/if}
+          {#if searchReport}
+            <!-- What the search read, matched and ranked. A partial answer says
+                 it is partial and offers the next page; it never reads as
+                 everything that matches. -->
+            <span class="query-coverage" role="status" data-testid="task-query-coverage">{searchReport}</span>
+            {#if filling && candidates && !candidatesComplete(candidates)}<span class="paging-note" data-testid="task-search-filling">Loading the rest…</span>{/if}
+          {/if}
+          {#if moreCandidates}
+            <button type="button" class="gp-btn quick" data-size="sm" disabled={blank || paging || deferredPaging !== null} onclick={() => void loadMoreCandidates()}>Load more tasks</button>
+            {#if loadingAll === "search"}
+              <button type="button" class="gp-btn quick" data-size="sm" onclick={() => { stopLoadingAll = true; }}>Stop loading</button>
+            {:else}
+              <button type="button" class="gp-btn quick" data-size="sm" disabled={blank || paging || deferredPaging !== null} title={`Read every remaining page, ${CANDIDATE_PAGE} tasks at a time, up to ${MAX_CANDIDATES.toLocaleString("en-US")}`} onclick={() => void loadMoreCandidates(true)}>Load all tasks</button>
+            {/if}
+          {/if}
+          {#if searching && parsedQuery.words}
+            <div class="gp-segmented" role="group" aria-label="Order matches">
+              <button type="button" class="gp-seg-btn" data-active={sort === "relevance"} aria-pressed={sort === "relevance"} title="Best matches first. Cards cannot be moved within a column in this order." onclick={() => { sort = "relevance"; }}>Relevance</button>
+              <button type="button" class="gp-seg-btn" data-active={sort === "board"} aria-pressed={sort === "board"} title="Matches in the board's own order, where cards can be moved." onclick={() => { sort = "board"; }}>Board order</button>
+            </div>
+          {/if}
+          {#if parsedQuery.problems.length}
+            <ul class="query-problems" role="status" aria-live="polite" data-testid="task-query-problems">
+              {#each parsedQuery.problems as problem}<li><AlertTriangle size={11} aria-hidden="true" /> {problem}</li>{/each}
+            </ul>
+          {/if}
+          {#if showSearchHelp}
+            <dl id="task-search-help" class="query-help" data-testid="task-search-help">
+              <div><dt>words</dt><dd>Every word must match: titles, labels, type, owner and repository (word forms, related words, close spellings), and descriptions through the store</dd></div>
+              <div><dt>login OR signin</dt><dd>Either word</dd></div>
+              <div><dt>"sign in"</dt><dd>That phrase in the title or a label</dd></div>
+              {#each QUERY_HELP as row (row.example)}<div><dt><button type="button" class="gp-btn" data-variant="ghost" data-size="sm" title="Add to the search" onclick={() => { search = toggleQueryTerm(search, row.example); }}>{row.example}</button></dt><dd>{row.meaning}</dd></div>{/each}
+            </dl>
+          {/if}
+        </div>
       </div>
     {/if}
     {#if initialized && showSuggest}
@@ -3190,57 +3307,6 @@
         />
       {/key}
     {/if}
-    {#if initialized && (showFilters || filtering || showSearchHelp)}
-      <div class="query-bar" data-testid="task-query-bar">
-        <div class="quick-filters" role="group" aria-label="Quick filters">
-          {#each QUICK_FILTERS as quick (quick.filter)}
-            {@const on = queryHas(parsedQuery, quick.filter)}
-            <button type="button" class="gp-btn quick" data-size="sm" aria-pressed={on} data-active={on} title={on ? `Remove ${quick.filter}` : `Add ${quick.filter} to the search`} onclick={() => { search = toggleQueryTerm(search, quick.filter); }}>{quick.label}</button>
-          {/each}
-        </div>
-        {#if parsedQuery.terms.length}
-          <ul class="query-chips" aria-label="Search filters">
-            {#each queryChips(parsedQuery) as term (`${term.start}:${term.raw}`)}
-              <li class="gp-chip query-term" data-kind="removable" class:negated={term.negated}><span>{term.raw}</span><button type="button" class="gp-icon-btn" data-size="sm" aria-label={`Remove filter ${term.raw}`} onclick={() => { search = removeQueryTerm(search, term); }}><X size={10} /></button></li>
-            {/each}
-          </ul>
-        {/if}
-        {#if searchReport}
-          <!-- What the search read, matched and ranked. A partial answer says
-               it is partial and offers the next page; it never reads as
-               everything that matches. -->
-          <span class="query-coverage" role="status" data-testid="task-query-coverage">{searchReport}</span>
-          {#if filling && candidates && !candidatesComplete(candidates)}<span class="paging-note" data-testid="task-search-filling">Loading the rest…</span>{/if}
-        {/if}
-        {#if moreCandidates}
-          <button type="button" class="gp-btn quick" data-size="sm" disabled={blank || paging || deferredPaging !== null} onclick={() => void loadMoreCandidates()}>Load more tasks</button>
-          {#if loadingAll === "search"}
-            <button type="button" class="gp-btn quick" data-size="sm" onclick={() => { stopLoadingAll = true; }}>Stop loading</button>
-          {:else}
-            <button type="button" class="gp-btn quick" data-size="sm" disabled={blank || paging || deferredPaging !== null} title={`Read every remaining page, ${CANDIDATE_PAGE} tasks at a time, up to ${MAX_CANDIDATES.toLocaleString("en-US")}`} onclick={() => void loadMoreCandidates(true)}>Load all tasks</button>
-          {/if}
-        {/if}
-        {#if searching && parsedQuery.words}
-          <div class="gp-segmented" role="group" aria-label="Order matches">
-            <button type="button" class="gp-seg-btn" data-active={sort === "relevance"} aria-pressed={sort === "relevance"} title="Best matches first. Cards cannot be moved within a column in this order." onclick={() => { sort = "relevance"; }}>Relevance</button>
-            <button type="button" class="gp-seg-btn" data-active={sort === "board"} aria-pressed={sort === "board"} title="Matches in the board's own order, where cards can be moved." onclick={() => { sort = "board"; }}>Board order</button>
-          </div>
-        {/if}
-        {#if parsedQuery.problems.length}
-          <ul class="query-problems" role="status" aria-live="polite" data-testid="task-query-problems">
-            {#each parsedQuery.problems as problem}<li><AlertTriangle size={11} aria-hidden="true" /> {problem}</li>{/each}
-          </ul>
-        {/if}
-        {#if showSearchHelp}
-          <dl id="task-search-help" class="query-help" data-testid="task-search-help">
-            <div><dt>words</dt><dd>Every word must match: titles, labels, type, owner and repository (word forms, related words, close spellings), and descriptions through the store</dd></div>
-            <div><dt>login OR signin</dt><dd>Either word</dd></div>
-            <div><dt>"sign in"</dt><dd>That phrase in the title or a label</dd></div>
-            {#each QUERY_HELP as row (row.example)}<div><dt><button type="button" class="gp-btn" data-variant="ghost" data-size="sm" title="Add to the search" onclick={() => { search = toggleQueryTerm(search, row.example); }}>{row.example}</button></dt><dd>{row.meaning}</dd></div>{/each}
-          </dl>
-        {/if}
-      </div>
-    {/if}
     {#if creation.allowed}
       <div
         class="quick-add-row"
@@ -3261,29 +3327,31 @@
         />
       </div>
     {/if}
-    {#if hiddenRepositoryReport}
-      <!-- Like a hidden column: the reader chose to hide the repositories,
-           not to lose count of their work. Without a search the Filters bar
-           is closed, so the next page of tasks is offered here. -->
-      <p class="hidden-note" role="status" data-testid="task-hidden-repository-note">
-        <EyeOff size={11} />
-        {hiddenRepositoryReport.line}
-        {#if moreCandidates && !filtering}
-          <button type="button" class="gp-btn" data-variant="ghost" data-size="sm" disabled={blank || paging || deferredPaging !== null} onclick={() => void loadMoreCandidates()}>Load more tasks</button>
-          {#if loadingAll === "search"}<button type="button" class="gp-btn" data-variant="ghost" data-size="sm" onclick={() => { stopLoadingAll = true; }}>Stop loading</button>
-          {:else}<button type="button" class="gp-btn" data-variant="ghost" data-size="sm" disabled={blank || paging || deferredPaging !== null} onclick={() => void loadMoreCandidates(true)}>Load all tasks</button>{/if}
+    {#if hiddenRepositoryReport || hiddenWork}
+      <!-- Hidden repositories and hidden columns share one compact status line
+           so both notices never stack two chrome rows above the board. -->
+      <div class="hidden-note" role="status" data-testid="task-hidden-status">
+        {#if hiddenRepositoryReport}
+          <span class="hidden-note-part" data-testid="task-hidden-repository-note">
+            <EyeOff size={11} />
+            {hiddenRepositoryReport.line}
+            {#if moreCandidates && !filtering}
+              <button type="button" class="gp-btn" data-variant="ghost" data-size="sm" disabled={blank || paging || deferredPaging !== null} onclick={() => void loadMoreCandidates()}>Load more tasks</button>
+              {#if loadingAll === "search"}<button type="button" class="gp-btn" data-variant="ghost" data-size="sm" onclick={() => { stopLoadingAll = true; }}>Stop loading</button>
+              {:else}<button type="button" class="gp-btn" data-variant="ghost" data-size="sm" disabled={blank || paging || deferredPaging !== null} onclick={() => void loadMoreCandidates(true)}>Load all tasks</button>{/if}
+            {/if}
+            <button type="button" class="gp-btn" data-variant="ghost" data-size="sm" onclick={() => interfaceStore.showAllTaskRepositories()}>Show hidden repositories</button>
+          </span>
         {/if}
-        <button type="button" class="gp-btn" data-variant="ghost" data-size="sm" onclick={() => interfaceStore.showAllTaskRepositories()}>Show hidden repositories</button>
-      </p>
-    {/if}
-    {#if hiddenWork}
-      <!-- Hiding a column is a layout choice. Hiding the work in it is not one
-           this board makes on the reader's behalf, so the cost is named. -->
-      <p class="hidden-note" role="status" data-testid="task-hidden-columns">
-        <EyeOff size={11} />
-        {hiddenWork.summary} hidden from this board.
-        <button type="button" class="gp-btn" data-variant="ghost" data-size="sm" onclick={() => interfaceStore.showAllTaskColumns()}>Show all columns</button>
-      </p>
+        {#if hiddenRepositoryReport && hiddenWork}<span class="hidden-note-sep" aria-hidden="true">·</span>{/if}
+        {#if hiddenWork}
+          <span class="hidden-note-part" data-testid="task-hidden-columns">
+            {#if !hiddenRepositoryReport}<EyeOff size={11} />{/if}
+            {hiddenWork.summary} hidden from this board.
+            <button type="button" class="gp-btn" data-variant="ghost" data-size="sm" onclick={() => interfaceStore.showAllTaskColumns()}>Show all columns</button>
+          </span>
+        {/if}
+      </div>
     {/if}
     {#if pendingDelete || undoOffer}
       <!-- The one place a board write can be taken back. A deletion waiting
@@ -3299,54 +3367,6 @@
           <button type="button" class="gp-btn" aria-keyshortcuts="Meta+Z Control+Z" disabled={busy} onclick={() => void undoLast()}><Undo2 size={12} /> Undo</button>
           <button type="button" class="gp-icon-btn" aria-label="Dismiss undo" onclick={() => offerUndo(null)}><X size={12} /></button>
         {/if}
-      </div>
-    {/if}
-    {#if selected.size > 0}
-      <div class="selection gp-glass" role="status" aria-label="Selected task actions">
-        <span>{selected.size} selected</span>
-        {#if selected.size === 1}
-          <button type="button" class="gp-btn" onclick={() => { const id = [...selected][0]; if (id) void openTask(id); }}><SquarePen size={12} /> Open</button>
-          <button type="button" class="gp-btn" onclick={() => { const id = [...selected][0]; if (id) void openQuickEnhance(id); }}><Sparkles size={12} /> Quick Enhance</button>
-          {#if repositories.length}
-            <button type="button" class="gp-btn" disabled={busy} onclick={() => { const card = selectedCards[0]; if (card) handoff = { card, settings: $interfaceStore.taskHandoff }; }}><Bot size={12} /> Send to agent</button>
-          {/if}
-        {/if}
-        <button type="button" class="gp-btn" onclick={() => void copyCardsForAgent(selectedCards)} disabled={busy}><Clipboard size={12} /> Copy for agent</button>
-        <!-- Status, priority, labels, owner and due date for the whole
-             selection: the card menu's own rows, opened from here so the
-             bulk edits are on screen and not only behind a right click. -->
-        <button
-          type="button"
-          class="gp-btn"
-          data-testid="task-selection-change"
-          aria-haspopup="menu"
-          aria-expanded={menu !== null && menu.column === null && menu.cards.length > 0}
-          disabled={busy}
-          onclick={(e) => { const rect = e.currentTarget.getBoundingClientRect(); menu = { cards: selectedCards, column: null, x: rect.left, y: rect.bottom + 4 }; }}
-        >Change…</button>
-        <!-- The bulk half of the card menu's Archive row, disabled for the
-             same reason. Without it the only bulk end-of-life action on this
-             bar was Delete. -->
-        <button
-          type="button"
-          class="gp-btn"
-          data-testid="task-archive-selected"
-          onclick={() => void archiveCards(selectedCards)}
-          disabled={archiveBar.disabled}
-          title={archiveBar.title}
-        ><Archive size={12} /> Archive</button>
-        <!-- The merge gitpulse_merge_tasks runs, offered only for a
-             selection it would not refuse on sight (taskMerge.ts). -->
-        <button
-          type="button"
-          class="gp-btn"
-          data-testid="task-merge-selected"
-          disabled={busy || !selectionMerge.ok}
-          title={selectionMerge.ok ? "Merge — fold these into one task and delete the rest" : selectionMerge.reason}
-          onclick={() => { if (selectionMerge.ok) mergeDialog = { cards: [...selectedCards], repositoryId: selectionMerge.repositoryId }; }}
-        ><Merge size={12} /> Merge…</button>
-        <button type="button" class="gp-btn" data-variant="danger" onclick={() => void removeSelected()} disabled={busy}><Trash2 size={12} /> Delete</button>
-        <button type="button" class="gp-btn" onclick={() => { selected = new Set(); selectionAnchor = null; }}>Clear</button>
       </div>
     {/if}
     {#if pendingUpdate && !moving}<div class="banner error gp-notice gp-notice-error" role="alert">Confirm the interrupted task update before making another change.<button type="button" class="gp-btn" onclick={() => { if(pendingUpdate) void applyUpdate(pendingUpdate); }}>Try again</button></div>{/if}
@@ -3365,7 +3385,7 @@
       />
     {/if}
     {#if relinkPending}<div class="banner error gp-notice gp-notice-error" role="alert" data-testid="repository-relink-uncertain"><span>{relinkPending.message}</span><button type="button" class="gp-btn" disabled={relinking} onclick={() => void retryRelink()}>Try again</button></div>{/if}
-    {#if catalogError}<div class="banner error gp-notice gp-notice-error" role="alert">{catalogError}<button type="button" class="gp-btn" onclick={() => initialized ? refresh() : initialize()}>Try again</button></div>{/if}
+    {#if initialized && catalogError}<div class="banner error gp-notice gp-notice-error" role="alert">{catalogError}<button type="button" class="gp-btn" onclick={() => refresh()}>Try again</button></div>{/if}
     {#if issueProgress}<div class="banner gp-notice" data-testid="task-issue-progress"><span>Filing issue {issueProgress.index} of {issueProgress.total}: {issueProgress.title}</span>{#if issueProgress.total > 1}<button type="button" class="gp-btn" disabled={issueStop} onclick={() => { issueStop = true; }}>{issueStop ? "Stopping…" : "Stop"}</button>{/if}</div>{/if}
     {#if liveNotice}<div class="banner gp-notice" role="status" data-testid="task-live-unavailable">{liveNotice}</div>{/if}
     {#if error}<div class="banner error gp-notice gp-notice-error" role="alert">{error}</div>{/if}
@@ -3397,6 +3417,8 @@
     <div class="sr-only" role="status" aria-live="polite">{announce}</div>
     {#if !initialized && loading}
       <div class="pad"><Skeleton variant="card" count={4} /></div>
+    {:else if !initialized}
+      <EmptyState icon={Inbox} title="Tasks unavailable" hint={catalogError || "Try again to load tasks."} action={{ label: "Try again", onClick: () => void initialize(), variant: "secondary" }} />
     {:else if initialized && error && loadedKey !== boardKey}
       <EmptyState icon={Inbox} title="Tasks unavailable" hint="Try again to load this scope." action={{label:"Try again",onClick:()=>void loadBoard(),variant:"secondary"}} />
     {:else if initialized && !blank && listCards.length === 0 && !filtering && (hiddenRepositoryReport?.tasks ?? 0) > 0}
@@ -3500,6 +3522,54 @@
             {@render columnPaging(status)}
           </section>
         {/each}
+      </div>
+    {/if}
+    {#if selected.size > 0}
+      <div class="selection gp-glass shadow-float" style="z-index: {LAYERS.SCROLL_CUE}" role="status" aria-label="Selected task actions">
+        <span>{selected.size} selected</span>
+        {#if selected.size === 1}
+          <button type="button" class="gp-btn" onclick={() => { const id = [...selected][0]; if (id) void openTask(id); }}><SquarePen size={12} /> Open</button>
+          <button type="button" class="gp-btn" onclick={() => { const id = [...selected][0]; if (id) void openQuickEnhance(id); }}><Sparkles size={12} /> Quick Enhance</button>
+          {#if repositories.length}
+            <button type="button" class="gp-btn" disabled={busy} onclick={() => { const card = selectedCards[0]; if (card) handoff = { card, settings: $interfaceStore.taskHandoff }; }}><Bot size={12} /> Send to agent</button>
+          {/if}
+        {/if}
+        <button type="button" class="gp-btn" onclick={() => void copyCardsForAgent(selectedCards)} disabled={busy}><Clipboard size={12} /> Copy for agent</button>
+        <!-- Status, priority, labels, owner and due date for the whole
+             selection: the card menu's own rows, opened from here so the
+             bulk edits are on screen and not only behind a right click. -->
+        <button
+          type="button"
+          class="gp-btn"
+          data-testid="task-selection-change"
+          aria-haspopup="menu"
+          aria-expanded={menu !== null && menu.column === null && menu.cards.length > 0}
+          disabled={busy}
+          onclick={(e) => { const rect = e.currentTarget.getBoundingClientRect(); menu = { cards: selectedCards, column: null, x: rect.left, y: rect.bottom + 4 }; }}
+        >Change…</button>
+        <!-- The bulk half of the card menu's Archive row, disabled for the
+             same reason. Without it the only bulk end-of-life action on this
+             bar was Delete. -->
+        <button
+          type="button"
+          class="gp-btn"
+          data-testid="task-archive-selected"
+          onclick={() => void archiveCards(selectedCards)}
+          disabled={archiveBar.disabled}
+          title={archiveBar.title}
+        ><Archive size={12} /> Archive</button>
+        <!-- The merge gitpulse_merge_tasks runs, offered only for a
+             selection it would not refuse on sight (taskMerge.ts). -->
+        <button
+          type="button"
+          class="gp-btn"
+          data-testid="task-merge-selected"
+          disabled={busy || !selectionMerge.ok}
+          title={selectionMerge.ok ? "Merge — fold these into one task and delete the rest" : selectionMerge.reason}
+          onclick={() => { if (selectionMerge.ok) mergeDialog = { cards: [...selectedCards], repositoryId: selectionMerge.repositoryId }; }}
+        ><Merge size={12} /> Merge…</button>
+        <button type="button" class="gp-btn" data-variant="danger" onclick={() => void removeSelected()} disabled={busy}><Trash2 size={12} /> Delete</button>
+        <button type="button" class="gp-btn" onclick={() => { selected = new Set(); selectionAnchor = null; }}>Clear</button>
       </div>
     {/if}
   </main>
@@ -3698,12 +3768,15 @@
   .add-path{font-size:var(--text-micro);color:rgb(var(--c-text-muted))}
   .hidden-label{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .archive-pick{padding:0 8px}
-  .board-main{flex:1;min-width:0;display:flex;flex-direction:column;overflow:hidden}
+  .board-main{position:relative;flex:1;min-width:0;display:flex;flex-direction:column;overflow:hidden}
+  .board-main.has-selection .cards,.board-main.has-selection .list{padding-bottom:64px}
   /* The header is the shared PageHeader, so every page reads as one chrome. */
+  .filter-tray{display:flex;flex-direction:column;gap:4px;padding:6px 14px;border-bottom:1px solid rgb(var(--c-border) / 0.35)}
   .facets,.selection,.undo-strip{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
-  .facets,.selection{padding:8px 14px}
+  .facets{padding:0}
   .facets .range{display:inline-flex;align-items:center;gap:6px;font-size:var(--text-xs)}
-  .selection,.undo-strip{margin:8px 14px 0;padding:8px 10px;border-radius:var(--gp-r-md)}
+  .selection{position:absolute;bottom:14px;left:50%;transform:translateX(-50%);margin:0;padding:8px 12px;width:max-content;max-width:calc(100% - 28px);border-radius:var(--gp-r-lg);border:1px solid rgb(var(--c-border) / 0.65);background:var(--mac-fill-surface,rgb(var(--c-surface)))}
+  .undo-strip{margin:8px 14px 0;padding:8px 10px;border-radius:var(--gp-r-md)}
   .undo-strip>span{flex:1;min-width:0;font-size:var(--text-xs)}
   button,input,select{font-size:var(--text-xs)}
   button:disabled{opacity:.5}
@@ -3730,7 +3803,7 @@
   .nav-search{display:flex;align-items:center;gap:5px;margin:0 0 6px;color:rgb(var(--c-text-muted))}
   .nav-search input{flex:1;min-width:0;font-size:var(--text-meta)}
   .nav-empty{margin:2px 6px 6px;font-size:var(--text-meta);color:rgb(var(--c-text-muted))}
-  .query-bar{display:flex;flex-wrap:wrap;gap:6px 10px;align-items:center;padding:0 14px 8px}
+  .query-bar{display:flex;flex-wrap:wrap;gap:6px 10px;align-items:center;padding:0}
   .quick-filters{display:flex;flex-wrap:wrap;gap:4px}
   .quick[data-active="true"]{background:rgb(var(--c-accent) / .18);border-color:rgb(var(--c-accent) / .65)}
   .query-chips{display:flex;flex-wrap:wrap;gap:4px;margin:0;padding:0;list-style:none}
@@ -3774,6 +3847,13 @@
   .agents-host{display:contents}
   .agents-mark{align-self:flex-start;flex-shrink:0;font-variant-numeric:tabular-nums;white-space:nowrap}
   .card .agents-mark{margin-top:4px}
+  .run-context{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-top:5px;padding:3px 6px;border-radius:var(--gp-r-sm);border:1px solid rgb(var(--c-border) / 0.65);background:rgb(var(--c-surface-hover) / 0.35);min-width:0}
+  .run-context-inline{margin-top:0;padding:2px 5px;max-width:220px}
+  .run-context-meta{display:inline-flex;align-items:center;gap:4px;min-width:0;flex:1;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:var(--text-micro);color:rgb(var(--c-text-muted));overflow:hidden;white-space:nowrap}
+  .run-context-meta :global(svg){flex-shrink:0}
+  .run-context-label,.run-context-branch{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+  .run-context-sep{flex-shrink:0;opacity:.6}
+  .run-jump{flex-shrink:0}
   /* A task whose primary repository has no checkout here: said on the card, before a launch finds out. */
   .checkout-note{align-self:flex-start;flex-shrink:0;white-space:nowrap}
   .card .checkout-note{margin-top:4px}
@@ -3822,6 +3902,8 @@
   .quick-add-row{padding:8px 14px 0}
   .quick-add-row.dimmed{opacity:.45;pointer-events:none}
   .hidden-note{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:0;padding:6px 14px;font-size:var(--text-meta);color:rgb(var(--c-text-muted))}
+  .hidden-note-part{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap}
+  .hidden-note-sep{color:rgb(var(--c-border))}
   /* Compact trades the card's breathing room for roughly a third more cards
      on screen. Only padding and gaps change: nothing is dropped, so the same
      card reads the same way at either density. */

@@ -87,4 +87,25 @@ describe("TaskBoard source contracts", () => {
     expect(source).toContain('data-testid="task-repo-sort-trigger"');
     expect(source).toContain('data-testid="task-repo-sort-menu"');
   });
+
+  it("guards failed initialization instead of falling through to empty columns", () => {
+    expect(source).toContain("{:else if !initialized}");
+    expect(source).toContain('title="Tasks unavailable"');
+    expect(source).toContain("{#if initialized && catalogError}");
+  });
+
+  it("surfaces active worktree/branch context and a non-nested session jump on cards and rows", () => {
+    expect(source).toContain("summarizeCheckout");
+    expect(source).toContain("showAttemptTerminal");
+    expect(source).toContain("openAttemptCheckout");
+    expect(source).toContain('data-testid="card-session-jump"');
+    expect(source).toContain('role="button"');
+    expect(source).not.toMatch(/<button[\s\S]{0,400}data-testid="task-card"/);
+  });
+
+  it("compacts filters into a single tray and docks the selection bar inside board-main", () => {
+    expect(source).toContain('data-testid="task-filter-tray"');
+    expect(source).toContain('data-testid="task-hidden-status"');
+    expect(source).toMatch(/\.selection\{[^}]*position:absolute;[^}]*bottom:/);
+  });
 });

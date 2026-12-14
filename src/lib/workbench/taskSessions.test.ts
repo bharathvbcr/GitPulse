@@ -299,10 +299,43 @@ describe("the bell setting reaches the board and the pane through one rule", () 
   });
 
   it("ignores a bell by default and counts it when opted in", () => {
-    expect(taskAgentSummaries([attempt], context()).get("t1")).toEqual({ working: 1, asking: 0, tone: "signalled" });
+    expect(taskAgentSummaries([attempt], context()).get("t1")).toEqual({ working: 1, asking: 0, tone: "signalled", primaryRun: attempt });
     expect(attemptStage(monitorAttempt(attempt, context()), NOW)).toMatchObject({ stage: "running" });
     setSignalledAsksForReader(true);
-    expect(taskAgentSummaries([attempt], context()).get("t1")).toEqual({ working: 1, asking: 1, tone: "signalled" });
+    expect(taskAgentSummaries([attempt], context()).get("t1")).toEqual({ working: 1, asking: 1, tone: "signalled", primaryRun: attempt });
     expect(attemptStage(monitorAttempt(attempt, context()), NOW)).toMatchObject({ stage: "needs-you" });
+  });
+
+  it("picks primaryRun by urgency and breaks ties by newest created_at, matching orderMonitored", () => {
+    const olderQuiet: TaskRun = { ...attempt, id: "quiet-old", created_at: SECONDS - 60, cwd: "/work/repo/.gitpulse/worktrees/quiet-old" };
+    const newerQuiet: TaskRun = { ...attempt, id: "quiet-new", created_at: SECONDS - 10, cwd: "/work/repo/.gitpulse/worktrees/quiet-new" };
+    const urgentOld: TaskRun = { ...attempt, id: "urgent-old", created_at: SECONDS - 120, cwd: "/work/repo/.gitpulse/worktrees/urgent-old" };
+    const ended: TaskRun = { ...attempt, id: "ended-new", state: "exited", exit_code: 0, created_at: SECONDS + 100 };
+    const ctx: MonitorContext = {
+      records: [
+        record({ key: "k1", taskRunId: "quiet-old", sessionId: "s1" }),
+        record({ key: "k2", taskRunId: "quiet-new", sessionId: "s2" }),
+        record({ key: "k3", taskRunId: "urgent-old", sessionId: "s3" }),
+      ],
+      requests: [],
+      capacityFull: false,
+      activity: (sessionId) => {
+        if (sessionId === "s3") {
+          return { lastOutputAt: NOW, title: null, attention: { kind: "needs-you", label: "Needs input", detail: null, at: NOW } };
+        }
+        return { lastOutputAt: NOW - 60_000, title: null, attention: null };
+      },
+      pending: () => undefined,
+      now: NOW,
+      clock: NOW,
+    };
+
+    // Equal urgency: newest created_at wins, and ended runs are ignored.
+    const tied = taskAgentSummaries([olderQuiet, ended, newerQuiet], ctx).get("t1");
+    expect(tied).toMatchObject({ working: 2, asking: 0, tone: "quiet", primaryRun: newerQuiet });
+
+    // Higher urgency beats newer created_at.
+    const urgent = taskAgentSummaries([newerQuiet, urgentOld, olderQuiet], ctx).get("t1");
+    expect(urgent).toMatchObject({ working: 3, asking: 1, tone: "needs-you", primaryRun: urgentOld });
   });
 });
