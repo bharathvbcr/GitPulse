@@ -120,6 +120,14 @@ pub struct CacheSelection {
     /// gets none and `CacheReport::clone_budget` says why. Zero here; real
     /// worktree creation reads the policy through [`Self::for_new_worktree`].
     pub max_target_clones: u32,
+    /// Byte-aware budget for total linked-worktree private bytes in one
+    /// repository; 0 is no limit. Enforced from cached periodic snapshots so
+    /// worktree creation never walks every sibling worktree synchronously.
+    pub max_private_bytes: u64,
+    /// Optional pre-read cached private bytes total for the anchor's
+    /// repository (primarily for deterministic testing; `None` queries the
+    /// hygiene snapshot cache when `max_private_bytes > 0`).
+    pub cached_private_bytes: Option<u64>,
 }
 
 impl Default for CacheSelection {
@@ -129,6 +137,8 @@ impl Default for CacheSelection {
             caps: CowCaps::DEFAULT,
             free_space: free_bytes,
             max_target_clones: 0,
+            max_private_bytes: 0,
+            cached_private_bytes: None,
         }
     }
 }
@@ -138,8 +148,10 @@ impl CacheSelection {
     /// build-cache clone budget from the cleaner policy, which the app, the
     /// MCP server and the `WorktreeCreate` hook all read from the same file.
     pub fn for_new_worktree() -> Self {
+        let budget = crate::storage::hygiene::global::clone_budget();
         Self {
-            max_target_clones: crate::storage::hygiene::global::clone_budget().max_target_clones,
+            max_target_clones: budget.max_target_clones,
+            max_private_bytes: budget.max_private_bytes,
             ..Self::default()
         }
     }
@@ -2141,6 +2153,20 @@ pub fn clone_ignored_caches(
                 continue;
             }
         }
+        if *is_cargo_target && selection.max_private_bytes > 0 {
+            let cached_private = selection
+                .cached_private_bytes
+                .or_else(|| crate::storage::hygiene::global::cached_private_bytes_for_repo(anchor));
+            if let Some(used_bytes) = cached_private {
+                if used_bytes >= selection.max_private_bytes {
+                    report.clone_budget = Some(format!(
+                        "'{dir_name}' was not cloned: linked worktrees already hold {used_bytes} private bytes and the build-cache private-byte budget is {}. Idle worktree caches will be reclaimed by Repo hygiene, or adjust it in Settings → Repo hygiene → Build-cache clones.",
+                        selection.max_private_bytes
+                    ));
+                    continue;
+                }
+            }
+        }
         match ignored_in(worktree, dir_name) {
             Ok(true) => {}
             Ok(false) => {
@@ -2748,6 +2774,44 @@ mod tests {
                 ..CacheSelection::default()
             };
             let report = clone_ignored_caches(&anchor, fresh, &roomier).expect("synced");
+            assert!(report.clone_budget.is_none(), "{report:?}");
+            assert!(fresh.join("target/debug/deps/libserde-1a2b.rlib").is_file());
+        });
+    }
+
+    #[test]
+    fn a_new_worktree_gets_no_cloned_target_once_the_private_byte_budget_is_reached() {
+        with_emulated_clone(|| {
+            let (main, _parent, linked) = crate::test_support::repo_with_worktrees(2);
+            fs::create_dir_all(main.path().join(".git/info")).unwrap();
+            fs::write(main.path().join(".git/info/exclude"), "target/\n").unwrap();
+            let anchor = main.path().canonicalize().unwrap();
+            fs::create_dir_all(anchor.join("target/debug/deps")).unwrap();
+            fs::write(anchor.join("target/debug/deps/libserde-1a2b.rlib"), "rlib").unwrap();
+            let fresh = &linked[1];
+
+            let over_byte_budget = CacheSelection {
+                max_target_clones: 0,
+                max_private_bytes: 1024 * 1024 * 1024,
+                cached_private_bytes: Some(2 * 1024 * 1024 * 1024),
+                ..CacheSelection::default()
+            };
+            let report = clone_ignored_caches(&anchor, fresh, &over_byte_budget).expect("synced");
+            assert!(!fresh.join("target").exists(), "{report:?}");
+            assert!(
+                report.failures.is_empty(),
+                "advice, not a failure: {report:?}"
+            );
+            let advice = report.clone_budget.expect("the skip is explained");
+            assert!(advice.contains("private bytes"), "{advice}");
+
+            let under_byte_budget = CacheSelection {
+                max_target_clones: 0,
+                max_private_bytes: 4 * 1024 * 1024 * 1024,
+                cached_private_bytes: Some(2 * 1024 * 1024 * 1024),
+                ..CacheSelection::default()
+            };
+            let report = clone_ignored_caches(&anchor, fresh, &under_byte_budget).expect("synced");
             assert!(report.clone_budget.is_none(), "{report:?}");
             assert!(fresh.join("target/debug/deps/libserde-1a2b.rlib").is_file());
         });

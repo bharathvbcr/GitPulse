@@ -36,6 +36,55 @@ pub mod commit_graph;
 pub mod hygiene;
 pub mod repo_tuning;
 pub mod stale_worktrees;
+
+/// Measures private (reclaimable) bytes of a linked worktree's Cargo `target`
+/// directory without ever following a `target` symlink. On macOS APFS this
+/// reads `ATTR_CMNEXT_PRIVATESIZE` via [`clone_size::private_tree_bytes_bounded`];
+/// on non-macOS platforms it performs a bounded, symlink-safe walk of regular
+/// file sizes under `worktree/target`. Returns `None` if `target` is absent,
+/// is a symlink, or cannot be measured.
+pub(crate) fn worktree_target_private_bytes(worktree: &Path) -> Option<u64> {
+    let target = worktree.join(crate::engine::cow_clone::CARGO_TARGET_DIR);
+    let meta = fs::symlink_metadata(&target).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        clone_size::private_tree_bytes_bounded(&target, MAX_FILES_PER_ARTIFACT)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut total = 0u64;
+        let mut visited = 0usize;
+        let mut stack = vec![target];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let Ok(kind) = entry.file_type() else {
+                    continue;
+                };
+                if kind.is_symlink() {
+                    continue;
+                }
+                if kind.is_dir() {
+                    stack.push(entry.path());
+                } else if kind.is_file() {
+                    visited += 1;
+                    if visited > MAX_FILES_PER_ARTIFACT {
+                        return Some(total);
+                    }
+                    if let Ok(m) = entry.metadata() {
+                        total = total.saturating_add(m.len());
+                    }
+                }
+            }
+        }
+        Some(total)
+    }
+}
 #[cfg(test)]
 mod walk_adversarial;
 #[cfg(test)]

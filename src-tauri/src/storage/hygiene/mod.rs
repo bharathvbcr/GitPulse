@@ -433,7 +433,22 @@ fn prepare_with_activity(
     min_age_days: u32,
     activity: impl Fn(&Path) -> Result<(), CommandError>,
 ) -> Result<HygienePlan, CommandError> {
-    prepare_with_profile(repo_path, target, min_age_days, activity, profile_path)
+    prepare_with_profile_inner(
+        repo_path,
+        target,
+        min_age_days,
+        false,
+        activity,
+        profile_path,
+    )
+}
+
+fn prepare_with_activity_for_budget(
+    repo_path: &str,
+    target: &str,
+    activity: impl Fn(&Path) -> Result<(), CommandError>,
+) -> Result<HygienePlan, CommandError> {
+    prepare_with_profile_inner(repo_path, target, 0, true, activity, profile_path)
 }
 
 fn prepare_with_profile(
@@ -443,9 +458,22 @@ fn prepare_with_profile(
     activity: impl Fn(&Path) -> Result<(), CommandError>,
     profile: impl Fn() -> Result<PathBuf, CommandError>,
 ) -> Result<HygienePlan, CommandError> {
+    prepare_with_profile_inner(repo_path, target, min_age_days, false, activity, profile)
+}
+
+fn prepare_with_profile_inner(
+    repo_path: &str,
+    target: &str,
+    min_age_days: u32,
+    allow_zero_age: bool,
+    activity: impl Fn(&Path) -> Result<(), CommandError>,
+    profile: impl Fn() -> Result<PathBuf, CommandError>,
+) -> Result<HygienePlan, CommandError> {
     let _lock = exclusive(&PREPARATION, "Another cleanup preview is being inspected")?;
     let repo = validate_repo(repo_path)?;
-    devmap_query::hygiene::validate_retention(min_age_days, false)?;
+    if !allow_zero_age {
+        devmap_query::hygiene::validate_retention(min_age_days, false)?;
+    }
     let cancel = Arc::new(AtomicBool::new(false));
     let (path, invocation, label, scope, warning) = if let Some(relative) =
         target.strip_prefix("local:")
@@ -476,7 +504,7 @@ fn prepare_with_profile(
         return Err("Unknown hygiene target".into());
     };
     let snapshot = tree::snapshot(&path, scope == "repository", &cancel)?;
-    if scope == "repository" {
+    if scope == "repository" && !(allow_zero_age && min_age_days == 0) {
         tree::require_age(&snapshot, min_age_days, SystemTime::now())?;
     }
     if scope != profile_backup::SCOPE {
@@ -654,7 +682,7 @@ fn execute_with_profile<T>(
     if current != plan.snapshot {
         return Err("Files changed since preview; create a fresh preview".into());
     }
-    if plan.view.scope == "repository" {
+    if plan.view.scope == "repository" && plan.min_age_days > 0 {
         tree::require_age(&current, plan.min_age_days, SystemTime::now())?;
     }
     // A backup is a cold file: the stamp comparison above is its in-use check.

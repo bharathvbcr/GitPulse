@@ -1075,6 +1075,9 @@ fn empty_inventory() -> super::super::global::CleanerInventory {
         shed_repos: 0,
         unchecked_folders: 0,
         scopes_complete: true,
+        budget_reclaim_targets: BTreeSet::new(),
+        worktree_main_repo: std::collections::BTreeMap::new(),
+        repo_private_totals: std::collections::BTreeMap::new(),
     }
 }
 

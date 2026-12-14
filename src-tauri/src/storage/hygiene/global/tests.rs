@@ -4609,3 +4609,212 @@ fn oversized_unstacked_devcouncil_in_worktree_is_reported() {
     assert!(issues[0].contains("lane-a"), "{issues:?}");
     assert!(issues[0].contains("devmap build --stacked"), "{issues:?}");
 }
+
+/// Version 2 state files migrate cleanly to version 3 without losing their
+/// previewed scopes, and cached `worktree_private_snapshots` round-trip with
+/// TTL enforcement.
+#[test]
+fn version_2_state_migrates_cleanly_to_version_3_preserving_previewed_scopes() {
+    let (_temp, cleaner, _root) = fixture();
+    cleaner.ensure_dir().unwrap();
+    let mut v2 = serde_json::to_value(Saved::default()).unwrap();
+    v2["config"]["version"] = 2.into();
+    v2["previewed_scopes"] = serde_json::json!({
+        "worktree_caches": true,
+        "per_tree_vetoes": false,
+        "prune_worktrees": false,
+        "worktree_idle_days": 7
+    });
+    fs::write(
+        cleaner.dir.join("state.json"),
+        serde_json::to_vec_pretty(&v2).unwrap(),
+    )
+    .unwrap();
+
+    let loaded = cleaner.read().unwrap();
+    assert_eq!(loaded.config.version, VERSION);
+    let previewed = loaded.previewed_scopes.expect("v2 preview preserved");
+    assert!(previewed.worktree_caches);
+    assert!(previewed.agent_scratch_builds);
+
+    let now = super::current_time();
+    cleaner
+        .record_worktree_private_snapshots(
+            "/repo/main",
+            vec![
+                super::WorktreePrivateSnapshot {
+                    repo_path: "/repo/main".into(),
+                    worktree_path: "/repo/wt-a".into(),
+                    private_bytes: 1_500_000,
+                    measured_at: now,
+                },
+                super::WorktreePrivateSnapshot {
+                    repo_path: "/repo/main".into(),
+                    worktree_path: "/repo/wt-b".into(),
+                    private_bytes: 2_500_000,
+                    measured_at: now,
+                },
+            ],
+        )
+        .unwrap();
+    assert_eq!(
+        cleaner.cached_private_bytes_for_repo("/repo/main", now),
+        Some(4_000_000)
+    );
+    // Past the freshness TTL, cached snapshots are ignored rather than stale.
+    assert_eq!(
+        cleaner.cached_private_bytes_for_repo(
+            "/repo/main",
+            now.saturating_add(super::PRIVATE_SNAPSHOT_TTL_SECS + 10)
+        ),
+        None
+    );
+}
+
+/// When linked worktrees' total private bytes exceed `clone_budget.max_private_bytes`,
+/// the hygiene cleaner reclaims `target/` from idle kept worktrees immediately
+/// (even before `worktree_idle_days`), while preserving the worktree and its
+/// source files and resetting its cached private-byte snapshot to 0.
+#[cfg(unix)]
+#[test]
+fn idle_kept_worktree_target_is_reclaimed_when_private_bytes_exceed_budget() {
+    let _serial = crate::storage::hygiene::tests::serial();
+    let (temp, _old, root) = fixture();
+    let mut service = Cleaner::new(
+        crate::engine::process::canonicalize_plain(temp.path())
+            .unwrap()
+            .join("budget-reclaim-state"),
+    );
+    service.activity_override = Some(|_| Ok(()));
+    let cleaner = Arc::new(service);
+    let (main_repo, wt) = worktree_with_cargo_target(&root);
+
+    // Make the worktree's target fresh (mtime = now) so the normal 7-day
+    // `worktree_idle_days` retention would NOT reclaim it on its own.
+    let fresh_file = wt.join("target/debug/fresh_artifact.bin");
+    fs::write(&fresh_file, vec![0xABu8; 512 * 1024]).unwrap();
+
+    let mut c = config(&cleaner, &root);
+    c.scopes = super::ReclaimScopes {
+        worktree_caches: true,
+        worktree_idle_days: 30,
+        ..super::ReclaimScopes::none()
+    };
+    // Tiny private-byte budget so the fresh idle worktree exceeds it.
+    c.clone_budget.max_target_clones = 0;
+    c.clone_budget.max_private_bytes = 1024;
+    c.max_run_bytes = 64 * 1024 * 1024;
+    cleaner.save(c).unwrap();
+
+    // Preview approves the scope and caches the private-byte snapshot.
+    let preview = cleaner.inventory().unwrap();
+    assert!(
+        preview
+            .candidates
+            .iter()
+            .any(|cand| cand.scope == "worktree-cache" && cand.path == "target"),
+        "preview should list idle worktree target: {preview:?}"
+    );
+    let main_canonical = crate::engine::process::canonicalize_plain(&main_repo)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let cached_before =
+        cleaner.cached_private_bytes_for_repo(&main_canonical, super::current_time());
+    assert!(
+        cached_before.unwrap_or(0) > 1024,
+        "inventory should cache worktree private bytes: {cached_before:?}"
+    );
+
+    let saved = cleaner.state().unwrap().config;
+    let run = run_now(&cleaner, &saved, "budget-reclaim-run");
+    assert!(
+        !wt.join("target").exists(),
+        "over-budget idle kept worktree target/ should be reclaimed: {run:?}"
+    );
+    assert!(
+        wt.join("Cargo.toml").is_file(),
+        "worktree source files must be preserved"
+    );
+    assert_eq!(
+        cleaner.cached_private_bytes_for_repo(&main_canonical, super::current_time()),
+        Some(0),
+        "reclaimed worktree snapshot should drop to 0"
+    );
+}
+
+/// Active/dirty worktrees and symlinked `target` paths are never deleted or
+/// followed by idle reclamation even when `max_private_bytes` is exceeded.
+#[cfg(unix)]
+#[test]
+fn active_dirty_and_symlinked_targets_are_never_deleted_by_idle_reclamation() {
+    let _serial = crate::storage::hygiene::tests::serial();
+    let (temp, _old, root) = fixture();
+    let mut service = Cleaner::new(
+        crate::engine::process::canonicalize_plain(temp.path())
+            .unwrap()
+            .join("guard-reclaim-state"),
+    );
+    service.activity_override = Some(|_| Ok(()));
+    let cleaner = Arc::new(service);
+    let (main_repo, dirty_wt) = worktree_with_cargo_target(&root);
+
+    // 1. Dirty worktree (uncommitted source change) must never be reclaimed.
+    fs::write(dirty_wt.join("uncommitted.rs"), "pub fn wip() {}\n").unwrap();
+
+    // 2. Second linked worktree whose `target` is a symlink to an outside dir.
+    let outside_dir = temp.path().join("outside-shared-target");
+    fs::create_dir_all(outside_dir.join("debug")).unwrap();
+    fs::write(outside_dir.join("debug/keep.bin"), vec![0xCDu8; 64 * 1024]).unwrap();
+    let symlink_wt = root.join("wt-symlink");
+    crate::test_support::git_in(
+        &main_repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "wt-symlink-branch",
+            symlink_wt.to_str().unwrap(),
+        ],
+    );
+    crate::test_support::trust_repo(&symlink_wt);
+    std::os::unix::fs::symlink(&outside_dir, symlink_wt.join("target")).unwrap();
+
+    let mut c = config(&cleaner, &root);
+    c.scopes = super::ReclaimScopes {
+        worktree_caches: true,
+        worktree_idle_days: 7,
+        ..super::ReclaimScopes::none()
+    };
+    c.clone_budget.max_target_clones = 0;
+    c.clone_budget.max_private_bytes = 1024;
+    c.max_run_bytes = 64 * 1024 * 1024;
+    cleaner.save(c).unwrap();
+    cleaner.inventory().unwrap();
+
+    let saved = cleaner.state().unwrap().config;
+    let _run = run_now(&cleaner, &saved, "guard-reclaim-run");
+
+    // Dirty worktree's target and uncommitted file both survive.
+    assert!(
+        dirty_wt.join("target").is_dir(),
+        "dirty worktree target must be preserved"
+    );
+    assert!(
+        dirty_wt.join("uncommitted.rs").is_file(),
+        "uncommitted source file must be preserved"
+    );
+    // Symlinked target and its external target directory both survive untouched.
+    assert!(
+        fs::symlink_metadata(symlink_wt.join("target"))
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "symlinked target must not be deleted"
+    );
+    assert!(
+        outside_dir.join("debug/keep.bin").is_file(),
+        "external directory behind target symlink must never be touched"
+    );
+}

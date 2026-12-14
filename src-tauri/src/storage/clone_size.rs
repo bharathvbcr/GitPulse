@@ -276,6 +276,50 @@ pub(crate) fn private_size(path: &Path) -> Option<u64> {
     u64::try_from(private).ok()
 }
 
+/// Bounded clone-private byte sum over every regular file under `root`,
+/// skipping `root/.git` and never following symlinks. Returns `None` if `root`
+/// is missing, is a symlink, is not a directory, or the volume does not report
+/// `ATTR_CMNEXT_PRIVATESIZE` for regular files.
+pub(crate) fn private_tree_bytes_bounded(root: &Path, max_files: usize) -> Option<u64> {
+    let root_meta = std::fs::symlink_metadata(root).ok()?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return None;
+    }
+    let mut private = 0u64;
+    let mut visited = 0usize;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_symlink() {
+                continue;
+            }
+            let path = entry.path();
+            if kind.is_dir() {
+                if !(dir == root && entry.file_name() == ".git") {
+                    stack.push(path);
+                }
+            } else if kind.is_file() {
+                visited += 1;
+                if visited > max_files {
+                    return Some(private);
+                }
+                if let Ok(Some(facts)) = file_facts(&path) {
+                    if facts.nlink <= 1 {
+                        private = private.saturating_add(facts.private?);
+                    }
+                }
+            }
+        }
+    }
+    Some(private)
+}
+
 /// Measurement support for tests outside this module: `(private, logical,
 /// files, unread)` over every regular file under `root`, skipping `root/.git`.
 #[cfg(test)]

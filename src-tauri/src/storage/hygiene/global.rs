@@ -12,14 +12,14 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Policy version. Version 2 flipped the default of `worktree_caches` and
-/// `agent_scratch_builds` from off to on. A file written at version 1 omits a
-/// scope field at its old default of off, so it reads those fields at the new
-/// default (on) in `config.scopes`, while its recorded preview keeps them
-/// pinned off (`pin_version_1_scope_defaults`): the preview never covered the
-/// new set, so nothing runs until a person inspects again. It is rewritten at
-/// version 2. A build that only knows version 1 refuses a version 2 file
-/// ("newer than this build supports") rather than misread it.
-const VERSION: u32 = 2;
+/// `agent_scratch_builds` from off to on. Version 3 adds cached periodic
+/// `worktree_private_snapshots` for byte-aware clone budgeting and dynamic
+/// idle-lane `target/` reclamation. Version 1 files still have their omitted
+/// preview scope fields pinned off (`pin_version_1_scope_defaults`); version 2
+/// files migrate cleanly to version 3 without losing their previewed scopes.
+/// Older builds (version 1 or 2) refuse a version 3 file ("newer than this
+/// build supports") rather than failing unexpectedly on new fields.
+const VERSION: u32 = 3;
 /// The oldest policy version this build still reads (and migrates).
 const OLDEST_READABLE_VERSION: u64 = 1;
 const MAX_STATE_BYTES: u64 = 1024 * 1024;
@@ -282,7 +282,28 @@ impl CloneBudget {
     pub fn is_default(&self) -> bool {
         *self == Self::default()
     }
+    /// Whether `total_private_bytes` exceeds the configured private-byte
+    /// budget (`max_private_bytes == 0` disables the budget).
+    pub fn exceeds_private_budget(&self, total_private_bytes: u64) -> bool {
+        self.max_private_bytes > 0 && total_private_bytes > self.max_private_bytes
+    }
 }
+
+/// Cached periodic `private_tree_bytes` snapshot for one linked worktree's
+/// Cargo `target/` directory, keyed by `(repo_path, worktree_path)`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WorktreePrivateSnapshot {
+    pub repo_path: String,
+    pub worktree_path: String,
+    pub private_bytes: u64,
+    pub measured_at: u64,
+}
+/// Freshness window for cached private-byte snapshots consulted at worktree
+/// creation time.
+const PRIVATE_SNAPSHOT_TTL_SECS: u64 = 3600;
+/// Upper bound on persisted private-byte snapshots in `state.json`.
+const MAX_PRIVATE_SNAPSHOTS: usize = 512;
 impl Default for CleanerConfig {
     fn default() -> Self {
         Self {
@@ -443,6 +464,19 @@ pub struct CleanerInventory {
     /// otherwise act on candidates nobody was shown. Internal to the run path.
     #[serde(skip)]
     pub scopes_complete: bool,
+    /// Worktree `target/` candidates selected for immediate idle-lane
+    /// reclamation because their repository's linked worktrees exceeded
+    /// `clone_budget.max_private_bytes`. Internal to the run path.
+    #[serde(skip)]
+    pub budget_reclaim_targets: BTreeSet<(String, String)>,
+    /// Maps each linked worktree path to its main repository path for
+    /// private-byte budget accounting. Internal to the run path.
+    #[serde(skip)]
+    pub worktree_main_repo: std::collections::BTreeMap<String, String>,
+    /// Total linked-worktree private bytes measured per main repository during
+    /// this inventory pass. Internal to the run path.
+    #[serde(skip)]
+    pub repo_private_totals: std::collections::BTreeMap<String, u64>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CleanerItem {
@@ -519,6 +553,12 @@ struct Saved {
     /// Omitted while zero so an older build can still read the file.
     #[serde(default, skip_serializing_if = "is_zero_secs")]
     disk_forward_at: u64,
+    /// Periodic per-worktree `private_tree_bytes` snapshots refreshed by
+    /// storage scans and hygiene runs, read at worktree creation time to
+    /// enforce `clone_budget.max_private_bytes` without walking every worktree.
+    /// Omitted while empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    worktree_private_snapshots: Vec<WorktreePrivateSnapshot>,
 }
 fn is_zero_secs(value: &u64) -> bool {
     *value == 0
@@ -1284,6 +1324,9 @@ impl Cleaner {
             unchecked_folders: 0,
             // Repositories discovery never reached were not shown either.
             scopes_complete: !found.partial,
+            budget_reclaim_targets: BTreeSet::new(),
+            worktree_main_repo: std::collections::BTreeMap::new(),
+            repo_private_totals: std::collections::BTreeMap::new(),
         };
         let start = Instant::now();
         let discovered: BTreeSet<PathBuf> = found.repos.clone();
@@ -1440,6 +1483,7 @@ impl Cleaner {
                     &excludes,
                     &discovered,
                     scopes,
+                    config.clone_budget,
                     measure,
                     start,
                     &mut result,
@@ -1554,6 +1598,7 @@ impl Cleaner {
         excludes: &[PathBuf],
         discovered: &BTreeSet<PathBuf>,
         scopes: ReclaimScopes,
+        clone_budget: CloneBudget,
         measure: bool,
         start: Instant,
         result: &mut CleanerInventory,
@@ -1589,9 +1634,13 @@ impl Cleaner {
                     return;
                 }
             };
+            let measured_at = current_time();
+            let mut repo_snapshots: Vec<WorktreePrivateSnapshot> = Vec::new();
+            let mut repo_total_private: u64 = 0;
+            let mut repo_target_candidates: Vec<(String, String)> = Vec::new();
             for info in infos
                 .iter()
-                .filter(|i| !i.is_main && !i.is_bare && !i.is_locked && !i.is_prunable)
+                .filter(|i| !i.is_main && !i.is_bare && !i.is_prunable)
             {
                 if over_budget(result) {
                     result.partial = true;
@@ -1607,6 +1656,24 @@ impl Cleaner {
                     continue;
                 };
                 if !inside(&path) || discovered.contains(&path) {
+                    continue;
+                }
+                let worktree = path.to_string_lossy().into_owned();
+                // Measure real (non-symlink) `target/` private bytes across all
+                // linked worktrees of this repo so active/locked worktrees still
+                // count toward `clone_budget.max_private_bytes`, while never
+                // being offered for reclamation.
+                if let Some(target_private) = crate::storage::worktree_target_private_bytes(&path) {
+                    repo_total_private = repo_total_private.saturating_add(target_private);
+                    repo_snapshots.push(WorktreePrivateSnapshot {
+                        repo_path: repo_path.to_string(),
+                        worktree_path: worktree.clone(),
+                        private_bytes: target_private,
+                        measured_at,
+                    });
+                }
+                // Locked worktrees are never reclaimed.
+                if info.is_locked {
                     continue;
                 }
                 // A worktree something is working in is in use, not a
@@ -1626,7 +1693,6 @@ impl Cleaner {
                         continue;
                     }
                 }
-                let worktree = path.to_string_lossy().into_owned();
                 match crate::storage::scan_storage(&worktree) {
                     Ok(report) => {
                         for artifact in report.artifacts {
@@ -1634,12 +1700,16 @@ impl Cleaner {
                                 .file_name()
                                 .and_then(|n| n.to_str())
                                 .unwrap_or_default();
-                            if !crate::engine::cow_clone::STANDARD_CACHE_DIRS.contains(&name)
+                            let artifact_full = path.join(&artifact.path);
+                            let is_symlink = fs::symlink_metadata(&artifact_full)
+                                .is_ok_and(|m| m.file_type().is_symlink());
+                            if is_symlink
+                                || !crate::engine::cow_clone::STANDARD_CACHE_DIRS.contains(&name)
                                 || !artifact.scan_complete
                                 || artifact.tracked_files > 0
                                 || artifact.unignored
                                 || artifact.checks_unexamined
-                                || !inside(&path.join(&artifact.path))
+                                || !inside(&artifact_full)
                             {
                                 continue;
                             }
@@ -1651,13 +1721,26 @@ impl Cleaner {
                             if let Ok(provider) =
                                 super::providers::local_provider(&path, &artifact.path)
                             {
+                                let is_target = name == crate::engine::cow_clone::CARGO_TARGET_DIR;
+                                let private_bytes = artifact.private_bytes.or_else(|| {
+                                    is_target.then(|| {
+                                        crate::storage::worktree_target_private_bytes(&path)
+                                    })?
+                                });
+                                if is_target {
+                                    repo_target_candidates
+                                        .push((worktree.clone(), artifact.path.clone()));
+                                    result
+                                        .worktree_main_repo
+                                        .insert(worktree.clone(), repo_path.to_string());
+                                }
                                 result.candidates.push(CleanerCandidate {
                                     repo_path: worktree.clone(),
                                     path: artifact.path,
                                     provider: provider.into(),
                                     bytes: artifact.bytes,
                                     scope: SCOPE_WORKTREE_CACHE.into(),
-                                    private_bytes: artifact.private_bytes,
+                                    private_bytes,
                                     branch: info.branch.clone(),
                                     evidence: Vec::new(),
                                 });
@@ -1668,6 +1751,17 @@ impl Cleaner {
                         result.incomplete_repos.insert(worktree.clone());
                         note(result, &e, worktree.clone());
                     }
+                }
+            }
+            if !repo_snapshots.is_empty() {
+                let _ = self.record_worktree_private_snapshots(repo_path, repo_snapshots);
+            }
+            if clone_budget.exceeds_private_budget(repo_total_private) {
+                result
+                    .repo_private_totals
+                    .insert(repo_path.to_string(), repo_total_private);
+                for key in repo_target_candidates {
+                    result.budget_reclaim_targets.insert(key);
                 }
             }
         }
@@ -1946,7 +2040,31 @@ impl Cleaner {
             );
         }
         let incomplete_repos = inventory.incomplete_repos;
-        let (candidates, skipped) = eligible_candidates(inventory.candidates, &incomplete_repos);
+        let budget_reclaim_targets = inventory.budget_reclaim_targets;
+        let worktree_main_repo = inventory.worktree_main_repo;
+        let mut repo_remaining_private = inventory.repo_private_totals;
+        let (mut candidates, skipped) =
+            eligible_candidates(inventory.candidates, &incomplete_repos);
+        // Prioritize over-budget idle worktree `target/` candidates by largest
+        // private bytes first so the heaviest diverged lanes are reclaimed
+        // until total private bytes fall back within `max_private_bytes`.
+        if !budget_reclaim_targets.is_empty() {
+            candidates.sort_by(|a, b| {
+                let a_budget =
+                    budget_reclaim_targets.contains(&(a.repo_path.clone(), a.path.clone()));
+                let b_budget =
+                    budget_reclaim_targets.contains(&(b.repo_path.clone(), b.path.clone()));
+                b_budget
+                    .cmp(&a_budget)
+                    .then_with(|| {
+                        b.private_bytes
+                            .unwrap_or(b.bytes)
+                            .cmp(&a.private_bytes.unwrap_or(a.bytes))
+                    })
+                    .then_with(|| a.repo_path.cmp(&b.repo_path))
+                    .then_with(|| a.path.cmp(&b.path))
+            });
+        }
         // The refusal below leans on this: a dropped candidate means its
         // repository was recorded incomplete, and every site that records one
         // also sets `partial`. A new site that recorded a repository without
@@ -2174,17 +2292,42 @@ impl Cleaner {
                     row.bytes_after = Some(0);
                     return Ok(());
                 }
-                let retention = if candidate.scope == SCOPE_WORKTREE_CACHE {
-                    scopes.worktree_idle_days
+                let is_budget_reclaim = candidate.scope == SCOPE_WORKTREE_CACHE
+                    && budget_reclaim_targets
+                        .contains(&(candidate.repo_path.clone(), candidate.path.clone()))
+                    && worktree_main_repo
+                        .get(&candidate.repo_path)
+                        .and_then(|repo| repo_remaining_private.get(repo))
+                        .is_some_and(|&rem| config.clone_budget.exceeds_private_budget(rem));
+                if candidate.scope == SCOPE_WORKTREE_CACHE {
+                    let target_path = Path::new(&candidate.repo_path).join(&candidate.path);
+                    if fs::symlink_metadata(&target_path).is_ok_and(|m| m.file_type().is_symlink())
+                    {
+                        return Err(
+                            "Target is a symbolic link; global cleanup never follows symlinks"
+                                .into(),
+                        );
+                    }
+                }
+                let plan = if is_budget_reclaim {
+                    super::prepare_with_activity_for_budget(
+                        &candidate.repo_path,
+                        &format!("local:{}", candidate.path),
+                        |path| self.activity(path),
+                    )?
                 } else {
-                    config.retention_days
+                    let retention = if candidate.scope == SCOPE_WORKTREE_CACHE {
+                        scopes.worktree_idle_days
+                    } else {
+                        config.retention_days
+                    };
+                    super::prepare_with_activity(
+                        &candidate.repo_path,
+                        &format!("local:{}", candidate.path),
+                        retention,
+                        |path| self.activity(path),
+                    )?
                 };
-                let plan = super::prepare_with_activity(
-                    &candidate.repo_path,
-                    &format!("local:{}", candidate.path),
-                    retention,
-                    |path| self.activity(path),
-                )?;
                 // A worktree's cloned cache is logically whole and privately a
                 // fraction of that: it is budgeted by what removing it frees.
                 let charge = if candidate.scope == SCOPE_WORKTREE_CACHE {
@@ -2227,6 +2370,19 @@ impl Cleaner {
                 );
                 *self.current.lock().map_err(|_| "Active plan unavailable")? = None;
                 let (_, out) = result?;
+                if out.success && candidate.scope == SCOPE_WORKTREE_CACHE {
+                    if let Some(main_repo) = worktree_main_repo.get(&candidate.repo_path) {
+                        if let Some(rem) = repo_remaining_private.get_mut(main_repo) {
+                            *rem = rem.saturating_sub(charge);
+                        }
+                        let _ = self.update_worktree_private_snapshot(
+                            main_repo,
+                            &candidate.repo_path,
+                            0,
+                            current_time(),
+                        );
+                    }
+                }
                 row.status = if out.success { "completed" } else { "failed" }.into();
                 row.message = out.message;
                 row.bytes_before = out.bytes_before;
@@ -2396,7 +2552,7 @@ fn read_bounded(path: &Path) -> Result<Vec<u8>, CommandError> {
 fn parse_saved(bytes: &[u8]) -> Result<Saved, CommandError> {
     let mut value: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|e| format!("Cleaner state is invalid: {e}"))?;
-    let mut older_version = false;
+    let mut raw_version_num = u64::from(VERSION);
     if let Some(raw_version) = value.get("config").and_then(|c| c.get("version")) {
         let Some(version) = raw_version.as_u64() else {
             return Err("Unsupported cleaner policy version (non-integer version)".into());
@@ -2413,14 +2569,14 @@ fn parse_saved(bytes: &[u8]) -> Result<Saved, CommandError> {
             )
             .into());
         }
-        older_version = version < u64::from(VERSION);
+        raw_version_num = version;
     }
-    if older_version {
+    if raw_version_num < 2 {
         pin_version_1_scope_defaults(&mut value);
     }
     let mut saved: Saved =
         serde_json::from_value(value).map_err(|e| format!("Cleaner state is invalid: {e}"))?;
-    if older_version {
+    if raw_version_num < u64::from(VERSION) {
         saved.config.version = VERSION;
     }
     saved.config.validate()?;
@@ -2684,6 +2840,89 @@ pub fn clone_budget() -> CloneBudget {
             );
             CloneBudget::default()
         }
+    }
+}
+
+/// Returns the cached total of linked-worktree private bytes for `anchor`'s
+/// repository when fresh periodic snapshots exist in `hygiene/state.json`.
+pub fn cached_private_bytes_for_repo(anchor: &Path) -> Option<u64> {
+    let canonical = crate::engine::process::canonicalize_plain(anchor).ok()?;
+    let repo_path = canonical.to_str()?;
+    let cleaner = service().ok()?;
+    cleaner.cached_private_bytes_for_repo(repo_path, current_time())
+}
+
+impl Cleaner {
+    /// Replaces cached private-byte snapshots for `repo_path` in `state.json`.
+    pub fn record_worktree_private_snapshots(
+        &self,
+        repo_path: &str,
+        snapshots: Vec<WorktreePrivateSnapshot>,
+    ) -> Result<(), CommandError> {
+        self.update(|saved| {
+            saved
+                .worktree_private_snapshots
+                .retain(|s| s.repo_path != repo_path);
+            saved.worktree_private_snapshots.extend(snapshots);
+            if saved.worktree_private_snapshots.len() > MAX_PRIVATE_SNAPSHOTS {
+                saved
+                    .worktree_private_snapshots
+                    .sort_by(|a, b| b.measured_at.cmp(&a.measured_at));
+                saved
+                    .worktree_private_snapshots
+                    .truncate(MAX_PRIVATE_SNAPSHOTS);
+            }
+            Ok(())
+        })
+    }
+
+    /// Updates a single worktree's cached private-byte snapshot after target
+    /// reclamation so subsequent creations see the freed headroom immediately.
+    pub fn update_worktree_private_snapshot(
+        &self,
+        repo_path: &str,
+        worktree_path: &str,
+        private_bytes: u64,
+        measured_at: u64,
+    ) -> Result<(), CommandError> {
+        self.update(|saved| {
+            if let Some(entry) = saved
+                .worktree_private_snapshots
+                .iter_mut()
+                .find(|s| s.repo_path == repo_path && s.worktree_path == worktree_path)
+            {
+                entry.private_bytes = private_bytes;
+                entry.measured_at = measured_at;
+            } else {
+                saved
+                    .worktree_private_snapshots
+                    .push(WorktreePrivateSnapshot {
+                        repo_path: repo_path.to_string(),
+                        worktree_path: worktree_path.to_string(),
+                        private_bytes,
+                        measured_at,
+                    });
+            }
+            Ok(())
+        })
+    }
+
+    /// Sums fresh cached private-byte snapshots for `repo_path` at `now`.
+    /// Returns `None` if no fresh snapshot exists.
+    pub fn cached_private_bytes_for_repo(&self, repo_path: &str, now: u64) -> Option<u64> {
+        let saved = self.read().ok()?;
+        let mut found = false;
+        let mut total = 0u64;
+        for snap in &saved.worktree_private_snapshots {
+            if snap.repo_path == repo_path
+                && snap.measured_at <= now
+                && now.saturating_sub(snap.measured_at) <= PRIVATE_SNAPSHOT_TTL_SECS
+            {
+                found = true;
+                total = total.saturating_add(snap.private_bytes);
+            }
+        }
+        found.then_some(total)
     }
 }
 

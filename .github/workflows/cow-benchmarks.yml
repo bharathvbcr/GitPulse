@@ -1,0 +1,303 @@
+name: CoW Cache Benchmarks
+
+# Cross-OS copy-on-write Cargo target/ benchmark matrix.
+# Provisions an isolated sparse APFS image on macOS, loopback Btrfs and ext4
+# images on Linux, and ReFS/NTFS volumes on Windows, runs n >= 5 interleaved
+# pre-build and post-build `cargo build --lib --locked` rounds, enforces the
+# 50% post-build CoW savings gate and high-load rejection, and publishes a
+# schema-validated `cow-cache-benchmark.json` manifest with SHA-256 digest.
+on:
+  schedule:
+    # Weekly on Sunday, off the hour and off nightly benches.yml (05:37).
+    - cron: "19 6 * * 0"
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      rounds:
+        description: "Interleaved rounds per filesystem (minimum 5)"
+        required: false
+        default: "5"
+        type: string
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# Fail closed: jobs only checkout, benchmark on isolated volumes, and publish artifacts.
+permissions:
+  contents: read
+
+jobs:
+  benchmark-macos:
+    name: CoW Benchmark (macOS APFS)
+    runs-on: macos-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: package.json
+
+      - name: Install Frontend Dependencies & Build
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+
+      - name: Provision Sparse APFS Volume & Run Benchmark
+        shell: bash
+        env:
+          BENCH_ROUNDS: ${{ inputs.rounds || '5' }}
+        run: |
+          set -euo pipefail
+          IMG="${RUNNER_TEMP}/waylode-cow-apfs.sparseimage"
+          MNT="${RUNNER_TEMP}/mnt-apfs"
+          mkdir -p "$MNT"
+          hdiutil create -size 40g -type SPARSE -fs APFS -volname WaylodeCowBench "$IMG"
+          hdiutil attach "$IMG" -mountpoint "$MNT" -nobrowse
+          echo "APFS_MOUNT=$MNT" >> "$GITHUB_ENV"
+          mkdir -p cow-bench-fragments
+          node scripts/cow-cache-benchmark.mjs \
+            --fs apfs \
+            --workdir "$MNT/bench" \
+            --rounds "$BENCH_ROUNDS" \
+            --out cow-bench-fragments/apfs.json \
+            --strict
+
+      - name: Detach Sparse APFS Volume
+        if: always() && env.APFS_MOUNT != ''
+        shell: bash
+        run: |
+          hdiutil detach "$APFS_MOUNT" -force || true
+          rm -f "${RUNNER_TEMP}/waylode-cow-apfs.sparseimage"
+
+      - name: Upload macOS APFS Fragment
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cow-bench-apfs
+          path: cow-bench-fragments/apfs.json
+          if-no-files-found: warn
+
+  benchmark-linux:
+    name: CoW Benchmark (Linux ${{ matrix.fs }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        fs: [btrfs, xfs, ext4]
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install System & Filesystem Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev libgtk-3-dev build-essential curl wget file \
+            libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev pkg-config \
+            btrfs-progs xfsprogs e2fsprogs
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: package.json
+
+      - name: Install Frontend Dependencies & Build
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+
+      - name: Provision Loopback Volume & Run Benchmark
+        shell: bash
+        env:
+          BENCH_FS: ${{ matrix.fs }}
+          BENCH_ROUNDS: ${{ inputs.rounds || '5' }}
+        run: |
+          set -euo pipefail
+          IMG="${RUNNER_TEMP}/waylode-cow-${BENCH_FS}.img"
+          MNT="${RUNNER_TEMP}/mnt-${BENCH_FS}"
+          mkdir -p "$MNT"
+          truncate -s 20G "$IMG"
+          if [[ "$BENCH_FS" == "btrfs" ]]; then
+            mkfs.btrfs -f "$IMG"
+          elif [[ "$BENCH_FS" == "xfs" ]]; then
+            mkfs.xfs -f -m reflink=1 "$IMG"
+          else
+            mkfs.ext4 -F "$IMG"
+          fi
+          sudo mount -o loop "$IMG" "$MNT"
+          sudo chown "$(id -u):$(id -g)" "$MNT"
+          echo "LINUX_MOUNT=$MNT" >> "$GITHUB_ENV"
+          mkdir -p cow-bench-fragments
+          node scripts/cow-cache-benchmark.mjs \
+            --fs "$BENCH_FS" \
+            --workdir "$MNT/bench" \
+            --rounds "$BENCH_ROUNDS" \
+            --out "cow-bench-fragments/${BENCH_FS}.json" \
+            --strict
+
+      - name: Unmount Loopback Volume
+        if: always() && env.LINUX_MOUNT != ''
+        shell: bash
+        run: |
+          sudo umount -f "$LINUX_MOUNT" || true
+          rm -f "${RUNNER_TEMP}/waylode-cow-${{ matrix.fs }}.img"
+
+      - name: Upload Linux Fragment
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cow-bench-${{ matrix.fs }}
+          path: cow-bench-fragments/${{ matrix.fs }}.json
+          if-no-files-found: warn
+
+  benchmark-windows:
+    name: CoW Benchmark (Windows ${{ matrix.fs }})
+    runs-on: windows-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        fs: [refs, ntfs]
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: package.json
+
+      - name: Install Frontend Dependencies & Build
+        run: |
+          bun install --frozen-lockfile
+          bun run build
+
+      - name: Provision VHD Volume & Run Benchmark
+        shell: pwsh
+        env:
+          BENCH_FS: ${{ matrix.fs }}
+          BENCH_ROUNDS: ${{ inputs.rounds || '5' }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $vhdPath = Join-Path $env:RUNNER_TEMP "waylode-cow-$env:BENCH_FS.vhdx"
+          $fsType = if ($env:BENCH_FS -eq "refs") { "ReFS" } else { "NTFS" }
+          New-VHD -Path $vhdPath -SizeBytes 20GB -Dynamic | Out-Null
+          $disk = Mount-VHD -Path $vhdPath -PassThru | Get-Disk
+          Initialize-Disk -Number $disk.Number -PartitionStyle GPT | Out-Null
+          $part = New-Partition -DiskNumber $disk.Number -UseMaximumSize -AssignDriveLetter
+          Format-Volume -Partition $part -FileSystem $fsType -Confirm:$false | Out-Null
+          $driveRoot = "$($part.DriveLetter):\"
+          "WIN_VHD=$vhdPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          New-Item -ItemType Directory -Force -Path "cow-bench-fragments" | Out-Null
+          node scripts/cow-cache-benchmark.mjs `
+            --fs $env:BENCH_FS `
+            --workdir (Join-Path $driveRoot "bench") `
+            --rounds $env:BENCH_ROUNDS `
+            --out "cow-bench-fragments/$env:BENCH_FS.json" `
+            --strict
+
+      - name: Dismount VHD Volume
+        if: always() && env.WIN_VHD != ''
+        shell: pwsh
+        run: |
+          Dismount-VHD -Path $env:WIN_VHD -ErrorAction SilentlyContinue
+          Remove-Item -Path $env:WIN_VHD -Force -ErrorAction SilentlyContinue
+
+      - name: Upload Windows Fragment
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cow-bench-${{ matrix.fs }}
+          path: cow-bench-fragments/${{ matrix.fs }}.json
+          if-no-files-found: warn
+
+  publish-manifest:
+    name: Merge & Validate CoW Benchmark Manifest
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: [benchmark-macos, benchmark-linux, benchmark-windows]
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+
+      - name: Download Benchmark Fragments
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: cow-bench-*
+          path: downloaded-fragments
+          merge-multiple: true
+
+      - name: Merge, Validate, and Digest Manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          inputs=()
+          for f in downloaded-fragments/*.json; do
+            [[ -f "$f" ]] && inputs+=(--input "$f")
+          done
+          if [[ ${#inputs[@]} -eq 0 ]]; then
+            echo "::error::No benchmark fragments were produced"
+            exit 1
+          fi
+          mkdir -p published-manifest
+          node scripts/cow-cache-benchmark.mjs \
+            --merge "${inputs[@]}" \
+            --commit "${GITHUB_SHA}" \
+            --out published-manifest/cow-cache-benchmark.json \
+            --checksum \
+            --strict
+          node scripts/cow-cache-benchmark.mjs \
+            --validate published-manifest/cow-cache-benchmark.json \
+            --strict
+
+      - name: Upload Published CoW Benchmark Manifest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cow-cache-benchmark
+          path: |
+            published-manifest/cow-cache-benchmark.json
+            published-manifest/cow-cache-benchmark.json.sha256
+          if-no-files-found: error

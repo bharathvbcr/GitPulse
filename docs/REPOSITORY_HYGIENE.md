@@ -300,28 +300,33 @@ removed except by a click, which goes through the guarded worktree removal.
 
 ### Build-cache clones
 
-A new worktree gets an APFS clone of the main checkout's Cargo `target`.
-**Settings → Repo hygiene → Build-cache clones** limits how many linked
-worktrees of one repository may hold one (`clone_budget.max_target_clones`, 0
-for no limit); at the limit the new worktree is made without one and its
-creation result says so. The default is no limit, from a measurement on
-2026-11-14: a cloned `target` held 1.8 MB of private bytes against 66 GB
-logical, while a worktree that built cold held 26.7 GB. Refusing the clone
-makes the next build cold, so a count limit costs disk rather than saving it. The limit is read from `hygiene/state.json` by
-the app, the MCP server and the `WorktreeCreate` hook alike. A total of the
-linked worktrees' private bytes (`clone_budget.max_private_bytes`, default
-50 GiB, about two cold builds of this size, 0 for no limit) is advisory: the Storage panel warns when the sized
-worktrees exceed it. It is never enforced at creation, where measuring it would
-walk every worktree.
+A new worktree gets a copy-on-write clone of the main checkout's Cargo `target` on CoW-capable volumes (`clonefile` on APFS, `FICLONE` on Btrfs/XFS, block clone on ReFS); `require_clone` ensures `target/` is never byte-copied on ext4 or NTFS.
+**Settings → Repo hygiene → Build-cache clones** controls both the count limit (`clone_budget.max_target_clones`, 0 for no limit) and the byte-aware private-bytes budget (`clone_budget.max_private_bytes`, default 50 GiB, 0 for no limit; `clone_budget.enforce_private_bytes`, default `true`).
+
+The cleaner caches periodic per-worktree `private_tree_bytes` snapshots in `hygiene/state.json` (read without walking every worktree at creation time by the app, the MCP server, and the `WorktreeCreate` hook alike). When a repository's cached linked-worktree private bytes reach `clone_budget.max_private_bytes` (or its clone count reaches `max_target_clones`), new worktrees are created without cloning `target` and the creation report explains why. During hygiene runs, when linked worktrees' total private bytes exceed `clone_budget.max_private_bytes`, the cleaner reclaims `target/` from unlocked, idle linked worktrees (largest private bytes first, stopping once back within budget), reusing every live-process, clean-tree, task-lease, symlink, and journal-before-mutation check—never touching active worktrees, uncommitted source files, or symlinked `target` paths.
+
+#### Cross-OS CoW benchmark summary
+
+Generated from [`docs/benchmarks/cow-cache-benchmark.json`](benchmarks/cow-cache-benchmark.json) (`node scripts/cow-cache-benchmark.mjs --render-markdown docs/benchmarks/cow-cache-benchmark.json`):
+
+| OS | Filesystem | CoW | Rounds | Pre-build private | Post-build private | Cold build | Post/Cold | Status |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| macOS | APFS | Yes | n=3 | 1.8 MB | 2.0 GB | 26.7 GB | 7.4% | baseline (2026-11-14) |
+| Linux | Btrfs | Yes | — | Pending CI | Pending CI | Pending CI | — | pending CI |
+| Linux | XFS (reflink=1) | Yes | — | Pending CI | Pending CI | Pending CI | — | pending CI |
+| Windows | ReFS | Yes | — | Pending CI | Pending CI | Pending CI | — | pending CI |
+| Linux | ext4 | No (`require_clone`) | — | Pending CI | Pending CI | Pending CI | — | pending CI |
+| Windows | NTFS | No (`require_clone`) | — | Pending CI | Pending CI | Pending CI | — | pending CI |
+
+_Source: [`docs/benchmarks/cow-cache-benchmark.json`](benchmarks/cow-cache-benchmark.json) · commit `ee34b538` · workload `cargo build --lib --locked --manifest-path src-tauri/Cargo.toml` · gate: post-build private <= 50% of cold on CoW volumes._
 
 New policy fields are written to `state.json` only once they differ from their
-defaults. This build writes policy version 2, and an older build (version 1)
-refuses a version 2 file ("newer than this build supports") and stops cleaning
-until this build is installed again: the two scope defaults flipped from off to
-on, and an older reader would otherwise misread what an omitted field means.
-Version 2 reads a version 1 file, pins the omitted fields of its recorded preview
-off (its saved scopes take the new defaults), and writes it back as version 2 on
-the next save. When the Waylode profile has no `hygiene/state.json` and the
+defaults. This build writes policy version 3 (migrating version 1 and version 2
+files cleanly on read without losing version 2 previewed scopes), and an older
+build (version 1 or 2) refuses a version 3 file ("newer than this build
+supports") rather than failing unexpectedly on new snapshot or budget fields.
+Version 1 files still have their omitted preview scope fields pinned off until a
+person inspects again. When the Waylode profile has no `hygiene/state.json` and the
 pre-rename `GitPulse` profile has a valid one, it is copied once into the Waylode
 profile (the old file is left in place); an invalid or newer one is
 skipped. Nothing is adopted while `WAYLODE_TOOL_CONFIG` is set. A scope turned off is written explicitly
