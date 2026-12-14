@@ -96,22 +96,28 @@ fn assert_cancelled(outcome: anyhow::Result<impl std::fmt::Debug>, what: &str) {
 #[test]
 fn a_cancelled_ask_stops_before_decoding_the_generation() {
     let (root, store) = fixture("ask");
-    // Sanity: the corrupted row is what an uncancelled ask trips on, so the
-    // assertion below can only pass if the decode never ran.
+    // `ask` seeds from the `ask_fts` index and never decodes the stored
+    // extraction payloads (PR #132), so a corrupted payload row no longer
+    // breaks an uncancelled ask: it answers from the index. That is the
+    // read this check now guards — the cancelled ask below must stop at the
+    // check after the seed page, before ranking over the generation's edges.
     corrupt_extraction(&root, "z.py");
-    let uncancelled = StoreQueryEngine::new(&store).ask("total rows", 8_000, 0.0);
-    let error = uncancelled.expect_err("the corrupted row is decoded by ask");
+    let uncancelled = StoreQueryEngine::new(&store)
+        .ask("compute", 8_000, 0.0)
+        .expect("ask answers from ask_fts without decoding the corrupted payload");
     assert!(
-        error.downcast_ref::<QueryCancelled>().is_none(),
-        "an uncancelled ask must not report cancellation: {error:#}"
+        !uncancelled.items.is_empty(),
+        "the uncancelled ask finds the seeded symbol: {uncancelled:?}"
     );
 
-    // The entry check passes; the caller gives up on the next one.
-    let (cancel, _checks) = cancel_at(2);
+    // The entry check passes; the caller gives up on the next one, and no
+    // later check runs.
+    let (cancel, checks) = cancel_at(2);
     let outcome = StoreQueryEngine::new(&store)
         .with_cancel(cancel)
-        .ask("total rows", 8_000, 0.0);
-    assert_cancelled(outcome, "a cancelled ask must stop before the decode");
+        .ask("compute", 8_000, 0.0);
+    assert_cancelled(outcome, "a cancelled ask must stop before ranking");
+    assert_eq!(checks.load(Ordering::Relaxed), 2);
     std::fs::remove_dir_all(&root).ok();
 }
 

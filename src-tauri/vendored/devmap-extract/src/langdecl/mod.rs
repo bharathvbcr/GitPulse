@@ -52,6 +52,7 @@ use tree_sitter::Node;
 use crate::model::{SymbolKind, WiringKind};
 
 pub(crate) mod access;
+pub(crate) mod csharp;
 pub(crate) mod dart;
 pub(crate) mod erlang;
 pub(crate) mod java;
@@ -155,6 +156,7 @@ pub(crate) fn declaration_of(lang: &str, node: Node, source: &str) -> Option<Dec
         "swift" => swift::declaration(node, source),
         "kotlin" => kotlin::declaration(node, source),
         "java" => java::declaration(node, source),
+        "csharp" => csharp::declaration(node, source),
         "dart" => dart::declaration(node, source),
         "r" => r::declaration(node, source),
         "erlang" => erlang::declaration(node, source),

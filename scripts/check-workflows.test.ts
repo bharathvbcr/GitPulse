@@ -533,6 +533,16 @@ describe("check:workflows", () => {
     expect(cfManvi, "Containerfile.linux-test missing 40-char ARG MANVI_REV").toBeDefined();
     devmapPins.add(cfDevmap!);
     manviPins.add(cfManvi!);
+    const toolInstallMod = readFileSync(
+      fileURLToPath(new URL("../src-tauri/src/tool_install/mod.rs", import.meta.url)),
+      "utf8",
+    );
+    const manviGoRev = /^pub const MANVI_GO_REV:\s*&str\s*=\s*"([0-9a-f]{40})";$/m.exec(toolInstallMod)?.[1];
+    const manviGoInstallRev = /github\.com\/bharathvbcr\/Manvi\/manvi\/cmd\/manvi@([0-9a-f]{40})/.exec(toolInstallMod)?.[1];
+    expect(manviGoRev, "src-tauri/src/tool_install/mod.rs missing 40-char MANVI_GO_REV").toBeDefined();
+    expect(manviGoInstallRev, "src-tauri/src/tool_install/mod.rs missing 40-char MANVI_GO_INSTALL rev").toBeDefined();
+    manviPins.add(manviGoRev!);
+    manviPins.add(manviGoInstallRev!);
     expect([...devmapPins]).toHaveLength(1);
     expect([...manviPins]).toHaveLength(1);
 

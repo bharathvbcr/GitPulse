@@ -197,6 +197,20 @@ pub fn applies_to(language: &str) -> bool {
     !NON_DECLARATIVE_LANGUAGES.contains(&language)
 }
 
+/// Whether tier-2 declaration recovery should run for `(language, file_path)`.
+///
+/// Ordinary YAML stays non-declarative, while `.github/workflows/*.yml|yaml`
+/// workflow definitions and Makefiles carry named build/job declarations.
+pub fn applies_to_file(language: &str, file_path: &str) -> bool {
+    if language == "makefile" {
+        return true;
+    }
+    if language == "yaml" {
+        return crate::languages::is_github_workflow_path(file_path);
+    }
+    applies_to(language)
+}
+
 /// The outcome of a fallback scan.
 pub struct FallbackScan {
     pub symbols: Vec<ExtractedSymbol>,
@@ -268,8 +282,31 @@ pub fn has_dedicated_reader(language: &str) -> bool {
     matches!(language, "css" | "html" | "lean")
 }
 
+/// Whether `(language, file_path)` uses a dedicated reader rather than the
+/// generic regex line scanner.
+pub fn has_dedicated_reader_for(language: &str, file_path: &str) -> bool {
+    has_dedicated_reader(language)
+        || language == "makefile"
+        || (language == "yaml" && crate::languages::is_github_workflow_path(file_path))
+}
+
 pub fn scan_declarations_in(language: &str, file_path: &str, source: &str) -> FallbackScan {
     match language {
+        "makefile" => return crate::buildfiles::scan_makefile(file_path, source),
+        "yaml" => {
+            if crate::languages::is_github_workflow_path(file_path) {
+                return crate::buildfiles::scan_github_workflow(file_path, source);
+            }
+            return FallbackScan {
+                symbols: Vec::new(),
+                references: Vec::new(),
+                truncated: 0,
+                skipped_long_lines: 0,
+                unread_bytes: 0,
+                calls: Vec::new(),
+                truncated_calls: 0,
+            };
+        }
         "lean" => return crate::lean::scan_lean(file_path, source),
         "css" => {
             return from_markup(
@@ -358,6 +395,7 @@ pub fn scan_declarations_in(language: &str, file_path: &str, source: &str) -> Fa
                 body_signature: None,
                 declaration_hash: None,
                 return_type: None,
+                php_namespace: None,
             });
             // First matching pattern wins for a given line; the tables are
             // ordered from most to least specific.
@@ -643,6 +681,50 @@ mod applicability_tests {
         assert!(
             !applies_to("markdown"),
             "so markdown must be excluded before it ever reaches the scanner"
+        );
+    }
+
+    #[test]
+    fn makefile_and_workflow_yaml_use_dedicated_readers_while_ordinary_yaml_stays_excluded() {
+        assert!(applies_to_file("makefile", "Makefile"));
+        assert!(has_dedicated_reader_for("makefile", "Makefile"));
+        assert!(applies_to_file("yaml", ".github/workflows/ci.yml"));
+        assert!(has_dedicated_reader_for("yaml", ".github/workflows/ci.yml"));
+
+        assert!(!applies_to("yaml"));
+        assert!(!applies_to_file("yaml", "conf.yaml"));
+        assert!(!has_dedicated_reader_for("yaml", "conf.yaml"));
+
+        let ordinary = scan_declarations_in(
+            "yaml",
+            "conf.yaml",
+            "function ghost()\njobs:\n  not_a_job:\n",
+        );
+        assert!(ordinary.symbols.is_empty());
+
+        let workflow = scan_declarations_in(
+            "yaml",
+            ".github/workflows/ci.yml",
+            "jobs:\n  build:\n    runs-on: ubuntu-latest\n",
+        );
+        assert_eq!(
+            workflow
+                .symbols
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["build"]
+        );
+
+        let makefile =
+            scan_declarations_in("makefile", "Makefile", "bench-crossover:\n\tcargo bench\n");
+        assert_eq!(
+            makefile
+                .symbols
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["bench-crossover"]
         );
     }
 }

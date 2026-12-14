@@ -49,50 +49,177 @@ impl Store {
         )
     }
 
-    /// Whether reading the full-text index ALONE fails with `SQLITE_CORRUPT`:
-    /// the virtual table, then each of its storage tables that exists.
+    /// The exact five FTS5 shadow tables backing `nodes_fts`.
     ///
-    /// This is the evidence a corrupt error needs before it may be called
-    /// index damage. A statement that reads the index also reads other tables
-    /// (`payload_nodes`, `file_rows`, `paths`), so its failure says nothing about
-    /// which of them is damaged; a probe that touches only the index does.
-    /// A probe that passes proves nothing about the index being whole (a count
-    /// does not read overflow pages), and that is the safe direction: the caller
-    /// then treats the damage as the file's.
-    pub(super) fn full_text_index_unreadable(conn: &rusqlite::Connection) -> bool {
+    /// Shared by integrity probing and clean-clone repair so neither can drift
+    /// or accidentally match the `nodes_fts_map` view/table.
+    pub(super) const FTS_SHADOW_TABLES: [&str; 5] = [
+        "nodes_fts_data",
+        "nodes_fts_idx",
+        "nodes_fts_content",
+        "nodes_fts_docsize",
+        "nodes_fts_config",
+    ];
+
+    /// The five FTS5 shadow tables backing `ask_fts` (schema v32), the BM25
+    /// seeding index. Checked and rebuilt alongside `nodes_fts` when present.
+    pub(super) const ASK_FTS_SHADOW_TABLES: [&str; 5] = [
+        "ask_fts_data",
+        "ask_fts_idx",
+        "ask_fts_content",
+        "ask_fts_docsize",
+        "ask_fts_config",
+    ];
+
+    /// Whether `conn`'s schema has the `ask_fts` index (schema v32 and later).
+    pub(super) fn has_ask_fts(conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
         use rusqlite::OptionalExtension;
-        let corrupt = |result: rusqlite::Result<i64>| {
-            matches!(result, Err(error) if error.sqlite_error_code()
-                == Some(rusqlite::ErrorCode::DatabaseCorrupt))
+        Ok(conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ask_fts'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    /// Deep, read-only integrity check of `nodes_fts` and all five shadow tables,
+    /// and of `ask_fts` and its shadow tables when the schema has them.
+    ///
+    /// Returns `Ok(None)` when healthy, `Ok(Some(detail))` when FTS5 corruption
+    /// is detected (B-tree / overflow page damage, unreadable `nodes_fts_config`,
+    /// or corrupt non-structure `nodes_fts_data` segment blocks), and `Err(e)`
+    /// for non-corruption SQLite errors (such as `SQLITE_BUSY` or `SQLITE_IOERR`).
+    ///
+    /// Targeted to the full-text indexes and their shadow tables only (never a
+    /// full database `PRAGMA integrity_check`), and strictly read-only on `main` so
+    /// it works on read-only and immutable connections alike.
+    pub(super) fn check_full_text_index_integrity(
+        conn: &rusqlite::Connection,
+    ) -> rusqlite::Result<Option<String>> {
+        use rusqlite::OptionalExtension;
+
+        let is_corrupt = |error: &rusqlite::Error| {
+            error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseCorrupt)
         };
-        if corrupt(conn.query_row("SELECT COUNT(*) FROM nodes_fts", [], |row| row.get(0))) {
-            return true;
+
+        // 1. Construct the virtual table (reads `nodes_fts_config`) and scan its
+        //    row count.
+        match conn.query_row("SELECT COUNT(*) FROM nodes_fts", [], |row| {
+            row.get::<_, i64>(0)
+        }) {
+            Ok(_) => {}
+            Err(error) if is_corrupt(&error) => {
+                return Ok(Some(format!("`nodes_fts` could not be read: {error}")));
+            }
+            Err(error) => return Err(error),
         }
-        for table in [
-            "nodes_fts_data",
-            "nodes_fts_idx",
-            "nodes_fts_content",
-            "nodes_fts_docsize",
-            "nodes_fts_config",
-        ] {
+        let has_ask_fts = Self::has_ask_fts(conn)?;
+        if has_ask_fts {
+            match conn.query_row("SELECT COUNT(*) FROM ask_fts", [], |row| {
+                row.get::<_, i64>(0)
+            }) {
+                Ok(_) => {}
+                Err(error) if is_corrupt(&error) => {
+                    return Ok(Some(format!("`ask_fts` could not be read: {error}")));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+
+        // 2. Verify B-tree structure, cell payloads, and overflow pages on each
+        //    present shadow table using SQLite's targeted per-table integrity check.
+        for table in Self::FTS_SHADOW_TABLES
+            .iter()
+            .chain(Self::ASK_FTS_SHADOW_TABLES.iter())
+        {
             let present = conn
                 .query_row(
                     "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
                     [table],
                     |row| row.get::<_, i64>(0),
                 )
-                .optional();
-            if matches!(present, Ok(Some(_)))
-                && corrupt(conn.query_row(
-                    &format!("SELECT COUNT(*) FROM \"{table}\""),
-                    [],
-                    |row| row.get(0),
-                ))
-            {
-                return true;
+                .optional()?;
+            if present.is_none() {
+                continue;
+            }
+            let check = (|| -> rusqlite::Result<Option<String>> {
+                let mut stmt = conn.prepare(&format!("PRAGMA integrity_check(\"{table}\")"))?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    let message: String = row.get(0)?;
+                    if !message.eq_ignore_ascii_case("ok") {
+                        return Ok(Some(format!("`{table}` failed integrity check: {message}")));
+                    }
+                }
+                Ok(None)
+            })();
+            match check {
+                Ok(Some(detail)) => return Ok(Some(detail)),
+                Ok(None) => {}
+                Err(error) if is_corrupt(&error) => {
+                    return Ok(Some(format!("`{table}` could not be read: {error}")));
+                }
+                Err(error) => return Err(error),
             }
         }
-        false
+
+        // 3. Walk every FTS5 inverted-index segment block (`id > 10` in
+        //    `nodes_fts_data` and `nodes_fts_idx`) via a temporary `fts5vocab`
+        //    virtual table. Logical corruption inside a non-structure block
+        //    leaves SQLite's B-tree intact so `PRAGMA integrity_check` returns
+        //    "ok", whereas `fts5vocab` decodes every segment leaf page and
+        //    surfaces `SQLITE_CORRUPT` on read-only and immutable connections.
+        struct TempVocabGuard<'a>(&'a rusqlite::Connection);
+        impl Drop for TempVocabGuard<'_> {
+            fn drop(&mut self) {
+                let _ = self
+                    .0
+                    .execute_batch("DROP TABLE IF EXISTS temp._devmap_fts5_probe");
+            }
+        }
+        let _vocab_guard = TempVocabGuard(conn);
+        let mut indexes = vec!["nodes_fts"];
+        if has_ask_fts {
+            indexes.push("ask_fts");
+        }
+        for index in indexes {
+            let vocab_probe = (|| -> rusqlite::Result<()> {
+                conn.execute_batch("DROP TABLE IF EXISTS temp._devmap_fts5_probe")?;
+                conn.execute_batch(&format!(
+                    "CREATE VIRTUAL TABLE temp._devmap_fts5_probe \
+                     USING fts5vocab(main, {index}, row)"
+                ))?;
+                let _: i64 =
+                    conn.query_row("SELECT COUNT(*) FROM temp._devmap_fts5_probe", [], |row| {
+                        row.get(0)
+                    })?;
+                Ok(())
+            })();
+            match vocab_probe {
+                Ok(()) => {}
+                Err(error) if is_corrupt(&error) => {
+                    return Ok(Some(format!(
+                        "`{index}` segment blocks could not be read: {error}"
+                    )));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether reading the full-text index ALONE fails with `SQLITE_CORRUPT` or
+    /// fails targeted per-table / segment-block integrity verification across
+    /// `nodes_fts`, `ask_fts` when present, and their shadow tables.
+    ///
+    /// This is the evidence a corrupt error needs before it may be called
+    /// index damage. A statement that reads the index also reads other tables
+    /// (`payload_nodes`, `file_rows`, `paths`), so its failure says nothing about
+    /// which of them is damaged; a probe that touches only the index does.
+    pub(super) fn full_text_index_unreadable(conn: &rusqlite::Connection) -> bool {
+        matches!(Self::check_full_text_index_integrity(conn), Ok(Some(_)))
     }
 
     /// The verdict on a corrupt error from a statement that reads `nodes_fts`

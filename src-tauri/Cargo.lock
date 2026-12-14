@@ -1153,6 +1153,7 @@ dependencies = [
  "devmap-store",
  "libc",
  "regex",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1182,6 +1183,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "zstd",
 ]
 

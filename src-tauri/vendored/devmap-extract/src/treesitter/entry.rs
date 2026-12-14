@@ -146,7 +146,9 @@ pub(crate) fn grammar_for(lang: &str) -> Option<(&'static str, Language)> {
         "rust" => Some(("rust", tree_sitter_rust::LANGUAGE.into())),
         "go" => Some(("go", tree_sitter_go::LANGUAGE.into())),
         "hcl" => Some(("hcl", tree_sitter_hcl::LANGUAGE.into())),
+        #[cfg(devmap_has_vendored_grammars)]
         "vue" => Some(("vue", vendored::vue())),
+        #[cfg(devmap_has_vendored_grammars)]
         "liquid" => Some(("liquid", vendored::liquid())),
         "astro" => Some(("astro", tree_sitter_astro_next::LANGUAGE.into())),
         "kotlin" => Some(("kotlin", tree_sitter_kotlin_ng::LANGUAGE.into())),
@@ -291,12 +293,12 @@ pub(crate) fn parse_until(
 ) -> (Option<tree_sitter::Tree>, bool) {
     let mut cancelled = false;
     let tree = {
-        let mut cancel = |_: &tree_sitter::ParseState| -> bool {
+        let mut cancel = |_: &tree_sitter::ParseState| -> std::ops::ControlFlow<()> {
             if std::time::Instant::now() >= deadline {
                 cancelled = true;
-                return true;
+                return std::ops::ControlFlow::Break(());
             }
-            false
+            std::ops::ControlFlow::Continue(())
         };
         let options = tree_sitter::ParseOptions::new().progress_callback(&mut cancel);
         let bytes = source.as_bytes();
@@ -931,6 +933,7 @@ pub(super) fn extract_treesitter_before_deadline(
                     body_signature: None,
                     declaration_hash: None,
                     return_type: None,
+                    php_namespace: None,
                 });
 
                 // File-level wiring first, so a file-scoped exemption always
@@ -947,6 +950,11 @@ pub(super) fn extract_treesitter_before_deadline(
                         source.len()
                     ))
                 };
+                let mut site_nodes: HashMap<
+                    (usize, usize),
+                    Node<'_>,
+                    crate::parent_index::NodeIdBuildHasher,
+                > = HashMap::with_hasher(crate::parent_index::NodeIdBuildHasher::default());
                 let walk_completed = walk_tree(
                     root,
                     source,
@@ -958,6 +966,7 @@ pub(super) fn extract_treesitter_before_deadline(
                     &mut exports,
                     &mut references,
                     &mut wiring,
+                    Some(&mut site_nodes),
                     deadline,
                 );
                 if !walk_completed {
@@ -1012,6 +1021,11 @@ pub(super) fn extract_treesitter_before_deadline(
                             false,
                         )
                     };
+                let php_using_extraction = if effective_lang == "php" {
+                    crate::langimports::php::collect_php_uses_and_namespaces(root, source)
+                } else {
+                    crate::langimports::php::PhpUsingExtraction::default()
+                };
                 if effective_lang == "objc" {
                     recover_objcpp_cpp_fragments(
                         root,
@@ -1156,10 +1170,14 @@ pub(super) fn extract_treesitter_before_deadline(
                 }
 
                 if lang == "python" {
-                    let declared = python_all_exports(source);
+                    let declared = python_all_exports(root, source);
                     if !declared.is_empty() {
                         for symbol in symbols.iter_mut() {
-                            if symbol.kind != SymbolKind::File && declared.contains(&symbol.name) {
+                            if symbol.kind != SymbolKind::File
+                                && symbol.parent_symbol.as_deref()
+                                    == Some(file_symbol_name.as_str())
+                                && declared.contains(&symbol.name)
+                            {
                                 symbol.is_exported = true;
                             }
                         }
@@ -1355,6 +1373,7 @@ pub(super) fn extract_treesitter_before_deadline(
                     &binding_calls,
                     &references,
                     &imports,
+                    &site_nodes,
                 );
                 // Python modules loaded by file path (`spec_from_file_location`
                 // and friends) — see `pyload`. Before the gate below, so the
@@ -1403,6 +1422,17 @@ pub(super) fn extract_treesitter_before_deadline(
                     deadline,
                 );
                 let py_facts = crate::pyfacts::collect(root, source, lang, &symbols, deadline);
+                diagnostics.extend(py_facts.diagnostics);
+                let (scope_receivers, kotlin_lambda_spans) = if lang == "kotlin" {
+                    crate::langcalls::kotlin::scope_receivers_and_lambdas(root, source)
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+                let kotlin_fn_facts = if lang == "kotlin" {
+                    crate::langcalls::kotlin::fn_facts(&symbols, root, source)
+                } else {
+                    Vec::new()
+                };
                 // Bound rather than returned: the embedded-script merge below
                 // still has to run, and it mutates this value in place.
                 let mut extraction = Extraction {
@@ -1428,8 +1458,11 @@ pub(super) fn extract_treesitter_before_deadline(
                     jvm_package: matches!(lang, "kotlin" | "java")
                         .then(|| jvm_package_name(root, source))
                         .flatten(),
-                    scope_receivers: if lang == "kotlin" {
-                        crate::langcalls::kotlin::scope_receivers(root, source)
+                    scope_receivers,
+                    kotlin_lambda_spans,
+                    kotlin_fn_facts,
+                    kotlin_call_type_args: if lang == "kotlin" {
+                        crate::langcalls::kotlin::call_type_args(root, source)
                     } else {
                         Vec::new()
                     },
@@ -1485,7 +1518,36 @@ pub(super) fn extract_treesitter_before_deadline(
                     csharp_usings: csharp_using_extraction.usings,
                     csharp_namespace_scopes: csharp_using_extraction.namespace_scopes,
                     csharp_using_extracted,
+                    py_facts: py_facts.py_facts,
+                    csharp_project_root: None,
+                    php_uses: php_using_extraction.usings,
+                    php_namespace_scopes: php_using_extraction.namespace_scopes,
                 };
+                if !php_using_extraction.diagnostics.is_empty() {
+                    extraction
+                        .diagnostics
+                        .extend(php_using_extraction.diagnostics);
+                }
+                if lang == "php" && !extraction.php_namespace_scopes.is_empty() {
+                    let scopes = extraction.php_namespace_scopes.clone();
+                    for sym in &mut extraction.symbols {
+                        if sym.kind == SymbolKind::File {
+                            continue;
+                        }
+                        if let Some(scope) = scopes
+                            .iter()
+                            .filter(|s| {
+                                s.span.start_byte <= sym.span.start_byte
+                                    && sym.span.start_byte <= s.span.end_byte
+                            })
+                            .min_by_key(|s| s.span.end_byte - s.span.start_byte)
+                        {
+                            if !scope.path.is_empty() {
+                                sym.php_namespace = Some(scope.path.clone());
+                            }
+                        }
+                    }
+                }
                 if lang == "java" {
                     extraction.java_facts =
                         Some(collect_java_facts(root, source, &extraction.symbols));
@@ -1648,8 +1710,12 @@ pub(super) fn extract_treesitter_before_deadline(
 /// A `TreeCursor` steps to the next sibling in O(1), so these helpers are
 /// linear. They exist so the fast form has one owner and the slow form has one
 /// place to be warned about.
-pub(super) fn push_children<'tree>(node: Node<'tree>, worklist: &mut Vec<Node<'tree>>) {
-    let mut cursor = node.walk();
+pub(super) fn push_children<'tree>(
+    node: Node<'tree>,
+    cursor: &mut tree_sitter::TreeCursor<'tree>,
+    worklist: &mut Vec<Node<'tree>>,
+) {
+    cursor.reset(node);
     if cursor.goto_first_child() {
         loop {
             worklist.push(cursor.node());
@@ -1664,17 +1730,33 @@ pub(super) fn push_children<'tree>(node: Node<'tree>, worklist: &mut Vec<Node<'t
 ///
 /// Callers that `pop()` from the worklist get first-child-first — document
 /// order — which several walks depend on for deterministic output (R4).
-pub(super) fn push_children_reversed<'tree>(node: Node<'tree>, worklist: &mut Vec<Node<'tree>>) {
+pub(super) fn push_children_reversed<'tree>(
+    node: Node<'tree>,
+    cursor: &mut tree_sitter::TreeCursor<'tree>,
+    worklist: &mut Vec<Node<'tree>>,
+) {
     let mark = worklist.len();
-    push_children(node, worklist);
+    push_children(node, cursor, worklist);
     worklist[mark..].reverse();
 }
 
 /// [`push_children`] over named children only.
-pub(crate) fn push_named_children<'tree>(node: Node<'tree>, worklist: &mut Vec<Node<'tree>>) {
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        worklist.push(child);
+pub(crate) fn push_named_children<'tree>(
+    node: Node<'tree>,
+    cursor: &mut tree_sitter::TreeCursor<'tree>,
+    worklist: &mut Vec<Node<'tree>>,
+) {
+    cursor.reset(node);
+    if cursor.goto_first_child() {
+        loop {
+            let child = cursor.node();
+            if child.is_named() {
+                worklist.push(child);
+            }
+            if !cursor.goto_next_sibling() {
+                break;
+            }
+        }
     }
 }
 

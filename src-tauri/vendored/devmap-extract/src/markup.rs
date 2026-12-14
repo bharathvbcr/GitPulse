@@ -233,6 +233,7 @@ impl<'a> Collector<'a> {
             body_signature: None,
             declaration_hash: None,
             return_type: None,
+            php_namespace: None,
         });
     }
 
@@ -268,6 +269,7 @@ impl<'a> Collector<'a> {
             caller_symbol: Some(self.file_path.to_string()),
             callee_name: callee.to_string(),
             receiver_expr: None,
+            receiver_chain: None,
             span,
         });
     }

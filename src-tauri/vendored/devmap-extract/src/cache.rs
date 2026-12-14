@@ -957,7 +957,81 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// them are removed. The grammar identity in the cache key already moves
 /// with the crate; the number moves too because the repair pass a v108 row
 /// went through no longer exists.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "109";
+///
+/// v110 adds dedicated buildfile declaration scanners (`buildfiles.rs`) for
+/// `Makefile*`/`.mk`/`.mak` targets and `.github/workflows/*.y(a)ml` jobs.
+/// Unchanged workflow YAML files cached at v109 carry zero symbols and would
+/// stay unscanned without bumping the extraction schema version.
+///
+/// v111 excludes Python `import_statement` and `import_from_statement`
+/// identifiers from `collect_non_symbol_locals` while keeping Python
+/// `delete_statement`, `match` `case_pattern`, and import+`global` rebindings
+/// as locals. Function-scoped Python imports no longer emit `LocalBinding`
+/// entries that mask member calls and attribute reads, while every local
+/// rebinding form still abstains. A v110 row carries `LocalBinding` entries
+/// for unshadowed function-scoped Python imports.
+///
+/// v112 preserves full Rust path qualifiers on `impl path::Trait for Type`
+/// heritage references (`receiver_expr`) and emits consistent full-path
+/// `TypeQualifier` records across Rust parameter, field, return, and local
+/// type positions, bumping `RUST_MACRO_FACTS_VERSION` to 3. A v111 row
+/// stripped heritage qualifiers (so `impl std::fmt::Display` arrived as bare
+/// `Display`) and omitted field/return/local `TypeQualifier` records.
+///
+/// v113 populates `Extraction::py_facts` (`pyfacts::collect`) with sorted,
+/// deduplicated Python side-table facts: local alias rebinding / multi-bound
+/// locals, attribute-read `assigned_to` links, pytest fixtures with
+/// `@pytest.mark.parametrize` overrides, and tuple-unpack / return shapes.
+/// A v112 row carries an empty `py_facts`.
+///
+/// v114 adds structured mobile extractor facts for Swift and Kotlin:
+/// `swift_type_aliases` carries structured `(name, owner, target)` records
+/// instead of bare names, Swift property-read references carry `assigned_to`,
+/// Swift closure bindings carry `element_of` for cross-file `[T]` return types,
+/// Kotlin records general `kotlin_lambda_spans`, `kotlin_fn_facts` (type
+/// parameters, `Class<T>` parameters, and function-type parameter types),
+/// `kotlin_call_type_args` (explicit type arguments and `T::class.java`
+/// arguments), `LocalBinding::lambda_param_of`, and expression-body return
+/// types for Kotlin constructor-returning functions.
+///
+/// v115 is the project-scoped C# compilation model: dedicated `langdecl/csharp`
+/// (`record` / `record struct` declarations and exact `enclosing_emitted_symbol`
+/// scope keys for struct/record/interface methods), C# binding extraction for
+/// parameters, typed locals, `foreach`, and `declaration_pattern` (with
+/// `generic_name` and `qualified_name` in `nominal_type_name`), C# method
+/// `returns` extraction, and the additive `Extraction::csharp_project_root`
+/// metadata field for `.csproj`-scoped resolution. A v114 row lacks C# local
+/// parameter/pattern types, method `return_type`, and record scope keys.
+/// (Its branch stamped 110; the merge takes 115.)
+///
+/// v116 adds optional structured receiver chain metadata (`ReceiverChain`) on
+/// `ExtractedCall` so Java `field_access` and C# `member_access_expression`
+/// record nested value/field chains separately from package or namespace
+/// qualifiers, and captures Ruby instance-variable constructor assignments
+/// (`@field = Type.new`) for cross-file field resolution. A v115 row carries no
+/// `receiver_chain` and no Ruby `@ivar` constructor types.
+/// (Its branch stamped 110; the merge takes 116.)
+///
+/// v117 is the PHP extraction repair that rides with Composer PSR-4/PSR-0
+/// manifest discovery: `require`/`include` of `__DIR__ . '/x.php'` and
+/// `dirname(__FILE__) . '/x.php'` emit `./`-relative specifiers, grouped `use`
+/// clauses keep their parent namespace prefix and record aliases, and PHP
+/// `simple_parameter` / promoted `property_promotion_parameter` declarations
+/// (with `qualified_name` / `\`-namespaced types) emit field Type refs. A v116
+/// row carries the leading-slash require specifiers, prefix-less grouped
+/// `use` names and no PHP parameter types. (Its branch did not bump; the merge
+/// takes 117.)
+///
+/// v118 adds the PHP namespace facts the resolver's `PhpNamespaceIndex` reads:
+/// `Extraction::php_uses` (every `use` / `use function` / `use const` directive
+/// with its alias and lexical scope), `Extraction::php_namespace_scopes`
+/// (statement and bracketed `namespace` spans) and `ExtractedSymbol::php_namespace`
+/// (the declaring namespace), plus `dirname(__DIR__) . '/x.php'` requires as
+/// `../`-relative specifiers and a callable-scoped Type ref for a promoted
+/// constructor parameter beside its class-scoped field ref. A v117 row carries
+/// none of the namespace facts, so the index would treat every PHP class as
+/// global. (Its branch did not bump; the merge takes 118.)
+pub const EXTRACTION_SCHEMA_VERSION: &str = "118";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {
@@ -1261,6 +1335,7 @@ pub(crate) fn base_grammar_identity(language: &str) -> String {
                 "svelte",
                 tree_sitter_svelte_ng::LANGUAGE.into(),
             ),
+            #[cfg(devmap_has_vendored_grammars)]
             "vue" => (
                 "vendored/tree-sitter-vue",
                 "ce8011a",
@@ -1276,6 +1351,7 @@ pub(crate) fn base_grammar_identity(language: &str) -> String {
             // Deliberately unlinked (UNSAFE_GRAMMARS / MSVC VLAs). Fingerprint
             // must not call into a grammar that is not in the binary.
             "cobol" => return "unavailable:cobol".to_string(),
+            #[cfg(devmap_has_vendored_grammars)]
             "liquid" => (
                 "vendored/tree-sitter-liquid",
                 "depth1",
@@ -1338,6 +1414,9 @@ mod tests {
         let mut expected = Vec::new();
         let mut mismatched = Vec::new();
         for language in &languages {
+            if !cfg!(devmap_has_vendored_grammars) && matches!(*language, "vue" | "liquid") {
+                continue;
+            }
             let compiled = grammar_version_for(language);
             if compiled != format!("unavailable:{language}") {
                 expected.push(format!("    ({language:?}, {compiled:?}),"));
@@ -1408,6 +1487,9 @@ mod tests {
         ];
         let mut seen = std::collections::BTreeSet::new();
         for language in linked {
+            if !cfg!(devmap_has_vendored_grammars) && matches!(language, "vue" | "liquid") {
+                continue;
+            }
             let identity = grammar_version_for(language);
             assert!(
                 !identity.starts_with("unavailable:"),

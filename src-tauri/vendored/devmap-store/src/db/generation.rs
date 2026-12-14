@@ -1,8 +1,9 @@
 use super::{
     checked_span, fts_damage_reason, fts_match_query, lock_conn, refusal, sqlite_limit,
     validate_head_sha, BuildHistoryRow, CachedSourceFreshness, ConnectionStamp, FileSymbolsPage,
-    Keyed, LedgerKey, QuerySourceFreshness, SourceTreeDelta, Store, StoreStatus, StoredSymbol,
-    UnresolvedSiteRow, UnresolvedSitesByName, FTS_PAYLOAD_SQL, MAX_PENDING_ATTEMPTS,
+    Keyed, LedgerKey, MultiFileSymbolsPage, QuerySourceFreshness, SourceTreeDelta, Store,
+    StoreStatus, StoredSymbol, UnresolvedSiteRow, UnresolvedSitesByName, FTS_PAYLOAD_SQL,
+    MAX_PENDING_ATTEMPTS,
 };
 use crate::coverage::{CoverageGapRow, CoverageGapSample, CoverageGaps, DiscoveryRefusal};
 use crate::edge_index::ResolutionSource;
@@ -109,14 +110,28 @@ const BUDGET_GAP_FILTER: &str = "generation_id = ?1 AND gap = ?2
 /// plan guard and the oracle parity test both go through it, and neither can
 /// drift from what runs.
 ///
+/// How [`keyed_ledger_sql`] filters `u.receiver` after the caller has hoisted
+/// any `generation_nodes` namesake lookup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LedgerReceiverFilter {
+    /// Keep all rows regardless of `receiver`.
+    Any,
+    /// Keep only receiver-less rows (`u.receiver IS NULL`).
+    ReceiverNullOnly,
+}
+
 /// Placeholder order, which the caller binds in: the `key_count` keys, the
-/// generation twice (`valid_from`, `valid_to`), then — only when
-/// `unattributed_only` — the [`devmap_resolve::UNATTRIBUTED_LABELS`] and the
-/// generation once more (the namesake subquery), and finally the per-key cap.
+/// generation once (`valid_from`) when `is_latest` or twice (`valid_from`,
+/// `valid_to`) when `!is_latest`, then — only when `unattributed_only` — the
+/// [`devmap_resolve::UNATTRIBUTED_LABELS`], and finally (only when
+/// `apply_row_cap`) the per-key cap.
 pub(super) fn keyed_ledger_sql(
     key: LedgerKey,
     key_count: usize,
     unattributed_only: bool,
+    is_latest: bool,
+    receiver_filter: LedgerReceiverFilter,
+    apply_row_cap: bool,
 ) -> String {
     let placeholders = vec!["?"; key_count].join(", ");
     let (column, key_filter) = match key {
@@ -133,25 +148,29 @@ pub(super) fn keyed_ledger_sql(
             format!("u.source_file_id IN (SELECT id FROM paths WHERE path IN ({placeholders}))"),
         ),
     };
-    // A receiver call whose method name no symbol at this generation carries
-    // cannot be a missed edge into it — an edge needs a target, and no target
-    // has that name (`rows.length`, `mu.Unlock()`: 126,023 of ScholarLM's
-    // 200,790 untyped-receiver rows). A receiver-less call keeps counting
-    // without a namesake: `f = make(); f()` may hold any function. In SQL,
-    // before the cap, for the reason the class filter is.
+    // For the latest generation, no row has `valid_to > generation`, so
+    // `u.valid_to IS NULL` is exact and lets SQLite select the partial index
+    // `idx_unresolved_rows_source_symbol` (`WHERE valid_to IS NULL`).
+    let validity_filter = if is_latest {
+        "AND u.valid_from <= ?\n                   AND u.valid_to IS NULL"
+    } else {
+        "AND u.valid_from <= ?\n                   AND (u.valid_to IS NULL OR u.valid_to > ?)"
+    };
     let class_filter = if unattributed_only {
+        let recv_clause = match receiver_filter {
+            LedgerReceiverFilter::Any => "",
+            LedgerReceiverFilter::ReceiverNullOnly => "\n                   AND u.receiver IS NULL",
+        };
         format!(
-            "AND u.classification_id IN (SELECT id FROM unresolved_texts WHERE text IN ({}))
-                   AND (u.receiver IS NULL
-                        OR u.callee_name IN (SELECT n.name FROM generation_nodes n
-                                             WHERE n.generation_id = ?))",
+            "AND u.classification_id IN (SELECT id FROM unresolved_texts WHERE text IN ({})){recv_clause}",
             vec!["?"; devmap_resolve::UNATTRIBUTED_LABELS.len()].join(", ")
         )
     } else {
         String::new()
     };
-    format!(
-        "SELECT key, path, source_symbol, receiver, class, rn, callee_name FROM (
+    if apply_row_cap {
+        format!(
+            "SELECT key, path, source_symbol, receiver, class, rn, callee_name FROM (
                  SELECT {column} AS key, p.path AS path,
                         u.source_symbol AS source_symbol, u.receiver AS receiver,
                         c.text AS class, u.callee_name AS callee_name,
@@ -163,13 +182,26 @@ pub(super) fn keyed_ledger_sql(
                  JOIN paths p            ON p.id = u.source_file_id
                  JOIN unresolved_texts c ON c.id = u.classification_id
                  WHERE {key_filter}
-                   AND u.valid_from <= ?
-                   AND (u.valid_to IS NULL OR u.valid_to > ?)
+                   {validity_filter}
                    {class_filter}
              )
              WHERE rn <= ?
              ORDER BY key, rn"
-    )
+        )
+    } else {
+        format!(
+            "SELECT {column} AS key, p.path AS path,
+                    u.source_symbol AS source_symbol, u.receiver AS receiver,
+                    c.text AS class, u.callee_name AS callee_name
+             FROM unresolved_rows u
+             JOIN paths p            ON p.id = u.source_file_id
+             JOIN unresolved_texts c ON c.id = u.classification_id
+             WHERE {key_filter}
+               {validity_filter}
+               {class_filter}
+             ORDER BY key, p.path, u.source_symbol, u.unresolved_id"
+        )
+    }
 }
 
 /// How a generation's resolver stamp relates to this binary's
@@ -239,6 +271,155 @@ fn unsigned_epoch(text: &str) -> Option<u64> {
         return None;
     }
     text.parse().ok()
+}
+
+struct ParsedAnalysisStatusFields {
+    resolver_stamp: ResolverStamp,
+    analysis_status: Option<AnalysisStatus>,
+    resolution_rate: Option<Option<devmap_analyze::ResolutionRate>>,
+}
+
+/// Extract `resolver_epoch`, `status`, and `resolution_rate` from
+/// `generations.analysis_json` in a single streaming JSON pass, skipping large
+/// fields such as `dead_symbols` and `communities` without allocating them.
+fn parse_analysis_status_fields(raw: &str) -> ParsedAnalysisStatusFields {
+    struct TopLevelVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for TopLevelVisitor {
+        type Value = ParsedAnalysisStatusFields;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a JSON value")
+        }
+
+        fn visit_bool<E>(self, _v: bool) -> std::result::Result<Self::Value, E> {
+            Ok(non_object_fields())
+        }
+
+        fn visit_i64<E>(self, _v: i64) -> std::result::Result<Self::Value, E> {
+            Ok(non_object_fields())
+        }
+
+        fn visit_u64<E>(self, _v: u64) -> std::result::Result<Self::Value, E> {
+            Ok(non_object_fields())
+        }
+
+        fn visit_f64<E>(self, _v: f64) -> std::result::Result<Self::Value, E> {
+            Ok(non_object_fields())
+        }
+
+        fn visit_str<E>(self, _v: &str) -> std::result::Result<Self::Value, E> {
+            Ok(non_object_fields())
+        }
+
+        fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+            Ok(non_object_fields())
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(non_object_fields())
+        }
+
+        fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let mut epoch_count: usize = 0;
+            let mut epoch_string: Option<String> = None;
+            let mut epoch_non_string = false;
+            let mut analysis_status: Option<AnalysisStatus> = None;
+            let mut resolution_rate: Option<Option<devmap_analyze::ResolutionRate>> = Some(None);
+
+            while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                match key.as_ref() {
+                    "resolver_epoch" => {
+                        epoch_count += 1;
+                        let value = map.next_value::<serde_json::Value>()?;
+                        match value {
+                            serde_json::Value::String(s) => epoch_string = Some(s),
+                            _ => epoch_non_string = true,
+                        }
+                    }
+                    "status" => {
+                        let value = map.next_value::<serde_json::Value>()?;
+                        analysis_status = serde_json::from_value::<AnalysisStatus>(value).ok();
+                    }
+                    "resolution_rate" => {
+                        let value = map.next_value::<serde_json::Value>()?;
+                        resolution_rate = match value {
+                            serde_json::Value::Null => Some(None),
+                            other => {
+                                serde_json::from_value::<devmap_analyze::ResolutionRate>(other)
+                                    .ok()
+                                    .map(Some)
+                            }
+                        };
+                    }
+                    _ => {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+            }
+
+            let resolver_stamp = match (epoch_count, epoch_non_string, epoch_string) {
+                (0, _, _) => ResolverStamp::Unrecorded,
+                (1, false, Some(stored)) => {
+                    let current = devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH;
+                    if stored == current {
+                        ResolverStamp::Current
+                    } else {
+                        match (unsigned_epoch(&stored), unsigned_epoch(current)) {
+                            (Some(stored), Some(current)) if stored < current => {
+                                ResolverStamp::Older
+                            }
+                            (Some(stored), Some(current)) if stored > current => {
+                                ResolverStamp::Newer
+                            }
+                            _ => ResolverStamp::Different,
+                        }
+                    }
+                }
+                _ => ResolverStamp::Malformed,
+            };
+
+            Ok(ParsedAnalysisStatusFields {
+                resolver_stamp,
+                analysis_status,
+                resolution_rate,
+            })
+        }
+    }
+
+    fn non_object_fields() -> ParsedAnalysisStatusFields {
+        ParsedAnalysisStatusFields {
+            resolver_stamp: ResolverStamp::Unrecorded,
+            analysis_status: None,
+            resolution_rate: None,
+        }
+    }
+
+    struct Wrapper(ParsedAnalysisStatusFields);
+    impl<'de> serde::Deserialize<'de> for Wrapper {
+        fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            deserializer.deserialize_any(TopLevelVisitor).map(Wrapper)
+        }
+    }
+
+    match serde_json::from_str::<Wrapper>(raw) {
+        Ok(Wrapper(fields)) => fields,
+        Err(_) => ParsedAnalysisStatusFields {
+            resolver_stamp: ResolverStamp::Unreadable,
+            analysis_status: None,
+            resolution_rate: None,
+        },
+    }
 }
 
 impl Store {
@@ -469,6 +650,53 @@ impl Store {
         )
     }
 
+    /// Which of `names` appear as a symbol `name` in `generation_nodes` at
+    /// `generation`. Hoisted out of [`keyed_ledger_sql`] so a multi-chunk read
+    /// or a read with no receiver calls avoids repeatedly scanning
+    /// `payload_nodes`.
+    fn existing_node_names_at_generation(
+        conn: &rusqlite::Connection,
+        generation: i64,
+        is_latest: bool,
+        names: &[&str],
+    ) -> Result<std::collections::HashSet<String>> {
+        let mut present = std::collections::HashSet::new();
+        if names.is_empty() {
+            return Ok(present);
+        }
+        let validity = if is_latest {
+            "r.valid_from <= ? AND r.valid_to IS NULL"
+        } else {
+            "r.valid_from <= ? AND (r.valid_to IS NULL OR r.valid_to > ?)"
+        };
+        for chunk in names.chunks(Self::MAX_CALLER_BATCH) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = format!(
+                "SELECT DISTINCT n.name
+                   FROM file_rows r
+                   JOIN payload_nodes n ON n.payload_id = r.payload_id
+                  WHERE {validity}
+                    AND n.name IN ({placeholders})"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let mut values: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() + 2);
+            values.push(rusqlite::types::Value::Integer(generation));
+            if !is_latest {
+                values.push(rusqlite::types::Value::Integer(generation));
+            }
+            values.extend(
+                chunk
+                    .iter()
+                    .map(|name| rusqlite::types::Value::Text((*name).to_string())),
+            );
+            let mut rows = stmt.query(rusqlite::params_from_iter(values.iter()))?;
+            while let Some(row) = rows.next()? {
+                present.insert(row.get(0)?);
+            }
+        }
+        Ok(present)
+    }
+
     /// The one ledger read behind the four above: rows at `generation` whose
     /// `key` column is one of `keys`, at most `limit_per_key` per key, ordered
     /// by `(file, symbol)` and flagged when the cap cut them.
@@ -489,6 +717,9 @@ impl Store {
             .iter()
             .map(|name| (name.clone(), (Vec::new(), false)))
             .collect();
+        if keys.is_empty() {
+            return Ok(Some(found));
+        }
         // Each key is a bind parameter, and a list past SQLite's variable limit
         // used to fail to prepare. Chunked, never truncated: the ranking
         // partitions by key, so a key's rows all come from its own chunk and
@@ -501,43 +732,162 @@ impl Store {
             keys.iter().filter(|name| seen.insert(*name)).collect()
         };
         let generation = i64::from(generation);
+        let latest_id: Option<i64> =
+            snapshot.query_row("SELECT MAX(id) FROM generations", [], |row| row.get(0))?;
+        let is_latest = latest_id == Some(generation);
         let cap = sqlite_limit(limit_per_key.saturating_add(1));
-        for chunk in unique.chunks(Self::MAX_CALLER_BATCH) {
-            let sql = keyed_ledger_sql(key, chunk.len(), unattributed_only);
-            let mut stmt = snapshot.prepare(&sql)?;
-            let mut values: Vec<rusqlite::types::Value> = chunk
-                .iter()
-                .map(|name| rusqlite::types::Value::Text((*name).clone()))
-                .collect();
-            values.push(rusqlite::types::Value::Integer(generation));
-            values.push(rusqlite::types::Value::Integer(generation));
-            if unattributed_only {
+
+        let run_capped_chunks = |subset: &[&String],
+                                 receiver_filter: LedgerReceiverFilter,
+                                 found: &mut UnresolvedSitesByName|
+         -> Result<()> {
+            for chunk in subset.chunks(Self::MAX_CALLER_BATCH) {
+                let sql = keyed_ledger_sql(
+                    key,
+                    chunk.len(),
+                    unattributed_only,
+                    is_latest,
+                    receiver_filter,
+                    true,
+                );
+                let mut stmt = snapshot.prepare(&sql)?;
+                let mut values: Vec<rusqlite::types::Value> = chunk
+                    .iter()
+                    .map(|name| rusqlite::types::Value::Text((*name).clone()))
+                    .collect();
+                values.push(rusqlite::types::Value::Integer(generation));
+                if !is_latest {
+                    values.push(rusqlite::types::Value::Integer(generation));
+                }
+                if unattributed_only {
+                    values.extend(
+                        devmap_resolve::UNATTRIBUTED_LABELS
+                            .iter()
+                            .map(|label| rusqlite::types::Value::Text((*label).to_string())),
+                    );
+                }
+                values.push(rusqlite::types::Value::Integer(cap));
+                let mut rows = stmt.query(rusqlite::params_from_iter(values.iter()))?;
+                while let Some(row) = rows.next()? {
+                    let name: String = row.get(0)?;
+                    let rank: i64 = row.get(5)?;
+                    let Some((sites, truncated)) = found.get_mut(&name) else {
+                        continue;
+                    };
+                    if usize::try_from(rank).unwrap_or(usize::MAX) > limit_per_key {
+                        *truncated = true;
+                        continue;
+                    }
+                    sites.push(UnresolvedSiteRow {
+                        source_file: row.get(1)?,
+                        source_symbol: row.get(2)?,
+                        receiver: row.get(3)?,
+                        classification: row.get(4)?,
+                        callee_name: row.get(6)?,
+                    });
+                }
+            }
+            Ok(())
+        };
+
+        if !unattributed_only {
+            run_capped_chunks(&unique, LedgerReceiverFilter::Any, &mut found)?;
+        } else if key == LedgerKey::Callee {
+            // Every queried key IS a `callee_name`, so check once which of them
+            // have a namesake at this generation and split the chunks by
+            // whether `u.receiver IS NULL` must be enforced.
+            let unique_strs: Vec<&str> = unique.iter().map(|s| s.as_str()).collect();
+            let existing = Self::existing_node_names_at_generation(
+                &snapshot,
+                generation,
+                is_latest,
+                &unique_strs,
+            )?;
+            let mut with_namesake: Vec<&String> = Vec::new();
+            let mut without_namesake: Vec<&String> = Vec::new();
+            for name in &unique {
+                if existing.contains(name.as_str()) {
+                    with_namesake.push(*name);
+                } else {
+                    without_namesake.push(*name);
+                }
+            }
+            run_capped_chunks(&with_namesake, LedgerReceiverFilter::Any, &mut found)?;
+            run_capped_chunks(
+                &without_namesake,
+                LedgerReceiverFilter::ReceiverNullOnly,
+                &mut found,
+            )?;
+        } else {
+            // `SourceSymbol` / `SourceFile`: fetch matched candidate rows first
+            // (using `idx_unresolved_rows_source_symbol` when `is_latest`), then
+            // hoist the `generation_nodes` check to ONLY the distinct
+            // `callee_name`s of matched rows that carry a receiver.
+            let mut candidates: Vec<(String, UnresolvedSiteRow)> = Vec::new();
+            let mut receiver_callees: std::collections::BTreeSet<String> =
+                std::collections::BTreeSet::new();
+            for chunk in unique.chunks(Self::MAX_CALLER_BATCH) {
+                let sql = keyed_ledger_sql(
+                    key,
+                    chunk.len(),
+                    true,
+                    is_latest,
+                    LedgerReceiverFilter::Any,
+                    false,
+                );
+                let mut stmt = snapshot.prepare(&sql)?;
+                let mut values: Vec<rusqlite::types::Value> = chunk
+                    .iter()
+                    .map(|name| rusqlite::types::Value::Text((*name).clone()))
+                    .collect();
+                values.push(rusqlite::types::Value::Integer(generation));
+                if !is_latest {
+                    values.push(rusqlite::types::Value::Integer(generation));
+                }
                 values.extend(
                     devmap_resolve::UNATTRIBUTED_LABELS
                         .iter()
                         .map(|label| rusqlite::types::Value::Text((*label).to_string())),
                 );
-                values.push(rusqlite::types::Value::Integer(generation));
+                let mut rows = stmt.query(rusqlite::params_from_iter(values.iter()))?;
+                while let Some(row) = rows.next()? {
+                    let key_val: String = row.get(0)?;
+                    let receiver: Option<String> = row.get(3)?;
+                    let callee_name: String = row.get(5)?;
+                    if receiver.is_some() {
+                        receiver_callees.insert(callee_name.clone());
+                    }
+                    candidates.push((
+                        key_val,
+                        UnresolvedSiteRow {
+                            source_file: row.get(1)?,
+                            source_symbol: row.get(2)?,
+                            receiver,
+                            classification: row.get(4)?,
+                            callee_name,
+                        },
+                    ));
+                }
             }
-            values.push(rusqlite::types::Value::Integer(cap));
-            let mut rows = stmt.query(rusqlite::params_from_iter(values.iter()))?;
-            while let Some(row) = rows.next()? {
-                let name: String = row.get(0)?;
-                let rank: i64 = row.get(5)?;
+            let callee_refs: Vec<&str> = receiver_callees.iter().map(|s| s.as_str()).collect();
+            let existing = Self::existing_node_names_at_generation(
+                &snapshot,
+                generation,
+                is_latest,
+                &callee_refs,
+            )?;
+            for (name, site) in candidates {
+                if site.receiver.is_some() && !existing.contains(&site.callee_name) {
+                    continue;
+                }
                 let Some((sites, truncated)) = found.get_mut(&name) else {
                     continue;
                 };
-                if usize::try_from(rank).unwrap_or(usize::MAX) > limit_per_key {
+                if sites.len() >= limit_per_key {
                     *truncated = true;
                     continue;
                 }
-                sites.push(UnresolvedSiteRow {
-                    source_file: row.get(1)?,
-                    source_symbol: row.get(2)?,
-                    receiver: row.get(3)?,
-                    classification: row.get(4)?,
-                    callee_name: row.get(6)?,
-                });
+                sites.push(site);
             }
         }
         Ok(Some(found))
@@ -704,7 +1054,7 @@ impl Store {
         };
         let hashes = self.latest_file_hashes()?;
         let stored = self.latest_discovery_inventory()?;
-        let scanned = match devmap_extract::scan_tree(Path::new(&root)) {
+        let scanned = match devmap_extract::scan_tree_hashes(Path::new(&root)) {
             Ok(scanned) => scanned,
             Err(error) => {
                 return Err(refusal(format!(
@@ -1005,6 +1355,89 @@ impl Store {
         }))
     }
 
+    /// Symbols declared across a batch of `paths` in the latest generation.
+    ///
+    /// `None` when the store holds no generation. An empty `rows_by_path` with
+    /// `Some` means the generation exists and none of the requested paths have
+    /// indexed symbols (or the input slice was empty) — a completed read, not a
+    /// missing map.
+    ///
+    /// Acquires the connection lock once, opens one `DEFERRED` snapshot, reads
+    /// `head_sha` once, deduplicates input paths, and queries chunks of up to
+    /// [`Self::MAX_CALLER_BATCH`] (512) paths so large dirty-file sets stay
+    /// well below `SQLITE_MAX_VARIABLE_NUMBER` while reducing SQLite query
+    /// count from `3 * D` to `2 + ceil(D / 512)`.
+    pub fn latest_symbols_for_files<S: AsRef<str>>(
+        &self,
+        paths: &[S],
+    ) -> Result<Option<MultiFileSymbolsPage>> {
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
+            return Ok(None);
+        };
+        let head_sha: String = snapshot.query_row(
+            "SELECT head_sha FROM generations WHERE id = ?1",
+            params![generation],
+            |row| row.get(0),
+        )?;
+        let unique: Vec<&str> = {
+            let mut seen = BTreeSet::new();
+            paths
+                .iter()
+                .map(AsRef::as_ref)
+                .filter(|path| seen.insert(*path))
+                .collect()
+        };
+        let mut rows_by_path: BTreeMap<String, Vec<StoredSymbol>> = BTreeMap::new();
+        for chunk in unique.chunks(Self::MAX_CALLER_BATCH) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT n.name, n.qualified_name, n.kind, p.path,
+                        n.span_start, n.span_end, n.is_exported, f.content_hash
+                 FROM generations g
+                 JOIN file_rows r
+                   ON g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
+                 JOIN payload_nodes n ON n.payload_id = r.payload_id
+                 JOIN file_payloads f ON f.payload_id = r.payload_id
+                 JOIN paths p ON p.id = r.file_id
+                 WHERE g.id = ?1 AND p.path IN ({placeholders})
+                 ORDER BY p.path, n.span_start, n.ord_in_file"
+            );
+            let mut stmt = snapshot.prepare(&sql)?;
+            let mut bound: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() + 1);
+            bound.push(&generation);
+            for path in chunk {
+                bound.push(path);
+            }
+            let rows = stmt.query_map(bound.as_slice(), |row| {
+                let name: String = row.get(0)?;
+                let path: String = row.get(3)?;
+                let (span_start, span_end) = checked_span(&path, &name, row.get(4)?, row.get(5)?)?;
+                Ok(StoredSymbol {
+                    name,
+                    qualified_name: row.get(1)?,
+                    kind: row.get(2)?,
+                    path,
+                    span_start,
+                    span_end,
+                    is_exported: row.get::<_, i64>(6)? != 0,
+                    content_hash: row.get::<_, i64>(7)? as u64,
+                })
+            })?;
+            for row in rows {
+                let sym = row?;
+                rows_by_path.entry(sym.path.clone()).or_default().push(sym);
+            }
+        }
+        Ok(Some(MultiFileSymbolsPage {
+            generation,
+            head_sha,
+            rows_by_path,
+        }))
+    }
+
     /// Every edge of the latest generation, rendered for comparison.
     /// Test-facing: proving incremental output equals cold output needs the
     /// whole edge set, not a count.
@@ -1096,16 +1529,36 @@ impl Store {
                 }
             }
         }
-        let nodes: usize = snapshot.query_row(
-            "SELECT COUNT(*) FROM generation_nodes WHERE generation_id = ?1",
-            params![generation],
-            |row| row.get::<_, i64>(0).map(|n| n as usize),
-        )?;
-        let edges: usize = snapshot.query_row(
-            "SELECT COUNT(*) FROM generation_edges WHERE generation_id = ?1",
-            params![generation],
-            |row| row.get::<_, i64>(0).map(|n| n as usize),
-        )?;
+        let persisted: Option<(i64, i64)> =
+            if Self::relation_is_table(snapshot, "generation_status_summary")? {
+                snapshot
+                    .query_row(
+                        "SELECT node_count, edge_count
+                           FROM generation_status_summary
+                          WHERE generation_id = ?1",
+                        params![generation],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?
+            } else {
+                None
+            };
+        let (nodes, edges) = match persisted {
+            Some((n, e)) if n >= 0 && e >= 0 => (n as usize, e as usize),
+            _ => {
+                let nodes: usize = snapshot.query_row(
+                    "SELECT COUNT(*) FROM generation_nodes WHERE generation_id = ?1",
+                    params![generation],
+                    |row| row.get::<_, i64>(0).map(|n| n as usize),
+                )?;
+                let edges: usize = snapshot.query_row(
+                    "SELECT COUNT(*) FROM generation_edges WHERE generation_id = ?1",
+                    params![generation],
+                    |row| row.get::<_, i64>(0).map(|n| n as usize),
+                )?;
+                (nodes, edges)
+            }
+        };
         if let Ok(mut cache) = self.generation_counts.lock() {
             *cache = Some((generation, nodes, edges));
         }
@@ -1190,20 +1643,16 @@ impl Store {
         // index, which on a large store is the bulk of a no-change build's work,
         // so a caller on a hot path (`build`) opts out of it and leaves the
         // partial-loss count to `status`.
-        // The MATCH above reads the term index and the postings, and nothing
-        // else. The rest of the index is its content and docsize tables, which
-        // a damaged page can break without the probe's one symbol ever touching
-        // them; a page-by-page scan of each is a fraction of the whole check's
-        // per-symbol lookups. Both depths run it, so `status` and `build` can
-        // never disagree about a page one of them can read.
-        for shadow in ["nodes_fts_content", "nodes_fts_docsize"] {
-            if let Err(error) =
-                snapshot.query_row(&format!("SELECT COUNT(*) FROM {shadow}"), [], |row| {
-                    row.get::<_, i64>(0)
-                })
-            {
-                return unreadable(error);
-            }
+        // The MATCH above reads only one symbol's postings. Run the deeper
+        // targeted FTS5 integrity check across all five shadow tables (B-tree,
+        // cell payloads, overflow pages) and every `nodes_fts_data` segment
+        // block, and the same over `ask_fts` when the schema has it, so
+        // `status`, `build`, and `fts_verdict` never disagree about shadow page
+        // or non-structure block damage.
+        if let Some(detail) = Self::check_full_text_index_integrity(snapshot)? {
+            return Ok(Some(fts_damage_reason(&format!(
+                "the full-text index (`nodes_fts`) failed integrity verification: {detail}"
+            ))));
         }
         if !whole {
             return match (&probe, probe_hits) {
@@ -1936,6 +2385,19 @@ generation {latest}; run `devmap status` to re-verify",
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// Share the in-memory source-freshness verdict cache and live-watcher flag
+    /// with `other`.
+    ///
+    /// Used by pooled read-only `Store` handles in the daemon so `WatcherLive`,
+    /// post-drain freshness walks, and watcher-driven cache clears on the
+    /// daemon's primary writer handle are observed consistently by every pooled
+    /// reader handle without diverging.
+    pub fn share_freshness_state_from(&mut self, other: &Store) {
+        self.source_freshness_cache = std::sync::Arc::clone(&other.source_freshness_cache);
+        self.source_freshness_watcher_live =
+            std::sync::Arc::clone(&other.source_freshness_watcher_live);
+    }
+
     /// Why the latest generation's stored edges are not the ones this binary
     /// would write, or `None` when they are. The cached
     /// [`Self::latest_generation_payload_is_current`] answers whether; the reason
@@ -2010,10 +2472,12 @@ generation {latest}; run `devmap status` to re-verify",
         }
         let scan = match (cancel, max_source_bytes) {
             (Some(flag), Some(limit)) => {
-                devmap_extract::scan_tree_bounded(Path::new(&root), flag, limit)
+                devmap_extract::scan_tree_hashes_bounded(Path::new(&root), flag, limit)
             }
-            (Some(flag), None) => devmap_extract::scan_tree_cancellable(Path::new(&root), flag),
-            (None, _) => devmap_extract::scan_tree(Path::new(&root)),
+            (Some(flag), None) => {
+                devmap_extract::scan_tree_hashes_cancellable(Path::new(&root), flag)
+            }
+            (None, _) => devmap_extract::scan_tree_hashes(Path::new(&root)),
         };
         let scanned = match scan {
             Ok(scanned) => scanned,
@@ -2179,6 +2643,30 @@ generation {latest}; run `devmap status` to re-verify",
         Ok((latest, pending))
     }
 
+    /// Lightweight `(node_count, edge_count)` for `generation` without walking
+    /// the working tree or running a full [`Self::status`] snapshot.
+    ///
+    /// Reads the O(1) `build_history` row for `generation` when present and
+    /// falls back to counting `generation_nodes` and `generation_edges` inside
+    /// a single read snapshot if the history row is absent.
+    pub fn latest_generation_counts(&self, generation: u32) -> Result<(usize, usize)> {
+        let conn = lock_conn(&self.conn)?;
+        let snapshot = conn.unchecked_transaction()?;
+        let from_history: Option<(i64, i64)> = snapshot
+            .query_row(
+                "SELECT symbols, edges FROM build_history WHERE generation_id = ?1",
+                params![generation],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((symbols, edges)) = from_history {
+            if symbols >= 0 && edges >= 0 {
+                return Ok((symbols as usize, edges as usize));
+            }
+        }
+        self.generation_counts_locked(&snapshot, generation)
+    }
+
     fn status_snapshot(&self, db_path: &str) -> Result<StoreStatus> {
         #[cfg(test)]
         STATUS_SNAPSHOTS.with(|taken| taken.set(taken.get() + 1));
@@ -2316,7 +2804,12 @@ generation {latest}; run `devmap status` to re-verify",
                 "generation provenance is unreadable ({error}); run `devmap build` to rewrite it"
             )
         });
-        let resolver_stamp = Self::resolver_stamp_on(&snapshot).map_err(|error| error.to_string());
+        let resolver_stamp = match latest {
+            Some(gen_id) => self
+                .read_status_analysis_meta_once(&snapshot, gen_id, stamp)
+                .map_err(|error| error.to_string()),
+            None => Ok(ResolverStamp::Current),
+        };
         let policy_rule_set: Option<String> = match latest {
             Some(gen_id) => snapshot
                 .query_row(
@@ -2379,6 +2872,35 @@ generation {latest}; run `devmap status` to re-verify",
                 return Ok(None);
             }
         }
+        if let Some(generation) = generation {
+            if Self::relation_is_table(snapshot, "generation_status_summary")? {
+                let persisted_clean: Option<i64> = snapshot
+                    .query_row(
+                        "SELECT payload_encoding_clean
+                           FROM generation_status_summary
+                          WHERE generation_id = ?1",
+                        params![generation],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if persisted_clean == Some(1) {
+                    let has_unconverted: bool = snapshot.query_row(
+                        &format!(
+                            "SELECT EXISTS(SELECT 1 FROM file_payloads WHERE {})",
+                            crate::schema::UNCONVERTED_PAYLOAD_PREDICATE_SQL
+                        ),
+                        [],
+                        |row| row.get::<_, i64>(0).map(|v| v != 0),
+                    )?;
+                    if !has_unconverted {
+                        if let Ok(mut checks) = self.generation_checks.lock() {
+                            checks.payload_encoding_clean = Some(Keyed::new(generation, stamp, ()));
+                        }
+                        return Ok(None);
+                    }
+                }
+            }
+        }
         let reason = Self::payload_encoding_reason_locked(snapshot)?;
         if let (None, Some(generation), Ok(mut checks)) =
             (&reason, generation, self.generation_checks.lock())
@@ -2386,6 +2908,41 @@ generation {latest}; run `devmap status` to re-verify",
             checks.payload_encoding_clean = Some(Keyed::new(generation, stamp, ()));
         }
         Ok(reason)
+    }
+
+    /// Parse `generations.analysis_json` once during `status_snapshot` to
+    /// extract `resolver_epoch`, `status`, and `resolution_rate` in a single
+    /// streaming pass (skipping `dead_symbols` and `communities` via
+    /// `IgnoredAny`), and populate the per-generation caches for
+    /// [`Self::latest_analysis_status`] and [`Self::latest_resolution_rate`].
+    fn read_status_analysis_meta_once(
+        &self,
+        snapshot: &rusqlite::Transaction<'_>,
+        generation: u32,
+        stamp: ConnectionStamp,
+    ) -> Result<ResolverStamp> {
+        let raw: Option<String> = snapshot
+            .query_row(
+                "SELECT analysis_json FROM generations WHERE id = ?1",
+                params![generation],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(raw) = raw else {
+            return Ok(ResolverStamp::Current);
+        };
+        let parsed = parse_analysis_status_fields(&raw);
+        if let Some(status) = parsed.analysis_status {
+            if let Ok(mut cache) = self.generation_analysis_status.lock() {
+                *cache = Some((generation, status));
+            }
+        }
+        if let Some(rate) = parsed.resolution_rate {
+            if let Ok(mut checks) = self.generation_checks.lock() {
+                checks.resolution_rate = Some(Keyed::new(generation, stamp, rate));
+            }
+        }
+        Ok(parsed.resolver_stamp)
     }
 
     /// This connection's [`ConnectionStamp`] now.
@@ -2787,9 +3344,15 @@ generation {latest}; run `devmap status` to re-verify",
     /// already enforce. A malformed blob is an error, not an invented default.
     pub fn latest_resolution_rate(&self) -> Result<Option<devmap_analyze::ResolutionRate>> {
         let conn = lock_conn(&self.conn)?;
+        let stamp = Self::connection_stamp(&conn)?;
         let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
             return Ok(None);
         };
+        if let Ok(checks) = self.generation_checks.lock() {
+            if let Some(rate) = Keyed::holds(&checks.resolution_rate, generation, stamp) {
+                return Ok(rate.clone());
+            }
+        }
         let raw: Option<String> = snapshot
             .query_row(
                 "SELECT json_extract(analysis_json, '$.resolution_rate')
@@ -2799,16 +3362,20 @@ generation {latest}; run `devmap status` to re-verify",
             )
             .optional()?
             .flatten();
-        let Some(raw) = raw else {
-            return Ok(None);
+        let rate = match raw {
+            None => None,
+            Some(raw) => serde_json::from_str::<devmap_analyze::ResolutionRate>(&raw)
+                .map(Some)
+                .map_err(|error| {
+                    refusal(format!(
+                        "stored generation resolution_rate is invalid: {error}"
+                    ))
+                })?,
         };
-        serde_json::from_str::<devmap_analyze::ResolutionRate>(&raw)
-            .map(Some)
-            .map_err(|error| {
-                refusal(format!(
-                    "stored generation resolution_rate is invalid: {error}"
-                ))
-            })
+        if let Ok(mut checks) = self.generation_checks.lock() {
+            checks.resolution_rate = Some(Keyed::new(generation, stamp, rate.clone()));
+        }
+        Ok(rate)
     }
 
     /// Files of the latest generation that were refused for the wall-clock
@@ -3086,6 +3653,33 @@ generation {latest}; run `devmap status` to re-verify",
             if let Some(count) = Keyed::holds(&checks.edge_confidence_mismatches, generation, stamp)
             {
                 return Ok(Some(*count));
+            }
+        }
+        if Self::relation_is_table(&snapshot, "generation_status_summary")? {
+            let persisted: Option<i64> = snapshot
+                .query_row(
+                    "SELECT edge_confidence_mismatches
+                       FROM generation_status_summary
+                      WHERE generation_id = ?1",
+                    params![generation],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if persisted == Some(0) {
+                let has_mismatch: bool = snapshot.query_row(
+                    &format!(
+                        "SELECT EXISTS(SELECT 1 FROM edge_rows WHERE {})",
+                        crate::schema::EDGE_CONFIDENCE_MISMATCH_PREDICATE_SQL
+                    ),
+                    [],
+                    |row| row.get::<_, i64>(0).map(|v| v != 0),
+                )?;
+                if !has_mismatch {
+                    if let Ok(mut checks) = self.generation_checks.lock() {
+                        checks.edge_confidence_mismatches = Some(Keyed::new(generation, stamp, 0));
+                    }
+                    return Ok(Some(0));
+                }
             }
         }
         let ladder: String = ResolutionKind::ALL

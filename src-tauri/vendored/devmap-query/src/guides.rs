@@ -593,7 +593,8 @@ attributes — have no inbound edges to walk, so the impact is a lower bound. \
 On an `impact` answer read `unresolved_namesakes` before trusting the caller list: \
 call sites that name the target but were never bound to it — an untyped receiver, a \
 module loaded by file path — are listed there as candidates to verify, and pass \
-`layers: true` to separate the direct callers (band 1) from the rest of the walk. \
+`layers: true` (standalone `devmap mcp` or `devmap impact --layers` CLI only) to separate the direct callers (band 1) from the rest of the walk. \
+`devmap_blast`, `devmap_suspects`, and `layers: true` require standalone `devmap mcp` or the `devmap` CLI — `waylode-mcp` serves a 12-tool `devmap_*` subset without them (use `waylode_codeintel_blast`, `waylode_codeintel_suspects`, or the `devmap` CLI on `waylode-mcp`). \
 The Dev Map plugin serves only `devmap_explore`, `devmap_search`, `devmap_ask_evidence`, \
 `devmap_impact`, `devmap_trace`, `devmap_affected_tests` and `devmap_status` \
 (`DEVMAP_MCP_TOOLS=core`); the CLI answers the rest. \
@@ -658,7 +659,7 @@ alwaysApply: true\n\
 \n\
 Use `{map_rel}` as the primary file index for this workspace. Run `devmap paths --json` and `devmap status --json` before relying on graph answers. Generated state is per-worktree and is not copied by Git; if the store or map is missing, run `devmap build --manifest` from this worktree's root.\n\
 \n\
-Prefer DevMap MCP tools (`devmap_explore`, `devmap_search`, `devmap_ask_evidence`, `devmap_impact`, `devmap_trace`, `devmap_neighbors`, `devmap_dead_symbols`, `devmap_affected_tests`, `devmap_blast`, `devmap_suspects`) or the matching `devmap` CLI commands. For a behaviour whose name you do not know, start with `devmap_ask_evidence`: ranked files, their source and the tests that reach them in one answer. `devmap_blast` answers what a change affects and `devmap_suspects` what could have caused a symptom; they walk opposite directions and a `blast` report's `unattributed` list must be read before its `impacted` one, because changed lines inside no symbol make the impact a lower bound. An `impact` answer's `unresolved_namesakes` lists call sites that name the target but were never bound to it — candidates to verify before trusting the caller list — and `layers: true` separates the direct callers (band 1) from the rest of the walk. Always pass `repo_path` (the absolute repository path) on every `devmap_*` call, and check `repository.root` in the envelope before trusting the answer — Cursor shares one MCP process across workspace tabs. Read `truncated` and `total` on every envelope before treating a list as complete. {gap_record}\n\
+Prefer DevMap MCP tools (`devmap_explore`, `devmap_search`, `devmap_ask_evidence`, `devmap_impact`, `devmap_trace`, `devmap_neighbors`, `devmap_dead_symbols`, `devmap_affected_tests`, `devmap_blast`, `devmap_suspects`) or the matching `devmap` CLI commands. For a behaviour whose name you do not know, start with `devmap_ask_evidence`: ranked files, their source and the tests that reach them in one answer. `devmap_blast` answers what a change affects and `devmap_suspects` what could have caused a symptom; they walk opposite directions and a `blast` report's `unattributed` list must be read before its `impacted` one, because changed lines inside no symbol make the impact a lower bound. An `impact` answer's `unresolved_namesakes` lists call sites that name the target but were never bound to it — candidates to verify before trusting the caller list — and `layers: true` (standalone `devmap mcp` or `devmap impact --layers` CLI only) separates the direct callers (band 1) from the rest of the walk. `devmap_blast`, `devmap_suspects`, and `layers: true` require standalone `devmap mcp` or the `devmap` CLI — `waylode-mcp` serves a 12-tool `devmap_*` subset without them (use `waylode_codeintel_blast`, `waylode_codeintel_suspects`, or the `devmap` CLI on `waylode-mcp`). The Dev Map plugin serves only `devmap_explore`, `devmap_search`, `devmap_ask_evidence`, `devmap_impact`, `devmap_trace`, `devmap_affected_tests` and `devmap_status` (`DEVMAP_MCP_TOOLS=core`); the `devmap` CLI answers the rest. Always pass `repo_path` (the absolute repository path) on every `devmap_*` call, and check `repository.root` in the envelope before trusting the answer — Cursor shares one MCP process across workspace tabs. Read `truncated` and `total` on every envelope before treating a list as complete. {gap_record}\n\
 \n\
 Before editing a symbol, run impact analysis. Before committing, review the diff and query affected tests. Neither the index nor a skill replaces source review and the repository's required verification commands.\n\
 \n\
@@ -1708,6 +1709,33 @@ mod tests {
             rule.contains("repo_path") && rule.contains("repository.root"),
             "{rule}"
         );
+    }
+
+    #[test]
+    fn both_guides_carry_core_waylode_and_standalone_mcp_caveats() {
+        let reference = agent_reference_text(&computed_map(), "m.json", "g.json", "s.sqlite");
+        let rule = cursor_rule_text("m.json");
+        for text in [&reference, &rule] {
+            assert!(
+                text.contains("DEVMAP_MCP_TOOLS=core"),
+                "must carry 7-tool core caveat: {text}"
+            );
+            assert!(
+                text.contains("standalone `devmap mcp` or the `devmap` CLI"),
+                "must note standalone devmap mcp / CLI requirement for layers/blast/suspects: {text}"
+            );
+            assert!(
+                text.contains("waylode_codeintel_blast")
+                    && text.contains("waylode_codeintel_suspects"),
+                "must name waylode_codeintel_* fallbacks for waylode-mcp: {text}"
+            );
+            assert!(
+                text.contains(
+                    "`layers: true` (standalone `devmap mcp` or `devmap impact --layers` CLI only)"
+                ),
+                "must qualify layers: true as standalone/CLI only: {text}"
+            );
+        }
     }
 
     fn guide_body() -> String {

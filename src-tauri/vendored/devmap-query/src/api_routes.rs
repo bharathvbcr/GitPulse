@@ -352,8 +352,17 @@ fn scan_sites(
     graph: &Value,
     budget: &ScanBudget,
 ) -> (Vec<Site>, ScanReport, BTreeMap<String, String>) {
-    let pat = patterns();
     let files = graph_files(graph);
+    scan_sites_for_files(root, &files, budget, None)
+}
+
+fn scan_sites_for_files(
+    root: &Path,
+    files: &[String],
+    budget: &ScanBudget,
+    retain_sources: Option<&BTreeSet<&str>>,
+) -> (Vec<Site>, ScanReport, BTreeMap<String, String>) {
+    let pat = patterns();
     let mut report = ScanReport {
         files_eligible: files.len(),
         ..Default::default()
@@ -400,6 +409,11 @@ fn scan_sites(
         let lines: Vec<&str> = text.lines().collect();
 
         for (index, line) in lines.iter().enumerate() {
+            // Every client call pattern (`fetch(`, `axios.get(`, `client.get(`)
+            // requires an opening parenthesis on the call line.
+            if !line.contains('(') {
+                continue;
+            }
             let mut found: Vec<(String, String)> = Vec::new();
             let mut unreadable = 0usize;
             for open in pat.fetch_open.find_iter(line) {
@@ -450,7 +464,9 @@ fn scan_sites(
                 sites.push(build_site(rel, index + 1, &url, &verb, &lines));
             }
         }
-        sources.insert(rel.clone(), text);
+        if retain_sources.is_none_or(|keep| keep.contains(rel.as_str())) {
+            sources.insert(rel.clone(), text);
+        }
     }
     (sites, report, sources)
 }
@@ -1151,6 +1167,19 @@ pub fn shape_check(
     budget: &ScanBudget,
     route_filter: Option<&str>,
 ) -> Value {
+    let (rows, _) = routes_from_graph(graph);
+    let has_match = match route_filter {
+        Some(filter) => rows.iter().any(|row| route_row_matches_filter(row, filter)),
+        None => !rows.is_empty(),
+    };
+    if !has_match {
+        return json!({
+            "checks": [],
+            "mismatch_count": 0,
+            "mismatches": [],
+            "scan": ScanReport::default().to_json(),
+        });
+    }
     let mapped = route_map(root, graph, budget);
     shape_check_over(&mapped, route_filter)
 }
@@ -1241,10 +1270,123 @@ pub fn shape_check_over(mapped: &Value, route_filter: Option<&str>) -> Value {
     })
 }
 
+fn strip_http_verb(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some((first, rest)) = trimmed.split_once(char::is_whitespace) {
+        if matches!(
+            first.to_ascii_uppercase().as_str(),
+            "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS" | "ANY"
+        ) {
+            return rest.trim();
+        }
+    }
+    trimmed
+}
+
+fn close_route_names(mapped: &Value, target: &str) -> Vec<String> {
+    let target_trimmed = target.trim();
+    if target_trimmed.is_empty() {
+        return Vec::new();
+    }
+    let target_norm = normalize_route_path(strip_http_verb(target_trimmed)).to_lowercase();
+    let target_segs: Vec<&str> = target_norm.split('/').filter(|s| !s.is_empty()).collect();
+    let target_last = target_segs.last().copied().unwrap_or("");
+    let target_lower = target_trimmed.to_lowercase();
+
+    let mut best: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
+    for route in mapped["routes"].as_array().into_iter().flatten() {
+        let label = route["id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or_else(|| route["path"].as_str().filter(|s| !s.is_empty()));
+        let Some(label) = label else {
+            continue;
+        };
+        let path_norm = route["normalized_path"]
+            .as_str()
+            .map(str::to_lowercase)
+            .unwrap_or_else(|| {
+                normalize_route_path(route["path"].as_str().unwrap_or("")).to_lowercase()
+            });
+        let label_lower = label.to_lowercase();
+        let cand_segs: Vec<&str> = path_norm.split('/').filter(|s| !s.is_empty()).collect();
+        let cand_last = cand_segs.last().copied().unwrap_or("");
+
+        let mut score = 0u32;
+        if !target_norm.is_empty() && path_norm == target_norm {
+            score = 1000;
+        } else if !target_norm.is_empty()
+            && (path_norm.starts_with(&target_norm)
+                || target_norm.starts_with(&path_norm)
+                || label_lower.contains(&target_lower))
+        {
+            score = 800;
+        } else if !target_norm.is_empty()
+            && (path_norm.contains(&target_norm) || target_norm.contains(&path_norm))
+        {
+            score = 650;
+        } else {
+            if !target_last.is_empty() && !cand_last.is_empty() {
+                if cand_last == target_last {
+                    score = score.max(600);
+                } else if cand_last.starts_with(target_last) || target_last.starts_with(cand_last) {
+                    score = score.max(500);
+                } else if let Some(d) = crate::engine::traversal::bounded_levenshtein(
+                    cand_last,
+                    target_last,
+                    (target_last.chars().count() / 3).clamp(1, 3),
+                ) {
+                    score = score.max(450u32.saturating_sub((d as u32) * 80));
+                }
+            }
+            if let Some(d) = crate::engine::traversal::bounded_levenshtein(
+                &path_norm,
+                &target_norm,
+                (target_norm.chars().count() / 3).clamp(1, 3),
+            ) {
+                score = score.max(550u32.saturating_sub((d as u32) * 80));
+            }
+            let shared = target_segs
+                .iter()
+                .filter(|seg| cand_segs.contains(seg))
+                .count();
+            if shared > 0 {
+                score = score.max(200 + (shared as u32).min(5) * 60);
+            }
+        }
+        if score > 0 {
+            let penalty =
+                u32::try_from(path_norm.len().abs_diff(target_norm.len()).min(40)).unwrap_or(40);
+            let final_score = score.saturating_sub(penalty);
+            best.entry(label.to_string())
+                .and_modify(|s| *s = (*s).max(final_score))
+                .or_insert(final_score);
+        }
+    }
+
+    let mut ranked: Vec<(u32, String)> = best.into_iter().map(|(k, v)| (v, k)).collect();
+    ranked.sort_by(|(sa, la), (sb, lb)| sb.cmp(sa).then_with(|| la.cmp(lb)));
+    ranked.into_iter().take(3).map(|(_, l)| l).collect()
+}
+
 /// What one route change reaches: its callers, its shape, and a risk band.
 pub fn api_impact(root: &Path, graph: &Value, budget: &ScanBudget, target: &str) -> Value {
+    let (rows, _) = routes_from_graph(graph);
+    if !rows.iter().any(|row| route_row_matches_filter(row, target)) {
+        // No route can match, so no client scan is needed; the miss still
+        // names the close routes (from every row) like a scanned miss does.
+        return api_impact_miss(
+            target,
+            &route_rows_for_hints(&rows),
+            ScanReport::default().to_json(),
+        );
+    }
     // One tree scan, not the Python's four.
     let mapped = route_map(root, graph, budget);
+    api_impact_over(&mapped, target)
+}
+
+fn api_impact_over(mapped: &Value, target: &str) -> Value {
     let matched: Vec<&Value> = mapped["routes"]
         .as_array()
         .into_iter()
@@ -1257,20 +1399,14 @@ pub fn api_impact(root: &Path, graph: &Value, budget: &ScanBudget, target: &str)
         .find(|r| r["path"].as_str() == Some(target) || r["id"].as_str() == Some(target))
         .or(matched.first())
     else {
-        return json!({
-            "route": target,
-            "found": false,
-            "consumers": [],
-            "shape_mismatches": [],
-            "risk": "unknown",
-            // Not "none": the kernel knows of no route by this name, which is a
-            // different fact from a route that nothing calls.
-            "risk_reason": "no route matched this name",
-            "scan": mapped["scan"],
-        });
+        let all_routes = mapped["routes"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        return api_impact_miss(target, all_routes, mapped["scan"].clone());
     };
 
-    let shape = shape_check_over(&mapped, route["path"].as_str().or(Some(target)));
+    let shape = shape_check_over(mapped, route["path"].as_str().or(Some(target)));
     let route_shape = shape["checks"]
         .as_array()
         .into_iter()
@@ -1309,6 +1445,471 @@ pub fn api_impact(root: &Path, graph: &Value, budget: &ScanBudget, target: &str)
         "risk_reason": reason,
         "scan": mapped["scan"],
     })
+}
+
+/// The `api_impact` answer for a target no route matches, with the close
+/// routes and the recovery hint drawn from `all_routes` (every indexed route,
+/// not only the filtered ones, or there is nothing to suggest).
+fn api_impact_miss(target: &str, all_routes: &[Value], scan: Value) -> Value {
+    let close = close_route_names(&json!({ "routes": all_routes }), target);
+    let risk_reason = if close.is_empty() {
+        format!("no route matched {target:?}. Run devmap_routes to list indexed routes.")
+    } else {
+        format!(
+            "no route matched {target:?}. Close routes: {}. Run devmap_routes to list indexed routes.",
+            close.join(", ")
+        )
+    };
+    let suggestions = crate::recovery::suggest_routes(all_routes, target);
+    let recovery = crate::recovery::route_not_found_hint(target, suggestions);
+    json!({
+        "route": target,
+        "found": false,
+        "consumers": [],
+        "shape_mismatches": [],
+        "risk": "unknown",
+        // Not "none": the kernel knows of no route by this name, which is a
+        // different fact from a route that nothing calls.
+        "risk_reason": risk_reason,
+        "scan": scan,
+        "recovery": recovery,
+    })
+}
+
+/// The fields of each route row the miss hints read, without a client scan.
+fn route_rows_for_hints(rows: &[RouteRow]) -> Vec<Value> {
+    rows.iter()
+        .map(|row| {
+            json!({
+                "id": route_row_id(row),
+                "path": row.path,
+                "normalized_path": normalize_route_path(&row.path),
+            })
+        })
+        .collect()
+}
+
+fn route_row_id(row: &RouteRow) -> String {
+    match &row.node_id {
+        Some(id) => id.clone(),
+        None => format!("{} {}", row.verb, row.path).trim().to_string(),
+    }
+}
+
+fn route_row_matches_filter(row: &RouteRow, filter: &str) -> bool {
+    let query = filter.trim();
+    if query.is_empty() {
+        return true;
+    }
+    let id = route_row_id(row);
+    if row.path.contains(query) || id.contains(query) {
+        return true;
+    }
+    if normalize_route_path(&row.path) == normalize_route_path(query) {
+        return true;
+    }
+    paths_match(&row.path, query)
+}
+
+type LineIndexCache = BTreeMap<String, Option<devmap_extract::model::LineIndex>>;
+type ResolvedSymbolMaps = (BTreeMap<String, Value>, BTreeMap<String, Vec<Value>>);
+
+fn cached_line_index<'a>(
+    root: &Path,
+    rel: &str,
+    content_hash: u64,
+    cache: &'a mut LineIndexCache,
+) -> Option<&'a devmap_extract::model::LineIndex> {
+    if !cache.contains_key(rel) {
+        let index = devmap_extract::safe_fs::read_repo_source(
+            Some(root),
+            rel,
+            devmap_extract::MAX_SOURCE_BYTES,
+        )
+        .ok()
+        .filter(|text| devmap_extract::source_identity(text) == content_hash)
+        .map(|text| devmap_extract::model::LineIndex::new(&text));
+        cache.insert(rel.to_string(), index);
+    }
+    cache.get(rel).and_then(Option::as_ref)
+}
+
+fn routes_from_store(
+    root: &Path,
+    store: &devmap_store::Store,
+    cancel: &Cancel,
+) -> anyhow::Result<(Vec<RouteRow>, RouteProvenance, LineIndexCache)> {
+    #[derive(Default)]
+    struct Accum {
+        handlers: BTreeSet<String>,
+        file: Option<String>,
+        line: Option<u64>,
+        framework: Option<String>,
+        middleware: Option<Vec<Value>>,
+        registered: BTreeSet<String>,
+    }
+    type Key = (String, String, Option<String>);
+    let mut by_route: BTreeMap<Key, Accum> = BTreeMap::new();
+    let mut provenance = RouteProvenance::default();
+    let mut keyed_by_node: BTreeMap<String, Key> = BTreeMap::new();
+    let mut line_cache: BTreeMap<String, Option<devmap_extract::model::LineIndex>> =
+        BTreeMap::new();
+
+    let raw_routes = store
+        .latest_routes_until(&mut || cancel.check().is_err())?
+        .ok_or_else(|| anyhow::Error::new(crate::cancel::QueryCancelled))?;
+    let mut seen_node_ids: BTreeSet<String> = BTreeSet::new();
+
+    for (idx, route) in raw_routes.into_iter().enumerate() {
+        cancel.check_every(idx + 1)?;
+        if !seen_node_ids.insert(route.node_id.clone()) {
+            // Same method and path declared twice in one file: first wins,
+            // matching `code_graph.rs`.
+            continue;
+        }
+        provenance.route_nodes += 1;
+        let (id_verb, id_path) = split_route_source(&route.node_id);
+        let path = if !route.path_pattern.is_empty() {
+            route.path_pattern
+        } else {
+            id_path
+        };
+        let verb = if !route.http_method.is_empty() {
+            route.http_method.to_ascii_uppercase()
+        } else {
+            id_verb
+        };
+        let span = devmap_extract::model::Span {
+            start_byte: route.span_start,
+            end_byte: route.span_end,
+        };
+        let line = cached_line_index(root, &route.path, route.content_hash, &mut line_cache)
+            .map(|lines| crate::engine::byte_span_to_line_range_in(lines, &span).0 as u64)
+            .unwrap_or(0);
+        let middleware = route
+            .middleware_json
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Vec<Value>>(raw).ok());
+        let key: Key = (path, verb, Some(route.node_id.clone()));
+        let entry = by_route.entry(key.clone()).or_default();
+        entry.file = Some(route.path);
+        entry.line = Some(line);
+        entry.framework = (!route.framework.is_empty()).then_some(route.framework);
+        if middleware.is_some() {
+            provenance.routes_with_middleware_producer += 1;
+        }
+        entry.middleware = middleware;
+        keyed_by_node.insert(route.node_id, key);
+    }
+
+    let route_edges = store
+        .latest_edges_by_kinds_until(
+            &[
+                devmap_extract::model::EdgeKind::HandlesRoute,
+                devmap_extract::model::EdgeKind::Registers,
+            ],
+            &mut || cancel.check().is_err(),
+        )?
+        .ok_or_else(|| anyhow::Error::new(crate::cancel::QueryCancelled))?;
+    for (idx, (source, target, kind)) in route_edges.into_iter().enumerate() {
+        cancel.check_every(idx + 1)?;
+        match kind {
+            devmap_extract::model::EdgeKind::HandlesRoute => {
+                let key = match keyed_by_node.get(&source) {
+                    Some(key) => key.clone(),
+                    None => {
+                        let (verb, path) = split_route_source(&source);
+                        let key: Key = (path, verb, None);
+                        if !by_route.contains_key(&key) {
+                            provenance.routes_without_a_node += 1;
+                        }
+                        key
+                    }
+                };
+                by_route.entry(key).or_default().handlers.insert(target);
+            }
+            devmap_extract::model::EdgeKind::Registers => {
+                if let Some(key) = keyed_by_node.get(&source) {
+                    if let Some(entry) = by_route.get_mut(key) {
+                        entry.registered.insert(target);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let rows = by_route
+        .into_iter()
+        .map(|((path, verb, node_id), accum)| RouteRow {
+            verb,
+            path,
+            handlers: accum.handlers.into_iter().collect(),
+            node_id,
+            file: accum.file,
+            line: accum.line,
+            framework: accum.framework,
+            middleware: accum.middleware,
+            registered: accum.registered.into_iter().collect(),
+        })
+        .collect();
+    Ok((rows, provenance, line_cache))
+}
+
+fn resolve_store_symbols(
+    root: &Path,
+    store: &devmap_store::Store,
+    rows: &[&RouteRow],
+    line_cache: &mut LineIndexCache,
+    cancel: &Cancel,
+) -> anyhow::Result<ResolvedSymbolMaps> {
+    let mut ids: BTreeSet<String> = BTreeSet::new();
+    let mut names: BTreeSet<String> = BTreeSet::new();
+    for row in rows {
+        for h in &row.handlers {
+            ids.insert(h.clone());
+            names.insert(h.clone());
+        }
+        for reg in &row.registered {
+            ids.insert(reg.clone());
+        }
+    }
+    let matched = store
+        .latest_symbols_by_ids_or_names_until(&ids, &names, &mut || cancel.check().is_err())?
+        .ok_or_else(|| anyhow::Error::new(crate::cancel::QueryCancelled))?;
+
+    let mut by_id: BTreeMap<String, Value> = BTreeMap::new();
+    let mut by_name: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    for (idx, sym) in matched.into_iter().enumerate() {
+        cancel.check_every(idx + 1)?;
+        if by_id.contains_key(&sym.id) {
+            // Duplicate symbol id: first wins, matching `code_graph.rs`.
+            continue;
+        }
+        let kind_label = crate::code_graph::node_kind_label_from_str(&sym.kind);
+        let (line, end_line) = if kind_label == "file" {
+            (0u64, 0u64)
+        } else {
+            let span = devmap_extract::model::Span {
+                start_byte: sym.span_start,
+                end_byte: sym.span_end,
+            };
+            cached_line_index(root, &sym.path, sym.content_hash, line_cache)
+                .map(|lines| {
+                    let (s, e) = crate::engine::byte_span_to_line_range_in(lines, &span);
+                    (s as u64, e as u64)
+                })
+                .unwrap_or((0, 0))
+        };
+        let val = json!({
+            "id": sym.id,
+            "name": sym.name,
+            "path": sym.path,
+            "line": line,
+            "end_line": end_line,
+            "kind": kind_label,
+        });
+        if names.contains(&sym.name) {
+            by_name.entry(sym.name).or_default().push(val.clone());
+        }
+        by_id.insert(sym.id, val);
+    }
+    Ok((by_id, by_name))
+}
+
+/// Routes, their handlers, and the clients that call them — read directly from
+/// indexed SQLite tables (`payload_routes`, `payload_nodes`, `file_rows`) and
+/// `Store::generation_edges` without decoding `file_payloads` or building a
+/// `serde_json::Value` graph DOM.
+///
+/// Applies `filter` before running `scan_sites`, skipping client scanning
+/// completely when the filtered route list is empty.
+pub fn route_map_from_store(
+    root: &Path,
+    store: &devmap_store::Store,
+    budget: &ScanBudget,
+    filter: Option<&str>,
+) -> anyhow::Result<Value> {
+    budget.cancel.check()?;
+    store
+        .latest_generation_id()?
+        .ok_or_else(|| anyhow::anyhow!("no committed generation: run `devmap build` first"))?;
+
+    let (all_rows, provenance, mut line_cache) = routes_from_store(root, store, &budget.cancel)?;
+    let total_count = all_rows.len();
+
+    let kept_rows: Vec<&RouteRow> = match filter {
+        Some(f) => all_rows
+            .iter()
+            .filter(|row| route_row_matches_filter(row, f))
+            .collect(),
+        None => all_rows.iter().collect(),
+    };
+
+    let capabilities = json!({
+        "framework_available": provenance.route_nodes > 0,
+        "route_nodes": provenance.route_nodes,
+        "routes_without_a_route_node": provenance.routes_without_a_node,
+        "middleware_available": provenance.routes_with_middleware_producer > 0,
+        "routes_with_middleware": provenance.routes_with_middleware_producer,
+        "routes_without_middleware_producer": total_count
+            - provenance.routes_with_middleware_producer,
+        "reason": "framework is read from the route node the graph carries; a route \
+    recovered from a routes_to edge with no such node has none, and every store carries \
+    those until its next build. middleware is read from the route node too, and only Express \
+    and Go routers have a producer: a Flask, FastAPI, Django or Axum route reports null \
+    middleware, which means not examined, never none. A named entry binds through a \
+    `registers` edge; `symbol.resolution` says when it did not",
+    });
+
+    if kept_rows.is_empty() {
+        let mut out = json!({
+            "routes": [],
+            "count": total_count,
+            "scan": ScanReport::default().to_json(),
+            "capabilities": capabilities,
+        });
+        if filter.is_some() {
+            out["shown"] = json!(0);
+        }
+        return Ok(out);
+    }
+
+    let (by_id, by_name) =
+        resolve_store_symbols(root, store, &kept_rows, &mut line_cache, &budget.cancel)?;
+
+    // Resolve handlers first so we know the exact set of handler file paths
+    // whose source text `scan_sites_for_files` should retain for shape checks.
+    let resolved_per_row: Vec<Vec<Value>> = kept_rows
+        .iter()
+        .map(|row| {
+            row.handlers
+                .iter()
+                .map(|h| resolve_handler(h, &by_id, &by_name))
+                .collect()
+        })
+        .collect();
+    let handler_paths: BTreeSet<&str> = resolved_per_row
+        .iter()
+        .flatten()
+        .filter_map(|h| h["path"].as_str())
+        .filter(|p| !p.is_empty())
+        .collect();
+
+    let indexed_files = store.latest_indexed_file_paths()?;
+    let (sites, mut report, sources) =
+        scan_sites_for_files(root, &indexed_files, budget, Some(&handler_paths));
+
+    let mut handler_bytes_remaining = HANDLER_BYTES_LIMIT;
+    let mut handler_cache = BTreeMap::new();
+    let mut routes = Vec::with_capacity(kept_rows.len());
+
+    for (row, handlers) in kept_rows.iter().zip(resolved_per_row) {
+        let mut handler_keys: BTreeSet<String> = BTreeSet::new();
+        let mut handler_keys_available = !handlers.is_empty();
+        for handler in &handlers {
+            let path = handler["path"].as_str().unwrap_or("");
+            let key = (path, handler["line"].as_u64(), handler["end_line"].as_u64());
+            let keys = handler_cache
+                .entry((key.0.to_string(), key.1, key.2))
+                .or_insert_with(|| {
+                    let source = sources.get(path)?;
+                    if source.len() as u64 > handler_bytes_remaining {
+                        return None;
+                    }
+                    handler_bytes_remaining -= source.len() as u64;
+                    handler_return_keys(source, handler)
+                });
+            match keys {
+                Some(keys) => handler_keys.extend(keys.iter().cloned()),
+                None => {
+                    handler_keys_available = false;
+                    report.handler_sources_unavailable += 1;
+                }
+            }
+        }
+        let consumers: Vec<Value> = sites
+            .iter()
+            .filter(|site| paths_match(&row.path, &site.url))
+            .filter(|site| verbs_compatible(&row.verb, &site.verb))
+            .map(Site::to_json)
+            .collect();
+
+        routes.push(json!({
+            "id": route_row_id(row),
+            "path": row.path,
+            "normalized_path": normalize_route_path(&row.path),
+            "verb": if row.verb.is_empty() { "ANY" } else { &row.verb },
+            "file": match &row.file {
+                Some(file) => Value::String(file.clone()),
+                None => Value::Null,
+            },
+            "line": match row.line {
+                Some(line) => Value::from(line),
+                None => Value::Null,
+            },
+            "handlers": handlers,
+            "handler_keys": if handler_keys_available { json!(handler_keys.into_iter().collect::<Vec<_>>()) } else { Value::Null },
+            "handler_keys_available": handler_keys_available,
+            "consumers": consumers,
+            "framework": match &row.framework {
+                Some(framework) => Value::String(framework.clone()),
+                None => Value::Null,
+            },
+            "middleware": match &row.middleware {
+                Some(entries) => Value::Array(
+                    entries
+                        .iter()
+                        .map(|entry| resolve_middleware(entry, &row.registered, &by_id))
+                        .collect(),
+                ),
+                None => Value::Null,
+            },
+        }));
+    }
+
+    let mut out = json!({
+        "routes": routes,
+        "count": total_count,
+        "scan": report.to_json(),
+        "capabilities": capabilities,
+    });
+    if filter.is_some() {
+        out["shown"] = json!(kept_rows.len());
+    }
+    Ok(out)
+}
+
+/// Direct store-backed [`shape_check`].
+pub fn shape_check_from_store(
+    root: &Path,
+    store: &devmap_store::Store,
+    budget: &ScanBudget,
+    route_filter: Option<&str>,
+) -> anyhow::Result<Value> {
+    let mapped = route_map_from_store(root, store, budget, route_filter)?;
+    Ok(shape_check_over(&mapped, route_filter))
+}
+
+/// Direct store-backed [`api_impact`].
+pub fn api_impact_from_store(
+    root: &Path,
+    store: &devmap_store::Store,
+    budget: &ScanBudget,
+    target: &str,
+) -> anyhow::Result<Value> {
+    let mapped = route_map_from_store(root, store, budget, Some(target))?;
+    let none_matched = mapped["routes"].as_array().is_none_or(Vec::is_empty);
+    if none_matched {
+        // The filtered map is empty on a miss; the hints need every route.
+        let (all_rows, _, _) = routes_from_store(root, store, &budget.cancel)?;
+        return Ok(api_impact_miss(
+            target,
+            &route_rows_for_hints(&all_rows),
+            mapped["scan"].clone(),
+        ));
+    }
+    Ok(api_impact_over(&mapped, target))
 }
 
 /// Risk, and why.
@@ -2300,6 +2901,59 @@ async function load() {
         let mapped = route_map(&root, &g, &budget);
         assert_eq!(mapped["scan"]["files_over_size"], 1);
         assert_eq!(mapped["scan"]["files_read"], 0);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn missed_route_lists_up_to_three_close_routes_and_recommends_devmap_routes() {
+        let root = tempdir("miss_route_hints");
+        let g = graph(
+            json!([
+                {"id": "h1", "name": "h1", "path": "a.ts", "line": 1, "kind": "function"},
+                {"id": "h2", "name": "h2", "path": "a.ts", "line": 2, "kind": "function"},
+                {"id": "h3", "name": "h3", "path": "a.ts", "line": 3, "kind": "function"},
+                {"id": "h4", "name": "h4", "path": "a.ts", "line": 4, "kind": "function"}
+            ]),
+            json!([
+                {"kind": "routes_to", "source": "GET /api/users", "target": "h1"},
+                {"kind": "routes_to", "source": "POST /api/users", "target": "h2"},
+                {"kind": "routes_to", "source": "GET /api/user_roles", "target": "h3"},
+                {"kind": "routes_to", "source": "GET /api/user_profile", "target": "h4"}
+            ]),
+        );
+
+        let impact = api_impact(&root, &g, &ScanBudget::default(), "/api/usrs");
+        assert_eq!(impact["found"], json!(false));
+        assert_eq!(impact["risk"], json!("unknown"));
+        let reason = impact["risk_reason"].as_str().expect("risk_reason");
+        assert!(reason.contains("Close routes:"), "{reason}");
+        assert!(reason.contains("GET /api/users"), "{reason}");
+        assert!(reason.contains("devmap_routes"), "{reason}");
+        let listed = reason
+            .split("Close routes: ")
+            .nth(1)
+            .unwrap()
+            .split(". Run devmap_routes")
+            .next()
+            .unwrap()
+            .split(", ")
+            .count();
+        assert!(
+            listed <= 3,
+            "expected at most 3 close routes, got {listed}: {reason}"
+        );
+
+        // Empty route map still recommends devmap_routes.
+        let empty = api_impact(
+            &root,
+            &graph(json!([]), json!([])),
+            &ScanBudget::default(),
+            "/api/usrs",
+        );
+        let empty_reason = empty["risk_reason"].as_str().expect("risk_reason");
+        assert!(empty_reason.contains("devmap_routes"), "{empty_reason}");
+        assert!(!empty_reason.contains("Close routes:"), "{empty_reason}");
+
         std::fs::remove_dir_all(&root).ok();
     }
 }

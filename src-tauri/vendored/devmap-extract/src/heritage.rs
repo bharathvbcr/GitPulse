@@ -300,6 +300,7 @@ fn is_modifier_node(kind: &str) -> bool {
             | "comment"
             | "line_comment"
             | "block_comment"
+            | "lifetime"
     )
 }
 
@@ -434,6 +435,9 @@ fn heritage_clauses<'a>(
         (
             "typescript" | "tsx" | "javascript",
             "class_declaration" | "class"
+        ) | (
+            "typescript" | "tsx",
+            "abstract_class_declaration" | "interface_declaration"
         ) | ("python", "class_definition")
             | (
                 "java",
@@ -456,7 +460,7 @@ fn heritage_clauses<'a>(
                 "class_definition" | "object_definition" | "trait_definition"
             )
             | ("dart", "class_declaration")
-            | ("rust", "impl_item")
+            | ("rust", "impl_item" | "trait_item")
             | ("objc", "class_interface" | "class_implementation")
             | ("solidity", "contract_declaration" | "interface_declaration")
             | ("go", "type_spec")
@@ -477,6 +481,8 @@ fn heritage_clauses<'a>(
                 collect_ts_heritage(child, &mut clauses);
                 continue;
             }
+            ("typescript" | "tsx", "extends_type_clause") => Relation::Extends,
+            ("rust", "trait_bounds") if container == "trait_item" => Relation::Extends,
             // Python states no relation: `class W(Base, Mixin)` is an
             // `argument_list` and a metaclass keyword argument lives there too.
             // Only the positional entries are bases: `metaclass=M` and any
@@ -690,6 +696,40 @@ fn collect_ts_heritage<'a>(heritage: Node<'a>, clauses: &mut Vec<(Relation, Node
     }
 }
 
+/// The module path a Rust `impl path::Trait for Type` is qualified by:
+/// `std::fmt` for `impl std::fmt::Display for Diagnostic`, `crate::foo` for
+/// `impl crate::foo::MyTrait<T> for Bar`, `None` for a bare `impl Display`.
+///
+/// Carried as `receiver_expr` (matching `go_embedding_qualifier`) so the
+/// resolver follows the qualifier through Rust's module/import rules instead
+/// of reading the bare trait name alone.
+fn rust_impl_trait_qualifier(lang: &str, clause: Node, source: &str) -> Option<String> {
+    if lang != "rust" {
+        return None;
+    }
+    let mut current = clause;
+    for _ in 0..4 {
+        match current.kind() {
+            "generic_type" => current = current.child_by_field_name("type")?,
+            "scoped_type_identifier" => {
+                if let Some(path) = current.child_by_field_name("path") {
+                    let raw = text(path, source).trim();
+                    let normalized: String = raw
+                        .split("::")
+                        .map(str::trim)
+                        .collect::<Vec<_>>()
+                        .join("::");
+                    return (!normalized.is_empty()).then_some(normalized);
+                }
+                let raw = text(current, source).trim_start();
+                return raw.starts_with("::").then(|| "::".to_string());
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// `impl Doer for Thing` — the trait is the supertype, the type is the
 /// declarer. `impl Thing { … }` names no supertype and must contribute nothing.
 ///
@@ -758,7 +798,7 @@ pub(crate) fn push_heritage_references(
             (declarer, enclosing)
         }
     } else {
-        let declarer = if lang == "rust" {
+        let declarer = if lang == "rust" && node.kind() == "impl_item" {
             node.child_by_field_name("type").map(|n| text(n, source))
         } else {
             declared_type_name(node, source)
@@ -800,7 +840,8 @@ pub(crate) fn push_heritage_references(
                 },
                 enclosing_symbol: Some(enclosing.clone()),
                 assigned_to: None,
-                receiver_expr: go_embedding_qualifier(lang, clause, source),
+                receiver_expr: go_embedding_qualifier(lang, clause, source)
+                    .or_else(|| rust_impl_trait_qualifier(lang, clause, source)),
             });
         }
     }

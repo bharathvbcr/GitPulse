@@ -42,14 +42,17 @@ impl Resolver {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(known) = cache.sets.get(&key) {
+            deps::record_buckets(&known.deps);
             return Ok(Arc::clone(known));
         }
+        let candidate_deps = deps::DepRecordGuard::push();
         // A budget that is exceeded either refuses the resolution (the strict
         // pass) or degrades this one set (the degrade pass, which runs the
         // files in order so that *which* sets degrade is deterministic).
         let skipped = |cache: &mut GlobalCandidateCache,
                        key: CandidateKey,
-                       error: ResolutionLimitError|
+                       error: ResolutionLimitError,
+                       deps: Vec<u64>|
          -> Result<Arc<GlobalCandidates>, ResolutionLimitError> {
             if !cache.degrade {
                 return Err(error);
@@ -62,6 +65,7 @@ impl Resolver {
                     looked_up: false,
                     distinct_total: 0,
                 }),
+                deps,
             });
             cache.sets.insert(key, Arc::clone(&set));
             Ok(set)
@@ -72,7 +76,8 @@ impl Resolver {
             limits.candidate_visits,
             "candidate visits",
         ) {
-            return skipped(&mut cache, key, error);
+            let deps = candidate_deps.finish_sorted();
+            return skipped(&mut cache, key, error, deps);
         }
         let mut raw_candidates = Vec::new();
         let mut retained = 0u64;
@@ -100,7 +105,8 @@ impl Resolver {
             limits.retained_candidate_bytes,
             "retained candidate bytes",
         ) {
-            return skipped(&mut cache, key, error);
+            let deps = candidate_deps.finish_sorted();
+            return skipped(&mut cache, key, error, deps);
         }
         if family == LangFamily::CStyle && raw_candidates.len() > 1 {
             if let Some(unique_impl) = Self::collapse_cstyle_header_and_unique_impl(&raw_candidates)
@@ -157,6 +163,7 @@ impl Resolver {
             rows: candidates.into(),
             declarations,
             cap,
+            deps: candidate_deps.finish_sorted(),
         });
         cache.sets.insert(key, Arc::clone(&candidates));
         Ok(candidates)
@@ -241,7 +248,11 @@ impl Resolver {
     pub(super) fn visibility_hides_from_global_rung(family: LangFamily) -> bool {
         matches!(
             family,
-            LangFamily::Swift | LangFamily::JsTs | LangFamily::Rust | LangFamily::CStyle
+            LangFamily::Swift
+                | LangFamily::JsTs
+                | LangFamily::Rust
+                | LangFamily::CStyle
+                | LangFamily::Python
         )
     }
 
@@ -269,11 +280,24 @@ impl Resolver {
         path: &str,
         identity: &str,
     ) -> bool {
-        if path == file
-            || !Self::visibility_hides_from_global_rung(family)
-            || !self
-                .unexported_symbols
-                .contains(&(path.to_string(), identity.to_string()))
+        if path == file || !Self::visibility_hides_from_global_rung(family) {
+            return true;
+        }
+        if family == LangFamily::Python {
+            let bare = identity
+                .rsplit("::")
+                .next()
+                .unwrap_or(identity)
+                .rsplit('.')
+                .next()
+                .unwrap_or(identity);
+            if bare.starts_with('_') {
+                return false;
+            }
+        }
+        if !self
+            .unexported_symbols
+            .contains(&(path.to_string(), identity.to_string()))
         {
             return true;
         }
@@ -320,6 +344,116 @@ impl Resolver {
         declared.peek().is_none()
             || declared.any(|(path, _, _, identity)| {
                 self.candidate_is_visible_from(LangFamily::Swift, file, path, identity)
+            })
+    }
+
+    /// Rust: whether the member `hit` (a `type_methods` entry) of the type
+    /// spelled `type_name` can be reached from `file`.
+    ///
+    /// `type_methods` is keyed by the bare type name, so a private type or
+    /// private method in another crate shares a key with every other namesake.
+    /// Both the method symbol and any `Struct`, `Enum`, or `Trait` declaration
+    /// of `type_name` in the hit's own file must be visible from `file`
+    /// (`candidate_is_visible_from` allows same-crate `pub(crate)` / private
+    /// items via `shares_crate_or_unowned`). A file that declares no type of
+    /// that name (an `impl` block in another module of the crate) says nothing
+    /// about the type's visibility, so the method alone decides.
+    pub(super) fn rust_member_hit_is_visible_from(
+        &self,
+        file: &str,
+        hit: &(String, String),
+        type_name: &str,
+    ) -> bool {
+        if !self.candidate_is_visible_from(LangFamily::Rust, file, &hit.0, &hit.1)
+            && !self.rust_trait_member_is_visible_from(file, hit)
+        {
+            return false;
+        }
+        let mut declared = self
+            .symbol_index
+            .get(type_name)
+            .into_iter()
+            .flatten()
+            .filter(|(path, kind, family, _)| {
+                *path == hit.0
+                    && *family == LangFamily::Rust
+                    && matches!(
+                        kind,
+                        SymbolKind::Struct | SymbolKind::Enum | SymbolKind::Trait
+                    )
+            })
+            .peekable();
+        declared.peek().is_none()
+            || declared.any(|(path, _, _, identity)| {
+                self.candidate_is_visible_from(LangFamily::Rust, file, path, identity)
+            })
+    }
+
+    /// Rust: a method declared in a `trait` block or an `impl Trait for Type`
+    /// block carries no visibility of its own — it is as visible as the trait
+    /// (`pub trait Speak { fn speak(&self); }` is callable from every crate
+    /// that can name `Speak`). The extractor records such a method as not
+    /// `pub`, because no `pub` is written on it, so [`Self::candidate_is_visible_from`]
+    /// alone would hide every cross-crate trait method call (`rs.c17d`,
+    /// `rs.c17e`). This reads the visibility from the trait instead: the trait
+    /// block's own declaration for a trait item, and the trait the impl names
+    /// for an impl item (an external trait the corpus does not index, such as
+    /// `Display`, is public by construction). Whether the trait is in scope at
+    /// the call site is decided separately by the method pick.
+    fn rust_trait_member_is_visible_from(&self, file: &str, hit: &(String, String)) -> bool {
+        let Some(local) = hit.1.strip_prefix(&format!("{}::", hit.0)) else {
+            return false;
+        };
+        let Some((owner, method)) = local.rsplit_once('.') else {
+            return false;
+        };
+        // The impl table is keyed by the owner's last path segment as the
+        // extractor wrote it (`Store`, or `run.Local` for a function-local
+        // type); the symbol identity spells nesting with dots.
+        let owner_last = owner.rsplit(['.', ':']).next().unwrap_or(owner);
+        let records: Vec<&super::rust_site_scope::RustImplRecord> = [owner, owner_last]
+            .into_iter()
+            .collect::<BTreeSet<&str>>()
+            .into_iter()
+            .filter_map(|key| {
+                self.rust_method_impls
+                    .get(&(hit.0.clone(), key.to_string(), method.to_string()))
+            })
+            .flatten()
+            .collect();
+        let trait_is_visible = |trait_name: &str, in_file: Option<&str>| {
+            let mut traits = self
+                .symbol_index
+                .get(trait_name)
+                .into_iter()
+                .flatten()
+                .filter(|(path, kind, family, _)| {
+                    *family == LangFamily::Rust
+                        && *kind == SymbolKind::Trait
+                        && in_file.is_none_or(|in_file| path == in_file)
+                })
+                .peekable();
+            if traits.peek().is_none() {
+                // A trait no indexed file declares is external, and an
+                // external trait's items are public.
+                return in_file.is_none();
+            }
+            traits.any(|(path, _, _, identity)| {
+                self.candidate_is_visible_from(LangFamily::Rust, file, path, identity)
+            })
+        };
+        records
+            .iter()
+            .filter(|record| record.symbol == hit.1)
+            .any(|record| match &record.kind {
+                devmap_extract::model::RustImplKind::Inherent => false,
+                devmap_extract::model::RustImplKind::TraitDecl => {
+                    trait_is_visible(owner_last, Some(hit.0.as_str()))
+                }
+                devmap_extract::model::RustImplKind::TraitImpl { trait_path } => {
+                    let name = trait_path.rsplit("::").next().unwrap_or(trait_path);
+                    trait_is_visible(name, None)
+                }
             })
     }
 
@@ -495,6 +629,7 @@ impl Resolver {
         caller_symbol: Option<&str>,
     ) -> bool {
         self.file_scope_declares(file, name)
+            || caller_symbol.is_some_and(|scope| self.scope_declares_local(file, scope, name))
             || self.names_a_non_local_import(file, name)
             || crate::builtins::is_builtin(family, name)
             || crate::builtins::host_global_environment(family, name).is_some()
@@ -635,6 +770,10 @@ impl Resolver {
     /// Call it **after** [`Self::index_extractions`], which resets the set.
     pub fn mark_go_dirs_incomplete(&mut self, dirs: impl IntoIterator<Item = String>) {
         self.go_package_dirs_unvouched.extend(dirs);
+        if self.fingerprints_built {
+            self.go_package_dirs_unvouched
+                .write_fingerprints(&mut self.bucket_fingerprints);
+        }
     }
 
     /// `Some` when the last [`Self::index_extractions`] stopped expanding glob
@@ -642,7 +781,7 @@ impl Resolver {
     /// answer derived from it — and every edge resolved through one — rests on
     /// a partial map. `None` means the expansion ran to its fixpoint.
     pub fn reexport_glob_cutoff(&self) -> Option<ReexportGlobCutoff> {
-        self.reexport_glob_cutoff
+        *self.reexport_glob_cutoff.get()
     }
 
     pub(super) fn go_name_is_unexported(name: &str) -> bool {

@@ -5,8 +5,12 @@ impl Resolver {
     /// indexed. Replaces any previous set, and marks it current for exactly one
     /// `index_extractions` pass (see `go_modules_fresh`).
     pub fn index_go_modules(&mut self, modules: &[GoModule]) {
-        self.go_modules = modules.to_vec();
+        self.go_modules.replace(modules.to_vec());
         self.go_modules_fresh = true;
+        if self.fingerprints_built {
+            self.go_modules
+                .write_debug_fingerprint(&mut self.bucket_fingerprints);
+        }
     }
 
     /// Supply every project manifest collected for the snapshot: Go modules
@@ -14,7 +18,8 @@ impl Resolver {
     /// freshness contract `index_go_modules` states.
     pub fn index_project_manifests(&mut self, manifests: &ProjectManifests) {
         self.index_go_modules(&manifests.go_modules);
-        self.rust_manifest_crates = manifests.rust_crates.clone();
+        self.rust_manifest_crates
+            .replace(manifests.rust_crates.clone());
         let mut python_roots = manifests.python_roots.clone();
         // Deepest first: the nearest manifest's roots are probed first.
         python_roots.sort_by(|left, right| {
@@ -22,15 +27,25 @@ impl Resolver {
                 .cmp(&Self::dir_depth(&left.dir))
                 .then_with(|| left.dir.cmp(&right.dir))
         });
-        self.python_manifest_roots = python_roots;
-        self.swift_targets = manifests.swift_targets.clone();
-        self.gradle_module_dirs = manifests
+        self.python_manifest_roots.replace(python_roots);
+        self.swift_targets.replace(manifests.swift_targets.clone());
+        let mut gradle_dirs: Vec<String> = manifests
             .gradle_modules
             .iter()
             .flat_map(|settings| settings.modules.iter().cloned())
             .collect();
-        self.gradle_module_dirs.sort();
-        self.gradle_module_dirs.dedup();
+        gradle_dirs.sort();
+        gradle_dirs.dedup();
+        self.gradle_module_dirs.replace(gradle_dirs);
+        let mut composer_manifests = manifests.composer_manifests.clone();
+        // Deepest first: the nearest composer.json governs.
+        composer_manifests.sort_by(|left, right| {
+            Self::dir_depth(&right.dir)
+                .cmp(&Self::dir_depth(&left.dir))
+                .then_with(|| right.dir.len().cmp(&left.dir.len()))
+                .then_with(|| left.dir.cmp(&right.dir))
+        });
+        self.composer_manifests.replace(composer_manifests);
         let mut projects = manifests.ts_projects.clone();
         // Deepest first, whatever order arrived: the nearest config governs.
         projects.sort_by(|left, right| {
@@ -39,9 +54,38 @@ impl Resolver {
                 .then_with(|| right.dir.len().cmp(&left.dir.len()))
                 .then_with(|| left.dir.cmp(&right.dir))
         });
-        self.ts_projects = projects;
-        self.ts_workspaces = manifests.ts_workspaces.clone();
+        self.ts_projects.replace(projects);
+        self.ts_workspaces.replace(manifests.ts_workspaces.clone());
         self.ts_projects_fresh = true;
+        let mut csharp_projects = manifests.csharp_projects.clone();
+        // Deepest first: the nearest enclosing `.csproj` governs each `.cs` file.
+        csharp_projects.sort_by(|left, right| {
+            Self::dir_depth(&right.dir)
+                .cmp(&Self::dir_depth(&left.dir))
+                .then_with(|| right.dir.len().cmp(&left.dir.len()))
+                .then_with(|| left.dir.cmp(&right.dir))
+                .then_with(|| left.path.cmp(&right.path))
+        });
+        self.csharp_projects.replace(csharp_projects);
+        self.csharp_projects_fresh = true;
+        if self.fingerprints_built {
+            self.rust_manifest_crates
+                .write_debug_fingerprint(&mut self.bucket_fingerprints);
+            self.python_manifest_roots
+                .write_debug_fingerprint(&mut self.bucket_fingerprints);
+            self.swift_targets
+                .write_debug_fingerprint(&mut self.bucket_fingerprints);
+            self.gradle_module_dirs
+                .write_debug_fingerprint(&mut self.bucket_fingerprints);
+            self.composer_manifests
+                .write_debug_fingerprint(&mut self.bucket_fingerprints);
+            self.ts_projects
+                .write_debug_fingerprint(&mut self.bucket_fingerprints);
+            self.ts_workspaces
+                .write_debug_fingerprint(&mut self.bucket_fingerprints);
+            self.csharp_projects
+                .write_debug_fingerprint(&mut self.bucket_fingerprints);
+        }
     }
 
     pub(super) fn dir_depth(dir: &str) -> usize {

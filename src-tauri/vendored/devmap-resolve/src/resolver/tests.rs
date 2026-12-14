@@ -377,3 +377,204 @@ mod tests {\n\
         "super::helper() must not bind the method; got {from_run:?}"
     );
 }
+
+#[cfg(feature = "parse")]
+fn resolve_files(files: &[(&str, &str)]) -> ResolutionResult {
+    let extractions: Vec<_> = files
+        .iter()
+        .map(|(path, source)| extract_file(path, source))
+        .collect();
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&extractions);
+    resolver
+        .resolve_all(&extractions)
+        .expect("resolution budget")
+}
+
+#[test]
+#[cfg(feature = "parse")]
+fn rust_receiver_rejects_cross_crate_private_method_and_private_type() {
+    let result = resolve_files(&[
+        (
+            "crate_a/src/lib.rs",
+            "\
+pub struct Service;\n\
+impl Service {\n\
+    fn secret(&self) {}\n\
+}\n\
+struct PrivateBox;\n\
+impl PrivateBox {\n\
+    pub fn open(&self) {}\n\
+}\n\
+",
+        ),
+        (
+            "crate_b/src/lib.rs",
+            "\
+pub fn caller(svc: &Service, bx: &PrivateBox) {\n\
+    svc.secret();\n\
+    bx.open();\n\
+}\n\
+",
+        ),
+    ]);
+    let from_caller = call_targets(&result, "::caller");
+    assert!(
+        from_caller.is_empty(),
+        "cross-crate private method or private type must not bind; got {from_caller:?}"
+    );
+}
+
+#[test]
+#[cfg(feature = "parse")]
+fn rust_receiver_rejects_std_process_command_against_public_namesake() {
+    let result = resolve_files(&[
+        (
+            "crate_a/src/lib.rs",
+            "\
+pub struct Command;\n\
+impl Command {\n\
+    pub fn new(_: &str) -> Self { Command }\n\
+    pub fn arg(&mut self, _: &str) -> &mut Self { self }\n\
+}\n\
+",
+        ),
+        (
+            "crate_b/src/lib.rs",
+            "\
+pub fn qualified_param(cmd: &mut std::process::Command) {\n\
+    cmd.arg(\"-la\");\n\
+}\n\
+pub fn qualified_ctor() {\n\
+    let mut cmd = std::process::Command::new(\"ls\");\n\
+    cmd.arg(\"-la\");\n\
+}\n\
+",
+        ),
+        (
+            "crate_c/src/lib.rs",
+            "\
+use std::process::Command;\n\
+pub fn imported_param(cmd: &mut Command) {\n\
+    cmd.arg(\"-la\");\n\
+}\n\
+pub fn imported_ctor() {\n\
+    let mut cmd = Command::new(\"ls\");\n\
+    cmd.arg(\"-la\");\n\
+}\n\
+",
+        ),
+    ]);
+    for caller in [
+        "::qualified_param",
+        "::qualified_ctor",
+        "::imported_param",
+        "::imported_ctor",
+    ] {
+        let targets = call_targets(&result, caller);
+        assert!(
+            targets
+                .iter()
+                .all(|(target, _)| !target.ends_with("Command.arg")),
+            "std::process::Command in {caller} must not bind to in-repo Command.arg; got {targets:?}"
+        );
+    }
+}
+
+#[test]
+#[cfg(feature = "parse")]
+fn rust_receiver_allows_same_crate_pub_crate_method_call() {
+    let result = resolve_files(&[
+        ("crate_a/src/lib.rs", "mod inner;\nmod caller;\n"),
+        (
+            "crate_a/src/inner.rs",
+            "\
+pub(crate) struct Worker;\n\
+impl Worker {\n\
+    pub(crate) fn run(&self) {}\n\
+}\n\
+",
+        ),
+        (
+            "crate_a/src/caller.rs",
+            "\
+use crate::inner::Worker;\n\
+pub(crate) fn invoke(w: &Worker) {\n\
+    w.run();\n\
+}\n\
+",
+        ),
+    ]);
+    let from_invoke = call_targets(&result, "::invoke");
+    assert!(
+        from_invoke.iter().any(|(target, kind)| {
+            target == "crate_a/src/inner.rs::Worker.run" && kind == "ReceiverType"
+        }),
+        "same-crate pub(crate) method call must bind as ReceiverType; got {from_invoke:?}"
+    );
+}
+
+#[test]
+#[cfg(feature = "parse")]
+fn rust_receiver_allows_valid_cross_crate_pub_method_call() {
+    let result = resolve_files(&[
+        (
+            "crate_a/src/lib.rs",
+            "\
+pub struct Client;\n\
+impl Client {\n\
+    pub fn send(&self) {}\n\
+}\n\
+",
+        ),
+        (
+            "crate_b/src/lib.rs",
+            "\
+pub fn dispatch(c: &Client) {\n\
+    c.send();\n\
+}\n\
+",
+        ),
+    ]);
+    let from_dispatch = call_targets(&result, "::dispatch");
+    assert!(
+        from_dispatch.iter().any(|(target, kind)| {
+            target == "crate_a/src/lib.rs::Client.send" && kind == "ReceiverType"
+        }),
+        "valid cross-crate pub method call must bind as ReceiverType; got {from_dispatch:?}"
+    );
+}
+
+#[test]
+#[cfg(feature = "parse")]
+fn rust_receiver_resolves_cfg_duplicate_method_identities_in_same_file() {
+    let result = resolve_files(&[
+        (
+            "crate_a/src/lib.rs",
+            "\
+pub struct Runner;\n\
+impl Runner {\n\
+    #[cfg(unix)]\n\
+    pub fn run(&self) {}\n\
+    #[cfg(windows)]\n\
+    pub fn run(&self) {}\n\
+}\n\
+",
+        ),
+        (
+            "crate_b/src/lib.rs",
+            "\
+pub fn invoke(r: &Runner) {\n\
+    r.run();\n\
+}\n\
+",
+        ),
+    ]);
+    let from_invoke = call_targets(&result, "::invoke");
+    assert!(
+        from_invoke.iter().any(|(target, kind)| {
+            target == "crate_a/src/lib.rs::Runner.run" && kind == "ReceiverType"
+        }),
+        "cfg-duplicated visible method in same file must bind to canonical identity; got {from_invoke:?}"
+    );
+}

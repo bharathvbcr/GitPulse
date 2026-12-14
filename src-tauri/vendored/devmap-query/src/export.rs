@@ -295,6 +295,331 @@ pub fn export_graphml(graph: &Value) -> (String, GraphmlReport) {
     (out, report)
 }
 
+/// Assign XML-legal, collision-free GraphML node ids for a slice of raw ids.
+fn assign_ids_raw<'a>(
+    raw_ids: &[&'a str],
+    report: &mut GraphmlReport,
+) -> (Vec<Option<String>>, HashMap<&'a str, String>) {
+    let mut written: Vec<Option<String>> = vec![None; raw_ids.len()];
+    let mut by_raw: HashMap<&'a str, String> = HashMap::with_capacity(raw_ids.len());
+    let mut taken: HashSet<String> = HashSet::with_capacity(raw_ids.len());
+    let mut repaired: Vec<(usize, &'a str)> = Vec::new();
+    let mut seen: HashSet<&'a str> = HashSet::with_capacity(raw_ids.len());
+    for (index, &raw) in raw_ids.iter().enumerate() {
+        if !seen.insert(raw) {
+            report.duplicate_nodes += 1;
+            continue;
+        }
+        if raw.chars().all(xml_legal) {
+            taken.insert(raw.to_string());
+            written[index] = Some(raw.to_string());
+            by_raw.insert(raw, raw.to_string());
+        } else {
+            repaired.push((index, raw));
+        }
+    }
+    for (index, raw) in repaired {
+        let base = replace_illegal(raw, &mut report.characters_replaced).into_owned();
+        let id = if taken.contains(&base) {
+            report.id_collisions += 1;
+            let mut n = 2usize;
+            loop {
+                let candidate = format!("{base}~{n}");
+                if !taken.contains(&candidate) {
+                    break candidate;
+                }
+                n += 1;
+            }
+        } else {
+            base
+        };
+        taken.insert(id.clone());
+        written[index] = Some(id.clone());
+        by_raw.insert(raw, id);
+    }
+    (written, by_raw)
+}
+
+/// Stream GraphML XML directly from typed store iterators (`payload_nodes`,
+/// `payload_routes`, `Store::generation_edges`) and `latest_analysis` sets
+/// into a buffered writer without calling `build_code_graph_value`.
+pub fn export_graphml_from_store<W: std::io::Write>(
+    store: &devmap_store::Store,
+    writer: &mut W,
+) -> anyhow::Result<GraphmlReport> {
+    store
+        .latest_generation_id()?
+        .ok_or_else(|| anyhow::anyhow!("no committed generation: run `devmap build` first"))?;
+    let analysis = store
+        .latest_analysis()?
+        .ok_or_else(|| anyhow::anyhow!("no committed generation: run `devmap build` first"))?;
+    let edge_index = store.generation_edges()?;
+    let repo_root = store.latest_repo_root()?;
+    let flags = crate::code_graph::compute_store_file_flags(store, edge_index.as_deref())?;
+
+    let dead: std::collections::BTreeSet<String> = analysis
+        .dead_symbols
+        .iter()
+        .filter(|report| !report.is_exempt)
+        .map(|report| format!("{}::{}", report.file_path, report.symbol_name))
+        .collect();
+    let unreliable = analysis.dead_clusters.refused_oversized_graph
+        || !matches!(analysis.status, devmap_analyze::model::AnalysisStatus::Ok);
+    let unreachable: std::collections::BTreeSet<&str> = if unreliable {
+        std::collections::BTreeSet::new()
+    } else {
+        analysis
+            .dead_clusters
+            .unreachable_files
+            .iter()
+            .map(String::as_str)
+            .collect()
+    };
+    let communities = crate::code_graph::community_by_file(&analysis);
+
+    struct ExportNode {
+        id: String,
+        kind: &'static str,
+        path: String,
+        name: String,
+        language: String,
+        span_start: usize,
+        span_end: usize,
+        content_hash: u64,
+    }
+
+    let raw_nodes = store
+        .latest_graph_nodes_until(&mut || false)?
+        .unwrap_or_default();
+    let raw_routes = store
+        .latest_routes_until(&mut || false)?
+        .unwrap_or_default();
+
+    // Merge symbols + routes per file in exact `code_graph.rs` order (first
+    // wins on duplicate id).
+    let mut nodes: Vec<ExportNode> = Vec::with_capacity(raw_nodes.len() + raw_routes.len());
+    let mut seen_ids: HashSet<String> = HashSet::with_capacity(raw_nodes.len() + raw_routes.len());
+    let mut ni = 0usize;
+    let mut ri = 0usize;
+    while ni < raw_nodes.len() || ri < raw_routes.len() {
+        let current_path: String = match (raw_nodes.get(ni), raw_routes.get(ri)) {
+            (Some(n), Some(r)) => {
+                if n.path <= r.path {
+                    n.path.clone()
+                } else {
+                    r.path.clone()
+                }
+            }
+            (Some(n), None) => n.path.clone(),
+            (None, Some(r)) => r.path.clone(),
+            (None, None) => break,
+        };
+        while let Some(n) = raw_nodes.get(ni) {
+            if n.path != current_path {
+                break;
+            }
+            ni += 1;
+            if seen_ids.insert(n.id.clone()) {
+                nodes.push(ExportNode {
+                    id: n.id.clone(),
+                    kind: crate::code_graph::node_kind_label_from_str(&n.kind),
+                    path: n.path.clone(),
+                    name: n.name.clone(),
+                    language: n.language.clone(),
+                    span_start: n.span_start,
+                    span_end: n.span_end,
+                    content_hash: n.content_hash,
+                });
+            }
+        }
+        while let Some(r) = raw_routes.get(ri) {
+            if r.path != current_path {
+                break;
+            }
+            ri += 1;
+            if seen_ids.insert(r.node_id.clone()) {
+                nodes.push(ExportNode {
+                    id: r.node_id.clone(),
+                    kind: crate::code_graph::node_kind_label(
+                        devmap_extract::model::SymbolKind::Route,
+                    ),
+                    path: r.path.clone(),
+                    name: format!("{} {}", r.http_method, r.path_pattern),
+                    language: r.language.clone(),
+                    span_start: r.span_start,
+                    span_end: r.span_end,
+                    content_hash: r.content_hash,
+                });
+            }
+        }
+    }
+    drop(seen_ids);
+    drop(raw_nodes);
+    drop(raw_routes);
+
+    let mut report = GraphmlReport::default();
+    writer.write_all(
+        br#"<?xml version="1.0" encoding="UTF-8"?>
+<graphml xmlns="http://graphml.graphdrawing.org/xmlns">
+  <key id="kind" for="node" attr.name="kind" attr.type="string"/>
+  <key id="path" for="node" attr.name="path" attr.type="string"/>
+  <key id="name" for="node" attr.name="name" attr.type="string"/>
+  <key id="area" for="node" attr.name="area" attr.type="string"/>
+  <key id="community" for="node" attr.name="community" attr.type="string"/>
+  <key id="language" for="node" attr.name="language" attr.type="string"/>
+  <key id="line" for="node" attr.name="line" attr.type="int"/>
+  <key id="dead" for="node" attr.name="dead" attr.type="boolean"/>
+  <key id="unwired" for="node" attr.name="unwired" attr.type="boolean"/>
+  <key id="unreachable" for="node" attr.name="unreachable" attr.type="boolean"/>
+  <key id="liveness_reliable" for="graph" attr.name="liveness_reliable" attr.type="boolean"/>
+  <key id="ekind" for="edge" attr.name="kind" attr.type="string"/>
+  <key id="confidence" for="edge" attr.name="confidence" attr.type="string"/>
+  <graph id="G" edgedefault="directed">
+"#,
+    )?;
+    writeln!(
+        writer,
+        r#"    <data key="liveness_reliable">{}</data>"#,
+        !unreliable
+    )?;
+
+    let raw_id_refs: Vec<&str> = nodes.iter().map(|n| n.id.as_str()).collect();
+    let (written_ids, by_raw) = assign_ids_raw(&raw_id_refs, &mut report);
+
+    // Compute `LineIndex` one file at a time (nodes are already grouped by
+    // sorted `path`) and drop each file's index immediately on transition.
+    let mut current_line_file: Option<(String, Option<devmap_extract::model::LineIndex>)> = None;
+
+    for (node, written_id) in nodes.iter().zip(&written_ids) {
+        let Some(written_id) = written_id else {
+            continue;
+        };
+        let id = node.id.as_str();
+        let path = node.path.as_str();
+        let area = crate::artifacts::file_area(path);
+        let community = {
+            let raw = communities.get(path).copied().unwrap_or_default().trim();
+            if raw.is_empty() {
+                area.as_str()
+            } else {
+                raw
+            }
+        };
+        let line = if node.kind == "file" {
+            0u64
+        } else {
+            let need_load = current_line_file
+                .as_ref()
+                .is_none_or(|(loaded_path, _)| loaded_path != path);
+            if need_load {
+                let idx = devmap_extract::safe_fs::read_repo_source(
+                    repo_root.as_deref().map(std::path::Path::new),
+                    path,
+                    devmap_extract::MAX_SOURCE_BYTES,
+                )
+                .ok()
+                .filter(|text| devmap_extract::source_identity(text) == node.content_hash)
+                .map(|text| devmap_extract::model::LineIndex::new(&text));
+                current_line_file = Some((path.to_string(), idx));
+            }
+            match current_line_file.as_ref().and_then(|(_, idx)| idx.as_ref()) {
+                Some(lines) => {
+                    let span = devmap_extract::model::Span {
+                        start_byte: node.span_start,
+                        end_byte: node.span_end,
+                    };
+                    crate::engine::byte_span_to_line_range_in(lines, &span).0 as u64
+                }
+                None => 0,
+            }
+        };
+        let is_dead = dead.contains(id) || (!path.is_empty() && dead.contains(path));
+        let is_unwired =
+            flags.unwired.contains(id) || (!path.is_empty() && flags.unwired.contains(path));
+        let is_unreachable =
+            unreachable.contains(id) || (!path.is_empty() && unreachable.contains(path));
+
+        write!(
+            writer,
+            r#"    <node id="{}">
+      <data key="kind">{}</data>
+      <data key="path">{}</data>
+      <data key="name">{}</data>
+      <data key="area">{}</data>
+      <data key="community">{}</data>
+      <data key="language">{}</data>
+      <data key="line">{}</data>
+      <data key="dead">{}</data>
+      <data key="unwired">{}</data>
+      <data key="unreachable">{}</data>
+    </node>
+"#,
+            xml(written_id),
+            sanitize(node.kind, &mut report.characters_replaced),
+            sanitize(path, &mut report.characters_replaced),
+            sanitize(&node.name, &mut report.characters_replaced),
+            sanitize(&area, &mut report.characters_replaced),
+            sanitize(community, &mut report.characters_replaced),
+            sanitize(&node.language, &mut report.characters_replaced),
+            line,
+            if is_dead { "true" } else { "false" },
+            if is_unwired { "true" } else { "false" },
+            if is_unreachable { "true" } else { "false" },
+        )?;
+        report.nodes += 1;
+    }
+    drop(current_line_file);
+
+    if let Some(edge_index) = &edge_index {
+        let mut edge_keys: Vec<(
+            &str,
+            &str,
+            &'static str,
+            &'static str,
+            &'static str,
+            &'static str,
+        )> = Vec::with_capacity(edge_index.len());
+        for eid in 0..edge_index.len() as u32 {
+            let res = edge_index.resolution(eid);
+            edge_keys.push((
+                edge_index.source_symbol(eid),
+                edge_index.target_symbol(eid),
+                crate::code_graph::edge_kind_label(edge_index.kind(eid)),
+                crate::code_graph::confidence_label(edge_index.confidence(eid)),
+                res.kind.label(),
+                res.source.label(),
+            ));
+        }
+        edge_keys.sort_unstable();
+        edge_keys.dedup_by(|left, right| {
+            (left.0, left.1, left.2, left.3) == (right.0, right.1, right.2, right.3)
+        });
+
+        for (index, (source, target, kind, confidence, _, _)) in edge_keys.into_iter().enumerate() {
+            let (Some(source), Some(target)) = (by_raw.get(source), by_raw.get(target)) else {
+                report.edges_dangling += 1;
+                continue;
+            };
+            write!(
+                writer,
+                r#"    <edge id="e{index}" source="{}" target="{}">
+      <data key="ekind">{}</data>
+      <data key="confidence">{}</data>
+    </edge>
+"#,
+                xml(source),
+                xml(target),
+                sanitize(kind, &mut report.characters_replaced),
+                sanitize(confidence, &mut report.characters_replaced),
+            )?;
+            report.edges += 1;
+        }
+    }
+
+    writer.write_all(b"  </graph>\n</graphml>\n")?;
+    Ok(report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

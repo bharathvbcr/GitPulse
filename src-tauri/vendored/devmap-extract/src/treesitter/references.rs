@@ -7,12 +7,22 @@ pub(super) fn maybe_push_name_reference(
     file_symbol_name: &str,
     references: &mut Vec<ExtractedReference>,
 ) {
-    let mut ref_kind = match node.kind() {
-        // `namespace_identifier` is how tree-sitter-cpp spells the scope of
-        // `Plain::K`: a use of `Plain`, which a struct mentioned no other way
-        // — `MmaTiles::kThreads`, `MmaTiles::BR` — had no reference for at
-        // all. A `namespace ns { … }` head is on the definition's `name`
-        // field, which `is_defining_name` below already refuses.
+    if let Some(table) = kind_table_for(lang) {
+        let flags = table.flags(node.kind_id());
+        if (flags & flag::NAME_REF_ANY) != 0 {
+            maybe_push_name_reference_with_table(
+                node,
+                flags,
+                table,
+                source,
+                lang,
+                file_symbol_name,
+                references,
+            );
+        }
+        return;
+    }
+    let ref_kind = match node.kind() {
         "type_identifier" | "nested_type_identifier" | "namespace_identifier" => {
             ReferenceKind::Type
         }
@@ -20,21 +30,56 @@ pub(super) fn maybe_push_name_reference(
         | "shorthand_property_identifier"
         | "property_identifier"
         | "field_identifier"
-        // tree-sitter-swift spells every value-position identifier
-        // `simple_identifier`, so without this arm Swift recorded no name
-        // references at all — only type positions, which are
-        // `type_identifier`. A Swift type or function used as a *value* was
-        // therefore invisible: `Const.firebaseTimeoutMs`,
-        // `self[SlideUpDismissKey.self]`, `fields.map(csvField)` and
-        // `AXObserverCreate(pid, selectionObserverCallback, …)` all name a
-        // symbol the graph had no edge for, and each of those symbols was
-        // reported dead at 0.9 confidence on real code once Swift visibility
-        // became readable. The existing gates still apply: a declaration site
-        // (`is_defining_name`), a callee position (`is_call_callee`) and a name
-        // shadowed by a local binding are all still refused.
         | "simple_identifier" => ReferenceKind::Name,
         _ => return,
     };
+    maybe_push_name_reference_inner(
+        node,
+        ref_kind,
+        None,
+        source,
+        lang,
+        file_symbol_name,
+        references,
+    );
+}
+
+pub(super) fn maybe_push_name_reference_with_table(
+    node: Node,
+    flags: u32,
+    table: &KindTable,
+    source: &str,
+    lang: &str,
+    file_symbol_name: &str,
+    references: &mut Vec<ExtractedReference>,
+) {
+    let ref_kind = if (flags & flag::NAME_REF_TYPE) != 0 {
+        ReferenceKind::Type
+    } else if (flags & flag::NAME_REF_NAME) != 0 {
+        ReferenceKind::Name
+    } else {
+        return;
+    };
+    maybe_push_name_reference_inner(
+        node,
+        ref_kind,
+        Some(table),
+        source,
+        lang,
+        file_symbol_name,
+        references,
+    );
+}
+
+fn maybe_push_name_reference_inner(
+    node: Node,
+    mut ref_kind: ReferenceKind,
+    table: Option<&KindTable>,
+    source: &str,
+    lang: &str,
+    file_symbol_name: &str,
+    references: &mut Vec<ExtractedReference>,
+) {
     // The package or outer-class segments of a written Java type (`p` and `Outer` of
     // `p.Outer.Inner`, `AAClass` of `AAClass<String>.BBClass`, `Range` of
     // `Range.@Nullable Spans`) are the grammar's `type_identifier`s too, but they
@@ -59,9 +104,18 @@ pub(super) fn maybe_push_name_reference(
     {
         return;
     }
-    if is_argument_label(node)
-        || name_field_holds_a_use(node)
-        || is_defining_name(node)
+    let defining = match table {
+        Some(t) => is_defining_name_with_table(node, t),
+        None => is_defining_name(node),
+    };
+    let arg_or_use = match table {
+        Some(t) => {
+            is_argument_label_with_table(node, t) || name_field_holds_a_use_with_table(node, t)
+        }
+        None => is_argument_label(node) || name_field_holds_a_use(node),
+    };
+    if arg_or_use
+        || defining
         || is_inside_import_or_export(node)
         || is_call_callee(node)
         || rust_macro_member_name(node, lang)
@@ -143,6 +197,7 @@ pub(super) fn maybe_push_name_reference(
     {
         return;
     }
+    let receiver_expr = member_access_receiver(node, source);
     references.push(ExtractedReference {
         name,
         kind: ref_kind,
@@ -151,10 +206,16 @@ pub(super) fn maybe_push_name_reference(
         assigned_to: rust_let_bound_from_field_use(node, source)
             .or_else(|| rust_let_bound_from_type_annotation(node, source))
             .or_else(|| {
+                (lang == "swift" && ref_kind == ReferenceKind::Name && receiver_expr.is_some())
+                    .then(|| crate::langcalls::swift::swift_assignment_binding(node, source))
+                    .flatten()
+            })
+            .or_else(|| {
                 (ref_kind == ReferenceKind::Type)
                     .then(|| {
                         swift_parameter_bound_from_type(node, source)
                             .or_else(|| ts_parameter_bound_from_type(node, source))
+                            .or_else(|| ts_var_bound_from_type(node, source))
                             .or_else(|| go_var_bound_from_type(node, source))
                             .or_else(|| python_parameter_bound_from_type(node, source))
                     })
@@ -162,7 +223,7 @@ pub(super) fn maybe_push_name_reference(
             }),
         // The object half of a member access, so the resolver can tell
         // `cfg.enabled` from a bare local named `enabled`.
-        receiver_expr: member_access_receiver(node, source),
+        receiver_expr,
     });
 }
 
@@ -574,8 +635,9 @@ pub(super) fn swift_leading_dot_context(node: Node, source: &str) -> Option<Stri
             // An implicit return is the body's last expression.
             "statements"
                 if returned
-                    || parent
-                        .named_child(parent.named_child_count().checked_sub(1)?)
+                    || u32::try_from(parent.named_child_count().checked_sub(1)?)
+                        .ok()
+                        .and_then(|idx| parent.named_child(idx))
                         .is_some_and(|last| last.id() == current.id()) => {}
             "function_body" | "computed_property" | "computed_getter" => {}
             "function_declaration" => {
@@ -683,7 +745,158 @@ pub(super) fn name_field_holds_a_use(node: Node) -> bool {
     })
 }
 
+fn is_argument_label_with_table(node: Node, table: &KindTable) -> bool {
+    bounded_parent(node).is_some_and(|parent| {
+        let pf = table.flags(parent.kind_id());
+        (pf & flag::ARG_LABEL_DIRECT) != 0
+            || ((pf & flag::ARG_LABEL_NAME_FIELD) != 0
+                && parent
+                    .child_by_field_name("name")
+                    .is_some_and(|label| label.id() == node.id()))
+    })
+}
+
+fn name_field_holds_a_use_with_table(node: Node, table: &KindTable) -> bool {
+    bounded_parent(node).is_some_and(|parent| {
+        table.has(parent.kind_id(), flag::NAME_FIELD_USE) && field_contains(parent, "name", node)
+    })
+}
+
 pub(super) fn is_defining_name(node: Node) -> bool {
+    if let Some(table) = kind_table_for_node(node) {
+        return is_defining_name_with_table(node, table);
+    }
+    is_defining_name_fallback(node)
+}
+
+pub(super) fn is_defining_name_with_table(node: Node, table: &KindTable) -> bool {
+    let direct_parent = bounded_parent(node);
+    let direct_parent_flags = direct_parent.map_or(0, |p| table.flags(p.kind_id()));
+
+    if let Some(parent) = direct_parent {
+        if (direct_parent_flags & flag::ARG_LABEL_DIRECT) != 0
+            || ((direct_parent_flags & flag::ARG_LABEL_NAME_FIELD) != 0
+                && parent
+                    .child_by_field_name("name")
+                    .is_some_and(|label| label.id() == node.id()))
+            || ((direct_parent_flags & flag::NAME_FIELD_USE) != 0
+                && field_contains(parent, "name", node))
+        {
+            return false;
+        }
+    }
+
+    // C++ `using ext::trimx;` and `namespace a = b::c;` inside a function block
+    // are not local variable declarations; treating their `qualified_identifier`
+    // `name` child as a local binding causes `scope_locals` / `local_bindings`
+    // to shadow the `using` as `LocalBinding`.
+    // Gated to C++, CUDA, and Objective-C++ grammars so non-C++ languages
+    // never climb to the AST root.
+    if table.has_cpp_using_climb {
+        let mut anc = direct_parent;
+        while let Some(parent) = anc {
+            let pf = table.flags(parent.kind_id());
+            if (pf & flag::CPP_USING_OR_ALIAS) != 0 {
+                return false;
+            }
+            if (pf & flag::CPP_CLIMB_STOP) != 0 {
+                break;
+            }
+            anc = bounded_parent(parent);
+        }
+    }
+
+    // A grammar's `name` field is not necessarily a declaration. Java/Lua
+    // invocation nodes use it for the callee; recording that use as a local
+    // binding suppresses the very call it names (RA1).
+    if (direct_parent_flags & flag::INVOCATION) != 0 {
+        return false;
+    }
+    if table.is_c_family {
+        if c_declarator_declaration(node).is_some() || is_objc_declaring_identifier(node) {
+            return true;
+        }
+        if is_bodyless_type_specifier_name(node) {
+            return false;
+        }
+    }
+    if table.has_enum_entry && (direct_parent_flags & flag::ENUM_ENTRY) != 0 {
+        return true;
+    }
+    if table.has_var_decl_or_param
+        && (direct_parent_flags & flag::VAR_DECL_OR_PARAM) != 0
+        && direct_parent.is_some_and(|parent| {
+            parent
+                .named_child(0)
+                .is_some_and(|first| first.id() == node.id())
+        })
+    {
+        return true;
+    }
+    if table.is_r && is_r_binding_target(node) {
+        return true;
+    }
+    if table.has_constructor_signature && (direct_parent_flags & flag::CONSTRUCTOR_SIGNATURE) != 0 {
+        return true;
+    }
+
+    let mut current = node;
+    let mut next_parent = direct_parent;
+    let mut next_flags = direct_parent_flags;
+    loop {
+        let Some(parent) = next_parent else {
+            return false;
+        };
+        if (next_flags & (flag::SCOPED_PATH | flag::GENERIC_TYPE)) != 0 {
+            return false;
+        }
+        if (next_flags & flag::STRUCT_EXPRESSION) != 0 && field_contains(parent, "name", current) {
+            return false;
+        }
+        if table.is_c_family && is_template_wrapper_name(parent, current) {
+            current = parent;
+            next_parent = bounded_parent(current);
+            next_flags = next_parent.map_or(0, |p| table.flags(p.kind_id()));
+            continue;
+        }
+        if (next_flags & flag::ASSIGNMENT_PATTERN) != 0
+            && parent
+                .child_by_field_name("right")
+                .is_some_and(|right| right.id() == current.id())
+        {
+            return false;
+        }
+        if field_contains(parent, "name", node)
+            || field_contains(parent, "alias", node)
+            || field_contains(parent, "parameter", node)
+            || field_contains(parent, "pattern", node)
+        {
+            return true;
+        }
+        if (next_flags & flag::ASSIGNMENT_LEFT) != 0 && field_contains(parent, "left", node) {
+            return true;
+        }
+        if (next_flags & flag::CLOSURE_PARAMETERS) != 0 {
+            return true;
+        }
+        if (next_flags & flag::PAIR) != 0 {
+            if let Some(key) = parent.child_by_field_name("key") {
+                if key.id() == node.id() {
+                    return true;
+                }
+            }
+        }
+        if (next_flags & flag::BINDING_WRAPPER) != 0 {
+            current = parent;
+            next_parent = bounded_parent(current);
+            next_flags = next_parent.map_or(0, |p| table.flags(p.kind_id()));
+            continue;
+        }
+        return false;
+    }
+}
+
+fn is_defining_name_fallback(node: Node) -> bool {
     if is_argument_label(node) || name_field_holds_a_use(node) {
         return false;
     }

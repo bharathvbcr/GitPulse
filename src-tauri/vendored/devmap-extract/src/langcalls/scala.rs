@@ -64,6 +64,7 @@ pub fn extract_scala_call(
         caller_symbol: enclosing,
         callee_name: call.callee_name,
         receiver_expr: call.receiver_expr,
+        receiver_chain: None,
         span: node_span(node),
     });
 }

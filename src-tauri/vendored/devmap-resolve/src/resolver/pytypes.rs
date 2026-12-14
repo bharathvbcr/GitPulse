@@ -221,22 +221,29 @@ impl Resolver {
     /// the callable `scope`, which shadows an import or module-level binding of
     /// that name for every read written in it.
     fn python_nested_declares(&self, file: &str, scope: &str, name: &str) -> bool {
-        self.symbol_index
-            .get(name)
-            .into_iter()
-            .flatten()
-            .any(|(path, kind, family, identity)| {
-                path == file
-                    && *family == LangFamily::Python
-                    && matches!(
-                        kind,
-                        SymbolKind::Function | SymbolKind::Method | SymbolKind::Class
-                    )
-                    && self
-                        .symbol_parents
-                        .get(&(file.to_string(), identity.to_string()))
-                        .is_some_and(|parent| parent == scope)
-            })
+        let nested_class = self
+            .python_class_enclosers
+            .get(&(file.to_string(), name.to_string()))
+            .is_some_and(|enclosers| {
+                enclosers
+                    .iter()
+                    .any(|(enclosing, is_callable)| *is_callable && enclosing == scope)
+            });
+        nested_class
+            || self.symbol_index.get(name).into_iter().flatten().any(
+                |(path, kind, family, identity)| {
+                    path == file
+                        && *family == LangFamily::Python
+                        && matches!(
+                            kind,
+                            SymbolKind::Function | SymbolKind::Method | SymbolKind::Class
+                        )
+                        && self
+                            .symbol_parents
+                            .get(&(file.to_string(), identity.to_string()))
+                            .is_some_and(|parent| parent == scope)
+                },
+            )
     }
 
     /// The bare type name `type_methods` and `supertypes` key a class by.
@@ -1099,13 +1106,13 @@ impl Resolver {
         })
     }
 
-    /// The method a `super().method()` call reaches from a call attributed to
-    /// `caller`: the enclosing class's declared bases, never the enclosing
-    /// class itself.
+    /// The method a `super().method()` or `super(Other, self).method()` call
+    /// reaches from a call attributed to `caller`.
     ///
-    /// Only the zero-argument form and `super(Enclosing, self)` name the
-    /// enclosing class; `super(Other, self)` starts the walk after `Other` in
-    /// the instance's MRO, which is not this class's bases.
+    /// The zero-argument form and `super(Enclosing, self)` start after the
+    /// enclosing class; `super(Other, self)` starts after `Other` in the
+    /// enclosing class's C3 MRO when `Other` resolves uniquely to a class in
+    /// that MRO. Dotted, computed, opaque, or out-of-MRO bases abstain.
     pub(super) fn python_super_method(
         &self,
         ext: &Extraction,
@@ -1115,10 +1122,47 @@ impl Resolver {
     ) -> Option<PythonMethod> {
         let file = ext.file_path.as_str();
         let enclosing = self.self_type_at(file, LangFamily::Python, caller)?;
-        if !python_super_names_enclosing(ext, call, &enclosing) {
-            return None;
+        match python_super_start_class(ext, call, &enclosing)? {
+            PythonSuperStart::Enclosing => self.python_inherited_from(file, &enclosing, method),
+            PythonSuperStart::Explicit(start_name) => {
+                let (target_file, target_identity) =
+                    self.python_class_named(file, Some(caller), start_name)?;
+                let target_key = Self::python_type_key(&target_identity);
+                let root = MroNode::Class(file.to_string(), enclosing);
+                let mut memo = BTreeMap::new();
+                let mut in_progress = BTreeSet::new();
+                let linear = self
+                    .python_linearize(&root, 0, &mut memo, &mut in_progress)
+                    .ok()?;
+                let start_pos = linear.iter().position(|node| {
+                    matches!(
+                        node,
+                        MroNode::Class(f, id)
+                            if f == &target_file && Self::python_type_key(id) == target_key
+                    )
+                })?;
+                for node in &linear[start_pos + 1..] {
+                    match node {
+                        MroNode::Opaque(_) => return None,
+                        MroNode::Class(cls_file, cls_identity) => {
+                            let key = Self::python_type_key(cls_identity);
+                            match self.python_own_methods(cls_file, key, method).as_slice() {
+                                [] => {}
+                                [(path, symbol)] => {
+                                    return Some(PythonMethod {
+                                        file: path.clone(),
+                                        symbol: symbol.clone(),
+                                        declaring_type: key.to_string(),
+                                    });
+                                }
+                                _ => return None,
+                            }
+                        }
+                    }
+                }
+                None
+            }
         }
-        self.python_inherited_from(file, &enclosing, method)
     }
 
     /// The class a `cls(...)` call inside a method of it constructs.
@@ -1218,17 +1262,24 @@ impl Resolver {
             }
             own_body = false;
             if class_tail.is_none() {
+                if self.scope_declares_local(file, &current, root)
+                    || self.python_nested_declares(file, &current, root)
+                {
+                    return Some(ScopeHit::Local);
+                }
                 if let Some(bound) = self
                     .python_scoped_import_bindings
                     .get(&(file.to_string(), current.clone()))
                     .and_then(|names| names.get(root))
                 {
+                    if self.py_local_rebindings.contains(&(
+                        file.to_string(),
+                        current.clone(),
+                        root.to_string(),
+                    )) {
+                        return Some(ScopeHit::Local);
+                    }
                     return Some(ScopeHit::Import(bound.as_ref()));
-                }
-                if self.scope_declares_local(file, &current, root)
-                    || self.python_nested_declares(file, &current, root)
-                {
-                    return Some(ScopeHit::Local);
                 }
             }
             callable = false;
@@ -1298,6 +1349,354 @@ impl Resolver {
             .python_ambiguous_scoped_imports
             .contains(&(file.to_string(), name.to_string())))
         .then_some(flat)
+    }
+
+    /// Whether `name` in `scope` of Python `file` is a function-local import
+    /// alias that `PyFacts` proves is never rebound by any non-import binding
+    /// (`cr = None`, `for cr in`, `with .. as cr`, parameter, etc.) in `scope`.
+    /// Fails closed on pre-v113 or capped extractions (`py.AR1`).
+    pub(super) fn python_scoped_import_not_rebound(
+        &self,
+        file: &str,
+        scope: Option<&str>,
+        name: &str,
+    ) -> bool {
+        let Some(scope) = scope.filter(|s| !s.is_empty() && *s != file) else {
+            return false;
+        };
+        if !self.py_facts_extracted.contains(file) {
+            return false;
+        }
+        let has_scoped_import = self
+            .python_scoped_import_bindings
+            .get(&(file.to_string(), scope.to_string()))
+            .and_then(|names| names.get(name))
+            .is_some_and(Option::is_some);
+        has_scoped_import
+            && !self.py_local_rebindings.contains(&(
+                file.to_string(),
+                scope.to_string(),
+                name.to_string(),
+            ))
+    }
+
+    /// Resolve a Python local variable or parameter's receiver type using
+    /// `PyFacts` side tables (`py.Z6e` attribute-read locals, `py.Z4`
+    /// unannotated tuple-unpack returns, `py.Z5`/`py.C23b` pytest fixtures).
+    ///
+    /// Fails closed when `py_facts` was not extracted or was capped, or when
+    /// `name` has multiple binding sites in `scope`.
+    pub(super) fn python_pyfacts_receiver_type(
+        &self,
+        file: &str,
+        scope: &str,
+        name: &str,
+        depth: usize,
+    ) -> Option<String> {
+        const MAX_PYFACTS_DEPTH: usize = 8;
+        if depth >= MAX_PYFACTS_DEPTH
+            || scope.is_empty()
+            || scope == file
+            || !self.py_facts_extracted.contains(file)
+        {
+            return None;
+        }
+        let key = (file.to_string(), scope.to_string(), name.to_string());
+        if self.py_multi_bound_locals.contains(&key) {
+            return None;
+        }
+
+        // 1. Attribute-read assignment: `log = result.loss_log` (`py.Z6e`).
+        if let Some(assigns) = self.py_attr_assigns.get(&key) {
+            if let [(receiver, attr)] = assigns.as_slice() {
+                if receiver != name {
+                    let owner = if Self::receiver_is_self(receiver) {
+                        self.declaring_type_of(file, scope).map(str::to_string)
+                    } else {
+                        self.scoped_receiver_types
+                            .get(&format!("{file}:{scope}:{receiver}"))
+                            .cloned()
+                            .or_else(|| {
+                                self.declared_types
+                                    .get(&format!("{file}:{scope}:{receiver}@type"))
+                                    .and_then(|t| Self::admissible_nominal_type(t))
+                            })
+                            .or_else(|| {
+                                self.python_pyfacts_receiver_type(file, scope, receiver, depth + 1)
+                            })
+                    };
+                    if let Some(owner) = owner {
+                        if let Some(ty) = self.field_type_through(file, Some(scope), &owner, attr) {
+                            return Some(ty);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Tuple-unpack assignment: `table, other = unannotated_pair()` (`py.Z4`).
+        if let Some(unpacks) = self.py_tuple_unpacks.get(&key) {
+            if let [(callee, index, arity)] = unpacks.as_slice() {
+                if let Some(ty) =
+                    self.python_tuple_unpack_type(file, scope, callee, *index, *arity, depth + 1)
+                {
+                    return Some(ty);
+                }
+            }
+        }
+
+        // 3. Pytest fixture parameter (`py.Z5`, `py.C23b`).
+        if self.py_callable_params.contains(&key) {
+            if let Some(ty) = self.python_pytest_fixture_type(file, scope, name, depth + 1) {
+                return Some(ty);
+            }
+        }
+
+        None
+    }
+
+    /// Resolve a Python callable name (bare or `mod.fn`) visible from `(file, scope)`
+    /// to `(target_file, target_qname)` using only same-file or import evidence.
+    fn python_resolve_callable(
+        &self,
+        file: &str,
+        scope: Option<&str>,
+        callee: &str,
+    ) -> Option<(String, String)> {
+        if let Some((root, member)) = callee.split_once('.') {
+            let (mod_file, _) = self.python_import_binding(file, scope, root)?;
+            let (target_file, sym) = self.lookup_in_package(mod_file, member)?;
+            let qname = self.qualified_for(&target_file, &sym);
+            return Some((target_file, qname));
+        }
+        // Same-file function first (unless shadowed by a local in `scope`).
+        if !scope
+            .filter(|s| *s != file)
+            .is_some_and(|s| self.scope_declares_local(file, s, callee))
+        {
+            if let Some(sym) = self.symbol_index.get(callee).and_then(|hits| {
+                let own: Vec<_> = hits
+                    .iter()
+                    .filter(|(path, kind, family, identity)| {
+                        path == file
+                            && *family == LangFamily::Python
+                            && matches!(kind, SymbolKind::Function)
+                            && self.declared_at_file_level(path, identity)
+                    })
+                    .collect();
+                (own.len() == 1).then(|| own[0].3.to_string())
+            }) {
+                return Some((file.to_string(), sym));
+            }
+        }
+        let (target_file, target_sym) = self.python_import_binding(file, scope, callee)?;
+        let (resolved_file, resolved_sym) = self.lookup_in_package(target_file, target_sym)?;
+        let qname = self.qualified_for(&resolved_file, &resolved_sym);
+        Some((resolved_file, qname))
+    }
+
+    fn python_tuple_unpack_type(
+        &self,
+        file: &str,
+        scope: &str,
+        callee: &str,
+        index: usize,
+        arity: usize,
+        depth: usize,
+    ) -> Option<String> {
+        let (callee_file, callee_qname) =
+            self.python_resolve_callable(file, Some(scope), callee)?;
+        let returns = self
+            .py_return_shapes
+            .get(&(callee_file.clone(), callee_qname.clone()))?;
+        if returns.is_empty() {
+            return None;
+        }
+        let mut resolved: Option<String> = None;
+        for fact in returns {
+            if !fact.is_tuple || fact.elements.len() != arity {
+                return None;
+            }
+            let ty = self.python_return_expr_type(
+                &callee_file,
+                &callee_qname,
+                &fact.elements[index],
+                depth + 1,
+            )?;
+            match &resolved {
+                None => resolved = Some(ty),
+                Some(prev) if prev == &ty => {}
+                Some(_) => return None,
+            }
+        }
+        resolved
+    }
+
+    fn python_return_expr_type(
+        &self,
+        file: &str,
+        fn_qname: &str,
+        expr: &devmap_extract::model::PyReturnExpr,
+        depth: usize,
+    ) -> Option<String> {
+        use devmap_extract::model::PyReturnExpr;
+        if depth >= 8 {
+            return None;
+        }
+        match expr {
+            PyReturnExpr::Opaque => None,
+            PyReturnExpr::Local(var) => {
+                if self.py_multi_bound_locals.contains(&(
+                    file.to_string(),
+                    fn_qname.to_string(),
+                    var.clone(),
+                )) {
+                    return None;
+                }
+                let raw = self
+                    .scoped_receiver_types
+                    .get(&format!("{file}:{fn_qname}:{var}"))
+                    .cloned()
+                    .or_else(|| {
+                        self.declared_types
+                            .get(&format!("{file}:{fn_qname}:{var}@type"))
+                            .and_then(|t| Self::admissible_nominal_type(t))
+                    })
+                    .or_else(|| {
+                        self.python_pyfacts_receiver_type(file, fn_qname, var, depth + 1)
+                    })?;
+                self.python_annotation_class(file, &raw)
+            }
+            PyReturnExpr::Call(callee) => {
+                if let Some((_, cls_identity)) =
+                    self.python_class_named(file, Some(fn_qname), callee)
+                {
+                    return Some(Self::python_type_key(&cls_identity).to_string());
+                }
+                let (next_file, next_qname) =
+                    self.python_resolve_callable(file, Some(fn_qname), callee)?;
+                self.python_callable_return_type(&next_file, &next_qname, depth + 1)
+            }
+        }
+    }
+
+    fn python_callable_return_type(
+        &self,
+        file: &str,
+        fn_qname: &str,
+        depth: usize,
+    ) -> Option<String> {
+        if depth >= 8 {
+            return None;
+        }
+        if let Some(written) = self
+            .return_types
+            .get(&(file.to_string(), fn_qname.to_string()))
+        {
+            let nominal = Self::admissible_nominal_type(written)?;
+            return self.python_annotation_class(file, &nominal);
+        }
+        let returns = self
+            .py_return_shapes
+            .get(&(file.to_string(), fn_qname.to_string()))?;
+        if returns.is_empty() {
+            return None;
+        }
+        let mut resolved: Option<String> = None;
+        for fact in returns {
+            if fact.is_tuple || fact.elements.len() != 1 {
+                return None;
+            }
+            let ty = self.python_return_expr_type(file, fn_qname, &fact.elements[0], depth + 1)?;
+            match &resolved {
+                None => resolved = Some(ty),
+                Some(prev) if prev == &ty => {}
+                Some(_) => return None,
+            }
+        }
+        resolved
+    }
+
+    fn python_pytest_fixture_type(
+        &self,
+        file: &str,
+        scope: &str,
+        param: &str,
+        depth: usize,
+    ) -> Option<String> {
+        // Only pytest test functions/methods (`test_*`) or fixtures themselves
+        // receive fixture injection.
+        let bare = scope
+            .rsplit("::")
+            .next()
+            .unwrap_or(scope)
+            .rsplit('.')
+            .next()
+            .unwrap_or(scope);
+        let is_fixture_consumer = bare.starts_with("test_")
+            || self
+                .py_fixture_functions
+                .contains(&(file.to_string(), scope.to_string()));
+        if !is_fixture_consumer {
+            return None;
+        }
+
+        // Abstain if `@pytest.mark.parametrize` on this function or its
+        // enclosing class overrides `param` (or is opaque).
+        let is_parametrized = |target: &str| {
+            self.py_parametrized_params
+                .get(&(file.to_string(), target.to_string()))
+                .is_some_and(|(names, opaque)| *opaque || names.contains(param))
+        };
+        if is_parametrized(scope) {
+            return None;
+        }
+        if let Some(parent) = self
+            .symbol_parents
+            .get(&(file.to_string(), scope.to_string()))
+        {
+            if is_parametrized(parent) {
+                return None;
+            }
+        }
+
+        // Search order: same file, then `conftest.py` in same directory and
+        // each ancestor directory.
+        let mut search_files = vec![file.to_string()];
+        let mut dir = Self::parent_dir(file);
+        loop {
+            let conftest = if dir.is_empty() || dir == "." {
+                "conftest.py".to_string()
+            } else {
+                format!("{dir}/conftest.py")
+            };
+            if conftest != file {
+                search_files.push(conftest);
+            }
+            if dir.is_empty() || dir == "." {
+                break;
+            }
+            let next = Self::parent_dir(&dir);
+            if next == dir {
+                break;
+            }
+            dir = next;
+        }
+
+        for candidate_file in search_files {
+            if let Some(fixtures) = self
+                .py_fixtures
+                .get(&(candidate_file.clone(), param.to_string()))
+            {
+                return match fixtures.as_slice() {
+                    [fixture_qname] => {
+                        self.python_callable_return_type(&candidate_file, fixture_qname, depth + 1)
+                    }
+                    _ => None,
+                };
+            }
+        }
+        None
     }
 }
 
@@ -1397,19 +1796,30 @@ fn python_all_named_by_string(ext: &Extraction) -> bool {
         })
 }
 
-/// Whether the `super(..)` a `super(..).m()` call is made through starts the
-/// walk at the class it is written in: `super()`, or `super(Enclosing, x)` with
-/// the enclosing class's own name as its first argument.
+/// Where a `super(..).m()` call starts its MRO walk.
+enum PythonSuperStart<'a> {
+    /// `super()` or `super(Enclosing, x)`: start after the enclosing class.
+    Enclosing,
+    /// `super(Other, x)` with a plain identifier first argument: start after
+    /// `Other` in the enclosing class's MRO.
+    Explicit(&'a str),
+}
+
+/// Which class the `super(..)` a `super(..).m()` call is made through starts
+/// its MRO walk after.
 ///
 /// The extractor keeps no arguments on a call, but it does keep every
 /// identifier it reads as a `Name` reference at its own span, so the arguments
 /// of the inner `super` call are the `Name`s inside its span. No names is the
-/// zero-argument form. Two names whose first is the enclosing class's bare
-/// name, written as `super(Name, x)` with at most one separator between them,
-/// is the explicit form of the same walk; anything else (another class, a
-/// dotted or computed first argument, a third argument) names a class this
-/// resolver does not follow and is refused.
-fn python_super_names_enclosing(ext: &Extraction, call: &ExtractedCall, enclosing: &str) -> bool {
+/// zero-argument form (`Enclosing`). Two plain names written as `super(Name, x)`
+/// with at most one separator between them name either `Enclosing` (when `Name`
+/// matches the enclosing class's bare name) or `Explicit(Name)`. Anything else
+/// (a dotted or computed first argument, a third argument) is refused.
+fn python_super_start_class<'a>(
+    ext: &'a Extraction,
+    call: &ExtractedCall,
+    enclosing: &str,
+) -> Option<PythonSuperStart<'a>> {
     let Some(inner) = ext.calls.iter().find(|inner| {
         inner.callee_name == "super"
             && inner.receiver_expr.is_none()
@@ -1418,7 +1828,7 @@ fn python_super_names_enclosing(ext: &Extraction, call: &ExtractedCall, enclosin
     }) else {
         // No `super(..)` call was recorded under this one: the receiver was
         // the bare name `super`, read as the zero-argument form before.
-        return true;
+        return Some(PythonSuperStart::Enclosing);
     };
     let mut names: Vec<&ExtractedReference> = ext
         .references
@@ -1431,15 +1841,20 @@ fn python_super_names_enclosing(ext: &Extraction, call: &ExtractedCall, enclosin
         .collect();
     names.sort_by_key(|reference| reference.span.start_byte);
     match names.as_slice() {
-        [] => true,
-        [first, second] => {
-            let own = enclosing.rsplit('.').next().unwrap_or(enclosing);
-            first.name == own
-                && first.span.start_byte == inner.span.start_byte + "super(".len()
+        [] => Some(PythonSuperStart::Enclosing),
+        [first, second]
+            if first.span.start_byte == inner.span.start_byte + "super(".len()
                 && second.span.start_byte <= first.span.end_byte + 2
-                && second.span.end_byte + 1 == inner.span.end_byte
+                && second.span.end_byte + 1 == inner.span.end_byte =>
+        {
+            let own = enclosing.rsplit('.').next().unwrap_or(enclosing);
+            if first.name == own {
+                Some(PythonSuperStart::Enclosing)
+            } else {
+                Some(PythonSuperStart::Explicit(first.name.as_str()))
+            }
         }
-        _ => false,
+        _ => None,
     }
 }
 

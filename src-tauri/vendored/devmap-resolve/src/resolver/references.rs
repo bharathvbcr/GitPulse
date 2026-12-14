@@ -46,7 +46,7 @@ impl Resolver {
                     return None;
                 }
                 let shown = target.clone();
-                return Some(self.reference_edge(
+                return self.reference_edge(
                     ext,
                     &ext.file_path,
                     &shown,
@@ -55,7 +55,7 @@ impl Resolver {
                         target_symbol: target,
                         target_file: ext.file_path.clone(),
                     },
-                ));
+                );
             }
             if let Some(found) =
                 self.rust_qualified_call(&ext.file_path, "self", name, true, site, true)
@@ -73,13 +73,13 @@ impl Resolver {
                 ) {
                     return None;
                 }
-                return Some(self.reference_edge(
+                return self.reference_edge(
                     ext,
                     target_file,
                     target_symbol,
                     reference,
                     found.clone(),
-                ));
+                );
             }
             return None;
         }
@@ -129,7 +129,7 @@ impl Resolver {
             });
         let class_is_known = python_class.is_some();
         if let Some(Some(found)) = python_class {
-            return Some(self.reference_edge(
+            return self.reference_edge(
                 ext,
                 &found.file,
                 &found.symbol,
@@ -139,7 +139,7 @@ impl Resolver {
                     target_file: found.file.clone(),
                     receiver_type: found.declaring_type,
                 },
-            ));
+            );
         }
         if let Some(class_type) = receiver_type.filter(|_| !class_is_known) {
             for member in Self::read_members(family, name) {
@@ -152,9 +152,10 @@ impl Resolver {
                         binding,
                         &class_type,
                         &member,
+                        reference.span.start_byte,
                     )
                 {
-                    return Some(self.reference_edge(
+                    return self.reference_edge(
                         ext,
                         target_file,
                         target_symbol,
@@ -164,11 +165,11 @@ impl Resolver {
                             target_file: target_file.clone(),
                             receiver_type,
                         },
-                    ));
+                    );
                 }
-                // Swift: a member the type does not write is the one a
+                // Swift and JS/TS: a member the type does not write is the one a
                 // superclass supplies, as it is for a call.
-                if family == LangFamily::Swift
+                if matches!(family, LangFamily::Swift | LangFamily::JsTs)
                     && !self.type_methods.contains_key(&(
                         family,
                         class_type.clone(),
@@ -178,7 +179,7 @@ impl Resolver {
                     if let Some((target_file, target_symbol, receiver_type)) =
                         self.inherited_method(family, &class_type, &member)
                     {
-                        return Some(self.reference_edge(
+                        return self.reference_edge(
                             ext,
                             &target_file,
                             &target_symbol,
@@ -188,7 +189,7 @@ impl Resolver {
                                 target_file: target_file.clone(),
                                 receiver_type,
                             },
-                        ));
+                        );
                     }
                 }
             }
@@ -230,7 +231,7 @@ impl Resolver {
                     return None;
                 }
                 let qualified = self.qualified_for(&target_file, &target_symbol);
-                return Some(self.reference_edge(
+                return self.reference_edge(
                     ext,
                     &target_file,
                     &target_symbol,
@@ -240,7 +241,7 @@ impl Resolver {
                         target_file: target_file.clone(),
                         receiver_type: receiver.to_string(),
                     },
-                ));
+                );
             }
             return None;
         }
@@ -264,7 +265,7 @@ impl Resolver {
                         )
                     })
                 {
-                    return Some(self.reference_edge(
+                    return self.reference_edge(
                         ext,
                         target_file,
                         target_symbol,
@@ -274,16 +275,18 @@ impl Resolver {
                             target_file: target_file.to_string(),
                             receiver_type: receiver.to_string(),
                         },
-                    ));
+                    );
                 }
             }
         }
 
-        // A Rust function named as a value through a module path:
-        // `commands::run` in `generate_handler![..]`, `.map(util::helper)`. The
-        // call ladder's rung 2d' places the module the same way and binds only
-        // a function in the one file that path names. A bare first segment is a
-        // module only when nothing here binds that name.
+        // A Rust item named through a module path:
+        // `commands::run` in `generate_handler![..]`, `.map(util::helper)`,
+        // `crate::query_match::StartQuery`, `crate::runner::Runner`. The
+        // call ladder's rung 2d' places the module the same way and binds a
+        // function, struct, variable, enum, or trait in the one file that path
+        // names. A bare first segment is a module only when nothing here binds
+        // that name.
         if family == LangFamily::Rust && !Self::receiver_is_self(receiver) {
             let site = Site::of(reference.span.start_byte);
             let bare_root_is_free = !Self::is_plain_ident(receiver)
@@ -312,13 +315,13 @@ impl Resolver {
                     self.rust_qualified_call(&ext.file_path, receiver, name, true, site, true)
                 {
                     let (target_file, target_symbol) = found.target()?;
-                    return Some(self.reference_edge(
+                    return self.reference_edge(
                         ext,
                         target_file,
                         target_symbol,
                         reference,
                         found.clone(),
-                    ));
+                    );
                 }
             }
         }
@@ -367,7 +370,7 @@ impl Resolver {
                     // `qualified_for` answers a bare name only when the file
                     // declares it once, and a second type spelling it left the
                     // edge pointing at `x`, which is no symbol anywhere.
-                    return Some(self.reference_edge(
+                    return self.reference_edge(
                         ext,
                         &target_file,
                         &target_symbol.clone(),
@@ -377,7 +380,7 @@ impl Resolver {
                             target_file: target_file.clone(),
                             receiver_type,
                         },
-                    ));
+                    );
                 }
                 // Same rule as the call ladder: an overridden `self.m` is not a
                 // deterministic reference target. Returning `None` here refuses
@@ -392,7 +395,7 @@ impl Resolver {
         // binding — the one local whose value is known.
         if let Some(module_file) = self.path_module_for(ext, reference.span.start_byte, receiver) {
             let (resolved_file, resolved_symbol) = self.lookup_in_package(module_file, name)?;
-            return Some(self.reference_edge(
+            return self.reference_edge(
                 ext,
                 &resolved_file,
                 &resolved_symbol,
@@ -402,7 +405,7 @@ impl Resolver {
                     target_file: resolved_file.clone(),
                     imported_from: receiver.to_string(),
                 },
-            ));
+            );
         }
         // JS/TS: a member of a module-scope const object (spread, alias,
         // forwarding, inline) or a factory-returned object referenced as a
@@ -468,22 +471,28 @@ impl Resolver {
                             imported_from: receiver.to_string(),
                         }
                     };
-                    return Some(self.reference_edge(
+                    return self.reference_edge(
                         ext,
                         &target_file,
                         &target_symbol,
                         reference,
                         resolution,
-                    ));
+                    );
                 }
                 jsobjects::ObjectMember::Abstain => return None,
                 jsobjects::ObjectMember::Absent => {}
             }
         }
-        if ext
+        let local_binding_blocks = ext
             .local_binding_at(reference.span.start_byte, receiver)
             .is_some()
-        {
+            && !(family == LangFamily::Python
+                && self.python_scoped_import_not_rebound(
+                    &ext.file_path,
+                    reference.enclosing_symbol.as_deref(),
+                    receiver,
+                ));
+        if local_binding_blocks {
             return None;
         }
         // The call ladder's rung-2b rule, for the same reason.
@@ -521,7 +530,7 @@ impl Resolver {
         ) {
             return None;
         }
-        Some(self.reference_edge(
+        self.reference_edge(
             ext,
             &resolved_file,
             &resolved_symbol,
@@ -531,7 +540,7 @@ impl Resolver {
                 target_file: resolved_file.clone(),
                 imported_from: receiver.to_string(),
             },
-        ))
+        )
     }
 
     /// The module a written type was qualified by, for a reference in type
@@ -657,13 +666,7 @@ impl Resolver {
             let resolution = self.java_type_reference_resolution(ext, reference)?;
             let (target_file, target_symbol) = resolution.target()?;
             let (target_file, target_symbol) = (target_file.to_string(), target_symbol.to_string());
-            return Some(self.reference_edge(
-                ext,
-                &target_file,
-                &target_symbol,
-                reference,
-                resolution,
-            ));
+            return self.reference_edge(ext, &target_file, &target_symbol, reference, resolution);
         }
         // C# `using` / `using Alias = ...` / enclosing-namespace lookup for
         // Type, Heritage, and Constructor references (strictly `LangFamily::CSharp`).
@@ -681,13 +684,13 @@ impl Resolver {
                     let (target_file, target_symbol) = resolution.target()?;
                     let (target_file, target_symbol) =
                         (target_file.to_string(), target_symbol.to_string());
-                    return Some(self.reference_edge(
+                    return self.reference_edge(
                         ext,
                         &target_file,
                         &target_symbol,
                         reference,
                         resolution,
-                    ));
+                    );
                 }
                 csharp_using::CSharpTypeRefVerdict::External { .. }
                 | csharp_using::CSharpTypeRefVerdict::Ambiguous { .. }
@@ -696,6 +699,52 @@ impl Resolver {
                 }
                 csharp_using::CSharpTypeRefVerdict::PassThrough => {}
             }
+        }
+        // PHP namespace-qualified / aliased / same-namespace type lookup
+        // (`php_namespace.rs`, strictly `LangFamily::Php`).
+        if family == LangFamily::Php
+            && matches!(
+                reference.kind,
+                ReferenceKind::Type
+                    | ReferenceKind::Heritage
+                    | ReferenceKind::HeritageInterface
+                    | ReferenceKind::Constructor
+            )
+        {
+            match self.resolve_php_type_reference(ext, reference) {
+                php_namespace::PhpVerdict::Bind(resolution) => {
+                    let (target_file, target_symbol) = resolution.target()?;
+                    let (target_file, target_symbol) =
+                        (target_file.to_string(), target_symbol.to_string());
+                    return self.reference_edge(
+                        ext,
+                        &target_file,
+                        &target_symbol,
+                        reference,
+                        resolution,
+                    );
+                }
+                php_namespace::PhpVerdict::Ambiguous { .. } => {
+                    return None;
+                }
+                php_namespace::PhpVerdict::PassThrough => {}
+            }
+        }
+        // Rust type, heritage, and type-qualifier references are answered
+        // directly by the dedicated Rust type route (enforcing Rust namespace,
+        // `SymbolKind::Trait` for `HeritageInterface`, strict qualified path
+        // resolution, and pre-upgrade fail-closed semantics) before the generic
+        // bare-name ladder.
+        if family == LangFamily::Rust
+            && matches!(
+                reference.kind,
+                ReferenceKind::Type
+                    | ReferenceKind::Heritage
+                    | ReferenceKind::HeritageInterface
+                    | ReferenceKind::TypeQualifier
+            )
+        {
+            return self.resolve_rust_type_reference(ext, reference);
         }
         if matches!(
             reference.kind,
@@ -727,6 +776,9 @@ impl Resolver {
             ReferenceKind::Type | ReferenceKind::Heritage | ReferenceKind::HeritageInterface
         );
         let is_type = |kind: SymbolKind| {
+            if family == LangFamily::Rust && reference.kind == ReferenceKind::HeritageInterface {
+                return kind == SymbolKind::Trait;
+            }
             matches!(
                 kind,
                 SymbolKind::Class
@@ -751,22 +803,25 @@ impl Resolver {
         // The binding lexical scope found is the only candidate there is, so
         // refusing it left every one of them with no reader and reported dead.
         //
-        // JavaScript and TypeScript keep the filter for annotations, but a
-        // class's `extends` is not one: it takes an expression, evaluated at
-        // runtime, and `class Admin extends Mixed` with
-        // `const Mixed = mixin(Base)` is the mixin idiom. The extractor files
-        // heritage for a `class` only — an interface's `extends` never arrives
-        // as `Heritage` — and `implements`, which does name a type, is
-        // `HeritageInterface` and stays filtered.
+        // JavaScript and TypeScript keep the filter for annotations and for
+        // interface `extends` clauses (which name types), but a class's
+        // `extends` takes an expression evaluated at runtime — `class Admin
+        // extends Mixed` with `const Mixed = mixin(Base)` is the mixin idiom —
+        // while `implements` is `HeritageInterface` and stays filtered.
         //
         // Same-file only. The global rung below has no scope proof, and the
         // import rung never filtered by kind.
+        let source_is_interface = reference
+            .enclosing_symbol
+            .as_deref()
+            .is_some_and(|enclosing| self.declares_interface(&ext.file_path, enclosing));
         let is_lexical_type = |kind: SymbolKind| {
             is_type(kind)
                 || (kind == SymbolKind::Variable
                     && (family == LangFamily::Python
                         || (family == LangFamily::JsTs
-                            && reference.kind == ReferenceKind::Heritage)))
+                            && reference.kind == ReferenceKind::Heritage
+                            && !source_is_interface)))
         };
 
         // X45. A *qualified* type is resolved by its qualifier, before any
@@ -800,10 +855,12 @@ impl Resolver {
             // and either way no declaration reachable by the bare name can be
             // the one written. Falling through would hand the reference to the
             // rungs that read the name alone — which is how `t *testing.T`
-            // bound to a local `type T struct`. A qualifier no import table
-            // names is a different case (Rust makes a crate addressable by path
-            // with no `use` of its root) and still falls through.
-            if self.qualifier_is_bound(&ext.file_path, qualifier) {
+            // bound to a local `type T struct`. In Rust, external and stdlib
+            // paths (`std::...`, `core::...`, `alloc::...`, or unbound crate
+            // prefixes) are written without a `use` of their root, so an
+            // unfollowed Rust `TypeQualifier` must also abstain rather than
+            // falling through to bare-name resolution.
+            if family == LangFamily::Rust || self.qualifier_is_bound(&ext.file_path, qualifier) {
                 return None;
             }
         }
@@ -863,7 +920,7 @@ impl Resolver {
                 if self.file_declares_as(&ext.file_path, &identity, |kind| {
                     !prefer_types || is_lexical_type(kind)
                 }) {
-                    return Some(self.reference_edge(
+                    return self.reference_edge(
                         ext,
                         &ext.file_path,
                         &identity,
@@ -872,7 +929,7 @@ impl Resolver {
                             target_symbol: identity.clone(),
                             target_file: ext.file_path.clone(),
                         },
-                    ));
+                    );
                 }
             }
         }
@@ -899,7 +956,7 @@ impl Resolver {
                         &member,
                         reference.span.start_byte,
                     ) {
-                        return Some(self.reference_edge(
+                        return self.reference_edge(
                             ext,
                             &target_file,
                             &target_symbol,
@@ -909,7 +966,7 @@ impl Resolver {
                                 target_file: target_file.clone(),
                                 receiver_type,
                             },
-                        ));
+                        );
                     }
                 }
             }
@@ -928,13 +985,16 @@ impl Resolver {
                 if let Some((resolved_file, resolved_sym)) = self
                     .lookup_in_package(target_f, target_sym)
                     .filter(|(resolved_file, resolved_sym)| {
-                        family != LangFamily::CStyle
-                            || self.candidate_is_visible_from(
-                                family,
-                                &ext.file_path,
-                                resolved_file,
-                                resolved_sym,
-                            )
+                        (family != LangFamily::Rust
+                            || reference.kind != ReferenceKind::HeritageInterface
+                            || self.file_declares_as(resolved_file, resolved_sym, is_type))
+                            && (family != LangFamily::CStyle
+                                || self.candidate_is_visible_from(
+                                    family,
+                                    &ext.file_path,
+                                    resolved_file,
+                                    resolved_sym,
+                                ))
                     })
                 {
                     if matches!(
@@ -949,7 +1009,7 @@ impl Resolver {
                     ) {
                         return None;
                     }
-                    return Some(self.reference_edge(
+                    return self.reference_edge(
                         ext,
                         &resolved_file,
                         &resolved_sym,
@@ -959,7 +1019,7 @@ impl Resolver {
                             target_file: resolved_file.clone(),
                             imported_from: ext.file_path.clone(),
                         },
-                    ));
+                    );
                 }
                 bound_by_unfollowable_import = true;
             }
@@ -988,7 +1048,7 @@ impl Resolver {
                     !prefer_types || is_type(kind)
                 })
             {
-                return Some(self.reference_edge(
+                return self.reference_edge(
                     ext,
                     &target_file,
                     name,
@@ -998,7 +1058,7 @@ impl Resolver {
                         target_file: target_file.clone(),
                         package_name,
                     },
-                ));
+                );
             }
         }
         if family == LangFamily::Swift && receiver.is_none() {
@@ -1007,7 +1067,7 @@ impl Resolver {
                     !prefer_types || is_type(kind)
                 })
             {
-                return Some(self.reference_edge(
+                return self.reference_edge(
                     ext,
                     &target_file,
                     &target_symbol.clone(),
@@ -1017,7 +1077,7 @@ impl Resolver {
                         target_file: target_file.clone(),
                         package_name,
                     },
-                ));
+                );
             }
         }
 
@@ -1058,13 +1118,13 @@ impl Resolver {
                     if let Some((target_file, target_symbol)) = resolution.target() {
                         let (target_file, target_symbol) =
                             (target_file.to_string(), target_symbol.to_string());
-                        return Some(self.reference_edge(
+                        return self.reference_edge(
                             ext,
                             &target_file,
                             &target_symbol,
                             reference,
                             resolution,
-                        ));
+                        );
                     }
                 }
             }
@@ -1126,7 +1186,10 @@ impl Resolver {
                 None
             };
             if let Some((target_f, _, _, target_identity)) = single_target {
-                if self.rust_unique_rung_declines(family, &ext.file_path, name, target_f, site)
+                // Python has no implicit cross-file globals: an unimported
+                // bare reference never reaches a declaration in another file.
+                if (family == LangFamily::Python && target_f != &ext.file_path)
+                    || self.rust_unique_rung_declines(family, &ext.file_path, name, target_f, site)
                     || !self.candidate_is_visible_from(
                         family,
                         &ext.file_path,
@@ -1169,7 +1232,7 @@ impl Resolver {
                 {
                     return None;
                 }
-                return Some(self.reference_edge(
+                return self.reference_edge(
                     ext,
                     target_f,
                     target_identity,
@@ -1179,7 +1242,7 @@ impl Resolver {
                         target_file: target_f.clone(),
                         family,
                     },
-                ));
+                );
             }
         }
         None
@@ -1354,7 +1417,7 @@ impl Resolver {
         } else {
             return None;
         };
-        Some(self.reference_edge(ext, &target_file, &reference.name, reference, resolution))
+        self.reference_edge(ext, &target_file, &reference.name, reference, resolution)
     }
 
     /// Every Metal shader entry point `ext` declares, into `entry_names`. See
@@ -1407,7 +1470,7 @@ impl Resolver {
             .as_deref()
             .filter(|_| reference.enclosing_symbol.is_none());
         let Some(item) = item else {
-            return vec![edge(reference)];
+            return edge(reference).into_iter().collect();
         };
         let item_symbol = format!("{}::{item}", ext.file_path);
         if ext
@@ -1417,7 +1480,7 @@ impl Resolver {
         {
             let mut owned = reference.clone();
             owned.enclosing_symbol = Some(item_symbol);
-            return vec![edge(&owned)];
+            return edge(&owned).into_iter().collect();
         }
         let mut readers: Vec<&str> = ext
             .references
@@ -1432,11 +1495,11 @@ impl Resolver {
         readers.sort_unstable();
         readers.dedup();
         if readers.is_empty() {
-            return vec![edge(reference)];
+            return edge(reference).into_iter().collect();
         }
         readers
             .into_iter()
-            .map(|reader| {
+            .filter_map(|reader| {
                 let mut owned = reference.clone();
                 owned.enclosing_symbol = Some(reader.to_string());
                 edge(&owned)
@@ -1502,6 +1565,75 @@ impl Resolver {
         })
     }
 
+    /// Resolve the canonical `source_symbol` for a heritage reference.
+    ///
+    /// When the declaring type exists in `ext.symbols`, its local
+    /// `enclosing_symbol` is already canonical. For Swift, an `extension Type:
+    /// Protocol` in a separate file emits no duplicate type symbol for `Type`,
+    /// so `enclosing_symbol` is absent from `ext.symbols`; resolve its bare
+    /// type name through `same_swift_module_target` or unique-global type
+    /// lookup, and abstain (`None`) when the extended type is unindexed or
+    /// ambiguous instead of inventing a phantom source symbol.
+    pub(super) fn resolve_heritage_source_symbol(
+        &self,
+        ext: &Extraction,
+        reference: &ExtractedReference,
+    ) -> Option<String> {
+        let Some(enclosing) = reference.enclosing_symbol.as_deref() else {
+            return Some(ext.file_path.clone());
+        };
+        if ext
+            .symbols
+            .iter()
+            .any(|symbol| symbol.qualified_name == enclosing)
+        {
+            return Some(enclosing.to_string());
+        }
+        if LangFamily::from_lang(&ext.language) != LangFamily::Swift {
+            return Some(enclosing.to_string());
+        }
+        let bare = enclosing.rsplit("::").next().unwrap_or(enclosing);
+        if bare.is_empty() {
+            return None;
+        }
+        let is_swift_type = |kind: SymbolKind| {
+            matches!(
+                kind,
+                SymbolKind::Class
+                    | SymbolKind::Struct
+                    | SymbolKind::Enum
+                    | SymbolKind::Interface
+                    | SymbolKind::Trait
+            )
+        };
+        if let Some((decl_file, decl_symbol, _)) =
+            self.same_swift_module_target(&ext.file_path, bare, is_swift_type)
+        {
+            return Some(self.qualified_for(&decl_file, &decl_symbol));
+        }
+        let hits: Vec<_> = self
+            .symbol_index
+            .get(bare)?
+            .iter()
+            .filter(|(path, kind, candidate_family, identity)| {
+                *candidate_family == LangFamily::Swift
+                    && is_swift_type(*kind)
+                    && self.candidate_is_visible_from(
+                        LangFamily::Swift,
+                        &ext.file_path,
+                        path,
+                        identity,
+                    )
+            })
+            .collect();
+        let first = hits.first()?;
+        if hits.iter().all(|hit| hit.0 == first.0 && hit.3 == first.3) {
+            Some(self.qualified_for(&first.0, &first.3))
+        } else {
+            None
+        }
+    }
+
     pub(super) fn reference_edge(
         &self,
         ext: &Extraction,
@@ -1509,21 +1641,28 @@ impl Resolver {
         target_sym: &str,
         reference: &ExtractedReference,
         resolution: Resolution,
-    ) -> ResolvedEdge {
+    ) -> Option<ResolvedEdge> {
         let target_symbol = self.qualified_for(target_file, target_sym);
-        let source_symbol = reference
-            .enclosing_symbol
-            .clone()
-            .unwrap_or_else(|| ext.file_path.clone());
+        let source_symbol = if matches!(
+            reference.kind,
+            ReferenceKind::Heritage | ReferenceKind::HeritageInterface
+        ) {
+            self.resolve_heritage_source_symbol(ext, reference)?
+        } else {
+            reference
+                .enclosing_symbol
+                .clone()
+                .unwrap_or_else(|| ext.file_path.clone())
+        };
         // The confidence comes from the rung that found the target, exactly as
         // it does for a call. This function used to stamp every reference
         // `DETERMINISTIC`, including the bare-name `UniqueGlobal` rung, so a
         // reference resolved on evidence the call ladder rates `HIGH` outranked
         // that call — and a `min_confidence = 1.0` query kept the weaker one.
-        ResolvedEdge::resolved(
+        Some(ResolvedEdge::resolved(
             ext.file_path.clone(),
             target_file.to_string(),
-            source_symbol,
+            source_symbol.clone(),
             target_symbol,
             // The edge kind follows the reference kind, so `Extends` and
             // `Implements` come out of the ladder that already exists — same
@@ -1534,8 +1673,14 @@ impl Resolver {
                 // Swift, Kotlin and Python write a base class and an interface
                 // in one syntax, so the extractor can only say `Extends`. The
                 // resolver knows what the supertype is: an indexed interface is
-                // implemented, not extended.
-                ReferenceKind::Heritage if self.declares_interface(target_file, target_sym) => {
+                // implemented, not extended. TypeScript separates `extends` and
+                // `implements` in its grammar, so interface-to-interface
+                // inheritance stays `Extends`.
+                ReferenceKind::Heritage
+                    if self.declares_interface(target_file, target_sym)
+                        && !(LangFamily::from_lang(&ext.language) == LangFamily::JsTs
+                            && self.declares_interface(&ext.file_path, &source_symbol)) =>
+                {
                     EdgeKind::Implements
                 }
                 ReferenceKind::Heritage => EdgeKind::Extends,
@@ -1544,7 +1689,7 @@ impl Resolver {
             },
             Arc::new(resolution),
             Some(format!("{:?}", reference.kind)),
-        )
+        ))
     }
 
     /// Start the module ladder at the deepest rung that could match an indexed
@@ -1568,7 +1713,7 @@ impl Resolver {
         // `+ 1` because `crate::a::b` probes `src/a/b.rs`, which has one more
         // path component than the specifier has segments. Deliberately
         // generous: this must never cut a rung that could have matched.
-        let ceiling = self.max_indexed_path_depth.saturating_add(1);
+        let ceiling = self.max_indexed_path_depth.get().saturating_add(1);
         if parts.len() > ceiling {
             parts.truncate(ceiling);
         }

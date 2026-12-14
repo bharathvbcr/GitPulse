@@ -13,6 +13,7 @@ pub mod bounded;
 pub mod cancel;
 pub mod cas;
 pub mod code_graph;
+pub mod contract;
 pub mod cypher;
 pub mod digest;
 pub mod doc_drift;
@@ -23,6 +24,7 @@ pub mod export;
 pub mod federate;
 pub mod freshness;
 pub mod guides;
+pub mod honesty;
 pub mod host;
 pub mod hygiene;
 pub mod inventory;
@@ -33,7 +35,9 @@ pub mod map_preview;
 pub mod model;
 pub mod overlay;
 mod page;
+pub mod params;
 pub mod query_match;
+pub mod recovery;
 pub mod rung;
 pub mod scope;
 pub mod snapshots;
@@ -45,17 +49,19 @@ pub mod semantic;
 pub mod viz;
 pub mod workspace;
 pub mod workspace_answer;
+pub mod workspace_index;
 
 // Embedder facade: a host that depends on `devmap-query` should not need a
 // second path dependency merely to name the Store accepted by
 // `StoreQueryEngine`, or to resolve the canonical store path. These re-export
 // the exact crate instances used here.
+pub use devmap_analyze;
 pub use devmap_extract::paths;
 pub use devmap_store;
 
 pub use artifacts::{
-    should_regenerate, write_atomic, writer_identity, ArtifactCurrency, ArtifactFingerprint,
-    ArtifactRecord, ArtifactStamp,
+    should_regenerate, write_atomic, write_atomic_streaming, writer_identity, ArtifactCurrency,
+    ArtifactFingerprint, ArtifactRecord, ArtifactStamp,
 };
 pub use ask::*;
 pub use bounded::{
@@ -81,11 +87,13 @@ pub use escape::{html_escape, render_symbol_label};
 pub use evidence::{EvidenceFile, EvidencePack, EvidenceRole, EvidenceUnit};
 pub use federate::{
     federate_impact, federate_impact_in, federate_impact_with_opts, federate_status,
-    federate_status_with_opts, FederateOptions, FederatedDefinition, FederatedDegradedRepo,
-    FederatedHitKind, FederatedImpactHit, FederatedImpactReport, FederatedRepoSpec,
-    FederatedRepoStatus, FederatedStatusReport, FederatedWorkspaceManifest, Freshness,
-    OpenedWorkspace, RootConfinement, WorkspaceBound, DEFAULT_FEDERATE_LIMIT, MAX_FEDERATE_LIMIT,
+    federate_status_in, federate_status_with_opts, FederateOptions, FederatedDefinition,
+    FederatedDegradedRepo, FederatedHitKind, FederatedImpactHit, FederatedImpactReport,
+    FederatedRepoSpec, FederatedRepoStatus, FederatedStatusReport, FederatedWorkspaceManifest,
+    Freshness, OpenedWorkspace, RootConfinement, WorkspaceBound, DEFAULT_FEDERATE_LIMIT,
+    MAX_FEDERATE_LIMIT,
 };
+pub use honesty::{HonestyCategory, HonestyCaveat, HonestySeverity, HonestySummary};
 pub use lean_tcb::{
     analyze_lean_tcb, audit_lean_tcb_tree, audit_lean_tcb_tree_with_mode, LeanKernelMode,
     LeanTcbDeclaration, LeanTcbFileAudit, LeanTcbFileDeclaration, LeanTcbFileHole, LeanTcbHole,
@@ -110,9 +118,18 @@ pub use stacked::{
     FileRecord, GcBasesReport, StackLease, StackedStatus, StackedStore, StackedSyncReport,
     SyncTarget, DEFAULT_REBASE_DELTA_BYTES, DEFAULT_REBASE_DIRTY_FILES, STACK_FORMAT_VERSION,
 };
+pub use workspace_index::{
+    sync_workspace_index, workspace_index_path, WorkspaceSyncReport, WORKSPACE_INDEX_FILENAME,
+    WORKSPACE_INDEX_SCHEMA_VERSION,
+};
 
 pub use cas::{blake3_hash, CasAstStore, CAS_TOMBSTONE};
 pub use overlay::{OverlayEdge, RoaringBitmap, WorktreeOverlay};
+pub use params::{
+    DEFAULT_EXPLORE_LIMIT, DEFAULT_MIN_CONFIDENCE, DEFAULT_TOKEN_BUDGET, DEFAULT_WALK_DEPTH,
+    MAX_EXPLORE_LIMIT, MAX_LISTED_ALTERNATIVES, NEIGHBOR_FAN_OUT_MULTIPLIER, RUNG_LABELS,
+    SYMBOL_KIND_LABELS,
+};
 pub use rung::{
     filter_by_rung, histogram as rung_histogram, LadderHistogram, ResolutionLadderTier, Rung,
     RungHistogram,

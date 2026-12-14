@@ -2139,16 +2139,28 @@ fn a_go_file_without_a_real_constraint_reports_none() {
     assert!(!python.go_build_constrained, "the flag is Go-only");
 }
 
-/// `__all__` is read only where it is actually assigned.
+fn parse_python_all_exports(source: &str) -> std::collections::BTreeSet<String> {
+    let language: tree_sitter::Language = tree_sitter_python::LANGUAGE.into();
+    let mut parser = Parser::new();
+    parser
+        .set_language(&language)
+        .expect("python grammar must load");
+    let tree = parser
+        .parse(source, None)
+        .expect("python source must parse");
+    python_all_exports(tree.root_node(), source)
+}
+
+/// `__all__` is read only where it is actually assigned at module scope.
 ///
-/// The slice offset past the `__all__` token was mutable from `+` to `-`
-/// and `*`. `__all__` is a module's explicit public API, so a name in it can
-/// never be dead; reading the wrong slice either loses the list (every
-/// exported name becomes deletable) or reads an arbitrary window of source
-/// as export names.
+/// `__all__` is a module's explicit public API, so a name in it can never be
+/// dead; reading the syntax tree rather than raw source text avoids losing
+/// type-annotated or commented lists and avoids reading docstrings or nested
+/// scopes as module exports.
 #[test]
 fn python_all_is_read_only_where_it_is_assigned() {
-    let exports = python_all_exports("__all__ = [\"alpha\", 'beta']\n__all__ += [\"gamma\"]\n");
+    let exports =
+        parse_python_all_exports("__all__ = [\"alpha\", 'beta']\n__all__ += [\"gamma\"]\n");
     assert_eq!(
         exports.iter().map(String::as_str).collect::<Vec<_>>(),
         ["alpha", "beta", "gamma"],
@@ -2158,24 +2170,24 @@ fn python_all_is_read_only_where_it_is_assigned() {
 
     // A name that merely contains `__all__` is not an `__all__` assignment.
     assert!(
-        python_all_exports("my__all__ = [\"nope\"]\n").is_empty(),
+        parse_python_all_exports("my__all__ = [\"nope\"]\n").is_empty(),
         "a longer identifier must not be read as `__all__`"
     );
 
     // An `__all__` inside a comment is not a declaration.
     assert!(
-        python_all_exports("# __all__ = [\"ignored\"]\n").is_empty(),
+        parse_python_all_exports("# __all__ = [\"ignored\"]\n").is_empty(),
         "a commented-out `__all__` must not export"
     );
     assert!(
-        python_all_exports("x = 1  # see __all__ = [\"ignored\"]\n").is_empty(),
+        parse_python_all_exports("x = 1  # see __all__ = [\"ignored\"]\n").is_empty(),
         "a trailing comment must not export"
     );
 
     // A real declaration after a decoy on an earlier line is still found,
     // so skipping a decoy must not abandon the scan.
     assert_eq!(
-        python_all_exports(
+        parse_python_all_exports(
             "my__all__ = [\"nope\"]\n# __all__ = [\"ignored\"]\n__all__ = [\"real\"]\n"
         )
         .iter()
@@ -2185,22 +2197,21 @@ fn python_all_is_read_only_where_it_is_assigned() {
         "decoys are skipped without abandoning the scan"
     );
 
-    // An indented `__all__` (a conditional or class-level export list) is
-    // still a declaration: the character before it is whitespace, which is
-    // neither an identifier character nor a comment.
+    // An indented `__all__` inside a module-level conditional block is still a
+    // module-scope declaration.
     assert_eq!(
-        python_all_exports("if TYPE_CHECKING:\n    __all__ = [\"scoped\"]\n")
+        parse_python_all_exports("if TYPE_CHECKING:\n    __all__ = [\"scoped\"]\n")
             .iter()
             .map(String::as_str)
             .collect::<Vec<_>>(),
         ["scoped"],
-        "an indented `__all__` must still be read"
+        "an indented module-level `__all__` must still be read"
     );
 
-    // A decoy and the real declaration on the *same* line: the scan must
-    // resume just past the decoy token, not overshoot it.
+    // A decoy and the real declaration on the *same* line: the AST keeps each
+    // statement distinct.
     assert_eq!(
-        python_all_exports("mod__all__ = 1; __all__ = [\"real\"]\n")
+        parse_python_all_exports("mod__all__ = 1; __all__ = [\"real\"]\n")
             .iter()
             .map(String::as_str)
             .collect::<Vec<_>>(),
@@ -2209,11 +2220,97 @@ fn python_all_is_read_only_where_it_is_assigned() {
     );
 
     // No `__all__` at all yields nothing.
-    assert!(python_all_exports("def f(): pass\n").is_empty());
+    assert!(parse_python_all_exports("def f(): pass\n").is_empty());
 
     // A truncated list does not panic and does not invent names.
-    assert!(python_all_exports("__all__ = [\n").is_empty());
-    assert!(python_all_exports("__all__").is_empty());
+    assert!(parse_python_all_exports("__all__ = [\n").is_empty());
+    assert!(parse_python_all_exports("__all__").is_empty());
+}
+
+#[test]
+fn python_all_handles_typed_comments_docstrings_scopes_and_string_forms() {
+    // Type-annotated assignments (list and tuple) must be recognized.
+    assert_eq!(
+        parse_python_all_exports(concat!(
+            "__all__: list[str] = [\"typed_a\", \"typed_b\"]\n",
+            "__all__: tuple[str, ...] = (\"typed_c\",)\n",
+            "__all__: list[str]\n",
+        ))
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>(),
+        ["typed_a", "typed_b", "typed_c"],
+        "type-annotated `__all__` declarations must be extracted"
+    );
+
+    // Comments with brackets, parens, quotes, or apostrophes must not truncate
+    // or corrupt the list.
+    assert_eq!(
+        parse_python_all_exports(concat!(
+            "__all__ = [\n",
+            "    \"first\",  # don't break on ] or ) or 'quote'\n",
+            "    # [ignored_in_comment]\n",
+            "    \"second\",\n",
+            "]\n",
+        ))
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>(),
+        ["first", "second"],
+        "comments inside `__all__` must not truncate subsequent entries"
+    );
+
+    // `__all__` inside docstrings, function bodies, or class bodies is not a
+    // module-scope declaration.
+    assert!(
+        parse_python_all_exports(concat!(
+            "\"\"\"\n",
+            "Example:\n",
+            "    __all__ = [\"from_docstring\"]\n",
+            "\"\"\"\n",
+            "def f():\n",
+            "    __all__ = [\"from_func\"]\n",
+            "class C:\n",
+            "    __all__ = [\"from_class\"]\n",
+            "    def m(self):\n",
+            "        __all__ = [\"from_method\"]\n",
+        ))
+        .is_empty(),
+        "docstrings and nested scopes must not publish module exports"
+    );
+
+    // Concatenated strings, parenthesized containers, f-strings with
+    // interpolation, bytes, and dynamic expressions.
+    assert_eq!(
+        parse_python_all_exports(concat!(
+            "__all__ = [\n",
+            "    \"con\" \"cat\",\n",
+            "    (\"paren_\"\n",
+            "     \"concat\"),\n",
+            "    f\"{dynamic}\",\n",
+            "    b\"bytes_ignored\",\n",
+            "    DYNAMIC_VAR,\n",
+            "    get_name(),\n",
+            "    *OTHER_ALL,\n",
+            "    \"kept\",\n",
+            "]\n",
+            "__all__ += ([\"extra_list\"])\n",
+            "__all__ -= [\"removed\"]\n",
+        ))
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>(),
+        ["concat", "extra_list", "kept", "paren_concat"],
+        "concatenated literals and parenthesized lists are collected while dynamic, interpolated, bytes, and non-`+=` forms are ignored"
+    );
+
+    // Truncated list with partial valid entries must not panic and may return
+    // empty or partial literals.
+    let partial = parse_python_all_exports("__all__ = [\"alpha\", \"unterminated\n");
+    assert!(
+        partial.is_empty() || partial.iter().all(|name| name == "alpha"),
+        "truncated `__all__` must never panic or invent garbage: {partial:?}"
+    );
 }
 
 /// A function nested inside a method belongs to the method, not the class.
@@ -3253,13 +3350,8 @@ fn a_named_go_receiver_binds_its_type_and_an_anonymous_one_does_not() {
     );
 }
 
-/// Only a bare identifier before `from` is a default binding.
-///
-/// The guard sits on the *brace-less* import path, so the discriminating
-/// shape is a modified default import: `import type Foo from 'm'` has no
-/// braces, and its pre-`from` text is two words. Collapsed to `||`, that
-/// whole string becomes the module's alias and every reference resolved
-/// through it looks for a binding named `type Foo` that no symbol has.
+/// Type-only and value default imports both extract their bound identifier
+/// from the `import_clause` AST node rather than slicing raw text before `from`.
 #[test]
 fn a_multi_word_import_clause_is_not_an_alias() {
     let extraction = extract_treesitter(
@@ -3277,9 +3369,9 @@ fn a_multi_word_import_clause_is_not_an_alias() {
             .clone()
     };
     assert_eq!(
-        alias_of("m"),
-        None,
-        "`type Foo` is not a single default binding and must not become an alias"
+        alias_of("m").as_deref(),
+        Some("Foo"),
+        "`import type Foo from 'm'` binds the default identifier `Foo` via its AST clause"
     );
     assert_eq!(
         alias_of("pkg").as_deref(),
@@ -4211,6 +4303,9 @@ fn go_composite_literals_reference_the_named_type_they_construct() {
 #[test]
 fn linked_grammar_keys_cover_every_grammar_for_arm() {
     for lang in GRAMMAR_LANGUAGE_KEYS {
+        if !cfg!(devmap_has_vendored_grammars) && matches!(*lang, "vue" | "liquid") {
+            continue;
+        }
         assert!(
             grammar_for(lang).is_some()
                 || UNSAFE_GRAMMARS

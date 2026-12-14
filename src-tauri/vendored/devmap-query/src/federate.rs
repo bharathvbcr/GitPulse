@@ -534,6 +534,7 @@ pub(crate) struct OpenedRepo {
     /// The full status, under [`Freshness::WalkTree`].
     pub(crate) status: Option<devmap_store::StoreStatus>,
     pub(crate) latest_generation: u32,
+    pub(crate) pending_count: usize,
     pub(crate) staleness_reason: Option<String>,
 }
 
@@ -614,6 +615,18 @@ pub(crate) enum ExtractionsUnread {
     Stopped(&'static str),
     /// The store would not give them up; the store's own message.
     Failed(String),
+}
+
+/// Bounded worker count for parallel per-repository workspace operations:
+/// `min(available_parallelism, 4)` (capped to `item_count`).
+pub(crate) fn workspace_worker_count(item_count: usize) -> usize {
+    if item_count <= 1 {
+        return item_count;
+    }
+    let avail = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1);
+    avail.min(4).min(item_count).max(1)
 }
 
 impl OpenedWorkspace {
@@ -709,19 +722,89 @@ impl OpenedWorkspace {
         self
     }
 
+    /// Execute `work` across every declared workspace entry in parallel using
+    /// `std::thread::scope` with at most `min(available_parallelism, 4)`
+    /// workers, returning results in deterministic manifest order.
+    pub(crate) fn map_entries_parallel<T, F>(&self, work: F) -> Vec<T>
+    where
+        T: Send,
+        F: Fn(&WorkspaceEntry) -> T + Sync,
+    {
+        let count = self.entries.len();
+        let workers = workspace_worker_count(count);
+        if workers <= 1 {
+            return self.entries.iter().map(work).collect();
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let batches: Vec<Vec<(usize, T)>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                handles.push(scope.spawn(|| {
+                    let mut local = Vec::new();
+                    loop {
+                        let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if idx >= count {
+                            break;
+                        }
+                        let item = work(&self.entries[idx]);
+                        local.push((idx, item));
+                    }
+                    local
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|handle| match handle.join() {
+                    Ok(batch) => batch,
+                    Err(panic) => std::panic::resume_unwind(panic),
+                })
+                .collect()
+        });
+        let mut ordered: Vec<Option<T>> = (0..count).map(|_| None).collect();
+        for batch in batches {
+            for (idx, item) in batch {
+                ordered[idx] = Some(item);
+            }
+        }
+        ordered
+            .into_iter()
+            .map(|slot| slot.expect("every workspace entry index is visited once"))
+            .collect()
+    }
+
     /// One opened repository's extractions, abandoned when the bound runs out.
+    /// The workspace index sync builds a whole repository snapshot from them;
+    /// queries that can drop rows as they go use [`Self::visit_extractions`].
     pub(crate) fn read_extractions(
         &self,
         opened: &OpenedRepo,
     ) -> std::result::Result<Vec<devmap_extract::model::Extraction>, ExtractionsUnread> {
+        let mut extractions = Vec::new();
+        self.visit_extractions(opened, |extraction| extractions.push(extraction))?;
+        Ok(extractions)
+    }
+
+    /// Stream one opened repository's extractions one row at a time via
+    /// `visit`, abandoned when the bound runs out.
+    pub(crate) fn visit_extractions<F>(
+        &self,
+        opened: &OpenedRepo,
+        visit: F,
+    ) -> std::result::Result<(), ExtractionsUnread>
+    where
+        F: FnMut(devmap_extract::model::Extraction),
+    {
         let mut why = None;
-        let read = opened.store.latest_extractions_until(&mut || {
-            why = self.bound.spent();
-            why.is_some()
-        });
+        let read = opened.store.visit_latest_extractions_until(
+            &mut || {
+                why = self.bound.spent();
+                why.is_some()
+            },
+            visit,
+        );
         match read {
-            Ok(Some(extractions)) => Ok(extractions),
-            Ok(None) => Err(ExtractionsUnread::Stopped(
+            Ok(true) => Ok(()),
+            Ok(false) => Err(ExtractionsUnread::Stopped(
                 why.unwrap_or("the call's time budget ran out"),
             )),
             Err(error) => Err(ExtractionsUnread::Failed(error.to_string())),
@@ -766,42 +849,49 @@ impl OpenedWorkspace {
     }
 
     /// One health row per declared repository, in manifest order: what its
-    /// store holds when it opened, or why it did not. Counts are present only
-    /// under [`Freshness::WalkTree`].
+    /// store holds when it opened, or why it did not. Under
+    /// [`Freshness::GenerationOnly`], node and edge counts are still read
+    /// cheaply from SQLite without walking the working tree.
     pub fn status_rows(&self) -> Vec<FederatedRepoStatus> {
-        self.entries
-            .iter()
-            .map(|entry| match self.open_entry(entry) {
-                Ok(opened) => FederatedRepoStatus {
+        self.map_entries_parallel(|entry| match self.open_entry(entry) {
+            Ok(opened) => {
+                let (symbols, edges) = match &opened.status {
+                    Some(status) => (
+                        Some(status.node_count as u64),
+                        Some(status.edge_count as u64),
+                    ),
+                    None => match opened
+                        .store
+                        .latest_generation_counts(opened.latest_generation)
+                    {
+                        Ok((nodes, edges)) => (Some(nodes as u64), Some(edges as u64)),
+                        Err(_) => (None, None),
+                    },
+                };
+                FederatedRepoStatus {
                     repo: opened.spec.name.clone(),
                     root: opened.resolved_root.display().to_string(),
                     db_path: opened.db_path.display().to_string(),
                     healthy: opened.staleness_reason.is_none(),
                     schema_version: Some(CURRENT_SCHEMA_VERSION),
                     generation: Some(opened.latest_generation),
-                    symbols: opened
-                        .status
-                        .as_ref()
-                        .map(|status| status.node_count as u64),
-                    edges: opened
-                        .status
-                        .as_ref()
-                        .map(|status| status.edge_count as u64),
+                    symbols,
+                    edges,
                     degraded_reason: opened.staleness_reason.clone(),
-                },
-                Err(refused) => FederatedRepoStatus {
-                    repo: refused.repo.clone(),
-                    root: refused.root.clone(),
-                    db_path: refused.db_path.clone(),
-                    healthy: false,
-                    schema_version: None,
-                    generation: None,
-                    symbols: None,
-                    edges: None,
-                    degraded_reason: Some(refused.degraded_reason),
-                },
-            })
-            .collect()
+                }
+            }
+            Err(refused) => FederatedRepoStatus {
+                repo: refused.repo.clone(),
+                root: refused.root.clone(),
+                db_path: refused.db_path.clone(),
+                healthy: false,
+                schema_version: None,
+                generation: None,
+                symbols: None,
+                edges: None,
+                degraded_reason: Some(refused.degraded_reason),
+            },
+        })
     }
 
     /// Each declared repository's name and root as the registry spells it,
@@ -959,6 +1049,7 @@ fn open_repo_readonly(
         store,
         status,
         latest_generation,
+        pending_count: pending,
         staleness_reason,
     })
 }
@@ -974,6 +1065,12 @@ pub fn federate_status_with_opts(
     opts: FederateOptions,
 ) -> Result<FederatedStatusReport> {
     let workspace = OpenedWorkspace::from_manifest(workspace_path, &opts, Freshness::WalkTree)?;
+    Ok(federate_status_in(&workspace))
+}
+
+/// [`federate_status_with_opts`] over a workspace the caller already opened —
+/// with the freshness and [`WorkspaceBound`] it chose.
+pub fn federate_status_in(workspace: &OpenedWorkspace) -> FederatedStatusReport {
     let repos = workspace.status_rows();
     let degraded: Vec<FederatedDegradedRepo> = repos
         .iter()
@@ -989,15 +1086,15 @@ pub fn federate_status_with_opts(
     // queried *and* degraded.
     let queried = repos.iter().filter(|row| row.generation.is_some()).count();
     let walk_incomplete = !degraded.is_empty() || queried == 0;
-    Ok(FederatedStatusReport {
-        workspace_path: workspace_path.display().to_string(),
+    FederatedStatusReport {
+        workspace_path: workspace.manifest_path().display().to_string(),
         root_confinement: workspace.root_confinement.clone(),
         repos_total: workspace.repos_total(),
         repos_queried: queried,
         repos_degraded: degraded,
         walk_incomplete,
         repos,
-    })
+    }
 }
 
 fn bare_symbol_name(target: &str) -> &str {
@@ -1024,7 +1121,7 @@ fn bare_symbol_name(target: &str) -> &str {
 /// found no Python definition at all, so every Python caller, however well its
 /// import was proven, was reported as a namesake. A leading underscore is the
 /// language's own "not for importers" mark, and is honoured.
-fn importable(
+pub(crate) fn importable(
     ext: &devmap_extract::model::Extraction,
     sym: &devmap_extract::model::ExtractedSymbol,
 ) -> bool {
@@ -1041,6 +1138,25 @@ fn importable(
         // Module scope: `pkg/__init__.py::shared_helper`, not
         // `pkg/__init__.py::Widget.render`.
         && sym.qualified_name == format!("{}::{}", ext.file_path, sym.name)
+}
+
+/// [`importable`] over a definition read from the store's `payload_nodes`
+/// (see `Store::find_symbol_definitions_matching`) rather than a decoded
+/// extraction.
+fn importable_stored(def: &devmap_store::StoredSymbolDefinition) -> bool {
+    use devmap_extract::model::SymbolKind;
+    if def.is_exported {
+        return true;
+    }
+    def.language == "python"
+        && matches!(
+            SymbolKind::from_persisted(&def.kind),
+            Some(SymbolKind::Function | SymbolKind::Class | SymbolKind::Variable)
+        )
+        && !def.name.starts_with('_')
+        // Module scope: `pkg/__init__.py::shared_helper`, not
+        // `pkg/__init__.py::Widget.render`.
+        && def.qualified_name == format!("{}::{}", def.file_path, def.name)
 }
 
 fn name_matches_target(candidate: &str, full_target: &str, bare: &str) -> bool {
@@ -1103,6 +1219,13 @@ struct ScanFile {
 }
 
 impl ScanFile {
+    fn is_empty(&self) -> bool {
+        self.imports.is_empty()
+            && self.calls.is_empty()
+            && self.references.is_empty()
+            && self.reexports == 0
+    }
+
     fn keep(ext: devmap_extract::model::Extraction, target: &str, bare: &str) -> Self {
         let aliases = target_aliases(&ext.imports, target, bare);
         let wanted = |name: &str| {
@@ -1177,6 +1300,140 @@ fn target_aliases(
     aliases
 }
 
+/// Reconstruct only the [`ScanFile`] entries needed by step 2 of
+/// [`federate_impact_in`] for one cache-backed repository using indexed SQLite
+/// lookups on `.devmap/workspace_index.sqlite`.
+fn load_cached_scan_files(
+    reader: &crate::workspace_index::WorkspaceIndexReader,
+    repo_name: &str,
+    target: &str,
+    bare: &str,
+    providers: &crate::engine::ImportProviders,
+    defining_repo_names: &BTreeSet<String>,
+) -> Result<Vec<ScanFile>> {
+    use crate::workspace_index::{index_bare_key, CachedSymbolRef};
+
+    let mut files: BTreeMap<String, ScanFile> = BTreeMap::new();
+    let mut seen_import_ids: BTreeSet<i64> = BTreeSet::new();
+
+    // 1. Imports that explicitly name `bare` (or have `bare` as module tail).
+    let named_imports = reader.imports_naming_bare(repo_name, bare)?;
+    for item in named_imports {
+        if !seen_import_ids.insert(item.id) {
+            continue;
+        }
+        let entry = files
+            .entry(item.file_path.clone())
+            .or_insert_with(|| ScanFile {
+                file_path: item.file_path,
+                language: item.language,
+                imports: Vec::new(),
+                calls: Vec::new(),
+                references: Vec::new(),
+                reexports: 0,
+            });
+        entry.imports.push(item.import);
+    }
+
+    // 2. Imports whose module specifier can reach any defining repository.
+    if !defining_repo_names.is_empty() {
+        let filter = providers.prefix_filter_for(repo_name, |r| defining_repo_names.contains(r));
+        let provider_imports = reader.imports_matching_prefixes(repo_name, &filter)?;
+        for item in provider_imports {
+            if !seen_import_ids.insert(item.id) {
+                continue;
+            }
+            let entry = files
+                .entry(item.file_path.clone())
+                .or_insert_with(|| ScanFile {
+                    file_path: item.file_path,
+                    language: item.language,
+                    imports: Vec::new(),
+                    calls: Vec::new(),
+                    references: Vec::new(),
+                    reexports: 0,
+                });
+            entry.imports.push(item.import);
+        }
+    }
+
+    // Collect local aliases per file and the distinct bare keys to query in `symbol_refs`.
+    let mut file_aliases: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut ref_bare_keys: BTreeSet<String> = BTreeSet::new();
+    ref_bare_keys.insert(bare.to_string());
+    for (file_path, scan_file) in &files {
+        let aliases = target_aliases(&scan_file.imports, target, bare);
+        if !aliases.is_empty() {
+            for alias in &aliases {
+                let k = index_bare_key(alias);
+                if !k.is_empty() {
+                    ref_bare_keys.insert(k.to_string());
+                }
+            }
+            file_aliases.insert(file_path.clone(), aliases);
+        }
+    }
+
+    // 3. Calls and non-call references matching `bare` or any discovered alias.
+    for key in &ref_bare_keys {
+        let refs = reader.symbol_refs_by_bare(repo_name, key)?;
+        for item in refs {
+            match item {
+                CachedSymbolRef::Call {
+                    file_path,
+                    language,
+                    call,
+                } => {
+                    let wanted = name_matches_target(&call.callee_name, target, bare)
+                        || file_aliases.get(&file_path).is_some_and(|aliases| {
+                            aliases
+                                .iter()
+                                .any(|a| name_matches_target(&call.callee_name, a, a))
+                        });
+                    if !wanted {
+                        continue;
+                    }
+                    let entry = files.entry(file_path.clone()).or_insert_with(|| ScanFile {
+                        file_path,
+                        language,
+                        imports: Vec::new(),
+                        calls: Vec::new(),
+                        references: Vec::new(),
+                        reexports: 0,
+                    });
+                    entry.calls.push(call);
+                }
+                CachedSymbolRef::Reference {
+                    file_path,
+                    language,
+                    reference,
+                } => {
+                    let wanted = name_matches_target(&reference.name, target, bare)
+                        || file_aliases.get(&file_path).is_some_and(|aliases| {
+                            aliases
+                                .iter()
+                                .any(|a| name_matches_target(&reference.name, a, a))
+                        });
+                    if !wanted {
+                        continue;
+                    }
+                    let entry = files.entry(file_path.clone()).or_insert_with(|| ScanFile {
+                        file_path,
+                        language,
+                        imports: Vec::new(),
+                        calls: Vec::new(),
+                        references: Vec::new(),
+                        reexports: 0,
+                    });
+                    entry.references.push(reference);
+                }
+            }
+        }
+    }
+
+    Ok(files.into_values().collect())
+}
+
 /// Find cross-repo references, imports, and namesakes matching `target` across
 /// sibling repositories declared in `workspace_path` with explicit root-confinement options.
 pub fn federate_impact_with_opts(
@@ -1212,116 +1469,312 @@ pub fn federate_impact_in(
         );
     }
 
-    let mut repos_degraded: Vec<FederatedDegradedRepo> = Vec::new();
-    let mut repos_unexamined: Vec<String> = Vec::new();
-    // Step 1, one repository at a time with full freshness, keeping only what
-    // defines the target. Holding every repository's extractions at once peaked
-    // at 5 GB over a 21-repository registry.
-    let mut queried: Vec<(&WorkspaceEntry, PathBuf, Vec<ScanFile>)> = Vec::new();
-    let mut defining_repos: Vec<FederatedDefinition> = Vec::new();
-    let mut defining_repo_names: BTreeSet<String> = BTreeSet::new();
+    // Open the materialized workspace index cache strictly read-only if present
+    // and valid. Unusual targets whose `bare` name contains a path/member
+    // delimiter fall back to live reads so indexed `bare_name` lookups stay exact.
+    let cache_eligible = !bare.contains([':', '.', '/']);
+    let cache_reader = if cache_eligible {
+        crate::workspace_index::WorkspaceIndexReader::open_read_only(workspace.manifest_path())
+    } else {
+        None
+    };
+    // The reader holds one SQLite connection, which is `Send` but not `Sync`,
+    // so the parallel step-1 workers share it through a mutex. Its lookups are
+    // small indexed reads; serialising them costs little next to a live scan.
+    let cache_lock = std::sync::Mutex::new(cache_reader);
 
-    for entry in &workspace.entries {
+    enum QueriedRepo<'a> {
+        Live {
+            entry: &'a WorkspaceEntry,
+            resolved_root: PathBuf,
+            files: Vec<ScanFile>,
+        },
+        Cached {
+            entry: &'a WorkspaceEntry,
+            resolved_root: PathBuf,
+            dynamic_import_count: usize,
+        },
+    }
+
+    enum ImpactEntryOutcome {
+        Refused(FederatedDegradedRepo),
+        Unread {
+            repo: String,
+            staleness: Option<FederatedDegradedRepo>,
+            degraded: FederatedDegradedRepo,
+        },
+        Cached {
+            resolved_root: PathBuf,
+            staleness: Option<FederatedDegradedRepo>,
+            definitions: Vec<FederatedDefinition>,
+            defines_target: bool,
+            dynamic_import_count: usize,
+        },
+        Examined {
+            resolved_root: PathBuf,
+            staleness: Option<FederatedDegradedRepo>,
+            definitions: Vec<FederatedDefinition>,
+            defines_target: bool,
+            files: Vec<ScanFile>,
+        },
+    }
+
+    // Step 1: Open and scan repositories in parallel (bounded by
+    // `min(available_parallelism, 4)`). A repository whose cached stamp in the
+    // workspace index matches is answered from the cache without touching
+    // `file_payloads`. Otherwise `payload_nodes`/`nodes_fts` are queried for
+    // symbol definitions first and `file_payloads` is streamed one row at a
+    // time through `ScanFile::keep`, so non-matching payloads are dropped
+    // immediately without ever materializing a `Vec<Extraction>`.
+    let outcomes = workspace.map_entries_parallel(|entry| {
         let opened = match workspace.open_entry(entry) {
             Ok(opened) => opened,
-            Err(refused) => {
-                repos_unexamined.push(refused.repo.clone());
-                repos_degraded.push(refused);
-                continue;
-            }
+            Err(refused) => return ImpactEntryOutcome::Refused(refused),
         };
-        if let Some(stale_reason) = &opened.staleness_reason {
-            repos_degraded.push(FederatedDegradedRepo {
-                repo: opened.spec.name.clone(),
-                root: opened.resolved_root.display().to_string(),
-                db_path: opened.db_path.display().to_string(),
-                degraded_reason: stale_reason.clone(),
-            });
-        }
-        let extractions = match workspace.read_extractions(&opened) {
-            Ok(extractions) => extractions,
-            Err(unread) => {
-                let degraded_reason = match unread {
-                    ExtractionsUnread::Failed(err) => {
-                        format!("stored extractions could not be decoded: {err}")
-                    }
-                    ExtractionsUnread::Stopped(why) => {
-                        format!("not examined: {why} while its extractions were being read")
-                    }
-                };
-                repos_unexamined.push(opened.spec.name.clone());
-                repos_degraded.push(FederatedDegradedRepo {
+        let staleness =
+            opened
+                .staleness_reason
+                .as_ref()
+                .map(|stale_reason| FederatedDegradedRepo {
                     repo: opened.spec.name.clone(),
                     root: opened.resolved_root.display().to_string(),
                     db_path: opened.db_path.display().to_string(),
-                    degraded_reason,
+                    degraded_reason: stale_reason.clone(),
                 });
-                continue;
-            }
-        };
         let spec = &entry.spec;
         // Only the named --source-repo is searched for definitions; every
         // repository is still scanned for uses in step 2.
         let finds_definitions = source_repo.is_none_or(|src| spec.name == src);
-        let mut repo_defines = false;
-        for ext in extractions.iter().filter(|_| finds_definitions) {
-            let mut seen_def_names: BTreeSet<String> = BTreeSet::new();
-            for sym in &ext.symbols {
-                if importable(ext, sym)
-                    && (name_matches_target(&sym.name, target, bare)
-                        || name_matches_target(&sym.qualified_name, target, bare))
-                {
-                    repo_defines = true;
-                    seen_def_names.insert(sym.name.clone());
-                    defining_repos.push(FederatedDefinition {
-                        repo: spec.name.clone(),
-                        file_path: ext.file_path.clone(),
-                        symbol_name: sym.name.clone(),
-                        qualified_name: sym.qualified_name.clone(),
-                        kind: sym.kind.as_str().to_string(),
-                        is_exported: sym.is_exported,
-                    });
-                }
-            }
-            for exp in &ext.exports {
-                if name_matches_target(&exp.exported_name, target, bare)
-                    && !seen_def_names.contains(&exp.exported_name)
-                {
-                    repo_defines = true;
-                    seen_def_names.insert(exp.exported_name.clone());
-                    defining_repos.push(FederatedDefinition {
-                        repo: spec.name.clone(),
-                        file_path: ext.file_path.clone(),
-                        symbol_name: exp.exported_name.clone(),
-                        qualified_name: format!("{}::{}", ext.file_path, exp.exported_name),
-                        kind: "Export".to_string(),
-                        is_exported: true,
-                    });
+
+        // Cache-hit fast path: verify the cached stamp matches this admitted
+        // repository's live (root, db, generation_id, pending_count) and query
+        // exported definitions from SQLite without touching `file_payloads`.
+        {
+            let guard = cache_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(reader) = guard.as_ref() {
+                if let Some(dynamic_import_count) = reader.repo_stamp_matches(
+                    &spec.name,
+                    &opened.resolved_root,
+                    &opened.db_path,
+                    opened.latest_generation,
+                    opened.pending_count,
+                ) {
+                    let defs_result = if finds_definitions {
+                        reader.exported_definitions(&spec.name, bare)
+                    } else {
+                        Ok(Vec::new())
+                    };
+                    if let Ok(cached_defs) = defs_result {
+                        let definitions: Vec<FederatedDefinition> = cached_defs
+                            .into_iter()
+                            .filter(|def| {
+                                name_matches_target(&def.symbol_name, target, bare)
+                                    || name_matches_target(&def.qualified_name, target, bare)
+                            })
+                            .collect();
+                        let defines_target = !definitions.is_empty();
+                        return ImpactEntryOutcome::Cached {
+                            resolved_root: opened.resolved_root.clone(),
+                            staleness,
+                            definitions,
+                            defines_target,
+                            dynamic_import_count,
+                        };
+                    }
                 }
             }
         }
-        if repo_defines {
-            defining_repo_names.insert(spec.name.clone());
+
+        let mut definitions: Vec<FederatedDefinition> = Vec::new();
+        let mut seen_def_names_by_file: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        if finds_definitions {
+            match opened.store.find_symbol_definitions_matching(target, bare) {
+                Ok(stored_defs) => {
+                    for def in stored_defs {
+                        if importable_stored(&def) {
+                            seen_def_names_by_file
+                                .entry(def.file_path.clone())
+                                .or_default()
+                                .insert(def.name.clone());
+                            definitions.push(FederatedDefinition {
+                                repo: spec.name.clone(),
+                                file_path: def.file_path,
+                                symbol_name: def.name,
+                                qualified_name: def.qualified_name,
+                                kind: def.kind,
+                                is_exported: def.is_exported,
+                            });
+                        }
+                    }
+                }
+                Err(err) => {
+                    return ImpactEntryOutcome::Unread {
+                        repo: opened.spec.name.clone(),
+                        staleness,
+                        degraded: FederatedDegradedRepo {
+                            repo: opened.spec.name.clone(),
+                            root: opened.resolved_root.display().to_string(),
+                            db_path: opened.db_path.display().to_string(),
+                            degraded_reason: format!(
+                                "stored definitions could not be queried: {err}"
+                            ),
+                        },
+                    };
+                }
+            }
         }
-        // What step 2 reads, kept from this one decode. Decoding every store
-        // a second time for step 2 made this a third slower than holding all
-        // of them, and holding all of them peaked at 5 GB.
-        let files = extractions
-            .into_iter()
-            .map(|ext| ScanFile::keep(ext, target, bare))
-            .collect();
-        queried.push((entry, opened.resolved_root.clone(), files));
+
+        // When `--source-repo` names this repository, step 2 skips its uses
+        // unconditionally, so we only need to inspect its exports (if any) and
+        // do not retain `ScanFile` records for it.
+        let keep_scan_files = source_repo.is_none_or(|src| spec.name != src);
+        let mut files: Vec<ScanFile> = Vec::new();
+        let visited = workspace.visit_extractions(&opened, |ext| {
+            if finds_definitions && !ext.exports.is_empty() {
+                let seen_in_file = seen_def_names_by_file
+                    .entry(ext.file_path.clone())
+                    .or_default();
+                for exp in &ext.exports {
+                    if name_matches_target(&exp.exported_name, target, bare)
+                        && !seen_in_file.contains(&exp.exported_name)
+                    {
+                        seen_in_file.insert(exp.exported_name.clone());
+                        definitions.push(FederatedDefinition {
+                            repo: spec.name.clone(),
+                            file_path: ext.file_path.clone(),
+                            symbol_name: exp.exported_name.clone(),
+                            qualified_name: format!("{}::{}", ext.file_path, exp.exported_name),
+                            kind: "Export".to_string(),
+                            is_exported: true,
+                        });
+                    }
+                }
+            }
+            if keep_scan_files {
+                let scan_file = ScanFile::keep(ext, target, bare);
+                if !scan_file.is_empty() {
+                    files.push(scan_file);
+                }
+            }
+        });
+        if let Err(unread) = visited {
+            let degraded_reason = match unread {
+                ExtractionsUnread::Failed(err) => {
+                    format!("stored extractions could not be decoded: {err}")
+                }
+                ExtractionsUnread::Stopped(why) => {
+                    format!("not examined: {why} while its extractions were being read")
+                }
+            };
+            return ImpactEntryOutcome::Unread {
+                repo: opened.spec.name.clone(),
+                staleness,
+                degraded: FederatedDegradedRepo {
+                    repo: opened.spec.name.clone(),
+                    root: opened.resolved_root.display().to_string(),
+                    db_path: opened.db_path.display().to_string(),
+                    degraded_reason,
+                },
+            };
+        }
+        let defines_target = !definitions.is_empty();
+        ImpactEntryOutcome::Examined {
+            resolved_root: opened.resolved_root,
+            staleness,
+            definitions,
+            defines_target,
+            files,
+        }
+    });
+
+    let cache_reader = cache_lock
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let mut repos_degraded: Vec<FederatedDegradedRepo> = Vec::new();
+    let mut repos_unexamined: Vec<String> = Vec::new();
+    let mut queried: Vec<QueriedRepo<'_>> = Vec::new();
+    let mut defining_repos: Vec<FederatedDefinition> = Vec::new();
+    let mut defining_repo_names: BTreeSet<String> = BTreeSet::new();
+
+    for (entry, outcome) in workspace.entries.iter().zip(outcomes) {
+        match outcome {
+            ImpactEntryOutcome::Refused(refused) => {
+                repos_unexamined.push(refused.repo.clone());
+                repos_degraded.push(refused);
+            }
+            ImpactEntryOutcome::Unread {
+                repo,
+                staleness,
+                degraded,
+            } => {
+                if let Some(stale) = staleness {
+                    repos_degraded.push(stale);
+                }
+                repos_unexamined.push(repo);
+                repos_degraded.push(degraded);
+            }
+            ImpactEntryOutcome::Cached {
+                resolved_root,
+                staleness,
+                definitions,
+                defines_target,
+                dynamic_import_count,
+            } => {
+                if let Some(stale) = staleness {
+                    repos_degraded.push(stale);
+                }
+                if defines_target {
+                    defining_repo_names.insert(entry.spec.name.clone());
+                }
+                defining_repos.extend(definitions);
+                queried.push(QueriedRepo::Cached {
+                    entry,
+                    resolved_root,
+                    dynamic_import_count,
+                });
+            }
+            ImpactEntryOutcome::Examined {
+                resolved_root,
+                staleness,
+                definitions,
+                defines_target,
+                files,
+            } => {
+                if let Some(stale) = staleness {
+                    repos_degraded.push(stale);
+                }
+                if defines_target {
+                    defining_repo_names.insert(entry.spec.name.clone());
+                }
+                defining_repos.extend(definitions);
+                queried.push(QueriedRepo::Live {
+                    entry,
+                    resolved_root,
+                    files,
+                });
+            }
+        }
     }
 
     let repos_queried = queried.len();
     // Which repository an import reaches is answered once, by the owner
     // `devmap workspace links` asks too. What it could not read is part of
     // this answer's incompleteness, never silently nothing.
-    let providers = crate::engine::ImportProviders::collect(
-        queried
-            .iter()
-            .map(|(entry, root, _)| (entry.spec.name.as_str(), root.as_path())),
-    );
+    let providers = crate::engine::ImportProviders::collect(queried.iter().map(|q| match q {
+        QueriedRepo::Live {
+            entry,
+            resolved_root,
+            ..
+        }
+        | QueriedRepo::Cached {
+            entry,
+            resolved_root,
+            ..
+        } => (entry.spec.name.as_str(), resolved_root.as_path()),
+    }));
     // The files that hold a definition, per defining repository: an import
     // proves a call only when it reaches one of them.
     let mut defining_files: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
@@ -1338,7 +1791,10 @@ pub fn federate_impact_in(
     let mut skipped_reexports: usize = 0;
     let mut suppressed_multi_definer_files: usize = 0;
 
-    for (entry, _, files) in &queried {
+    for repo_item in &queried {
+        let entry = match repo_item {
+            QueriedRepo::Live { entry, .. } | QueriedRepo::Cached { entry, .. } => *entry,
+        };
         let spec = &entry.spec;
         let is_defining_repo = defining_repo_names.contains(&spec.name);
         // Skip the explicit --source-repo or the sole defining repository.
@@ -1351,6 +1807,36 @@ pub fn federate_impact_in(
         } else if defining_repo_names.len() == 1 && is_defining_repo {
             continue;
         }
+
+        let cached_files_storage: Vec<ScanFile>;
+        let files: &[ScanFile] = match repo_item {
+            QueriedRepo::Live { files, .. } => files.as_slice(),
+            QueriedRepo::Cached {
+                dynamic_import_count,
+                ..
+            } => {
+                skipped_dynamic_imports += *dynamic_import_count;
+                let reader = cache_reader
+                    .as_ref()
+                    .expect("cached repo requires an open cache reader");
+                if let Ok(reexp_names) = reader.reexport_names(&spec.name, bare) {
+                    skipped_reexports += reexp_names
+                        .iter()
+                        .filter(|name| name_matches_target(name, target, bare) || *name == "*")
+                        .count();
+                }
+                cached_files_storage = load_cached_scan_files(
+                    reader,
+                    &spec.name,
+                    target,
+                    bare,
+                    &providers,
+                    &defining_repo_names,
+                )?;
+                cached_files_storage.as_slice()
+            }
+        };
+
         for ext in files {
             // Re-exports referencing another module (not transitively followed).
             skipped_reexports += ext.reexports;
@@ -2030,6 +2516,114 @@ mod tests {
             "stale sibling repo must appear in repos_degraded: {:?}",
             stale_impact.repos_degraded
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn parallel_workspace_queries_are_deterministic_and_generation_only_reports_counts() {
+        let root = scratch("parallel-det");
+        let mut repos_json = Vec::new();
+        // Create 6 repositories (>4 worker cap) to exercise multi-threaded work stealing.
+        for i in 0..6 {
+            let name = format!("repo-{i}");
+            let repo_dir = root.join(&name);
+            std::fs::create_dir_all(&repo_dir).unwrap();
+            let (file, src) = if i == 0 {
+                std::fs::write(repo_dir.join("go.mod"), "module acme.dev/core\n\ngo 1.22\n")
+                    .unwrap();
+                (
+                    "core.go",
+                    "package core\n\nfunc ComputeMetric(v int) int { return v * 2 }\n",
+                )
+            } else {
+                std::fs::write(
+                    repo_dir.join("go.mod"),
+                    format!("module acme.dev/svc{i}\n\ngo 1.22\n"),
+                )
+                .unwrap();
+                (
+                    "svc.go",
+                    "package svc\n\nimport \"acme.dev/core\"\n\nfunc Handle() int { return core.ComputeMetric(7) }\n",
+                )
+            };
+            std::fs::write(repo_dir.join(file), src).unwrap();
+            let db = devmap_extract::paths::store_path(&repo_dir);
+            std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+            let store = Store::open(&db).unwrap();
+            let exts = devmap_extract::extract_tree(&repo_dir).unwrap();
+            let res = devmap_resolve::Resolver::new().resolve_all(&exts).unwrap();
+            let analysis = devmap_analyze::analyze(&exts, &res);
+            store
+                .save_generation_with_opts(
+                    &exts,
+                    &res,
+                    &analysis,
+                    devmap_store::GenerationWriteOpts {
+                        repo_root: Some(repo_dir.display().to_string()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            repos_json.push(serde_json::json!({"name": name, "root": repo_dir}));
+        }
+
+        let ws_path = root.join("workspace.json");
+        std::fs::write(
+            &ws_path,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "version": 1,
+                "repos": repos_json,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let opts = FederateOptions::default();
+        let ws_fast =
+            OpenedWorkspace::from_manifest(&ws_path, &opts, Freshness::GenerationOnly).unwrap();
+        let ws_walk = OpenedWorkspace::from_manifest(&ws_path, &opts, Freshness::WalkTree).unwrap();
+
+        // GenerationOnly status_rows populates accurate symbols and edges counts matching WalkTree.
+        let fast_status = federate_status_in(&ws_fast);
+        let walk_status = federate_status_in(&ws_walk);
+        assert_eq!(
+            serde_json::to_string(&fast_status).unwrap(),
+            serde_json::to_string(&walk_status).unwrap()
+        );
+        for row in &fast_status.repos {
+            assert!(
+                row.symbols.unwrap_or(0) > 0,
+                "expected symbols count: {row:?}"
+            );
+            assert!(row.edges.is_some(), "expected edges count: {row:?}");
+        }
+
+        // Repeated parallel runs of status, search, links, and impact produce byte-identical JSON.
+        let impact_a = serde_json::to_string(
+            &federate_impact_in(&ws_fast, "ComputeMetric", None, 200).unwrap(),
+        )
+        .unwrap();
+        let impact_b = serde_json::to_string(
+            &federate_impact_in(&ws_fast, "ComputeMetric", None, 200).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(impact_a, impact_b);
+
+        let links_a = serde_json::to_string(&crate::link_candidates(&ws_fast).unwrap()).unwrap();
+        let links_b = serde_json::to_string(&crate::link_candidates(&ws_fast).unwrap()).unwrap();
+        assert_eq!(links_a, links_b);
+
+        let search_a = serde_json::to_string(
+            &crate::workspace_search(&ws_fast, "ComputeMetric", 2000, false).unwrap(),
+        )
+        .unwrap();
+        let search_b = serde_json::to_string(
+            &crate::workspace_search(&ws_fast, "ComputeMetric", 2000, false).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(search_a, search_b);
 
         let _ = std::fs::remove_dir_all(&root);
     }

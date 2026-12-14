@@ -7,6 +7,14 @@ use rusqlite::{params, Connection, Result, TransactionBehavior};
 use std::ops::{Deref, DerefMut};
 use std::sync::MutexGuard;
 
+struct FtsSourceRow {
+    payload_id: i64,
+    ord: usize,
+    name: String,
+    qualified_name: String,
+    path: String,
+}
+
 /// The store's connection with `foreign_keys` switched off, switched back on
 /// by [`Self::restore`] on the way out and by `Drop` on every other way out.
 ///
@@ -503,20 +511,78 @@ impl Store {
         }
     }
 
-    /// Rebuild the full-text index from the latest generation's symbol rows.
+    /// Populate `nodes_fts` from every retained payload's symbols in `tx`.
     ///
-    /// The index is dropped and recreated rather than emptied. `DELETE FROM
-    /// nodes_fts` has to read the index to remove each row's postings, so on
-    /// exactly the damage this exists for — a corrupt structure record, the
-    /// "database disk image is malformed" that `status` and search now name —
-    /// it failed with the same error. Dropping an FTS5 table drops its shadow
-    /// tables without reading them. The definition is taken from the store's
-    /// own `sqlite_master`, so the table comes back as this store had it rather
-    /// than as a second copy of the DDL here would say.
+    /// Separated so in-place repair and the clean-clone fallback share the
+    /// exact same symbol query and rowid encoding.
+    fn populate_fts_in_tx(tx: &Connection) -> Result<()> {
+        let collected = Self::read_fts_source_rows(tx)?;
+        Self::insert_fts_rows(tx, &collected)
+    }
+
+    fn read_fts_source_rows(conn: &Connection) -> Result<Vec<FtsSourceRow>> {
+        let mut stmt = conn.prepare(
+            "SELECT n.payload_id, n.ord_in_file, n.name, n.qualified_name, p.path
+             FROM payload_nodes n
+             JOIN file_payloads fp ON fp.payload_id = n.payload_id
+             JOIN paths p ON p.id = fp.file_id
+             ORDER BY n.payload_id, n.ord_in_file",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(FtsSourceRow {
+                payload_id: row.get::<_, i64>(0)?,
+                ord: row.get::<_, u32>(1)? as usize,
+                name: row.get::<_, String>(2)?,
+                qualified_name: row.get::<_, String>(3)?,
+                path: row.get::<_, String>(4)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>>>()
+    }
+
+    fn insert_fts_rows(tx: &Connection, rows: &[FtsSourceRow]) -> Result<()> {
+        for row in rows {
+            let fts_rowid = Self::fts_rowid(row.payload_id, row.ord)?;
+            tx.prepare_cached(
+                "INSERT INTO nodes_fts (rowid, name, qualified_name, path) VALUES (?1, ?2, ?3, ?4)",
+            )?
+            .execute(params![fts_rowid, row.name, row.qualified_name, row.path])?;
+        }
+        Ok(())
+    }
+
+    /// Rebuild the full-text index from every retained payload's symbol rows.
+    ///
+    /// First attempts an in-place `DROP TABLE nodes_fts`, recreate, and
+    /// repopulate. When a shadow table's B-tree pages are damaged, SQLite
+    /// fails `DROP TABLE nodes_fts` itself with `SQLITE_CORRUPT`; in that case
+    /// this falls back to cloning all healthy non-FTS tables into a clean
+    /// sibling file, rebuilding `nodes_fts`, verifying integrity, and
+    /// atomically swapping the store file under the writer lock.
+    ///
+    /// If canonical non-FTS tables (such as `payload_nodes`) are also
+    /// unreadable, repair aborts without modifying the original store file.
     pub fn repair_fts(&self) -> Result<()> {
+        let _writer = if let Some(db_path) = self.db_path.as_deref() {
+            let lock_path = Self::writer_lock_path(db_path);
+            let held_here = super::held_writer_locks()
+                .as_ref()
+                .and_then(|held| held.get(&lock_path))
+                .is_some_and(|holder| *holder == std::thread::current().id());
+            if held_here {
+                None
+            } else {
+                Some(
+                    self.lock_writer(Self::WRITER_LOCK_WAIT)
+                        .map_err(|error| refusal(format!("{error:#}")))?,
+                )
+            }
+        } else {
+            None
+        };
+
         let mut conn = lock_conn(&self.conn)?;
-        let tx = conn.transaction()?;
-        let definition: String = tx
+        let definition: String = conn
             .query_row(
                 "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'nodes_fts'",
                 [],
@@ -529,45 +595,335 @@ impl Store {
                      DevMap store — run `devmap build`",
                 )
             })?;
-        tx.execute_batch("DROP TABLE nodes_fts")?;
-        tx.execute_batch(&definition)?;
-        // Every payload's symbols, not only the latest generation's: the index
-        // holds a row per symbol of every payload a retained generation names,
-        // and a payload shared by two of them is one set of rows. Rows the
-        // retention prune has not yet collected go back too, which is what the
-        // index held before it was damaged.
-        {
-            let mut stmt = tx.prepare(
-                "SELECT n.payload_id, n.ord_in_file, n.name, n.qualified_name, p.path
-                 FROM payload_nodes n
-                 JOIN file_payloads fp ON fp.payload_id = n.payload_id
-                 JOIN paths p ON p.id = fp.file_id
-                 ORDER BY n.payload_id, n.ord_in_file",
-            )?;
-            let rows = stmt.query_map([], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, u32>(1)? as usize,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                ))
-            })?;
-            let collected: Vec<_> = rows.collect::<Result<Vec<_>>>()?;
-            drop(stmt);
-            for (payload_id, ord, name, qn, path) in collected {
-                let fts_rowid = Self::fts_rowid(payload_id, ord)?;
-                tx.prepare_cached(
-                    "INSERT INTO nodes_fts (rowid, name, qualified_name, path) VALUES (?1, ?2, ?3, ?4)",
-                )?
-                .execute(params![fts_rowid, name, qn, path])?;
-            }
+
+        let is_corrupt = |error: &rusqlite::Error| {
+            error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseCorrupt)
+        };
+
+        // Attempt in-place drop + rebuild first. Keep canonical table reads
+        // distinct from FTS5 mutations so a corrupt `payload_nodes` table
+        // rolls back immediately instead of triggering a pointless clone.
+        enum InPlaceOutcome {
+            Repaired,
+            NeedsCleanClone(rusqlite::Error),
         }
-        tx.commit()?;
-        // The memo described the index this just replaced.
+
+        // `ask_fts` (schema v32) is rebuilt alongside `nodes_fts` when the
+        // schema has it, in place and in the clean clone alike.
+        let ask_definition: Option<String> = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'ask_fts'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        let in_place = (|| -> Result<InPlaceOutcome> {
+            let tx = conn.transaction()?;
+            if let Err(error) = tx.execute_batch("DROP TABLE nodes_fts") {
+                return if is_corrupt(&error) {
+                    Ok(InPlaceOutcome::NeedsCleanClone(error))
+                } else {
+                    Err(error)
+                };
+            }
+            if let Err(error) = tx.execute_batch(&definition) {
+                return if is_corrupt(&error) {
+                    Ok(InPlaceOutcome::NeedsCleanClone(error))
+                } else {
+                    Err(error)
+                };
+            }
+            // Canonical tables: if these fail with SQLITE_CORRUPT, roll back
+            // and return the error directly.
+            let collected = Self::read_fts_source_rows(&tx)?;
+            if let Err(error) = Self::insert_fts_rows(&tx, &collected) {
+                return if is_corrupt(&error) {
+                    Ok(InPlaceOutcome::NeedsCleanClone(error))
+                } else {
+                    Err(error)
+                };
+            }
+            if let Some(ask_def) = ask_definition.as_deref() {
+                let rebuilt = tx
+                    .execute_batch("DROP TABLE ask_fts")
+                    .and_then(|()| tx.execute_batch(ask_def))
+                    .and_then(|()| Self::backfill_ask_fts(&tx));
+                if let Err(error) = rebuilt {
+                    return if is_corrupt(&error) {
+                        Ok(InPlaceOutcome::NeedsCleanClone(error))
+                    } else {
+                        Err(error)
+                    };
+                }
+            }
+            if let Err(error) = tx.commit() {
+                return if is_corrupt(&error) {
+                    Ok(InPlaceOutcome::NeedsCleanClone(error))
+                } else {
+                    Err(error)
+                };
+            }
+            if let Some(detail) = Self::check_full_text_index_integrity(&conn)? {
+                return Ok(InPlaceOutcome::NeedsCleanClone(refusal(format!(
+                    "in-place FTS5 rebuild left index damaged: {detail}"
+                ))));
+            }
+            Ok(InPlaceOutcome::Repaired)
+        })()?;
+
+        if let InPlaceOutcome::NeedsCleanClone(corrupt_err) = in_place {
+            let Some(db_path) = self.db_path.as_deref() else {
+                return Err(corrupt_err);
+            };
+            self.repair_fts_by_clean_clone(
+                &mut conn,
+                db_path,
+                &definition,
+                ask_definition.as_deref(),
+            )?;
+        }
+
+        // The memos described the index/file this just replaced.
         if let Ok(mut cache) = self.fts_reachable.lock() {
             *cache = None;
         }
+        if let Ok(mut cache) = self.generation_counts.lock() {
+            *cache = None;
+        }
+        if let Ok(mut cache) = self.edge_index.lock() {
+            *cache = None;
+        }
+        if let Ok(mut cache) = self.generation_analysis_status.lock() {
+            *cache = None;
+        }
+        Ok(())
+    }
+
+    /// Clean-clone fallback for [`Store::repair_fts`]: copy every non-FTS
+    /// table, index, view, and `sqlite_sequence` entry into a clean sibling
+    /// file, rebuild `nodes_fts` (and `ask_fts` when the schema has it),
+    /// verify integrity, and atomically swap the
+    /// file under the writer lock.
+    fn repair_fts_by_clean_clone(
+        &self,
+        conn: &mut Connection,
+        db_path: &std::path::Path,
+        fts_definition: &str,
+        ask_fts_definition: Option<&str>,
+    ) -> Result<()> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        // Ownership-first rule: prove the owner record is still readable
+        // before creating or swapping any file.
+        Self::refuse_writes_when_owner_unreadable(db_path)?;
+
+        static CLONE_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = CLONE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut tmp_name = db_path.as_os_str().to_os_string();
+        tmp_name.push(format!(".fts-repair-{}-{seq}.tmp", std::process::id()));
+        let tmp_path = std::path::PathBuf::from(tmp_name);
+
+        struct TempCloneGuard {
+            path: std::path::PathBuf,
+            armed: bool,
+        }
+        impl Drop for TempCloneGuard {
+            fn drop(&mut self) {
+                if self.armed {
+                    crate::seed::discard_staged(&self.path);
+                }
+            }
+        }
+        let mut guard = TempCloneGuard {
+            path: tmp_path.clone(),
+            armed: true,
+        };
+
+        let page_size: i64 = conn.query_row("PRAGMA page_size", [], |row| row.get(0))?;
+        let user_version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+
+        let is_fts_object = |name: &str| -> bool {
+            name == "nodes_fts"
+                || Self::FTS_SHADOW_TABLES.contains(&name)
+                || name == "ask_fts"
+                || Self::ASK_FTS_SHADOW_TABLES.contains(&name)
+        };
+
+        // Read schema definitions from source `sqlite_master`.
+        let mut tables: Vec<(String, String)> = Vec::new();
+        let mut indexes: Vec<String> = Vec::new();
+        let mut views: Vec<String> = Vec::new();
+        let mut has_sqlite_sequence = false;
+        {
+            let mut stmt = conn.prepare(
+                "SELECT type, name, tbl_name, sql
+                 FROM sqlite_master
+                 WHERE sql IS NOT NULL
+                 ORDER BY rowid",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })?;
+            for entry in rows {
+                let (kind, name, tbl_name, sql) = entry?;
+                if name == "sqlite_sequence" {
+                    has_sqlite_sequence = true;
+                    continue;
+                }
+                if is_fts_object(&name) || is_fts_object(&tbl_name) {
+                    continue;
+                }
+                match kind.as_str() {
+                    "table" => tables.push((name, sql)),
+                    "index" => indexes.push(sql),
+                    "view" => views.push(sql),
+                    _ => {}
+                }
+            }
+        }
+
+        // Build and verify the clean sibling database.
+        {
+            let mut tmp_conn = Connection::open(&tmp_path)?;
+            Self::harden_connection(&tmp_conn)?;
+            tmp_conn.pragma_update(None, "page_size", page_size)?;
+            tmp_conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+            tmp_conn.pragma_update(None, "synchronous", "NORMAL")?;
+            tmp_conn.pragma_update(None, "temp_store", "MEMORY")?;
+            tmp_conn.pragma_update(None, "foreign_keys", "OFF")?;
+            Self::enable_wal(&tmp_conn)?;
+
+            let tmp_tx = tmp_conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            for (name, create_sql) in &tables {
+                tmp_tx.execute_batch(create_sql)?;
+                let escaped = name.replace('"', "\"\"");
+                let columns: Vec<String> = {
+                    let mut col_stmt =
+                        conn.prepare(&format!("PRAGMA table_info(\"{escaped}\")"))?;
+                    let mapped = col_stmt.query_map([], |row| row.get::<_, String>(1))?;
+                    mapped.collect::<Result<Vec<_>>>()?
+                };
+                if columns.is_empty() {
+                    continue;
+                }
+                let col_list: String = columns
+                    .iter()
+                    .map(|c| format!("\"{}\"", c.replace('"', "\"\"")))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let placeholders: String = (1..=columns.len())
+                    .map(|idx| format!("?{idx}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let select_sql = format!("SELECT {col_list} FROM \"{escaped}\"");
+                let insert_sql =
+                    format!("INSERT INTO \"{escaped}\" ({col_list}) VALUES ({placeholders})");
+
+                let mut src_stmt = conn.prepare(&select_sql)?;
+                let mut dst_stmt = tmp_tx.prepare(&insert_sql)?;
+                let mut src_rows = src_stmt.query([])?;
+                while let Some(row) = src_rows.next()? {
+                    let mut values = Vec::with_capacity(columns.len());
+                    for idx in 0..columns.len() {
+                        values.push(row.get::<_, rusqlite::types::Value>(idx)?);
+                    }
+                    dst_stmt.execute(rusqlite::params_from_iter(values.iter()))?;
+                }
+            }
+
+            if has_sqlite_sequence {
+                let seq_rows: Vec<(String, i64)> = {
+                    let mut stmt = conn.prepare("SELECT name, seq FROM sqlite_sequence")?;
+                    let mapped = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+                    mapped.collect::<Result<Vec<_>>>()?
+                };
+                tmp_tx.execute("DELETE FROM sqlite_sequence", [])?;
+                for (name, seq_val) in seq_rows {
+                    if !is_fts_object(&name) {
+                        tmp_tx.execute(
+                            "INSERT INTO sqlite_sequence (name, seq) VALUES (?1, ?2)",
+                            params![name, seq_val],
+                        )?;
+                    }
+                }
+            }
+
+            for sql in &indexes {
+                tmp_tx.execute_batch(sql)?;
+            }
+            for sql in &views {
+                tmp_tx.execute_batch(sql)?;
+            }
+
+            tmp_tx.execute_batch(fts_definition)?;
+            Self::populate_fts_in_tx(&tmp_tx)?;
+            if let Some(ask_def) = ask_fts_definition {
+                tmp_tx.execute_batch(ask_def)?;
+                Self::backfill_ask_fts(&tmp_tx)?;
+            }
+            tmp_tx.pragma_update(None, "user_version", user_version)?;
+            tmp_tx.commit()?;
+
+            tmp_conn.pragma_update(None, "foreign_keys", "ON")?;
+            Self::validate_schema(&tmp_conn)?;
+            if let Some(detail) = Self::check_full_text_index_integrity(&tmp_conn)? {
+                return Err(refusal(format!(
+                    "rebuilt full-text index failed integrity verification: {detail}"
+                )));
+            }
+            let quick: String = tmp_conn.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
+            if !quick.eq_ignore_ascii_case("ok") {
+                return Err(refusal(format!(
+                    "rebuilt store failed PRAGMA quick_check: {quick}"
+                )));
+            }
+            let _ = tmp_conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+        }
+
+        // Remove any lingering temp sidecars before swapping.
+        for suffix in crate::seed::SQLITE_SIDECARS {
+            let _ = std::fs::remove_file(crate::seed::sidecar(&tmp_path, suffix));
+        }
+
+        // Close the open file handle to `db_path` before removing its sidecars
+        // and atomically replacing it with the clean clone.
+        *conn = Connection::open_in_memory()?;
+
+        for suffix in crate::seed::SQLITE_SIDECARS {
+            let sidecar = crate::seed::sidecar(db_path, suffix);
+            if let Err(error) = crate::seed::remove_file_if_present(&sidecar) {
+                let _ = Self::reopen_repaired_connection(conn, db_path);
+                return Err(refusal(format!(
+                    "could not remove stale sidecar {} before swapping repaired store: {error:#}",
+                    sidecar.display()
+                )));
+            }
+        }
+
+        if let Err(error) = std::fs::rename(&tmp_path, db_path) {
+            let _ = Self::reopen_repaired_connection(conn, db_path);
+            return Err(refusal(format!(
+                "could not swap repaired store into {}: {error}",
+                db_path.display()
+            )));
+        }
+        guard.armed = false;
+
+        Self::reopen_repaired_connection(conn, db_path)
+    }
+
+    fn reopen_repaired_connection(conn: &mut Connection, db_path: &std::path::Path) -> Result<()> {
+        let fresh = Connection::open(db_path)?;
+        Self::harden_connection(&fresh)?;
+        Self::configure_connection(&fresh)?;
+        Self::enable_wal(&fresh)?;
+        *conn = fresh;
         Ok(())
     }
 
@@ -585,9 +941,13 @@ impl Store {
         let fts = tx
             .prepare_cached("DELETE FROM nodes_fts WHERE rowid >= ?1 AND rowid < ?2")?
             .execute(params![low, high])?;
+        tx.prepare_cached("DELETE FROM ask_fts WHERE rowid >= ?1 AND rowid < ?2")?
+            .execute(params![low, high])?;
         tx.prepare_cached("DELETE FROM payload_nodes WHERE payload_id = ?1")?
             .execute(params![payload_id])?;
         tx.prepare_cached("DELETE FROM payload_literals WHERE payload_id = ?1")?
+            .execute(params![payload_id])?;
+        tx.prepare_cached("DELETE FROM payload_routes WHERE payload_id = ?1")?
             .execute(params![payload_id])?;
         Ok(fts)
     }
@@ -698,6 +1058,14 @@ impl Store {
             )?;
             tx.execute(
                 "DELETE FROM generation_dead_symbols WHERE generation_id = ?1",
+                params![old_gen],
+            )?;
+            tx.execute(
+                "DELETE FROM generation_edge_snapshots WHERE generation_id = ?1",
+                params![old_gen],
+            )?;
+            tx.execute(
+                "DELETE FROM generation_status_summary WHERE generation_id = ?1",
                 params![old_gen],
             )?;
             tx.execute("DELETE FROM generations WHERE id = ?1", params![old_gen])?;
@@ -851,6 +1219,7 @@ impl Store {
         // index merges on its own schedule.
         if fts_rows_removed > 0 {
             tx.execute("INSERT INTO nodes_fts(nodes_fts) VALUES('optimize')", [])?;
+            tx.execute("INSERT INTO ask_fts(ask_fts) VALUES('optimize')", [])?;
         }
 
         tx.commit()?;
@@ -925,6 +1294,15 @@ impl Store {
         self.try_get_cached_extraction_with(key, parse_stored_extraction)
     }
 
+    #[cfg(feature = "parse")]
+    pub fn try_get_cached_extraction_for_path(
+        &self,
+        path: &str,
+        key: &devmap_extract::cache::CacheKey,
+    ) -> Result<Option<devmap_extract::model::Extraction>> {
+        self.try_get_cached_extraction_for_path_with(Some(path), key, parse_stored_extraction)
+    }
+
     /// Read one cached extraction, parsing with `parse`.
     ///
     /// The connection guard covers the SELECT only. `parse` runs after that
@@ -940,12 +1318,104 @@ impl Store {
     where
         E: std::fmt::Display,
     {
+        let mut parse = Some(parse);
+        self.try_get_cached_extraction_for_path_with(None, key, |json| {
+            parse
+                .take()
+                .expect("unfiltered lookup parses at most one payload")(json)
+        })
+    }
+
+    #[cfg(feature = "parse")]
+    fn query_generation_files_fallback(
+        conn: &rusqlite::Connection,
+        path: Option<&str>,
+        key: &devmap_extract::cache::CacheKey,
+        what: &str,
+    ) -> Result<Option<crate::payload_codec::StoredDocument>> {
+        match path {
+            Some(path) => conn
+                .query_row(
+                    "SELECT extraction_json FROM generation_files
+                     WHERE content_hash = ?1 AND language = ?2
+                       AND grammar_version = ?3 AND analyzer_version = ?4
+                       AND file_id = (SELECT id FROM paths WHERE path = ?5)
+                       AND (parse_outcome_json NOT LIKE '{\"Failed\":%'
+                            OR engine_json LIKE '{\"NotApplicable\":%')
+                     ORDER BY generation_id DESC
+                     LIMIT 1",
+                    params![
+                        key.content_hash as i64,
+                        key.language,
+                        key.grammar_version,
+                        key.analyzer_version,
+                        path
+                    ],
+                    |row| crate::payload_codec::StoredDocument::from_value(row.get_ref(0)?, what),
+                )
+                .optional(),
+            None => conn
+                .query_row(
+                    "SELECT extraction_json FROM generation_files
+                     WHERE content_hash = ?1 AND language = ?2
+                       AND grammar_version = ?3 AND analyzer_version = ?4
+                       AND (parse_outcome_json NOT LIKE '{\"Failed\":%'
+                            OR engine_json LIKE '{\"NotApplicable\":%')
+                     ORDER BY generation_id DESC
+                     LIMIT 1",
+                    params![
+                        key.content_hash as i64,
+                        key.language,
+                        key.grammar_version,
+                        key.analyzer_version
+                    ],
+                    |row| crate::payload_codec::StoredDocument::from_value(row.get_ref(0)?, what),
+                )
+                .optional(),
+        }
+    }
+
+    #[cfg(feature = "parse")]
+    fn decode_cached_payload<E>(
+        table: &str,
+        document: crate::payload_codec::StoredDocument,
+        key: &devmap_extract::cache::CacheKey,
+        parse: &mut impl FnMut(&str) -> std::result::Result<devmap_extract::model::Extraction, E>,
+    ) -> Result<devmap_extract::model::Extraction>
+    where
+        E: std::fmt::Display,
+    {
+        let what = format!("{table} content {:#018x}", key.content_hash);
+        let json = document.into_json(&what)?;
+        parse(&json).map_err(|error| {
+            refusal(format!(
+                "stored extraction payload in {table} for content \
+                 {hash:#018x} ({language}, grammar {grammar}, analyzer \
+                 {analyzer}) is invalid: {error}",
+                hash = key.content_hash,
+                language = key.language,
+                grammar = key.grammar_version,
+                analyzer = key.analyzer_version,
+            ))
+        })
+    }
+
+    #[cfg(feature = "parse")]
+    fn try_get_cached_extraction_for_path_with<E>(
+        &self,
+        path: Option<&str>,
+        key: &devmap_extract::cache::CacheKey,
+        mut parse: impl FnMut(&str) -> std::result::Result<devmap_extract::model::Extraction, E>,
+    ) -> Result<Option<devmap_extract::model::Extraction>>
+    where
+        E: std::fmt::Display,
+    {
+        let what = format!("content {:#018x}", key.content_hash);
         // The guard ends with this block. `parse` must not run while it is
         // held: the incremental extraction pass reloads every cached file on
         // rayon, and decoding under the mutex makes that pass serial.
         let payload = {
             let conn = lock_conn(&self.conn)?;
-            let what = format!("content {:#018x}", key.content_hash);
             let payload: Option<crate::payload_codec::StoredDocument> = conn
                 .query_row(
                     "SELECT payload_json FROM extraction_cache
@@ -976,28 +1446,12 @@ impl Store {
             // generation's is the one served, and a failed parse is never
             // served: the cache does not admit one (`cache_admits`), and a
             // generation built under a wall-clock refusal would otherwise
-            // hand it back as a hit for bytes that parse.
+            // hand it back as a hit for bytes that parse. Legacy `NotApplicable`
+            // rows (prose/data) are still admitted so existing stores hit cache
+            // immediately.
             match payload {
                 Some(found) => Some(("extraction_cache", found)),
-                None => conn
-                    .query_row(
-                        "SELECT extraction_json FROM generation_files
-                         WHERE content_hash = ?1 AND language = ?2
-                           AND grammar_version = ?3 AND analyzer_version = ?4
-                           AND parse_outcome_json NOT LIKE '{\"Failed\":%'
-                         ORDER BY generation_id DESC
-                         LIMIT 1",
-                        params![
-                            key.content_hash as i64,
-                            key.language,
-                            key.grammar_version,
-                            key.analyzer_version
-                        ],
-                        |row| {
-                            crate::payload_codec::StoredDocument::from_value(row.get_ref(0)?, &what)
-                        },
-                    )
-                    .optional()?
+                None => Self::query_generation_files_fallback(&conn, path, key, &what)?
                     .map(|json| ("generation_files", json)),
             }
         };
@@ -1009,23 +1463,35 @@ impl Store {
         // A frame is decompressed here, after the guard: the incremental pass
         // reloads every cached file on rayon, and decompression must not make
         // it serial any more than parsing may.
-        payload
-            .map(|(table, document)| {
-                let what = format!("{table} content {:#018x}", key.content_hash);
-                let json = document.into_json(&what)?;
-                parse(&json).map_err(|error| {
-                    refusal(format!(
-                        "stored extraction payload in {table} for content \
-                         {hash:#018x} ({language}, grammar {grammar}, analyzer \
-                         {analyzer}) is invalid: {error}",
-                        hash = key.content_hash,
-                        language = key.language,
-                        grammar = key.grammar_version,
-                        analyzer = key.analyzer_version,
-                    ))
-                })
-            })
-            .transpose()
+        let Some((table, document)) = payload else {
+            return Ok(None);
+        };
+        let parsed = Self::decode_cached_payload(table, document, key, &mut parse)?;
+        if table == "extraction_cache" {
+            if let Some(expected_path) = path {
+                if parsed.file_path != expected_path {
+                    // `extraction_cache` is keyed without `file_path`, so a
+                    // byte-identical twin may occupy that slot. Fall back to
+                    // the path-filtered `generation_files` lookup instead of
+                    // returning a miss.
+                    let fallback = {
+                        let conn = lock_conn(&self.conn)?;
+                        Self::query_generation_files_fallback(
+                            &conn,
+                            Some(expected_path),
+                            key,
+                            &what,
+                        )?
+                    };
+                    return fallback
+                        .map(|doc| {
+                            Self::decode_cached_payload("generation_files", doc, key, &mut parse)
+                        })
+                        .transpose();
+                }
+            }
+        }
+        Ok(Some(parsed))
     }
 
     #[cfg(feature = "parse")]
@@ -1905,5 +2371,107 @@ mod cached_read_tests {
             .expect("cached read")
             .expect("row");
         assert_eq!(via.file_path, "big.py");
+    }
+
+    fn save_batch(store: &Store, extractions: &[devmap_extract::model::Extraction]) {
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(extractions);
+        let resolution = resolver.resolve_all(extractions).expect("resolve");
+        let analysis = devmap_analyze::analyze(extractions, &resolution);
+        store
+            .save_generation(extractions, &resolution, &analysis)
+            .expect("save generation");
+    }
+
+    #[test]
+    fn try_get_cached_extraction_for_path_resolves_twins_and_falls_back_from_extraction_cache() {
+        let store = Store::open_in_memory().expect("store");
+        let source = "def identical():\n    return 7\n";
+        let twin_a = extract_file("src/twin_a.py", source);
+        let twin_b = extract_file("src/twin_b.py", source);
+        let key = CacheKey::for_source(&twin_a.language, source);
+
+        save_batch(&store, &[twin_a.clone(), twin_b.clone()]);
+
+        let hit_a = store
+            .try_get_cached_extraction_for_path("src/twin_a.py", &key)
+            .expect("read twin_a")
+            .expect("twin_a hit");
+        assert_eq!(hit_a.file_path, "src/twin_a.py");
+
+        let hit_b = store
+            .try_get_cached_extraction_for_path("src/twin_b.py", &key)
+            .expect("read twin_b")
+            .expect("twin_b hit");
+        assert_eq!(hit_b.file_path, "src/twin_b.py");
+
+        assert!(
+            store
+                .try_get_cached_extraction_for_path("src/missing.py", &key)
+                .expect("read missing")
+                .is_none(),
+            "unknown path with identical bytes must miss"
+        );
+
+        // Now populate `extraction_cache` with `twin_a`. Looking up `twin_b`
+        // sees `twin_a` in `extraction_cache` and must fall back to the
+        // path-filtered `generation_files` query instead of returning a miss.
+        store
+            .admit_cached_extraction(&key, &twin_a)
+            .expect("admit twin_a");
+
+        let hit_b_after_cache = store
+            .try_get_cached_extraction_for_path("src/twin_b.py", &key)
+            .expect("read twin_b after cache admit")
+            .expect("twin_b must fall back to generation_files");
+        assert_eq!(hit_b_after_cache.file_path, "src/twin_b.py");
+
+        assert!(
+            store
+                .try_get_cached_extraction_for_path("src/missing.py", &key)
+                .expect("read missing after cache admit")
+                .is_none(),
+            "unknown path must still miss after extraction_cache mismatch"
+        );
+    }
+
+    #[test]
+    fn generation_files_fallback_admits_legacy_not_applicable_failed_but_rejects_unavailable() {
+        let store = Store::open_in_memory().expect("store");
+        let prose = extract_file("docs/notes.md", "# Notes\n");
+        let broken = extract_file("notebooks/broken.ipynb", "not json");
+        let prose_key = CacheKey::for_extraction(&prose);
+        let broken_key = CacheKey::for_extraction(&broken);
+
+        save_batch(&store, &[prose, broken]);
+
+        // Simulate a legacy store written before prose emitted `ParseOutcome::Skipped`:
+        // `parse_outcome_json` is `{"Failed":...}` while `engine_json` is `{"NotApplicable":...}`.
+        {
+            let conn = lock_conn(&store.conn).expect("conn");
+            let updated = conn
+                .execute(
+                    "UPDATE file_payloads
+                     SET parse_outcome_json = '{\"Failed\":{\"reason\":\"legacy prose\"}}'
+                     WHERE engine_json LIKE '{\"NotApplicable\":%'",
+                    [],
+                )
+                .expect("rewrite prose outcome to legacy Failed");
+            assert_eq!(updated, 1);
+        }
+
+        let prose_hit = store
+            .try_get_cached_extraction_for_path("docs/notes.md", &prose_key)
+            .expect("read legacy prose")
+            .expect("legacy NotApplicable row must hit cache");
+        assert_eq!(prose_hit.file_path, "docs/notes.md");
+
+        assert!(
+            store
+                .try_get_cached_extraction_for_path("notebooks/broken.ipynb", &broken_key)
+                .expect("read broken notebook")
+                .is_none(),
+            "genuine Unavailable+Failed parse must still miss cache"
+        );
     }
 }

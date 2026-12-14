@@ -99,7 +99,7 @@ pub(crate) fn binary_name(tool: ExternalTool) -> &'static str {
     }
 }
 
-/// Manvi has no Windows release target (CGO / `O_NOFOLLOW`).
+/// Checks whether the current OS/architecture has a supported release target.
 fn platform_supported(tool: ExternalTool) -> Result<(), String> {
     let target = platform_target();
     if target == "unsupported" {
@@ -107,12 +107,6 @@ fn platform_supported(tool: ExternalTool) -> Result<(), String> {
             "no prebuilt {} release for this platform",
             tool.as_str()
         ));
-    }
-    if matches!(tool, ExternalTool::Manvi) && cfg!(windows) {
-        return Err(
-            "manvi has no Windows prebuilt (syscall::O_NOFOLLOW); use go install or a checkout"
-                .into(),
-        );
     }
     Ok(())
 }
@@ -154,10 +148,13 @@ pub struct PinnedRelease {
 ///
 /// - devmap: the latest release, v0.2.3, writes store schema 22 and this
 ///   reader requires at least 29 (`MIN_READER_SCHEMA_VERSION`).
-/// - Manvi: the latest release, v0.0.5, was built against DevCouncil
+/// - Manvi: the latest published release, v0.0.5, was built against DevCouncil
 ///   `97741aec`, whose dc-store is schema 9 with no workbench schema; this
-///   build's profile is dc-store 11 / workbench 17, and the profile migrates
+///   build's profile is dc-store 11 / workbench 18, and the profile migrates
 ///   one way, so that Manvi would be a stale reader of the shared task store.
+///   Once Manvi v0.1.0 is published with all five platforms (including
+///   `x86_64-pc-windows-msvc` -> `manvi-v0.1.0-windows-amd64.exe`), populate
+///   all five `PinnedRelease` entries here from its verified `SHA256SUMS`.
 ///
 /// Pin a tool once a release that reads the current schemas is published,
 /// downloaded and checked; until then the rung reports itself unavailable and
@@ -1074,18 +1071,59 @@ mod tests {
     }
 
     #[test]
-    fn manvi_windows_is_explicitly_unavailable() {
-        let urls = release_urls(ExternalTool::Manvi);
-        if cfg!(windows) {
-            match urls {
-                ReleaseAvailability::Unavailable { reason } => {
-                    assert!(reason.to_ascii_lowercase().contains("windows"), "{reason}");
-                }
-                ReleaseAvailability::Available { .. } => {
-                    panic!("manvi must not advertise a Windows prebuilt")
-                }
-            }
+    fn manvi_supports_all_five_platforms_including_windows_when_pinned() {
+        const DIGEST: &str = "abababababababababababababababababababababababababababababababab";
+        let table = [
+            PinnedRelease {
+                tool: "manvi",
+                version: "v0.1.0",
+                target: "aarch64-apple-darwin",
+                asset_name: "manvi-v0.1.0-darwin-arm64",
+                format: AssetFormat::Raw,
+                sha256: DIGEST,
+            },
+            PinnedRelease {
+                tool: "manvi",
+                version: "v0.1.0",
+                target: "x86_64-apple-darwin",
+                asset_name: "manvi-v0.1.0-darwin-amd64",
+                format: AssetFormat::Raw,
+                sha256: DIGEST,
+            },
+            PinnedRelease {
+                tool: "manvi",
+                version: "v0.1.0",
+                target: "x86_64-unknown-linux-gnu",
+                asset_name: "manvi-v0.1.0-linux-amd64",
+                format: AssetFormat::Raw,
+                sha256: DIGEST,
+            },
+            PinnedRelease {
+                tool: "manvi",
+                version: "v0.1.0",
+                target: "aarch64-unknown-linux-gnu",
+                asset_name: "manvi-v0.1.0-linux-arm64",
+                format: AssetFormat::Raw,
+                sha256: DIGEST,
+            },
+            PinnedRelease {
+                tool: "manvi",
+                version: "v0.1.0",
+                target: "x86_64-pc-windows-msvc",
+                asset_name: "manvi-v0.1.0-windows-amd64.exe",
+                format: AssetFormat::Raw,
+                sha256: DIGEST,
+            },
+        ];
+        if platform_target() == "unsupported" {
+            return;
         }
+        assert!(platform_supported(ExternalTool::Manvi).is_ok());
+        assert!(matches!(
+            release_urls_in(&table, ExternalTool::Manvi),
+            ReleaseAvailability::Available { .. }
+        ));
+        assert!(pinned_for(&table, ExternalTool::Manvi, "x86_64-pc-windows-msvc").is_some());
     }
 
     #[test]

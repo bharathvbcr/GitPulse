@@ -574,6 +574,9 @@ struct Staged {
     scope_locals: Vec<(String, String)>,
     local_bindings: Vec<LocalBinding>,
     scope_receivers: Vec<ScopeReceiver>,
+    kotlin_lambda_spans: Vec<TextRange>,
+    kotlin_fn_facts: Vec<crate::model::KotlinFnFact>,
+    kotlin_call_type_args: Vec<crate::model::KotlinCallTypeArg>,
     jvm_decls: Vec<JvmDeclFact>,
     local_extents: Vec<LocalExtent>,
     diagnostics: Vec<String>,
@@ -615,6 +618,9 @@ impl Staged {
             scope_locals: inner.scope_locals,
             local_bindings: Vec::new(),
             scope_receivers: Vec::new(),
+            kotlin_lambda_spans: Vec::new(),
+            kotlin_fn_facts: inner.kotlin_fn_facts,
+            kotlin_call_type_args: Vec::new(),
             jvm_decls: Vec::new(),
             local_extents: Vec::new(),
             diagnostics: inner.diagnostics,
@@ -660,6 +666,13 @@ impl Staged {
                 end_byte: shift(range.end_byte)?,
             })
         };
+        for lambda in inner.kotlin_lambda_spans {
+            staged.kotlin_lambda_spans.push(shift_range(&lambda)?);
+        }
+        for mut cta in inner.kotlin_call_type_args {
+            cta.start_byte = shift(cta.start_byte)?;
+            staged.kotlin_call_type_args.push(cta);
+        }
         for mut fact in inner.jvm_decls {
             fact.start_byte = shift(fact.start_byte)?;
             fact.header = fact.header.as_ref().map(shift_range).transpose()?;
@@ -691,6 +704,9 @@ impl Staged {
         leak("scope locals", &staged.scope_locals)?;
         leak("local bindings", &staged.local_bindings)?;
         leak("scope receivers", &staged.scope_receivers)?;
+        leak("kotlin lambda spans", &staged.kotlin_lambda_spans)?;
+        leak("kotlin fn facts", &staged.kotlin_fn_facts)?;
+        leak("kotlin call type args", &staged.kotlin_call_type_args)?;
         leak("jvm decls", &staged.jvm_decls)?;
         leak("local extents", &staged.local_extents)?;
         Ok(staged)
@@ -736,6 +752,12 @@ impl Staged {
             .scope_receivers
             .retain(|receiver| receiver.body_start < start || receiver.body_end > end);
         extraction
+            .kotlin_lambda_spans
+            .retain(|range| range.start_byte < start || range.end_byte > end);
+        extraction
+            .kotlin_call_type_args
+            .retain(|cta| cta.start_byte < start || cta.start_byte >= end);
+        extraction
             .jvm_decls
             .retain(|fact| fact.start_byte < start || fact.start_byte >= end);
         extraction
@@ -748,6 +770,13 @@ impl Staged {
         extraction.scope_locals.extend(self.scope_locals);
         extraction.local_bindings.extend(self.local_bindings);
         extraction.scope_receivers.extend(self.scope_receivers);
+        extraction
+            .kotlin_lambda_spans
+            .extend(self.kotlin_lambda_spans);
+        extraction.kotlin_fn_facts.extend(self.kotlin_fn_facts);
+        extraction
+            .kotlin_call_type_args
+            .extend(self.kotlin_call_type_args);
         extraction.jvm_decls.extend(self.jvm_decls);
         extraction.local_extents.extend(self.local_extents);
         extraction.diagnostics.extend(self.diagnostics);

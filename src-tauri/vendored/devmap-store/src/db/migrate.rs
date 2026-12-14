@@ -1,4 +1,7 @@
-use super::{refusal, unsupported_schema_error, Store, UnsupportedSchema, REQUIRED_SCHEMA};
+use super::{
+    missing_declared_indexes_error, refusal, unsupported_schema_error, MissingDeclaredIndexes,
+    Store, UnsupportedSchema, REQUIRED_SCHEMA,
+};
 use crate::schema::{
     declared_index_names, declared_index_statements, BUILD_HISTORY_TABLE, COVERAGE_GAPS_TABLE,
     CREATE_SCHEMA_V3, CURRENT_SCHEMA_VERSION, MIGRATION_V10_TO_V11, MIGRATION_V11_TO_V12,
@@ -7,7 +10,8 @@ use crate::schema::{
     MIGRATION_V17_TO_V18_RENAME_EDGES, MIGRATION_V17_TO_V18_RENAME_UNRESOLVED,
     MIGRATION_V18_TO_V19, MIGRATION_V19_TO_V20, MIGRATION_V20_TO_V21, MIGRATION_V21_TO_V22,
     MIGRATION_V23_TO_V24, MIGRATION_V25_TO_V26, MIGRATION_V26_TO_V27, MIGRATION_V27_TO_V28,
-    MIGRATION_V28_TO_V29, MIGRATION_V29_TO_V30, MIGRATION_V3_TO_V4, MIGRATION_V4_TO_V5,
+    MIGRATION_V28_TO_V29, MIGRATION_V29_TO_V30, MIGRATION_V30_TO_V31, MIGRATION_V31_TO_V32,
+    MIGRATION_V32_TO_V33, MIGRATION_V33_TO_V34, MIGRATION_V3_TO_V4, MIGRATION_V4_TO_V5,
     MIGRATION_V4_TO_V5_EDGE_INDEXES, MIGRATION_V5_TO_V6, MIGRATION_V6_TO_V7, MIGRATION_V7_TO_V8,
     MIGRATION_V8_TO_V9, MIGRATION_V9_TO_V10, MIN_READER_SCHEMA_VERSION, READER_COMPAT_TABLE,
     SEED_REBIND_TABLE, VALIDITY_RANGE_TABLES,
@@ -292,6 +296,191 @@ impl Store {
         Ok(())
     }
 
+    /// The v31 rung: add the live-source index and the partial
+    /// `source_symbol` index on `unresolved_rows` ([`MIGRATION_V30_TO_V31`]).
+    fn migrate_to_v31(conn: &Connection) -> Result<()> {
+        conn.execute_batch(MIGRATION_V30_TO_V31)
+    }
+
+    /// The v32 rung: create `ask_fts` and backfill pre-tokenized symbol names,
+    /// qualified names, and docstrings one payload at a time.
+    fn migrate_to_v32(conn: &Connection) -> Result<()> {
+        conn.execute_batch(MIGRATION_V31_TO_V32)?;
+        Self::backfill_ask_fts(conn)?;
+        Ok(())
+    }
+
+    /// Populate `ask_fts` for every stored payload, reading one payload at a
+    /// time so migration and `repair_fts` never hold the whole corpus's
+    /// extractions in memory.
+    pub(super) fn backfill_ask_fts(conn: &Connection) -> Result<()> {
+        use crate::ask_fts::{tokenize_for_fts, MAX_ASK_FTS_DOCSTRING_TOKENS};
+        use crate::payload_codec::decode_value;
+
+        #[derive(serde::Deserialize)]
+        struct PayloadDocstrings {
+            #[serde(default)]
+            symbols: Vec<SymbolDocstring>,
+        }
+
+        #[derive(serde::Deserialize)]
+        struct SymbolDocstring {
+            #[serde(default)]
+            qualified_name: String,
+            #[serde(default)]
+            docstring: Option<String>,
+        }
+
+        conn.execute("DELETE FROM ask_fts", [])?;
+
+        let payload_ids: Vec<i64> = {
+            let mut stmt =
+                conn.prepare("SELECT payload_id FROM file_payloads ORDER BY payload_id")?;
+            let rows = stmt.query_map([], |row| row.get(0))?;
+            rows.collect::<Result<Vec<_>>>()?
+        };
+
+        let mut payload_stmt =
+            conn.prepare("SELECT extraction_json FROM file_payloads WHERE payload_id = ?1")?;
+        let mut nodes_stmt = conn.prepare(
+            "SELECT ord_in_file, name, qualified_name
+               FROM payload_nodes
+              WHERE payload_id = ?1
+              ORDER BY ord_in_file",
+        )?;
+        let mut insert_stmt = conn.prepare(
+            "INSERT INTO ask_fts (rowid, name, qualified_name, docstring)
+             VALUES (?1, ?2, ?3, ?4)",
+        )?;
+
+        for payload_id in payload_ids {
+            let nodes: Vec<(usize, String, String)> = {
+                let rows = nodes_stmt.query_map(params![payload_id], |row| {
+                    Ok((
+                        row.get::<_, u32>(0)? as usize,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })?;
+                rows.collect::<Result<Vec<_>>>()?
+            };
+            if nodes.is_empty() {
+                continue;
+            }
+
+            let mut docstrings_by_qname: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
+            let raw_doc: Option<Result<String>> = payload_stmt
+                .query_row(params![payload_id], |row| {
+                    decode_value(row.get_ref(0)?, "file_payloads.extraction_json")
+                        .map(|cow| cow.into_owned())
+                })
+                .optional()?
+                .map(Ok);
+            if let Some(Ok(json_text)) = raw_doc {
+                if let Ok(parsed) = serde_json::from_str::<PayloadDocstrings>(&json_text) {
+                    for sym in parsed.symbols {
+                        if let Some(doc) = sym
+                            .docstring
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            docstrings_by_qname.insert(sym.qualified_name, doc.to_string());
+                        }
+                    }
+                }
+            }
+
+            for (ord, name, qname) in nodes {
+                let rowid = Self::fts_rowid(payload_id, ord)?;
+                let name_tok = tokenize_for_fts(&name, None);
+                let qname_tok = tokenize_for_fts(&qname, None);
+                let doc_tok = docstrings_by_qname
+                    .get(&qname)
+                    .map(|doc| tokenize_for_fts(doc, Some(MAX_ASK_FTS_DOCSTRING_TOKENS)))
+                    .unwrap_or_default();
+                insert_stmt.execute(params![rowid, name_tok, qname_tok, doc_tok])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The v33 rung: create the precomputed edge-snapshot and generation status
+    /// summary tables ([`MIGRATION_V32_TO_V33`]).
+    fn migrate_to_v33(conn: &Connection) -> Result<()> {
+        conn.execute_batch(MIGRATION_V32_TO_V33)?;
+        Ok(())
+    }
+
+    /// The v34 rung: create `payload_routes` ([`MIGRATION_V33_TO_V34`]) and
+    /// backfill it from existing `file_payloads` rows.
+    fn migrate_to_v34(conn: &Connection) -> Result<()> {
+        #[derive(serde::Deserialize)]
+        struct ExtractionRoutesOnly {
+            #[serde(default)]
+            routes: Vec<devmap_extract::model::ExtractedRoute>,
+        }
+
+        conn.execute_batch(MIGRATION_V33_TO_V34)?;
+        let payloads: Vec<(i64, String)> = {
+            let mut stmt = conn.prepare(
+                "SELECT fp.payload_id, pa.path
+                   FROM file_payloads fp
+                   JOIN paths pa ON pa.id = fp.file_id
+                  ORDER BY fp.payload_id",
+            )?;
+            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            rows.collect::<Result<Vec<_>>>()?
+        };
+        let mut read =
+            conn.prepare("SELECT extraction_json FROM file_payloads WHERE payload_id = ?1")?;
+        let mut clear = conn.prepare("DELETE FROM payload_routes WHERE payload_id = ?1")?;
+        let mut insert = conn.prepare(
+            "INSERT INTO payload_routes
+                (payload_id, ord_in_file, node_id, path_pattern, http_method,
+                 framework, span_start, span_end, middleware_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        )?;
+        for (payload_id, path) in payloads {
+            let doc = read.query_row(params![payload_id], |row| {
+                crate::payload_codec::decode_value(row.get_ref(0)?, &path)
+                    .map(std::borrow::Cow::into_owned)
+            })?;
+            let parsed: ExtractionRoutesOnly = serde_json::from_str(&doc).map_err(|error| {
+                refusal(format!(
+                    "moving the store to schema 34 could not decode routes for payload \
+                     {payload_id} ({path}): {error}"
+                ))
+            })?;
+            if parsed.routes.is_empty() {
+                continue;
+            }
+            clear.execute(params![payload_id])?;
+            for (ord_in_file, route) in parsed.routes.iter().enumerate() {
+                let node_id = route.node_id(&path);
+                let middleware_json =
+                    super::serialize_route_middleware(route.middleware.as_deref())?;
+                insert.execute(params![
+                    payload_id,
+                    ord_in_file as i64,
+                    node_id,
+                    route.path_pattern,
+                    route.http_method,
+                    route.framework,
+                    i64::try_from(route.span.start_byte).map_err(|error| {
+                        rusqlite::Error::ToSqlConversionFailure(Box::new(error))
+                    })?,
+                    i64::try_from(route.span.end_byte).map_err(|error| {
+                        rusqlite::Error::ToSqlConversionFailure(Box::new(error))
+                    })?,
+                    middleware_json,
+                ])?;
+            }
+        }
+        Ok(())
+    }
+
     /// Compress every stored extraction that is still text and give every
     /// payload that has none its `entry_wiring_json`, one payload at a time.
     ///
@@ -558,7 +747,7 @@ impl Store {
     /// and so fails on a damaged index. Everything else is checked as usual;
     /// this is how an open decides that the index is the only thing wrong.
     pub(super) fn validate_schema_without_full_text(conn: &Connection) -> Result<()> {
-        Self::validate_schema_skipping(conn, &["nodes_fts"])
+        Self::validate_schema_skipping(conn, &["nodes_fts", "ask_fts"])
     }
 
     fn validate_schema_skipping(conn: &Connection, skip: &[&str]) -> Result<()> {
@@ -636,14 +825,12 @@ impl Store {
                 .collect::<Result<_>>()?;
             names
         };
-        for index in declared_index_names() {
-            if !present.contains(&index) {
-                return Err(refusal(format!(
-                    "required index {index} is missing and was not recreated; the store \
-                     would answer correctly and scan for every answer — move or delete the \
-                     store and run `devmap build`"
-                )));
-            }
+        let missing: Vec<String> = declared_index_names()
+            .into_iter()
+            .filter(|index| !present.contains(index))
+            .collect();
+        if !missing.is_empty() {
+            return Err(missing_declared_indexes_error(missing));
         }
         Ok(())
     }
@@ -681,6 +868,20 @@ impl Store {
     /// Whether `err` is a typed unsupported-schema refusal from this store.
     pub fn is_unsupported_schema(err: &rusqlite::Error) -> bool {
         Self::unsupported_schema_versions(err).is_some()
+    }
+
+    /// Downcast a store-open error to the missing declared index names.
+    ///
+    /// Callers such as `devmap status` and `devmap doctor` classify missing
+    /// indexes through this typed path rather than matching substrings of
+    /// Display text.
+    pub fn missing_declared_indexes(err: &rusqlite::Error) -> Option<&[String]> {
+        match err {
+            rusqlite::Error::ToSqlConversionFailure(inner) => inner
+                .downcast_ref::<MissingDeclaredIndexes>()
+                .map(|typed| typed.indexes.as_slice()),
+            _ => None,
+        }
     }
 
     /// The schema version stamped on an existing store, without migrating it.
@@ -744,11 +945,29 @@ impl Store {
         // version over a peer's completed upgrade. Failure rolls back the whole
         // migration; no reader can observe a partially upgraded schema.
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        Self::migrate_locked(&tx, store)?;
+        Self::migrate_locked(&tx, store, false)?;
         tx.commit()
     }
 
-    fn migrate_locked(conn: &Connection, store: &str) -> Result<()> {
+    pub(super) fn migrate_tolerating_full_text_damage(
+        conn: &mut Connection,
+        store: &str,
+    ) -> Result<Option<String>> {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::migrate_locked(&tx, store, true)?;
+        tx.commit()?;
+        // Probe `nodes_fts` after committing the migration transaction: when
+        // `nodes_fts_config` is damaged, instantiating the FTS5 virtual table
+        // inside an open write transaction causes SQLite's `COMMIT` itself to
+        // fail with `SQLITE_CORRUPT` even though no pages were dirtied.
+        Ok(Self::validate_schema_naming_index_damage(conn)?.map(|damage| damage.to_string()))
+    }
+
+    fn migrate_locked(
+        conn: &Connection,
+        store: &str,
+        tolerate_full_text_damage: bool,
+    ) -> Result<Option<String>> {
         let version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if !Self::schema_is_migratable(version) {
             return Err(Self::unsupported_schema(store, version));
@@ -801,6 +1020,10 @@ impl Store {
             Self::migrate_to_v28(tx)?;
             Self::migrate_to_v29(tx)?;
             Self::migrate_to_v30(tx)?;
+            Self::migrate_to_v31(tx)?;
+            Self::migrate_to_v32(tx)?;
+            Self::migrate_to_v33(tx)?;
+            Self::migrate_to_v34(tx)?;
             // That rung drops the six flat tables the batches above just made
             // empty, which on a store with no content yet leaves their pages
             // on the freelist: a brand-new file that already reads as "worth
@@ -814,7 +1037,7 @@ impl Store {
                 &format!("PRAGMA user_version = {}", CURRENT_SCHEMA_VERSION),
                 [],
             )?;
-            return Ok(());
+            return Ok(None);
         }
         if version == 3 {
             let tx = conn;
@@ -1229,6 +1452,26 @@ impl Store {
             conn.execute("PRAGMA user_version = 30", [])?;
             version = 30;
         }
+        if version == 30 {
+            Self::migrate_to_v31(conn)?;
+            conn.execute("PRAGMA user_version = 31", [])?;
+            version = 31;
+        }
+        if version == 31 {
+            Self::migrate_to_v32(conn)?;
+            conn.execute("PRAGMA user_version = 32", [])?;
+            version = 32;
+        }
+        if version == 32 {
+            Self::migrate_to_v33(conn)?;
+            conn.execute("PRAGMA user_version = 33", [])?;
+            version = 33;
+        }
+        if version == 33 {
+            Self::migrate_to_v34(conn)?;
+            conn.execute("PRAGMA user_version = 34", [])?;
+            version = 34;
+        }
         if version != CURRENT_SCHEMA_VERSION {
             return Err(Self::unsupported_schema(store, version));
         }
@@ -1244,8 +1487,13 @@ impl Store {
         Self::heal_extraction_encoding(conn)?;
         Self::heal_declared_indexes(conn)?;
         Self::stamp_reader_compat(conn)?;
-        Self::validate_schema(conn)?;
-        Ok(())
+        if tolerate_full_text_damage {
+            Self::validate_schema_without_full_text(conn)?;
+            Ok(None)
+        } else {
+            Self::validate_schema(conn)?;
+            Ok(None)
+        }
     }
 }
 

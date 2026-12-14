@@ -78,6 +78,8 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::deps::{self, Fingerprint, TableId, TrackedMap};
+
 use devmap_extract::model::{
     cfg_canonical, rust_mod_declaration_name, ExtractedCall, ExtractedImport, Extraction,
     RustExternCrate, RustScopeKind, SymbolKind, WiringKind, RUST_MACRO_FACTS_VERSION,
@@ -1669,13 +1671,64 @@ impl Resolver {
         }
     }
 
-    /// Whether the corpus-unique rung must not bind a bare Rust call or
-    /// reference to a declaration of `target_file`: the origin of the name is
-    /// `Unknown` here (unknown macro in scope, missing `rust_scope_facts`, or
-    /// unprovable block glob), so a `>= 0.9` `UniqueGlobal` guess must abstain
-    /// unless `target_file` itself is directly glob-imported in an unmacroed
-    /// sole block glob and plainly declares the visible item (`rs.s35c`).
+    fn rust_sole_block_glob_provides(
+        &self,
+        file: &str,
+        name: &str,
+        target_file: &str,
+        site: Site,
+    ) -> bool {
+        if target_file == file {
+            return false;
+        }
+        let Some(spec) = self
+            .rust_site_scope
+            .get(file)
+            .and_then(|scope| scope.sole_block_glob_specifier_if_unmacroed(site.pos))
+        else {
+            return false;
+        };
+        self.resolve_import_path(file, "rust", spec).as_deref() == Some(target_file)
+            && self
+                .rust_site_scope
+                .get(target_file)
+                .filter(|s| s.is_known())
+                .and_then(|s| s.root_decl(name))
+                .is_some_and(|decl| self.rust_decl_is_visible_to(file, target_file, &decl.vis))
+    }
+
+    /// Whether the corpus-unique rung must not bind a bare Rust reference to a
+    /// declaration of `target_file`: the origin of the name is `Absent` (proven
+    /// not in scope) or `Unknown` here (unknown macro in scope, missing
+    /// `rust_scope_facts`, or unprovable block glob), so a `>= 0.9`
+    /// `UniqueGlobal` guess must abstain unless the origin is `Unknown` and
+    /// `target_file` itself is directly glob-imported in an unmacroed sole
+    /// block glob and plainly declares the visible item (`rs.s35c`).
     pub(super) fn rust_unique_rung_declines(
+        &self,
+        family: super::LangFamily,
+        file: &str,
+        name: &str,
+        target_file: &str,
+        site: Site,
+    ) -> bool {
+        if family != super::LangFamily::Rust {
+            return false;
+        }
+        match self.rust_origin_at(file, name, site) {
+            Some(RustOrigin::Absent) => true,
+            Some(RustOrigin::Unknown) => {
+                !self.rust_sole_block_glob_provides(file, name, target_file, site)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the corpus-unique rung must not bind a bare Rust call to a
+    /// declaration of `target_file`: declines `Unknown` (subject to the
+    /// `rs.s35c` sole-block-glob exception) while keeping `Absent` available for
+    /// call-site visibility and `include!`-style unowned callees.
+    pub(super) fn rust_call_unique_rung_declines(
         &self,
         family: super::LangFamily,
         file: &str,
@@ -1689,27 +1742,25 @@ impl Resolver {
         if self.rust_origin_at(file, name, site) != Some(RustOrigin::Unknown) {
             return false;
         }
-        if target_file != file {
-            if let Some(spec) = self
-                .rust_site_scope
-                .get(file)
-                .and_then(|scope| scope.sole_block_glob_specifier_if_unmacroed(site.pos))
-            {
-                if self.resolve_import_path(file, "rust", spec).as_deref() == Some(target_file)
-                    && self
-                        .rust_site_scope
-                        .get(target_file)
-                        .filter(|s| s.is_known())
-                        .and_then(|s| s.root_decl(name))
-                        .is_some_and(|decl| {
-                            self.rust_decl_is_visible_to(file, target_file, &decl.vis)
-                        })
-                {
-                    return false;
-                }
-            }
+        !self.rust_sole_block_glob_provides(file, name, target_file, site)
+    }
+
+    /// Whether the corpus-unique rung must not bind a bare Rust type or
+    /// heritage reference to a declaration of `target_file`: declines both
+    /// `RustOrigin::Absent` (proved not in scope at this site) and
+    /// `RustOrigin::Unknown` (unless `rust_unique_rung_declines` admits the
+    /// sole unmacroed block glob).
+    pub(super) fn rust_type_unique_rung_declines(
+        &self,
+        file: &str,
+        name: &str,
+        target_file: &str,
+        site: Site,
+    ) -> bool {
+        if self.rust_origin_at(file, name, site) == Some(RustOrigin::Absent) {
+            return true;
         }
-        true
+        self.rust_unique_rung_declines(super::LangFamily::Rust, file, name, target_file, site)
     }
 
     /// Whether the import rung must stand aside for a bare Rust call: a
@@ -2011,6 +2062,66 @@ impl Resolver {
         name: &str,
     ) -> RustOriginOutcome {
         self.rust_item_origin(file, scope_id, name, &Self::rust_type_kind)
+    }
+
+    /// Resolve a Rust type spelling — bare (`Client`) or qualified
+    /// (`crate_a::Client`, `mod_a::sub::Client`, `self::Client`) — to its
+    /// declaring `(file, symbol)` home using `file`'s `use` and module scope.
+    pub(super) fn rust_resolve_type_path_origin(
+        &self,
+        file: &str,
+        site_pos: usize,
+        site_scope_id: usize,
+        type_path: &str,
+    ) -> RustOriginOutcome {
+        if let Some((mod_path, tail)) = type_path.rsplit_once("::") {
+            if mod_path == "self" {
+                return self.rust_type_origin(file, site_scope_id, tail);
+            }
+            if let Some(Ok((target_mod_file, inline_chain))) =
+                self.rust_exact_module_target_from(file, Site::of(site_pos), mod_path)
+            {
+                if let Some(target_scope_id) = self
+                    .rust_site_scope
+                    .get(&target_mod_file)
+                    .and_then(|s| s.module_scope_for_chain(&inline_chain))
+                {
+                    return self.rust_type_origin(&target_mod_file, target_scope_id, tail);
+                }
+            }
+            return RustOriginOutcome::Unknown;
+        }
+        self.rust_type_origin(file, site_scope_id, type_path)
+    }
+
+    /// Resolve a multi-hit Rust method on `type_path` (bare or qualified) at
+    /// `file` / `scope` via `rust_resolve_type_path_origin` + `rust_pick_method`.
+    pub(super) fn rust_pick_method_for_type_path(
+        &self,
+        file: &str,
+        scope: Option<&str>,
+        type_path: &str,
+        method: &str,
+        hits: &[(String, String)],
+    ) -> Option<(String, String)> {
+        if self.rust_interim_files.contains_key(file) {
+            return None;
+        }
+        let site_scope = self.rust_site_scope.get(file).filter(|s| s.is_known())?;
+        let module_path = scope
+            .and_then(|s| s.rsplit_once("::").map(|(m, _)| m))
+            .unwrap_or("");
+        let scope_id = site_scope
+            .module_scope_for_path_str(module_path)
+            .unwrap_or(0);
+        let site_pos = site_scope.scopes.get(scope_id).map_or(0, |s| s.start);
+        let home = self
+            .rust_resolve_type_path_origin(file, site_pos, scope_id, type_path)
+            .one()?;
+        match self.rust_pick_method(&home, hits, method, file, scope_id) {
+            RustPick::One(picked) => Some(picked),
+            RustPick::None | RustPick::Abstain(_) => None,
+        }
     }
 
     /// A named Rust import whose module declares nothing by that name: follow the
@@ -3086,24 +3197,98 @@ struct RawModDecl {
 /// Root-down Rust crate-instance and module-parent graph, built once per
 /// snapshot inside `rust_site_scope`. Replaces both `rust_path_modules` and
 /// `rust_crate_src_root`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub(super) struct RustModuleGraph {
     crate_roots: Vec<CrateRootInfo>,
-    crate_id_by_root: BTreeMap<String, u32>,
-    instances: BTreeMap<String, Vec<ModuleInstance>>,
+    crate_id_by_root: TrackedMap<String, u32>,
+    instances: TrackedMap<String, Vec<ModuleInstance>>,
     /// `(crate_id, module_path)` -> module file path (includes crate root at path `[]`).
-    crate_module_map: BTreeMap<(u32, Vec<String>), String>,
+    crate_module_map: TrackedMap<(u32, Vec<String>), String>,
     /// `(crate_id, module_path)` keys claimed by more than one module file shape (`foo.rs` + `foo/mod.rs`).
     ambiguous_mod_paths: BTreeSet<(u32, Vec<String>)>,
     /// `(crate_id, module_path)` -> `(host_file, inline_chain)` for inline modules.
-    inline_module_map: BTreeMap<(u32, Vec<String>), (String, Vec<String>)>,
+    inline_module_map: TrackedMap<(u32, Vec<String>), (String, Vec<String>)>,
     /// Fallback `<pkg>/src` directories that have no indexed crate root file.
     fallback_src_crates: BTreeMap<String, u32>,
     crate_sets: Vec<Vec<u32>>,
-    crate_set_of: BTreeMap<String, usize>,
+    crate_set_of: TrackedMap<String, usize>,
+}
+
+impl Default for RustModuleGraph {
+    fn default() -> Self {
+        Self {
+            crate_roots: Vec::new(),
+            crate_id_by_root: TrackedMap::new(TableId::RustModuleGraphCrateIdByRoot),
+            instances: TrackedMap::new(TableId::RustModuleGraphInstances),
+            crate_module_map: TrackedMap::new(TableId::RustModuleGraphCrateModuleMap),
+            ambiguous_mod_paths: BTreeSet::new(),
+            inline_module_map: TrackedMap::new(TableId::RustModuleGraphInlineModuleMap),
+            fallback_src_crates: BTreeMap::new(),
+            crate_sets: Vec::new(),
+            crate_set_of: TrackedMap::new(TableId::RustModuleGraphCrateSetOf),
+        }
+    }
 }
 
 impl RustModuleGraph {
+    pub(super) fn write_fingerprints(&self, out: &mut deps::BucketMap) {
+        use std::hash::Hash as _;
+        self.crate_id_by_root.write_fingerprints(out);
+        self.crate_module_map.write_fingerprints(out);
+        self.inline_module_map.write_fingerprints(out);
+
+        // `instances` entries reference `crate_roots[crate_id]`, so include the
+        // resolved `CrateRootInfo` in each file's fingerprint.
+        let mut whole_inst = deps::DetHasher::new();
+        self.instances.as_untracked().len().hash(&mut whole_inst);
+        for (file, insts) in self.instances.as_untracked() {
+            let mut h = deps::DetHasher::new();
+            insts.len().hash(&mut h);
+            for inst in insts {
+                deps::fingerprint_debug(inst, &mut h);
+                if let Some(root) = self.crate_roots.get(inst.crate_id as usize) {
+                    deps::fingerprint_debug(root, &mut h);
+                }
+            }
+            let bid = deps::bucket_id(TableId::RustModuleGraphInstances, file);
+            let fp = h.finish_non_zero();
+            deps::put_fingerprint(out, bid, fp);
+            bid.hash(&mut whole_inst);
+            fp.hash(&mut whole_inst);
+        }
+        deps::put_fingerprint(
+            out,
+            deps::whole_bucket_id(TableId::RustModuleGraphInstances),
+            whole_inst.finish_non_zero(),
+        );
+
+        // `crate_set_of` maps file -> index into `crate_sets`; hash the
+        // resolved crate set so set-content changes always invalidate.
+        let mut whole_set = deps::DetHasher::new();
+        self.crate_set_of.as_untracked().len().hash(&mut whole_set);
+        for (file, &set_id) in self.crate_set_of.as_untracked() {
+            let mut h = deps::DetHasher::new();
+            set_id.hash(&mut h);
+            if let Some(ids) = self.crate_sets.get(set_id) {
+                ids.fingerprint(&mut h);
+                for &cid in ids {
+                    if let Some(root) = self.crate_roots.get(cid as usize) {
+                        deps::fingerprint_debug(root, &mut h);
+                    }
+                }
+            }
+            let bid = deps::bucket_id(TableId::RustModuleGraphCrateSetOf, file);
+            let fp = h.finish_non_zero();
+            deps::put_fingerprint(out, bid, fp);
+            bid.hash(&mut whole_set);
+            fp.hash(&mut whole_set);
+        }
+        deps::put_fingerprint(
+            out,
+            deps::whole_bucket_id(TableId::RustModuleGraphCrateSetOf),
+            whole_set.finish_non_zero(),
+        );
+    }
     fn dir_of(file: &str) -> String {
         file.rsplit_once('/')
             .map(|(dir, _)| dir.to_string())
@@ -3526,7 +3711,7 @@ impl RustModuleGraph {
 
         // Intern per-file sorted crate_id sets for O(1) candidate view keys & crate overlap.
         let mut set_intern: BTreeMap<Vec<u32>, usize> = BTreeMap::new();
-        for (file, insts) in &mut graph.instances {
+        for (file, insts) in graph.instances.as_mut_untracked() {
             insts.sort_by(|a, b| {
                 a.crate_id
                     .cmp(&b.crate_id)
@@ -4442,7 +4627,7 @@ impl Resolver {
 
     /// Whether `key` (`<file>::<local>`) is claimed by a restricted explicit
     /// `use`, which collides with any glob over the same identifier.
-    pub(super) fn glob_name_collides(claims: &BTreeSet<String>, key: &str) -> bool {
+    pub(super) fn glob_name_collides(claims: &deps::TrackedSet<String>, key: &str) -> bool {
         claims.contains(key)
     }
 
@@ -4496,7 +4681,7 @@ impl Resolver {
     pub(super) fn demote_restricted_rust_chains(&mut self) {
         let mut kept = BTreeMap::new();
         let mut demoted = BTreeMap::new();
-        for (key, terminal) in std::mem::take(&mut self.reexport_chains) {
+        for (key, terminal) in std::mem::take(self.reexport_chains.as_mut_untracked()) {
             let Some((file, name)) = terminal.rsplit_once("::") else {
                 kept.insert(key, terminal);
                 continue;
@@ -4532,8 +4717,8 @@ impl Resolver {
                 }
             }
         }
-        self.reexport_chains = kept;
-        self.rust_demoted_chains = demoted;
+        self.reexport_chains.replace(kept);
+        self.rust_demoted_chains.replace(demoted);
     }
 
     pub(super) fn merge_glob_cutoffs(
@@ -4575,8 +4760,8 @@ impl Resolver {
                     vis: glob.vis.clone(),
                 });
         }
-        let seed = &self.rust_demoted_chains;
-        let mut collisions = self.rust_glob_collisions.clone();
+        let seed = self.rust_demoted_chains.as_untracked();
+        let mut collisions = self.rust_glob_collisions.as_untracked().clone();
         let mut hops: BTreeMap<String, RustRestrictedHop> = seed.clone();
         if named.is_empty() && globs.is_empty() {
             return RustRestrictedMaps {
@@ -4930,7 +5115,7 @@ impl Resolver {
             }
         }
         let prefix = format!("{target}::");
-        for (name, terminal) in Self::prefixed(&self.reexport_chains, &prefix) {
+        for (name, terminal) in Self::prefixed(self.reexport_chains.as_untracked(), &prefix) {
             if name.is_empty() || name.contains("::") || name == "*" {
                 continue;
             }

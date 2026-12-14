@@ -40,6 +40,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use devmap_extract::gofacts::*;
 use devmap_extract::model::{Extraction, ParseOutcome};
 
+use super::deps::{self, Fingerprint, TableId, TrackedMap, TrackedSet};
 use super::Resolver;
 
 /// `(directory, package clause)`: a directory holds `package foo` and its
@@ -201,21 +202,50 @@ pub(super) enum GoCall {
     Pass,
 }
 
-/// Implementers per `(interface, caller is a test file)`; `None` when unbounded.
-type ImplementerCache = HashMap<(TypeKey, bool), Option<Arc<Vec<TypeKey>>>>;
+impl Fingerprint for GoPkg {
+    fn fingerprint(&self, h: &mut deps::DetHasher) {
+        deps::fingerprint_debug(self, h);
+    }
+}
 
-#[derive(Default)]
+/// Implementers per `(interface, caller is a test file)`; `None` when unbounded,
+/// paired with the index buckets read while computing the entry.
+type ImplementerCache = HashMap<(TypeKey, bool), (Option<Arc<Vec<TypeKey>>>, Vec<u64>)>;
+
+type CachedGoImports = (BTreeMap<String, ImportTarget>, Vec<u64>);
+type CachedMethodNames = (Arc<BTreeSet<String>>, Vec<u64>);
+
 pub(super) struct GoModel {
-    pkgs: BTreeMap<PkgKey, GoPkg>,
-    imports: BTreeMap<String, Vec<(Option<String>, String)>>,
-    resolved_imports: BTreeMap<String, OnceLock<BTreeMap<String, ImportTarget>>>,
-    dot_importers: BTreeSet<String>,
-    incomplete_dirs: BTreeSet<String>,
-    type_method_names: Mutex<HashMap<TypeKey, Arc<BTreeSet<String>>>>,
+    pkgs: TrackedMap<PkgKey, GoPkg>,
+    imports: TrackedMap<String, Vec<(Option<String>, String)>>,
+    resolved_imports: BTreeMap<String, OnceLock<CachedGoImports>>,
+    dot_importers: TrackedSet<String>,
+    incomplete_dirs: TrackedSet<String>,
+    type_method_names: Mutex<HashMap<TypeKey, CachedMethodNames>>,
     implementers: Mutex<ImplementerCache>,
 }
 
+impl Default for GoModel {
+    fn default() -> Self {
+        Self {
+            pkgs: TrackedMap::new(TableId::GoModelPkgs),
+            imports: TrackedMap::new(TableId::GoModelImports),
+            resolved_imports: BTreeMap::new(),
+            dot_importers: TrackedSet::new(TableId::GoModelDotImporters),
+            incomplete_dirs: TrackedSet::new(TableId::GoModelIncompleteDirs),
+            type_method_names: Mutex::new(HashMap::new()),
+            implementers: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
 impl GoModel {
+    pub(super) fn write_fingerprints(&self, out: &mut deps::BucketMap) {
+        self.pkgs.write_fingerprints(out);
+        self.imports.write_fingerprints(out);
+        self.dot_importers.write_fingerprints(out);
+        self.incomplete_dirs.write_fingerprints(out);
+    }
     pub(super) fn index(&mut self, ext: &Extraction, dir: &str, package: &str) {
         let key: PkgKey = (dir.to_string(), package.to_string());
         let clean = matches!(ext.parse_outcome, ParseOutcome::Clean);
@@ -395,8 +425,10 @@ impl Resolver {
 
     /// The imports of `file`, local name to target, resolved once.
     fn go_imports(&self, file: &str) -> Option<&BTreeMap<String, ImportTarget>> {
+        deps::record_bucket(deps::bucket_id(TableId::GoModelImports, file));
         let cell = self.go_model.resolved_imports.get(file)?;
-        Some(cell.get_or_init(|| {
+        let (imports, captured) = cell.get_or_init(|| {
+            let guard = deps::DepRecordGuard::push();
             let mut out = BTreeMap::new();
             for (alias, spec) in self.go_model.imports.get(file).into_iter().flatten() {
                 if matches!(alias.as_deref(), Some("_") | Some(".")) {
@@ -430,8 +462,10 @@ impl Resolver {
                 };
                 out.insert(local, target);
             }
-            out
-        }))
+            (out, guard.finish_sorted())
+        });
+        deps::record_buckets(captured);
+        Some(imports)
     }
 
     fn go_import_ref(&self, file: &str, name: &str) -> Option<ImportTargetRef> {
@@ -840,15 +874,17 @@ impl Resolver {
 
     /// Method names `ty` has, declared or promoted.
     fn go_method_names(&self, key: &TypeKey, from: &str) -> Arc<BTreeSet<String>> {
-        if let Some(cached) = self
+        if let Some((cached, captured)) = self
             .go_model
             .type_method_names
             .lock()
             .ok()
             .and_then(|cache| cache.get(key).cloned())
         {
+            deps::record_buckets(&captured);
             return cached;
         }
+        let guard = deps::DepRecordGuard::push();
         let mut names = BTreeSet::new();
         let mut seen: HashSet<TypeKey> = HashSet::new();
         let mut level = vec![key.clone()];
@@ -893,9 +929,11 @@ impl Resolver {
             }
             level = next;
         }
+        let captured = guard.finish_sorted();
+        deps::record_buckets(&captured);
         let names = Arc::new(names);
         if let Ok(mut cache) = self.go_model.type_method_names.lock() {
-            cache.insert(key.clone(), Arc::clone(&names));
+            cache.insert(key.clone(), (Arc::clone(&names), captured));
         }
         names
     }
@@ -912,18 +950,22 @@ impl Resolver {
     /// satisfied only by types of its own package, as Go requires.
     fn go_implementers(&self, iface: &TypeKey, from: &str) -> Option<Arc<Vec<TypeKey>>> {
         let from_test = from.ends_with("_test.go");
-        if let Some(cached) = self
+        if let Some((cached, captured)) = self
             .go_model
             .implementers
             .lock()
             .ok()
             .and_then(|cache| cache.get(&(iface.clone(), from_test)).cloned())
         {
+            deps::record_buckets(&captured);
             return cached;
         }
+        let guard = deps::DepRecordGuard::push();
         let computed = self.compute_go_implementers(iface, from).map(Arc::new);
+        let captured = guard.finish_sorted();
+        deps::record_buckets(&captured);
         if let Ok(mut cache) = self.go_model.implementers.lock() {
-            cache.insert((iface.clone(), from_test), computed.clone());
+            cache.insert((iface.clone(), from_test), (computed.clone(), captured));
         }
         computed
     }
@@ -938,7 +980,7 @@ impl Resolver {
             .any(|method| Self::go_name_is_unexported(&method.name));
         let from_test = from.ends_with("_test.go");
         let mut out = Vec::new();
-        for (pkg_key, pkg) in &self.go_model.pkgs {
+        for (pkg_key, pkg) in self.go_model.pkgs.iter() {
             if same_package_only && *pkg_key != iface.pkg {
                 continue;
             }

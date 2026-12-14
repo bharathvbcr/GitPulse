@@ -88,24 +88,44 @@ pub(crate) fn extract_field_type(
     // record component, written in the record's header, is both.
     let java_binding =
         lang == "java" && node.kind() != "field_declaration" && !java_is_record_component(node);
+    let csharp_binding = lang == "csharp"
+        && !matches!(node.kind(), "field_declaration" | "property_declaration")
+        && !csharp_is_record_component(node);
     let enclosing = if matches!(lang, "c" | "cpp" | "cuda") {
-        let owner = crate::treesitter::c_enclosing_type(node, source)?;
-        match crate::treesitter::c_enclosing_namespace(node, source) {
-            Some(ns) => format!("{file_symbol_name}::{ns}.{owner}"),
-            None => format!("{file_symbol_name}::{owner}"),
+        if node.kind() == "declaration" {
+            if !c_is_in_function(node) {
+                return None;
+            }
+            crate::langcalls::scope::enclosing_emitted_symbol(node, source, lang, file_symbol_name)?
+        } else {
+            let owner = crate::treesitter::c_enclosing_type(node, source)?;
+            match crate::treesitter::c_enclosing_namespace(node, source) {
+                Some(ns) => format!("{file_symbol_name}::{ns}.{owner}"),
+                None => format!("{file_symbol_name}::{owner}"),
+            }
         }
     } else {
-        match owning_type_name(node, source).filter(|_| !java_binding) {
+        match owning_type_name(node, source).filter(|_| !java_binding && !csharp_binding) {
             Some(owner) => format!("{file_symbol_name}::{owner}"),
             // A Kotlin parameter, or a typed local, is the enclosing function's: the
             // owner walk stops at a callable, and the binding is that callable's.
-            None if lang == "kotlin" => crate::langcalls::scope::enclosing_emitted_symbol(
-                node,
-                source,
-                lang,
-                file_symbol_name,
-            )?,
+            None if lang == "kotlin" || lang == "php" => {
+                crate::langcalls::scope::enclosing_emitted_symbol(
+                    node,
+                    source,
+                    lang,
+                    file_symbol_name,
+                )?
+            }
             None if java_binding && java_binding_is_in_a_callable(node) => {
+                crate::langcalls::scope::enclosing_emitted_symbol(
+                    node,
+                    source,
+                    lang,
+                    file_symbol_name,
+                )?
+            }
+            None if csharp_binding && csharp_binding_is_in_a_callable(node) => {
                 crate::langcalls::scope::enclosing_emitted_symbol(
                     node,
                     source,
@@ -166,6 +186,25 @@ pub(crate) fn extract_field_type(
                 span: span.clone(),
                 enclosing_symbol: Some(enclosing.clone()),
                 assigned_to: Some(format!("{}{}", field.name, crate::model::RUST_UPGRADE_SLOT)),
+                receiver_expr: None,
+            });
+        }
+    }
+    // PHP 8 constructor property promotion (`public function __construct(private Client $client)`):
+    // the parameter is a property of the enclosing class (`owning_type_name`
+    // walks out past `method_declaration`, so `enclosing` is the class) AND a
+    // local parameter of `__construct`, so emit the callable-scoped binding too.
+    if lang == "php" && php_is_promoted_parameter(node) {
+        if let Some(callable) =
+            crate::langcalls::scope::enclosing_emitted_symbol(node, source, lang, file_symbol_name)
+                .filter(|callable| *callable != enclosing)
+        {
+            references.push(ExtractedReference {
+                name: type_name.clone(),
+                kind: ReferenceKind::Type,
+                span: span.clone(),
+                enclosing_symbol: Some(callable),
+                assigned_to: Some(field.name.clone()),
                 receiver_expr: None,
             });
         }
@@ -237,11 +276,12 @@ struct FieldType {
 /// length-and-prefix switch where a `&[(&str, _)]` scan stays eighteen
 /// comparisons. [`extracts_field_types`] asks it, so the published list cannot
 /// drift from the arms.
-fn field_node_kinds(lang: &str) -> Option<&'static [&'static str]> {
+pub(crate) fn field_node_kinds(lang: &str) -> Option<&'static [&'static str]> {
     Some(match lang {
         // Metal borrows the `cpp` grammar and arrives here as `cpp`, exactly as
         // it does in `langimports`.
-        "c" | "cpp" | "cuda" | "go" | "rust" => &["field_declaration"],
+        "c" | "cpp" | "cuda" => &["field_declaration", "declaration"],
+        "go" | "rust" => &["field_declaration"],
         // A Java binding is typed where it is written: a field, a method
         // parameter (which is also a record component when it sits in a record
         // header), a typed local, a loop variable and a type pattern.
@@ -253,10 +293,22 @@ fn field_node_kinds(lang: &str) -> Option<&'static [&'static str]> {
             "instanceof_expression",
             "type_pattern",
         ],
-        "csharp" => &["field_declaration", "property_declaration"],
+        "csharp" => &[
+            "field_declaration",
+            "property_declaration",
+            "parameter",
+            "local_declaration_statement",
+            "foreach_statement",
+            "declaration_pattern",
+        ],
         "dart" => &["declaration"],
         "kotlin" => &["property_declaration", "class_parameter", "parameter"],
-        "php" | "swift" => &["property_declaration"],
+        "php" => &[
+            "property_declaration",
+            "simple_parameter",
+            "property_promotion_parameter",
+        ],
+        "swift" => &["property_declaration"],
         "objc" => &["struct_declaration"],
         "pascal" => &["declField"],
         // Python has no field declaration; an annotated assignment is one.
@@ -264,7 +316,12 @@ fn field_node_kinds(lang: &str) -> Option<&'static [&'static str]> {
         "scala" => &["val_definition", "var_definition"],
         "solidity" => &["state_variable_declaration"],
         // ArkTS routes to `typescript`; TSX is its own grammar key.
-        "tsx" | "typescript" => &["public_field_definition"],
+        "tsx" | "typescript" => &[
+            "public_field_definition",
+            "property_signature",
+            "required_parameter",
+            "optional_parameter",
+        ],
         _ => return None,
     })
 }
@@ -298,7 +355,9 @@ fn field_of(lang: &str, node: Node, source: &str) -> Option<FieldType> {
             type_name: node
                 .child_by_field_name("type")
                 .and_then(|ty| crate::treesitter::rust_type_name(ty, source, 0)),
-            qualifier: None,
+            qualifier: node
+                .child_by_field_name("type")
+                .and_then(|ty| crate::treesitter::rust_type_qualifier(ty, source, 0)),
         }),
         "solidity" => plain(
             get_child_text(node, "name", source).or_else(|| {
@@ -317,32 +376,12 @@ fn field_of(lang: &str, node: Node, source: &str) -> Option<FieldType> {
                 qualifier: type_node.and_then(|ty| go_type_qualifier(ty, source, 0)),
             })
         }
-        // `declarator:` is the name itself, not a wrapper around it.
-        "c" | "cpp" | "cuda" => plain(
-            node.child_by_field_name("declarator")
-                .and_then(|d| declarator_name(d, source, 0)),
-            node.child_by_field_name("type"),
-        ),
-        // C# wraps a field's name and type together in `variable_declaration`;
-        // a property states both directly.
-        "csharp" => {
-            if kind == "property_declaration" {
-                return plain(
-                    get_child_text(node, "name", source),
-                    node.child_by_field_name("type"),
-                );
-            }
-            let declaration = node
-                .named_children(&mut node.walk())
-                .find(|child| child.kind() == "variable_declaration")?;
-            let declarator = declaration
-                .named_children(&mut declaration.walk())
-                .find(|child| child.kind() == "variable_declarator")?;
-            plain(
-                get_child_text(declarator, "name", source),
-                declaration.child_by_field_name("type"),
-            )
-        }
+        // C/C++/CUDA fields and function-scoped local declarations; smart
+        // pointers unwrap through `CPP_DEREF_TRANSPARENT` via `c_type_name`.
+        "c" | "cpp" | "cuda" => c_field(node, source),
+        // C# bindings: fields, properties, parameters, typed locals (skipping
+        // `var`), `foreach` variables, and declaration patterns.
+        "csharp" => csharp_field(node, source),
         // Swift's `name:` is a pattern wrapping the binding; the type sits in a
         // sibling `type_annotation` rather than on a `type:` field. A property
         // wrapper with no annotation states its type on `wrappedValue`.
@@ -367,25 +406,39 @@ fn field_of(lang: &str, node: Node, source: &str) -> Option<FieldType> {
         // Kotlin pairs them positionally inside `variable_declaration`, and a
         // parameter pairs its name and type as two bare siblings.
         "kotlin" => kotlin_field(node, source),
-        // PHP's name is a `$`-sigil variable inside a `property_element`, and
-        // the sigil is part of how every receiver in the language is spelled.
-        "php" => {
-            let element = node
-                .named_children(&mut node.walk())
-                .find(|child| child.kind() == "property_element")?;
-            plain(
-                get_child_text(element, "name", source),
-                node.child_by_field_name("type"),
-            )
-        }
+        // PHP's name is a `$`-sigil variable inside a `property_element`,
+        // `simple_parameter`, or PHP 8 `property_promotion_parameter`, and the
+        // sigil is part of how every variable receiver in the language is spelled.
+        "php" => match kind {
+            "property_declaration" => {
+                let element = node
+                    .named_children(&mut node.walk())
+                    .find(|child| child.kind() == "property_element")?;
+                plain(
+                    get_child_text(element, "name", source),
+                    node.child_by_field_name("type"),
+                )
+            }
+            "simple_parameter" | "property_promotion_parameter" => {
+                let name = node.child_by_field_name("name").and_then(|name_node| {
+                    if name_node.kind() == "variable_name" {
+                        Some(get_node_text(name_node, source))
+                    } else {
+                        name_node
+                            .named_children(&mut name_node.walk())
+                            .find(|child| child.kind() == "variable_name")
+                            .map(|child| get_node_text(child, source))
+                    }
+                });
+                plain(name, node.child_by_field_name("type"))
+            }
+            _ => None,
+        },
         "scala" => plain(
             get_child_text(node, "pattern", source),
             node.child_by_field_name("type"),
         ),
-        "typescript" | "tsx" => plain(
-            get_child_text(node, "name", source),
-            node.child_by_field_name("type"),
-        ),
+        "typescript" | "tsx" => ts_field(node, source),
         // Dart lists the names a single type declares.
         "dart" => {
             let list = node
@@ -431,6 +484,108 @@ fn field_of(lang: &str, node: Node, source: &str) -> Option<FieldType> {
         }
         _ => None,
     }
+}
+
+/// A C/C++/CUDA field or function-scoped local declaration.
+///
+/// Smart pointers in `crate::deref::CPP_DEREF_TRANSPARENT` (`unique_ptr`,
+/// `shared_ptr`) unwrap to their inner type via `c_type_name`, while
+/// non-transparent templates (`std::vector<T>`, `std::weak_ptr<T>`) keep their
+/// head. Primitives, `auto`, arrays, and function prototypes are refused.
+fn c_field(node: Node, source: &str) -> Option<FieldType> {
+    let name = node
+        .child_by_field_name("declarator")
+        .and_then(|d| c_declarator_name(d, source, 0))?;
+    let type_node = node.child_by_field_name("type")?;
+    if c_type_is_refused(type_node, source) {
+        return None;
+    }
+    Some(FieldType {
+        name,
+        type_name: crate::treesitter::c_type_name(type_node, source, 0),
+        qualifier: None,
+    })
+}
+
+/// Whether a C/C++/CUDA type node names no nominal user type: builtins,
+/// `auto`, anonymous aggregates, or a deref-transparent wrapper around one.
+fn c_type_is_refused(ty: Node, source: &str) -> bool {
+    match ty.kind() {
+        "primitive_type" | "sized_type_specifier" | "placeholder_type_specifier" => true,
+        "struct_specifier" | "union_specifier" | "enum_specifier" | "class_specifier" => {
+            ty.child_by_field_name("name").is_none()
+        }
+        "qualified_identifier" | "scoped_type_identifier" => ty
+            .child_by_field_name("name")
+            .is_some_and(|name| c_type_is_refused(name, source)),
+        "template_type" => {
+            let is_transparent = ty
+                .child_by_field_name("name")
+                .map(|name| get_node_text(name, source))
+                .map(|text| text.rsplit("::").next().unwrap_or(&text).trim().to_string())
+                .is_some_and(|bare| crate::deref::CPP_DEREF_TRANSPARENT.contains(&bare.as_str()));
+            if !is_transparent {
+                return false;
+            }
+            let Some(args) = ty.child_by_field_name("arguments") else {
+                return false;
+            };
+            let mut cursor = args.walk();
+            let named: Vec<Node> = args.named_children(&mut cursor).collect();
+            match named.as_slice() {
+                [only] => {
+                    let inner = only.child_by_field_name("type").unwrap_or(*only);
+                    c_type_is_refused(inner, source)
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Bare name of a C/C++/CUDA declarator, refusing array and function
+/// declarators so arrays and forward prototypes emit no receiver type.
+fn c_declarator_name(node: Node, source: &str, depth: usize) -> Option<String> {
+    if depth > 8 {
+        return None;
+    }
+    match node.kind() {
+        "array_declarator" | "function_declarator" => None,
+        "identifier" | "field_identifier" | "type_identifier" => {
+            let text = get_node_text(node, source);
+            (!text.is_empty()).then_some(text)
+        }
+        "init_declarator" => node
+            .child_by_field_name("declarator")
+            .and_then(|inner| c_declarator_name(inner, source, depth + 1)),
+        "pointer_declarator" | "reference_declarator" | "attributed_declarator" => {
+            if let Some(inner) = node.child_by_field_name("declarator") {
+                c_declarator_name(inner, source, depth + 1)
+            } else {
+                node.named_children(&mut node.walk())
+                    .find_map(|child| c_declarator_name(child, source, depth + 1))
+            }
+        }
+        "parenthesized_declarator" => node
+            .named_children(&mut node.walk())
+            .find_map(|child| c_declarator_name(child, source, depth + 1)),
+        _ => None,
+    }
+}
+
+/// Whether a C/C++/CUDA `declaration` sits inside a `function_definition`
+/// rather than at file or namespace scope.
+fn c_is_in_function(node: Node) -> bool {
+    let mut ancestor = bounded_parent(node);
+    while let Some(parent) = ancestor {
+        match parent.kind() {
+            "function_definition" => return true,
+            "translation_unit" => return false,
+            _ => ancestor = bounded_parent(parent),
+        }
+    }
+    false
 }
 
 /// A Java binding and the type it is written with: a field, a parameter, a typed
@@ -509,6 +664,97 @@ fn java_binding_is_in_a_callable(node: Node) -> bool {
     false
 }
 
+/// A C# binding and the type it is written with: a field, property, parameter
+/// (including record primary-constructor parameters), typed local (skipping
+/// `var`), `foreach` loop variable, or `declaration_pattern` (`x is Order o`).
+fn csharp_field(node: Node, source: &str) -> Option<FieldType> {
+    let typed = |name: Option<String>, type_node: Option<Node>| {
+        let type_node = type_node
+            .filter(|ty| ty.kind() != "implicit_type" && get_node_text(*ty, source) != "var")?;
+        Some(FieldType {
+            name: name?,
+            type_name: nominal_type_name(type_node, source, 0),
+            qualifier: None,
+        })
+    };
+    match node.kind() {
+        "property_declaration" | "parameter" => typed(
+            get_child_text(node, "name", source),
+            node.child_by_field_name("type"),
+        ),
+        "field_declaration" | "local_declaration_statement" => {
+            let declaration = node
+                .named_children(&mut node.walk())
+                .find(|child| child.kind() == "variable_declaration")?;
+            let declarator = declaration
+                .named_children(&mut declaration.walk())
+                .find(|child| child.kind() == "variable_declarator")?;
+            typed(
+                get_child_text(declarator, "name", source),
+                declaration.child_by_field_name("type"),
+            )
+        }
+        "foreach_statement" => typed(
+            get_child_text(node, "left", source),
+            node.child_by_field_name("type"),
+        ),
+        "declaration_pattern" => {
+            let type_node = node.child_by_field_name("type").or_else(|| {
+                node.named_children(&mut node.walk())
+                    .find(|child| child.kind() != "single_variable_designation")
+            });
+            let name = get_child_text(node, "name", source).or_else(|| {
+                let mut cursor = node.walk();
+                let found = node
+                    .named_children(&mut cursor)
+                    .find(|child| {
+                        matches!(child.kind(), "identifier" | "single_variable_designation")
+                    })
+                    .and_then(|child| declarator_name(child, source, 0));
+                found
+            });
+            typed(name, type_node)
+        }
+        _ => None,
+    }
+}
+
+/// Whether `node` is a positional parameter in a C# record header:
+/// `OrderRepo repo` in `public record Service(OrderRepo repo)`.
+fn csharp_is_record_component(node: Node) -> bool {
+    node.kind() == "parameter"
+        && bounded_parent(node)
+            .and_then(bounded_parent)
+            .is_some_and(|record| record.kind() == "record_declaration")
+}
+
+/// Whether a C# binding sits inside a callable body/signature rather than at
+/// type level.
+fn csharp_binding_is_in_a_callable(node: Node) -> bool {
+    let mut ancestor = bounded_parent(node);
+    while let Some(parent) = ancestor {
+        match parent.kind() {
+            "method_declaration"
+            | "constructor_declaration"
+            | "local_function_statement"
+            | "accessor_declaration"
+            | "operator_declaration"
+            | "conversion_operator_declaration"
+            | "destructor_declaration" => return true,
+            "class_declaration"
+            | "struct_declaration"
+            | "record_declaration"
+            | "interface_declaration"
+            | "enum_declaration"
+            | "namespace_declaration"
+            | "file_scoped_namespace_declaration"
+            | "compilation_unit" => return false,
+            _ => ancestor = bounded_parent(parent),
+        }
+    }
+    false
+}
+
 /// A Kotlin typed binding: a property, a function parameter, or a primary
 /// constructor `val`/`var` parameter (which is a property of the class).
 ///
@@ -554,6 +800,125 @@ fn kotlin_field(node: Node, source: &str) -> Option<FieldType> {
         }
         _ => None,
     }
+}
+
+/// Read a TypeScript or TSX field declaration:
+/// - `public_field_definition`: class field (`private svc: Service;`)
+/// - `property_signature`: direct member of an `interface_body` (`svc: Service;`)
+/// - `required_parameter` / `optional_parameter`: constructor parameter property
+///   carrying an accessibility, `readonly`, or `override` modifier inside a
+///   `constructor(...)` parameter list.
+fn ts_field(node: Node, source: &str) -> Option<FieldType> {
+    let (name, type_node) = match node.kind() {
+        "public_field_definition" => (
+            get_child_text(node, "name", source),
+            node.child_by_field_name("type"),
+        ),
+        "property_signature" => {
+            if !bounded_parent(node).is_some_and(|parent| parent.kind() == "interface_body") {
+                return None;
+            }
+            (
+                get_child_text(node, "name", source),
+                node.child_by_field_name("type"),
+            )
+        }
+        "required_parameter" | "optional_parameter" => {
+            let has_property_modifier = node.children(&mut node.walk()).any(|child| {
+                matches!(
+                    child.kind(),
+                    "accessibility_modifier" | "readonly" | "override_modifier"
+                )
+            });
+            if !has_property_modifier {
+                return None;
+            }
+            let params = bounded_parent(node).filter(|p| p.kind() == "formal_parameters")?;
+            let method = bounded_parent(params).filter(|p| {
+                p.kind() == "method_definition"
+                    && get_child_text(*p, "name", source).as_deref() == Some("constructor")
+            })?;
+            let _ = method;
+            let pattern = node
+                .child_by_field_name("pattern")
+                .filter(|p| p.kind() == "identifier")?;
+            let name = get_node_text(pattern, source);
+            (
+                (!name.is_empty()).then_some(name),
+                node.child_by_field_name("type"),
+            )
+        }
+        _ => return None,
+    };
+    Some(FieldType {
+        name: name?,
+        type_name: type_node.and_then(|ty| ts_nominal_type_name(ty, source, 0)),
+        qualifier: None,
+    })
+}
+
+/// TypeScript nominal type reducer: unwraps `type_annotation`, `parenthesized_type`,
+/// `Readonly<T>`, and single-nominal nullable unions (`T | null`, `T | undefined`),
+/// while refusing multi-type unions (`A | B`) and container generics.
+fn ts_nominal_type_name(node: Node, source: &str, depth: usize) -> Option<String> {
+    if depth > 16 {
+        return None;
+    }
+    match node.kind() {
+        "type_annotation" | "parenthesized_type" => node
+            .named_children(&mut node.walk())
+            .find_map(|child| ts_nominal_type_name(child, source, depth + 1)),
+        "union_type" => {
+            let mut branches = Vec::new();
+            collect_ts_union_branches(node, &mut branches, depth);
+            let mut non_nullish = branches
+                .into_iter()
+                .filter(|branch| !ts_is_nullish_type(*branch, source));
+            let only = non_nullish.next()?;
+            if non_nullish.next().is_some() {
+                return None;
+            }
+            ts_nominal_type_name(only, source, depth + 1)
+        }
+        "generic_type" => {
+            let head = node
+                .child_by_field_name("name")
+                .or_else(|| node.named_child(0))?;
+            if get_node_text(head, source) == "Readonly" {
+                let args = node.child_by_field_name("type_arguments")?;
+                let mut cursor = args.walk();
+                let mut named = args.named_children(&mut cursor);
+                let only = named.next()?;
+                if named.next().is_some() {
+                    return None;
+                }
+                return ts_nominal_type_name(only, source, depth + 1);
+            }
+            nominal_type_name(node, source, depth)
+        }
+        _ => nominal_type_name(node, source, depth),
+    }
+}
+
+fn collect_ts_union_branches<'a>(node: Node<'a>, out: &mut Vec<Node<'a>>, depth: usize) {
+    if depth > 16 {
+        return;
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        match child.kind() {
+            "union_type" | "parenthesized_type" => {
+                collect_ts_union_branches(child, out, depth + 1);
+            }
+            _ => out.push(child),
+        }
+    }
+}
+
+fn ts_is_nullish_type(node: Node, source: &str) -> bool {
+    let text = get_node_text(node, source);
+    let trimmed = text.trim();
+    trimmed == "null" || trimmed == "undefined"
 }
 
 /// Whether a node of this kind can carry a type rather than a name.
@@ -643,19 +1008,26 @@ fn nominal_type_name(node: Node, source: &str, depth: usize) -> Option<String> {
             .and_then(recurse)
             .or_else(|| node.named_children(&mut node.walk()).find_map(recurse)),
         // A generic is its head: `Box<Lease>` is a `Box`.
-        "generic_type" | "template_type" => node
+        "generic_type" | "template_type" | "generic_name" => node
             .child_by_field_name("type")
             .or_else(|| node.child_by_field_name("name"))
             .and_then(recurse)
             .or_else(|| {
                 node.named_children(&mut node.walk())
                     .find(|child| {
-                        !matches!(child.kind(), "type_arguments" | "template_argument_list")
+                        !matches!(
+                            child.kind(),
+                            "type_arguments" | "template_argument_list" | "type_argument_list"
+                        )
                     })
                     .and_then(recurse)
             }),
-        // `std::vector<Lease>` — the scope is not the type, the name is.
-        "qualified_identifier" | "scoped_type_identifier" | "scoped_identifier" => node
+        // `std::vector<Lease>`, `MyNs.Order`, `\App\Foo\Bar` — the scope/namespace is not
+        // the type, the name is.
+        "qualified_identifier"
+        | "scoped_type_identifier"
+        | "scoped_identifier"
+        | "qualified_name" => node
             .child_by_field_name("name")
             .and_then(recurse)
             .or_else(|| bare_leaf(node, source)),
@@ -698,9 +1070,21 @@ fn nominal_type_name(node: Node, source: &str, depth: usize) -> Option<String> {
 fn bare_leaf(node: Node, source: &str) -> Option<String> {
     let text = get_node_text(node, source);
     let bare = text.rsplit("::").next().unwrap_or(&text);
+    let bare = bare.rsplit('\\').next().unwrap_or(bare);
     let bare = bare.rsplit('.').next().unwrap_or(bare);
     let bare = bare.split('<').next().unwrap_or(bare).trim();
     (!bare.is_empty()).then(|| bare.to_string())
+}
+
+/// Whether `node` is a PHP 8 promoted constructor parameter with a visibility
+/// modifier (`public`/`protected`/`private`) or PHP 8.1 `readonly`, which declares a property on the
+/// enclosing class rather than only a parameter on `__construct`.
+fn php_is_promoted_parameter(node: Node) -> bool {
+    node.kind() == "property_promotion_parameter"
+        || (node.kind() == "simple_parameter"
+            && node
+                .named_children(&mut node.walk())
+                .any(|child| matches!(child.kind(), "visibility_modifier" | "readonly_modifier")))
 }
 
 /// The type a field is declared inside, or `None` at file level.
@@ -750,11 +1134,28 @@ fn owning_type_name(node: Node, source: &str) -> Option<String> {
                 // the walk must refuse. The annotation is on `self`, which is
                 // what makes it a field and not a local — `field_of` already
                 // required that shape before this walk runs.
-                if parent.kind() == "function_definition"
+                //
+                // PHP 8 promoted constructor parameters (`public Billing $b`)
+                // live inside `__construct`'s parameter list but declare a
+                // property on the enclosing class, so they likewise walk out
+                // past `method_declaration`.
+                if (parent.kind() == "function_definition"
                     && node.kind() == "assignment"
                     && node
                         .child_by_field_name("left")
-                        .is_some_and(|left| left.kind() == "attribute")
+                        .is_some_and(|left| left.kind() == "attribute"))
+                    || (parent.kind() == "method_declaration" && php_is_promoted_parameter(node))
+                {
+                    ancestor = bounded_parent(parent);
+                    continue;
+                }
+                // TypeScript constructor parameter properties (`constructor(private svc: Svc)`)
+                // declare class fields on the enclosing class even though they sit in the
+                // constructor's parameter list. `ts_field` already required a parameter-property
+                // modifier and verified the enclosing callable is a `constructor`.
+                if parent.kind() == "method_definition"
+                    && matches!(node.kind(), "required_parameter" | "optional_parameter")
+                    && get_child_text(parent, "name", source).as_deref() == Some("constructor")
                 {
                     ancestor = bounded_parent(parent);
                     continue;
