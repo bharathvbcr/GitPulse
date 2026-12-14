@@ -72,7 +72,8 @@
   import SessionNotificationBridge from "./lib/components/SessionNotificationBridge.svelte";
   import MaviBridge from "./lib/components/mavi/MaviBridge.svelte";
   import StatusBar from "./lib/components/StatusBar.svelte";
-  import CoachMark from "./lib/components/CoachMark.svelte";
+  import { progressiveDisclosure } from "./lib/tools/progressiveDisclosure";
+  const loadContextualTipCard = () => import("./lib/components/onboarding/ContextualTipCard.svelte");
   // The gate loads the tour's component only while the tour is open.
   import ProductTour from "./lib/components/onboarding/ProductTourGate.svelte";
   // The mods store (and the palette-action table it brings) is not needed for
@@ -95,15 +96,67 @@
   const reportMods = (message: string) => toastStore.error(message);
   import DropOverlay from "./lib/components/DropOverlay.svelte";
   import {
-    dismissFirstRun,
     onboardingStore,
     openSetupWizard,
     refreshToolConfig,
     refreshToolsStatus,
   } from "./lib/tools/onboardingStore";
 
-  const showFirstRunCard = onboardingStore.showFirstRunCard;
   const setupWizard = onboardingStore.wizard;
+  const toolsStatus = onboardingStore.status;
+
+  const openRepoCount = $derived($repoStore.openRepos.length);
+  const activeRepoTab = $derived($repoStore.activeTab);
+
+  let prevAgentSurfacesEnabled: boolean | null = null;
+  let prevActiveTab: string | null = null;
+  let prevTerminalOpen = false;
+
+  $effect(() => {
+    if (openRepoCount >= 2 && surfaceDisabled("fleet", $featureStore.disabled)) {
+      progressiveDisclosure.triggerMilestone("multi-repo-fleet");
+    }
+  });
+
+  $effect(() => {
+    const isOpen = terminalDockOpen;
+    if (
+      isOpen &&
+      !prevTerminalOpen &&
+      (surfaceDisabled("agents", $featureStore.disabled) ||
+        viewDisabled("mavi", $featureStore.disabled))
+    ) {
+      progressiveDisclosure.triggerMilestone("terminal-agents");
+    }
+    prevTerminalOpen = isOpen;
+  });
+
+  $effect(() => {
+    if (!$featureStore.loaded) return;
+    const enabled =
+      !surfaceDisabled("agents", $featureStore.disabled) ||
+      !viewDisabled("mavi", $featureStore.disabled);
+    if (prevAgentSurfacesEnabled === false && enabled) {
+      const status = $toolsStatus;
+      if (status && (!status.devmap.installed || !status.manvi.installed)) {
+        progressiveDisclosure.triggerMilestone("tools-setup");
+      }
+    }
+    prevAgentSurfacesEnabled = enabled;
+  });
+
+  $effect(() => {
+    const repo = $currentRepoPath;
+    const tab = activeRepoTab;
+    if (!repo) {
+      prevActiveTab = null;
+      return;
+    }
+    if (prevActiveTab !== null && prevActiveTab !== tab) {
+      progressiveDisclosure.triggerMilestone("coach-palette");
+    }
+    prevActiveTab = tab;
+  });
   import WorkspaceView from "./lib/components/WorkspaceView.svelte";
   import LazyView from "./lib/components/LazyView.svelte";
   import LazyMount from "./lib/components/LazyMount.svelte";
@@ -1906,6 +1959,8 @@
           </button>
         </div>
 
+        <LazyMount load={loadWorkspacePresetPicker} name="the workspace preset picker" />
+
         {#if $repoStore.recentRepos.length > 0}
           <div class="w-full text-left pt-4">
             <div class="flex items-center gap-1.5 gp-label mb-2">
@@ -2011,53 +2066,13 @@
       <StatusBar onOpenShortcuts={() => (isShortcutsOpen = true)} bind:shown={statusBarShown} />
       </svelte:boundary>
       {/if}
-
-    <!-- First-run coach mark onboarding tip -->
-    <CoachMark
-      id="coach-palette"
-      title="Command palette"
-      description="Press ⌘K anytime to search files, switch branches, run git commands, or jump to commits."
-      shortcut="⌘K"
-      class="bottom-10 right-6"
-    />
-
-    {#if $showFirstRunCard}
-      <div
-        style:z-index={LAYERS.TOUR} class="gp-pop gp-card fixed bottom-10 left-6 max-w-sm rounded-2xl border border-accent/35 bg-surface p-3 shadow-float"
-        role="status"
-      >
-        <div class="text-xs font-semibold text-textPrimary mb-1">DevCouncil &amp; Manvi setup</div>
-        <p class="text-meta text-textMuted leading-relaxed mb-2">
-          Install DevCouncil (DevMap + Analysis suite) and Manvi in one step, or connect Claude Code, Codex, and Cursor to Waylode's MCP server — core Git works without either.
-        </p>
-        <LazyMount load={loadWorkspacePresetPicker} name="the workspace preset picker" />
-        <div class="flex items-center gap-2 mt-2">
-          <button
-            type="button"
-            class="gp-btn text-meta px-2 py-0.5"
-            onclick={() => openSetupWizard("devmap", "explain")}
-          >
-            Install DevCouncil &amp; Manvi
-          </button>
-          <button
-            type="button"
-            class="gp-btn text-meta px-2 py-0.5"
-            onclick={() => openSetupWizard("devmap", "connect")}
-          >
-            Connect agent
-          </button>
-          <button
-            type="button"
-            class="text-meta text-textMuted hover:text-textPrimary"
-            onclick={() => void dismissFirstRun()}
-          >
-            Dismiss
-          </button>
-        </div>
-      </div>
-    {/if}
   {/if}
   </div>
+
+  <!-- Single-slot progressive disclosure tip card (LAYERS.TOUR = 45); never stacks with ProductTour or SetupWizard. -->
+  {#if $progressiveDisclosure.activeTip}
+    <LazyMount load={loadContextualTipCard} name="the contextual tip" />
+  {/if}
 
   <!-- The gate reads the saved tour at launch and loads the tour's own chunk
        (lazyLoaders' loadProductTour) only once it is open. -->

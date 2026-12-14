@@ -820,6 +820,22 @@ describe("orchestrated child tabs (openAttachedChildTab)", () => {
     expect(mod.offeredDockTabKind("browser", true)).toBe("browser");
     expect(mod.offeredDockTabKind("bogus", true)).toBe("shell");
 
+    // Progressive disclosure: Pure Git highlights Shell & Files first and groups AI CLI launchers.
+    const pureGitGroups = mod.groupedDockTabTypesFor(true, false);
+    expect(pureGitGroups.primary.map((t) => t.kind)).toEqual(["shell", "file", "browser"]);
+    expect(pureGitGroups.aiLaunchers.map((t) => t.kind)).toEqual([
+      "claude",
+      "manvi",
+      "codex",
+      "grok",
+      "agy",
+    ]);
+    const agenticGroups = mod.groupedDockTabTypesFor(true, true);
+    expect(agenticGroups.primary.map((t) => t.kind)).toEqual(
+      mod.dockTabTypesFor(true).map((t) => t.kind),
+    );
+    expect(agenticGroups.aiLaunchers).toEqual([]);
+
     // Generic startup OSC titles never clobber task/worktree launchName or duplicate brand labels
     expect(mod.isGenericLauncherTitle("✳ Claude Code", "claude")).toBe(true);
     expect(mod.isGenericLauncherTitle("Claude Code", "claude")).toBe(true);

@@ -490,6 +490,13 @@ export interface InterfacePrefs extends AppearancePrefs {
   /** Schema version stamped on every persisted interface-preferences blob. */
   schemaVersion: number;
   /**
+   * Revision of the Pure Git chrome defaults (`showHarnessBadges`,
+   * `diagnosticsButton`, and `statusBarWidgets` `host_load`/`manvi`). Records
+   * written before revision 1 keep the prior full-chrome defaults for any
+   * omitted field while never overwriting explicit user choices.
+   */
+  chromeDefaultsRev: number;
+  /**
    * Cosmetically hidden sections (`"<view>:<section>"`): only the tab is gone.
    * The palette, the menu and the ⌥ chords still open it. This is NOT a disable
    * list; turning a section off is Settings → Features (`section:*`), which
@@ -543,6 +550,15 @@ const GLOBAL_SURFACES_SET: ReadonlySet<string> = new Set(["fleet", "tasks", "age
 const DEFAULT_STATUS_BAR_WIDGETS: Record<StatusBarWidgetId, boolean> = {
   language: true,
   cadence: true,
+  host_load: false,
+  manvi: false,
+  palette: true,
+  shortcuts: true,
+};
+
+const LEGACY_STATUS_BAR_WIDGETS: Record<StatusBarWidgetId, boolean> = {
+  language: true,
+  cadence: true,
   host_load: true,
   manvi: true,
   palette: true,
@@ -560,16 +576,20 @@ function sanitizeHiddenSurfaces(value: unknown): GlobalSurfaceName[] {
   return [...seen];
 }
 
-function sanitizeStatusBarWidgets(value: unknown): Record<StatusBarWidgetId, boolean> {
-  if (!value || typeof value !== "object") return { ...DEFAULT_STATUS_BAR_WIDGETS };
+function sanitizeStatusBarWidgets(
+  value: unknown,
+  legacyDefaults = false,
+): Record<StatusBarWidgetId, boolean> {
+  const defaults = legacyDefaults ? LEGACY_STATUS_BAR_WIDGETS : DEFAULT_STATUS_BAR_WIDGETS;
+  if (!value || typeof value !== "object") return { ...defaults };
   const record = value as Record<string, unknown>;
   return {
-    language: bool(record.language, true),
-    cadence: bool(record.cadence, true),
-    host_load: bool(record.host_load, true),
-    manvi: bool(record.manvi, true),
-    palette: bool(record.palette, true),
-    shortcuts: bool(record.shortcuts, true),
+    language: bool(record.language, defaults.language),
+    cadence: bool(record.cadence, defaults.cadence),
+    host_load: bool(record.host_load, defaults.host_load),
+    manvi: bool(record.manvi, defaults.manvi),
+    palette: bool(record.palette, defaults.palette),
+    shortcuts: bool(record.shortcuts, defaults.shortcuts),
   };
 }
 
@@ -618,6 +638,12 @@ const STORAGE_KEY = "gitpulse_interface_prefs";
 
 /** Current persisted schema version for `gitpulse_interface_prefs`. */
 export const INTERFACE_PREFS_SCHEMA_VERSION = 1;
+
+/**
+ * Revision of the fresh-install Pure Git chrome defaults (`showHarnessBadges`,
+ * `diagnosticsButton`, and `statusBarWidgets` `host_load`/`manvi`).
+ */
+export const PURE_GIT_CHROME_REV = 1;
 
 /**
  * Revision of the branch row layout default. Bumped to 1 when the default
@@ -680,7 +706,7 @@ const DEFAULTS: InterfacePrefs = {
   tabWidth: DEFAULT_TAB_WIDTH,
   showLanguageBar: true,
   codePercentageMode: "code-only",
-  showHarnessBadges: true,
+  showHarnessBadges: false,
   showGraphAvatars: true,
   showGithubAvatars: true,
   graphWidthMode: "balanced",
@@ -695,7 +721,7 @@ const DEFAULTS: InterfacePrefs = {
   showStatusIcon: false,
   hideDockWhenClosed: true,
   statusIconCounts: false,
-  diagnosticsButton: "always",
+  diagnosticsButton: "issues",
   headerLabels: "auto",
   globalSurface: "repository",
   fleetPulseOpen: true,
@@ -743,6 +769,7 @@ const DEFAULTS: InterfacePrefs = {
   watchScope: "narrow",
   preferredEditor: DEFAULT_EDITOR_CHOICE,
   schemaVersion: INTERFACE_PREFS_SCHEMA_VERSION,
+  chromeDefaultsRev: PURE_GIT_CHROME_REV,
   hiddenSections: [],
   viewOrder: [...VIEW_TABS],
   hiddenSurfaces: [],
@@ -871,6 +898,9 @@ function readPrefs(): InterfacePrefs {
       fleetOpen?: unknown;
       [key: string]: unknown;
     };
+    const isLegacyChromeDefaults =
+      typeof parsed.chromeDefaultsRev !== "number" ||
+      parsed.chromeDefaultsRev < PURE_GIT_CHROME_REV;
     if (
       typeof parsed.schemaVersion === "number" &&
       Number.isInteger(parsed.schemaVersion) &&
@@ -923,7 +953,10 @@ function readPrefs(): InterfacePrefs {
       showLanguageBar: bool(parsed.showLanguageBar, DEFAULTS.showLanguageBar),
       codePercentageMode:
         parsed.codePercentageMode === "all" ? "all" : "code-only",
-      showHarnessBadges: bool(parsed.showHarnessBadges, DEFAULTS.showHarnessBadges),
+      showHarnessBadges: bool(
+        parsed.showHarnessBadges,
+        isLegacyChromeDefaults ? true : DEFAULTS.showHarnessBadges,
+      ),
       showGraphAvatars: bool(parsed.showGraphAvatars, DEFAULTS.showGraphAvatars),
       showGithubAvatars: bool(parsed.showGithubAvatars, DEFAULTS.showGithubAvatars),
       graphWidthMode: isGraphWidthMode(parsed.graphWidthMode)
@@ -951,7 +984,9 @@ function readPrefs(): InterfacePrefs {
       statusIconCounts: parsed.statusIconCounts === true,
       diagnosticsButton: isDiagnosticsButtonMode(parsed.diagnosticsButton)
         ? parsed.diagnosticsButton
-        : DEFAULTS.diagnosticsButton,
+        : isLegacyChromeDefaults
+          ? "always"
+          : DEFAULTS.diagnosticsButton,
       headerLabels: readHeaderLabelMode(parsed, DEFAULTS.headerLabels),
       globalSurface: parsed.globalSurface === "tasks" || parsed.globalSurface === "fleet" || parsed.globalSurface === "agents" || parsed.globalSurface === "repository"
         ? parsed.globalSurface
@@ -1046,13 +1081,14 @@ function readPrefs(): InterfacePrefs {
           ? parsed.dismissedUpdateVersion
           : DEFAULTS.dismissedUpdateVersion,
       schemaVersion: INTERFACE_PREFS_SCHEMA_VERSION,
+      chromeDefaultsRev: PURE_GIT_CHROME_REV,
       hiddenSections: sanitizeHiddenSections(parsed.hiddenSections),
       viewOrder: sanitizeViewOrder(parsed.viewOrder),
       hiddenSurfaces: sanitizeHiddenSurfaces(parsed.hiddenSurfaces),
       sidebarSide: parsed.sidebarSide === "right" ? "right" : "left",
       terminalDockPosition: parsed.terminalDockPosition === "right" ? "right" : "bottom",
       zenMode: parsed.zenMode === true,
-      statusBarWidgets: sanitizeStatusBarWidgets(parsed.statusBarWidgets),
+      statusBarWidgets: sanitizeStatusBarWidgets(parsed.statusBarWidgets, isLegacyChromeDefaults),
       keymapOverrides: sanitizeKeymapOverrides(parsed.keymapOverrides),
       activeProfileId:
         typeof parsed.activeProfileId === "string" && parsed.activeProfileId.length > 0

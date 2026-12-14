@@ -238,6 +238,10 @@
     type TabDropZone,
     type TabStripDropMode,
   } from "../terminal/splitTree";
+  import { featureStore } from "../features/featureStore";
+  import { surfaceDisabled, viewDisabled } from "../features/clamp";
+  import { progressiveDisclosure } from "../tools/progressiveDisclosure";
+  import { onboardingStore } from "../tools/onboardingStore";
   import ScrollCue from "./ScrollCue.svelte";
   import LauncherIcon from "./LauncherIcon.svelte";
   import RepoLogo from "./RepoLogo.svelte";
@@ -245,6 +249,8 @@
     activateTab,
     childTabsForParent,
     dockTabTypesFor,
+    groupedDockTabTypesFor,
+    isAgentLauncher,
     offeredDockTabKind,
     sessionTypesFor,
     canOpenTab,
@@ -623,6 +629,15 @@
   const codeViewClick = $derived(platformChord("⌘/Ctrl+Click", "Ctrl+Click", $hostPlatform.os));
   /** All dock tab kinds selectable in Session Typer, including File Explorer. */
   const dockTabTypes = $derived(dockTabTypesFor($hostPlatform.browser_sessions));
+  const agentFeaturesEnabled = $derived(
+    !surfaceDisabled("agents", $featureStore.disabled) || !viewDisabled("mavi", $featureStore.disabled),
+  );
+  const launcherGroups = $derived(
+    groupedDockTabTypesFor($hostPlatform.browser_sessions, agentFeaturesEnabled),
+  );
+  let aiLaunchersExpanded = $state(false);
+  let emptyAiLaunchersExpanded = $state(false);
+  const toolsStatus = onboardingStore.status;
   /** What the reader chose last; shown as `nextLauncher` once this host is known to offer it. */
   let chosenLauncher = $state<TabKind>(get(interfaceStore).terminalLauncher);
   const nextLauncher = $derived(offeredDockTabKind(chosenLauncher, $hostPlatform.browser_sessions));
@@ -2319,12 +2334,21 @@
     void tick().then(() => launcherSearchInput?.focus());
   }
 
+  function maybeOfferToolsSetup(kind: TabKind) {
+    if (!isAgentLauncher(kind)) return;
+    const status = $toolsStatus;
+    if (status && (!status.devmap.installed || !status.manvi.installed)) {
+      progressiveDisclosure.triggerMilestone("tools-setup");
+    }
+  }
+
   function chooseLauncher(kind: TabKind) {
     chosenLauncher = kind;
     if (kind !== "file") {
       interfaceStore.setTerminalLauncher(kind);
     }
     launcherMenuOpen = false;
+    maybeOfferToolsSetup(kind);
   }
 
   function preferredPresetAgent(): LauncherKind {
@@ -6320,23 +6344,75 @@
           class="gp-field w-full mb-1"
         />
         <div class="max-h-48 overflow-auto" role="listbox" aria-label="Session types">
-          {#each filteredLaunchers as launcher, index (launcher.kind)}
+          {#if !launcherQuery.trim() && launcherGroups.aiLaunchers.length > 0}
+            {#each launcherGroups.primary as launcher (launcher.kind)}
+              <button
+                type="button"
+                role="option"
+                aria-selected={launcher.kind === nextLauncher}
+                class="gp-menu-item {launcher.kind === nextLauncher ? 'bg-accent/15 text-textPrimary' : 'text-textMuted'}"
+                onclick={() => chooseLauncher(launcher.kind)}
+              >
+                <LauncherIcon kind={launcher.kind} size={13} class="shrink-0" />
+                <span class="truncate">{launcher.label}</span>
+                {#if launcher.kind === nextLauncher}
+                  <Check size={12} class="ml-auto text-accent shrink-0" />
+                {/if}
+              </button>
+            {/each}
+            <div class="gp-menu-sep my-1"></div>
             <button
               type="button"
-              role="option"
-              aria-selected={launcher.kind === nextLauncher}
-              class="gp-menu-item {index === launcherHighlight ? 'bg-accent/15 text-textPrimary' : 'text-textMuted'}"
-              onclick={() => chooseLauncher(launcher.kind)}
+              class="gp-menu-item text-textMuted"
+              data-testid="terminal-launcher-ai-group"
+              aria-expanded={aiLaunchersExpanded}
+              onclick={() => (aiLaunchersExpanded = !aiLaunchersExpanded)}
             >
-              <LauncherIcon kind={launcher.kind} size={13} class="shrink-0" />
-              <span class="truncate">{launcher.label}</span>
-              {#if launcher.kind === nextLauncher}
-                <Check size={12} class="ml-auto text-accent shrink-0" />
+              {#if aiLaunchersExpanded}
+                <ChevronDown size={13} class="shrink-0" />
+              {:else}
+                <ChevronRight size={13} class="shrink-0" />
               {/if}
+              <span class="truncate">AI CLI launchers</span>
             </button>
+            {#if aiLaunchersExpanded}
+              <div class="pl-3 flex flex-col gap-0.5" data-testid="terminal-launcher-ai-submenu">
+                {#each launcherGroups.aiLaunchers as launcher (launcher.kind)}
+                  <button
+                    type="button"
+                    role="option"
+                    aria-selected={launcher.kind === nextLauncher}
+                    class="gp-menu-item {launcher.kind === nextLauncher ? 'bg-accent/15 text-textPrimary' : 'text-textMuted'}"
+                    onclick={() => chooseLauncher(launcher.kind)}
+                  >
+                    <LauncherIcon kind={launcher.kind} size={13} class="shrink-0" />
+                    <span class="truncate">{launcher.label}</span>
+                    {#if launcher.kind === nextLauncher}
+                      <Check size={12} class="ml-auto text-accent shrink-0" />
+                    {/if}
+                  </button>
+                {/each}
+              </div>
+            {/if}
           {:else}
-            <span class="block px-2.5 py-1.5 text-textMuted">No session types match.</span>
-          {/each}
+            {#each filteredLaunchers as launcher, index (launcher.kind)}
+              <button
+                type="button"
+                role="option"
+                aria-selected={launcher.kind === nextLauncher}
+                class="gp-menu-item {index === launcherHighlight ? 'bg-accent/15 text-textPrimary' : 'text-textMuted'}"
+                onclick={() => chooseLauncher(launcher.kind)}
+              >
+                <LauncherIcon kind={launcher.kind} size={13} class="shrink-0" />
+                <span class="truncate">{launcher.label}</span>
+                {#if launcher.kind === nextLauncher}
+                  <Check size={12} class="ml-auto text-accent shrink-0" />
+                {/if}
+              </button>
+            {:else}
+              <span class="block px-2.5 py-1.5 text-textMuted">No session types match.</span>
+            {/each}
+          {/if}
         </div>
         <div class="gp-menu-sep my-1"></div>
         <!-- Mavi is a view, not a session kind: this starts no process here. -->
@@ -7805,31 +7881,102 @@
         <div class="h-full flex flex-col items-center justify-center gap-3 text-textMuted text-xs">
           <span>No sessions open.</span>
           <div class="flex flex-wrap items-center justify-center gap-2 px-4">
-            {#each sessionTypes as launcher (launcher.kind)}
+            {#if launcherGroups.aiLaunchers.length > 0}
               <button
                 type="button"
                 class="gp-btn"
                 data-size="sm"
-                data-testid={`terminal-empty-launch-${launcher.kind}`}
-                data-terminal-new-browser={launcher.kind === "browser" ? "" : undefined}
-                disabled={!canCreateKind(launcher.kind)}
-                title={capacityTitleFor(launcher.kind)}
-                onclick={() => newTab(launcher.kind)}
+                data-testid="terminal-empty-launch-shell"
+                disabled={!canCreateKind("shell")}
+                title={capacityTitleFor("shell")}
+                onclick={() => newTab("shell")}
               >
-                <LauncherIcon kind={launcher.kind} size={12} /> {launcher.label}
+                <LauncherIcon kind="shell" size={12} /> Shell
               </button>
-            {/each}
-            <button
-              type="button"
-              class="gp-btn"
-              data-size="sm"
-              data-testid="terminal-empty-launch-file"
-              disabled={!canCreateKind("file")}
-              title={capacityTitleFor("file")}
-              onclick={() => void openBeside("file")}
-            >
-              <LauncherIcon kind="file" size={12} /> Explorer
-            </button>
+              <button
+                type="button"
+                class="gp-btn"
+                data-size="sm"
+                data-testid="terminal-empty-launch-file"
+                disabled={!canCreateKind("file")}
+                title={capacityTitleFor("file")}
+                onclick={() => void openBeside("file")}
+              >
+                <LauncherIcon kind="file" size={12} /> Explorer
+              </button>
+              {#if $hostPlatform.browser_sessions}
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-size="sm"
+                  data-testid="terminal-empty-launch-browser"
+                  data-terminal-new-browser=""
+                  disabled={!canCreateKind("browser")}
+                  title={capacityTitleFor("browser")}
+                  onclick={() => newTab("browser")}
+                >
+                  <LauncherIcon kind="browser" size={12} /> Browser
+                </button>
+              {/if}
+              <button
+                type="button"
+                class="gp-btn"
+                data-size="sm"
+                data-testid="terminal-empty-launch-ai-toggle"
+                aria-expanded={emptyAiLaunchersExpanded}
+                onclick={() => (emptyAiLaunchersExpanded = !emptyAiLaunchersExpanded)}
+              >
+                {#if emptyAiLaunchersExpanded}<ChevronDown size={12} />{:else}<ChevronRight size={12} />{/if}
+                AI CLIs
+              </button>
+              {#if emptyAiLaunchersExpanded}
+                {#each launcherGroups.aiLaunchers as launcher (launcher.kind)}
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-size="sm"
+                    data-testid={`terminal-empty-launch-${launcher.kind}`}
+                    disabled={!canCreateKind(launcher.kind)}
+                    title={capacityTitleFor(launcher.kind)}
+                    onclick={() => {
+                      maybeOfferToolsSetup(launcher.kind);
+                      newTab(launcher.kind);
+                    }}
+                  >
+                    <LauncherIcon kind={launcher.kind} size={12} /> {launcher.label}
+                  </button>
+                {/each}
+              {/if}
+            {:else}
+              {#each sessionTypes as launcher (launcher.kind)}
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-size="sm"
+                  data-testid={`terminal-empty-launch-${launcher.kind}`}
+                  data-terminal-new-browser={launcher.kind === "browser" ? "" : undefined}
+                  disabled={!canCreateKind(launcher.kind)}
+                  title={capacityTitleFor(launcher.kind)}
+                  onclick={() => {
+                    maybeOfferToolsSetup(launcher.kind);
+                    newTab(launcher.kind);
+                  }}
+                >
+                  <LauncherIcon kind={launcher.kind} size={12} /> {launcher.label}
+                </button>
+              {/each}
+              <button
+                type="button"
+                class="gp-btn"
+                data-size="sm"
+                data-testid="terminal-empty-launch-file"
+                disabled={!canCreateKind("file")}
+                title={capacityTitleFor("file")}
+                onclick={() => void openBeside("file")}
+              >
+                <LauncherIcon kind="file" size={12} /> Explorer
+              </button>
+            {/if}
           </div>
         </div>
       {:else}

@@ -1,5 +1,6 @@
 <script lang="ts">
   import { Download, Upload, Check } from "@lucide/svelte";
+  import { get } from "svelte/store";
   import { interfaceStore } from "../../stores/interfaceStore";
   import { featureStore } from "../../features/featureStore";
   import {
@@ -9,6 +10,8 @@
     validateProfileImport,
   } from "../../settings/profiles";
   import { exportToolsConfig, importToolsConfig } from "../../mods/modStore";
+  import { onboardingStore } from "../../tools/onboardingStore";
+  import { progressiveDisclosure } from "../../tools/progressiveDisclosure";
 
   /**
    * Which card to draw. Settings stamps each card as its own catalog row (one
@@ -40,6 +43,15 @@
     }
     interfaceStore.applySettingsPatch(preset.prefsPatch);
     statusMsg = `Applied "${preset.name}" preset.`;
+    const enablesAgents =
+      !preset.disabledFeatures.includes("surface:agents") ||
+      !preset.disabledFeatures.includes("view:mavi");
+    if (enablesAgents) {
+      const status = get(onboardingStore.status);
+      if (status && (!status.devmap.installed || !status.manvi.installed)) {
+        progressiveDisclosure.triggerMilestone("tools-setup");
+      }
+    }
   }
 
   function exportProfile() {

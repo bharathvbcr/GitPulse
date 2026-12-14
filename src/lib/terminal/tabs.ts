@@ -79,6 +79,46 @@ export function dockTabTypesFor(
   return [...sessionTypesFor(browserSessions), { kind: "file", label: "Files" }];
 }
 
+/** True when a dock tab kind is an AI CLI agent launcher rather than Shell, Files, or Browser. */
+export function isAgentLauncher(kind: TabKind): kind is AgentLauncherKind {
+  return kind !== "shell" && kind !== "browser" && kind !== "file";
+}
+
+export interface DockLauncherGroups {
+  /** Launchers shown at the top level of the dock menu. */
+  readonly primary: readonly { kind: TabKind; label: string }[];
+  /** AI CLI launchers collapsed under an expandable submenu when agent features are off. */
+  readonly aiLaunchers: readonly { kind: TabKind; label: string }[];
+}
+
+/**
+ * Splits dock launchers for progressive disclosure: when agent features are off
+ * (Pure Git / Minimal), `Shell` and `Files` appear first at the top level and
+ * AI CLI launchers are grouped into `aiLaunchers` for an expandable submenu.
+ * When agent features are enabled, every launcher is returned in `primary`.
+ */
+export function groupedDockTabTypesFor(
+  browserSessions: boolean,
+  agentFeaturesEnabled: boolean,
+): DockLauncherGroups {
+  const all = dockTabTypesFor(browserSessions);
+  if (agentFeaturesEnabled) {
+    return { primary: all, aiLaunchers: [] };
+  }
+  const primary: { kind: TabKind; label: string }[] = [];
+  const aiLaunchers: { kind: TabKind; label: string }[] = [];
+  const shell = all.find((item) => item.kind === "shell");
+  const files = all.find((item) => item.kind === "file");
+  const browser = all.find((item) => item.kind === "browser");
+  if (shell) primary.push(shell);
+  if (files) primary.push(files);
+  if (browser) primary.push(browser);
+  for (const item of all) {
+    if (isAgentLauncher(item.kind)) aiLaunchers.push(item);
+  }
+  return { primary, aiLaunchers };
+}
+
 /** Resolves a requested dock tab kind supported on this host, falling back to `shell`. */
 export function offeredDockTabKind(kind: unknown, browserSessions: boolean): TabKind {
   return dockTabTypesFor(browserSessions).find((type) => type.kind === kind)?.kind ?? "shell";

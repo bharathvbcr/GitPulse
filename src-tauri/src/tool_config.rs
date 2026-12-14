@@ -1504,6 +1504,12 @@ pub const PINNED_FEATURES: &[&str] = &[
     "section:insights:pulse",
 ];
 
+/// Features disabled on a brand-new install (no `tools.json` on disk yet) so
+/// fresh sessions start in a calm, Git-first workspace. Existing `tools.json`
+/// files without a `features` block keep every feature enabled.
+pub const FRESH_INSTALL_DISABLED_FEATURES: &[&str] =
+    &["view:mavi", "surface:agents", "surface:fleet"];
+
 /// Most ids one `features.disabled` list may hold, and the longest id.
 const MAX_FEATURE_IDS: usize = 64;
 const MAX_FEATURE_ID_BYTES: usize = 64;
@@ -2248,6 +2254,20 @@ impl Default for ToolConfig {
             awake: crate::desktop::awake::model::AwakeConfig::default(),
             unknown: serde_json::Map::new(),
         }
+    }
+}
+
+impl ToolConfig {
+    /// Default configuration for a brand-new install where `tools.json` does
+    /// not yet exist on disk. Seeds `features.disabled` with the Git-first set
+    /// so agentic surfaces stay out of the way until enabled.
+    pub fn fresh_install() -> Self {
+        let mut cfg = Self::default();
+        cfg.features.disabled = FRESH_INSTALL_DISABLED_FEATURES
+            .iter()
+            .map(|id| (*id).to_string())
+            .collect();
+        cfg
     }
 }
 
@@ -3247,7 +3267,7 @@ fn read_disk(path: &Path) -> Result<ToolConfig, String> {
             .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
         parse_config(&text)
     } else {
-        Ok(ToolConfig::default())
+        Ok(ToolConfig::fresh_install())
     }
 }
 
@@ -4884,12 +4904,42 @@ mod tests {
         with_temp_config(|path| {
             write_raw(path, r#"{"version":1}"#);
             assert!(feature_enabled("bg:ci-watch"));
+            assert!(feature_enabled("view:mavi"));
+            assert!(feature_enabled("surface:agents"));
+            assert!(feature_enabled("surface:fleet"));
             let view = features_view();
             assert!(view.disabled.is_empty() && !view.unreadable && view.error.is_none());
             assert_eq!(
                 view.known_background,
                 ["bg:ci-watch", "bg:devmap-live-refresh"]
             );
+        });
+    }
+
+    #[test]
+    fn features_fresh_install_seeds_pure_git_disabled_set_and_can_unlock_all() {
+        with_temp_config(|path| {
+            assert!(!path.exists());
+            let view = features_view();
+            assert!(!view.unreadable && view.error.is_none());
+            assert_eq!(
+                view.disabled,
+                ["view:mavi", "surface:agents", "surface:fleet"]
+            );
+            assert!(!feature_enabled("view:mavi"));
+            assert!(!feature_enabled("surface:agents"));
+            assert!(!feature_enabled("surface:fleet"));
+            assert!(feature_enabled("view:work"));
+            assert!(feature_enabled("bg:ci-watch"));
+
+            // Unlocking Full Agentic clears the disabled list and persists tools.json.
+            set_features(Vec::new()).unwrap();
+            assert!(path.is_file());
+            let unlocked = features_view();
+            assert!(unlocked.disabled.is_empty() && !unlocked.unreadable);
+            assert!(feature_enabled("view:mavi"));
+            assert!(feature_enabled("surface:agents"));
+            assert!(feature_enabled("surface:fleet"));
         });
     }
 

@@ -26,11 +26,13 @@ describe("interfaceStore", () => {
     interfaceStore.reset();
   });
 
-  it("defaults to showing the language bar and harness badges, and code-only percentage mode", () => {
+  it("defaults to showing the language bar, hiding harness badges on fresh installs, and code-only percentage mode", () => {
     const prefs = get(interfaceStore);
     expect(prefs.showLanguageBar).toBe(true);
     expect(prefs.codePercentageMode).toBe("code-only");
-    expect(prefs.showHarnessBadges).toBe(true);
+    expect(prefs.showHarnessBadges).toBe(false);
+    expect(prefs.statusBarWidgets.host_load).toBe(false);
+    expect(prefs.statusBarWidgets.manvi).toBe(false);
   });
 
   it("updates code percentage mode between code-only and all, and reset restores default", () => {
@@ -85,11 +87,11 @@ describe("interfaceStore", () => {
 
   it("reset restores both defaults", () => {
     interfaceStore.setShowLanguageBar(false);
-    interfaceStore.setShowHarnessBadges(false);
+    interfaceStore.setShowHarnessBadges(true);
     interfaceStore.reset();
     const prefs = get(interfaceStore);
     expect(prefs.showLanguageBar).toBe(true);
-    expect(prefs.showHarnessBadges).toBe(true);
+    expect(prefs.showHarnessBadges).toBe(false);
   });
 
   it("defaults to showing graph avatars", () => {
@@ -552,14 +554,82 @@ describe("interfaceStore chrome preferences", () => {
     interfaceStore.reset();
   });
 
-  it("starts with every piece of chrome present", () => {
-    // Defaults must not quietly hide anything: a fresh install shows the
-    // whole frame, and decluttering is something the user chooses.
+  it("starts with Pure Git chrome defaults on fresh installs", () => {
     const prefs = get(interfaceStore);
     expect(prefs.hiddenViews).toEqual([]);
     expect(prefs.statusBarMode).toBe("full");
     expect(prefs.autoHideRepoTabs).toBe(false);
-    expect(prefs.diagnosticsButton).toBe("always");
+    expect(prefs.diagnosticsButton).toBe("issues");
+    expect(prefs.showHarnessBadges).toBe(false);
+    expect(prefs.statusBarWidgets).toEqual({
+      language: true,
+      cadence: true,
+      host_load: false,
+      manvi: false,
+      palette: true,
+      shortcuts: true,
+    });
+  });
+
+  it("preserves full-chrome defaults and explicit preferences for legacy stored profiles without chromeDefaultsRev", async () => {
+    const restore = Object.getOwnPropertyDescriptor(globalThis, "window");
+    const store = new Map<string, string>();
+    store.set(
+      "gitpulse_interface_prefs",
+      JSON.stringify({
+        schemaVersion: 1,
+        zenMode: false,
+        statusBarWidgets: { host_load: true },
+      }),
+    );
+    try {
+      Object.defineProperty(globalThis, "window", {
+        value: {
+          localStorage: {
+            getItem: (k: string) => store.get(k) ?? null,
+            setItem: (k: string, v: string) => {
+              store.set(k, v);
+            },
+            removeItem: (k: string) => {
+              store.delete(k);
+            },
+          },
+          addEventListener: () => {},
+        },
+        configurable: true,
+        writable: true,
+      });
+      vi.resetModules();
+      const mod = await import("../interfaceStore");
+      const migrated = get(mod.interfaceStore);
+      expect(migrated.showHarnessBadges).toBe(true);
+      expect(migrated.diagnosticsButton).toBe("always");
+      expect(migrated.statusBarWidgets.host_load).toBe(true);
+      expect(migrated.statusBarWidgets.manvi).toBe(true);
+      expect(migrated.chromeDefaultsRev).toBe(mod.PURE_GIT_CHROME_REV);
+
+      // Explicit false choices on a legacy profile are never overwritten.
+      store.set(
+        "gitpulse_interface_prefs",
+        JSON.stringify({
+          schemaVersion: 1,
+          showHarnessBadges: false,
+          diagnosticsButton: "issues",
+          statusBarWidgets: { host_load: false, manvi: false },
+        }),
+      );
+      vi.resetModules();
+      const mod2 = await import("../interfaceStore");
+      const preserved = get(mod2.interfaceStore);
+      expect(preserved.showHarnessBadges).toBe(false);
+      expect(preserved.diagnosticsButton).toBe("issues");
+      expect(preserved.statusBarWidgets.host_load).toBe(false);
+      expect(preserved.statusBarWidgets.manvi).toBe(false);
+    } finally {
+      if (restore) Object.defineProperty(globalThis, "window", restore);
+      else Reflect.deleteProperty(globalThis, "window");
+      vi.resetModules();
+    }
   });
 
   it("sets each chrome preference without disturbing the others", () => {

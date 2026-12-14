@@ -26,7 +26,7 @@
   import { RadioTower } from "@lucide/svelte";
   import { interfaceStore } from "../stores/interfaceStore";
   import { featureStore } from "../features/featureStore";
-  import { elementHidden } from "../features/clamp";
+  import { elementHidden, surfaceDisabled, viewDisabled } from "../features/clamp";
   import { resolveStatusBarMode } from "../ui/statusBarMode";
   import { hostLoadPulse, startHostLoad } from "../stores/hostLoadStore";
   import { diagnostics } from "../diagnostics/diagnostics";
@@ -386,7 +386,9 @@
          stays mounted at zero height, and a pill left in it would be a second,
          invisible but focusable Manvi chip beside the title bar's. -->
     {#if $interfaceStore.globalSurface === "repository"}
-      <LiveSpendHud variant="statusbar" repoPath={$currentRepoPath} />
+      {#if !surfaceDisabled("agents", $featureStore.disabled) || !viewDisabled("mavi", $featureStore.disabled)}
+        <LiveSpendHud variant="statusbar" repoPath={$currentRepoPath} />
+      {/if}
       {#if $interfaceStore.statusBarWidgets.host_load && !elementHidden("host-load", $featureStore.disabled)}
         <!-- Loaded, not imported: the strip and its metrics are about 19 KB, and
              as a static import they pushed the entry chunk past its 640 KB budget.
