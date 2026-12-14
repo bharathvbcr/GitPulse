@@ -344,14 +344,18 @@ fn main() {
         let dst = lanes.join(next("cp"));
         std::fs::create_dir_all(&dst).expect("mkdir cp dst");
         let started = Instant::now();
+        #[cfg(target_os = "macos")]
+        let cp_args = ["-c", "-R"];
+        #[cfg(not(target_os = "macos"))]
+        let cp_args = ["--reflink=auto", "-R"];
         let status = std::process::Command::new("/bin/cp")
-            .args(["-c", "-R"])
+            .args(cp_args)
             .arg(repo.main.join("node_modules"))
             .arg(dst.join("node_modules"))
             .status_locked()
             .expect("spawn cp");
         let elapsed = started.elapsed();
-        assert!(status.success(), "cp -c -R failed");
+        assert!(status.success(), "cp {cp_args:?} failed");
         std::fs::remove_dir_all(&dst).expect("remove cp dst");
         Sample::default().elapsed(elapsed)
     };

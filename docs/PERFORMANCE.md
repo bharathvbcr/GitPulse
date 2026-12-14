@@ -3504,3 +3504,20 @@ The first figures (10.5 us CPU per answered ack, 3.8 us one-way, p50 9.7 us) cam
 Reading it: the answered arm is steady except for set 0, the first after the null sets (15.5 and 25.6 us per block); the other four sets are 11.9 to 13.4 us. The one-way blocks are bimodal in time, not in arm order: the ten values sorted are 4.44 to 5.27 us for sets 0 to 2 and 6.15 to 7.08 us for sets 3 and 4, and the one-way null gap (3.0% to 3.4%) is larger than the answered one, so read one-way as "4.4 to 7.1 us, about half the answered cost", not a point value; its wall time is 1 to 2 us because the call returns before the host has finished. Per-block summaries (n = 10 each) are in the data file.
 
 What it supports (inferred products, not measured at those rates): 12.8 us answered at about 60 acks/s is 0.077% of a core. The 2026-10-28 flood (58 to 60 MiB/s) implies about 540 acks/s by the coalescer's bound: 0.69% of a core at the median, **1.45x under the 1% that would justify a wire change, and 1.1% at the slowest set (20.5 us), over it**; that flood rate comes from a Chrome benchmark (60.4 to 58.5 MiB/s), not WKWebView. The conclusion for frame-paced output is unchanged: the wire stays answered. For the flood the margin is thinner than the first run suggested (1.45x, not 1.7x) and one set crossed the line, so that case is undecided, not passed. **Not measured:** the Tauri invoke, the tokio await and the `control_async` pool hop; a WKWebView delivery rate; repeated process runs (the 5 sets share one process and one session, so this is n = 1 process run); a quiet host.
+
+## Multi-agent end-to-end replay suite and dedicated quiet macOS runner
+
+`src-tauri/benches/multi_agent_replay.rs` drives `N=4`, `N=8`, and `N=10` concurrent deterministic agent lanes over `n>=5` interleaved rounds across three arms:
+
+- `waylode`: `waylode-mcp` (`waylode_worktree_create` -> `add_worktree_with_devmap` with CoW cache seeding and DevMap copy, `waylode_worktree_overlay_sync`, `waylode_worktree_commit`, `waylode_worktree_merge_batch`) plus Host-Load Governor build slots via `waylode-hook lease`.
+- `plain_worktree`: plain `git worktree add` (no CoW cache seeding or DevMap provisioning), direct `cargo check` / `cargo test`, `git commit`, and sequential `git merge`.
+- `shared_checkout`: `N` concurrent lanes editing, checking/testing, and committing inside a single shared checkout.
+
+Each round records per-lane phase timings (`t_create_ms`, `t_edit_ms`, `t_overlay_ms`, `t_slot_wait_ms`, `t_build_ms`, `t_commit_ms`, `t_land_ms`), `lanes_per_min`, `failure_rate`, peak memory pressure (`mem_pressure_peak`), and exact volume `df -k` physical block deltas (`disk_delta_bytes`).
+
+### Dedicated quiet macOS runner and falsification gate
+
+- `.github/workflows/benches.yml` runs `worktree_create` (with pinned `devmap` at `DEVMAP_REV`) in the GitHub-hosted smoke matrix and runs `dedicated-macos-replay` on `[self-hosted, macOS, ARM64, waylode-bench-quiet]` on scheduled `main` runs and manual `workflow_dispatch` only (never `pull_request`), with `permissions: contents: read`, `CARGO_NET_OFFLINE=true`, and job-level `concurrency` group of 1 (`cancel-in-progress: false`).
+- `scripts/bench-dedicated-macos.sh` enforces host load `< 0.25 * cpu_count` and zero concurrent background builds, mounts a fresh APFS sparse image per run, runs two back-to-back `n=5` `worktree_create` runs against `GITPULSE_BENCH_REPO` (asserting `< 5%` spread on `min` and `p50`), and runs `multi_agent_replay`.
+- `scripts/bench-compare.mjs` checks repeatability, committed baselines, and falsification thresholds (Waylode beats `shared_checkout` on `lanes_per_min`, and stays within 15% `p50` wall-time and APFS `df` disk overhead of `plain_worktree` unless `failure_rate` drops), emitting a schema-1 JSON summary (`scorecard.json`) and Markdown scorecard (`scorecard.md`). Public performance claims in release notes or docs must not be published unless the latest dedicated-runner scorecard reports `verdict: "pass"`.
+

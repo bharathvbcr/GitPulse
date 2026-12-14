@@ -8,10 +8,15 @@ import { promisify } from "node:util";
 import { afterAll, describe, expect, it } from "vitest";
 import {
   DEFAULT_FLOOR_US,
+  DEFAULT_MAX_SPREAD,
   DEFAULT_RATIO,
   buildBaseline,
+  buildSummaryArtifact,
   compare,
+  compareRepeatability,
+  evaluateReplayFalsification,
   loadResults,
+  renderScorecard,
   validateReport,
 } from "./bench-compare.mjs";
 
@@ -252,5 +257,164 @@ describe("committed baselines", () => {
         expect(row.counters, `${bench}/${name}`).toBeTypeOf("object");
       }
     }
+  });
+});
+
+describe("multi_agent_replay falsification thresholds and repeatability", () => {
+  function replayRow(
+    p50_ns: number,
+    lanes_per_min: number,
+    disk_delta_bytes: number,
+    failure_rate = 0,
+  ) {
+    return {
+      n: 5,
+      time_gated: true,
+      min_ns: Math.round(p50_ns * 0.95),
+      p50_ns,
+      p95_ns: Math.round(p50_ns * 1.05),
+      max_ns: Math.round(p50_ns * 1.08),
+      counters: { lanes: 4 },
+      metrics: {
+        lanes_per_min,
+        disk_delta_bytes,
+        failure_rate,
+        t_overlay_ms: 42.5,
+        t_slot_wait_ms: 15.0,
+      },
+    };
+  }
+
+  function replayReport(overrides: Record<string, any> = {}) {
+    return report(
+      "multi_agent_replay",
+      {
+        "replay N=4 waylode": replayRow(10_000_000_000, 24.0, 50_000_000, 0.0) as any,
+        "replay N=4 plain_worktree": replayRow(10_500_000_000, 22.8, 500_000_000, 0.0) as any,
+        "replay N=4 shared_checkout": replayRow(18_000_000_000, 8.0, 20_000_000, 0.5) as any,
+        ...overrides,
+      },
+      { runner_class: "dedicated-macos-aarch64" },
+    );
+  }
+
+  it("passes when waylode beats shared_checkout on lanes/min and stays within 15% wall & disk of plain_worktree", () => {
+    const res = evaluateReplayFalsification(replayReport());
+    expect(res.ok).toBe(true);
+    expect(res.failures).toEqual([]);
+    expect(res.checks).toHaveLength(1);
+    expect(res.checks[0].passed).toBe(true);
+  });
+
+  it("fails when waylode does not beat shared_checkout on lanes/min", () => {
+    const res = evaluateReplayFalsification(
+      replayReport({
+        "replay N=4 waylode": replayRow(10_000_000_000, 7.5, 50_000_000, 0.0),
+      }),
+    );
+    expect(res.ok).toBe(false);
+    expect(res.failures.join("\n")).toMatch(/did not beat shared_checkout/);
+  });
+
+  it("fails when waylode exceeds 15% wall-time or disk overhead without lowering failure rate", () => {
+    const slow = evaluateReplayFalsification(
+      replayReport({
+        "replay N=4 waylode": replayRow(13_000_000_000, 18.0, 50_000_000, 0.0),
+      }),
+    );
+    expect(slow.ok).toBe(false);
+    expect(slow.failures.join("\n")).toMatch(/p50 wall time.*exceeds plain_worktree/);
+
+    const heavyDisk = evaluateReplayFalsification(
+      replayReport({
+        "replay N=4 waylode": replayRow(10_000_000_000, 24.0, 650_000_000, 0.0),
+      }),
+    );
+    expect(heavyDisk.ok).toBe(false);
+    expect(heavyDisk.failures.join("\n")).toMatch(/disk_delta_bytes.*exceeds plain_worktree/);
+  });
+
+  it("allows >15% wall or disk overhead when waylode strictly lowers failure_rate vs plain_worktree", () => {
+    const res = evaluateReplayFalsification(
+      replayReport({
+        "replay N=4 waylode": replayRow(13_000_000_000, 18.0, 650_000_000, 0.0),
+        "replay N=4 plain_worktree": replayRow(10_000_000_000, 15.0, 500_000_000, 0.25),
+      }),
+    );
+    expect(res.ok).toBe(true);
+    expect(res.checks[0].failure_rate_dropped).toBe(true);
+  });
+
+  it("checks back-to-back repeatability spread (< 5% on min and p50)", () => {
+    const a = report("worktree_create", {
+      "create e2e (share_cache)": { min_ns: 1_000_000_000, p50_ns: 1_050_000_000 } as any,
+    });
+    const bGood = report("worktree_create", {
+      "create e2e (share_cache)": { min_ns: 1_030_000_000, p50_ns: 1_080_000_000 } as any,
+    });
+    const bNoisy = report("worktree_create", {
+      "create e2e (share_cache)": { min_ns: 1_080_000_000, p50_ns: 1_120_000_000 } as any,
+    });
+    expect(compareRepeatability(a, bGood, DEFAULT_MAX_SPREAD).ok).toBe(true);
+    const noisy = compareRepeatability(a, bNoisy, DEFAULT_MAX_SPREAD);
+    expect(noisy.ok).toBe(false);
+    expect(noisy.failures.join("\n")).toMatch(/spread min=8\.00%/);
+  });
+
+  it("renders a markdown scorecard and versioned schema-1 JSON summary artifact", () => {
+    const r = replayReport();
+    const falsification = evaluateReplayFalsification(r);
+    const md = renderScorecard({ results: { multi_agent_replay: r }, falsification });
+    expect(md).toContain("# Waylode Multi-Agent Benchmark Scorecard");
+    expect(md).toContain("**Verdict**: PASS");
+    expect(md).toContain("## Falsification Thresholds (PASS)");
+    const summary = buildSummaryArtifact({ results: { multi_agent_replay: r }, falsification });
+    expect(summary.schema).toBe(1);
+    expect(summary.kind).toBe("waylode-bench-scorecard");
+    expect(summary.verdict).toBe("pass");
+  });
+
+  it("CLI supports --check-falsification, --repeatability-a/b, --scorecard, and --summary-json", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "bench-replay-cli-"));
+    tempDirs.push(dir);
+    const resultsDir = path.join(dir, "results");
+    await mkdir(resultsDir);
+    const r = replayReport();
+    const wtA = report(
+      "worktree_create",
+      { "create e2e (share_cache)": { min_ns: 1_000_000_000, p50_ns: 1_020_000_000 } as any },
+      { runner_class: "dedicated-macos-aarch64" },
+    );
+    const wtB = report(
+      "worktree_create",
+      { "create e2e (share_cache)": { min_ns: 1_020_000_000, p50_ns: 1_040_000_000 } as any },
+      { runner_class: "dedicated-macos-aarch64" },
+    );
+    await writeFile(path.join(resultsDir, "multi_agent_replay.json"), JSON.stringify(r));
+    await writeFile(path.join(resultsDir, "worktree_create.json"), JSON.stringify(wtB));
+    const runAPath = path.join(dir, "wt_a.json");
+    const runBPath = path.join(dir, "wt_b.json");
+    await writeFile(runAPath, JSON.stringify(wtA));
+    await writeFile(runBPath, JSON.stringify(wtB));
+    const scorecardPath = path.join(dir, "scorecard.md");
+    const summaryPath = path.join(dir, "scorecard.json");
+
+    const { stdout } = await execFileAsync(process.execPath, [
+      scriptPath,
+      "--results",
+      resultsDir,
+      "--check-falsification",
+      "--repeatability-a",
+      runAPath,
+      "--repeatability-b",
+      runBPath,
+      "--scorecard",
+      scorecardPath,
+      "--summary-json",
+      summaryPath,
+    ]);
+    expect(stdout).toMatch(/OK: 2 benches/);
+    expect(readFileSync(scorecardPath, "utf8")).toContain("**Verdict**: PASS");
+    expect(JSON.parse(readFileSync(summaryPath, "utf8")).verdict).toBe("pass");
   });
 });

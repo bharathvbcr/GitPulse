@@ -35,6 +35,9 @@ import { fileURLToPath } from "node:url";
 
 export const DEFAULT_RATIO = 1.5;
 export const DEFAULT_FLOOR_US = 50;
+export const DEFAULT_MAX_WALL_OVERHEAD = 0.15;
+export const DEFAULT_MAX_DISK_OVERHEAD = 0.15;
+export const DEFAULT_MAX_SPREAD = 0.05;
 export const SCHEMA = 1;
 
 /** @param {unknown} error */
@@ -217,6 +220,309 @@ export function compare(baseline, results, options = {}) {
   return { code: failures.length > 0 ? 1 : 0, failures, notes };
 }
 
+/**
+ * Evaluate Waylode's multi-agent replay falsification thresholds on a
+ * `multi_agent_replay` schema-1 report.
+ *
+ * For every lane count N with `replay N=<N> {waylode,plain_worktree,shared_checkout}`:
+ *   1. Waylode must beat shared checkout on `lanes_per_min`.
+ *   2. Waylode p50 wall time must stay within `maxWallOverhead` (default 15%)
+ *      of plain `git worktree`, unless Waylode's `failure_rate` is strictly lower.
+ *   3. Waylode `disk_delta_bytes` must stay within `maxDiskOverhead` (default 15%)
+ *      of plain `git worktree`, unless Waylode's `failure_rate` is strictly lower.
+ *
+ * @param {any} report
+ * @param {{ maxWallOverhead?: number, maxDiskOverhead?: number }} [options]
+ */
+export function evaluateReplayFalsification(report, options = {}) {
+  const maxWallOverhead = options.maxWallOverhead ?? DEFAULT_MAX_WALL_OVERHEAD;
+  const maxDiskOverhead = options.maxDiskOverhead ?? DEFAULT_MAX_DISK_OVERHEAD;
+  /** @type {string[]} */
+  const failures = [];
+  /** @type {any[]} */
+  const checks = [];
+  if (!report || !report.rows || typeof report.rows !== "object") {
+    return { ok: false, failures: ["multi_agent_replay report has no rows"], checks };
+  }
+  /** @type {Map<number, Record<string, any>>} */
+  const byLanes = new Map();
+  for (const [name, row] of Object.entries(report.rows)) {
+    const match = /^replay N=(\d+) (waylode|plain_worktree|shared_checkout)$/.exec(name);
+    if (!match) continue;
+    const lanes = Number(match[1]);
+    const arm = match[2];
+    if (!byLanes.has(lanes)) byLanes.set(lanes, {});
+    /** @type {Record<string, any>} */ (byLanes.get(lanes))[arm] = row;
+  }
+  if (byLanes.size === 0) {
+    return { ok: false, failures: ["multi_agent_replay report contains no replay N=<N> <arm> rows"], checks };
+  }
+  for (const lanes of [...byLanes.keys()].sort((a, b) => a - b)) {
+    const arms = /** @type {Record<string, any>} */ (byLanes.get(lanes));
+    const missing = ["waylode", "plain_worktree", "shared_checkout"].filter((arm) => !arms[arm]);
+    if (missing.length > 0) {
+      failures.push(`replay N=${lanes}: missing arm(s) ${missing.join(", ")}`);
+      continue;
+    }
+    const w = arms.waylode;
+    const p = arms.plain_worktree;
+    const s = arms.shared_checkout;
+
+    const wLpm = Number(w.metrics?.lanes_per_min ?? NaN);
+    const sLpm = Number(s.metrics?.lanes_per_min ?? NaN);
+    const pLpm = Number(p.metrics?.lanes_per_min ?? NaN);
+    const wFail = Number(w.metrics?.failure_rate ?? 0);
+    const pFail = Number(p.metrics?.failure_rate ?? 0);
+    const sFail = Number(s.metrics?.failure_rate ?? 0);
+    const wWall = Number(w.p50_ns ?? w.min_ns);
+    const pWall = Number(p.p50_ns ?? p.min_ns);
+    const wDisk = Number(w.metrics?.disk_delta_bytes ?? 0);
+    const pDisk = Number(p.metrics?.disk_delta_bytes ?? 0);
+
+    const lowerFailureRate = wFail < pFail;
+    const beatsShared = Number.isFinite(wLpm) && Number.isFinite(sLpm) && wLpm > sLpm;
+    if (!beatsShared) {
+      failures.push(
+        `replay N=${lanes}: waylode lanes/min (${Number.isFinite(wLpm) ? wLpm.toFixed(2) : "NaN"}) ` +
+          `did not beat shared_checkout (${Number.isFinite(sLpm) ? sLpm.toFixed(2) : "NaN"})`,
+      );
+    }
+
+    const wallRatio = pWall > 0 ? wWall / pWall : wWall === 0 ? 1 : Infinity;
+    const wallOk = lowerFailureRate || wallRatio <= 1 + maxWallOverhead;
+    if (!wallOk) {
+      failures.push(
+        `replay N=${lanes}: waylode p50 wall time ${fmt(wWall)} exceeds plain_worktree ${fmt(pWall)} ` +
+          `by ${((wallRatio - 1) * 100).toFixed(1)}% (limit ${(maxWallOverhead * 100).toFixed(0)}%, failure_rate ${wFail.toFixed(2)} vs ${pFail.toFixed(2)})`,
+      );
+    }
+
+    const diskRatio = pDisk > 0 ? wDisk / pDisk : wDisk === 0 ? 1 : Infinity;
+    const diskOk = lowerFailureRate || diskRatio <= 1 + maxDiskOverhead;
+    if (!diskOk) {
+      failures.push(
+        `replay N=${lanes}: waylode disk_delta_bytes ${fmtBytes(wDisk)} exceeds plain_worktree ${fmtBytes(pDisk)} ` +
+          `by ${((diskRatio - 1) * 100).toFixed(1)}% (limit ${(maxDiskOverhead * 100).toFixed(0)}%, failure_rate ${wFail.toFixed(2)} vs ${pFail.toFixed(2)})`,
+      );
+    }
+
+    checks.push({
+      lanes,
+      waylode: { lanes_per_min: wLpm, p50_ns: wWall, disk_delta_bytes: wDisk, failure_rate: wFail },
+      plain_worktree: { lanes_per_min: pLpm, p50_ns: pWall, disk_delta_bytes: pDisk, failure_rate: pFail },
+      shared_checkout: { lanes_per_min: sLpm, p50_ns: Number(s.p50_ns ?? s.min_ns), disk_delta_bytes: Number(s.metrics?.disk_delta_bytes ?? 0), failure_rate: sFail },
+      beats_shared_lpm: beatsShared,
+      wall_ratio_vs_plain: wallRatio,
+      disk_ratio_vs_plain: diskRatio,
+      failure_rate_dropped: lowerFailureRate,
+      passed: beatsShared && wallOk && diskOk,
+    });
+  }
+  return { ok: failures.length === 0, failures, checks };
+}
+
+/**
+ * Compare two back-to-back runs of the same bench and verify that both min and
+ * p50 wall time stay strictly under `maxSpread` (default 5%).
+ *
+ * @param {any} reportA
+ * @param {any} reportB
+ * @param {number} [maxSpread]
+ */
+export function compareRepeatability(reportA, reportB, maxSpread = DEFAULT_MAX_SPREAD) {
+  /** @type {string[]} */
+  const failures = [];
+  /** @type {any[]} */
+  const rows = [];
+  if (!reportA || !reportB || reportA.bench !== reportB.bench) {
+    return {
+      ok: false,
+      max_spread: maxSpread,
+      failures: [
+        `repeatability reports do not match (${reportA?.bench ?? "missing"} vs ${reportB?.bench ?? "missing"})`,
+      ],
+      rows,
+    };
+  }
+  const spreadOf = (a, b) => {
+    const lo = Math.min(a, b);
+    if (lo <= 0) return a === b ? 0 : Infinity;
+    return Math.abs(a - b) / lo;
+  };
+  for (const [name, rowA] of Object.entries(reportA.rows ?? {})) {
+    const rowB = reportB.rows?.[name];
+    if (!rowB) {
+      failures.push(`repeatability ${reportA.bench} / ${name}: missing in second run`);
+      continue;
+    }
+    const a = /** @type {any} */ (rowA);
+    const b = /** @type {any} */ (rowB);
+    const minSpread = spreadOf(a.min_ns, b.min_ns);
+    const p50A = a.p50_ns ?? a.min_ns;
+    const p50B = b.p50_ns ?? b.min_ns;
+    const p50Spread = spreadOf(p50A, p50B);
+    const passed = minSpread < maxSpread && p50Spread < maxSpread;
+    if (!passed) {
+      failures.push(
+        `repeatability ${reportA.bench} / ${name}: spread min=${(minSpread * 100).toFixed(2)}% ` +
+          `p50=${(p50Spread * 100).toFixed(2)}% (limit < ${(maxSpread * 100).toFixed(1)}%)`,
+      );
+    }
+    rows.push({
+      row: name,
+      min_a_ns: a.min_ns,
+      min_b_ns: b.min_ns,
+      min_spread: minSpread,
+      p50_a_ns: p50A,
+      p50_b_ns: p50B,
+      p50_spread: p50Spread,
+      passed,
+    });
+  }
+  return { ok: failures.length === 0, bench: reportA.bench, max_spread: maxSpread, failures, rows };
+}
+
+/** @param {number} bytes */
+function fmtBytes(bytes) {
+  if (!Number.isFinite(bytes)) return "n/a";
+  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GiB`;
+  if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(2)} MiB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${Math.round(bytes)} B`;
+}
+
+/**
+ * Build a versioned schema-1 JSON summary artifact for release-readiness gating.
+ * @param {{ results: Record<string, any>, verdict?: Verdict | null, falsification?: any, repeatability?: any }} input
+ */
+export function buildSummaryArtifact({ results, verdict = null, falsification = null, repeatability = null }) {
+  const reports = Object.values(results);
+  const sample = reports[0] ?? {};
+  const allOk =
+    (verdict ? verdict.code === 0 : true) &&
+    (falsification ? Boolean(falsification.ok) : true) &&
+    (repeatability ? Boolean(repeatability.ok) : true);
+  return {
+    schema: SCHEMA,
+    kind: "waylode-bench-scorecard",
+    runner_class: sample.runner_class ?? "unknown",
+    os: sample.os ?? "unknown",
+    arch: sample.arch ?? "unknown",
+    cpu_count: sample.cpu_count ?? null,
+    commit: sample.commit ?? null,
+    verdict: allOk ? "pass" : "fail",
+    baseline_compare: verdict,
+    falsification,
+    repeatability,
+    benches: Object.fromEntries(
+      reports.map((r) => [
+        r.bench,
+        {
+          smoke: Boolean(r.smoke),
+          wall_seconds: r.wall_seconds ?? null,
+          load1_start: r.host?.start?.load?.value?.[0] ?? null,
+          load1_end: r.host?.end?.load?.value?.[0] ?? null,
+          rows: r.rows,
+        },
+      ]),
+    ),
+  };
+}
+
+/**
+ * Render a human-readable Markdown scorecard from benchmark results and checks.
+ * @param {{ results: Record<string, any>, verdict?: Verdict | null, falsification?: any, repeatability?: any }} input
+ */
+export function renderScorecard({ results, verdict = null, falsification = null, repeatability = null }) {
+  const reports = Object.values(results);
+  const sample = reports[0] ?? {};
+  const allOk =
+    (verdict ? verdict.code === 0 : true) &&
+    (falsification ? Boolean(falsification.ok) : true) &&
+    (repeatability ? Boolean(repeatability.ok) : true);
+  const lines = [
+    `# Waylode Multi-Agent Benchmark Scorecard`,
+    ``,
+    `- **Verdict**: ${allOk ? "PASS" : "FAIL"}`,
+    `- **Runner class**: \`${sample.runner_class ?? "unknown"}\` (${sample.os ?? "?"}/${sample.arch ?? "?"}, ${sample.cpu_count ?? "?"} CPUs)`,
+    `- **Commit**: \`${sample.commit ?? "unknown"}\``,
+    ``,
+  ];
+
+  if (results.worktree_create) {
+    lines.push(`## worktree_create`, ``, `| Row | n | min | p50 | p95 | max |`, `| --- | ---: | ---: | ---: | ---: | ---: |`);
+    for (const [name, row] of Object.entries(results.worktree_create.rows)) {
+      const r = /** @type {any} */ (row);
+      lines.push(`| ${name} | ${r.n} | ${fmt(r.min_ns)} | ${fmt(r.p50_ns ?? r.min_ns)} | ${fmt(r.p95_ns ?? r.min_ns)} | ${fmt(r.max_ns ?? r.min_ns)} |`);
+    }
+    lines.push(``);
+  }
+
+  if (repeatability) {
+    lines.push(
+      `## Quiet-Runner Repeatability (${repeatability.ok ? "PASS" : "FAIL"}, limit < ${(repeatability.max_spread * 100).toFixed(1)}%)`,
+      ``,
+      `| Row | min A | min B | min spread | p50 A | p50 B | p50 spread | Status |`,
+      `| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |`,
+    );
+    for (const row of repeatability.rows) {
+      lines.push(
+        `| ${row.row} | ${fmt(row.min_a_ns)} | ${fmt(row.min_b_ns)} | ${(row.min_spread * 100).toFixed(2)}% | ` +
+          `${fmt(row.p50_a_ns)} | ${fmt(row.p50_b_ns)} | ${(row.p50_spread * 100).toFixed(2)}% | ${row.passed ? "PASS" : "FAIL"} |`,
+      );
+    }
+    lines.push(``);
+  }
+
+  if (results.multi_agent_replay) {
+    lines.push(
+      `## Multi-Agent Replay Suite`,
+      ``,
+      `| Row | n | min | p50 | lanes/min | failure rate | APFS df delta | overlay (ms) | slot wait (ms) |`,
+      `| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |`,
+    );
+    for (const [name, row] of Object.entries(results.multi_agent_replay.rows)) {
+      const r = /** @type {any} */ (row);
+      const m = r.metrics ?? {};
+      lines.push(
+        `| ${name} | ${r.n} | ${fmt(r.min_ns)} | ${fmt(r.p50_ns ?? r.min_ns)} | ` +
+          `${Number(m.lanes_per_min ?? 0).toFixed(2)} | ${(Number(m.failure_rate ?? 0) * 100).toFixed(1)}% | ` +
+          `${fmtBytes(Number(m.disk_delta_bytes ?? 0))} | ${Number(m.t_overlay_ms ?? 0).toFixed(1)} | ${Number(m.t_slot_wait_ms ?? 0).toFixed(1)} |`,
+      );
+    }
+    lines.push(``);
+  }
+
+  if (falsification) {
+    lines.push(
+      `## Falsification Thresholds (${falsification.ok ? "PASS" : "FAIL"})`,
+      ``,
+      `| Lanes (N) | Waylode lanes/min | Shared lanes/min | Wall vs plain | Disk vs plain | Failure rate dropped | Status |`,
+      `| ---: | ---: | ---: | ---: | ---: | --- | --- |`,
+    );
+    for (const c of falsification.checks) {
+      lines.push(
+        `| ${c.lanes} | ${c.waylode.lanes_per_min.toFixed(2)} | ${c.shared_checkout.lanes_per_min.toFixed(2)} | ` +
+          `${(c.wall_ratio_vs_plain * 100).toFixed(1)}% | ${(c.disk_ratio_vs_plain * 100).toFixed(1)}% | ` +
+          `${c.failure_rate_dropped ? "yes" : "no"} | ${c.passed ? "PASS" : "FAIL"} |`,
+      );
+    }
+    if (falsification.failures.length > 0) {
+      lines.push(``, `### Failures`, ``);
+      for (const f of falsification.failures) lines.push(`- ${f}`);
+    }
+    lines.push(``);
+  }
+
+  if (verdict && verdict.failures.length > 0) {
+    lines.push(`## Baseline Comparison Failures`, ``);
+    for (const f of verdict.failures) lines.push(`- ${f}`);
+    lines.push(``);
+  }
+
+  return `${lines.join("\n")}\n`;
+}
+
 /** @param {number} ns */
 function fmt(ns) {
   if (ns >= 1e9) return `${(ns / 1e9).toFixed(2)}s`;
@@ -227,8 +533,8 @@ function fmt(ns) {
 
 /** @param {string[]} argv */
 export function parseArgs(argv) {
-  /** @type {{ results?: string, baseline?: string, writeBaseline?: string, ratio?: number, floorUs?: number, strictNew: boolean }} */
-  const out = { strictNew: false };
+  /** @type {{ results?: string, baseline?: string, writeBaseline?: string, ratio?: number, floorUs?: number, strictNew: boolean, checkFalsification: boolean, repeatabilityA?: string, repeatabilityB?: string, maxSpread?: number, scorecard?: string, summaryJson?: string }} */
+  const out = { strictNew: false, checkFalsification: false };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     const value = () => {
@@ -242,14 +548,30 @@ export function parseArgs(argv) {
     else if (arg === "--ratio") out.ratio = Number(value());
     else if (arg === "--floor-us") out.floorUs = Number(value());
     else if (arg === "--strict-new") out.strictNew = true;
+    else if (arg === "--check-falsification") out.checkFalsification = true;
+    else if (arg === "--repeatability-a") out.repeatabilityA = value();
+    else if (arg === "--repeatability-b") out.repeatabilityB = value();
+    else if (arg === "--max-spread") out.maxSpread = Number(value());
+    else if (arg === "--scorecard") out.scorecard = value();
+    else if (arg === "--summary-json") out.summaryJson = value();
     else throw new Error(`unknown argument ${arg}`);
   }
-  if (!out.results) throw new Error("--results <dir> is required");
-  if (Boolean(out.baseline) === Boolean(out.writeBaseline)) {
-    throw new Error("exactly one of --baseline <file> or --write-baseline <file> is required");
+  if (Boolean(out.repeatabilityA) !== Boolean(out.repeatabilityB)) {
+    throw new Error("--repeatability-a and --repeatability-b must be provided together");
   }
-  for (const key of /** @type {const} */ (["ratio", "floorUs"])) {
-    if (out[key] !== undefined && !(out[key] > 0)) throw new Error(`--${key === "ratio" ? "ratio" : "floor-us"} must be positive`);
+  const hasRepeatabilityOnly = Boolean(out.repeatabilityA && out.repeatabilityB) && !out.results;
+  if (!hasRepeatabilityOnly && !out.results) throw new Error("--results <dir> is required");
+  if (out.baseline && out.writeBaseline) {
+    throw new Error("cannot combine --baseline <file> and --write-baseline <file>");
+  }
+  if (!hasRepeatabilityOnly && !out.baseline && !out.writeBaseline && !out.checkFalsification) {
+    throw new Error("one of --baseline <file>, --write-baseline <file>, or --check-falsification is required");
+  }
+  for (const key of /** @type {const} */ (["ratio", "floorUs", "maxSpread"])) {
+    if (out[key] !== undefined && !(out[key] > 0)) {
+      const flag = key === "ratio" ? "ratio" : key === "floorUs" ? "floor-us" : "max-spread";
+      throw new Error(`--${flag} must be positive`);
+    }
   }
   return out;
 }
@@ -263,6 +585,29 @@ export function main(argv) {
     console.error(`bench-compare: ${messageOf(error)}`);
     return 2;
   }
+
+  let repeatability = null;
+  if (args.repeatabilityA && args.repeatabilityB) {
+    try {
+      const reportA = JSON.parse(readFileSync(args.repeatabilityA, "utf8"));
+      const reportB = JSON.parse(readFileSync(args.repeatabilityB, "utf8"));
+      validateReport(reportA, args.repeatabilityA);
+      validateReport(reportB, args.repeatabilityB);
+      repeatability = compareRepeatability(reportA, reportB, args.maxSpread ?? DEFAULT_MAX_SPREAD);
+    } catch (error) {
+      console.error(`bench-compare: ${messageOf(error)}`);
+      return 2;
+    }
+    if (!args.results) {
+      for (const failure of repeatability.failures) console.error(`FAIL: ${failure}`);
+      if (repeatability.ok) {
+        console.log(`OK: repeatability ${repeatability.bench} (${repeatability.rows.length} rows within < ${(repeatability.max_spread * 100).toFixed(1)}%)`);
+        return 0;
+      }
+      return 1;
+    }
+  }
+
   let results;
   try {
     results = loadResults(/** @type {string} */ (args.results));
@@ -283,30 +628,63 @@ export function main(argv) {
       return 2;
     }
   }
-  const baselinePath = /** @type {string} */ (args.baseline);
-  if (!existsSync(baselinePath)) {
-    const class_ = Object.values(results)[0]?.runner_class ?? "unknown";
-    console.error(
-      `bench-compare: NO BASELINE for runner class ${class_} (${baselinePath} does not exist). ` +
-        `Nothing was compared. Seed it from this run: node scripts/bench-compare.mjs --results <dir> --write-baseline ${baselinePath}`,
+
+  let verdict = null;
+  if (args.baseline) {
+    const baselinePath = args.baseline;
+    if (!existsSync(baselinePath)) {
+      const class_ = Object.values(results)[0]?.runner_class ?? "unknown";
+      console.error(
+        `bench-compare: NO BASELINE for runner class ${class_} (${baselinePath} does not exist). ` +
+          `Nothing was compared. Seed it from this run: node scripts/bench-compare.mjs --results <dir> --write-baseline ${baselinePath}`,
+      );
+      return 2;
+    }
+    let baseline;
+    try {
+      baseline = JSON.parse(readFileSync(baselinePath, "utf8"));
+    } catch (error) {
+      console.error(`bench-compare: ${baselinePath}: ${messageOf(error)}`);
+      return 2;
+    }
+    verdict = compare(baseline, results, { ratio: args.ratio, floorUs: args.floorUs, strictNew: args.strictNew });
+    for (const note of verdict.notes) console.log(`note: ${note}`);
+    for (const failure of verdict.failures) console.error(`FAIL: ${failure}`);
+  }
+
+  let falsification = null;
+  if (args.checkFalsification || results.multi_agent_replay) {
+    falsification = evaluateReplayFalsification(results.multi_agent_replay);
+    for (const failure of falsification.failures) console.error(`FAIL: ${failure}`);
+  }
+
+  if (repeatability) {
+    for (const failure of repeatability.failures) console.error(`FAIL: ${failure}`);
+  }
+
+  if (args.scorecard) {
+    mkdirSync(path.dirname(args.scorecard), { recursive: true });
+    writeFileSync(args.scorecard, renderScorecard({ results, verdict, falsification, repeatability }));
+  }
+  if (args.summaryJson) {
+    mkdirSync(path.dirname(args.summaryJson), { recursive: true });
+    writeFileSync(
+      args.summaryJson,
+      `${JSON.stringify(buildSummaryArtifact({ results, verdict, falsification, repeatability }), null, 2)}\n`,
     );
-    return 2;
   }
-  let baseline;
-  try {
-    baseline = JSON.parse(readFileSync(baselinePath, "utf8"));
-  } catch (error) {
-    console.error(`bench-compare: ${baselinePath}: ${messageOf(error)}`);
-    return 2;
-  }
-  const verdict = compare(baseline, results, { ratio: args.ratio, floorUs: args.floorUs, strictNew: args.strictNew });
-  for (const note of verdict.notes) console.log(`note: ${note}`);
-  for (const failure of verdict.failures) console.error(`FAIL: ${failure}`);
-  if (verdict.code === 0) {
-    const rows = Object.values(results).reduce((n, r) => n + Object.keys(r.rows).length, 0);
-    console.log(`OK: ${Object.keys(results).length} benches, ${rows} rows within ${args.ratio ?? DEFAULT_RATIO}x of baseline ${baseline.runner_class}`);
-  }
-  return verdict.code;
+
+  if (verdict && verdict.code === 2) return 2;
+  const failed =
+    (verdict && verdict.code !== 0) ||
+    (falsification && !falsification.ok) ||
+    (repeatability && !repeatability.ok);
+  if (failed) return 1;
+
+  const rows = Object.values(results).reduce((n, r) => n + Object.keys(r.rows).length, 0);
+  const label = args.baseline ? `baseline ${Object.values(results)[0]?.runner_class ?? "unknown"}` : "falsification thresholds";
+  console.log(`OK: ${Object.keys(results).length} benches, ${rows} rows passed (${label})`);
+  return 0;
 }
 
 const invokedPath = process.argv[1] ? path.resolve(process.argv[1]) : "";

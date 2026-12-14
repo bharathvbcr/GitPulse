@@ -115,9 +115,13 @@ describe("devmap pin contract", () => {
     expect(devmapCommits.size, `the vendored devmap crates come from ${[...devmapCommits].join(", ")}`).toBe(1);
     const [vendored] = devmapCommits;
     const pins: [string, string | undefined][] = [
-      ...[".github/workflows/ci.yml", ".github/workflows/coverage.yml", ".github/workflows/test-parallel.yml", ".github/workflows/release.yml"].map(
-        (path): [string, string | undefined] => [path, devmapPin(read(path))],
-      ),
+      ...[
+        ".github/workflows/ci.yml",
+        ".github/workflows/coverage.yml",
+        ".github/workflows/test-parallel.yml",
+        ".github/workflows/release.yml",
+        ".github/workflows/benches.yml",
+      ].map((path): [string, string | undefined] => [path, devmapPin(read(path))]),
       ["Containerfile.linux-test", /^ARG DEVMAP_REV=(\S+)\s*$/m.exec(read("Containerfile.linux-test"))?.[1]],
     ];
     for (const [path, pin] of pins) {
