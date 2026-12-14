@@ -367,4 +367,75 @@ describe("persistent startup snapshot cache & deferred reconcile", () => {
       expect(deleted.countsKnown).toBe(false);
     });
   });
+
+  it("hydrates branches when activating a background tab whose idle status revalidation ran after an earlier openRepo + restoreWorkspace", async () => {
+    const storage = memoryStorage();
+    let betaBranchesCalls = 0;
+    const invoke = (async (cmd: string, args?: Record<string, unknown>) => {
+      const path = String(args?.repoPath ?? "");
+      if (cmd === "cmd_resolve_repo") {
+        return { path, name: path.split("/").pop()!, is_bare: false, common_dir: `${path}/.git` };
+      }
+      if (cmd === "cmd_list_branches") {
+        if (path === "/code/beta") betaBranchesCalls += 1;
+        return [
+          {
+            name: "main",
+            is_current: true,
+            is_remote: false,
+            ahead_count: 0,
+            behind_count: 0,
+            tip_commit_id: "111",
+          },
+          {
+            name: path === "/code/beta" ? "fix/beta-only" : "feat/alpha-only",
+            is_current: false,
+            is_remote: false,
+            ahead_count: 0,
+            behind_count: 0,
+            tip_commit_id: "222",
+          },
+        ];
+      }
+      if (cmd === "cmd_get_status") {
+        return [{ path: `${path}/file.ts`, status_code: "M", is_staged: false, is_conflicted: false }];
+      }
+      if (cmd === "cmd_list_tags") return { tags: [], truncated: false };
+      if (cmd === "cmd_repo_operation") return null;
+      if (cmd === "cmd_stash_list") return { entries: [], truncated: false };
+      if (cmd === "cmd_last_fetch_at") return null;
+      if (cmd === "cmd_branch_stats") {
+        return { updates: [], capped: false, compute_failures: 0, compared_to: "main" };
+      }
+      if (cmd === "cmd_watch_repo" || cmd === "cmd_unwatch_repo" || cmd === "cmd_note_tab_activated") {
+        return null;
+      }
+      throw new Error(`unexpected ${cmd}`);
+    }) as InvokeFn;
+
+    const store = createRepoStore(makeDeps(invoke, storage));
+    await store.openRepo("/code/alpha", { activate: true });
+    await store.openRepo("/code/beta", { activate: false });
+    expect(betaBranchesCalls).toBe(1);
+
+    // Simulates boot-time restoreWorkspace() running after tabs were already
+    // opened and persisted: prior hydratedAt timestamps must be cleared so
+    // background status-only revalidation does not trick activateTab() into
+    // skipping full branch hydration.
+    betaBranchesCalls = 0;
+    await store.restoreWorkspace();
+
+    await vi.waitFor(() => {
+      const betaTab = get(store).openTabs.find((t) => t.path === "/code/beta")!;
+      expect(betaTab.watch).toBe("watching");
+      expect(betaTab.changedCount).toBe(1);
+    });
+    expect(betaBranchesCalls).toBe(0);
+
+    const betaTab = get(store).openTabs.find((t) => t.path === "/code/beta")!;
+    await store.activateTab(betaTab.id);
+
+    expect(betaBranchesCalls).toBe(1);
+    expect(get(store).branches.map((b) => b.name)).toContain("fix/beta-only");
+  });
 });

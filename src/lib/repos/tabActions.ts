@@ -1309,6 +1309,13 @@ export function createTabActions(deps: TabActionsDeps) {
       try {
         const persisted = loadPersistedWorkspace(storage, options);
         deps.resetLoadedWorkspace(persisted.epoch ?? 0);
+        // Drop per-tab hydration/run bookkeeping from any sessions replaced by
+        // this restore so a stale `hydratedAt` timestamp cannot make a
+        // status-only background revalidation look fully hydrated on activation.
+        for (const [oldId, oldSession] of Object.entries(deps.getInternal().sessions)) {
+          sessionBook.forget(oldId, oldSession.path);
+        }
+        sessionBook.hydratedAt.clear();
         familyUnknown.clear();
 
         // Phase 1 (synchronous): seed workspace and provisional sessions from
