@@ -252,7 +252,7 @@
               <button
                 type="button"
                 style="height: {ROW_HEIGHT}px;"
-                class="w-full flex items-center justify-between gap-2 px-2.5 text-left bg-surface/60 border-b border-border/60 hover:bg-surface transition-colors overflow-hidden"
+                class="w-full flex items-center justify-between gap-2 px-2.5 text-left bg-surface/60 hover:bg-surface transition-colors overflow-hidden"
                 aria-expanded={item.open}
                 data-testid="unified-file-header"
                 onclick={() => toggleFile(item.fileKey, item.file)}
@@ -356,7 +356,7 @@
             {:else if item.kind === "inline-comment"}
               <div
                 style="height: {ROW_HEIGHT}px;"
-                class="flex items-center justify-between gap-2 border-y border-accent/30 bg-accent/10 px-3 font-sans text-micro text-textPrimary overflow-hidden"
+                class="flex items-center justify-between gap-2 bg-accent/10 px-3 font-sans text-micro text-textPrimary overflow-hidden"
                 data-testid="unified-inline-comment"
               >
                 <div class="flex items-center gap-2 min-w-0 flex-1">
