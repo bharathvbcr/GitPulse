@@ -74,12 +74,22 @@ pub(super) fn write(
     dead: &AtomicBool,
     data: &[u8],
 ) -> Result<(), String> {
-    write_with_timeout(writer, dead, data, Duration::from_secs(2))
+    write_with_timeout(writer, dead, None, data, Duration::from_secs(2))
+}
+
+pub(super) fn write_with_paste_state(
+    writer: &Mutex<Box<dyn Write + Send>>,
+    dead: &AtomicBool,
+    paste: &Mutex<PasteState>,
+    data: &[u8],
+) -> Result<(), String> {
+    write_with_timeout(writer, dead, Some(paste), data, Duration::from_secs(2))
 }
 
 fn write_with_timeout(
     writer: &Mutex<Box<dyn Write + Send>>,
     dead: &AtomicBool,
+    paste: Option<&Mutex<PasteState>>,
     data: &[u8],
     timeout: Duration,
 ) -> Result<(), String> {
@@ -111,32 +121,46 @@ fn write_with_timeout(
             Err(TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
         }
     };
+    // Always lock `paste` after `writer` so lock ordering is strict and never
+    // contends with another write on this session.
+    let mut local_paste = PasteState::default();
+    let mut shared_paste = paste.map(|state| {
+        state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    });
+    let paste: &mut PasteState = match shared_paste.as_deref_mut() {
+        Some(state) => state,
+        None => &mut local_paste,
+    };
     let mut written = 0;
     // The delivery that gave up part-way leaves the terminal in whatever state
-    // the delivered prefix set; the one state that outlives the write and
-    // swallows what is typed next is an open bracketed paste.
-    let give_up = |written: usize, error: String, writer: &mut Box<dyn Write + Send>| {
-        if is_paste_open(&data[..written]) {
-            close_paste(writer.as_mut());
+    // the delivered prefix (and earlier chunks in the same paste) set; the one
+    // state that outlives the write and swallows what is typed next is an open
+    // bracketed paste.
+    let give_up = |error: String, writer: &mut Box<dyn Write + Send>, paste: &mut PasteState| {
+        if paste.is_open() {
+            close_paste(writer.as_mut(), paste);
         }
         Err(error)
     };
     while written < data.len() {
         if let Err(error) = check(written, deadline) {
-            return give_up(written, error, &mut writer);
+            return give_up(error, &mut writer, paste);
         }
         match writer.write(&data[written..]) {
             Ok(0) => {
                 return give_up(
-                    written,
                     format!(
                         "Terminal input made no progress after {written} of {} bytes",
                         data.len()
                     ),
                     &mut writer,
+                    paste,
                 )
             }
             Ok(n) => {
+                paste.observe(&data[written..written + n]);
                 written += n;
                 deadline = Instant::now() + timeout;
             }
@@ -146,12 +170,12 @@ fn write_with_timeout(
             }
             Err(e) => {
                 return give_up(
-                    written,
                     format!(
                         "Terminal input failed after {written} of {} bytes: {e}",
                         data.len()
                     ),
                     &mut writer,
+                    paste,
                 )
             }
         }
@@ -162,6 +186,71 @@ fn write_with_timeout(
 
 const PASTE_START: &[u8] = b"\x1b[200~";
 const PASTE_END: &[u8] = b"\x1b[201~";
+const PASTE_TAIL_MAX: usize = PASTE_START.len() - 1;
+
+/// Tracks whether a session's PTY input stream is currently inside a bracketed
+/// paste (`\x1b[200~` opened without a matching `\x1b[201~`).
+///
+/// Carries up to 5 trailing bytes from previously delivered slices so a 6-byte
+/// marker split across 16 KiB frontend chunks or partial OS writes is still
+/// recognized.
+#[derive(Default)]
+pub(super) struct PasteState {
+    open: bool,
+    tail: [u8; PASTE_TAIL_MAX],
+    tail_len: usize,
+}
+
+impl PasteState {
+    pub(super) fn is_open(&self) -> bool {
+        self.open
+    }
+
+    /// Updates paste state with a byte slice that was actually accepted by the
+    /// PTY writer.
+    pub(super) fn observe(&mut self, delivered: &[u8]) {
+        if delivered.is_empty() {
+            return;
+        }
+        if self.tail_len > 0 {
+            let prefix_len = delivered.len().min(PASTE_TAIL_MAX);
+            let mut boundary = [0u8; PASTE_TAIL_MAX * 2];
+            boundary[..self.tail_len].copy_from_slice(&self.tail[..self.tail_len]);
+            boundary[self.tail_len..self.tail_len + prefix_len]
+                .copy_from_slice(&delivered[..prefix_len]);
+            let span = &boundary[..self.tail_len + prefix_len];
+            // A boundary window is at most 10 bytes, so at most one 6-byte
+            // marker can match across it, and it strictly precedes any marker
+            // contained wholly inside `delivered`.
+            if last_position(span, PASTE_START).is_some() {
+                self.open = true;
+            } else if last_position(span, PASTE_END).is_some() {
+                self.open = false;
+            }
+        }
+        match (
+            last_position(delivered, PASTE_START),
+            last_position(delivered, PASTE_END),
+        ) {
+            (Some(start), Some(end)) => self.open = start > end,
+            (Some(_), None) => self.open = true,
+            (None, Some(_)) => self.open = false,
+            (None, None) => {}
+        }
+        if delivered.len() >= PASTE_TAIL_MAX {
+            let start = delivered.len() - PASTE_TAIL_MAX;
+            self.tail.copy_from_slice(&delivered[start..]);
+            self.tail_len = PASTE_TAIL_MAX;
+        } else {
+            let keep = (self.tail_len + delivered.len()).min(PASTE_TAIL_MAX);
+            let from_old = keep - delivered.len();
+            self.tail
+                .copy_within(self.tail_len - from_old..self.tail_len, 0);
+            self.tail[from_old..keep].copy_from_slice(delivered);
+            self.tail_len = keep;
+        }
+    }
+}
 
 /// How long closing a cut-off paste may take. It is a three-byte courtesy to a
 /// terminal that was just too full to take the rest; it never extends a stall.
@@ -174,27 +263,26 @@ fn last_position(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 /// Whether `delivered` opened a bracketed paste it never closed.
+#[cfg(test)]
 fn is_paste_open(delivered: &[u8]) -> bool {
-    match (
-        last_position(delivered, PASTE_START),
-        last_position(delivered, PASTE_END),
-    ) {
-        (Some(start), Some(end)) => start > end,
-        (Some(_), None) => true,
-        _ => false,
-    }
+    let mut state = PasteState::default();
+    state.observe(delivered);
+    state.is_open()
 }
 
 /// Sends the paste terminator, once, within [`PASTE_CLOSE_BUDGET`]. Best
 /// effort: the write that brought us here already failed, so a failure here
 /// is the same trouble and is not reported twice.
-fn close_paste(writer: &mut (dyn Write + Send)) {
+fn close_paste(writer: &mut (dyn Write + Send), paste: &mut PasteState) {
     let deadline = Instant::now() + PASTE_CLOSE_BUDGET;
     let mut sent = 0;
     while sent < PASTE_END.len() && Instant::now() < deadline {
         match writer.write(&PASTE_END[sent..]) {
             Ok(0) => return,
-            Ok(n) => sent += n,
+            Ok(n) => {
+                paste.observe(&PASTE_END[sent..sent + n]);
+                sent += n;
+            }
             Err(e) if matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) => {
                 std::thread::sleep(Duration::from_millis(5))
             }
@@ -205,7 +293,7 @@ fn close_paste(writer: &mut (dyn Write + Send)) {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_paste_open, wait_for_output_within, write_with_timeout};
+    use super::{is_paste_open, wait_for_output_within, write_with_timeout, PasteState};
     use std::io::{self, Read, Write};
     use std::os::fd::AsRawFd;
     use std::os::unix::net::UnixStream;
@@ -258,7 +346,7 @@ mod tests {
         let dead = AtomicBool::new(false);
         let payload = vec![b'.'; 20];
         let started = Instant::now();
-        write_with_timeout(&held, &dead, &payload, timeout).unwrap();
+        write_with_timeout(&held, &dead, None, &payload, timeout).unwrap();
         let elapsed = started.elapsed();
         assert_eq!(accepted.load(Ordering::SeqCst), payload.len());
         assert!(
@@ -288,7 +376,7 @@ mod tests {
             "positive control: the lock is poisoned"
         );
         let dead = AtomicBool::new(false);
-        write_with_timeout(&writer, &dead, b"typed", Duration::from_secs(1)).unwrap();
+        write_with_timeout(&writer, &dead, None, b"typed", Duration::from_secs(1)).unwrap();
         let mut got = [0; 5];
         reader.read_exact(&mut got).unwrap();
         assert_eq!(&got, b"typed");
@@ -391,6 +479,7 @@ mod tests {
             let error = write_with_timeout(
                 &writer,
                 &AtomicBool::new(false),
+                None,
                 b"abcdef",
                 Duration::from_millis(20),
             )
@@ -410,6 +499,7 @@ mod tests {
         assert!(write_with_timeout(
             &writer,
             &AtomicBool::new(true),
+            None,
             b"x",
             Duration::from_secs(1)
         )
@@ -419,6 +509,7 @@ mod tests {
         assert!(write_with_timeout(
             &writer,
             &AtomicBool::new(false),
+            None,
             b"x",
             Duration::from_millis(20)
         )
@@ -476,6 +567,7 @@ mod tests {
         let error = write_with_timeout(
             &writer,
             &AtomicBool::new(false),
+            None,
             b"\x1b[200~0123456789abcdef\x1b[201~",
             Duration::from_millis(20),
         )
@@ -490,10 +582,168 @@ mod tests {
         write_with_timeout(
             &writer,
             &AtomicBool::new(false),
+            None,
             b"next",
             Duration::from_secs(1),
         )
         .unwrap();
         assert!(taken.len() >= 12);
+    }
+
+    /// The defect: large pastes are split into 16 KiB chunks, so chunk two does
+    /// not contain `\x1b[200~`. A timeout on chunk two previously skipped
+    /// `close_paste` and left the PTY stuck in bracketed-paste mode.
+    #[test]
+    fn a_chunk_two_timeout_after_chunk_one_opener_closes_the_paste_once() {
+        let taken = Arc::new(Mutex::new(Vec::new()));
+        let writer: Mutex<Box<dyn Write + Send>> = Mutex::new(Box::new(Backpressure {
+            accept: 16,
+            blocked: 6,
+            taken: taken.clone(),
+        }));
+        let paste = Mutex::new(PasteState::default());
+        let dead = AtomicBool::new(false);
+
+        // Chunk 1 opens the paste and succeeds completely.
+        write_with_timeout(
+            &writer,
+            &dead,
+            Some(&paste),
+            b"\x1b[200~0123456",
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        assert!(paste.lock().unwrap().is_open());
+
+        // Chunk 2 carries body bytes with no opener and times out after partial
+        // delivery; the session tracker must still emit `\x1b[201~` and clear
+        // the open state.
+        let error = write_with_timeout(
+            &writer,
+            &dead,
+            Some(&paste),
+            b"789abcdef",
+            Duration::from_millis(20),
+        )
+        .unwrap_err();
+        assert!(error.contains("timed out"), "{error}");
+        assert!(!paste.lock().unwrap().is_open());
+        let snapshot = taken.lock().unwrap().clone();
+        assert!(
+            snapshot.ends_with(b"\x1b[201~"),
+            "chunk-two failure left the paste open: {snapshot:?}"
+        );
+        assert_eq!(
+            snapshot.windows(6).filter(|w| *w == b"\x1b[201~").count(),
+            1,
+            "close_paste must emit exactly one terminator"
+        );
+
+        // A later failing write must not emit a duplicate `\x1b[201~`.
+        let fail_writer: Mutex<Box<dyn Write + Send>> = Mutex::new(Box::new(PartialThenBlocked {
+            remaining: 0,
+            kind: io::ErrorKind::WouldBlock,
+        }));
+        let _ = write_with_timeout(
+            &fail_writer,
+            &dead,
+            Some(&paste),
+            b"typed",
+            Duration::from_millis(20),
+        );
+        assert!(!paste.lock().unwrap().is_open());
+    }
+
+    #[test]
+    fn paste_markers_split_across_chunk_boundaries_are_tracked() {
+        // Split `\x1b[200~` across two chunks at every possible cut point.
+        for split in 1..6 {
+            let mut state = PasteState::default();
+            state.observe(b"prefix");
+            state.observe(&b"\x1b[200~"[..split]);
+            assert!(!state.is_open(), "not open before split={split} completes");
+            state.observe(&b"\x1b[200~"[split..]);
+            assert!(state.is_open(), "open after split={split} completes");
+
+            // Now split `\x1b[201~` across two chunks.
+            state.observe(b"payload");
+            state.observe(&b"\x1b[201~"[..split]);
+            assert!(state.is_open(), "still open before close split={split}");
+            state.observe(&b"\x1b[201~"[split..]);
+            assert!(!state.is_open(), "closed after close split={split}");
+        }
+
+        // Single-byte delivery (e.g. SlowByte) also tracks open and close.
+        let mut byte_state = PasteState::default();
+        for b in b"\x1b[200~hi" {
+            byte_state.observe(std::slice::from_ref(b));
+        }
+        assert!(byte_state.is_open());
+        for b in b"\x1b[201~" {
+            byte_state.observe(std::slice::from_ref(b));
+        }
+        assert!(!byte_state.is_open());
+    }
+
+    struct FailOnceThenAccept {
+        fail_kind: Option<io::ErrorKind>,
+        taken: Arc<Mutex<Vec<u8>>>,
+    }
+    impl Write for FailOnceThenAccept {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if let Some(kind) = self.fail_kind.take() {
+                return Err(io::Error::new(kind, "transient write failure"));
+            }
+            self.taken.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_non_fatal_write_error_on_chunk_two_closes_an_open_paste() {
+        let taken = Arc::new(Mutex::new(Vec::new()));
+        let writer: Mutex<Box<dyn Write + Send>> = Mutex::new(Box::new(FailOnceThenAccept {
+            fail_kind: None,
+            taken: taken.clone(),
+        }));
+        let paste = Mutex::new(PasteState::default());
+        let dead = AtomicBool::new(false);
+
+        // Chunk 1 delivers the opener split right at the end of the chunk.
+        write_with_timeout(
+            &writer,
+            &dead,
+            Some(&paste),
+            b"\x1b[200~chunk1",
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        assert!(paste.lock().unwrap().is_open());
+
+        // Chunk 2 hits a non-fatal write error on byte 0, then close_paste
+        // succeeds on the same writer.
+        let failing_writer: Mutex<Box<dyn Write + Send>> =
+            Mutex::new(Box::new(FailOnceThenAccept {
+                fail_kind: Some(io::ErrorKind::WriteZero),
+                taken: taken.clone(),
+            }));
+        let err = write_with_timeout(
+            &failing_writer,
+            &dead,
+            Some(&paste),
+            b"chunk2\x1b[201~",
+            Duration::from_secs(1),
+        )
+        .unwrap_err();
+        assert!(err.contains("0 of 12"), "{err}");
+        assert!(!paste.lock().unwrap().is_open());
+        let snapshot = taken.lock().unwrap().clone();
+        assert!(
+            snapshot.ends_with(b"\x1b[201~"),
+            "expected close_paste on non-fatal error, got: {snapshot:?}"
+        );
     }
 }

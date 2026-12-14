@@ -5,6 +5,8 @@ import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import TerminalSession, {
   MAX_CROSS_REPO_PROBES,
+  deliverContextMenuPaste,
+  deliverPlannedPaste,
   formatTerminalLinkTitle,
   hexColor,
   isTranslucentHexColor,
@@ -954,5 +956,203 @@ describe("TerminalSession cross-repo, external, and directory links", () => {
         { os: "macos", canSplit: true },
       ),
     ).toBe("/etc/passwd is a protected system path.");
+  });
+});
+
+describe("TerminalSession context-menu paste", () => {
+  function makeTerm(bracketedPasteMode: boolean) {
+    const pasted: string[] = [];
+    let focusCount = 0;
+    return {
+      modes: { bracketedPasteMode },
+      paste(text: string) {
+        pasted.push(text);
+      },
+      focus() {
+        focusCount += 1;
+      },
+      pasted,
+      get focusCount() {
+        return focusCount;
+      },
+    };
+  }
+
+  it("wires pasteFromContextMenu through hoisted pastePlainText instead of insertText", () => {
+    const menuIdx = source.indexOf("async function pasteFromContextMenu()");
+    expect(menuIdx).toBeGreaterThan(-1);
+    const menuBody = source.slice(menuIdx, source.indexOf("export async function exportOutput()", menuIdx));
+    expect(menuBody).toContain("deliverContextMenuPaste(");
+    expect(menuBody).toContain("pastePlainText");
+    expect(menuBody).not.toContain("insertText(");
+    expect(source).toContain("function pastePlainText(");
+  });
+
+  it("prompts via planPaste confirmation for multi-line non-bracketed paste and restores focus on confirm and cancel", async () => {
+    for (const confirmed of [true, false]) {
+      const term = makeTerm(false);
+      const questions: Array<{ title: string; message: string; confirmLabel: string }> = [];
+      let pendingPaste: Promise<void> = Promise.resolve();
+
+      await deliverContextMenuPaste({
+        getTerm: () => term,
+        isAlive: () => true,
+        isActive: () => true,
+        readClipboard: async () => ({ ok: true, text: "echo one\necho two\n" }),
+        onWarning: () => {
+          throw new Error("unexpected warning");
+        },
+        pastePlainText: (raw, current, options) => {
+          pendingPaste = deliverPlannedPaste(raw, current, {
+            confirm: async (question) => {
+              questions.push(question);
+              return confirmed;
+            },
+            isStillLive: () => true,
+            focus: options?.focus,
+          });
+        },
+      });
+      await pendingPaste;
+
+      expect(questions).toHaveLength(1);
+      expect(questions[0].title).toBe("Paste 2 lines?");
+      expect(questions[0].confirmLabel).toBe("Paste");
+      expect(term.pasted).toEqual(confirmed ? ["echo one\necho two\n"] : []);
+      expect(term.focusCount).toBe(1);
+    }
+  });
+
+  it("prompts for control characters even in bracketed-paste mode and pastes directly when safe", async () => {
+    const safeTerm = makeTerm(true);
+    let safePrompted = false;
+    await deliverContextMenuPaste({
+      getTerm: () => safeTerm,
+      isAlive: () => true,
+      isActive: () => true,
+      readClipboard: async () => ({ ok: true, text: "line1\nline2\n" }),
+      onWarning: () => {
+        throw new Error("unexpected warning");
+      },
+      pastePlainText: (raw, current, options) => {
+        void deliverPlannedPaste(raw, current, {
+          confirm: async () => {
+            safePrompted = true;
+            return true;
+          },
+          isStillLive: () => true,
+          focus: options?.focus,
+        });
+      },
+    });
+    expect(safePrompted).toBe(false);
+    expect(safeTerm.pasted).toEqual(["line1\nline2\n"]);
+    expect(safeTerm.focusCount).toBe(1);
+
+    const ctrlTerm = makeTerm(true);
+    let ctrlPending: Promise<void> = Promise.resolve();
+    const ctrlQuestions: string[] = [];
+    await deliverContextMenuPaste({
+      getTerm: () => ctrlTerm,
+      isAlive: () => true,
+      isActive: () => true,
+      readClipboard: async () => ({ ok: true, text: "echo hi\x03" }),
+      onWarning: () => {
+        throw new Error("unexpected warning");
+      },
+      pastePlainText: (raw, current, options) => {
+        ctrlPending = deliverPlannedPaste(raw, current, {
+          confirm: async (q) => {
+            ctrlQuestions.push(q.title);
+            return true;
+          },
+          isStillLive: () => true,
+          focus: options?.focus,
+        });
+      },
+    });
+    await ctrlPending;
+    expect(ctrlQuestions).toEqual(["Paste text with control characters?"]);
+    expect(ctrlTerm.pasted).toEqual(["echo hi\x03"]);
+    expect(ctrlTerm.focusCount).toBe(1);
+  });
+
+  it("restores terminal focus when clipboard is empty or unreadable", async () => {
+    const emptyTerm = makeTerm(true);
+    await deliverContextMenuPaste({
+      getTerm: () => emptyTerm,
+      isAlive: () => true,
+      isActive: () => true,
+      readClipboard: async () => ({ ok: true, text: "" }),
+      onWarning: () => {
+        throw new Error("unexpected warning");
+      },
+      pastePlainText: () => {
+        throw new Error("should not paste empty clipboard");
+      },
+    });
+    expect(emptyTerm.focusCount).toBe(1);
+
+    const failTerm = makeTerm(true);
+    const warnings: string[] = [];
+    await deliverContextMenuPaste({
+      getTerm: () => failTerm,
+      isAlive: () => true,
+      isActive: () => true,
+      readClipboard: async () => ({ ok: false, reason: "denied" }),
+      onWarning: (msg) => warnings.push(msg),
+      pastePlainText: () => {
+        throw new Error("should not paste on error");
+      },
+    });
+    expect(warnings).toEqual(["Couldn't read clipboard for paste."]);
+    expect(failTerm.focusCount).toBe(1);
+  });
+
+  it("ignores stale paste results if disposed, exited, or term was replaced during clipboard read", async () => {
+    // Disposed/exited during read
+    const deadTerm = makeTerm(true);
+    let alive = true;
+    await deliverContextMenuPaste({
+      getTerm: () => deadTerm,
+      isAlive: () => alive,
+      isActive: () => true,
+      readClipboard: async () => {
+        alive = false;
+        return { ok: true, text: "ls\n" };
+      },
+      onWarning: () => {
+        throw new Error("unexpected warning");
+      },
+      pastePlainText: () => {
+        throw new Error("should not paste into dead session");
+      },
+    });
+    expect(deadTerm.pasted).toEqual([]);
+    expect(deadTerm.focusCount).toBe(0);
+
+    // Term replaced during read
+    const firstTerm = makeTerm(true);
+    const secondTerm = makeTerm(true);
+    let currentTerm = firstTerm;
+    await deliverContextMenuPaste({
+      getTerm: () => currentTerm,
+      isAlive: () => true,
+      isActive: () => true,
+      readClipboard: async () => {
+        currentTerm = secondTerm;
+        return { ok: true, text: "ls\n" };
+      },
+      onWarning: () => {
+        throw new Error("unexpected warning");
+      },
+      pastePlainText: () => {
+        throw new Error("should not paste into replaced term");
+      },
+    });
+    expect(firstTerm.pasted).toEqual([]);
+    expect(secondTerm.pasted).toEqual([]);
+    expect(firstTerm.focusCount).toBe(0);
+    expect(secondTerm.focusCount).toBe(0);
   });
 });

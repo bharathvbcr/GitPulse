@@ -5,6 +5,7 @@
   import { isSvgFile } from "../files/svgPreview";
   import { displayName, sameRepo, type PathIdentityOptions } from "../repos/paths";
   import type { LinkAction } from "../terminal/links";
+  import { planPaste } from "../terminal/pasteGuard";
   import type { ResolvedPathTarget } from "../files/explorerFolder";
 
   interface TermDims {
@@ -305,6 +306,72 @@
     }
     return action.reason;
   }
+
+  export interface PasteTarget {
+    modes: { bracketedPasteMode: boolean };
+    paste(text: string): void;
+    focus(): void;
+  }
+
+  /**
+   * Executes a user-initiated paste (keyboard or context menu) through
+   * `planPaste` and optional confirmation, restoring terminal focus when
+   * requested or after confirmation settles.
+   */
+  export function deliverPlannedPaste<T extends PasteTarget>(
+    raw: string,
+    current: T,
+    deps: {
+      confirm: (question: { title: string; message: string; confirmLabel: string }) => Promise<boolean>;
+      isStillLive: () => boolean;
+      focus?: boolean;
+    },
+  ): Promise<void> {
+    const plan = planPaste(raw, current.modes.bracketedPasteMode);
+    if (!plan.question) {
+      current.paste(plan.text);
+      if (deps.focus) current.focus();
+      return Promise.resolve();
+    }
+    return deps.confirm({ ...plan.question, confirmLabel: "Paste" }).then((confirmed) => {
+      if (!deps.isStillLive()) return;
+      if (confirmed) current.paste(plan.text);
+      current.focus();
+    });
+  }
+
+  /**
+   * Reads clipboard text for the viewport context menu's Paste action and
+   * routes it through `pastePlainText` (`planPaste` + `askConfirm`), restoring
+   * focus when the clipboard is empty or unreadable and ignoring stale targets
+   * after the async clipboard read.
+   */
+  export async function deliverContextMenuPaste<T extends PasteTarget>(deps: {
+    getTerm: () => T | null;
+    isAlive: () => boolean;
+    isActive: () => boolean;
+    readClipboard: () => Promise<{ ok: true; text: string } | { ok: false; reason: string }>;
+    onWarning: (message: string) => void;
+    pastePlainText: (raw: string, current: T, options?: { focus?: boolean }) => void;
+  }): Promise<void> {
+    const current = deps.getTerm();
+    const read = await deps.readClipboard();
+    if (!deps.isAlive() || !current || deps.getTerm() !== current) return;
+    if (!read.ok) {
+      deps.onWarning(
+        read.reason === "unavailable"
+          ? "Clipboard paste is unavailable in this environment."
+          : "Couldn't read clipboard for paste.",
+      );
+      if (deps.isActive()) current.focus();
+      return;
+    }
+    if (!read.text) {
+      if (deps.isActive()) current.focus();
+      return;
+    }
+    deps.pastePlainText(read.text, current, { focus: deps.isActive() });
+  }
 </script>
 
 <script lang="ts">
@@ -331,7 +398,7 @@
   import { CONTEXT_READ_MS, terminalDeadline } from "../terminal/inputQueue";
   import { foregroundName, isProvablyIdle, parseTerminalContext, readSessionContext, type ContextRead } from "../terminal/sessionContext";
   import { isEditingElsewhere } from "../keyboard/terminalFocus";
-  import { planInsert, planPaste } from "../terminal/pasteGuard";
+  import { planInsert } from "../terminal/pasteGuard";
   import { composerHold, submitComposedPrompt, type ComposerOutcome } from "../terminal/agentComposer";
   import AgentComposer from "./AgentComposer.svelte";
   import { askConfirm } from "../stores/modalStore";
@@ -2605,19 +2672,28 @@
     if (options.focusTerminal !== false && active) term?.focus();
   }
 
+  function pastePlainText(raw: string, current: XTerm, options?: { focus?: boolean }) {
+    void deliverPlannedPaste(raw, current, {
+      confirm: askConfirm,
+      isStillLive: () => !disposed && !exited && term === current,
+      focus: options?.focus,
+    });
+  }
+
   async function pasteFromContextMenu() {
     contextMenu = null;
     contextHtmlTarget = null;
     contextSvgTarget = null;
-    const read = await readClipboardText();
-    if (!read.ok) {
-      warning =
-        read.reason === "unavailable"
-          ? "Clipboard paste is unavailable in this environment."
-          : "Couldn't read clipboard for paste.";
-      return;
-    }
-    if (read.text) insertText(read.text, { focus: true });
+    await deliverContextMenuPaste({
+      getTerm: () => term,
+      isAlive: () => !disposed && !exited,
+      isActive: () => active,
+      readClipboard: readClipboardText,
+      onWarning: (message) => {
+        warning = message;
+      },
+      pastePlainText,
+    });
   }
 
   export async function exportOutput() {
@@ -3061,15 +3137,6 @@
       contextHtmlTarget = hoveredHtml ?? tokenHtml ?? selectedHtml;
       contextSvgTarget = hoveredSvg ?? tokenSvg ?? selectedSvg;
       contextMenu = { x: event.clientX, y: event.clientY };
-    };
-    const pastePlainText = (raw: string, current: XTerm) => {
-      const plan = planPaste(raw, current.modes.bracketedPasteMode);
-      if (!plan.question) { current.paste(plan.text); return; }
-      void askConfirm({ ...plan.question, confirmLabel: "Paste" }).then((confirmed) => {
-        if (disposed || term !== current) return;
-        if (confirmed) current.paste(plan.text);
-        current.focus();
-      });
     };
     const pasteImageFile = (imageFile: File, current: XTerm) => {
       void clipboardImageToPngBase64(imageFile)
