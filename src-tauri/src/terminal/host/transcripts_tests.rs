@@ -1,5 +1,5 @@
 use super::*;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{symlink, PermissionsExt};
 use tempfile::TempDir;
 
 /// A temporary directory with no symlink in its path, as the host's own

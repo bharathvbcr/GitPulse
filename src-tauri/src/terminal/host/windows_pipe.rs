@@ -489,6 +489,8 @@ pub mod native {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, PoisonError};
     use std::time::Duration;
+    #[cfg(test)]
+    use windows_sys::Win32::Foundation::ERROR_SEM_TIMEOUT;
     use windows_sys::Win32::Foundation::{
         CloseHandle, LocalFree, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_NO_DATA,
         ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED,
@@ -1347,7 +1349,10 @@ pub mod native {
     /// without consuming a client connection.
     #[cfg(test)]
     pub fn pipe_exists(endpoint: &TransportEndpoint) -> bool {
-        let wide = to_wide_nul(&endpoint.address);
+        let TransportEndpoint::WindowsNamedPipe { pipe_name, .. } = endpoint else {
+            return false;
+        };
+        let wide = to_wide_null(pipe_name);
         // SAFETY: `wide` is a NUL-terminated UTF-16 pipe name. Passing 0
         // performs a non-blocking availability probe.
         let ok = unsafe { WaitNamedPipeW(wide.as_ptr(), 0) };
