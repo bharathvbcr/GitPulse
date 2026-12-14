@@ -1,0 +1,10 @@
+{
+  "relay_url": "wss://relay.internal.example.com:8443",
+  "org_pubkey_hex": "REPLACE_WITH_64_CHAR_HEX_ORG_ED25519_VERIFYING_KEY",
+  "custom_ca_pem_path": "/etc/waylode/pki/ca.crt",
+  "client_cert_pem_path": "/etc/waylode/pki/client.crt",
+  "client_key_pem_path": "/etc/waylode/pki/client.key",
+  "https_proxy": "https://proxy.internal.example.com:3128",
+  "use_system_proxy": false,
+  "require_hardware_trust_anchor": true
+}

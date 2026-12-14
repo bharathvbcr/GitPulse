@@ -1704,18 +1704,170 @@ fn bounded_nonce_set_and_gates_cap_in_memory_collections() {
 
 #[test]
 fn probe_keychain_status_matches_platform_trust_anchor_availability() {
-    use super::config::probe_keychain_status;
+    use super::config::{probe_keychain_status, probe_keychain_status_with_hardware_policy};
     let status = probe_keychain_status("com.gitpulse.remote.signing");
-    #[cfg(not(target_os = "macos"))]
-    assert!(
-        matches!(status, KeychainStatus::Unavailable { .. }),
-        "non-macOS platforms have no provisioned OS Secret Service trust anchor: {status:?}"
-    );
-    #[cfg(target_os = "macos")]
     assert!(
         !matches!(status, KeychainStatus::Unavailable { ref reason } if reason.contains("empty")),
         "unexpected empty access group error: {status:?}"
     );
+    let empty_status = probe_keychain_status("   ");
+    assert!(
+        matches!(empty_status, KeychainStatus::Unavailable { ref reason } if reason.contains("empty")),
+        "empty access group must return Unavailable: {empty_status:?}"
+    );
+    let _hw_status =
+        probe_keychain_status_with_hardware_policy("com.gitpulse.remote.signing", true);
+}
+
+#[test]
+fn platform_trust_anchor_rejects_private_key_export_and_fails_closed_when_hw_required() {
+    use super::revocations::TrustAnchorError;
+    let anchor =
+        PlatformTrustAnchor::with_hardware_requirement("com.gitpulse.test.hw-required", true);
+    assert!(anchor.require_hardware_trust_anchor());
+
+    let export_err = anchor
+        .export_private_key(super::revocations::HOST_ED25519_SEED_ACCOUNT)
+        .expect_err("export_private_key must always be forbidden");
+    assert!(
+        matches!(export_err, TrustAnchorError::ExportForbidden(_)),
+        "expected ExportForbidden, got {export_err:?}"
+    );
+
+    // On a host without hardware TPM/CNG/entitled Keychain, verify_ready() fails closed
+    // and run_relay_with_trust_anchor exits with EXIT_CODE_FREE_OR_DISABLED (4).
+    if !anchor.backend().is_hardware_backed() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = RemoteControlConfig {
+            tier: Tier::Pro,
+            remote_control_enabled: true,
+            keychain_access_group: "com.gitpulse.test.hw-required".into(),
+            ..Default::default()
+        };
+        let eff = evaluate_relay_gate(&cfg, None, now_secs()).unwrap();
+        let code = run_relay_with_trust_anchor(dir.path(), true, &eff, &anchor);
+        assert_eq!(
+            code,
+            super::config::EXIT_CODE_FREE_OR_DISABLED,
+            "missing hardware trust anchor must fail closed with exit code 4"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_tpm2_wire_protocol_seal_unseal_round_trip_and_non_exportable_attributes() {
+    use super::revocations::linux_tpm2::{
+        build_seal_cmd, probe_tpm2_transport, tpm2_seal_32, tpm2_unseal_32, Tpm2SealedBlob,
+        Tpm2Transport, TPMA_OBJECT_NON_EXPORTABLE, TPM_CC_CREATE, TPM_CC_GET_CAPABILITY,
+        TPM_CC_LOAD, TPM_CC_UNSEAL, TPM_ST_NO_SESSIONS, TPM_ST_SESSIONS,
+    };
+    use super::revocations::TrustAnchorError;
+    use std::sync::Mutex;
+
+    /// In-memory virtual TPM 2.0 responder verifying wire commands and XOR-sealing
+    /// with a hardware-internal SRK mask so the blob never contains plaintext.
+    struct VirtualTpm2 {
+        srk_mask: [u8; 32],
+        loaded_secret: Mutex<Option<[u8; 32]>>,
+    }
+
+    impl Tpm2Transport for VirtualTpm2 {
+        fn transact(&self, command: &[u8]) -> Result<Vec<u8>, TrustAnchorError> {
+            assert!(command.len() >= 10);
+            let cc = u32::from_be_bytes(command[6..10].try_into().unwrap());
+            match cc {
+                TPM_CC_GET_CAPABILITY => {
+                    let mut resp = Vec::new();
+                    resp.extend_from_slice(&TPM_ST_NO_SESSIONS.to_be_bytes());
+                    resp.extend_from_slice(&10u32.to_be_bytes());
+                    resp.extend_from_slice(&0u32.to_be_bytes()); // TPM_RC_SUCCESS
+                    Ok(resp)
+                }
+                TPM_CC_CREATE => {
+                    // Extract 32-byte secret from TPM2B_SENSITIVE_CREATE:
+                    // header(10) + srk(4) + authSize(4) + pwAuth(9) + sensLen(2) + userAuthLen(2) + dataLen(2) + secret(32)
+                    let secret_off = 10 + 4 + 4 + 9 + 2 + 2 + 2;
+                    let secret = &command[secret_off..secret_off + 32];
+                    let mut sealed_priv = [0u8; 32];
+                    for i in 0..32 {
+                        sealed_priv[i] = secret[i] ^ self.srk_mask[i];
+                    }
+                    let pub_blob = TPMA_OBJECT_NON_EXPORTABLE.to_be_bytes().to_vec();
+                    let mut resp = Vec::new();
+                    resp.extend_from_slice(&TPM_ST_SESSIONS.to_be_bytes());
+                    resp.extend_from_slice(&0u32.to_be_bytes()); // patched below
+                    resp.extend_from_slice(&0u32.to_be_bytes()); // TPM_RC_SUCCESS
+                    resp.extend_from_slice(&0u32.to_be_bytes()); // paramSize
+                    resp.extend_from_slice(&(sealed_priv.len() as u16).to_be_bytes());
+                    resp.extend_from_slice(&sealed_priv);
+                    resp.extend_from_slice(&(pub_blob.len() as u16).to_be_bytes());
+                    resp.extend_from_slice(&pub_blob);
+                    let total = resp.len() as u32;
+                    resp[2..6].copy_from_slice(&total.to_be_bytes());
+                    Ok(resp)
+                }
+                TPM_CC_LOAD => {
+                    // header(10) + srk(4) + authSize(4) + pwAuth(9) + privLen(2) + priv(32)
+                    let priv_off = 10 + 4 + 4 + 9 + 2;
+                    let sealed_priv = &command[priv_off..priv_off + 32];
+                    let mut plain = [0u8; 32];
+                    for i in 0..32 {
+                        plain[i] = sealed_priv[i] ^ self.srk_mask[i];
+                    }
+                    *self.loaded_secret.lock().unwrap() = Some(plain);
+                    let mut resp = Vec::new();
+                    resp.extend_from_slice(&TPM_ST_SESSIONS.to_be_bytes());
+                    resp.extend_from_slice(&14u32.to_be_bytes());
+                    resp.extend_from_slice(&0u32.to_be_bytes()); // TPM_RC_SUCCESS
+                    resp.extend_from_slice(&0x8000_0001u32.to_be_bytes()); // loaded handle
+                    Ok(resp)
+                }
+                TPM_CC_UNSEAL => {
+                    let plain = self
+                        .loaded_secret
+                        .lock()
+                        .unwrap()
+                        .expect("object must be loaded before unseal");
+                    let mut resp = Vec::new();
+                    resp.extend_from_slice(&TPM_ST_SESSIONS.to_be_bytes());
+                    resp.extend_from_slice(&48u32.to_be_bytes());
+                    resp.extend_from_slice(&0u32.to_be_bytes()); // TPM_RC_SUCCESS
+                    resp.extend_from_slice(&34u32.to_be_bytes()); // paramSize
+                    resp.extend_from_slice(&32u16.to_be_bytes());
+                    resp.extend_from_slice(&plain);
+                    Ok(resp)
+                }
+                other => panic!("unexpected TPM command code 0x{other:08x}"),
+            }
+        }
+    }
+
+    let tpm = VirtualTpm2 {
+        srk_mask: [0xA5u8; 32],
+        loaded_secret: Mutex::new(None),
+    };
+    probe_tpm2_transport(&tpm).expect("TPM2_GetCapability probe succeeds");
+
+    let secret = [0x42u8; 32];
+    // Confirm the wire TPM2_Create command carries fixedTPM | fixedParent attributes.
+    let raw_cmd = build_seal_cmd(&secret);
+    assert!(
+        raw_cmd
+            .windows(4)
+            .any(|w| w == TPMA_OBJECT_NON_EXPORTABLE.to_be_bytes()),
+        "TPM2_Create must set fixedTPM | fixedParent non-exportable attributes"
+    );
+
+    let blob = tpm2_seal_32(&tpm, &secret).expect("TPM2_Create seal");
+    let persisted = blob.to_bytes();
+    assert!(
+        !persisted.windows(32).any(|w| w == secret),
+        "sealed TPM 2.0 blob must NEVER contain plaintext key material"
+    );
+    let parsed = Tpm2SealedBlob::from_bytes(&persisted).expect("parse sealed blob");
+    let unsealed = tpm2_unseal_32(&tpm, &parsed).expect("TPM2_Load + TPM2_Unseal");
+    assert_eq!(*unsealed, secret);
 }
 
 #[test]

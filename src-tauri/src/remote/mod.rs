@@ -97,6 +97,9 @@ pub fn run_relay_with_trust_anchor(
             TrustAnchorError::InvalidKeyMaterial(reason) => {
                 format!("trust_anchor_unavailable: {reason}")
             }
+            TrustAnchorError::ExportForbidden(reason) => {
+                format!("trust_anchor_export_forbidden: {reason}")
+            }
         };
         log::error!(target: "wayloded", "refusing --relay startup: {code_reason}");
         let _ = write_remote_approval_state(

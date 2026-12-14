@@ -1,0 +1,65 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-waylode-relay-byoc
+  labels:
+    app.kubernetes.io/name: waylode-relay-byoc
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: waylode-relay-byoc
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: waylode-relay-byoc
+        app.kubernetes.io/instance: {{ .Release.Name }}
+    spec:
+      containers:
+        - name: relay
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - serve
+            - --addr=:{{ .Values.service.port }}
+            - --data-dir=/var/lib/waylode-relay
+            - --paywall-mode={{ .Values.relay.paywallMode }}
+            - --github-api-base={{ .Values.relay.githubApiBase }}
+            {{- if .Values.mtls.enabled }}
+            - --tls-cert=/etc/waylode-relay/tls/tls.crt
+            - --tls-key=/etc/waylode-relay/tls/tls.key
+            - --tls-client-ca=/etc/waylode-relay/tls/ca.crt
+            - --require-mtls={{ .Values.mtls.requireClientCert }}
+            {{- end }}
+          ports:
+            - name: relay
+              containerPort: {{ .Values.service.port }}
+              protocol: TCP
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/waylode-relay
+            {{- if .Values.mtls.enabled }}
+            - name: mtls
+              mountPath: /etc/waylode-relay/tls
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: data
+          {{- if .Values.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ .Release.Name }}-waylode-relay-data
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        {{- if .Values.mtls.enabled }}
+        - name: mtls
+          secret:
+            secretName: {{ .Values.mtls.existingSecret }}
+            defaultMode: 0400
+        {{- end }}

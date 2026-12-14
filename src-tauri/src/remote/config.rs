@@ -647,8 +647,240 @@ mod macos_keychain_probe {
     }
 }
 
-/// Non-blocking (<1ms) Keychain probe. Never triggers a GUI prompt or hangs.
-pub fn probe_keychain_status(access_group: &str) -> KeychainStatus {
+/// Active platform trust-anchor storage backend detected by non-blocking probes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrustAnchorBackend {
+    MacOsDataProtection,
+    LinuxTpm2,
+    LinuxSecretService,
+    WindowsCngPlatform,
+    WindowsDpapi,
+    Unavailable,
+}
+
+impl TrustAnchorBackend {
+    /// Returns `true` when the backend is backed by endpoint hardware (TPM 2.0,
+    /// Windows CNG Platform Crypto Provider, or macOS Data Protection Keychain).
+    pub fn is_hardware_backed(self) -> bool {
+        matches!(
+            self,
+            Self::MacOsDataProtection | Self::LinuxTpm2 | Self::WindowsCngPlatform
+        )
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux_trust_probe {
+    use super::TrustAnchorBackend;
+    use std::path::{Path, PathBuf};
+
+    const TPM2_DEVICE_ENV: &str = "WAYLODE_TPM2_DEVICE";
+    const PKCS11_MODULE_ENV: &str = "WAYLODE_PKCS11_MODULE";
+
+    pub(crate) fn tpm2_device_candidates() -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        if let Ok(custom) = std::env::var(TPM2_DEVICE_ENV) {
+            let trimmed = custom.trim();
+            if !trimmed.is_empty() {
+                out.push(PathBuf::from(trimmed));
+                return out;
+            }
+        }
+        out.push(PathBuf::from("/dev/tpmrm0"));
+        out.push(PathBuf::from("/dev/tpm0"));
+        out
+    }
+
+    pub(crate) fn pkcs11_module_available() -> bool {
+        if let Ok(path) = std::env::var(PKCS11_MODULE_ENV) {
+            let trimmed = path.trim();
+            if !trimmed.is_empty() && Path::new(trimmed).is_file() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Non-blocking check for a readable/writable Linux TPM 2.0 resource manager
+    /// device (`/dev/tpmrm0` or `/dev/tpm0`) or configured PKCS#11 TPM token.
+    pub(super) fn probe_tpm2_ready() -> bool {
+        if pkcs11_module_available() {
+            return true;
+        }
+        for dev in tpm2_device_candidates() {
+            if let Ok(meta) = std::fs::metadata(&dev) {
+                use std::os::unix::fs::FileTypeExt;
+                if (meta.file_type().is_char_device() || meta.is_file())
+                    && std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(&dev)
+                        .is_ok()
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Non-blocking check for Linux Freedesktop Secret Service readiness
+    /// (`DBUS_SESSION_BUS_ADDRESS` set and `secret-tool` executable in `PATH`).
+    /// Never spawns a GUI prompt or blocks on D-Bus activation.
+    pub(super) fn probe_secret_service_ready() -> bool {
+        let dbus_set = std::env::var("DBUS_SESSION_BUS_ADDRESS")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty());
+        if !dbus_set {
+            return false;
+        }
+        let Some(path_var) = std::env::var_os("PATH") else {
+            return false;
+        };
+        std::env::split_paths(&path_var).any(|dir| {
+            let candidate = dir.join("secret-tool");
+            std::fs::metadata(&candidate).is_ok_and(|m| m.is_file())
+        })
+    }
+
+    pub(super) fn probe_backend() -> TrustAnchorBackend {
+        if probe_tpm2_ready() {
+            TrustAnchorBackend::LinuxTpm2
+        } else if probe_secret_service_ready() {
+            TrustAnchorBackend::LinuxSecretService
+        } else {
+            TrustAnchorBackend::Unavailable
+        }
+    }
+
+    pub(super) fn probe(access_group: &str, require_hardware: bool) -> super::KeychainStatus {
+        if probe_tpm2_ready() {
+            return super::KeychainStatus::Unlocked {
+                access_group: access_group.to_string(),
+            };
+        }
+        if require_hardware {
+            return super::KeychainStatus::Unavailable {
+                reason: "hardware trust anchor required by policy, but Linux TPM 2.0 (/dev/tpmrm0) is unavailable".into(),
+            };
+        }
+        if probe_secret_service_ready() {
+            return super::KeychainStatus::Unlocked {
+                access_group: access_group.to_string(),
+            };
+        }
+        super::KeychainStatus::Unavailable {
+            reason: "neither Linux TPM 2.0 nor Secret Service is available on this host".into(),
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod windows_trust_probe {
+    use super::TrustAnchorBackend;
+    use std::ffi::c_void;
+
+    type NCRYPT_PROV_HANDLE = usize;
+    type SECURITY_STATUS = i32;
+    const ERROR_SUCCESS: SECURITY_STATUS = 0;
+
+    #[link(name = "ncrypt")]
+    extern "system" {
+        fn NCryptOpenStorageProvider(
+            ph_provider: *mut NCRYPT_PROV_HANDLE,
+            psz_provider_name: *const u16,
+            dw_flags: u32,
+        ) -> SECURITY_STATUS;
+        fn NCryptFreeObject(h_object: NCRYPT_PROV_HANDLE) -> SECURITY_STATUS;
+    }
+
+    /// Non-blocking probe for `MS_PLATFORM_CRYPTO_PROVIDER` (TPM-backed Windows CNG).
+    pub(super) fn probe_cng_platform_ready() -> bool {
+        let provider_w: Vec<u16> = "Microsoft Platform Crypto Provider\0"
+            .encode_utf16()
+            .collect();
+        let mut handle: NCRYPT_PROV_HANDLE = 0;
+        // SAFETY: `handle` is a valid out-pointer and `provider_w` is NUL-terminated UTF-16.
+        let status = unsafe { NCryptOpenStorageProvider(&mut handle, provider_w.as_ptr(), 0) };
+        if status == ERROR_SUCCESS && handle != 0 {
+            // SAFETY: `handle` was returned by `NCryptOpenStorageProvider`.
+            unsafe {
+                let _ = NCryptFreeObject(handle);
+            }
+            true
+        } else {
+            let _ = std::ptr::null::<c_void>();
+            false
+        }
+    }
+
+    /// Non-blocking check for Windows DPAPI readiness (`LOCALAPPDATA` present).
+    pub(super) fn probe_dpapi_ready() -> bool {
+        std::env::var_os("LOCALAPPDATA").is_some_and(|v| !v.is_empty())
+    }
+
+    pub(super) fn probe_backend() -> TrustAnchorBackend {
+        if probe_cng_platform_ready() {
+            TrustAnchorBackend::WindowsCngPlatform
+        } else if probe_dpapi_ready() {
+            TrustAnchorBackend::WindowsDpapi
+        } else {
+            TrustAnchorBackend::Unavailable
+        }
+    }
+
+    pub(super) fn probe(access_group: &str, require_hardware: bool) -> super::KeychainStatus {
+        if probe_cng_platform_ready() {
+            return super::KeychainStatus::Unlocked {
+                access_group: access_group.to_string(),
+            };
+        }
+        if require_hardware {
+            return super::KeychainStatus::Unavailable {
+                reason: "hardware trust anchor required by policy, but Windows CNG Platform Crypto Provider is unavailable".into(),
+            };
+        }
+        if probe_dpapi_ready() {
+            return super::KeychainStatus::Unlocked {
+                access_group: access_group.to_string(),
+            };
+        }
+        super::KeychainStatus::Unavailable {
+            reason: "neither Windows CNG Platform Crypto Provider nor DPAPI is available".into(),
+        }
+    }
+}
+
+/// Detects the active trust-anchor backend on this host without prompting or blocking.
+pub fn probe_trust_anchor_backend() -> TrustAnchorBackend {
+    #[cfg(target_os = "macos")]
+    {
+        match macos_keychain_probe::probe(DEFAULT_KEYCHAIN_ACCESS_GROUP) {
+            KeychainStatus::Unlocked { .. } => TrustAnchorBackend::MacOsDataProtection,
+            _ => TrustAnchorBackend::Unavailable,
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux_trust_probe::probe_backend()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows_trust_probe::probe_backend()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        TrustAnchorBackend::Unavailable
+    }
+}
+
+/// Non-blocking (<1ms) platform trust-anchor probe with optional hardware-only policy.
+/// Never triggers a GUI prompt or hangs.
+pub fn probe_keychain_status_with_hardware_policy(
+    access_group: &str,
+    require_hardware: bool,
+) -> KeychainStatus {
     if access_group.trim().is_empty() {
         return KeychainStatus::Unavailable {
             reason: "keychain_access_group is empty".into(),
@@ -656,13 +888,27 @@ pub fn probe_keychain_status(access_group: &str) -> KeychainStatus {
     }
     #[cfg(target_os = "macos")]
     {
+        let _ = require_hardware;
         macos_keychain_probe::probe(access_group)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     {
-        let _ = access_group;
+        linux_trust_probe::probe(access_group, require_hardware)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows_trust_probe::probe(access_group, require_hardware)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = (access_group, require_hardware);
         KeychainStatus::Unavailable {
-            reason: "OS Secret Service trust anchor is not provisioned on this platform".into(),
+            reason: "OS trust anchor is not provisioned on this platform".into(),
         }
     }
+}
+
+/// Non-blocking (<1ms) Keychain / TPM / CNG probe. Never triggers a GUI prompt or hangs.
+pub fn probe_keychain_status(access_group: &str) -> KeychainStatus {
+    probe_keychain_status_with_hardware_policy(access_group, false)
 }

@@ -1,0 +1,42 @@
+replicaCount: 1
+
+image:
+  repository: ghcr.io/bharathvbcr/waylode-relay-byoc
+  pullPolicy: IfNotPresent
+  tag: "0.2.0"
+
+service:
+  type: ClusterIP
+  port: 8443
+
+relay:
+  paywallMode: byoc
+  githubApiBase: "https://api.github.com"
+
+mtls:
+  enabled: true
+  requireClientCert: true
+  # Kubernetes Secret containing tls.crt, tls.key, and ca.crt
+  existingSecret: "waylode-relay-mtls"
+
+persistence:
+  enabled: true
+  size: 1Gi
+  storageClassName: ""
+
+resources:
+  limits:
+    cpu: 500m
+    memory: 256Mi
+  requests:
+    cpu: 100m
+    memory: 64Mi
+
+securityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  readOnlyRootFilesystem: true
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop:
+      - ALL

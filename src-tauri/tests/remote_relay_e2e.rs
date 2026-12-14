@@ -49,8 +49,11 @@ use waylode_protocol::crypto::{
 use waylode_protocol::wire::SteeringConfirmReq;
 use waylode_protocol::ProtocolError;
 
-/// The relay checkout this test looks for beside this repository when
+/// In-repo open-source BYOC relay directory checked first when
 /// `GITPULSE_RELAY_DIR` is unset.
+const IN_REPO_BYOC_RELAY_DIR: &str = "waylode-relay-byoc";
+
+/// Legacy sibling relay checkout fallback when `GITPULSE_RELAY_DIR` is unset.
 const DEFAULT_RELAY_DIR: &str = "gitpulse-relay.remote-control";
 
 fn now_unix_secs() -> i64 {
@@ -107,22 +110,35 @@ fn kat_p256_keypair() -> ([u8; 32], Vec<u8>) {
     (secret, pub_sec1)
 }
 
-fn locate_relay_dir() -> Option<PathBuf> {
-    let candidate = match std::env::var_os("GITPULSE_RELAY_DIR").filter(|v| !v.is_empty()) {
-        Some(dir) => PathBuf::from(dir),
-        // Walks up from this crate, so a worktree under `.claude/worktrees/`
-        // finds the sibling checkout as well as a plain checkout does.
-        None => waylode_lib::tool_install::find_ancestor_dir(
-            &[DEFAULT_RELAY_DIR],
-            Path::new(env!("CARGO_MANIFEST_DIR")),
-            |dir| dir.join("cmd/gitpulse-relay/main.go").is_file(),
-        )?,
-    };
-    if candidate.join("cmd/gitpulse-relay/main.go").is_file() {
-        Some(candidate)
+fn relay_cmd_pkg(relay_dir: &Path) -> Option<&'static str> {
+    if relay_dir.join("cmd/waylode-relay-byoc/main.go").is_file() {
+        Some("./cmd/waylode-relay-byoc")
+    } else if relay_dir.join("cmd/gitpulse-relay/main.go").is_file() {
+        Some("./cmd/gitpulse-relay")
     } else {
         None
     }
+}
+
+fn locate_relay_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("GITPULSE_RELAY_DIR").filter(|v| !v.is_empty()) {
+        let candidate = PathBuf::from(dir);
+        return relay_cmd_pkg(&candidate).map(|_| candidate);
+    }
+    // Prefer the auditable in-repo `waylode-relay-byoc` server directly.
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    if let Some(repo_root) = manifest_dir.parent() {
+        let in_repo = repo_root.join(IN_REPO_BYOC_RELAY_DIR);
+        if relay_cmd_pkg(&in_repo).is_some() {
+            return Some(in_repo);
+        }
+    }
+    // Fallback: walk up for a sibling checkout when testing an external relay.
+    waylode_lib::tool_install::find_ancestor_dir(
+        &[IN_REPO_BYOC_RELAY_DIR, DEFAULT_RELAY_DIR],
+        manifest_dir,
+        |dir| relay_cmd_pkg(dir).is_some(),
+    )
 }
 
 fn go_toolchain_available() -> bool {
@@ -155,23 +171,31 @@ fn configure_go_env(cmd: &mut Command) {
 }
 
 fn build_relay_binary(relay_dir: &Path, out_dir: &Path) -> PathBuf {
-    let bin_path = out_dir.join(if cfg!(windows) {
+    let cmd_pkg = relay_cmd_pkg(relay_dir).unwrap_or("./cmd/waylode-relay-byoc");
+    let bin_name = if cmd_pkg.ends_with("waylode-relay-byoc") {
+        if cfg!(windows) {
+            "waylode-relay-byoc.exe"
+        } else {
+            "waylode-relay-byoc"
+        }
+    } else if cfg!(windows) {
         "gitpulse-relay.exe"
     } else {
         "gitpulse-relay"
-    });
+    };
+    let bin_path = out_dir.join(bin_name);
     let mut cmd = Command::new("go");
     configure_go_env(&mut cmd);
     let output = cmd
         .current_dir(relay_dir)
         .args(["build", "-o"])
         .arg(&bin_path)
-        .arg("./cmd/gitpulse-relay")
+        .arg(cmd_pkg)
         .output_locked()
-        .expect("spawn go build for gitpulse-relay");
+        .expect("spawn go build for relay");
     assert!(
         output.status.success(),
-        "go build gitpulse-relay failed:\nstdout: {}\nstderr: {}",
+        "go build {cmd_pkg} failed:\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
