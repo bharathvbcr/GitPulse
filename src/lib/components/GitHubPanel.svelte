@@ -8,6 +8,10 @@
   } from "../github/prVelocity";
   import type { WorkflowsReport, GitHubContext } from "../github/types";
   import { notePullRequests } from "../github/pullRequestReads";
+  import {
+    clearPendingPullRequestFocus,
+    pendingPullRequestFocus,
+  } from "../github/prNavigation";
 
 
 
@@ -206,6 +210,17 @@
   let actionNotice = $state<string | null>(null);
   /** The pull request whose detail (view, review, merge) is open, if any. */
   let expandedPr = $state<number | null>(null);
+  $effect(() => {
+    const focus = $pendingPullRequestFocus;
+    const repo = $currentRepoPath;
+    if (!focus || !repo || focus.repoPath !== repo) return;
+    untrack(() => {
+      prFacet = "all";
+      prQuery = "";
+      expandedPr = focus.prNumber;
+      clearPendingPullRequestFocus();
+    });
+  });
   let creatingPr = $state(false);
   const currentBranch = $derived($repoStore.branches.find((b) => b.is_current)?.name ?? null);
   let actionError = $state<string | null>(null);

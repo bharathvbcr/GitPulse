@@ -110,6 +110,24 @@
                 health_at: new Date().toISOString(),
                 coverage_pct: 80, coverage_truncated: false,
                 coverage_at: new Date().toISOString(),
+                prs_open: i === 0 ? null : 2,
+                prs_failing: i === 0 ? null : (i % 2),
+                prs_changes_requested: i === 0 ? null : 0,
+                prs_at: i === 0 ? null : new Date().toISOString(),
+                prs: i === 0 ? [] : [
+                  {
+                    head_ref: "feat/demo",
+                    number: 10 + i,
+                    title: "Demo pull request",
+                    state: "OPEN",
+                    base_ref: "main",
+                    url: "https://github.com/org/repo/pull/10",
+                    is_draft: false,
+                    ci_status: i % 2 === 0 ? "success" : "failure",
+                    review_decision: "",
+                    updated_at: new Date().toISOString(),
+                  },
+                ],
                 // Baselines from `fleet_history`. Repo 0 deliberately has none:
                 // a first scan has no direction, and the grid must render it
                 // with no chip at all rather than a "+0" claiming a past

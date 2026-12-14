@@ -41,6 +41,14 @@
   import EmptyState from "./EmptyState.svelte";
   import FreshnessBadge from "./FreshnessBadge.svelte";
   import { freshnessStore } from "../provenance/store";
+  import { pullRequestReads } from "../github/pullRequestReads";
+  import {
+    openPullRequestsByBranch,
+    prBadgeLabel,
+    prBadgeTone,
+    prBadgeTooltip,
+  } from "../github/prLookup";
+  import { openPullRequestInRemote } from "../github/prNavigation";
   import {
     buildRowOffsets,
     clampScrollTopToOffsets,
@@ -77,6 +85,7 @@
     GitBranch,
     GitCompare,
     GitMerge,
+    GitPullRequest,
     MoreHorizontal,
     Pencil,
     Plus,
@@ -99,6 +108,8 @@
   let query = $state("");
   let debouncedQuery = $state("");
   const applyFilter = debounce((q: string) => (debouncedQuery = q), FILTER_DEBOUNCE_MS);
+  const prRead = $derived($currentRepoPath ? $pullRequestReads.get($currentRepoPath) : undefined);
+  const prByBranch = $derived(prRead ? openPullRequestsByBranch(prRead.prs) : null);
 
   // Row heights follow the density store AND the row-layout preference, so
   // window math, row styles, and app.css's content-visibility hint can never
@@ -1146,6 +1157,7 @@
       {/if}
     </button>
     {#if multiLine}
+      {@const branchPr = !branch.is_remote && prByBranch ? prByBranch.get(branch.name) : undefined}
       <!-- Level with line one and clear of line two: 16px buttons (the copy
            button drops to the menu button's p-0.5 here) centred on the name,
            y 5–21, above line two's top at ~21.5 (~24.5 on three lines). At rest the status dots sit
@@ -1166,8 +1178,47 @@
           {@render branchActions(branch, true)}
         </span>
       </div>
+      {#if branchPr && prRead}
+        {@const tip = prBadgeTooltip(branchPr, prRead.at)}
+        <button
+          type="button"
+          class="gp-chip shrink-0 cursor-pointer absolute right-1.5 {rowLines === 3 ? 'top-[22px]' : 'bottom-[4px]'}"
+          data-tone={prBadgeTone(branchPr)}
+          data-kind="count"
+          data-testid="branch-pr-badge"
+          title={tip}
+          aria-label="{tip}. Open in Remote"
+          onclick={(e) => {
+            e.stopPropagation();
+            if ($currentRepoPath) void openPullRequestInRemote($currentRepoPath, branchPr.number);
+          }}
+        >
+          <GitPullRequest size={9} aria-hidden="true" />
+          <span class="font-mono tabular-nums">{prBadgeLabel(branchPr)}</span>
+        </button>
+      {/if}
     {:else}
+      {@const branchPr = !branch.is_remote && prByBranch ? prByBranch.get(branch.name) : undefined}
       <div class="flex items-center gap-1 shrink-0 opacity-90">
+        {#if branchPr && prRead}
+          {@const tip = prBadgeTooltip(branchPr, prRead.at)}
+          <button
+            type="button"
+            class="gp-chip shrink-0 cursor-pointer"
+            data-tone={prBadgeTone(branchPr)}
+            data-kind="count"
+            data-testid="branch-pr-badge"
+            title={tip}
+            aria-label="{tip}. Open in Remote"
+            onclick={(e) => {
+              e.stopPropagation();
+              if ($currentRepoPath) void openPullRequestInRemote($currentRepoPath, branchPr.number);
+            }}
+          >
+            <GitPullRequest size={9} aria-hidden="true" />
+            <span class="font-mono tabular-nums">{prBadgeLabel(branchPr)}</span>
+          </button>
+        {/if}
         {@render branchNumbers(branch, statsMissing)}
         <BranchHealthDot {branch} />
         <FreshnessBadge freshness={$freshnessStore.byRevision[branch.tip_commit_id] ?? null} compact />

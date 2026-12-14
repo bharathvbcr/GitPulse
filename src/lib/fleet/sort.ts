@@ -30,7 +30,8 @@ export type SortKey =
   | "loc"
   | "storage"
   | "health"
-  | "coverage";
+  | "coverage"
+  | "prs";
 
 export type SortDirection = "asc" | "desc";
 
@@ -62,6 +63,7 @@ const FIRST_DIRECTION: Readonly<Record<SortKey, SortDirection>> = {
   storage: "desc",
   health: "desc",
   coverage: "asc",
+  prs: "desc",
 };
 
 /**
@@ -82,6 +84,7 @@ export const HIDEABLE_COLUMNS: readonly SortKey[] = [
   "storage",
   "health",
   "coverage",
+  "prs",
 ];
 
 /**
@@ -149,6 +152,8 @@ function amountOf(row: FleetRow, key: SortKey): number {
       return row.health.kind === "read" ? row.health.value.total : 0;
     case "coverage":
       return row.coverage.kind === "read" ? row.coverage.value : 0;
+    case "prs":
+      return row.prs.kind === "read" ? row.prs.value.open : 0;
     default:
       return 0;
   }
@@ -175,6 +180,8 @@ export function cellOf(row: FleetRow, key: SortKey): Cell<unknown> | null {
       return row.health;
     case "coverage":
       return row.coverage;
+    case "prs":
+      return row.prs;
     default:
       return null;
   }

@@ -37,6 +37,7 @@
     AlertTriangle,
     GitMerge,
     GitFork,
+    GitPullRequest,
     Globe,
     RefreshCw,
     ChevronLeft,
@@ -66,9 +67,19 @@
   import { hostedClaude, resolveClaudeForkSource, resolveTranscriptAnswer } from "../terminal/hostedClaude";
   import { checkTranscripts } from "../terminal/transcripts";
   import { terminalLaunchRequests } from "../terminal/launchRequests";
+  import { pullRequestReads } from "../github/pullRequestReads";
+  import {
+    openPullRequestsByBranch,
+    prBadgeLabel,
+    prBadgeTone,
+    prBadgeTooltip,
+  } from "../github/prLookup";
+  import { openPullRequestInRemote } from "../github/prNavigation";
 
 
   let worktrees = $state<WorktreeInfo[]>([]);
+  const prRead = $derived($currentRepoPath ? $pullRequestReads.get($currentRepoPath) : undefined);
+  const prByBranch = $derived(prRead ? openPullRequestsByBranch(prRead.prs) : null);
   /**
    * DevCouncil state for this repository, and which worktree is bound to what.
    *
@@ -1390,6 +1401,28 @@
             <span
               class="truncate text-micro font-mono text-textMuted"
             >{wt.branch ?? (wt.is_detached ? wt.head.slice(0, 7) : "")}</span>
+            {#if wt.branch && prByBranch && prRead}
+              {@const wtPr = prByBranch.get(wt.branch)}
+              {#if wtPr}
+                {@const tip = prBadgeTooltip(wtPr, prRead.at)}
+                <button
+                  type="button"
+                  class="gp-chip shrink-0 cursor-pointer"
+                  data-tone={prBadgeTone(wtPr)}
+                  data-kind="count"
+                  data-testid="worktree-pr-badge"
+                  title={tip}
+                  aria-label="{tip}. Open in Remote"
+                  onclick={(e) => {
+                    e.stopPropagation();
+                    if ($currentRepoPath) void openPullRequestInRemote($currentRepoPath, wtPr.number);
+                  }}
+                >
+                  <GitPullRequest size={9} aria-hidden="true" />
+                  <span class="font-mono tabular-nums">{prBadgeLabel(wtPr)}</span>
+                </button>
+              {/if}
+            {/if}
           </span>
           {#if removingPath === wt.path}
             <!--

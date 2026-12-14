@@ -14,7 +14,7 @@
  *       presence no longer agrees.
  *
  * SCOPE: see CONTRACTS below for exactly what is checked — 178 contracts over
- * 460 structs, spanning both wire surfaces: command returns and event payloads.
+ * 461 structs, spanning both wire surfaces: command returns and event payloads.
  * Enums are still skipped here and covered separately, by
  * scripts/enum-variant-contract.test.ts. That is most, not all, of the named types crossing the IPC
  * boundary: the ones still missing declare their TypeScript interface inside a
@@ -218,7 +218,7 @@ export const CONTRACTS = Object.freeze([
   // timestamp is "never scanned", and a field that silently became
   // non-optional would render that as a measured zero on every row.
   { label: "fleet", rustPath: rust("insights", "mod.rs"), tsPath: ts("fleet", "types.ts"), structs: ["FleetRepoFacet", "FleetSnapshot", "FleetCommitStats"] },
-  { label: "fleet-metrics", rustPath: rust("ledger", "mod.rs"), tsPath: ts("fleet", "types.ts"), structs: ["FleetMetrics", "FleetMetricsInput", "FleetLanguageStat"] },
+  { label: "fleet-metrics", rustPath: rust("ledger", "mod.rs"), tsPath: ts("fleet", "types.ts"), structs: ["FleetMetrics", "FleetMetricsInput", "FleetLanguageStat", "FleetPullRequest"] },
   { label: "languages", rustPath: rust("engine", "git_reader.rs"), tsPath: ts("language", "barStats.ts"), structs: ["LanguageStatsReport", "RepoLanguageStat"] },
   { label: "repo", rustPath: rust("engine", "git_cli.rs"), tsPath: ts("repos", "storeTypes.ts"), structs: ["ResolvedRepo"] },
   // On-device drafting availability. The tagged `state` union is what keeps an

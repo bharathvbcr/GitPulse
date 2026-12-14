@@ -75,6 +75,7 @@
     Clock,
     FolderGit2,
     GitBranch,
+    GitPullRequest,
     HardDrive,
     LayoutGrid,
     ArrowDownToLine,
@@ -117,6 +118,7 @@
   import { FAMILY_LABEL, SCAN_FAMILIES } from "../fleet/types";
   import { disambiguateLabels, displayName, isPathAmong, isCaseInsensitiveFs } from "../repos/paths";
   import { formatAge, humanBytes } from "../storage/format";
+  import { openRepoInRemote } from "../github/prNavigation";
   import { formatAuditCounts } from "../health/format";
   import { firstFailure, isCleanSweep, summarizeRun } from "../repos/workspaceOps";
   import {
@@ -376,6 +378,7 @@
     { key: "storage", label: "Storage", align: "right" },
     { key: "health", label: "Vulns", align: "right" },
     { key: "coverage", label: "Coverage", align: "right" },
+    { key: "prs", label: "PRs", align: "right" },
   ];
 
   /** Columns the reader has hidden, and the ones actually rendered. */
@@ -1372,6 +1375,35 @@
                 >
                   {#if row.coverage.kind === "read"}
                     <span class="text-textPrimary">{row.coverage.value.toFixed(1)}%</span>
+                  {/if}
+                </FleetCell>
+              </td>
+              {/if}
+
+              {#if !hiddenColumns.has("prs")}
+              <td class="{cellPad} align-top">
+                <FleetCell cell={row.prs} label="Pull requests">
+                  {#if row.prs.kind === "read"}
+                    {@const prAge = row.prs.at !== null ? `, as of ${formatAge(row.prs.at)}` : ""}
+                    <button
+                      type="button"
+                      class="inline-flex items-center gap-1 text-textPrimary hover:text-accent hover:underline cursor-pointer"
+                      data-testid="fleet-prs-cell"
+                      title="{plural(row.prs.value.open, 'open pull request')}{row.prs.value.failing > 0 ? `, ${row.prs.value.failing} failing CI` : ''}{row.prs.value.changesRequested > 0 ? `, ${row.prs.value.changesRequested} changes requested` : ''}{prAge}. Open Remote."
+                      onclick={(e) => {
+                        e.stopPropagation();
+                        void openRepoInRemote(row.path);
+                      }}
+                    >
+                      <GitPullRequest size={10} class="shrink-0 text-textMuted" aria-hidden="true" />
+                      <span>{row.prs.value.open}</span>
+                      {#if row.prs.value.failing > 0}
+                        <span class="text-micro text-danger">{row.prs.value.failing}✗</span>
+                      {/if}
+                      {#if row.prs.value.changesRequested > 0}
+                        <span class="text-micro text-warn">{row.prs.value.changesRequested}!</span>
+                      {/if}
+                    </button>
                   {/if}
                 </FleetCell>
               </td>

@@ -39,6 +39,7 @@ function row(overrides: Partial<FleetRow> = {}): FleetRow {
     storage: UNSCANNED,
     health: UNSCANNED,
     coverage: UNSCANNED,
+    prs: UNSCANNED,
     ...overrides,
   };
 }
@@ -221,8 +222,26 @@ describe("hiddenFailures", () => {
     // whose they are.
     expect(HIDEABLE_COLUMNS).not.toContain("repository");
     expect(HIDEABLE_COLUMNS).not.toContain("severity");
-    for (const key of ["changes", "sync", "work", "commits", "activity", "loc", "storage", "health", "coverage"] as SortKey[]) {
+    for (const key of ["changes", "sync", "work", "commits", "activity", "loc", "storage", "health", "coverage", "prs"] as SortKey[]) {
       expect(HIDEABLE_COLUMNS, key).toContain(key);
     }
+  });
+
+  it("sorts by prs open count with unscanned repositories sunk to the bottom", () => {
+    const few = row({ path: "/a", label: "a", prs: readCell({ open: 1, failing: 0, changesRequested: 0 }, 1) });
+    const many = row({ path: "/b", label: "b", prs: readCell({ open: 5, failing: 2, changesRequested: 1 }, 1) });
+    const none = row({ path: "/c", label: "c", prs: UNSCANNED });
+
+    expect(nextSort(DEFAULT_SORT, "prs")).toEqual({ key: "prs", direction: "desc" });
+    expect(sortRows([none, few, many], { key: "prs", direction: "desc" }).map((r) => r.label)).toEqual([
+      "b",
+      "a",
+      "c",
+    ]);
+    expect(sortRows([none, few, many], { key: "prs", direction: "asc" }).map((r) => r.label)).toEqual([
+      "a",
+      "b",
+      "c",
+    ]);
   });
 });

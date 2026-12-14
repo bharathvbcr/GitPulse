@@ -47,10 +47,14 @@ export function emptyMetricsInput(): FleetMetricsInput {
     health_complete: false,
     coverage_pct: null,
     coverage_truncated: false,
+    prs_open: null,
+    prs_failing: null,
+    prs_changes_requested: null,
     // Null, not []: an empty list would tell the ledger this call is a
     // language scan that found nothing, and every storage scan would wipe the
     // last language scan on its way past.
     languages: null,
+    prs: null,
   };
 }
 

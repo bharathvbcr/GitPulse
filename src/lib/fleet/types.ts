@@ -52,6 +52,10 @@ export interface FleetMetrics {
   coverage_pct: number | null;
   coverage_truncated: boolean;
   coverage_at: string | null;
+  prs_open: number | null;
+  prs_failing: number | null;
+  prs_changes_requested: number | null;
+  prs_at: string | null;
   /**
    * The language breakdown recorded by the same scan that set `loc`.
    *
@@ -60,6 +64,11 @@ export interface FleetMetrics {
    * from one that was scanned and genuinely had nothing to count.
    */
   languages: FleetLanguageStat[];
+  /**
+   * Cached open, non-fork pull requests keyed by `head_ref`, from the same
+   * clean `cmd_github_context` read that set `prs_at`.
+   */
+  prs: FleetPullRequest[];
 
   /* ── The previous measurement, so a number can carry a direction ───────── */
   //
@@ -99,6 +108,20 @@ export interface FleetLanguageStat {
   code_lines: number;
   file_count: number;
   percentage: number;
+}
+
+/** Compact per-branch pull request metadata cached in the repository's ledger. */
+export interface FleetPullRequest {
+  head_ref: string;
+  number: number;
+  title: string;
+  state: string;
+  base_ref: string;
+  url: string;
+  is_draft: boolean;
+  ci_status: string;
+  review_decision: string;
+  updated_at: string;
 }
 
 /**
@@ -194,6 +217,9 @@ export interface FleetMetricsInput {
   health_complete: boolean;
   coverage_pct: number | null;
   coverage_truncated: boolean;
+  prs_open: number | null;
+  prs_failing: number | null;
+  prs_changes_requested: number | null;
   /**
    * The breakdown this call recorded, if it is a language scan.
    *
@@ -203,6 +229,8 @@ export interface FleetMetricsInput {
    * storage scan quietly erase the last language scan.
    */
   languages: FleetLanguageStat[] | null;
+  /** Cached branch-keyed open PRs from a clean GitHub context read, or null. */
+  prs: FleetPullRequest[] | null;
 }
 
 /* ── View model ──────────────────────────────────────────────────────────── */
@@ -360,6 +388,13 @@ export interface CommitsCellValue {
   daily: readonly number[];
 }
 
+/** Pull request summary counts as the grid reads them. */
+export interface PrsCellValue {
+  open: number;
+  failing: number;
+  changesRequested: number;
+}
+
 /** Why a row is worth looking at, worst first. Mirrors wipSummary's ordering. */
 export type FleetSeverity =
   | "conflicts"
@@ -400,4 +435,6 @@ export interface FleetRow {
   readonly storage: Cell<StorageCellValue>;
   readonly health: Cell<HealthCellValue>;
   readonly coverage: Cell<number>;
+  /** Persisted PR summary from the last clean `cmd_github_context` read. */
+  readonly prs: Cell<PrsCellValue>;
 }

@@ -198,7 +198,11 @@ CREATE TABLE IF NOT EXISTS fleet_metrics (
   health_at                 TEXT,
   coverage_pct              REAL,
   coverage_truncated        INTEGER NOT NULL DEFAULT 0,
-  coverage_at               TEXT
+  coverage_at               TEXT,
+  prs_open                  INTEGER,
+  prs_failing               INTEGER,
+  prs_changes_requested     INTEGER,
+  prs_at                    TEXT
 );
 CREATE TABLE IF NOT EXISTS fleet_history (
   repo_path                 TEXT NOT NULL,
@@ -218,6 +222,20 @@ CREATE TABLE IF NOT EXISTS fleet_languages (
   file_count                INTEGER NOT NULL,
   percentage                REAL NOT NULL,
   PRIMARY KEY (repo_path, language)
+);
+CREATE TABLE IF NOT EXISTS fleet_pull_requests (
+  repo_path                 TEXT NOT NULL,
+  head_ref                  TEXT NOT NULL,
+  number                    INTEGER NOT NULL,
+  title                     TEXT NOT NULL,
+  state                     TEXT NOT NULL,
+  base_ref                  TEXT NOT NULL,
+  url                       TEXT NOT NULL,
+  is_draft                  INTEGER NOT NULL DEFAULT 0,
+  ci_status                 TEXT NOT NULL,
+  review_decision           TEXT NOT NULL,
+  updated_at                TEXT NOT NULL,
+  PRIMARY KEY (repo_path, head_ref)
 );
 CREATE TABLE IF NOT EXISTS land_identities (
   id              INTEGER PRIMARY KEY,
@@ -460,12 +478,22 @@ fn ensure_schema(conn: &Connection, db_path: &Path) -> Result<(), LedgerError> {
     if stamped < WRITER_VERSION {
         tx.execute_batch(SCHEMA).map_err(failed)?;
         migrate_to_writer_2(&tx).map_err(failed)?;
+        ensure_fleet_pr_columns(&tx).map_err(failed)?;
         tx.pragma_update(None, "user_version", WRITER_VERSION)
             .map_err(failed)?;
     } else if !has_current_schema(&tx)? {
         tx.execute_batch(SCHEMA).map_err(failed)?;
+        ensure_fleet_pr_columns(&tx).map_err(failed)?;
     }
     tx.commit().map_err(failed)
+}
+
+fn ensure_fleet_pr_columns(conn: &Connection) -> rusqlite::Result<()> {
+    add_column_if_missing(conn, "fleet_metrics", "prs_open", "INTEGER")?;
+    add_column_if_missing(conn, "fleet_metrics", "prs_failing", "INTEGER")?;
+    add_column_if_missing(conn, "fleet_metrics", "prs_changes_requested", "INTEGER")?;
+    add_column_if_missing(conn, "fleet_metrics", "prs_at", "TEXT")?;
+    Ok(())
 }
 
 fn add_column_if_missing(
@@ -5473,6 +5501,10 @@ pub struct FleetMetrics {
     pub coverage_pct: Option<f64>,
     pub coverage_truncated: bool,
     pub coverage_at: Option<String>,
+    pub prs_open: Option<i64>,
+    pub prs_failing: Option<i64>,
+    pub prs_changes_requested: Option<i64>,
+    pub prs_at: Option<String>,
     /// The language breakdown recorded by the same scan that set `loc`.
     ///
     /// Empty means no breakdown is on file — either nothing was ever scanned,
@@ -5480,6 +5512,9 @@ pub struct FleetMetrics {
     /// languages": that case is a scan that ran and stored an empty list, and
     /// `loc_at` is what tells the two apart.
     pub languages: Vec<FleetLanguageStat>,
+    /// Cached open, non-fork pull requests keyed by `head_ref`, from the same
+    /// clean `cmd_github_context` read that set `prs_at`.
+    pub prs: Vec<FleetPullRequest>,
 
     /* ── The previous measurement, so a number can carry a direction ─────── */
     //
@@ -5521,6 +5556,26 @@ pub struct FleetLanguageStat {
     pub percentage: f64,
 }
 
+/// Compact per-branch pull request metadata cached in the repository's ledger.
+///
+/// Keyed by `head_ref` so cold starts can hydrate branch, worktree, and glance
+/// badges from SQLite without issuing any `gh` calls. Cross-repository (fork)
+/// PRs are excluded at write time so a fork branch never collides with a local
+/// branch of the same name.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FleetPullRequest {
+    pub head_ref: String,
+    pub number: i64,
+    pub title: String,
+    pub state: String,
+    pub base_ref: String,
+    pub url: String,
+    pub is_draft: bool,
+    pub ci_status: String,
+    pub review_decision: String,
+    pub updated_at: String,
+}
+
 /// One family's freshly scanned numbers, on their way into the ledger.
 ///
 /// Exactly one group is populated per call and the rest arrive as `None`,
@@ -5544,6 +5599,9 @@ pub struct FleetMetricsInput {
     pub health_complete: bool,
     pub coverage_pct: Option<f64>,
     pub coverage_truncated: bool,
+    pub prs_open: Option<i64>,
+    pub prs_failing: Option<i64>,
+    pub prs_changes_requested: Option<i64>,
     /// The breakdown this call recorded, if it is a language scan.
     ///
     /// Three states, deliberately: `None` is "this call is not about
@@ -5553,9 +5611,16 @@ pub struct FleetMetricsInput {
     /// quietly erase the last language scan.
     #[serde(default)]
     pub languages: Option<Vec<FleetLanguageStat>>,
+    /// Cached branch-keyed open PRs from a clean GitHub context read.
+    ///
+    /// Same three-state contract as `languages`: `None` leaves stored PR rows
+    /// untouched, `Some(vec![])` clears them (a clean read found zero open PRs),
+    /// and a non-empty list replaces them.
+    #[serde(default)]
+    pub prs: Option<Vec<FleetPullRequest>>,
 }
 
-fn fleet_metrics_from_row(row: &Row<'_>) -> rusqlite::Result<FleetMetrics> {
+fn fleet_metrics_from_row(row: &Row<'_>, with_prs: bool) -> rusqlite::Result<FleetMetrics> {
     Ok(FleetMetrics {
         repo_path: row.get(0)?,
         loc: row.get(1)?,
@@ -5578,9 +5643,14 @@ fn fleet_metrics_from_row(row: &Row<'_>) -> rusqlite::Result<FleetMetrics> {
         coverage_pct: row.get(18)?,
         coverage_truncated: row.get::<_, i64>(19)? != 0,
         coverage_at: row.get(20)?,
-        // Filled by the caller from `fleet_languages` and `fleet_history`;
-        // this mapper only sees the metrics row.
+        prs_open: if with_prs { row.get(21)? } else { None },
+        prs_failing: if with_prs { row.get(22)? } else { None },
+        prs_changes_requested: if with_prs { row.get(23)? } else { None },
+        prs_at: if with_prs { row.get(24)? } else { None },
+        // Filled by the caller from `fleet_languages`, `fleet_pull_requests`
+        // and `fleet_history`; this mapper only sees the metrics row.
         languages: Vec::new(),
+        prs: Vec::new(),
         loc_prev: None,
         loc_prev_day: None,
         storage_prev_bytes: None,
@@ -5619,6 +5689,9 @@ fn utc_day(iso: &str) -> String {
 /// remainders to work with rather than a pre-truncated list.
 pub const MAX_FLEET_LANGUAGES: usize = 16;
 
+/// How many open branch-keyed pull requests one repository may cache.
+pub const MAX_FLEET_PULL_REQUESTS: usize = 64;
+
 fn fleet_language_from_row(row: &Row<'_>) -> rusqlite::Result<FleetLanguageStat> {
     Ok(FleetLanguageStat {
         language: row.get(0)?,
@@ -5630,13 +5703,98 @@ fn fleet_language_from_row(row: &Row<'_>) -> rusqlite::Result<FleetLanguageStat>
     })
 }
 
+fn fleet_pull_request_from_row(row: &Row<'_>) -> rusqlite::Result<FleetPullRequest> {
+    Ok(FleetPullRequest {
+        head_ref: row.get(0)?,
+        number: row.get(1)?,
+        title: row.get(2)?,
+        state: row.get(3)?,
+        base_ref: row.get(4)?,
+        url: row.get(5)?,
+        is_draft: row.get::<_, i64>(6)? != 0,
+        ci_status: row.get(7)?,
+        review_decision: row.get(8)?,
+        updated_at: row.get(9)?,
+    })
+}
+
 const FLEET_LANGUAGE_COLUMNS: &str =
     "language, color_hex, category, code_lines, file_count, percentage";
+
+const FLEET_PR_COLUMNS: &str =
+    "head_ref, number, title, state, base_ref, url, is_draft, ci_status, review_decision, updated_at";
+
+const FLEET_METRICS_BASE_COLUMNS: &str = "repo_path, loc, loc_language, loc_truncated, loc_at, \
+     storage_bytes, storage_git_bytes, storage_reclaimable_bytes, storage_truncated, storage_at, \
+     vulns_critical, vulns_high, vulns_moderate, vulns_low, vulns_unknown, vulns_total, \
+     health_complete, health_at, coverage_pct, coverage_truncated, coverage_at";
 
 const FLEET_METRICS_COLUMNS: &str = "repo_path, loc, loc_language, loc_truncated, loc_at, \
      storage_bytes, storage_git_bytes, storage_reclaimable_bytes, storage_truncated, storage_at, \
      vulns_critical, vulns_high, vulns_moderate, vulns_low, vulns_unknown, vulns_total, \
-     health_complete, health_at, coverage_pct, coverage_truncated, coverage_at";
+     health_complete, health_at, coverage_pct, coverage_truncated, coverage_at, \
+     prs_open, prs_failing, prs_changes_requested, prs_at";
+
+/// Builds a ledger PR snapshot from a clean [`crate::github::GitHubContext`].
+///
+/// Returns `None` whenever the context is unavailable or degraded (any
+/// `error`/`*_error` or `warnings`), so a failed or partial read never
+/// overwrites a previously persisted snapshot.
+pub fn fleet_pr_metrics_from_context(
+    ctx: &crate::github::GitHubContext,
+) -> Option<FleetMetricsInput> {
+    if !ctx.available {
+        return None;
+    }
+    let has_err = |opt: &Option<String>| opt.as_deref().is_some_and(|s| !s.is_empty());
+    if has_err(&ctx.error)
+        || has_err(&ctx.prs_error)
+        || has_err(&ctx.runs_error)
+        || has_err(&ctx.issues_error)
+        || has_err(&ctx.releases_error)
+        || !ctx.warnings.is_empty()
+    {
+        return None;
+    }
+    let open: Vec<&crate::github::PullRequestInfo> = ctx
+        .pull_requests
+        .iter()
+        .filter(|pr| !matches!(pr.state.to_ascii_uppercase().as_str(), "CLOSED" | "MERGED"))
+        .collect();
+    let prs_open = open.len() as i64;
+    let prs_failing = open
+        .iter()
+        .filter(|pr| pr.ci_status.eq_ignore_ascii_case("failure"))
+        .count() as i64;
+    let prs_changes_requested = open
+        .iter()
+        .filter(|pr| pr.review_decision.eq_ignore_ascii_case("CHANGES_REQUESTED"))
+        .count() as i64;
+    let prs: Vec<FleetPullRequest> = open
+        .into_iter()
+        .filter(|pr| !pr.is_cross_repository && !pr.head_ref.is_empty())
+        .take(MAX_FLEET_PULL_REQUESTS)
+        .map(|pr| FleetPullRequest {
+            head_ref: pr.head_ref.clone(),
+            number: pr.number as i64,
+            title: pr.title.clone(),
+            state: pr.state.clone(),
+            base_ref: pr.base_ref.clone(),
+            url: pr.url.clone(),
+            is_draft: pr.is_draft,
+            ci_status: pr.ci_status.clone(),
+            review_decision: pr.review_decision.clone(),
+            updated_at: pr.updated_at.clone(),
+        })
+        .collect();
+    Some(FleetMetricsInput {
+        prs_open: Some(prs_open),
+        prs_failing: Some(prs_failing),
+        prs_changes_requested: Some(prs_changes_requested),
+        prs: Some(prs),
+        ..Default::default()
+    })
+}
 
 /// Records one family's scan result, stamping it with the moment it landed.
 ///
@@ -5652,11 +5810,11 @@ pub fn save_fleet_metrics(repo_path: &str, input: &FleetMetricsInput) -> Result<
     let storage_at = input.storage_bytes.map(|_| now.clone());
     let health_at = input.vulns_total.map(|_| now.clone());
     let coverage_at = input.coverage_pct.map(|_| now.clone());
+    let prs_at = input.prs_open.map(|_| now.clone());
     let loc_language = input.loc_language.as_deref().map(redact::text);
     with_conn(repo_path, |conn| {
-        // One transaction for the metrics row, the language rows and the
-        // day's history: a failure part-way leaves none of them, rather than a
-        // fresh scalar row beside last scan's languages.
+        // One transaction for the metrics row, the language rows, the PR rows
+        // and the day's history: a failure part-way leaves none of them.
         let tx = write_tx(conn)
             .map_err(|e| LedgerError::new("fleet_metrics_tx_failed", e.to_string()))?;
         tx.execute(
@@ -5666,9 +5824,10 @@ pub fn save_fleet_metrics(repo_path: &str, input: &FleetMetricsInput) -> Result<
                 storage_bytes, storage_git_bytes, storage_reclaimable_bytes, storage_truncated, storage_at,
                 vulns_critical, vulns_high, vulns_moderate, vulns_low, vulns_unknown, vulns_total,
                 health_complete, health_at,
-                coverage_pct, coverage_truncated, coverage_at
+                coverage_pct, coverage_truncated, coverage_at,
+                prs_open, prs_failing, prs_changes_requested, prs_at
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)
             ON CONFLICT(repo_path) DO UPDATE SET
                 loc                       = COALESCE(excluded.loc, fleet_metrics.loc),
                 loc_language              = COALESCE(excluded.loc_language, fleet_metrics.loc_language),
@@ -5697,7 +5856,11 @@ pub fn save_fleet_metrics(repo_path: &str, input: &FleetMetricsInput) -> Result<
                 coverage_truncated        = CASE WHEN excluded.coverage_at IS NULL
                                                  THEN fleet_metrics.coverage_truncated
                                                  ELSE excluded.coverage_truncated END,
-                coverage_at               = COALESCE(excluded.coverage_at, fleet_metrics.coverage_at)
+                coverage_at               = COALESCE(excluded.coverage_at, fleet_metrics.coverage_at),
+                prs_open                  = COALESCE(excluded.prs_open, fleet_metrics.prs_open),
+                prs_failing               = COALESCE(excluded.prs_failing, fleet_metrics.prs_failing),
+                prs_changes_requested     = COALESCE(excluded.prs_changes_requested, fleet_metrics.prs_changes_requested),
+                prs_at                    = COALESCE(excluded.prs_at, fleet_metrics.prs_at)
             "#,
             params![
                 repo_identity,
@@ -5721,10 +5884,15 @@ pub fn save_fleet_metrics(repo_path: &str, input: &FleetMetricsInput) -> Result<
                 input.coverage_pct,
                 input.coverage_truncated as i64,
                 coverage_at,
+                input.prs_open,
+                input.prs_failing,
+                input.prs_changes_requested,
+                prs_at,
             ],
         )
         .map_err(|e| LedgerError::new("insert_fleet_metrics_failed", e.to_string()))?;
         write_fleet_languages(&tx, &repo_identity, input.languages.as_deref())?;
+        write_fleet_pull_requests(&tx, &repo_identity, input.prs.as_deref())?;
         write_fleet_history(&tx, &repo_identity, &utc_day(&now), input)?;
         tx.commit()
             .map_err(|e| LedgerError::new("fleet_metrics_commit_failed", e.to_string()))
@@ -5828,6 +5996,60 @@ fn write_fleet_languages(
     Ok(())
 }
 
+/// Replaces one repository's cached branch-keyed pull requests, or leaves them
+/// alone when `prs` is `None`.
+fn write_fleet_pull_requests(
+    conn: &Connection,
+    repo_identity: &str,
+    prs: Option<&[FleetPullRequest]>,
+) -> Result<(), LedgerError> {
+    let Some(prs) = prs else {
+        return Ok(());
+    };
+    conn.execute(
+        "DELETE FROM fleet_pull_requests WHERE repo_path = ?1",
+        params![repo_identity],
+    )
+    .map_err(|e| LedgerError::new("delete_fleet_prs_failed", e.to_string()))?;
+    for pr in prs.iter().take(MAX_FLEET_PULL_REQUESTS) {
+        if pr.head_ref.is_empty() {
+            continue;
+        }
+        conn.execute(
+            r#"
+            INSERT INTO fleet_pull_requests
+                (repo_path, head_ref, number, title, state, base_ref, url, is_draft, ci_status, review_decision, updated_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            ON CONFLICT(repo_path, head_ref) DO UPDATE SET
+                number          = excluded.number,
+                title           = excluded.title,
+                state           = excluded.state,
+                base_ref        = excluded.base_ref,
+                url             = excluded.url,
+                is_draft        = excluded.is_draft,
+                ci_status       = excluded.ci_status,
+                review_decision = excluded.review_decision,
+                updated_at      = excluded.updated_at
+            "#,
+            params![
+                repo_identity,
+                redact::text(&pr.head_ref),
+                pr.number,
+                redact::text(&pr.title),
+                redact::text(&pr.state),
+                redact::text(&pr.base_ref),
+                redact::text(&pr.url),
+                pr.is_draft as i64,
+                redact::text(&pr.ci_status),
+                redact::text(&pr.review_decision),
+                redact::text(&pr.updated_at),
+            ],
+        )
+        .map_err(|e| LedgerError::new("insert_fleet_prs_failed", e.to_string()))?;
+    }
+    Ok(())
+}
+
 /// Reads one repository's cached metrics, creating nothing.
 ///
 /// The Fleet grid shows rows for repositories that are merely in the recents
@@ -5863,13 +6085,28 @@ pub fn read_fleet_metrics(repo_path: &str) -> Result<Option<FleetMetrics>, Ledge
     if has_table == 0 {
         return Ok(None);
     }
+    let has_pr_columns: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('fleet_metrics') WHERE name = 'prs_at'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| LedgerError::new("fleet_metrics_query_failed", e.to_string()))?;
+    let with_prs = has_pr_columns > 0;
+    let columns = if with_prs {
+        FLEET_METRICS_COLUMNS
+    } else {
+        FLEET_METRICS_BASE_COLUMNS
+    };
     let mut stmt = conn
         .prepare(&format!(
-            "SELECT {FLEET_METRICS_COLUMNS} FROM fleet_metrics WHERE repo_path = ?1"
+            "SELECT {columns} FROM fleet_metrics WHERE repo_path = ?1"
         ))
         .map_err(|e| LedgerError::new("fleet_metrics_query_failed", e.to_string()))?;
     let mut found = stmt
-        .query_row(params![repo_identity], fleet_metrics_from_row)
+        .query_row(params![repo_identity], |row| {
+            fleet_metrics_from_row(row, with_prs)
+        })
         .optional()
         .map_err(|e| LedgerError::new("fleet_metrics_row_failed", e.to_string()))?;
     if let Some(metrics) = found.as_mut() {
@@ -5880,6 +6117,7 @@ pub fn read_fleet_metrics(repo_path: &str) -> Result<Option<FleetMetrics>, Ledge
         // be read is an error, not an empty list, for the same reason the
         // metrics row itself is.
         metrics.languages = read_fleet_languages(&conn, &repo_identity)?;
+        metrics.prs = read_fleet_pull_requests(&conn, &repo_identity)?;
         read_fleet_baselines(&conn, &repo_identity, metrics)?;
     }
     Ok(found)
@@ -6030,6 +6268,41 @@ fn read_fleet_languages(
     let mut out = Vec::new();
     for row in rows {
         out.push(row.map_err(|e| LedgerError::new("fleet_languages_row_failed", e.to_string()))?);
+    }
+    Ok(out)
+}
+
+/// The cached open pull requests for one repository, keyed by `head_ref`.
+///
+/// Returns an empty list for a ledger written before `fleet_pull_requests`
+/// existed; `prs_at` is what tells an unscanned repository apart from one whose
+/// clean GitHub read found zero open PRs.
+fn read_fleet_pull_requests(
+    conn: &Connection,
+    repo_identity: &str,
+) -> Result<Vec<FleetPullRequest>, LedgerError> {
+    let has_table: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'fleet_pull_requests'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| LedgerError::new("fleet_prs_query_failed", e.to_string()))?;
+    if has_table == 0 {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {FLEET_PR_COLUMNS} FROM fleet_pull_requests \
+             WHERE repo_path = ?1 ORDER BY number DESC LIMIT {MAX_FLEET_PULL_REQUESTS}"
+        ))
+        .map_err(|e| LedgerError::new("fleet_prs_query_failed", e.to_string()))?;
+    let rows = stmt
+        .query_map(params![repo_identity], fleet_pull_request_from_row)
+        .map_err(|e| LedgerError::new("fleet_prs_query_failed", e.to_string()))?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|e| LedgerError::new("fleet_prs_row_failed", e.to_string()))?);
     }
     Ok(out)
 }
@@ -7369,6 +7642,128 @@ mod tests {
         assert_eq!(found.storage_bytes, Some(1_000));
         assert!(found.storage_prev_bytes.is_none());
         assert!(found.storage_prev_day.is_none());
+    }
+
+    #[test]
+    fn pr_snapshot_persists_independently_and_preserves_head_ref_map() {
+        let dir = temp_repo();
+        let repo = dir.path().to_str().unwrap();
+        let pr = FleetPullRequest {
+            head_ref: "feat/badges".into(),
+            number: 42,
+            title: "Add persisted PR badges".into(),
+            state: "OPEN".into(),
+            base_ref: "main".into(),
+            url: "https://github.com/org/repo/pull/42".into(),
+            is_draft: false,
+            ci_status: "failure".into(),
+            review_decision: "CHANGES_REQUESTED".into(),
+            updated_at: "2026-12-13T10:00:00Z".into(),
+        };
+        save_fleet_metrics(
+            repo,
+            &FleetMetricsInput {
+                prs_open: Some(2),
+                prs_failing: Some(1),
+                prs_changes_requested: Some(1),
+                prs: Some(vec![pr.clone()]),
+                ..Default::default()
+            },
+        )
+        .expect("save prs");
+        // A subsequent non-PR scan must leave the PR snapshot untouched.
+        save_fleet_metrics(
+            repo,
+            &FleetMetricsInput {
+                storage_bytes: Some(2_048),
+                ..Default::default()
+            },
+        )
+        .expect("save storage");
+
+        let found = read_fleet_metrics(repo).expect("read").expect("a row");
+        assert_eq!(found.storage_bytes, Some(2_048));
+        assert_eq!(found.prs_open, Some(2));
+        assert_eq!(found.prs_failing, Some(1));
+        assert_eq!(found.prs_changes_requested, Some(1));
+        assert!(found.prs_at.is_some());
+        assert_eq!(found.prs, vec![pr]);
+    }
+
+    #[test]
+    fn fleet_pr_metrics_from_context_rejects_degraded_and_excludes_forks() {
+        let mut ctx = crate::github::GitHubContext {
+            available: true,
+            cli_present: true,
+            host: "github.com".into(),
+            owner: "org".into(),
+            repo: "repo".into(),
+            html_url: "https://github.com/org/repo".into(),
+            pull_requests: vec![
+                crate::github::PullRequestInfo {
+                    number: 10,
+                    title: "Local branch PR".into(),
+                    state: "OPEN".into(),
+                    head_ref: "feat/local".into(),
+                    base_ref: "main".into(),
+                    url: "https://github.com/org/repo/pull/10".into(),
+                    is_draft: false,
+                    ci_status: "failure".into(),
+                    created_at: String::new(),
+                    updated_at: "2026-12-13T12:00:00Z".into(),
+                    review_decision: "CHANGES_REQUESTED".into(),
+                    first_review_at: String::new(),
+                    is_cross_repository: false,
+                    head_owner: "org".into(),
+                },
+                crate::github::PullRequestInfo {
+                    number: 11,
+                    title: "Fork PR".into(),
+                    state: "OPEN".into(),
+                    head_ref: "main".into(),
+                    base_ref: "main".into(),
+                    url: "https://github.com/org/repo/pull/11".into(),
+                    is_draft: false,
+                    ci_status: "success".into(),
+                    created_at: String::new(),
+                    updated_at: "2026-12-13T12:00:00Z".into(),
+                    review_decision: String::new(),
+                    first_review_at: String::new(),
+                    is_cross_repository: true,
+                    head_owner: "contributor".into(),
+                },
+            ],
+            prs_truncated: false,
+            prs_error: None,
+            workflow_runs: Vec::new(),
+            runs_error: None,
+            runs_truncated: false,
+            error: None,
+            issues: Vec::new(),
+            issues_error: None,
+            issues_truncated: false,
+            releases: Vec::new(),
+            releases_error: None,
+            releases_truncated: false,
+            warnings: Vec::new(),
+        };
+        let input = fleet_pr_metrics_from_context(&ctx).expect("clean context");
+        assert_eq!(input.prs_open, Some(2));
+        assert_eq!(input.prs_failing, Some(1));
+        assert_eq!(input.prs_changes_requested, Some(1));
+        let cached = input.prs.expect("cached prs");
+        assert_eq!(cached.len(), 1);
+        assert_eq!(cached[0].head_ref, "feat/local");
+        assert_eq!(cached[0].number, 10);
+
+        ctx.prs_error = Some("rate limited".into());
+        assert!(fleet_pr_metrics_from_context(&ctx).is_none());
+        ctx.prs_error = None;
+        ctx.warnings = vec!["partial".into()];
+        assert!(fleet_pr_metrics_from_context(&ctx).is_none());
+        ctx.warnings.clear();
+        ctx.available = false;
+        assert!(fleet_pr_metrics_from_context(&ctx).is_none());
     }
 
     #[test]

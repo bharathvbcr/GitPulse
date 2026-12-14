@@ -32,6 +32,7 @@ function row(overrides: Partial<FleetRow> = {}): FleetRow {
     storage: UNSCANNED,
     health: UNSCANNED,
     coverage: UNSCANNED,
+    prs: UNSCANNED,
     ...overrides,
   };
 }

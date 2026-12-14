@@ -223,6 +223,24 @@ function coverageCell(
   );
 }
 
+function prsCell(
+  metrics: FleetMetrics | null,
+  failure: string | undefined,
+  now: number,
+): FleetRow["prs"] {
+  const at = parseStamp(metrics?.prs_at);
+  if (failure) return scanFailure(failure, at, now);
+  if (!metrics || metrics.prs_open === null || at === null) return UNSCANNED;
+  return readCell(
+    {
+      open: metrics.prs_open,
+      failing: metrics.prs_failing ?? 0,
+      changesRequested: metrics.prs_changes_requested ?? 0,
+    },
+    at,
+  );
+}
+
 /**
  * The commit-rhythm cell for one repository.
  *
@@ -393,6 +411,7 @@ function openRow(
     storage: storageCell(metrics, failures.storage, inputs.now),
     health: healthCell(metrics, failures.health, inputs.now),
     coverage: coverageCell(metrics, failures.coverage, inputs.now),
+    prs: prsCell(metrics, ledger, inputs.now),
   };
 }
 
@@ -435,6 +454,7 @@ function recentRow(
     storage: storageCell(metrics, failures.storage, inputs.now),
     health: healthCell(metrics, failures.health, inputs.now),
     coverage: coverageCell(metrics, failures.coverage, inputs.now),
+    prs: prsCell(metrics, ledger, inputs.now),
   };
 }
 

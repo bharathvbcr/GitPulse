@@ -32,6 +32,7 @@ import {
   type RunOptions,
 } from "../repos/workspaceOps";
 import { fetchFleetSnapshot, recordFleetMetrics, scanRepoFamily, type InvokeFn } from "./client";
+import { hydratePullRequestsFromSnapshot } from "../github/pullRequestReads";
 import type { ScanFailures } from "./row";
 import {
   COMMIT_WINDOWS,
@@ -158,6 +159,7 @@ export function createFleetStore(deps: FleetStoreDeps = {}): FleetStore {
     try {
       const snapshot = await fetchFleetSnapshot(repoPaths, get({ subscribe }).windowDays, call);
       if (!guard.isLive()) return;
+      hydratePullRequestsFromSnapshot(snapshot);
       update((s) => ({ ...s, snapshot, snapshotLoading: false, snapshotError: null }));
     } catch (err: unknown) {
       if (!guard.isLive()) return;

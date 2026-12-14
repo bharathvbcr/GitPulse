@@ -44,6 +44,7 @@
   import { tick, untrack } from "svelte";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { openExternal } from "../desktop/openExternal";
+  import { openPullRequestInRemote } from "../github/prNavigation";
   import {
     AlertTriangle,
     ArrowDown,
@@ -1257,11 +1258,21 @@
                 <ul class="space-y-1">
                   {#each row.pullRequests as pr (pr.number)}
                     <li class="flex items-center gap-1.5 text-meta">
-                      <GitPullRequest size={11} class="shrink-0 text-accent" />
-                      <span class="min-w-0 flex-1">
-                        <span class="block truncate" title={pr.title}>#{pr.number} {pr.title}</span>
-                        <span class="text-micro text-textMuted">{pr.is_draft ? "Draft · " : ""}CI {pr.ci_status || "unknown"} · {pr.review_decision ? pr.review_decision.toLowerCase().replaceAll("_", " ") : "Review not reported"}</span>
-                      </span>
+                      <button
+                        type="button"
+                        class="flex items-center gap-1.5 min-w-0 flex-1 text-left hover:text-accent cursor-pointer"
+                        data-testid="work-pr-open"
+                        title="Open PR #{pr.number} in Remote: {pr.title}"
+                        onclick={() => {
+                          if ($currentRepoPath) void openPullRequestInRemote($currentRepoPath, pr.number);
+                        }}
+                      >
+                        <GitPullRequest size={11} class="shrink-0 text-accent" />
+                        <span class="min-w-0 flex-1">
+                          <span class="block truncate">#{pr.number} {pr.title}</span>
+                          <span class="text-micro text-textMuted">{pr.is_draft ? "Draft · " : ""}CI {pr.ci_status || "unknown"} · {pr.review_decision ? pr.review_decision.toLowerCase().replaceAll("_", " ") : "Review not reported"}</span>
+                        </span>
+                      </button>
                       <button
                         type="button"
                         class="shrink-0 text-textMuted hover:text-accent"

@@ -58,7 +58,12 @@ function metrics(overrides: Partial<FleetMetrics> = {}): FleetMetrics {
     coverage_pct: null,
     coverage_truncated: false,
     coverage_at: null,
+    prs_open: null,
+    prs_failing: null,
+    prs_changes_requested: null,
+    prs_at: null,
     languages: [],
+    prs: [],
     loc_prev: null,
     loc_prev_day: null,
     storage_prev_bytes: null,
@@ -738,5 +743,59 @@ describe("the loc cell carries its language breakdown", () => {
     if (cell.kind !== "read") return;
     expect(cell.value.lines).toBe(500);
     expect(cell.value.languages).toEqual([]);
+  });
+
+  it("renders prs as unscanned when no PR snapshot exists and as read when populated", () => {
+    const unscannedRows = buildFleetRows(
+      inputs({
+        open: [facts("/repo/a")],
+        snapshot: snapshot([facet("/repo/a", { metrics: metrics() })]),
+      }),
+    );
+    expect(unscannedRows[0].prs).toEqual({ kind: "unscanned" });
+
+    const scannedRows = buildFleetRows(
+      inputs({
+        open: [facts("/repo/a")],
+        recents: [
+          {
+            path: "/repo/b",
+            label: "b",
+          },
+        ],
+        snapshot: snapshot([
+          facet("/repo/a", {
+            metrics: metrics({
+              prs_open: 3,
+              prs_failing: 1,
+              prs_changes_requested: 2,
+              prs_at: "2026-09-04T11:30:00Z",
+            }),
+          }),
+          facet("/repo/b", {
+            metrics: metrics({
+              prs_open: 0,
+              prs_failing: 0,
+              prs_changes_requested: 0,
+              prs_at: "2026-09-03T11:30:00Z",
+            }),
+          }),
+        ]),
+      }),
+    );
+
+    const openPrs = scannedRows.find((r) => r.path === "/repo/a")?.prs;
+    expect(openPrs?.kind).toBe("read");
+    if (openPrs?.kind === "read") {
+      expect(openPrs.at).toBe(Date.parse("2026-09-04T11:30:00Z"));
+      expect(openPrs.value).toEqual({ open: 3, failing: 1, changesRequested: 2 });
+    }
+
+    const recentPrs = scannedRows.find((r) => r.path === "/repo/b")?.prs;
+    expect(recentPrs?.kind).toBe("read");
+    if (recentPrs?.kind === "read") {
+      expect(recentPrs.at).toBe(Date.parse("2026-09-03T11:30:00Z"));
+      expect(recentPrs.value).toEqual({ open: 0, failing: 0, changesRequested: 0 });
+    }
   });
 });

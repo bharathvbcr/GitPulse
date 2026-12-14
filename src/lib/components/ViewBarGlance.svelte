@@ -21,6 +21,7 @@
   import { probeFor } from "../agents/repoAttention";
   import { isCaseInsensitiveFs } from "../repos/paths";
   import { pullRequestReads } from "../github/pullRequestReads";
+  import { openPullRequestInRemote } from "../github/prNavigation";
   import {
     branchPullRequest,
     fetchGlance,
@@ -49,10 +50,15 @@
       now,
     ),
   );
-  const pullRequest = $derived.by(() => {
+  const branchPr = $derived.by(() => {
     const read = repoPath ? $pullRequestReads.get(repoPath) : undefined;
     if (!read) return null;
-    return pullRequestGlance(branchPullRequest(read.prs, $repoStore.currentBranch), read.at, now);
+    return branchPullRequest(read.prs, $repoStore.currentBranch);
+  });
+  const pullRequest = $derived.by(() => {
+    const read = repoPath ? $pullRequestReads.get(repoPath) : undefined;
+    if (!read || !branchPr) return null;
+    return pullRequestGlance(branchPr, read.at, now);
   });
   // Before a repository's metadata is read its stash is empty and its fetch
   // null (repos/projection.ts), so neither chip shows until there is a read.
@@ -137,7 +143,10 @@
       data-glance="pull-request"
       aria-label="{pullRequest.label}. Open in Work"
       title={pullRequest.label}
-      onclick={() => repoStore.setActiveTab("work", "remote")}
+      onclick={() => {
+        if (repoPath && branchPr) void openPullRequestInRemote(repoPath, branchPr.number);
+        else repoStore.setActiveTab("work", "remote");
+      }}
     >
       <GitPullRequest size={12} aria-hidden="true" />
       <span class="font-mono tabular-nums" aria-hidden="true">{pullRequest.text}</span>

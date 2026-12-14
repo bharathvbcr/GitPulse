@@ -6,6 +6,7 @@
   import { invoke } from "./lib/ipc/invoke";
   import { listen } from "@tauri-apps/api/event";
   import { currentRepoPath, repoStore, pathsTrustedForBackground } from "./lib/stores/repoStore";
+  import { hydratePullRequestsFromLedger } from "./lib/github/pullRequestReads";
   import { repoMetrics } from "./lib/metrics/repoMetrics";
   import { liveIndex } from "./lib/codeintel/liveIndex";
   import { autoInit } from "./lib/codeintel/autoInit";
@@ -1739,7 +1740,10 @@
     if (trustRequired) return;
     untrack(() => {
       harnessStore.activateRepository(path);
-      if (path) void harnessStore.catchUp(path);
+      if (path) {
+        void harnessStore.catchUp(path);
+        void hydratePullRequestsFromLedger(path);
+      }
     });
   });
 
