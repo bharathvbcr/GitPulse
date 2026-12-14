@@ -774,13 +774,18 @@ impl CoverageScanner {
                             // files' prior hit maps are preserved separately
                             // so diff-coverage can show baseline counts while
                             // still marking those files `stale`.
-                            let (map, stale_maps, stale_files, lines_past_eof, report_mtime) =
-                                partition_stale_and_out_of_range(
-                                    &repo,
-                                    &cand.rel,
-                                    map,
-                                    &mut checks,
-                                );
+                            let StalePartition {
+                                kept: map,
+                                stale_maps,
+                                stale_files,
+                                lines_past_eof,
+                                report_mtime,
+                            } = partition_stale_and_out_of_range(
+                                &repo,
+                                &cand.rel,
+                                map,
+                                &mut checks,
+                            );
                             let modified_at_ms = report_mtime.and_then(system_time_to_epoch_ms);
                             if !stale_maps.is_empty() {
                                 let _ =
@@ -4528,27 +4533,30 @@ fn system_time_to_epoch_ms(time: SystemTime) -> Option<u64> {
         .and_then(|d| u64::try_from(d.as_millis()).ok())
 }
 
+/// Result of partitioning parsed coverage hits against source files on disk.
+struct StalePartition {
+    kept: FileHitMaps,
+    stale_maps: FileHitMaps,
+    stale_files: usize,
+    lines_past_eof: usize,
+    report_mtime: Option<SystemTime>,
+}
+
 /// Partitions parsed coverage hits into fresh hits (`kept`) and stale prior
 /// baselines (`stale_maps`), while dropping lines past EOF and returning the
 /// artifact's `report_mtime`.
 fn partition_stale_and_out_of_range(
     repo: &Path,
     artifact_rel: &str,
-    map: HashMap<String, BTreeMap<usize, u64>>,
+    map: FileHitMaps,
     checks: &mut SourceChecks,
-) -> (
-    HashMap<String, BTreeMap<usize, u64>>,
-    HashMap<String, BTreeMap<usize, u64>>,
-    usize,
-    usize,
-    Option<SystemTime>,
-) {
+) -> StalePartition {
     let report_mtime = std::fs::metadata(repo.join(artifact_rel))
         .and_then(|m| m.modified())
         .ok();
     let mut kept = HashMap::with_capacity(map.len());
     let mut stale_maps = HashMap::new();
-    let (mut stale, mut past_eof) = (0usize, 0usize);
+    let (mut stale_files, mut lines_past_eof) = (0usize, 0usize);
     for (path, mut lines) in map {
         let Ok(source) = sandbox_join_canonical(repo, &path) else {
             kept.insert(path, lines);
@@ -4560,7 +4568,7 @@ fn partition_stale_and_out_of_range(
         };
         if let (Some(report), Ok(edited)) = (report_mtime, meta.modified()) {
             if edited > report + STALE_TOLERANCE {
-                stale += 1;
+                stale_files += 1;
                 if !lines.is_empty() {
                     stale_maps.insert(path, lines);
                 }
@@ -4572,7 +4580,7 @@ fn partition_stale_and_out_of_range(
                 if let Some(last_line) = eof_check(&source, highest, MAX_EOF_CHECK_BYTES).ends_at {
                     let before = lines.len();
                     lines.retain(|ln, _| *ln <= last_line);
-                    past_eof += before - lines.len();
+                    lines_past_eof += before - lines.len();
                 }
             }
         }
@@ -4580,7 +4588,13 @@ fn partition_stale_and_out_of_range(
             kept.insert(path, lines);
         }
     }
-    (kept, stale_maps, stale, past_eof, report_mtime)
+    StalePartition {
+        kept,
+        stale_maps,
+        stale_files,
+        lines_past_eof,
+        report_mtime,
+    }
 }
 
 /// Drops, per file, what a report cannot truthfully say about the code now on
@@ -4593,12 +4607,15 @@ fn partition_stale_and_out_of_range(
 fn drop_stale_and_out_of_range(
     repo: &Path,
     artifact_rel: &str,
-    map: HashMap<String, BTreeMap<usize, u64>>,
+    map: FileHitMaps,
     checks: &mut SourceChecks,
-) -> (HashMap<String, BTreeMap<usize, u64>>, usize, usize) {
-    let (kept, _stale_maps, stale, past_eof, _report_mtime) =
-        partition_stale_and_out_of_range(repo, artifact_rel, map, checks);
-    (kept, stale, past_eof)
+) -> (FileHitMaps, usize, usize) {
+    let partition = partition_stale_and_out_of_range(repo, artifact_rel, map, checks);
+    (
+        partition.kept,
+        partition.stale_files,
+        partition.lines_past_eof,
+    )
 }
 
 #[cfg(test)]
