@@ -6,6 +6,11 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// Combined byte budget across all active mod sanitized stylesheets.
+pub const MAX_COMBINED_MOD_CSS_BYTES: usize = 128 * 1024;
+/// Combined CSS rule budget across all active mod sanitized stylesheets.
+pub const MAX_COMBINED_MOD_CSS_RULES: usize = 500;
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 struct PersistedModState {
@@ -238,7 +243,7 @@ impl ModRegistry {
         let safe_mode = super::is_safe_mode();
         let safe_mode_reason = super::safe_mode_reason();
         let disabled_set: HashSet<&str> = disabled_features.iter().map(String::as_str).collect();
-        let mut mods = Vec::new();
+        let mut entries_with_rules: Vec<(InstalledModView, usize)> = Vec::new();
 
         if let Ok(entries) = fs::read_dir(&self.root_dir) {
             let mut dirs: Vec<PathBuf> = entries
@@ -288,6 +293,7 @@ impl ModRegistry {
                         let mut sanitized_css = None;
                         let mut css_warnings = Vec::new();
                         let mut css_bytes = None;
+                        let mut css_rules = 0usize;
                         let mut error = None;
 
                         // The buffer that was hashed is the buffer that is sanitised.
@@ -309,6 +315,7 @@ impl ModRegistry {
                                         });
                                 match outcome {
                                     Ok(res) => {
+                                        css_rules = res.rule_count;
                                         sanitized_css = Some(res.css);
                                         css_warnings = res.warnings;
                                     }
@@ -331,20 +338,23 @@ impl ModRegistry {
                             && blocked_by_features.is_empty()
                             && error.is_none();
 
-                        mods.push(InstalledModView {
-                            manifest,
-                            enabled,
-                            active,
-                            content_sha256,
-                            needs_consent,
-                            consent_reason,
-                            sanitized_css,
-                            css_bytes,
-                            css_warnings,
-                            blocked_by_features,
-                            error,
-                            install_dir: dir.to_string_lossy().into_owned(),
-                        });
+                        entries_with_rules.push((
+                            InstalledModView {
+                                manifest,
+                                enabled,
+                                active,
+                                content_sha256,
+                                needs_consent,
+                                consent_reason,
+                                sanitized_css,
+                                css_bytes,
+                                css_warnings,
+                                blocked_by_features,
+                                error,
+                                install_dir: dir.to_string_lossy().into_owned(),
+                            },
+                            css_rules,
+                        ));
                     }
                     Err(errs) => {
                         let fallback_id = dir
@@ -352,35 +362,79 @@ impl ModRegistry {
                             .and_then(|n| n.to_str())
                             .unwrap_or("invalid-mod")
                             .to_string();
-                        mods.push(InstalledModView {
-                            manifest: ModManifest {
-                                schema: super::schema::MOD_SCHEMA_ID.into(),
-                                id: fallback_id.clone(),
-                                name: fallback_id,
-                                version: "0.0.0".into(),
-                                description: String::new(),
-                                author: String::new(),
-                                tier: 1,
-                                requires_features: Vec::new(),
-                                css_file: None,
-                                palette_commands: Vec::new(),
-                                slots: Vec::new(),
+                        entries_with_rules.push((
+                            InstalledModView {
+                                manifest: ModManifest {
+                                    schema: super::schema::MOD_SCHEMA_ID.into(),
+                                    id: fallback_id.clone(),
+                                    name: fallback_id,
+                                    version: "0.0.0".into(),
+                                    description: String::new(),
+                                    author: String::new(),
+                                    tier: 1,
+                                    requires_features: Vec::new(),
+                                    css_file: None,
+                                    palette_commands: Vec::new(),
+                                    slots: Vec::new(),
+                                },
+                                enabled: false,
+                                active: false,
+                                content_sha256: sha256_hex_bytes(raw.as_bytes()),
+                                needs_consent: false,
+                                consent_reason: None,
+                                sanitized_css: None,
+                                css_bytes: None,
+                                css_warnings: Vec::new(),
+                                blocked_by_features: Vec::new(),
+                                error: Some(errs.join("; ")),
+                                install_dir: dir.to_string_lossy().into_owned(),
                             },
-                            enabled: false,
-                            active: false,
-                            content_sha256: sha256_hex_bytes(raw.as_bytes()),
-                            needs_consent: false,
-                            consent_reason: None,
-                            sanitized_css: None,
-                            css_bytes: None,
-                            css_warnings: Vec::new(),
-                            blocked_by_features: Vec::new(),
-                            error: Some(errs.join("; ")),
-                            install_dir: dir.to_string_lossy().into_owned(),
-                        });
+                            0,
+                        ));
                     }
                 }
             }
+        }
+
+        // Enforce combined multi-mod CSS byte and rule budgets in deterministic
+        // sorted order by mod ID so active stylesheets stay bounded.
+        entries_with_rules.sort_by(|a, b| a.0.manifest.id.cmp(&b.0.manifest.id));
+        let mut combined_css_bytes = 0usize;
+        let mut combined_css_rules = 0usize;
+        let mut css_budget_exhausted = false;
+
+        let mut mods = Vec::with_capacity(entries_with_rules.len());
+        for (mut view, rule_count) in entries_with_rules {
+            if view.active {
+                if let Some(ref css) = view.sanitized_css {
+                    if !css.is_empty() {
+                        let mod_bytes = css.len();
+                        let exceeds_bytes =
+                            combined_css_bytes + mod_bytes > MAX_COMBINED_MOD_CSS_BYTES;
+                        let exceeds_rules =
+                            combined_css_rules + rule_count > MAX_COMBINED_MOD_CSS_RULES;
+                        if css_budget_exhausted || exceeds_bytes || exceeds_rules {
+                            css_budget_exhausted = true;
+                            view.active = false;
+                            view.error = Some(if exceeds_rules && !exceeds_bytes {
+                                format!(
+                                    "Combined mod CSS rule budget exceeded ({} + {} > {} rules); disable another mod to activate this one",
+                                    combined_css_rules, rule_count, MAX_COMBINED_MOD_CSS_RULES
+                                )
+                            } else {
+                                format!(
+                                    "Combined mod CSS byte budget exceeded ({} + {} > {} bytes); disable another mod to activate this one",
+                                    combined_css_bytes, mod_bytes, MAX_COMBINED_MOD_CSS_BYTES
+                                )
+                            });
+                        } else {
+                            combined_css_bytes += mod_bytes;
+                            combined_css_rules += rule_count;
+                        }
+                    }
+                }
+            }
+            mods.push(view);
         }
 
         ModsSnapshot {
@@ -446,19 +500,23 @@ mod tests {
         reg.set_enabled(id, true, Some(&shown)).unwrap();
     }
 
-    fn write_css_mod(root: &Path, css: &str) -> PathBuf {
-        let dir = root.join("theme-mod");
+    fn write_named_css_mod(root: &Path, id: &str, css: &str) -> PathBuf {
+        let dir = root.join(id);
         fs::create_dir_all(&dir).unwrap();
         let manifest = serde_json::json!({
             "schema": MOD_SCHEMA_ID,
-            "id": "theme-mod",
-            "name": "Theme Mod",
+            "id": id,
+            "name": id,
             "version": "1.0.0",
             "css_file": "theme.css"
         });
         fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
         fs::write(dir.join("theme.css"), css).unwrap();
         dir
+    }
+
+    fn write_css_mod(root: &Path, css: &str) -> PathBuf {
+        write_named_css_mod(root, "theme-mod", css)
     }
 
     #[test]
@@ -563,7 +621,7 @@ mod tests {
     #[test]
     fn the_card_shows_all_of_the_css_that_would_apply() {
         let tmp = tempfile::tempdir().unwrap();
-        let css = ".gp-card { color: red }";
+        let css = ".gp-card { color: rgb(var(--c-text)) }";
         write_css_mod(tmp.path(), css);
         let snap = ModRegistry::load(tmp.path()).snapshot(&[]);
         let view = &snap.mods[0];
@@ -572,16 +630,20 @@ mod tests {
             .sanitized_css
             .as_deref()
             .unwrap()
-            .contains("color: red"));
+            .contains("color: rgb(var(--c-text))"));
         let long = format!(
-            ".gp-card {{ color: red }}\n{}",
-            ".gp-card { color: blue }\n".repeat(100)
+            ".gp-card {{ color: rgb(var(--c-text)) }}\n{}",
+            ".gp-card { color: rgb(var(--c-accent)) }\n".repeat(100)
         );
         let tmp = tempfile::tempdir().unwrap();
         write_css_mod(tmp.path(), &long);
         let snap = ModRegistry::load(tmp.path()).snapshot(&[]);
         let shown = snap.mods[0].sanitized_css.as_ref().unwrap();
-        assert_eq!(shown.matches("color: blue").count(), 100, "no truncation");
+        assert_eq!(
+            shown.matches("color: rgb(var(--c-accent))").count(),
+            100,
+            "no truncation"
+        );
     }
 
     #[test]
@@ -651,5 +713,73 @@ mod tests {
                 view.error.is_some() || view.sanitized_css.as_deref().is_some_and(|c| c.is_empty())
             );
         }
+    }
+
+    #[test]
+    fn combined_rule_budget_blocks_overflow_mods_in_deterministic_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Each mod has 200 rules (under per-mod cap of 250). Two mods = 400 <= 500,
+        // third mod = 600 > 500 and must be blocked.
+        let css_200 = ".gp-card { padding: 4px; }\n".repeat(200);
+        write_named_css_mod(tmp.path(), "mod-a", &css_200);
+        write_named_css_mod(tmp.path(), "mod-b", &css_200);
+        write_named_css_mod(tmp.path(), "mod-c", &css_200);
+
+        let mut reg = ModRegistry::load(tmp.path());
+        enable(&mut reg, "mod-a");
+        enable(&mut reg, "mod-b");
+        enable(&mut reg, "mod-c");
+
+        let snap = reg.snapshot(&[]);
+        let a = snap.mods.iter().find(|m| m.manifest.id == "mod-a").unwrap();
+        let b = snap.mods.iter().find(|m| m.manifest.id == "mod-b").unwrap();
+        let c = snap.mods.iter().find(|m| m.manifest.id == "mod-c").unwrap();
+        assert!(a.active && a.error.is_none());
+        assert!(b.active && b.error.is_none());
+        assert!(!c.active);
+        assert!(
+            c.error
+                .as_deref()
+                .is_some_and(|e| e.contains("rule budget exceeded")),
+            "expected rule budget error, got {:?}",
+            c.error
+        );
+        // Consent preview still shows the full sanitized CSS.
+        assert!(c.sanitized_css.as_deref().is_some_and(|s| !s.is_empty()));
+    }
+
+    #[test]
+    fn combined_byte_budget_blocks_overflow_mods_in_deterministic_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Each rule expands with the scoping prefix + guard to ~260 bytes.
+        // 200 rules with 4 declarations each produces ~55 KiB of sanitized CSS per mod:
+        // 2 mods (~110 KiB) fit in 128 KiB, 3rd mod (~165 KiB) overflows.
+        let rule = ".gp-card-long-selector-name-for-budget-testing { background-color: rgb(var(--c-surface) / 0.8); border-color: rgb(var(--c-border)); border-radius: var(--gp-r-md); padding: 8px; }\n";
+        let css = rule.repeat(180);
+        assert!(css.len() <= MAX_MOD_CSS_BYTES);
+
+        write_named_css_mod(tmp.path(), "mod-a", &css);
+        write_named_css_mod(tmp.path(), "mod-b", &css);
+        write_named_css_mod(tmp.path(), "mod-c", &css);
+
+        let mut reg = ModRegistry::load(tmp.path());
+        enable(&mut reg, "mod-a");
+        enable(&mut reg, "mod-b");
+        enable(&mut reg, "mod-c");
+
+        let snap = reg.snapshot(&[]);
+        let a = snap.mods.iter().find(|m| m.manifest.id == "mod-a").unwrap();
+        let b = snap.mods.iter().find(|m| m.manifest.id == "mod-b").unwrap();
+        let c = snap.mods.iter().find(|m| m.manifest.id == "mod-c").unwrap();
+        assert!(a.active && a.error.is_none());
+        assert!(b.active && b.error.is_none());
+        assert!(!c.active);
+        assert!(
+            c.error
+                .as_deref()
+                .is_some_and(|e| e.contains("byte budget exceeded")),
+            "expected byte budget error, got {:?}",
+            c.error
+        );
     }
 }

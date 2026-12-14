@@ -1,9 +1,13 @@
 pub const MAX_MOD_CSS_BYTES: usize = 64 * 1024;
+pub const MAX_MOD_CSS_RULES: usize = 250;
+pub const MAX_MOD_CSS_DECLARATIONS: usize = 1000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CssSanitizeResult {
     pub css: String,
     pub warnings: Vec<String>,
+    pub rule_count: usize,
+    pub declaration_count: usize,
 }
 
 /// Index just past the string literal that opens at `bytes[start]` (a quote).
@@ -172,9 +176,6 @@ fn selector_refusal(sel: &str) -> Option<String> {
     if compact.starts_with(['>', '+', '~', '|']) {
         return Some("a selector may not start with a combinator".into());
     }
-    if compact.starts_with('*') {
-        return Some("a selector may not start with *".into());
-    }
     for token in compact.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_')) {
         if matches!(token, "html" | "body" | "head") {
             return Some(format!("a selector may not name <{token}>"));
@@ -186,6 +187,11 @@ fn selector_refusal(sel: &str) -> Option<String> {
         if compact.contains(operator) {
             return Some(format!("the attribute operator {operator} is not allowed"));
         }
+    }
+    // Universal wildcards anywhere in a selector (including `div *` or `.a > *`)
+    // are refused to prevent broad style cascades and selector-matching overhead.
+    if compact.contains('*') {
+        return Some("a selector may not contain the universal * selector".into());
     }
     // Pseudo-elements: only ::before, ::after, ::placeholder and ::selection.
     // Vendor ones (::-webkit-*, ::-moz-*) reach into native widgets, and the
@@ -322,10 +328,10 @@ fn split_declarations(body: &str) -> Result<Vec<&str>, String> {
     Ok(parts)
 }
 
-/// The only custom properties a mod may read with `var()`: the app's theme
-/// tokens (colours and radii). A mod may not define a custom property of its
-/// own, so `--h: none; display: var(--h)` has nothing to smuggle through.
-pub const ALLOWED_VAR_TOKENS: &[&str] = &[
+/// Theme color tokens defined as bare RGB triplets (`R G B`) in `src/app.css`.
+/// These must be wrapped in `rgb(var(--c-*))` / `rgba(var(--c-*) / <alpha>)`
+/// rather than used bare or inside length properties.
+pub const ALLOWED_COLOR_VAR_TOKENS: &[&str] = &[
     "--c-bg",
     "--c-surface",
     "--c-surface-hover",
@@ -340,6 +346,10 @@ pub const ALLOWED_VAR_TOKENS: &[&str] = &[
     "--c-warn",
     "--c-info",
     "--c-unknown",
+];
+
+/// Theme radius length tokens allowed in length properties (`padding`, `border-radius`, etc.).
+pub const ALLOWED_RADIUS_VAR_TOKENS: &[&str] = &[
     "--gp-r-xs",
     "--gp-r-sm",
     "--gp-r-md",
@@ -347,6 +357,22 @@ pub const ALLOWED_VAR_TOKENS: &[&str] = &[
     "--gp-r-xl",
     "--gp-r-full",
 ];
+
+/// Theme text color tokens pre-verified against Waylode's shipped surfaces.
+const PREVERIFIED_TEXT_COLOR_TOKENS: &[&str] = &[
+    "--c-text",
+    "--c-text-muted",
+    "--c-text-faint",
+    "--c-on-accent",
+];
+
+/// WCAG 2 AA minimum contrast ratio for text (matches `TEXT_MIN` in `src/lib/ui/color/guard.ts`).
+const TEXT_CONTRAST_MIN: f64 = 4.5;
+
+/// Shipped dark theme base surfaces (`--c-bg`, `--c-surface` in `src/app.css`).
+const DARK_BASE_SURFACES: [[u8; 3]; 2] = [[11, 14, 23], [20, 26, 41]];
+/// Shipped light theme base surfaces (`--c-bg`, `--c-surface` in `src/app.css`).
+const LIGHT_BASE_SURFACES: [[u8; 3]; 2] = [[243, 244, 250], [255, 255, 255]];
 
 const MAX_AT_RULE_DEPTH: usize = 3;
 const MAX_BRACE_DEPTH: usize = 16;
@@ -665,19 +691,94 @@ fn split_number(tok: &str) -> Option<(f32, &str)> {
     n.is_finite().then_some((n, &tok[end..]))
 }
 
-/// `var(--token)` or `var(--token, fallback)`: the token's name and the fallback.
-fn parse_var(s: &str) -> Option<(&str, Option<&str>)> {
+/// `var(--token)` or `var(--token, fallback)` restricted to `allowlist` with no
+/// nested parentheses.
+fn parse_var_in<'a>(s: &'a str, allowlist: &[&str]) -> Option<(&'a str, Option<&'a str>)> {
     let inner = s.strip_prefix("var(")?.strip_suffix(')')?;
+    if inner.contains(['(', ')']) {
+        return None;
+    }
     let (name, fallback) = match inner.split_once(',') {
         Some((n, f)) => (n.trim(), Some(f.trim())),
         None => (inner.trim(), None),
     };
-    ALLOWED_VAR_TOKENS
-        .contains(&name)
-        .then_some((name, fallback))
+    allowlist.contains(&name).then_some((name, fallback))
 }
 
-fn color_args_ok(inner: &str) -> bool {
+/// Parses an alpha token (`0..=1` or `0%..=100%`).
+fn parse_alpha_token(tok: &str) -> Option<f32> {
+    let (n, unit) = split_number(tok.trim())?;
+    match unit {
+        "" if (0.0..=1.0).contains(&n) => Some(n),
+        "%" if (0.0..=100.0).contains(&n) => Some(n / 100.0),
+        _ => None,
+    }
+}
+
+/// Parses a plain numeric RGB triplet (`r g b` or `r, g, b`, numbers or `%`)
+/// into 8-bit channels. Rejects nested functions or non-numeric tokens.
+fn parse_rgb_triplet(s: &str) -> Option<[u8; 3]> {
+    if s.contains(['(', ')']) {
+        return None;
+    }
+    let toks: Vec<&str> = s
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if toks.len() != 3 {
+        return None;
+    }
+    let mut rgb = [0u8; 3];
+    for (idx, tok) in toks.iter().enumerate() {
+        let (n, unit) = split_number(tok)?;
+        let channel = match unit {
+            "" if n.abs() <= 1000.0 => n.clamp(0.0, 255.0).round() as u8,
+            "%" if n.abs() <= 1000.0 => (n.clamp(0.0, 100.0) * 2.55).round() as u8,
+            _ => return None,
+        };
+        rgb[idx] = channel;
+    }
+    Some(rgb)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RgbVarColor<'a> {
+    token: &'a str,
+    alpha: Option<f32>,
+}
+
+/// Parses `var(--c-*)`, `var(--c-*, r g b)`, and optional `/ <alpha>` or `, <alpha>`
+/// inside `rgb(...)` or `rgba(...)`.
+fn parse_rgb_var_inner(inner: &str) -> Option<RgbVarColor<'_>> {
+    let inner = inner.trim();
+    if !inner.starts_with("var(") {
+        return None;
+    }
+    let close = inner.find(')')?;
+    let var_part = &inner[..=close];
+    let rest = inner[close + 1..].trim();
+    let (token, fallback) = parse_var_in(var_part, ALLOWED_COLOR_VAR_TOKENS)?;
+    if let Some(fb) = fallback {
+        parse_rgb_triplet(fb)?;
+    }
+    let alpha = if rest.is_empty() {
+        None
+    } else if let Some(after_sep) = rest.strip_prefix('/').or_else(|| rest.strip_prefix(',')) {
+        let a_str = after_sep.trim();
+        if a_str.contains(['(', ')', '/', ',']) || a_str.split_whitespace().count() != 1 {
+            return None;
+        }
+        Some(parse_alpha_token(a_str)?)
+    } else {
+        return None;
+    };
+    Some(RgbVarColor { token, alpha })
+}
+
+fn color_args_ok(inner: &str, allow_rgb_var: bool) -> bool {
+    if allow_rgb_var && inner.trim_start().starts_with("var(") {
+        return parse_rgb_var_inner(inner).is_some();
+    }
     if inner.contains(['(', ')']) {
         return false;
     }
@@ -694,9 +795,10 @@ fn color_args_ok(inner: &str) -> bool {
         })
 }
 
-/// The colour grammar: hex, a named colour, rgb()/rgba()/hsl()/hsla()/oklch()
-/// with plain numeric arguments, or a theme token (with an optional colour
-/// fallback). Nothing else, so no calc(), env(), attr() or url().
+/// The colour grammar: hex, a named colour, rgb()/rgba() with plain numeric
+/// arguments or `var(--c-*)` (with optional numeric fallback and alpha), or
+/// hsl()/hsla()/oklch() with plain numeric arguments. Bare `var(--c-*)` is
+/// rejected because `--c-*` tokens are bare RGB triplets.
 fn valid_color(s: &str, depth: usize) -> bool {
     let s = s.trim();
     if s.is_empty() || depth > MAX_VALUE_DEPTH {
@@ -715,10 +817,304 @@ fn valid_color(s: &str, depth: usize) -> bool {
         return false;
     };
     match &s[..open] {
-        "var" => parse_var(s)
-            .is_some_and(|(_, fallback)| fallback.is_none_or(|f| valid_color(f, depth + 1))),
-        "rgb" | "rgba" | "hsl" | "hsla" | "oklch" => color_args_ok(inner),
+        "rgb" | "rgba" => color_args_ok(inner, true),
+        "hsl" | "hsla" | "oklch" => color_args_ok(inner, false),
         _ => false,
+    }
+}
+
+/// Shipped dark and light RGB triplets for every allowed `--c-*` token
+/// (kept in sync with `src/app.css`).
+fn theme_token_rgb_pair(token: &str) -> Option<([u8; 3], [u8; 3])> {
+    Some(match token {
+        "--c-bg" => ([11, 14, 23], [243, 244, 250]),
+        "--c-surface" => ([20, 26, 41], [255, 255, 255]),
+        "--c-surface-hover" => ([31, 39, 58], [236, 238, 248]),
+        "--c-border" => ([44, 54, 78], [96, 104, 136]),
+        "--c-accent" => ([128, 158, 255], [48, 64, 175]),
+        "--c-on-accent" => ([3, 3, 6], [255, 255, 255]),
+        "--c-text" => ([233, 237, 248], [34, 40, 62]),
+        "--c-text-muted" => ([148, 161, 190], [99, 108, 134]),
+        "--c-text-faint" => ([130, 143, 171], [99, 108, 134]),
+        "--c-danger" => ([255, 148, 149], [157, 52, 59]),
+        "--c-ok" => ([103, 210, 131], [0, 113, 49]),
+        "--c-warn" => ([239, 168, 49], [126, 84, 0]),
+        "--c-info" => ([100, 193, 255], [0, 100, 149]),
+        "--c-unknown" => ([158, 158, 158], [99, 99, 99]),
+        _ => return None,
+    })
+}
+
+/// WCAG 2 relative luminance matching `src/lib/ui/color/oklch.ts`.
+fn relative_luminance(rgb: [u8; 3]) -> f64 {
+    let lin = |c: u8| {
+        let v = f64::from(c) / 255.0;
+        if v <= 0.03928 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * lin(rgb[0]) + 0.7152 * lin(rgb[1]) + 0.0722 * lin(rgb[2])
+}
+
+/// WCAG 2 contrast ratio in `[1.0, 21.0]`.
+fn contrast_ratio(fg: [u8; 3], bg: [u8; 3]) -> f64 {
+    let a = relative_luminance(fg);
+    let b = relative_luminance(bg);
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// Porter-Duff source-over alpha compositing in sRGB.
+fn composite_over(fg: [u8; 3], alpha: f32, bg: [u8; 3]) -> [u8; 3] {
+    let a = f64::from(alpha.clamp(0.0, 1.0));
+    let inv = 1.0 - a;
+    [
+        (f64::from(fg[0]) * a + f64::from(bg[0]) * inv).round() as u8,
+        (f64::from(fg[1]) * a + f64::from(bg[1]) * inv).round() as u8,
+        (f64::from(fg[2]) * a + f64::from(bg[2]) * inv).round() as u8,
+    ]
+}
+
+fn named_color_rgb(name: &str) -> Option<[u8; 3]> {
+    Some(match name {
+        "black" => [0, 0, 0],
+        "white" => [255, 255, 255],
+        "red" => [255, 0, 0],
+        "lime" => [0, 255, 0],
+        "blue" => [0, 0, 255],
+        "yellow" => [255, 255, 0],
+        "cyan" | "aqua" => [0, 255, 255],
+        "magenta" | "fuchsia" => [255, 0, 255],
+        "silver" => [192, 192, 192],
+        "gray" | "grey" => [128, 128, 128],
+        "maroon" => [128, 0, 0],
+        "olive" => [128, 128, 0],
+        "green" => [0, 128, 0],
+        "purple" => [128, 0, 128],
+        "teal" => [0, 128, 128],
+        "navy" => [0, 0, 128],
+        "orange" => [255, 165, 0],
+        "gold" => [255, 215, 0],
+        "pink" => [255, 192, 203],
+        "crimson" => [220, 20, 60],
+        "coral" => [255, 127, 80],
+        "tomato" => [255, 99, 71],
+        "indigo" => [75, 0, 130],
+        "violet" => [238, 130, 238],
+        "rebeccapurple" => [102, 51, 153],
+        "midnightblue" => [25, 25, 112],
+        "darkslategray" | "darkslategrey" => [47, 79, 79],
+        "lightgray" | "lightgrey" => [211, 211, 211],
+        "darkgray" | "darkgrey" => [169, 169, 169],
+        "dimgray" | "dimgrey" => [105, 105, 105],
+        "whitesmoke" => [245, 245, 245],
+        "snow" => [255, 250, 250],
+        "ivory" => [255, 255, 240],
+        "gainsboro" => [220, 220, 220],
+        "steelblue" => [70, 130, 180],
+        "dodgerblue" => [30, 144, 255],
+        "skyblue" => [135, 206, 235],
+        "forestgreen" => [34, 139, 34],
+        "seagreen" => [46, 139, 87],
+        "firebrick" => [178, 34, 34],
+        "darkred" => [139, 0, 0],
+        "darkblue" => [0, 0, 139],
+        "darkgreen" => [0, 100, 0],
+        _ => return None,
+    })
+}
+
+fn hsl_to_rgb(h_deg: f64, s_pct: f64, l_pct: f64) -> [u8; 3] {
+    let h = h_deg.rem_euclid(360.0) / 60.0;
+    let s = (s_pct / 100.0).clamp(0.0, 1.0);
+    let l = (l_pct / 100.0).clamp(0.0, 1.0);
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let x = c * (1.0 - (h % 2.0 - 1.0).abs());
+    let (r1, g1, b1) = match h as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = l - c / 2.0;
+    [
+        ((r1 + m).clamp(0.0, 1.0) * 255.0).round() as u8,
+        ((g1 + m).clamp(0.0, 1.0) * 255.0).round() as u8,
+        ((b1 + m).clamp(0.0, 1.0) * 255.0).round() as u8,
+    ]
+}
+
+fn oklch_to_rgb(l: f64, c: f64, h_deg: f64) -> [u8; 3] {
+    let rad = h_deg.to_radians();
+    let a = c * rad.cos();
+    let b = c * rad.sin();
+    let l_ = l + 0.3963377774 * a + 0.2158037573 * b;
+    let m_ = l - 0.1055613458 * a - 0.0638541728 * b;
+    let s_ = l - 0.0894841775 * a - 1.291485548 * b;
+    let lc = l_.powi(3);
+    let mc = m_.powi(3);
+    let sc = s_.powi(3);
+    let lin_r = 4.0767416621 * lc - 3.3077115913 * mc + 0.2309699292 * sc;
+    let lin_g = -1.2684380046 * lc + 2.6097574011 * mc - 0.3413193965 * sc;
+    let lin_b = -0.0041960863 * lc - 0.7034186147 * mc + 1.707614701 * sc;
+    let encode = |lin: f64| {
+        let clamped = lin.clamp(0.0, 1.0);
+        let srgb = if clamped <= 0.0031308 {
+            clamped * 12.92
+        } else {
+            1.055 * clamped.powf(1.0 / 2.4) - 0.055
+        };
+        (srgb.clamp(0.0, 1.0) * 255.0).round() as u8
+    };
+    [encode(lin_r), encode(lin_g), encode(lin_b)]
+}
+
+fn parse_angle_deg(tok: &str) -> Option<f64> {
+    let (n, unit) = split_number(tok)?;
+    let n = f64::from(n);
+    Some(match unit {
+        "" | "deg" => n,
+        "turn" => n * 360.0,
+        "rad" => n.to_degrees(),
+        "grad" => n * 0.9,
+        _ => return None,
+    })
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ParsedColor {
+    CurrentColor,
+    Literal {
+        rgb: [u8; 3],
+        alpha: f32,
+    },
+    ThemeToken {
+        preverified_text: bool,
+        dark: [u8; 3],
+        light: [u8; 3],
+        alpha: f32,
+    },
+}
+
+fn parse_color_for_contrast(s: &str) -> Option<ParsedColor> {
+    let s = s.trim();
+    if s == "currentcolor" {
+        return Some(ParsedColor::CurrentColor);
+    }
+    if s == "transparent" {
+        return Some(ParsedColor::Literal {
+            rgb: [0, 0, 0],
+            alpha: 0.0,
+        });
+    }
+    if let Some(hex) = s.strip_prefix('#') {
+        let h = |slice: &str| u8::from_str_radix(slice, 16).ok();
+        return match hex.len() {
+            3 => Some(ParsedColor::Literal {
+                rgb: [
+                    h(&hex[0..1])? * 17,
+                    h(&hex[1..2])? * 17,
+                    h(&hex[2..3])? * 17,
+                ],
+                alpha: 1.0,
+            }),
+            4 => Some(ParsedColor::Literal {
+                rgb: [
+                    h(&hex[0..1])? * 17,
+                    h(&hex[1..2])? * 17,
+                    h(&hex[2..3])? * 17,
+                ],
+                alpha: f32::from(h(&hex[3..4])?) / 15.0,
+            }),
+            6 => Some(ParsedColor::Literal {
+                rgb: [h(&hex[0..2])?, h(&hex[2..4])?, h(&hex[4..6])?],
+                alpha: 1.0,
+            }),
+            8 => Some(ParsedColor::Literal {
+                rgb: [h(&hex[0..2])?, h(&hex[2..4])?, h(&hex[4..6])?],
+                alpha: f32::from(h(&hex[6..8])?) / 255.0,
+            }),
+            _ => None,
+        };
+    }
+    if s.bytes().all(|b| b.is_ascii_lowercase()) {
+        return named_color_rgb(s).map(|rgb| ParsedColor::Literal { rgb, alpha: 1.0 });
+    }
+    let open = s.find('(')?;
+    let inner = s.strip_suffix(')')?.get(open + 1..)?;
+    let func = &s[..open];
+    if matches!(func, "rgb" | "rgba") && inner.trim_start().starts_with("var(") {
+        let parsed = parse_rgb_var_inner(inner)?;
+        let (dark, light) = theme_token_rgb_pair(parsed.token)?;
+        return Some(ParsedColor::ThemeToken {
+            preverified_text: PREVERIFIED_TEXT_COLOR_TOKENS.contains(&parsed.token),
+            dark,
+            light,
+            alpha: parsed.alpha.unwrap_or(1.0),
+        });
+    }
+    let toks: Vec<&str> = inner
+        .split(|c: char| c == ',' || c == '/' || c.is_whitespace())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if !(3..=4).contains(&toks.len()) {
+        return None;
+    }
+    let alpha = if toks.len() == 4 {
+        let (n, unit) = split_number(toks[3])?;
+        if unit == "%" {
+            (n / 100.0).clamp(0.0, 1.0)
+        } else {
+            n.clamp(0.0, 1.0)
+        }
+    } else {
+        1.0
+    };
+    match func {
+        "rgb" | "rgba" => {
+            let mut rgb = [0u8; 3];
+            for (idx, tok) in toks[..3].iter().enumerate() {
+                let (n, unit) = split_number(tok)?;
+                rgb[idx] = if unit == "%" {
+                    (n.clamp(0.0, 100.0) * 2.55).round() as u8
+                } else {
+                    n.clamp(0.0, 255.0).round() as u8
+                };
+            }
+            Some(ParsedColor::Literal { rgb, alpha })
+        }
+        "hsl" | "hsla" => {
+            let h = parse_angle_deg(toks[0])?;
+            let (s_val, _) = split_number(toks[1])?;
+            let (l_val, _) = split_number(toks[2])?;
+            Some(ParsedColor::Literal {
+                rgb: hsl_to_rgb(h, f64::from(s_val), f64::from(l_val)),
+                alpha,
+            })
+        }
+        "oklch" => {
+            let (l_raw, l_unit) = split_number(toks[0])?;
+            let l = if l_unit == "%" {
+                f64::from(l_raw) / 100.0
+            } else {
+                f64::from(l_raw)
+            };
+            let (c_raw, c_unit) = split_number(toks[1])?;
+            let c = if c_unit == "%" {
+                f64::from(c_raw) / 100.0 * 0.4
+            } else {
+                f64::from(c_raw)
+            };
+            let h = parse_angle_deg(toks[2])?;
+            Some(ParsedColor::Literal {
+                rgb: oklch_to_rgb(l, c, h),
+                alpha,
+            })
+        }
+        _ => None,
     }
 }
 
@@ -739,7 +1135,11 @@ fn color_alpha(s: &str) -> Option<f32> {
             _ => None,
         };
     }
-    let inner = s.split_once('(')?.1.strip_suffix(')')?;
+    let open = s.find('(')?;
+    let inner = s.strip_suffix(')')?.get(open + 1..)?;
+    if matches!(&s[..open], "rgb" | "rgba") && inner.trim_start().starts_with("var(") {
+        return parse_rgb_var_inner(inner)?.alpha;
+    }
     let toks: Vec<&str> = inner
         .split(|c: char| c == ',' || c == '/' || c.is_whitespace())
         .filter(|t| !t.is_empty())
@@ -751,17 +1151,126 @@ fn color_alpha(s: &str) -> Option<f32> {
     Some(if unit == "%" { n / 100.0 } else { n })
 }
 
-/// Text that is invisible, or nearly so, hides the interface it sits on.
+/// Effective dark and light background surfaces for a rule. When a companion
+/// `background-color` is declared, opaque backgrounds are checked directly and
+/// translucent backgrounds are composited over the shipped dark/light surfaces.
+fn effective_backgrounds(companion_bg: Option<ParsedColor>) -> (Vec<[u8; 3]>, Vec<[u8; 3]>) {
+    match companion_bg {
+        None | Some(ParsedColor::CurrentColor) => {
+            (DARK_BASE_SURFACES.to_vec(), LIGHT_BASE_SURFACES.to_vec())
+        }
+        Some(ParsedColor::Literal { rgb, alpha }) => {
+            if alpha >= 0.999 {
+                (vec![rgb], vec![rgb])
+            } else {
+                let dark = DARK_BASE_SURFACES
+                    .iter()
+                    .map(|&s| composite_over(rgb, alpha, s))
+                    .collect();
+                let light = LIGHT_BASE_SURFACES
+                    .iter()
+                    .map(|&s| composite_over(rgb, alpha, s))
+                    .collect();
+                (dark, light)
+            }
+        }
+        Some(ParsedColor::ThemeToken {
+            dark, light, alpha, ..
+        }) => {
+            if alpha >= 0.999 {
+                (vec![dark], vec![light])
+            } else {
+                let dark_bgs = DARK_BASE_SURFACES
+                    .iter()
+                    .map(|&s| composite_over(dark, alpha, s))
+                    .collect();
+                let light_bgs = LIGHT_BASE_SURFACES
+                    .iter()
+                    .map(|&s| composite_over(light, alpha, s))
+                    .collect();
+                (dark_bgs, light_bgs)
+            }
+        }
+    }
+}
+
+/// Checks that a text `color` declaration is valid and meets the 4.5:1 WCAG AA
+/// contrast floor against an explicit companion `background-color` or the
+/// shipped dark and light base surfaces (`--c-bg` and `--c-surface`).
+fn check_text_color_contrast(s: &str, companion_bg: Option<ParsedColor>) -> Result<(), String> {
+    if !valid_color(s, 0) {
+        return Err("Removed 'color': value is outside what a mod may set".into());
+    }
+    if color_alpha(s).is_some_and(|a| a < 0.3) {
+        return Err(
+            "Removed 'color': text color is too transparent to meet the 4.5:1 WCAG AA contrast minimum"
+                .into(),
+        );
+    }
+    let Some(parsed) = parse_color_for_contrast(s) else {
+        // Named colors without a static RGB entry cannot be verified against both themes.
+        return Err(
+            "Removed 'color': unable to statically verify 4.5:1 WCAG AA contrast for this color"
+                .into(),
+        );
+    };
+    match parsed {
+        ParsedColor::CurrentColor => Ok(()),
+        ParsedColor::ThemeToken {
+            preverified_text,
+            dark,
+            light,
+            alpha,
+        } => {
+            if preverified_text && alpha >= 0.999 && companion_bg.is_none() {
+                return Ok(());
+            }
+            let (dark_bgs, light_bgs) = effective_backgrounds(companion_bg);
+            let mut worst = f64::INFINITY;
+            for bg in dark_bgs {
+                let fg = composite_over(dark, alpha, bg);
+                worst = worst.min(contrast_ratio(fg, bg));
+            }
+            for bg in light_bgs {
+                let fg = composite_over(light, alpha, bg);
+                worst = worst.min(contrast_ratio(fg, bg));
+            }
+            if worst < TEXT_CONTRAST_MIN {
+                return Err(format!(
+                    "Removed 'color': contrast ratio ({worst:.2}:1) is below the {TEXT_CONTRAST_MIN:.1}:1 WCAG AA minimum"
+                ));
+            }
+            Ok(())
+        }
+        ParsedColor::Literal { rgb, alpha } => {
+            let (dark_bgs, light_bgs) = effective_backgrounds(companion_bg);
+            let mut worst = f64::INFINITY;
+            for bg in dark_bgs.into_iter().chain(light_bgs) {
+                let fg = composite_over(rgb, alpha, bg);
+                worst = worst.min(contrast_ratio(fg, bg));
+            }
+            if worst < TEXT_CONTRAST_MIN {
+                return Err(format!(
+                    "Removed 'color': contrast ratio ({worst:.2}:1) is below the {TEXT_CONTRAST_MIN:.1}:1 WCAG AA minimum"
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Text that is invisible or fails the 4.5:1 WCAG AA contrast floor is refused.
 fn visible_text_color(s: &str) -> bool {
-    valid_color(s, 0) && color_alpha(s).is_none_or(|a| a >= 0.3)
+    check_text_color_contrast(s, None).is_ok()
 }
 
 /// A length with a unit (or a bare 0), within a sane bound. The bound is in px;
 /// em, rem and ch get an eighth of it, a percentage is capped at 50 and only
-/// where `allow_pct`. A theme token is accepted as a length too.
+/// where `allow_pct`. Only `--gp-r-*` radius tokens are accepted via `var()`.
 fn length_ok(tok: &str, signed: bool, max_px: f32, allow_pct: bool) -> bool {
     if tok.starts_with("var(") {
-        return parse_var(tok).is_some_and(|(_, fallback)| fallback.is_none());
+        return parse_var_in(tok, ALLOWED_RADIUS_VAR_TOKENS)
+            .is_some_and(|(_, fallback)| fallback.is_none());
     }
     if tok == "0" {
         return true;
@@ -989,18 +1498,50 @@ fn strip_important(v: &str) -> (String, bool) {
     (v.to_string(), false)
 }
 
-fn sanitize_declarations(body: &str, warnings: &mut Vec<String>) -> Result<String, String> {
+#[derive(Debug, Default, Clone, Copy)]
+struct CssCounts {
+    rules: usize,
+    declarations: usize,
+}
+
+fn sanitize_declarations(
+    body: &str,
+    warnings: &mut Vec<String>,
+    counts: &mut CssCounts,
+) -> Result<String, String> {
     if let Some(reason) = contains_forbidden_token(body) {
         return Err(reason.into());
     }
     if normalized_for_inspection(body).contains(['{', '}']) {
         return Err("A brace inside a declaration is not allowed in mod CSS".into());
     }
-    let mut kept = Vec::new();
+
+    enum PendingDecl {
+        Ready {
+            prop: String,
+            value: String,
+            important: bool,
+        },
+        Color {
+            value: String,
+            important: bool,
+        },
+    }
+
+    let mut pending = Vec::new();
+    let mut companion_bg_color: Option<ParsedColor> = None;
+    let mut companion_bg_shorthand: Option<ParsedColor> = None;
+
     for decl in split_declarations(body)? {
         let trimmed = decl.trim();
         if trimmed.is_empty() {
             continue;
+        }
+        counts.declarations += 1;
+        if counts.declarations > MAX_MOD_CSS_DECLARATIONS {
+            return Err(format!(
+                "Mod CSS exceeds maximum of {MAX_MOD_CSS_DECLARATIONS} declarations"
+            ));
         }
         let Some((prop_raw, val_raw)) = trimmed.split_once(':') else {
             warnings.push(format!("Skipped malformed CSS declaration '{trimmed}'"));
@@ -1037,14 +1578,61 @@ fn sanitize_declarations(body: &str, warnings: &mut Vec<String>) -> Result<Strin
             warnings.push(format!("Removed '{prop}': value is too long"));
             continue;
         }
+        if prop == "color" {
+            let normalized = value.split_whitespace().collect::<Vec<_>>().join(" ");
+            pending.push(PendingDecl::Color {
+                value: normalized,
+                important,
+            });
+            continue;
+        }
         match validate_value(&prop, &value) {
-            Some(v) => kept.push(format!(
-                "{prop}: {v}{}",
-                if important { " !important" } else { "" }
-            )),
+            Some(v) => {
+                if prop == "background-color" {
+                    companion_bg_color = parse_color_for_contrast(&v);
+                } else if prop == "background" && valid_color(&v, 0) {
+                    companion_bg_shorthand = parse_color_for_contrast(&v);
+                }
+                pending.push(PendingDecl::Ready {
+                    prop,
+                    value: v,
+                    important,
+                });
+            }
             None => warnings.push(format!(
                 "Removed '{prop}': value is outside what a mod may set"
             )),
+        }
+    }
+
+    let companion_bg = companion_bg_color.or(companion_bg_shorthand);
+    let mut kept = Vec::with_capacity(pending.len());
+    for item in pending {
+        match item {
+            PendingDecl::Ready {
+                prop,
+                value,
+                important,
+            } => kept.push(format!(
+                "{prop}: {value}{}",
+                if important { " !important" } else { "" }
+            )),
+            PendingDecl::Color { value, important } => {
+                let safe = value.bytes().all(|b| {
+                    b.is_ascii_lowercase() || b.is_ascii_digit() || b" #.%,()/+-_".contains(&b)
+                });
+                if !safe {
+                    warnings.push("Removed 'color': value is outside what a mod may set".into());
+                    continue;
+                }
+                match check_text_color_contrast(&value, companion_bg) {
+                    Ok(()) => kept.push(format!(
+                        "color: {value}{}",
+                        if important { " !important" } else { "" }
+                    )),
+                    Err(msg) => warnings.push(msg),
+                }
+            }
         }
     }
     Ok(kept.join("; "))
@@ -1098,7 +1686,12 @@ fn scan_block_end(css: &str, start: usize) -> Result<usize, String> {
     Err("Unbalanced '{' in mod CSS".into())
 }
 
-fn sanitize_blocks(css: &str, warnings: &mut Vec<String>, depth: usize) -> Result<String, String> {
+fn sanitize_blocks(
+    css: &str,
+    warnings: &mut Vec<String>,
+    depth: usize,
+    counts: &mut CssCounts,
+) -> Result<String, String> {
     let mut out = String::new();
     let bytes = css.as_bytes();
     let mut i = 0;
@@ -1144,7 +1737,7 @@ fn sanitize_blocks(css: &str, warnings: &mut Vec<String>, depth: usize) -> Resul
                 if depth + 1 > MAX_AT_RULE_DEPTH {
                     return Err("@media/@supports are nested too deeply".into());
                 }
-                let inner_sanitized = sanitize_blocks(inner, warnings, depth + 1)?;
+                let inner_sanitized = sanitize_blocks(inner, warnings, depth + 1, counts)?;
                 if !inner_sanitized.trim().is_empty() {
                     out.push_str(prelude);
                     out.push_str(" {\n");
@@ -1157,9 +1750,16 @@ fn sanitize_blocks(css: &str, warnings: &mut Vec<String>, depth: usize) -> Resul
             continue;
         }
 
+        counts.rules += 1;
+        if counts.rules > MAX_MOD_CSS_RULES {
+            return Err(format!(
+                "Mod CSS exceeds maximum of {MAX_MOD_CSS_RULES} rules"
+            ));
+        }
+
         match scope_selector_list(prelude) {
             Ok(scoped_sel) => {
-                let decls = sanitize_declarations(inner, warnings)?;
+                let decls = sanitize_declarations(inner, warnings, counts)?;
                 if !decls.is_empty() {
                     out.push_str(&scoped_sel);
                     out.push_str(" { ");
@@ -1187,8 +1787,14 @@ pub fn sanitize_mod_css(raw: &str) -> Result<CssSanitizeResult, String> {
         return Err(reason.into());
     }
     let mut warnings = Vec::new();
-    let css = sanitize_blocks(&no_comments, &mut warnings, 0)?;
-    Ok(CssSanitizeResult { css, warnings })
+    let mut counts = CssCounts::default();
+    let css = sanitize_blocks(&no_comments, &mut warnings, 0, &mut counts)?;
+    Ok(CssSanitizeResult {
+        css,
+        warnings,
+        rule_count: counts.rules,
+        declaration_count: counts.declarations,
+    })
 }
 
 #[cfg(test)]
@@ -1299,40 +1905,46 @@ mod tests {
 
     #[test]
     fn a_comment_cannot_hide_a_brace_from_the_scanner() {
-        let res = sanitize_mod_css(".a { /* } */ color: red } body{display:none}").unwrap();
-        assert_all_scoped(&res.css);
-        assert!(res.css.contains("color: red"));
-        assert!(!res.css.contains("body"));
         let res =
-            sanitize_mod_css(".a { font-family: \"/*\"; color: red } .b { color: blue } /* */")
-                .unwrap();
-        assert!(res.css.contains("color: blue"));
+            sanitize_mod_css(".a { /* } */ background-color: red } body{display:none}").unwrap();
+        assert_all_scoped(&res.css);
+        assert!(res.css.contains("background-color: red"));
+        assert!(!res.css.contains("body"));
+        let res = sanitize_mod_css(
+            ".a { font-family: \"/*\"; background-color: red } .b { background-color: blue } /* */",
+        )
+        .unwrap();
+        assert!(res.css.contains("background-color: blue"));
     }
 
     #[test]
     fn every_selector_is_scoped_even_when_it_names_the_root_attribute() {
-        let res = sanitize_mod_css("[data-waylode-moddable] .x { color: red }").unwrap();
+        let res = sanitize_mod_css("[data-waylode-moddable] .x { background-color: red }").unwrap();
         assert!(res
             .css
             .starts_with(&format!("{ROOT} [data-waylode-moddable] .x")));
         for escape in [
-            ":not([data-waylode-moddable]) [role=dialog]{color:red}",
-            ":not(.x) .y{color:red}",
-            ":has(.x) .y{color:red}",
-            ":is(body) .y{color:red}",
-            ":root .y{color:red}",
-            "html .y{color:red}",
-            "body .y{color:red}",
-            "* .y{color:red}",
-            "> .y{color:red}",
-            "+ .y{color:red}",
-            "~ .y{color:red}",
-            ".gp-card, body{color:red}",
-            "[class*=sett] .y{color:red}",
-            "[data-tour^=pal] .y{color:red}",
-            "[data-tour$=bar] .y{color:red}",
-            "[class~=gp-scrim] .y{color:red}",
-            "[lang|=en] .y{color:red}",
+            ":not([data-waylode-moddable]) [role=dialog]{color:rgb(var(--c-text))}",
+            ":not(.x) .y{color:rgb(var(--c-text))}",
+            ":has(.x) .y{color:rgb(var(--c-text))}",
+            ":is(body) .y{color:rgb(var(--c-text))}",
+            ":root .y{color:rgb(var(--c-text))}",
+            "html .y{color:rgb(var(--c-text))}",
+            "body .y{color:rgb(var(--c-text))}",
+            "* .y{color:rgb(var(--c-text))}",
+            "div *{color:rgb(var(--c-text))}",
+            ".gp-card > *{color:rgb(var(--c-text))}",
+            ".gp-card + *{color:rgb(var(--c-text))}",
+            ".gp-card *:hover{color:rgb(var(--c-text))}",
+            "> .y{color:rgb(var(--c-text))}",
+            "+ .y{color:rgb(var(--c-text))}",
+            "~ .y{color:rgb(var(--c-text))}",
+            ".gp-card, body{color:rgb(var(--c-text))}",
+            "[class*=sett] .y{color:rgb(var(--c-text))}",
+            "[data-tour^=pal] .y{color:rgb(var(--c-text))}",
+            "[data-tour$=bar] .y{color:rgb(var(--c-text))}",
+            "[class~=gp-scrim] .y{color:rgb(var(--c-text))}",
+            "[lang|=en] .y{color:rgb(var(--c-text))}",
         ] {
             let res = sanitize_mod_css(escape).unwrap();
             assert!(res.css.is_empty(), "kept: {escape} -> {}", res.css);
@@ -1352,19 +1964,21 @@ mod tests {
             ".shortcuts-modal",
             "#settings-modal-title",
         ] {
-            let res = sanitize_mod_css(&format!("{sel} {{ color: red }}")).unwrap();
+            let res = sanitize_mod_css(&format!("{sel} {{ background-color: red }}")).unwrap();
             assert!(res.css.is_empty(), "kept: {sel}");
         }
     }
 
     #[test]
     fn nth_functions_are_the_only_selector_arguments() {
-        let res = sanitize_mod_css(".gp-card:nth-child(2n+1) { color: red }").unwrap();
+        let res = sanitize_mod_css(".gp-card:nth-child(2n+1) { background-color: red }").unwrap();
         assert!(res.css.contains(":nth-child(2n+1)"));
-        assert!(sanitize_mod_css(".gp-card:lang(en) { color: red }")
-            .unwrap()
-            .css
-            .is_empty());
+        assert!(
+            sanitize_mod_css(".gp-card:lang(en) { background-color: red }")
+                .unwrap()
+                .css
+                .is_empty()
+        );
     }
 
     // ---- the declaration allowlist --------------------------------------
@@ -1422,18 +2036,38 @@ mod tests {
         dropped("--h: none");
         dropped("color: var(--not-a-token)");
         dropped("color: var(--h)");
+        dropped("color: var(--c-accent)");
+        dropped("background-color: var(--c-surface, #fff)");
         dropped("background-color: var(--c-accent, var(--h))");
-        kept("color: var(--c-accent)", "color: var(--c-accent)");
+        dropped("background-color: rgb(var(--h))");
+        dropped("background-color: rgb(var(--gp-r-md))");
+        dropped("background-color: rgb(var(--c-accent, calc(1)))");
+        dropped("background-color: rgb(var(--c-accent, env(x)))");
+        dropped("background-color: rgb(var(--c-accent, attr(x)))");
+        dropped("background-color: rgb(var(--c-accent, var(--c-bg)))");
+        dropped("background-color: rgb(var(--c-accent) / calc(1))");
+        dropped("background-color: hsl(var(--c-accent))");
+        dropped("padding: var(--c-bg)");
+        dropped("border-radius: var(--c-accent)");
+        kept("color: rgb(var(--c-accent))", "color: rgb(var(--c-accent))");
         kept(
-            "background-color: var(--c-surface, #fff)",
-            "background-color: var(--c-surface, #fff)",
+            "background-color: rgb(var(--c-surface) / 0.75)",
+            "background-color: rgb(var(--c-surface) / 0.75)",
+        );
+        kept(
+            "background-color: rgba(var(--c-surface, 20 26 41) / 80%)",
+            "background-color: rgba(var(--c-surface, 20 26 41) / 80%)",
+        );
+        kept(
+            "background-color: rgba(var(--c-accent), 0.5)",
+            "background-color: rgba(var(--c-accent), 0.5)",
         );
     }
 
     #[test]
     fn colour_values_follow_a_strict_grammar() {
-        kept("color: #fff", "color: #fff");
-        kept("color: #A0B1C2", "color: #a0b1c2");
+        kept("background-color: #fff", "background-color: #fff");
+        kept("background-color: #A0B1C2", "background-color: #a0b1c2");
         kept(
             "background-color: rgb(1, 2, 3)",
             "background-color: rgb(1, 2, 3)",
@@ -1459,6 +2093,7 @@ mod tests {
             "color: env(x)",
             "color: attr(x)",
             "background-color: rgb(var(--h), 0, 0)",
+            "background-color: rgb(var(--c-accent), 0, 0)",
             "color: rgb(1, 2)",
             "color: rgb(1, 2, 3, 4, 5)",
             "color: #12",
@@ -1472,14 +2107,59 @@ mod tests {
     }
 
     #[test]
-    fn text_cannot_be_made_invisible() {
+    fn text_cannot_be_made_invisible_or_low_contrast() {
         dropped("color: transparent");
         dropped("color: #0000");
         dropped("color: #ffffff00");
         dropped("color: rgba(0, 0, 0, 0)");
         dropped("color: rgb(0 0 0 / 0%)");
         dropped("color: hsla(0, 0%, 0%, .1)");
-        kept("color: rgba(0, 0, 0, 0.9)", "color: rgba(0, 0, 0, 0.9)");
+        // Low-contrast literal colors against dark/light base surfaces are dropped with a contrast warning.
+        for low_contrast in [
+            "color: #0b0e17",
+            "color: #141a29",
+            "color: #ffffff",
+            "color: rgb(var(--c-text) / 0.1)",
+            "color: rgb(var(--c-bg))",
+        ] {
+            let res = sanitize_mod_css(&format!(".gp-card {{ {low_contrast} }}")).unwrap();
+            assert!(
+                res.css.is_empty(),
+                "kept low contrast: {low_contrast} -> {}",
+                res.css
+            );
+            assert!(
+                res.warnings.iter().any(|w| w.contains("contrast")),
+                "expected contrast warning for {low_contrast}, got {:?}",
+                res.warnings
+            );
+        }
+        // Matching color and background-color pair drops color with a contrast warning.
+        let same_pair =
+            sanitize_mod_css(".gp-card { background-color: #141a29; color: #141a29; }").unwrap();
+        assert!(same_pair.css.contains("background-color: #141a29"));
+        assert!(!same_pair.css.contains("; color:"));
+        assert!(same_pair.warnings.iter().any(|w| w.contains("contrast")));
+
+        // Explicit contrasting companion background-color allows literal text colors.
+        kept(
+            "color: rgba(0, 0, 0, 0.9); background-color: #ffffff",
+            "color: rgba(0, 0, 0, 0.9); background-color: #ffffff",
+        );
+        kept(
+            "color: #ffffff; background-color: #0b0e17",
+            "color: #ffffff; background-color: #0b0e17",
+        );
+        // Pre-verified theme text tokens pass without an explicit background.
+        for token in [
+            "--c-text",
+            "--c-text-muted",
+            "--c-text-faint",
+            "--c-on-accent",
+        ] {
+            let expr = format!("color: rgb(var({token}))");
+            kept(&expr, &expr);
+        }
         // A transparent background is just a background.
         kept(
             "background-color: transparent",
@@ -1495,8 +2175,8 @@ mod tests {
             "background: linear-gradient(to right, red 0%, blue 100%)",
         );
         kept(
-            "background: linear-gradient(45deg, var(--c-bg), var(--c-surface))",
-            "background: linear-gradient(45deg, var(--c-bg), var(--c-surface))",
+            "background: linear-gradient(45deg, rgb(var(--c-bg)), rgb(var(--c-surface) / 0.8))",
+            "background: linear-gradient(45deg, rgb(var(--c-bg)), rgb(var(--c-surface) / 0.8))",
         );
         for bad in [
             "background: image-set(\"a.png\" 1x)",
@@ -1507,6 +2187,7 @@ mod tests {
             "background: none",
             "background: red url",
             "background: repeating-linear-gradient(red, blue)",
+            "background: linear-gradient(45deg, var(--c-bg), var(--c-surface))",
         ] {
             dropped(bad);
         }
@@ -1632,9 +2313,32 @@ mod tests {
 
     #[test]
     fn important_survives_only_on_an_allowed_value() {
-        kept("color: red !important", "color: red !important");
-        kept("color: red ! important", "color: red !important");
+        kept(
+            "color: rgb(var(--c-text)) !important",
+            "color: rgb(var(--c-text)) !important",
+        );
+        kept(
+            "color: rgb(var(--c-text)) ! important",
+            "color: rgb(var(--c-text)) !important",
+        );
         dropped("display: none !important");
+    }
+
+    #[test]
+    fn per_mod_rule_and_declaration_caps_reject_excessive_stylesheets() {
+        let at_rule_cap = ".gp-card { padding: 4px; }\n".repeat(MAX_MOD_CSS_RULES);
+        let ok = sanitize_mod_css(&at_rule_cap).unwrap();
+        assert_eq!(ok.rule_count, MAX_MOD_CSS_RULES);
+        assert_eq!(ok.declaration_count, MAX_MOD_CSS_RULES);
+
+        let over_rule_cap = ".gp-card { padding: 4px; }\n".repeat(MAX_MOD_CSS_RULES + 1);
+        let err = sanitize_mod_css(&over_rule_cap).unwrap_err();
+        assert!(err.contains("rules"), "unexpected error: {err}");
+
+        let decls = "padding: 4px; ".repeat(MAX_MOD_CSS_DECLARATIONS + 1);
+        let over_decl_cap = format!(".gp-card {{ {decls} }}");
+        let err = sanitize_mod_css(&over_decl_cap).unwrap_err();
+        assert!(err.contains("declarations"), "unexpected error: {err}");
     }
 
     // ---- depth and robustness --------------------------------------------
@@ -1709,7 +2413,9 @@ mod tests {
             assert!(res.css.is_empty(), "kept: {bad} -> {}", res.css);
         }
         for good in ["before", "after", "placeholder", "selection"] {
-            let res = sanitize_mod_css(&format!(".gp-card::{good} {{ color: red }}")).unwrap();
+            let res =
+                sanitize_mod_css(&format!(".gp-card::{good} {{ color: rgb(var(--c-text)) }}"))
+                    .unwrap();
             assert!(
                 res.css.contains(&format!("{ROOT} .gp-card{GUARD}::{good}")),
                 "{good}: {}",

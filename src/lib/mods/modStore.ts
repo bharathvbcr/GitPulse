@@ -7,6 +7,9 @@ import type { ModPaletteCommandInput } from "../palette/actionRegistry";
 
 const MOD_STYLE_ELEMENT_ID = "waylode-mod-styles";
 
+/** Combined sanitized CSS byte cap across all active mods (matches Rust `MAX_COMBINED_MOD_CSS_BYTES`). */
+export const MAX_COMBINED_MOD_CSS_BYTES = 128 * 1024;
+
 const EMPTY_SNAPSHOT: ModsState = {
   safeMode: false,
   safeModeReason: null,
@@ -39,6 +42,51 @@ export function featureChangeDetector(): (disabled: readonly string[]) => boolea
   };
 }
 
+export interface InjectedCssResult {
+  readonly css: string;
+  readonly totalBytes: number;
+  readonly skippedModIds: readonly string[];
+}
+
+function utf8ByteLength(text: string): number {
+  return new TextEncoder().encode(text).byteLength;
+}
+
+/**
+ * Joins active mod stylesheets up to `MAX_COMBINED_MOD_CSS_BYTES` without ever
+ * truncating an individual mod's CSS, keeping injected CSS byte-for-byte
+ * identical to each mod's consent preview.
+ */
+export function buildInjectedCss(
+  snapshot: ModsSnapshot,
+  maxBytes: number = MAX_COMBINED_MOD_CSS_BYTES,
+): InjectedCssResult {
+  if (snapshot.safeMode) {
+    return { css: "", totalBytes: 0, skippedModIds: [] };
+  }
+  const chunks: string[] = [];
+  const skippedModIds: string[] = [];
+  let totalBytes = 0;
+  let budgetReached = false;
+
+  for (const mod of snapshot.mods) {
+    if (!mod.active || !mod.sanitizedCss) continue;
+    const modBytes = utf8ByteLength(mod.sanitizedCss);
+    if (budgetReached || totalBytes + modBytes > maxBytes) {
+      budgetReached = true;
+      skippedModIds.push(mod.manifest.id);
+      continue;
+    }
+    totalBytes += modBytes;
+    chunks.push(`/* mod:${mod.manifest.id} */\n${mod.sanitizedCss}`);
+  }
+  return {
+    css: chunks.join("\n"),
+    totalBytes,
+    skippedModIds,
+  };
+}
+
 function applyInjectedCss(snapshot: ModsSnapshot) {
   if (typeof document === "undefined") return;
   let styleEl = document.getElementById(MOD_STYLE_ELEMENT_ID) as HTMLStyleElement | null;
@@ -46,13 +94,13 @@ function applyInjectedCss(snapshot: ModsSnapshot) {
     styleEl?.remove();
     return;
   }
-  const chunks: string[] = [];
-  for (const mod of snapshot.mods) {
-    if (mod.active && mod.sanitizedCss) {
-      chunks.push(`/* mod:${mod.manifest.id} */\n${mod.sanitizedCss}`);
-    }
+  const { css, skippedModIds } = buildInjectedCss(snapshot);
+  if (skippedModIds.length > 0) {
+    console.warn(
+      `[mods] Combined mod CSS byte budget (${MAX_COMBINED_MOD_CSS_BYTES} bytes) reached; skipped CSS for: ${skippedModIds.join(", ")}`,
+    );
   }
-  if (chunks.length === 0) {
+  if (!css) {
     styleEl?.remove();
     return;
   }
@@ -61,7 +109,7 @@ function applyInjectedCss(snapshot: ModsSnapshot) {
     styleEl.id = MOD_STYLE_ELEMENT_ID;
     document.head.appendChild(styleEl);
   }
-  styleEl.textContent = chunks.join("\n");
+  styleEl.textContent = css;
 }
 
 function projectSlots(snapshot: ModsSnapshot): SlotContribution[] {

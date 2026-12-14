@@ -49,12 +49,15 @@ vi.mock("../ipc/invoke", () => ({
 }));
 
 import {
-  createGeneration,
+  MAX_COMBINED_MOD_CSS_BYTES,
   activeModPaletteCommands,
+  buildInjectedCss,
+  createGeneration,
   failClosedSnapshot,
   featureChangeDetector,
   modStore,
 } from "./modStore";
+import type { InstalledModView, ModsSnapshot } from "./types";
 
 beforeEach(() => {
   calls.list = [];
@@ -151,5 +154,81 @@ describe("an older answer never overwrites a newer one", () => {
     await slow;
     expect(get(modStore).mods.length).toBe(1);
     expect(get(modStore).error ?? null).toBeNull();
+  });
+});
+
+function makeCssMod(id: string, sanitizedCss: string, active = true): InstalledModView {
+  return {
+    manifest: {
+      schema: "waylode-mod/1",
+      id,
+      name: id,
+      version: "1.0.0",
+      description: "",
+      author: "",
+      tier: 1,
+      requires_features: [],
+      css_file: "theme.css",
+      palette_commands: [],
+      slots: [],
+    },
+    enabled: active,
+    active,
+    contentSha256: "a".repeat(64),
+    needsConsent: false,
+    consentReason: null,
+    sanitizedCss,
+    cssBytes: sanitizedCss.length,
+    cssWarnings: [],
+    blockedByFeatures: [],
+    error: null,
+    installDir: `/mods/${id}`,
+  };
+}
+
+describe("combined mod CSS byte budget safety floor", () => {
+  it("injects active mod CSS verbatim while within the 128 KiB combined cap", () => {
+    const cssA = "[data-waylode-moddable=\"true\"] .a { color: rgb(var(--c-text)); }\n";
+    const cssB = "[data-waylode-moddable=\"true\"] .b { background-color: rgb(var(--c-surface) / 0.8); }\n";
+    const snap: ModsSnapshot = {
+      safeMode: false,
+      safeModeReason: null,
+      modsDir: "/mods",
+      mods: [makeCssMod("mod-a", cssA), makeCssMod("mod-b", cssB), makeCssMod("mod-off", cssA, false)],
+    };
+    const res = buildInjectedCss(snap);
+    expect(res.skippedModIds).toEqual([]);
+    expect(res.totalBytes).toBe(cssA.length + cssB.length);
+    expect(res.css).toBe(`/* mod:mod-a */\n${cssA}\n/* mod:mod-b */\n${cssB}`);
+  });
+
+  it("stops injecting once the combined 128 KiB byte cap is reached without truncating stylesheets", () => {
+    const chunk = "a".repeat(50 * 1024);
+    const snap: ModsSnapshot = {
+      safeMode: false,
+      safeModeReason: null,
+      modsDir: "/mods",
+      mods: [makeCssMod("mod-a", chunk), makeCssMod("mod-b", chunk), makeCssMod("mod-c", chunk)],
+    };
+    const res = buildInjectedCss(snap);
+    expect(MAX_COMBINED_MOD_CSS_BYTES).toBe(128 * 1024);
+    expect(res.totalBytes).toBe(100 * 1024);
+    expect(res.skippedModIds).toEqual(["mod-c"]);
+    expect(res.css).toContain("/* mod:mod-a */");
+    expect(res.css).toContain("/* mod:mod-b */");
+    expect(res.css).not.toContain("/* mod:mod-c */");
+  });
+
+  it("returns empty CSS in safe mode", () => {
+    const snap: ModsSnapshot = {
+      safeMode: true,
+      safeModeReason: "safe",
+      modsDir: "/mods",
+      mods: [makeCssMod("mod-a", ".a { padding: 4px; }")],
+    };
+    const res = buildInjectedCss(snap);
+    expect(res.css).toBe("");
+    expect(res.totalBytes).toBe(0);
+    expect(res.skippedModIds).toEqual([]);
   });
 });
