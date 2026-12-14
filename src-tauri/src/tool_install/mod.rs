@@ -35,6 +35,8 @@ pub const PUBLIC_MANVI_GIT: &str = "https://github.com/bharathvbcr/Manvi.git";
 /// last, while a SHA names one tree. Bump them together with the version
 /// Waylode is qualified against, never to "whatever is newest".
 pub const PUBLIC_DEVMAP_REV: &str = "5266e2c5e76f68af2d48f415d596c378f3d62d9a";
+pub const PUBLIC_DCSTORE_REV: &str = "1d82b1cf63bbdeef76866bcbe1dace41d69eba58";
+pub const PUBLIC_DCSTORE_VERSION: &str = "0.2.5";
 pub const MANVI_GO_REV: &str = "785d9883bc0ee594626dad3584ddd2127b7878ea";
 pub const MANVI_GO_INSTALL: &str =
     "github.com/bharathvbcr/Manvi/manvi/cmd/manvi@785d9883bc0ee594626dad3584ddd2127b7878ea";
@@ -52,6 +54,7 @@ const PROGRESS_MIN_INTERVAL: Duration = Duration::from_millis(150);
 pub enum ExternalTool {
     Devmap,
     Manvi,
+    Dcstore,
 }
 
 impl ExternalTool {
@@ -59,6 +62,7 @@ impl ExternalTool {
         match self {
             Self::Devmap => "devmap",
             Self::Manvi => "manvi",
+            Self::Dcstore => "dcstore",
         }
     }
 
@@ -66,6 +70,7 @@ impl ExternalTool {
         match self {
             Self::Devmap => "WAYLODE_DEVMAP_BIN",
             Self::Manvi => "WAYLODE_MANVI_BIN",
+            Self::Dcstore => "WAYLODE_DCSTORE_BIN",
         }
     }
 
@@ -73,6 +78,7 @@ impl ExternalTool {
         match self {
             Self::Devmap => "GITPULSE_DEVMAP_BIN",
             Self::Manvi => "GITPULSE_MANVI_BIN",
+            Self::Dcstore => "GITPULSE_DCSTORE_BIN",
         }
     }
 
@@ -90,14 +96,14 @@ impl ExternalTool {
 
     fn env_root(self) -> &'static str {
         match self {
-            Self::Devmap => "WAYLODE_DEVCOUNCIL_ROOT",
+            Self::Devmap | Self::Dcstore => "WAYLODE_DEVCOUNCIL_ROOT",
             Self::Manvi => "WAYLODE_MANVI_ROOT",
         }
     }
 
     fn legacy_env_root(self) -> &'static str {
         match self {
-            Self::Devmap => "GITPULSE_DEVCOUNCIL_ROOT",
+            Self::Devmap | Self::Dcstore => "GITPULSE_DEVCOUNCIL_ROOT",
             Self::Manvi => "GITPULSE_MANVI_ROOT",
         }
     }
@@ -116,14 +122,14 @@ impl ExternalTool {
 
     fn sibling_names(self) -> &'static [&'static str] {
         match self {
-            Self::Devmap => &["DevCouncil", "devcouncil"],
+            Self::Devmap | Self::Dcstore => &["DevCouncil", "devcouncil"],
             Self::Manvi => &["Manvi", "manvi"],
         }
     }
 
     fn public_git(self) -> &'static str {
         match self {
-            Self::Devmap => PUBLIC_DEVMAP_GIT,
+            Self::Devmap | Self::Dcstore => PUBLIC_DEVMAP_GIT,
             Self::Manvi => PUBLIC_MANVI_GIT,
         }
     }
@@ -341,15 +347,16 @@ struct LadderCacheEntry {
     assessment: LadderAssessment,
 }
 
-fn ladder_cache() -> &'static Mutex<[Option<LadderCacheEntry>; 2]> {
-    static CACHE: OnceLock<Mutex<[Option<LadderCacheEntry>; 2]>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new([None, None]))
+fn ladder_cache() -> &'static Mutex<[Option<LadderCacheEntry>; 3]> {
+    static CACHE: OnceLock<Mutex<[Option<LadderCacheEntry>; 3]>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new([None, None, None]))
 }
 
 fn tool_slot(tool: ExternalTool) -> usize {
     match tool {
         ExternalTool::Devmap => 0,
         ExternalTool::Manvi => 1,
+        ExternalTool::Dcstore => 2,
     }
 }
 
@@ -358,7 +365,7 @@ pub fn invalidate_ladder_cache() {
     let mut guard = ladder_cache()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    *guard = [None, None];
+    *guard = [None, None, None];
 }
 
 fn cached_network_ladder(tool: ExternalTool) -> Option<LadderAssessment> {
@@ -609,6 +616,17 @@ pub fn install_target(tool: ExternalTool, root: &Path) -> Result<PathBuf, String
                 root.display()
             ))
         }
+        ExternalTool::Dcstore => {
+            let crate_path = root.join("rust/dc-store");
+            if crate_path.join("Cargo.toml").is_file() {
+                return Ok(crate_path);
+            }
+            Err(format!(
+                "{} has no rust/dc-store (looked under {})",
+                tool.env_root(),
+                root.display()
+            ))
+        }
     }
 }
 
@@ -624,6 +642,15 @@ fn documented_command(tool: ExternalTool, target: Option<&Path>) -> String {
             format!("go -C {} install ./cmd/manvi", path.display())
         }
         (ExternalTool::Manvi, None) => "go -C <Manvi>/manvi install ./cmd/manvi".into(),
+        (ExternalTool::Dcstore, Some(path)) => {
+            format!(
+                "cargo install --path {} --bin dcstore --locked --force",
+                path.display()
+            )
+        }
+        (ExternalTool::Dcstore, None) => {
+            "cargo install --path <DevCouncil>/rust/dc-store --bin dcstore --locked --force".into()
+        }
     }
 }
 
@@ -642,21 +669,47 @@ fn remote_install_args(tool: ExternalTool) -> Vec<&'static str> {
             "devmap-cli",
         ],
         ExternalTool::Manvi => vec!["install", MANVI_GO_INSTALL],
+        ExternalTool::Dcstore => vec![
+            "install",
+            "--git",
+            PUBLIC_DEVMAP_GIT,
+            "--rev",
+            PUBLIC_DCSTORE_REV,
+            "--locked",
+            "--force",
+            "--bin",
+            "dcstore",
+            "dc-store",
+        ],
     }
 }
 
 fn remote_install_command(tool: ExternalTool) -> String {
     let program = match tool {
-        ExternalTool::Devmap => "cargo",
+        ExternalTool::Devmap | ExternalTool::Dcstore => "cargo",
         ExternalTool::Manvi => "go",
     };
     format!("{program} {}", remote_install_args(tool).join(" "))
 }
 
+/// Resolves `dcstore` from Waylode's managed `app_bin_dir()` before `PATH`,
+/// so a user's global DevCouncil CLI on `PATH` cannot override Waylode's
+/// schema-matched binary.
+pub(crate) fn resolve_dcstore_binary_uncached() -> Option<String> {
+    let bin_name = release::binary_name(ExternalTool::Dcstore);
+    if let Ok(app_bin) = release::app_bin_dir_path() {
+        let candidate = app_bin.join(bin_name);
+        if candidate.is_file() {
+            return Some(candidate.display().to_string());
+        }
+    }
+    process::find_external_tool(bin_name)
+}
+
 pub(crate) fn probe_version(path: &str, tool: ExternalTool) -> Option<String> {
     let mut cmd = Command::new(path);
     match tool {
-        ExternalTool::Devmap => {
+        ExternalTool::Devmap | ExternalTool::Dcstore => {
             cmd.arg("--version");
         }
         ExternalTool::Manvi => {
@@ -749,6 +802,7 @@ fn assess_ladder_with(tool: ExternalTool, probe: ReleaseProbe) -> LadderAssessme
     let on_path = match tool {
         ExternalTool::Devmap => crate::devmap::cli::resolve_binary().ok().map(|r| r.path),
         ExternalTool::Manvi => crate::harness::sidecar::resolve_binary(),
+        ExternalTool::Dcstore => resolve_dcstore_binary_uncached(),
     };
 
     let mut rungs = Vec::new();
@@ -799,7 +853,7 @@ fn assess_ladder_with(tool: ExternalTool, probe: ReleaseProbe) -> LadderAssessme
 
     // Rung 3 — toolchain remote
     let (toolchain_ok, toolchain_block) = match tool {
-        ExternalTool::Devmap => match process::find_external_tool("cargo") {
+        ExternalTool::Devmap | ExternalTool::Dcstore => match process::find_external_tool("cargo") {
             Some(_) => (true, None),
             None => (
                 false,
@@ -824,6 +878,7 @@ fn assess_ladder_with(tool: ExternalTool, probe: ReleaseProbe) -> LadderAssessme
             // release build 77s. Keep the UI honest rather than "several minutes".
             ExternalTool::Devmap => "~1–2 min (measured cargo --git ~83s)".into(),
             ExternalTool::Manvi => "under a minute typically".into(),
+            ExternalTool::Dcstore => "under a minute typically".into(),
         },
     });
 
@@ -833,7 +888,7 @@ fn assess_ladder_with(tool: ExternalTool, probe: ReleaseProbe) -> LadderAssessme
         .as_ref()
         .and_then(|root| install_target(tool, root).ok());
     let installer_ok = match tool {
-        ExternalTool::Devmap => process::find_external_tool("cargo").is_some(),
+        ExternalTool::Devmap | ExternalTool::Dcstore => process::find_external_tool("cargo").is_some(),
         ExternalTool::Manvi => process::find_external_tool("go").is_some(),
     };
     let (local_ok, local_block) = match (&target, installer_ok) {
@@ -861,7 +916,7 @@ fn assess_ladder_with(tool: ExternalTool, probe: ReleaseProbe) -> LadderAssessme
         (Some(_), false) => (
             false,
             Some(match tool {
-                ExternalTool::Devmap => "cargo is not installed".into(),
+                ExternalTool::Devmap | ExternalTool::Dcstore => "cargo is not installed".into(),
                 ExternalTool::Manvi => "go is not installed".into(),
             }),
         ),
@@ -874,6 +929,7 @@ fn assess_ladder_with(tool: ExternalTool, probe: ReleaseProbe) -> LadderAssessme
         cost: match tool {
             ExternalTool::Devmap => "~1–2 min (cold release measured ~77s)".into(),
             ExternalTool::Manvi => "under a minute typically".into(),
+            ExternalTool::Dcstore => "under a minute typically".into(),
         },
     });
 
@@ -1024,6 +1080,9 @@ pub fn resolve_status(tool: ExternalTool) -> ToolStatus {
             .map(|r| (r.path, ToolLookup::PathSearch)),
         ExternalTool::Manvi => {
             crate::harness::sidecar::resolve_binary_uncached().map(|p| (p, ToolLookup::PathSearch))
+        }
+        ExternalTool::Dcstore => {
+            resolve_dcstore_binary_uncached().map(|p| (p, ToolLookup::PathSearch))
         }
     };
 
@@ -1351,12 +1410,17 @@ fn install_inner(
 }
 
 fn analysis_remote_args(spec: &AnalysisCrateSpec) -> Vec<&'static str> {
+    let rev = if spec.id == "dcstore" {
+        PUBLIC_DCSTORE_REV
+    } else {
+        PUBLIC_DEVMAP_REV
+    };
     let mut args = vec![
         "install",
         "--git",
         PUBLIC_DEVMAP_GIT,
         "--rev",
-        PUBLIC_DEVMAP_REV,
+        rev,
         "--locked",
         "--force",
     ];
@@ -1622,6 +1686,13 @@ fn install_analysis_suite(preferred: Option<InstallRung>) -> InstallOutcome {
                 cmd.args(["--bin", bin]);
             }
             cmd.args(["--locked", "--force"]);
+            if spec.id == "dcstore" {
+                if let Ok(app_bin) = release::app_bin_dir() {
+                    if let Some(root_dir) = app_bin.parent() {
+                        cmd.args(["--root", &root_dir.display().to_string()]);
+                    }
+                }
+            }
             cmd.current_dir(crate_dir);
             if let Some(bin) = spec.bin {
                 format!("cargo install --path {crate_path} --bin {bin} --locked --force")
@@ -1631,6 +1702,13 @@ fn install_analysis_suite(preferred: Option<InstallRung>) -> InstallOutcome {
         } else {
             let args = analysis_remote_args(spec);
             cmd.args(&args);
+            if spec.id == "dcstore" {
+                if let Ok(app_bin) = release::app_bin_dir() {
+                    if let Some(root_dir) = app_bin.parent() {
+                        cmd.args(["--root", &root_dir.display().to_string()]);
+                    }
+                }
+            }
             if let Some(dir) = &work_dir {
                 cmd.current_dir(dir);
             }
@@ -1722,6 +1800,9 @@ fn install_analysis_suite(preferred: Option<InstallRung>) -> InstallOutcome {
     }
 
     tool_capability::invalidate_all();
+    if let Some(dcstore_bin) = resolve_dcstore_binary_uncached() {
+        let _ = tool_config::set_binary(ExternalTool::Dcstore, &dcstore_bin);
+    }
     let mut outcome = finish_ok(
         ExternalTool::Devmap,
         if skip_devmap {
@@ -1778,6 +1859,13 @@ fn finish_ok(
     // is not an install: it would be reported as done and then refused.
     let incompatible = if tool == ExternalTool::Devmap && status.installed {
         devmap_too_old(verify_devmap().store_schema)
+    } else if tool == ExternalTool::Dcstore && status.installed {
+        let report = verify_dcstore();
+        if report.ok {
+            None
+        } else {
+            Some(report.detail)
+        }
     } else {
         None
     };
@@ -1885,7 +1973,7 @@ fn install_toolchain_remote(tool: ExternalTool) -> InstallOutcome {
         };
     }
     let mut cmd = match tool {
-        ExternalTool::Devmap => {
+        ExternalTool::Devmap | ExternalTool::Dcstore => {
             let cargo = match process::find_external_tool("cargo") {
                 Some(c) => c,
                 None => {
@@ -1909,7 +1997,14 @@ fn install_toolchain_remote(tool: ExternalTool) -> InstallOutcome {
                 }
             };
             let mut cmd = Command::new(&cargo);
-            cmd.args(remote_install_args(ExternalTool::Devmap));
+            cmd.args(remote_install_args(tool));
+            if tool == ExternalTool::Dcstore {
+                if let Ok(app_bin) = release::app_bin_dir() {
+                    if let Some(root_dir) = app_bin.parent() {
+                        cmd.args(["--root", &root_dir.display().to_string()]);
+                    }
+                }
+            }
             cmd
         }
         ExternalTool::Manvi => {
@@ -1969,7 +2064,7 @@ fn install_toolchain_remote(tool: ExternalTool) -> InstallOutcome {
         }
     }
     let label = match tool {
-        ExternalTool::Devmap => "cargo install --git --rev",
+        ExternalTool::Devmap | ExternalTool::Dcstore => "cargo install --git --rev",
         ExternalTool::Manvi => "go install @<commit>",
     };
     match run_cancellable_install(&mut cmd, label, tool, Some(InstallRung::ToolchainRemote)) {
@@ -2113,7 +2208,7 @@ fn install_from_checkout(tool: ExternalTool) -> InstallOutcome {
     }
 
     let mut cmd = match tool {
-        ExternalTool::Devmap => {
+        ExternalTool::Devmap | ExternalTool::Dcstore => {
             let cargo = match process::find_external_tool("cargo") {
                 Some(c) => c,
                 None => {
@@ -2137,13 +2232,16 @@ fn install_from_checkout(tool: ExternalTool) -> InstallOutcome {
                 }
             };
             let mut cmd = Command::new(&cargo);
-            cmd.args([
-                "install",
-                "--path",
-                &target.display().to_string(),
-                "--locked",
-                "--force",
-            ]);
+            cmd.args(["install", "--path", &target.display().to_string()]);
+            if tool == ExternalTool::Dcstore {
+                cmd.args(["--bin", "dcstore"]);
+                if let Ok(app_bin) = release::app_bin_dir() {
+                    if let Some(root_dir) = app_bin.parent() {
+                        cmd.args(["--root", &root_dir.display().to_string()]);
+                    }
+                }
+            }
+            cmd.args(["--locked", "--force"]);
             cmd
         }
         ExternalTool::Manvi => {
@@ -2183,7 +2281,7 @@ fn install_from_checkout(tool: ExternalTool) -> InstallOutcome {
     cmd.current_dir(&target);
 
     let label = match tool {
-        ExternalTool::Devmap => "cargo install",
+        ExternalTool::Devmap | ExternalTool::Dcstore => "cargo install",
         ExternalTool::Manvi => "go install",
     };
     match run_cancellable_install(&mut cmd, label, tool, Some(InstallRung::LocalCheckout)) {
@@ -2273,7 +2371,7 @@ fn install_from_checkout(tool: ExternalTool) -> InstallOutcome {
 pub fn preflight(tool: ExternalTool) -> PreflightReport {
     let mut requirements = Vec::new();
     match tool {
-        ExternalTool::Devmap => {
+        ExternalTool::Devmap | ExternalTool::Dcstore => {
             let cargo = process::find_external_tool("cargo");
             let ver = cargo.as_ref().and_then(|p| {
                 let mut cmd = Command::new(p);
@@ -2359,6 +2457,9 @@ pub fn preflight(tool: ExternalTool) -> PreflightReport {
         ExternalTool::Manvi => {
             "prebuilt: seconds; go install @latest / checkout: under a minute typically".into()
         }
+        ExternalTool::Dcstore => {
+            "prebuilt: seconds; cargo --git / checkout: under a minute typically".into()
+        }
     };
     PreflightReport {
         tool,
@@ -2372,6 +2473,37 @@ pub fn verify_connected(tool: ExternalTool) -> VerifyReport {
     match tool {
         ExternalTool::Devmap => verify_devmap(),
         ExternalTool::Manvi => verify_manvi(),
+        ExternalTool::Dcstore => verify_dcstore(),
+    }
+}
+
+fn verify_dcstore() -> VerifyReport {
+    let required = crate::workbench::WORKBENCH_SCHEMA;
+    match components::verified_store_binary_result() {
+        Ok(binary) => VerifyReport {
+            tool: ExternalTool::Dcstore,
+            ok: true,
+            binary: Some(binary),
+            detail: format!("version handshake ok — workbench schema {required}"),
+            store_schema: None,
+            expected_store_schema: None,
+            code_graph_schema: None,
+            expected_code_graph_schema: None,
+            manvi_protocol: None,
+            manvi_posture: None,
+        },
+        Err(detail) => VerifyReport {
+            tool: ExternalTool::Dcstore,
+            ok: false,
+            binary: resolve_status(ExternalTool::Dcstore).path,
+            detail,
+            store_schema: None,
+            expected_store_schema: None,
+            code_graph_schema: None,
+            expected_code_graph_schema: None,
+            manvi_protocol: None,
+            manvi_posture: None,
+        },
     }
 }
 
@@ -3414,14 +3546,33 @@ esac"#,
             .collect();
         assert_eq!(rendered.len(), 4);
         for (id, cmd) in &rendered {
+            let expected_rev = if id == "dcstore" {
+                PUBLIC_DCSTORE_REV
+            } else {
+                PUBLIC_DEVMAP_REV
+            };
             assert!(cmd.contains("--rev"), "{id}: {cmd}");
-            assert!(cmd.contains(PUBLIC_DEVMAP_REV), "{id}: {cmd}");
+            assert!(cmd.contains(expected_rev), "{id}: {cmd}");
             assert!(cmd.contains("--locked"), "{id}: {cmd}");
             assert!(cmd.contains("--force"), "{id}: {cmd}");
         }
         assert!(rendered[1].1.contains("--bin dcstore dc-store"));
         assert!(rendered[2].1.contains("--bin dcverify dc-verify"));
         assert!(rendered[3].1.contains("--bin dcgrep dc-grep"));
+    }
+
+    #[test]
+    fn dcstore_pin_and_managed_install_contract() {
+        assert_eq!(PUBLIC_DCSTORE_REV.len(), 40);
+        assert!(PUBLIC_DCSTORE_REV.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(!PUBLIC_DCSTORE_VERSION.is_empty());
+        assert_eq!(ExternalTool::Dcstore.binary_name(), "dcstore");
+        assert_eq!(ExternalTool::Dcstore.as_str(), "dcstore");
+        let args = remote_install_args(ExternalTool::Dcstore).join(" ");
+        assert!(args.contains(PUBLIC_DCSTORE_REV), "{args}");
+        assert!(args.contains("--bin dcstore dc-store"), "{args}");
+        assert!(args.contains("--locked"), "{args}");
+        assert!(args.contains("--force"), "{args}");
     }
 
     #[test]

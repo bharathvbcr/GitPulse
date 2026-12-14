@@ -38,6 +38,7 @@
   import { checkoutCandidates, handoffFromTarget, type HandoffSettings } from "../workbench/taskHandoff";
   import { linkTaskToIssue, MAX_TASK_ISSUE_BATCH, prepareTaskIssues, runTaskIssues, summarizeTaskIssues, taskIssuesConfirmation, type TaskIssueResult, type TaskIssueTarget } from "../workbench/taskIssue";
   import { askConfirm } from "../stores/modalStore";
+  import { ensureProfileUpgradeConsent } from "../workbench/profileUpgrade";
   import { openExternal } from "../desktop/openExternal";
   import { cardMatchesQuery, dueRangeFilter, parseTaskQuery, queryChips, queryControlValue, queryHas, removeQueryTerm, repositoryMatches, setQueryControl, toggleQueryTerm, QUERY_HELP, type QueryContext, type SuggestionSources } from "../workbench/taskQuery";
   import { describeMatch, searchCards, type RankContext, type RankedCard, type SearchOrder } from "../workbench/taskRank";
@@ -861,6 +862,7 @@
    * meanwhile ("gave way", asked again as it was), or the read failed (retried
    * with a growing delay by the live loader, `liveLoader.ts`).
    */
+  let profileUpgradeChecked = false;
   async function readBoard(target: Scope, current: SearchPlan, quiet: boolean): Promise<"applied" | "gave way" | "failed"> {
     // Before the revision moves: a quiet read that bumped it under a running
     // "Load more" discarded that load's pages and left the board loading.
@@ -869,6 +871,17 @@
     if (!quiet) { loading = true; error = ""; refreshError = false; }
     const stale = () => generation !== revision || disposed || key !== boardKey || (quiet && (loading || moving || touched !== interactions));
     try {
+      if (!profileUpgradeChecked) {
+        if (quiet) return "gave way";
+        const resolution = await ensureProfileUpgradeConsent((prompt) => askConfirm(prompt));
+        if (stale()) return "gave way";
+        if (!resolution.allowed) {
+          error = resolution.message;
+          refreshError = false;
+          return "failed";
+        }
+        profileUpgradeChecked = true;
+      }
       // Columns hold what is on the board: an archived task leaves them
       // whatever its status. The badge is the archive's own total for the
       // scope — the board's search does not narrow it; the dock has its own.

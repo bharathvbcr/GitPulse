@@ -83,7 +83,7 @@ pub fn platform_target() -> &'static str {
 
 fn repo_for(tool: ExternalTool) -> &'static str {
     match tool {
-        ExternalTool::Devmap => PUBLIC_DEVMAP_REPO,
+        ExternalTool::Devmap | ExternalTool::Dcstore => PUBLIC_DEVMAP_REPO,
         ExternalTool::Manvi => PUBLIC_MANVI_REPO,
     }
 }
@@ -93,6 +93,7 @@ pub(crate) fn binary_name(tool: ExternalTool) -> &'static str {
         match tool {
             ExternalTool::Devmap => "devmap.exe",
             ExternalTool::Manvi => "manvi.exe",
+            ExternalTool::Dcstore => "dcstore.exe",
         }
     } else {
         tool.as_str()

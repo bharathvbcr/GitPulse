@@ -408,6 +408,7 @@ fn a_schema_11_profile_upgrades_to_13_and_keeps_its_tasks() {
         .execute("UPDATE work_meta SET version=11 WHERE id=1", [])
         .unwrap();
     let upgraded = host_on(&path);
+    upgraded.request("profile.upgrade.confirm", "{}").unwrap();
     let listed = list_inbox(&upgraded).unwrap();
     assert_eq!(profile_version(&path), crate::workbench::WORKBENCH_SCHEMA);
     let titles: Vec<&str> = listed["items"]
@@ -529,8 +530,9 @@ fn a_real_pre_v16_profile_migrates_inbox_to_backlog_creates_v17_tables_and_is_id
     assert_eq!(status_before, "inbox");
     drop(conn);
 
-    // Upgrade via the real desktop host gate.
+    // Upgrade via the real desktop host gate after explicit user confirmation.
     let host = host_on(&path);
+    host.request("profile.upgrade.confirm", "{}").unwrap();
     let listed = list_inbox(&host).unwrap();
     assert_eq!(profile_version(&path), crate::workbench::WORKBENCH_SCHEMA);
 
@@ -598,9 +600,10 @@ fn first_launch_readonly_ipc_upgrades_pre_v17_profile_through_the_gate() {
     drop(conn);
 
     // Calling a readonly IPC method (`items.lineage` / `verifications.board`) BEFORE any
-    // writable `items.list` must run the backed-up upgrade gate instead of failing with
-    // `schema_upgrade_required`.
+    // writable `items.list` must run the backed-up upgrade gate after explicit confirmation
+    // instead of failing with `schema_upgrade_required`.
     let host = host_on(&path);
+    host.request("profile.upgrade.confirm", "{}").unwrap();
     let lineage = host
         .request("items.lineage", &json!({"ids": [item_id]}).to_string())
         .expect("readonly IPC must succeed on first launch after upgrade");
@@ -627,7 +630,10 @@ fn failed_v16_to_v17_migration_rolls_back_cleanly_leaving_version_and_tasks_inta
         .unwrap();
     drop(conn);
 
-    let err = list_inbox(&host_on(&path)).expect_err("sabotaged migration must fail");
+    let host = host_on(&path);
+    let err = host
+        .request("profile.upgrade.confirm", "{}")
+        .expect_err("sabotaged migration must fail");
     assert_eq!(err.code, "store_error", "{err:?}");
     assert_eq!(
         profile_version(&path),

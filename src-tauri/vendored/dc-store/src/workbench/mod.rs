@@ -17,6 +17,7 @@ mod outbox;
 mod queue;
 mod refine;
 mod runs;
+mod schema;
 mod scope;
 mod signals;
 mod vacuum;
@@ -28,7 +29,8 @@ pub use backups::{
 pub use briefs::{AGENT_GUIDANCE, AGENT_GUIDANCE_HEADING};
 pub use legacy::Retired;
 pub(crate) use legacy::{require_retired as require_legacy_retired, retire as retire_legacy_tasks};
-pub use runs::{DEFAULT_ACTIVE_RUNS, MAX_ACTIVE_RUNS_CEILING};
+pub use runs::{DEFAULT_ACTIVE_RUNS, MAX_ACTIVE_RUNS_CEILING, RUN_KINDS};
+pub use schema::{WORKBENCH_METHOD_SCHEMAS_JSON, workbench_method_schemas};
 
 use crate::Store;
 use input::Input;
@@ -40,7 +42,7 @@ const SCHEMA: &str = include_str!("schema.sql");
 /// version is refused, so every host sharing a profile must be built at the
 /// same one; `dcstore --version` reports it so a host can check that before
 /// handing a profile to a store it did not build.
-pub const WORKBENCH_SCHEMA: i64 = 17;
+pub const WORKBENCH_SCHEMA: i64 = 18;
 const MAX_INTEGER: i64 = 9_007_199_254_740_990;
 // Reserve envelope/cursor space within a 2 MiB response. The collector stops
 // fetching rows at this bound, including for full revision and event documents.
@@ -58,6 +60,23 @@ const STATUSES: &[&str] = &["backlog", "ready", "in_progress", "review", "done"]
 /// stored as a task's status or returned as one.
 const LEGACY_INBOX: &str = "inbox";
 
+/// Validates a canonical relay account ID: `gh:<1-18 digits>`, `g:<sub>`, or `oidc:<sub>`
+/// (1-255 ASCII graphic characters).
+fn is_valid_owner_account_id(id: &str) -> bool {
+    if let Some(digits) = id.strip_prefix("gh:") {
+        return !digits.is_empty()
+            && digits.len() <= 18
+            && digits.bytes().all(|b| b.is_ascii_digit());
+    }
+    if let Some(sub) = id.strip_prefix("g:") {
+        return !sub.is_empty() && sub.len() <= 255 && sub.bytes().all(|b| b.is_ascii_graphic());
+    }
+    if let Some(sub) = id.strip_prefix("oidc:") {
+        return !sub.is_empty() && sub.len() <= 255 && sub.bytes().all(|b| b.is_ascii_graphic());
+    }
+    false
+}
+
 /// The one place a task status from outside is read, for a save and for a
 /// listing alike: the legacy `inbox` is `backlog`, and any other word outside
 /// the vocabulary is refused. The alias is the exact lowercase word, with no
@@ -71,10 +90,18 @@ fn task_status(raw: &str) -> Result<&'static str> {
         .ok_or_else(|| Error::invalid("unknown task status"))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapExceeded {
+    pub cap: &'static str,
+    pub limit: i64,
+    pub current: i64,
+}
+
 #[derive(Debug)]
 pub struct Error {
     pub code: &'static str,
     pub message: String,
+    pub cap: Option<CapExceeded>,
 }
 type Result<T> = std::result::Result<T, Error>;
 
@@ -83,12 +110,30 @@ impl Error {
         Self {
             code: "invalid_input",
             message: message.into(),
+            cap: None,
         }
     }
     fn missing() -> Self {
         Self {
             code: "not_found",
             message: "the requested record does not exist".into(),
+            cap: None,
+        }
+    }
+    fn cap_exceeded(
+        cap: &'static str,
+        limit: i64,
+        current: i64,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            code: "cap_exceeded",
+            message: message.into(),
+            cap: Some(CapExceeded {
+                cap,
+                limit,
+                current,
+            }),
         }
     }
 }
@@ -103,6 +148,7 @@ impl From<rusqlite::Error> for Error {
         Self {
             code: "store_error",
             message: error.to_string(),
+            cap: None,
         }
     }
 }
@@ -186,6 +232,7 @@ impl Store {
             return Err(Error {
                 code: "schema_upgrade_required",
                 message: "this host does not upgrade a shared workbench profile".into(),
+                cap: None,
             });
         }
         ensure_schema(&self.conn, true, self.backup_retention)
@@ -305,6 +352,7 @@ impl Store {
             return Err(Error {
                 code: "unknown_method",
                 message: format!("unknown workbench method {method}"),
+                cap: None,
             });
         }
         // Reads never upgrade a profile; a write upgrades it only when this
@@ -511,6 +559,7 @@ fn backup_profile(
     let fail = |detail: String| Error {
         code: "backup_failed",
         message: refusal(&backup, detail),
+        cap: None,
     };
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
         .map_err(|error| fail(error.to_string()))?;
@@ -902,10 +951,19 @@ fn migrate_step(conn: &Connection, from: i64) -> Result<()> {
             // tables or their invariants and must refuse this profile.
             conn.execute_batch(include_str!("queue_outbox.sql"))?;
         }
+        17 => {
+            // Structured assignee identity: items gain optional `owner_account_id`
+            // (`gh:<digits>`, `g:<sub>`, or `oidc:<sub>`) alongside plain-text `owner`.
+            // No table changes; existing items without `owner_account_id` remain
+            // readable and editable. Older hosts that rewrite item bodies without
+            // preserving `owner_account_id` must refuse this profile.
+            conn.execute("UPDATE work_meta SET version=18 WHERE id=1", [])?;
+        }
         other => {
             return Err(Error {
                 code: "schema_unsupported",
                 message: format!("workbench schema {other} is not supported"),
+                cap: None,
             });
         }
     }
@@ -914,6 +972,7 @@ fn migrate_step(conn: &Connection, from: i64) -> Result<()> {
         return Err(Error {
             code: "store_error",
             message: format!("workbench schema step {from} left the profile at {after}"),
+            cap: None,
         });
     }
     Ok(())
@@ -957,6 +1016,7 @@ fn ensure_schema_in(
         return Err(Error {
             code: "store_error",
             message: "foreign key enforcement is unavailable".into(),
+            cap: None,
         });
     }
     // A profile this call creates holds nothing to protect and has nothing to
@@ -972,6 +1032,7 @@ fn ensure_schema_in(
     let mut version = work_meta_version(conn)?.ok_or_else(|| Error {
         code: "store_error",
         message: "the workbench profile has no schema version".into(),
+        cap: None,
     })?;
     if !created {
         report.from = version;
@@ -984,6 +1045,7 @@ fn ensure_schema_in(
                     "workbench schema {version} must be upgraded to {WORKBENCH_SCHEMA} before this request, \
                      and this host does not upgrade a shared profile; open the desktop app once to upgrade it"
                 ),
+                cap: None,
             });
         }
         // VACUUM INTO cannot run inside a transaction. A caller that already
@@ -1014,6 +1076,7 @@ fn ensure_schema_in(
         return Err(Error {
             code: "schema_unsupported",
             message: format!("workbench schema {version} is not supported"),
+            cap: None,
         });
     }
     ensure_index(conn, MEMBER_INDEX, MEMBER_INDEX_SQL, own_transaction)?;
@@ -1068,6 +1131,7 @@ fn mutate(input: &Input<'_>, method: &str, now: i64, now_ms: i64) -> Result<Stri
             return Err(Error {
                 code: "idempotency_conflict",
                 message: "request_id was already used for a different request".into(),
+                cap: None,
             });
         }
         // A mutation receipt can be replayed; permission to create an external
@@ -1079,6 +1143,7 @@ fn mutate(input: &Input<'_>, method: &str, now: i64, now_ms: i64) -> Result<Stri
             return Err(Error {
                 code: "claim_consumed",
                 message: "this launch claim was already consumed; inspect the run instead of spawning again".into(),
+                cap: None,
             });
         }
         return replay_response(input.conn, &response);
@@ -1168,6 +1233,7 @@ fn mutate(input: &Input<'_>, method: &str, now: i64, now_ms: i64) -> Result<Stri
                 "expected revision {expected}; current revision is {}",
                 current.unwrap_or(0)
             ),
+            cap: None,
         });
     }
     let revision = expected + 1;
@@ -1297,6 +1363,7 @@ fn replay_response(conn: &Connection, stored: &str) -> Result<String> {
     .ok_or_else(|| Error {
         code: "receipt_unreadable",
         message: "the event this request's receipt names is gone; the original response cannot be replayed".into(),
+        cap: None,
     })
 }
 
@@ -1316,6 +1383,7 @@ fn refuse_live_runs(input: &Input<'_>, id: &str, now: i64) -> Result<()> {
                 "task {id} has {live} run(s) that may still be working on it (for example {}); pass even_if_running to delete it anyway",
                 first.unwrap_or_default()
             ),
+            cap: None,
         });
     }
     Ok(())
@@ -1509,6 +1577,7 @@ fn relink_repository(input: &Input<'_>, id: &str, revision: i64, now: i64) -> Re
             code: "repository_busy",
             message: "a run or queue lease is active on this repository; finish or cancel it before relinking"
                 .into(),
+                cap: None,
         });
     }
     let holder: Option<String> = input
@@ -1549,6 +1618,7 @@ fn relink_repository(input: &Input<'_>, id: &str, revision: i64, now: i64) -> Re
                     message: format!(
                         "the repository registered at that checkout holds {links} task link(s), {members} workspace membership(s), {runs} run(s) and {queue_members} queue membership(s); distinct records are never merged"
                     ),
+                    cap: None,
                 });
             }
             input
@@ -1576,6 +1646,7 @@ fn put_item(input: &Input<'_>, id: &str, revision: i64, now: i64, now_ms: i64) -
         "priority",
         "severity",
         "owner",
+        "owner_account_id",
         "due_at",
         "labels",
         "acceptance_criteria",
@@ -1590,6 +1661,7 @@ fn put_item(input: &Input<'_>, id: &str, revision: i64, now: i64, now_ms: i64) -
         "links",
         "scope",
         "scan_sequence",
+        "caps",
     ])?;
     // Optimistic guard for a host that decided to create this task from a scan
     // of the board (the related-task check): when it passes the newest event
@@ -1609,6 +1681,7 @@ fn put_item(input: &Input<'_>, id: &str, revision: i64, now: i64, now_ms: i64) -
                 message: format!(
                     "{moved} task change(s) were recorded after sequence {scanned}; scan the board again before creating this task"
                 ),
+                cap: None,
             });
         }
     }
@@ -1641,6 +1714,27 @@ fn put_item(input: &Input<'_>, id: &str, revision: i64, now: i64, now_ms: i64) -
         return Err(Error::invalid("unknown severity"));
     }
     let owner = input.header_text("owner", 300)?;
+    let owner_account_id_kind = input.kind("owner_account_id")?;
+    let owner_account_id_explicit = owner_account_id_kind.is_some();
+    let owner_account_id = match owner_account_id_kind.as_deref() {
+        None | Some("null") => None,
+        Some(_) => {
+            let raw_id = input.header_text("owner_account_id", 300)?;
+            match raw_id {
+                None => None,
+                Some(ref val) if val.trim().is_empty() => None,
+                Some(val) => {
+                    let trimmed = val.trim();
+                    if !is_valid_owner_account_id(trimmed) {
+                        return Err(Error::invalid(
+                            "owner_account_id must be a canonical relay account id (gh:<digits>, g:<sub>, or oidc:<sub>)",
+                        ));
+                    }
+                    Some(trimmed.to_string())
+                }
+            }
+        }
+    };
     input.integer("due_at", Some(0), MAX_INTEGER)?;
     input.header_strings("labels", 64, 128, false)?;
     input.strings("acceptance_criteria", 128, 4096, false)?;
@@ -1669,6 +1763,21 @@ fn put_item(input: &Input<'_>, id: &str, revision: i64, now: i64, now_ms: i64) -
     // only an explicit empty array / empty string clears. This also keeps
     // ordinary edits from wiping evidence a previous revision stored.
     let body: String = input.conn.query_row("SELECT json_set(?1,'$.locked_fields',json(coalesce(json_extract(?2,'$.locked_fields'),(SELECT json_extract(body,'$.locked_fields') FROM work_items WHERE id=?3),'[]')),'$.logs',coalesce(json_extract(?2,'$.logs'),(SELECT json_extract(body,'$.logs') FROM work_items WHERE id=?3),''))", params![body,input.raw,id], |r|r.get(0))?;
+    // Preserve `owner_account_id` when omitted by callers that do not edit
+    // assignment; an explicit null or empty string clears it.
+    let body: String = if owner_account_id_explicit {
+        input.conn.query_row(
+            "SELECT json_set(?1,'$.owner_account_id',?2)",
+            params![body, owner_account_id],
+            |r| r.get(0),
+        )?
+    } else {
+        input.conn.query_row(
+            "SELECT json_set(?1,'$.owner_account_id',(SELECT json_extract(body,'$.owner_account_id') FROM work_items WHERE id=?2))",
+            params![body, id],
+            |r| r.get(0),
+        )?
+    };
     let deleted: bool = input.conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM work_items WHERE id=?1 AND deleted=1)",
         [id],
@@ -1679,6 +1788,7 @@ fn put_item(input: &Input<'_>, id: &str, revision: i64, now: i64, now_ms: i64) -
             "deleted task IDs cannot be reused; restore the task instead",
         ));
     }
+    enforce_caps(input, &ids, now)?;
     let (body, links) = items::apply(input, id, status, body, now)?;
     let body = scope::apply(input, id, body)?;
     let text_changed: bool = input.conn.query_row(
@@ -1692,6 +1802,99 @@ fn put_item(input: &Input<'_>, id: &str, revision: i64, now: i64, now_ms: i64) -
         items::replace_links(input.conn, id, links)?;
     }
     automation::after_save(input, id, &body, text_changed, now_ms)?;
+    Ok(())
+}
+
+/// Evaluates optional repository-wide cap policies inside `items.put`'s
+/// `IMMEDIATE` write transaction, so concurrent writers (including across
+/// separate processes) cannot both pass a limit only one of them fits.
+fn enforce_caps(input: &Input<'_>, repository_ids: &[String], now: i64) -> Result<()> {
+    match input.kind("caps")?.as_deref() {
+        None | Some("null") => return Ok(()),
+        Some("object") => {}
+        _ => return Err(Error::invalid("caps must be an object")),
+    }
+    let raw: String =
+        input
+            .conn
+            .query_row("SELECT json_extract(?1,'$.caps')", [input.raw], |r| {
+                r.get(0)
+            })?;
+    let caps = Input {
+        conn: input.conn,
+        raw: &raw,
+    };
+    caps.fields(&[
+        "label",
+        "open_proposed_per_repository",
+        "created_per_repository_per_hour",
+    ])?;
+    let label = match caps.header_text("label", 128)? {
+        Some(value) => {
+            if value.trim().is_empty() {
+                return Err(Error::invalid("caps.label must not be blank"));
+            }
+            value
+        }
+        None => "agent-proposed".to_string(),
+    };
+    let open_limit = match caps.kind("open_proposed_per_repository")?.as_deref() {
+        None | Some("null") => None,
+        Some(_) => Some(caps.integer("open_proposed_per_repository", None, MAX_INTEGER)?),
+    };
+    let hourly_limit = match caps.kind("created_per_repository_per_hour")?.as_deref() {
+        None | Some("null") => None,
+        Some(_) => Some(caps.integer("created_per_repository_per_hour", None, MAX_INTEGER)?),
+    };
+    let cutoff = now.saturating_sub(3600);
+    for repo in repository_ids {
+        if let Some(limit) = open_limit {
+            let open: i64 = input.conn.query_row(
+                "SELECT count(*)
+                 FROM work_item_repositories r
+                 JOIN work_items i ON i.id = r.item_id
+                 WHERE r.repository_id = ?1
+                   AND i.deleted = 0
+                   AND i.status = 'backlog'
+                   AND EXISTS (SELECT 1 FROM json_each(i.body, '$.labels') WHERE value = ?2)",
+                params![repo, label],
+                |r| r.get(0),
+            )?;
+            if open >= limit {
+                return Err(Error::cap_exceeded(
+                    "open_proposed_per_repository",
+                    limit,
+                    open,
+                    format!(
+                        "cap open_proposed_per_repository exceeded: {open} of {limit} open agent-proposed backlog tasks; nothing was written"
+                    ),
+                ));
+            }
+        }
+        if let Some(limit) = hourly_limit {
+            let recent: i64 = input.conn.query_row(
+                "SELECT count(*)
+                 FROM work_item_repositories r
+                 JOIN work_items i ON i.id = r.item_id
+                 WHERE r.repository_id = ?1
+                   AND i.deleted = 0
+                   AND json_extract(i.body, '$.updated_at') >= ?2
+                   AND EXISTS (SELECT 1 FROM json_each(i.body, '$.labels') WHERE value = ?3)",
+                params![repo, cutoff, label],
+                |r| r.get(0),
+            )?;
+            if recent >= limit {
+                return Err(Error::cap_exceeded(
+                    "created_per_repository_per_hour",
+                    limit,
+                    recent,
+                    format!(
+                        "cap created_per_repository_per_hour exceeded: {recent} of {limit} in the last hour; nothing was written"
+                    ),
+                ));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1813,6 +2016,7 @@ fn read(input: &Input<'_>, method: &str, now: i64) -> Result<String> {
         _ => Err(Error {
             code: "unknown_method",
             message: "unknown workbench read".into(),
+            cap: None,
         }),
     }
 }
@@ -1974,6 +2178,7 @@ fn collect_page_with(
                 return Err(Error {
                     code: "response_too_large",
                     message: "one record exceeds the page byte budget".into(),
+                    cap: None,
                 });
             }
             return Ok(PageRows {
@@ -2094,6 +2299,8 @@ fn list_items(input: &Input<'_>) -> Result<String> {
         "archived",
         "order",
         "deleted",
+        "label",
+        "updated_since",
     ])?;
     let order = match input.text("order", 32)?.as_deref() {
         None | Some("board") => Order::Board,
@@ -2124,6 +2331,16 @@ fn list_items(input: &Input<'_>) -> Result<String> {
         .text("status", 32)?
         .map(|named| task_status(&named))
         .transpose()?;
+    let label = input.text("label", 128)?;
+    if let Some(ref value) = label
+        && value.trim().is_empty()
+    {
+        return Err(Error::invalid("label must not be blank"));
+    }
+    let updated_since = match input.kind("updated_since")?.as_deref() {
+        None | Some("null") => None,
+        Some(_) => Some(input.integer("updated_since", None, MAX_INTEGER)?),
+    };
     let query = input.text("query", 512)?;
     let fts = query.filter(|q| !q.trim().is_empty()).map(|q| {
         let tokens = q
@@ -2141,6 +2358,8 @@ fn list_items(input: &Input<'_>) -> Result<String> {
         status,
         archived,
         deleted,
+        label: label.as_deref(),
+        updated_since,
     };
     let (query, values) = item_query(
         workspace.as_deref(),
@@ -2153,7 +2372,14 @@ fn list_items(input: &Input<'_>) -> Result<String> {
         return list_scoped_items(input, &query, values, p, order);
     }
     let total = match fts.as_deref() {
-        Some(fts) if repo.is_none() && status.is_none() && archived.is_none() && !deleted => {
+        Some(fts)
+            if repo.is_none()
+                && status.is_none()
+                && archived.is_none()
+                && label.is_none()
+                && updated_since.is_none()
+                && !deleted =>
+        {
             global_search_total(input.conn, fts)?
         }
         _ => input.conn.query_row(
@@ -2212,6 +2438,8 @@ struct ItemFilter<'a> {
     archived: Option<bool>,
     /// Read deleted tasks instead of live ones.
     deleted: bool,
+    label: Option<&'a str>,
+    updated_since: Option<i64>,
 }
 
 /// Live tasks matching an unscoped, unfiltered search.
@@ -2311,15 +2539,15 @@ fn item_query(
     ordered_search: bool,
 ) -> (String, Vec<rusqlite::types::Value>) {
     let mut values = Vec::new();
-    let mut bind = |value: &str| {
-        values.push(rusqlite::types::Value::Text(value.into()));
+    let mut bind = |value: rusqlite::types::Value| {
+        values.push(value);
         format!("?{}", values.len())
     };
     // A literal: one of two program constants, which keeps the board index usable.
     let deleted = i64::from(filter.deleted);
     let mut filters = vec![format!("t.deleted={deleted}")];
     let source = if let Some(workspace) = workspace {
-        let parameter = bind(workspace);
+        let parameter = bind(rusqlite::types::Value::Text(workspace.into()));
         // UNION deduplicates home membership and every matching linked repo.
         // CROSS JOIN keeps indexed members as the outer loop: an absent or
         // small workspace must not walk the entire profile's live tasks.
@@ -2327,7 +2555,10 @@ fn item_query(
             "(SELECT id FROM work_items WHERE home_workspace_id={parameter} AND deleted={deleted} UNION SELECT ir.item_id FROM work_workspace_repositories wr CROSS JOIN work_item_repositories ir ON ir.repository_id=wr.repository_id WHERE wr.workspace_id={parameter}) selected CROSS JOIN work_items t ON t.id=selected.id"
         )
     } else if let Some(repo) = repo {
-        filters.push(format!("selected.repository_id={}", bind(repo)));
+        filters.push(format!(
+            "selected.repository_id={}",
+            bind(rusqlite::types::Value::Text(repo.into()))
+        ));
         "work_item_repositories selected CROSS JOIN work_items t ON t.id=selected.item_id".into()
     } else if fts.is_some() && !ordered_search {
         "work_items_fts CROSS JOIN work_items t ON t.rowid=work_items_fts.rowid".into()
@@ -2335,15 +2566,30 @@ fn item_query(
         "work_items t".into()
     };
     if let Some(status) = filter.status {
-        filters.push(format!("t.status={}", bind(status)));
+        filters.push(format!(
+            "t.status={}",
+            bind(rusqlite::types::Value::Text(status.into()))
+        ));
     }
     if let Some(archived) = filter.archived {
         // A literal, not a parameter: it is one of two program constants, and
         // the planner can then use the archive index for it.
         filters.push(format!("t.archived={}", i64::from(archived)));
     }
+    if let Some(label) = filter.label {
+        let parameter = bind(rusqlite::types::Value::Text(label.into()));
+        filters.push(format!(
+            "EXISTS(SELECT 1 FROM json_each(coalesce(json_extract(t.body,'$.labels'),'[]')) WHERE type='text' AND value={parameter})"
+        ));
+    }
+    if let Some(updated_since) = filter.updated_since {
+        let parameter = bind(rusqlite::types::Value::Integer(updated_since));
+        filters.push(format!(
+            "coalesce(json_extract(t.body,'$.updated_at'),0)>={parameter}"
+        ));
+    }
     if let Some(fts) = fts {
-        let parameter = bind(fts);
+        let parameter = bind(rusqlite::types::Value::Text(fts.into()));
         filters.push(if workspace.is_some() || repo.is_some() || ordered_search {
             // Evaluate MATCH once. A correlated rowid constraint still reopens
             // the virtual-table search for every member, and its work is not

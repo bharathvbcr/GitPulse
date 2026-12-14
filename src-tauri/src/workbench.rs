@@ -121,9 +121,31 @@ impl From<dc_store::workbench::Error> for WorkbenchError {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum UpgradeConsent {
+    #[default]
+    Pending,
+    Approved,
+    Declined,
+}
+
+impl UpgradeConsent {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Approved => "approved",
+            Self::Declined => "declined",
+        }
+    }
+}
+
 #[derive(Default)]
 struct Inner {
     store: Mutex<Option<Store>>,
+    /// Explicit user decision for upgrading an existing older profile schema
+    /// (e.g. schema 17 -> 18). Checked read-only before opening SQLite for
+    /// writes or spawning Manvi against the profile.
+    upgrade_consent: Mutex<UpgradeConsent>,
     closed: AtomicBool,
     admission: Mutex<Admission>,
     /// Signalled when a slot frees, and on shutdown.
@@ -558,6 +580,120 @@ impl WorkbenchState {
             .map_err(|e| WorkbenchError::new("worker_error", e.to_string()))?
     }
 
+    fn check_upgrade_consent(&self, path: &Path) -> Result<Option<i64>, WorkbenchError> {
+        let Some(version) = inspect_profile_schema(path)? else {
+            return Ok(None);
+        };
+        if version > WORKBENCH_SCHEMA {
+            return Err(WorkbenchError::new(
+                "schema_unsupported",
+                format!(
+                    "This task profile uses schema {version}, which is newer than Waylode's supported schema {WORKBENCH_SCHEMA}."
+                ),
+            ));
+        }
+        if version < WORKBENCH_SCHEMA {
+            let consent = *crate::supervisor::lock_or_recover(&self.0.upgrade_consent);
+            match consent {
+                UpgradeConsent::Approved => {}
+                UpgradeConsent::Declined => {
+                    return Err(WorkbenchError::new(
+                        "schema_upgrade_declined",
+                        format!(
+                            "Task profile upgrade from schema {version} to {WORKBENCH_SCHEMA} was declined. The profile remains untouched at schema {version} and Manvi will not start against it until you approve the backup and upgrade."
+                        ),
+                    ));
+                }
+                UpgradeConsent::Pending => {
+                    return Err(WorkbenchError::new(
+                        "schema_upgrade_confirmation_required",
+                        format!(
+                            "Task profile is on schema {version} and requires confirmation before writing a pre-schema-{version} backup and upgrading to schema {WORKBENCH_SCHEMA}."
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(Some(version))
+    }
+
+    fn profile_upgrade_status(&self) -> Result<Value, WorkbenchError> {
+        self.check_open()?;
+        let path = self.profile_label();
+        let current_version = if path.as_os_str().is_empty() {
+            None
+        } else {
+            inspect_profile_schema(&path)?
+        };
+        let consent = *crate::supervisor::lock_or_recover(&self.0.upgrade_consent);
+        let needs_upgrade = current_version.is_some_and(|v| v < WORKBENCH_SCHEMA);
+        let backup_path = current_version
+            .filter(|&v| v < WORKBENCH_SCHEMA)
+            .map(|v| format!("{}.pre-schema-{v}.bak", path.display()));
+        Ok(json!({
+            "ok": true,
+            "needs_upgrade": needs_upgrade,
+            "current_version": current_version,
+            "target_version": WORKBENCH_SCHEMA,
+            "consent": consent.as_str(),
+            "profile_path": path.display().to_string(),
+            "backup_path": backup_path,
+        }))
+    }
+
+    fn confirm_profile_upgrade(&self) -> Result<Value, WorkbenchError> {
+        self.check_open()?;
+        {
+            let mut consent = crate::supervisor::lock_or_recover(&self.0.upgrade_consent);
+            *consent = UpgradeConsent::Approved;
+        }
+        let mut guard = crate::supervisor::lock_or_recover(&self.0.store);
+        self.check_open()?;
+        let path = self.profile_path()?;
+        if let Some(store) = guard.as_ref() {
+            let report = upgrade_owned_profile(store, &path)?;
+            return Ok(json!({
+                "ok": true,
+                "upgraded": report.from != report.to,
+                "from": report.from,
+                "to": report.to,
+                "backup": report.backup,
+            }));
+        }
+        let store = Store::open(&path)
+            .map_err(|e| WorkbenchError::new("store_error", e.to_string()))?;
+        let report = upgrade_owned_profile(&store, &path)?;
+        *guard = Some(store);
+        Ok(json!({
+            "ok": true,
+            "upgraded": report.from != report.to,
+            "from": report.from,
+            "to": report.to,
+            "backup": report.backup,
+        }))
+    }
+
+    fn decline_profile_upgrade(&self) -> Result<Value, WorkbenchError> {
+        self.check_open()?;
+        {
+            let mut consent = crate::supervisor::lock_or_recover(&self.0.upgrade_consent);
+            *consent = UpgradeConsent::Declined;
+        }
+        self.retire_worker();
+        let path = self.profile_label();
+        let current_version = if path.as_os_str().is_empty() {
+            None
+        } else {
+            inspect_profile_schema(&path)?
+        };
+        Ok(json!({
+            "ok": true,
+            "declined": true,
+            "current_version": current_version,
+            "target_version": WORKBENCH_SCHEMA,
+        }))
+    }
+
     fn with_store<T>(
         &self,
         body: impl FnOnce(&Store) -> Result<T, WorkbenchError>,
@@ -566,6 +702,7 @@ impl WorkbenchState {
         self.check_open()?;
         if guard.is_none() {
             let path = self.profile_path()?;
+            self.check_upgrade_consent(&path)?;
             let store = Store::open(&path)
                 .map_err(|e| WorkbenchError::new("store_error", e.to_string()))?;
             // The desktop app owns the profile: it alone moves the schema
@@ -669,6 +806,15 @@ impl WorkbenchState {
                 "invalid_input",
                 "Task request exceeds the size limit.",
             ));
+        }
+        if method == "profile.upgrade.status" {
+            return self.profile_upgrade_status();
+        }
+        if method == "profile.upgrade.confirm" {
+            return self.confirm_profile_upgrade();
+        }
+        if method == "profile.upgrade.decline" {
+            return self.decline_profile_upgrade();
         }
         if method.starts_with("notifications.native.") {
             return notifications::native_request(self, method, input);
@@ -1173,6 +1319,7 @@ impl WorkbenchState {
     ) -> Result<Arc<crate::harness::sidecar::ProfileConnection>, WorkbenchError> {
         self.check_open()?;
         let path = self.profile_path()?;
+        self.check_upgrade_consent(&path)?;
         let fingerprint: WorkerFingerprint = selection.clone();
         let worker = {
             let mut guard = crate::supervisor::lock_or_recover(&self.0.worker);
@@ -1400,19 +1547,55 @@ fn profile_upgrade_subsystem(profile: &Path) -> String {
     format!("workbench profile upgrade ({})", profile.display())
 }
 
+/// Reads `work_meta.version` strictly read-only without opening SQLite for
+/// writes or creating any files. Returns `Ok(None)` when the profile file or
+/// `work_meta` table does not exist yet.
+fn inspect_profile_schema(profile: &Path) -> Result<Option<i64>, WorkbenchError> {
+    if !profile.exists() {
+        return Ok(None);
+    }
+    let flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = rusqlite::Connection::open_with_flags(profile, flags)
+        .map_err(|e| WorkbenchError::new("store_error", format!("cannot inspect profile schema: {e}")))?;
+    let has_work_meta: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_meta')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| WorkbenchError::new("store_error", format!("cannot inspect work_meta table: {e}")))?;
+    if !has_work_meta {
+        return Ok(None);
+    }
+    match conn.query_row("SELECT version FROM work_meta WHERE id = 1", [], |r| {
+        r.get::<_, i64>(0)
+    }) {
+        Ok(version) => Ok(Some(version)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(WorkbenchError::new(
+            "store_error",
+            format!("cannot read work_meta version: {e}"),
+        )),
+    }
+}
+
 /// Brings the profile this host owns to the current schema, and says so
 /// loudly when it cannot: the error goes to the caller, the log and the
 /// Diagnostics list, never into a silent fallback to a profile of the wrong
 /// shape.
-fn upgrade_owned_profile(store: &Store, profile: &Path) -> Result<(), WorkbenchError> {
+fn upgrade_owned_profile(
+    store: &Store,
+    profile: &Path,
+) -> Result<dc_store::workbench::UpgradeReport, WorkbenchError> {
     let subsystem = profile_upgrade_subsystem(profile);
     match store.upgrade_workbench_profile() {
         Ok(report) => {
             crate::supervisor::note_recovered(&subsystem);
-            if let Some(backup) = report.backup {
+            if let Some(backup) = &report.backup {
                 log::info!(target: "workbench", "profile upgraded from schema {} to {}; backup at {backup}", report.from, report.to);
             }
-            Ok(())
+            Ok(report)
         }
         Err(error) => {
             let reason = format!("{}: {}", error.code, error.message);

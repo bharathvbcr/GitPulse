@@ -1997,15 +1997,17 @@ fn serve_command(
 /// binary did. So when GitPulse has verified a `dcstore` — its identity, and
 /// that it opens the schema the vendored store opens — Manvi is handed that
 /// one. Without one, Manvi resolves as it always did, and the component
-/// inventory reports the stale or missing binary and why.
-fn attach_workbench(command: &mut Command, dir: &Path, profile: &Path, store: Option<&str>) {
+/// Attaches a workbench profile to a Manvi sidecar command using Waylode's
+/// verified, schema-matched `dcstore` binary.
+///
+/// `MANVI_STORE_BINARY` is always set unconditionally so Manvi never falls back
+/// to an unverified `dcstore` on `PATH` that could speak a different schema.
+fn attach_workbench(command: &mut Command, dir: &Path, profile: &Path, store: &str) {
     command.args([std::ffi::OsStr::new("--workbench-db"), profile.as_os_str()]);
     // The profile path is host-owned. Repository root overrides must not
     // redirect this session's configuration or initialization elsewhere.
     command.env("DEVCOUNCIL_ROOT", dir);
-    if let Some(store) = store {
-        command.env("MANVI_STORE_BINARY", store);
-    }
+    command.env("MANVI_STORE_BINARY", store);
 }
 
 fn spawn() -> Result<Sidecar, HarnessError> {
@@ -2034,8 +2036,17 @@ fn spawn_with_profile(
         }
     };
     if let Some(profile) = profile {
-        let store = crate::tool_install::components::verified_store_binary();
-        attach_workbench(&mut command, &dir, profile, store.as_deref());
+        let store = match crate::tool_install::components::verified_store_binary_result() {
+            Ok(store) => store,
+            Err(why) => {
+                scratch.remove();
+                return Err(HarnessError::Unavailable(format!(
+                    "cannot open workbench profile {}: {why}",
+                    profile.display()
+                )));
+            }
+        };
+        attach_workbench(&mut command, &dir, profile, &store);
     }
     // Its own process group, and registered, so this long-lived child dies
     // with us rather than outliving the app that started it.
@@ -2365,11 +2376,17 @@ fn spawn_hosted(
                     ),
                     _ => None,
                 };
-                let store = crate::tool_install::components::verified_store_binary();
+                let store = crate::tool_install::components::verified_store_binary_result()
+                    .map_err(|why| {
+                        HostedFailure::Blocked(HarnessError::Unavailable(format!(
+                            "cannot open workbench profile {}: {why}",
+                            profile.display()
+                        )))
+                    })?;
                 let mut command =
                     serve_command(&binary, &plan.paths.dir, selection, claude.as_ref())
                         .map_err(|e| HostedFailure::Fallback(e.message()))?;
-                attach_workbench(&mut command, &plan.paths.dir, profile, store.as_deref());
+                attach_workbench(&mut command, &plan.paths.dir, profile, &store);
                 command
                     .arg("--listen")
                     .arg(&plan.paths.socket)
@@ -4550,12 +4567,7 @@ done
         };
 
         let mut verified = sidecar_command("manvi", dir.path(), None, None);
-        attach_workbench(
-            &mut verified,
-            dir.path(),
-            &profile,
-            Some("/opt/dc/bin/dcstore"),
-        );
+        attach_workbench(&mut verified, dir.path(), &profile, "/opt/dc/bin/dcstore");
         assert_eq!(
             env(&verified, "MANVI_STORE_BINARY"),
             Some(Some("/opt/dc/bin/dcstore".into()))
@@ -4569,12 +4581,6 @@ done
             env(&verified, "DEVCOUNCIL_ROOT"),
             Some(Some(dir.path().as_os_str().to_owned()))
         );
-
-        // Nothing verified: the host's own resolution is left alone, never
-        // pointed at a binary GitPulse did not check.
-        let mut unverified = sidecar_command("manvi", dir.path(), None, None);
-        attach_workbench(&mut unverified, dir.path(), &profile, None);
-        assert_eq!(env(&unverified, "MANVI_STORE_BINARY"), None);
     }
 
     /// The harness runs a model-driven tool loop in a repository the user may

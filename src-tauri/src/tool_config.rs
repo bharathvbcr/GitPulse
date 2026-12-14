@@ -1954,6 +1954,8 @@ pub struct ToolConfig {
     #[serde(default)]
     pub manvi: ToolPaths,
     #[serde(default)]
+    pub dcstore: ToolPaths,
+    #[serde(default)]
     pub onboarding: OnboardingState,
     /// Absent in a `tools.json` written before this existed, which is exactly
     /// why the default is the shipped behaviour rather than "off".
@@ -2220,6 +2222,7 @@ impl Default for ToolConfig {
             version: CONFIG_VERSION,
             devmap: ToolPaths::default(),
             manvi: ToolPaths::default(),
+            dcstore: ToolPaths::default(),
             onboarding: OnboardingState::default(),
             session_alerts: SessionAlertSettings::default(),
             agent_defaults: StoredAgentPermissions::default(),
@@ -3738,6 +3741,16 @@ pub fn collect_stale(config: &ToolConfig) -> Vec<StalePath> {
             out.push(s);
         }
     }
+    if let Some(p) = config.dcstore.binary.as_deref() {
+        if let Some(s) = stale_binary("dcstore.binary", p) {
+            out.push(s);
+        }
+    }
+    if let Some(p) = config.dcstore.source_root.as_deref() {
+        if let Some(s) = stale_dir("dcstore.source_root", p) {
+            out.push(s);
+        }
+    }
     out
 }
 
@@ -3758,6 +3771,7 @@ pub fn saved_binary(tool: crate::tool_install::ExternalTool) -> Option<String> {
     let path = match tool {
         crate::tool_install::ExternalTool::Devmap => cfg.devmap.binary.clone(),
         crate::tool_install::ExternalTool::Manvi => cfg.manvi.binary.clone(),
+        crate::tool_install::ExternalTool::Dcstore => cfg.dcstore.binary.clone(),
     }?;
     if Path::new(&path).is_file() {
         Some(path)
@@ -3772,6 +3786,7 @@ pub fn saved_source_root(tool: crate::tool_install::ExternalTool) -> Option<Path
     let path = match tool {
         crate::tool_install::ExternalTool::Devmap => cfg.devmap.source_root.clone(),
         crate::tool_install::ExternalTool::Manvi => cfg.manvi.source_root.clone(),
+        crate::tool_install::ExternalTool::Dcstore => cfg.dcstore.source_root.clone(),
     }?;
     let pb = PathBuf::from(&path);
     if pb.is_dir() {
@@ -3791,6 +3806,9 @@ pub fn set_binary(tool: crate::tool_install::ExternalTool, binary: &str) -> Resu
             crate::tool_install::ExternalTool::Manvi => {
                 cfg.manvi.binary = Some(binary.to_string());
             }
+            crate::tool_install::ExternalTool::Dcstore => {
+                cfg.dcstore.binary = Some(binary.to_string());
+            }
         }
         Ok(())
     })
@@ -3804,6 +3822,9 @@ pub fn set_source_root(tool: crate::tool_install::ExternalTool, root: &str) -> R
             }
             crate::tool_install::ExternalTool::Manvi => {
                 cfg.manvi.source_root = Some(root.to_string());
+            }
+            crate::tool_install::ExternalTool::Dcstore => {
+                cfg.dcstore.source_root = Some(root.to_string());
             }
         }
         Ok(())
@@ -4389,6 +4410,7 @@ pub fn clear_binary(tool: crate::tool_install::ExternalTool) -> Result<(), Strin
         match tool {
             crate::tool_install::ExternalTool::Devmap => cfg.devmap.binary = None,
             crate::tool_install::ExternalTool::Manvi => cfg.manvi.binary = None,
+            crate::tool_install::ExternalTool::Dcstore => cfg.dcstore.binary = None,
         }
         Ok(())
     })
@@ -4401,6 +4423,7 @@ pub fn is_disabled(tool: crate::tool_install::ExternalTool) -> bool {
     match tool {
         crate::tool_install::ExternalTool::Devmap => cfg.devmap.disabled,
         crate::tool_install::ExternalTool::Manvi => cfg.manvi.disabled,
+        crate::tool_install::ExternalTool::Dcstore => cfg.dcstore.disabled,
     }
 }
 
@@ -4409,6 +4432,7 @@ pub fn set_disabled(tool: crate::tool_install::ExternalTool, disabled: bool) -> 
         match tool {
             crate::tool_install::ExternalTool::Devmap => cfg.devmap.disabled = disabled,
             crate::tool_install::ExternalTool::Manvi => cfg.manvi.disabled = disabled,
+            crate::tool_install::ExternalTool::Dcstore => cfg.dcstore.disabled = disabled,
         }
         Ok(())
     })

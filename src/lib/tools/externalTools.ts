@@ -19,7 +19,7 @@ import type { RepoMapFailure } from "../codeintel/types";
  */
 const MAP_FAILURE_MAX_CHARS = 240;
 
-export type ExternalTool = "devmap" | "manvi";
+export type ExternalTool = "devmap" | "manvi" | "dcstore";
 
 export type DevcouncilInAppPreset = "devmap" | "analysis";
 
@@ -92,6 +92,7 @@ export interface ToolConfigView {
     version: number;
     devmap: { source_root?: string | null; binary?: string | null; disabled?: boolean };
     manvi: { source_root?: string | null; binary?: string | null; disabled?: boolean };
+    dcstore?: { source_root?: string | null; binary?: string | null; disabled?: boolean };
     onboarding: {
       completed_at?: string | null;
       skipped_tools: string[];

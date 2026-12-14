@@ -183,7 +183,7 @@ fn catalogue() -> Vec<Spec<'static>> {
             purpose: "Manvi opens the profile workbench through it; without it managed runs and enhancements fail.",
             probe: Probe::VersionWithFallback(&[]),
             presets: &["analysis", "all"],
-            managed: None,
+            managed: Some(ExternalTool::Dcstore),
             host_env: Some("MANVI_STORE_BINARY"),
             workbench_schema: Some(crate::workbench::WORKBENCH_SCHEMA),
         },
@@ -278,17 +278,36 @@ fn host_located(id: &str, host_choice: Option<&std::ffi::OsStr>) -> Option<Strin
 }
 
 /// The `dcstore` the Manvi host should open the profile workbench through:
-/// located as the host would find it, and probed as the inventory probes it —
-/// its identity, and that it opens the workbench schema GitPulse's vendored
-/// store opens. `None` when no such binary is installed.
-pub(crate) fn verified_store_binary() -> Option<String> {
-    let spec = catalogue().into_iter().find(|spec| spec.id == "dcstore")?;
+/// located through Waylode's managed `ExternalTool::Dcstore` (`app_bin_dir()`
+/// before `PATH`), and probed as the inventory probes it — its identity, and
+/// that it opens the workbench schema GitPulse's vendored store opens.
+/// Returns `Err(reason)` when no schema-matched binary is available.
+pub(crate) fn verified_store_binary_result() -> Result<String, String> {
+    let Some(spec) = catalogue().into_iter().find(|spec| spec.id == "dcstore") else {
+        return Err("dcstore component spec is missing from catalogue".into());
+    };
     let status = probe(&spec);
     if status.installed {
-        status.path
+        status
+            .path
+            .ok_or_else(|| "verified dcstore reported installed without a path".into())
     } else {
-        None
+        Err(status.reason.unwrap_or_else(|| {
+            format!(
+                "no schema-{} `dcstore` binary is installed in Waylode's bin directory",
+                crate::workbench::WORKBENCH_SCHEMA
+            )
+        }))
     }
+}
+
+/// The `dcstore` the Manvi host should open the profile workbench through:
+/// located through Waylode's managed `ExternalTool::Dcstore` (`app_bin_dir()`
+/// before `PATH`), and probed as the inventory probes it — its identity, and
+/// that it opens the workbench schema GitPulse's vendored store opens. `None`
+/// when no such binary is installed.
+pub(crate) fn verified_store_binary() -> Option<String> {
+    verified_store_binary_result().ok()
 }
 
 fn probe(spec: &Spec<'_>) -> ComponentStatus {
@@ -1204,5 +1223,19 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn dcstore_spec_is_managed_by_external_tool_dcstore() {
+        let specs = catalogue();
+        let dcstore = specs
+            .iter()
+            .find(|s| s.id == "dcstore")
+            .expect("dcstore must be in the component catalogue");
+        assert_eq!(
+            dcstore.managed,
+            Some(ExternalTool::Dcstore),
+            "dcstore must resolve through Waylode's managed ExternalTool::Dcstore before PATH"
+        );
     }
 }

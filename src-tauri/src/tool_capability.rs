@@ -50,7 +50,7 @@ impl Entry {
 /// re-probe an expired entry while the others wait for its answer.
 struct CapabilityCache {
     slots: Mutex<Slots>,
-    gates: [Mutex<()>; 2],
+    gates: [Mutex<()>; 3],
 }
 
 /// The answers and, per tool, how many times they have been invalidated. A
@@ -58,18 +58,18 @@ struct CapabilityCache {
 /// invalidation passed while it ran, so an answer read before an install is
 /// never written back after it.
 struct Slots {
-    entries: [Option<Entry>; 2],
-    epochs: [u64; 2],
+    entries: [Option<Entry>; 3],
+    epochs: [u64; 3],
 }
 
 impl CapabilityCache {
     const fn new() -> Self {
         Self {
             slots: Mutex::new(Slots {
-                entries: [None, None],
-                epochs: [0, 0],
+                entries: [None, None, None],
+                epochs: [0, 0, 0],
             }),
-            gates: [Mutex::new(()), Mutex::new(())],
+            gates: [Mutex::new(()), Mutex::new(()), Mutex::new(())],
         }
     }
 
@@ -131,7 +131,7 @@ impl CapabilityCache {
 
     fn invalidate_all(&self) {
         let mut slots = self.slots();
-        slots.entries = [None, None];
+        slots.entries = [None, None, None];
         for epoch in &mut slots.epochs {
             *epoch += 1;
         }
@@ -177,6 +177,7 @@ fn idx(tool: ExternalTool) -> usize {
     match tool {
         ExternalTool::Devmap => 0,
         ExternalTool::Manvi => 1,
+        ExternalTool::Dcstore => 2,
     }
 }
 
