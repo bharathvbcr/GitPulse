@@ -33,6 +33,16 @@ export interface DeleteOutcome {
   left_behind: boolean;
 }
 
+/** What a file-tree duplicate copied (Rust `git_writer::CopyOutcome`). */
+export interface CopyOutcome {
+  from: string;
+  to: string;
+  /** Number of files (including symlinks) copied into `to`. */
+  files_copied: number;
+  /** Number of ignored entries or nested `.git` directories skipped during a directory copy. */
+  skipped_ignored: number;
+}
+
 /**
  * A text file's line-ending style (Rust `text_shape::LineEnding`). `mixed`
  * includes any lone CR: the editor's textarea turns all of them into LF, so

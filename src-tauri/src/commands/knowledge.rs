@@ -212,6 +212,30 @@ pub async fn cmd_delete_path(
     .await
 }
 
+/// Duplicates a file or directory from the file tree. Tracked and untracked
+/// non-ignored entries are copied; ignored entries are skipped and reported.
+/// Every planned destination path is judged through `guard_files` before
+/// anything is written to disk.
+#[tauri::command(async)]
+pub async fn cmd_copy_path(
+    repo_path: String,
+    from: String,
+    to: String,
+) -> Result<Guarded<crate::engine::git_writer::CopyOutcome>, IpcError> {
+    off_thread(move || {
+        let fold = VerdictFold::default();
+        let output = GitWriter::copy_path(&repo_path, &from, &to, |dest_paths| {
+            for path in dest_paths {
+                fold.record(guard_file(&repo_path, path, "modify")?);
+            }
+            Ok(())
+        })?;
+        let policy = fold.finish().ok_or("Copy did not produce a verdict")?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;

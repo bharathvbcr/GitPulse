@@ -175,6 +175,7 @@ describe("components never send a mutating command themselves", () => {
       "cmd_worktree_cow_sync",
       "cmd_move_path",
       "cmd_delete_path",
+      "cmd_copy_path",
       "cmd_create_file",
       "cmd_deadbranch_clean",
       "cmd_deadbranch_restore",

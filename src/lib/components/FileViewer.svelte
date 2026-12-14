@@ -2,14 +2,38 @@
   import { createRepoPanelCache } from "../panels/repoPanelCache";
   import { hostPlatform } from "../stores/platformStore";
   import { shortcutTextLabel } from "../ui/platformCopy";
-  import type { EditorTabState } from "../files/editorTabs";
   import type { FileSidePane } from "../files/filePaneLayout";
   import { livePulsePref } from "../files/livePulsePref";
   import { consumePin, pinRequest } from "../files/pinRequests";
+  import { consumeSplitOpen, splitOpenRequest } from "../files/splitOpenRequests";
+  import { recordOpenEditorTabs } from "../files/openTabsRegistry";
   import { requestTreeReveal, revealRequest, treeRevealRequest } from "../files/revealRequests";
-  import { overwriteNote } from "../files/overwriteNote";
   import { draftPaths } from "../files/openDocuments";
-  import { loadPersistedEditorTabs, savePersistedEditorTabs } from "../files/editorTabPersist";
+  import { loadPersistedEditorTree, savePersistedEditorTree } from "../files/editorTabPersist";
+  import {
+    activateTabInGroup,
+    allOpenTabPaths,
+    canSplitGroup,
+    closeGroup,
+    closeTabInGroup,
+    closeTabsInGroup,
+    countLeafGroups,
+    createSingleGroupTree,
+    cycleFocusGroup,
+    findLeafGroup,
+    focusGroup,
+    getFocusedGroup,
+    horizontalPaneSpan,
+    listLeafGroups,
+    openFileInGroup,
+    openFileInSplit,
+    pinTabInGroup,
+    splitGroup,
+    updateLeafTabs,
+    updateSplitRatio,
+    type EditorGroupTree,
+    type SplitDirection,
+  } from "../files/editorGroupTree";
   import {
     createLatestOwnerRegistry,
     editorFileSaveQueue,
@@ -17,7 +41,7 @@
   } from "../files/serialSave";
 
   const tabCache = createRepoPanelCache<{
-    tabs: EditorTabState;
+    tree: EditorGroupTree;
     explorerOpen: boolean;
     preferredSidePane: FileSidePane;
   }>({
@@ -44,7 +68,6 @@
   import {
     PanelLeftClose,
     PanelLeftOpen,
-    FileText,
     Copy,
     ExternalLink,
     FileCode2,
@@ -52,9 +75,9 @@
     X,
     Layers,
     GitCommit,
-    ShieldAlert,
     Activity,
     Columns2,
+    Rows2,
     XCircle,
   } from "@lucide/svelte";
   import { describeError } from "../ui/copy/describeFailure";
@@ -77,10 +100,9 @@
     openDocuments,
     saveDocument,
   } from "../files/openDocuments";
-  import EditorConflictBanner from "./files/EditorConflictBanner.svelte";
+  import EditorSplitTree from "./files/EditorSplitTree.svelte";
   import FileTreeColumn from "./files/FileTreeColumn.svelte";
   import ExplorerRail from "./files/ExplorerRail.svelte";
-  import LazyView from "./LazyView.svelte";
   import { explorerLens, setEditorLens, toggleBlameLens } from "../files/explorerLens";
   import {
     clearExplorerBrowseFolder,
@@ -92,11 +114,9 @@
   import { matchSvgViewMode, svgViewModeRequest } from "../files/svgPreview";
   import { dockExplorerRepos, sidebarExplorerDocked } from "../sidebar/layoutStore";
   import { isCaseInsensitiveFs, sameRepo } from "../repos/paths";
-  import MediaViewer from "./files/MediaViewer.svelte";
   import { sendToAgentFromPage } from "../terminal/sendFromPage";
   import LivePulseDashboard from "./files/LivePulseDashboard.svelte";
   import FileHistoryMenu from "./files/FileHistoryMenu.svelte";
-  import EmptyState from "./EmptyState.svelte";
   import LanguageLogo from "./LanguageLogo.svelte";
   import ScrollCue from "./ScrollCue.svelte";
   import { classifyFileChange, statusBadgeClass, statusBadgeLabel } from "../files/fileStatus";
@@ -109,17 +129,12 @@
     FILE_DASHBOARD_WIDTH,
     FILE_EDITOR_MIN_WIDTH,
     FILE_SIDE_CARD_GUTTERS,
+    maxVisibleEditorSplits,
     resolveFilePaneLayout,
   } from "../files/filePaneLayout";
   import {
-    activateEditorTab,
-    closeEditorTabs,
     dirtyEditorTabPaths,
-    emptyEditorTabs,
-    openPinned,
-    openPreview,
     pinEditorTab,
-    type EditorTabState as Tabs,
   } from "../files/editorTabs";
 
   /** Id of the editor region the open-file tabs control. */
@@ -133,7 +148,7 @@
   // App-wide and remembered across launches (`livePulsePref`), so hiding Live
   // pulse sticks across repository switches and restarts.
   const dashboardOpen = $derived($livePulsePref.visible);
-  let tabState = $state<Tabs>(emptyEditorTabs());
+  let groupTree = $state<EditorGroupTree>(createSingleGroupTree());
   let fileViewRoot: HTMLDivElement | undefined = $state();
   let fileViewWidth = $state(0);
   let preferredSidePane = $state<FileSidePane>("explorer");
@@ -141,27 +156,22 @@
 
   /** How this page names itself to the open-file store, which owns every file's text, draft and save. */
   const HOLDER = "code-page";
-  let prevLoadKey = "";
+  let loadedDocKeys = new Map<string, string>();
   let hydratedRepo: string | null = null;
   let lastAppliedStoreFile = "";
   let viewerLease: LatestOwnerLease | null = null;
 
-  let openTabs = $derived(tabState.tabs);
-  let activeTabPath = $derived(tabState.active);
+  const focusedGroup = $derived(getFocusedGroup(groupTree));
+  const leafGroups = $derived(listLeafGroups(groupTree.root));
+  const leafCount = $derived(countLeafGroups(groupTree.root));
+  const canSplitMore = $derived(canSplitGroup(groupTree));
+  let openTabs = $derived(focusedGroup.tabs.tabs);
+  let activeTabPath = $derived(focusedGroup.tabs.active);
   const browseFolderPath = $derived($explorerBrowseFolder?.folderPath ?? null);
   const isBrowseFolder = $derived(browseFolderPath !== null);
   const activeRoot = $derived(browseFolderPath ?? $currentRepoPath);
-  /** The open file's document: its text, its one draft, and a refused save's conflict. */
+  /** The focused group's active document (used for breadcrumb dirty badge). */
   const activeDoc = $derived(documentIn($openDocuments, activeRoot, activeTabPath));
-  /**
-   * A reload of the open file (a status change, an agent edit, a refused save)
-   * swaps the blob in place, so the viewer keeps its scroll, selection, find
-   * bar and view mode; only a different file, or a different repository's file
-   * of the same name (its own document), shows the placeholder.
-   */
-  const activeBlob = $derived(activeDoc?.blob ?? null);
-  const isLoadingFile = $derived(Boolean(activeDoc?.loading));
-  const fileError = $derived(activeDoc?.error ?? null);
   let activeDraft = $derived(activeDoc?.draft ?? undefined);
   let activeTabDirty = $derived(activeDraft !== undefined);
   /** True when `path` carries a draft in the repository on screen; tracked when read in a template. */
@@ -172,12 +182,6 @@
   function isDirtyHere(path: string): boolean {
     return hydratedRepo !== null && hasDraft(hydratedRepo, path);
   }
-  /**
-   * Set while the open file's draft was made from a version of it that is no
-   * longer on disk: a save was refused, or the blob that reloaded carries a
-   * different base than the draft. `actual` is the version Overwrite saves over.
-   */
-  let activeConflict = $derived(documentConflict(activeDoc));
   // One file tree per checkout, sidebar > dock > page. This page's rail always
   // shows the current repository (its ExplorerRail takes no repoPath). The
   // sidebar's Explorer shows that same checkout, so "the sidebar shows its
@@ -212,6 +216,12 @@
   let explorerReserve = $derived(
     FILE_EDITOR_MIN_WIDTH + FILE_SIDE_CARD_GUTTERS + (paneLayout.dashboardVisible ? FILE_DASHBOARD_WIDTH + FILE_SIDE_CARD_GUTTERS : 0),
   );
+  const maxAllowedHorizontalSplits = $derived(maxVisibleEditorSplits(fileViewWidth, paneLayout));
+  const collapsedToFocused = $derived(
+    leafCount > 1 && horizontalPaneSpan(groupTree.root) > maxAllowedHorizontalSplits,
+  );
+  const renderedTreeNode = $derived(collapsedToFocused ? focusedGroup : groupTree.root);
+  const showMultiPaneChrome = $derived(leafCount > 1 && !collapsedToFocused);
 
   let pathSegments = $derived.by(() => (activeTabPath ? activeTabPath.split("/") : []));
 
@@ -225,69 +235,107 @@
   function persistTabs(repo: string | null, commit = false) {
     if (!repo) return;
     tabCache.set(repo, {
-      tabs: {
-        tabs: tabState.tabs,
-        active: tabState.active,
-      },
+      tree: groupTree,
       explorerOpen,
       preferredSidePane,
     });
+    const allPaths = allOpenTabPaths(groupTree);
     // Open tabs outlive this component (the cache, then storage), so they are
     // claimed in the store whether or not they are on screen.
-    claimDocuments(repo, HOLDER, tabState.tabs.map((tab) => tab.path));
+    claimDocuments(repo, HOLDER, allPaths);
+    recordOpenEditorTabs(repo, allPaths);
     if (isExplorerBrowseFolder(repo)) return;
-    savePersistedEditorTabs(repo, {
-      tabs: tabState.tabs.map((tab) => ({ path: tab.path, preview: tab.preview })),
-      active: tabState.active,
-    }, commit);
+    savePersistedEditorTree(repo, groupTree, commit);
   }
 
   function previewFile(path: string) {
     if (!path) return;
     compactPane = null;
-    tabState = openPreview(tabState, path, isDirtyHere);
+    const focused = getFocusedGroup(groupTree);
+    groupTree = openFileInGroup(groupTree, focused.id, path, "preview", isDirtyHere);
+    lastAppliedStoreFile = path;
     repoStore.selectFilePath(path);
     persistTabs(hydratedRepo);
   }
 
-  function pinFile(path: string) {
+  function pinFile(path: string, groupId?: string) {
     if (!path) return;
     compactPane = null;
-    tabState = openPinned(tabState, path);
+    const targetId = groupId ?? getFocusedGroup(groupTree).id;
+    groupTree = openFileInGroup(groupTree, targetId, path, "pinned");
+    lastAppliedStoreFile = path;
     repoStore.selectFilePath(path);
     persistTabs(hydratedRepo);
   }
 
-  function activateTab(path: string) {
+  function activateTab(path: string, groupId?: string) {
     if (!path) return;
-    tabState = activateEditorTab(tabState, path);
+    const targetId = groupId ?? getFocusedGroup(groupTree).id;
+    groupTree = activateTabInGroup(groupTree, targetId, path);
+    lastAppliedStoreFile = path;
     repoStore.selectFilePath(path);
     persistTabs(hydratedRepo);
+  }
+
+  function handleFocusGroup(groupId: string) {
+    const next = focusGroup(groupTree, groupId);
+    if (next === groupTree) return;
+    groupTree = next;
+    syncSelectedFilePath();
+    persistTabs(hydratedRepo);
+  }
+
+  function handleSplitGroup(groupId: string, direction: SplitDirection) {
+    const next = splitGroup(groupTree, groupId, direction);
+    if (next === groupTree) return;
+    groupTree = next;
+    syncSelectedFilePath();
+    persistTabs(hydratedRepo, true);
+  }
+
+  function handleResizeSplit(splitId: string, ratio: number) {
+    const next = updateSplitRatio(groupTree, splitId, ratio);
+    if (next === groupTree) return;
+    groupTree = next;
+    persistTabs(hydratedRepo);
+  }
+
+  function isOpenInAnotherLeaf(excludeGroupId: string, path: string): boolean {
+    return listLeafGroups(groupTree.root).some(
+      (leaf) => leaf.id !== excludeGroupId && leaf.tabs.tabs.some((tab) => tab.path === path),
+    );
   }
 
   /**
    * Asks before the drafts of `candidatePaths` are thrown away. Resolves the
    * paths whose drafts the caller must now discard, or null when the user kept
    * them. `closing` is a tab going away rather than a draft being thrown away:
-   * a draft another host (a terminal split) still shows is that host's to
-   * keep, so it neither asks nor goes.
+   * a draft another host (a terminal split) or another editor split group still
+   * shows is theirs to keep, so it neither asks nor goes.
    */
   async function confirmDiscardDrafts(
     candidatePaths: readonly string[],
     closing: boolean,
+    closingGroupId?: string,
   ): Promise<string[] | null> {
     const repo = hydratedRepo;
     if (!repo) return null;
-    // An accepted save owns the disk outcome. Let it settle before deciding
-    // what remains dirty, so “Discard” can never race a queued write that
-    // later persists the content the user explicitly chose to discard.
     const saveKeys = [...new Set(candidatePaths)].map((path) => documentKey(repo, path));
     await fileSaveQueue.whenIdle(saveKeys);
     if (!isCurrentViewer(repo)) return null;
+    const targetTabs = closingGroupId
+      ? (findLeafGroup(groupTree.root, closingGroupId)?.tabs ?? getFocusedGroup(groupTree).tabs)
+      : getFocusedGroup(groupTree).tabs;
     const dirtyPaths = dirtyEditorTabPaths(
-      tabState,
+      targetTabs,
       candidatePaths,
-      (path) => hasDraft(repo, path) && !(closing && isHeldElsewhere(repo, path, HOLDER)),
+      (path) =>
+        hasDraft(repo, path) &&
+        !(
+          closing &&
+          (isHeldElsewhere(repo, path, HOLDER) ||
+            (closingGroupId ? isOpenInAnotherLeaf(closingGroupId, path) : false))
+        ),
     );
     if (dirtyPaths.length === 0) return [];
     const names = dirtyPaths.length <= 3
@@ -302,14 +350,17 @@
     return confirmed ? dirtyPaths : null;
   }
 
-  /** Closes exactly these tabs after asking about their drafts; false when the user kept them. */
-  async function closeTabsAfterConfirm(paths: readonly string[]): Promise<boolean> {
+  /** Closes exactly these tabs in `groupId` after asking about their drafts; false when the user kept them. */
+  async function closeTabsAfterConfirm(
+    groupId: string,
+    paths: readonly string[],
+  ): Promise<boolean> {
     const repo = hydratedRepo;
     if (!repo) return false;
-    const discarded = await confirmDiscardDrafts(paths, true);
+    const discarded = await confirmDiscardDrafts(paths, true, groupId);
     if (discarded === null || !isCurrentViewer(repo)) return false;
     for (const path of discarded) discardDraft(repo, path);
-    tabState = closeEditorTabs(tabState, paths);
+    groupTree = closeTabsInGroup(groupTree, groupId, paths);
     return true;
   }
 
@@ -318,40 +369,59 @@
   }
 
   function syncSelectedFilePath() {
-    lastAppliedStoreFile = tabState.active ?? "";
-    repoStore.selectFilePath(tabState.active);
+    const active = getFocusedGroup(groupTree).tabs.active;
+    lastAppliedStoreFile = active ?? "";
+    repoStore.selectFilePath(active);
   }
 
-  async function closeTab(path: string, event?: MouseEvent) {
+  async function closeTab(path: string, event?: MouseEvent, groupId?: string) {
     event?.stopPropagation();
     const repo = hydratedRepo;
     if (!repo) return;
-    if (!(await closeTabsAfterConfirm([path]))) return;
+    const targetId = groupId ?? getFocusedGroup(groupTree).id;
+    const discarded = await confirmDiscardDrafts([path], true, targetId);
+    if (discarded === null || !isCurrentViewer(repo)) return;
+    for (const p of discarded) discardDraft(repo, p);
+    groupTree = closeTabInGroup(groupTree, targetId, path);
     syncSelectedFilePath();
     persistTabs(repo, true);
-    if (!tabState.active) prevLoadKey = "";
+  }
+
+  async function handleCloseGroup(groupId: string) {
+    const repo = hydratedRepo;
+    if (!repo) return;
+    const leaf = findLeafGroup(groupTree.root, groupId);
+    if (!leaf) return;
+    const paths = leaf.tabs.tabs.map((tab) => tab.path);
+    const discarded = await confirmDiscardDrafts(paths, true, groupId);
+    if (discarded === null || !isCurrentViewer(repo)) return;
+    for (const p of discarded) discardDraft(repo, p);
+    groupTree = closeGroup(groupTree, groupId);
+    syncSelectedFilePath();
+    persistTabs(repo, true);
   }
 
   async function closeAllTabs() {
     const repo = hydratedRepo;
     if (!repo) return;
-    const pathsAtRequest = tabState.tabs.map((tab) => tab.path);
-    if (!(await closeTabsAfterConfirm(pathsAtRequest))) return;
+    const focused = getFocusedGroup(groupTree);
+    const pathsAtRequest = focused.tabs.tabs.map((tab) => tab.path);
+    if (!(await closeTabsAfterConfirm(focused.id, pathsAtRequest))) return;
     syncSelectedFilePath();
     persistTabs(repo, true);
-    if (!tabState.active) prevLoadKey = "";
   }
 
   async function closeOtherTabs() {
-    const keepPath = tabState.active;
+    const focused = getFocusedGroup(groupTree);
+    const keepPath = focused.tabs.active;
     if (!keepPath) return;
     const repo = hydratedRepo;
     if (!repo) return;
-    const pathsToClose = tabState.tabs
+    const pathsToClose = focused.tabs.tabs
       .filter((tab) => tab.path !== keepPath)
       .map((tab) => tab.path);
-    if (!(await closeTabsAfterConfirm(pathsToClose))) return;
-    tabState = pinEditorTab(tabState, keepPath);
+    if (!(await closeTabsAfterConfirm(focused.id, pathsToClose))) return;
+    groupTree = pinTabInGroup(groupTree, focused.id, keepPath);
     syncSelectedFilePath();
     persistTabs(repo, true);
   }
@@ -402,10 +472,11 @@
   }
 
   /** Overwrite: save the draft over exactly the disk version the refusal saw. */
-  async function overwriteDraft() {
-    const path = activeTabPath;
-    const draft = activeDraft;
-    const conflict = activeConflict;
+  async function overwriteDraft(targetPath?: string) {
+    const path = targetPath ?? activeTabPath;
+    const doc = documentIn(get(openDocuments), activeRoot, path);
+    const draft = doc?.draft ?? undefined;
+    const conflict = documentConflict(doc);
     if (!path || !draft || !conflict) return;
     // With no version on record the write is unconditional, so it is asked for.
     if (
@@ -430,8 +501,8 @@
   }
 
   /** Reload: discard the draft (after confirming) and show what is on disk. */
-  async function reloadFromDisk() {
-    const path = activeTabPath;
+  async function reloadFromDisk(targetPath?: string) {
+    const path = targetPath ?? activeTabPath;
     if (!path) return;
     if (!(await requestDiscardDraft(path))) return;
     const repo = hydratedRepo;
@@ -609,6 +680,11 @@
     } else if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "d") {
       e.preventDefault();
       toggleSidePane("dashboard");
+    } else if ((e.metaKey || e.ctrlKey) && e.altKey && !e.shiftKey && (e.key === "ArrowRight" || e.key === "ArrowLeft") && leafCount > 1) {
+      e.preventDefault();
+      groupTree = cycleFocusGroup(groupTree, e.key === "ArrowRight" ? 1 : -1);
+      syncSelectedFilePath();
+      persistTabs(hydratedRepo);
     } else if (!e.metaKey && !e.ctrlKey && !e.altKey && e.key.toLowerCase() === "o" && activeTabPath && !isBrowseFolder) {
       if (isSurfaceShortcutEligible(fileViewRoot, e.target)) {
         e.preventDefault();
@@ -644,9 +720,9 @@
     if (!repo) {
       untrack(() => {
         compactPane = null;
-        tabState = emptyEditorTabs();
+        groupTree = createSingleGroupTree();
       });
-      prevLoadKey = "";
+      loadedDocKeys = new Map();
       return;
     }
     const browsingNow = isExplorerBrowseFolder(repo);
@@ -662,10 +738,10 @@
     }
     let cached = tabCache.get(repo);
     if (!cached && !browsingNow) {
-      const disk = loadPersistedEditorTabs(repo);
-      if (disk && disk.tabs.length > 0) {
+      const disk = loadPersistedEditorTree(repo);
+      if (disk && allOpenTabPaths(disk).length > 0) {
         cached = {
-          tabs: disk,
+          tree: disk,
           explorerOpen: true,
           preferredSidePane: "explorer",
         };
@@ -675,24 +751,27 @@
     untrack(() => {
       compactPane = null;
       if (cached) {
-        tabState = cached.tabs;
+        groupTree = cached.tree;
         explorerOpen = cached.explorerOpen;
         preferredSidePane = cached.preferredSidePane ?? "explorer";
       } else {
-        tabState = emptyEditorTabs();
+        groupTree = createSingleGroupTree();
         explorerOpen = true;
         preferredSidePane = "explorer";
       }
+      const allPaths = allOpenTabPaths(groupTree);
       // Tabs restored from storage are open before any mutation announces them.
-      claimDocuments(repo, HOLDER, tabState.tabs.map((tab) => tab.path));
+      claimDocuments(repo, HOLDER, allPaths);
+      recordOpenEditorTabs(repo, allPaths);
       // Leaving a read-only browse folder restores the repository's own active tab
       // so a browse-only file name does not try to load inside the Git repository.
       if (prevWasBrowse && !browsingNow) {
-        lastAppliedStoreFile = tabState.active ?? "";
-        repoStore.selectFilePath(tabState.active);
+        const active = getFocusedGroup(groupTree).tabs.active;
+        lastAppliedStoreFile = active ?? "";
+        repoStore.selectFilePath(active);
       }
     });
-    prevLoadKey = "";
+    loadedDocKeys = new Map();
   });
 
   const storeSelection = $derived($repoStore.selectedFilePath);
@@ -705,11 +784,12 @@
     if (storeSelected === lastAppliedStoreFile) return;
     lastAppliedStoreFile = storeSelected;
     untrack(() => {
-      if (!tabState.tabs.some((t) => t.path === storeSelected)) {
-        tabState = openPreview(tabState, storeSelected, isDirtyHere);
+      const focused = getFocusedGroup(groupTree);
+      if (!focused.tabs.tabs.some((t) => t.path === storeSelected)) {
+        groupTree = openFileInGroup(groupTree, focused.id, storeSelected, "preview", isDirtyHere);
         persistTabs(hydratedRepo);
       } else {
-        tabState = activateEditorTab(tabState, storeSelected);
+        groupTree = activateTabInGroup(groupTree, focused.id, storeSelected);
       }
     });
   });
@@ -728,6 +808,23 @@
     untrack(() => {
       if (hydratedRepo !== repo || !consumePin(repo, ask.path)) return;
       pinFile(ask.path);
+    });
+  });
+
+  // Quick Open `Cmd+Enter` / `Ctrl+Enter` requests opening a file in an adjacent split.
+  const splitAsk = $derived($splitOpenRequest);
+  $effect(() => {
+    const ask = splitAsk;
+    const repo = activeRoot;
+    if (!ask || !repo) return;
+    untrack(() => {
+      const consumed = consumeSplitOpen(repo);
+      if (hydratedRepo !== repo || !consumed) return;
+      compactPane = null;
+      groupTree = openFileInSplit(groupTree, consumed.path, consumed.direction);
+      lastAppliedStoreFile = consumed.path;
+      repoStore.selectFilePath(consumed.path);
+      persistTabs(hydratedRepo, true);
     });
   });
 
@@ -768,50 +865,72 @@
     });
   });
 
-  // The open file is held while it is shown, so the store keeps its text
-  // loaded and drops it once no host shows it. Declared before the read below,
-  // which needs the hold in place.
+  // Every leaf's active file is held while it is shown, so the store keeps its
+  // text loaded and drops it once no host shows it. Declared before the read
+  // below, which needs the hold in place.
+  const visibleLeafPaths = $derived.by(() => {
+    const paths = new Set<string>();
+    for (const leaf of leafGroups) {
+      if (leaf.tabs.active) paths.add(leaf.tabs.active);
+    }
+    return [...paths];
+  });
   $effect(() => {
     const repo = activeRoot;
-    const path = tabState.active;
-    if (!repo || !path) return;
-    return holdDocument(repo, path, HOLDER);
+    const paths = visibleLeafPaths;
+    if (!repo || paths.length === 0) return;
+    const releases = paths.map((path) => holdDocument(repo, path, HOLDER));
+    return () => {
+      for (const release of releases) release();
+    };
   });
 
   // A tab that owns unsaved work is kept: the draft may have been typed in a
-  // terminal split, which this page's own handlers never see.
+  // terminal split or sibling pane, which this page's own handlers never see.
   $effect(() => {
     const docs = $openDocuments;
     const repo = activeRoot;
-    const tabs = tabState.tabs;
+    const leaves = leafGroups;
     if (!repo) return;
     untrack(() => {
-      let next = tabState;
-      for (const tab of tabs) {
-        if (tab.preview && documentIn(docs, repo, tab.path)?.draft) next = pinEditorTab(next, tab.path);
+      let next = groupTree;
+      for (const leaf of leaves) {
+        for (const tab of leaf.tabs.tabs) {
+          if (tab.preview && documentIn(docs, repo, tab.path)?.draft) {
+            next = updateLeafTabs(next, leaf.id, (tabs) => pinEditorTab(tabs, tab.path));
+          }
+        }
       }
-      if (next === tabState) return;
-      tabState = next;
+      if (next === groupTree) return;
+      groupTree = next;
       persistTabs(hydratedRepo);
     });
   });
 
-  const activeStatusCode = $derived(
-    tabState.active && !isBrowseFolder
-      ? ($repoStore.statuses.find((s) => s.path === tabState.active)?.status_code ?? "")
-      : "",
-  );
+  const visibleStatusSignature = $derived.by(() => {
+    const statuses = isBrowseFolder ? [] : $repoStore.statuses;
+    return visibleLeafPaths.map((path) => {
+      const code = statuses.find((s) => s.path === path)?.status_code ?? "";
+      return [path, `${activeRoot ?? ""}\u0000${path}\u0000${code}`] as const;
+    });
+  });
   $effect(() => {
     const repo = activeRoot;
-    const path = tabState.active;
-    const code = activeStatusCode;
-    const key = `${repo ?? ""}\u0000${path ?? ""}\u0000${code}`;
-    if (key === prevLoadKey) return;
-    prevLoadKey = key;
-    if (!repo || !path) return;
-    // Forced: the open file is read again on every activation and status
-    // change, kept on screen meanwhile. Held above, so the store keeps it.
-    void loadDocument(repo, path, { force: true });
+    const entries = visibleStatusSignature;
+    if (!repo) {
+      loadedDocKeys = new Map();
+      return;
+    }
+    const activeSet = new Set(entries.map(([path]) => path));
+    for (const path of [...loadedDocKeys.keys()]) {
+      if (!activeSet.has(path)) loadedDocKeys.delete(path);
+    }
+    for (const [path, key] of entries) {
+      if (loadedDocKeys.get(path) === key) continue;
+      loadedDocKeys.set(path, key);
+      // Forced: each visible file is read again on activation and status change.
+      void loadDocument(repo, path, { force: true });
+    }
   });
 
   $effect(() => {
@@ -988,6 +1107,46 @@
     {/if}
 
     <div class="flex items-center gap-1 shrink-0">
+      {#if collapsedToFocused}
+        <button
+          type="button"
+          onclick={() => {
+            groupTree = cycleFocusGroup(groupTree, 1);
+            syncSelectedFilePath();
+            persistTabs(hydratedRepo);
+          }}
+          class="gp-btn px-1.5! text-micro text-textMuted hover:text-textPrimary"
+          data-size="sm"
+          title="Window too narrow for side-by-side splits — click to cycle panes"
+          data-testid="collapsed-splits-badge"
+        >
+          {leafCount} panes
+        </button>
+      {/if}
+
+      {#if canSplitMore && activeTabPath}
+        <button
+          type="button"
+          onclick={() => handleSplitGroup(focusedGroup.id, "horizontal")}
+          aria-label="Split editor right"
+          title="Split editor right"
+          data-testid="split-editor-right"
+          class="gp-icon-btn text-textMuted hover:text-textPrimary" data-size="sm"
+        >
+          <Columns2 size={13} />
+        </button>
+        <button
+          type="button"
+          onclick={() => handleSplitGroup(focusedGroup.id, "vertical")}
+          aria-label="Split editor down"
+          title="Split editor down"
+          data-testid="split-editor-down"
+          class="gp-icon-btn text-textMuted hover:text-textPrimary" data-size="sm"
+        >
+          <Rows2 size={13} />
+        </button>
+      {/if}
+
       {#if openTabs.length > 1}
         <!-- Two word-buttons used to sit here eating roughly 130px of the tab
              strip on every repository with more than one file open. -->
@@ -1171,61 +1330,32 @@
     {/if}
 
     {#if paneLayout.editorVisible}
-      <!-- The panel the open-file tabs control; the strip announced the
-           relationship with no referent before this id existed. -->
-      <div
-        id={EDITOR_PANE_ID}
-        role="tabpanel"
-        class="flex-1 flex flex-col min-w-0 h-full bg-background overflow-hidden relative"
-      >
-        {#if $explorerLens.lens === "blame" && activeTabPath}
-          <!-- Blame reads the same selection the tabs drive, so it follows
-               the active tab. It does not wait for the editor's read. -->
-          <LazyView load={loadBlame} name="Blame" />
-        {:else if isLoadingFile && !activeBlob}
-          <div class="flex-1 flex flex-col items-center justify-center text-textMuted text-xs gap-2">
-            <span>Loading file contents…</span>
-          </div>
-        {:else if fileError}
-          <div class="flex-1 flex flex-col items-center justify-center text-danger text-xs p-6 text-center">
-            <ShieldAlert size={28} class="mb-2 text-danger" />
-            <span class="font-semibold text-sm text-danger mb-1">Couldn't read this file.</span>
-            <span class="max-w-md font-mono text-meta">{fileError}</span>
-          </div>
-        {:else if activeBlob && activeTabPath}
-          {#if activeConflict && activeDraft}
-            <EditorConflictBanner
-              path={activeTabPath}
-              unbased={activeConflict.actual === null}
-              overwriteNote={overwriteNote(activeBlob)}
-              disk={activeBlob.text ?? ""}
-              draft={activeDraft.content}
-              onReload={() => void reloadFromDisk()}
-              onOverwrite={() => void overwriteDraft()}
-            />
-          {/if}
-          <MediaViewer
-            filePath={activeTabPath}
-            blob={activeBlob}
-            repoPath={activeRoot}
-            readOnly={isBrowseFolder}
-            draftContent={activeDraft?.content ?? null}
-            dirty={activeTabDirty}
-            onSave={(newContent) => saveDraft(activeTabPath, newContent)}
-            onDraftChange={(newContent, sourceContent) =>
-              handleDraftChange(activeTabPath, newContent, sourceContent)}
-            onRequestDiscard={() => requestDiscardDraft(activeTabPath)}
-            onSendSelectionToAgent={(text, checkout) => void sendToAgentFromPage(text, checkout)}
-          />
-        {:else}
-          <EmptyState
-            icon={FileText}
-            title="No file opened"
-            hint={$explorerLens.lens === "blame"
-              ? "Blame is on: the file you open shows its line authorship and code age."
-              : "Single-click previews a file; double-click pins it. Filter the tree with globs, /regex/, or ~fuzzy."}
-          />
-        {/if}
+      <div class="flex-1 flex min-w-0 min-h-0 h-full overflow-hidden relative">
+        <EditorSplitTree
+          node={renderedTreeNode}
+          focusedGroupId={focusedGroup.id}
+          multiPane={showMultiPaneChrome}
+          canSplit={canSplitMore}
+          {activeRoot}
+          {isBrowseFolder}
+          statuses={$repoStore.statuses}
+          blameLens={$explorerLens.lens === "blame"}
+          editorPaneId={EDITOR_PANE_ID}
+          {loadBlame}
+          onFocusGroup={handleFocusGroup}
+          onActivateTab={(groupId, path) => activateTab(path, groupId)}
+          onPinTab={(groupId, path) => pinFile(path, groupId)}
+          onCloseTab={(groupId, path, event) => void closeTab(path, event, groupId)}
+          onSplitGroup={handleSplitGroup}
+          onCloseGroup={(groupId) => void handleCloseGroup(groupId)}
+          onResizeSplit={handleResizeSplit}
+          onSaveDraft={(path, newContent) => saveDraft(path, newContent)}
+          onDraftChange={handleDraftChange}
+          onRequestDiscard={requestDiscardDraft}
+          onReloadFromDisk={(path) => reloadFromDisk(path)}
+          onOverwriteDraft={(path) => overwriteDraft(path)}
+          onSendSelectionToAgent={(text, checkout) => void sendToAgentFromPage(text, checkout)}
+        />
       </div>
     {/if}
 

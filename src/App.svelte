@@ -168,6 +168,7 @@
   const loadSettingsModal = () => import("./lib/components/SettingsModal.svelte");
   const loadShortcutsModal = () => import("./lib/components/ShortcutsModal.svelte");
   const loadCommandPalette = () => import("./lib/components/CommandPalette.svelte");
+  const loadQuickOpenModal = () => import("./lib/components/QuickOpenModal.svelte");
   const loadDiagnosticsModal = () => import("./lib/components/DiagnosticsModal.svelte");
   const loadBranchCleanupModal = () => import("./lib/components/BranchCleanupModal.svelte");
   // Opened from the first-run card, the tools panels and the palette, never
@@ -276,6 +277,8 @@
   // can reach it; see the global keydown handler.
   let paletteMounted = $state(false);
   let paletteOpenSignal = $state(0);
+  let quickOpenMounted = $state(false);
+  let quickOpenSignal = $state(0);
 
   function openCloneDialog() { isCloneModalOpen = true; }
   function openRebaseDialog() { isRebaseModalOpen = true; }
@@ -285,6 +288,12 @@
   function openCommandPalette() {
     paletteMounted = true;
     paletteOpenSignal += 1;
+  }
+
+  /** Arms the dedicated Quick Open chunk (Cmd+P / Ctrl+P) and opens it. */
+  function openQuickOpen() {
+    quickOpenMounted = true;
+    quickOpenSignal += 1;
   }
 
   /** Opens Settings directly to a section, waiting for the lazy chunk on first open. */
@@ -969,6 +978,9 @@
         case "palette.open":
           openCommandPalette();
           return true;
+        case "palette.files":
+          openQuickOpen();
+          return true;
         case "shortcuts.open":
           isShortcutsOpen = true;
           return true;
@@ -1000,6 +1012,7 @@
      */
     const APP_KEYMAP_ACTIONS: ReadonlySet<string> = new Set([
       "palette.open",
+      "palette.files",
       "shortcuts.open",
       "settings.open",
       "terminal.dock",
@@ -1096,6 +1109,10 @@
               return;
             }
             break;
+          case "palette.files":
+            e.preventDefault();
+            openQuickOpen();
+            return;
           case "shortcuts.open":
           case "settings.open":
             e.preventDefault();
@@ -2142,6 +2159,9 @@
     {/if}
     {#if paletteMounted}
       <LazyMount load={loadCommandPalette} name="The command palette" props={{ openSignal: paletteOpenSignal, onClone: openCloneDialog, onRebase: openRebaseDialog }} />
+    {/if}
+    {#if quickOpenMounted}
+      <LazyMount load={loadQuickOpenModal} name="Quick open" props={{ openSignal: quickOpenSignal }} />
     {/if}
     {#if branchCleanupMounted}
       <LazyMount load={loadBranchCleanupModal} name="Branch cleanup" props={{ isOpen: isBranchCleanupOpen, onClose: () => (isBranchCleanupOpen = false) }} />

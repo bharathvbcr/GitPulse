@@ -102,3 +102,36 @@ export function resolveFilePaneLayout(input: FilePaneLayoutInput): FilePaneLayou
     editorVisible: false,
   };
 }
+
+/**
+ * Available width for the editor region after deducting visible side panes.
+ */
+export function availableEditorWidth(
+  containerWidth: number,
+  layout: Pick<FilePaneLayout, "explorerVisible" | "dashboardVisible" | "editorVisible">,
+): number {
+  if (!layout.editorVisible || !Number.isFinite(containerWidth) || containerWidth <= 0) {
+    return 0;
+  }
+  const rails =
+    (layout.explorerVisible ? EXPLORER_FOOTPRINT : 0) +
+    (layout.dashboardVisible ? DASHBOARD_FOOTPRINT : 0);
+  return Math.max(0, containerWidth - rails);
+}
+
+/**
+ * Maximum horizontal editor panes that can sit side-by-side while each pane
+ * respects `FILE_EDITOR_MIN_WIDTH`. Always returns at least 1 when the editor
+ * is visible (or unmeasured) so narrow windows collapse gracefully to the
+ * focused group.
+ */
+export function maxVisibleEditorSplits(
+  containerWidth: number,
+  layout: Pick<FilePaneLayout, "mode" | "explorerVisible" | "dashboardVisible" | "editorVisible">,
+): number {
+  if (!layout.editorVisible) return 0;
+  if (layout.mode === "unmeasured") return 1;
+  const width = availableEditorWidth(containerWidth, layout);
+  return Math.max(1, Math.floor(width / FILE_EDITOR_MIN_WIDTH));
+}
+

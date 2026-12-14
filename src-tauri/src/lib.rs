@@ -1029,6 +1029,7 @@ pub fn run() {
             cmd_docs_rename,
             cmd_move_path,
             cmd_delete_path,
+            cmd_copy_path,
             cmd_mcp_info,
             cmd_agent_connect_plan,
             cmd_agent_connect_apply,

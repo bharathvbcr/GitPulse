@@ -128,6 +128,9 @@ ed25519-dalek = { version = "3", default-features = false, features = ["fast", "
 zeroize = "1"
 notify = "8.2"
 regex = "1.13"
+# Already resolved in Cargo.lock (0.4.20) via transitive deps; direct edge for
+# working-tree content search include/exclude glob filtering.
+globset = "0.4"
 rfd = { version = "0.17", optional = true }
 portable-pty = "0.9"
 vt100 = "0.18.1"

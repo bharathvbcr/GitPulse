@@ -29,4 +29,6 @@ export interface ContentSearchOptions {
   ignore_case?: boolean;
   revision?: string | null;
   max_matches?: number | null;
+  include_globs?: string[];
+  exclude_globs?: string[];
 }

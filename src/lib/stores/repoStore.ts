@@ -18,7 +18,7 @@ import {
   type WorktreeCreated,
   type WorktreeRemoval,
 } from "../branches/types";
-import type { DeleteOutcome } from "../files/types";
+import type { CopyOutcome, DeleteOutcome } from "../files/types";
 import { readFileWriteError } from "../files/fileWrite";
 import { filterStore } from "./filterStore";
 import { graphStore, type InvokeFn } from "./graphStore";
@@ -1031,6 +1031,13 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         "delete",
         filePath,
         (path) => invokeFn("cmd_delete_path", { repoPath: path, path: filePath }),
+        { target },
+      ),
+    copyPath: async (from: string, to: string, target?: MutationTarget | null) =>
+      runMutating<CopyOutcome>(
+        "copy",
+        `${from} → ${to}`,
+        (path) => invokeFn("cmd_copy_path", { repoPath: path, from, to }),
         { target },
       ),
     pruneWorktrees: async (target?: MutationTarget | null) =>

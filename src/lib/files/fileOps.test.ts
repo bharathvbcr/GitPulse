@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { describeDelete, isAtOrUnder, remapPath } from "./fileOps";
+import {
+  describeCopyOutcome,
+  describeDelete,
+  isAtOrUnder,
+  remapPath,
+  suggestDuplicatePath,
+} from "./fileOps";
 
 describe("isAtOrUnder", () => {
   it("matches the path and its contents, not a sibling sharing a prefix", () => {
@@ -37,5 +43,31 @@ describe("describeDelete", () => {
     const kept = describeDelete("other.ts", "file", files, untracked);
     expect(kept).toContain("restorable from HEAD");
     expect(kept).not.toContain("cannot be undone");
+  });
+});
+
+describe("suggestDuplicatePath", () => {
+  it("picks conflict-safe copy names for files, dotfiles, and folders", () => {
+    const existing = new Set([
+      "src/app.ts",
+      "src/app copy.ts",
+      "src/dir/a.ts",
+      "src/dir copy/a.ts",
+      ".env",
+    ]);
+    expect(suggestDuplicatePath("src/app.ts", "file", existing)).toBe("src/app copy 2.ts");
+    expect(suggestDuplicatePath("src/dir", "dir", existing)).toBe("src/dir copy 2");
+    expect(suggestDuplicatePath(".env", "file", existing)).toBe(".env copy");
+  });
+});
+
+describe("describeCopyOutcome", () => {
+  it("reports copied file counts and skipped ignored entries", () => {
+    expect(
+      describeCopyOutcome({ from: "a.ts", to: "a copy.ts", files_copied: 1, skipped_ignored: 0 }),
+    ).toBe("Duplicated a.ts to a copy.ts (1 file copied).");
+    expect(
+      describeCopyOutcome({ from: "pkg", to: "pkg copy", files_copied: 4, skipped_ignored: 2 }),
+    ).toBe("Duplicated pkg to pkg copy (4 files copied, 2 ignored entries skipped).");
   });
 });

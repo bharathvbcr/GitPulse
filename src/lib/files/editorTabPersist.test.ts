@@ -1,10 +1,19 @@
 import { describe, expect, it } from "vitest";
 import { memoryStorage } from "../repos/persist";
 import {
+  createSingleGroupTree,
+  openFileInGroup,
+  splitGroup,
+  updateSplitRatio,
+} from "./editorGroupTree";
+import {
   EDITOR_TAB_STORAGE_KEY,
+  EDITOR_TAB_STORAGE_KEY_V2,
   loadPersistedEditorTabs,
+  loadPersistedEditorTree,
   MAX_EDITOR_TABS,
   savePersistedEditorTabs,
+  savePersistedEditorTree,
 } from "./editorTabPersist";
 
 const repo = "/Users/dev/Code/GitPulse";
@@ -69,5 +78,50 @@ describe("editor tab persistence", () => {
     const storage = memoryStorage();
     savePersistedEditorTabs(repo, { tabs: files(MAX_EDITOR_TABS + 30), active: null }, true, storage);
     expect(loadPersistedEditorTabs(repo, storage)?.tabs).toHaveLength(MAX_EDITOR_TABS);
+  });
+
+  it("upgrades v1 tab blobs cleanly to v2 EditorGroupTree on read", () => {
+    const storage = memoryStorage({
+      [EDITOR_TAB_STORAGE_KEY]: JSON.stringify({
+        version: 1,
+        repos: {
+          [repo]: {
+            epoch: 3,
+            tabs: [
+              { path: "src/a.ts", preview: false },
+              { path: "src/b.ts", preview: true },
+            ],
+            active: "src/b.ts",
+          },
+        },
+      }),
+    });
+    const tree = loadPersistedEditorTree(repo, storage);
+    expect(tree).not.toBeNull();
+    expect(tree?.root.kind).toBe("leaf");
+    if (tree?.root.kind === "leaf") {
+      expect(tree.root.tabs.tabs.map((t) => t.path)).toEqual(["src/a.ts", "src/b.ts"]);
+      expect(tree.root.tabs.active).toBe("src/b.ts");
+    }
+  });
+
+  it("persists and restores a multi-pane v2 split tree with ratios and focused group", () => {
+    const storage = memoryStorage();
+    let tree = createSingleGroupTree();
+    tree = openFileInGroup(tree, tree.focusedGroupId, "src/spec.md", "pinned");
+    tree = splitGroup(tree, tree.focusedGroupId, "horizontal", "src/impl.ts");
+    if (tree.root.kind === "split") {
+      tree = updateSplitRatio(tree, tree.root.id, 0.35);
+    }
+    expect(savePersistedEditorTree(repo, tree, true, storage)).toBe(true);
+    expect(storage.getItem(EDITOR_TAB_STORAGE_KEY_V2)).toContain('"version":2');
+
+    const restored = loadPersistedEditorTree(repo, storage);
+    expect(restored?.root.kind).toBe("split");
+    if (restored?.root.kind === "split") {
+      expect(restored.root.direction).toBe("horizontal");
+      expect(restored.root.ratio).toBeCloseTo(0.35);
+      expect(restored.focusedGroupId).toBe(tree.focusedGroupId);
+    }
   });
 });

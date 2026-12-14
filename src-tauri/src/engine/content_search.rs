@@ -12,6 +12,7 @@
 use crate::engine::git_cli::{self, validate_repo};
 use crate::engine::process::{BoundedRun, Incomplete, OutputStream, ProcessObserver};
 use crate::ipc_error::CommandError;
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::time::Duration;
@@ -26,6 +27,10 @@ pub const MAX_SEARCH_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_LINE_CHARS: usize = 400;
 /// The longest pattern accepted.
 pub const MAX_PATTERN_BYTES: usize = 1024;
+/// Maximum number of include or exclude glob patterns accepted per search.
+pub const MAX_GLOB_PATTERNS: usize = 64;
+/// Maximum length in bytes of one glob pattern.
+pub const MAX_GLOB_BYTES: usize = 512;
 /// Below the shared cancel registry's 30 s auto-trip, so a slow search ends
 /// at the child's deadline and is reported as `deadline`, not as `cancelled`.
 pub(crate) const SEARCH_TIMEOUT: Duration = Duration::from_secs(25);
@@ -73,6 +78,130 @@ pub struct ContentSearchOptions {
     /// clamped to [`MAX_MATCHES_CEILING`].
     #[serde(default)]
     pub max_matches: Option<usize>,
+    /// Optional repo-relative include globs (e.g. `src-tauri/**/*.rs`).
+    #[serde(default)]
+    pub include_globs: Vec<String>,
+    /// Optional repo-relative exclude globs (e.g. `**/tests/**`).
+    #[serde(default)]
+    pub exclude_globs: Vec<String>,
+}
+
+/// Validated, compiled include/exclude glob filter shared by `dcgrep`
+/// working-tree post-filtering and `git grep` pathspec generation.
+#[derive(Debug, Clone)]
+pub(crate) struct CompiledGlobFilter {
+    include_patterns: Vec<String>,
+    exclude_patterns: Vec<String>,
+    include: Option<GlobSet>,
+    exclude: Option<GlobSet>,
+}
+
+impl CompiledGlobFilter {
+    pub(crate) fn compile(
+        include_globs: &[String],
+        exclude_globs: &[String],
+    ) -> Result<Self, CommandError> {
+        let include_patterns = normalize_and_validate_globs(include_globs, "Include")?;
+        let exclude_patterns = normalize_and_validate_globs(exclude_globs, "Exclude")?;
+        let include = build_glob_set(&include_patterns, "Include")?;
+        let exclude = build_glob_set(&exclude_patterns, "Exclude")?;
+        Ok(Self {
+            include_patterns,
+            exclude_patterns,
+            include,
+            exclude,
+        })
+    }
+
+    pub(crate) fn has_filters(&self) -> bool {
+        self.include.is_some() || self.exclude.is_some()
+    }
+
+    pub(crate) fn matches_path(&self, path: &str) -> bool {
+        if let Some(inc) = &self.include {
+            if !inc.is_match(path) {
+                return false;
+            }
+        }
+        if let Some(exc) = &self.exclude {
+            if exc.is_match(path) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Emits git pathspecs (`:(glob)<pat>` and `:(exclude,glob)<pat>`) for
+    /// `git grep` after `--`.
+    pub(crate) fn git_pathspecs(&self) -> Vec<String> {
+        let mut specs =
+            Vec::with_capacity(self.include_patterns.len() + self.exclude_patterns.len());
+        for pat in &self.include_patterns {
+            specs.push(format!(":(glob){pat}"));
+        }
+        for pat in &self.exclude_patterns {
+            specs.push(format!(":(exclude,glob){pat}"));
+        }
+        specs
+    }
+}
+
+fn normalize_and_validate_globs(
+    raw_globs: &[String],
+    kind: &str,
+) -> Result<Vec<String>, CommandError> {
+    let mut out = Vec::new();
+    for raw in raw_globs {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.len() > MAX_GLOB_BYTES {
+            return Err(format!("{kind} glob pattern exceeds {MAX_GLOB_BYTES} bytes").into());
+        }
+        if trimmed.chars().any(|c| c == '\0' || c == '\n' || c == '\r') {
+            return Err(format!("{kind} glob pattern must be a single line").into());
+        }
+        let normalized = trimmed.replace('\\', "/");
+        let normalized = normalized
+            .trim_start_matches("./")
+            .trim_start_matches('/')
+            .to_string();
+        if normalized.is_empty() {
+            continue;
+        }
+        if normalized.split('/').any(|seg| seg == "..") {
+            return Err(format!("{kind} glob pattern cannot contain '..'").into());
+        }
+        if normalized.starts_with(":(") {
+            return Err(
+                format!("{kind} glob pattern cannot use raw git pathspec magic ':('").into(),
+            );
+        }
+        out.push(normalized);
+        if out.len() > MAX_GLOB_PATTERNS {
+            return Err(format!("Too many {kind} glob patterns (max {MAX_GLOB_PATTERNS})").into());
+        }
+    }
+    Ok(out)
+}
+
+fn build_glob_set(patterns: &[String], kind: &str) -> Result<Option<GlobSet>, CommandError> {
+    if patterns.is_empty() {
+        return Ok(None);
+    }
+    let mut builder = GlobSetBuilder::new();
+    for pat in patterns {
+        let glob = GlobBuilder::new(pat)
+            .literal_separator(true)
+            .build()
+            .map_err(|err| format!("Invalid {kind} glob '{pat}': {err}"))?;
+        builder.add(glob);
+    }
+    let set = builder
+        .build()
+        .map_err(|err| format!("Failed to compile {kind} globs: {err}"))?;
+    Ok(Some(set))
 }
 
 /// Counts complete records as they stream and stops git one past the limit,
@@ -418,6 +547,7 @@ pub fn search(
     cancelled: &dyn Fn() -> bool,
 ) -> Result<ContentSearchReport, CommandError> {
     validate_pattern(pattern)?;
+    let glob_filter = CompiledGlobFilter::compile(&options.include_globs, &options.exclude_globs)?;
     let repo = validate_repo(repo_path)?;
     let limit = options
         .max_matches
@@ -433,9 +563,14 @@ pub fn search(
         None => None,
     };
     if revision.is_none() {
-        if let Some(report) =
-            crate::engine::dcgrep::search_working_tree(&repo, pattern, options, limit, cancelled)?
-        {
+        if let Some(report) = crate::engine::dcgrep::search_working_tree_filtered(
+            &repo,
+            pattern,
+            options,
+            &glob_filter,
+            limit,
+            cancelled,
+        )? {
             return Ok(report);
         }
     }
@@ -448,10 +583,12 @@ pub fn search(
     const MAX_TRACKED_SPEC_BYTES_PER_BATCH: usize = 32 * 1024;
     const MAX_TRACKED_SPEC_BATCHES: usize = 8;
 
+    let glob_pathspecs = glob_filter.git_pathspecs();
     let mut args = grep_args(pattern, options, revision.as_deref());
     if revision.is_none() {
         args.extend_from_slice(EXCLUDED_DCGREP_PATHSPECS);
     }
+    args.extend(glob_pathspecs.iter().map(String::as_str));
     let mut report = run_git_grep(&repo, &args, limit, revision.clone(), cancelled)?;
     if revision.is_some()
         || cancelled()
@@ -466,7 +603,7 @@ pub fn search(
     // ignored paths via `git ls-files -c -i --exclude-standard -z` and search
     // them through the tracked index view so File Explorer and Content Search
     // cover the exact same working-tree files.
-    let tracked_ignored = match list_tracked_ignored_paths(&repo, cancelled)? {
+    let mut tracked_ignored = match list_tracked_ignored_paths(&repo, cancelled)? {
         Ok(paths) => paths,
         Err(early_report) => {
             if early_report.truncated_reason.as_deref() == Some("cancelled") || cancelled() {
@@ -483,6 +620,9 @@ pub fn search(
             return Ok(report);
         }
     };
+    if glob_filter.has_filters() {
+        tracked_ignored.retain(|path| glob_filter.matches_path(path));
+    }
     if tracked_ignored.is_empty() {
         return Ok(report);
     }
@@ -514,6 +654,7 @@ pub fn search(
     } else {
         let mut tracked_args = grep_tracked_args(pattern, options);
         tracked_args.extend_from_slice(EXCLUDED_DCGREP_PATHSPECS);
+        tracked_args.extend(glob_pathspecs.iter().map(String::as_str));
         let extra = run_git_grep(&repo, &tracked_args, limit, None, cancelled)?;
         if extra.truncated_reason.as_deref() == Some("cancelled") || cancelled() {
             return Ok(cancelled_report(None));
@@ -894,5 +1035,88 @@ mod tests {
             .iter()
             .any(|m| m.path == "sub/.devcouncil/config.yaml"));
         assert!(!report.matches.iter().any(|m| m.path.contains("dcgrep")));
+    }
+
+    #[test]
+    fn compiled_glob_filter_validates_matches_and_emits_git_pathspecs() {
+        let filter = CompiledGlobFilter::compile(
+            &["src-tauri/**/*.rs".to_string(), "  ".to_string()],
+            &["**/tests/**".to_string()],
+        )
+        .expect("valid globs");
+        assert!(filter.has_filters());
+        assert!(filter.matches_path("src-tauri/src/main.rs"));
+        assert!(!filter.matches_path("src-tauri/tests/smoke.rs"));
+        assert!(!filter.matches_path("src/App.svelte"));
+        assert_eq!(
+            filter.git_pathspecs(),
+            vec![
+                ":(glob)src-tauri/**/*.rs".to_string(),
+                ":(exclude,glob)**/tests/**".to_string(),
+            ]
+        );
+
+        assert!(CompiledGlobFilter::compile(&["[unclosed".to_string()], &[]).is_err());
+        assert!(CompiledGlobFilter::compile(&["../escape/*.rs".to_string()], &[]).is_err());
+        assert!(CompiledGlobFilter::compile(&[":(top)src".to_string()], &[]).is_err());
+    }
+
+    #[test]
+    fn search_applies_include_and_exclude_globs_on_working_tree_and_revision() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        let git = |args: &[&str]| {
+            let cmd = crate::engine::process::build_capture_command(
+                "git",
+                args,
+                Some(root),
+                &[],
+                None,
+                None,
+            );
+            let run = crate::engine::process::run_bounded_capped(
+                cmd,
+                "git test helper",
+                std::time::Duration::from_secs(10),
+                None,
+                1024 * 1024,
+            )
+            .expect("run git");
+            assert!(run.success, "git {:?} failed", args);
+            if args.first() == Some(&"init") {
+                crate::test_support::trust_repo(root);
+            }
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "t@e.com"]);
+        git(&["config", "user.name", "T"]);
+        std::fs::create_dir_all(root.join("src-tauri/src")).unwrap();
+        std::fs::create_dir_all(root.join("src-tauri/tests")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src-tauri/src/lib.rs"), "needle_token\n").unwrap();
+        std::fs::write(root.join("src-tauri/tests/it.rs"), "needle_token\n").unwrap();
+        std::fs::write(root.join("src/App.svelte"), "needle_token\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+
+        let opts = ContentSearchOptions {
+            fixed_strings: true,
+            include_globs: vec!["src-tauri/**/*.rs".into()],
+            exclude_globs: vec!["**/tests/**".into()],
+            ..Default::default()
+        };
+        let working = search(root.to_str().unwrap(), "needle_token", &opts, &|| false).unwrap();
+        let working_paths: Vec<&str> = working.matches.iter().map(|m| m.path.as_str()).collect();
+        assert_eq!(working_paths, vec!["src-tauri/src/lib.rs"]);
+        assert!(!working.truncated);
+
+        let rev_opts = ContentSearchOptions {
+            revision: Some("HEAD".into()),
+            ..opts
+        };
+        let at_head = search(root.to_str().unwrap(), "needle_token", &rev_opts, &|| false).unwrap();
+        let head_paths: Vec<&str> = at_head.matches.iter().map(|m| m.path.as_str()).collect();
+        assert_eq!(head_paths, vec!["src-tauri/src/lib.rs"]);
+        assert!(!at_head.truncated);
     }
 }

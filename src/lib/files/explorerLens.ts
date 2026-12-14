@@ -31,9 +31,19 @@ export interface ExplorerLensState {
    * already on Search never pulls focus out of the editor.
    */
   searchFocusPending: boolean;
+  /**
+   * One-shot include glob set by `Search in folder…` in `FileTreePanel`,
+   * consumed by `ContentSearch.svelte` when it mounts or activates.
+   */
+  pendingIncludeGlob: string | null;
 }
 
-const INITIAL: ExplorerLensState = { rail: "files", lens: "edit", searchFocusPending: false };
+const INITIAL: ExplorerLensState = {
+  rail: "files",
+  lens: "edit",
+  searchFocusPending: false,
+  pendingIncludeGlob: null,
+};
 
 const state = writable<ExplorerLensState>(INITIAL);
 
@@ -45,7 +55,31 @@ export const explorerLens = { subscribe: state.subscribe };
  * never shown cannot pull focus into the name filter.
  */
 export function showExplorerRail(rail: ExplorerRail): void {
-  state.update((s) => ({ ...s, rail, searchFocusPending: rail === "search" }));
+  state.update((s) => ({
+    ...s,
+    rail,
+    searchFocusPending: rail === "search",
+    pendingIncludeGlob: rail === "search" ? s.pendingIncludeGlob : null,
+  }));
+}
+
+/** Switches Explorer to Content Search pre-scoped to `folderPath/**`. */
+export function searchInFolder(folderPath: string): void {
+  const clean = folderPath.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  state.update((s) => ({
+    ...s,
+    rail: "search",
+    searchFocusPending: true,
+    pendingIncludeGlob: clean ? `${clean}/**` : null,
+  }));
+}
+
+/** Takes and clears the one-shot folder include glob, if one is pending. */
+export function consumePendingIncludeGlob(): string | null {
+  const pending = get(state).pendingIncludeGlob;
+  if (!pending) return null;
+  state.update((s) => ({ ...s, pendingIncludeGlob: null }));
+  return pending;
 }
 
 /** True once per request to search: the caller should focus its box. */

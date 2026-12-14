@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::engine::content_search::{
-    clip_match_text, ContentMatch, ContentSearchOptions, ContentSearchReport, SEARCH_TIMEOUT,
+    clip_match_text, CompiledGlobFilter, ContentMatch, ContentSearchOptions, ContentSearchReport,
+    MAX_MATCHES_CEILING, SEARCH_TIMEOUT,
 };
 use crate::engine::git_cli::sandbox_join;
 use crate::engine::process::{self, Incomplete, KeepDeadlinePrefix, OutputStream, ProcessObserver};
@@ -637,9 +638,27 @@ pub(crate) fn search_working_tree(
     limit: usize,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Option<ContentSearchReport>, CommandError> {
-    search_working_tree_inner(repo, pattern, options, limit, cancelled, || {
-        resolve_usable_binary_with(cancelled)
-    })
+    let glob_filter = CompiledGlobFilter::compile(&options.include_globs, &options.exclude_globs)?;
+    search_working_tree_filtered(repo, pattern, options, &glob_filter, limit, cancelled)
+}
+
+pub(crate) fn search_working_tree_filtered(
+    repo: &Path,
+    pattern: &str,
+    options: &ContentSearchOptions,
+    glob_filter: &CompiledGlobFilter,
+    limit: usize,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Option<ContentSearchReport>, CommandError> {
+    search_working_tree_inner(
+        repo,
+        pattern,
+        options,
+        glob_filter,
+        limit,
+        cancelled,
+        || resolve_usable_binary_with(cancelled),
+    )
 }
 
 #[cfg(test)]
@@ -651,15 +670,23 @@ fn search_working_tree_on_gate(
     cancelled: &dyn Fn() -> bool,
     gate: &'static process::SpawnGate,
 ) -> Result<Option<ContentSearchReport>, CommandError> {
-    search_working_tree_inner(repo, pattern, options, limit, cancelled, || {
-        resolve_usable_binary_on_gate(cancelled, gate)
-    })
+    let glob_filter = CompiledGlobFilter::compile(&options.include_globs, &options.exclude_globs)?;
+    search_working_tree_inner(
+        repo,
+        pattern,
+        options,
+        &glob_filter,
+        limit,
+        cancelled,
+        || resolve_usable_binary_on_gate(cancelled, gate),
+    )
 }
 
 fn search_working_tree_inner(
     repo: &Path,
     pattern: &str,
     options: &ContentSearchOptions,
+    glob_filter: &CompiledGlobFilter,
     limit: usize,
     cancelled: &dyn Fn() -> bool,
     resolve_bin: impl FnOnce() -> Result<UsableBinary, CommandError>,
@@ -685,10 +712,16 @@ fn search_working_tree_inner(
         return Ok(Some(cancelled_report()));
     }
 
+    let dcgrep_max_results = if glob_filter.has_filters() {
+        limit.saturating_mul(8).min(MAX_MATCHES_CEILING).max(limit)
+    } else {
+        limit
+    };
+
     let request = SearchRequest {
         pattern,
         root: process::plain_path_text(&repo.to_string_lossy()),
-        max_results: limit,
+        max_results: dcgrep_max_results,
         include_ignored: false,
         include_hidden: true,
         fixed_strings: options.fixed_strings,
@@ -786,8 +819,9 @@ fn search_working_tree_inner(
         Some(compiled)
     };
 
-    let mut matches = Vec::with_capacity(reply.matches.len());
+    let mut matches = Vec::with_capacity(reply.matches.len().min(limit));
     let mut distinct_files: HashSet<String> = HashSet::new();
+    let mut saw_more_than_limit = false;
     for hit in reply.matches {
         if hit.line_number == 0
             || hit
@@ -800,6 +834,9 @@ fn search_working_tree_inner(
             || sandbox_join(repo, &hit.path).is_err()
         {
             return Ok(None);
+        }
+        if glob_filter.has_filters() && !glob_filter.matches_path(&hit.path) {
+            continue;
         }
         if hit.line.contains('\u{FFFD}') {
             return Ok(None);
@@ -819,6 +856,10 @@ fn search_working_tree_inner(
         let Some(column) = u64::try_from(col_idx + 1).ok() else {
             return Ok(None);
         };
+        if matches.len() >= limit {
+            saw_more_than_limit = true;
+            break;
+        }
         let (text, clipped_here) = clip_match_text(&hit.line);
         distinct_files.insert(hit.path.clone());
         matches.push(ContentMatch {
@@ -830,11 +871,34 @@ fn search_working_tree_inner(
         });
     }
 
+    finalize_filtered_report(
+        matches,
+        distinct_files.len(),
+        reply.truncated,
+        saw_more_than_limit,
+        glob_filter.has_filters(),
+    )
+}
+
+/// Converts post-filtered `dcgrep` matches into a `ContentSearchReport`, or
+/// returns `Ok(None)` to fall back to `git grep` when `dcgrep` hit its own
+/// `max_results` cap before producing more than `limit` filtered matches.
+fn finalize_filtered_report(
+    matches: Vec<ContentMatch>,
+    files: usize,
+    reply_truncated: bool,
+    saw_more_than_limit: bool,
+    has_glob_filters: bool,
+) -> Result<Option<ContentSearchReport>, CommandError> {
+    if has_glob_filters && reply_truncated && !saw_more_than_limit {
+        return Ok(None);
+    }
+    let truncated = saw_more_than_limit || reply_truncated;
     Ok(Some(ContentSearchReport {
         matches,
-        files: distinct_files.len(),
-        truncated: reply.truncated,
-        truncated_reason: reply.truncated.then(|| "match_limit".to_string()),
+        files,
+        truncated,
+        truncated_reason: truncated.then(|| "match_limit".to_string()),
         revision: None,
     }))
 }
@@ -2079,5 +2143,35 @@ mod tests {
                 "unexpected fallback error: {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn finalize_filtered_report_falls_back_when_dcgrep_truncates_before_filling_limit() {
+        let one_match = vec![ContentMatch {
+            path: "src/lib.rs".into(),
+            line: 1,
+            column: 1,
+            text: "hit".into(),
+            text_clipped: false,
+        }];
+
+        // dcgrep hit its internal cap before we saw > limit filtered hits -> must fall back (Ok(None)).
+        let fallback = finalize_filtered_report(one_match.clone(), 1, true, false, true).unwrap();
+        assert!(fallback.is_none());
+
+        // dcgrep scanned completely (reply_truncated = false) -> complete filtered answer.
+        let complete = finalize_filtered_report(one_match.clone(), 1, false, false, true)
+            .unwrap()
+            .expect("complete filtered report");
+        assert!(!complete.truncated);
+        assert_eq!(complete.truncated_reason, None);
+        assert_eq!(complete.matches.len(), 1);
+
+        // We already found > limit filtered hits -> safe to return match_limit truncated answer.
+        let capped = finalize_filtered_report(one_match, 1, true, true, true)
+            .unwrap()
+            .expect("match_limit filtered report");
+        assert!(capped.truncated);
+        assert_eq!(capped.truncated_reason.as_deref(), Some("match_limit"));
     }
 }

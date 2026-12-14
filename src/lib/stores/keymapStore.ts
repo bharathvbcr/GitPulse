@@ -81,6 +81,7 @@ const STORAGE_KEY = "waylode.keymap.v1";
 /** Canonical action catalog shown in Settings Keybindings Editor & LeaderHud. */
 export const KEY_ACTION_CATALOG: readonly KeyActionDescriptor[] = [
   { id: "palette.open", label: "Command palette", scope: "global", description: "Open command palette" },
+  { id: "palette.files", label: "Quick open file", scope: "global", description: "Open file picker (⌘P / Ctrl+P)" },
   { id: "shortcuts.open", label: "Keyboard shortcuts", scope: "global", description: "Open shortcuts sheet" },
   { id: "settings.open", label: "Settings", scope: "global", description: "Open Settings modal" },
   { id: "terminal.dock", label: "Toggle Terminal dock", scope: "global", description: "Show or hide terminal dock" },
@@ -110,6 +111,7 @@ export const DEFAULT_KEYS: UserKeysConfig = {
   version: 2,
   global: {
     "CmdOrCtrl+K": "palette.open",
+    "CmdOrCtrl+P": "palette.files",
     "CmdOrCtrl+/": "shortcuts.open",
     "CmdOrCtrl+,": "settings.open",
     "Ctrl+`": "terminal.dock",

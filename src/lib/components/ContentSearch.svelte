@@ -13,6 +13,8 @@
     fixedStrings: boolean;
     ignoreCase: boolean;
     revision: string;
+    includeGlobs: string;
+    excludeGlobs: string;
     report: RememberedReport | null;
     executedPattern: string;
     executedFixedStrings: boolean;
@@ -32,7 +34,7 @@
    * comes back states what it covers — a capped, cut, timed-out or cancelled
    * answer says "partial" and why, never just a count.
    */
-  import { Search, X } from "@lucide/svelte";
+  import { BookmarkPlus, Search, Trash2, X } from "@lucide/svelte";
   import { untrack } from "svelte";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { invoke } from "../ipc/invoke";
@@ -40,8 +42,15 @@
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { cancelCodeintelQuery, newCodeintelCancelToken } from "../codeintel/client";
   import { describeSearchReport, groupByFile } from "../search/contentSearch";
+  import {
+    BUILTIN_SEARCH_PRESETS,
+    loadCustomSearchPresets,
+    parseGlobList,
+    saveCustomSearchPresets,
+    type SearchFilterPreset,
+  } from "../search/filterPresets";
   import { requestReveal } from "../files/revealRequests";
-  import { setEditorLens } from "../files/explorerLens";
+  import { consumePendingIncludeGlob, explorerLens, setEditorLens } from "../files/explorerLens";
   import {
     buildMatcher,
     matchesInLine,
@@ -80,6 +89,15 @@
   let fixedStrings = $state(true);
   let ignoreCase = $state(true);
   let revision = $state("");
+  let includeGlobs = $state("");
+  let excludeGlobs = $state("");
+  let customPresets = $state<SearchFilterPreset[]>(loadCustomSearchPresets());
+  let selectedPresetId = $state("");
+  const allPresets = $derived<readonly SearchFilterPreset[]>([
+    ...BUILTIN_SEARCH_PRESETS,
+    ...customPresets,
+  ]);
+  const selectedPreset = $derived(allPresets.find((p) => p.id === selectedPresetId) ?? null);
   // Replaced wholesale by each answer, never edited in place.
   let report = $state.raw<ContentSearchReport | null>(null);
   let executedPattern = $state("");
@@ -134,10 +152,14 @@
     const submittedPattern = pattern;
     const submittedFixed = fixedStrings;
     const submittedIgnoreCase = ignoreCase;
+    const parsedIncludes = parseGlobList(includeGlobs);
+    const parsedExcludes = parseGlobList(excludeGlobs);
     const options: ContentSearchOptions = {
       fixed_strings: submittedFixed,
       ignore_case: submittedIgnoreCase,
       revision: revision.trim() || null,
+      include_globs: parsedIncludes,
+      exclude_globs: parsedExcludes,
     };
     try {
       const next = await invoke<ContentSearchReport>("cmd_search_content", {
@@ -195,6 +217,51 @@
     repoStore.setActiveTab("code", "explorer");
   }
 
+  function applyPreset(presetId: string) {
+    selectedPresetId = presetId;
+    const preset = allPresets.find((p) => p.id === presetId);
+    if (!preset) return;
+    includeGlobs = preset.include;
+    excludeGlobs = preset.exclude;
+  }
+
+  function saveCurrentAsPreset() {
+    const inc = includeGlobs.trim();
+    const exc = excludeGlobs.trim();
+    if (!inc && !exc) return;
+    const label = inc ? (exc ? `${inc} (-${exc})` : inc) : `-${exc}`;
+    const id = `custom-${Date.now()}`;
+    const next: SearchFilterPreset = {
+      id,
+      name: label.slice(0, 48),
+      include: inc,
+      exclude: exc,
+    };
+    customPresets = [...customPresets, next];
+    selectedPresetId = id;
+    saveCustomSearchPresets(customPresets);
+  }
+
+  function deleteSelectedPreset() {
+    if (!selectedPreset || selectedPreset.builtIn) return;
+    customPresets = customPresets.filter((p) => p.id !== selectedPreset.id);
+    selectedPresetId = "";
+    saveCustomSearchPresets(customPresets);
+  }
+
+  // Consume one-shot folder scope set by `Search in folder…` in FileTreePanel.
+  $effect(() => {
+    const pending = $explorerLens.pendingIncludeGlob;
+    if (!pending) return;
+    untrack(() => {
+      const taken = consumePendingIncludeGlob();
+      if (taken) {
+        includeGlobs = taken;
+        selectedPresetId = "";
+      }
+    });
+  });
+
   // A different repository is a different subject: it shows what was last
   // searched there, or nothing.
   $effect(() => {
@@ -208,6 +275,8 @@
       fixedStrings = memo?.fixedStrings ?? true;
       ignoreCase = memo?.ignoreCase ?? true;
       revision = memo?.revision ?? "";
+      includeGlobs = memo?.includeGlobs ?? "";
+      excludeGlobs = memo?.excludeGlobs ?? "";
       report = memo?.report ?? null;
       executedPattern = memo?.executedPattern ?? "";
       executedFixedStrings = memo?.executedFixedStrings ?? true;
@@ -222,6 +291,8 @@
       fixedStrings,
       ignoreCase,
       revision,
+      includeGlobs,
+      excludeGlobs,
       report,
       executedPattern,
       executedFixedStrings,
@@ -252,6 +323,59 @@
     <div class="flex flex-wrap items-center gap-x-3 gap-y-1 px-0.5">
       <label class="flex items-center gap-1 text-meta text-textMuted"><Checkbox ariaLabel="Regex" checked={!fixedStrings} onchange={(next) => (fixedStrings = !next)} /> regex</label>
       <label class="flex items-center gap-1 text-meta text-textMuted"><Checkbox ariaLabel="Match case" checked={!ignoreCase} onchange={(next) => (ignoreCase = !next)} /> match case</label>
+    </div>
+    <div class="flex flex-col gap-1">
+      <input
+        class="gp-field w-full min-w-0 font-mono text-micro"
+        placeholder="Include globs (e.g. *.rs, *.ts)"
+        aria-label="Include globs"
+        data-search-include-globs
+        bind:value={includeGlobs}
+        oninput={() => (selectedPresetId = "")}
+      />
+      <input
+        class="gp-field w-full min-w-0 font-mono text-micro"
+        placeholder="Exclude globs (e.g. *.test.ts, *.lock)"
+        aria-label="Exclude globs"
+        data-search-exclude-globs
+        bind:value={excludeGlobs}
+        oninput={() => (selectedPresetId = "")}
+      />
+      <div class="flex items-center gap-1 min-w-0">
+        <select
+          class="gp-select flex-1 min-w-0 text-micro"
+          aria-label="Search filter presets"
+          data-search-filter-presets
+          value={selectedPresetId}
+          onchange={(e) => applyPreset(e.currentTarget.value)}
+        >
+          <option value="">Filter presets…</option>
+          {#each allPresets as preset (preset.id)}
+            <option value={preset.id}>{preset.name}</option>
+          {/each}
+        </select>
+        <button
+          type="button"
+          class="gp-icon-btn shrink-0"
+          title="Save current globs as preset"
+          aria-label="Save filter preset"
+          disabled={!includeGlobs.trim() && !excludeGlobs.trim()}
+          onclick={saveCurrentAsPreset}
+        >
+          <BookmarkPlus size={12} />
+        </button>
+        {#if selectedPreset && !selectedPreset.builtIn}
+          <button
+            type="button"
+            class="gp-icon-btn shrink-0 text-danger"
+            title="Delete selected preset"
+            aria-label="Delete filter preset"
+            onclick={deleteSelectedPreset}
+          >
+            <Trash2 size={12} />
+          </button>
+        {/if}
+      </div>
     </div>
   </form>
 

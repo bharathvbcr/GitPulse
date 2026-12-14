@@ -891,6 +891,17 @@ pub struct DeleteOutcome {
     pub left_behind: bool,
 }
 
+/// What [`GitWriter::copy_path`] copied.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CopyOutcome {
+    pub from: String,
+    pub to: String,
+    /// Number of files (including symlinks) copied into `to`.
+    pub files_copied: usize,
+    /// Number of ignored entries or nested `.git` directories skipped during a directory copy.
+    pub skipped_ignored: usize,
+}
+
 /// How much of the working state a reset discards.
 ///
 /// An enum rather than a passthrough string: no caller can invent a mode, and
@@ -1385,6 +1396,224 @@ impl GitWriter {
             tracked_removed: tracked,
             untracked_removed: untracked,
             left_behind: std::fs::symlink_metadata(&abs).is_ok(),
+        })
+    }
+
+    /// Duplicates a file or directory inside the working tree under one
+    /// mutation-lock acquisition.
+    ///
+    /// Copies tracked and untracked non-ignored files while skipping ignored
+    /// entries and refusing nested `.git` directories or symlinked `.gitmodules`
+    /// destinations. Every planned destination path is validated through
+    /// `sandbox_join_write_entry` and handed to `gate` before anything is
+    /// written to disk.
+    pub fn copy_path(
+        repo_path: &str,
+        from: &str,
+        to: &str,
+        gate: impl FnOnce(&[String]) -> Result<(), CommandError>,
+    ) -> Result<CopyOutcome, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let _repo_lock = repo_mutation_lock(&repo);
+        let _guard = _repo_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let from = from.trim_end_matches('/');
+        let to = to.trim_end_matches('/');
+        if from.is_empty() || to.is_empty() {
+            return Err("Source and destination must name a path inside the repository".into());
+        }
+        if from == to {
+            return Err("Source and destination are the same path".into());
+        }
+        if to.starts_with(&format!("{from}/")) {
+            return Err(format!("Cannot copy {from} into itself").into());
+        }
+        let from_abs = crate::engine::git_cli::sandbox_join_write_entry(&repo, from)?;
+        let to_abs = crate::engine::git_cli::sandbox_join_write_entry(&repo, to)?;
+        let from_meta = std::fs::symlink_metadata(&from_abs)
+            .map_err(|_| CommandError::from(format!("{from} does not exist")))?;
+        if std::fs::symlink_metadata(&to_abs).is_ok() {
+            return Err(format!("destination already exists: {to}").into());
+        }
+        crate::engine::git_cli::refuse_nested_gitdir_below(&from_abs, from)?;
+
+        let source_is_link = from_meta.file_type().is_symlink();
+        if source_is_link
+            && to_abs
+                .file_name()
+                .is_some_and(crate::engine::git_cli::is_gitmodules_component)
+        {
+            return Err(format!(
+                "A symlink cannot be copied to {to}: git refuses a symlinked .gitmodules"
+            )
+            .into());
+        }
+
+        struct PlannedCopy {
+            src_abs: std::path::PathBuf,
+            dest_rel: String,
+            dest_abs: std::path::PathBuf,
+            is_symlink: bool,
+        }
+
+        let mut planned: Vec<PlannedCopy> = Vec::new();
+        let mut skipped_ignored: usize = 0;
+
+        if from_meta.is_dir() && !source_is_link {
+            let spec = literal_paths(&repo, &[from.to_string()])?.remove(0);
+            let listed = git_text(
+                &repo,
+                &[
+                    "-c",
+                    "core.quotepath=off",
+                    "ls-files",
+                    "-z",
+                    "--cached",
+                    "--others",
+                    "--exclude-standard",
+                    "--",
+                    spec.as_str(),
+                ],
+            )?;
+            let allowed_files: std::collections::HashSet<String> = listed
+                .split('\0')
+                .filter(|entry| !entry.is_empty())
+                .map(|entry| entry.replace('\\', "/"))
+                .collect();
+
+            let mut stack: Vec<(std::path::PathBuf, String)> =
+                vec![(from_abs.clone(), from.to_string())];
+            while let Some((dir_abs, dir_rel)) = stack.pop() {
+                let mut children: Vec<_> = std::fs::read_dir(&dir_abs)
+                    .map_err(|e| format!("Failed to read {dir_rel}: {e}"))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| format!("Failed to read entry in {dir_rel}: {e}"))?;
+                children.sort_by_key(|entry| entry.file_name());
+                for child in children {
+                    let name = child.file_name();
+                    let name_str = name.to_string_lossy();
+                    if name_str.eq_ignore_ascii_case(".git") {
+                        skipped_ignored += 1;
+                        continue;
+                    }
+                    let child_abs = child.path();
+                    let child_rel = format!("{dir_rel}/{name_str}");
+                    let meta = std::fs::symlink_metadata(&child_abs)
+                        .map_err(|e| format!("Failed to inspect {child_rel}: {e}"))?;
+                    let is_link = meta.file_type().is_symlink();
+                    if meta.is_dir() && !is_link {
+                        stack.push((child_abs, child_rel));
+                        continue;
+                    }
+                    if !allowed_files.contains(&child_rel) {
+                        skipped_ignored += 1;
+                        continue;
+                    }
+                    let suffix = child_rel
+                        .strip_prefix(from)
+                        .ok_or_else(|| format!("Unexpected relative path {child_rel}"))?;
+                    let dest_rel = format!("{to}{suffix}");
+                    let dest_abs =
+                        crate::engine::git_cli::sandbox_join_write_entry(&repo, &dest_rel)?;
+                    if is_link
+                        && dest_abs
+                            .file_name()
+                            .is_some_and(crate::engine::git_cli::is_gitmodules_component)
+                    {
+                        return Err(format!(
+                            "A symlink cannot be copied to {dest_rel}: git refuses a symlinked .gitmodules"
+                        )
+                        .into());
+                    }
+                    planned.push(PlannedCopy {
+                        src_abs: child_abs,
+                        dest_rel,
+                        dest_abs,
+                        is_symlink: is_link,
+                    });
+                }
+            }
+        } else {
+            planned.push(PlannedCopy {
+                src_abs: from_abs.clone(),
+                dest_rel: to.to_string(),
+                dest_abs: to_abs.clone(),
+                is_symlink: source_is_link,
+            });
+        }
+
+        let gate_paths: Vec<String> = if planned.is_empty() {
+            vec![to.to_string()]
+        } else {
+            planned.iter().map(|entry| entry.dest_rel.clone()).collect()
+        };
+        gate(&gate_paths)?;
+
+        let mut created_dirs: Vec<std::path::PathBuf> = Vec::new();
+        let mut created_files: Vec<std::path::PathBuf> = Vec::new();
+
+        let copied = (|| -> Result<(), CommandError> {
+            if planned.is_empty() {
+                let _ = create_destination_parents(&to_abs, &mut created_dirs)
+                    .map_err(|e| format!("Failed to create destination parent: {e}"))?;
+                std::fs::create_dir(&to_abs)
+                    .map_err(|e| format!("Failed to create directory {to}: {e}"))?;
+                created_dirs.push(to_abs.clone());
+                return Ok(());
+            }
+            for entry in &planned {
+                let _ = create_destination_parents(&entry.dest_abs, &mut created_dirs)
+                    .map_err(|e| format!("Failed to create destination parent: {e}"))?;
+                if entry.is_symlink {
+                    let target = std::fs::read_link(&entry.src_abs)
+                        .map_err(|e| format!("Failed to read symlink {}: {e}", entry.dest_rel))?;
+                    #[cfg(unix)]
+                    {
+                        std::os::unix::fs::symlink(&target, &entry.dest_abs).map_err(|e| {
+                            format!("Failed to copy symlink to {}: {e}", entry.dest_rel)
+                        })?;
+                    }
+                    #[cfg(windows)]
+                    {
+                        let is_dir_target = std::fs::metadata(&entry.src_abs)
+                            .map(|m| m.is_dir())
+                            .unwrap_or(false);
+                        if is_dir_target {
+                            std::os::windows::fs::symlink_dir(&target, &entry.dest_abs)
+                        } else {
+                            std::os::windows::fs::symlink_file(&target, &entry.dest_abs)
+                        }
+                        .map_err(|e| {
+                            format!("Failed to copy symlink to {}: {e}", entry.dest_rel)
+                        })?;
+                    }
+                } else {
+                    std::fs::copy(&entry.src_abs, &entry.dest_abs)
+                        .map_err(|e| format!("Failed to copy to {}: {e}", entry.dest_rel))?;
+                }
+                created_files.push(entry.dest_abs.clone());
+            }
+            Ok(())
+        })();
+
+        if let Err(error) = copied {
+            for file in created_files.iter().rev() {
+                let _ = std::fs::remove_file(file);
+            }
+            for dir in created_dirs.iter().rev() {
+                if std::fs::remove_dir(dir).is_err() {
+                    break;
+                }
+            }
+            return Err(error);
+        }
+
+        Ok(CopyOutcome {
+            from: from.to_string(),
+            to: to.to_string(),
+            files_copied: planned.len(),
+            skipped_ignored,
         })
     }
 
@@ -13156,6 +13385,97 @@ mod move_path_leftovers {
             "{err:?}"
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), future);
+    }
+
+    #[test]
+    fn copy_path_duplicates_file_and_folder_skipping_ignored_and_enforcing_guards() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        let run_git = |args: &[&str]| {
+            let cmd = crate::engine::process::build_capture_command(
+                "git",
+                args,
+                Some(root),
+                &[],
+                None,
+                None,
+            );
+            let run = crate::engine::process::run_bounded_capped(
+                cmd,
+                "git test helper",
+                std::time::Duration::from_secs(10),
+                None,
+                1024 * 1024,
+            )
+            .expect("run git");
+            assert!(run.success, "git {:?} failed", args);
+            if args.first() == Some(&"init") {
+                crate::test_support::trust_repo(root);
+            }
+        };
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.email", "t@e.com"]);
+        run_git(&["config", "user.name", "T"]);
+        std::fs::write(root.join(".gitignore"), "*.ignored\n").unwrap();
+        std::fs::create_dir_all(root.join("pkg/sub")).unwrap();
+        std::fs::write(root.join("pkg/tracked.txt"), "tracked\n").unwrap();
+        std::fs::write(root.join("pkg/sub/untracked.txt"), "untracked\n").unwrap();
+        std::fs::write(root.join("pkg/skip.ignored"), "secret\n").unwrap();
+        run_git(&["add", ".gitignore", "pkg/tracked.txt"]);
+        run_git(&["commit", "-q", "-m", "init"]);
+
+        let root_str = root.to_string_lossy().into_owned();
+
+        // Single-file copy
+        let mut gated_single: Vec<String> = Vec::new();
+        let single = GitWriter::copy_path(
+            &root_str,
+            "pkg/tracked.txt",
+            "pkg/tracked copy.txt",
+            |paths| {
+                gated_single = paths.to_vec();
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(single.files_copied, 1);
+        assert_eq!(single.skipped_ignored, 0);
+        assert_eq!(gated_single, vec!["pkg/tracked copy.txt".to_string()]);
+        assert_eq!(
+            std::fs::read_to_string(root.join("pkg/tracked copy.txt")).unwrap(),
+            "tracked\n"
+        );
+
+        // Folder copy: copies tracked + untracked, skips ignored
+        let mut gated_folder: Vec<String> = Vec::new();
+        let folder = GitWriter::copy_path(&root_str, "pkg", "pkg-copy", |paths| {
+            gated_folder = paths.to_vec();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(folder.files_copied, 3);
+        assert_eq!(folder.skipped_ignored, 1);
+        assert!(gated_folder.contains(&"pkg-copy/tracked.txt".to_string()));
+        assert!(gated_folder.contains(&"pkg-copy/sub/untracked.txt".to_string()));
+        assert!(!root.join("pkg-copy/skip.ignored").exists());
+
+        // Refuses overwrite
+        let overwrite =
+            GitWriter::copy_path(&root_str, "pkg/tracked.txt", "pkg/tracked copy.txt", |_| {
+                Ok(())
+            });
+        assert!(overwrite.is_err());
+
+        // Refuses copy into self
+        let into_self = GitWriter::copy_path(&root_str, "pkg", "pkg/nested", |_| Ok(()));
+        assert!(into_self.is_err());
+
+        // Gate denial writes nothing
+        let denied = GitWriter::copy_path(&root_str, "pkg/tracked.txt", "pkg/denied.txt", |_| {
+            Err("blocked by policy".into())
+        });
+        assert!(denied.is_err());
+        assert!(!root.join("pkg/denied.txt").exists());
     }
 }
 

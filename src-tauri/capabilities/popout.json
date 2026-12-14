@@ -87,6 +87,7 @@
     "allow-cmd-commit-graph-write-cancel",
     "allow-cmd-commit-graph-write-plan",
     "allow-cmd-conflict-snapshot",
+    "allow-cmd-copy-path",
     "allow-cmd-create-branch",
     "allow-cmd-create-tag",
     "allow-cmd-daemon-status",

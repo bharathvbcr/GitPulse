@@ -54,6 +54,33 @@ describe("keymap registry and chord matching", () => {
     expect(chordToTauriAccelerator("⌥⌘2", "macos")).toBe("Alt+Super+2");
     expect(chordToTauriAccelerator("Ctrl+Shift+2", "linux")).toBe("Ctrl+Shift+2");
   });
+
+  it("registers palette.files on Cmd+P (macOS) and Ctrl+P (other hosts) while keeping Cmd+K on palette.open", () => {
+    const macBindings = resolveKeymap({}, "macos");
+    const linuxBindings = resolveKeymap({}, "linux");
+    const macQuickOpen = macBindings.find((b) => b.id === "palette.files");
+    const linuxQuickOpen = linuxBindings.find((b) => b.id === "palette.files");
+    const macPalette = macBindings.find((b) => b.id === "palette.open");
+
+    expect(macQuickOpen?.chord).toBe("⌘P");
+    expect(linuxQuickOpen?.chord).toBe("Ctrl+P");
+    expect(macPalette?.chord).toBe("⌘K");
+
+    expect(
+      eventMatchesBinding(
+        { metaKey: true, ctrlKey: false, altKey: false, shiftKey: false, key: "p", code: "KeyP" },
+        macQuickOpen!,
+        "macos",
+      ),
+    ).toBe(true);
+    expect(
+      eventMatchesBinding(
+        { metaKey: false, ctrlKey: true, altKey: false, shiftKey: false, key: "p", code: "KeyP" },
+        linuxQuickOpen!,
+        "linux",
+      ),
+    ).toBe(true);
+  });
 });
 
 describe("rebinding is judged in one place", () => {

@@ -64,7 +64,7 @@
   import { displayName, isCaseInsensitiveFs, sameRepo } from "../../repos/paths";
   import { requestPin } from "../../files/pinRequests";
   import { requestReveal, requestTreeReveal, REVEAL_TTL_MS } from "../../files/revealRequests";
-  import { consumeSearchFocus, explorerLens, showExplorerRail, type ExplorerRail } from "../../files/explorerLens";
+  import { consumeSearchFocus, explorerLens, searchInFolder, showExplorerRail, type ExplorerRail } from "../../files/explorerLens";
   import {
     CONTENTS_TOGGLE_LABEL,
     contentsToggleTitle,
@@ -90,7 +90,8 @@
   import { askConfirm, askText } from "../../stores/modalStore";
   import { reportFailure } from "../../stores/mutationOutcome";
   import type { MutationTarget } from "../../repos/storeTypes";
-  import { describeDelete, isAtOrUnder, remapPath } from "../../files/fileOps";
+  import { describeCopyOutcome, describeDelete, isAtOrUnder, remapPath, suggestDuplicatePath } from "../../files/fileOps";
+  import { toastStore } from "../../stores/toastStore";
   import { isHtmlFile, requestHtmlViewMode, type HtmlViewMode } from "../../files/htmlPreview";
   import { isSvgFile, requestSvgViewMode, type SvgViewMode } from "../../files/svgPreview";
   import { consumeReveal } from "../../files/revealRequests";
@@ -1202,6 +1203,39 @@
   }
 
   /**
+   * Duplicate a file or folder through `GitWriter::copy_path`. Ignored entries
+   * are skipped rather than copied, and the destination is validated against
+   * the same policy gate as other workspace writes.
+   */
+  async function duplicatePath(row: FileRow) {
+    closeContextMenu();
+    const repo = $repoStore.currentPath;
+    const target = repoStore.captureTarget();
+    if (!repo || !target) return;
+    const suggested = suggestDuplicatePath(
+      row.path,
+      row.kind === "dir" ? "dir" : "file",
+      withAncestors(listedPaths),
+    );
+    const answer = await askText({
+      title: row.kind === "dir" ? "Duplicate folder" : "Duplicate file",
+      message: `Destination repository-relative path for copy of ${row.path}`,
+      initialValue: suggested,
+      confirmLabel: "Duplicate",
+    });
+    const to = answer?.trim().replace(/\/+$/, "");
+    if (!to || to === row.path) return;
+    const copied = await repoStore.copyPath(row.path, to, target);
+    if (!reportFailure(copied, "Couldn't duplicate it")) return;
+    if (repo !== $repoStore.currentPath) return;
+    await loadFiles(repo, true);
+    if (row.kind === "file") chooseFile(to);
+    if (copied.output) {
+      toastStore.info(describeCopyOutcome(copied.output));
+    }
+  }
+
+  /**
    * Delete a file or folder after a confirmation that separates what git can
    * restore (tracked, removed with `git rm`) from what it cannot (untracked,
    * removed with `git clean`). Ignored files are never deleted.
@@ -2074,10 +2108,30 @@
           <FolderPlus size={13} class="text-accent" />
           <span>New folder in folder…</span>
         </button>
+        <button
+          type="button"
+          role="menuitem"
+          class="gp-menu-item"
+          data-testid="file-ctx-search-in-folder"
+          onclick={() => { searchInFolder(row.path); closeContextMenu(); }}
+        >
+          <TextSearch size={13} class="text-accent" />
+          <span>Search in folder…</span>
+        </button>
         <div class="gp-menu-sep" role="separator"></div>
         <button type="button" role="menuitem" class="gp-menu-item" onclick={() => movePath(row)}>
           <PencilLine size={13} class="text-textMuted" />
           <span>Rename or move folder…</span>
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          class="gp-menu-item"
+          data-testid="file-ctx-duplicate"
+          onclick={() => duplicatePath(row)}
+        >
+          <Copy size={13} class="text-textMuted" />
+          <span>Duplicate…</span>
         </button>
         <button type="button" role="menuitem" class="gp-menu-item text-danger" onclick={() => deletePath(row)}>
           <Trash2 size={13} />
@@ -2194,6 +2248,16 @@
         <button type="button" role="menuitem" class="gp-menu-item" onclick={() => movePath(row)}>
           <PencilLine size={13} class="text-textMuted" />
           <span>Rename or move…</span>
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          class="gp-menu-item"
+          data-testid="file-ctx-duplicate"
+          onclick={() => duplicatePath(row)}
+        >
+          <Copy size={13} class="text-textMuted" />
+          <span>Duplicate…</span>
         </button>
         <button type="button" role="menuitem" class="gp-menu-item text-danger" onclick={() => deletePath(row)}>
           <Trash2 size={13} />
