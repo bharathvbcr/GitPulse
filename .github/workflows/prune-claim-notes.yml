@@ -25,12 +25,14 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Fetch and prune stale claim notes
         env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           NOTES_REF: refs/notes/waylode-claims
           REMOTE_NOTES_REF: refs/notes/waylode-claims-remote
         run: |
@@ -39,7 +41,12 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          if ! git fetch --no-tags origin "+${NOTES_REF}:${NOTES_REF}"; then
+          auth_header=$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\n')
+          git_auth() {
+            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth_header}" "$@"
+          }
+
+          if ! git_auth fetch --no-tags origin "+${NOTES_REF}:${NOTES_REF}"; then
             echo "No ${NOTES_REF} ref exists on origin yet; nothing to prune."
             exit 0
           fi
@@ -69,12 +76,12 @@ jobs:
           echo "Pruned ${#pruned_list[@]} stale claim note(s)."
 
           for attempt in 1 2 3 4 5; do
-            if git push --no-verify origin "$NOTES_REF"; then
+            if git_auth push --no-verify origin "$NOTES_REF"; then
               echo "Pushed pruned ${NOTES_REF} on attempt ${attempt}."
               exit 0
             fi
             echo "Push rejected on attempt ${attempt}; fetching and merging with cat_sort_uniq..."
-            git fetch --no-tags origin "+${NOTES_REF}:${REMOTE_NOTES_REF}"
+            git_auth fetch --no-tags origin "+${NOTES_REF}:${REMOTE_NOTES_REF}"
             git notes --ref="$NOTES_REF" merge -s cat_sort_uniq "$REMOTE_NOTES_REF"
             for sha in "${pruned_list[@]}"; do
               git notes --ref="$NOTES_REF" remove "$sha" 2>/dev/null || true

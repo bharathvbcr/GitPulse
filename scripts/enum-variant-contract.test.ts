@@ -364,6 +364,10 @@ const NO_TS_MIRROR = new Map<string, string>([
     "RateWaitReason",
     "rides in workbench RateLimitWait, used only by rate_governor.rs and queue_driver.rs helpers (dead code outside tests); no command or event returns it",
   ],
+  [
+    "FailOnLevel",
+    "CLI collision threshold (engine/symbol_claims.rs): serialized in `waylode collisions --json` and `waylode-worktree radar --json`; no Tauri command returns it and the frontend has no consumer",
+  ],
 ]);
 
 /** serde's rename_all, for the rules this repo uses. */
