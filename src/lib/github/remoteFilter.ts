@@ -70,9 +70,11 @@ export function prFacetCounts(
   return counts;
 }
 
-/** Text a pull request query is matched against: number, title and both refs. */
+/** Text a pull request query is matched against: number, title, refs, author and labels. */
 export function prSearchText(pr: PullRequestInfo): string {
-  return `#${pr.number} ${pr.title} ${pr.head_ref} ${pr.base_ref}`.toLowerCase();
+  const author = pr.author ?? pr.head_owner ?? "";
+  const labels = (pr.labels ?? []).join(" ");
+  return `#${pr.number} ${pr.title} ${pr.head_ref} ${pr.base_ref} ${author} ${labels}`.toLowerCase();
 }
 
 /** Open pull requests narrowed by facet and query, in payload order. */

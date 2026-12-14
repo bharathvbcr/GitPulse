@@ -113,7 +113,12 @@
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import type { GitHubRunsReport } from "../github/types";
   import LazyMount from "./LazyMount.svelte";
-  import { discoverForgeRemote, forgeKindLabel, type ForgeRepoRef } from "../forge/client";
+  import {
+    discoverForgeRemote,
+    forgeKindLabel,
+    loadForgeContext,
+    type ForgeRepoRef,
+  } from "../forge/client";
 
   const loadForgeImportModal = () => import("./forge/ForgeImportModal.svelte");
   let forgeModalOpen = $state(false);
@@ -141,6 +146,18 @@
   const [sendSelection, receiveSelection] = crossfade(liquidSelection());
 
   let ctx = $state<GitHubContext | null>(null);
+  const activeForgeRepo = $derived<ForgeRepoRef | null>(
+    discoveredForge
+      ?? (ctx && ctx.owner && ctx.repo
+        ? {
+            kind: "git_hub",
+            host: ctx.host || "github.com",
+            owner: ctx.owner,
+            name: ctx.repo,
+            full_path: `${ctx.owner}/${ctx.repo}`,
+          }
+        : null),
+  );
 
   /**
    * Runs from the live poll, superseding the ones the full context carried.
@@ -461,7 +478,10 @@
     inflight = guard;
     loading = true;
     try {
-      const next = await readGitHubContext<GitHubContext>(repo, { force });
+      const next =
+        discoveredForge && discoveredForge.kind !== "git_hub"
+          ? await loadForgeContext(discoveredForge)
+          : await readGitHubContext<GitHubContext>(repo, { force });
       // Row 2's glance reads the branch's pull request from here; a failed
       // read is not recorded (pullRequestReads.ts).
       notePullRequests(repo, next);
@@ -508,6 +528,7 @@
    * revive the run poll; only an explicit Refresh does that.
    */
   async function refreshQuietly(repo: string) {
+    if (discoveredForge && discoveredForge.kind !== "git_hub") return;
     if (quietRefreshing || loading || $repoStore.currentPath !== repo) return;
     quietRefreshing = true;
     try {
@@ -547,6 +568,10 @@
   }
 
   async function loadWorkflowsFor(repo: string) {
+    if (discoveredForge && discoveredForge.kind !== "git_hub") {
+      workflows = null;
+      return;
+    }
     workflowsInflight?.cancel();
     const guard = createAsyncGuard();
     workflowsInflight = guard;
@@ -1252,7 +1277,7 @@
                 <input
                   class="gp-field w-full pl-7!"
                   type="search"
-                  placeholder="Filter by number, title or branch"
+                  placeholder="Filter by number, title, branch, author or label"
                   aria-label="Filter pull requests"
                   bind:value={prQuery}
                 />
@@ -1287,19 +1312,47 @@
                         {#if pr.is_draft}
                           <span class="gp-chip" data-tone="neutral">draft</span>
                         {/if}
+                        {#if pr.review_decision}
+                          <span
+                            class="gp-chip"
+                            data-tone={pr.review_decision === "APPROVED" ? "ok" : pr.review_decision === "CHANGES_REQUESTED" ? "danger" : "warn"}
+                          >
+                            {pr.review_decision.toLowerCase().replaceAll("_", " ")}
+                          </span>
+                        {/if}
+                        {#each pr.labels ?? [] as label (label)}
+                          <span class="gp-chip" data-tone="neutral">{label}</span>
+                        {/each}
                       </div>
-                      <div class="mt-1 text-meta text-textMuted font-mono">
-                        {pr.head_ref} → {pr.base_ref}
-                        <span class="{ciClass(pr.ci_status)} ml-2">CI {pr.ci_status}</span>
-                        <span class="ml-2" title="Open for {formatAge(openHours(pr, velocityNow))}">
+                      <div class="mt-1 text-meta text-textMuted font-mono flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                        <span>{pr.head_ref} → {pr.base_ref}</span>
+                        {#if pr.author || pr.head_owner}
+                          <span>by {pr.author || pr.head_owner}</span>
+                        {/if}
+                        {#if (pr.additions ?? 0) > 0 || (pr.deletions ?? 0) > 0 || (pr.changed_files ?? 0) > 0}
+                          <span>
+                            <span class="text-ok">+{pr.additions ?? 0}</span>
+                            <span class="text-danger ml-0.5">−{pr.deletions ?? 0}</span>
+                            {#if (pr.changed_files ?? 0) > 0}
+                              <span class="ml-0.5">· {pr.changed_files}f</span>
+                            {/if}
+                          </span>
+                        {/if}
+                        <span class="{ciClass(pr.ci_status)}">
+                          CI {pr.ci_status}
+                          {#if pr.check_summary && pr.check_summary.total > 0}
+                            ({pr.check_summary.passed}/{pr.check_summary.total})
+                          {/if}
+                        </span>
+                        <span title="Open for {formatAge(openHours(pr, velocityNow))}">
                           open {formatAge(openHours(pr, velocityNow))}
                         </span>
                         {#if hoursToFirstReview(pr) !== null}
-                          <span class="ml-2 text-ok" title="First review came {formatAge(hoursToFirstReview(pr))} after opening">
+                          <span class="text-ok" title="First review came {formatAge(hoursToFirstReview(pr))} after opening">
                             reviewed +{formatAge(hoursToFirstReview(pr))}
                           </span>
                         {:else if !pr.is_draft}
-                          <span class="ml-2 text-warn" title="No review submitted yet">awaiting review</span>
+                          <span class="text-warn" title="No review submitted yet">awaiting review</span>
                         {/if}
                       </div>
                     </div>
@@ -1338,8 +1391,8 @@
                         type="button"
                         onclick={() => openExternal(pr.url)}
                         class="gp-icon-btn"
-                        title="Open on GitHub"
-                        aria-label={`Open PR #${pr.number} on GitHub`}
+                        title="Open on {forgeKindLabel(activeForgeRepo?.kind ?? 'git_hub')}"
+                        aria-label={`Open PR #${pr.number} on ${forgeKindLabel(activeForgeRepo?.kind ?? "git_hub")}`}
                       >
                         <ExternalLink size={14} />
                       </button>
@@ -1350,6 +1403,7 @@
                       repoPath={$repoStore.currentPath}
                       number={pr.number}
                       slug="{ctx.owner}/{ctx.repo}"
+                      forgeRepo={activeForgeRepo}
                       locked={prActionsLocked}
                       onChanged={(message) => void reloadThenNotice(message)}
                       onCheckedOut={(message) => void checkedOutInPlace(message)}

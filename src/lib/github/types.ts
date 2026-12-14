@@ -182,6 +182,93 @@ export interface GitHubContextBase {
   warnings?: string[];
 }
 
+/** Mirrors `ForgeCheckSummary` in src-tauri/src/github/forge/mod.rs. */
+export interface ForgeCheckSummary {
+  total: number;
+  passed: number;
+  failed: number;
+  pending: number;
+}
+
+/** Mirrors `ForgeCheckRun` in src-tauri/src/github/forge/mod.rs. */
+export interface ForgeCheckRun {
+  id: string;
+  name: string;
+  status: string;
+  conclusion: string;
+  url: string;
+  job_id: string | null;
+  run_id: number | null;
+  log_available: boolean;
+}
+
+/** Mirrors `ForgeConversationItem` in src-tauri/src/github/forge/mod.rs. */
+export interface ForgeConversationItem {
+  id: string;
+  author: string;
+  body: string;
+  created_at: string;
+  kind: string;
+  state: string;
+  url: string;
+}
+
+/** Mirrors `ForgeFileStat` in src-tauri/src/github/forge/mod.rs. */
+export interface ForgeFileStat {
+  path: string;
+  status: string;
+  additions: number;
+  deletions: number;
+}
+
+/** Mirrors `ForgeBodyPage` in src-tauri/src/github/forge/mod.rs. */
+export interface ForgeBodyPage {
+  body: string;
+  offset: number;
+  next_offset: number | null;
+  total_bytes: number;
+  has_more: boolean;
+}
+
+/** Mirrors `ForgeCheckLog` in src-tauri/src/github/forge/mod.rs. */
+export interface ForgeCheckLog {
+  check_id: string;
+  available: boolean;
+  log: string;
+  truncated: boolean;
+  unavailable_reason: string | null;
+  web_url: string | null;
+}
+
+/** Mirrors `ForgePrDetail` in src-tauri/src/github/forge/mod.rs. */
+export interface ForgePrDetail {
+  number: number;
+  title: string;
+  state: string;
+  url: string;
+  is_draft: boolean;
+  author: string;
+  head_ref: string;
+  base_ref: string;
+  head_oid: string;
+  body: string;
+  body_truncated: boolean;
+  body_total_bytes: number;
+  body_next_offset: number | null;
+  additions: number;
+  deletions: number;
+  changed_files: number;
+  mergeable: string;
+  merge_state: string;
+  review_decision: string;
+  ci_status: string;
+  labels: string[];
+  check_summary: ForgeCheckSummary;
+  checks: ForgeCheckRun[];
+  conversation: ForgeConversationItem[];
+  files: ForgeFileStat[];
+}
+
 /** Mirrors `PullRequestInfo` in src-tauri/src/github/mod.rs field for field. */
 export interface PullRequestInfo {
   number: number;
@@ -202,6 +289,18 @@ export interface PullRequestInfo {
   is_cross_repository?: boolean;
   /** Login of the head repository's owner; empty when gh did not report it. */
   head_owner?: string;
+  /** Login/username of the pull request author. */
+  author?: string;
+  /** Label names applied to the pull request. */
+  labels?: string[];
+  /** Total added lines in the pull request diff. */
+  additions?: number;
+  /** Total deleted lines in the pull request diff. */
+  deletions?: number;
+  /** Number of files modified by the pull request. */
+  changed_files?: number;
+  /** Rollup check counts across checks/jobs. */
+  check_summary?: ForgeCheckSummary;
 }
 
 /** Mirrors `PullRequestDetail` in src-tauri/src/github/mod.rs (`gh pr view`). */

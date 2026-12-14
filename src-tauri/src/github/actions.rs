@@ -242,6 +242,42 @@ pub fn cancel_workflow_run(
     run_gh_in(repo_path, &args)
 }
 
+/// Builds the leading `gh run view` arguments for fetching failed step logs.
+pub fn run_log_failed_leading_args(
+    run_id: u64,
+    job_id: Option<&str>,
+) -> Result<Vec<String>, String> {
+    validate_run_id(run_id)?;
+    let mut args = vec!["run".to_string(), "view".to_string(), run_id.to_string()];
+    if let Some(job) = job_id {
+        let trimmed = job.trim();
+        if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+            args.push("--job".to_string());
+            args.push(trimmed.to_string());
+        }
+    }
+    args.push("--log-failed".to_string());
+    Ok(args)
+}
+
+/// Fetches failed-job logs for a GitHub Actions run via `gh run view --log-failed`,
+/// tail-capped at [`super::forge::MAX_FORGE_LOG_BYTES`] (256 KiB).
+pub fn fetch_run_failed_log(
+    remote: &GitHubRepoRef,
+    run_id: u64,
+    job_id: Option<&str>,
+    cwd: Option<&std::path::Path>,
+) -> Result<(String, bool), CommandError> {
+    let leading = run_log_failed_leading_args(run_id, job_id)?;
+    let refs: Vec<&str> = leading.iter().map(String::as_str).collect();
+    let stdout = super::run_gh(remote, &refs, std::time::Duration::from_secs(45), cwd)?;
+    let text = String::from_utf8_lossy(&stdout);
+    Ok(super::forge::tail_cap_log(
+        &text,
+        super::forge::MAX_FORGE_LOG_BYTES,
+    ))
+}
+
 /// Run ids are positive database ids; zero would be a fabricated target.
 fn validate_run_id(run_id: u64) -> Result<(), String> {
     if run_id == 0 {

@@ -83,5 +83,11 @@ describe("PullRequestDetail & UnifiedPatchView inline review comments", () => {
     expect(prSource).toContain('data-testid="pr-send-review-comments"');
     expect(prSource).toContain('data-testid="pr-send-review-comments-mavi"');
     expect(prSource).toContain("Send {prComments.length} review comment");
+    expect(prSource).toContain('["checks", `Checks (${detail.checks.length})`]');
+    expect(prSource).toContain('["conversation", `Conversation (${detail.conversation.length})`]');
+    expect(prSource).toContain('data-testid="pr-load-more-body"');
+    expect(prSource).toContain("getForgePrDetail");
+    expect(prSource).toContain("getForgePrBodyPage");
+    expect(prSource).toContain("getForgeCheckLog");
   });
 });

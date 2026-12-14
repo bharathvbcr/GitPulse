@@ -4,8 +4,10 @@
 //! (`com.gitpulse.desktop.forge.bitbucket`) with `BITBUCKET_TOKEN` / `BITBUCKET_APP_PASSWORD` fallback.
 
 use super::{
-    forge_http_request, lookup_forge_token, validate_https_api_base, ForgeIssue, ForgeKind,
-    ForgeNoteReceipt, ForgePipelineRun, ForgeProvider, ForgePullRequest, ForgeRepoRef,
+    forge_http_request, lookup_forge_token, paginate_body, validate_https_api_base, ForgeBodyPage,
+    ForgeCheckLog, ForgeCheckRun, ForgeCheckSummary, ForgeConversationItem, ForgeFileStat,
+    ForgeIssue, ForgeKind, ForgeNoteReceipt, ForgePipelineRun, ForgePrDetail, ForgeProvider,
+    ForgePullRequest, ForgeRepoRef, FORGE_BODY_PAGE_BYTES,
 };
 use crate::ipc_error::CommandError;
 use base64::Engine;
@@ -140,6 +142,95 @@ impl ForgeProvider for BitbucketProvider {
         }
         parse_bitbucket_comment(&resp.body)
     }
+
+    fn get_pr_detail(
+        &self,
+        repo: &ForgeRepoRef,
+        pr_number: u64,
+    ) -> Result<ForgePrDetail, CommandError> {
+        if pr_number == 0 {
+            return Err(CommandError::from("Invalid Bitbucket pull request id"));
+        }
+        let pr_bytes = self.get_json(repo, &format!("pullrequests/{pr_number}"))?;
+        let pr = parse_bitbucket_pr_single(&pr_bytes)?;
+        let checks = self.list_pr_checks(repo, pr_number).unwrap_or_default();
+        let conversation = self
+            .get_json(
+                repo,
+                &format!("pullrequests/{pr_number}/comments?pagelen=50"),
+            )
+            .ok()
+            .and_then(|bytes| parse_bitbucket_comments_list(&bytes).ok())
+            .unwrap_or_default();
+        let diffstat = self.fetch_pr_diffstat(repo, pr_number).unwrap_or_default();
+        let files: Vec<ForgeFileStat> = diffstat
+            .into_iter()
+            .map(|entry| ForgeFileStat {
+                path: entry.path,
+                status: entry.status.to_ascii_lowercase(),
+                additions: entry.lines_added,
+                deletions: entry.lines_removed,
+            })
+            .collect();
+        Ok(build_bitbucket_pr_detail(pr, checks, conversation, files))
+    }
+
+    fn get_pr_body_page(
+        &self,
+        repo: &ForgeRepoRef,
+        pr_number: u64,
+        offset: usize,
+    ) -> Result<ForgeBodyPage, CommandError> {
+        if pr_number == 0 {
+            return Err(CommandError::from("Invalid Bitbucket pull request id"));
+        }
+        let pr_bytes = self.get_json(repo, &format!("pullrequests/{pr_number}"))?;
+        let pr = parse_bitbucket_pr_single(&pr_bytes)?;
+        Ok(paginate_body(
+            &pr.description,
+            offset,
+            FORGE_BODY_PAGE_BYTES,
+        ))
+    }
+
+    fn list_pr_checks(
+        &self,
+        repo: &ForgeRepoRef,
+        pr_number: u64,
+    ) -> Result<Vec<ForgeCheckRun>, CommandError> {
+        if pr_number == 0 {
+            return Err(CommandError::from("Invalid Bitbucket pull request id"));
+        }
+        let bytes = self.get_json(
+            repo,
+            &format!("pullrequests/{pr_number}/statuses?pagelen=50"),
+        )?;
+        parse_bitbucket_pr_statuses(&bytes)
+    }
+
+    fn get_check_log(
+        &self,
+        repo: &ForgeRepoRef,
+        pr_number: u64,
+        check_id: &str,
+    ) -> Result<ForgeCheckLog, CommandError> {
+        let web_url = self
+            .list_pr_checks(repo, pr_number)
+            .ok()
+            .and_then(|checks| checks.into_iter().find(|c| c.id == check_id).map(|c| c.url))
+            .filter(|u| !u.is_empty());
+        Ok(ForgeCheckLog {
+            check_id: check_id.to_string(),
+            available: false,
+            log: String::new(),
+            truncated: false,
+            unavailable_reason: Some(
+                "Bitbucket commit statuses link to external build systems and do not expose inline job logs."
+                    .to_string(),
+            ),
+            web_url,
+        })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -167,9 +258,25 @@ struct BbBranch {
 }
 
 #[derive(Debug, Deserialize)]
+struct BbCommitRef {
+    #[serde(default)]
+    hash: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct BbEndpoint {
     #[serde(default)]
     branch: Option<BbBranch>,
+    #[serde(default)]
+    commit: Option<BbCommitRef>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BbParticipant {
+    #[serde(default)]
+    approved: bool,
+    #[serde(default)]
+    state: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -186,6 +293,8 @@ struct BbPrRaw {
     #[serde(default)]
     title: String,
     #[serde(default)]
+    description: String,
+    #[serde(default)]
     state: String,
     #[serde(default)]
     source: Option<BbEndpoint>,
@@ -199,6 +308,20 @@ struct BbPrRaw {
     updated_on: String,
     #[serde(default)]
     author: Option<BbAuthor>,
+    #[serde(default)]
+    participants: Vec<BbParticipant>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BbStatusRaw {
+    #[serde(default)]
+    key: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    url: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -295,6 +418,29 @@ struct BbCommentRaw {
     content: Option<BbCommentContent>,
     #[serde(default)]
     links: Option<BbLinks>,
+    #[serde(default)]
+    created_on: String,
+    #[serde(default)]
+    user: Option<BbAuthor>,
+}
+
+fn bitbucket_review_decision(participants: &[BbParticipant]) -> String {
+    if participants.iter().any(|p| {
+        p.state
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("changes_requested"))
+    }) {
+        "CHANGES_REQUESTED".to_string()
+    } else if participants.iter().any(|p| {
+        p.approved
+            || p.state
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case("approved"))
+    }) {
+        "APPROVED".to_string()
+    } else {
+        String::new()
+    }
 }
 
 pub fn parse_bitbucket_prs(bytes: &[u8]) -> Result<Vec<ForgePullRequest>, CommandError> {
@@ -314,6 +460,7 @@ pub fn parse_bitbucket_prs(bytes: &[u8]) -> Result<Vec<ForgePullRequest>, Comman
                     }
                 })
                 .unwrap_or_default();
+            let review_decision = bitbucket_review_decision(&pr.participants);
             ForgePullRequest {
                 number: pr.id,
                 title: pr.title,
@@ -334,13 +481,173 @@ pub fn parse_bitbucket_prs(bytes: &[u8]) -> Result<Vec<ForgePullRequest>, Comman
                     .map(|h| h.href)
                     .unwrap_or_default(),
                 is_draft: false,
-                ci_status: String::new(),
+                ci_status: "unknown".to_string(),
                 created_at: pr.created_on,
                 updated_at: pr.updated_on,
                 author,
+                labels: Vec::new(),
+                review_decision,
+                first_review_at: String::new(),
+                additions: 0,
+                deletions: 0,
+                changed_files: 0,
+                check_summary: ForgeCheckSummary::default(),
             }
         })
         .collect())
+}
+
+fn parse_bitbucket_pr_single(bytes: &[u8]) -> Result<BbPrRaw, CommandError> {
+    serde_json::from_slice(bytes)
+        .map_err(|e| CommandError::from(format!("Invalid Bitbucket PR detail JSON: {e}")))
+}
+
+pub fn parse_bitbucket_pr_statuses(bytes: &[u8]) -> Result<Vec<ForgeCheckRun>, CommandError> {
+    let page: BbPage<BbStatusRaw> = serde_json::from_slice(bytes)
+        .map_err(|e| CommandError::from(format!("Invalid Bitbucket statuses JSON: {e}")))?;
+    Ok(page
+        .values
+        .into_iter()
+        .enumerate()
+        .map(|(idx, st)| {
+            let (status, conclusion) = match st.state.to_ascii_uppercase().as_str() {
+                "SUCCESSFUL" => ("completed", "success"),
+                "FAILED" => ("completed", "failure"),
+                "STOPPED" => ("completed", "cancelled"),
+                "INPROGRESS" => ("in_progress", ""),
+                _ => ("completed", "neutral"),
+            };
+            let id = if !st.key.is_empty() {
+                st.key
+            } else {
+                format!("status-{idx}")
+            };
+            let name = if !st.name.is_empty() {
+                st.name
+            } else {
+                id.clone()
+            };
+            ForgeCheckRun {
+                id,
+                name,
+                status: status.to_string(),
+                conclusion: conclusion.to_string(),
+                url: st.url,
+                job_id: None,
+                run_id: None,
+                log_available: false,
+            }
+        })
+        .collect())
+}
+
+pub fn parse_bitbucket_comments_list(
+    bytes: &[u8],
+) -> Result<Vec<ForgeConversationItem>, CommandError> {
+    let page: BbPage<BbCommentRaw> = serde_json::from_slice(bytes)
+        .map_err(|e| CommandError::from(format!("Invalid Bitbucket comments JSON: {e}")))?;
+    Ok(page
+        .values
+        .into_iter()
+        .map(|c| {
+            let author = c
+                .user
+                .map(|u| {
+                    if !u.nickname.is_empty() {
+                        u.nickname
+                    } else {
+                        u.display_name
+                    }
+                })
+                .unwrap_or_default();
+            ForgeConversationItem {
+                id: c.id.to_string(),
+                author,
+                body: c.content.map(|x| x.raw).unwrap_or_default(),
+                created_at: c.created_on,
+                kind: "comment".to_string(),
+                state: String::new(),
+                url: c
+                    .links
+                    .and_then(|l| l.html)
+                    .map(|h| h.href)
+                    .unwrap_or_default(),
+            }
+        })
+        .collect())
+}
+
+fn build_bitbucket_pr_detail(
+    pr: BbPrRaw,
+    checks: Vec<ForgeCheckRun>,
+    conversation: Vec<ForgeConversationItem>,
+    files: Vec<ForgeFileStat>,
+) -> ForgePrDetail {
+    let page = paginate_body(&pr.description, 0, FORGE_BODY_PAGE_BYTES);
+    let (check_summary, ci_status) = ForgeCheckSummary::from_checks(&checks);
+    let author = pr
+        .author
+        .map(|a| {
+            if !a.nickname.is_empty() {
+                a.nickname
+            } else {
+                a.display_name
+            }
+        })
+        .unwrap_or_default();
+    let head_ref = pr
+        .source
+        .as_ref()
+        .and_then(|s| s.branch.as_ref())
+        .map(|b| b.name.clone())
+        .unwrap_or_default();
+    let head_oid = pr
+        .source
+        .as_ref()
+        .and_then(|s| s.commit.as_ref())
+        .map(|c| c.hash.clone())
+        .unwrap_or_default();
+    let base_ref = pr
+        .destination
+        .as_ref()
+        .and_then(|d| d.branch.as_ref())
+        .map(|b| b.name.clone())
+        .unwrap_or_default();
+    let additions: u64 = files.iter().map(|f| f.additions).sum();
+    let deletions: u64 = files.iter().map(|f| f.deletions).sum();
+    let changed_files = files.len() as u64;
+    let review_decision = bitbucket_review_decision(&pr.participants);
+    ForgePrDetail {
+        number: pr.id,
+        title: pr.title,
+        state: pr.state.to_ascii_uppercase(),
+        url: pr
+            .links
+            .and_then(|l| l.html)
+            .map(|h| h.href)
+            .unwrap_or_default(),
+        is_draft: false,
+        author,
+        head_ref,
+        base_ref,
+        head_oid,
+        body: page.body,
+        body_truncated: page.has_more,
+        body_total_bytes: page.total_bytes,
+        body_next_offset: page.next_offset,
+        additions,
+        deletions,
+        changed_files,
+        mergeable: "UNKNOWN".to_string(),
+        merge_state: String::new(),
+        review_decision,
+        ci_status,
+        labels: Vec::new(),
+        check_summary,
+        checks,
+        conversation,
+        files,
+    }
 }
 
 pub fn parse_bitbucket_diffstat(bytes: &[u8]) -> Result<Vec<BitbucketDiffStatEntry>, CommandError> {
@@ -513,5 +820,27 @@ mod tests {
         .unwrap();
         assert_eq!(comment.id, "77");
         assert_eq!(comment.body, "Looks solid");
+
+        let statuses = parse_bitbucket_pr_statuses(
+            br#"{"values":[
+                {"key":"ci/test","name":"Unit tests","state":"FAILED","url":"https://ci.example.com/1"},
+                {"key":"ci/lint","name":"Lint","state":"SUCCESSFUL","url":"https://ci.example.com/2"}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(statuses.len(), 2);
+        let (summary, ci) = ForgeCheckSummary::from_checks(&statuses);
+        assert_eq!(ci, "failure");
+        assert_eq!(summary.total, 2);
+        assert_eq!(summary.failed, 1);
+        assert_eq!(summary.passed, 1);
+
+        let comments = parse_bitbucket_comments_list(
+            br#"{"values":[{"id":88,"content":{"raw":"Please add a test"},"created_on":"2026-02-02T01:00:00Z","user":{"nickname":"grace"}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(comments.len(), 1);
+        assert_eq!(comments[0].author, "grace");
+        assert_eq!(comments[0].body, "Please add a test");
     }
 }

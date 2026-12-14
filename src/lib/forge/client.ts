@@ -1,6 +1,25 @@
 import { invoke } from "../ipc/invoke";
-import type { GitHubContext } from "../github/types";
+import type {
+  ForgeBodyPage,
+  ForgeCheckLog,
+  ForgeCheckRun,
+  ForgeCheckSummary,
+  ForgeConversationItem,
+  ForgeFileStat,
+  ForgePrDetail,
+  GitHubContext,
+} from "../github/types";
 import { taskWrite, type Task, type TaskDraft, type TaskStatus } from "../workbench/client";
+
+export type {
+  ForgeBodyPage,
+  ForgeCheckLog,
+  ForgeCheckRun,
+  ForgeCheckSummary,
+  ForgeConversationItem,
+  ForgeFileStat,
+  ForgePrDetail,
+};
 
 /** Mirrors Rust `ForgeKind` (`#[serde(rename_all = "snake_case")]`). */
 export type ForgeKind = "git_hub" | "git_lab" | "bitbucket";
@@ -78,6 +97,46 @@ export function postForgeNote(
     repo,
     prNumber,
     body,
+  });
+}
+
+export function getForgePrDetail(
+  repo: ForgeRepoRef,
+  prNumber: number,
+  repoPath?: string | null,
+): Promise<ForgePrDetail> {
+  return invoke<ForgePrDetail>("cmd_forge_pr_detail", {
+    repo,
+    prNumber,
+    repoPath: repoPath ?? null,
+  });
+}
+
+export function getForgePrBodyPage(
+  repo: ForgeRepoRef,
+  prNumber: number,
+  offset: number,
+  repoPath?: string | null,
+): Promise<ForgeBodyPage> {
+  return invoke<ForgeBodyPage>("cmd_forge_pr_body_page", {
+    repo,
+    prNumber,
+    offset,
+    repoPath: repoPath ?? null,
+  });
+}
+
+export function getForgeCheckLog(
+  repo: ForgeRepoRef,
+  prNumber: number,
+  checkId: string,
+  repoPath?: string | null,
+): Promise<ForgeCheckLog> {
+  return invoke<ForgeCheckLog>("cmd_forge_check_log", {
+    repo,
+    prNumber,
+    checkId,
+    repoPath: repoPath ?? null,
   });
 }
 

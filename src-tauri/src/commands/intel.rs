@@ -593,6 +593,50 @@ pub async fn cmd_forge_post_note(
     .await
 }
 
+/// Fetch unified PR/MR detail (overview, checks, conversation, files) across GitHub, GitLab, and Bitbucket.
+#[tauri::command(async)]
+pub async fn cmd_forge_pr_detail(
+    repo: crate::github::forge::ForgeRepoRef,
+    pr_number: u64,
+    repo_path: Option<String>,
+) -> Result<crate::github::forge::ForgePrDetail, IpcError> {
+    off_thread(move || {
+        let provider = crate::github::forge::provider_for_repo(&repo, repo_path.as_deref());
+        provider.get_pr_detail(&repo, pr_number)
+    })
+    .await
+}
+
+/// Fetch a 64 KiB page of a PR/MR description across GitHub, GitLab, and Bitbucket.
+#[tauri::command(async)]
+pub async fn cmd_forge_pr_body_page(
+    repo: crate::github::forge::ForgeRepoRef,
+    pr_number: u64,
+    offset: usize,
+    repo_path: Option<String>,
+) -> Result<crate::github::forge::ForgeBodyPage, IpcError> {
+    off_thread(move || {
+        let provider = crate::github::forge::provider_for_repo(&repo, repo_path.as_deref());
+        provider.get_pr_body_page(&repo, pr_number, offset)
+    })
+    .await
+}
+
+/// Fetch bounded failure logs for a PR/MR check or CI job across GitHub, GitLab, and Bitbucket.
+#[tauri::command(async)]
+pub async fn cmd_forge_check_log(
+    repo: crate::github::forge::ForgeRepoRef,
+    pr_number: u64,
+    check_id: String,
+    repo_path: Option<String>,
+) -> Result<crate::github::forge::ForgeCheckLog, IpcError> {
+    off_thread(move || {
+        let provider = crate::github::forge::provider_for_repo(&repo, repo_path.as_deref());
+        provider.get_check_log(&repo, pr_number, &check_id)
+    })
+    .await
+}
+
 /// Import issues from Linear GraphQL using local keychain or `LINEAR_API_KEY`.
 #[tauri::command(async)]
 pub async fn cmd_tracker_import_linear(

@@ -200,6 +200,57 @@
           author: "ada", head_ref: `topic-${a.number}`, base_ref: "main", head_oid: "c".repeat(40), body: "Adds repository search.", body_truncated: false,
           additions: 12, deletions: 3, changed_files: 2, mergeable: "MERGEABLE", merge_state: "CLEAN", review_decision: "APPROVED", ci_status: "success",
         }),
+        cmd_forge_pr_detail: (a) => {
+          const num = a.prNumber ?? a.number ?? 1;
+          return {
+          number: num,
+          title: `PR ${num}`,
+          state: "OPEN",
+          url: `https://github.com/acme/app/pull/${num}`,
+          is_draft: false,
+          author: "ada",
+          head_ref: `topic-${num}`,
+          base_ref: "main",
+          head_oid: "c".repeat(40),
+          body: "Adds repository search across branches and commits.",
+          body_truncated: false,
+          body_total_bytes: 51,
+          additions: 12,
+          deletions: 3,
+          changed_files: 2,
+          mergeable: "MERGEABLE",
+          merge_state: "CLEAN",
+          review_decision: "APPROVED",
+          ci_status: "success",
+          labels: ["feature", "search"],
+          check_summary: { total: 2, passed: 2, failed: 0, pending: 0 },
+          checks: [
+            { id: "run:101:job:201", name: "CI / test", status: "completed", conclusion: "success", url: "https://github.com/acme/app/actions/runs/101/job/201", started_at: "2026-04-01T12:00:00Z", completed_at: "2026-04-01T12:01:30Z", log_available: false },
+            { id: "run:101:job:202", name: "CI / lint", status: "completed", conclusion: "success", url: "https://github.com/acme/app/actions/runs/101/job/202", started_at: "2026-04-01T12:00:00Z", completed_at: "2026-04-01T12:00:45Z", log_available: false },
+          ],
+          conversation: [
+            { id: "c-1", author: "grace", body: "Looks clean and well-scoped.", created_at: "2026-04-01T12:05:00Z", kind: "review", state: "APPROVED", path: null, line: null },
+          ],
+          files: [
+            { path: "src/search.ts", status: "modified", additions: 10, deletions: 2 },
+            { path: "src/search.test.ts", status: "added", additions: 2, deletions: 1 },
+          ],
+        }; },
+        cmd_forge_pr_body_page: (a) => ({
+          content: "Adds repository search across branches and commits.",
+          offset: a.offset ?? 0,
+          next_offset: null,
+          total_bytes: 51,
+          has_more: false,
+        }),
+        cmd_forge_check_log: (a) => ({
+          check_id: a.checkId,
+          available: true,
+          content: "Test suite output tail...",
+          truncated: false,
+          unavailable_reason: null,
+          web_url: "https://github.com/acme/app/actions/runs/101",
+        }),
         // A merge takes the pull request out of the next listing, as on GitHub.
         cmd_github_pr_action: (a) => {
           if (a.action.kind === "merge") contexts[A].pull_requests = contexts[A].pull_requests.filter((p) => p.number !== a.action.number);

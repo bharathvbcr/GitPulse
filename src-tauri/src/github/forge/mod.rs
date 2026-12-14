@@ -5,6 +5,7 @@
 //! zero corporate proxy hooks, zero relay dependency, and zero sign-in gating.
 
 pub mod bitbucket;
+pub mod github;
 pub mod gitlab;
 pub mod keychain;
 pub mod trackers;
@@ -23,6 +24,10 @@ use zeroize::Zeroizing;
 
 /// Hard response cap for forge and tracker JSON API calls (512 KiB).
 pub(crate) const MAX_FORGE_RESPONSE_BYTES: usize = 512 * 1024;
+/// Chunk size for paginated PR/MR description reads (64 KiB).
+pub const FORGE_BODY_PAGE_BYTES: usize = 64 * 1024;
+/// Tail cap for on-demand CI job failure logs (256 KiB).
+pub const MAX_FORGE_LOG_BYTES: usize = 256 * 1024;
 /// Request timeout for forge/tracker API calls.
 pub(crate) const FORGE_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const FORGE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -85,6 +90,223 @@ pub struct NamedForgeRemote {
     pub repo: ForgeRepoRef,
 }
 
+/// Rollup counts of checks / pipeline jobs on a pull or merge request.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForgeCheckSummary {
+    pub total: u32,
+    pub passed: u32,
+    pub failed: u32,
+    pub pending: u32,
+}
+
+impl ForgeCheckSummary {
+    /// Computes aggregate counts and a normalized `ci_status` string from a list of check runs.
+    pub fn from_checks(checks: &[ForgeCheckRun]) -> (Self, String) {
+        if checks.is_empty() {
+            return (Self::default(), "none".to_string());
+        }
+        let mut summary = Self {
+            total: checks.len() as u32,
+            passed: 0,
+            failed: 0,
+            pending: 0,
+        };
+        let mut unknown = false;
+        for check in checks {
+            match classify_check_state(&check.status, &check.conclusion) {
+                CheckBucket::Failed => summary.failed += 1,
+                CheckBucket::Pending => summary.pending += 1,
+                CheckBucket::Passed => summary.passed += 1,
+                CheckBucket::Unknown => unknown = true,
+            }
+        }
+        let ci_status = if summary.failed > 0 {
+            "failure"
+        } else if summary.pending > 0 {
+            "pending"
+        } else if unknown {
+            "unknown"
+        } else {
+            "success"
+        };
+        (summary, ci_status.to_string())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CheckBucket {
+    Passed,
+    Failed,
+    Pending,
+    Unknown,
+}
+
+/// Classifies a check/job `(status, conclusion)` pair into a normalized bucket.
+pub(crate) fn classify_check_state(status: &str, conclusion: &str) -> CheckBucket {
+    let conc = conclusion.trim().to_ascii_uppercase();
+    let stat = status.trim().to_ascii_uppercase();
+    let probe = if !conc.is_empty() {
+        conc.as_str()
+    } else {
+        stat.as_str()
+    };
+    match probe {
+        "FAILURE" | "FAILED" | "ERROR" | "CANCELLED" | "CANCELED" | "STOPPED" | "TIMED_OUT"
+        | "ACTION_REQUIRED" | "STARTUP_FAILURE" | "STALE" => CheckBucket::Failed,
+        "PENDING"
+        | "IN_PROGRESS"
+        | "INPROGRESS"
+        | "QUEUED"
+        | "EXPECTED"
+        | "WAITING"
+        | "RUNNING"
+        | "CREATED"
+        | "PREPARING"
+        | "WAITING_FOR_RESOURCE"
+        | "MANUAL"
+        | "SCHEDULED" => CheckBucket::Pending,
+        "SUCCESS" | "SUCCESSFUL" | "NEUTRAL" | "SKIPPED" | "COMPLETED" | "PASSED" => {
+            CheckBucket::Passed
+        }
+        _ => CheckBucket::Unknown,
+    }
+}
+
+/// Single CI check run, commit status, or pipeline job on a PR/MR.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForgeCheckRun {
+    pub id: String,
+    pub name: String,
+    pub status: String,
+    pub conclusion: String,
+    pub url: String,
+    pub job_id: Option<String>,
+    pub run_id: Option<u64>,
+    pub log_available: bool,
+}
+
+/// One comment or review entry in a PR/MR conversation timeline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForgeConversationItem {
+    pub id: String,
+    pub author: String,
+    pub body: String,
+    pub created_at: String,
+    /// `"comment"`, `"review"`, or `"system"`.
+    pub kind: String,
+    /// Review state (e.g. `APPROVED`, `CHANGES_REQUESTED`, `COMMENTED`) or empty for plain comments.
+    pub state: String,
+    pub url: String,
+}
+
+/// Per-file diffstat entry for a PR/MR.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForgeFileStat {
+    pub path: String,
+    pub status: String,
+    pub additions: u64,
+    pub deletions: u64,
+}
+
+/// Paginated slice of a PR/MR description (64 KiB chunks).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForgeBodyPage {
+    pub body: String,
+    pub offset: usize,
+    pub next_offset: Option<usize>,
+    pub total_bytes: usize,
+    pub has_more: bool,
+}
+
+/// On-demand failure log response for a check/job, or structured fallback when unavailable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForgeCheckLog {
+    pub check_id: String,
+    pub available: bool,
+    pub log: String,
+    pub truncated: bool,
+    pub unavailable_reason: Option<String>,
+    pub web_url: Option<String>,
+}
+
+/// Full pull/merge request detail payload unified across GitHub, GitLab, and Bitbucket.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForgePrDetail {
+    pub number: u64,
+    pub title: String,
+    pub state: String,
+    pub url: String,
+    pub is_draft: bool,
+    pub author: String,
+    pub head_ref: String,
+    pub base_ref: String,
+    pub head_oid: String,
+    pub body: String,
+    pub body_truncated: bool,
+    pub body_total_bytes: usize,
+    pub body_next_offset: Option<usize>,
+    pub additions: u64,
+    pub deletions: u64,
+    pub changed_files: u64,
+    pub mergeable: String,
+    pub merge_state: String,
+    pub review_decision: String,
+    pub ci_status: String,
+    pub labels: Vec<String>,
+    pub check_summary: ForgeCheckSummary,
+    pub checks: Vec<ForgeCheckRun>,
+    pub conversation: Vec<ForgeConversationItem>,
+    pub files: Vec<ForgeFileStat>,
+}
+
+/// Slices a UTF-8 body string into a bounded page starting at `offset` (clamped to char boundaries).
+pub fn paginate_body(full: &str, offset: usize, chunk_bytes: usize) -> ForgeBodyPage {
+    let total_bytes = full.len();
+    let chunk = chunk_bytes.max(1);
+    if offset >= total_bytes {
+        return ForgeBodyPage {
+            body: String::new(),
+            offset: total_bytes,
+            next_offset: None,
+            total_bytes,
+            has_more: false,
+        };
+    }
+    let mut start = offset;
+    while start < total_bytes && !full.is_char_boundary(start) {
+        start += 1;
+    }
+    let mut end = start.saturating_add(chunk).min(total_bytes);
+    while end > start && !full.is_char_boundary(end) {
+        end -= 1;
+    }
+    if end == start && start < total_bytes {
+        // Always advance at least one character if chunk is smaller than a multibyte char.
+        end = full[start..]
+            .chars()
+            .next()
+            .map(|c| start + c.len_utf8())
+            .unwrap_or(total_bytes);
+    }
+    let has_more = end < total_bytes;
+    ForgeBodyPage {
+        body: full[start..end].to_string(),
+        offset: start,
+        next_offset: if has_more { Some(end) } else { None },
+        total_bytes,
+        has_more,
+    }
+}
+
+/// Keeps at most the trailing `max_bytes` of `raw` on a UTF-8 char boundary.
+pub fn tail_cap_log(raw: &str, max_bytes: usize) -> (String, bool) {
+    if raw.len() <= max_bytes {
+        return (raw.to_string(), false);
+    }
+    let tail = crate::engine::process::byte_tail(raw.as_bytes(), max_bytes);
+    (tail, true)
+}
+
 /// Unified pull request / merge request representation across forges.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForgePullRequest {
@@ -99,6 +321,20 @@ pub struct ForgePullRequest {
     pub created_at: String,
     pub updated_at: String,
     pub author: String,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    #[serde(default)]
+    pub review_decision: String,
+    #[serde(default)]
+    pub first_review_at: String,
+    #[serde(default)]
+    pub additions: u64,
+    #[serde(default)]
+    pub deletions: u64,
+    #[serde(default)]
+    pub changed_files: u64,
+    #[serde(default)]
+    pub check_summary: ForgeCheckSummary,
 }
 
 impl From<ForgePullRequest> for PullRequestInfo {
@@ -114,10 +350,16 @@ impl From<ForgePullRequest> for PullRequestInfo {
             ci_status: pr.ci_status,
             created_at: pr.created_at,
             updated_at: pr.updated_at,
-            review_decision: String::new(),
-            first_review_at: String::new(),
+            review_decision: pr.review_decision,
+            first_review_at: pr.first_review_at,
             is_cross_repository: false,
-            head_owner: pr.author,
+            head_owner: pr.author.clone(),
+            author: pr.author,
+            labels: pr.labels,
+            additions: pr.additions,
+            deletions: pr.deletions,
+            changed_files: pr.changed_files,
+            check_summary: pr.check_summary,
         }
     }
 }
@@ -191,7 +433,7 @@ pub struct ForgeNoteReceipt {
     pub body: String,
 }
 
-/// Common provider interface implemented by GitLab and Bitbucket (and extensible to GitHub).
+/// Common provider interface implemented by GitHub, GitLab, and Bitbucket.
 pub trait ForgeProvider: Send + Sync {
     fn kind(&self) -> ForgeKind;
     fn list_pull_requests(
@@ -206,6 +448,39 @@ pub trait ForgeProvider: Send + Sync {
         pr_number: u64,
         body: &str,
     ) -> Result<ForgeNoteReceipt, CommandError>;
+    fn get_pr_detail(
+        &self,
+        repo: &ForgeRepoRef,
+        pr_number: u64,
+    ) -> Result<ForgePrDetail, CommandError>;
+    fn get_pr_body_page(
+        &self,
+        repo: &ForgeRepoRef,
+        pr_number: u64,
+        offset: usize,
+    ) -> Result<ForgeBodyPage, CommandError>;
+    fn list_pr_checks(
+        &self,
+        repo: &ForgeRepoRef,
+        pr_number: u64,
+    ) -> Result<Vec<ForgeCheckRun>, CommandError>;
+    fn get_check_log(
+        &self,
+        repo: &ForgeRepoRef,
+        pr_number: u64,
+        check_id: &str,
+    ) -> Result<ForgeCheckLog, CommandError>;
+}
+
+/// Instantiates the appropriate [`ForgeProvider`] for `repo`.
+pub fn provider_for_repo(repo: &ForgeRepoRef, repo_path: Option<&str>) -> Box<dyn ForgeProvider> {
+    match repo.kind {
+        ForgeKind::GitHub => Box::new(github::GitHubProvider::new(
+            repo_path.map(ToOwned::to_owned),
+        )),
+        ForgeKind::GitLab => Box::new(gitlab::GitLabProvider::new()),
+        ForgeKind::Bitbucket => Box::new(bitbucket::BitbucketProvider::new()),
+    }
 }
 
 /// Classifies a hostname into a [`ForgeKind`], supporting GitHub, GitLab (including
@@ -610,11 +885,19 @@ pub(crate) fn forge_http_request(
     headers: &[(&str, &str, bool)],
     json_body: Option<&serde_json::Value>,
 ) -> Result<ForgeHttpResponse, CommandError> {
+    forge_http_request_with_accept(method, url, "application/json", headers, json_body)
+}
+
+pub(crate) fn forge_http_request_with_accept(
+    method: Method,
+    url: Url,
+    accept: &str,
+    headers: &[(&str, &str, bool)],
+    json_body: Option<&serde_json::Value>,
+) -> Result<ForgeHttpResponse, CommandError> {
     let client = forge_http_client()?;
 
-    let mut req = client
-        .request(method, url)
-        .header(header::ACCEPT, "application/json");
+    let mut req = client.request(method, url).header(header::ACCEPT, accept);
     for &(name, value, sensitive) in headers {
         let mut hv = HeaderValue::from_str(value)
             .map_err(|_| CommandError::from(format!("Invalid HTTP header '{name}'")))?;
@@ -764,5 +1047,75 @@ origin\thttps://github.com/attacker/fake.git (push)
         assert!(validate_https_api_base("https://localhost/api/v4").is_err());
         assert!(validate_https_api_base("https://[::1]/api/v4").is_err());
         assert!(validate_https_api_base("https://user:pass@gitlab.com/api/v4").is_err());
+    }
+
+    #[test]
+    fn paginate_body_respects_utf8_boundaries_and_chunks() {
+        let text = "hello 🌍 world! ".repeat(20);
+        let first = paginate_body(&text, 0, 32);
+        assert!(first.has_more);
+        assert_eq!(first.offset, 0);
+        assert_eq!(first.total_bytes, text.len());
+        let next_off = first.next_offset.expect("next_offset");
+        let second = paginate_body(&text, next_off, 32);
+        assert_eq!(second.offset, next_off);
+        assert!(format!("{}{}", first.body, second.body).starts_with("hello 🌍"));
+
+        let past_end = paginate_body(&text, text.len() + 100, 32);
+        assert!(!past_end.has_more);
+        assert_eq!(past_end.body, "");
+        assert_eq!(past_end.next_offset, None);
+    }
+
+    #[test]
+    fn tail_cap_log_bounds_oversized_traces() {
+        let short = "ok\n";
+        let (out, trunc) = tail_cap_log(short, 64);
+        assert_eq!(out, short);
+        assert!(!trunc);
+
+        let long = "x".repeat(512);
+        let (out, trunc) = tail_cap_log(&long, 128);
+        assert!(trunc);
+        assert!(out.len() <= 128);
+    }
+
+    #[test]
+    fn forge_pr_conversion_preserves_metadata_and_check_summary() {
+        let pr = ForgePullRequest {
+            number: 17,
+            title: "Unify forges".into(),
+            state: "OPEN".into(),
+            head_ref: "feat/unify".into(),
+            base_ref: "main".into(),
+            url: "https://gitlab.com/acme/app/-/merge_requests/17".into(),
+            is_draft: false,
+            ci_status: "failure".into(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: "2026-01-02T00:00:00Z".into(),
+            author: "ada".into(),
+            labels: vec!["ci".into(), "priority".into()],
+            review_decision: "APPROVED".into(),
+            first_review_at: "2026-01-01T01:00:00Z".into(),
+            additions: 120,
+            deletions: 45,
+            changed_files: 6,
+            check_summary: ForgeCheckSummary {
+                total: 4,
+                passed: 3,
+                failed: 1,
+                pending: 0,
+            },
+        };
+        let info = PullRequestInfo::from(pr);
+        assert_eq!(info.author, "ada");
+        assert_eq!(info.labels, vec!["ci", "priority"]);
+        assert_eq!(info.review_decision, "APPROVED");
+        assert_eq!(info.first_review_at, "2026-01-01T01:00:00Z");
+        assert_eq!(info.additions, 120);
+        assert_eq!(info.deletions, 45);
+        assert_eq!(info.changed_files, 6);
+        assert_eq!(info.check_summary.total, 4);
+        assert_eq!(info.check_summary.failed, 1);
     }
 }

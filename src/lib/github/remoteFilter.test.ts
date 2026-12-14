@@ -110,12 +110,22 @@ describe("prInFacet", () => {
 describe("filterPullRequests", () => {
   const rows = [pr(1, { title: "add caching" }), pr(2, { head_ref: "fix-login" })];
 
-  it("matches number, title and both refs", () => {
+  it("matches number, title, refs, author and labels", () => {
     expect(filterPullRequests(rows, "all", "#1")).toHaveLength(1);
     expect(filterPullRequests(rows, "all", "caching")).toHaveLength(1);
     expect(filterPullRequests(rows, "all", "fix-login")).toHaveLength(1);
     expect(filterPullRequests(rows, "all", "main")).toHaveLength(2);
     expect(prSearchText(rows[0])).toContain("#1");
+
+    const enriched = [
+      pr(10, { author: "ada", labels: ["ci", "priority"] }),
+      pr(11, { author: "grace", labels: ["docs"] }),
+    ];
+    expect(filterPullRequests(enriched, "all", "ada").map((p) => p.number)).toEqual([10]);
+    expect(filterPullRequests(enriched, "all", "priority").map((p) => p.number)).toEqual([10]);
+    expect(filterPullRequests(enriched, "all", "docs").map((p) => p.number)).toEqual([11]);
+    expect(prSearchText(enriched[0])).toContain("ada");
+    expect(prSearchText(enriched[0])).toContain("priority");
   });
 
   it("applies facet and query together, and keeps payload order", () => {

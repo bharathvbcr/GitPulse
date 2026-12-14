@@ -10,6 +10,9 @@ import {
   discoverForgeRemote,
   forgeKindLabel,
   forgePrNoun,
+  getForgeCheckLog,
+  getForgePrBodyPage,
+  getForgePrDetail,
   importJiraIssues,
   importLinearIssues,
   importTasksToWorkbench,
@@ -55,6 +58,32 @@ describe("forge/client — all 5 Wave-2 multi-forge & tracker IPCs", () => {
       repo,
       prNumber: 42,
       body: "LGTM",
+    });
+
+    invokeMock.mockResolvedValueOnce({ number: 42, checks: [], conversation: [], files: [] });
+    await getForgePrDetail(repo, 42, "/repo");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_pr_detail", {
+      repo,
+      prNumber: 42,
+      repoPath: "/repo",
+    });
+
+    invokeMock.mockResolvedValueOnce({ body: "rest", offset: 65536, next_offset: null, total_bytes: 65540, has_more: false });
+    await getForgePrBodyPage(repo, 42, 65536, "/repo");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_pr_body_page", {
+      repo,
+      prNumber: 42,
+      offset: 65536,
+      repoPath: "/repo",
+    });
+
+    invokeMock.mockResolvedValueOnce({ check_id: "job-1", available: true, log: "err", truncated: false, unavailable_reason: null, web_url: null });
+    await getForgeCheckLog(repo, 42, "job-1", "/repo");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_check_log", {
+      repo,
+      prNumber: 42,
+      checkId: "job-1",
+      repoPath: "/repo",
     });
 
     invokeMock.mockResolvedValueOnce([]);

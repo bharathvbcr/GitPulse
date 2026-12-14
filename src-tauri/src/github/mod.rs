@@ -64,6 +64,24 @@ pub struct PullRequestInfo {
     /// Login of the head repository's owner; empty when gh did not say.
     #[serde(default)]
     pub head_owner: String,
+    /// Login/username of the pull request author.
+    #[serde(default)]
+    pub author: String,
+    /// Label names applied to the pull request.
+    #[serde(default)]
+    pub labels: Vec<String>,
+    /// Total added lines in the pull request diff.
+    #[serde(default)]
+    pub additions: u64,
+    /// Total deleted lines in the pull request diff.
+    #[serde(default)]
+    pub deletions: u64,
+    /// Number of files modified by the pull request.
+    #[serde(default)]
+    pub changed_files: u64,
+    /// Rollup check counts (total, passed, failed, pending).
+    #[serde(default)]
+    pub check_summary: forge::ForgeCheckSummary,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -745,6 +763,16 @@ struct GhPullRequest {
     review_decision: Option<String>,
     #[serde(default)]
     reviews: Option<Vec<GhReview>>,
+    #[serde(default)]
+    author: Option<GhAuthor>,
+    #[serde(default)]
+    labels: Vec<GhLabel>,
+    #[serde(default)]
+    additions: u64,
+    #[serde(default)]
+    deletions: u64,
+    #[serde(rename = "changedFiles", default)]
+    changed_files: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -755,10 +783,44 @@ struct GhOwner {
 
 #[derive(Debug, Deserialize)]
 struct GhReview {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    author: Option<GhAuthor>,
+    #[serde(default)]
+    body: Option<String>,
     #[serde(rename = "submittedAt", default)]
     submitted_at: Option<String>,
     #[serde(default)]
     state: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhPrComment {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    author: Option<GhAuthor>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(rename = "createdAt", default)]
+    created_at: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhPrFile {
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    additions: u64,
+    #[serde(default)]
+    deletions: u64,
+    #[serde(rename = "changeType", default)]
+    change_type: Option<String>,
 }
 
 /// Earliest submitted review timestamp, or empty when there is none.
@@ -856,6 +918,97 @@ fn summarize_checks(value: &Option<serde_json::Value>) -> String {
     }
 }
 
+/// Extracts GitHub Actions `(run_id, job_id)` from a check run `detailsUrl` when present.
+pub(crate) fn extract_github_actions_ids(url: &str) -> (Option<u64>, Option<String>) {
+    let Some(after_runs) = url.split("/actions/runs/").nth(1) else {
+        return (None, None);
+    };
+    let mut segments = after_runs.split('/');
+    let run_id = segments
+        .next()
+        .and_then(|s| s.split(['?', '#']).next())
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|id| *id > 0);
+    let mut job_id = None;
+    while let Some(seg) = segments.next() {
+        if seg == "job" || seg == "jobs" {
+            if let Some(raw) = segments.next() {
+                let clean = raw.split(['?', '#']).next().unwrap_or("");
+                if !clean.is_empty() && clean.bytes().all(|b| b.is_ascii_digit()) {
+                    job_id = Some(clean.to_string());
+                }
+            }
+            break;
+        }
+    }
+    (run_id, job_id)
+}
+
+/// Parses `statusCheckRollup` JSON from `gh pr list` / `gh pr view` into individual checks.
+pub(crate) fn parse_status_check_rollup_items(
+    value: &Option<serde_json::Value>,
+) -> Vec<forge::ForgeCheckRun> {
+    let Some(v) = value else {
+        return Vec::new();
+    };
+    let checks = match v {
+        serde_json::Value::Array(items) => items.as_slice(),
+        other => std::slice::from_ref(other),
+    };
+    checks
+        .iter()
+        .enumerate()
+        .map(|(idx, check)| {
+            let name = check
+                .get("name")
+                .or_else(|| check.get("context"))
+                .and_then(|s| s.as_str())
+                .unwrap_or("Check")
+                .to_string();
+            let status = check
+                .get("status")
+                .or_else(|| check.get("state"))
+                .and_then(|s| s.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let conclusion = check
+                .get("conclusion")
+                .or_else(|| check.get("state"))
+                .and_then(|s| s.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let url = check
+                .get("detailsUrl")
+                .or_else(|| check.get("targetUrl"))
+                .and_then(|s| s.as_str())
+                .unwrap_or("")
+                .to_string();
+            let (run_id, job_id) = extract_github_actions_ids(&url);
+            let id = job_id
+                .clone()
+                .or_else(|| run_id.map(|r| format!("run:{r}")))
+                .or_else(|| {
+                    check
+                        .get("id")
+                        .and_then(|s| s.as_str())
+                        .map(ToOwned::to_owned)
+                })
+                .unwrap_or_else(|| format!("check:{idx}:{name}"));
+            let log_available = run_id.is_some();
+            forge::ForgeCheckRun {
+                id,
+                name,
+                status,
+                conclusion,
+                url,
+                job_id,
+                run_id,
+                log_available,
+            }
+        })
+        .collect()
+}
+
 fn gh_argv(remote: &GitHubRepoRef, leading: &[&str]) -> Vec<String> {
     let mut args: Vec<String> = leading.iter().map(|s| (*s).to_string()).collect();
     args.extend(gh_repo_flags(remote));
@@ -875,7 +1028,7 @@ fn bounded_error(message: String) -> String {
     crate::engine::process::byte_tail(message.as_bytes(), MAX_GH_ERROR_BYTES)
 }
 
-fn run_gh(
+pub(crate) fn run_gh(
     remote: &GitHubRepoRef,
     leading: &[&str],
     timeout: Duration,
@@ -909,7 +1062,7 @@ struct GhIssue {
     author: Option<GhAuthor>,
 }
 
-fn list_issues(remote: &GitHubRepoRef) -> Result<(Vec<IssueInfo>, bool), CommandError> {
+pub(crate) fn list_issues(remote: &GitHubRepoRef) -> Result<(Vec<IssueInfo>, bool), CommandError> {
     const DISPLAY_LIMIT: usize = 50;
     let fetch_limit = (DISPLAY_LIMIT + 1).to_string();
     let stdout = run_gh(
@@ -1129,7 +1282,7 @@ fn validate_outbox_idempotency_key(key: &str) -> Result<(), String> {
 /// result is flagged instead of silently looking complete.
 const PR_DISPLAY_LIMIT: usize = 50;
 
-fn list_pull_requests(
+pub(crate) fn list_pull_requests(
     remote: &GitHubRepoRef,
 ) -> Result<(Vec<PullRequestInfo>, bool), CommandError> {
     let fetch_limit = (PR_DISPLAY_LIMIT + 1).to_string();
@@ -1146,7 +1299,7 @@ fn list_pull_requests(
             // Every name here is verified against `gh pr list --json` with no
             // arguments, which prints the valid set. A field gh does not know
             // fails the WHOLE listing, not just that column.
-            "number,title,state,headRefName,baseRefName,url,isDraft,statusCheckRollup,createdAt,updatedAt,reviewDecision,reviews,isCrossRepository,headRepositoryOwner",
+            "number,title,state,headRefName,baseRefName,url,isDraft,statusCheckRollup,createdAt,updatedAt,reviewDecision,reviews,isCrossRepository,headRepositoryOwner,author,labels,additions,deletions,changedFiles",
         ],
         Duration::from_secs(45),
         None,
@@ -1185,7 +1338,7 @@ struct GhWorkflowRun {
 /// capping is reported, matching every other section's convention.
 const RUN_DISPLAY_LIMIT: usize = 20;
 
-fn list_workflow_runs(
+pub(crate) fn list_workflow_runs(
     remote: &GitHubRepoRef,
 ) -> Result<(Vec<WorkflowRunInfo>, bool), CommandError> {
     let fetch_limit = (RUN_DISPLAY_LIMIT + 1).to_string();
@@ -1215,24 +1368,34 @@ fn parse_pr_list(
     prs.truncate(display_limit);
     let prs = prs
         .into_iter()
-        .map(|pr| PullRequestInfo {
-            number: pr.number,
-            title: sanitize_gh_title(&pr.title),
-            state: pr.state,
-            head_ref: pr.head_ref_name,
-            base_ref: pr.base_ref_name,
-            url: pr.url,
-            is_draft: pr.is_draft,
-            ci_status: summarize_checks(&pr.status_check_rollup),
-            first_review_at: earliest_review(&pr.reviews),
-            created_at: pr.created_at.unwrap_or_default(),
-            updated_at: pr.updated_at.unwrap_or_default(),
-            review_decision: pr.review_decision.unwrap_or_default(),
-            is_cross_repository: pr.is_cross_repository,
-            head_owner: pr
-                .head_repository_owner
-                .map(|o| o.login)
-                .unwrap_or_default(),
+        .map(|pr| {
+            let checks = parse_status_check_rollup_items(&pr.status_check_rollup);
+            let (check_summary, _) = forge::ForgeCheckSummary::from_checks(&checks);
+            PullRequestInfo {
+                number: pr.number,
+                title: sanitize_gh_title(&pr.title),
+                state: pr.state,
+                head_ref: pr.head_ref_name,
+                base_ref: pr.base_ref_name,
+                url: pr.url,
+                is_draft: pr.is_draft,
+                ci_status: summarize_checks(&pr.status_check_rollup),
+                first_review_at: earliest_review(&pr.reviews),
+                created_at: pr.created_at.unwrap_or_default(),
+                updated_at: pr.updated_at.unwrap_or_default(),
+                review_decision: pr.review_decision.unwrap_or_default(),
+                is_cross_repository: pr.is_cross_repository,
+                head_owner: pr
+                    .head_repository_owner
+                    .map(|o| o.login)
+                    .unwrap_or_default(),
+                author: pr.author.map(|a| a.login).unwrap_or_default(),
+                labels: pr.labels.into_iter().map(|l| l.name).collect(),
+                additions: pr.additions,
+                deletions: pr.deletions,
+                changed_files: pr.changed_files,
+                check_summary,
+            }
         })
         .collect();
     Ok((prs, truncated))
@@ -2859,18 +3022,26 @@ struct GhPullRequestDetail {
     review_decision: Option<String>,
     #[serde(rename = "statusCheckRollup")]
     status_check_rollup: Option<Value>,
+    #[serde(default)]
+    labels: Vec<GhLabel>,
+    #[serde(default)]
+    comments: Vec<GhPrComment>,
+    #[serde(default)]
+    reviews: Vec<GhReview>,
+    #[serde(default)]
+    files: Vec<GhPrFile>,
 }
 
 /// The `gh pr view` arguments for one pull request. Every field name is from
 /// `gh pr view --json` with no value (gh 2.102.0), which prints the valid set;
 /// `scripts/gh-json-fields-contract.test.ts` pins both directions.
-fn pr_view_leading_args(number: &str) -> Vec<&str> {
+pub(crate) fn pr_view_leading_args(number: &str) -> Vec<&str> {
     vec![
         "pr",
         "view",
         number,
         "--json",
-        "number,title,state,url,isDraft,author,headRefName,baseRefName,headRefOid,body,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup",
+        "number,title,state,url,isDraft,author,headRefName,baseRefName,headRefOid,body,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,labels,comments,reviews,files",
     ]
 }
 
@@ -2908,6 +3079,108 @@ fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
         review_decision: pr.review_decision.unwrap_or_default(),
         ci_status: summarize_checks(&pr.status_check_rollup),
     })
+}
+
+/// Parses `gh pr view --json ...` output into the unified [`forge::ForgePrDetail`].
+pub(crate) fn parse_pr_view_forge(stdout: &[u8]) -> Result<forge::ForgePrDetail, String> {
+    let pr: GhPullRequestDetail = serde_json::from_slice(stdout)
+        .map_err(|e| format!("could not parse gh pull-request detail: {e}"))?;
+    let clean_body = sanitize_gh_body(&pr.body);
+    let page = forge::paginate_body(&clean_body, 0, forge::FORGE_BODY_PAGE_BYTES);
+    let checks = parse_status_check_rollup_items(&pr.status_check_rollup);
+    let (check_summary, _) = forge::ForgeCheckSummary::from_checks(&checks);
+    let mut conversation = Vec::with_capacity(pr.comments.len() + pr.reviews.len());
+    for (idx, c) in pr.comments.into_iter().enumerate() {
+        conversation.push(forge::ForgeConversationItem {
+            id: c.id.unwrap_or_else(|| format!("comment-{idx}")),
+            author: c.author.map(|a| a.login).unwrap_or_default(),
+            body: sanitize_gh_body(&c.body.unwrap_or_default()),
+            created_at: c.created_at.unwrap_or_default(),
+            kind: "comment".to_string(),
+            state: String::new(),
+            url: c.url.unwrap_or_default(),
+        });
+    }
+    for (idx, r) in pr.reviews.into_iter().enumerate() {
+        let state = r.state.unwrap_or_default();
+        if state.eq_ignore_ascii_case("PENDING") {
+            continue;
+        }
+        let body = sanitize_gh_body(&r.body.unwrap_or_default());
+        if body.trim().is_empty() && state.eq_ignore_ascii_case("COMMENTED") {
+            continue;
+        }
+        conversation.push(forge::ForgeConversationItem {
+            id: r.id.unwrap_or_else(|| format!("review-{idx}")),
+            author: r.author.map(|a| a.login).unwrap_or_default(),
+            body,
+            created_at: r.submitted_at.unwrap_or_default(),
+            kind: "review".to_string(),
+            state,
+            url: r.url.unwrap_or_default(),
+        });
+    }
+    conversation.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+    let files = pr
+        .files
+        .into_iter()
+        .map(|f| forge::ForgeFileStat {
+            path: f.path,
+            status: f
+                .change_type
+                .unwrap_or_else(|| "modified".to_string())
+                .to_ascii_lowercase(),
+            additions: f.additions,
+            deletions: f.deletions,
+        })
+        .collect();
+    Ok(forge::ForgePrDetail {
+        number: pr.number,
+        title: sanitize_gh_title(&pr.title),
+        state: pr.state,
+        url: pr.url,
+        is_draft: pr.is_draft,
+        author: pr.author.map(|a| a.login).unwrap_or_default(),
+        head_ref: pr.head_ref_name,
+        base_ref: pr.base_ref_name,
+        head_oid: pr.head_ref_oid,
+        body: page.body,
+        body_truncated: page.has_more,
+        body_total_bytes: page.total_bytes,
+        body_next_offset: page.next_offset,
+        additions: pr.additions,
+        deletions: pr.deletions,
+        changed_files: pr.changed_files,
+        mergeable: pr.mergeable,
+        merge_state: pr.merge_state_status,
+        review_decision: pr.review_decision.unwrap_or_default(),
+        ci_status: summarize_checks(&pr.status_check_rollup),
+        labels: pr.labels.into_iter().map(|l| l.name).collect(),
+        check_summary,
+        checks,
+        conversation,
+        files,
+    })
+}
+
+/// Parses `gh pr view --json body` output into a 64 KiB paginated slice at `offset`.
+pub(crate) fn parse_pr_body_page(
+    stdout: &[u8],
+    offset: usize,
+) -> Result<forge::ForgeBodyPage, String> {
+    #[derive(Deserialize)]
+    struct BodyOnly {
+        #[serde(default)]
+        body: String,
+    }
+    let parsed: BodyOnly = serde_json::from_slice(stdout)
+        .map_err(|e| format!("could not parse gh pull-request body: {e}"))?;
+    let clean = sanitize_gh_body(&parsed.body);
+    Ok(forge::paginate_body(
+        &clean,
+        offset,
+        forge::FORGE_BODY_PAGE_BYTES,
+    ))
 }
 
 /// Reads one pull request with `gh pr view`. Read-only, like the listings.
@@ -3394,12 +3667,20 @@ mod tests {
     fn earliest_review_picks_the_first_submitted_one() {
         let reviews = Some(vec![
             GhReview {
+                id: None,
+                author: None,
+                body: None,
                 submitted_at: Some("2026-03-02T10:00:00Z".into()),
                 state: Some("APPROVED".into()),
+                url: None,
             },
             GhReview {
+                id: None,
+                author: None,
+                body: None,
                 submitted_at: Some("2026-03-01T09:00:00Z".into()),
                 state: Some("COMMENTED".into()),
+                url: None,
             },
         ]);
         assert_eq!(earliest_review(&reviews), "2026-03-01T09:00:00Z");
@@ -3411,12 +3692,20 @@ mod tests {
         // pull request as reviewed when nobody has looked at it.
         let reviews = Some(vec![
             GhReview {
+                id: None,
+                author: None,
+                body: None,
                 submitted_at: Some("2026-01-01T00:00:00Z".into()),
                 state: Some("pending".into()),
+                url: None,
             },
             GhReview {
+                id: None,
+                author: None,
+                body: None,
                 submitted_at: Some("2026-03-05T00:00:00Z".into()),
                 state: Some("APPROVED".into()),
+                url: None,
             },
         ]);
         assert_eq!(earliest_review(&reviews), "2026-03-05T00:00:00Z");
@@ -3428,8 +3717,12 @@ mod tests {
         assert_eq!(earliest_review(&Some(vec![])), "");
         // An entry with no timestamp must not become an empty-string "review".
         let missing = Some(vec![GhReview {
+            id: None,
+            author: None,
+            body: None,
             submitted_at: None,
             state: Some("APPROVED".into()),
+            url: None,
         }]);
         assert_eq!(earliest_review(&missing), "");
     }
