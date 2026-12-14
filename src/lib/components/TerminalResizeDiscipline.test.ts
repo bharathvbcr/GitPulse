@@ -53,12 +53,13 @@ describe("TerminalPanel: unzoom and sash drags", () => {
 
 describe("resize causes name what moved the box", () => {
   it("lets the panel say why it refits a pane, defaulting to a reveal", () => {
-    expect(session).toMatch(/export function reveal\(cause: ResizeCause = "reveal"\)/);
-    const body = session.slice(session.indexOf("export function reveal("), session.indexOf("export async function openFind"));
+    expect(session).toMatch(/export function refit\(cause: ResizeCause = "reveal"\)/);
+    const body = session.slice(session.indexOf("export function refit("), session.indexOf("export function applyFocus("));
     expect(body).toContain("fitNow(cause);");
     expect(body).toContain("fits.settle(undefined, cause);");
     expect(body).not.toContain('fitNow("reveal")');
     expect(body).not.toContain('settle(undefined, "reveal")');
+    expect(panel).toMatch(/function refitTab\(id: string, cause: ResizeCause = "reveal"\)/);
     expect(panel).toMatch(/function revealTab\(id: string, cause: ResizeCause = "reveal"\)/);
   });
 
@@ -80,9 +81,11 @@ describe("resize causes name what moved the box", () => {
     const toggle = panel.slice(toggleAt, panel.indexOf("\n  }\n", toggleAt));
     expect(toggle).toContain('revealTab(activeId, "observer")');
     expect(toggle).not.toMatch(/revealTab\(activeId\)/);
-    // revealTab hands the cause on to the session untouched (a remap or a dropped argument re-tags the resize a reveal).
+    // refitTab hands the cause on to the session untouched (a remap or a dropped argument re-tags the resize a reveal).
+    const refitTab = panel.slice(panel.indexOf("function refitTab("), panel.indexOf("function refitTab(") + 260);
+    expect(refitTab).toContain("session.refit(cause)");
     const revealTab = panel.slice(panel.indexOf("function revealTab("), panel.indexOf("function revealTab(") + 260);
-    expect(revealTab).toContain("session.reveal(cause)");
+    expect(revealTab).toContain("refitTab(id, cause)");
     const resize = panel.slice(panel.indexOf("const finish = () => {", panel.indexOf("explorerResizing = true")), panel.indexOf('window.addEventListener("pointermove", onMove);', panel.indexOf("explorerResizing = true")));
     expect(resize).toContain('revealTab(activeId, "drag-settle")');
   });

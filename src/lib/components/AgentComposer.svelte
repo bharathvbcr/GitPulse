@@ -14,6 +14,7 @@
     disabled = false,
     hold = null,
     submit,
+    onClaimFocus,
     onLeave,
   }: {
     /** The agent's display name ("Claude"), for the field's label. */
@@ -26,6 +27,8 @@
      */
     hold?: string | null;
     submit: (text: string) => Promise<ComposerOutcome>;
+    /** Claim focus ownership in the terminal focus arbiter before pane activation bubbles. */
+    onClaimFocus?: () => void;
     /** Escape: hand focus back to the terminal. */
     onLeave?: () => void;
   } = $props();
@@ -39,7 +42,12 @@
   const blocked = $derived(composerProblem(text) !== null);
 
   export function focus() {
+    if (!disabled) onClaimFocus?.();
     field?.focus();
+  }
+
+  function claimFocus() {
+    if (!disabled) onClaimFocus?.();
   }
 
   async function send() {
@@ -93,6 +101,8 @@
       spellcheck="true"
       {disabled}
       data-testid="agent-composer-input"
+      onpointerdown={claimFocus}
+      onfocusin={claimFocus}
       oninput={() => { if (note?.tone === "error") note = null; }}
       onkeydown={onKeydown}
     ></textarea>
@@ -103,6 +113,8 @@
       data-testid="agent-composer-send"
       title="Send to {agentLabel} (Return)"
       disabled={disabled || sending || blocked || !!hold}
+      onpointerdown={claimFocus}
+      onfocusin={claimFocus}
       onclick={() => void send()}
     >
       <Send size={12} aria-hidden="true" />

@@ -330,7 +330,7 @@
   import { settleKill, type KillOutcome } from "../terminal/killOrigin";
   import { CONTEXT_READ_MS, terminalDeadline } from "../terminal/inputQueue";
   import { foregroundName, isProvablyIdle, parseTerminalContext, readSessionContext, type ContextRead } from "../terminal/sessionContext";
-  import { isEditingElsewhere } from "../keyboard/terminalFocus";
+  import { terminalFocusArbiter } from "../keyboard/terminalFocusArbiter";
   import { planInsert, planPaste } from "../terminal/pasteGuard";
   import { composerHold, submitComposedPrompt, type ComposerOutcome } from "../terminal/agentComposer";
   import AgentComposer from "./AgentComposer.svelte";
@@ -2222,9 +2222,21 @@
             label: `${launcherLabel(launcher)} started in ${spawned.cwd} (${spawned.shell}) — not gate-checked`,
             ok: true,
           });
-          // Not while the user is typing somewhere else — a rename field, a
-          // search box. The shell can wait for focus; their word cannot.
-          if (active && !isEditingElsewhere(document.activeElement, container)) reveal();
+          // Layout refit always finishes for the active pane; passive focus
+          // handoff is gated by the arbiter so typing elsewhere (rename,
+          // search, composer) is never interrupted.
+          if (active) {
+            refit("spawn");
+            const grant = terminalFocusArbiter.request({
+              owner: "terminal",
+              tabId,
+              mode: "passive",
+              reason: "pty-start",
+              activeElement: document.activeElement,
+              host: container,
+            });
+            if (grant.granted) applyFocus("pty-start", grant.token);
+          }
         },
         output(bytes, sessionId, replay) {
           const decision = planTerminalOutput(credit, bytes, sessionId, {
@@ -2354,8 +2366,11 @@
    * explicitly, and only for the tab being looked at.
    */
   async function handBackFocus() {
+    const grant = terminalFocusArbiter.claim("terminal", tabId, "bypass-resolved");
     await tick();
-    if (active) term?.focus();
+    if (active && terminalFocusArbiter.canApply(grant.token, "terminal", tabId)) {
+      applyFocus("bypass-resolved", grant.token);
+    }
   }
 
   /**
@@ -2741,11 +2756,11 @@
     requestAnimationFrame(step);
   }
 
-  /** Called by the panel when this tab becomes visible again. */
-  /** `reveal` is deciding the renderer and fits right after; a swap inside it must not fit first. */
+  /** Called by the panel when this tab becomes visible again or its box resizes. */
+  /** `refit` is deciding the renderer and fits right after; a swap inside it must not fit first. */
   let revealingGpu = false;
 
-  export function reveal(cause: ResizeCause = "reveal") {
+  export function refit(cause: ResizeCause = "reveal") {
     // Decide the renderer first, then measure: a pane shown after its GPU hold
     // ran out would otherwise be fitted at DOM metrics and again, a frame later,
     // at WebGL's, which is two PTY resizes and two repaints of a full-screen
@@ -2765,20 +2780,43 @@
     // once: the box has its real size by then, and the observer's own fit for
     // the same change finds the grid already right.
     fits.settle(undefined, cause);
+  }
+
+  /** Arbiter-driven focus handoff for this session; decoupled from layout refit. */
+  export function applyFocus(_reason = "reveal", token?: number): boolean {
+    if (disposed || !active) return false;
+    if (token !== undefined && !terminalFocusArbiter.isCurrent(token)) return false;
+    const state = terminalFocusArbiter.getState();
+    if (
+      state.owner === "external" ||
+      state.owner === "explorer-rail" ||
+      state.owner === "tab-strip" ||
+      (state.owner === "composer" && state.tabId === tabId)
+    ) {
+      return false;
+    }
     // The grid has no PTY behind it while the bypass prompt waits, so every
     // way back to this tab (Escape out of a menu, "View agent session", a
     // notification) lands on the prompt's safer answer instead.
-    if (awaitingAcknowledgement) declineButton?.focus({ preventScroll: true });
-    else if (findOpen) findInput?.focus();
-    else term?.focus();
+    if (awaitingAcknowledgement) {
+      declineButton?.focus({ preventScroll: true });
+      return Boolean(declineButton);
+    }
+    if (findOpen) {
+      findInput?.focus();
+      return Boolean(findInput);
+    }
+    term?.focus();
+    return Boolean(term);
   }
 
   export async function openFind() {
     const selected = term?.getSelection();
     if (selected && !selected.includes("\n")) query = selected.slice(0, SEARCH_QUERY_LIMIT);
     findOpen = true;
+    const grant = terminalFocusArbiter.claim("find", tabId, "find-open");
     await tick();
-    if (!disposed && active) {
+    if (!disposed && active && terminalFocusArbiter.canApply(grant.token, "find", tabId)) {
       findInput?.focus();
       findInput?.select();
     }
@@ -2787,7 +2825,10 @@
   function closeFind() {
     findOpen = false;
     searchAddon?.clearDecorations();
-    if (active) term?.focus();
+    if (active) {
+      const grant = terminalFocusArbiter.claim("terminal", tabId, "find-close");
+      applyFocus("find-close", grant.token);
+    }
   }
 
   /** The find bar's height plus its gap from the top edge, in CSS px. */
@@ -3012,6 +3053,7 @@
       }
     };
     const onHostPointerDown = (event: PointerEvent) => {
+      terminalFocusArbiter.claim("terminal", tabId, "terminal-pointer");
       if (event.button === 0) selectToCopy.onPointerDown(event.button);
     };
     const onReaderGesture = () => revealPin.gesture();
@@ -3637,22 +3679,30 @@
    */
   $effect(() => {
     if (!awaitingAcknowledgement || !active) return;
+    const grant = terminalFocusArbiter.request({
+      owner: "bypass-prompt",
+      tabId,
+      mode: "passive",
+      reason: "bypass-prompt",
+      activeElement: typeof document !== "undefined" ? document.activeElement : null,
+      host: container,
+    });
+    if (!grant.granted) return;
     void tick().then(() => {
-      if (awaitingAcknowledgement && active) declineButton?.focus({ preventScroll: true });
+      if (awaitingAcknowledgement && active && terminalFocusArbiter.canApply(grant.token, "bypass-prompt", tabId)) {
+        declineButton?.focus({ preventScroll: true });
+      }
     });
   });
 
   /**
-   * A hidden container has no size, so xterm cannot lay out while inactive.
-   * Becoming active is therefore the moment to refit — the ResizeObserver
-   * fires too, but only once the browser has recomputed layout, and the
-   * terminal must not paint a stale grid in between.
+   * Clear any stale link hover label when this tab becomes inactive.
+   * Layout refit on activation is driven once by TerminalPanel via `refit()`.
    */
   $effect(() => {
-    if (active) reveal();
-    // A hover label left over from before the switch names a link the pointer
-    // is no longer on, in a tab that may not even be visible.
-    else {
+    if (!active) {
+      // A hover label left over from before the switch names a link the pointer
+      // is no longer on, in a tab that may not even be visible.
       hoveredLink = null;
       hoveredLinkRaw = null;
       hoveredLinkRange = null;
@@ -3952,7 +4002,14 @@
       {#if findOpen}
         <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
         <!-- Justified: Enter/Escape bubble from the input and search buttons, retaining their ordinary focus order. -->
-        <div class="gp-card flex items-center gap-1.5 px-3 h-9 bg-surface shadow-lg w-full max-w-md" role="search" aria-label="Find in terminal" onkeydown={handleFindKey}>
+        <div
+          class="gp-card flex items-center gap-1.5 px-3 h-9 bg-surface shadow-lg w-full max-w-md"
+          role="search"
+          aria-label="Find in terminal"
+          onpointerdown={() => terminalFocusArbiter.claim("find", tabId, "find-pointer")}
+          onfocusin={() => terminalFocusArbiter.claim("find", tabId, "find-focus")}
+          onkeydown={handleFindKey}
+        >
           <Search size={13} class="text-textMuted shrink-0" />
           <input bind:this={findInput} bind:value={query} maxlength={SEARCH_QUERY_LIMIT} aria-label="Find in terminal output" placeholder="Find in terminal…" class="min-w-0 w-48 flex-1 bg-transparent text-textPrimary text-xs outline-none" />
           <span role="status" class="text-micro text-textMuted whitespace-nowrap tabular-nums">{query ? terminalSearchSummary(resultIndex, resultCount) : ""}</span>
@@ -4013,6 +4070,7 @@
         role="alertdialog"
         aria-labelledby="gp-bypass-title-{tabId}"
         aria-describedby="gp-bypass-body-{tabId}"
+        onfocusin={() => terminalFocusArbiter.claim("bypass-prompt", tabId, "bypass-focus")}
       >
         <AlertTriangle size={18} class="text-warn shrink-0" aria-hidden="true" />
         <span id="gp-bypass-title-{tabId}" class="text-textPrimary text-xs font-medium">
@@ -4031,6 +4089,7 @@
             class="gp-btn"
             data-size="sm"
             data-testid="bypass-acknowledge"
+            onpointerdown={() => terminalFocusArbiter.claim("bypass-prompt", tabId, "bypass-pointer")}
             onclick={acknowledgeBypass}
           >
             Start this session
@@ -4041,6 +4100,7 @@
             data-size="sm"
             data-testid="bypass-decline"
             bind:this={declineButton}
+            onpointerdown={() => terminalFocusArbiter.claim("bypass-prompt", tabId, "bypass-pointer")}
             onclick={declineBypass}
           >
             Use {PERMISSION_LABELS.ask.label.toLowerCase()} instead
@@ -4057,7 +4117,11 @@
       disabled={exited}
       hold={composerHoldReason}
       submit={submitPrompt}
-      onLeave={() => term?.focus()}
+      onClaimFocus={() => terminalFocusArbiter.claim("composer", tabId, "composer-focus")}
+      onLeave={() => {
+        const grant = terminalFocusArbiter.claim("terminal", tabId, "composer-escape");
+        applyFocus("composer-escape", grant.token);
+      }}
     />
   {/if}
   {#if error || exited || spawning || shellPath || hoveredLink || renderer === "reset" || renderer === "lost"}

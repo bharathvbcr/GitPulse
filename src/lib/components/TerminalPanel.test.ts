@@ -145,17 +145,13 @@ describe("TerminalPanel session ownership", () => {
   it("refits the visible session when its host is shown again", () => {
     const body = source.slice(source.indexOf("const revealedId = $derived"));
     expect(body).toContain('const revealedId = $derived(visible && mode === "shell" ? activeId : null);');
-    expect(body).toContain("revealTab(id)");
+    expect(body).toContain('refitTab(id, "reveal")');
     expect(body).toContain('if (!visible || mode !== "shell" || activeId !== id) return;');
   });
 
   it("re-runs the reveal effect only when the shown tab changes, never for the dock's props, another tab's output or a mount", () => {
-    // reveal() takes focus. Before this, the effect re-ran when the dock rebuilt
-    // its props object (every repository-store emission, `visible` unchanged),
-    // when a background tab printed its first line (`unread`) and when any tab
-    // mounted (`sessions`), each taking focus out of the session-type menu's
-    // search box at a moment set by something else (harness/terminal.html
-    // asserts the behaviour). It may read one derived value and nothing else.
+    // The reveal effect refits once and hands focus through terminalFocusArbiter.
+    // It may read one derived value (`revealedId`) and nothing else synchronously.
     const start = source.indexOf("$effect(() => {", source.indexOf("const revealedId = $derived"));
     const effect = source.slice(start, source.indexOf("\n  });", start));
     const synchronous = effect.slice(0, effect.indexOf("void tick()")).replace(/^\s*\/\/.*$/gm, "");
@@ -163,7 +159,7 @@ describe("TerminalPanel session ownership", () => {
     expect(synchronous).toContain("untrack(() => {");
     const tracked = synchronous.replace(/untrack\(\(\) => \{[\s\S]*?\n    \}\);/, "");
     expect(tracked).not.toMatch(/\b(unread|sessions|browsers|visible|mode|activeId)\b/);
-    expect(effect.slice(effect.indexOf("void tick()"))).toContain("revealTab(id)");
+    expect(effect.slice(effect.indexOf("void tick()"))).toContain('refitTab(id, "reveal")');
   });
 
   it("holds no PTY lifecycle of its own", () => {
@@ -255,14 +251,18 @@ describe("TerminalPanel dock sections", () => {
 
   it("lets the Explorer rail keep focus when opening it also reveals the panes", () => {
     // Agents/Console -> Explorer flips `mode` back to shell, so the pane-reveal
-    // effect focuses the active pane after a tick. The rail must win.
-    const explorer = source.slice(source.indexOf("let explorerFocusOwed"), source.indexOf("let selectedExplorerFile"));
-    expect(explorer).toContain("if (paneRevealPending) return;");
-    expect(explorer).toContain("explorerFocusOwed = true;");
+    // effect runs after a tick. Explorer claims monotonic arbiter ownership so
+    // stale terminal reveal callbacks never override Explorer focus.
+    const explorer = source.slice(source.indexOf("function showExplorer()"), source.indexOf("let selectedExplorerFile"));
+    expect(explorer).toContain('terminalFocusArbiter.claim("explorer-rail", activeId, "explorer-open")');
+    expect(explorer).toContain('terminalFocusArbiter.canApply(grant.token, "explorer-rail")');
+    expect(source).not.toContain("paneRevealPending");
+    expect(source).not.toContain("explorerFocusOwed");
+    expect(source).not.toContain("settleExplorerFocus");
+    expect(source).not.toContain("focusTabStrip");
     const reveal = source.slice(source.indexOf("const revealedId = $derived"), source.indexOf("// Any split sibling brought on screen"));
-    expect(reveal).toContain("paneRevealPending = true;");
-    // The rail takes its owed focus only after the pane has been revealed.
-    expect(reveal.indexOf("settleExplorerFocus();", reveal.indexOf("revealTab(id);"))).toBeGreaterThan(reveal.indexOf("revealTab(id);"));
+    expect(reveal).toContain('current.owner === "explorer-rail"');
+    expect(reveal).toContain("terminalFocusArbiter.isCurrent(token)");
   });
 
   it("shows the tree the sidebar moved here, and opens files from that checkout", () => {

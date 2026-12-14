@@ -477,10 +477,10 @@ describe("TerminalSession GPU wiring", () => {
     expect(source.indexOf("rafWrites.discard()", cleanupIdx)).toBeLessThan(
       source.indexOf("credit.releaseAll()", cleanupIdx),
     );
-    const revealStart = source.indexOf("export function reveal(");
-    const revealBody = source.slice(revealStart, source.indexOf("\n  }", revealStart));
-    expect(revealBody.indexOf('fitNow(cause);')).toBeGreaterThan(-1);
-    expect(revealBody.indexOf('fitNow(cause);')).toBeLessThan(revealBody.indexOf('fits.settle(undefined, cause);'));
+    const refitStart = source.indexOf("export function refit(");
+    const refitBody = source.slice(refitStart, source.indexOf("\n  }", refitStart));
+    expect(refitBody.indexOf('fitNow(cause);')).toBeGreaterThan(-1);
+    expect(refitBody.indexOf('fitNow(cause);')).toBeLessThan(refitBody.indexOf('fits.settle(undefined, cause);'));
     expect(source).toContain("scrollbackSnapshots.capture(");
     expect(source).toContain("scrollbackSnapshots.take(");
   });
@@ -513,7 +513,8 @@ describe("TerminalSession bypass prompt and status announcements", () => {
     const hand = source.slice(source.indexOf("async function handBackFocus()"));
     const handBody = hand.slice(0, hand.indexOf("\n  }"));
     expect(handBody).toContain("await tick();");
-    expect(handBody).toContain("if (active) term?.focus();");
+    expect(handBody).toContain('terminalFocusArbiter.claim("terminal", tabId, "bypass-resolved")');
+    expect(handBody).toContain('applyFocus("bypass-resolved", grant.token)');
     for (const site of ["acknowledgeBypass", "declineBypass"]) {
       const start = source.indexOf(`async function ${site}(`);
       expect(start, `${site} is not async`).toBeGreaterThan(-1);
@@ -522,23 +523,26 @@ describe("TerminalSession bypass prompt and status announcements", () => {
   });
 
   it("sends every way back to a waiting tab to the safer answer, not the grid", () => {
-    // `reveal()` is the tab's one focus seam: the panel calls it after Escape
-    // closes a menu, and the Sessions list and notifications call it through
-    // the registry, while `active` and the prompt do not change.
-    const start = source.indexOf("export function reveal(");
+    // `applyFocus()` is the tab's arbiter-driven focus seam: the panel calls it
+    // after Escape closes a menu or when a tab activates, while `refit()` stays
+    // strictly layout-only.
+    const start = source.indexOf("export function applyFocus(");
     const body = source.slice(start, source.indexOf("\n  }", start));
-    const ask = body.indexOf("if (awaitingAcknowledgement) declineButton?.focus({ preventScroll: true });");
+    const ask = body.indexOf("if (awaitingAcknowledgement)");
     expect(ask).toBeGreaterThan(-1);
+    expect(body).toContain("declineButton?.focus({ preventScroll: true })");
     expect(ask).toBeLessThan(body.indexOf("findInput?.focus()"));
     expect(ask).toBeLessThan(body.indexOf("term?.focus()"));
-    expect(body).toContain("else if (findOpen)");
+    expect(body).toContain("if (findOpen)");
   });
 
-  it("keeps each effect's comment on the effect it describes", () => {
-    // The refit comment sits directly on the effect that reveals the tab.
+  it("keeps each effect's comment on the effect it describes and delegates activation refit to TerminalPanel", () => {
+    // TerminalSession no longer calls reveal() reactively on `active`;
+    // TerminalPanel drives layout refit once per activation via `refit()`.
     expect(source).toMatch(
-      /terminal must not paint a stale grid in between\.\n   \*\/\n  \$effect\(\(\) => \{\n    if \(active\) reveal\(\);/,
+      /Layout refit on activation is driven once by TerminalPanel via `refit\(\)`\.\n   \*\/\n  \$effect\(\(\) => \{\n    if \(!active\) \{/,
     );
+    expect(source).not.toContain("if (active) reveal();");
   });
 
   it("mounts one polite live region before any status text can land in it", () => {

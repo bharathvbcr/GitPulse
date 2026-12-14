@@ -93,6 +93,7 @@
   import { tokenizeCommand } from "../terminal/tokenize";
   import type { TerminalRunResult } from "../terminal/runResult";
   import { isImeComposition } from "../keyboard/imeGuard";
+  import { terminalFocusArbiter } from "../keyboard/terminalFocusArbiter";
   import { copyText } from "../desktop/clipboard";
   import { openPopoutWindow } from "../windowing/popout";
   import { describeError } from "../ui/copy/describeFailure";
@@ -773,30 +774,10 @@
   const explorerSidebarWidth = $derived($terminalExplorerSidebar.width);
   let explorerResizing = $state(false);
   let explorerAsideEl = $state<HTMLElement | null>(null);
-  /**
-   * Opening the Explorer from the dock's control (or its chord) puts focus on
-   * the rail, so the toggle answers the keyboard the way it answers the mouse.
-   * Owed once per opening: nothing the rail does may pull focus again.
-   */
-  let explorerFocusOwed = false;
-  /**
-   * Set while the pane-reveal effect below has a reveal scheduled. Opening the
-   * Explorer from Agents or Console brings the panes back on screen too, and
-   * that reveal focuses the active pane after a tick: run first, the rail's
-   * focus would be taken straight back. So the rail waits for the reveal and
-   * takes focus after it (`settleExplorerFocus`).
-   */
-  let paneRevealPending = false;
   function focusExplorerRail() {
     explorerAsideEl
       ?.querySelector<HTMLElement>('[role="tree"], [role="treeitem"], input, button:not(:disabled)')
       ?.focus({ preventScroll: true });
-  }
-  /** Called by the pane reveal once it has run: the rail takes the focus it was owed. */
-  function settleExplorerFocus() {
-    if (!explorerFocusOwed) return;
-    explorerFocusOwed = false;
-    if (explorerSidebarOpen) focusExplorerRail();
   }
   /**
    * The dock's Explorer control. The Explorer is not a place the dock goes: it
@@ -819,11 +800,11 @@
     }
     terminalExplorerSidebar.setOpen(true);
     if (!visible) return;
-    explorerFocusOwed = true;
+    const grant = terminalFocusArbiter.claim("explorer-rail", activeId, "explorer-open");
     void tick().then(() => {
-      // A reveal is in flight: it hands focus back through settleExplorerFocus.
-      if (paneRevealPending) return;
-      settleExplorerFocus();
+      if (explorerSidebarOpen && terminalFocusArbiter.canApply(grant.token, "explorer-rail")) {
+        focusExplorerRail();
+      }
     });
   }
   let selectedExplorerFile = $state<string | null>(null);
@@ -2019,7 +2000,6 @@
       ? `This repository's terminal holds ${MAX_STRIP_TABS} tabs, the most it can — close ended ones to open another`
       : "New browser session — a local dev server's page";
   }
-  let focusTabStrip = false;
   const tabExtras = $derived.by(() => {
     const extras: Record<string, { status?: string; unread?: boolean; agentDetail?: string; groupLabel?: string }> = {};
     for (const tab of tabState.tabs) {
@@ -2351,7 +2331,6 @@
     const nextState = dir
       ? setTabStartDir(setTabStartDir(afterSecond, firstId, dir), secondId, dir)
       : afterSecond;
-    focusTabStrip = false;
     zoomedPaneId = null;
     const tree = splitPane(null, firstId, secondId, "row", "after", 0.5);
     applyGroupsAndCoLocate(
@@ -2379,7 +2358,6 @@
     const shellId = afterShell.activeId;
     if (!agentId || !shellId || agentId === shellId) return;
     const nextState = dir ? setTabStartDir(afterShell, shellId, dir) : afterShell;
-    focusTabStrip = false;
     zoomedPaneId = null;
     const tree = splitPane(null, agentId, shellId, "row", "after", 0.5);
     applyGroupsAndCoLocate(
@@ -2406,7 +2384,6 @@
     const afterFile = openFileTab(afterAgent, { reuseExisting: false, focus: false });
     const fileId = afterFile.id;
     if (!fileId || fileId === agentId) return;
-    focusTabStrip = false;
     zoomedPaneId = null;
     startFollowing(fileId);
     const tree = splitPane(null, agentId, fileId, "row", "after", 0.5);
@@ -2432,7 +2409,6 @@
     const afterSecond = openTab(afterFirst, "agy");
     const secondId = afterSecond.activeId;
     if (!firstId || !secondId || firstId === secondId) return;
-    focusTabStrip = false;
     zoomedPaneId = null;
     const tree = splitPane(null, firstId, secondId, "row", "after", 0.5);
     applyGroupsAndCoLocate(
@@ -2469,7 +2445,6 @@
         tree = splitPane(tree, shellId, openedBrowser.id, "col", "after", 0.5);
       }
     }
-    focusTabStrip = false;
     zoomedPaneId = null;
     applyGroupsAndCoLocate(
       upsertSplitGroup(splitGroups, tree, { activePaneId: agentId }),
@@ -2572,7 +2547,6 @@
         reuseExisting: false,
         focus: false,
       });
-      focusTabStrip = false;
       zoomedPaneId = null;
       startFollowing(openedFile.id && openedFile.id !== openedAgent.id ? openedFile.id : null);
       const focusedAgent = activateTab(openedFile.state, openedAgent.id);
@@ -2857,7 +2831,6 @@
     permissionMode?: PermissionMode,
   ): string | null {
     if (!repoPath || !canCreateKind(launcher)) return null;
-    focusTabStrip = false;
     const openedState = openTab(tabState, launcher, initialPrompt);
     const created = openedState.tabs.find((tab) => !tabState.tabs.includes(tab));
     if (!created) return null;
@@ -2878,7 +2851,6 @@
   async function openBeside(launcher: TabKind): Promise<boolean> {
     if (!repoPath || !canCreateKind(launcher)) return false;
     if (launcher === "file") {
-      focusTabStrip = false;
       const opened = openFileTab(tabState, { reuseExisting: false, focus: true });
       if (!opened.id) return false;
       tabState = opened.state;
@@ -3119,7 +3091,6 @@
     position: "before" | "after" = "after",
   ) {
     if (!tabState.tabs.some((tab) => tab.id === id)) return;
-    focusTabStrip = false;
     const anchor = activeId && activeId !== id ? activeId : tabState.tabs.find((t) => t.id !== id)?.id ?? null;
     const anchorGroup = anchor ? findGroupForPane(splitGroups, anchor) : null;
     if (zoomedPaneId) zoomedPaneId = null;
@@ -3182,7 +3153,11 @@
   }
 
   function selectTab(id: string, keepStripFocus = false) {
-    focusTabStrip = keepStripFocus;
+    if (keepStripFocus) {
+      terminalFocusArbiter.claim("tab-strip", id, "tab-strip");
+    } else if (!terminalFocusArbiter.isOwnedByDescendant(id)) {
+      terminalFocusArbiter.claim("terminal", id, "tab-select");
+    }
     if (zoomedPaneId && zoomedPaneId !== id) zoomedPaneId = null;
     tabState = activateTab(tabState, id);
     const updatedGroups = recordGroupActivePane(splitGroups, id);
@@ -3213,7 +3188,6 @@
       }
       admitting.delete(id);
     }
-    focusTabStrip = false;
     if (zoomedPaneId === id) zoomedPaneId = null;
     if (inlineRenameTabId === id) {
       inlineRenameTabId = null;
@@ -3272,7 +3246,6 @@
     const prevActive = tabState.activeId;
     const opened = openBrowserTab(tabState, url);
     if (!opened.id) return capacityTitleFor("browser");
-    focusTabStrip = false;
     const anchorGroup = prevActive ? findGroupForPane(splitGroups, prevActive) : null;
     const baseTree = anchorGroup?.tree ?? null;
     if (prevActive && opened.id !== prevActive && leafPaneIds(baseTree).length < MAX_SPLIT_PANES) {
@@ -3385,7 +3358,6 @@
           focus: shouldFocus,
         });
     if (!result.id) return capacityTitleFor("file");
-    focusTabStrip = false;
     const baseTree = anchorGroup?.tree ?? null;
     const targetActive = shouldFocus ? result.id : prevActive;
     if (anchorId && result.id !== anchorId && !hasPane(baseTree, result.id)) {
@@ -3508,7 +3480,6 @@
       sessionError = capacityTitleFor("shell");
       return;
     }
-    focusTabStrip = false;
     showShell();
     const parentGroup = parentTabId ? findGroupForPane(splitGroups, parentTabId) : null;
     const parentTree = parentGroup?.tree ?? null;
@@ -3955,7 +3926,6 @@
     if (!canCreateKind("file") && !fileTabFor(tabState, filePath, checkout)) {
       return capacityTitleFor("file");
     }
-    focusTabStrip = false;
     const opened = openFileTab(tabState, {
       filePath,
       checkout,
@@ -4224,11 +4194,31 @@
     sessions[preferred.id]?.insertText(formatted, { focus: true });
   }
 
-  /** Brings a tab's session forward: the terminal's grid, the browser's page, or the file viewer. */
-  function revealTab(id: string, cause: ResizeCause = "reveal") {
+  /** Layout-only refit for a tab's session (terminal grid, browser page, or file viewer). */
+  function refitTab(id: string, cause: ResizeCause = "reveal") {
     const session = sessions[id];
-    if (session) session.reveal(cause);
+    if (session) session.refit(cause);
     else (browsers[id] ?? filePanes[id])?.reveal();
+  }
+
+  /** Arbiter-gated focus handoff for a tab's terminal session. */
+  function applyTabFocus(id: string, reason = "reveal", token?: number) {
+    const session = sessions[id];
+    if (session) session.applyFocus(reason, token);
+  }
+
+  /** Brings a tab's session forward: layout refit plus passive arbiter-driven focus handoff. */
+  function revealTab(id: string, cause: ResizeCause = "reveal") {
+    refitTab(id, cause);
+    const grant = terminalFocusArbiter.request({
+      owner: "terminal",
+      tabId: id,
+      mode: "passive",
+      reason: cause,
+      activeElement: typeof document !== "undefined" ? document.activeElement : null,
+      host: panesContainerEl,
+    });
+    if (grant.granted) applyTabFocus(id, cause, grant.token);
   }
 
   /**
@@ -4256,7 +4246,6 @@
     if (splitAction) {
       event.preventDefault();
       event.stopPropagation();
-      focusTabStrip = false;
       if (splitAction === "split-right") void splitActive("row");
       else if (splitAction === "split-down") void splitActive("col");
       else if (splitAction === "zoom-pane") toggleZoomPane();
@@ -4306,7 +4295,6 @@
     if (!chord) return false;
     event.preventDefault();
     event.stopPropagation();
-    focusTabStrip = false;
     if (chord === "new") void openBeside("shell");
     else if (chord === "close" && tabState.activeId) void requestClose(tabState.activeId);
     else if (chord === "next" || chord === "prev") {
@@ -4328,7 +4316,10 @@
       closeChrome();
       event.preventDefault(); event.stopPropagation();
       if (sessionsWereOpen) restoreFocusTo(sessionListTrigger);
-      else if (activeId) revealTab(activeId);
+      else if (activeId) {
+        terminalFocusArbiter.claim("terminal", activeId, "chrome-escape");
+        revealTab(activeId);
+      }
       return;
     }
     if (handleSectionChord(event)) return;
@@ -4355,8 +4346,9 @@
     event.preventDefault();
     event.stopPropagation();
     selectTab(id, true);
+    const token = terminalFocusArbiter.getState().token;
     await tick();
-    if (visible && mode === "shell" && activeId === id) {
+    if (visible && mode === "shell" && activeId === id && terminalFocusArbiter.canApply(token, "tab-strip", id)) {
       tabScroller?.querySelector<HTMLButtonElement>(`[id="terminal-tab-${id}"]`)?.focus();
     }
   }
@@ -4380,21 +4372,50 @@
   $effect(() => {
     const id = revealedId;
     if (!id) return;
+    let token = 0;
+    let granted = false;
     untrack(() => {
       if (unread.has(id)) unread = new Set([...unread].filter((key) => key !== id));
+      const current = terminalFocusArbiter.getState();
+      const preserveCurrentOwner =
+        current.owner === "explorer-rail" ||
+        current.owner === "external" ||
+        (current.tabId === id &&
+          (current.owner === "composer" ||
+            current.owner === "find" ||
+            current.owner === "bypass-prompt" ||
+            current.owner === "tab-strip"));
+      if (preserveCurrentOwner) {
+        token = current.token;
+      } else {
+        const focusGrant = terminalFocusArbiter.request({
+          owner: "terminal",
+          tabId: id,
+          mode: "passive",
+          reason: "tab-reveal",
+          activeElement: typeof document !== "undefined" ? document.activeElement : null,
+          host: panesContainerEl,
+        });
+        token = focusGrant.token;
+        granted = focusGrant.granted;
+      }
     });
-    paneRevealPending = true;
     void tick().then(() => {
-      paneRevealPending = false;
-      if (!visible || mode !== "shell" || activeId !== id) {
-        settleExplorerFocus();
+      if (!visible || mode !== "shell" || activeId !== id) return;
+      // Looked up once the tab has mounted, outside the effect's tracking.
+      // Layout refit runs once per activation; focus handoff follows the arbiter.
+      refitTab(id, "reveal");
+      if (!terminalFocusArbiter.isCurrent(token)) return;
+      const latest = terminalFocusArbiter.getState();
+      if (latest.owner === "tab-strip" && latest.tabId === id) {
+        tabScroller?.querySelector<HTMLButtonElement>(`[id="terminal-tab-${id}"]`)?.focus();
         return;
       }
-      // Looked up once the tab has mounted, outside the effect's tracking.
-      revealTab(id);
-      if (focusTabStrip) tabScroller?.querySelector<HTMLButtonElement>(`[id="terminal-tab-${id}"]`)?.focus();
-      // Opening the Explorer with the reveal: the rail, not the pane, ends with focus.
-      settleExplorerFocus();
+      if (latest.owner === "explorer-rail" || latest.owner === "external") return;
+      if (latest.owner === "composer" && latest.tabId === id) return;
+      if (granted || (latest.tabId === id && (latest.owner === "find" || latest.owner === "bypass-prompt"))) {
+        applyTabFocus(id, "tab-reveal", token);
+      }
     });
   });
 
@@ -4476,7 +4497,6 @@
       await splitPaneWithNewKind(first, nextLauncher, direction, position);
       return;
     }
-    focusTabStrip = false;
     const nextTree = splitPane(splitRoot, first, second, direction, position, 0.5);
     const owner = findGroupForPane(splitGroups, first);
     applyGroupsAndCoLocate(
@@ -4522,7 +4542,6 @@
       kind === "shell"
         ? (options?.startDir ?? startDirFrom(read ?? CONTEXT_UNKNOWN))
         : null;
-    focusTabStrip = false;
     zoomedPaneId = null;
 
     let nextState = tabState;
@@ -5035,7 +5054,6 @@
         }
       : openSnippetTab(tabState, { title, content, reuseExisting: false, focus: false });
     if (!result.id) return capacityTitleFor("file");
-    focusTabStrip = false;
     const baseTree = anchorGroup?.tree ?? null;
     if (anchorId && result.id !== anchorId && !hasPane(baseTree, result.id)) {
       const splitTarget = baseTree
@@ -7708,6 +7726,10 @@
           }}
           onpointerdowncapture={(event) => {
             lastExplorerMod = { altKey: event.altKey, metaOrCtrlKey: event.metaKey || event.ctrlKey };
+            terminalFocusArbiter.claim("explorer-rail", activeId, "explorer-pointer");
+          }}
+          onfocusin={() => {
+            terminalFocusArbiter.claim("explorer-rail", activeId, "explorer-focus");
           }}
         >
           <div class="flex-1 min-h-0 overflow-hidden">
@@ -7856,8 +7878,20 @@
             class:hidden={!isVisiblePane && !warming.has(tab.id)}
             class:invisible={!isVisiblePane && warming.has(tab.id)}
             inert={!isVisiblePane && warming.has(tab.id)}
-            onfocusin={() => { if (activeId !== tab.id) selectTab(tab.id); }}
-            onpointerdown={() => { if (splitRoot && activeId !== tab.id) selectTab(tab.id); }}
+            onfocusin={(event) => {
+              if (event.target instanceof HTMLElement && event.target.hasAttribute("data-inline-rename")) {
+                terminalFocusArbiter.claim("external", null, "inline-rename");
+                return;
+              }
+              if (activeId !== tab.id) selectTab(tab.id);
+            }}
+            onpointerdown={(event) => {
+              if (event.target instanceof HTMLElement && event.target.hasAttribute("data-inline-rename")) {
+                terminalFocusArbiter.claim("external", null, "inline-rename");
+                return;
+              }
+              if (splitRoot && activeId !== tab.id) selectTab(tab.id);
+            }}
             ondragover={(event) => {
               if (draggedTabId) {
                 if (draggedTabId === tab.id) return;

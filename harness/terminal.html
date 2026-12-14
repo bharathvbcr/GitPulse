@@ -3210,6 +3210,136 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
         return results;
       }
 
+      async function runFocusArbiter() {
+        const { results, check, stopped } = createChecks();
+        const { terminalFocusArbiter } = await import("../src/lib/keyboard/terminalFocusArbiter.ts");
+        let externalInput = null;
+        try {
+          // Ensure a Claude tab with AgentComposer enabled exists.
+          interfaceStore.setTerminalAgentComposer(true);
+          let claudeTabEl = () => visible("[data-terminal-tab]").find((tab) => tab.querySelector('[data-launcher-icon="claude"]'));
+          if (!claudeTabEl()) {
+            button("New session type").click(); await wait();
+            visible('[aria-label="Session types"] [role="option"]').find((el) => el.textContent.trim() === "Claude")?.click(); await wait();
+            button("New Claude session").click();
+            await waitFor(() => claudeTabEl(), 3000);
+          }
+          (claudeTabEl()?.querySelector('[role="tab"]') ?? claudeTabEl())?.click();
+          const box = await waitFor(() => visible('[data-testid="agent-composer"]')[0], 3000);
+          const claudePane = box?.closest("[data-pane-id]");
+          const claudePaneId = claudePane?.getAttribute("data-pane-id");
+
+          // Split with a shell pane so the Claude pane becomes an inactive visible split pane.
+          const splitBtn = button("Split terminal right");
+          splitBtn.click();
+          await waitFor(() => document.querySelectorAll('[data-pane-id][data-split-active]').length >= 2 && visible('[data-pane-id]').length >= 2, 3000);
+          const otherPane = visible("[data-pane-id]").find((el) => el.getAttribute("data-pane-id") !== claudePaneId);
+          if (otherPane) {
+            otherPane.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true }));
+            otherPane.click();
+            await wait(250);
+          }
+          check("split setup leaves the Claude pane visible and inactive", () =>
+            Boolean(claudePane && otherPane && claudePane.getAttribute("data-split-active") === "false"),
+            () => JSON.stringify({ claudeActive: claudePane?.getAttribute("data-split-active"), visiblePanes: visible("[data-pane-id]").length }));
+
+          // Scenario 1: Clicking AgentComposer in an inactive split pane activates the pane and keeps focus in the textarea.
+          const field = claudePane?.querySelector('[data-testid="agent-composer-input"]');
+          const host = claudePane?.querySelector("[data-terminal-session]");
+          if (field) {
+            for (const type of ["pointerdown", "mousedown"]) field.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true }));
+            field.focus();
+            field.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+          }
+          await wait(300);
+          check("clicking AgentComposer in an inactive split pane activates the pane and keeps focus in the textarea", () =>
+            claudePane?.getAttribute("data-split-active") === "true" &&
+            document.activeElement === field &&
+            terminalFocusArbiter.getState().owner === "composer",
+            () => JSON.stringify({
+              splitActive: claudePane?.getAttribute("data-split-active"),
+              activeTag: document.activeElement?.getAttribute?.("data-testid") ?? document.activeElement?.className,
+              arbiter: terminalFocusArbiter.getState(),
+            }));
+
+          // Pressing Escape transitions ownership back to terminal and focuses xterm.
+          const esc = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+          field?.dispatchEvent(esc);
+          await wait(200);
+          check("Escape in AgentComposer transitions arbiter owner to terminal and focuses xterm", () =>
+            esc.defaultPrevented &&
+            terminalFocusArbiter.getState().owner === "terminal" &&
+            document.activeElement?.classList.contains("xterm-helper-textarea") &&
+            Boolean(host?.contains(document.activeElement)),
+            () => JSON.stringify({ arbiter: terminalFocusArbiter.getState(), active: document.activeElement?.className }));
+
+          // Scenario 2: Passive focus requests never steal focus from an active external text input.
+          externalInput = document.createElement("input");
+          externalInput.type = "text";
+          externalInput.setAttribute("data-testid", "external-focus-probe");
+          document.body.appendChild(externalInput);
+          externalInput.focus();
+          await wait(50);
+          const passivePty = terminalFocusArbiter.request({
+            owner: "terminal",
+            tabId: claudePaneId,
+            mode: "passive",
+            reason: "pty-start",
+            activeElement: document.activeElement,
+            host,
+          });
+          const passiveBypass = terminalFocusArbiter.request({
+            owner: "bypass-prompt",
+            tabId: claudePaneId,
+            mode: "passive",
+            reason: "bypass-prompt",
+            activeElement: document.activeElement,
+            host,
+          });
+          check("passive PTY start and bypass-prompt requests never preempt external text input", () =>
+            !passivePty.granted &&
+            !passiveBypass.granted &&
+            document.activeElement === externalInput &&
+            terminalFocusArbiter.getState().owner === "external",
+            () => JSON.stringify({ passivePty, passiveBypass, arbiter: terminalFocusArbiter.getState() }));
+          externalInput.remove();
+          externalInput = null;
+
+          // Scenario 3: Opening Explorer while switching from Agents to Shell keeps focus on the Explorer rail.
+          const agentsBtn = visible('[data-testid="dock-section-agents"]')[0];
+          const explorerBtn = visible('[data-testid="dock-section-files"]')[0];
+          agentsBtn?.click();
+          await wait(200);
+          explorerBtn?.click();
+          const aside = await waitFor(() => visible('[data-testid="terminal-explorer-sidebar"]')[0], 3000);
+          await wait(300);
+          check("opening Explorer during a shell reveal keeps arbiter ownership and DOM focus on the Explorer rail", () =>
+            Boolean(agentsBtn && explorerBtn && aside) &&
+            terminalFocusArbiter.getState().owner === "explorer-rail" &&
+            Boolean(aside?.contains(document.activeElement)),
+            () => JSON.stringify({
+              hasBtns: Boolean(agentsBtn && explorerBtn),
+              asideShown: Boolean(aside),
+              arbiter: terminalFocusArbiter.getState(),
+              active: document.activeElement?.tagName,
+              inAside: Boolean(aside?.contains(document.activeElement)),
+            }));
+          // Close Explorer to leave dock state clean.
+          explorerBtn?.click();
+          await wait(200);
+
+          check("focus arbiter mounted checks had no runtime errors", () => report.errors.length === 0, () => report.errors.join(" | "));
+        } catch (error) {
+          stopped(error);
+        } finally {
+          externalInput?.remove();
+          interfaceStore.setTerminalAgentComposer(false);
+        }
+        report.focusArbiter = results;
+        showReport();
+        return results;
+      }
+
       /**
        * Wait until a DOM/store predicate turns truthy so Chromium and WebKit
        * timing differences on layout, DragEvent, and OSC frames stay deterministic.
@@ -5227,6 +5357,10 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           const composerOnly = await runComposer();
           document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results: composerOnly, errors: report.errors, diagnostics: "only=composer" }));
           if (params.has("report")) await fetch(params.get("report"), { method: "POST", body: document.documentElement.outerHTML });
+        } else if (params.get("only") === "focus") {
+          const focusOnly = await runFocusArbiter();
+          document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results: focusOnly, errors: report.errors, diagnostics: "only=focus" }));
+          if (params.has("report")) await fetch(params.get("report"), { method: "POST", body: document.documentElement.outerHTML });
         } else if (params.get("only") === "warm") {
           const warmOnly = await runWarm();
           document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results: warmOnly, errors: report.errors, diagnostics: "only=warm" }));
@@ -5245,8 +5379,9 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
         const adopt = warm.length && warm.every((row) => row.pass) ? await timed("adopt", runAdopt) : [];
         const drain = adopt.length && adopt.every((row) => row.pass) ? await timed("drain", runMountDrain) : [];
         const composer = drain.length && drain.every((row) => row.pass) ? await timed("composer", runComposer) : [];
-        const zoom = composer.length && composer.every((row) => row.pass) ? await timed("winzoom", runWinZoomHosted) : { results: [], errors: [], diagnostics: "" };
-        const results = [...checks, ...stress, ...fit, ...sync.results, ...bypass, ...splitUx, ...warm, ...adopt, ...drain, ...composer, ...zoom.results];
+        const focusArbiter = composer.length && composer.every((row) => row.pass) ? await timed("focusArbiter", runFocusArbiter) : [];
+        const zoom = focusArbiter.length && focusArbiter.every((row) => row.pass) ? await timed("winzoom", runWinZoomHosted) : { results: [], errors: [], diagnostics: "" };
+        const results = [...checks, ...stress, ...fit, ...sync.results, ...bypass, ...splitUx, ...warm, ...adopt, ...drain, ...composer, ...focusArbiter, ...zoom.results];
         const diagnostics = `fitDrag ${JSON.stringify(report.fitDrag ?? null)}; sync ${JSON.stringify(sync.numbers)}; skipped in this engine ${JSON.stringify(report.skipped)}; dock churn ${JSON.stringify(report.churn ?? null)}; calm wait ms ${report.calmWaitMs ?? null} (clock moved ${report.calmJumpMs ?? 0} ms); widen ${JSON.stringify(report.widen ?? null)}; section ms ${JSON.stringify(stageMs)}`;
         document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results, errors: [...report.errors, ...zoom.errors], diagnostics: `${diagnostics}${zoom.diagnostics ? `; winzoom ${zoom.diagnostics}` : ""}` }));
         await flushProgress();
