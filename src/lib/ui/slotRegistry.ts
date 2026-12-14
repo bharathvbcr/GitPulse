@@ -41,6 +41,89 @@ const VALID_SLOTS: ReadonlySet<string> = new Set([
   "sidebar:footer",
 ]);
 
+const VALID_TONES: ReadonlySet<string> = new Set([
+  "neutral",
+  "accent",
+  "ok",
+  "warn",
+  "danger",
+]);
+
+function nonEmptyString(value: unknown): string | null {
+  return typeof value === "string" && value.trim().length > 0 ? value : null;
+}
+
+function parseOptionalString(value: unknown): string | undefined | null {
+  if (value === undefined || value === null) return undefined;
+  return typeof value === "string" ? value : null;
+}
+
+function parseTone(value: unknown): SlotTone | undefined | null {
+  if (value === undefined || value === null) return undefined;
+  return typeof value === "string" && VALID_TONES.has(value) ? (value as SlotTone) : null;
+}
+
+/**
+ * Validates and normalizes a raw slot node from a mod manifest.
+ * Returns `null` for malformed payloads so callers can drop invalid nodes
+ * without throwing, and maps snake_case `action_id` (falling back to legacy
+ * camelCase `actionId`) onto `button.actionId`.
+ */
+export function parseSlotContributionNode(raw: unknown): SlotContributionNode | null {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  switch (obj.kind) {
+    case "text":
+    case "badge": {
+      const text = nonEmptyString(obj.text);
+      const title = parseOptionalString(obj.title);
+      const tone = parseTone(obj.tone);
+      if (!text || title === null || tone === null) return null;
+      return {
+        kind: obj.kind,
+        text,
+        ...(title !== undefined ? { title } : {}),
+        ...(tone !== undefined ? { tone } : {}),
+      };
+    }
+    case "button": {
+      const label = nonEmptyString(obj.label);
+      const actionId = nonEmptyString(obj.action_id) ?? nonEmptyString(obj.actionId);
+      const title = parseOptionalString(obj.title);
+      const tone = parseTone(obj.tone);
+      if (!label || !actionId || title === null || tone === null) return null;
+      return {
+        kind: "button",
+        label,
+        actionId,
+        ...(title !== undefined ? { title } : {}),
+        ...(tone !== undefined ? { tone } : {}),
+      };
+    }
+    case "divider":
+      return { kind: "divider" };
+    case "spacer":
+      return { kind: "spacer" };
+    case "progress": {
+      const label = nonEmptyString(obj.label);
+      const value = obj.value;
+      const max = obj.max;
+      if (!label || typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+        return null;
+      }
+      if (max !== undefined && max !== null) {
+        if (typeof max !== "number" || !Number.isFinite(max) || max <= 0) {
+          return null;
+        }
+        return { kind: "progress", label, value, max };
+      }
+      return { kind: "progress", label, value };
+    }
+    default:
+      return null;
+  }
+}
+
 export function isSlotId(value: unknown): value is UIExtensionSlotId {
   return typeof value === "string" && VALID_SLOTS.has(value);
 }

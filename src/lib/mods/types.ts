@@ -1,3 +1,5 @@
+import type { SlotTone } from "../ui/slotRegistry";
+
 export interface ModPaletteCommand {
   readonly id: string;
   readonly label: string;
@@ -6,12 +8,27 @@ export interface ModPaletteCommand {
   readonly shortcut?: string | null;
 }
 
+export type ModSlotNode =
+  | { readonly kind: "text"; readonly text: string; readonly title?: string; readonly tone?: SlotTone }
+  | { readonly kind: "badge"; readonly text: string; readonly title?: string; readonly tone?: SlotTone }
+  | {
+      readonly kind: "button";
+      readonly label: string;
+      readonly title?: string;
+      readonly action_id: string;
+      readonly actionId?: string;
+      readonly tone?: SlotTone;
+    }
+  | { readonly kind: "divider" }
+  | { readonly kind: "progress"; readonly label: string; readonly value: number; readonly max?: number }
+  | { readonly kind: "spacer" };
+
 export interface ModSlotContributionManifest {
   readonly id: string;
   readonly slot: string;
   readonly priority?: number | null;
   readonly requires_feature?: string | null;
-  readonly node: Record<string, unknown>;
+  readonly node: ModSlotNode;
 }
 
 export interface ModManifest {

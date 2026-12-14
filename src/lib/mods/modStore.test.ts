@@ -54,7 +54,10 @@ import {
   failClosedSnapshot,
   featureChangeDetector,
   modStore,
+  projectSlots,
 } from "./modStore";
+import { parseSlotContributionNode } from "../ui/slotRegistry";
+import type { ModsSnapshot } from "./types";
 
 beforeEach(() => {
   calls.list = [];
@@ -151,5 +154,127 @@ describe("an older answer never overwrites a newer one", () => {
     await slow;
     expect(get(modStore).mods.length).toBe(1);
     expect(get(modStore).error ?? null).toBeNull();
+  });
+});
+
+describe("projectSlots and slot node validation", () => {
+  function snapshotWithSlots(slots: unknown[]): ModsSnapshot {
+    return {
+      safeMode: false,
+      safeModeReason: null,
+      modsDir: "/mods",
+      mods: [
+        {
+          manifest: {
+            schema: "waylode-mod/1",
+            id: "demo",
+            name: "Demo",
+            version: "1.0.0",
+            description: "",
+            author: "",
+            tier: 1,
+            requires_features: [],
+            palette_commands: [],
+            slots: slots as ModsSnapshot["mods"][number]["manifest"]["slots"],
+          },
+          enabled: true,
+          active: true,
+          contentSha256: "abc",
+          needsConsent: false,
+          consentReason: null,
+          sanitizedCss: null,
+          cssWarnings: [],
+          blockedByFeatures: [],
+          error: null,
+          installDir: "/mods/demo",
+        },
+      ],
+    };
+  }
+
+  it("projects valid sidebar:footer nodes and normalizes snake_case action_id and camelCase actionId", () => {
+    const projected = projectSlots(
+      snapshotWithSlots([
+        {
+          id: "footer-btn",
+          slot: "sidebar:footer",
+          priority: 10,
+          node: { kind: "button", label: "Sync", action_id: "repo.sync", tone: "accent" },
+        },
+        {
+          id: "legacy-btn",
+          slot: "statusbar:right",
+          node: { kind: "button", label: "Refresh", actionId: "repo.refresh" },
+        },
+        {
+          id: "prog",
+          slot: "sidebar:footer",
+          node: { kind: "progress", label: "Index", value: 25, max: 50 },
+        },
+        {
+          id: "sep",
+          slot: "sidebar:footer",
+          node: { kind: "divider" },
+        },
+      ]),
+    );
+
+    expect(projected).toEqual([
+      {
+        id: "demo:footer-btn",
+        modId: "demo",
+        slot: "sidebar:footer",
+        priority: 10,
+        requiresFeature: undefined,
+        node: { kind: "button", label: "Sync", actionId: "repo.sync", tone: "accent" },
+      },
+      {
+        id: "demo:legacy-btn",
+        modId: "demo",
+        slot: "statusbar:right",
+        priority: undefined,
+        requiresFeature: undefined,
+        node: { kind: "button", label: "Refresh", actionId: "repo.refresh" },
+      },
+      {
+        id: "demo:prog",
+        modId: "demo",
+        slot: "sidebar:footer",
+        priority: undefined,
+        requiresFeature: undefined,
+        node: { kind: "progress", label: "Index", value: 25, max: 50 },
+      },
+      {
+        id: "demo:sep",
+        modId: "demo",
+        slot: "sidebar:footer",
+        priority: undefined,
+        requiresFeature: undefined,
+        node: { kind: "divider" },
+      },
+    ]);
+  });
+
+  it("drops malformed slot nodes and invalid progress bounds without throwing", () => {
+    const projected = projectSlots(
+      snapshotWithSlots([
+        { id: "bad-kind", slot: "sidebar:footer", node: { kind: "html", html: "<b>x</b>" } },
+        { id: "empty-text", slot: "sidebar:footer", node: { kind: "text", text: "   " } },
+        { id: "bad-tone", slot: "sidebar:footer", node: { kind: "badge", text: "ok", tone: "neon" } },
+        { id: "no-action", slot: "sidebar:footer", node: { kind: "button", label: "Run" } },
+        { id: "nan-prog", slot: "sidebar:footer", node: { kind: "progress", label: "P", value: Number.NaN } },
+        { id: "inf-prog", slot: "sidebar:footer", node: { kind: "progress", label: "P", value: 10, max: Number.POSITIVE_INFINITY } },
+        { id: "zero-max", slot: "sidebar:footer", node: { kind: "progress", label: "P", value: 10, max: 0 } },
+        { id: "neg-val", slot: "sidebar:footer", node: { kind: "progress", label: "P", value: -1, max: 100 } },
+        { id: "   ", slot: "sidebar:footer", node: { kind: "spacer" } },
+        { id: "unknown-slot", slot: "sidebar:header", node: { kind: "spacer" } },
+        { id: "ok-spacer", slot: "sidebar:footer", node: { kind: "spacer" } },
+      ]),
+    );
+
+    expect(projected).toHaveLength(1);
+    expect(projected[0].id).toBe("demo:ok-spacer");
+    expect(parseSlotContributionNode(null)).toBeNull();
+    expect(parseSlotContributionNode([])).toBeNull();
   });
 });

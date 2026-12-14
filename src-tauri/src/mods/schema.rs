@@ -6,6 +6,69 @@ pub const MAX_MOD_MANIFEST_BYTES: usize = 256 * 1024;
 pub const MAX_PALETTE_COMMANDS: usize = 32;
 pub const MAX_SLOTS: usize = 24;
 
+/// Named UI extension slots that mods are allowed to target.
+pub const VALID_SLOTS: &[&str] = &[
+    "statusbar:left",
+    "statusbar:center",
+    "statusbar:right",
+    "titlebar:right",
+    "sidebar:footer",
+];
+
+/// Returns true when `slot` names one of the host's mounted UI extension slots.
+pub fn is_valid_slot_id(slot: &str) -> bool {
+    VALID_SLOTS.contains(&slot)
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SlotTone {
+    Neutral,
+    Accent,
+    Ok,
+    Warn,
+    Danger,
+}
+
+/// Declarative UI primitive rendered by `SlotHost.svelte`.
+/// Typed in Rust so malformed nodes are rejected at manifest validation time
+/// rather than reaching the webview.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SlotNode {
+    Text {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tone: Option<SlotTone>,
+    },
+    Badge {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tone: Option<SlotTone>,
+    },
+    Button {
+        label: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(alias = "actionId")]
+        action_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tone: Option<SlotTone>,
+    },
+    Divider,
+    Progress {
+        label: String,
+        value: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max: Option<f64>,
+    },
+    Spacer,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub struct ModPaletteCommand {
@@ -27,7 +90,7 @@ pub struct ModSlotContribution {
     pub priority: Option<i32>,
     #[serde(default)]
     pub requires_feature: Option<String>,
-    pub node: Value,
+    pub node: SlotNode,
 }
 
 /// Manifest keys that older drafts of the schema carried and nothing reads or
@@ -211,11 +274,61 @@ pub fn validate_manifest_value(val: &Value) -> Result<ModManifest, Vec<String>> 
     if manifest.slots.len() > MAX_SLOTS {
         errors.push("Too many slot contributions".into());
     }
+    for (idx, entry) in manifest.slots.iter().enumerate() {
+        validate_slot_contribution(entry, idx, &mut errors);
+    }
 
     if errors.is_empty() {
         Ok(manifest)
     } else {
         Err(errors)
+    }
+}
+
+fn validate_slot_contribution(entry: &ModSlotContribution, idx: usize, errors: &mut Vec<String>) {
+    if entry.id.trim().is_empty() {
+        errors.push(format!("slots[{idx}].id must not be empty"));
+    }
+    if !is_valid_slot_id(&entry.slot) {
+        errors.push(format!(
+            "slots[{idx}].slot '{}' is not a supported slot",
+            entry.slot
+        ));
+    }
+    match &entry.node {
+        SlotNode::Text { text, .. } | SlotNode::Badge { text, .. } => {
+            if text.trim().is_empty() {
+                errors.push(format!("slots[{idx}].node.text must not be empty"));
+            }
+        }
+        SlotNode::Button {
+            label, action_id, ..
+        } => {
+            if label.trim().is_empty() {
+                errors.push(format!("slots[{idx}].node.label must not be empty"));
+            }
+            if action_id.trim().is_empty() {
+                errors.push(format!("slots[{idx}].node.action_id must not be empty"));
+            }
+        }
+        SlotNode::Progress { label, value, max } => {
+            if label.trim().is_empty() {
+                errors.push(format!("slots[{idx}].node.label must not be empty"));
+            }
+            if !value.is_finite() || *value < 0.0 {
+                errors.push(format!(
+                    "slots[{idx}].node.value must be a finite non-negative number"
+                ));
+            }
+            if let Some(m) = max {
+                if !m.is_finite() || *m <= 0.0 {
+                    errors.push(format!(
+                        "slots[{idx}].node.max must be a finite positive number"
+                    ));
+                }
+            }
+        }
+        SlotNode::Divider | SlotNode::Spacer => {}
     }
 }
 
@@ -312,5 +425,148 @@ mod tests {
         let parsed = validate_manifest_value(&json).unwrap();
         assert_eq!(parsed.id, "nord-clean");
         assert_eq!(parsed.css_file.as_deref(), Some("theme.css"));
+    }
+
+    #[test]
+    fn accepts_valid_slot_nodes_including_sidebar_footer_and_both_button_action_keys() {
+        let json = serde_json::json!({
+            "schema": MOD_SCHEMA_ID,
+            "id": "slot-mod",
+            "name": "Slot Mod",
+            "version": "1.0.0",
+            "slots": [
+                {
+                    "id": "txt",
+                    "slot": "sidebar:footer",
+                    "node": { "kind": "text", "text": "Ready", "tone": "ok" }
+                },
+                {
+                    "id": "bdg",
+                    "slot": "statusbar:left",
+                    "node": { "kind": "badge", "text": "v1", "title": "Version" }
+                },
+                {
+                    "id": "btn-snake",
+                    "slot": "titlebar:right",
+                    "node": { "kind": "button", "label": "Refresh", "action_id": "repo.refresh", "tone": "accent" }
+                },
+                {
+                    "id": "btn-camel",
+                    "slot": "statusbar:right",
+                    "node": { "kind": "button", "label": "Sync", "actionId": "repo.sync" }
+                },
+                {
+                    "id": "div",
+                    "slot": "statusbar:center",
+                    "node": { "kind": "divider" }
+                },
+                {
+                    "id": "prog",
+                    "slot": "sidebar:footer",
+                    "node": { "kind": "progress", "label": "Index", "value": 40, "max": 100 }
+                },
+                {
+                    "id": "spc",
+                    "slot": "sidebar:footer",
+                    "node": { "kind": "spacer" }
+                }
+            ]
+        });
+        let parsed = validate_manifest_value(&json).unwrap();
+        assert_eq!(parsed.slots.len(), 7);
+        assert_eq!(
+            parsed.slots[2].node,
+            SlotNode::Button {
+                label: "Refresh".into(),
+                title: None,
+                action_id: "repo.refresh".into(),
+                tone: Some(SlotTone::Accent),
+            }
+        );
+        assert_eq!(
+            parsed.slots[3].node,
+            SlotNode::Button {
+                label: "Sync".into(),
+                title: None,
+                action_id: "repo.sync".into(),
+                tone: None,
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_slots_empty_ids_and_empty_required_fields() {
+        let json = serde_json::json!({
+            "schema": MOD_SCHEMA_ID,
+            "id": "bad-slots",
+            "name": "Bad Slots",
+            "version": "1.0.0",
+            "slots": [
+                {
+                    "id": "   ",
+                    "slot": "unknown:slot",
+                    "node": { "kind": "text", "text": "  " }
+                },
+                {
+                    "id": "btn",
+                    "slot": "sidebar:footer",
+                    "node": { "kind": "button", "label": "", "action_id": "  " }
+                },
+                {
+                    "id": "prog",
+                    "slot": "sidebar:footer",
+                    "node": { "kind": "progress", "label": "", "value": -1, "max": 0 }
+                }
+            ]
+        });
+        let errs = validate_manifest_value(&json).unwrap_err();
+        let joined = errs.join("\n");
+        assert!(joined.contains("slots[0].id must not be empty"));
+        assert!(joined.contains("slots[0].slot 'unknown:slot' is not a supported slot"));
+        assert!(joined.contains("slots[0].node.text must not be empty"));
+        assert!(joined.contains("slots[1].node.label must not be empty"));
+        assert!(joined.contains("slots[1].node.action_id must not be empty"));
+        assert!(joined.contains("slots[2].node.label must not be empty"));
+        assert!(joined.contains("slots[2].node.value must be a finite non-negative number"));
+        assert!(joined.contains("slots[2].node.max must be a finite positive number"));
+    }
+
+    #[test]
+    fn rejects_missing_required_node_fields_at_deserialization() {
+        let json = serde_json::json!({
+            "schema": MOD_SCHEMA_ID,
+            "id": "missing-field",
+            "name": "Missing Field",
+            "version": "1.0.0",
+            "slots": [
+                {
+                    "id": "btn",
+                    "slot": "sidebar:footer",
+                    "node": { "kind": "button", "label": "No Action" }
+                }
+            ]
+        });
+        let errs = validate_manifest_value(&json).unwrap_err();
+        assert!(errs.iter().any(|e| e.contains("Schema mismatch")));
+    }
+
+    #[test]
+    fn rejects_non_finite_progress_values() {
+        let mut errors = Vec::new();
+        let nan_entry = ModSlotContribution {
+            id: "nan".into(),
+            slot: "sidebar:footer".into(),
+            priority: None,
+            requires_feature: None,
+            node: SlotNode::Progress {
+                label: "Sync".into(),
+                value: f64::NAN,
+                max: Some(f64::INFINITY),
+            },
+        };
+        validate_slot_contribution(&nan_entry, 0, &mut errors);
+        let joined = errors.join("\n");
+        assert!(joined.contains("slots[0].node.value must be a finite non-negative number"));
+        assert!(joined.contains("slots[0].node.max must be a finite positive number"));
     }
 }

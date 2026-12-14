@@ -36,6 +36,15 @@ describe("Sidebar", () => {
     expect(source).toContain('title="Unstage file"');
     expect(source).toContain('title="Stage file"');
   });
+
+  it("mounts the sidebar:footer extension slot lazily inside expanded()", () => {
+    expect(source).toContain('import LazyMount from "./LazyMount.svelte"');
+    expect(source).toContain('import { loadSlotHost } from "./lazyLoaders"');
+    expect(source).toContain('data-waylode-slot="sidebar:footer"');
+    expect(source).toContain(
+      '<LazyMount load={loadSlotHost} name="Sidebar footer slots" props={{ slot: "sidebar:footer" }} />',
+    );
+  });
 });
 
 describe("Sidebar batch staging", () => {
