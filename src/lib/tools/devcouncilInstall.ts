@@ -9,8 +9,18 @@ import type { InstallRung } from "./externalTools";
 
 export const PUBLIC_DEVCOUNCIL_GIT = "https://github.com/bharathvbcr/DevCouncil.git";
 export const PUBLIC_MANVI_GIT = "https://github.com/bharathvbcr/Manvi.git";
-export const MANVI_GO_INSTALL_LATEST =
-  "go install github.com/bharathvbcr/Manvi/manvi/cmd/manvi@latest";
+/**
+ * Pinned 40-hex commit SHA for remote DevCouncil `cargo install` commands.
+ * Must match `PUBLIC_DEVMAP_REV` in `src-tauri/src/tool_install/mod.rs` and
+ * the vendored DevCouncil commit in `src-tauri/vendored/VENDOR.json`.
+ */
+export const PUBLIC_DEVCOUNCIL_REV = "50c59247868fa3ffa0a9958ffefe97ce8e29e918";
+/**
+ * Pinned 40-hex commit SHA for remote Manvi `go install` commands.
+ * Must match `MANVI_GO_REV` in `src-tauri/src/tool_install/mod.rs`.
+ */
+export const MANVI_GO_REV = "785d9883bc0ee594626dad3584ddd2127b7878ea";
+export const MANVI_GO_INSTALL_LATEST = `go install github.com/bharathvbcr/Manvi/manvi/cmd/manvi@${MANVI_GO_REV}`;
 
 /** Wall-clock budget matching the in-app install deadline (20 minutes). */
 export const INSTALL_TIMEOUT_SECS = 1200;
@@ -171,10 +181,10 @@ function unsafePath(path: string): boolean {
   return /[\0\n\r]/.test(path);
 }
 
-const REMOTE_DEVMAP = `cargo install --git ${PUBLIC_DEVCOUNCIL_GIT} --locked --force devmap-cli`;
-const REMOTE_DCSTORE = `cargo install --git ${PUBLIC_DEVCOUNCIL_GIT} --locked --force --bin dcstore dc-store`;
-const REMOTE_DCVERIFY = `cargo install --git ${PUBLIC_DEVCOUNCIL_GIT} --locked --force --bin dcverify dc-verify`;
-const REMOTE_DCGREP = `cargo install --git ${PUBLIC_DEVCOUNCIL_GIT} --locked --force --bin dcgrep dc-grep`;
+const REMOTE_DEVMAP = `cargo install --git ${PUBLIC_DEVCOUNCIL_GIT} --rev ${PUBLIC_DEVCOUNCIL_REV} --locked --force devmap-cli`;
+const REMOTE_DCSTORE = `cargo install --git ${PUBLIC_DEVCOUNCIL_GIT} --rev ${PUBLIC_DEVCOUNCIL_REV} --locked --force --bin dcstore dc-store`;
+const REMOTE_DCVERIFY = `cargo install --git ${PUBLIC_DEVCOUNCIL_GIT} --rev ${PUBLIC_DEVCOUNCIL_REV} --locked --force --bin dcverify dc-verify`;
+const REMOTE_DCGREP = `cargo install --git ${PUBLIC_DEVCOUNCIL_GIT} --rev ${PUBLIC_DEVCOUNCIL_REV} --locked --force --bin dcgrep dc-grep`;
 
 function remoteChain(preset: Exclude<DevcouncilPreset, "all">): string {
   if (preset === "devmap") return REMOTE_DEVMAP;

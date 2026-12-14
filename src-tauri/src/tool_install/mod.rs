@@ -34,7 +34,7 @@ pub const PUBLIC_MANVI_GIT: &str = "https://github.com/bharathvbcr/Manvi.git";
 /// `latest`: a tag can be moved and `@latest` follows whatever was pushed
 /// last, while a SHA names one tree. Bump them together with the version
 /// Waylode is qualified against, never to "whatever is newest".
-pub const PUBLIC_DEVMAP_REV: &str = "5266e2c5e76f68af2d48f415d596c378f3d62d9a";
+pub const PUBLIC_DEVMAP_REV: &str = "50c59247868fa3ffa0a9958ffefe97ce8e29e918";
 pub const MANVI_GO_REV: &str = "785d9883bc0ee594626dad3584ddd2127b7878ea";
 pub const MANVI_GO_INSTALL: &str =
     "github.com/bharathvbcr/Manvi/manvi/cmd/manvi@785d9883bc0ee594626dad3584ddd2127b7878ea";
@@ -2914,6 +2914,56 @@ mod tests {
             Some(format!("github.com/bharathvbcr/Manvi/manvi/cmd/manvi@{MANVI_GO_REV}").as_str())
         );
         assert!(remote_install_command(ExternalTool::Manvi).contains(MANVI_GO_REV));
+    }
+
+    /// Remote DevCouncil installs must track the exact commit vendored in
+    /// `src-tauri/vendored/VENDOR.json` so installed binaries never drift below
+    /// `MIN_READER_SCHEMA_VERSION` or ahead of the vendored workbench schema.
+    #[test]
+    fn devmap_rev_matches_vendored_devcouncil_commit() {
+        let vendor: serde_json::Value =
+            serde_json::from_str(include_str!("../../vendored/VENDOR.json"))
+                .expect("parse src-tauri/vendored/VENDOR.json");
+        let crates = vendor
+            .get("crates")
+            .and_then(|v| v.as_array())
+            .expect("VENDOR.json crates array");
+        let mut checked = 0usize;
+        for entry in crates {
+            let origin = entry.get("origin").expect("crate origin");
+            if origin.get("repo").and_then(|v| v.as_str()) == Some("devcouncil") {
+                let name = entry
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("<unknown>");
+                let commit = origin
+                    .get("commit")
+                    .and_then(|v| v.as_str())
+                    .expect("devcouncil crate commit");
+                assert_eq!(
+                    commit, PUBLIC_DEVMAP_REV,
+                    "vendored crate `{name}` commit {commit} differs from PUBLIC_DEVMAP_REV {PUBLIC_DEVMAP_REV}"
+                );
+                checked += 1;
+            }
+        }
+        assert!(
+            checked > 0,
+            "expected at least one devcouncil crate in VENDOR.json"
+        );
+        let contracts_origin = vendor
+            .get("contracts")
+            .and_then(|v| v.get("origin"))
+            .expect("VENDOR.json contracts.origin");
+        assert_eq!(
+            contracts_origin.get("repo").and_then(|v| v.as_str()),
+            Some("devcouncil")
+        );
+        assert_eq!(
+            contracts_origin.get("commit").and_then(|v| v.as_str()),
+            Some(PUBLIC_DEVMAP_REV),
+            "VENDOR.json contracts.origin.commit differs from PUBLIC_DEVMAP_REV"
+        );
     }
 
     #[test]
