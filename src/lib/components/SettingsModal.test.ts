@@ -238,7 +238,7 @@ describe("SettingsModal layout options", () => {
     const pressed = [...layout.matchAll(/aria-pressed="true"[^>]*>\s*([^<]*?)\s*</g)].map(
       (match) => match[1],
     );
-    expect(pressed.sort()).toEqual(["Always", "Automatic", "Full", "Left", "Only code files"]);
+    expect(pressed.sort()).toEqual(["Automatic", "Full", "Left", "Only code files", "When recorded"]);
   });
 });
 

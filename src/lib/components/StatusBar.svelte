@@ -389,7 +389,7 @@
       {#if !surfaceDisabled("agents", $featureStore.disabled) || !viewDisabled("mavi", $featureStore.disabled)}
         <LiveSpendHud variant="statusbar" repoPath={$currentRepoPath} />
       {/if}
-      {#if $interfaceStore.statusBarWidgets.host_load && !elementHidden("host-load", $featureStore.disabled)}
+      {#if ($interfaceStore.statusBarWidgets.host_load || hostLoadRefusing) && !elementHidden("host-load", $featureStore.disabled)}
         <!-- Loaded, not imported: the strip and its metrics are about 19 KB, and
              as a static import they pushed the entry chunk past its 640 KB budget.
              Until the chunk lands the bar draws nothing here, as it does before

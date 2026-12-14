@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { render } from "svelte/server";
 import { get, writable } from "svelte/store";
 import HarnessBadge from "./HarnessBadge.svelte";
@@ -25,6 +25,10 @@ const source = readFileSync(
 const chipTargets = [...source.matchAll(/openManvi\("([a-z]+)"\)/g)].map(
   (match) => match[1],
 );
+
+beforeEach(() => {
+  interfaceStore.setShowHarnessBadges(true);
+});
 
 afterEach(() => {
   vi.restoreAllMocks();

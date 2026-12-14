@@ -43,7 +43,7 @@ describe("StatusBar", () => {
   });
   afterEach(() => {
     resetHostLoadForTests();
-    interfaceStore.setStatusBarMode("full");
+    interfaceStore.reset();
   });
 
   it("renders status bar role and shortcut indicators", () => {
@@ -67,6 +67,8 @@ describe("StatusBar", () => {
   });
 
   it("carries the full Manvi pill, in the minimal bar too, and opens its menu upward", () => {
+    interfaceStore.setShowHarnessBadges(true);
+    interfaceStore.setStatusBarWidget("manvi", true);
     for (const mode of ["full", "minimal"] as const) {
       interfaceStore.setStatusBarMode(mode);
       const body = bar();
@@ -78,6 +80,8 @@ describe("StatusBar", () => {
   });
 
   it("leaves the pill to the title bar off the repository surface, where this bar is zero high but mounted", () => {
+    interfaceStore.setShowHarnessBadges(true);
+    interfaceStore.setStatusBarWidget("manvi", true);
     for (const surface of ["fleet", "agents", "tasks"] as const) {
       interfaceStore.setGlobalSurface(surface);
       try {
@@ -177,6 +181,7 @@ describe("StatusBar", () => {
   });
 
   it("shows live CPU/GPU/Memory/Thermal/Storage metrics in the repository bar and alerts in minimal mode", () => {
+    interfaceStore.setStatusBarWidget("host_load", true);
     publishHostLoadPulseForTests(pulseOf(hostLoadStatusFixture()));
     const full = bar();
     expect(full).toContain('data-testid="status-host-load"');
