@@ -149,6 +149,13 @@ pub fn run_relay_with_trust_anchor(
         return 0;
     }
 
+    // Waylode Primary (`GitPulse`) is the Free local-only edition entrypoint:
+    // `run_relay_mode` enforces `evaluate_relay_gate` on the Free tier and exits
+    // with `EXIT_CODE_FREE_OR_DISABLED` (`4`) before acquiring any lock or opening
+    // any Unix/network socket. This edition intentionally contains zero Labs relay
+    // transport, zero Cloud A2A tunnel wiring, and zero outbound network sockets;
+    // cross-machine Cloud A2A and hosted relay transport live exclusively in
+    // Waylode Labs (`GitPulse-labs`).
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
