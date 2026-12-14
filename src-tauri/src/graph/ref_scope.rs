@@ -169,6 +169,9 @@ pub struct HiddenHistory {
     pub capped: bool,
     /// Ref count per top-level namespace (`refs/cmux` => 18).
     pub namespaces: BTreeMap<String, usize>,
+    /// True when the ref listing hit its scan cap, so additional hidden
+    /// namespaces may exist beyond `namespaces`.
+    pub namespaces_truncated: bool,
 }
 
 /// One sentence naming what a named-scope walk left out, or `None` when it
@@ -196,6 +199,12 @@ pub fn hidden_ref_warning(hidden: &HiddenHistory) -> Option<String> {
         // rather than trailing off after "live in:" — a sentence that names
         // nothing reads as a rendering bug and gets ignored, which is how a
         // real report about missing history goes unnoticed.
+        if hidden.namespaces_truncated {
+            return Some(format!(
+                "{head} Namespace discovery stopped at the {cap}-ref scan cap, so hidden refs could not be attributed to a namespace. {tail}",
+                cap = crate::graph::refs::HIDDEN_REF_SCAN_CAP,
+            ));
+        }
         return Some(format!(
             "{head} The refs holding them could not be attributed to a namespace. {tail}"
         ));
@@ -224,8 +233,16 @@ pub fn hidden_ref_warning(hidden: &HiddenHistory) -> Option<String> {
     if ranked.len() > MAX_NAMED {
         shown.push(format!("and {} more", ranked.len() - MAX_NAMED));
     }
+    let scan_cap_note = if hidden.namespaces_truncated {
+        format!(
+            " (ref scan stopped at {} refs; additional namespaces may exist)",
+            crate::graph::refs::HIDDEN_REF_SCAN_CAP
+        )
+    } else {
+        String::new()
+    };
     Some(format!(
-        "{head} Those refs live in: {}. {tail}",
+        "{head} Those refs live in: {}{scan_cap_note}. {tail}",
         shown.join(", ")
     ))
 }
@@ -345,6 +362,7 @@ mod tests {
             commits: 3,
             capped: false,
             namespaces: BTreeMap::new(),
+            namespaces_truncated: false,
         };
         let warning = hidden_ref_warning(&hidden).expect("hidden commits must be reported");
         assert!(warning.contains("3 commit(s)"), "{warning}");
@@ -389,6 +407,7 @@ mod tests {
             commits: 0,
             capped: false,
             namespaces: hidden_ref_namespaces(["refs/archive/v1"]),
+            namespaces_truncated: false,
         };
         assert_eq!(
             hidden.namespaces.len(),
@@ -404,6 +423,7 @@ mod tests {
             commits: 36,
             capped: false,
             namespaces: hidden_ref_namespaces(["refs/cmux/a", "refs/cmux/b", "refs/stash"]),
+            namespaces_truncated: false,
         };
         let warning = hidden_ref_warning(&hidden).expect("hidden commits must be reported");
         assert!(warning.contains("36 commit(s)"), "{warning}");
@@ -420,6 +440,7 @@ mod tests {
             commits: 5_000,
             capped: true,
             namespaces: hidden_ref_namespaces(["refs/pull/1/head"]),
+            namespaces_truncated: false,
         };
         let warning = hidden_ref_warning(&hidden).expect("hidden commits must be reported");
         assert!(warning.contains("5000 or more commit(s)"), "{warning}");
@@ -432,8 +453,39 @@ mod tests {
             commits: 20,
             capped: false,
             namespaces: hidden_ref_namespaces(names.iter().map(String::as_str)),
+            namespaces_truncated: false,
         };
         let warning = hidden_ref_warning(&hidden).expect("hidden commits must be reported");
         assert!(warning.contains("and 14 more"), "{warning}");
+    }
+
+    #[test]
+    fn truncated_ref_scan_is_reported_in_warning() {
+        let hidden = HiddenHistory {
+            commits: 12,
+            capped: false,
+            namespaces: hidden_ref_namespaces(["refs/pull/1/head"]),
+            namespaces_truncated: true,
+        };
+        let warning = hidden_ref_warning(&hidden).expect("hidden commits must be reported");
+        assert!(warning.contains("12 commit(s)"), "{warning}");
+        assert!(warning.contains("refs/pull (1 ref)"), "{warning}");
+        assert!(
+            warning.contains("5000 refs") && warning.contains("additional namespaces may exist"),
+            "{warning}"
+        );
+
+        let empty_truncated = HiddenHistory {
+            commits: 4,
+            capped: false,
+            namespaces: BTreeMap::new(),
+            namespaces_truncated: true,
+        };
+        let empty_warning =
+            hidden_ref_warning(&empty_truncated).expect("hidden commits must be reported");
+        assert!(
+            empty_warning.contains("5000-ref scan cap"),
+            "{empty_warning}"
+        );
     }
 }

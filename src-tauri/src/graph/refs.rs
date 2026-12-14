@@ -124,22 +124,28 @@ pub const HIDDEN_REF_SCAN_CAP: usize = 5_000;
 /// one cheap process and never the full ref scan.
 pub fn probe_hidden_history(repo_path: &str) -> Result<HiddenHistory, CommandError> {
     let repo = validate_repo(repo_path)?;
-    let max_count = format!("--max-count={}", HIDDEN_PROBE_CAP);
+    // Probe one past the cap so an exact HIDDEN_PROBE_CAP count is reported as
+    // complete rather than falsely flagged as capped.
+    let max_count = format!("--max-count={}", HIDDEN_PROBE_CAP + 1);
     let mut args: Vec<&str> = vec!["rev-list", max_count.as_str(), "--all", "--not"];
     args.extend_from_slice(ref_scope::history_rev_args(RefScope::Named));
     // Both reads are functions of the whole ref store (`--all` includes every
     // worktree's HEAD), so an edit that moves no ref costs neither.
     let all_refs: &[&str] = &[crate::engine::ref_cache::ALL_REFS];
     let stdout = crate::engine::ref_cache::git_text(&repo, all_refs, &args)?;
-    let commits = stdout
+    let raw_commits = stdout
         .lines()
         .filter(|line| !line.trim().is_empty())
         .count();
-    if commits == 0 {
+    if raw_commits == 0 {
         return Ok(HiddenHistory::default());
     }
+    let capped = raw_commits > HIDDEN_PROBE_CAP;
+    let commits = raw_commits.min(HIDDEN_PROBE_CAP);
 
-    let count_arg = format!("--count={}", HIDDEN_REF_SCAN_CAP);
+    // Probe one past the ref scan cap so we know whether namespace discovery
+    // stopped early and additional namespaces may exist.
+    let count_arg = format!("--count={}", HIDDEN_REF_SCAN_CAP + 1);
     let listed = crate::engine::ref_cache::git_text(
         &repo,
         all_refs,
@@ -150,10 +156,18 @@ pub fn probe_hidden_history(repo_path: &str) -> Result<HiddenHistory, CommandErr
             "refs/",
         ],
     )?;
+    let listed_refs: Vec<&str> = listed
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    let namespaces_truncated = listed_refs.len() > HIDDEN_REF_SCAN_CAP;
     Ok(HiddenHistory {
         commits,
-        capped: commits >= HIDDEN_PROBE_CAP,
-        namespaces: ref_scope::hidden_ref_namespaces(listed.lines()),
+        capped,
+        namespaces: ref_scope::hidden_ref_namespaces(
+            listed_refs.into_iter().take(HIDDEN_REF_SCAN_CAP),
+        ),
+        namespaces_truncated,
     })
 }
 
@@ -492,5 +506,101 @@ mod tests {
             .decorations
             .iter()
             .any(|d| d.is_head && d.name == "main"));
+    }
+
+    /// Runs `git fast-import` with `stream` on stdin inside `repo`.
+    fn fast_import(repo: &std::path::Path, stream: &str) {
+        use std::io::Write;
+        use std::process::Stdio;
+        let mut child = Command::new("git")
+            .args(["fast-import", "--quiet"])
+            .current_dir(repo)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn_locked()
+            .expect("spawn git fast-import");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(stream.as_bytes())
+            .expect("write fast-import stream");
+        let out = child.wait_with_output().expect("wait fast-import");
+        assert!(
+            out.status.success(),
+            "git fast-import failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn probe_hidden_history_distinguishes_exact_cap_from_overflow_and_ref_scan_truncation() {
+        let dir = init_repo();
+        let path = dir.path().to_str().unwrap();
+
+        // Build exactly HIDDEN_PROBE_CAP (5,000) hidden commits on refs/custom/chain.
+        let mut stream = String::with_capacity(HIDDEN_PROBE_CAP * 120);
+        for i in 1..=HIDDEN_PROBE_CAP {
+            use std::fmt::Write;
+            let ts = 1_700_000_000 + i;
+            writeln!(
+                stream,
+                "commit refs/custom/chain\nmark :{i}\ncommitter t <t@t> {ts} +0000\ndata 1\nx"
+            )
+            .unwrap();
+            if i > 1 {
+                writeln!(stream, "from :{}", i - 1).unwrap();
+            }
+        }
+        fast_import(dir.path(), &stream);
+
+        let exact = probe_hidden_history(path).expect("exact cap probe");
+        assert_eq!(exact.commits, HIDDEN_PROBE_CAP);
+        assert!(
+            !exact.capped,
+            "exactly {HIDDEN_PROBE_CAP} hidden commits must not be marked capped"
+        );
+        assert!(!exact.namespaces_truncated);
+        assert_eq!(exact.namespaces.get("refs/custom"), Some(&1));
+
+        // Add one more hidden commit (5,001 total): must be marked capped with commits == 5,000.
+        let extra = format!(
+            "commit refs/custom/chain\ncommitter t <t@t> {} +0000\ndata 1\ny\nfrom refs/custom/chain^0\n",
+            1_700_000_000 + HIDDEN_PROBE_CAP + 1
+        );
+        fast_import(dir.path(), &extra);
+
+        let over = probe_hidden_history(path).expect("overflow cap probe");
+        assert_eq!(over.commits, HIDDEN_PROBE_CAP);
+        assert!(
+            over.capped,
+            "5,001 hidden commits must be marked capped at {HIDDEN_PROBE_CAP}"
+        );
+        assert!(!over.namespaces_truncated);
+
+        // Add HIDDEN_REF_SCAN_CAP + 5 refs so the total ref count exceeds HIDDEN_REF_SCAN_CAP.
+        let mut ref_stream = String::with_capacity((HIDDEN_REF_SCAN_CAP + 5) * 64);
+        for i in 0..(HIDDEN_REF_SCAN_CAP + 5) {
+            use std::fmt::Write;
+            writeln!(
+                ref_stream,
+                "reset refs/pull/{i:05}/head\nfrom refs/custom/chain^0"
+            )
+            .unwrap();
+        }
+        fast_import(dir.path(), &ref_stream);
+
+        let truncated_refs = probe_hidden_history(path).expect("truncated ref scan probe");
+        assert!(
+            truncated_refs.namespaces_truncated,
+            "more than {HIDDEN_REF_SCAN_CAP} refs must set namespaces_truncated"
+        );
+        let warning = ref_scope::hidden_ref_warning(&truncated_refs)
+            .expect("hidden history with truncated ref scan must warn");
+        assert!(
+            warning.contains("5000 refs") && warning.contains("additional namespaces may exist"),
+            "{warning}"
+        );
     }
 }

@@ -255,6 +255,7 @@ impl<'a> TaskSource for TrelloAdapter<'a> {
             fetched: tasks.len(),
             imported: 0,
             skipped_existing: 0,
+            truncated: false,
             next_cursor,
             tasks,
         })

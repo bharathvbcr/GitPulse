@@ -1,5 +1,6 @@
-//! 100% sign-in-free GitHub Issues `TaskSource` backed by `gh issue list` +
-//! `crate::github::{discover_github_remote, probe_gh_cli, gh_unavailable_reason}`.
+//! 100% sign-in-free GitHub Issues `TaskSource` backed by `gh api` against
+//! `/repos/{owner}/{repo}/issues` +
+//! `crate::github::{api_host_flags, discover_github_remote, probe_gh_cli, gh_unavailable_reason}`.
 
 use super::{
     compute_dedup_key, sanitize_external_task_url, sanitize_snippet, sanitize_title, unix_now_secs,
@@ -8,15 +9,22 @@ use super::{
 };
 use crate::engine::process::{build_capture_command, run_bounded_capped, MAX_OUTPUT_BYTES};
 use crate::github::{
-    discover_github_remote, gh_unavailable_reason, probe_gh_cli, GitHubRepoRef, IssueInfo,
+    api_host_flags, discover_github_remote, gh_unavailable_reason, probe_gh_cli, GitHubRepoRef,
+    IssueInfo,
 };
 use crate::ipc_error::CommandError;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::Path;
 use std::time::Duration;
 
 const GH_LIST_TIMEOUT: Duration = Duration::from_secs(20);
+const DEFAULT_ISSUE_LIMIT: usize = 30;
+const MAX_ISSUE_LIMIT: usize = 1_000;
+const MAX_PER_PAGE: usize = 100;
+/// Bounds REST pagination per sync call so a large repository cannot exhaust
+/// GitHub rate limits in a single sync pass.
+const MAX_ISSUE_PAGES: usize = 10;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IssueListFilter {
@@ -25,6 +33,14 @@ pub struct IssueListFilter {
     pub assignee: Option<String>,
     pub limit: Option<usize>,
     pub updated_since: Option<String>,
+}
+
+/// Structured result returned by [`list_repo_issues`] so callers can distinguish
+/// a complete issue listing from one cut short by the requested limit or page cap.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoIssuesPage {
+    pub issues: Vec<IssueInfo>,
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,20 +84,251 @@ struct GhLabel {
 }
 
 #[derive(Debug, Deserialize)]
-struct GhIssueRaw {
+struct GhRestIssueRaw {
     number: u64,
     #[serde(default)]
     title: String,
     #[serde(default)]
     state: String,
     #[serde(default)]
-    url: String,
+    html_url: String,
     #[serde(default)]
     labels: Vec<GhLabel>,
-    #[serde(rename = "updatedAt", default)]
+    #[serde(default)]
     updated_at: String,
     #[serde(default)]
-    author: Option<GhAuthor>,
+    user: Option<GhAuthor>,
+    /// GitHub's `/repos/{owner}/{repo}/issues` endpoint includes pull requests
+    /// with a non-null `pull_request` object; exclude them so only issues sync.
+    #[serde(default)]
+    pull_request: Option<serde_json::Value>,
+}
+
+fn percent_encode_query_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+fn build_issues_api_endpoint(
+    remote: &GitHubRepoRef,
+    filter: &IssueListFilter,
+    per_page: usize,
+) -> String {
+    let state = filter
+        .state
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("open");
+    let mut params = vec![
+        format!("state={}", percent_encode_query_value(state)),
+        "sort=updated".to_string(),
+        "direction=desc".to_string(),
+        format!("per_page={}", per_page.clamp(1, MAX_PER_PAGE)),
+    ];
+    if let Some(since) = filter
+        .updated_since
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        params.push(format!("since={}", percent_encode_query_value(since)));
+    }
+    let labels: Vec<String> = filter
+        .labels
+        .iter()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .map(percent_encode_query_value)
+        .collect();
+    if !labels.is_empty() {
+        params.push(format!("labels={}", labels.join(",")));
+    }
+    if let Some(assignee) = filter
+        .assignee
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        params.push(format!("assignee={}", percent_encode_query_value(assignee)));
+    }
+    format!(
+        "/repos/{}/{}/issues?{}",
+        remote.owner,
+        remote.name,
+        params.join("&")
+    )
+}
+
+fn build_gh_api_args(remote: &GitHubRepoRef, endpoint: &str) -> Vec<String> {
+    let mut args = vec![
+        "api".to_string(),
+        "--include".to_string(),
+        endpoint.to_string(),
+    ];
+    args.extend(api_host_flags(remote));
+    args
+}
+
+fn split_http_headers_and_body(raw: &[u8]) -> (&str, &[u8]) {
+    let mut cursor = raw;
+    let mut last_headers = "";
+    loop {
+        if !cursor.starts_with(b"HTTP/") {
+            return (last_headers, cursor);
+        }
+        let split_crlf = cursor
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .map(|p| (p, 4usize));
+        let split_lf = cursor
+            .windows(2)
+            .position(|w| w == b"\n\n")
+            .map(|p| (p, 2usize));
+        let split = match (split_crlf, split_lf) {
+            (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let Some((pos, sep_len)) = split else {
+            return (last_headers, cursor);
+        };
+        last_headers = std::str::from_utf8(&cursor[..pos]).unwrap_or("");
+        cursor = &cursor[pos + sep_len..];
+    }
+}
+
+fn normalize_next_link_for_remote(url: &str, remote: &GitHubRepoRef) -> Option<String> {
+    let trimmed = url.trim();
+    if trimmed.starts_with('/') {
+        return Some(trimmed.to_string());
+    }
+    let rest = trimmed.strip_prefix("https://")?;
+    let (authority, path_and_query) = rest.split_once('/')?;
+    let host = authority.split(':').next().unwrap_or(authority);
+    let expected_host = if remote.host.eq_ignore_ascii_case("github.com") {
+        "api.github.com"
+    } else {
+        remote.host.as_str()
+    };
+    if !host.eq_ignore_ascii_case(expected_host) {
+        return None;
+    }
+    let full_path = format!("/{path_and_query}");
+    if !remote.host.eq_ignore_ascii_case("github.com") {
+        if let Some(stripped) = full_path.strip_prefix("/api/v3") {
+            if stripped.starts_with('/') {
+                return Some(stripped.to_string());
+            }
+        }
+    }
+    Some(full_path)
+}
+
+fn parse_next_link(headers: &str, remote: &GitHubRepoRef) -> Option<String> {
+    for line in headers.lines() {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if !name.trim().eq_ignore_ascii_case("link") {
+            continue;
+        }
+        for part in value.split(',') {
+            let mut segments = part.split(';');
+            let Some(url_part) = segments.next().map(str::trim) else {
+                continue;
+            };
+            let is_next = segments.any(|param| {
+                let param = param.trim();
+                param.eq_ignore_ascii_case("rel=\"next\"") || param.eq_ignore_ascii_case("rel=next")
+            });
+            if !is_next {
+                continue;
+            }
+            if let Some(inner) = url_part.strip_prefix('<').and_then(|s| s.strip_suffix('>')) {
+                if let Some(normalized) = normalize_next_link_for_remote(inner, remote) {
+                    return Some(normalized);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn list_issues_with_runner<F>(
+    remote: &GitHubRepoRef,
+    filter: &IssueListFilter,
+    mut run_gh_api: F,
+) -> Result<(Vec<IssueInfo>, bool), IssueTransportError>
+where
+    F: FnMut(&[String]) -> Result<Vec<u8>, IssueTransportError>,
+{
+    let limit = filter
+        .limit
+        .unwrap_or(DEFAULT_ISSUE_LIMIT)
+        .clamp(1, MAX_ISSUE_LIMIT);
+    let per_page = limit.min(MAX_PER_PAGE);
+    let since = filter
+        .updated_since
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut endpoint = build_issues_api_endpoint(remote, filter, per_page);
+    let mut issues: Vec<IssueInfo> = Vec::new();
+
+    for page_idx in 0..MAX_ISSUE_PAGES {
+        let args = build_gh_api_args(remote, &endpoint);
+        let stdout = run_gh_api(&args)?;
+        let (headers, body) = split_http_headers_and_body(&stdout);
+        let next_link = parse_next_link(headers, remote);
+
+        let raw: Vec<GhRestIssueRaw> = serde_json::from_slice(body).map_err(|e| {
+            IssueTransportError::new("transport", format!("invalid gh api issues JSON: {e}"))
+        })?;
+
+        for r in raw {
+            if r.pull_request.is_some() {
+                continue;
+            }
+            if let Some(since_ts) = since {
+                if r.updated_at.as_str() <= since_ts {
+                    continue;
+                }
+            }
+            if issues.len() >= limit {
+                return Ok((issues, true));
+            }
+            issues.push(IssueInfo {
+                number: r.number,
+                title: r.title,
+                state: r.state,
+                url: r.html_url,
+                labels: r.labels.into_iter().map(|l| l.name).collect(),
+                updated_at: r.updated_at,
+                author: r.user.map(|u| u.login).unwrap_or_default(),
+            });
+        }
+
+        let Some(next) = next_link else {
+            return Ok((issues, false));
+        };
+        if issues.len() >= limit || page_idx + 1 >= MAX_ISSUE_PAGES {
+            return Ok((issues, true));
+        }
+        endpoint = next;
+    }
+
+    Ok((issues, true))
 }
 
 impl IssueTransport for GhCliIssueTransport {
@@ -106,88 +353,29 @@ impl IssueTransport for GhCliIssueTransport {
         if let Some(reason) = gh_unavailable_reason(&probe) {
             return Err(IssueTransportError::new("github_unavailable", reason));
         }
-        let slug = format!("{}/{}", remote.owner, remote.name);
-        let state = filter.state.as_deref().unwrap_or("open").trim();
-        let limit = filter.limit.unwrap_or(30).clamp(1, 100);
-        let limit_s = limit.to_string();
-
-        let mut owned_args: Vec<String> = vec![
-            "issue".into(),
-            "list".into(),
-            "--repo".into(),
-            slug,
-            "--state".into(),
-            state.to_string(),
-            "--limit".into(),
-            limit_s,
-            "--json".into(),
-            "number,title,state,url,labels,updatedAt,author".into(),
-        ];
-        for label in &filter.labels {
-            let trimmed = label.trim();
-            if !trimmed.is_empty() {
-                owned_args.push("--label".into());
-                owned_args.push(trimmed.to_string());
-            }
-        }
-        if let Some(assignee) = filter
-            .assignee
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            owned_args.push("--assignee".into());
-            owned_args.push(assignee.to_string());
-        }
-        let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
-        let cmd = build_capture_command("gh", &arg_refs, None, &[], None, None);
-
-        let out = run_bounded_capped(cmd, "gh", GH_LIST_TIMEOUT, None, MAX_OUTPUT_BYTES).map_err(
-            |e| {
-                IssueTransportError::new(
+        list_issues_with_runner(remote, filter, |owned_args| {
+            let arg_refs: Vec<&str> = owned_args.iter().map(String::as_str).collect();
+            let cmd = build_capture_command("gh", &arg_refs, None, &[], None, None);
+            let out = run_bounded_capped(cmd, "gh", GH_LIST_TIMEOUT, None, MAX_OUTPUT_BYTES)
+                .map_err(|e| {
+                    IssueTransportError::new(
+                        "transport",
+                        format!("gh api issues: {}", e.into_message()),
+                    )
+                })?;
+            if !out.success {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                return Err(IssueTransportError::new(
                     "transport",
-                    format!("gh issue list: {}", e.into_message()),
-                )
-            },
-        )?;
-        if !out.success {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            return Err(IssueTransportError::new(
-                "transport",
-                if stderr.is_empty() {
-                    "gh issue list failed".to_string()
-                } else {
-                    stderr
-                },
-            ));
-        }
-
-        let raw: Vec<GhIssueRaw> = serde_json::from_slice(&out.stdout).map_err(|e| {
-            IssueTransportError::new("transport", format!("invalid gh issue JSON: {e}"))
-        })?;
-        let mut issues: Vec<IssueInfo> = raw
-            .into_iter()
-            .map(|r| IssueInfo {
-                number: r.number,
-                title: r.title,
-                state: r.state,
-                url: r.url,
-                labels: r.labels.into_iter().map(|l| l.name).collect(),
-                updated_at: r.updated_at,
-                author: r.author.map(|a| a.login).unwrap_or_default(),
-            })
-            .collect();
-
-        if let Some(since) = filter
-            .updated_since
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            issues.retain(|i| i.updated_at.as_str() > since);
-        }
-        let truncated = issues.len() >= limit;
-        Ok((issues, truncated))
+                    if stderr.is_empty() {
+                        "gh api issues failed".to_string()
+                    } else {
+                        stderr
+                    },
+                ));
+            }
+            Ok(out.stdout)
+        })
     }
 }
 
@@ -253,7 +441,7 @@ impl<'a> TaskSource for GitHubIssuesSource<'a> {
                 .filter(|s| !s.is_empty()),
         };
 
-        let (issues, _truncated) = self
+        let (issues, truncated) = self
             .transport
             .list_issues_filtered(repo_path, &remote, &issue_filter)
             .map_err(map_transport_error)?;
@@ -335,20 +523,22 @@ impl<'a> TaskSource for GitHubIssuesSource<'a> {
             fetched: tasks.len(),
             imported: 0,
             skipped_existing: 0,
+            truncated,
             next_cursor,
             tasks,
         })
     }
 }
 
-/// Sign-in-free filtered issue listing helper.
+/// Sign-in-free filtered issue listing helper returning both the issues and
+/// whether additional pages or records remained beyond the requested limit.
 pub fn list_repo_issues(
     repo_path: &str,
     state: Option<&str>,
     labels: Option<&[String]>,
     assignee: Option<&str>,
     limit: Option<usize>,
-) -> Result<Vec<IssueInfo>, CommandError> {
+) -> Result<RepoIssuesPage, CommandError> {
     let filter = IssueListFilter {
         state: state.map(str::to_string),
         labels: labels.unwrap_or(&[]).to_vec(),
@@ -360,10 +550,10 @@ pub fn list_repo_issues(
     let remote = transport
         .resolve_remote(repo_path)
         .map_err(|e| CommandError::from(e.message))?;
-    let (issues, _truncated) = transport
+    let (issues, truncated) = transport
         .list_issues_filtered(repo_path, &remote, &filter)
         .map_err(|e| CommandError::from(e.message))?;
-    Ok(issues)
+    Ok(RepoIssuesPage { issues, truncated })
 }
 
 #[cfg(test)]
@@ -374,6 +564,7 @@ mod tests {
     struct MockIssueTransport {
         slug: String,
         issues: Vec<IssueInfo>,
+        truncated: bool,
         recorded_filters: RefCell<Vec<IssueListFilter>>,
     }
 
@@ -401,7 +592,7 @@ mod tests {
             if !filter.labels.is_empty() {
                 out.retain(|i| filter.labels.iter().all(|l| i.labels.contains(l)));
             }
-            Ok((out, false))
+            Ok((out, self.truncated))
         }
     }
 
@@ -430,6 +621,7 @@ mod tests {
                     author: "bob".into(),
                 },
             ],
+            truncated: true,
             recorded_filters: RefCell::new(Vec::new()),
         };
 
@@ -447,12 +639,130 @@ mod tests {
             )
             .unwrap();
         assert_eq!(report.fetched, 1);
+        assert!(
+            report.truncated,
+            "SourceSyncReport must preserve truncated flag from transport"
+        );
         assert_eq!(report.tasks[0].external_id, "acme/widgets#101");
         assert!(!report.tasks[0].title_clean.contains('\u{202E}'));
         assert!(!report.tasks[0].title_clean.contains(fake_gh_token));
         assert_eq!(
             report.next_cursor.as_ref().unwrap().cursor,
             "2026-11-18T10:00:00Z"
+        );
+    }
+
+    #[test]
+    fn rest_transport_sends_server_side_filters_host_flags_excludes_prs_and_paginates() {
+        let ghe_remote = GitHubRepoRef {
+            host: "github.corp.example".into(),
+            owner: "acme".into(),
+            name: "widgets".into(),
+        };
+        let filter = IssueListFilter {
+            state: Some("all".into()),
+            labels: vec!["bug".into(), "help wanted".into()],
+            assignee: Some("alice".into()),
+            limit: Some(3),
+            updated_since: Some("2026-11-18T00:00:00Z".into()),
+        };
+
+        let mut calls: Vec<Vec<String>> = Vec::new();
+        let pages = [
+            concat!(
+                "HTTP/2 200 \r\n",
+                "Link: <https://github.corp.example/api/v3/repositories/42/issues?state=all&page=2>; rel=\"next\", ",
+                "<https://github.corp.example/api/v3/repositories/42/issues?state=all&page=3>; rel=\"last\"\r\n",
+                "\r\n",
+                "[",
+                "{\"number\":10,\"title\":\"Real issue 1\",\"state\":\"open\",\"html_url\":\"https://github.corp.example/acme/widgets/issues/10\",\"labels\":[{\"name\":\"bug\"}],\"updated_at\":\"2026-11-19T01:00:00Z\",\"user\":{\"login\":\"alice\"}},",
+                "{\"number\":11,\"title\":\"PR disguised as issue\",\"state\":\"open\",\"html_url\":\"https://github.corp.example/acme/widgets/pull/11\",\"labels\":[],\"updated_at\":\"2026-11-19T02:00:00Z\",\"user\":{\"login\":\"bob\"},\"pull_request\":{\"url\":\"https://github.corp.example/api/v3/repos/acme/widgets/pulls/11\"}},",
+                "{\"number\":12,\"title\":\"Exact since boundary\",\"state\":\"open\",\"html_url\":\"https://github.corp.example/acme/widgets/issues/12\",\"labels\":[],\"updated_at\":\"2026-11-18T00:00:00Z\",\"user\":{\"login\":\"carol\"}}",
+                "]"
+            ),
+            concat!(
+                "HTTP/2 200 \r\n",
+                "\r\n",
+                "[",
+                "{\"number\":13,\"title\":\"Real issue 2\",\"state\":\"closed\",\"html_url\":\"https://github.corp.example/acme/widgets/issues/13\",\"labels\":[],\"updated_at\":\"2026-11-20T01:00:00Z\",\"user\":{\"login\":\"dave\"}},",
+                "{\"number\":14,\"title\":\"Real issue 3\",\"state\":\"open\",\"html_url\":\"https://github.corp.example/acme/widgets/issues/14\",\"labels\":[],\"updated_at\":\"2026-11-21T01:00:00Z\",\"user\":{\"login\":\"erin\"}}",
+                "]"
+            ),
+        ];
+
+        let mut page_iter = pages.into_iter();
+        let (issues, truncated) = list_issues_with_runner(&ghe_remote, &filter, |args| {
+            calls.push(args.to_vec());
+            Ok(page_iter.next().expect("extra page").as_bytes().to_vec())
+        })
+        .expect("list_issues_with_runner");
+
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0][0], "api");
+        assert_eq!(calls[0][1], "--include");
+        assert!(calls[0][2].starts_with("/repos/acme/widgets/issues?"));
+        assert!(calls[0][2].contains("state=all"));
+        assert!(calls[0][2].contains("sort=updated"));
+        assert!(calls[0][2].contains("direction=desc"));
+        assert!(calls[0][2].contains("per_page=3"));
+        assert!(calls[0][2].contains("since=2026-11-18T00%3A00%3A00Z"));
+        assert!(calls[0][2].contains("labels=bug,help%20wanted"));
+        assert!(calls[0][2].contains("assignee=alice"));
+        assert_eq!(&calls[0][3..], &["--hostname", "github.corp.example"]);
+
+        // Second page follows Link rel="next" with /api/v3 stripped for GHE host pinning.
+        assert_eq!(calls[1][2], "/repositories/42/issues?state=all&page=2");
+        assert_eq!(&calls[1][3..], &["--hostname", "github.corp.example"]);
+
+        // PR #11 and boundary-timestamp #12 were excluded; exact 3 issues on final page => not truncated.
+        assert_eq!(
+            issues.iter().map(|i| i.number).collect::<Vec<_>>(),
+            vec![10, 13, 14]
+        );
+        assert!(
+            !truncated,
+            "final page with no rel=next must not be truncated"
+        );
+    }
+
+    #[test]
+    fn rest_transport_marks_truncated_when_more_issues_or_pages_exist() {
+        let remote = GitHubRepoRef {
+            host: "github.com".into(),
+            owner: "acme".into(),
+            name: "widgets".into(),
+        };
+        let filter = IssueListFilter {
+            limit: Some(2),
+            ..Default::default()
+        };
+
+        // Case 1: exact limit on page 1, but rel="next" exists => truncated: true.
+        let page_with_next = concat!(
+            "HTTP/2 200\r\n",
+            "Link: <https://api.github.com/repositories/1/issues?page=2>; rel=\"next\"\r\n",
+            "\r\n",
+            "[",
+            "{\"number\":1,\"title\":\"A\",\"state\":\"open\",\"html_url\":\"https://github.com/acme/widgets/issues/1\",\"labels\":[],\"updated_at\":\"2026-11-19T01:00:00Z\",\"user\":{\"login\":\"a\"}},",
+            "{\"number\":2,\"title\":\"B\",\"state\":\"open\",\"html_url\":\"https://github.com/acme/widgets/issues/2\",\"labels\":[],\"updated_at\":\"2026-11-19T02:00:00Z\",\"user\":{\"login\":\"b\"}}",
+            "]"
+        );
+        let (issues, truncated) = list_issues_with_runner(&remote, &filter, |args| {
+            // github.com omits --hostname
+            assert_eq!(args.len(), 3);
+            Ok(page_with_next.as_bytes().to_vec())
+        })
+        .expect("page_with_next");
+        assert_eq!(issues.len(), 2);
+        assert!(truncated);
+
+        // Case 2: foreign host in Link header is ignored rather than followed.
+        assert_eq!(
+            parse_next_link(
+                "Link: <https://evil.example/repositories/1/issues?page=2>; rel=\"next\"",
+                &remote
+            ),
+            None
         );
     }
 }

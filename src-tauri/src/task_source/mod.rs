@@ -119,6 +119,8 @@ pub struct SourceSyncReport {
     pub fetched: usize,
     pub imported: usize,
     pub skipped_existing: usize,
+    #[serde(default)]
+    pub truncated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_cursor: Option<SourceCursor>,
     pub tasks: Vec<NormalizedExternalTask>,

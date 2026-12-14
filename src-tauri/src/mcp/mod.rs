@@ -759,6 +759,26 @@ tool_args! {
     struct TaskViewArgs {
         repo_path: String = repo_spec(),
         task_id: Option<String> = path_spec("Optional task id to filter evidence, gaps, and runs"),
+        tasks_limit: Option<u64> = Spec::int(
+            "Maximum board tasks to return (default 50, max 200)",
+            1,
+            200,
+        ),
+        tasks_cursor: Option<String> = Spec::chars(
+            "tasks_next_cursor from a previous page",
+            1,
+            180,
+        ),
+        runs_limit: Option<u64> = Spec::int(
+            "Maximum board runs to return (default 20, max 200)",
+            1,
+            200,
+        ),
+        runs_cursor: Option<String> = Spec::chars(
+            "runs_next_cursor from a previous page",
+            1,
+            180,
+        ),
     }
 }
 
@@ -2340,6 +2360,11 @@ tool_args! {
             1,
             256,
         ),
+        history_limit: Option<u64> = Spec::int(
+            "Maximum commits read in the initial history window before first-parent repair (default 500, max 100000)",
+            1,
+            crate::engine::GitReader::MAX_HISTORY_COMMITS as u64,
+        ),
     }
 }
 
@@ -3244,11 +3269,28 @@ fn build_tools() -> Vec<Value> {
                             "available": { "type": "boolean" },
                             "profile_path": { "type": "string" },
                             "tasks": { "type": "array" },
+                            "tasks_truncated": { "type": "boolean" },
+                            "tasks_next_cursor": { "type": ["string", "null"] },
                             "runs": { "type": "array" },
+                            "runs_truncated": { "type": "boolean" },
+                            "runs_next_cursor": { "type": ["string", "null"] },
+                            "runs_total": { "type": "integer", "minimum": 0 },
                             "total": { "type": "integer", "minimum": 0 },
                             "error": { "type": "string" }
                         },
-                        "required": ["available", "profile_path", "tasks", "runs", "total", "error"]
+                        "required": [
+                            "available",
+                            "profile_path",
+                            "tasks",
+                            "tasks_truncated",
+                            "tasks_next_cursor",
+                            "runs",
+                            "runs_truncated",
+                            "runs_next_cursor",
+                            "runs_total",
+                            "total",
+                            "error"
+                        ]
                     }
                 }
             }),
@@ -4920,9 +4962,20 @@ fn build_tools() -> Vec<Value> {
                     "default_branch": { "type": "string" },
                     "total_branches": { "type": "integer", "minimum": 0 },
                     "truncated": { "type": "boolean" },
+                    "unresolved_branches": { "type": "integer", "minimum": 0 },
+                    "walk_incomplete": { "type": "boolean" },
                     "nodes": { "type": "array" }
                 },
-                "required": ["ok", "repo_path", "default_branch", "total_branches", "truncated", "nodes"]
+                "required": [
+                    "ok",
+                    "repo_path",
+                    "default_branch",
+                    "total_branches",
+                    "truncated",
+                    "unresolved_branches",
+                    "walk_incomplete",
+                    "nodes"
+                ]
             }),
         ),
         mutating_tool(
@@ -7509,11 +7562,25 @@ fn task_view(a: TaskViewArgs) -> Result<Value, String> {
             }
         }
     }
-    out["board"] = read_reconciled_board_view(&a.repo_path, a.task_id.as_deref());
+    out["board"] = read_reconciled_board_view(
+        &a.repo_path,
+        a.task_id.as_deref(),
+        a.tasks_limit,
+        a.tasks_cursor.as_deref(),
+        a.runs_limit,
+        a.runs_cursor.as_deref(),
+    );
     Ok(out)
 }
 
-fn read_reconciled_board_view(repo_path: &str, task_id: Option<&str>) -> Value {
+fn read_reconciled_board_view(
+    repo_path: &str,
+    task_id: Option<&str>,
+    tasks_limit: Option<u64>,
+    tasks_cursor: Option<&str>,
+    runs_limit: Option<u64>,
+    runs_cursor: Option<&str>,
+) -> Value {
     let profile_path = task_profile_path()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
@@ -7524,7 +7591,12 @@ fn read_reconciled_board_view(repo_path: &str, task_id: Option<&str>) -> Value {
                 "available": false,
                 "profile_path": profile_path,
                 "tasks": [],
+                "tasks_truncated": false,
+                "tasks_next_cursor": null,
                 "runs": [],
+                "runs_truncated": false,
+                "runs_next_cursor": null,
+                "runs_total": 0,
                 "total": 0,
                 "error": ""
             });
@@ -7534,23 +7606,69 @@ fn read_reconciled_board_view(repo_path: &str, task_id: Option<&str>) -> Value {
                 "available": false,
                 "profile_path": profile_path,
                 "tasks": [],
+                "tasks_truncated": false,
+                "tasks_next_cursor": null,
                 "runs": [],
+                "runs_truncated": false,
+                "runs_next_cursor": null,
+                "runs_total": 0,
                 "total": 0,
                 "error": err
             });
         }
     };
 
-    let (tasks, total, mut error) = match task_id.map(str::trim).filter(|s| !s.is_empty()) {
+    let tasks_limit = tasks_limit.unwrap_or(50).clamp(1, 200);
+    let runs_limit = runs_limit.unwrap_or(20).clamp(1, 200);
+    let tasks_cursor = tasks_cursor.map(str::trim).filter(|s| !s.is_empty());
+    let runs_cursor = runs_cursor.map(str::trim).filter(|s| !s.is_empty());
+    let requested_task_id = task_id.map(str::trim).filter(|s| !s.is_empty());
+
+    let (
+        tasks,
+        total,
+        tasks_truncated,
+        tasks_next_cursor,
+        resolved_task_id,
+        resolved_repo_id,
+        mut error,
+    ) = match requested_task_id {
         Some(tid) => match intake::get_task(&store, repo_path, tid) {
             Ok(val) => {
+                let item_id = val
+                    .get("item_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let repo_id = val
+                    .pointer("/repository/id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
                 let task = val.get("task").cloned().unwrap_or(val);
-                (vec![task], 1usize, String::new())
+                (
+                    vec![task],
+                    1usize,
+                    false,
+                    None,
+                    item_id,
+                    repo_id,
+                    String::new(),
+                )
             }
-            Err(err) if err.code == "not_found" => (Vec::new(), 0usize, String::new()),
-            Err(err) => (Vec::new(), 0usize, workbench_message(err)),
+            Err(err) if err.code == "not_found" => {
+                (Vec::new(), 0usize, false, None, None, None, String::new())
+            }
+            Err(err) => (
+                Vec::new(),
+                0usize,
+                false,
+                None,
+                None,
+                None,
+                workbench_message(err),
+            ),
         },
-        None => match intake::list_tasks(&store, repo_path, None, false, 50, None) {
+        None => match intake::list_tasks(&store, repo_path, None, false, tasks_limit, tasks_cursor)
+        {
             Ok(val) => {
                 let items = val
                     .get("tasks")
@@ -7562,63 +7680,117 @@ fn read_reconciled_board_view(repo_path: &str, task_id: Option<&str>) -> Value {
                     .and_then(Value::as_u64)
                     .map(|n| n as usize)
                     .unwrap_or(items.len());
-                (items, total, String::new())
+                let has_more = val
+                    .get("has_more")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let next_cursor = val
+                    .get("next_cursor")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let repo_id = val
+                    .pointer("/repository/id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                (
+                    items,
+                    total,
+                    has_more,
+                    next_cursor,
+                    None,
+                    repo_id,
+                    String::new(),
+                )
             }
-            Err(err) => (Vec::new(), 0usize, workbench_message(err)),
+            Err(err) => (
+                Vec::new(),
+                0usize,
+                false,
+                None,
+                None,
+                None,
+                workbench_message(err),
+            ),
         },
     };
 
-    let mut matched_task_ids: std::collections::HashSet<String> = tasks
-        .iter()
-        .filter_map(|t| t.get("id").and_then(Value::as_str).map(str::to_string))
-        .collect();
-    if let Some(tid) = task_id.map(str::trim).filter(|s| !s.is_empty()) {
-        matched_task_ids.insert(tid.to_string());
-    }
-    let repo_common = crate::harness::steward::canonical_common_dir(repo_path);
-    let runs: Vec<Value> =
-        match store.workbench_request("runs.list", &json!({ "limit": 50 }).to_string()) {
-            Ok(raw) => serde_json::from_str::<Value>(&raw)
-                .ok()
-                .and_then(|v| v.get("items").and_then(Value::as_array).cloned())
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|run| {
-                    if let Some(tid) = task_id.map(str::trim).filter(|s| !s.is_empty()) {
-                        let run_tid = run.get("task_id").and_then(Value::as_str).unwrap_or("");
-                        return run_tid == tid || matched_task_ids.contains(run_tid);
+    let runs_query = if requested_task_id.is_some() {
+        resolved_task_id.map(|tid| {
+            let mut input = json!({
+                "task_id": tid,
+                "limit": runs_limit,
+                "newest": true,
+            });
+            if let Some(cursor) = runs_cursor {
+                input["cursor"] = json!(cursor);
+            }
+            input
+        })
+    } else {
+        resolved_repo_id.map(|rid| {
+            let mut input = json!({
+                "repository_id": rid,
+                "limit": runs_limit,
+                "newest": true,
+            });
+            if let Some(cursor) = runs_cursor {
+                input["cursor"] = json!(cursor);
+            }
+            input
+        })
+    };
+
+    let (runs, runs_truncated, runs_next_cursor, runs_total) = match runs_query {
+        Some(input) => match store.workbench_request("runs.list", &input.to_string()) {
+            Ok(raw) => match serde_json::from_str::<Value>(&raw) {
+                Ok(page) => {
+                    let items = page
+                        .get("items")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    let has_more = page
+                        .get("has_more")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let next_cursor = page
+                        .get("next_cursor")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    let runs_total = page
+                        .get("total")
+                        .and_then(Value::as_u64)
+                        .map(|n| n as usize)
+                        .unwrap_or(items.len());
+                    (items, has_more, next_cursor, runs_total)
+                }
+                Err(e) => {
+                    if error.is_empty() {
+                        error = format!("runs.list parse failed: {e}");
                     }
-                    if let Some(run_tid) = run.get("task_id").and_then(Value::as_str) {
-                        if matched_task_ids.contains(run_tid) {
-                            return true;
-                        }
-                    }
-                    if let (Some(ref want), Some(cwd)) = (
-                        &repo_common,
-                        run.get("cwd")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty()),
-                    ) {
-                        return crate::harness::steward::canonical_common_dir(cwd).as_ref()
-                            == Some(want);
-                    }
-                    false
-                })
-                .take(20)
-                .collect(),
+                    (Vec::new(), false, None, 0usize)
+                }
+            },
             Err(e) => {
                 if error.is_empty() {
                     error = format!("runs.list failed: {e}");
                 }
-                Vec::new()
+                (Vec::new(), false, None, 0usize)
             }
-        };
+        },
+        None => (Vec::new(), false, None, 0usize),
+    };
 
     json!({
         "available": true,
         "profile_path": profile_path,
         "tasks": tasks,
+        "tasks_truncated": tasks_truncated,
+        "tasks_next_cursor": tasks_next_cursor,
         "runs": runs,
+        "runs_truncated": runs_truncated,
+        "runs_next_cursor": runs_next_cursor,
+        "runs_total": runs_total,
         "total": total,
         "error": error
     })
@@ -8367,48 +8539,32 @@ fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
 }
 
 fn handle_stack_info(a: StackInfoArgs) -> Result<Value, String> {
+    handle_stack_info_with_budget(a, crate::stack::StackWalkBudget::PRODUCTION)
+}
+
+fn handle_stack_info_with_budget(
+    a: StackInfoArgs,
+    budget: crate::stack::StackWalkBudget,
+) -> Result<Value, String> {
     // Owner decision (2026-11-30): a stack read answers for an inert
     // repository. Everything below is a Git read (`list_branches`, the commit
-    // history, the config list: each admits `require_git_safe`) or the bounded
-    // plain read of `<common>/gitpulse/stacks.json`, which refuses a symlink or
-    // non-regular file and creates nothing. `waylode_stack_restack` writes and
-    // stays on `validate_repo`.
-    let repo = crate::engine::git_cli::validate_repo_git_safe(&a.repo_path)
+    // history, the config list, `first_parent_pass`: each admits
+    // `require_git_safe`) or the bounded plain read of
+    // `<common>/gitpulse/stacks.json`, which refuses a symlink or non-regular
+    // file and creates nothing. `waylode_stack_restack` writes and stays on
+    // `validate_repo`.
+    let _repo = crate::engine::git_cli::validate_repo_git_safe(&a.repo_path)
         .map_err(CommandError::into_message)?;
-    let branches = crate::engine::GitReader::list_branches(&a.repo_path)
+    let window = a
+        .history_limit
+        .map(|n| n as usize)
+        .unwrap_or(crate::stack::MCP_STACK_HISTORY_WINDOW)
+        .clamp(1, crate::engine::GitReader::MAX_HISTORY_COMMITS);
+    let payload = crate::stack::stack_hierarchy(&a.repo_path, window, budget)
         .map_err(CommandError::into_message)?;
-    let locals: Vec<_> = branches.iter().filter(|b| !b.is_remote).collect();
-    let default_branch = locals
-        .iter()
-        .find(|b| b.is_default)
-        .or_else(|| locals.iter().find(|b| b.is_current))
-        .map(|b| b.name.clone())
-        .unwrap_or_else(|| "main".to_string());
 
-    let mut branch_tips = std::collections::HashMap::new();
-    for b in &locals {
-        branch_tips.insert(b.name.clone(), b.tip_commit_id.clone());
-    }
-    let raw_commits =
-        crate::engine::GitReader::read_commit_history(&a.repo_path, 500, None).unwrap_or_default();
-    let mut commit_parents = std::collections::HashMap::new();
-    for c in raw_commits {
-        commit_parents.insert(c.id, c.parent_ids);
-    }
-
-    let mut persisted_meta = crate::engine::git_reader::config_snapshot(&repo)
-        .map(|cfg| crate::stack::parse_stack_metadata_from_config(&cfg))
-        .unwrap_or_default();
-    if let Ok(json_meta) = crate::engine::GitWriter::read_stack_metadata(&repo) {
-        persisted_meta.extend(json_meta);
-    }
-
-    let mut nodes = crate::stack::StackTreeEngine::build_stack_hierarchy_with_metadata(
-        &branch_tips,
-        &commit_parents,
-        &default_branch,
-        &persisted_meta,
-    );
+    let total_branches = payload.nodes.len();
+    let mut nodes = payload.nodes;
 
     if let Some(filter_branch) = a.branch.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let mut keep: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -8438,13 +8594,14 @@ fn handle_stack_info(a: StackInfoArgs) -> Result<Value, String> {
         nodes.retain(|n| keep.contains(&n.branch_name));
     }
 
-    let total_branches = locals.len();
     Ok(json!({
         "ok": true,
         "repo_path": a.repo_path,
-        "default_branch": default_branch,
+        "default_branch": payload.default_branch,
         "total_branches": total_branches,
-        "truncated": false,
+        "truncated": payload.walk_incomplete,
+        "unresolved_branches": payload.unresolved_branches,
+        "walk_incomplete": payload.walk_incomplete,
         "nodes": nodes,
     }))
 }
@@ -18157,10 +18314,278 @@ mod deferral_retry_tests {
         PROFILE_OVERRIDE.with(|cell| *cell.borrow_mut() = None);
         assert_eq!(view["board"]["available"], true, "{view}");
         assert_eq!(view["board"]["total"], 1, "{view}");
+        assert_eq!(view["board"]["tasks_truncated"], false, "{view}");
+        assert!(view["board"]["tasks_next_cursor"].is_null(), "{view}");
+        assert_eq!(view["board"]["runs_truncated"], false, "{view}");
+        assert!(view["board"]["runs_next_cursor"].is_null(), "{view}");
+        assert_eq!(view["board"]["runs_total"], 0, "{view}");
         let tasks = view["board"]["tasks"]
             .as_array()
             .expect("board tasks array");
         assert_eq!(tasks.len(), 1);
+    }
+
+    #[test]
+    fn task_view_paginates_tasks_and_runs_without_drops_or_duplicates() {
+        use crate::procguard::LockedSpawn as _;
+        let dir = crate::test_support::git_repo();
+        let out = std::process::Command::new("git")
+            .args([
+                "-C",
+                dir.path().to_str().unwrap(),
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--allow-empty",
+                "-q",
+                "-m",
+                "init",
+            ])
+            .output_locked()
+            .expect("git commit");
+        assert!(out.status.success());
+        let profile = tempfile::tempdir().expect("profile dir");
+        let db_path = profile.path().join("workbench.sqlite");
+        PROFILE_OVERRIDE.with(|cell| *cell.borrow_mut() = Some(db_path.clone()));
+        let repo = dir.path().to_str().unwrap().to_string();
+
+        let mut added_ids = Vec::new();
+        for i in 0..5 {
+            let added = handle_tool_call(
+                "waylode_add_task",
+                &json!({
+                    "repo_path": repo,
+                    "task_id": format!("gp-page-{i}"),
+                    "title": format!("Paginated task {i}"),
+                    "status": "ready",
+                    "priority": 1
+                }),
+            )
+            .expect("add_task");
+            assert_eq!(added["ok"], true, "{added}");
+            added_ids.push(added["item_id"].as_str().expect("item_id").to_string());
+        }
+
+        // Seed 5 runs directly into workbench.sqlite so runs pagination is exercised end-to-end.
+        let store = dc_store::Store::open(&db_path).expect("open workbench store");
+        let task_detail =
+            crate::workbench::intake::get_task(&store, &repo, &added_ids[0]).expect("get_task");
+        let repo_id = task_detail["repository"]["id"]
+            .as_str()
+            .expect("repo_id")
+            .to_string();
+        let task_rev = task_detail["task"]["revision"].as_i64().expect("task rev");
+        let repo_list: Value = serde_json::from_str(
+            &store
+                .workbench_request("repositories.list", "{}")
+                .expect("repositories.list"),
+        )
+        .expect("repo list json");
+        let repo_rev = repo_list["items"]
+            .as_array()
+            .expect("repo items")
+            .iter()
+            .find(|r| r["id"].as_str() == Some(repo_id.as_str()))
+            .and_then(|r| r["revision"].as_i64())
+            .expect("repo rev");
+        let common_dir = crate::harness::steward::canonical_common_dir(&repo).expect("common dir");
+        let head_oid = crate::engine::GitReader::head_id(&repo).expect("head oid");
+        let mut seeded_run_ids = Vec::new();
+        for i in 0..5 {
+            let run_id = format!("run-seed-{i}");
+            let raw = store
+                .workbench_request(
+                    "runs.prepare",
+                    &json!({
+                        "id": run_id,
+                        "request_id": format!("req-seed-run-{i}"),
+                        "expected_revision": 0,
+                        "task_id": added_ids[0],
+                        "source_revision": task_rev,
+                        "repository_id": repo_id,
+                        "repository_revision": repo_rev,
+                        "provider": "claude",
+                        "permission_mode": "inspect",
+                        "acknowledge_bypass": false,
+                        "cwd": repo,
+                        "git_dir": common_dir,
+                        "git_common_dir": common_dir,
+                        "head_oid": head_oid,
+                        "head_ref": "refs/heads/main",
+                        "skip_checkout_occupancy": true
+                    })
+                    .to_string(),
+                )
+                .expect("runs.prepare");
+            let prepared: Value = serde_json::from_str(&raw).expect("prepared json");
+            seeded_run_ids.push(prepared["item"]["id"].as_str().expect("run id").to_string());
+        }
+        drop(store);
+
+        // Paginate tasks 2 at a time and verify all 5 unique tasks are returned.
+        let mut seen_tasks = std::collections::BTreeSet::new();
+        let mut tasks_cursor: Option<String> = None;
+        let mut task_pages = 0;
+        loop {
+            task_pages += 1;
+            let mut args = json!({
+                "repo_path": repo,
+                "tasks_limit": 2,
+                "runs_limit": 2
+            });
+            if let Some(ref c) = tasks_cursor {
+                args["tasks_cursor"] = json!(c);
+            }
+            let view = handle_tool_call("waylode_task_view", &args).expect("task_view page");
+            assert_eq!(view["board"]["total"], 5);
+            assert_eq!(view["board"]["runs_total"], 5);
+            for t in view["board"]["tasks"].as_array().expect("tasks array") {
+                let id = t["item_id"].as_str().expect("item_id").to_string();
+                assert!(seen_tasks.insert(id), "duplicate task across pages");
+            }
+            if view["board"]["tasks_truncated"] == true {
+                let next = view["board"]["tasks_next_cursor"]
+                    .as_str()
+                    .expect("tasks_next_cursor when truncated");
+                tasks_cursor = Some(next.to_string());
+            } else {
+                assert!(view["board"]["tasks_next_cursor"].is_null());
+                break;
+            }
+        }
+        assert_eq!(task_pages, 3);
+        assert_eq!(seen_tasks.len(), 5);
+
+        // Paginate runs 2 at a time and verify all 5 unique runs are returned.
+        let mut seen_runs = std::collections::BTreeSet::new();
+        let mut runs_cursor: Option<String> = None;
+        let mut run_pages = 0;
+        loop {
+            run_pages += 1;
+            let mut args = json!({
+                "repo_path": repo,
+                "runs_limit": 2
+            });
+            if let Some(ref c) = runs_cursor {
+                args["runs_cursor"] = json!(c);
+            }
+            let view = handle_tool_call("waylode_task_view", &args).expect("task_view runs page");
+            assert_eq!(view["board"]["runs_total"], 5);
+            for r in view["board"]["runs"].as_array().expect("runs array") {
+                let id = r["id"].as_str().expect("run id").to_string();
+                assert!(seen_runs.insert(id), "duplicate run across pages");
+            }
+            if view["board"]["runs_truncated"] == true {
+                let next = view["board"]["runs_next_cursor"]
+                    .as_str()
+                    .expect("runs_next_cursor when truncated");
+                runs_cursor = Some(next.to_string());
+            } else {
+                assert!(view["board"]["runs_next_cursor"].is_null());
+                break;
+            }
+        }
+        PROFILE_OVERRIDE.with(|cell| *cell.borrow_mut() = None);
+        assert_eq!(run_pages, 3);
+        assert_eq!(seen_runs.len(), 5);
+        for id in seeded_run_ids {
+            assert!(seen_runs.contains(&id), "missing run {id}");
+        }
+    }
+
+    #[test]
+    fn stack_info_repairs_deep_branch_past_500_commits_and_reports_truncated_budget() {
+        use crate::procguard::LockedSpawn as _;
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let dir = crate::test_support::git_repo();
+        let repo = dir.path().to_str().unwrap().to_string();
+
+        // Build 5 commits on main, then fork deep-feature off main with 515 commits
+        // so its ancestry to main exceeds the default 500-commit initial window.
+        let mut stream = String::with_capacity(600 * 120);
+        for i in 1..=5 {
+            use std::fmt::Write as _;
+            let ts = 1_700_000_000 + i;
+            writeln!(
+                stream,
+                "commit refs/heads/main\nmark :{i}\ncommitter t <t@t> {ts} +0000\ndata 1\nm"
+            )
+            .unwrap();
+            if i > 1 {
+                writeln!(stream, "from :{}", i - 1).unwrap();
+            }
+        }
+        for i in 6..=520 {
+            use std::fmt::Write as _;
+            let ts = 1_700_000_000 + i;
+            writeln!(
+                stream,
+                "commit refs/heads/deep-feature\nmark :{i}\ncommitter t <t@t> {ts} +0000\ndata 1\nf\nfrom :{}",
+                i - 1
+            )
+            .unwrap();
+        }
+
+        let mut child = Command::new("git")
+            .args(["fast-import", "--quiet"])
+            .current_dir(dir.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn_locked()
+            .expect("spawn fast-import");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(stream.as_bytes())
+            .expect("write stream");
+        let out = child.wait_with_output().expect("wait fast-import");
+        assert!(out.status.success());
+
+        // Default waylode_stack_info (window=500) resolves deep-feature via first_parent_pass repair.
+        let repaired = handle_tool_call("waylode_stack_info", &json!({ "repo_path": repo }))
+            .expect("waylode_stack_info");
+        assert_eq!(repaired["ok"], true);
+        assert_eq!(repaired["truncated"], false, "{repaired}");
+        assert_eq!(repaired["walk_incomplete"], false, "{repaired}");
+        assert_eq!(repaired["unresolved_branches"], 0, "{repaired}");
+        let deep_node = repaired["nodes"]
+            .as_array()
+            .expect("nodes")
+            .iter()
+            .find(|n| n["branch_name"] == "deep-feature")
+            .expect("deep-feature node");
+        assert_eq!(
+            deep_node["parent_branch_name"], "main",
+            "deep branch forked >500 commits ago must resolve parent_branch_name via repair pass"
+        );
+
+        // With explicit history_limit: 5 and a tight repair budget of 2 commits, walk cuts short.
+        let cut = handle_stack_info_with_budget(
+            StackInfoArgs {
+                repo_path: repo.clone(),
+                branch: None,
+                history_limit: Some(5),
+            },
+            crate::stack::StackWalkBudget {
+                max_commits: 2,
+                ..crate::stack::StackWalkBudget::PRODUCTION
+            },
+        )
+        .expect("cut stack info");
+        assert_eq!(cut["truncated"], true, "{cut}");
+        assert_eq!(cut["walk_incomplete"], true, "{cut}");
+        assert!(
+            cut["unresolved_branches"].as_u64().unwrap_or(0) > 0,
+            "cut walk must report unresolved_branches > 0: {cut}"
+        );
     }
 
     #[test]
