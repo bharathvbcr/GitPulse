@@ -4723,6 +4723,153 @@ pub fn set_custom_launchers(
     Ok(validated)
 }
 
+/// Top-level key under `tools.json` storing per-agent absolute executable
+/// overrides (`{ "claude": "/opt/corp/bin/claude", ... }`). Stored in
+/// `ToolConfig::unknown` so `ToolConfig` / `ToolConfigView` keep exact IPC
+/// type parity with `scripts/check-coverage-types.mjs`.
+pub const AGENT_BINARY_PATHS_KEY: &str = "agent_binary_paths";
+
+/// Built-in agent CLIs that support explicit binary path overrides in `tools.json`.
+pub const OVERRIDABLE_AGENT_CLIS: [&str; 5] = ["claude", "manvi", "codex", "grok", "agy"];
+
+/// Validates that `raw` is one of the supported agent CLI IDs.
+pub fn validate_agent_binary_id(raw: &str) -> Result<String, String> {
+    let id = raw.trim().to_ascii_lowercase();
+    if OVERRIDABLE_AGENT_CLIS.contains(&id.as_str()) {
+        Ok(id)
+    } else {
+        Err(format!(
+            "Unsupported agent CLI '{raw}'. Expected one of: {}.",
+            OVERRIDABLE_AGENT_CLIS.join(", ")
+        ))
+    }
+}
+
+/// Validates a custom binary override path for an agent CLI.
+///
+/// Rejects relative paths, `..` traversal components, control characters, and
+/// non-existent or non-executable files so repository-local or untrusted paths
+/// cannot hijack agent launches.
+pub fn validate_agent_binary_path(agent: &str, raw_path: &str) -> Result<String, String> {
+    let id = validate_agent_binary_id(agent)?;
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || trimmed.len() > 1024 {
+        return Err(format!(
+            "Path override for '{id}' must be 1..=1024 characters."
+        ));
+    }
+    if trimmed.chars().any(|c| c.is_control() || c == '\0') {
+        return Err(format!(
+            "Path override for '{id}' cannot contain control characters."
+        ));
+    }
+    let path = Path::new(trimmed);
+    if !path.is_absolute() {
+        return Err(format!(
+            "Path override for '{id}' must be an absolute path (got '{trimmed}')."
+        ));
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "Path override for '{id}' cannot contain '..' path traversal components."
+        ));
+    }
+    if !path.exists() {
+        return Err(format!(
+            "Path override for '{id}' does not exist: '{trimmed}'."
+        ));
+    }
+    if !crate::engine::process::is_executable_file(path) {
+        return Err(format!(
+            "Path override for '{id}' is not an executable file: '{trimmed}'."
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn agent_binary_paths_from_config(cfg: &ToolConfig) -> std::collections::BTreeMap<String, String> {
+    let Some(raw) = cfg.unknown.get(AGENT_BINARY_PATHS_KEY) else {
+        return std::collections::BTreeMap::new();
+    };
+    let Ok(map) = serde_json::from_value::<std::collections::BTreeMap<String, String>>(raw.clone())
+    else {
+        log::warn!(
+            target: "tool_config",
+            "ignoring malformed {AGENT_BINARY_PATHS_KEY} map in tools.json"
+        );
+        return std::collections::BTreeMap::new();
+    };
+    let mut out = std::collections::BTreeMap::new();
+    for (agent, path) in map {
+        if let Ok(id) = validate_agent_binary_id(&agent) {
+            let trimmed = path.trim();
+            if !trimmed.is_empty() {
+                out.insert(id, trimmed.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Returns all configured per-agent binary path overrides from `tools.json`.
+pub fn agent_binary_paths() -> std::collections::BTreeMap<String, String> {
+    load()
+        .map(|cfg| agent_binary_paths_from_config(&cfg))
+        .unwrap_or_default()
+}
+
+/// Returns the raw configured path override for `agent` (even if the file has
+/// since become missing or non-executable), for diagnostic reporting.
+pub fn agent_binary_path_raw(agent: &str) -> Option<String> {
+    let id = validate_agent_binary_id(agent).ok()?;
+    agent_binary_paths().remove(&id)
+}
+
+/// Returns the configured binary path override for `agent` only if it is still
+/// a valid absolute executable file.
+pub fn agent_binary_path(agent: &str) -> Option<String> {
+    let raw = agent_binary_path_raw(agent)?;
+    validate_agent_binary_path(agent, &raw).ok()
+}
+
+/// Sets or clears (`None` / empty string) the custom binary path override for
+/// `agent` in `tools.json` and returns the updated override map.
+pub fn set_agent_binary_path(
+    agent: &str,
+    path: Option<&str>,
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let id = validate_agent_binary_id(agent)?;
+    let validated = match path.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(validate_agent_binary_path(&id, raw)?),
+        None => None,
+    };
+    let mut result_map = std::collections::BTreeMap::new();
+    update(|cfg| {
+        let mut map = agent_binary_paths_from_config(cfg);
+        match &validated {
+            Some(valid_path) => {
+                map.insert(id.clone(), valid_path.clone());
+            }
+            None => {
+                map.remove(&id);
+            }
+        }
+        if map.is_empty() {
+            cfg.unknown.remove(AGENT_BINARY_PATHS_KEY);
+        } else {
+            let val = serde_json::to_value(&map)
+                .map_err(|e| format!("failed to serialize agent_binary_paths: {e}"))?;
+            cfg.unknown.insert(AGENT_BINARY_PATHS_KEY.to_string(), val);
+        }
+        result_map = map;
+        Ok(())
+    })?;
+    Ok(result_map)
+}
+
 /// Wave-3 IPC helper: lists validated BYO custom CLI launchers from `tools.json`.
 #[cfg(feature = "gui")]
 #[tauri::command(async)]

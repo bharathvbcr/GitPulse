@@ -37,6 +37,7 @@ pub mod desktop;
 pub mod devmap;
 pub mod diff;
 pub mod docs;
+pub mod doctor;
 pub mod engine;
 pub mod env_compat;
 pub mod firebase;
@@ -969,6 +970,8 @@ pub fn run() {
             cmd_diagnostic_log_forward,
             cmd_diagnostic_set_detailed,
             cmd_diagnostic_reveal_logs,
+            cmd_doctor_report,
+            cmd_set_agent_binary_path,
             cmd_crash_report_pending,
             cmd_crash_report_resolve,
             cmd_crash_report_post,

@@ -65,6 +65,7 @@
 </script>
 
 <script lang="ts">
+  import { untrack } from "svelte";
   import { fade, scale } from "svelte/transition";
   import {
     APP_VERSION,
@@ -108,21 +109,37 @@
     scrubHomeDir,
   } from "../diagnostics/logReport";
   import { hostPlatformNow } from "../stores/platformStore";
+  import {
+    AGENT_CLI_LABELS,
+    doctorStore,
+    splitPathEntries,
+    type DiagnosticsTab,
+  } from "../diagnostics/doctor";
   import Checkbox from "./Checkbox.svelte";
   import DiagnosticsBundleCard from "./settings/DiagnosticsBundleCard.svelte";
   import Toggle from "./Toggle.svelte";
-  import { TriangleAlert, CircleAlert, ChevronDown, ClipboardCopy, Copy, Trash2, Activity, Check, FolderOpen, Bug } from "@lucide/svelte";
+  import { TriangleAlert, CircleAlert, ChevronDown, ClipboardCopy, Copy, Trash2, Activity, Check, FolderOpen, Bug, RefreshCw, Terminal } from "@lucide/svelte";
 
   let {
     isOpen = false,
+    initialTab = "logs",
     onClose,
     onReportIssue,
   }: {
     isOpen?: boolean;
+    initialTab?: DiagnosticsTab;
     onClose?: () => void;
     /** Opens the project's new-issue page; the report itself goes on the clipboard. */
     onReportIssue?: () => void;
   } = $props();
+
+  let activeTab = $state<DiagnosticsTab>(untrack(() => initialTab));
+  let agentDrafts = $state<Record<string, string>>({});
+  let agentSaving = $state<string | null>(null);
+  let agentError = $state<Record<string, string | null>>({});
+  let agentSaved = $state<string | null>(null);
+  let pathCopied = $state(false);
+  let pathCopiedTimer: ReturnType<typeof setTimeout> | undefined;
 
   const FILTERS: Array<{ value: SeverityFilter; label: string }> = [
     { value: "all", label: "All" },
@@ -158,6 +175,7 @@
       if (copyFailedTimer) clearTimeout(copyFailedTimer);
       if (groupCopiedTimer) clearTimeout(groupCopiedTimer);
       if (groupCopyFailedTimer) clearTimeout(groupCopyFailedTimer);
+      if (pathCopiedTimer) clearTimeout(pathCopiedTimer);
     };
   });
 
@@ -302,14 +320,72 @@
       logFilesGeneration += 1;
       logNote = null;
       logBusy = null;
+      agentError = {};
+      agentSaved = null;
       return;
     }
+    activeTab = initialTab;
     void beginBackendLoad();
+    if (initialTab === "environment") {
+      void loadDoctor(false);
+    }
     return () => {
       backendLoadGeneration += 1;
       backendLoad = null;
     };
   });
+
+  async function loadDoctor(refreshPath = false): Promise<void> {
+    const report = await doctorStore.load(refreshPath);
+    if (!report) return;
+    const nextDrafts: Record<string, string> = {};
+    for (const cli of report.agent_clis) {
+      nextDrafts[cli.id] = report.agent_binary_paths[cli.id] ?? "";
+    }
+    agentDrafts = nextDrafts;
+  }
+
+  function selectTab(next: DiagnosticsTab) {
+    activeTab = next;
+    if (next === "environment" && !$doctorStore.report && !$doctorStore.loading) {
+      void loadDoctor(false);
+    }
+  }
+
+  async function saveAgentPath(agentId: string, clear = false): Promise<void> {
+    if (agentSaving) return;
+    agentSaving = agentId;
+    agentError = { ...agentError, [agentId]: null };
+    agentSaved = null;
+    try {
+      const value = clear ? null : (agentDrafts[agentId] ?? "").trim();
+      const report = await doctorStore.setAgentBinaryPath(agentId, value);
+      agentDrafts = {
+        ...agentDrafts,
+        [agentId]: report.agent_binary_paths[agentId] ?? "",
+      };
+      agentSaved = agentId;
+    } catch (error) {
+      agentError = {
+        ...agentError,
+        [agentId]: formatDiagnosticFailure(error),
+      };
+    } finally {
+      agentSaving = null;
+    }
+  }
+
+  async function copyEffectivePath(): Promise<void> {
+    const value = $doctorStore.report?.effective_path ?? "";
+    if (!value) return;
+    const ok = await copyText(value);
+    if (!ok) return;
+    pathCopied = true;
+    if (pathCopiedTimer) clearTimeout(pathCopiedTimer);
+    pathCopiedTimer = setTimeout(() => {
+      pathCopied = false;
+    }, 1500);
+  }
 
   function toggleGroupSelection(key: string, next: boolean) {
     if (next) {
@@ -575,34 +651,244 @@
       out:scale={cardScaleOut()}
       class="w-full max-w-4xl max-h-[calc(100vh-2rem)] min-h-0 gp-card shadow-float rounded-2xl overflow-hidden flex flex-col font-sans text-xs gp-gpu"
     >
-      <div class="p-4 gp-section-edge flex items-center justify-between gap-3">
+      <div class="p-4 gp-section-edge flex flex-wrap items-center justify-between gap-3">
         <div class="flex items-center gap-2 text-sm font-semibold text-textPrimary shrink-0">
           <Activity size={16} class="text-accent" />
           <span>Diagnostics</span>
           <span class="px-1.5 py-0.5 rounded bg-surfaceHover text-textMuted font-mono text-micro font-normal" data-app-version>v{APP_VERSION}</span>
         </div>
-        <div class="gp-segmented" role="group" aria-label="Filter by severity">
-          {#each FILTERS as option (option.value)}
+        <div class="flex items-center gap-2 flex-wrap">
+          <div class="gp-segmented" role="tablist" aria-label="Diagnostics sections">
             <button
               type="button"
-              onclick={() => (filter = option.value)}
-              aria-pressed={filter === option.value}
-              data-active={filter === option.value ? "true" : "false"}
+              role="tab"
+              aria-selected={activeTab === "logs"}
+              data-active={activeTab === "logs" ? "true" : "false"}
+              data-testid="diagnostics-tab-logs"
               class="gp-seg-btn"
-              title="Show {option.label.toLowerCase()} only"
+              onclick={() => selectTab("logs")}
             >
-              <span>{option.label}</span>
-              {#if option.value === "error" && errorCount > 0}
-                <span class="ml-1 px-1 rounded-full bg-danger/20 text-danger text-micro font-semibold">{errorCount}</span>
-              {:else if option.value === "warning" && warningCount > 0}
-                <span class="ml-1 px-1 rounded-full bg-warn/20 text-warn text-micro font-semibold">{warningCount}</span>
-              {/if}
+              Logs
             </button>
-          {/each}
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === "environment"}
+              data-active={activeTab === "environment" ? "true" : "false"}
+              data-testid="diagnostics-tab-environment"
+              class="gp-seg-btn"
+              onclick={() => selectTab("environment")}
+            >
+              Environment &amp; Agents
+            </button>
+          </div>
+          {#if activeTab === "logs"}
+            <div class="gp-segmented" role="group" aria-label="Filter by severity">
+              {#each FILTERS as option (option.value)}
+                <button
+                  type="button"
+                  onclick={() => (filter = option.value)}
+                  aria-pressed={filter === option.value}
+                  data-active={filter === option.value ? "true" : "false"}
+                  class="gp-seg-btn"
+                  title="Show {option.label.toLowerCase()} only"
+                >
+                  <span>{option.label}</span>
+                  {#if option.value === "error" && errorCount > 0}
+                    <span class="ml-1 px-1 rounded-full bg-danger/20 text-danger text-micro font-semibold">{errorCount}</span>
+                  {:else if option.value === "warning" && warningCount > 0}
+                    <span class="ml-1 px-1 rounded-full bg-warn/20 text-warn text-micro font-semibold">{warningCount}</span>
+                  {/if}
+                </button>
+              {/each}
+            </div>
+          {/if}
         </div>
       </div>
 
       <div class="min-h-0 flex-1 overflow-y-auto p-2 space-y-2 scroll-py-8" data-dialog-body use:scrollEdgeFade>
+        {#if activeTab === "environment"}
+          {@const report = $doctorStore.report}
+          {@const pathEntries = splitPathEntries(report?.effective_path ?? "")}
+          <section
+            aria-label="Environment and agents diagnostics"
+            data-testid="diagnostics-environment-panel"
+            class="space-y-2"
+          >
+            <div class="rounded-xl border border-edge bg-background px-3 py-2 flex flex-wrap items-center justify-between gap-2">
+              <div class="flex items-center gap-2 min-w-0">
+                <Terminal size={14} class="text-accent shrink-0" />
+                <span class="font-medium text-textPrimary">Environment &amp; Agent CLIs</span>
+                {#if report}
+                  <span
+                    class="px-1.5 py-0.5 rounded-sm text-micro font-semibold {report.ok
+                      ? 'bg-ok/15 text-ok'
+                      : 'bg-warn/15 text-warn'}"
+                  >
+                    {report.ok ? "Core healthy" : "Core issues found"}
+                  </span>
+                {/if}
+              </div>
+              <button
+                type="button"
+                class="gp-btn"
+                data-size="sm"
+                data-testid="doctor-rescan-path"
+                disabled={$doctorStore.loading}
+                onclick={() => void loadDoctor(true)}
+              >
+                <RefreshCw size={12} class={$doctorStore.loading ? "animate-spin" : ""} />
+                <span>{$doctorStore.loading ? "Scanning…" : "Re-scan PATH"}</span>
+              </button>
+            </div>
+
+            {#if $doctorStore.error}
+              <div class="rounded-xl border border-warn/35 bg-warn/5 px-3 py-2 text-meta text-warn wrap-break-word" role="alert">
+                Couldn't run doctor diagnostics: {$doctorStore.error}
+              </div>
+            {/if}
+
+            {#if $doctorStore.loading && !report}
+              <div class="rounded-xl border border-edge bg-background px-3 py-6 text-center text-meta text-textMuted" role="status">
+                Probing login-shell PATH, agent CLIs, and companion binaries…
+              </div>
+            {:else if report}
+              <div class="rounded-xl border border-edge bg-background px-3 py-2 space-y-2">
+                <div class="flex items-center justify-between gap-2">
+                  <span class="gp-label">Agent CLIs</span>
+                  <span class="text-micro text-textMuted">Absolute executable overrides persist in tools.json</span>
+                </div>
+                <div class="space-y-2">
+                  {#each report.agent_clis as cli (cli.id)}
+                    {@const configured = report.agent_binary_paths[cli.id] ?? ""}
+                    {@const err = agentError[cli.id]}
+                    <div
+                      class="rounded-lg border border-edge bg-surfaceHover/20 px-2.5 py-2 space-y-1.5"
+                      data-testid={`doctor-agent-${cli.id}`}
+                    >
+                      <div class="flex flex-wrap items-center gap-2">
+                        <span class="h-2 w-2 rounded-full shrink-0 {cli.installed ? 'bg-ok' : 'bg-warn'}"></span>
+                        <span class="font-medium text-textPrimary">{AGENT_CLI_LABELS[cli.id] ?? cli.id}</span>
+                        <span class="px-1.5 py-px rounded-sm bg-surfaceHover text-micro text-textMuted font-mono">{cli.id}</span>
+                        <span class="text-micro font-semibold {cli.installed ? 'text-ok' : 'text-warn'}">
+                          {cli.installed ? "Ready" : "Missing"}
+                        </span>
+                        {#if cli.version}
+                          <span class="text-micro text-textMuted font-mono truncate ml-auto">{cli.version}</span>
+                        {/if}
+                      </div>
+                      {#if cli.path}
+                        <p class="text-micro text-textMuted font-mono break-all select-text">{cli.path}</p>
+                      {:else if cli.reason}
+                        <p class="text-micro text-warn wrap-break-word">{cli.reason}</p>
+                      {/if}
+                      <div class="flex flex-wrap items-center gap-1.5 pt-0.5">
+                        <input
+                          type="text"
+                          class="gp-field flex-1 min-w-48 font-mono text-micro"
+                          aria-label={`Custom binary path for ${AGENT_CLI_LABELS[cli.id] ?? cli.id}`}
+                          placeholder={`Absolute path to ${cli.id} binary (optional override)`}
+                          value={agentDrafts[cli.id] ?? configured}
+                          oninput={(e) => {
+                            agentDrafts = { ...agentDrafts, [cli.id]: (e.currentTarget as HTMLInputElement).value };
+                            if (agentError[cli.id]) agentError = { ...agentError, [cli.id]: null };
+                          }}
+                          disabled={agentSaving !== null}
+                        />
+                        <button
+                          type="button"
+                          class="gp-btn"
+                          data-size="sm"
+                          data-variant="primary"
+                          data-testid={`doctor-agent-save-${cli.id}`}
+                          disabled={agentSaving !== null}
+                          onclick={() => void saveAgentPath(cli.id, false)}
+                        >
+                          {agentSaving === cli.id ? "Saving…" : "Save"}
+                        </button>
+                        {#if configured}
+                          <button
+                            type="button"
+                            class="gp-btn"
+                            data-size="sm"
+                            data-testid={`doctor-agent-clear-${cli.id}`}
+                            disabled={agentSaving !== null}
+                            onclick={() => void saveAgentPath(cli.id, true)}
+                          >
+                            Clear
+                          </button>
+                        {/if}
+                      </div>
+                      {#if err}
+                        <p class="text-micro text-danger wrap-break-word" role="alert">{err}</p>
+                      {:else if agentSaved === cli.id}
+                        <p class="text-micro text-ok" role="status">Saved override to tools.json.</p>
+                      {/if}
+                    </div>
+                  {/each}
+                </div>
+              </div>
+
+              <div class="rounded-xl border border-edge bg-background px-3 py-2 space-y-1.5">
+                <div class="flex items-center justify-between gap-2">
+                  <span class="gp-label">Effective GUI PATH ({pathEntries.length} directories)</span>
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-size="sm"
+                    disabled={!report.effective_path}
+                    onclick={() => void copyEffectivePath()}
+                  >
+                    {#if pathCopied}
+                      <Check size={12} class="text-ok" />
+                      <span>Copied</span>
+                    {:else}
+                      <Copy size={12} />
+                      <span>Copy PATH</span>
+                    {/if}
+                  </button>
+                </div>
+                {#if pathEntries.length > 0}
+                  <ul
+                    class="max-h-32 overflow-y-auto rounded-lg bg-surfaceHover/30 px-2.5 py-1.5 space-y-0.5 list-none font-mono text-micro text-textPrimary select-text"
+                    data-testid="doctor-effective-path"
+                  >
+                    {#each pathEntries as entry, idx (`${idx}:${entry}`)}
+                      <li class="break-all">{entry}</li>
+                    {/each}
+                  </ul>
+                {:else}
+                  <p class="text-micro text-textMuted">No effective PATH directories reported.</p>
+                {/if}
+              </div>
+
+              <div class="rounded-xl border border-edge bg-background px-3 py-2 space-y-1.5">
+                <span class="gp-label">Waylode Companion Binaries</span>
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                  {#each report.binaries as bin (bin.id)}
+                    <div class="rounded-lg border border-edge bg-surfaceHover/20 px-2.5 py-1.5 space-y-0.5">
+                      <div class="flex items-center gap-2">
+                        <span class="h-2 w-2 rounded-full shrink-0 {bin.installed ? 'bg-ok' : 'bg-danger'}"></span>
+                        <span class="font-mono text-meta text-textPrimary">{bin.id}</span>
+                        <span class="ml-auto text-micro font-semibold {bin.installed ? 'text-ok' : 'text-danger'}">
+                          {bin.installed ? "OK" : "Missing"}
+                        </span>
+                      </div>
+                      <p class="text-micro text-textMuted font-mono break-all select-text">
+                        {bin.path ?? bin.reason ?? "unavailable"}
+                      </p>
+                    </div>
+                  {/each}
+                </div>
+                <div class="pt-1 flex items-center gap-2 text-meta">
+                  <span class="h-2 w-2 rounded-full shrink-0 {report.sandbox.available ? 'bg-ok' : 'bg-warn'}"></span>
+                  <span class="text-textMuted">OS Sandbox ({report.sandbox.backend}):</span>
+                  <span class="text-textPrimary break-words">{report.sandbox.detail}</span>
+                </div>
+              </div>
+            {/if}
+          </section>
+        {:else}
         <section
           aria-label="Backend diagnostics"
           class="rounded-xl border border-edge bg-background px-3 py-2 space-y-2"
@@ -894,6 +1180,7 @@
             {/if}
           </div>
         </details>
+        {/if}
       </div>
 
       {#snippet copyButtonContent(target: CopyTarget, idleLabel: string)}

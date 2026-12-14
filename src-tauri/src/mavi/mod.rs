@@ -287,13 +287,17 @@ fn claude_args(request: &StartRequest) -> Result<Vec<String>, String> {
     Ok(expanded.unwrap_or_default())
 }
 
-/// `program` resolved on the PATH a GUI launch can see, as an absolute path.
+/// `program` resolved via a configured `tools.json` override first, then on
+/// the PATH a GUI launch can see, as an absolute path.
 fn resolve(program: &str) -> Result<(String, Option<std::ffi::OsString>), String> {
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
     let path = crate::engine::process::extended_child_path(
         std::env::var_os("PATH").as_deref(),
         home.as_deref(),
     );
+    if let Some(override_path) = crate::tool_config::agent_binary_path(program) {
+        return Ok((override_path, path));
+    }
     let resolved = crate::engine::process::resolve_spawn_program_with(
         program,
         path.as_deref().or(std::env::var_os("PATH").as_deref()),
@@ -311,7 +315,7 @@ fn resolve(program: &str) -> Result<(String, Option<std::ffi::OsString>), String
 fn command_for(program: &str, path: Option<std::ffi::OsString>) -> Command {
     let mut command = Command::new(program);
     if let Some(path) = path {
-        command.env("PATH", path);
+        command.env(crate::engine::process::process_path_env_key(), path);
     }
     // A GitPulse started from inside an agent session must not make the
     // child believe it is nested in that session.

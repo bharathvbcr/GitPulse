@@ -363,3 +363,15 @@ describe("DiagnosticsModal log files section", () => {
     expect(source).toMatch(/logsOpen = false;\s+logFiles = null;/);
   });
 });
+
+describe("DiagnosticsModal Environment & Agents tab", () => {
+  it("renders Environment & Agents tab switcher and panel when opened to environment", () => {
+    const { body } = render(DiagnosticsModal, {
+      props: { isOpen: true, initialTab: "environment" },
+    });
+    expect(body).toContain('data-testid="diagnostics-tab-environment"');
+    expect(body).toContain('data-testid="diagnostics-environment-panel"');
+    expect(body).toContain('data-testid="doctor-rescan-path"');
+    expect(body).toContain("Re-scan PATH");
+  });
+});

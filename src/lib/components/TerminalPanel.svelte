@@ -49,6 +49,13 @@
   import { dockSection, dockSectionForChord, dockStatus, type DockSection } from "../terminal/dockSections";
   import { invoke } from "../ipc/invoke";
   import {
+    doctorStore,
+    findAgentCheck,
+    isAgentCliId,
+    openEnvironmentDiagnostics,
+  } from "../diagnostics/doctor";
+  import {
+    Activity,
     Trash2,
     Check,
     AlertCircle,
@@ -452,6 +459,9 @@
     // The session limit is an agent default; read it before the first
     // session so the panel stops where the backend does.
     void loadAgentDefaults().catch(() => {});
+    if (isTauri()) {
+      void doctorStore.ensureLoaded();
+    }
     const adoptionFallbackTimer = isTauri()
       ? setTimeout(() => {
           adoptionTimedOut = true;
@@ -622,6 +632,11 @@
   const sessionTypes = $derived(sessionTypesFor($hostPlatform.browser_sessions));
   const codeViewClick = $derived(platformChord("⌘/Ctrl+Click", "Ctrl+Click", $hostPlatform.os));
   /** All dock tab kinds selectable in Session Typer, including File Explorer. */
+  function isLauncherMissing(kind: string): boolean {
+    if (!isAgentCliId(kind)) return false;
+    return findAgentCheck($doctorStore.report, kind)?.installed === false;
+  }
+
   const dockTabTypes = $derived(dockTabTypesFor($hostPlatform.browser_sessions));
   /** What the reader chose last; shown as `nextLauncher` once this host is known to offer it. */
   let chosenLauncher = $state<TabKind>(get(interfaceStore).terminalLauncher);
@@ -6330,7 +6345,15 @@
             >
               <LauncherIcon kind={launcher.kind} size={13} class="shrink-0" />
               <span class="truncate">{launcher.label}</span>
-              {#if launcher.kind === nextLauncher}
+              {#if isLauncherMissing(launcher.kind)}
+                <span
+                  class="ml-auto px-1 py-px rounded-sm bg-warn/15 text-warn text-micro shrink-0"
+                  data-testid={`terminal-launcher-missing-${launcher.kind}`}
+                  title="CLI not found on effective GUI PATH — open Diagnostics to inspect or set a custom path"
+                >
+                  Missing
+                </span>
+              {:else if launcher.kind === nextLauncher}
                 <Check size={12} class="ml-auto text-accent shrink-0" />
               {/if}
             </button>
@@ -6354,6 +6377,19 @@
           >
             <MessagesSquare size={13} class="text-accent shrink-0" />
             <span class="truncate">New Mavi Thread</span>
+          </button>
+          <button
+            type="button"
+            class="gp-menu-item text-textMuted"
+            data-testid="terminal-launcher-open-diagnostics"
+            title="Inspect effective GUI PATH, agent CLI availability, and custom binary overrides"
+            onclick={() => {
+              launcherMenuOpen = false;
+              openEnvironmentDiagnostics();
+            }}
+          >
+            <Activity size={13} class="text-accent shrink-0" />
+            <span class="truncate">Environment &amp; Agents…</span>
           </button>
         </div>
         <div class="gp-menu-sep my-1"></div>
@@ -7115,6 +7151,9 @@
           >
             <LauncherIcon kind={item.kind} size={13} class="shrink-0" />
             <span class="truncate">New {item.kind === "file" ? "Files pane" : item.label}</span>
+            {#if isLauncherMissing(item.kind)}
+              <span class="ml-auto px-1 py-px rounded-sm bg-warn/15 text-warn text-micro shrink-0">Missing</span>
+            {/if}
           </button>
         {/each}
         {#if pairableTabs.length > 0}

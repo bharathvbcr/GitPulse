@@ -1,7 +1,14 @@
 //! Subprocess environment pinning, scrubbing, allowlisting, and tool lookup.
 
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    RwLock,
+};
+#[cfg(all(unix, not(test)))]
+use std::time::Duration;
 
 /// Environment names git reads that can redirect it away from the repository
 /// and settings the caller picked, or change what it prints. Every git child
@@ -174,31 +181,207 @@ pub(crate) fn strip_injected_git_env(cmd: &mut Command) {
 /// too and resolution never reaches this list. `~/.cargo/bin` is rustup's
 /// default and the only spelling reachable here.
 pub(super) fn gui_launch_fallback_dirs(home: Option<&std::ffi::OsStr>) -> Vec<PathBuf> {
-    let mut dirs = vec![
-        PathBuf::from("/opt/homebrew/bin"),
-        PathBuf::from("/usr/local/bin"),
-    ];
-    if let Some(home) = home {
-        dirs.push(PathBuf::from(home).join(".local/bin"));
-        // Grok Build installs the real binary under `~/.grok/bin` and may
-        // only symlink `grok` into `~/.local/bin`. A GUI PATH that sees
-        // neither Homebrew nor that symlink still has to find it.
-        dirs.push(PathBuf::from(home).join(".grok/bin"));
+    #[cfg(windows)]
+    {
+        let mut dirs = Vec::new();
+        if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+            dirs.push(PathBuf::from(appdata).join("npm"));
+        }
+        if let Some(local_appdata) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            dirs.push(PathBuf::from(&local_appdata).join("Volta").join("bin"));
+            dirs.push(PathBuf::from(&local_appdata).join("pnpm"));
+            dirs.push(PathBuf::from(&local_appdata).join("fnm_multishells"));
+        }
+        if let Some(home) = home {
+            let home_path = PathBuf::from(home);
+            dirs.push(home_path.join(".local").join("bin"));
+            dirs.push(home_path.join(".grok").join("bin"));
+            dirs.push(home_path.join(".volta").join("bin"));
+            dirs.push(home_path.join(".bun").join("bin"));
+            dirs.push(home_path.join("go").join("bin"));
+            dirs.push(home_path.join(".cargo").join("bin"));
+        }
+        dirs
     }
-    // Fixed system path, so it does not depend on knowing `home` — gating it
-    // on that withheld a still-valid directory from launchd/daemon contexts,
-    // which are exactly the ones with no inherited PATH. Kept in its original
-    // position so no existing precedence between these dirs shifts.
-    dirs.push(PathBuf::from("/usr/local/go/bin"));
-    if let Some(home) = home {
-        // Standard GOBIN/GOPATH install location (`go install ...` default).
-        dirs.push(PathBuf::from(home).join("go/bin"));
-        // rustup's install root: `cargo`, `rustc`, `rustup` and every
-        // `cargo-*` subcommand binary (`cargo-audit`, `cargo-llvm-cov`) live
-        // here and nowhere a GUI-launch PATH can see.
-        dirs.push(PathBuf::from(home).join(".cargo/bin"));
+    #[cfg(not(windows))]
+    {
+        let mut dirs = vec![
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/usr/local/bin"),
+        ];
+        if let Some(home) = home {
+            let home_path = PathBuf::from(home);
+            dirs.push(home_path.join(".local/bin"));
+            // Grok Build installs the real binary under `~/.grok/bin` and may
+            // only symlink `grok` into `~/.local/bin`. A GUI PATH that sees
+            // neither Homebrew nor that symlink still has to find it.
+            dirs.push(home_path.join(".grok/bin"));
+            // Common JS / polyglot version-manager shims and global bin dirs
+            // that GUI launches miss when shell profiles are not sourced.
+            dirs.push(home_path.join(".volta/bin"));
+            dirs.push(home_path.join(".asdf/shims"));
+            dirs.push(home_path.join(".mise/shims"));
+            dirs.push(home_path.join(".local/share/mise/shims"));
+            dirs.push(home_path.join(".fnm/current/bin"));
+            dirs.push(home_path.join(".bun/bin"));
+            dirs.push(home_path.join(".npm-global/bin"));
+        }
+        // Fixed system path, so it does not depend on knowing `home` — gating it
+        // on that withheld a still-valid directory from launchd/daemon contexts,
+        // which are exactly the ones with no inherited PATH. Kept in its original
+        // position so no existing precedence between these dirs shifts.
+        dirs.push(PathBuf::from("/usr/local/go/bin"));
+        if let Some(home) = home {
+            let home_path = PathBuf::from(home);
+            // Standard GOBIN/GOPATH install location (`go install ...` default).
+            dirs.push(home_path.join("go/bin"));
+            // rustup's install root: `cargo`, `rustc`, `rustup` and every
+            // `cargo-*` subcommand binary (`cargo-audit`, `cargo-llvm-cov`) live
+            // here and nowhere a GUI-launch PATH can see.
+            dirs.push(home_path.join(".cargo/bin"));
+        }
+        dirs
+    }
+}
+
+const LOGIN_SHELL_PATH_START: &str = "__WAYLODE_PATH_START__";
+const LOGIN_SHELL_PATH_END: &str = "__WAYLODE_PATH_END__";
+#[cfg(all(unix, not(test)))]
+const LOGIN_SHELL_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+static LOGIN_SHELL_PATH_CACHE: RwLock<Option<Vec<PathBuf>>> = RwLock::new(None);
+static PROBING_LOGIN_SHELL: AtomicBool = AtomicBool::new(false);
+
+/// Extracts absolute PATH directories delimited by [`LOGIN_SHELL_PATH_START`]
+/// and [`LOGIN_SHELL_PATH_END`] from a login-shell probe's stdout.
+pub(crate) fn parse_login_shell_path_output(raw: &str) -> Vec<PathBuf> {
+    let Some(start_idx) = raw.find(LOGIN_SHELL_PATH_START) else {
+        return Vec::new();
+    };
+    let after_start = &raw[start_idx + LOGIN_SHELL_PATH_START.len()..];
+    let Some(end_idx) = after_start.find(LOGIN_SHELL_PATH_END) else {
+        return Vec::new();
+    };
+    let path_str = &after_start[..end_idx];
+    let mut dirs = Vec::new();
+    for entry in std::env::split_paths(OsStr::new(path_str)) {
+        if entry.is_absolute() && !dirs.contains(&entry) {
+            dirs.push(entry);
+        }
     }
     dirs
+}
+
+#[cfg(all(unix, not(test)))]
+fn probe_login_shell_path_uncached() -> Vec<PathBuf> {
+    if PROBING_LOGIN_SHELL
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Vec::new();
+    }
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            PROBING_LOGIN_SHELL.store(false, Ordering::Release);
+        }
+    }
+    let _guard = Guard;
+
+    let candidate_shell = std::env::var_os("SHELL")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute() && is_executable_file(p))
+        .unwrap_or_else(|| {
+            if cfg!(target_os = "macos") && is_executable_file(Path::new("/bin/zsh")) {
+                PathBuf::from("/bin/zsh")
+            } else {
+                PathBuf::from("/bin/sh")
+            }
+        });
+
+    let shell_str = candidate_shell.to_string_lossy();
+    let script = format!("printf '{LOGIN_SHELL_PATH_START}%s{LOGIN_SHELL_PATH_END}' \"$PATH\"");
+    match super::runner::capture_command(
+        &shell_str,
+        &["-lc", &script],
+        None,
+        LOGIN_SHELL_PROBE_TIMEOUT,
+        &[],
+    ) {
+        Ok(out) if out.success => parse_login_shell_path_output(&out.stdout_text()),
+        _ => Vec::new(),
+    }
+}
+
+#[cfg(any(not(unix), test))]
+fn probe_login_shell_path_uncached() -> Vec<PathBuf> {
+    let _ = &PROBING_LOGIN_SHELL;
+    Vec::new()
+}
+
+/// Returns cached PATH directories discovered from the user's login shell on
+/// Unix (with a 2-second probe timeout). Returns an empty list on Windows and
+/// during unit tests so test fixtures remain hermetic.
+pub(crate) fn cached_login_shell_path_dirs() -> Vec<PathBuf> {
+    if PROBING_LOGIN_SHELL.load(Ordering::Acquire) {
+        return Vec::new();
+    }
+    if let Ok(guard) = LOGIN_SHELL_PATH_CACHE.read() {
+        if let Some(cached) = guard.as_ref() {
+            return cached.clone();
+        }
+    }
+    let probed = probe_login_shell_path_uncached();
+    if let Ok(mut guard) = LOGIN_SHELL_PATH_CACHE.write() {
+        *guard = Some(probed.clone());
+    }
+    probed
+}
+
+/// Clears the cached login-shell PATH probe and runs a fresh probe immediately.
+/// Intended to be invoked off the UI thread (e.g. from `cmd_doctor_report`).
+pub fn refresh_login_shell_path_cache() -> Vec<PathBuf> {
+    if let Ok(mut guard) = LOGIN_SHELL_PATH_CACHE.write() {
+        *guard = None;
+    }
+    cached_login_shell_path_dirs()
+}
+
+/// Returns the exact casing of the `PATH` variable present in `vars` on Windows
+/// (e.g. `"Path"`), or `"PATH"` on Unix / when absent. Setting the same key
+/// avoids creating a colliding second `PATH` entry in Windows environment blocks.
+pub(crate) fn path_env_key_from_vars<I, K, V>(vars: I, fold_case: bool) -> OsString
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: Into<OsString>,
+{
+    if !fold_case {
+        return OsString::from("PATH");
+    }
+    for (key, _) in vars {
+        let key_os: OsString = key.into();
+        if key_os.to_string_lossy().eq_ignore_ascii_case("PATH") {
+            return key_os;
+        }
+    }
+    OsString::from("Path")
+}
+
+/// Case-preserving `PATH` environment variable key for the current process.
+pub(crate) fn process_path_env_key() -> OsString {
+    path_env_key_from_vars(std::env::vars_os(), cfg!(windows))
+}
+
+/// Effective GUI PATH string (inherited PATH + cached login-shell PATH +
+/// static fallback directories), joined with the platform path separator.
+pub fn effective_gui_path_string() -> String {
+    let path_var = std::env::var_os("PATH");
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    extended_child_path(path_var.as_deref(), home.as_deref())
+        .or(path_var)
+        .map(|v| v.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 /// Whose `PATH` a spawn was handed, which decides whether the
@@ -235,7 +418,16 @@ fn tool_search_dirs(
         .filter(|entry| !entry.as_os_str().is_empty())
         .collect();
     if source == PathSource::Inherited {
-        dirs.extend(gui_launch_fallback_dirs(home));
+        for dir in cached_login_shell_path_dirs() {
+            if !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        }
+        for dir in gui_launch_fallback_dirs(home) {
+            if !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        }
     }
     dirs
 }
@@ -387,7 +579,7 @@ pub(super) fn spawn_candidate_names(program: &str) -> Vec<String> {
 /// True when `path` is a regular, executable file (symlinks followed; broken
 /// links, directories and non-executable files are false).
 #[cfg(unix)]
-fn is_executable_file(path: &Path) -> bool {
+pub(crate) fn is_executable_file(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(path)
         .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
@@ -397,7 +589,7 @@ fn is_executable_file(path: &Path) -> bool {
 /// Windows counterpart: any regular file counts (extension handling is the
 /// caller's job via [`find_in_dirs`]' name list).
 #[cfg(windows)]
-fn is_executable_file(path: &Path) -> bool {
+pub(crate) fn is_executable_file(path: &Path) -> bool {
     std::fs::metadata(path)
         .map(|meta| meta.is_file())
         .unwrap_or(false)
@@ -456,6 +648,11 @@ pub(crate) fn extended_child_path(
         // not leave children with nothing but Homebrew dirs.
         entries.push(PathBuf::from("/usr/bin"));
         entries.push(PathBuf::from("/bin"));
+    }
+    for dir in cached_login_shell_path_dirs() {
+        if !entries.contains(&dir) {
+            entries.push(dir);
+        }
     }
     for dir in gui_launch_fallback_dirs(home) {
         if !entries.contains(&dir) {
@@ -518,9 +715,6 @@ pub(super) fn default_child_path_with_env(
     path_var: Option<&std::ffi::OsStr>,
     home: Option<&std::ffi::OsStr>,
 ) {
-    if cfg!(windows) {
-        return;
-    }
     // `components()` rather than a `/` scan: it is the same question `std`
     // asks (`program_is_path`), and it answers it identically for "./devmap"
     // and for a `Path`-typed program built without a literal separator.
@@ -529,12 +723,13 @@ pub(super) fn default_child_path_with_env(
     }
     if cmd
         .get_envs()
-        .any(|(key, _)| key == std::ffi::OsStr::new("PATH"))
+        .any(|(key, _)| key.to_string_lossy().eq_ignore_ascii_case("PATH"))
     {
         return;
     }
     if let Some(child_path) = extended_child_path(path_var, home) {
-        cmd.env("PATH", child_path);
+        let path_key = process_path_env_key();
+        cmd.env(path_key, child_path);
     }
 }
 
@@ -765,24 +960,25 @@ pub(crate) fn build_capture_command_in(
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
-    if !cfg!(windows) {
-        // Applied before `extra_env` so an explicit caller-provided PATH wins.
-        match source {
-            PathSource::Inherited => {
-                if let Some(child_path) = extended_child_path(path_var, home) {
-                    cmd.env("PATH", child_path);
-                }
+    let path_key = process_path_env_key();
+    // Applied before `extra_env` so an explicit caller-provided PATH wins.
+    // Using the inherited casing (`Path` on Windows, `PATH` on Unix) prevents
+    // colliding duplicate entries in Windows environment blocks.
+    match source {
+        PathSource::Inherited => {
+            if let Some(child_path) = extended_child_path(path_var, home) {
+                cmd.env(&path_key, child_path);
             }
-            // Never left to inherit: the process PATH is exactly what an
-            // explicit one replaces.
-            PathSource::Explicit => {
-                match path_var.and_then(|value| {
-                    std::env::join_paths(tool_search_dirs(Some(value), home, source)).ok()
-                }) {
-                    Some(child_path) => cmd.env("PATH", child_path),
-                    None => cmd.env_remove("PATH"),
-                };
-            }
+        }
+        // Never left to inherit: the process PATH is exactly what an
+        // explicit one replaces.
+        PathSource::Explicit => {
+            match path_var.and_then(|value| {
+                std::env::join_paths(tool_search_dirs(Some(value), home, source)).ok()
+            }) {
+                Some(child_path) => cmd.env(&path_key, child_path),
+                None => cmd.env_remove(&path_key),
+            };
         }
     }
     for (key, value) in extra_env {

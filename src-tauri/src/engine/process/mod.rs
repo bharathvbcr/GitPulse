@@ -39,19 +39,23 @@ mod tests;
 
 /// Public for integration tests, which hand git paths it must be able to open.
 pub use env::canonicalize_plain;
+pub use env::effective_gui_path_string;
 pub use env::find_external_tool_with;
+pub use env::refresh_login_shell_path_cache;
 #[cfg(any(windows, test))]
 pub(crate) use env::simplified_windows_path;
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) use env::XCRUN_GIT_SHIM;
 pub(crate) use env::{
     build_capture_command, extended_child_path, external_tool_fallback_dirs, find_external_tool,
-    find_in_dirs, is_credential_env_name, pin_git_environment, plain_path_text,
-    resolve_spawn_program_in, resolve_spawn_program_with, PathSource,
+    find_in_dirs, is_credential_env_name, is_executable_file, path_env_key_from_vars,
+    pin_git_environment, plain_path_text, process_path_env_key, resolve_spawn_program_in,
+    resolve_spawn_program_with, PathSource,
 };
 #[cfg(test)]
 pub(crate) use env::{
-    build_capture_command_in, is_injected_git_env, lc_ctype_from_inherited, strip_injected_git_env,
+    build_capture_command_in, is_injected_git_env, lc_ctype_from_inherited,
+    parse_login_shell_path_output, strip_injected_git_env,
 };
 #[cfg(test)]
 #[cfg_attr(not(unix), allow(unused_imports))]

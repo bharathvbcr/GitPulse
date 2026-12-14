@@ -61,6 +61,7 @@
   import { displayName, isCaseInsensitiveFs, sameRepo } from "../../repos/paths";
   import { portal } from "../../dom/portal";
   import { LAYERS } from "../../ui/layers";
+  import { doctorStore, findAgentCheck, openEnvironmentDiagnostics } from "../../diagnostics/doctor";
   import { popupEnter } from "../../ui/headerMotion";
   import { popover, popoverExit, restoreFocusTo, type PopoverOptions } from "../../ui/popover";
   import { shortcutTextLabel } from "../../ui/platformCopy";
@@ -327,6 +328,9 @@
 
   onMount(() => {
     void maviClient.sshHosts().then((list) => (hosts = list)).catch(() => (hosts = []));
+    if (isTauri()) {
+      void doctorStore.ensureLoaded();
+    }
     if (message) fit();
     if (typeof document !== "undefined" && !document.querySelector("[data-dialog-scrim]")) {
       promptEl?.focus();
@@ -343,6 +347,15 @@
     maviPrefs.sendKey === "enter" ? "↵" : shortcutTextLabel("⌘↵", $hostPlatform.os),
   );
   let probeOk = $derived(probe?.kind === "ok" || probe?.kind === "not_a_repo");
+  let claudeDoctorCheck = $derived(findAgentCheck($doctorStore.report, "claude"));
+  let agyDoctorCheck = $derived(findAgentCheck($doctorStore.report, "agy"));
+  let activeLocalAgentMissing = $derived(
+    where === "local"
+      ? agent === "claude"
+        ? claudeDoctorCheck?.installed === false
+        : agyDoctorCheck?.installed === false
+      : false,
+  );
   let ready = $derived(
     (message.trim().length > 0 || attachments.length > 0) &&
       (agent === "agy"
@@ -827,6 +840,28 @@
       onkeydown={onKeydown}
     ></textarea>
 
+    {#if activeLocalAgentMissing}
+      <div
+        class="mt-2 rounded-lg border border-warn/35 bg-warn/5 px-2.5 py-1.5 flex flex-wrap items-center gap-2 text-meta"
+        role="status"
+        data-testid="mavi-local-cli-warning"
+      >
+        <TriangleAlert size={13} class="text-warn shrink-0" aria-hidden="true" />
+        <span class="text-warn flex-1 min-w-0">
+          {agent === "agy" ? "Antigravity (`agy`)" : "Claude Code (`claude`)"} was not found on Waylode's GUI PATH.
+        </span>
+        <button
+          type="button"
+          class="gp-btn"
+          data-size="sm"
+          data-testid="mavi-open-diagnostics"
+          onclick={openEnvironmentDiagnostics}
+        >
+          Open Diagnostics
+        </button>
+      </div>
+    {/if}
+
     <div class="mavi-hero-bar flex flex-wrap items-center justify-between gap-2 pt-2">
       <div class="flex flex-wrap items-center gap-1.5 min-w-0">
         <!-- Agent & Model pill -->
@@ -870,6 +905,13 @@
                   >
                     <LauncherIcon kind="claude" size={12} />
                     <span>Claude Code</span>
+                    {#if claudeDoctorCheck}
+                      <span
+                        class="h-1.5 w-1.5 rounded-full shrink-0 {claudeDoctorCheck.installed ? 'bg-ok' : 'bg-warn'}"
+                        title={claudeDoctorCheck.installed ? "Claude Code ready" : "Claude Code not found on GUI PATH"}
+                        aria-hidden="true"
+                      ></span>
+                    {/if}
                   </button>
                   <button
                     type="button"
@@ -880,6 +922,13 @@
                   >
                     <LauncherIcon kind="agy" size={12} />
                     <span>Antigravity</span>
+                    {#if agyDoctorCheck}
+                      <span
+                        class="h-1.5 w-1.5 rounded-full shrink-0 {agyDoctorCheck.installed ? 'bg-ok' : 'bg-warn'}"
+                        title={agyDoctorCheck.installed ? "Antigravity ready" : "Antigravity not found on GUI PATH"}
+                        aria-hidden="true"
+                      ></span>
+                    {/if}
                   </button>
                 </div>
 

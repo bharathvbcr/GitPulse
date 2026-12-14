@@ -343,6 +343,7 @@
   import { createSyncFrameWriter } from "../terminal/syncFrames";
   import { applyHelperTextareaHardening, createEraseGuard, describeTerminalControl, webkit229ChordEvent, type TerminalInputEvent } from "../terminal/eraseGuard";
   import { terminalSessions } from "../terminal/sessionRegistry";
+  import { openEnvironmentDiagnostics } from "../diagnostics/doctor";
   import { copyText, createCopyFlash, readClipboardText } from "../desktop/clipboard";
   import {
     createSelectToCopyController,
@@ -4086,6 +4087,16 @@
             Trust this repository
           </button>
         {:else}
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            data-testid="terminal-open-diagnostics"
+            onclick={openEnvironmentDiagnostics}
+            title="Inspect effective GUI PATH, agent CLIs, and custom binary overrides"
+          >
+            Open Diagnostics
+          </button>
           <button type="button" class="gp-btn" data-size="sm" onclick={restart}>
             <RotateCw size={12} /> {taskRunId ? "Reconnect run" : "Try again"}
           </button>

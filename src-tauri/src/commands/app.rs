@@ -119,6 +119,40 @@ pub async fn cmd_tool_config_get() -> Result<crate::tool_config::ToolConfigView,
     off_thread(|| crate::tool_config::view().map_err(CommandError::from)).await
 }
 
+/// Runs unified Waylode environment & agent CLI diagnostics off the UI thread.
+/// Pass `refresh_path: true` to clear the cached login-shell PATH probe and
+/// re-scan PATH before building the report.
+#[tauri::command(async)]
+pub async fn cmd_doctor_report(
+    refresh_path: Option<bool>,
+) -> Result<crate::doctor::DoctorReport, IpcError> {
+    let refresh = refresh_path.unwrap_or(false);
+    off_thread(move || {
+        Ok(crate::doctor::build_doctor_report_with_options(
+            false, refresh,
+        ))
+    })
+    .await
+}
+
+/// Validates and persists a per-agent absolute executable path override (or
+/// clears it when `path` is `None`/empty) in `tools.json`, returning the
+/// freshly evaluated `DoctorReport`.
+#[tauri::command(async)]
+pub async fn cmd_set_agent_binary_path(
+    agent: String,
+    path: Option<String>,
+) -> Result<crate::doctor::DoctorReport, IpcError> {
+    off_thread(move || {
+        crate::tool_config::set_agent_binary_path(&agent, path.as_deref())
+            .map_err(CommandError::from)?;
+        Ok(crate::doctor::build_doctor_report_with_options(
+            false, false,
+        ))
+    })
+    .await
+}
+
 #[tauri::command(async)]
 pub async fn cmd_tool_config_save(
     config: crate::tool_config::ToolConfig,

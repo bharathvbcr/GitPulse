@@ -2324,6 +2324,10 @@ impl PtyEnv {
     fn home(&self) -> Option<std::ffi::OsString> {
         self.os("HOME").or_else(|| self.os("USERPROFILE"))
     }
+
+    fn path_env_key(&self) -> std::ffi::OsString {
+        crate::engine::process::path_env_key_from_vars(self.vars.iter(), cfg!(windows))
+    }
 }
 
 /// One variable of a captured environment. Windows names are
@@ -2390,7 +2394,13 @@ fn build_pty_command(
         (Some(bin_dir), None) => std::env::join_paths([bin_dir.as_path()]).ok(),
         (None, other) => other,
     };
-    let resolved = resolve_spawn_program_with(shell, child_path.as_deref(), home.as_deref());
+    let resolved = if !is_default_shell {
+        crate::tool_config::agent_binary_path(shell).unwrap_or_else(|| {
+            resolve_spawn_program_with(shell, child_path.as_deref(), home.as_deref())
+        })
+    } else {
+        resolve_spawn_program_with(shell, child_path.as_deref(), home.as_deref())
+    };
 
     let mut cmd = CommandBuilder::new(&resolved);
     // Only the user's own shell gets the login flag; an agent CLI handed `-l`
@@ -2410,7 +2420,7 @@ fn build_pty_command(
         cmd.env(key, value);
     }
     if let Some(ref path) = child_path {
-        cmd.env("PATH", path);
+        cmd.env(pty_env.path_env_key(), path);
     }
     // Strip parent Claude Code recursion markers and any inherited session
     // capability token, session id, notify socket, or lease marker (both

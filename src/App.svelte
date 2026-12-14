@@ -241,6 +241,7 @@
   import "./lib/diff/conflictSession";
   import { flushPendingWrites } from "./lib/async/deferredWrite";
   import { isSettingsSectionId, type SettingsSectionId } from "./lib/ui/settingsSections";
+  import type { DiagnosticsTab } from "./lib/diagnostics/doctor";
 
   const isPopoutMode =
     typeof window !== "undefined" && /[?&]popout=(diff|terminal)\b/.test(window.location.search);
@@ -251,6 +252,7 @@
   let requestedSettingsSection = $state<SettingsSectionId | null>(null);
   let isShortcutsOpen = $state(false);
   let isDiagnosticsOpen = $state(false);
+  let diagnosticsTab = $state<DiagnosticsTab>("logs");
 
   // The one route to a page of the project's GitHub site: the Help menu and the
   // Diagnostics modal's "Report an issue" both come through here.
@@ -789,8 +791,10 @@
       (error) => diagnostics.warn("boot:exit-listener", error),
     );
 
-    // The command palette opens Diagnostics through this window event.
-    const openDiagnostics = () => {
+    // The command palette and recovery buttons open Diagnostics through this window event.
+    const openDiagnostics = (event?: Event) => {
+      const detail = (event as CustomEvent<{ tab?: DiagnosticsTab }> | undefined)?.detail;
+      diagnosticsTab = detail?.tab === "environment" ? "environment" : "logs";
       isDiagnosticsOpen = true;
     };
     window.addEventListener("gitpulse:diagnostics", openDiagnostics);
@@ -2156,7 +2160,7 @@
   </div>
   <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("diagnostics", error)}>
     {#if diagnosticsMounted}
-      <LazyMount load={loadDiagnosticsModal} name="Diagnostics" props={{ isOpen: isDiagnosticsOpen, onClose: () => (isDiagnosticsOpen = false), onReportIssue: () => openHelpPage("issues/new/choose") }} />
+      <LazyMount load={loadDiagnosticsModal} name="Diagnostics" props={{ isOpen: isDiagnosticsOpen, initialTab: diagnosticsTab, onClose: () => (isDiagnosticsOpen = false), onReportIssue: () => openHelpPage("issues/new/choose") }} />
     {/if}
   </svelte:boundary>
   <Splash />
