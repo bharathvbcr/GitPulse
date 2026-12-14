@@ -1,3 +1,4 @@
+import type { FileBlob } from "../files/types";
 import type { IssueInfo, ReleaseInfo } from "../ops/model";
 
 export type { ReleaseInfo };
@@ -204,6 +205,14 @@ export interface PullRequestInfo {
   head_owner?: string;
 }
 
+/** Mirrors `PullRequestCommit` in src-tauri/src/github/mod.rs (`gh pr view --json commits`). */
+export interface PullRequestCommit {
+  oid: string;
+  message_headline: string;
+  author: string;
+  committed_date: string;
+}
+
 /** Mirrors `PullRequestDetail` in src-tauri/src/github/mod.rs (`gh pr view`). */
 export interface PullRequestDetail {
   number: number;
@@ -216,6 +225,10 @@ export interface PullRequestDetail {
   base_ref: string;
   /** The head a merge is pinned to with `--match-head-commit`. */
   head_oid: string;
+  /** The base commit oid, used for on-demand image blob comparisons. */
+  base_oid: string;
+  /** Commits belonging to this pull request. */
+  commits: PullRequestCommit[];
   body: string;
   body_truncated: boolean;
   additions: number;
@@ -233,6 +246,15 @@ export interface PullRequestDiff {
   patch: string;
   truncated: boolean;
   total_bytes: number;
+}
+
+/** Mirrors `PullRequestFileBlobs` in src-tauri/src/github/mod.rs (`cmd_github_pr_file_blobs`). */
+export interface PullRequestFileBlobs {
+  file_path: string;
+  old_blob?: FileBlob | null;
+  new_blob?: FileBlob | null;
+  old_error?: string | null;
+  new_error?: string | null;
 }
 
 export type PrReviewVerdict = "approve" | "request_changes" | "comment";

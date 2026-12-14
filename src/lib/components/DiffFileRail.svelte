@@ -70,6 +70,8 @@
     onResize,
     tab = $bindable<RailTab>("files"),
     history,
+    historyLabel = "History",
+    historyCount = null,
     turns,
     /** A1 markers from the shared preview store — not a second query path. */
     previewMarkers = null,
@@ -97,6 +99,10 @@
     tab?: RailTab;
     /** The History tab's body; the tab is offered only when one is given. */
     history?: Snippet;
+    /** Label for the History/Commits tab (defaults to "History"). */
+    historyLabel?: string;
+    /** Optional count badge shown beside `historyLabel` (e.g. PR commit count). */
+    historyCount?: number | null;
     /** The Turns tab's body; the tab is offered only when one is given. */
     turns?: Snippet;
     previewMarkers?: Map<string, PreviewMarker> | null;
@@ -315,7 +321,10 @@
           {/if}
           <span class="flex items-center gap-1">
             <GitBranch size={11} />
-            History
+            {historyLabel}
+            {#if historyCount !== null}
+              <span class="tabular-nums opacity-70">{historyCount}</span>
+            {/if}
           </span>
         </button>
         {#if turns}

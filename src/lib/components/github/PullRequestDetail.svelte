@@ -10,6 +10,7 @@
    * this view loaded (`--match-head-commit`), so a push made after the reader
    * looked makes gh refuse instead of merging what was never shown.
    */
+  import { untrack } from "svelte";
   import { invoke } from "../../ipc/invoke";
   import { describeFailure } from "../../ui/copy/describeFailure";
   import Skeleton from "../Skeleton.svelte";
@@ -22,13 +23,13 @@
     openPullRequestWorktree,
     withVerdict,
   } from "../../github/prActions";
-  import type { PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff } from "../../github/types";
+  import type { PrMergeMethod, PrReviewVerdict, PullRequestDetail } from "../../github/types";
   import { shortHash } from "../../format";
-  import UnifiedPatchView from "../UnifiedPatchView.svelte";
+  import DiffViewer from "../DiffViewer.svelte";
+  import { createGitHubPrDiffSource, type GitHubPrDiffSource } from "../../diff/githubPrDiffSource";
   import {
     dispatchReviewCommentsToAgent,
     reviewCommentsStore,
-    type AddReviewCommentInput,
   } from "../../diff/reviewComments";
   import { sendToAgentFromPage } from "../../terminal/sendFromPage";
   import { composeMaviThread } from "../../mavi/navigate";
@@ -172,23 +173,13 @@
     );
   }
   let activeTab = $state<"overview" | "files">("overview");
-  let diff = $state<PullRequestDiff | null>(null);
-  let diffLoading = $state(false);
-  let diffError = $state<string | null>(null);
-  let diffGuard: AsyncGuard | null = null;
-  let loadedDiffKey = "";
+  let drawerOpen = $state(false);
+  let prSource = $state<GitHubPrDiffSource | null>(null);
+  let prSourceKey = "";
   let sendingComments = $state(false);
 
   const reviewScopeKey = $derived(`pr:${repoPath}:${number}:${detail?.head_oid ?? ""}`);
   const prComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
-
-  function addPrComment(input: Omit<AddReviewCommentInput, "scopeKey">) {
-    reviewCommentsStore.add({ ...input, scopeKey: reviewScopeKey });
-  }
-
-  function removePrComment(id: string) {
-    reviewCommentsStore.remove(reviewScopeKey, id);
-  }
 
   async function sendPrCommentsToAgent(target: "terminal" | "mavi") {
     if (prComments.length === 0 || sendingComments) return;
@@ -214,50 +205,68 @@
     }
   }
 
-  async function loadDiff(force = false) {
-    const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
-    if (!force && loadedDiffKey === key && diff !== null) return;
-    diffGuard?.cancel();
-    const guard = createAsyncGuard();
-    diffGuard = guard;
-    diffLoading = true;
-    diffError = null;
-    try {
-      const next = await invoke<PullRequestDiff>("cmd_github_pr_diff", { repoPath, number });
-      if (guard.isLive()) {
-        diff = next;
-        loadedDiffKey = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
-      }
-    } catch (error) {
-      if (guard.isLive()) diffError = failure("load", `#${number} files`, error);
-    } finally {
-      if (guard.isLive()) diffLoading = false;
+  function ensurePrSource(): GitHubPrDiffSource | null {
+    if (!detail) return null;
+    const key = `${repoPath}:${number}`;
+    if (prSource && prSourceKey === key) {
+      return prSource;
     }
+    prSource?.dispose();
+    const created = createGitHubPrDiffSource({ repoPath, number, detail });
+    prSource = created;
+    prSourceKey = key;
+    return created;
   }
 
   function selectTab(tab: "overview" | "files") {
     activeTab = tab;
-    if (tab === "files") void loadDiff();
+    if (tab === "files") {
+      const src = ensurePrSource();
+      if (src) void src.ensureLoaded();
+    }
+  }
+
+  function openReviewDrawer() {
+    activeTab = "files";
+    const src = ensurePrSource();
+    if (src) void src.ensureLoaded();
+    drawerOpen = true;
+  }
+
+  function closeReviewDrawer() {
+    drawerOpen = false;
   }
 
   $effect(() => {
     void `${repoPath}:${number}`;
-    diffGuard?.cancel();
-    activeTab = "overview";
-    diff = null;
-    diffLoading = false;
-    diffError = null;
-    loadedDiffKey = "";
+    untrack(() => {
+      prSource?.dispose();
+      prSource = null;
+      prSourceKey = "";
+      activeTab = "overview";
+      drawerOpen = false;
+    });
     return () => {
-      diffGuard?.cancel();
+      untrack(() => {
+        prSource?.dispose();
+        prSource = null;
+        prSourceKey = "";
+      });
     };
   });
 
   $effect(() => {
-    const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
-    if (activeTab === "files" && detail && loadedDiffKey !== "" && loadedDiffKey !== key && !diffLoading && !diffError) {
-      void loadDiff();
-    }
+    const currentDetail = detail;
+    if (!currentDetail) return;
+    const key = `${repoPath}:${number}`;
+    untrack(() => {
+      if (prSource && prSourceKey === key) {
+        prSource.updateDetail(currentDetail);
+      } else if (activeTab === "files" || drawerOpen) {
+        const src = ensurePrSource();
+        if (src) void src.ensureLoaded();
+      }
+    });
   });
 </script>
 
@@ -279,99 +288,102 @@
       {#if detail.review_decision}<span>{detail.review_decision.toLowerCase().replace("_", " ")}</span>{/if}
       {#if !open}<span class="gp-chip" data-tone="neutral">{detail.state.toLowerCase()}</span>{/if}
     </div>
-    <div class="gp-segmented my-2 inline-flex p-0.5!" class:gp-liquid-tabs={macos} role="tablist" aria-label="Pull request view">
+    <div class="flex flex-wrap items-center justify-between gap-2 my-2">
+      <div class="gp-segmented inline-flex p-0.5!" class:gp-liquid-tabs={macos} role="tablist" aria-label="Pull request view">
+        <button
+          type="button"
+          role="tab"
+          class="gp-seg-btn px-2! text-micro"
+          aria-selected={activeTab === "overview"}
+          data-active={activeTab === "overview" ? "true" : "false"}
+          onclick={() => selectTab("overview")}
+        >
+          {#if macos && activeTab === "overview"}
+            <span
+              class="gp-liquid-selection gp-gpu"
+              aria-hidden="true"
+              in:receiveSelection={{ key: "pr-detail-view" }}
+              out:sendSelection={{ key: "pr-detail-view" }}
+            ></span>
+          {/if}
+          <span>Overview</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          class="gp-seg-btn px-2! text-micro"
+          aria-selected={activeTab === "files"}
+          data-active={activeTab === "files" ? "true" : "false"}
+          onclick={() => selectTab("files")}
+        >
+          {#if macos && activeTab === "files"}
+            <span
+              class="gp-liquid-selection gp-gpu"
+              aria-hidden="true"
+              in:receiveSelection={{ key: "pr-detail-view" }}
+              out:sendSelection={{ key: "pr-detail-view" }}
+            ></span>
+          {/if}
+          <span>Files ({detail.changed_files})</span>
+        </button>
+      </div>
       <button
         type="button"
-        role="tab"
-        class="gp-seg-btn px-2! text-micro"
-        aria-selected={activeTab === "overview"}
-        data-active={activeTab === "overview" ? "true" : "false"}
-        onclick={() => selectTab("overview")}
+        class="gp-btn"
+        data-size="sm"
+        data-testid="pr-open-review-drawer"
+        onclick={openReviewDrawer}
       >
-        {#if macos && activeTab === "overview"}
-          <span
-            class="gp-liquid-selection gp-gpu"
-            aria-hidden="true"
-            in:receiveSelection={{ key: "pr-detail-view" }}
-            out:sendSelection={{ key: "pr-detail-view" }}
-          ></span>
-        {/if}
-        <span>Overview</span>
-      </button>
-      <button
-        type="button"
-        role="tab"
-        class="gp-seg-btn px-2! text-micro"
-        aria-selected={activeTab === "files"}
-        data-active={activeTab === "files" ? "true" : "false"}
-        onclick={() => selectTab("files")}
-      >
-        {#if macos && activeTab === "files"}
-          <span
-            class="gp-liquid-selection gp-gpu"
-            aria-hidden="true"
-            in:receiveSelection={{ key: "pr-detail-view" }}
-            out:sendSelection={{ key: "pr-detail-view" }}
-          ></span>
-        {/if}
-        <span>Files ({detail.changed_files})</span>
+        Review full screen
       </button>
     </div>
     {#if activeTab === "files"}
-      {#if diffLoading && !diff}
-        <Skeleton variant="text" count={4} />
-      {:else if diffError}
-        <div class="gp-notice flex items-center justify-between gap-2" data-tone="danger" role="alert">
-          <span>{diffError}</span>
-          <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadDiff(true)}>Try again</button>
+      {#if prComments.length > 0}
+        <div class="flex flex-wrap items-center gap-2 rounded-lg border border-accent/35 bg-accent/10 px-2.5 py-1.5 text-micro" data-testid="pr-review-comments-bar">
+          <span class="gp-chip" data-tone="accent" data-testid="pr-review-comments-count">
+            {prComments.length} comment{prComments.length === 1 ? "" : "s"} anchored
+          </span>
+          <button
+            type="button"
+            class="gp-btn"
+            data-variant="primary"
+            data-size="sm"
+            disabled={sendingComments}
+            data-testid="pr-send-review-comments"
+            onclick={() => void sendPrCommentsToAgent("terminal")}
+          >
+            Send {prComments.length} review comment{prComments.length === 1 ? "" : "s"} to agent
+          </button>
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            disabled={sendingComments}
+            data-testid="pr-send-review-comments-mavi"
+            onclick={() => void sendPrCommentsToAgent("mavi")}
+          >
+            Send to Mavi
+          </button>
+          <button
+            type="button"
+            class="gp-btn ml-auto"
+            data-variant="ghost"
+            data-size="sm"
+            onclick={() => reviewCommentsStore.clearScope(reviewScopeKey)}
+          >
+            Clear
+          </button>
         </div>
-      {:else if diff}
-        {#if prComments.length > 0}
-          <div class="flex flex-wrap items-center gap-2 rounded-lg border border-accent/35 bg-accent/10 px-2.5 py-1.5 text-micro" data-testid="pr-review-comments-bar">
-            <span class="gp-chip" data-tone="accent" data-testid="pr-review-comments-count">
-              {prComments.length} comment{prComments.length === 1 ? "" : "s"} anchored
-            </span>
-            <button
-              type="button"
-              class="gp-btn"
-              data-variant="primary"
-              data-size="sm"
-              disabled={sendingComments}
-              data-testid="pr-send-review-comments"
-              onclick={() => void sendPrCommentsToAgent("terminal")}
-            >
-              Send {prComments.length} review comment{prComments.length === 1 ? "" : "s"} to agent
-            </button>
-            <button
-              type="button"
-              class="gp-btn"
-              data-size="sm"
-              disabled={sendingComments}
-              data-testid="pr-send-review-comments-mavi"
-              onclick={() => void sendPrCommentsToAgent("mavi")}
-            >
-              Send to Mavi
-            </button>
-            <button
-              type="button"
-              class="gp-btn ml-auto"
-              data-variant="ghost"
-              data-size="sm"
-              onclick={() => reviewCommentsStore.clearScope(reviewScopeKey)}
-            >
-              Clear
-            </button>
-          </div>
-        {/if}
-        <UnifiedPatchView
-          patch={diff.patch}
-          truncated={diff.truncated}
-          totalBytes={diff.total_bytes}
-          emptyMessage="No textual file changes in this pull request."
-          comments={prComments}
-          onAddComment={addPrComment}
-          onRemoveComment={removePrComment}
-        />
+      {/if}
+      {#if prSource && !drawerOpen}
+        <div
+          class="h-[620px] min-h-[420px] rounded-xl border border-edge bg-background overflow-hidden flex flex-col"
+          data-testid="pr-diff-viewer-container"
+        >
+          <DiffViewer source={prSource} />
+        </div>
+      {:else if !drawerOpen}
+        <Skeleton variant="text" count={4} />
       {/if}
     {:else}
       {#if detail.body.trim()}
@@ -443,3 +455,56 @@
   {/if}
   {#if actionError}<div class="gp-notice" data-tone="danger" role="alert">{actionError}</div>{/if}
 </div>
+
+{#if drawerOpen && prSource && detail}
+  <div
+    class="fixed inset-0 z-50 flex flex-col bg-background"
+    role="dialog"
+    aria-modal="true"
+    aria-label={`Review pull request #${number}`}
+    data-testid="pr-review-drawer"
+  >
+    {#if prComments.length > 0}
+      <div class="flex flex-wrap items-center gap-2 border-b border-edge bg-accent/10 px-3 py-1.5 text-micro">
+        <span class="gp-chip" data-tone="accent">
+          {prComments.length} comment{prComments.length === 1 ? "" : "s"} anchored
+        </span>
+        <button
+          type="button"
+          class="gp-btn"
+          data-variant="primary"
+          data-size="sm"
+          disabled={sendingComments}
+          onclick={() => void sendPrCommentsToAgent("terminal")}
+        >
+          Send {prComments.length} review comment{prComments.length === 1 ? "" : "s"} to agent
+        </button>
+        <button
+          type="button"
+          class="gp-btn"
+          data-size="sm"
+          disabled={sendingComments}
+          onclick={() => void sendPrCommentsToAgent("mavi")}
+        >
+          Send to Mavi
+        </button>
+        <button
+          type="button"
+          class="gp-btn ml-auto"
+          data-variant="ghost"
+          data-size="sm"
+          onclick={() => reviewCommentsStore.clearScope(reviewScopeKey)}
+        >
+          Clear
+        </button>
+      </div>
+    {/if}
+    <div class="flex-1 min-h-0 flex flex-col">
+      <DiffViewer
+        source={prSource}
+        onBack={closeReviewDrawer}
+        backLabel={`PR #${number}`}
+      />
+    </div>
+  </div>
+{/if}

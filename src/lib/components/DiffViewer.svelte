@@ -240,6 +240,7 @@
 
 <script lang="ts">
   import { onMount, tick, untrack } from "svelte";
+  import { get as getStoreValue } from "svelte/store";
   import type { FileBlob } from "../files/types";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { themeStore } from "../stores/themeStore";
@@ -251,10 +252,13 @@
   import DiffFileRail from "./DiffFileRail.svelte";
   import {
     buildFileRail,
+    EMPTY_RAIL,
     railPosition,
     stepFile,
     type RailEntry,
   } from "../diff/fileRail";
+  import type { DiffDataSource, DiffDataSourceState } from "../diff/dataSource";
+  import { createLocalRepoDiffSource } from "../diff/localRepoDiffSource";
   import { createCommitPicker, type CommitFilesRead } from "../diff/commitPick";
   import { commitLabel, compareLabel, toggleHistoryView, toggleTurnsView, type RailTab } from "../diff/historyRail";
   import { shortHash } from "../format";
@@ -264,6 +268,8 @@
   import { invoke } from "../ipc/invoke";
   import {
     ArrowDownWideNarrow,
+    ArrowLeft,
+    ArrowRight,
     ArrowUpWideNarrow,
     Check,
     ChevronDown,
@@ -399,6 +405,47 @@
   import { isMacOS } from "../platform";
   import { reportFailure } from "../stores/mutationOutcome";
   import { observeResize } from "../dom/observeResize";
+
+  let {
+    source,
+    onBack,
+    backLabel,
+  }: {
+    /** Optional diff data source adapter; defaults to `LocalRepoDiffSource` when omitted. */
+    source?: DiffDataSource;
+    /** Optional back callback rendered as a context pill in the header (e.g. PR review drawer). */
+    onBack?: () => void;
+    /** Optional label for the back button (defaults to `changeLabel`). */
+    backLabel?: string;
+  } = $props();
+
+  const defaultLocalSource = createLocalRepoDiffSource();
+  const activeSource = $derived(source ?? defaultLocalSource);
+  const isExternalSource = $derived(activeSource.kind !== "local");
+  const capabilities = $derived(activeSource.capabilities);
+  const supportsCodeintel = $derived(capabilities.supportsCodeintel);
+
+  let subscribedExternalState = $state<DiffDataSourceState | null>(null);
+  let subscribedSource = $state<DiffDataSource | null>(null);
+  $effect(() => {
+    if (!isExternalSource) {
+      subscribedExternalState = null;
+      subscribedSource = null;
+      return;
+    }
+    const current = activeSource;
+    subscribedSource = current;
+    return current.state.subscribe((next) => {
+      subscribedExternalState = next;
+    });
+  });
+  const externalState = $derived<DiffDataSourceState | null>(
+    !isExternalSource
+      ? null
+      : subscribedSource === activeSource && subscribedExternalState !== null
+        ? subscribedExternalState
+        : getStoreValue(activeSource.state),
+  );
 
   // Fixed row geometry keeps the virtualized window math trivial and lets a
   // half-million-line agent diff render exactly like a twenty-line one.
@@ -583,11 +630,22 @@
    * shared `$currentRepoPath`) re-runs only when the repository, the file or
    * the commit actually changed — not on every poll.
    */
-  const currentFilePath = $derived($repoStore.selectedFilePath);
-  const currentCommitId = $derived($repoStore.selectedCommitId);
+  const currentRepo = $derived(
+    isExternalSource ? (externalState?.repoPath ?? null) : $currentRepoPath,
+  );
+  const currentFilePath = $derived(
+    isExternalSource ? (externalState?.selectedFilePath ?? null) : $repoStore.selectedFilePath,
+  );
+  const currentCommitId = $derived(
+    isExternalSource ? (externalState?.selectedCommitId ?? null) : $repoStore.selectedCommitId,
+  );
   /** The comparison's base while one is on screen; a primitive, so effects re-run only when it moves. */
   const compareBase = $derived(
-    $repoStore.selectionKind === "compare" ? $repoStore.selectedCompareBase : null,
+    isExternalSource
+      ? (externalState?.selectedCompareBase ?? null)
+      : $repoStore.selectionKind === "compare"
+        ? $repoStore.selectedCompareBase
+        : null,
   );
 
   /**
@@ -605,6 +663,7 @@
   );
 
   $effect(() => {
+    const canCodeintel = supportsCodeintel;
     const repoPath = $currentRepoPath;
     const filePath = currentFilePath;
     const rung = rungParam(minRung);
@@ -612,7 +671,7 @@
     void $currentHeadTip;
     void indexRevision;
     impactGuard?.cancel();
-    if (!repoPath || !filePath) {
+    if (!canCodeintel || !repoPath || !filePath) {
       impactEdges = 0;
       impactAvailable = true;
       impactReason = null;
@@ -653,15 +712,22 @@
 
   $effect(() => () => impactGuard?.cancel());
 
-  let allLines = $derived(parseCache.parse($repoStore.selectedDiff));
+  const selectedDiffRaw = $derived(
+    isExternalSource ? (externalState?.selectedDiff ?? "") : $repoStore.selectedDiff,
+  );
+  let allLines = $derived(parseCache.parse(selectedDiffRaw));
   // Two independent cuts, one meaning. The backend caps what it reads at its
   // payload budget; this view caps what it renders. Either one makes the rows
   // on screen a prefix, and every consequence — the notice, the staging
   // lockout — follows from that fact rather than from which cut caused it.
-  let cutByBackend = $derived($repoStore.selectedDiffTruncated);
+  let cutByBackend = $derived(
+    isExternalSource ? (externalState?.selectedDiffTruncated ?? false) : $repoStore.selectedDiffTruncated,
+  );
   /** Falls back to the cause-neutral phrasing rather than inventing one. */
   let backendCutReason = $derived(
-    $repoStore.selectedDiffTruncationReason ?? "is incomplete",
+    isExternalSource
+      ? (externalState?.selectedDiffTruncationReason ?? "is incomplete")
+      : ($repoStore.selectedDiffTruncationReason ?? "is incomplete"),
   );
   let cutByRenderer = $derived(allLines.length > MAX_RENDER_LINES);
   let truncatedSource = $derived(cutByBackend || cutByRenderer);
@@ -673,7 +739,9 @@
    * the file's real change. The rows are fine to read; they are not a base to
    * stage from.
    */
-  let whitespaceView = $derived($repoStore.selectedIgnoreWhitespace);
+  let whitespaceView = $derived(
+    isExternalSource ? false : $repoStore.selectedIgnoreWhitespace,
+  );
   /** Hunk and line staging is off. Stage File works from the path, not these rows, so it stays on. */
   let stagingBlocked = $derived(truncatedSource || whitespaceView);
   let stagingBlockedReason = $derived(
@@ -723,7 +791,7 @@
    * a body showing something else entirely.
    */
   const outline = $derived(buildOutline(lines));
-  const languagePath = $derived(outlineLanguagePath(outline, $repoStore.selectedFilePath));
+  const languagePath = $derived(outlineLanguagePath(outline, currentFilePath));
 
   /**
    * The language of the file THIS line came from, not the diff's one language.
@@ -733,7 +801,7 @@
    */
   const languageByPath = new Map<string, SupportedLanguage>();
   function languageForLine(index: number): SupportedLanguage {
-    const path = languagePathForLine(outline, index, $repoStore.selectedFilePath) ?? "";
+    const path = languagePathForLine(outline, index, currentFilePath) ?? "";
     let language = languageByPath.get(path);
     if (language === undefined) {
       language = detectLanguageFromPath(path);
@@ -744,12 +812,14 @@
   const title = $derived(
     outlineTitle(
       outline,
-      $repoStore.selectedFilePath ||
-        (compareBase && $repoStore.selectedCommitId
-          ? `compare ${compareLabel(compareBase, $repoStore.selectedCommitId)}`
-          : $repoStore.selectedCommitId
-            ? `commit ${$repoStore.selectedCommitId.slice(0, 8)}`
-            : "Diff"),
+      currentFilePath ||
+        (compareBase && currentCommitId
+          ? `compare ${compareLabel(compareBase, currentCommitId)}`
+          : currentCommitId
+            ? `commit ${currentCommitId.slice(0, 8)}`
+            : isExternalSource
+              ? (externalState?.changeLabel || "Pull request diff")
+              : "Diff"),
     ),
   );
   const churn = $derived(churnSummary(outline.additions, outline.deletions));
@@ -1004,6 +1074,7 @@
   let hunkSymbolsGuard: AsyncGuard | null = null;
 
   $effect(() => {
+    const canCodeintel = supportsCodeintel;
     const repo = $currentRepoPath;
     const section = singleSection;
     const commitId = currentCommitId;
@@ -1013,14 +1084,14 @@
     const head = commitId ? "" : $currentHeadTip;
     const index = indexRevision;
     const key =
-      repo && section?.path
+      canCodeintel && repo && section?.path
         ? [repo, section.path, commitId ?? "", compareBase ?? "", head, String(index), ...section.hunks.map((h) => h.header)].join("\u0000")
         : null;
     if (key === hunkSymbolsKey) return;
     hunkSymbolsKey = key;
     hunkSymbolsGuard?.cancel();
     hunkSymbolsGuard = null;
-    if (!repo || !section?.path) {
+    if (!canCodeintel || !repo || !section?.path) {
       hunkSymbols = new Map();
       return;
     }
@@ -1098,13 +1169,17 @@
   // --- selection and staging ----------------------------------------------
 
   let isWorkingTreeFile = $derived(
-    $repoStore.selectedCommitId === null &&
+    capabilities.canStage &&
+      !isExternalSource &&
+      $repoStore.selectedCommitId === null &&
       $repoStore.statuses.some((s) => s.path === $repoStore.selectedFilePath)
   );
-  let isStaged = $derived($repoStore.selectedIsStaged);
+  let isStaged = $derived(isExternalSource ? false : $repoStore.selectedIsStaged);
 
   const viewedScopeKey = $derived(
-    `${$currentRepoPath ?? ""}\u0000${currentCommitId ?? ""}\u0000${compareBase ?? ""}\u0000${isStaged ? "1" : "0"}`,
+    isExternalSource
+      ? (externalState?.viewedScopeKey ?? "")
+      : `${$currentRepoPath ?? ""}\u0000${currentCommitId ?? ""}\u0000${compareBase ?? ""}\u0000${isStaged ? "1" : "0"}`,
   );
   const viewedFiles = $derived(new Set($viewedFilesStore[viewedScopeKey] ?? []));
   let collapseViewed = $state(false);
@@ -1114,7 +1189,9 @@
   }
 
   const reviewScopeKey = $derived(
-    `diff:${$currentRepoPath ?? ""}\u0000${currentCommitId ?? ""}\u0000${compareBase ?? ""}`,
+    isExternalSource
+      ? (externalState?.reviewScopeKey ?? "")
+      : `diff:${$currentRepoPath ?? ""}\u0000${currentCommitId ?? ""}\u0000${compareBase ?? ""}`,
   );
   const reviewComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
   const reviewCommentsByFile = $derived.by(() => {
@@ -1220,8 +1297,9 @@
         reviewComments,
         {
           target,
-          checkout: $currentRepoPath ?? undefined,
+          checkout: currentRepo ?? undefined,
           label: changeLabel,
+          prNumber: isExternalSource ? externalState?.prNumber : undefined,
         },
         {
           sendToTerminal: (text, checkout) => sendToAgentFromPage(text, checkout),
@@ -1241,6 +1319,7 @@
   }
 
   async function openActiveInPreferredEditor(): Promise<void> {
+    if (!capabilities.canOpenInEditor) return;
     const repo = $currentRepoPath;
     const path = activeViewedPath ?? currentSection?.path ?? currentFilePath;
     if (!repo || !path) return;
@@ -1265,8 +1344,8 @@
   function stepUnviewed(delta: 1 | -1): void {
     const entry = stepUnviewedFile(
       rail,
-      $repoStore.selectedFilePath,
-      $repoStore.selectedIsStaged,
+      currentFilePath,
+      isStaged,
       viewedFiles,
       delta,
     );
@@ -1278,7 +1357,8 @@
   }
 
   let canExpandContext = $derived(
-    Boolean($currentRepoPath && !truncatedSource && !(isWorkingTreeFile && isStaged)),
+    capabilities.supportsExpandContext &&
+      Boolean($currentRepoPath && !truncatedSource && !(isWorkingTreeFile && isStaged)),
   );
 
   async function expandHunkContext(meta: HunkExpansionMeta, direction: "above" | "below"): Promise<void> {
@@ -1337,6 +1417,7 @@
   let filesGuard: AsyncGuard | null = null;
 
   $effect(() => {
+    if (isExternalSource) return;
     const repo = $currentRepoPath;
     const commitId = currentCommitId;
     void filesRetry;
@@ -1386,6 +1467,7 @@
   );
 
   $effect(() => {
+    if (isExternalSource) return;
     const repo = $currentRepoPath;
     const key = compareKey;
     const base = compareBase;
@@ -1429,11 +1511,13 @@
 
   /** Why the file list of the change on screen is missing, when its read failed. */
   const filesError = $derived(
-    compareKey !== null
-      ? (compareRead?.error ?? null)
-      : fetchedFiles?.commitId === $repoStore.selectedCommitId
-        ? (fetchedFiles?.error ?? null)
-        : null,
+    isExternalSource
+      ? (externalState?.filesError ?? null)
+      : compareKey !== null
+        ? (compareRead?.error ?? null)
+        : fetchedFiles?.commitId === $repoStore.selectedCommitId
+          ? (fetchedFiles?.error ?? null)
+          : null,
   );
 
   const filesFailure = $derived(
@@ -1446,47 +1530,55 @@
   );
 
   function retryCommitFiles(): void {
+    if (isExternalSource) {
+      void activeSource.retryFiles?.();
+      return;
+    }
     fetchedFor = null;
     compareFetchedFor = null;
     filesRetry += 1;
   }
 
   const rail = $derived(
-    buildFileRail({
-      // The store's own record of how the selection was made. Inferring it
-      // from which ids are set read a range selection (`filePath` holding
-      // `from...to`, no commit) as a worktree file, and offered the working
-      // tree's files beside a branch comparison.
-      selectionKind: $repoStore.selectionKind,
-      // Only this change's own file list may be shown: a stale one from the
-      // previously selected commit would offer files that are not in the diff
-      // on screen.
-      commitFiles,
-      commitFilesTruncated:
-        compareKey !== null
-          ? compareRead?.files?.truncated === true
-          : details?.files_list_truncated === true,
-      commitFilesTotal: compareKey !== null ? 0 : (details?.files_total_count ?? 0),
-      statuses: $repoStore.statuses,
-    }),
+    isExternalSource
+      ? (externalState?.rail ?? EMPTY_RAIL)
+      : buildFileRail({
+          // The store's own record of how the selection was made. Inferring it
+          // from which ids are set read a range selection (`filePath` holding
+          // `from...to`, no commit) as a worktree file, and offered the working
+          // tree's files beside a branch comparison.
+          selectionKind: $repoStore.selectionKind,
+          // Only this change's own file list may be shown: a stale one from the
+          // previously selected commit would offer files that are not in the diff
+          // on screen.
+          commitFiles,
+          commitFilesTruncated:
+            compareKey !== null
+              ? compareRead?.files?.truncated === true
+              : details?.files_list_truncated === true,
+          commitFilesTotal: compareKey !== null ? 0 : (details?.files_total_count ?? 0),
+          statuses: $repoStore.statuses,
+        }),
   );
   const position = $derived(
-    railPosition(rail, $repoStore.selectedFilePath, $repoStore.selectedIsStaged),
+    railPosition(rail, currentFilePath, isStaged),
   );
   const prevFile = $derived(
-    stepFile(rail, $repoStore.selectedFilePath, $repoStore.selectedIsStaged, -1),
+    stepFile(rail, currentFilePath, isStaged, -1),
   );
   const nextFile = $derived(
-    stepFile(rail, $repoStore.selectedFilePath, $repoStore.selectedIsStaged, 1),
+    stepFile(rail, currentFilePath, isStaged, 1),
   );
 
   // --- History tab ----------------------------------------------------------
   // The rows the Graph view draws; `CommitGraphRail` reads the rest (refs,
   // decorations, older pages, the hover card's reads) from the same stores.
-  const historyRows = $derived($graphStore.rows);
+  const historyRows = $derived(isExternalSource ? [] : $graphStore.rows);
+  const externalCommits = $derived(isExternalSource ? (externalState?.commits ?? []) : []);
 
   /** What the rail's change line says is on screen. */
   const changeLabel = $derived.by(() => {
+    if (isExternalSource) return externalState?.changeLabel ?? "";
     const commitId = currentCommitId;
     if (!commitId) {
       return $repoStore.selectionKind === "range" && $repoStore.selectedFilePath
@@ -1499,10 +1591,18 @@
     return shortHash(commitId);
   });
   const comparingLabel = $derived(
-    compareBase !== null && currentCommitId ? compareLabel(compareBase, currentCommitId) : null,
+    isExternalSource
+      ? (externalState?.comparingLabel ?? null)
+      : compareBase !== null && currentCommitId
+        ? compareLabel(compareBase, currentCommitId)
+        : null,
   );
 
-  const hasRail = $derived(rail.entries.length > 0 || historyRows.length > 0 || $repoStore.currentPath !== null);
+  const hasRail = $derived(
+    isExternalSource
+      ? rail.entries.length > 0 || externalCommits.length > 0
+      : rail.entries.length > 0 || historyRows.length > 0 || $repoStore.currentPath !== null,
+  );
 
   // A3: layered blast over the files in this change set (no min_rung).
   let changeSetPathsKey = $derived(
@@ -1516,12 +1616,13 @@
     // Both dependencies are strings compared by value, so a repoStore publish
     // that changed neither the repository nor the change-set's paths does not
     // re-issue the layered walk.
+    const canCodeintel = supportsCodeintel;
     const repo = $currentRepoPath;
     void changeSetPathsKey;
     untrack(() => {
       const paths = rail.entries.map((e) => e.path);
       changeSetBlastGuard?.cancel();
-      if (!repo || paths.length === 0) {
+      if (!canCodeintel || !repo || paths.length === 0) {
         changeSetBlast = null;
         changeSetBlastLoading = false;
         return;
@@ -1580,6 +1681,7 @@
   let pendingDiffGdTimer: ReturnType<typeof setTimeout> | null = null;
 
   async function jumpToDiffSymbol(symbolName: string): Promise<void> {
+    if (!capabilities.supportsCodeintel) return;
     const repo = $currentRepoPath;
     if (!repo || !symbolName) return;
     const currentPath = activeViewedPath ?? currentSection?.path ?? currentFilePath ?? "";
@@ -1594,6 +1696,7 @@
   }
 
   function handleDiffTokenClick(event: MouseEvent, line: AnnotatedDiffLine, spanText: string): void {
+    if (!capabilities.supportsCodeintel) return;
     if (!(event.metaKey || event.ctrlKey) || event.altKey) return;
     const body =
       line.content.length > 0 && (line.content[0] === "+" || line.content[0] === "-" || line.content[0] === " ")
@@ -1847,7 +1950,7 @@
         return;
       }
       bracketPrefix = null;
-      if (lower === "o") {
+      if (lower === "o" && capabilities.canOpenInEditor) {
         event.preventDefault();
         void openActiveInPreferredEditor();
         return;
@@ -1876,7 +1979,7 @@
       toggleHistory();
       return;
     }
-    if (event.code === "KeyT" && !event.shiftKey && $repoStore.currentPath !== null) {
+    if (event.code === "KeyT" && !event.shiftKey && capabilities.supportsTurns && $repoStore.currentPath !== null) {
       if (typing) return;
       event.preventDefault();
       toggleTurns();
@@ -1974,6 +2077,10 @@
 
   /** Opens a rail entry through whichever command its source requires. */
   function openRailEntry(entry: RailEntry): void {
+    if (isExternalSource) {
+      void activeSource.openRailEntry(entry);
+      return;
+    }
     const commitId = $repoStore.selectedCommitId;
     if (rail.source === "compare" && commitId && compareBase) {
       void repoStore.selectCompareFileDiff(compareBase, commitId, entry.path);
@@ -2046,6 +2153,7 @@
   }
 
   async function stageHunk(hunkIndex: number) {
+    if (!capabilities.canStage) return;
     if (stagingBlocked || !$repoStore.selectedFilePath) return;
     const patch = buildFilePatchForHunk(lines, $repoStore.selectedFilePath, hunkIndex);
     if (!patch) return;
@@ -2079,6 +2187,7 @@
   }
 
   async function stageSelected(isStaging: boolean) {
+    if (!capabilities.canStage) return;
     if (stagingBlocked || !$repoStore.selectedFilePath || selectedLines.size === 0) return;
     const patch = buildFilePatchFromLines(lines, $repoStore.selectedFilePath, selectedLines);
     if (!patch) return;
@@ -2088,7 +2197,7 @@
   }
 
   async function copyPatch(): Promise<void> {
-    const text = $repoStore.selectedDiff;
+    const text = selectedDiffRaw;
     if (!text) return;
     if (!(await copyText(text))) {
       toastStore.error("Couldn't copy the patch to the clipboard");
@@ -2112,7 +2221,9 @@
   });
   let emptyCopy = $derived(
     emptyDiffCopy(
-      $repoStore.selectedCommitId !== null && compareBase === null && selectedGraphRow?.is_merge === true,
+      isExternalSource
+        ? (externalState?.emptyMergeCommit ?? false)
+        : $repoStore.selectedCommitId !== null && compareBase === null && selectedGraphRow?.is_merge === true,
     )
   );
 
@@ -2181,7 +2292,7 @@
   /** Wrapping actually in effect — asked for, and either under limit or explicitly overridden. */
   const wrapping = $derived(wordWrap && (wrapAvailable || forceWrapOverride));
 
-  const activeImagePath = $derived(singleSection?.path ?? $repoStore.selectedFilePath);
+  const activeImagePath = $derived(singleSection?.path ?? currentFilePath);
   const isSingleImageCandidate = $derived(
     isImagePath(activeImagePath) &&
       (singleSection?.binary === true || lines.length === 0 || outline.files.length <= 1),
@@ -2212,14 +2323,14 @@
    */
   const viewSelectionKey = $derived(
     [
-      $repoStore.selectedFilePath,
-      $repoStore.selectedCommitId,
+      currentFilePath,
+      currentCommitId,
       compareBase ?? "",
-      $repoStore.selectedIsStaged,
-      $repoStore.selectedIgnoreWhitespace,
+      isStaged,
+      whitespaceView,
     ].join("\u0000"),
   );
-  const selectedDiffText = $derived($repoStore.selectedDiff);
+  const selectedDiffText = $derived(selectedDiffRaw);
 
   $effect(() => {
     void viewSelectionKey;
@@ -2270,12 +2381,12 @@
 
   $effect(() => {
     const path = singleSection?.path ?? currentFilePath;
-    const repo = $currentRepoPath;
+    const repo = currentRepo;
     const commitId = currentCommitId;
     const baseId = compareBase;
     const key =
       showingImage && path && repo
-        ? `${repo}\u0000${path}\u0000${commitId ?? ""}\u0000${baseId ?? ""}`
+        ? `${activeSource.kind}\u0000${repo}\u0000${path}\u0000${commitId ?? ""}\u0000${baseId ?? ""}`
         : null;
     if (key === imageBlobKey) return;
     imageBlobKey = key;
@@ -2332,6 +2443,18 @@
     baseId: string | null;
   }): Promise<void> {
     imageLoading = true;
+    if (isExternalSource) {
+      const { oldSide, newSide } = await activeSource.loadImageBlobs(
+        request.path,
+        request.commitId,
+        request.baseId,
+      );
+      if (imageBlobKey !== request.key) return;
+      newImageSide = newSide;
+      oldImageSide = oldSide;
+      imageLoading = false;
+      return;
+    }
     // A comparison's old side is its base; a commit's is its first parent;
     // the working tree's is HEAD.
     const previousRev = request.baseId ?? (request.commitId ? `${request.commitId}^` : "HEAD");
@@ -2349,14 +2472,22 @@
     if (imageRequest) void loadImageBlobs(imageRequest);
   }
 
-  const pending = $derived($repoStore.selectedDiffPending);
+  const pending = $derived(
+    isExternalSource ? (externalState?.selectedDiffPending ?? false) : $repoStore.selectedDiffPending,
+  );
   /** Why the selected diff could not be read; per selection, not the repository's `error`. */
-  const diffError = $derived($repoStore.selectedDiffError);
+  const diffError = $derived(
+    isExternalSource ? (externalState?.selectedDiffError ?? null) : $repoStore.selectedDiffError,
+  );
   const diffFailure = $derived(diffError ? describeFailure({ verb: "read", object: "this diff" }, diffError) : null);
   const showEmpty = $derived(!pending && !diffError && lines.length === 0);
 
   /** Asks again for the selection whose read failed, through the same store call that failed. */
   function retryDiff(): void {
+    if (isExternalSource) {
+      void activeSource.retryDiff();
+      return;
+    }
     const {
       selectedCommitId: commitId,
       selectedCompareBase: base,
@@ -2396,6 +2527,19 @@
   <div
     class="flex shrink-0 select-none flex-wrap items-center gap-x-2 gap-y-1 px-3 py-1.5 font-sans"
   >
+    {#if onBack}
+      <button
+        type="button"
+        class="gp-btn shrink-0 text-textMuted"
+        data-size="sm"
+        data-testid="diff-back-btn"
+        onclick={onBack}
+        title="Back to pull request overview"
+      >
+        <ArrowLeft size={13} />
+        <span>{backLabel ?? changeLabel}</span>
+      </button>
+    {/if}
     {#if languagePath}
       <LanguageLogo filePath={languagePath} size={15} class="shrink-0" />
     {:else}
@@ -2430,23 +2574,25 @@
         {isStaged ? "Staged" : "Unstaged"}
       </span>
     {/if}
-    {#if !impactAvailable}
-      <span class="gp-chip shrink-0" data-kind="label" data-tone="unknown" title={impactUnavailableTitle}>
-        Impact unavailable
-      </span>
-    {:else if impactEdges > 0}
-      <!-- Scope is stated on the chip because the panel below answers the same
-           question for the whole change set. Two unlabelled impact numbers on
-           one screen read as a contradiction rather than as two scopes.
-           The walk qualification rides in the wording ("at least N") instead
-           of a separate warning word beside it: same disclosure, one chip. -->
-      <span class="gp-chip shrink-0" data-kind="label" data-tone="accent" title={impactEdgesTitle}>
-        {hedgedCount(impactEdges, Boolean(impactWalkIncomplete), "caller")}
-        <span class="opacity-70">· this file</span>
-      </span>
-    {/if}
-    {#if impactAvailable}
-      <RungFilterControl bind:minRung histogram={impactRungs} layeredImpactActive={false} />
+    {#if capabilities.supportsCodeintel}
+      {#if !impactAvailable}
+        <span class="gp-chip shrink-0" data-kind="label" data-tone="unknown" title={impactUnavailableTitle}>
+          Impact unavailable
+        </span>
+      {:else if impactEdges > 0}
+        <!-- Scope is stated on the chip because the panel below answers the same
+             question for the whole change set. Two unlabelled impact numbers on
+             one screen read as a contradiction rather than as two scopes.
+             The walk qualification rides in the wording ("at least N") instead
+             of a separate warning word beside it: same disclosure, one chip. -->
+        <span class="gp-chip shrink-0" data-kind="label" data-tone="accent" title={impactEdgesTitle}>
+          {hedgedCount(impactEdges, Boolean(impactWalkIncomplete), "caller")}
+          <span class="opacity-70">· this file</span>
+        </span>
+      {/if}
+      {#if impactAvailable}
+        <RungFilterControl bind:minRung histogram={impactRungs} layeredImpactActive={false} />
+      {/if}
     {/if}
 
     <div class="ml-auto flex shrink-0 items-center gap-2">
@@ -2496,7 +2642,7 @@
         </button>
       {/if}
 
-      {#if $repoStore.statuses.length > 0 && $repoStore.selectedCommitId === null}
+      {#if capabilities.localMutations && $repoStore.statuses.length > 0 && $repoStore.selectedCommitId === null}
         <AgentCommitMenu align="right" />
       {/if}
     </div>
@@ -2525,23 +2671,23 @@
     <!-- The commit graph's way in from the toolbar. The rail's own History
          tab is only reachable while the rail is open, and ⌥H is invisible
          until someone tells you about it; this is on screen either way. -->
-    {#if historyRows.length > 0}
+    {#if isExternalSource ? externalCommits.length > 0 : historyRows.length > 0}
       <button
         type="button"
         class="gp-btn {historyShowing ? PRESSED : 'text-textMuted'}"
         data-size="sm"
         aria-pressed={historyShowing}
         onclick={toggleHistory}
-        aria-label="Commit history"
-        title="{historyShowing ? 'Back to the file list' : 'Commit history — pick or compare commits'} ({shortcutTextLabel('⌥H', $hostPlatform.os)})"
+        aria-label={isExternalSource ? "Pull request commits" : "Commit history"}
+        title="{historyShowing ? 'Back to the file list' : isExternalSource ? 'Pick a pull request commit' : 'Commit history — pick or compare commits'} ({shortcutTextLabel('⌥H', $hostPlatform.os)})"
         data-diff-history-toggle
       >
         <GitBranch size={13} />
-        <span class="hidden sm:inline">History</span>
+        <span class="hidden sm:inline">{isExternalSource ? `Commits (${externalCommits.length})` : "History"}</span>
       </button>
     {/if}
 
-    {#if $repoStore.currentPath !== null}
+    {#if capabilities.supportsTurns && $repoStore.currentPath !== null}
       <button
         type="button"
         class="gp-btn {turnsShowing ? PRESSED : 'text-textMuted'}"
@@ -2636,7 +2782,7 @@
           class="gp-btn text-textMuted"
           data-size="sm"
           onclick={copyPatch}
-          disabled={!$repoStore.selectedDiff}
+          disabled={!selectedDiffRaw}
           title={cutByBackend
             ? `Copy the first part of this patch — this diff ${backendCutReason}`
             : "Copy the whole patch as unified diff text"}
@@ -2651,19 +2797,21 @@
       {/if}
 
       {#if !showingImage}
-        <button
-          type="button"
-          onclick={() => void openActiveInPreferredEditor()}
-          disabled={!$currentRepoPath || !(activeViewedPath ?? currentSection?.path ?? currentFilePath)}
-          title="Open in preferred editor (O)"
-          class="gp-btn text-textMuted"
-          data-size="sm"
-          data-testid="diff-open-in-editor"
-          aria-label="Open in preferred editor"
-        >
-          <ExternalLink size={13} />
-          <span class="hidden md:inline">Editor</span>
-        </button>
+        {#if capabilities.canOpenInEditor}
+          <button
+            type="button"
+            onclick={() => void openActiveInPreferredEditor()}
+            disabled={!$currentRepoPath || !(activeViewedPath ?? currentSection?.path ?? currentFilePath)}
+            title="Open in preferred editor (O)"
+            class="gp-btn text-textMuted"
+            data-size="sm"
+            data-testid="diff-open-in-editor"
+            aria-label="Open in preferred editor"
+          >
+            <ExternalLink size={13} />
+            <span class="hidden md:inline">Editor</span>
+          </button>
+        {/if}
 
         {#if reviewComments.length > 0}
           <button
@@ -2733,14 +2881,16 @@
           <span class="hidden md:inline">Wrap</span>
         </button>
 
-        <label class="flex cursor-pointer items-center gap-1.5 text-meta text-textMuted hover:text-textPrimary">
-          <Checkbox
-            checked={$repoStore.selectedIgnoreWhitespace}
-            onchange={(next) => repoStore.setIgnoreWhitespace(next)}
-            ariaLabel="Ignore whitespace-only changes"
-          />
-          <span class="hidden lg:inline">Ignore whitespace</span>
-        </label>
+        {#if capabilities.supportsIgnoreWhitespace}
+          <label class="flex cursor-pointer items-center gap-1.5 text-meta text-textMuted hover:text-textPrimary">
+            <Checkbox
+              checked={$repoStore.selectedIgnoreWhitespace}
+              onchange={(next) => repoStore.setIgnoreWhitespace(next)}
+              ariaLabel="Ignore whitespace-only changes"
+            />
+            <span class="hidden lg:inline">Ignore whitespace</span>
+          </label>
+        {/if}
 
         {#if activeViewedPath && lines.length > 0}
           <label
@@ -2754,6 +2904,21 @@
             />
             <span class="hidden lg:inline">Viewed</span>
           </label>
+        {/if}
+
+        {#if isExternalSource && rail.entries.length > 1}
+          <button
+            type="button"
+            class="gp-btn"
+            data-variant="primary"
+            data-size="sm"
+            data-testid="diff-next-unviewed-btn"
+            onclick={() => stepUnviewed(1)}
+            title="Jump to next unviewed file (]f)"
+          >
+            <span>Next unviewed</span>
+            <ArrowRight size={12} />
+          </button>
         {/if}
 
         <div class="gp-segmented" role="group" aria-label="Diff layout">
@@ -2774,17 +2939,19 @@
             Split
           </button>
         </div>
-        <button
-          type="button"
-          class="gp-icon-btn text-textMuted"
-          data-size="sm"
-          data-testid="diff-popout-btn"
-          title="Pop out DiffViewer into a separate window"
-          aria-label="Pop out DiffViewer"
-          onclick={() => void openPopoutWindow("diff", $currentRepoPath)}
-        >
-          <PictureInPicture2 size={13} />
-        </button>
+        {#if capabilities.supportsPopout}
+          <button
+            type="button"
+            class="gp-icon-btn text-textMuted"
+            data-size="sm"
+            data-testid="diff-popout-btn"
+            title="Pop out DiffViewer into a separate window"
+            aria-label="Pop out DiffViewer"
+            onclick={() => void openPopoutWindow("diff", $currentRepoPath)}
+          >
+            <PictureInPicture2 size={13} />
+          </button>
+        {/if}
       {/if}
     </div>
   </div>
@@ -2837,7 +3004,7 @@
     </div>
   {/if}
 
-  {#if rail.entries.length > 0}
+  {#if capabilities.supportsCodeintel && rail.entries.length > 0}
     <div class="mx-3 mt-2 shrink-0">
       <!-- Named by its scope, because the header chip answers the same
            question for the open file alone. The count is the whole changed
@@ -2869,15 +3036,76 @@
     </div>
   {/if}
   <div class="relative flex min-h-0 flex-1 overflow-hidden">
+    {#snippet localHistoryRail()}
+      <CommitGraphRail
+        consumer="diff-history"
+        idPrefix="diff-history"
+        width={railWidth}
+        selectedCommitId={$repoStore.selectedCommitId}
+        {compareBase}
+        onOpenCommit={pickHistoryCommit}
+        onCompare={compareCommits}
+        onExitCompare={exitCompare}
+        onPickWorkingTree={pickWorkingTree}
+      />
+    {/snippet}
+    {#snippet prCommitsRail()}
+      <div class="min-h-0 flex-1 overflow-y-auto gp-scroll py-1 font-sans" data-testid="pr-commits-rail">
+        <button
+          type="button"
+          class="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-meta hover:bg-surfaceHover {currentCommitId === null
+            ? 'bg-accent/10 text-accent font-medium'
+            : 'text-textPrimary'}"
+          aria-current={currentCommitId === null ? "true" : undefined}
+          onclick={() => {
+            railTab = "files";
+            void activeSource.selectCommit(null);
+          }}
+        >
+          <span class="truncate">All commits</span>
+          <span class="shrink-0 font-mono text-micro tabular-nums opacity-70">{externalCommits.length}</span>
+        </button>
+        {#each externalCommits as commit (commit.oid)}
+          {@const active = currentCommitId === commit.oid}
+          <button
+            type="button"
+            class="flex w-full flex-col gap-0.5 border-t border-edge/40 px-2.5 py-1.5 text-left hover:bg-surfaceHover {active
+              ? 'bg-accent/10 text-accent'
+              : 'text-textPrimary'}"
+            aria-current={active ? "true" : undefined}
+            data-pr-commit={commit.oid}
+            onclick={() => {
+              railTab = "files";
+              void activeSource.selectCommit(commit.oid);
+            }}
+          >
+            <div class="flex items-center justify-between gap-1.5">
+              <span class="font-mono text-micro text-accent">{commit.shortOid}</span>
+              {#if commit.author}
+                <span class="truncate text-micro text-textMuted">{commit.author}</span>
+              {/if}
+            </div>
+            <span class="truncate text-meta">{commit.summary}</span>
+          </button>
+        {/each}
+      </div>
+    {/snippet}
+    {#snippet localTurnsRail()}
+      <LazyMount
+        load={loadTurnCheckpointsPanel}
+        name="Agent turn checkpoints"
+        props={{ repoPath: $repoStore.currentPath }}
+      />
+    {/snippet}
     {#if railOpen && hasRail}
       <DiffFileRail
         {rail}
-        currentPath={$repoStore.selectedFilePath}
-        currentIsStaged={$repoStore.selectedIsStaged}
+        currentPath={currentFilePath}
+        currentIsStaged={isStaged}
         {changeLabel}
         comparing={comparingLabel}
         onExitCompare={exitCompare}
-        previewMarkers={$previewMarkers}
+        previewMarkers={capabilities.supportsCodeintel ? $previewMarkers : null}
         viewedPaths={viewedFiles}
         bind:collapseViewed
         commentCounts={reviewCommentsByFile}
@@ -2886,28 +3114,11 @@
         width={railWidth}
         onResize={(next) => (railWidth = next)}
         bind:tab={railTab}
-      >
-        {#snippet history()}
-          <CommitGraphRail
-            consumer="diff-history"
-            idPrefix="diff-history"
-            width={railWidth}
-            selectedCommitId={$repoStore.selectedCommitId}
-            {compareBase}
-            onOpenCommit={pickHistoryCommit}
-            onCompare={compareCommits}
-            onExitCompare={exitCompare}
-            onPickWorkingTree={pickWorkingTree}
-          />
-        {/snippet}
-        {#snippet turns()}
-          <LazyMount
-            load={loadTurnCheckpointsPanel}
-            name="Agent turn checkpoints"
-            props={{ repoPath: $repoStore.currentPath }}
-          />
-        {/snippet}
-      </DiffFileRail>
+        history={isExternalSource ? (externalCommits.length > 0 ? prCommitsRail : undefined) : localHistoryRail}
+        historyLabel={isExternalSource ? "Commits" : "History"}
+        historyCount={isExternalSource ? externalCommits.length : null}
+        turns={capabilities.supportsTurns ? localTurnsRail : undefined}
+      />
     {/if}
 
     <div class="flex min-w-0 flex-1 flex-col">
@@ -2984,7 +3195,7 @@
             load={loadImageDiffViewer}
             name="The image comparison view"
             props={{
-              filePath: singleSection?.path ?? $repoStore.selectedFilePath ?? "image",
+              filePath: singleSection?.path ?? currentFilePath ?? "image",
               oldSrc,
               newSrc,
               status: imageStatus,

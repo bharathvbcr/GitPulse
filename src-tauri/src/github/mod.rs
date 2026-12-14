@@ -2795,6 +2795,15 @@ pub fn execute_outbox_update_issue(
     }
 }
 
+/// One commit in a pull request, from `gh pr view --json commits`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestCommit {
+    pub oid: String,
+    pub message_headline: String,
+    pub author: String,
+    pub committed_date: String,
+}
+
 /// One pull request in detail, from `gh pr view`: what a reader needs before
 /// reviewing or merging it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2811,6 +2820,10 @@ pub struct PullRequestDetail {
     /// `--match-head-commit`, so a push after the reader looked refuses the
     /// merge instead of merging commits nobody reviewed here.
     pub head_oid: String,
+    /// The base commit as gh saw it, used to fetch pre-PR image blobs on demand.
+    pub base_oid: String,
+    /// Commits belonging to this pull request in chronological order.
+    pub commits: Vec<PullRequestCommit>,
     pub body: String,
     /// True when `body` was cut at [`PR_BODY_DISPLAY_BYTES`].
     pub body_truncated: bool,
@@ -2829,6 +2842,26 @@ pub struct PullRequestDetail {
 pub const PR_BODY_DISPLAY_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Deserialize)]
+struct GhPrCommitAuthor {
+    #[serde(default)]
+    login: String,
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhPrCommit {
+    #[serde(default)]
+    oid: String,
+    #[serde(rename = "messageHeadline", default)]
+    message_headline: String,
+    #[serde(default)]
+    authors: Vec<GhPrCommitAuthor>,
+    #[serde(rename = "committedDate", default)]
+    committed_date: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct GhPullRequestDetail {
     number: u64,
     title: String,
@@ -2843,6 +2876,10 @@ struct GhPullRequestDetail {
     base_ref_name: String,
     #[serde(rename = "headRefOid", default)]
     head_ref_oid: String,
+    #[serde(rename = "baseRefOid", default)]
+    base_ref_oid: String,
+    #[serde(default)]
+    commits: Vec<GhPrCommit>,
     #[serde(default)]
     body: String,
     #[serde(default)]
@@ -2870,7 +2907,7 @@ fn pr_view_leading_args(number: &str) -> Vec<&str> {
         "view",
         number,
         "--json",
-        "number,title,state,url,isDraft,author,headRefName,baseRefName,headRefOid,body,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup",
+        "number,title,state,url,isDraft,author,headRefName,baseRefName,headRefOid,baseRefOid,commits,body,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup",
     ]
 }
 
@@ -2888,6 +2925,32 @@ fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
     } else {
         clean_body
     };
+    let commits = pr
+        .commits
+        .into_iter()
+        .filter(|c| !c.oid.trim().is_empty())
+        .map(|c| {
+            let author = c
+                .authors
+                .into_iter()
+                .find_map(|a| {
+                    if !a.login.trim().is_empty() {
+                        Some(a.login)
+                    } else if !a.name.trim().is_empty() {
+                        Some(a.name)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_default();
+            PullRequestCommit {
+                oid: c.oid,
+                message_headline: sanitize_gh_title(&c.message_headline),
+                author,
+                committed_date: c.committed_date,
+            }
+        })
+        .collect();
     Ok(PullRequestDetail {
         number: pr.number,
         title: sanitize_gh_title(&pr.title),
@@ -2898,6 +2961,8 @@ fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
         head_ref: pr.head_ref_name,
         base_ref: pr.base_ref_name,
         head_oid: pr.head_ref_oid,
+        base_oid: pr.base_ref_oid,
+        commits,
         body,
         body_truncated,
         additions: pr.additions,
@@ -2995,6 +3060,281 @@ pub fn fetch_pull_request_diff(
     )?;
     let patch = String::from_utf8_lossy(&stdout);
     Ok(parse_pr_diff(number, &patch))
+}
+
+/// Cap on remote file blob payloads fetched for PR image/SVG previews (10 MiB).
+pub const MAX_PR_BLOB_BYTES: usize = 10 * 1024 * 1024;
+
+/// Old and new file blobs for one file in a remote pull request, fetched on
+/// demand for visual image/SVG comparison inside `DiffViewer`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PullRequestFileBlobs {
+    pub file_path: String,
+    pub old_blob: Option<crate::engine::git_reader::FileBlob>,
+    pub new_blob: Option<crate::engine::git_reader::FileBlob>,
+    pub old_error: Option<String>,
+    pub new_error: Option<String>,
+}
+
+/// Validates a hex git commit OID before interpolating it into a GitHub API path.
+fn validate_commit_oid(commit_oid: &str) -> Result<&str, String> {
+    let trimmed = commit_oid.trim();
+    if !(4..=64).contains(&trimmed.len()) || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Invalid commit OID".to_string());
+    }
+    Ok(trimmed)
+}
+
+/// Validates a repository-relative file path before calling the GitHub Contents API.
+fn validate_pr_file_path(file_path: &str) -> Result<&str, String> {
+    let trimmed = file_path.trim().trim_start_matches('/');
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err("Invalid file path".to_string());
+    }
+    for segment in trimmed.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err("Invalid file path".to_string());
+        }
+    }
+    Ok(trimmed)
+}
+
+/// Validates a git ref or OID passed as a query parameter to the GitHub Contents API.
+fn validate_git_ref_param(git_ref: &str) -> Result<&str, String> {
+    let trimmed = git_ref.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 256
+        || trimmed.contains("..")
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() || b == b' ' || b == b'?' || b == b'#' || b == b'&')
+    {
+        return Err("Invalid git ref".to_string());
+    }
+    Ok(trimmed)
+}
+
+/// Percent-encodes one URL path segment or query value (RFC 3986 unreserved set).
+fn encode_uri_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// Encodes each path segment separately so `/` stays a path separator for GitHub Contents API.
+fn encode_contents_path(file_path: &str) -> String {
+    file_path
+        .split('/')
+        .map(encode_uri_component)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// MIME type and image flag derived from a file path's extension.
+fn pr_blob_mime(file_path: &str) -> (&'static str, bool) {
+    let ext = file_path
+        .rsplit('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => ("image/png", true),
+        "jpg" | "jpeg" => ("image/jpeg", true),
+        "gif" => ("image/gif", true),
+        "webp" => ("image/webp", true),
+        "svg" => ("image/svg+xml", true),
+        "ico" => ("image/x-icon", true),
+        "bmp" => ("image/bmp", true),
+        "avif" => ("image/avif", true),
+        _ => ("application/octet-stream", false),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct GhContentsResponse {
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    encoding: Option<String>,
+    #[serde(default)]
+    size: usize,
+}
+
+fn parse_gh_contents_blob(
+    file_path: &str,
+    stdout: &[u8],
+) -> Result<crate::engine::git_reader::FileBlob, String> {
+    use base64::Engine as _;
+
+    let payload: GhContentsResponse = serde_json::from_slice(stdout)
+        .map_err(|e| format!("could not parse GitHub file contents response: {e}"))?;
+    if payload.size > MAX_PR_BLOB_BYTES {
+        return Err(format!(
+            "file exceeds {} MB preview limit",
+            MAX_PR_BLOB_BYTES / (1024 * 1024)
+        ));
+    }
+    let raw_b64 = payload
+        .content
+        .ok_or_else(|| "GitHub API returned no inline content for this file".to_string())?;
+    if payload
+        .encoding
+        .as_deref()
+        .is_some_and(|enc| !enc.eq_ignore_ascii_case("base64"))
+    {
+        return Err("unsupported content encoding from GitHub API".to_string());
+    }
+    let compact_b64: String = raw_b64
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    let (mime, is_image) = pr_blob_mime(file_path);
+    let is_svg = mime == "image/svg+xml";
+    let text = if is_svg {
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(&compact_b64)
+            .map_err(|e| format!("could not decode base64 SVG content: {e}"))?;
+        if decoded.len() > MAX_PR_BLOB_BYTES {
+            return Err(format!(
+                "file exceeds {} MB preview limit",
+                MAX_PR_BLOB_BYTES / (1024 * 1024)
+            ));
+        }
+        Some(String::from_utf8_lossy(&decoded).into_owned())
+    } else {
+        None
+    };
+    Ok(crate::engine::git_reader::FileBlob {
+        path: file_path.to_string(),
+        is_binary: !is_svg,
+        is_image,
+        mime: mime.to_string(),
+        text,
+        base64: Some(compact_b64),
+        invalid_utf8_bytes: 0,
+        eol: None,
+        disk_base: None,
+    })
+}
+
+fn fetch_single_pr_blob(
+    remote: &GitHubRepoRef,
+    file_path: &str,
+    git_ref: &str,
+) -> (Option<crate::engine::git_reader::FileBlob>, Option<String>) {
+    let endpoint = format!(
+        "repos/{}/{}/contents/{}?ref={}",
+        encode_uri_component(&remote.owner),
+        encode_uri_component(&remote.name),
+        encode_contents_path(file_path),
+        encode_uri_component(git_ref),
+    );
+    match capture_gh_api(remote, &endpoint, Duration::from_secs(30)) {
+        Ok(out) if out.success => match parse_gh_contents_blob(file_path, &out.stdout) {
+            Ok(blob) => (Some(blob), None),
+            Err(err) => (None, Some(err)),
+        },
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            // Newly added or deleted files do not exist on the opposite side;
+            // GitHub returns HTTP 404, which is a clean absence, not an error.
+            if stderr.contains("404") || stdout.contains("Not Found") {
+                (None, None)
+            } else {
+                let msg = if stderr.trim().is_empty() {
+                    stdout.trim().to_string()
+                } else {
+                    stderr.trim().to_string()
+                };
+                (None, Some(bounded_error(msg)))
+            }
+        }
+        Err(err) => (None, Some(bounded_error(err.message().to_string()))),
+    }
+}
+
+/// Fetches the unified diff for one commit in a pull request via `gh api`.
+/// Read-only and on-demand.
+pub fn fetch_pull_request_commit_diff(
+    repo_path: &str,
+    number: u64,
+    commit_oid: &str,
+) -> Result<PullRequestDiff, CommandError> {
+    if number == 0 {
+        return Err("Invalid pull request number".into());
+    }
+    let oid = validate_commit_oid(commit_oid)?;
+    let _repo = validate_repo(repo_path)?;
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    let remote = discover_github_remote(repo_path)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    let endpoint = format!(
+        "repos/{}/{}/commits/{}",
+        encode_uri_component(&remote.owner),
+        encode_uri_component(&remote.name),
+        oid,
+    );
+    let mut args = vec![
+        "api".to_string(),
+        "-H".to_string(),
+        "Accept: application/vnd.github.v3.diff".to_string(),
+        endpoint,
+    ];
+    args.extend(api_host_flags(&remote));
+    let out = capture_gh_args(&args, Duration::from_secs(45))?;
+    if !out.success {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let msg = if stderr.trim().is_empty() {
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        } else {
+            stderr.trim().to_string()
+        };
+        return Err(bounded_error(msg).into());
+    }
+    let patch = String::from_utf8_lossy(&out.stdout);
+    Ok(parse_pr_diff(number, &patch))
+}
+
+/// Fetches old and new file blobs for one file in a pull request via `gh api`.
+/// Each side is fetched independently so a 404 or error on one side does not
+/// discard the other side. Read-only and on-demand.
+pub fn fetch_pull_request_file_blobs(
+    repo_path: &str,
+    number: u64,
+    file_path: &str,
+    base_ref: &str,
+    head_ref: &str,
+) -> Result<PullRequestFileBlobs, CommandError> {
+    if number == 0 {
+        return Err("Invalid pull request number".into());
+    }
+    let clean_path = validate_pr_file_path(file_path)?;
+    let clean_base = validate_git_ref_param(base_ref)?;
+    let clean_head = validate_git_ref_param(head_ref)?;
+    let _repo = validate_repo(repo_path)?;
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    let remote = discover_github_remote(repo_path)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    let (old_blob, old_error) = fetch_single_pr_blob(&remote, clean_path, clean_base);
+    let (new_blob, new_error) = fetch_single_pr_blob(&remote, clean_path, clean_head);
+    Ok(PullRequestFileBlobs {
+        file_path: clean_path.to_string(),
+        old_blob,
+        new_blob,
+        old_error,
+        new_error,
+    })
 }
 
 /// What a review says.
@@ -4331,6 +4671,8 @@ mod tests {
         let detail = parse_pr_view(json.to_string().as_bytes()).unwrap();
         assert_eq!(detail.author, "ada");
         assert_eq!(detail.head_oid, "b".repeat(40));
+        assert_eq!(detail.base_oid, "");
+        assert!(detail.commits.is_empty());
         assert_eq!(
             (detail.additions, detail.deletions, detail.changed_files),
             (3, 1, 2)
@@ -4344,6 +4686,81 @@ mod tests {
             "cut before the 2-byte é"
         );
         assert!(parse_pr_view(b"not json").is_err());
+    }
+
+    #[test]
+    fn parse_pr_view_extracts_base_oid_and_commits() {
+        let json = serde_json::json!({
+            "number": 412, "title": "Unify PR diff", "state": "OPEN",
+            "url": "https://github.com/acme/gitpulse/pull/412",
+            "isDraft": false, "author": {"login": "elena"},
+            "headRefName": "feat/pr-review-diff", "baseRefName": "main",
+            "headRefOid": "a".repeat(40), "baseRefOid": "c".repeat(40),
+            "commits": [
+                {
+                    "oid": "9b72d11000000000000000000000000000000000",
+                    "messageHeadline": "chore(diff): word-level token highlighter",
+                    "authors": [{"login": "elena", "name": "Elena Rostova"}],
+                    "committedDate": "2026-12-13T15:00:00Z"
+                },
+                {
+                    "oid": "8a3f91c000000000000000000000000000000000",
+                    "messageHeadline": "feat(pr): add split diff & inline thread",
+                    "authors": [{"name": "Fallback Name"}],
+                    "committedDate": "2026-12-13T20:00:00Z"
+                }
+            ],
+            "body": "Body", "additions": 10, "deletions": 2, "changedFiles": 3,
+            "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
+            "reviewDecision": "APPROVED", "statusCheckRollup": []
+        });
+        let detail = parse_pr_view(json.to_string().as_bytes()).unwrap();
+        assert_eq!(detail.base_oid, "c".repeat(40));
+        assert_eq!(detail.commits.len(), 2);
+        assert_eq!(detail.commits[0].author, "elena");
+        assert_eq!(
+            detail.commits[0].message_headline,
+            "chore(diff): word-level token highlighter"
+        );
+        assert_eq!(detail.commits[1].author, "Fallback Name");
+    }
+
+    #[test]
+    fn validate_pr_remote_inputs_and_parse_contents_blob() {
+        assert!(validate_commit_oid("8a3f91c").is_ok());
+        assert!(validate_commit_oid("not-a-sha!").is_err());
+        assert!(validate_commit_oid("../etc").is_err());
+        assert!(validate_pr_file_path("assets/logo.png").is_ok());
+        assert!(validate_pr_file_path("../secret.png").is_err());
+        assert!(validate_pr_file_path("").is_err());
+        assert!(validate_git_ref_param("main").is_ok());
+        assert!(validate_git_ref_param("a..b").is_err());
+
+        let svg_payload = serde_json::json!({
+            "content": "PHN2Zz48L3N2Zz4=\n",
+            "encoding": "base64",
+            "size": 11
+        });
+        let svg_blob =
+            parse_gh_contents_blob("brand/logo.svg", svg_payload.to_string().as_bytes()).unwrap();
+        assert!(svg_blob.is_image);
+        assert!(!svg_blob.is_binary);
+        assert_eq!(svg_blob.mime, "image/svg+xml");
+        assert_eq!(svg_blob.text.as_deref(), Some("<svg></svg>"));
+        assert_eq!(svg_blob.base64.as_deref(), Some("PHN2Zz48L3N2Zz4="));
+
+        let png_payload = serde_json::json!({
+            "content": "iVBORw0KGgo=\n",
+            "encoding": "base64",
+            "size": 8
+        });
+        let png_blob =
+            parse_gh_contents_blob("docs/screen.png", png_payload.to_string().as_bytes()).unwrap();
+        assert!(png_blob.is_image);
+        assert!(png_blob.is_binary);
+        assert_eq!(png_blob.mime, "image/png");
+        assert!(png_blob.text.is_none());
+        assert_eq!(png_blob.base64.as_deref(), Some("iVBORw0KGgo="));
     }
 
     /// The matcher must trust exactly github.com, *.github.com and *.ghe.com.
