@@ -442,6 +442,8 @@
           cwd: args?.repoPath ?? ALL_REPOS[0],
           // A harness session runs natively: Rust omits the field then.
           isolation: undefined,
+          // A fresh spawn has no attach snapshot: Rust omits the field then.
+          snapshot: undefined,
         }),
         cmd_terminal_write: () => null,
         cmd_terminal_resize: () => null,
