@@ -652,3 +652,59 @@ fn failed_v16_to_v17_migration_rolls_back_cleanly_leaving_version_and_tasks_inta
         .unwrap();
     assert_eq!(task_count, 1, "existing task row must survive rollback");
 }
+
+#[test]
+fn upgrading_pre_v16_profile_creates_diff_review_comments_table_and_persists_threads() {
+    let (_dir, path) = super::tests::profile();
+    let (item_id, _revision) = seed_real_pre_v16_profile(&path);
+
+    // Ensure the legacy profile has no diff_review_comments table yet.
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("DROP TABLE IF EXISTS diff_review_comments;")
+            .unwrap();
+        let exists_before: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='diff_review_comments')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!exists_before);
+    }
+
+    // Opening via the host upgrades the workbench schema and creates diff_review_comments.
+    let host = host_on(&path);
+    let listed = list_inbox(&host).unwrap();
+    assert!(listed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["id"].as_str() == Some(item_id.as_str())));
+
+    let created = crate::workbench::review_comments::add(
+        &host,
+        crate::workbench::review_comments::AddReviewCommentPayload {
+            id: Some("upgrade-rc-1".into()),
+            scope_key: "diff:/repo|HEAD|main".into(),
+            repo_path: "/repo".into(),
+            run_id: Some("run_upgrade".into()),
+            file_path: "src/app.ts".into(),
+            start_line: 12,
+            end_line: Some(15),
+            side: Some("new".into()),
+            snippet: "+ const ok = true;".into(),
+            note: "Persisted after schema upgrade".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(created.id, "upgrade-rc-1");
+    drop(host);
+
+    // Reopening on a fresh WorkbenchState preserves both migrated tasks and review comments.
+    let reopened = host_on(&path);
+    let rows = crate::workbench::review_comments::list(&reopened, "diff:/repo|HEAD|main").unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, "upgrade-rc-1");
+    assert_eq!(rows[0].note, "Persisted after schema upgrade");
+}

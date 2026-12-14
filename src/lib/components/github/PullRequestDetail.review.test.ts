@@ -37,13 +37,50 @@ describe("PullRequestDetail & UnifiedPatchView inline review comments", () => {
         patch: SAMPLE_PATCH,
         comments: reviewCommentsStore.forScope("pr:/repo#42"),
         onAddComment: () => {},
+        onUpdateComment: () => {},
+        onToggleResolved: () => {},
         onRemoveComment: () => {},
       },
     });
 
     expect(body).toContain('data-testid="unified-line-comment-btn"');
+    expect(body).toContain('data-testid="unified-edit-comment-btn"');
+    expect(body).toContain('data-testid="unified-resolve-comment-btn"');
+    expect(body).toContain('data-testid="unified-remove-comment-btn"');
     expect(body).toContain("src/auth.ts:11");
     expect(body).toContain("Use typed DomainError here");
+  });
+
+  it("renders resolved state in UnifiedPatchView and exposes inline cards + drawer jump in DiffViewer", () => {
+    const c = reviewCommentsStore.add({
+      scopeKey: "pr:/repo#42",
+      filePath: "src/auth.ts",
+      startLine: 11,
+      endLine: 11,
+      side: "new",
+      snippet: "if (!ok) throw new Error('bad');",
+      note: "Already handled",
+    });
+    reviewCommentsStore.toggleResolved("pr:/repo#42", c!.id);
+
+    const { body } = render(UnifiedPatchView, {
+      props: {
+        patch: SAMPLE_PATCH,
+        comments: reviewCommentsStore.forScope("pr:/repo#42"),
+        onToggleResolved: () => {},
+      },
+    });
+
+    expect(body).toContain('data-resolved="true"');
+    expect(body).toContain("Resolved");
+
+    const diffSource = readFileSync(new URL("../DiffViewer.svelte", import.meta.url), "utf8");
+    expect(diffSource).toContain('data-testid="diff-inline-comment-card"');
+    expect(diffSource).toContain('data-testid="diff-inline-comment-edit"');
+    expect(diffSource).toContain('data-testid="diff-inline-comment-resolve"');
+    expect(diffSource).toContain('data-testid="diff-inline-comment-remove"');
+    expect(diffSource).toContain('data-testid="diff-drawer-jump-btn"');
+    expect(diffSource).toContain("virtualize={!wrapping && !hasInlineComments}");
   });
 
   it("dispatches anchored PR comments via send_to_agent / Mavi bridge and exposes PR actions", async () => {

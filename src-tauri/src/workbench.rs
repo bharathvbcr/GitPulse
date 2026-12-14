@@ -45,6 +45,7 @@ mod receipts;
 mod reconcile;
 pub(crate) mod retention;
 pub mod review;
+pub mod review_comments;
 mod send_to_agent;
 pub(crate) mod store_probe;
 mod suggest;
@@ -574,6 +575,7 @@ impl WorkbenchState {
             // after that succeeds, so a failure is reported by every request
             // until it is fixed rather than leaving reads against an old schema.
             upgrade_owned_profile(&store, &path)?;
+            review_comments::ensure_schema(store.connection())?;
             *guard = Some(store);
         }
         body(

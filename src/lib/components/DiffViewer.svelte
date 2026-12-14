@@ -280,7 +280,9 @@
     AlertTriangle,
     Palette,
     PanelLeftOpen,
+    Pencil,
     PictureInPicture2,
+    RotateCcw,
     Send,
     Trash2,
     WrapText,
@@ -390,8 +392,10 @@
   import { stepUnviewedFile, viewedFilesStore } from "../diff/viewedFiles";
   import {
     dispatchReviewCommentsToAgent,
+    formatDispatchToast,
     reviewCommentsStore,
     type AddReviewCommentInput,
+    type ReviewComment,
     type ReviewCommentSide,
   } from "../diff/reviewComments";
   import { toastStore } from "../stores/toastStore";
@@ -1114,9 +1118,10 @@
   }
 
   const reviewScopeKey = $derived(
-    `diff:${$currentRepoPath ?? ""}\u0000${currentCommitId ?? ""}\u0000${compareBase ?? ""}`,
+    `diff:${$currentRepoPath ?? ""}|${currentCommitId ?? ""}|${compareBase ?? ""}`,
   );
   const reviewComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
+  const hasInlineComments = $derived(reviewComments.length > 0);
   const reviewCommentsByFile = $derived.by(() => {
     const counts = new Map<string, number>();
     for (const c of reviewComments) {
@@ -1124,6 +1129,12 @@
     }
     return counts;
   });
+
+  $effect(() => {
+    const scope = reviewScopeKey;
+    if (scope) void reviewCommentsStore.hydrate(scope);
+  });
+
   let commentComposer = $state<{
     filePath: string;
     startLine: number;
@@ -1132,8 +1143,69 @@
     snippet: string;
   } | null>(null);
   let commentDraftNote = $state("");
+  let editingCommentId = $state<string | null>(null);
+  let editingCommentNote = $state("");
   let commentsDrawerOpen = $state(false);
   let sendingReviewComments = $state(false);
+
+  function startEditingComment(comment: ReviewComment): void {
+    editingCommentId = comment.id;
+    editingCommentNote = comment.note;
+  }
+
+  function saveEditingComment(id: string): void {
+    const trimmed = editingCommentNote.trim();
+    if (!trimmed) return;
+    reviewCommentsStore.update(reviewScopeKey, id, trimmed);
+    editingCommentId = null;
+    editingCommentNote = "";
+  }
+
+  function cancelEditingComment(): void {
+    editingCommentId = null;
+    editingCommentNote = "";
+  }
+
+  function findLineIndexForComment(comment: ReviewComment): number | null {
+    let fallbackRangeMatch: number | null = null;
+    let fallbackFileMatch: number | null = null;
+    for (let i = 0; i < lines.length; i += 1) {
+      const info = lineAnchorInfo(i);
+      if (!info || info.filePath !== comment.filePath) continue;
+      if (fallbackFileMatch === null) fallbackFileMatch = i;
+      if (info.side === comment.side && info.lineNumber === comment.startLine) {
+        return i;
+      }
+      if (
+        fallbackRangeMatch === null &&
+        info.lineNumber >= comment.startLine &&
+        info.lineNumber <= comment.endLine
+      ) {
+        fallbackRangeMatch = i;
+      }
+    }
+    return fallbackRangeMatch ?? fallbackFileMatch;
+  }
+
+  function jumpToReviewComment(comment: ReviewComment): void {
+    const idx = findLineIndexForComment(comment);
+    if (idx === null) return;
+    scrollToLine(idx);
+    const targetEl = bodyEl?.querySelector<HTMLElement>(`[data-diff-line-index="${idx}"]`);
+    targetEl?.scrollIntoView?.({ block: "center", behavior: "smooth" });
+  }
+
+  function commentsAnchoredAtLine(index: number): ReviewComment[] {
+    if (reviewComments.length === 0) return [];
+    const info = lineAnchorInfo(index);
+    if (!info) return [];
+    return reviewComments.filter(
+      (c) =>
+        c.filePath === info.filePath &&
+        c.side === info.side &&
+        c.endLine === info.lineNumber,
+    );
+  }
 
   function lineAnchorInfo(index: number): {
     filePath: string;
@@ -1187,6 +1259,7 @@
     if (!commentComposer || !commentDraftNote.trim()) return;
     const input: AddReviewCommentInput = {
       scopeKey: reviewScopeKey,
+      repoPath: $currentRepoPath ?? "",
       filePath: commentComposer.filePath,
       startLine: commentComposer.startLine,
       endLine: commentComposer.endLine,
@@ -1221,6 +1294,8 @@
         {
           target,
           checkout: $currentRepoPath ?? undefined,
+          repoPath: $currentRepoPath ?? "",
+          scopeKey: reviewScopeKey,
           label: changeLabel,
         },
         {
@@ -1228,12 +1303,12 @@
           sendToMavi: (text) => composeMaviThread(text),
         },
       );
-      if (res.sent) {
-        toastStore.success(
-          target === "mavi"
-            ? `Opened Mavi composer with ${reviewComments.length} review comment${reviewComments.length === 1 ? "" : "s"}.`
-            : `Sent ${reviewComments.length} review comment${reviewComments.length === 1 ? "" : "s"} to agent.`,
-        );
+      if (res.totalCount === 0) {
+        toastStore.info(formatDispatchToast(res, target).message);
+      } else if (res.sent) {
+        const toast = formatDispatchToast(res, target);
+        if (toast.kind === "warning") toastStore.warning(toast.message);
+        else toastStore.success(toast.message);
       }
     } finally {
       sendingReviewComments = false;
@@ -3006,9 +3081,9 @@
           <VirtualList
             items={lines}
             rowHeight={ROW_HEIGHT}
-            virtualize={!wrapping}
+            virtualize={!wrapping && !hasInlineComments}
             overscan={OVERSCAN}
-            contentWidth={!wrapping}
+            contentWidth={!wrapping && !hasInlineComments}
             bind:scrollTop={unifiedScroll}
             class="flex-1 min-h-0 font-mono"
           >
@@ -3023,9 +3098,9 @@
           <VirtualList
             items={splitRows}
             rowHeight={ROW_HEIGHT}
-            virtualize={!wrapping}
+            virtualize={!wrapping && !hasInlineComments}
             overscan={OVERSCAN}
-            contentWidth={!wrapping}
+            contentWidth={!wrapping && !hasInlineComments}
             bind:scrollTop={splitScroll}
             class="flex-1 min-h-0 font-mono"
           >
@@ -3183,22 +3258,69 @@
         </div>
       </div>
       {#each reviewComments as comment (comment.id)}
-        <div class="flex items-start justify-between gap-2 rounded-lg border border-edge bg-background px-2.5 py-1.5">
+        <div
+          class="flex items-start justify-between gap-2 rounded-lg border px-2.5 py-1.5 {comment.resolved
+            ? 'border-edge/70 bg-background/60 opacity-75'
+            : 'border-edge bg-background'}"
+          data-testid="diff-drawer-comment-item"
+          data-resolved={comment.resolved ? "true" : "false"}
+        >
           <div class="min-w-0 flex-1">
-            <div class="font-mono text-micro text-accent">
-              {comment.filePath}:{comment.startLine}{comment.endLine > comment.startLine ? `-${comment.endLine}` : ""}
+            <div class="flex items-center gap-1.5">
+              <button
+                type="button"
+                class="font-mono text-micro text-accent hover:underline text-left"
+                data-testid="diff-drawer-jump-btn"
+                title={`Jump to ${comment.filePath}:${comment.startLine}`}
+                onclick={() => jumpToReviewComment(comment)}
+              >
+                {comment.filePath}:{comment.startLine}{comment.endLine > comment.startLine ? `-${comment.endLine}` : ""}
+              </button>
+              {#if comment.resolved}
+                <span class="gp-chip" data-tone="ok">Resolved</span>
+              {/if}
             </div>
-            <p class="mt-0.5 text-meta text-textPrimary whitespace-pre-wrap break-words">{comment.note}</p>
+            <p class="mt-0.5 text-meta text-textPrimary whitespace-pre-wrap break-words {comment.resolved ? 'line-through text-textMuted' : ''}">{comment.note}</p>
           </div>
-          <button
-            type="button"
-            class="gp-icon-btn text-textMuted hover:text-danger shrink-0"
-            data-size="sm"
-            aria-label={`Remove comment on ${comment.filePath}:${comment.startLine}`}
-            onclick={() => reviewCommentsStore.remove(reviewScopeKey, comment.id)}
-          >
-            <Trash2 size={11} />
-          </button>
+          <div class="flex items-center gap-0.5 shrink-0">
+            <button
+              type="button"
+              class="gp-icon-btn text-textMuted hover:text-textPrimary"
+              data-size="sm"
+              aria-label={`Edit comment on ${comment.filePath}:${comment.startLine}`}
+              title="Edit comment"
+              onclick={() => {
+                jumpToReviewComment(comment);
+                startEditingComment(comment);
+              }}
+            >
+              <Pencil size={11} />
+            </button>
+            <button
+              type="button"
+              class="gp-icon-btn text-textMuted hover:text-ok"
+              data-size="sm"
+              aria-label={comment.resolved ? `Reopen comment on ${comment.filePath}:${comment.startLine}` : `Resolve comment on ${comment.filePath}:${comment.startLine}`}
+              title={comment.resolved ? "Reopen comment" : "Resolve comment"}
+              onclick={() => reviewCommentsStore.toggleResolved(reviewScopeKey, comment.id)}
+            >
+              {#if comment.resolved}
+                <RotateCcw size={11} />
+              {:else}
+                <Check size={11} />
+              {/if}
+            </button>
+            <button
+              type="button"
+              class="gp-icon-btn text-textMuted hover:text-danger"
+              data-size="sm"
+              aria-label={`Remove comment on ${comment.filePath}:${comment.startLine}`}
+              title="Remove comment"
+              onclick={() => reviewCommentsStore.remove(reviewScopeKey, comment.id)}
+            >
+              <Trash2 size={11} />
+            </button>
+          </div>
         </div>
       {/each}
     </div>
@@ -3296,8 +3418,113 @@
   ></button>
 {/snippet}
 
+{#snippet inlineCommentCards(rowComments: ReviewComment[])}
+  {#if rowComments.length > 0}
+    <div class="w-full space-y-1 bg-background/90 px-4 py-1.5 font-sans text-xs border-y border-edge/60">
+      {#each rowComments as comment (comment.id)}
+        <div
+          class="flex items-start justify-between gap-2 rounded-lg border px-2.5 py-1.5 {comment.resolved
+            ? 'border-edge/70 bg-surface/60 opacity-75'
+            : 'border-accent/35 bg-accent/10'}"
+          data-testid="diff-inline-comment-card"
+          data-resolved={comment.resolved ? "true" : "false"}
+        >
+          <div class="min-w-0 flex-1">
+            <div class="flex items-center gap-1.5">
+              <span class="font-mono text-micro text-accent">
+                {comment.filePath}:{comment.startLine}{comment.endLine > comment.startLine ? `-${comment.endLine}` : ""}
+              </span>
+              {#if comment.resolved}
+                <span class="gp-chip" data-tone="ok">Resolved</span>
+              {/if}
+            </div>
+            {#if editingCommentId === comment.id}
+              <div class="mt-1.5 space-y-1.5">
+                <textarea
+                  class="gp-field-multi w-full min-h-14 font-sans text-xs"
+                  aria-label={`Edit review comment on ${comment.filePath}:${comment.startLine}`}
+                  bind:value={editingCommentNote}
+                  onkeydown={(e) => {
+                    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                      e.preventDefault();
+                      saveEditingComment(comment.id);
+                    } else if (e.key === "Escape") {
+                      e.preventDefault();
+                      cancelEditingComment();
+                    }
+                  }}
+                ></textarea>
+                <div class="flex items-center justify-end gap-1.5">
+                  <button type="button" class="gp-btn" data-size="sm" data-variant="ghost" onclick={cancelEditingComment}>Cancel</button>
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-size="sm"
+                    data-variant="primary"
+                    disabled={!editingCommentNote.trim()}
+                    data-testid="diff-inline-comment-save"
+                    onclick={() => saveEditingComment(comment.id)}
+                  >
+                    Save
+                  </button>
+                </div>
+              </div>
+            {:else}
+              <p class="mt-0.5 text-meta text-textPrimary whitespace-pre-wrap break-words {comment.resolved ? 'line-through text-textMuted' : ''}">
+                {comment.note}
+              </p>
+            {/if}
+          </div>
+          <div class="flex items-center gap-0.5 shrink-0">
+            {#if editingCommentId !== comment.id}
+              <button
+                type="button"
+                class="gp-icon-btn text-textMuted hover:text-textPrimary"
+                data-size="sm"
+                data-testid="diff-inline-comment-edit"
+                aria-label={`Edit comment on ${comment.filePath}:${comment.startLine}`}
+                title="Edit comment"
+                onclick={() => startEditingComment(comment)}
+              >
+                <Pencil size={11} />
+              </button>
+            {/if}
+            <button
+              type="button"
+              class="gp-icon-btn text-textMuted hover:text-ok"
+              data-size="sm"
+              data-testid="diff-inline-comment-resolve"
+              aria-label={comment.resolved ? `Reopen comment on ${comment.filePath}:${comment.startLine}` : `Resolve comment on ${comment.filePath}:${comment.startLine}`}
+              title={comment.resolved ? "Reopen comment" : "Resolve comment"}
+              onclick={() => reviewCommentsStore.toggleResolved(reviewScopeKey, comment.id)}
+            >
+              {#if comment.resolved}
+                <RotateCcw size={11} />
+              {:else}
+                <Check size={11} />
+              {/if}
+            </button>
+            <button
+              type="button"
+              class="gp-icon-btn text-textMuted hover:text-danger"
+              data-size="sm"
+              data-testid="diff-inline-comment-remove"
+              aria-label={`Remove comment on ${comment.filePath}:${comment.startLine}`}
+              title="Remove comment"
+              onclick={() => reviewCommentsStore.remove(reviewScopeKey, comment.id)}
+            >
+              <Trash2 size={11} />
+            </button>
+          </div>
+        </div>
+      {/each}
+    </div>
+  {/if}
+{/snippet}
+
 {#snippet unifiedLine(line: AnnotatedDiffLine, index: number)}
   {@const selected = selectedLines.has(index)}
+  {@const anchoredCards = commentsAnchoredAtLine(index)}
   {@const tint =
     line.type === "add"
       ? "bg-ok/15"
@@ -3308,6 +3535,7 @@
           : line.type === "binary"
             ? "bg-warn/10"
             : ""}
+  <div class="w-full" data-diff-line-index={index}>
   <div
     class="group/diffrow flex w-full {wrapping ? 'items-start' : 'items-center'} {tint} {selected
       ? 'ring-1 ring-inset ring-accent/60'
@@ -3467,6 +3695,8 @@
         {@render code(line, index)}
       </span>
     {/if}
+  </div>
+  {@render inlineCommentCards(anchoredCards)}
   </div>
 {/snippet}
 
@@ -3639,12 +3869,18 @@
       {/if}
     </div>
   {:else}
-    <div
-      class="flex w-full"
-      style={wrapping ? `min-height: ${ROW_HEIGHT}px` : `height: ${ROW_HEIGHT}px`}
-    >
-      {@render splitSide(row.left, row.leftIndex, "old")}
-      {@render splitSide(row.right, row.rightIndex, "new")}
+    {@const leftCards = row.leftIndex >= 0 ? commentsAnchoredAtLine(row.leftIndex) : []}
+    {@const rightCards = row.rightIndex >= 0 && row.rightIndex !== row.leftIndex ? commentsAnchoredAtLine(row.rightIndex) : []}
+    {@const pairCards = leftCards.length > 0 && rightCards.length > 0 ? [...leftCards, ...rightCards] : leftCards.length > 0 ? leftCards : rightCards}
+    <div class="w-full" data-diff-line-index={row.rightIndex >= 0 ? row.rightIndex : row.leftIndex}>
+      <div
+        class="flex w-full"
+        style={wrapping ? `min-height: ${ROW_HEIGHT}px` : `height: ${ROW_HEIGHT}px`}
+      >
+        {@render splitSide(row.left, row.leftIndex, "old")}
+        {@render splitSide(row.right, row.rightIndex, "new")}
+      </div>
+      {@render inlineCommentCards(pairCards)}
     </div>
   {/if}
 {/snippet}

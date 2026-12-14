@@ -27,6 +27,7 @@
   import UnifiedPatchView from "../UnifiedPatchView.svelte";
   import {
     dispatchReviewCommentsToAgent,
+    formatDispatchToast,
     reviewCommentsStore,
     type AddReviewCommentInput,
   } from "../../diff/reviewComments";
@@ -182,8 +183,21 @@
   const reviewScopeKey = $derived(`pr:${repoPath}:${number}:${detail?.head_oid ?? ""}`);
   const prComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
 
+  $effect(() => {
+    const scope = reviewScopeKey;
+    if (scope) void reviewCommentsStore.hydrate(scope);
+  });
+
   function addPrComment(input: Omit<AddReviewCommentInput, "scopeKey">) {
-    reviewCommentsStore.add({ ...input, scopeKey: reviewScopeKey });
+    reviewCommentsStore.add({ ...input, scopeKey: reviewScopeKey, repoPath });
+  }
+
+  function updatePrComment(id: string, note: string) {
+    reviewCommentsStore.update(reviewScopeKey, id, note);
+  }
+
+  function togglePrCommentResolved(id: string) {
+    reviewCommentsStore.toggleResolved(reviewScopeKey, id);
   }
 
   function removePrComment(id: string) {
@@ -196,18 +210,18 @@
     try {
       const res = await dispatchReviewCommentsToAgent(
         prComments,
-        { target, checkout: repoPath, prNumber: number },
+        { target, checkout: repoPath, repoPath, scopeKey: reviewScopeKey, prNumber: number },
         {
           sendToTerminal: (text, checkout) => sendToAgentFromPage(text, checkout),
           sendToMavi: (text) => composeMaviThread(text),
         },
       );
-      if (res.sent) {
-        toastStore.success(
-          target === "mavi"
-            ? `Opened Mavi composer with ${prComments.length} review comment${prComments.length === 1 ? "" : "s"}.`
-            : `Sent ${prComments.length} review comment${prComments.length === 1 ? "" : "s"} to agent.`,
-        );
+      if (res.totalCount === 0) {
+        toastStore.info(formatDispatchToast(res, target).message);
+      } else if (res.sent) {
+        const toast = formatDispatchToast(res, target);
+        if (toast.kind === "warning") toastStore.warning(toast.message);
+        else toastStore.success(toast.message);
       }
     } finally {
       sendingComments = false;
@@ -370,6 +384,8 @@
           emptyMessage="No textual file changes in this pull request."
           comments={prComments}
           onAddComment={addPrComment}
+          onUpdateComment={updatePrComment}
+          onToggleResolved={togglePrCommentResolved}
           onRemoveComment={removePrComment}
         />
       {/if}
