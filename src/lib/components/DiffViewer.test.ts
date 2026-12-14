@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import { compile } from "svelte/compiler";
 import { parseUnifiedDiff } from "../diff/wordDiff";
 import { buildFilePatchForHunk } from "../diff/patchBuilder";
-import { expandDiffLinesWithContext } from "./DiffViewer.svelte";
+import { computeWrapPageWindow, expandDiffLinesWithContext } from "./DiffViewer.svelte";
 
 const source = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), "DiffViewer.svelte"),
@@ -187,5 +187,22 @@ describe("DiffViewer source contracts", () => {
     expect(source).toContain('data-testid="diff-symbol-pills"');
     expect(source).toContain('event.key === "F12"');
     expect(source).toContain("pendingDiffGdPrefix");
+  });
+
+  it("gates split derivations on split mode, indexes review comments in O(1), and bounds wrap override", () => {
+    expect(source).toContain('viewMode === "split" ? buildSplitRows(lines) : EMPTY_SPLIT_MODEL');
+    expect(source).toContain('viewMode === "split" ? splitTones(splitModel) : EMPTY_TONES');
+    expect(source).toContain("const reviewCommentIndex = $derived(buildCommentIndex(reviewComments));");
+    expect(source).not.toContain("reviewComments.filter(");
+    expect(source).not.toContain("baseLines.slice(i + 1, hunkEnd)");
+    expect(source).toContain('data-testid="diff-wrap-prev-page"');
+    expect(source).toContain('data-testid="diff-wrap-next-page"');
+
+    // Bounded wrap pagination never exceeds WRAP_MAX_LINES (4,000) rows per page.
+    const first = computeWrapPageWindow(50_000, 0, 4_000);
+    expect(first).toEqual({ page: 0, totalPages: 13, start: 0, end: 4_000 });
+    const last = computeWrapPageWindow(50_000, 99, 4_000);
+    expect(last).toEqual({ page: 12, totalPages: 13, start: 48_000, end: 50_000 });
+    expect(last.end - last.start).toBeLessThanOrEqual(4_000);
   });
 });

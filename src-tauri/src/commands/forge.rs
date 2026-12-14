@@ -198,6 +198,29 @@ pub async fn cmd_github_pr_diff(
     off_thread(move || crate::github::fetch_pull_request_diff(&repo_path, number)).await
 }
 
+/// Paginated list of changed files for one pull request via `gh api`.
+/// Read-only and ungated, like [`cmd_github_pr_view`].
+#[tauri::command(async)]
+pub async fn cmd_github_pr_files(
+    repo_path: String,
+    number: u64,
+    page: u32,
+) -> Result<crate::github::PullRequestFilesPage, IpcError> {
+    off_thread(move || crate::github::fetch_pull_request_files(&repo_path, number, page)).await
+}
+
+/// On-demand unified diff for a single file within a pull request, extracted
+/// by streaming `gh pr diff` with a per-file byte guard. Read-only.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_file_diff(
+    repo_path: String,
+    number: u64,
+    file_path: String,
+) -> Result<crate::github::PullRequestFileDiff, IpcError> {
+    off_thread(move || crate::github::fetch_pull_request_file_diff(&repo_path, number, &file_path))
+        .await
+}
+
 /// Creates, reviews or merges a pull request through gh. Each is published
 /// on GitHub, so the frontend confirms first. The argv is built once, judged,
 /// and that same argv is what runs.

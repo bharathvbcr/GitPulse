@@ -22,9 +22,21 @@
     openPullRequestWorktree,
     withVerdict,
   } from "../../github/prActions";
-  import type { PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff } from "../../github/types";
+  import type {
+    PrMergeMethod,
+    PrReviewVerdict,
+    PullRequestDetail,
+    PullRequestDiff,
+    PullRequestFileDiff,
+    PullRequestFileEntry,
+    PullRequestFilesPage,
+  } from "../../github/types";
   import { shortHash } from "../../format";
   import UnifiedPatchView from "../UnifiedPatchView.svelte";
+  import {
+    parseGitHubFileEntry,
+    type UnifiedPatchFileLoadState,
+  } from "../../diff/unifiedPatchRows";
   import {
     dispatchReviewCommentsToAgent,
     reviewCommentsStore,
@@ -171,8 +183,14 @@
       `Merged #${number}.`,
     );
   }
+  const MAX_PR_FILE_PAGES = 30;
+
   let activeTab = $state<"overview" | "files">("overview");
-  let diff = $state<PullRequestDiff | null>(null);
+  let prFileEntries = $state<PullRequestFileEntry[] | null>(null);
+  let fallbackDiff = $state<PullRequestDiff | null>(null);
+  let filePatchCache = $state<Record<string, PullRequestFileDiff>>({});
+  let fileLoadingMap = $state<Record<string, boolean>>({});
+  let fileErrorMap = $state<Record<string, string | null>>({});
   let diffLoading = $state(false);
   let diffError = $state<string | null>(null);
   let diffGuard: AsyncGuard | null = null;
@@ -181,6 +199,29 @@
 
   const reviewScopeKey = $derived(`pr:${repoPath}:${number}:${detail?.head_oid ?? ""}`);
   const prComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
+
+  const lazyPrFiles = $derived.by(() => {
+    if (!prFileEntries) return null;
+    return prFileEntries.map((entry) =>
+      parseGitHubFileEntry(entry, filePatchCache[entry.filename]?.patch ?? null),
+    );
+  });
+
+  const lazyFileLoadStates = $derived.by(() => {
+    const out: Record<string, UnifiedPatchFileLoadState> = {};
+    if (!prFileEntries) return out;
+    for (const entry of prFileEntries) {
+      const cached = filePatchCache[entry.filename];
+      out[entry.filename] = {
+        loading: fileLoadingMap[entry.filename] ?? false,
+        error: fileErrorMap[entry.filename] ?? null,
+        truncated: cached?.truncated ?? false,
+        totalBytes: cached?.total_bytes,
+        patchMissing: entry.patch === null && cached === undefined,
+      };
+    }
+    return out;
+  });
 
   function addPrComment(input: Omit<AddReviewCommentInput, "scopeKey">) {
     reviewCommentsStore.add({ ...input, scopeKey: reviewScopeKey });
@@ -214,22 +255,78 @@
     }
   }
 
+  async function loadFilePatch(filePath: string) {
+    if (fileLoadingMap[filePath]) return;
+    const guard = diffGuard;
+    fileLoadingMap = { ...fileLoadingMap, [filePath]: true };
+    fileErrorMap = { ...fileErrorMap, [filePath]: null };
+    try {
+      const result = await invoke<PullRequestFileDiff>("cmd_github_pr_file_diff", {
+        repoPath,
+        number,
+        filePath,
+      });
+      if (!guard || guard.isLive()) {
+        filePatchCache = { ...filePatchCache, [filePath]: result };
+      }
+    } catch (error) {
+      if (!guard || guard.isLive()) {
+        fileErrorMap = {
+          ...fileErrorMap,
+          [filePath]: failure("load", `${filePath} in #${number}`, error),
+        };
+      }
+    } finally {
+      if (!guard || guard.isLive()) {
+        fileLoadingMap = { ...fileLoadingMap, [filePath]: false };
+      }
+    }
+  }
+
   async function loadDiff(force = false) {
     const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
-    if (!force && loadedDiffKey === key && diff !== null) return;
+    if (!force && loadedDiffKey === key && (prFileEntries !== null || fallbackDiff !== null)) return;
     diffGuard?.cancel();
     const guard = createAsyncGuard();
     diffGuard = guard;
     diffLoading = true;
     diffError = null;
+    if (force) {
+      prFileEntries = null;
+      fallbackDiff = null;
+      filePatchCache = {};
+      fileLoadingMap = {};
+      fileErrorMap = {};
+    }
     try {
-      const next = await invoke<PullRequestDiff>("cmd_github_pr_diff", { repoPath, number });
+      const accumulated: PullRequestFileEntry[] = [];
+      for (let page = 1; page <= MAX_PR_FILE_PAGES; page += 1) {
+        const pageRes = await invoke<PullRequestFilesPage>("cmd_github_pr_files", {
+          repoPath,
+          number,
+          page,
+        });
+        if (!guard.isLive()) return;
+        accumulated.push(...pageRes.files);
+        prFileEntries = [...accumulated];
+        fallbackDiff = null;
+        if (!pageRes.has_more) break;
+      }
       if (guard.isLive()) {
-        diff = next;
         loadedDiffKey = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
       }
-    } catch (error) {
-      if (guard.isLive()) diffError = failure("load", `#${number} files`, error);
+    } catch (filesError) {
+      // Fallback to legacy whole-PR diff if the REST files endpoint is unavailable.
+      try {
+        const next = await invoke<PullRequestDiff>("cmd_github_pr_diff", { repoPath, number });
+        if (guard.isLive()) {
+          prFileEntries = null;
+          fallbackDiff = next;
+          loadedDiffKey = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
+        }
+      } catch {
+        if (guard.isLive()) diffError = failure("load", `#${number} files`, filesError);
+      }
     } finally {
       if (guard.isLive()) diffLoading = false;
     }
@@ -244,7 +341,11 @@
     void `${repoPath}:${number}`;
     diffGuard?.cancel();
     activeTab = "overview";
-    diff = null;
+    prFileEntries = null;
+    fallbackDiff = null;
+    filePatchCache = {};
+    fileLoadingMap = {};
+    fileErrorMap = {};
     diffLoading = false;
     diffError = null;
     loadedDiffKey = "";
@@ -318,14 +419,14 @@
       </button>
     </div>
     {#if activeTab === "files"}
-      {#if diffLoading && !diff}
+      {#if diffLoading && !lazyPrFiles && !fallbackDiff}
         <Skeleton variant="text" count={4} />
       {:else if diffError}
         <div class="gp-notice flex items-center justify-between gap-2" data-tone="danger" role="alert">
           <span>{diffError}</span>
           <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadDiff(true)}>Try again</button>
         </div>
-      {:else if diff}
+      {:else if lazyPrFiles || fallbackDiff}
         {#if prComments.length > 0}
           <div class="flex flex-wrap items-center gap-2 rounded-lg border border-accent/35 bg-accent/10 px-2.5 py-1.5 text-micro" data-testid="pr-review-comments-bar">
             <span class="gp-chip" data-tone="accent" data-testid="pr-review-comments-count">
@@ -363,15 +464,27 @@
             </button>
           </div>
         {/if}
-        <UnifiedPatchView
-          patch={diff.patch}
-          truncated={diff.truncated}
-          totalBytes={diff.total_bytes}
-          emptyMessage="No textual file changes in this pull request."
-          comments={prComments}
-          onAddComment={addPrComment}
-          onRemoveComment={removePrComment}
-        />
+        {#if lazyPrFiles}
+          <UnifiedPatchView
+            files={lazyPrFiles}
+            fileLoadStates={lazyFileLoadStates}
+            onRequestFilePatch={(filePath) => void loadFilePatch(filePath)}
+            emptyMessage="No textual file changes in this pull request."
+            comments={prComments}
+            onAddComment={addPrComment}
+            onRemoveComment={removePrComment}
+          />
+        {:else if fallbackDiff}
+          <UnifiedPatchView
+            patch={fallbackDiff.patch}
+            truncated={fallbackDiff.truncated}
+            totalBytes={fallbackDiff.total_bytes}
+            emptyMessage="No textual file changes in this pull request."
+            comments={prComments}
+            onAddComment={addPrComment}
+            onRemoveComment={removePrComment}
+          />
+        {/if}
       {/if}
     {:else}
       {#if detail.body.trim()}

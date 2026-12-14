@@ -2,6 +2,9 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import UnifiedPatchView from "./UnifiedPatchView.svelte";
+import { buildCommentIndex } from "../diff/commentIndex";
+import { flattenUnifiedPatchRows } from "../diff/unifiedPatchRows";
+import { splitUnifiedPatch } from "../diff/unifiedPatch";
 
 const source = readFileSync(new URL("./UnifiedPatchView.svelte", import.meta.url), "utf8");
 
@@ -12,16 +15,41 @@ function buildLargePatch(lines: number): string {
 }
 
 describe("UnifiedPatchView", () => {
-  it("caps initial rendered lines and uses chunked expansion instead of unbounded rendering", () => {
-    expect(source).not.toContain("Number.MAX_SAFE_INTEGER");
-    expect(source).toContain("LINE_CHUNK_SIZE = 400");
-    expect(source).toContain("MAX_RENDERED_LINES_PER_FILE = 2000");
+  it("virtualizes large files through VirtualList without a 2,000-line truncation cap", () => {
+    expect(source).toContain("VirtualList");
+    expect(source).not.toContain("MAX_RENDERED_LINES_PER_FILE");
+    expect(source).not.toContain("priorLines");
+    expect(source).not.toContain("comments.filter(");
+
+    const largePatch = buildLargePatch(3_500);
+    const parsed = splitUnifiedPatch(largePatch);
+    const flattened = flattenUnifiedPatchRows(
+      parsed.map((file, idx) => ({ file, key: `${idx}:${file.path}` })),
+      () => true,
+      buildCommentIndex([]),
+    );
+    // 1 file header + 1 hunk header + 3,500 diff lines — no 2,000-line cap.
+    expect(flattened).toHaveLength(3_502);
 
     const { body } = render(UnifiedPatchView, {
-      props: { patch: buildLargePatch(900) },
+      props: { patch: largePatch },
     });
-    expect(body).toContain("Showing first 400 of 900 lines in big.ts");
-    expect(body).toContain("Show 400 more");
-    expect(body).not.toContain("const line401");
+    const mountedDiffLines = (body.match(/data-testid="unified-diff-line"/g) ?? []).length;
+    expect(mountedDiffLines).toBeGreaterThan(0);
+    expect(mountedDiffLines).toBeLessThan(150);
+    expect(body).toContain('data-testid="unified-patch-virtual-container"');
+  });
+
+  it("preserves truncation and redaction banners for TurnCheckpointsPanel callers", () => {
+    const { body } = render(UnifiedPatchView, {
+      props: {
+        patch: buildLargePatch(5),
+        truncated: true,
+        redacted: true,
+        totalBytes: 600 * 1024,
+      },
+    });
+    expect(body).toContain("Potential secrets/env values were redacted");
+    expect(body).toContain("Diff preview truncated");
   });
 });

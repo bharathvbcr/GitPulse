@@ -84,4 +84,30 @@ describe("PullRequestDetail & UnifiedPatchView inline review comments", () => {
     expect(prSource).toContain('data-testid="pr-send-review-comments-mavi"');
     expect(prSource).toContain("Send {prComments.length} review comment");
   });
+
+  it("loads paginated PR file manifests and fetches omitted file patches on demand", async () => {
+    const prSource = readFileSync(new URL("./PullRequestDetail.svelte", import.meta.url), "utf8");
+    expect(prSource).toContain('"cmd_github_pr_files"');
+    expect(prSource).toContain('"cmd_github_pr_file_diff"');
+
+    const { parseGitHubFileEntry } = await import("../../diff/unifiedPatchRows");
+    const omittedEntry = {
+      filename: "src/generated/huge.ts",
+      previous_filename: null,
+      status: "modified",
+      additions: 2500,
+      deletions: 10,
+      changes: 2510,
+      patch: null,
+    };
+
+    const pendingFile = parseGitHubFileEntry(omittedEntry, null);
+    expect(pendingFile.path).toBe("src/generated/huge.ts");
+    expect(pendingFile.additions).toBe(2500);
+    expect(pendingFile.hunks).toHaveLength(0);
+
+    const hydratedFile = parseGitHubFileEntry(omittedEntry, SAMPLE_PATCH.replace(/src\/auth\.ts/g, "src/generated/huge.ts"));
+    expect(hydratedFile.hunks).toHaveLength(1);
+    expect(hydratedFile.hunks[0].lines.some((l) => l.kind === "add")).toBe(true);
+  });
 });

@@ -22,6 +22,11 @@ import { findMatches, hasUnboundedNesting, matchLabel } from "../text/lineSearch
 import { detectLanguageFromPath } from "../files/syntaxHighlight";
 import type { RailEntry } from "./fileRail";
 import { wallClockBudget } from "../testing/wallClock";
+import { buildCommentIndex, getFileCommentCount, getLineComments } from "./commentIndex";
+import { flattenUnifiedPatchRows } from "./unifiedPatchRows";
+import { splitUnifiedPatch } from "./unifiedPatch";
+import type { ReviewComment } from "./reviewComments";
+import { computeWrapPageWindow, expandDiffLinesWithContext } from "../components/DiffViewer.svelte";
 
 /** Nested-quantifier search patterns, kept out of this file so CodeQL does not treat them as a regex. */
 function nestedQuantifierSearchPatterns(): string[] {
@@ -778,5 +783,90 @@ describe("the unbounded-nesting guard flags the right shapes", () => {
       matcher.test("a".repeat(30) + "!");
       expect(performance.now() - started, pattern).toBeLessThan(wallClockBudget(100));
     }
+  });
+});
+
+describe("virtualized UnifiedPatchView, O(1) comment index, and DiffViewer guards", () => {
+  it(
+    "flattens a 5,000-line multi-hunk patch with 100 anchored comments in a single linear pass",
+    () => {
+      const hunks = 50;
+      const linesPerHunk = 100;
+      const parts = ["diff --git a/src/large.ts b/src/large.ts", "--- a/src/large.ts", "+++ b/src/large.ts"];
+      for (let h = 0; h < hunks; h += 1) {
+        const start = h * linesPerHunk + 1;
+        parts.push(`@@ -${start},1 +${start},${linesPerHunk} @@`);
+        for (let l = 0; l < linesPerHunk; l += 1) {
+          parts.push(`+export const v_${h}_${l} = ${start + l};`);
+        }
+      }
+      const parsed = splitUnifiedPatch(parts.join("\n"));
+      const comments: ReviewComment[] = Array.from({ length: 100 }, (_, i) => ({
+        id: `c-${i}`,
+        scopeKey: "pr:/repo:99:abc",
+        filePath: "src/large.ts",
+        startLine: (i + 1) * 40,
+        endLine: (i + 1) * 40,
+        side: "new",
+        snippet: `export const v_${i}`,
+        note: `Review note ${i}`,
+        createdAt: 1_700_000_000_000 + i,
+      }));
+
+      const started = performance.now();
+      const commentIndex = buildCommentIndex(comments);
+      const rows = flattenUnifiedPatchRows(
+        parsed.map((file, idx) => ({ file, key: `${idx}:${file.path}` })),
+        () => true,
+        commentIndex,
+      );
+      const elapsed = performance.now() - started;
+
+      expect(getFileCommentCount(commentIndex, "src/large.ts")).toBe(100);
+      expect(getLineComments(commentIndex, "src/large.ts", 40, "new")).toHaveLength(1);
+      // 1 file header + 50 hunk headers + 5,000 diff lines + 100 inline comments
+      expect(rows).toHaveLength(5_151);
+      expect(rows.filter((r) => r.kind === "inline-comment")).toHaveLength(100);
+      expectWithinBudget(elapsed, 200, "flattenUnifiedPatchRows: 5k lines + 100 comments");
+    },
+    STRESS_TIMEOUT_MS,
+  );
+
+  it(
+    "skips hunk slicing in expandDiffLinesWithContext when no context is expanded",
+    () => {
+      const base = parseUnifiedDiff(randomDiff(409, 25, 20, 40));
+      expect(base.length).toBeGreaterThan(20_000);
+      const started = performance.now();
+      const result = expandDiffLinesWithContext(
+        base,
+        null,
+        new Map(),
+        new Map(),
+        new Map(),
+      );
+      const elapsed = performance.now() - started;
+
+      // Exact input array reference returned with zero hunk-body slice allocations.
+      expect(result.lines).toBe(base);
+      expect(result.hunkMetaByHeaderLine.size).toBeGreaterThan(0);
+      expectWithinBudget(elapsed, 150, "expandDiffLinesWithContext: 20k+ lines unexpanded");
+    },
+    STRESS_TIMEOUT_MS,
+  );
+
+  it("partitions a 300,000-row diff into bounded wrap pages of at most 4,000 rows", () => {
+    const total = 300_000;
+    const cap = 4_000;
+    let covered = 0;
+    const first = computeWrapPageWindow(total, 0, cap);
+    expect(first.totalPages).toBe(75);
+    for (let page = 0; page < first.totalPages; page += 1) {
+      const win = computeWrapPageWindow(total, page, cap);
+      expect(win.start).toBe(covered);
+      expect(win.end - win.start).toBeLessThanOrEqual(cap);
+      covered = win.end;
+    }
+    expect(covered).toBe(total);
   });
 });

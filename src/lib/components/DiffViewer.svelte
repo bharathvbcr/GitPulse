@@ -122,13 +122,18 @@
           hunkEnd += 1;
         }
 
-        const body = baseLines.slice(i + 1, hunkEnd);
         const nums = parseHunkHeaderNumbers(line.content);
-        const firstBody = body.find((b) => b.type !== "meta");
+        let firstBody: AnnotatedDiffLine | undefined;
+        for (let b = i + 1; b < hunkEnd; b += 1) {
+          if (baseLines[b].type !== "meta") {
+            firstBody = baseLines[b];
+            break;
+          }
+        }
         let lastBody: AnnotatedDiffLine | undefined;
-        for (let b = body.length - 1; b >= 0; b -= 1) {
-          if (body[b].type !== "meta") {
-            lastBody = body[b];
+        for (let b = hunkEnd - 1; b > i; b -= 1) {
+          if (baseLines[b].type !== "meta") {
+            lastBody = baseLines[b];
             break;
           }
         }
@@ -217,7 +222,7 @@
         if (hasExpansions) {
           out.push(emittedHeader);
           for (const row of aboveRows) out.push(row);
-          for (const b of body) out.push(b);
+          for (let b = i + 1; b < hunkEnd; b += 1) out.push(baseLines[b]);
           for (const row of belowRows) out.push(row);
         }
 
@@ -235,6 +240,32 @@
       lines: hasExpansions ? out : (baseLines as AnnotatedDiffLine[]),
       hunkMetaByHeaderLine,
     };
+  }
+
+  export interface WrapPageWindow {
+    readonly page: number;
+    readonly totalPages: number;
+    readonly start: number;
+    readonly end: number;
+  }
+
+  /**
+   * Bounds unvirtualized wrapped rendering to at most `pageSize` rows per page
+   * so enabling wrap override on a massive diff can never mount hundreds of
+   * thousands of DOM nodes at once.
+   */
+  export function computeWrapPageWindow(
+    totalRows: number,
+    pageIndex: number,
+    pageSize: number,
+  ): WrapPageWindow {
+    const safeSize = Math.max(1, Math.floor(pageSize));
+    const safeTotal = Math.max(0, Math.floor(totalRows));
+    const totalPages = Math.max(1, Math.ceil(safeTotal / safeSize));
+    const page = Math.max(0, Math.min(Math.floor(pageIndex), totalPages - 1));
+    const start = page * safeSize;
+    const end = Math.min(safeTotal, start + safeSize);
+    return { page, totalPages, start, end };
   }
 </script>
 
@@ -324,8 +355,10 @@
     nextChangeRow,
     splitRowForLine,
     splitTones,
+    type SplitModel,
     type SplitRow,
   } from "../diff/rowModel";
+  import { buildCommentIndex, getLineCommentCount } from "../diff/commentIndex";
   import {
     buildOutline,
     churnSummary,
@@ -756,11 +789,13 @@
   const singleSection = $derived(outline.files.length === 1 && !outline.headerless ? outline.files[0] : null);
   const activeViewedPath = $derived(singleSection?.path ?? currentFilePath);
 
-  const splitModel = $derived(buildSplitRows(lines));
+  const EMPTY_SPLIT_MODEL: SplitModel = { rows: [], lineToRow: new Int32Array(0) };
+  const EMPTY_TONES = new Uint8Array(0);
+  const splitModel = $derived(viewMode === "split" ? buildSplitRows(lines) : EMPTY_SPLIT_MODEL);
   const splitRows = $derived(splitModel.rows);
 
-  const unifiedTones = $derived(lineTones(lines));
-  const splitToneList = $derived(splitTones(splitModel));
+  const unifiedTones = $derived(viewMode === "split" ? EMPTY_TONES : lineTones(lines));
+  const splitToneList = $derived(viewMode === "split" ? splitTones(splitModel) : EMPTY_TONES);
   const tones = $derived(viewMode === "split" ? splitToneList : unifiedTones);
   const renderedRowCount = $derived(viewMode === "split" ? splitRows.length : lines.length);
 
@@ -1199,17 +1234,13 @@
     commentDraftNote = "";
   }
 
+  const reviewCommentIndex = $derived(buildCommentIndex(reviewComments));
+
   function lineCommentCount(index: number): number {
     if (reviewComments.length === 0) return 0;
     const info = lineAnchorInfo(index);
     if (!info) return 0;
-    return reviewComments.filter(
-      (c) =>
-        c.filePath === info.filePath &&
-        c.side === info.side &&
-        info.lineNumber >= c.startLine &&
-        info.lineNumber <= c.endLine,
-    ).length;
+    return getLineCommentCount(reviewCommentIndex, info.filePath, info.lineNumber, info.side);
   }
 
   async function sendReviewComments(target: "terminal" | "mavi"): Promise<void> {
@@ -2177,9 +2208,37 @@
    * and are therefore fewer than the unified lines they came from.
    */
   let forceWrapOverride = $state(false);
+  let wrapPage = $state(0);
   const wrapAvailable = $derived(renderedRowCount <= WRAP_MAX_LINES);
   /** Wrapping actually in effect — asked for, and either under limit or explicitly overridden. */
   const wrapping = $derived(wordWrap && (wrapAvailable || forceWrapOverride));
+  const wrapWindowed = $derived(wrapping && !wrapAvailable);
+  const wrapPageWindow = $derived(computeWrapPageWindow(renderedRowCount, wrapPage, WRAP_MAX_LINES));
+  const visibleUnifiedLines = $derived(
+    wrapWindowed ? lines.slice(wrapPageWindow.start, wrapPageWindow.end) : lines,
+  );
+  const visibleSplitRows = $derived(
+    wrapWindowed ? splitRows.slice(wrapPageWindow.start, wrapPageWindow.end) : splitRows,
+  );
+
+  function toggleForceWrapOverride(): void {
+    const next = !forceWrapOverride;
+    forceWrapOverride = next;
+    if (next) {
+      wordWrap = true;
+      wrapPage = Math.floor(Math.max(0, topRow) / WRAP_MAX_LINES);
+    } else {
+      wrapPage = 0;
+    }
+  }
+
+  function stepWrapPage(delta: number): void {
+    const next = Math.max(0, Math.min(wrapPageWindow.page + delta, wrapPageWindow.totalPages - 1));
+    if (next === wrapPage) return;
+    wrapPage = next;
+    if (viewMode === "split") splitScroll = 0;
+    else unifiedScroll = 0;
+  }
 
   const activeImagePath = $derived(singleSection?.path ?? $repoStore.selectedFilePath);
   const isSingleImageCandidate = $derived(
@@ -2230,6 +2289,7 @@
       unifiedScroll = 0;
       splitScroll = 0;
       forceWrapOverride = false;
+      wrapPage = 0;
       commentComposer = null;
     });
   });
@@ -2713,8 +2773,7 @@
           type="button"
           onclick={() => {
             if (!wrapAvailable) {
-              forceWrapOverride = !forceWrapOverride;
-              if (forceWrapOverride) wordWrap = true;
+              toggleForceWrapOverride();
             } else {
               wordWrap = !wordWrap;
             }
@@ -2797,24 +2856,47 @@
       role="status"
     >
       <span>
-        {#if wrapping}
-          Word wrap is forced on for {renderedRowCount.toLocaleString()} rows (above the {WRAP_MAX_LINES.toLocaleString()}-line windowing cap); scrolling renders all rows.
+        {#if wrapWindowed}
+          Word wrap is active on rows {(wrapPageWindow.start + 1).toLocaleString()}–{wrapPageWindow.end.toLocaleString()} of {renderedRowCount.toLocaleString()} (page {wrapPageWindow.page + 1} of {wrapPageWindow.totalPages}, capped at {WRAP_MAX_LINES.toLocaleString()} rows per page).
+        {:else if wrapping}
+          Word wrap is forced on for {renderedRowCount.toLocaleString()} rows.
         {:else}
           Word wrap is paused above {WRAP_MAX_LINES.toLocaleString()} lines ({renderedRowCount.toLocaleString()} rows) to keep virtual scrolling fast.
         {/if}
       </span>
-      <button
-        type="button"
-        class="gp-btn shrink-0"
-        data-size="sm"
-        data-testid="diff-wrap-override-btn"
-        onclick={() => {
-          forceWrapOverride = !forceWrapOverride;
-          if (forceWrapOverride) wordWrap = true;
-        }}
-      >
-        {wrapping ? "Pause wrap" : "Enable wrap anyway"}
-      </button>
+      <span class="flex items-center gap-1.5 shrink-0">
+        {#if wrapWindowed && wrapPageWindow.totalPages > 1}
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            data-testid="diff-wrap-prev-page"
+            disabled={wrapPageWindow.page <= 0}
+            onclick={() => stepWrapPage(-1)}
+          >
+            Prev {WRAP_MAX_LINES.toLocaleString()}
+          </button>
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            data-testid="diff-wrap-next-page"
+            disabled={wrapPageWindow.page >= wrapPageWindow.totalPages - 1}
+            onclick={() => stepWrapPage(1)}
+          >
+            Next {WRAP_MAX_LINES.toLocaleString()}
+          </button>
+        {/if}
+        <button
+          type="button"
+          class="gp-btn shrink-0"
+          data-size="sm"
+          data-testid="diff-wrap-override-btn"
+          onclick={toggleForceWrapOverride}
+        >
+          {wrapping ? "Pause wrap" : "Enable wrap anyway"}
+        </button>
+      </span>
     </div>
   {/if}
 
@@ -3004,7 +3086,7 @@
           </div>
         {:else if viewMode === "unified"}
           <VirtualList
-            items={lines}
+            items={visibleUnifiedLines}
             rowHeight={ROW_HEIGHT}
             virtualize={!wrapping}
             overscan={OVERSCAN}
@@ -3013,15 +3095,16 @@
             class="flex-1 min-h-0 font-mono"
           >
             {#snippet row(_, index)}
-              {@const line = unifiedRow(index)}
+              {@const actualIndex = wrapWindowed ? wrapPageWindow.start + index : index}
+              {@const line = unifiedRow(actualIndex)}
               {#if line}
-                {@render unifiedLine(line, index)}
+                {@render unifiedLine(line, actualIndex)}
               {/if}
             {/snippet}
           </VirtualList>
         {:else}
           <VirtualList
-            items={splitRows}
+            items={visibleSplitRows}
             rowHeight={ROW_HEIGHT}
             virtualize={!wrapping}
             overscan={OVERSCAN}
@@ -3030,7 +3113,8 @@
             class="flex-1 min-h-0 font-mono"
           >
             {#snippet row(_, index)}
-              {@const item = splitRow(index)}
+              {@const actualIndex = wrapWindowed ? wrapPageWindow.start + index : index}
+              {@const item = splitRow(actualIndex)}
               {#if item}
                 {@render splitLine(item)}
               {/if}
