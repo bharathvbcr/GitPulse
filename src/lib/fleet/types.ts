@@ -15,6 +15,8 @@
  */
 
 import type { AgentSummary } from "../insights/types";
+import type { PullRequestInfo } from "../github/types";
+import type { PrBadgeTone } from "../github/prLookup";
 
 /* ── Wire: cmd_fleet_snapshot ────────────────────────────────────────────── */
 
@@ -360,6 +362,18 @@ export interface CommitsCellValue {
   daily: readonly number[];
 }
 
+/** Cached pull-request summary as the Fleet grid reads it. */
+export interface PrsCellValue {
+  readonly open: number;
+  readonly failing: number;
+  readonly pending: number;
+  readonly changesRequested: number;
+  readonly approved: number;
+  readonly draft: number;
+  readonly tone: PrBadgeTone;
+  readonly prs: readonly PullRequestInfo[];
+}
+
 /** Why a row is worth looking at, worst first. Mirrors wipSummary's ordering. */
 export type FleetSeverity =
   | "conflicts"
@@ -394,6 +408,8 @@ export interface FleetRow {
   readonly activity: Cell<number>;
   /** Commit rhythm over the sweep's window. Rides along with Tier 1. */
   readonly commits: Cell<CommitsCellValue>;
+  /** Cached pull-request summary from `pullRequestReads` (zero IPC). */
+  readonly prs: Cell<PrsCellValue>;
 
   /* Tier 2 — explicit scans. */
   readonly loc: Cell<LocCellValue>;

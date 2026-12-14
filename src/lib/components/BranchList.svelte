@@ -13,6 +13,9 @@
   import { mergeRef, type MergeMode, type MergeRequest } from "../branches/mergeSelection";
   import LazyMount from "./LazyMount.svelte";
   import { loadMergeBranchDialog } from "./lazyLoaders";
+  import { pullRequestReads } from "../github/pullRequestReads";
+  import { indexPullRequestsByBranch } from "../github/prLookup";
+  import PrBadgeButton from "./github/PrBadgeButton.svelte";
   import { focusAdjacentToMenuOpener } from "../ui/focusTrap";
   import {
     branchLeafName,
@@ -98,6 +101,8 @@
 
   let query = $state("");
   let debouncedQuery = $state("");
+  const prRead = $derived($currentRepoPath ? $pullRequestReads.get($currentRepoPath) : undefined);
+  const prByBranch = $derived(prRead ? indexPullRequestsByBranch(prRead.prs) : null);
   const applyFilter = debounce((q: string) => (debouncedQuery = q), FILTER_DEBOUNCE_MS);
 
   // Row heights follow the density store AND the row-layout preference, so
@@ -1042,6 +1047,7 @@
   {@const selected = $filterStore.selectedBranch === branch.name}
   {@const isPinned = pinnedNames.has(branch.name)}
   {@const leaf = branchLeafName(branch)}
+  {@const pr = prByBranch?.get(localNameFor(branch)) ?? null}
   {@const statsMissing =
     branch.additions === 0 &&
     branch.deletions === 0 &&
@@ -1146,6 +1152,9 @@
       {/if}
     </button>
     {#if multiLine}
+      {#if pr && $currentRepoPath}
+        <PrBadgeButton {pr} repoPath={$currentRepoPath} readAt={prRead?.at ?? null} testId="branch-pr-badge" extraClass="self-end mb-[3px] mr-1.5" onBeforeOpen={() => (menu = null)} />
+      {/if}
       <!-- Level with line one and clear of line two: 16px buttons (the copy
            button drops to the menu button's p-0.5 here) centred on the name,
            y 5–21, above line two's top at ~21.5 (~24.5 on three lines). At rest the status dots sit
@@ -1169,6 +1178,9 @@
     {:else}
       <div class="flex items-center gap-1 shrink-0 opacity-90">
         {@render branchNumbers(branch, statsMissing)}
+        {#if pr && $currentRepoPath}
+          <PrBadgeButton {pr} repoPath={$currentRepoPath} readAt={prRead?.at ?? null} testId="branch-pr-badge" onBeforeOpen={() => (menu = null)} />
+        {/if}
         <BranchHealthDot {branch} />
         <FreshnessBadge freshness={$freshnessStore.byRevision[branch.tip_commit_id] ?? null} compact />
         {#if branch.is_current}

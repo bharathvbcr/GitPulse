@@ -51,6 +51,8 @@
   import { recomputeWhileActive } from "../runtime/recomputeWhileActive";
   import GlobalCleaner from "./GlobalCleaner.svelte";
   import LazyView, { type ViewLoader } from "./LazyView.svelte";
+  import { pullRequestReads } from "../github/pullRequestReads";
+  import { prPopoverStore, togglePullRequestPopover } from "../github/prPopoverStore";
   const loadRunnersPanel: ViewLoader = () => import("./runners/RunnersPanel.svelte");
   let cleanerOpen = $state(false);
   let runnersOpen = $state(false);
@@ -75,6 +77,7 @@
     Clock,
     FolderGit2,
     GitBranch,
+    GitPullRequest,
     HardDrive,
     LayoutGrid,
     ArrowDownToLine,
@@ -197,6 +200,7 @@
           snapshot: $fleetStore.snapshot,
           snapshotError: $fleetStore.snapshotError,
           scanFailures: $fleetStore.scanFailures,
+          pullRequestReads: $pullRequestReads,
           now: Date.now(),
         }),
     ),
@@ -370,6 +374,7 @@
     { key: "changes", label: "Changes", align: "right" },
     { key: "sync", label: "Sync", align: "right" },
     { key: "work", label: "Work", align: "right" },
+    { key: "prs", label: "PRs", align: "right" },
     { key: "commits", label: "Commits", align: "right" },
     { key: "activity", label: "Activity", align: "right" },
     { key: "loc", label: "Lines", align: "right" },
@@ -1221,6 +1226,40 @@
                         >{agentSessionsLabel(row.work.value.agentSessions)}</button
                       >
                     {/if}
+                  {/if}
+                </FleetCell>
+              </td>
+              {/if}
+
+              {#if !hiddenColumns.has("prs")}
+              <td class="{cellPad} align-top">
+                <FleetCell cell={row.prs} label="Pull requests">
+                  {#if row.prs.kind === "read"}
+                    {@const summary = row.prs.value}
+                    {@const readAt = row.prs.at}
+                    <button
+                      type="button"
+                      class="gp-chip shrink-0 cursor-pointer"
+                      data-tone={summary.tone}
+                      data-kind="count"
+                      data-pr-badge
+                      data-testid="fleet-pr-summary"
+                      aria-haspopup="dialog"
+                      aria-expanded={$prPopoverStore?.repoPath === row.path && $prPopoverStore?.prs !== null}
+                      aria-label="{plural(summary.open, 'open pull request')} in {row.label}{summary.failing > 0 ? `, ${summary.failing} failing` : ''}. Inspect pull requests"
+                      title="{plural(summary.open, 'open pull request')}{summary.failing > 0 ? ` · ${summary.failing} failing` : ''}{summary.pending > 0 ? ` · ${summary.pending} running` : ''}"
+                      onclick={(e) =>
+                        togglePullRequestPopover(e, {
+                          repoPath: row.path,
+                          repoLabel: row.label,
+                          prs: summary.prs,
+                          readAt,
+                          align: "end",
+                        })}
+                    >
+                      <GitPullRequest size={10} aria-hidden="true" />
+                      <span class="font-mono tabular-nums" aria-hidden="true">{summary.open}</span>
+                    </button>
                   {/if}
                 </FleetCell>
               </td>

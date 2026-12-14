@@ -22,6 +22,11 @@
   import { isCaseInsensitiveFs } from "../repos/paths";
   import { pullRequestReads } from "../github/pullRequestReads";
   import {
+    closePullRequestPopover,
+    prPopoverStore,
+    togglePullRequestPopover,
+  } from "../github/prPopoverStore";
+  import {
     branchPullRequest,
     fetchGlance,
     overlapGlance,
@@ -49,11 +54,15 @@
       now,
     ),
   );
-  const pullRequest = $derived.by(() => {
+  const prEntry = $derived.by(() => {
     const read = repoPath ? $pullRequestReads.get(repoPath) : undefined;
     if (!read) return null;
-    return pullRequestGlance(branchPullRequest(read.prs, $repoStore.currentBranch), read.at, now);
+    const pr = branchPullRequest(read.prs, $repoStore.currentBranch);
+    if (!pr) return null;
+    const glance = pullRequestGlance(pr, read.at, now);
+    return glance ? { pr, readAt: read.at, glance } : null;
   });
+  const pullRequest = $derived(prEntry?.glance ?? null);
   // Before a repository's metadata is read its stash is empty and its fetch
   // null (repos/projection.ts), so neither chip shows until there is a read.
   const fetched = $derived(fetchGlance($repoStore.fetchedAt, now));
@@ -66,12 +75,29 @@
   );
 
   let strip: HTMLDivElement | undefined = $state();
+  let prOverflowed = $state(false);
+  const prPopoverOpen = $derived(
+    prEntry !== null &&
+      $prPopoverStore?.repoPath === repoPath &&
+      $prPopoverStore?.pr?.number === prEntry.pr.number,
+  );
+
+  function togglePrPopover(event: MouseEvent) {
+    if (!repoPath || !prEntry) return;
+    togglePullRequestPopover(event, {
+      repoPath,
+      pr: prEntry.pr,
+      readAt: prEntry.readAt,
+      align: "end",
+    });
+  }
 
   /** Hides, whole, every chip the strip's width does not hold. */
   function fit() {
     const el = strip;
     if (!el) return;
     const box = el.getBoundingClientRect();
+    let prHidden = false;
     for (const chip of el.children) {
       if (!(chip instanceof HTMLElement)) continue;
       const at = chip.getBoundingClientRect();
@@ -79,7 +105,9 @@
       chip.style.visibility = out ? "hidden" : "";
       chip.inert = out;
       chip.toggleAttribute("data-glance-hidden", out);
+      if (chip.dataset.glance === "pull-request") prHidden = out;
     }
+    if (prHidden !== prOverflowed) prOverflowed = prHidden;
   }
 
   // A chip coming or going can change what fits without the strip changing
@@ -87,6 +115,10 @@
   // to what the chips say. It writes only the chips' own style, never state.
   $effect(() => {
     void [overlap, pullRequest, fetched, stash];
+    if (!pullRequest) {
+      prOverflowed = false;
+      closePullRequestPopover();
+    }
     fit();
   });
 
@@ -135,9 +167,12 @@
       class="gp-chip shrink-0 cursor-pointer"
       data-tone={pullRequest.tone}
       data-glance="pull-request"
-      aria-label="{pullRequest.label}. Open in Work"
+      data-pr-badge
+      aria-label="{pullRequest.label}. Inspect pull request"
+      aria-haspopup="dialog"
+      aria-expanded={prPopoverOpen}
       title={pullRequest.label}
-      onclick={() => repoStore.setActiveTab("work", "remote")}
+      onclick={togglePrPopover}
     >
       <GitPullRequest size={12} aria-hidden="true" />
       <span class="font-mono tabular-nums" aria-hidden="true">{pullRequest.text}</span>
@@ -167,3 +202,21 @@
     </span>
   {/if}
 </div>
+
+{#if pullRequest && prOverflowed}
+  <button
+    type="button"
+    class="gp-chip shrink-0 cursor-pointer"
+    data-tone={pullRequest.tone}
+    data-glance="pull-request-compact"
+    data-pr-badge
+    data-testid="viewbar-pr-overflow-trigger"
+    aria-label="{pullRequest.label}. Inspect pull request"
+    aria-haspopup="dialog"
+    aria-expanded={prPopoverOpen}
+    title={pullRequest.label}
+    onclick={togglePrPopover}
+  >
+    <GitPullRequest size={12} aria-hidden="true" />
+  </button>
+{/if}

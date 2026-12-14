@@ -35,6 +35,7 @@ function row(overrides: Partial<FleetRow> = {}): FleetRow {
     work: UNSCANNED,
     activity: UNSCANNED,
     commits: UNSCANNED,
+    prs: UNSCANNED,
     loc: UNSCANNED,
     storage: UNSCANNED,
     health: UNSCANNED,
@@ -221,8 +222,38 @@ describe("hiddenFailures", () => {
     // whose they are.
     expect(HIDEABLE_COLUMNS).not.toContain("repository");
     expect(HIDEABLE_COLUMNS).not.toContain("severity");
-    for (const key of ["changes", "sync", "work", "commits", "activity", "loc", "storage", "health", "coverage"] as SortKey[]) {
+    for (const key of ["changes", "sync", "work", "prs", "commits", "activity", "loc", "storage", "health", "coverage"] as SortKey[]) {
       expect(HIDEABLE_COLUMNS, key).toContain(key);
     }
+  });
+
+  it("sorts the prs column by open PR count while sinking unscanned repositories", () => {
+    const onePr = row({
+      path: "/one",
+      label: "one",
+      prs: readCell(
+        { open: 1, failing: 0, pending: 0, changesRequested: 0, approved: 1, draft: 0, tone: "ok", prs: [] },
+        1000,
+      ),
+    });
+    const threePrs = row({
+      path: "/three",
+      label: "three",
+      prs: readCell(
+        { open: 3, failing: 1, pending: 0, changesRequested: 0, approved: 0, draft: 0, tone: "danger", prs: [] },
+        1000,
+      ),
+    });
+    const unread = row({ path: "/unread", label: "unread", prs: UNSCANNED });
+    expect(sortRows([unread, onePr, threePrs], { key: "prs", direction: "desc" }).map((r) => r.label)).toEqual([
+      "three",
+      "one",
+      "unread",
+    ]);
+    expect(sortRows([unread, onePr, threePrs], { key: "prs", direction: "asc" }).map((r) => r.label)).toEqual([
+      "one",
+      "three",
+      "unread",
+    ]);
   });
 });

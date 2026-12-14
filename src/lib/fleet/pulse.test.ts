@@ -49,6 +49,7 @@ function row(overrides: Partial<FleetRow> = {}): FleetRow {
     work: UNSCANNED,
     activity: UNSCANNED,
     commits: UNSCANNED,
+    prs: UNSCANNED,
     loc: UNSCANNED,
     storage: UNSCANNED,
     health: UNSCANNED,

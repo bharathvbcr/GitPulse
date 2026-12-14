@@ -739,4 +739,45 @@ describe("the loc cell carries its language breakdown", () => {
     expect(cell.value.lines).toBe(500);
     expect(cell.value.languages).toEqual([]);
   });
+
+  it("keeps prs UNSCANNED for unread repositories and summarizes cached reads truthfully", () => {
+    const reads = new Map([
+      [
+        "/repo/a",
+        {
+          at: NOW - 60_000,
+          prs: [
+            {
+              number: 7,
+              title: "Fix race",
+              state: "OPEN",
+              head_ref: "fix/race",
+              base_ref: "main",
+              url: "https://github.com/o/r/pull/7",
+              is_draft: false,
+              ci_status: "failure",
+              created_at: "",
+              updated_at: "",
+              review_decision: "",
+              first_review_at: "",
+            },
+          ],
+        },
+      ],
+    ]);
+    const rows = buildFleetRows(
+      inputs({
+        open: [facts("/repo/a"), facts("/repo/b")],
+        pullRequestReads: reads,
+      }),
+    );
+    expect(rows[0].prs.kind).toBe("read");
+    if (rows[0].prs.kind === "read") {
+      expect(rows[0].prs.value.open).toBe(1);
+      expect(rows[0].prs.value.failing).toBe(1);
+      expect(rows[0].prs.value.tone).toBe("danger");
+      expect(rows[0].prs.at).toBe(NOW - 60_000);
+    }
+    expect(rows[1].prs).toEqual({ kind: "unscanned" });
+  });
 });

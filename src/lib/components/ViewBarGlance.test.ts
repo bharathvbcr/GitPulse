@@ -88,7 +88,8 @@ describe("ViewBarGlance", () => {
     expect(glance()).not.toContain('data-glance="pull-request"');
     repo.update((s) => ({ ...s, currentBranch: "feat/cache", currentPath: "/r/elsewhere" }));
     expect(glance()).not.toContain('data-glance="pull-request"');
-    expect(source).toContain('repoStore.setActiveTab("work", "remote")');
+    expect(source).toContain("togglePullRequestPopover");
+    expect(source).toContain('data-testid="viewbar-pr-overflow-trigger"');
   });
 
   it("shows overlapping files from the snapshot the Agents sweep already took, dated by that sweep, opening Agents", () => {

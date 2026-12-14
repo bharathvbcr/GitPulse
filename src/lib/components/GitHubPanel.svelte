@@ -106,6 +106,11 @@
   import DeliveryTimeline from "./DeliveryTimeline.svelte";
   import { crossfade } from "svelte/transition";
   import { isMacOS } from "../platform";
+  import {
+    consumePullRequestNavigation,
+    pendingPullRequestNavigation,
+  } from "../github/prNavigation";
+  import { isCaseInsensitiveFs, sameRepo } from "../repos/paths";
   import { liquidSelection } from "../ui/transitions";
   import { runTimelineRow, runTimelineRows } from "../github/runLifecycle";
   import { anyInFlight } from "../delivery/transitions";
@@ -603,6 +608,23 @@
     if (!open) return;
     untrack(() => {
       if (expandedPr !== null && !open.some((p) => p.number === expandedPr)) expandedPr = null;
+    });
+  });
+
+  // Honor deep-link navigation from passive PR badges / PullRequestQuickPopover.
+  $effect(() => {
+    const target = $pendingPullRequestNavigation;
+    const repo = $currentRepoPath;
+    if (!target || !repo) return;
+    if (!sameRepo(target.repoPath, repo, { caseInsensitive: isCaseInsensitiveFs() })) return;
+    // Wait until the context list is present (or apply immediately if cached)
+    // so the pruning effect above doesn't clear expandedPr before PRs arrive.
+    if (!ctx) return;
+    untrack(() => {
+      const prNumber = consumePullRequestNavigation(repo);
+      if (prNumber === null) return;
+      clearPrFilter();
+      expandedPr = prNumber;
     });
   });
 

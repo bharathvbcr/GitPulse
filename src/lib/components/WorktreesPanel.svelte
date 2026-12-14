@@ -54,6 +54,9 @@
   import { isSurfaceShortcutEligible } from "../ui/shortcutGuards";
   import { KEYMAP_ACTION_EVENT, keymapStore } from "../stores/keymapStore";
   import LazyView from "./LazyView.svelte";
+  import { pullRequestReads } from "../github/pullRequestReads";
+  import { indexPullRequestsByBranch } from "../github/prLookup";
+  import PrBadgeButton from "./github/PrBadgeButton.svelte";
   import { agentKind, agentKindLabel, agentSessionSlug, isAgentWorktree, isGitPulseLane } from "../work/agentWorktree";
   import { isCaseInsensitiveFs, sameRepo } from "../repos/paths";
   import { trustExtended } from "../repos/trustExtension";
@@ -69,6 +72,8 @@
 
 
   let worktrees = $state<WorktreeInfo[]>([]);
+  const prRead = $derived($currentRepoPath ? $pullRequestReads.get($currentRepoPath) : undefined);
+  const prByBranch = $derived(prRead ? indexPullRequestsByBranch(prRead.prs) : null);
   /**
    * DevCouncil state for this repository, and which worktree is bound to what.
    *
@@ -1391,6 +1396,9 @@
               class="truncate text-micro font-mono text-textMuted"
             >{wt.branch ?? (wt.is_detached ? wt.head.slice(0, 7) : "")}</span>
           </span>
+          {#if wt.branch && $currentRepoPath && prByBranch?.get(wt.branch)}
+            <PrBadgeButton pr={prByBranch.get(wt.branch)!} repoPath={$currentRepoPath} readAt={prRead?.at ?? null} testId="worktree-pr-badge" />
+          {/if}
           {#if removingPath === wt.path}
             <!--
               The armed confirm reads here, under the trash button that armed

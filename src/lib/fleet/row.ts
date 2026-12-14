@@ -14,6 +14,8 @@ import { toWipInput, unknownFacts, type RepoFacts } from "../repos/facts";
 import { repoWip, type WipReasonKind } from "../repos/wipSummary";
 import { isLiveUpdating } from "../repos/watchState";
 import { formatAge } from "../storage/format";
+import type { PullRequestRead } from "../github/pullRequestReads";
+import { summarizeRepoPullRequests } from "../github/prLookup";
 import {
   UNSCANNED,
   deltaFrom,
@@ -42,6 +44,8 @@ export interface FleetRowInputs {
   /** A failure of the sweep as a whole, which fails every Tier 1 cell. */
   readonly snapshotError: string | null;
   readonly scanFailures: ScanFailures;
+  /** Cached per-repository PR reads (zero IPC). Omitted or absent repo stays UNSCANNED. */
+  readonly pullRequestReads?: ReadonlyMap<string, PullRequestRead>;
   readonly now: number;
 }
 
@@ -224,6 +228,21 @@ function coverageCell(
 }
 
 /**
+ * Cached pull-request summary cell from `pullRequestReads`.
+ * Truthful absence: a repository with no cached read stays `UNSCANNED` rather
+ * than fabricating a zero.
+ */
+function prsCell(
+  repoPath: string,
+  reads: ReadonlyMap<string, PullRequestRead> | undefined,
+): FleetRow["prs"] {
+  const read = reads?.get(repoPath);
+  const summary = summarizeRepoPullRequests(read);
+  if (!read || !summary) return UNSCANNED;
+  return readCell(summary, read.at, false);
+}
+
+/**
  * The commit-rhythm cell for one repository.
  *
  * A window whose counts are all zero is a *measured* silence — a repository
@@ -389,6 +408,7 @@ function openRow(
         : UNSCANNED,
     watchWarning: watchWarningFor(facts),
     ...tierOne(facet, inputs.snapshotError),
+    prs: prsCell(facts.path, inputs.pullRequestReads),
     loc: locCell(metrics, failures.loc, inputs.now),
     storage: storageCell(metrics, failures.storage, inputs.now),
     health: healthCell(metrics, failures.health, inputs.now),
@@ -431,6 +451,7 @@ function recentRow(
     work: UNSCANNED,
     activity: UNSCANNED,
     commits: UNSCANNED,
+    prs: prsCell(entry.path, inputs.pullRequestReads),
     loc: locCell(metrics, failures.loc, inputs.now),
     storage: storageCell(metrics, failures.storage, inputs.now),
     health: healthCell(metrics, failures.health, inputs.now),

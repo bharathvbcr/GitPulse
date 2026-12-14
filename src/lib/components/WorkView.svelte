@@ -69,6 +69,8 @@
   import Skeleton from "./Skeleton.svelte";
   import RepoPanel from "./RepoPanel.svelte";
   import LazyView from "./LazyView.svelte";
+  import { pullRequestReads } from "../github/pullRequestReads";
+  import { prPopoverStore, togglePullRequestPopover } from "../github/prPopoverStore";
   import {
     degradedSummary,
     dirtyCount,
@@ -97,6 +99,8 @@
   import { policyActivityVisible } from "../harness/policyActivityVisible";
   import { conflictSessions } from "../diff/conflictSession";
   import { WORK_CONFLICTS_ID, conflictDraftProbe, conflictsPanelOpen, openConflicts } from "../ui/workConflicts";
+
+  const prReadAt = $derived($currentRepoPath ? ($pullRequestReads.get($currentRepoPath)?.at ?? null) : null);
   import {
     MANVI_FOCUS_TARGETS,
     manviFocusRequest,
@@ -1257,15 +1261,31 @@
                 <ul class="space-y-1">
                   {#each row.pullRequests as pr (pr.number)}
                     <li class="flex items-center gap-1.5 text-meta">
-                      <GitPullRequest size={11} class="shrink-0 text-accent" />
-                      <span class="min-w-0 flex-1">
-                        <span class="block truncate" title={pr.title}>#{pr.number} {pr.title}</span>
-                        <span class="text-micro text-textMuted">{pr.is_draft ? "Draft · " : ""}CI {pr.ci_status || "unknown"} · {pr.review_decision ? pr.review_decision.toLowerCase().replaceAll("_", " ") : "Review not reported"}</span>
-                      </span>
+                      <button
+                        type="button"
+                        class="flex min-w-0 flex-1 items-center gap-1.5 rounded text-left hover:text-accent cursor-pointer"
+                        data-pr-badge
+                        data-testid="work-pr-row"
+                        aria-haspopup="dialog"
+                        aria-expanded={$prPopoverStore?.pr?.number === pr.number}
+                        title="Inspect pull request #{pr.number}: {pr.title}"
+                        onclick={(e) => {
+                          if ($currentRepoPath) {
+                            togglePullRequestPopover(e, { repoPath: $currentRepoPath, pr, readAt: prReadAt });
+                          }
+                        }}
+                      >
+                        <GitPullRequest size={11} class="shrink-0 text-accent" aria-hidden="true" />
+                        <span class="min-w-0 flex-1">
+                          <span class="block truncate">#{pr.number} {pr.title}</span>
+                          <span class="text-micro text-textMuted">{pr.is_draft ? "Draft · " : ""}CI {pr.ci_status || "unknown"} · {pr.review_decision ? pr.review_decision.toLowerCase().replaceAll("_", " ") : "Review not reported"}</span>
+                        </span>
+                      </button>
                       <button
                         type="button"
                         class="shrink-0 text-textMuted hover:text-accent"
                         aria-label={`Open PR #${pr.number} on GitHub`}
+                        title="Open PR #{pr.number} on GitHub"
                         onclick={() => void openGithub(pr.url)}
                       >
                         <ExternalLink size={11} />

@@ -29,6 +29,13 @@ export const loadLanguageSegment: MountLoader = () => import("./LanguageSegment.
 export const loadSlotHost: MountLoader = () => import("./mods/SlotHost.svelte");
 export const loadWorkspacePresetPicker: MountLoader = () =>
   import("./onboarding/WorkspacePresetPicker.svelte");
+/**
+ * Inline PR inspection popover opened from passive PR badges across Branches,
+ * Worktrees, Work, Fleet, and ViewBarGlance. Loaded strictly on first click so
+ * it stays in its own async chunk out of `main`.
+ */
+export const loadPullRequestQuickPopover: MountLoader = () =>
+  import("./github/PullRequestQuickPopover.svelte");
 
 /**
  * Chunks worth having before the first interaction asks for them. Each is
