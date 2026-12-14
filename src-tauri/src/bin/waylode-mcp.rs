@@ -47,6 +47,7 @@ use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
+use waylode_lib::mcp::profiles::{ProfileSet, ServerConfig};
 use waylode_lib::mcp::resources;
 use waylode_lib::mcp::{self, Accepted, Era, JsonRpcRequest, JsonRpcResponse, Ready};
 use waylode_lib::ndjson;
@@ -567,6 +568,7 @@ fn dispatch(
     watchlist: Arc<Watchlist>,
     in_flight: Arc<AtomicUsize>,
     budget: Duration,
+    config: Arc<ServerConfig>,
 ) {
     dispatch_with(
         |work| {
@@ -577,6 +579,7 @@ fn dispatch(
         watchlist,
         in_flight,
         budget,
+        config,
     );
 }
 
@@ -589,6 +592,7 @@ fn dispatch_with(
     watchlist: Arc<Watchlist>,
     in_flight: Arc<AtomicUsize>,
     budget: Duration,
+    config: Arc<ServerConfig>,
 ) {
     let answered = Arc::new(AtomicBool::new(false));
     let timeout_response = ready.timed_out(budget);
@@ -611,7 +615,9 @@ fn dispatch_with(
         // Without this a panic anywhere under a tool call takes the whole
         // process with it, and the client sees a dead server rather than a
         // failed call. `install_panic_hook` only logs; it does not unwind.
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| mcp::run(ready)));
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            mcp::run_with_config(ready, &config)
+        }));
         let response = match outcome {
             Ok(response) => response,
             Err(_) => panicked,
@@ -882,7 +888,7 @@ impl Read for HostInput {
     }
 }
 
-fn serve(wire: Arc<Wire>) -> Stop {
+fn serve(wire: Arc<Wire>, config: Arc<ServerConfig>) -> Stop {
     let mut era = Era::Unknown;
     let budget = call_budget();
     let watchlist = Arc::new(Watchlist::default());
@@ -904,6 +910,7 @@ fn serve(wire: Arc<Wire>) -> Stop {
         &in_flight,
         budget,
         &lifecycle,
+        &config,
     );
     if wire.broken.load(Ordering::Relaxed) {
         return Stop::ClientGone;
@@ -948,6 +955,7 @@ fn drain_in_flight(in_flight: &AtomicUsize, budget: Duration) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn read_loop<R: std::io::BufRead>(
     reader: &mut R,
     wire: &Arc<Wire>,
@@ -956,6 +964,7 @@ fn read_loop<R: std::io::BufRead>(
     in_flight: &Arc<AtomicUsize>,
     budget: Duration,
     lifecycle: &LifecycleGuard,
+    config: &Arc<ServerConfig>,
 ) -> Stop {
     loop {
         if let Some(stop) = lifecycle.check_now() {
@@ -1037,6 +1046,7 @@ fn read_loop<R: std::io::BufRead>(
                     Arc::clone(watchlist),
                     Arc::clone(in_flight),
                     budget,
+                    Arc::clone(config),
                 );
                 // Workers write their own answers, so the main loop would never
                 // see a broken pipe on its own. Without this check a server
@@ -1055,8 +1065,8 @@ const USAGE_TEMPLATE: &str = "\
 waylode-mcp — Waylode MCP server
 
 USAGE:
-    waylode-mcp
-    waylode-mcp tools [--json]
+    waylode-mcp [serve] [--profile <list>] [--full-schemas]
+    waylode-mcp tools [--profile <list>] [--full-schemas] [--json]
     waylode-mcp describe <tool>
     waylode-mcp call <tool> [key=value ...] [--json <object|-|@file>] [--write]
                      [--compact] [--timeout-ms N]
@@ -1117,10 +1127,19 @@ Stdout carries only the answer; warnings go to stderr. A terminal tool
 self-contained call (exec with keep_open=false, open_file) is useful there.
 
 OPTIONS:
-    -h, --help       Print this message
-    -V, --version    Print the version
+    --profile <list>   Comma-separated MCP tool profiles to expose in tools/list
+                       (default: core; valid: core, worktrees, tasks, terminal,
+                       devmap, agents, git, team, full)
+    --full-schemas     Include outputSchema in tools/list and structuredContent
+                       in tools/call (off by default to save context tokens)
+    -h, --help         Print this message
+    -V, --version      Print the version
 
 ENVIRONMENT:
+    WAYLODE_MCP_PROFILE               Comma-separated MCP profiles (fallback:
+                                      GITPULSE_MCP_PROFILE; default: core).
+    WAYLODE_MCP_FULL_SCHEMAS=1        Include outputSchema and structuredContent
+                                      (fallback: GITPULSE_MCP_FULL_SCHEMAS).
     WAYLODE_MCP_CALL_TIMEOUT_MS       Per-request deadline in ms (default 60000,
                                       at most 600000; zero or junk = default),
                                       and the default --timeout-ms of call/read
@@ -1185,12 +1204,18 @@ fn usage(agent: bool) -> String {
         .replace("{TRUST_PARAGRAPH}", paragraph)
 }
 
-/// What the command line asked for. Hosts pass no arguments, so any argument
-/// is a person at a terminal, and serving them would wait on a stdin nobody
-/// writes to — a `waylode-mcp --help` that never returns.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ServeOptions {
+    profile: Option<String>,
+    full_schemas: bool,
+}
+
+/// What the command line asked for. Hosts pass no arguments (or `--profile` /
+/// `--full-schemas`), so any unrecognized argument is refused with exit status 2
+/// rather than waiting silently on stdin.
 #[derive(Debug, PartialEq, Eq)]
 enum Invocation {
-    Serve,
+    Serve(ServeOptions),
     Help,
     Version,
     /// A one-shot command ([`CLI_COMMANDS`]), with its whole argument list.
@@ -1198,14 +1223,67 @@ enum Invocation {
     Unknown(String),
 }
 
+fn parse_serve_options(rest: &[String]) -> Result<ServeOptions, String> {
+    let mut opts = ServeOptions::default();
+    let mut iter = rest.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--full-schemas" {
+            opts.full_schemas = true;
+        } else if arg == "--profile" {
+            let value = iter
+                .next()
+                .ok_or_else(|| "--profile requires a comma-separated list".to_string())?;
+            ProfileSet::parse(value)?;
+            opts.profile = Some(value.clone());
+        } else if let Some(value) = arg.strip_prefix("--profile=") {
+            ProfileSet::parse(value)?;
+            opts.profile = Some(value.to_owned());
+        } else {
+            return Err(format!("unexpected serve option {arg:?}"));
+        }
+    }
+    Ok(opts)
+}
+
 fn invocation(args: &[String]) -> Invocation {
     match args {
-        [] => Invocation::Serve,
+        [] => Invocation::Serve(ServeOptions::default()),
         [only] if only == "--help" || only == "-h" => Invocation::Help,
         [only] if only == "--version" || only == "-V" => Invocation::Version,
+        [first, rest @ ..] if first == "serve" => match parse_serve_options(rest) {
+            Ok(opts) => Invocation::Serve(opts),
+            Err(err) => Invocation::Unknown(err),
+        },
+        [first, ..]
+            if first == "--profile"
+                || first.starts_with("--profile=")
+                || first == "--full-schemas" =>
+        {
+            match parse_serve_options(args) {
+                Ok(opts) => Invocation::Serve(opts),
+                Err(err) => Invocation::Unknown(err),
+            }
+        }
         [first, ..] if CLI_COMMANDS.contains(&first.as_str()) => Invocation::Command(args.to_vec()),
         _ => Invocation::Unknown(args.join(" ")),
     }
+}
+
+fn resolve_server_config(opts: &ServeOptions) -> Result<ServerConfig, String> {
+    let mut cfg = ServerConfig::from_env()?;
+    if let Some(spec) = opts.profile.as_deref() {
+        cfg.profiles = ProfileSet::parse(spec)?;
+    }
+    if opts.full_schemas {
+        cfg.full_schemas = true;
+        cfg.compact_descriptions = false;
+    }
+    Ok(cfg)
+}
+
+enum StartupAction {
+    Serve(ServerConfig),
+    Command(Vec<String>),
 }
 
 /// `--version`: the version line, unchanged for whatever reads it, then the
@@ -1233,12 +1311,13 @@ fn utf8_arguments(
         .collect()
 }
 
-/// Answers a command line that is not a host's. Returns `None` to serve, or
-/// the arguments of a one-shot command for [`run_command`], which runs only
-/// after the process is set up as the server would be: logging, descriptor
-/// headroom and the signal handlers that take a tool's `git` children down
-/// with it when the caller's own timeout kills this process.
-fn answer_command_line() -> Option<Vec<String>> {
+/// Answers a command line that is not a host's. Returns [`StartupAction::Serve`]
+/// with the resolved [`ServerConfig`], or [`StartupAction::Command`] for
+/// [`run_command`], which runs only after the process is set up as the server
+/// would be: logging, descriptor headroom and the signal handlers that take a
+/// tool's `git` children down with it when the caller's own timeout kills this
+/// process.
+fn answer_command_line() -> StartupAction {
     use std::io::Write;
     // Not `std::env::args()`, which panics on a non-Unicode argument (a Latin-1 directory
     // name on a Linux host) with status 101, outside the documented exit codes.
@@ -1253,14 +1332,18 @@ fn answer_command_line() -> Option<Vec<String>> {
         }
     };
     let text = match invocation(&args) {
-        Invocation::Serve => return None,
-        Invocation::Command(args) => return Some(args),
+        Invocation::Serve(opts) => match resolve_server_config(&opts) {
+            Ok(cfg) => return StartupAction::Serve(cfg),
+            Err(err) => {
+                eprintln!("waylode-mcp: {err} (see --help)");
+                std::process::exit(2);
+            }
+        },
+        Invocation::Command(args) => return StartupAction::Command(args),
         Invocation::Help => usage(waylode_lib::agent_env::running_under_current().is_some()),
         Invocation::Version => version_text(),
         Invocation::Unknown(given) => {
-            eprintln!(
-                "waylode-mcp: unexpected argument {given:?}; a host passes none (see --help)"
-            );
+            eprintln!("waylode-mcp: {given} (see --help)");
             std::process::exit(2);
         }
     };
@@ -1284,9 +1367,9 @@ fn main() {
     waylode_lib::engine::process::run_process_with_shared_spawn_budget();
     // Both switches above only set a flag. Everything below logs, spawns or
     // arms a handler, and none of it applies to printing a usage line.
-    let command = answer_command_line();
+    let action = answer_command_line();
     waylode_lib::logging::init();
-    if command.is_some() {
+    if matches!(action, StartupAction::Command(_)) {
         // A one-shot caller reads stderr beside the answer, and the setup
         // narration below is for a long-lived server's log. Warnings and
         // errors still reach both the log file and stderr.
@@ -1307,12 +1390,13 @@ fn main() {
     signals.log_setup();
     waylode_lib::procguard::containment().log_setup();
 
-    if let Some(args) = command {
-        exit_reaping(run_one_shot(&args));
-    }
+    let server_config = match action {
+        StartupAction::Command(args) => exit_reaping(run_one_shot(&args)),
+        StartupAction::Serve(cfg) => Arc::new(cfg),
+    };
 
     let wire = Arc::new(Wire::new());
-    let code = match serve(Arc::clone(&wire)) {
+    let code = match serve(Arc::clone(&wire), server_config) {
         Stop::EndOfInput => {
             log::info!(target: "mcp", "stdin closed; exiting");
             0
@@ -1395,6 +1479,8 @@ mod exit_status {
 enum CliCommand {
     Tools {
         json: bool,
+        profile: Option<String>,
+        full_schemas: bool,
     },
     Describe {
         tool: String,
@@ -1636,14 +1722,37 @@ fn parse_command(
         return Err("no command given".into());
     };
     match command.as_str() {
-        "tools" => match rest {
-            [] => Ok(CliCommand::Tools { json: false }),
-            [flag] if flag == "--json" => Ok(CliCommand::Tools { json: true }),
-            _ => Err(format!(
-                "`tools` takes only --json, got {:?}",
-                rest.join(" ")
-            )),
-        },
+        "tools" => {
+            let mut json = false;
+            let mut profile: Option<String> = None;
+            let mut full_schemas = false;
+            let mut iter = rest.iter();
+            while let Some(arg) = iter.next() {
+                if arg == "--json" {
+                    json = true;
+                } else if arg == "--full-schemas" {
+                    full_schemas = true;
+                } else if arg == "--profile" {
+                    let value = iter
+                        .next()
+                        .ok_or_else(|| "--profile requires a comma-separated list".to_string())?;
+                    ProfileSet::parse(value)?;
+                    profile = Some(value.clone());
+                } else if let Some(value) = arg.strip_prefix("--profile=") {
+                    ProfileSet::parse(value)?;
+                    profile = Some(value.to_owned());
+                } else {
+                    return Err(format!(
+                        "`tools` takes --json, --profile <list>, or --full-schemas, got {arg:?}"
+                    ));
+                }
+            }
+            Ok(CliCommand::Tools {
+                json,
+                profile,
+                full_schemas,
+            })
+        }
         "describe" => match rest {
             [tool] => find_tool(catalog, tool).map(|_| CliCommand::Describe { tool: tool.clone() }),
             _ => Err("`describe` takes exactly one tool name".into()),
@@ -1846,15 +1955,36 @@ fn typed_value(tool: &Value, key: &str, raw: &str) -> Result<Value, String> {
 
 fn execute(command: CliCommand, catalog: &[Value]) -> CliOutput {
     match command {
-        CliCommand::Tools { json } => CliOutput {
-            code: exit_status::OK,
-            stdout: if json {
-                pretty(&Value::Array(catalog.to_vec()))
-            } else {
-                tool_lines(catalog)
-            },
-            stderr: String::new(),
-        },
+        CliCommand::Tools {
+            json,
+            profile,
+            full_schemas,
+        } => {
+            let mut cfg = match ServerConfig::from_env() {
+                Ok(cfg) => cfg,
+                Err(err) => return CliOutput::usage(err),
+            };
+            if let Some(spec) = profile.as_deref() {
+                match ProfileSet::parse(spec) {
+                    Ok(set) => cfg.profiles = set,
+                    Err(err) => return CliOutput::usage(err),
+                }
+            }
+            if full_schemas {
+                cfg.full_schemas = true;
+                cfg.compact_descriptions = false;
+            }
+            let listed = mcp::tools_for_config(&cfg);
+            CliOutput {
+                code: exit_status::OK,
+                stdout: if json {
+                    pretty(&Value::Array(listed))
+                } else {
+                    tool_lines(&listed)
+                },
+                stderr: String::new(),
+            }
+        }
         CliCommand::Describe { tool } => match find_tool(catalog, &tool) {
             Ok(entry) => CliOutput {
                 code: exit_status::OK,
@@ -2544,6 +2674,7 @@ mod tests {
             Arc::clone(&watchlist),
             Arc::clone(&in_flight),
             Duration::from_secs(30),
+            Arc::new(ServerConfig::default_wire()),
         );
 
         let start = Instant::now();
@@ -2636,9 +2767,27 @@ mod cli_tests {
         );
         assert_eq!(
             invocation(&args(&["serve"])),
-            Invocation::Unknown("serve".into())
+            Invocation::Serve(ServeOptions::default())
         );
-        assert_eq!(invocation(&[]), Invocation::Serve);
+        assert_eq!(
+            invocation(&args(&["serve", "--profile", "core,worktrees"])),
+            Invocation::Serve(ServeOptions {
+                profile: Some("core,worktrees".into()),
+                full_schemas: false,
+            })
+        );
+        assert_eq!(
+            invocation(&args(&["--profile=full", "--full-schemas"])),
+            Invocation::Serve(ServeOptions {
+                profile: Some("full".into()),
+                full_schemas: true,
+            })
+        );
+        assert!(matches!(
+            invocation(&args(&["--profile", "bogus"])),
+            Invocation::Unknown(msg) if msg.contains("bogus") && msg.contains("core")
+        ));
+        assert_eq!(invocation(&[]), Invocation::Serve(ServeOptions::default()));
     }
 
     #[test]
@@ -2840,7 +2989,7 @@ mod cli_tests {
             (&["call", "waylode_status", "repo_path"], "key=value"),
             (&["describe"], "exactly one"),
             (&["describe", "waylode_nope"], "unknown tool"),
-            (&["tools", "--all"], "only --json"),
+            (&["tools", "--all"], "--profile"),
         ] {
             let refused = parse(list).unwrap_err();
             assert!(refused.contains(wanted), "{list:?}: {refused}");
@@ -3547,6 +3696,7 @@ mod cli_tests {
         let in_flight = Arc::new(AtomicUsize::new(0));
         let mut era = Era::Legacy;
         let mut cursor = io::Cursor::new(&req[..]);
+        let config = Arc::new(ServerConfig::default_wire());
         let stop = read_loop(
             &mut cursor,
             &wire,
@@ -3555,6 +3705,7 @@ mod cli_tests {
             &in_flight,
             Duration::from_secs(5),
             &lifecycle,
+            &config,
         );
         assert_eq!(stop, Stop::BinaryReplaced);
         drain_in_flight(&in_flight, Duration::from_secs(5));
@@ -3573,6 +3724,7 @@ mod cli_tests {
             &in_flight,
             Duration::from_secs(5),
             &parent_gone,
+            &config,
         );
         assert_eq!(stop2, Stop::ParentGone);
     }
@@ -3606,5 +3758,80 @@ mod cli_tests {
         };
         assert_eq!(eof_input.read(&mut buf).unwrap(), 0);
         drop(sender);
+    }
+
+    #[test]
+    fn cli_tools_respects_profile_and_full_schemas_flags() {
+        let catalog = mcp::tools();
+
+        let cmd_core = parse(&["tools", "--json"]).unwrap();
+        let out_core = execute(cmd_core, &catalog);
+        assert_eq!(
+            out_core.code,
+            exit_status::OK,
+            "stderr: {}",
+            out_core.stderr
+        );
+        let core_json: Value = serde_json::from_str(&out_core.stdout).unwrap();
+        let core_arr = core_json.as_array().unwrap();
+        assert!(!core_arr.is_empty() && core_arr.len() <= 12);
+        assert!(
+            core_arr.iter().all(|t| t.get("outputSchema").is_none()),
+            "default compact tools --json omits outputSchema"
+        );
+
+        let cmd_composed = parse(&["tools", "--profile", "core,worktrees", "--json"]).unwrap();
+        let out_composed = execute(cmd_composed, &catalog);
+        assert_eq!(
+            out_composed.code,
+            exit_status::OK,
+            "stderr: {}",
+            out_composed.stderr
+        );
+        let composed_json: Value = serde_json::from_str(&out_composed.stdout).unwrap();
+        let composed_arr = composed_json.as_array().unwrap();
+        assert!(composed_arr.len() > core_arr.len());
+        assert!(composed_arr
+            .iter()
+            .any(|t| t["name"] == "waylode_worktree_create"));
+
+        let cmd_full = parse(&["tools", "--profile=full", "--full-schemas", "--json"]).unwrap();
+        let out_full = execute(cmd_full, &catalog);
+        assert_eq!(
+            out_full.code,
+            exit_status::OK,
+            "stderr: {}",
+            out_full.stderr
+        );
+        let full_json: Value = serde_json::from_str(&out_full.stdout).unwrap();
+        let full_arr = full_json.as_array().unwrap();
+        assert!(
+            full_arr.iter().any(|t| t.get("outputSchema").is_some()),
+            "--full-schemas includes outputSchema"
+        );
+
+        let err_bad = parse(&["tools", "--profile", "bogus"]).unwrap_err();
+        assert!(err_bad.contains("unknown MCP profile"), "{err_bad}");
+        assert!(err_bad.contains("core"), "{err_bad}");
+    }
+
+    #[test]
+    fn cli_describe_returns_full_description_and_output_schema() {
+        let catalog = mcp::tools();
+        let cmd = parse(&["describe", "waylode_insights"]).unwrap();
+        let out = execute(cmd, &catalog);
+        assert_eq!(out.code, exit_status::OK, "stderr: {}", out.stderr);
+        let tool: Value = serde_json::from_str(&out.stdout).unwrap();
+        assert_eq!(tool["name"], "waylode_insights");
+        assert!(
+            tool.get("outputSchema").is_some(),
+            "describe must retain full outputSchema"
+        );
+        let desc = tool["description"].as_str().unwrap();
+        assert!(
+            desc.len() > 240,
+            "describe must retain full long-form description (got {} bytes)",
+            desc.len()
+        );
     }
 }

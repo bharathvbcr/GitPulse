@@ -1352,3 +1352,122 @@ fn foreign_dangling_symlink_is_blocked_and_apply_link_rechecks_target() {
         fx.bundle.join("waylode-hook")
     );
 }
+
+#[test]
+fn already_registered_claude_and_codex_update_to_set_no_devmap_env_when_devmap_coinstalled() {
+    let fx = fixture();
+    let mcp = fx.bundle.join("waylode-mcp").to_string_lossy().into_owned();
+    let claude_without_env = format!("Scope: User config\nCommand: {mcp}\n");
+    let codex_without_env = format!(r#"{{"transport":{{"command":"{mcp}"}}}}"#);
+    let runner = FakeRunner::new(vec![
+        ("/fake/bin/claude", true, &claude_without_env),
+        ("/fake/bin/codex", true, &codex_without_env),
+    ]);
+    runner.get.borrow_mut().extend([
+        (
+            "/fake/bin/claude".to_string(),
+            "devmap".to_string(),
+            true,
+            "devmap:\n  Command: /usr/local/bin/devmap\n".to_string(),
+        ),
+        (
+            "/fake/bin/codex".to_string(),
+            "devmap".to_string(),
+            true,
+            r#"{"name":"devmap","transport":{"type":"stdio","command":"/usr/local/bin/devmap"}}"#
+                .to_string(),
+        ),
+    ]);
+    let with_devmap = |name: &str| match name {
+        "claude" | "codex" | "devmap" => Some(format!("/fake/bin/{name}")),
+        _ => None,
+    };
+
+    let plan = build_plan(&env(&fx, &runner, &with_devmap));
+    let claude_act = action(&plan, "register:claude");
+    assert_eq!(
+        claude_act.state,
+        ConnectActionState::Todo,
+        "claude missing WAYLODE_MCP_NO_DEVMAP=1 must be Todo: {}",
+        claude_act.detail
+    );
+    assert!(claude_act.target.contains("WAYLODE_MCP_NO_DEVMAP=1"));
+
+    let codex_act = action(&plan, "register:codex");
+    assert_eq!(
+        codex_act.state,
+        ConnectActionState::Todo,
+        "codex missing WAYLODE_MCP_NO_DEVMAP=1 must be Todo: {}",
+        codex_act.detail
+    );
+    assert!(codex_act.target.contains("WAYLODE_MCP_NO_DEVMAP=1"));
+
+    // OpenCode agent_command includes env when co-installed devmap is detected.
+    let opencode = plan
+        .agent_commands
+        .iter()
+        .find(|c| c.agent == "opencode")
+        .expect("opencode command");
+    assert!(
+        opencode.add.contains("WAYLODE_MCP_NO_DEVMAP"),
+        "opencode add command should carry WAYLODE_MCP_NO_DEVMAP=1: {}",
+        opencode.add
+    );
+
+    // apply() actually runs claude/codex add with WAYLODE_MCP_NO_DEVMAP=1.
+    let outcome = apply(&env(&fx, &runner, &with_devmap));
+    assert!(
+        outcome
+            .results
+            .iter()
+            .find(|r| r.id == "register:claude")
+            .unwrap()
+            .ok
+    );
+    assert!(
+        outcome
+            .results
+            .iter()
+            .find(|r| r.id == "register:codex")
+            .unwrap()
+            .ok
+    );
+    let adds = runner.adds();
+    assert_eq!(adds.len(), 2, "{adds:?}");
+    assert!(adds[0].1.iter().any(|a| a == "WAYLODE_MCP_NO_DEVMAP=1"));
+    assert!(adds[1].1.iter().any(|a| a == "WAYLODE_MCP_NO_DEVMAP=1"));
+
+    // Once env is present, both stay Done.
+    let claude_with_env =
+        format!("Scope: User config\nCommand: {mcp}\nEnvironment:\n  WAYLODE_MCP_NO_DEVMAP=1\n");
+    let codex_with_env =
+        format!(r#"{{"transport":{{"command":"{mcp}","env":{{"WAYLODE_MCP_NO_DEVMAP":"1"}}}}}}"#);
+    let runner_done = FakeRunner::new(vec![
+        ("/fake/bin/claude", true, &claude_with_env),
+        ("/fake/bin/codex", true, &codex_with_env),
+    ]);
+    runner_done.get.borrow_mut().extend([
+        (
+            "/fake/bin/claude".to_string(),
+            "devmap".to_string(),
+            true,
+            "devmap:\n  Command: /usr/local/bin/devmap\n".to_string(),
+        ),
+        (
+            "/fake/bin/codex".to_string(),
+            "devmap".to_string(),
+            true,
+            r#"{"name":"devmap","transport":{"type":"stdio","command":"/usr/local/bin/devmap"}}"#
+                .to_string(),
+        ),
+    ]);
+    let plan_done = build_plan(&env(&fx, &runner_done, &with_devmap));
+    assert_eq!(
+        action(&plan_done, "register:claude").state,
+        ConnectActionState::Done
+    );
+    assert_eq!(
+        action(&plan_done, "register:codex").state,
+        ConnectActionState::Done
+    );
+}

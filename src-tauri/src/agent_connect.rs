@@ -488,14 +488,34 @@ fn claude_scope(output: &str) -> Option<&'static str> {
 const DEVMAP_INTEGRATE_HOSTS: [(&str, &str); 1] = [("opencode", "OpenCode")];
 
 /// Canonical JSON stdin payload for `devmap integrate --servers-only --servers-stdin`.
+#[allow(dead_code)]
 pub fn devmap_integrate_server_spec(command: &str) -> String {
-    serde_json::json!({
-        "servers": [{
-            "name": SERVER_NAME,
-            "command": command
-        }]
-    })
-    .to_string()
+    devmap_integrate_server_spec_with_env(command, false)
+}
+
+/// Canonical JSON stdin payload for `devmap integrate --servers-only --servers-stdin`,
+/// including `env: {"WAYLODE_MCP_NO_DEVMAP": "1"}` when co-installed `devmap` is detected.
+pub fn devmap_integrate_server_spec_with_env(command: &str, suppress_devmap: bool) -> String {
+    if suppress_devmap {
+        serde_json::json!({
+            "servers": [{
+                "name": SERVER_NAME,
+                "command": command,
+                "env": {
+                    "WAYLODE_MCP_NO_DEVMAP": "1"
+                }
+            }]
+        })
+        .to_string()
+    } else {
+        serde_json::json!({
+            "servers": [{
+                "name": SERVER_NAME,
+                "command": command
+            }]
+        })
+        .to_string()
+    }
 }
 
 /// Canonical `devmap integrate` argv for wiring `waylode` at user scope.
@@ -514,8 +534,13 @@ pub fn devmap_integrate_args(host: &str, apply: bool) -> Vec<String> {
     args
 }
 
-fn devmap_integrate_shell_line(host: &str, command: &str, apply: bool) -> String {
-    let payload = devmap_integrate_server_spec(command);
+fn devmap_integrate_shell_line(
+    host: &str,
+    command: &str,
+    apply: bool,
+    suppress_devmap: bool,
+) -> String {
+    let payload = devmap_integrate_server_spec_with_env(command, suppress_devmap);
     let integrate = shell_words("devmap", &devmap_integrate_args(host, apply));
     format!("printf '%s\\n' {} | {integrate}", shell_quote(&payload))
 }
@@ -943,6 +968,17 @@ fn json_value(output: &str) -> Option<serde_json::Value> {
     None
 }
 
+/// Whether `claude mcp get`'s text output includes `WAYLODE_MCP_NO_DEVMAP=1`.
+fn claude_has_no_devmap_env(output: &str) -> bool {
+    output.lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed.contains("WAYLODE_MCP_NO_DEVMAP=1")
+            || trimmed.contains("WAYLODE_MCP_NO_DEVMAP: 1")
+            || trimmed.contains(r#""WAYLODE_MCP_NO_DEVMAP":"1""#)
+            || trimmed.contains(r#""WAYLODE_MCP_NO_DEVMAP": "1""#)
+    })
+}
+
 /// The registered command out of `codex mcp get --json`.
 fn codex_command(output: &str) -> Option<String> {
     let value = json_value(output)?;
@@ -953,6 +989,17 @@ fn codex_command(output: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Whether `codex mcp get --json` includes `WAYLODE_MCP_NO_DEVMAP=1` in its env.
+fn codex_has_no_devmap_env(output: &str) -> bool {
+    let Some(value) = json_value(output) else {
+        return false;
+    };
+    value
+        .get("transport")
+        .is_some_and(json_server_has_no_devmap_env)
+        || json_server_has_no_devmap_env(&value)
+}
+
 fn registration_for(
     agent: Agent,
     server_name: &str,
@@ -960,19 +1007,35 @@ fn registration_for(
     runner: &dyn CliRunner,
     command: &str,
 ) -> Registration {
+    registration_with_env_for(agent, server_name, program, runner, command).0
+}
+
+fn registration_with_env_for(
+    agent: Agent,
+    server_name: &str,
+    program: &str,
+    runner: &dyn CliRunner,
+    command: &str,
+) -> (Registration, bool) {
     let run = match runner.run(program, &agent.get_args_for(server_name)) {
         Ok(run) => run,
-        Err(e) => return Registration::Unknown(e),
+        Err(e) => return (Registration::Unknown(e), false),
     };
     if !run.success {
         // Both CLIs say `No MCP server named …` for a name they do not have;
         // any other failure is "could not check", never "not registered".
-        return if run.output.contains("No MCP server named") {
+        let reg = if run.output.contains("No MCP server named") {
             Registration::Absent
         } else {
             Registration::Unknown(cap(&run.output))
         };
+        return (reg, false);
     }
+    let has_no_devmap = match agent {
+        Agent::Claude => claude_has_no_devmap_env(&run.output),
+        Agent::Codex => codex_has_no_devmap_env(&run.output),
+        Agent::Cursor | Agent::Antigravity => false,
+    };
     let registered = match agent {
         Agent::Claude => claude_command(&run.output),
         Agent::Codex => codex_command(&run.output),
@@ -982,7 +1045,7 @@ fn registration_for(
         Agent::Claude => claude_scope(&run.output),
         Agent::Codex | Agent::Cursor | Agent::Antigravity => None,
     };
-    match registered {
+    let reg = match registered {
         Some(found) if same_file(Path::new(&found), Path::new(command)) => {
             Registration::Current { scope }
         }
@@ -994,7 +1057,8 @@ fn registration_for(
             command: "a command Waylode could not read".into(),
             scope,
         },
-    }
+    };
+    (reg, has_no_devmap)
 }
 
 fn is_legacy_mcp_command(command: &str) -> bool {
@@ -1663,7 +1727,14 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
     if let Ok(mcp) = &env.mcp {
         let command = mcp.to_string_lossy().into_owned();
         let cli_statuses = probe_host_clis_with(env.find_tool);
-        let mut devmap_checks: Vec<(Agent, String, Option<Vec<serde_json::Value>>)> = Vec::new();
+        struct DevmapCheck {
+            agent: Agent,
+            program: String,
+            claude_plugins: Option<Vec<serde_json::Value>>,
+            is_direct_current: bool,
+            registered_has_no_devmap: bool,
+        }
+        let mut devmap_checks: Vec<DevmapCheck> = Vec::new();
         for agent in AGENTS {
             match agent {
                 IntegrationHost::Claude | IntegrationHost::Codex => {
@@ -1679,8 +1750,13 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                     };
                     plan.agents_found.push(agent.key().to_string());
                     let add_line = shell_words(agent.cli_program(), &agent.add_args(&command));
-                    let registered =
-                        registration_for(agent, SERVER_NAME, &program, env.runner, &command);
+                    let (registered, registered_has_no_devmap) = registration_with_env_for(
+                        agent,
+                        SERVER_NAME,
+                        &program,
+                        env.runner,
+                        &command,
+                    );
                     // The plugin list is read once: it answers both whether a plugin
                     // already provides the server and whether one serves devmap.
                     let mut claude_plugins = None;
@@ -1695,7 +1771,15 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                         },
                         _ => PluginServer::None,
                     };
-                    devmap_checks.push((agent, program.clone(), claude_plugins));
+                    let is_direct_current = matches!(registered, Registration::Current { .. })
+                        && matches!(plugin, PluginServer::None);
+                    devmap_checks.push(DevmapCheck {
+                        agent,
+                        program: program.clone(),
+                        claude_plugins,
+                        is_direct_current,
+                        registered_has_no_devmap,
+                    });
                     let label = agent.label();
                     let (state, mut detail, commands) = match (registered, plugin) {
                         (Registration::Unknown(why), _) => (
@@ -2108,25 +2192,35 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                     }
                 }
                 IntegrationHost::Cursor => {
+                    let cursor_dir = env.home.join(".cursor");
+                    let cursor_mcp_path = cursor_dir.join("mcp.json");
+                    // Co-installed standalone devmap mcp: the entry carries
+                    // WAYLODE_MCP_NO_DEVMAP=1 so Cursor sees one set of devmap_* tools.
+                    let cursor_no_devmap = cursor_has_devmap(env, &cursor_mcp_path);
                     plan.agent_commands.push(AgentCommand {
                         agent: "cursor".into(),
                         label: "Cursor".into(),
-                        add: devmap_integrate_shell_line("cursor", &command, true),
-                        verify: devmap_integrate_shell_line("cursor", &command, false),
+                        add: devmap_integrate_shell_line(
+                            "cursor",
+                            &command,
+                            true,
+                            cursor_no_devmap,
+                        ),
+                        verify: devmap_integrate_shell_line(
+                            "cursor",
+                            &command,
+                            false,
+                            cursor_no_devmap,
+                        ),
                     });
                     let cursor_program = host_cli_program(&cli_statuses, agent);
-                    let cursor_dir = env.home.join(".cursor");
                     if cursor_program.is_none() && !cursor_dir.is_dir() {
                         continue;
                     }
                     plan.agents_found.push("cursor".into());
-                    let cursor_mcp_path = cursor_dir.join("mcp.json");
                     let (plugin, legacy_plugin_action) = cursor_local_plugin_state(&cursor_dir);
                     let registered =
                         inspect_mcp_servers_json(&cursor_mcp_path, SERVER_NAME, &command);
-                    // Co-installed standalone devmap mcp: the entry carries
-                    // WAYLODE_MCP_NO_DEVMAP=1 so Cursor sees one set of devmap_* tools.
-                    let cursor_no_devmap = cursor_has_devmap(env, &cursor_mcp_path);
                     let cursor_env_missing = cursor_no_devmap
                         && !json_file_servers(&cursor_mcp_path)
                             .as_ref()
@@ -2194,7 +2288,12 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                                  `{found}`.",
                                 cursor_mcp_path.display()
                             ),
-                            vec![devmap_integrate_shell_line("cursor", &command, true)],
+                            vec![devmap_integrate_shell_line(
+                                "cursor",
+                                &command,
+                                true,
+                                cursor_no_devmap,
+                            )],
                         ),
                         (_, PluginServer::Unknown(_) | PluginServer::Legacy { .. }) => {
                             unreachable!("cursor_local_plugin_state only returns Provided or None")
@@ -2271,10 +2370,19 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                 }
             }
         }
-        for (agent, program, claude_plugins) in devmap_checks {
+        let mut any_devmap_detected = has_local_devmap_binary(env);
+        for DevmapCheck {
+            agent,
+            program,
+            claude_plugins,
+            is_direct_current,
+            registered_has_no_devmap,
+        } in devmap_checks
+        {
             if !has_coinstalled_devmap(env, agent, &program, claude_plugins.as_deref()) {
                 continue;
             }
+            any_devmap_detected = true;
             let plain_add = shell_words(agent.cli_program(), &agent.add_args(&command));
             let env_add = shell_words(
                 agent.cli_program(),
@@ -2295,9 +2403,25 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                         *cmd = env_add.clone();
                     }
                 }
-                action.detail.push_str(
-                    " Sets WAYLODE_MCP_NO_DEVMAP=1 because co-installed devmap mcp was detected.",
-                );
+                if is_direct_current
+                    && !registered_has_no_devmap
+                    && action.state == ConnectActionState::Done
+                {
+                    action.state = ConnectActionState::Todo;
+                    action.detail = format!(
+                        "Updates `{SERVER_NAME}` in {} to set WAYLODE_MCP_NO_DEVMAP=1 because \
+                         co-installed devmap mcp was detected.",
+                        agent.label()
+                    );
+                    if matches!(agent, IntegrationHost::Claude) {
+                        action.detail.push(' ');
+                        action.detail.push_str(CLAUDE_PROFILE_NOTE);
+                    }
+                } else if !registered_has_no_devmap {
+                    action.detail.push_str(
+                        " Sets WAYLODE_MCP_NO_DEVMAP=1 because co-installed devmap mcp was detected.",
+                    );
+                }
             }
         }
         inspect_antigravity_mcp(env, &mut plan.actions);
@@ -2307,8 +2431,8 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
             plan.agent_commands.push(AgentCommand {
                 agent: host.to_string(),
                 label: label.to_string(),
-                add: devmap_integrate_shell_line(host, &command, true),
-                verify: devmap_integrate_shell_line(host, &command, false),
+                add: devmap_integrate_shell_line(host, &command, true, any_devmap_detected),
+                verify: devmap_integrate_shell_line(host, &command, false, any_devmap_detected),
             });
         }
     }
