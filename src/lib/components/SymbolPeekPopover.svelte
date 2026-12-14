@@ -62,6 +62,7 @@
   }
 </script>
 
+<!-- Justified: pointerenter/pointerleave keep the hover card open while the pointer moves over it, and Escape dismissal is also available via the close button and window keydown. -->
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <div
   role={state.pinned ? "dialog" : "tooltip"}
@@ -166,7 +167,7 @@
       <div class="max-h-52 overflow-auto bg-background px-2 py-1.5 font-mono text-micro leading-[18px]">
         {#each tokenizedSnippet as row (row.lineNo)}
           <div class="flex items-baseline whitespace-pre">
-            <span class="w-9 shrink-0 select-none pr-2 text-right text-textMuted/60">{row.lineNo}</span>
+            <span class="w-9 shrink-0 select-none pr-2 text-right tabular-nums text-faint">{row.lineNo}</span>
             <span class="min-w-0 flex-1">
               {#each row.tokens as tok}
                 <span class={tokenClass(tok.type)}>{tok.text}</span>

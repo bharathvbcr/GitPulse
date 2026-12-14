@@ -51,6 +51,7 @@
   const reviewedAge = $derived(hoursToFirstReview(state.pr));
 </script>
 
+<!-- Justified: pointerenter/pointerleave keep the tooltip open while the pointer moves over it; no click or keyboard interaction is attached to the tooltip container. -->
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <div
   role="tooltip"
