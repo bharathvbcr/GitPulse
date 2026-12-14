@@ -59,6 +59,38 @@ pub enum HighlightKind {
     Attribute = 10,
 }
 
+impl HighlightKind {
+    /// CSS suffix used by HTML renderers (`hl-{name}`).
+    pub const fn css_class(self) -> &'static str {
+        match self {
+            Self::Keyword => "keyword",
+            Self::String => "string",
+            Self::Number => "number",
+            Self::Comment => "comment",
+            Self::Function => "function",
+            Self::Type => "type",
+            Self::Constant => "constant",
+            Self::Variable => "variable",
+            Self::Operator => "operator",
+            Self::Punctuation => "punctuation",
+            Self::Attribute => "attribute",
+        }
+    }
+}
+
+/// A highlighted range within a code block, measured in UTF-8 bytes.
+///
+/// Used by Rust callers (such as `markdev-html`) that slice `&str` directly
+/// without going through the UTF-16 FFI layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ByteSpan {
+    /// UTF-8 byte start offset from the start of the code.
+    pub start: usize,
+    /// UTF-8 byte end offset (exclusive) from the start of the code.
+    pub end: usize,
+    pub kind: HighlightKind,
+}
+
 /// A highlighted range within a code block.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,6 +109,7 @@ pub struct HighlightSpan {
 /// `function`, or every builtin would resolve as a plain function.
 const CAPTURES: &[(&str, HighlightKind)] = &[
     ("attribute", HighlightKind::Attribute),
+    ("boolean", HighlightKind::Constant),
     ("comment.documentation", HighlightKind::Comment),
     ("comment", HighlightKind::Comment),
     ("constant.builtin", HighlightKind::Constant),
@@ -157,11 +190,41 @@ fn configurations() -> &'static HashMap<&'static str, HighlightConfiguration> {
             tree_sitter_swift::LOCALS_QUERY,
         );
         add(
-            &["javascript", "js", "jsx", "typescript", "ts", "tsx"],
+            &["javascript", "js", "jsx", "mjs", "cjs"],
             tree_sitter_javascript::LANGUAGE.into(),
             tree_sitter_javascript::HIGHLIGHT_QUERY,
             tree_sitter_javascript::INJECTIONS_QUERY,
             tree_sitter_javascript::LOCALS_QUERY,
+        );
+        let ts_highlights = format!(
+            "{}\n{}",
+            tree_sitter_javascript::HIGHLIGHT_QUERY,
+            tree_sitter_typescript::HIGHLIGHTS_QUERY
+        );
+        let ts_locals = format!(
+            "{}\n{}",
+            tree_sitter_javascript::LOCALS_QUERY,
+            tree_sitter_typescript::LOCALS_QUERY
+        );
+        add(
+            &["typescript", "ts", "mts", "cts"],
+            tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+            &ts_highlights,
+            "",
+            &ts_locals,
+        );
+        let tsx_highlights = format!(
+            "{}\n{}\n{}",
+            tree_sitter_javascript::HIGHLIGHT_QUERY,
+            tree_sitter_javascript::JSX_HIGHLIGHT_QUERY,
+            tree_sitter_typescript::HIGHLIGHTS_QUERY
+        );
+        add(
+            &["tsx"],
+            tree_sitter_typescript::LANGUAGE_TSX.into(),
+            &tsx_highlights,
+            "",
+            &ts_locals,
         );
         add(
             &["python", "py"],
@@ -171,9 +234,37 @@ fn configurations() -> &'static HashMap<&'static str, HighlightConfiguration> {
             "",
         );
         add(
+            &["go", "golang"],
+            tree_sitter_go::LANGUAGE.into(),
+            tree_sitter_go::HIGHLIGHTS_QUERY,
+            "",
+            "",
+        );
+        add(
             &["json", "jsonc"],
             tree_sitter_json::LANGUAGE.into(),
             tree_sitter_json::HIGHLIGHTS_QUERY,
+            "",
+            "",
+        );
+        add(
+            &["html", "htm"],
+            tree_sitter_html::LANGUAGE.into(),
+            tree_sitter_html::HIGHLIGHTS_QUERY,
+            tree_sitter_html::INJECTIONS_QUERY,
+            "",
+        );
+        add(
+            &["css"],
+            tree_sitter_css::LANGUAGE.into(),
+            tree_sitter_css::HIGHLIGHTS_QUERY,
+            "",
+            "",
+        );
+        add(
+            &["yaml", "yml"],
+            tree_sitter_yaml::LANGUAGE.into(),
+            tree_sitter_yaml::HIGHLIGHTS_QUERY,
             "",
             "",
         );
@@ -207,17 +298,21 @@ pub fn languages() -> Vec<&'static str> {
     names
 }
 
-/// Highlights `code`, returning UTF-16 ranges relative to it.
+/// Highlights `code`, returning UTF-8 byte ranges relative to it.
 ///
-/// Returns empty for an unknown language or a grammar error — code without
-/// highlighting reads fine, so failing soft is right here.
-pub fn highlight(language: &str, code: &str) -> Vec<HighlightSpan> {
-    highlight_checked(language, code).unwrap_or_default()
+/// Returns empty for an unknown language or a grammar/limit error — code
+/// without highlighting reads fine, so failing soft is right here.
+pub fn highlight_bytes(language: &str, code: &str) -> Vec<ByteSpan> {
+    highlight_bytes_checked(language, code).unwrap_or_default()
 }
 
-/// Highlights a bounded input, rejecting the entire result on every limit or
-/// grammar error so a prefix can never masquerade as complete highlighting.
-pub fn highlight_checked(language: &str, code: &str) -> Result<Vec<HighlightSpan>, HighlightError> {
+/// Highlights a bounded input, returning UTF-8 byte ranges and rejecting the
+/// entire result on every limit or grammar error so a prefix can never
+/// masquerade as complete highlighting.
+pub fn highlight_bytes_checked(
+    language: &str,
+    code: &str,
+) -> Result<Vec<ByteSpan>, HighlightError> {
     if code.len() > MAX_HIGHLIGHT_CODE_BYTES {
         return Err(HighlightError::CodeTooLarge);
     }
@@ -231,8 +326,7 @@ pub fn highlight_checked(language: &str, code: &str) -> Result<Vec<HighlightSpan
         .highlight(config, code.as_bytes(), None, |_| None)
         .map_err(|_| HighlightError::Grammar)?;
 
-    let mapper = ByteToUtf16::new(code);
-    let mut spans: Vec<HighlightSpan> = Vec::new();
+    let mut spans: Vec<ByteSpan> = Vec::new();
     // tree-sitter nests highlights; the innermost is the one that should win,
     // so the stack's top is applied to any source between events.
     let mut stack: Vec<HighlightKind> = Vec::new();
@@ -257,18 +351,57 @@ pub fn highlight_checked(language: &str, code: &str) -> Result<Vec<HighlightSpan
                 if start >= end {
                     continue;
                 }
-                let span = HighlightSpan {
-                    start: mapper.to_utf16(start),
-                    end: mapper.to_utf16(end),
-                    kind: kind as u16,
-                    _padding: 0,
-                };
-                push_span(&mut spans, span)?;
+                push_byte_span(&mut spans, ByteSpan { start, end, kind })?;
             }
         }
     }
 
     Ok(spans)
+}
+
+/// Highlights `code`, returning UTF-16 ranges relative to it.
+///
+/// Returns empty for an unknown language or a grammar error — code without
+/// highlighting reads fine, so failing soft is right here.
+pub fn highlight(language: &str, code: &str) -> Vec<HighlightSpan> {
+    highlight_checked(language, code).unwrap_or_default()
+}
+
+/// Highlights a bounded input, rejecting the entire result on every limit or
+/// grammar error so a prefix can never masquerade as complete highlighting.
+pub fn highlight_checked(language: &str, code: &str) -> Result<Vec<HighlightSpan>, HighlightError> {
+    let byte_spans = highlight_bytes_checked(language, code)?;
+    if byte_spans.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mapper = ByteToUtf16::new(code);
+    let mut spans: Vec<HighlightSpan> = Vec::with_capacity(byte_spans.len());
+    for byte_span in byte_spans {
+        let span = HighlightSpan {
+            start: mapper.to_utf16(byte_span.start),
+            end: mapper.to_utf16(byte_span.end),
+            kind: byte_span.kind as u16,
+            _padding: 0,
+        };
+        push_span(&mut spans, span)?;
+    }
+
+    Ok(spans)
+}
+
+fn push_byte_span(spans: &mut Vec<ByteSpan>, span: ByteSpan) -> Result<(), HighlightError> {
+    if let Some(last) = spans.last_mut() {
+        if last.kind == span.kind && last.end == span.start {
+            last.end = span.end;
+            return Ok(());
+        }
+    }
+    if spans.len() >= MAX_HIGHLIGHT_SPANS {
+        return Err(HighlightError::TooManySpans);
+    }
+    spans.push(span);
+    Ok(())
 }
 
 fn charge_event(event_count: &mut usize) -> Result<(), HighlightError> {

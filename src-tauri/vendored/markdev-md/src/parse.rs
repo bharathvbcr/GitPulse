@@ -30,6 +30,7 @@ use pulldown_cmark::{
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut, Range};
 
+use super::extensions::SyntaxExtensions;
 use super::model::{
     BlockDescriptor, BlockKind, CalloutKind, ParseResult, SpanKind, StyleSpan, SyntaxMarker,
     TableAlignment, Utf16Mapper, CALLOUT_FOLD_SHIFT, MAX_DOCUMENT_BYTES, MAX_INTERNED_STRINGS,
@@ -157,7 +158,7 @@ impl DerefMut for ParseAccumulator {
     }
 }
 
-/// Parser options MarkDev renders with.
+/// Parser options MarkDev renders with by default (`obsidian_vault()`).
 ///
 /// Deliberately excludes `ENABLE_SUBSCRIPT`/`ENABLE_SUPERSCRIPT`: subscript
 /// re-reads `~x~` as subscript rather than strikethrough, which would quietly
@@ -165,16 +166,24 @@ impl DerefMut for ParseAccumulator {
 /// which rewrites text content and would desynchronise offsets from the
 /// characters actually in the buffer.
 pub fn options() -> Options {
-    Options::ENABLE_TABLES
+    options_for(SyntaxExtensions::obsidian_vault())
+}
+
+/// Parser options corresponding to `extensions`.
+pub fn options_for(extensions: SyntaxExtensions) -> Options {
+    let mut opts = Options::ENABLE_TABLES
         | Options::ENABLE_FOOTNOTES
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_MATH
         | Options::ENABLE_GFM
-        | Options::ENABLE_WIKILINKS
         | Options::ENABLE_DEFINITION_LIST
         | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
-        | Options::ENABLE_PLUSES_DELIMITED_METADATA_BLOCKS
+        | Options::ENABLE_PLUSES_DELIMITED_METADATA_BLOCKS;
+    if extensions.contains(SyntaxExtensions::WIKILINKS) {
+        opts |= Options::ENABLE_WIKILINKS;
+    }
+    opts
 }
 
 /// Column alignment for the table currently being walked.
@@ -261,11 +270,23 @@ struct Frame {
     extra_markers: Vec<Range<usize>>,
 }
 
-/// Parses `source` into the flat model the editor renders from.
+/// Parses `source` into the flat model the editor renders from using the
+/// default [`SyntaxExtensions::obsidian_vault`] dialect.
 ///
 /// The result is atomic: every source, event, nesting, record, and string cap
 /// is enforced while building, and no partial [`ParseResult`] is returned.
 pub fn parse_checked(source: &str) -> Result<ParseResult, ParseError> {
+    parse_checked_with_extensions(source, SyntaxExtensions::obsidian_vault())
+}
+
+/// Parses `source` into the flat model using the given [`SyntaxExtensions`].
+///
+/// The result is atomic: every source, event, nesting, record, and string cap
+/// is enforced while building, and no partial [`ParseResult`] is returned.
+pub fn parse_checked_with_extensions(
+    source: &str,
+    extensions: SyntaxExtensions,
+) -> Result<ParseResult, ParseError> {
     if source.len() > MAX_DOCUMENT_BYTES {
         return Err(ParseError::SourceTooLarge);
     }
@@ -290,7 +311,7 @@ pub fn parse_checked(source: &str) -> Result<ParseResult, ParseError> {
     let mut tables = TableState::default();
     let mut event_count = 0usize;
 
-    for (event, range) in Parser::new_ext(source, options()).into_offset_iter() {
+    for (event, range) in Parser::new_ext(source, options_for(extensions)).into_offset_iter() {
         charge_event(&mut event_count)?;
         match event {
             Event::Start(tag) => {
@@ -308,6 +329,7 @@ pub fn parse_checked(source: &str) -> Result<ParseResult, ParseError> {
                     &mut block_stack,
                     inline_depth,
                     &mut tables,
+                    extensions,
                 )?;
                 if frame.span.is_some() {
                     inline_depth += 1;
@@ -484,8 +506,17 @@ pub fn parse_checked(source: &str) -> Result<ParseResult, ParseError> {
 
             // Plain content: covered, never a marker.
             Event::Text(_) => {
-                if verbatim == 0 {
-                    scan_text_extensions(source, &range, &mapper, &mut result, &block_stack)?;
+                if verbatim == 0
+                    && extensions.intersects(SyntaxExtensions::HIGHLIGHTS | SyntaxExtensions::TAGS)
+                {
+                    scan_text_extensions(
+                        source,
+                        &range,
+                        &mapper,
+                        &mut result,
+                        &block_stack,
+                        extensions,
+                    )?;
                 }
                 cover(&mut stack, range);
             }
@@ -511,8 +542,10 @@ pub fn parse_checked(source: &str) -> Result<ParseResult, ParseError> {
 
     collect_delimited_math(source, &mapper, &mut result)?;
     collect_link_reference_definitions(source, &mapper, &mut result)?;
-    collect_obsidian_extensions(source, &mapper, &mut result)?;
-    collect_cross_run_highlights(source, &mapper, &mut result)?;
+    collect_obsidian_extensions(source, &mapper, &mut result, extensions)?;
+    if extensions.contains(SyntaxExtensions::HIGHLIGHTS) {
+        collect_cross_run_highlights(source, &mapper, &mut result)?;
+    }
 
     result.spans.sort_by_key(|s| (s.start, s.end));
     result.markers.sort_by_key(|m| (m.start, m.end));
@@ -531,6 +564,7 @@ fn charge_event(event_count: &mut usize) -> Result<(), ParseError> {
 }
 
 /// Opens a frame for a `Start` tag, reserving a block slot where applicable.
+#[allow(clippy::too_many_arguments)]
 fn open_frame(
     tag: &Tag,
     range: Range<usize>,
@@ -539,6 +573,7 @@ fn open_frame(
     block_stack: &mut Vec<usize>,
     inline_depth: u16,
     tables: &mut TableState,
+    extensions: SyntaxExtensions,
 ) -> Result<Frame, ParseError> {
     let depth = block_stack.len() as u16;
     let mut frame = Frame {
@@ -578,7 +613,11 @@ fn open_frame(
         }
         Tag::BlockQuote(kind) => {
             frame.is_block_quote = true;
-            let alert = gfm_alert_line(source, &range);
+            let alert = if extensions.contains(SyntaxExtensions::OBSIDIAN_CALLOUTS) {
+                gfm_alert_line(source, &range)
+            } else {
+                None
+            };
             match (kind, alert) {
                 (Some(k), alert) => {
                     let idx =
@@ -1385,11 +1424,15 @@ fn collect_obsidian_extensions(
     source: &str,
     mapper: &Utf16Mapper,
     result: &mut ParseAccumulator,
+    extensions: SyntaxExtensions,
 ) -> Result<(), ParseError> {
-    let has_comment = source.contains("%%");
-    let has_caret = source.contains('^');
-    let has_task = source.contains('[');
-    if result.blocks.is_empty() || !(has_comment || has_caret || has_task) {
+    let has_comment = extensions.contains(SyntaxExtensions::COMMENTS) && source.contains("%%");
+    let has_inline_footnote =
+        extensions.contains(SyntaxExtensions::INLINE_FOOTNOTES) && source.contains("^[");
+    let has_block_id = extensions.contains(SyntaxExtensions::BLOCK_IDS) && source.contains('^');
+    let has_task = extensions.contains(SyntaxExtensions::CUSTOM_TASKS) && source.contains('[');
+    if result.blocks.is_empty() || !(has_comment || has_inline_footnote || has_block_id || has_task)
+    {
         return Ok(());
     }
 
@@ -1403,12 +1446,12 @@ fn collect_obsidian_extensions(
     excluded.extend(comments.iter().cloned());
     let excluded = obsidian::normalise(excluded);
 
-    let footnotes = if has_caret {
+    let footnotes = if has_inline_footnote {
         obsidian::inline_footnotes(source, &excluded)
     } else {
         Vec::new()
     };
-    let block_ids = if has_caret {
+    let block_ids = if has_block_id {
         obsidian::block_ids(source, &excluded)
     } else {
         Vec::new()
@@ -2200,6 +2243,7 @@ fn scan_text_extensions(
     mapper: &Utf16Mapper,
     result: &mut ParseAccumulator,
     block_stack: &[usize],
+    extensions: SyntaxExtensions,
 ) -> Result<(), ParseError> {
     let text = &source[range.clone()];
     let bytes = text.as_bytes();
@@ -2214,46 +2258,50 @@ fn scan_text_extensions(
     // Without them `x == y == z` swallowed the words between, base64 URL
     // padding paired across two URLs, and `a ==== b` hid four characters
     // and drew nothing — the pure gap this rule exists to refuse.
-    for inner in scan_highlights(text) {
-        push_span(
-            result,
-            mapper,
-            &(base + inner.start..base + inner.end),
-            SpanKind::Highlight,
-            0,
-            0,
-        )?;
-        mark_current(
-            result,
-            mapper,
-            base + inner.start - 2..base + inner.start,
-            block_stack,
-        )?;
-        mark_current(
-            result,
-            mapper,
-            base + inner.end..base + inner.end + 2,
-            block_stack,
-        )?;
+    if extensions.contains(SyntaxExtensions::HIGHLIGHTS) {
+        for inner in scan_highlights(text) {
+            push_span(
+                result,
+                mapper,
+                &(base + inner.start..base + inner.end),
+                SpanKind::Highlight,
+                0,
+                0,
+            )?;
+            mark_current(
+                result,
+                mapper,
+                base + inner.start - 2..base + inner.start,
+                block_stack,
+            )?;
+            mark_current(
+                result,
+                mapper,
+                base + inner.end..base + inner.end + 2,
+                block_stack,
+            )?;
+        }
     }
 
     // #tag — must start a word, and needs at least one non-digit so that
     // "#1" reads as a number rather than a tag.
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'#' && (i == 0 || is_boundary(bytes[i - 1])) {
-            let start = i + 1;
-            let mut j = start;
-            while j < bytes.len() && is_tag_byte(bytes[j]) {
-                j += 1;
+    if extensions.contains(SyntaxExtensions::TAGS) {
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'#' && (i == 0 || is_boundary(bytes[i - 1])) {
+                let start = i + 1;
+                let mut j = start;
+                while j < bytes.len() && is_tag_byte(bytes[j]) {
+                    j += 1;
+                }
+                if j > start && text[start..j].bytes().any(|b| !b.is_ascii_digit()) {
+                    push_span(result, mapper, &(base + i..base + j), SpanKind::Tag, 0, 0)?;
+                    i = j;
+                    continue;
+                }
             }
-            if j > start && text[start..j].bytes().any(|b| !b.is_ascii_digit()) {
-                push_span(result, mapper, &(base + i..base + j), SpanKind::Tag, 0, 0)?;
-                i = j;
-                continue;
-            }
+            i += 1;
         }
-        i += 1;
     }
     Ok(())
 }
@@ -2580,5 +2628,196 @@ mod sweep_tests {
             nonempty > 200,
             "only {nonempty} documents had occupied ranges"
         );
+    }
+
+    /// RUSTSEC-2026-0433: with `ENABLE_WIKILINKS`, pulldown-cmark before 0.13.6
+    /// re-scanned nested `![[ … ]]` wikilinks quadratically. The bound is relative to
+    /// the same input at a quarter of the size (linear parse: ~4x, quadratic:
+    /// ~16x) so it holds on slow or loaded machines; the 5 ms floor stops a
+    /// sub-millisecond small run from making the ratio meaningless.
+    #[test]
+    fn nested_wikilinks_parse_in_linear_time() {
+        use std::time::{Duration, Instant};
+
+        fn best_of_three(source: &str) -> Duration {
+            (0..3)
+                .map(|_| {
+                    let start = Instant::now();
+                    let events = pulldown_cmark::Parser::new_ext(source, options()).count();
+                    std::hint::black_box(events);
+                    start.elapsed()
+                })
+                .min()
+                .expect("three runs")
+        }
+
+        let nested = |n: usize| format!("{}{}", "![[".repeat(n), "]]".repeat(n));
+        let small = nested(5_000);
+        let large = nested(20_000);
+        let small_time = best_of_three(&small).max(Duration::from_millis(5));
+        let large_time = best_of_three(&large);
+        assert!(
+            large_time < small_time * 10,
+            "4x input took {large_time:?} against {small_time:?}: parse is no longer linear"
+        );
+        // The production entry point must also finish (Ok or a cap error).
+        let _ = parse_checked(&large);
+    }
+}
+
+#[cfg(test)]
+mod extension_tests {
+    use super::*;
+
+    fn has_span(result: &ParseResult, kind: SpanKind) -> bool {
+        result.spans.iter().any(|s| s.kind == kind as u16)
+    }
+
+    fn count_span(result: &ParseResult, kind: SpanKind) -> usize {
+        result
+            .spans
+            .iter()
+            .filter(|s| s.kind == kind as u16)
+            .count()
+    }
+
+    #[test]
+    fn each_flag_gates_only_its_construct_in_parse_model() {
+        let source = "\
+[[Wiki]] %%comment%% para ^blk note^[foot] #tag ==hi== ==**bold**==
+
+- [x] standard
+- [/] custom
+
+> [!NOTE]
+> GFM alert
+
+> [!FAQ]- Question
+> Obsidian callout
+";
+        let gfm = parse_checked_with_extensions(source, SyntaxExtensions::strict_gfm()).unwrap();
+        assert!(!has_span(&gfm, SpanKind::WikiLink));
+        assert!(!has_span(&gfm, SpanKind::Comment));
+        assert!(!has_span(&gfm, SpanKind::InlineFootnote));
+        assert!(!has_span(&gfm, SpanKind::Tag));
+        assert!(!has_span(&gfm, SpanKind::Highlight));
+        // Only the standard `[x]` task marker is present.
+        assert_eq!(count_span(&gfm, SpanKind::TaskMarker), 1);
+        // Only the standard GFM `[!NOTE]` alert is a Callout; `[!FAQ]-` is a plain BlockQuote.
+        assert_eq!(
+            gfm.blocks
+                .iter()
+                .filter(|b| b.kind == BlockKind::Callout as u16)
+                .count(),
+            1
+        );
+        assert_eq!(
+            gfm.blocks
+                .iter()
+                .filter(|b| b.kind == BlockKind::BlockQuote as u16)
+                .count(),
+            1
+        );
+
+        let wiki = parse_checked_with_extensions(source, SyntaxExtensions::WIKILINKS).unwrap();
+        assert!(has_span(&wiki, SpanKind::WikiLink));
+        assert!(!has_span(&wiki, SpanKind::Comment));
+        assert!(!has_span(&wiki, SpanKind::Highlight));
+
+        let comments = parse_checked_with_extensions(source, SyntaxExtensions::COMMENTS).unwrap();
+        assert!(has_span(&comments, SpanKind::Comment));
+        assert!(!has_span(&comments, SpanKind::WikiLink));
+
+        let footnotes =
+            parse_checked_with_extensions(source, SyntaxExtensions::INLINE_FOOTNOTES).unwrap();
+        assert!(has_span(&footnotes, SpanKind::InlineFootnote));
+        assert!(!has_span(&footnotes, SpanKind::Comment));
+
+        let tags = parse_checked_with_extensions(source, SyntaxExtensions::TAGS).unwrap();
+        assert!(has_span(&tags, SpanKind::Tag));
+        assert!(!has_span(&tags, SpanKind::Highlight));
+
+        let highlights =
+            parse_checked_with_extensions(source, SyntaxExtensions::HIGHLIGHTS).unwrap();
+        // Both inline `==hi==` and cross-run `==**bold**==` are parsed.
+        assert_eq!(count_span(&highlights, SpanKind::Highlight), 2);
+        assert!(!has_span(&highlights, SpanKind::Tag));
+
+        let tasks = parse_checked_with_extensions(source, SyntaxExtensions::CUSTOM_TASKS).unwrap();
+        assert_eq!(count_span(&tasks, SpanKind::TaskMarker), 2);
+
+        let callouts =
+            parse_checked_with_extensions(source, SyntaxExtensions::OBSIDIAN_CALLOUTS).unwrap();
+        assert_eq!(
+            callouts
+                .blocks
+                .iter()
+                .filter(|b| b.kind == BlockKind::Callout as u16)
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn block_ids_flag_toggles_block_id_markers_and_respects_verbatim() {
+        let source = "hello ^blk\n\n`^in-code`";
+        let off = parse_checked_with_extensions(source, SyntaxExtensions::strict_gfm()).unwrap();
+        let on = parse_checked_with_extensions(source, SyntaxExtensions::BLOCK_IDS).unwrap();
+        assert_eq!(on.markers.len(), off.markers.len() + 1);
+    }
+
+    #[test]
+    fn combinatorial_subsets_keep_verbatim_ranges_active_without_comments() {
+        let flags = [
+            SyntaxExtensions::COMMENTS,
+            SyntaxExtensions::HIGHLIGHTS,
+            SyntaxExtensions::TAGS,
+            SyntaxExtensions::BLOCK_IDS,
+            SyntaxExtensions::CUSTOM_TASKS,
+        ];
+        let source = "\
+Visible ==hi== #tag %%secret #hidden ==nope==%% ^blk
+
+- [/] task
+
+`%%code%% ^code #code ==code==`
+";
+        for mask in 0..(1u16 << flags.len()) {
+            let mut ext = SyntaxExtensions::strict_gfm();
+            for (bit, flag) in flags.iter().enumerate() {
+                if (mask & (1 << bit)) != 0 {
+                    ext |= *flag;
+                }
+            }
+            let parsed = parse_checked_with_extensions(source, ext).unwrap();
+            assert_eq!(
+                has_span(&parsed, SpanKind::Comment),
+                ext.contains(SyntaxExtensions::COMMENTS),
+                "mask={mask}"
+            );
+            assert_eq!(
+                has_span(&parsed, SpanKind::Highlight),
+                ext.contains(SyntaxExtensions::HIGHLIGHTS),
+                "mask={mask}"
+            );
+            assert_eq!(
+                has_span(&parsed, SpanKind::Tag),
+                ext.contains(SyntaxExtensions::TAGS),
+                "mask={mask}"
+            );
+            assert_eq!(
+                has_span(&parsed, SpanKind::TaskMarker),
+                ext.contains(SyntaxExtensions::CUSTOM_TASKS),
+                "mask={mask}"
+            );
+            // When COMMENTS and TAGS are both on, `#hidden` inside `%%...%%` is suppressed (only `#tag` remains).
+            if ext.contains(SyntaxExtensions::COMMENTS) && ext.contains(SyntaxExtensions::TAGS) {
+                assert_eq!(count_span(&parsed, SpanKind::Tag), 1, "mask={mask}");
+            }
+            // When COMMENTS is off and TAGS is on, `#hidden` is visible, while `#code` in backticks is still verbatim.
+            if !ext.contains(SyntaxExtensions::COMMENTS) && ext.contains(SyntaxExtensions::TAGS) {
+                assert_eq!(count_span(&parsed, SpanKind::Tag), 2, "mask={mask}");
+            }
+        }
     }
 }
