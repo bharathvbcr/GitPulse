@@ -24,6 +24,8 @@ pub const OP_CHAT_FORGET: &str = "chat.forget";
 pub const OP_SERVE_STATUS: &str = "serve.status";
 /// Ends every run a hosted server holds, waiting a bounded time (`wait_ms`).
 pub const OP_SERVE_STOP_ALL: &str = "serve.stop_all";
+/// Metered multi-persona read-only pull request review (`Manvi/manvi/serve/pr_review.go`).
+pub const OP_WORK_REVIEW_PR: &str = "work.review.pr";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Request {

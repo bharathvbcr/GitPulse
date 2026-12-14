@@ -65,6 +65,9 @@ pub const ASSIST_TIMEOUT: Duration = Duration::from_secs(180);
 /// on after the answer; this covers git, the index status and the lane's own
 /// minute, which is Manvi's deadline for the request.
 pub const SCAN_START_TIMEOUT: Duration = Duration::from_secs(65);
+/// How long `work.review.pr` may take: Manvi's default 3-minute multi-persona
+/// review timeout plus wire margin.
+pub const PR_REVIEW_TIMEOUT: Duration = Duration::from_secs(185);
 
 /// The built-in deadline for one profile-worker operation, used only when the
 /// sidecar's `hello` does not advertise one for it (see [`advertised_timeout`]).
@@ -78,6 +81,7 @@ pub(crate) fn op_deadline(op: &str) -> Duration {
         "work.enhancements.refine" => REFINE_TIMEOUT,
         "work.assist.complete" => ASSIST_TIMEOUT,
         "work.scan.gaps" => SCAN_START_TIMEOUT,
+        "work.review.pr" => PR_REVIEW_TIMEOUT,
         _ => DEFAULT_CALL_TIMEOUT,
     }
 }

@@ -204,6 +204,15 @@ export interface PullRequestInfo {
   head_owner?: string;
 }
 
+/** Mirrors `PrGateRemoteCheck` in src-tauri/src/github/mod.rs. */
+export interface PrGateRemoteCheck {
+  context: string;
+  state: string;
+  raw_state: string;
+  description: string;
+  target_url: string;
+}
+
 /** Mirrors `PullRequestDetail` in src-tauri/src/github/mod.rs (`gh pr view`). */
 export interface PullRequestDetail {
   number: number;
@@ -216,6 +225,8 @@ export interface PullRequestDetail {
   base_ref: string;
   /** The head a merge is pinned to with `--match-head-commit`. */
   head_oid: string;
+  /** The base commit as gh saw it (`baseRefOid`), used by local `pr-gate`. */
+  base_oid: string;
   body: string;
   body_truncated: boolean;
   additions: number;
@@ -225,6 +236,244 @@ export interface PullRequestDetail {
   merge_state: string;
   review_decision: string;
   ci_status: string;
+  /** Structured `devcouncil/pr-gate` entries preserved from `statusCheckRollup`. */
+  pr_gate_checks: PrGateRemoteCheck[];
+}
+
+/** Mirrors `PrGateSummaryCounts` in src-tauri/src/github/pr_gate.rs. */
+export interface PrGateSummaryCounts {
+  changed_files: number;
+  blocking_findings: number;
+  advisory_findings: number;
+  hard_safety: number;
+  stub_allowed: number;
+  degraded: number;
+  notices: number;
+  sensitive_paths: number;
+  dependency_paths: number;
+  affected_tests: number;
+}
+
+/** Mirrors `PrGateCoverageSummary` in src-tauri/src/github/pr_gate.rs. */
+export interface PrGateCoverageSummary {
+  measured: boolean;
+  status: string;
+}
+
+/** Mirrors `PrGateDegradedItem` in src-tauri/src/github/pr_gate.rs. */
+export interface PrGateDegradedItem {
+  code: string;
+  path: string;
+  message: string;
+}
+
+/** Mirrors `PrGateNoticeItem` in src-tauri/src/github/pr_gate.rs. */
+export interface PrGateNoticeItem {
+  code: string;
+  path: string;
+  message: string;
+}
+
+/** Mirrors `PrGateBlastQualification` in src-tauri/src/github/pr_gate.rs. */
+export interface PrGateBlastQualification {
+  available: boolean;
+  complete: boolean;
+  head_sha: string;
+  error: boolean;
+  error_code: string;
+  changed_files_count: number;
+  seeds_count: number;
+  impacted_count: number;
+  affected_tests: string[];
+  unattributed_count: number;
+  degraded: PrGateDegradedItem[];
+  notices: PrGateNoticeItem[];
+}
+
+/** Mirrors `PrGateFindingItem` in src-tauri/src/github/pr_gate.rs. */
+export interface PrGateFindingItem {
+  id: string;
+  gap_type: string;
+  severity: string;
+  blocking: boolean;
+  hard_safety: boolean;
+  path: string;
+  line: number;
+  message: string;
+  evidence_redacted: string;
+}
+
+/** Mirrors `PrGateStubAllowedItem` in src-tauri/src/github/pr_gate.rs. */
+export interface PrGateStubAllowedItem {
+  path: string;
+  line: number;
+}
+
+/** Mirrors `PrGateLocalReport` (`devcouncil.pr_gate/v1`) in src-tauri/src/github/pr_gate.rs. */
+export interface PrGateLocalReport {
+  schema: string;
+  outcome: string;
+  exit_code: number;
+  should_post: boolean;
+  status_context: string;
+  status_state: string;
+  status_description: string;
+  mode: string;
+  base_sha: string;
+  head_sha: string;
+  merge_base_sha: string;
+  error_code: string;
+  summary: PrGateSummaryCounts;
+  gates_run: string[];
+  coverage: PrGateCoverageSummary;
+  blast: PrGateBlastQualification;
+  findings: PrGateFindingItem[];
+  stub_allowed: PrGateStubAllowedItem[];
+  degraded: PrGateDegradedItem[];
+  notices: PrGateNoticeItem[];
+  sensitive_paths: string[];
+  dependency_paths: string[];
+  binary_available: boolean;
+}
+
+/** Mirrors `PrDevMapSlice` in src-tauri/src/github/pr_review.rs. */
+export interface PrDevMapSlice {
+  path: string;
+  impacted_symbols?: string[];
+  callers?: string[];
+  affected_tests?: string[];
+  snippet?: string;
+}
+
+/** Mirrors `DcReviewRubric` in src-tauri/src/github/pr_review.rs. */
+export interface DcReviewRubric {
+  path: string;
+  sha256: string;
+}
+
+/** Mirrors `DcReviewIsolation` in src-tauri/src/github/pr_review.rs. */
+export interface DcReviewIsolation {
+  probe: string;
+  detail: string;
+}
+
+/** Mirrors `DcReviewerRun` in src-tauri/src/github/pr_review.rs. */
+export interface DcReviewerRun {
+  id: string;
+  persona: string;
+  model: string;
+  status: string;
+  error?: string;
+}
+
+/** Mirrors `DcReviewFinding` in src-tauri/src/github/pr_review.rs. */
+export interface DcReviewFinding {
+  id: string;
+  severity: string;
+  summary: string;
+  location?: string;
+  resolution: string;
+  note?: string;
+}
+
+/** Mirrors `DcReviewRecord` in src-tauri/src/github/pr_review.rs. */
+export interface DcReviewRecord {
+  schema: number;
+  task_id: string;
+  acceptance_criterion_id: string;
+  subject_hash: string;
+  criterion_sha256: string;
+  harness: string;
+  rubric: DcReviewRubric;
+  isolation: DcReviewIsolation;
+  reviewers: DcReviewerRun[];
+  findings: DcReviewFinding[] | null;
+  key_id: string;
+  signature: string;
+}
+
+/** Mirrors `PrInlineComment` in src-tauri/src/github/pr_review.rs. */
+export interface PrInlineComment {
+  path: string;
+  line: number;
+  side?: string;
+  severity: string;
+  persona: string;
+  body: string;
+}
+
+/** Mirrors `PrReviewBudgetSummary` in src-tauri/src/github/pr_review.rs. */
+export interface PrReviewBudgetSummary {
+  ceiling_nano_usd: number;
+  settled_nano_usd: number;
+  retained_nano_usd?: number;
+  settled_calls: number;
+  input_tokens: number;
+  output_tokens: number;
+  inference_tier: string;
+}
+
+/** Mirrors `PrAutoFixResult` in src-tauri/src/github/pr_review.rs. */
+export interface PrAutoFixResult {
+  requested: boolean;
+  verified: boolean;
+  skipped_reason?: string;
+  patch_diff?: string;
+  files_changed: string[];
+  commit_message?: string;
+  verify_summary?: string;
+}
+
+/** Mirrors `PrReviewResult` in src-tauri/src/github/pr_review.rs. */
+export interface PrReviewResult {
+  ok: boolean;
+  review_record: DcReviewRecord;
+  signing_public_key?: string;
+  comments: PrInlineComment[];
+  summary: string;
+  reviewed_head_sha: string;
+  incremental_from_sha?: string;
+  files_reviewed: string[];
+  files_skipped: string[];
+  budget: PrReviewBudgetSummary;
+  auto_fix?: PrAutoFixResult | null;
+}
+
+/** Mirrors `ReviewRecordVerification` in src-tauri/src/github/pr_review.rs. */
+export interface ReviewRecordVerification {
+  verified: boolean;
+  signature_valid: boolean;
+  isolation_passed: boolean;
+  key_id: string;
+  trusted_signer_count: number;
+  completed_reviewers: number;
+  reason?: string;
+}
+
+/** Mirrors `PrReviewLocalRequest` in src-tauri/src/github/pr_review.rs. */
+export interface PrReviewLocalRequest {
+  repo_path: string;
+  base_sha: string;
+  head_sha: string;
+  last_reviewed_sha?: string | null;
+  repository?: string | null;
+  pull_number?: number | null;
+  devmap_slices: PrDevMapSlice[];
+  max_spend_nano_usd: number;
+  auto_fix_enabled: boolean;
+  is_fork: boolean;
+}
+
+/** Mirrors `PrReviewExecutionReport` in src-tauri/src/github/pr_review.rs. */
+export interface PrReviewExecutionReport {
+  tier: string;
+  ok: boolean;
+  degraded: boolean;
+  binary_available: boolean;
+  error_code?: string;
+  error_message?: string;
+  verification: ReviewRecordVerification;
+  result?: PrReviewResult | null;
 }
 
 /** Mirrors `PullRequestDiff` in src-tauri/src/github/mod.rs (`gh pr diff`). */

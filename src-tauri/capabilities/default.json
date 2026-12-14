@@ -310,6 +310,8 @@
     "allow-cmd-open-system-settings-pane",
     "allow-cmd-open-worktree-path",
     "allow-cmd-pick-folder",
+    "allow-cmd-pr-gate-local",
+    "allow-cmd-pr-review-local",
     "allow-cmd-preview-conflict",
     "allow-cmd-preview-worktree-hooks",
     "allow-cmd-provenance-freshness",
