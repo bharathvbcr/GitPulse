@@ -4125,5 +4125,74 @@
       "branch"
     ],
     "type": "object"
+  },
+  "waylode_tool_activate": {
+    "additionalProperties": false,
+    "properties": {
+      "families": {
+        "description": "Tool family names to activate (e.g. worktrees, tasks, devmap, agents) (each item at most 128 characters)",
+        "items": {
+          "maxLength": 128,
+          "type": "string"
+        },
+        "maxItems": 16,
+        "type": "array"
+      },
+      "tools": {
+        "description": "Canonical tool names to activate into this session's tools/list (each item at most 128 characters)",
+        "items": {
+          "maxLength": 128,
+          "type": "string"
+        },
+        "maxItems": 32,
+        "type": "array"
+      }
+    },
+    "required": [],
+    "type": "object"
+  },
+  "waylode_tool_invoke": {
+    "additionalProperties": false,
+    "properties": {
+      "arguments": {
+        "description": "JSON object of arguments for the target tool",
+        "type": "object"
+      },
+      "name": {
+        "description": "Canonical tool name to invoke (at most 128 characters)",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "name"
+    ],
+    "type": "object"
+  },
+  "waylode_tool_search": {
+    "additionalProperties": false,
+    "properties": {
+      "family": {
+        "description": "Optional tool family filter (e.g. worktrees, tasks, devmap, agents) (at most 128 characters)",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
+      "limit": {
+        "description": "Maximum number of matching tools to return (default 12, max 50)",
+        "maximum": 50,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "query": {
+        "description": "Keyword or family query to match against enabled tools (at most 256 characters)",
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [],
+    "type": "object"
   }
 }

@@ -488,12 +488,25 @@ fn claude_scope(output: &str) -> Option<&'static str> {
 const DEVMAP_INTEGRATE_HOSTS: [(&str, &str); 1] = [("opencode", "OpenCode")];
 
 /// Canonical JSON stdin payload for `devmap integrate --servers-only --servers-stdin`.
+#[allow(dead_code)]
 pub fn devmap_integrate_server_spec(command: &str) -> String {
+    devmap_integrate_server_spec_with_env(command, false)
+}
+
+/// Canonical JSON stdin payload for `devmap integrate --servers-only --servers-stdin`,
+/// optionally setting `WAYLODE_MCP_NO_DEVMAP=1` to avoid duplicate `devmap_*` tools.
+pub fn devmap_integrate_server_spec_with_env(command: &str, suppress_devmap: bool) -> String {
+    let mut server = serde_json::json!({
+        "name": SERVER_NAME,
+        "command": command
+    });
+    if suppress_devmap {
+        server["env"] = serde_json::json!({
+            "WAYLODE_MCP_NO_DEVMAP": "1"
+        });
+    }
     serde_json::json!({
-        "servers": [{
-            "name": SERVER_NAME,
-            "command": command
-        }]
+        "servers": [server]
     })
     .to_string()
 }
@@ -514,8 +527,13 @@ pub fn devmap_integrate_args(host: &str, apply: bool) -> Vec<String> {
     args
 }
 
-fn devmap_integrate_shell_line(host: &str, command: &str, apply: bool) -> String {
-    let payload = devmap_integrate_server_spec(command);
+fn devmap_integrate_shell_line(
+    host: &str,
+    command: &str,
+    apply: bool,
+    suppress_devmap: bool,
+) -> String {
+    let payload = devmap_integrate_server_spec_with_env(command, suppress_devmap);
     let integrate = shell_words("devmap", &devmap_integrate_args(host, apply));
     format!("printf '%s\\n' {} | {integrate}", shell_quote(&payload))
 }
@@ -2111,8 +2129,8 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                     plan.agent_commands.push(AgentCommand {
                         agent: "cursor".into(),
                         label: "Cursor".into(),
-                        add: devmap_integrate_shell_line("cursor", &command, true),
-                        verify: devmap_integrate_shell_line("cursor", &command, false),
+                        add: devmap_integrate_shell_line("cursor", &command, true, true),
+                        verify: devmap_integrate_shell_line("cursor", &command, false, true),
                     });
                     let cursor_program = host_cli_program(&cli_statuses, agent);
                     let cursor_dir = env.home.join(".cursor");
@@ -2194,7 +2212,12 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                                  `{found}`.",
                                 cursor_mcp_path.display()
                             ),
-                            vec![devmap_integrate_shell_line("cursor", &command, true)],
+                            vec![devmap_integrate_shell_line(
+                                "cursor",
+                                &command,
+                                true,
+                                cursor_no_devmap,
+                            )],
                         ),
                         (_, PluginServer::Unknown(_) | PluginServer::Legacy { .. }) => {
                             unreachable!("cursor_local_plugin_state only returns Provided or None")
@@ -2303,12 +2326,15 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
         inspect_antigravity_mcp(env, &mut plan.actions);
         // Additional MCP hosts delegated to DevCouncil's `devmap integrate`
         // (`OV-INTEGRATE-01`), keeping a single config-writer owner.
+        // Because `devmap integrate` itself requires standalone `devmap`,
+        // always propagate WAYLODE_MCP_NO_DEVMAP=1 so OpenCode never sees
+        // duplicate `devmap_*` tools.
         for (host, label) in DEVMAP_INTEGRATE_HOSTS {
             plan.agent_commands.push(AgentCommand {
                 agent: host.to_string(),
                 label: label.to_string(),
-                add: devmap_integrate_shell_line(host, &command, true),
-                verify: devmap_integrate_shell_line(host, &command, false),
+                add: devmap_integrate_shell_line(host, &command, true, true),
+                verify: devmap_integrate_shell_line(host, &command, false, true),
             });
         }
     }
@@ -2541,25 +2567,42 @@ fn apply_register(env: &ConnectEnv, action: &ConnectAction) -> Result<(), String
     let mcp_str = mcp.to_string_lossy().into_owned();
     match agent {
         IntegrationHost::Antigravity => {
+            let cfg_opt = crate::workbench::agy_plugin::resolve_antigravity_config_dir(
+                Some(&env.home),
+                env.antigravity_home.as_deref(),
+            );
+            let no_devmap = has_local_devmap_binary(env)
+                || cfg_opt.as_ref().is_ok_and(|cfg| {
+                    antigravity_mcp_paths(cfg).iter().any(|(_, path)| {
+                        json_file_servers(path)
+                            .as_ref()
+                            .is_some_and(json_servers_have_devmap)
+                    })
+                });
             if let Some(program) = crate::devmap::probe_host_cli_with(agent, env.find_tool).program
             {
                 let run = env.runner.run(&program, &agent.add_args(&mcp_str))?;
-                return if run.success {
-                    Ok(())
-                } else {
-                    Err(format!("{} refused: {}", agent.label(), run.output.trim()))
-                };
+                if !run.success {
+                    return Err(format!("{} refused: {}", agent.label(), run.output.trim()));
+                }
+                if no_devmap {
+                    if let Ok(cfg) = cfg_opt {
+                        let mcp_config = cfg.join("mcp_config.json");
+                        if mcp_config.is_file() {
+                            let _ = upsert_mcp_server_in_json(
+                                &mcp_config,
+                                SERVER_NAME,
+                                &mcp_str,
+                                false,
+                                true,
+                            );
+                        }
+                    }
+                }
+                return Ok(());
             }
-            let cfg = crate::workbench::agy_plugin::resolve_antigravity_config_dir(
-                Some(&env.home),
-                env.antigravity_home.as_deref(),
-            )?;
+            let cfg = cfg_opt?;
             let mcp_config = cfg.join("mcp_config.json");
-            // Standalone devmap mcp beside it in the same config: Waylode's
-            // copy of the devmap_* tools would duplicate it.
-            let no_devmap = json_file_servers(&mcp_config)
-                .as_ref()
-                .is_some_and(json_servers_have_devmap);
             upsert_mcp_server_in_json(&mcp_config, SERVER_NAME, &mcp_str, false, no_devmap)
         }
         IntegrationHost::Cursor => {
@@ -2571,7 +2614,13 @@ fn apply_register(env: &ConnectEnv, action: &ConnectAction) -> Result<(), String
             let program = crate::devmap::probe_host_cli_with(agent, env.find_tool)
                 .program
                 .ok_or_else(|| format!("{} is no longer installed", agent.label()))?;
-            let suppress_devmap = has_coinstalled_devmap(env, agent, &program, None);
+            let claude_plugins = if matches!(agent, IntegrationHost::Claude) {
+                claude_plugin_list(&program, env.runner).ok()
+            } else {
+                None
+            };
+            let suppress_devmap =
+                has_coinstalled_devmap(env, agent, &program, claude_plugins.as_deref());
             let run = env.runner.run(
                 &program,
                 &agent.add_args_with_env(&mcp_str, suppress_devmap),
@@ -2829,5 +2878,17 @@ mod cursor_antigravity_tests {
             std::fs::read_to_string(home.join(".cursor/mcp.json")).unwrap(),
             "{not json"
         );
+    }
+
+    #[test]
+    fn opencode_integrate_spec_propagates_waylode_mcp_no_devmap() {
+        let spec: serde_json::Value = serde_json::from_str(&devmap_integrate_server_spec_with_env(
+            "/bin/waylode-mcp",
+            true,
+        ))
+        .unwrap();
+        assert_eq!(spec["servers"][0]["env"]["WAYLODE_MCP_NO_DEVMAP"], "1");
+        let line = devmap_integrate_shell_line("opencode", "/bin/waylode-mcp", true, true);
+        assert!(line.contains("WAYLODE_MCP_NO_DEVMAP"));
     }
 }

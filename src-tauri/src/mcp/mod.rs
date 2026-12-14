@@ -47,6 +47,7 @@ mod adversarial_tests;
 mod budget;
 pub mod complete;
 pub mod devmap_parity;
+pub mod gateway;
 #[cfg(test)]
 mod git_argv_injection_tests;
 #[cfg(test)]
@@ -101,6 +102,7 @@ pub use a2a::{
     effective_call_budget_ms, CALL_BUDGET_ENV, DEFAULT_CALL_BUDGET_MS, LEGACY_CALL_BUDGET_ENV,
     MAX_WAIT_CALLS, MAX_WAIT_TIMEOUT_MS,
 };
+pub use gateway::SessionState;
 use validate::{tool_args, Spec, ToolArgs};
 
 /// Runs `read`, which resolves the calling session from the process environment, so that no
@@ -202,11 +204,11 @@ fn result_meta() -> Value {
 /// legacy `initialize` reply, and by the `gitpulse://server/manifest` document,
 /// so a capability can never be advertised in one place and missing in another.
 pub fn capabilities() -> Value {
-    // Every field is an empty object on purpose: `listChanged` and `subscribe`
-    // would promise notifications this server never sends, and a client that
-    // subscribed would wait forever for one.
+    // `tools.listChanged: true` reflects dynamic session tool activation via
+    // `waylode_tool_activate`, which emits `notifications/tools/list_changed`.
+    // Resources, prompts, and completions stay empty because they are static.
     json!({
-        "tools": {},
+        "tools": { "listChanged": true },
         "resources": {},
         "prompts": {},
         "completions": {}
@@ -252,6 +254,35 @@ pub struct JsonRpcResponse {
     pub result: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<Value>,
+}
+
+/// A JSON-RPC 2.0 server notification (no `id` field).
+#[derive(Debug, Clone, Serialize)]
+pub struct JsonRpcNotification {
+    pub jsonrpc: &'static str,
+    pub method: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub params: Option<Value>,
+}
+
+impl JsonRpcNotification {
+    /// MCP `notifications/tools/list_changed` emitted after session activation.
+    pub fn tools_list_changed() -> Self {
+        Self {
+            jsonrpc: "2.0",
+            method: "notifications/tools/list_changed".to_string(),
+            params: None,
+        }
+    }
+}
+
+/// Result of executing one accepted MCP request in a session: the response
+/// paired with any server notifications to emit after it (e.g.
+/// `notifications/tools/list_changed`).
+#[derive(Debug, Clone)]
+pub struct RunOutcome {
+    pub response: JsonRpcResponse,
+    pub notifications: Vec<JsonRpcNotification>,
 }
 
 fn ok(id: Value, result: Value) -> JsonRpcResponse {
@@ -2187,6 +2218,54 @@ tool_args! {
     }
 }
 
+tool_args! {
+    struct ToolSearchArgs {
+        query: Option<String> = Spec::chars(
+            "Keyword or family query to match against enabled tools",
+            1,
+            256,
+        ),
+        family: Option<String> = Spec::chars(
+            "Optional tool family filter (e.g. worktrees, tasks, devmap, agents)",
+            1,
+            128,
+        ),
+        limit: Option<usize> = Spec::int(
+            "Maximum number of matching tools to return (default 12, max 50)",
+            1,
+            gateway::MAX_SEARCH_LIMIT as u64,
+        ),
+    }
+}
+
+tool_args! {
+    struct ToolActivateArgs {
+        tools: Option<Vec<String>> = Spec::chars_array(
+            "Canonical tool names to activate into this session's tools/list",
+            32,
+            128,
+        ),
+        families: Option<Vec<String>> = Spec::chars_array(
+            "Tool family names to activate (e.g. worktrees, tasks, devmap, agents)",
+            16,
+            128,
+        ),
+    }
+}
+
+tool_args! {
+    struct ToolInvokeArgs {
+        name: String = Spec::chars(
+            "Canonical tool name to invoke",
+            1,
+            128,
+        ),
+        arguments: Option<serde_json::Map<String, Value>> = Spec::object(
+            "JSON object of arguments for the target tool",
+        ),
+    }
+}
+
 const TEARDOWN_MODES: &[&str] = &["single", "idle_repo_sessions"];
 
 tool_args! {
@@ -2912,6 +2991,55 @@ fn catalog() -> &'static [Value] {
 
 fn build_tools() -> Vec<Value> {
     let mut tools = vec![
+        tool(
+            "waylode_tool_search",
+            "Search Waylode tools",
+            "Search enabled Waylode and DevMap tools by keyword or family name (e.g. worktrees, tasks, devmap, agents, insights, terminal, browser, inbox, awake). Returns compact <240 B descriptions and inputSchema objects, excluding disabled tools.json families, retired aliases, suppressed devmap_* tools, and non-macOS tools on Linux/Windows.",
+            ToolSearchArgs::properties(),
+            &ToolSearchArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "query": { "type": "string" },
+                    "family": { "type": "string" },
+                    "total_matches": { "type": "integer", "minimum": 0 },
+                    "returned": { "type": "integer", "minimum": 0 },
+                    "truncated": { "type": "boolean" },
+                    "available_families": { "type": "array", "items": { "type": "string" } },
+                    "tools": { "type": "array", "items": { "type": "object" } }
+                },
+                "required": ["ok", "query", "family", "total_matches", "returned", "truncated", "available_families", "tools"]
+            }),
+        ),
+        tool(
+            "waylode_tool_activate",
+            "Activate Waylode tools",
+            "Add requested canonical tool names or tool families to this MCP session's active tools/list and emit notifications/tools/list_changed when the client supports dynamic tool lists. Refuses disabled tools.json families, WAYLODE_MCP_NO_DEVMAP=1 suppressed tools, retired aliases, and non-macOS tools on Linux/Windows.",
+            ToolActivateArgs::properties(),
+            &ToolActivateArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "activated": { "type": "array", "items": { "type": "string" } },
+                    "already_active": { "type": "array", "items": { "type": "string" } },
+                    "rejected": { "type": "array", "items": { "type": "object" } },
+                    "active_count": { "type": "integer", "minimum": 0 },
+                    "list_changed_emitted": { "type": "boolean" }
+                },
+                "required": ["ok", "activated", "already_active", "rejected", "active_count", "list_changed_emitted"]
+            }),
+        ),
+        mutating_tool(
+            "waylode_tool_invoke",
+            "Invoke Waylode tool",
+            "Fallback dispatcher that invokes any enabled canonical Waylode or DevMap tool by name with the exact same argument schema validation, repository trust gate, harness::guard_command, WAYLODE_MCP_NO_DEVMAP=1, retired alias, platform, and tools.json family refusal rules as direct tools/call.",
+            ToolInvokeArgs::properties(),
+            &ToolInvokeArgs::required(),
+            json!({ "type": "object" }),
+            false,
+        ),
         tool(
             "waylode_insights",
             "Repository insights",
@@ -5192,7 +5320,23 @@ pub fn tool_catalog() -> Vec<McpToolInfo> {
         .collect()
 }
 
-fn discover_result(modern: bool) -> Value {
+fn discover_result(modern: bool, session: &SessionState) -> Value {
+    let active = session.active_tool_names();
+    let active_list = active.join(", ");
+    let mode_note = if session.is_full_catalog() {
+        "Running in --full-catalog static mode: tools/list advertises all enabled canonical tools."
+            .to_string()
+    } else {
+        format!(
+            "Waylode dynamic meta-tool gateway. Startup tools/list exposes only the 5 gateway tools ({}) to minimize context usage. Call waylode_tool_search(query, family) to discover enabled Waylode and DevMap capabilities with compact schemas; call waylode_tool_activate(tools, families) to load them into this session's tools/list (emits notifications/tools/list_changed when supported); or call waylode_tool_invoke(name, arguments) (or direct tools/call by canonical name) as a fallback for clients without dynamic tool lists. Pass --full-catalog or WAYLODE_MCP_FULL_CATALOG=1 for static listing. Currently active tools ({}): {}.",
+            gateway::GATEWAY_TOOLS.join(", "),
+            active.len(),
+            active_list
+        )
+    };
+    let instructions = format!(
+        "{mode_note} Set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded. Writes are policy-gated (repository trust + harness::guard_command + tools.json family settings) whether called directly or via waylode_tool_invoke. Views are also addressable as waylode://<facet>{{+repo_path}} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call."
+    );
     cacheable(
         modern,
         envelope(
@@ -5200,7 +5344,7 @@ fn discover_result(modern: bool) -> Value {
             json!({
                 "supportedVersions": [PROTOCOL_VERSION],
                 "capabilities": capabilities(),
-                "instructions": "Waylode control plane (86 canonical tools by default: 74 waylode_* + 12 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_codeintel_*, waylode_provenance, waylode_landed, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
+                "instructions": instructions,
             }),
         ),
         DISCOVER_TTL_MS,
@@ -5705,7 +5849,68 @@ fn with_current_board_status<'a>(name: &str, arguments: &'a Value) -> std::borro
     std::borrow::Cow::Borrowed(arguments)
 }
 
+#[cfg(test)]
 pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Value, String> {
+    let ephemeral = SessionState::new(false);
+    handle_tool_call_in_session(requested, arguments, &ephemeral).map(|(payload, _)| payload)
+}
+
+/// Dispatch one tool call within a live [`SessionState`], returning the tool
+/// payload paired with any server notifications (such as
+/// `notifications/tools/list_changed`).
+pub(crate) fn handle_tool_call_in_session(
+    requested: &str,
+    arguments: &Value,
+    session: &SessionState,
+) -> Result<(Value, Vec<JsonRpcNotification>), String> {
+    let canonical = canonical_tool_name(requested);
+    let name = canonical.as_ref();
+    match name {
+        "waylode_tool_search" => {
+            validate_arguments(name, arguments)?;
+            let a: ToolSearchArgs = parse(name, arguments)?;
+            let payload =
+                session.search_tools(catalog(), a.query.as_deref(), a.family.as_deref(), a.limit);
+            return Ok((payload, Vec::new()));
+        }
+        "waylode_tool_activate" => {
+            validate_arguments(name, arguments)?;
+            let a: ToolActivateArgs = parse(name, arguments)?;
+            let outcome = session.activate_tools(
+                catalog(),
+                a.tools.as_deref().unwrap_or(&[]),
+                a.families.as_deref().unwrap_or(&[]),
+            );
+            let mut notifications = Vec::new();
+            if outcome.emit_list_changed {
+                notifications.push(JsonRpcNotification::tools_list_changed());
+            }
+            return Ok((outcome.payload, notifications));
+        }
+        "waylode_tool_invoke" => {
+            validate_arguments(name, arguments)?;
+            let a: ToolInvokeArgs = parse(name, arguments)?;
+            let target_canonical = canonical_tool_name(&a.name);
+            let target = target_canonical.as_ref();
+            if target == "waylode_tool_invoke" {
+                return Err("waylode_tool_invoke cannot invoke itself recursively".to_string());
+            }
+            if let Some(refusal) = gateway::eligibility_refusal(target) {
+                return Err(refusal);
+            }
+            let forwarded = Value::Object(a.arguments.unwrap_or_default());
+            if matches!(target, "waylode_tool_search" | "waylode_tool_activate") {
+                return handle_tool_call_in_session(target, &forwarded, session);
+            }
+            let payload = handle_canonical_tool_call(&a.name, &forwarded)?;
+            return Ok((payload, Vec::new()));
+        }
+        _ => {}
+    }
+    handle_canonical_tool_call(requested, arguments).map(|payload| (payload, Vec::new()))
+}
+
+fn handle_canonical_tool_call(requested: &str, arguments: &Value) -> Result<Value, String> {
     // Read an alias as the listed name before anything keys on it: schema
     // validation is skipped for a name the catalog does not list, so mapping
     // later would let an aliased call past it.
@@ -8808,10 +9013,29 @@ pub enum Accepted {
 /// Equivalent to [`accept`] followed by [`run`]; the transport uses the two
 /// halves separately so it can bound and isolate the second.
 pub fn process_request(req: JsonRpcRequest, era: &mut Era) -> Option<JsonRpcResponse> {
+    let session = SessionState::new(false);
+    process_request_in_session(req, era, &session).map(|out| out.response)
+}
+
+/// Session-aware variant of [`process_request`] that preserves active-tool
+/// state across calls and returns any emitted server notifications.
+pub fn process_request_in_session(
+    req: JsonRpcRequest,
+    era: &mut Era,
+    session: &SessionState,
+) -> Option<RunOutcome> {
+    if req.method == "initialize" {
+        if let Some(caps) = req.params.get("capabilities") {
+            session.observe_client_capabilities(caps);
+        }
+    }
     match accept(req, era) {
         Accepted::Silent => None,
-        Accepted::Answered(response) => Some(response),
-        Accepted::Ready(ready) => Some(run(ready)),
+        Accepted::Answered(response) => Some(RunOutcome {
+            response,
+            notifications: Vec::new(),
+        }),
+        Accepted::Ready(ready) => Some(run_in_session(ready, session)),
     }
 }
 
@@ -8905,9 +9129,16 @@ pub fn accept(req: JsonRpcRequest, era: &mut Era) -> Accepted {
     })
 }
 
-/// Execute an accepted request. This is the half that reads git and SQLite, so
-/// the transport runs it under a deadline and a panic guard.
+/// Execute an accepted request in an ephemeral default session.
 pub fn run(ready: Ready) -> JsonRpcResponse {
+    let session = SessionState::new(false);
+    run_in_session(ready, &session).response
+}
+
+/// Execute an accepted request within a live [`SessionState`]. This is the
+/// half that reads git and SQLite, so the transport runs it under a deadline
+/// and a panic guard.
+pub fn run_in_session(ready: Ready, session: &SessionState) -> RunOutcome {
     let Ready {
         id,
         modern,
@@ -8916,24 +9147,41 @@ pub fn run(ready: Ready) -> JsonRpcResponse {
     } = ready;
     let params = &params;
 
+    if let Some(client_caps) = params
+        .get("_meta")
+        .and_then(|m| m.get("io.modelcontextprotocol/clientCapabilities"))
+    {
+        session.observe_client_capabilities(client_caps);
+    }
+
+    let plain = |response: JsonRpcResponse| RunOutcome {
+        response,
+        notifications: Vec::new(),
+    };
+
     let paged = |key: &str, items: Vec<Value>, list: &'static str, ttl: u64| {
         list_result(modern, key, items, params, list, ttl)
     };
 
     match method.as_str() {
-        "server/discover" => ok(id, discover_result(modern)),
-        "notifications/initialized" => ok(id, envelope(modern, json!({}))),
+        "server/discover" => plain(ok(id, discover_result(modern, session))),
+        "notifications/initialized" => plain(ok(id, envelope(modern, json!({})))),
         // Not a 2026-07-28 method, but 2025-11-25 and earlier have it and some
         // legacy clients use it as a liveness check. Answering it in the legacy
         // era only keeps those working without inventing a modern method.
-        "ping" if !modern => ok(id, json!({})),
-        "tools/list" => match paged("tools", tools(), "tools", TOOLS_TTL_MS) {
-            Ok(result) => ok(id, result),
-            Err(error) => invalid_params(id, error.message()),
+        "ping" if !modern => plain(ok(id, json!({}))),
+        "tools/list" => match paged(
+            "tools",
+            session.wire_tools(catalog()),
+            "tools",
+            TOOLS_TTL_MS,
+        ) {
+            Ok(result) => plain(ok(id, result)),
+            Err(error) => plain(invalid_params(id, error.message())),
         },
         "resources/list" => match paged("resources", resources::list(), "resources", LIST_TTL_MS) {
-            Ok(result) => ok(id, result),
-            Err(error) => invalid_params(id, error.message()),
+            Ok(result) => plain(ok(id, result)),
+            Err(error) => plain(invalid_params(id, error.message())),
         },
         "resources/templates/list" => match paged(
             "resourceTemplates",
@@ -8941,48 +9189,48 @@ pub fn run(ready: Ready) -> JsonRpcResponse {
             "resources:templates",
             LIST_TTL_MS,
         ) {
-            Ok(result) => ok(id, result),
-            Err(error) => invalid_params(id, error.message()),
+            Ok(result) => plain(ok(id, result)),
+            Err(error) => plain(invalid_params(id, error.message())),
         },
         "prompts/list" => match paged("prompts", prompts::list(), "prompts", LIST_TTL_MS) {
-            Ok(result) => ok(id, result),
-            Err(error) => invalid_params(id, error.message()),
+            Ok(result) => plain(ok(id, result)),
+            Err(error) => plain(invalid_params(id, error.message())),
         },
         "resources/read" => match params.get("uri").and_then(Value::as_str) {
-            None => invalid_params(id, "Invalid params: uri must be a string"),
-            Some(target) if target.len() > MAX_URI_BYTES => invalid_params(
+            None => plain(invalid_params(id, "Invalid params: uri must be a string")),
+            Some(target) if target.len() > MAX_URI_BYTES => plain(invalid_params(
                 id,
                 format!(
                     "Invalid params: uri is {} bytes; the limit is {MAX_URI_BYTES}",
                     target.len()
                 ),
-            ),
+            )),
             Some(target) => match resources::read(target) {
-                Ok(contents) => ok(id, envelope(modern, json!({ "contents": contents }))),
+                Ok(contents) => plain(ok(id, envelope(modern, json!({ "contents": contents })))),
                 // A URI this server does not address is the caller's to fix; a
                 // backend that broke is not. Collapsing them into one code
                 // would send a client to rewrite a URI that was correct.
                 Err(resources::ReadError::NotFound(message)) => {
-                    err(id, -32602, message, Some(json!({ "uri": target })))
+                    plain(err(id, -32602, message, Some(json!({ "uri": target }))))
                 }
                 Err(resources::ReadError::Internal(message)) => {
-                    err(id, -32603, message, Some(json!({ "uri": target })))
+                    plain(err(id, -32603, message, Some(json!({ "uri": target }))))
                 }
             },
         },
         "prompts/get" => match params.get("name").and_then(Value::as_str) {
-            None => invalid_params(id, "Invalid params: name must be a string"),
+            None => plain(invalid_params(id, "Invalid params: name must be a string")),
             Some(name) => {
                 let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
                 match prompts::get(name, &arguments) {
-                    Ok(result) => ok(id, envelope(modern, result)),
-                    Err(error) => invalid_params(id, error.message()),
+                    Ok(result) => plain(ok(id, envelope(modern, result))),
+                    Err(error) => plain(invalid_params(id, error.message())),
                 }
             }
         },
         "completion/complete" => match complete::complete(params) {
-            Ok(result) => ok(id, envelope(modern, result)),
-            Err(error) => invalid_params(id, error.message()),
+            Ok(result) => plain(ok(id, envelope(modern, result))),
+            Err(error) => plain(invalid_params(id, error.message())),
         },
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or("");
@@ -8990,7 +9238,7 @@ pub fn run(ready: Ready) -> JsonRpcResponse {
             // Arguments that are present but not an object are malformed against
             // CallToolRequest itself, which the spec classes as a protocol error.
             if !arguments.is_object() {
-                return invalid_params(
+                return plain(invalid_params(
                     id,
                     format!(
                         "Invalid params: arguments must be an object, got {}",
@@ -9000,15 +9248,15 @@ pub fn run(ready: Ready) -> JsonRpcResponse {
                             "a non-object"
                         }
                     ),
-                );
+                ));
             }
             let started = std::time::Instant::now();
             let repo_path_arg = arguments
                 .get("repo_path")
                 .and_then(Value::as_str)
                 .map(str::to_string);
-            match handle_tool_call(name, &arguments) {
-                Ok(payload) => {
+            match handle_tool_call_in_session(name, &arguments, session) {
+                Ok((payload, notifications)) => {
                     let flags = inspector::extract_payload_flags(&payload);
                     let room = budget::tool_budget(&id);
                     let completed = complete_tool_result(modern, payload, room);
@@ -9019,24 +9267,27 @@ pub fn run(ready: Ready) -> JsonRpcResponse {
                         flags,
                         &completed,
                     );
-                    ok(id, completed)
+                    RunOutcome {
+                        response: ok(id, completed),
+                        notifications,
+                    }
                 }
                 // Unknown tool is a protocol error: no argument the model could
                 // change would make the call succeed.
                 Err(message) if message.starts_with("Unknown tool:") => {
                     inspector::record_failed_call(name, repo_path_arg, started.elapsed(), &message);
-                    err(id, -32602, message, None)
+                    plain(err(id, -32602, message, None))
                 }
                 // Everything else — including argument validation — is a tool
                 // execution error, which the spec asks be returned in-band so
                 // the model can correct itself and retry.
                 Err(message) => {
                     inspector::record_failed_call(name, repo_path_arg, started.elapsed(), &message);
-                    ok(id, tool_exec_error(modern, message))
+                    plain(ok(id, tool_exec_error(modern, message)))
                 }
             }
         }
-        _ => err(id, -32601, format!("Method not found: {method}"), None),
+        _ => plain(err(id, -32601, format!("Method not found: {method}"), None)),
     }
 }
 
@@ -9206,11 +9457,12 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names[0], "waylode_insights");
-        assert!(names.contains(&"waylode_collision_risk"));
-        let listed = tools();
-        let again: Vec<&str> = listed.iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, again);
+        assert_eq!(names, gateway::GATEWAY_TOOLS);
+        let wire_bytes = serde_json::to_vec(&result).unwrap().len();
+        assert!(
+            wire_bytes < 6144,
+            "startup tools/list wire JSON must be under 6 KB, got {wire_bytes} bytes"
+        );
     }
 
     #[test]
@@ -9665,6 +9917,7 @@ mod tests {
                             | "waylode_agent_wait"
                             | "waylode_claim_transfer"
                             | "waylode_awake_session"
+                            | "waylode_tool_invoke"
                     ),
                     "unexpected mutating tool {name}"
                 );
@@ -15683,6 +15936,9 @@ mod tests {
             ("waylode_landed", LandedArgs),
             ("waylode_awake_status", AwakeStatusArgs),
             ("waylode_awake_session", AwakeSessionArgs),
+            ("waylode_tool_search", ToolSearchArgs),
+            ("waylode_tool_activate", ToolActivateArgs),
+            ("waylode_tool_invoke", ToolInvokeArgs),
             ("devmap_status", RepoArgs),
             ("devmap_search", dm::SearchArgs),
             ("devmap_dependencies", dm::DependenciesArgs),
@@ -15837,6 +16093,9 @@ mod tests {
                 ("waylode_landed", LandedArgs),
                 ("waylode_awake_status", AwakeStatusArgs),
                 ("waylode_awake_session", AwakeSessionArgs),
+                ("waylode_tool_search", ToolSearchArgs),
+                ("waylode_tool_activate", ToolActivateArgs),
+                ("waylode_tool_invoke", ToolInvokeArgs),
                 ("devmap_status", RepoArgs),
                 ("devmap_search", dm::SearchArgs),
                 ("devmap_dependencies", dm::DependenciesArgs),

@@ -3416,6 +3416,18 @@ const UNGATED_TOOLS: &[(&str, &str)] = &[
         "waylode_inbox_withdraw",
         "the attention inbox, not a repository capability",
     ),
+    (
+        "waylode_tool_search",
+        "meta-tool gateway discovery: filters out disabled families and platform-ineligible tools",
+    ),
+    (
+        "waylode_tool_activate",
+        "meta-tool gateway session activation: refuses disabled families and only updates in-memory session state",
+    ),
+    (
+        "waylode_tool_invoke",
+        "meta-tool gateway dispatcher: enforces the target tool's mcp_tool_refusal, schema validation, and trust gate",
+    ),
 ];
 
 /// The gate for `tool_name`, or None for a name nobody has classified (a new

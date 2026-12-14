@@ -52,7 +52,23 @@ fn hostile() -> tempfile::TempDir {
 /// stops at argument validation was never asked about trust.
 fn arguments_for(tool: &Value, repo: &Path) -> Value {
     let name = tool["name"].as_str().unwrap();
-    let mut arguments = json!({ "repo_path": repo.to_str().unwrap() });
+    if name == "waylode_tool_invoke" {
+        return json!({
+            "name": "waylode_add_task",
+            "arguments": {
+                "repo_path": repo.to_str().unwrap(),
+                "title": "probe"
+            }
+        });
+    }
+    let has_repo_path = tool["inputSchema"]["properties"]
+        .as_object()
+        .is_some_and(|p| p.contains_key("repo_path"));
+    let mut arguments = if has_repo_path {
+        json!({ "repo_path": repo.to_str().unwrap() })
+    } else {
+        json!({})
+    };
     if name.ends_with("_wait") {
         arguments["timeout_ms"] = json!(1);
     }
@@ -162,6 +178,14 @@ const REPOSITORY_INDEPENDENT_READS: &[(&str, &str)] = &[
     (
         "waylode_host_load",
         "reports this host's load; nothing about any repository",
+    ),
+    (
+        "waylode_tool_activate",
+        "activates tools in the in-memory MCP session registry; never touches any repository",
+    ),
+    (
+        "waylode_tool_search",
+        "searches the in-memory MCP tool catalog; never touches any repository",
     ),
 ];
 

@@ -414,6 +414,45 @@ impl Wire {
         }
     }
 
+    /// Write one server notification (no `id` field, e.g.
+    /// `notifications/tools/list_changed`). Returns false once the pipe is gone.
+    fn send_notification(&self, notification: &mcp::JsonRpcNotification) -> bool {
+        if self.broken.load(Ordering::Relaxed) {
+            return false;
+        }
+        let line = match serde_json::to_string(notification) {
+            Ok(line) => line,
+            Err(error) => {
+                log::error!(target: "mcp", "notification could not be serialized: {error}");
+                return true;
+            }
+        };
+        let out = match &self.out {
+            Ok(out) => out,
+            Err(error) => {
+                log::error!(target: "mcp", "stdout worker could not start: {error}");
+                self.mark_broken();
+                return false;
+            }
+        };
+        if line.len() + 1 > self.cap {
+            log::warn!(
+                target: "mcp",
+                "notification {} exceeds {} byte cap; dropping",
+                notification.method,
+                self.cap
+            );
+            return true;
+        }
+        match out.write(format!("{line}\n").as_bytes()) {
+            Ok(()) => true,
+            Err(error) => {
+                self.fail(&error);
+                false
+            }
+        }
+    }
+
     /// The error that stands in for a response of `bytes` that cannot be
     /// written, as a line; `None` when even that does not fit, in which case the
     /// request goes unanswered and the session keeps running.
@@ -567,6 +606,7 @@ fn dispatch(
     watchlist: Arc<Watchlist>,
     in_flight: Arc<AtomicUsize>,
     budget: Duration,
+    session: Arc<mcp::SessionState>,
 ) {
     dispatch_with(
         |work| {
@@ -577,6 +617,7 @@ fn dispatch(
         watchlist,
         in_flight,
         budget,
+        session,
     );
 }
 
@@ -589,6 +630,7 @@ fn dispatch_with(
     watchlist: Arc<Watchlist>,
     in_flight: Arc<AtomicUsize>,
     budget: Duration,
+    session: Arc<mcp::SessionState>,
 ) {
     let answered = Arc::new(AtomicBool::new(false));
     let timeout_response = ready.timed_out(budget);
@@ -611,16 +653,23 @@ fn dispatch_with(
         // Without this a panic anywhere under a tool call takes the whole
         // process with it, and the client sees a dead server rather than a
         // failed call. `install_panic_hook` only logs; it does not unwind.
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| mcp::run(ready)));
-        let response = match outcome {
-            Ok(response) => response,
-            Err(_) => panicked,
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            mcp::run_in_session(ready, &session)
+        }));
+        let (response, notifications) = match outcome {
+            Ok(out) => (out.response, out.notifications),
+            Err(_) => (panicked, Vec::new()),
         };
         if worker_answered
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
+            && worker_wire.send(&response)
         {
-            worker_wire.send(&response);
+            for notification in &notifications {
+                if !worker_wire.send_notification(notification) {
+                    break;
+                }
+            }
         }
         worker_in_flight.fetch_sub(1, Ordering::AcqRel);
     }));
@@ -882,11 +931,14 @@ impl Read for HostInput {
     }
 }
 
-fn serve(wire: Arc<Wire>) -> Stop {
+fn serve(wire: Arc<Wire>, full_catalog: bool) -> Stop {
     let mut era = Era::Unknown;
     let budget = call_budget();
     let watchlist = Arc::new(Watchlist::default());
     let in_flight = Arc::new(AtomicUsize::new(0));
+    let session = Arc::new(mcp::SessionState::new(
+        full_catalog || mcp::gateway::full_catalog_from_env(),
+    ));
     let lifecycle = LifecycleGuard::live();
     spawn_watchdog(Arc::clone(&watchlist), Arc::clone(&wire));
 
@@ -904,6 +956,7 @@ fn serve(wire: Arc<Wire>) -> Stop {
         &in_flight,
         budget,
         &lifecycle,
+        &session,
     );
     if wire.broken.load(Ordering::Relaxed) {
         return Stop::ClientGone;
@@ -948,6 +1001,7 @@ fn drain_in_flight(in_flight: &AtomicUsize, budget: Duration) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn read_loop<R: std::io::BufRead>(
     reader: &mut R,
     wire: &Arc<Wire>,
@@ -956,6 +1010,7 @@ fn read_loop<R: std::io::BufRead>(
     in_flight: &Arc<AtomicUsize>,
     budget: Duration,
     lifecycle: &LifecycleGuard,
+    session: &Arc<mcp::SessionState>,
 ) -> Stop {
     loop {
         if let Some(stop) = lifecycle.check_now() {
@@ -1002,6 +1057,11 @@ fn read_loop<R: std::io::BufRead>(
             }
         };
 
+        if request.method == "initialize" {
+            if let Some(caps) = request.params.get("capabilities") {
+                session.observe_client_capabilities(caps);
+            }
+        }
         match mcp::accept(request, era) {
             Accepted::Silent => {}
             Accepted::Answered(response) => {
@@ -1037,6 +1097,7 @@ fn read_loop<R: std::io::BufRead>(
                     Arc::clone(watchlist),
                     Arc::clone(in_flight),
                     budget,
+                    Arc::clone(session),
                 );
                 // Workers write their own answers, so the main loop would never
                 // see a broken pipe on its own. Without this check a server
@@ -1055,7 +1116,7 @@ const USAGE_TEMPLATE: &str = "\
 waylode-mcp — Waylode MCP server
 
 USAGE:
-    waylode-mcp
+    waylode-mcp [--full-catalog]
     waylode-mcp tools [--json]
     waylode-mcp describe <tool>
     waylode-mcp call <tool> [key=value ...] [--json <object|-|@file>] [--write]
@@ -1117,10 +1178,14 @@ Stdout carries only the answer; warnings go to stderr. A terminal tool
 self-contained call (exec with keep_open=false, open_file) is useful there.
 
 OPTIONS:
+    --full-catalog   Advertise the full static catalog on startup tools/list
+                     instead of the 5-tool dynamic meta-tool gateway
     -h, --help       Print this message
     -V, --version    Print the version
 
 ENVIRONMENT:
+    WAYLODE_MCP_FULL_CATALOG=1        Same as --full-catalog (legacy fallback:
+                                      GITPULSE_MCP_FULL_CATALOG).
     WAYLODE_MCP_CALL_TIMEOUT_MS       Per-request deadline in ms (default 60000,
                                       at most 600000; zero or junk = default),
                                       and the default --timeout-ms of call/read
@@ -1190,7 +1255,9 @@ fn usage(agent: bool) -> String {
 /// writes to — a `waylode-mcp --help` that never returns.
 #[derive(Debug, PartialEq, Eq)]
 enum Invocation {
-    Serve,
+    Serve {
+        full_catalog: bool,
+    },
     Help,
     Version,
     /// A one-shot command ([`CLI_COMMANDS`]), with its whole argument list.
@@ -1200,7 +1267,10 @@ enum Invocation {
 
 fn invocation(args: &[String]) -> Invocation {
     match args {
-        [] => Invocation::Serve,
+        [] => Invocation::Serve {
+            full_catalog: false,
+        },
+        [only] if only == "--full-catalog" => Invocation::Serve { full_catalog: true },
         [only] if only == "--help" || only == "-h" => Invocation::Help,
         [only] if only == "--version" || only == "-V" => Invocation::Version,
         [first, ..] if CLI_COMMANDS.contains(&first.as_str()) => Invocation::Command(args.to_vec()),
@@ -1238,7 +1308,12 @@ fn utf8_arguments(
 /// after the process is set up as the server would be: logging, descriptor
 /// headroom and the signal handlers that take a tool's `git` children down
 /// with it when the caller's own timeout kills this process.
-fn answer_command_line() -> Option<Vec<String>> {
+enum StartupMode {
+    Serve { full_catalog: bool },
+    OneShot(Vec<String>),
+}
+
+fn answer_command_line() -> StartupMode {
     use std::io::Write;
     // Not `std::env::args()`, which panics on a non-Unicode argument (a Latin-1 directory
     // name on a Linux host) with status 101, outside the documented exit codes.
@@ -1253,8 +1328,8 @@ fn answer_command_line() -> Option<Vec<String>> {
         }
     };
     let text = match invocation(&args) {
-        Invocation::Serve => return None,
-        Invocation::Command(args) => return Some(args),
+        Invocation::Serve { full_catalog } => return StartupMode::Serve { full_catalog },
+        Invocation::Command(args) => return StartupMode::OneShot(args),
         Invocation::Help => usage(waylode_lib::agent_env::running_under_current().is_some()),
         Invocation::Version => version_text(),
         Invocation::Unknown(given) => {
@@ -1284,9 +1359,9 @@ fn main() {
     waylode_lib::engine::process::run_process_with_shared_spawn_budget();
     // Both switches above only set a flag. Everything below logs, spawns or
     // arms a handler, and none of it applies to printing a usage line.
-    let command = answer_command_line();
+    let mode = answer_command_line();
     waylode_lib::logging::init();
-    if command.is_some() {
+    if matches!(mode, StartupMode::OneShot(_)) {
         // A one-shot caller reads stderr beside the answer, and the setup
         // narration below is for a long-lived server's log. Warnings and
         // errors still reach both the log file and stderr.
@@ -1307,12 +1382,13 @@ fn main() {
     signals.log_setup();
     waylode_lib::procguard::containment().log_setup();
 
-    if let Some(args) = command {
-        exit_reaping(run_one_shot(&args));
-    }
+    let full_catalog = match mode {
+        StartupMode::OneShot(args) => exit_reaping(run_one_shot(&args)),
+        StartupMode::Serve { full_catalog } => full_catalog,
+    };
 
     let wire = Arc::new(Wire::new());
-    let code = match serve(Arc::clone(&wire)) {
+    let code = match serve(Arc::clone(&wire), full_catalog) {
         Stop::EndOfInput => {
             log::info!(target: "mcp", "stdin closed; exiting");
             0
@@ -2537,6 +2613,7 @@ mod tests {
         let wire = Arc::new(Wire::to(captured.clone()));
         let watchlist = Arc::new(Watchlist::default());
         let in_flight = Arc::new(AtomicUsize::new(1));
+        let session = Arc::new(mcp::SessionState::new(false));
         dispatch_with(
             |_| Err(io::Error::other("no threads left")),
             ready,
@@ -2544,6 +2621,7 @@ mod tests {
             Arc::clone(&watchlist),
             Arc::clone(&in_flight),
             Duration::from_secs(30),
+            session,
         );
 
         let start = Instant::now();
@@ -2638,7 +2716,16 @@ mod cli_tests {
             invocation(&args(&["serve"])),
             Invocation::Unknown("serve".into())
         );
-        assert_eq!(invocation(&[]), Invocation::Serve);
+        assert_eq!(
+            invocation(&[]),
+            Invocation::Serve {
+                full_catalog: false
+            }
+        );
+        assert_eq!(
+            invocation(&args(&["--full-catalog"])),
+            Invocation::Serve { full_catalog: true }
+        );
     }
 
     #[test]
@@ -3546,6 +3633,7 @@ mod cli_tests {
         let watchlist = Arc::new(Watchlist::default());
         let in_flight = Arc::new(AtomicUsize::new(0));
         let mut era = Era::Legacy;
+        let session = Arc::new(mcp::SessionState::new(false));
         let mut cursor = io::Cursor::new(&req[..]);
         let stop = read_loop(
             &mut cursor,
@@ -3555,6 +3643,7 @@ mod cli_tests {
             &in_flight,
             Duration::from_secs(5),
             &lifecycle,
+            &session,
         );
         assert_eq!(stop, Stop::BinaryReplaced);
         drain_in_flight(&in_flight, Duration::from_secs(5));
@@ -3573,6 +3662,7 @@ mod cli_tests {
             &in_flight,
             Duration::from_secs(5),
             &parent_gone,
+            &session,
         );
         assert_eq!(stop2, Stop::ParentGone);
     }

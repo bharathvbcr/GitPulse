@@ -455,6 +455,9 @@ pub enum Spec {
         max_items: usize,
         item: fn() -> Value,
     },
+    Obj {
+        desc: &'static str,
+    },
 }
 
 impl Spec {
@@ -512,6 +515,10 @@ impl Spec {
 
     pub const fn one_of(desc: &'static str, values: &'static [&'static str]) -> Self {
         Self::Enum { desc, values }
+    }
+
+    pub const fn object(desc: &'static str) -> Self {
+        Self::Obj { desc }
     }
 
     /// The JSON Schema fragment for this argument.
@@ -592,6 +599,10 @@ impl Spec {
                 }
                 schema
             }
+            Self::Obj { desc } => json!({
+                "type": "object",
+                "description": desc
+            }),
         }
     }
 }
@@ -777,6 +788,21 @@ impl FromArg for f32 {
             return Err(Violation::new(path, "must fit in f32"));
         }
         Ok(narrow)
+    }
+
+    fn absent(path: &str) -> Result<Self, Violation> {
+        Err(missing(path))
+    }
+}
+
+impl FromArg for serde_json::Map<String, Value> {
+    const REQUIRED: bool = true;
+
+    fn from_arg(value: &Value, _: &Spec, path: &str) -> Result<Self, Violation> {
+        value
+            .as_object()
+            .cloned()
+            .ok_or_else(|| wrong_type(path, "object", value))
     }
 
     fn absent(path: &str) -> Result<Self, Violation> {

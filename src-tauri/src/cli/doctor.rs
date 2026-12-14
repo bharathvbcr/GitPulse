@@ -436,18 +436,26 @@ fn write_json_atomic(path: &Path, root: &serde_json::Value) -> Result<(), String
     })
 }
 
-/// Checks known host MCP JSON configurations for duplicate DevMap exposure
-/// (`WAYLODE_MCP_NO_DEVMAP=1` missing when `devmap` is co-installed).
+/// Checks known host MCP configurations for duplicate DevMap exposure
+/// (`WAYLODE_MCP_NO_DEVMAP=1` missing when `devmap` is co-installed) across
+/// Cursor, Antigravity, Claude, Codex, and OpenCode.
 pub fn inspect_and_fix_mcp_configs(
     home: &Path,
     devmap_binary_installed: bool,
     fix: bool,
 ) -> Vec<McpDuplicateCheck> {
-    let candidates = [
-        ("cursor", home.join(".cursor").join("mcp.json")),
+    let json_candidates: [(&str, PathBuf, &str, &str); 8] = [
+        (
+            "cursor",
+            home.join(".cursor").join("mcp.json"),
+            "mcpServers",
+            "env",
+        ),
         (
             "antigravity:global",
             home.join(".gemini").join("config").join("mcp_config.json"),
+            "mcpServers",
+            "env",
         ),
         (
             "antigravity:plugin-mcp-config",
@@ -456,6 +464,8 @@ pub fn inspect_and_fix_mcp_configs(
                 .join("plugins")
                 .join("waylode")
                 .join("mcp_config.json"),
+            "mcpServers",
+            "env",
         ),
         (
             "antigravity:plugin-mcp",
@@ -464,19 +474,42 @@ pub fn inspect_and_fix_mcp_configs(
                 .join("plugins")
                 .join("waylode")
                 .join("mcp.json"),
+            "mcpServers",
+            "env",
         ),
-        ("claude:global", home.join(".claude.json")),
+        (
+            "claude:global",
+            home.join(".claude.json"),
+            "mcpServers",
+            "env",
+        ),
         (
             "claude:settings",
             home.join(".claude").join("settings.json"),
+            "mcpServers",
+            "env",
+        ),
+        (
+            "opencode:config",
+            home.join(".config").join("opencode").join("opencode.json"),
+            "mcp",
+            "environment",
+        ),
+        (
+            "opencode:home",
+            home.join(".opencode.json"),
+            "mcp",
+            "environment",
         ),
     ];
 
-    let mut parsed_configs: Vec<(&str, PathBuf, serde_json::Value)> = Vec::new();
+    let codex_path = home.join(".codex").join("config.toml");
+
+    let mut parsed_configs: Vec<(&str, PathBuf, &str, &str, serde_json::Value)> = Vec::new();
     let mut results = Vec::new();
     let mut any_config_has_devmap = false;
 
-    for (host, path) in candidates {
+    for (host, path, default_servers_key, default_env_key) in json_candidates {
         if !path.is_file() {
             continue;
         }
@@ -516,23 +549,56 @@ pub fn inspect_and_fix_mcp_configs(
                 continue;
             }
         };
+        let (servers_key, env_key) = if val
+            .get(default_servers_key)
+            .and_then(|s| s.as_object())
+            .is_some()
+        {
+            (default_servers_key, default_env_key)
+        } else if val.get("mcpServers").and_then(|s| s.as_object()).is_some() {
+            ("mcpServers", "env")
+        } else {
+            (default_servers_key, default_env_key)
+        };
         if val
-            .get("mcpServers")
+            .get(servers_key)
             .and_then(|s| s.as_object())
             .is_some_and(json_servers_have_devmap)
         {
             any_config_has_devmap = true;
         }
-        parsed_configs.push((host, path, val));
+        parsed_configs.push((host, path, servers_key, env_key, val));
     }
+
+    let codex_raw = if codex_path.is_file() {
+        match std::fs::read_to_string(&codex_path) {
+            Ok(raw) => {
+                if codex_toml_has_devmap(&raw) {
+                    any_config_has_devmap = true;
+                }
+                Some(raw)
+            }
+            Err(e) => {
+                results.push(McpDuplicateCheck {
+                    host: "codex".to_string(),
+                    config_path: codex_path.to_string_lossy().into_owned(),
+                    status: "malformed".into(),
+                    detail: format!("could not read {}: {e}", codex_path.display()),
+                });
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     let devmap_coinstalled = devmap_binary_installed || any_config_has_devmap;
     if !devmap_coinstalled {
         return results;
     }
 
-    for (host, path, mut root) in parsed_configs {
-        let Some(servers) = root.get_mut("mcpServers").and_then(|s| s.as_object_mut()) else {
+    for (host, path, servers_key, env_key, mut root) in parsed_configs {
+        let Some(servers) = root.get_mut(servers_key).and_then(|s| s.as_object_mut()) else {
             continue;
         };
         let mut missing_names = Vec::new();
@@ -540,7 +606,14 @@ pub fn inspect_and_fix_mcp_configs(
         for name in ["waylode", "gitpulse"] {
             if let Some(entry) = servers.get(name) {
                 has_waylode = true;
-                if !json_server_has_no_devmap_env(entry) {
+                let has_env = json_server_has_no_devmap_env(entry)
+                    || entry
+                        .get(env_key)
+                        .and_then(|e| e.as_object())
+                        .and_then(|e| e.get("WAYLODE_MCP_NO_DEVMAP"))
+                        .and_then(|v| v.as_str())
+                        == Some("1");
+                if !has_env {
                     missing_names.push(name.to_string());
                 }
             }
@@ -563,13 +636,20 @@ pub fn inspect_and_fix_mcp_configs(
             for name in &missing_names {
                 if let Some(entry) = servers.get_mut(name) {
                     if let Some(entry_obj) = entry.as_object_mut() {
+                        let target_env_key = if entry_obj.contains_key("environment") {
+                            "environment"
+                        } else if entry_obj.contains_key("env") {
+                            "env"
+                        } else {
+                            env_key
+                        };
                         let env_val = entry_obj
-                            .entry("env")
+                            .entry(target_env_key)
                             .or_insert_with(|| serde_json::json!({}));
                         if let Some(env_obj) = env_val.as_object_mut() {
                             env_obj.insert("WAYLODE_MCP_NO_DEVMAP".into(), serde_json::json!("1"));
                         } else {
-                            failed = Some(format!("{name}.env is not a JSON object"));
+                            failed = Some(format!("{name}.{target_env_key} is not a JSON object"));
                             break;
                         }
                     } else {
@@ -616,7 +696,161 @@ pub fn inspect_and_fix_mcp_configs(
         }
     }
 
+    if let Some(raw) = codex_raw {
+        if let Some(check) = inspect_and_fix_codex_toml(&codex_path, &raw, fix) {
+            results.push(check);
+        }
+    }
+
     results
+}
+
+fn codex_toml_section_name(line: &str) -> Option<&str> {
+    let trimmed = line.trim();
+    if trimmed.starts_with('[') && !trimmed.starts_with("[[") {
+        let end = trimmed.find(']')?;
+        Some(trimmed[1..end].trim())
+    } else {
+        None
+    }
+}
+
+fn codex_toml_has_devmap(raw: &str) -> bool {
+    raw.lines().any(|line| {
+        codex_toml_section_name(line)
+            .is_some_and(|sec| sec == "mcp_servers.devmap" || sec == "mcp_servers.\"devmap\"")
+    })
+}
+
+fn codex_toml_server_names(raw: &str) -> Vec<&'static str> {
+    let mut found = Vec::new();
+    for name in ["waylode", "gitpulse"] {
+        let plain = format!("mcp_servers.{name}");
+        let quoted = format!("mcp_servers.\"{name}\"");
+        if raw.lines().any(|line| {
+            codex_toml_section_name(line).is_some_and(|sec| sec == plain || sec == quoted)
+        }) {
+            found.push(name);
+        }
+    }
+    found
+}
+
+fn codex_toml_server_has_no_devmap(raw: &str, name: &str) -> bool {
+    let server_sec = format!("mcp_servers.{name}");
+    let env_sec = format!("mcp_servers.{name}.env");
+    let mut current: Option<String> = None;
+    for line in raw.lines() {
+        if let Some(sec) = codex_toml_section_name(line) {
+            current = Some(sec.replace('"', ""));
+            continue;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        match current.as_deref() {
+            Some(sec) if sec == env_sec => {
+                if let Some((k, v)) = trimmed.split_once('=') {
+                    let key = k.trim().trim_matches('"');
+                    let val = v.split('#').next().unwrap_or("").trim().trim_matches('"');
+                    if key == "WAYLODE_MCP_NO_DEVMAP" && val == "1" {
+                        return true;
+                    }
+                }
+            }
+            Some(sec)
+                if sec == server_sec
+                    && trimmed.starts_with("env")
+                    && trimmed.contains("WAYLODE_MCP_NO_DEVMAP")
+                    && (trimmed.contains("\"1\"") || trimmed.contains("'1'")) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn write_text_atomic(path: &Path, content: &str) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("{} has no parent directory", path.display()))?;
+    let tmp = parent.join(format!(
+        ".{}.tmp-{}",
+        path.file_name().and_then(|s| s.to_str()).unwrap_or("codex"),
+        std::process::id()
+    ));
+    std::fs::write(&tmp, content.as_bytes())
+        .map_err(|e| format!("failed to write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("failed to replace {}: {e}", path.display())
+    })
+}
+
+fn inspect_and_fix_codex_toml(path: &Path, raw: &str, fix: bool) -> Option<McpDuplicateCheck> {
+    let present = codex_toml_server_names(raw);
+    if present.is_empty() {
+        return None;
+    }
+    let missing: Vec<&str> = present
+        .into_iter()
+        .filter(|name| !codex_toml_server_has_no_devmap(raw, name))
+        .collect();
+    if missing.is_empty() {
+        return Some(McpDuplicateCheck {
+            host: "codex".to_string(),
+            config_path: path.to_string_lossy().into_owned(),
+            status: "ok".into(),
+            detail: "WAYLODE_MCP_NO_DEVMAP=1 is already configured".into(),
+        });
+    }
+    if !fix {
+        return Some(McpDuplicateCheck {
+            host: "codex".to_string(),
+            config_path: path.to_string_lossy().into_owned(),
+            status: "missing_env".into(),
+            detail: format!(
+                "co-installed devmap detected; {} missing WAYLODE_MCP_NO_DEVMAP=1 (run `waylode doctor --fix`)",
+                missing.join(", ")
+            ),
+        });
+    }
+
+    let mut updated = raw.to_string();
+    if !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    for name in &missing {
+        let env_header = format!("[mcp_servers.{name}.env]");
+        if let Some(pos) = updated.find(&env_header) {
+            let insert_at = updated[pos..]
+                .find('\n')
+                .map(|off| pos + off + 1)
+                .unwrap_or(updated.len());
+            updated.insert_str(insert_at, "WAYLODE_MCP_NO_DEVMAP = \"1\"\n");
+        } else {
+            updated.push_str(&format!(
+                "\n[mcp_servers.{name}.env]\nWAYLODE_MCP_NO_DEVMAP = \"1\"\n"
+            ));
+        }
+    }
+    match write_text_atomic(path, &updated) {
+        Ok(()) => Some(McpDuplicateCheck {
+            host: "codex".to_string(),
+            config_path: path.to_string_lossy().into_owned(),
+            status: "fixed".into(),
+            detail: format!("set WAYLODE_MCP_NO_DEVMAP=1 on {}", missing.join(", ")),
+        }),
+        Err(e) => Some(McpDuplicateCheck {
+            host: "codex".to_string(),
+            config_path: path.to_string_lossy().into_owned(),
+            status: "missing_env".into(),
+            detail: e,
+        }),
+    }
 }
 
 pub fn build_doctor_report(fix: bool) -> DoctorReport {
@@ -861,5 +1095,81 @@ mod tests {
         assert!(val["stale_processes"].is_array());
         assert!(val["mcp_duplicates"].is_array());
         assert!(val["sandbox"]["backend"].is_string());
+    }
+
+    #[test]
+    fn doctor_verifies_and_fixes_no_devmap_across_all_five_hosts() {
+        let home = tempfile::tempdir().unwrap();
+        // 1. Cursor
+        let cursor = home.path().join(".cursor/mcp.json");
+        std::fs::create_dir_all(cursor.parent().unwrap()).unwrap();
+        std::fs::write(
+            &cursor,
+            r#"{"mcpServers":{"waylode":{"command":"/bin/waylode-mcp"},"devmap":{"command":"devmap","args":["mcp"]}}}"#,
+        )
+        .unwrap();
+        // 2. Antigravity
+        let agy = home.path().join(".gemini/config/mcp_config.json");
+        std::fs::create_dir_all(agy.parent().unwrap()).unwrap();
+        std::fs::write(
+            &agy,
+            r#"{"mcpServers":{"waylode":{"command":"/bin/waylode-mcp"}}}"#,
+        )
+        .unwrap();
+        // 3. Claude
+        let claude = home.path().join(".claude.json");
+        std::fs::write(
+            &claude,
+            r#"{"mcpServers":{"waylode":{"command":"/bin/waylode-mcp"}}}"#,
+        )
+        .unwrap();
+        // 4. Codex
+        let codex = home.path().join(".codex/config.toml");
+        std::fs::create_dir_all(codex.parent().unwrap()).unwrap();
+        std::fs::write(
+            &codex,
+            "[mcp_servers.waylode]\ncommand = \"/bin/waylode-mcp\"\n\n[mcp_servers.devmap]\ncommand = \"devmap\"\nargs = [\"mcp\"]\n",
+        )
+        .unwrap();
+        // 5. OpenCode
+        let opencode = home.path().join(".config/opencode/opencode.json");
+        std::fs::create_dir_all(opencode.parent().unwrap()).unwrap();
+        std::fs::write(
+            &opencode,
+            r#"{"mcp":{"waylode":{"type":"local","command":["/bin/waylode-mcp"]}}}"#,
+        )
+        .unwrap();
+
+        let initial = inspect_and_fix_mcp_configs(home.path(), true, false);
+        assert_eq!(
+            initial.len(),
+            5,
+            "expected all 5 hosts checked: {initial:?}"
+        );
+        for check in &initial {
+            assert_eq!(check.status, "missing_env", "host {}", check.host);
+        }
+
+        let fixed = inspect_and_fix_mcp_configs(home.path(), true, true);
+        assert_eq!(fixed.len(), 5);
+        for check in &fixed {
+            assert_eq!(check.status, "fixed", "host {}", check.host);
+        }
+
+        let opencode_after: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&opencode).unwrap()).unwrap();
+        assert_eq!(
+            opencode_after["mcp"]["waylode"]["environment"]["WAYLODE_MCP_NO_DEVMAP"],
+            "1"
+        );
+        let codex_after = std::fs::read_to_string(&codex).unwrap();
+        assert!(codex_after.contains("[mcp_servers.waylode.env]"));
+        assert!(codex_after.contains("WAYLODE_MCP_NO_DEVMAP = \"1\""));
+
+        let recheck = inspect_and_fix_mcp_configs(home.path(), true, false);
+        assert_eq!(recheck.len(), 5);
+        for check in &recheck {
+            assert_eq!(check.status, "ok", "host {}", check.host);
+        }
     }
 }

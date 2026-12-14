@@ -759,7 +759,9 @@ impl Session {
             let tools_json = home.join("tools.json");
             std::fs::write(&tools_json, r#"{"version":1,"mcp":{"awake":true}}"#)
                 .expect("write tools.json");
-            command.env(waylode_lib::tool_config::TOOL_CONFIG_ENV, tools_json);
+            command
+                .env(waylode_lib::tool_config::TOOL_CONFIG_ENV, tools_json)
+                .env("WAYLODE_MCP_FULL_CATALOG", "1");
         })
     }
 
@@ -1144,7 +1146,9 @@ fn every_integer_argument_is_held_to_its_advertised_bounds_on_the_wire() {
 /// the bound a client reads is the bound the binary enforces.
 #[test]
 fn every_string_argument_is_held_to_its_advertised_limit_on_the_wire() {
-    let mut session = Session::open();
+    let mut session = Session::open_with(|_, command| {
+        command.env("WAYLODE_MCP_FULL_CATALOG", "1");
+    });
     let tools = advertised_tools(&mut session);
     let mut id = 5000u64;
     let mut checked = 0;
@@ -1238,4 +1242,162 @@ fn a_refusal_over_the_byte_bound_still_gets_a_bounded_answer() {
         "the reply is {} bytes",
         reply.to_string().len()
     );
+}
+
+#[test]
+fn gateway_stdio_starts_with_5_tools_activates_with_notification_and_supports_full_catalog() {
+    let log_dir = tempfile::tempdir().expect("log dir");
+    let mut child = Command::new(mcp_bin())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("GITPULSE_LOG_DIR", log_dir.path())
+        .spawn_locked()
+        .unwrap_or_else(|e| panic!("spawn {}: {e}", mcp_bin()));
+
+    let mut stdin = child.stdin.take().expect("stdin");
+    let stdout = child.stdout.take().expect("stdout");
+    let mut reader = BufReader::new(stdout);
+
+    let read_msg = |reader: &mut BufReader<std::process::ChildStdout>| -> Value {
+        let mut buf = String::new();
+        reader.read_line(&mut buf).expect("read stdout line");
+        serde_json::from_str(&buf).expect("valid json-rpc")
+    };
+
+    // 1. Startup tools/list returns only the 5 gateway tools (< 6 KB wire JSON).
+    writeln!(stdin, "{}", line(1, "tools/list", json!({}))).unwrap();
+    stdin.flush().unwrap();
+    let list1 = read_msg(&mut reader);
+    assert_modern_complete(&list1, 1);
+    let wire_bytes = serde_json::to_vec(&list1).unwrap().len();
+    assert!(wire_bytes < 6144, "startup tools/list was {wire_bytes} B");
+    let names1: Vec<&str> = list1["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names1,
+        vec![
+            "waylode_tool_search",
+            "waylode_tool_activate",
+            "waylode_tool_invoke",
+            "waylode_insights",
+            "waylode_sessions",
+        ]
+    );
+
+    // 2. Search for "worktree" returns compact schemas.
+    writeln!(
+        stdin,
+        "{}",
+        line(
+            2,
+            "tools/call",
+            json!({
+                "name": "waylode_tool_search",
+                "arguments": { "query": "worktree" }
+            })
+        )
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let search_resp = read_msg(&mut reader);
+    assert_modern_complete(&search_resp, 2);
+    let search_tools = search_resp["result"]["structuredContent"]["tools"]
+        .as_array()
+        .unwrap();
+    assert!(search_tools
+        .iter()
+        .any(|t| t["name"] == "waylode_worktree_claim"));
+
+    // 3. Activate emits both the response and `notifications/tools/list_changed`.
+    writeln!(
+        stdin,
+        "{}",
+        line(
+            3,
+            "tools/call",
+            json!({
+                "name": "waylode_tool_activate",
+                "arguments": { "tools": ["waylode_worktree_claim"] }
+            })
+        )
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let m1 = read_msg(&mut reader);
+    let m2 = read_msg(&mut reader);
+    let (act_resp, notif) = if m1.get("id").is_some() {
+        (m1, m2)
+    } else {
+        (m2, m1)
+    };
+    assert_modern_complete(&act_resp, 3);
+    assert_eq!(notif["method"], "notifications/tools/list_changed");
+    assert!(notif.get("id").is_none());
+
+    // 4. Subsequent tools/list includes the newly activated tool.
+    writeln!(stdin, "{}", line(4, "tools/list", json!({}))).unwrap();
+    stdin.flush().unwrap();
+    let list2 = read_msg(&mut reader);
+    assert_modern_complete(&list2, 4);
+    let names2: Vec<&str> = list2["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(names2.contains(&"waylode_worktree_claim"));
+    assert_eq!(names2.len(), 6);
+
+    // 5. Fallback waylode_tool_invoke executes an unactivated tool.
+    writeln!(
+        stdin,
+        "{}",
+        line(
+            5,
+            "tools/call",
+            json!({
+                "name": "waylode_tool_invoke",
+                "arguments": {
+                    "name": "waylode_host_load",
+                    "arguments": {}
+                }
+            })
+        )
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let inv_resp = read_msg(&mut reader);
+    assert_modern_complete(&inv_resp, 5);
+    assert_eq!(inv_resp["result"]["isError"], false);
+
+    drop(stdin);
+    let _ = child.wait();
+
+    // 6. --full-catalog advertises the full static catalog on startup.
+    let mut full_child = Command::new(mcp_bin())
+        .arg("--full-catalog")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("GITPULSE_LOG_DIR", log_dir.path())
+        .spawn_locked()
+        .unwrap();
+    let mut full_stdin = full_child.stdin.take().unwrap();
+    let mut full_reader = BufReader::new(full_child.stdout.take().unwrap());
+    writeln!(full_stdin, "{}", line(1, "tools/list", json!({}))).unwrap();
+    full_stdin.flush().unwrap();
+    drop(full_stdin);
+    let full_list = read_msg(&mut full_reader);
+    assert_modern_complete(&full_list, 1);
+    let full_count = full_list["result"]["tools"].as_array().unwrap().len();
+    assert!(
+        full_count > 30,
+        "expected full static catalog with --full-catalog, got {full_count}"
+    );
+    let _ = full_child.wait();
 }
