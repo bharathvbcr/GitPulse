@@ -3592,7 +3592,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
     /// Returns `OdbRestackOutcome::Fallback` (leaving every ref and worktree
     /// untouched) on conflict (`rc=1`), merge commits in range (`rc=128`),
     /// unsupported git (`rc=129`), or unsafe/dirty worktree holders.
-    pub(crate) fn execute_restack_odb(
+    pub fn execute_restack_odb(
         repo_canon: &Path,
         top_branch: &str,
         onto: &str,
@@ -5610,7 +5610,7 @@ fn prune_op_snapshots_locked(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum OdbRestackOutcome {
+pub enum OdbRestackOutcome {
     Applied { message: String },
     Fallback { reason: String },
 }

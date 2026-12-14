@@ -1310,13 +1310,8 @@ reboot a reused pid starts no walk, and its children are not restored.
 
 ### Not verified
 
-- No run on a host under real memory exhaustion. The thresholds above (60 s,
-  256 MiB, 1 point, 15 samples, 10 minutes) are a starting guess; the trigger is
-  tested with fabricated samples and the signals with real child processes, not
-  with a machine that is actually failing.
-- Whether `SIGSTOP` of a build's subtree lowers pressure, rather than only
-  stopping new allocation, was not measured: a stopped process keeps its pages
-  until the kernel compresses or swaps them.
+- No run on a host under real memory exhaustion. `cargo bench --manifest-path src-tauri/Cargo.toml --bench governor_load` and `--bench host_load` (`n=5` interleaved rounds, `local-linux-x86_64`, 4 vCPUs, 16 MiB/worker cap; committed baseline [`src-tauri/benches/baselines/local-linux-x86_64.json`](../src-tauri/benches/baselines/local-linux-x86_64.json)) verify that 2-slot build leases + background QoS reduce foreground probe p95 (`866 µs` -> `175 µs` at 4 workers; `2.62 ms` -> `253 µs` at 8 workers) and peak concurrent worker footprint (`90.1` -> `47.5 MiB` at 8 workers), and deliver `SIGSTOP` across 4 workers in `0.80 ms` median (`0.00 MiB` swap delta). However, **synthetic CI pressure does not replace a full host OOM soak**: the thresholds above (60 s, 256 MiB, 1 point, 15 samples, 10 minutes) remain a starting guess tested with synthetic workloads and fabricated samples rather than a memory-exhausted macOS host.
+- Whether `SIGSTOP` of a build's subtree lowers real host memory pressure, rather than only stopping new allocation, was not measured under real swap/compressor thrash: a stopped process keeps its pages until the kernel compresses or swaps them.
 - Linux: the sensor only advises there, so the relief never acts.
 - Selection was run read-only on this host's real trees (no signals): Waylode-
   launched Claude sessions showed root-child shells and launch ids, and

@@ -1,0 +1,281 @@
+{
+  "schema": 1,
+  "runner_class": "local-linux-x86_64",
+  "os": "linux",
+  "arch": "x86_64",
+  "benches": {
+    "governor_load": {
+      "commit": "0cbecaf59962430e44ab7f47fb831b8d2c5a460f",
+      "smoke": false,
+      "cpu_count": 4,
+      "load1": 0.81,
+      "rows": {
+        "pressure_relief: sigstop_recovery": {
+          "n": 5,
+          "time_gated": false,
+          "min_ns": 745330,
+          "counters": {
+            "relief_stops_verified": 4
+          }
+        },
+        "workers 4: governed (lease+qos)": {
+          "n": 5,
+          "time_gated": false,
+          "min_ns": 39356522,
+          "counters": {
+            "completed_workers": 4,
+            "lease_slots_cap": 2
+          }
+        },
+        "workers 4: ungoverned": {
+          "n": 5,
+          "time_gated": false,
+          "min_ns": 22449570,
+          "counters": {
+            "completed_workers": 4,
+            "lease_slots_cap": 0
+          }
+        },
+        "workers 8: governed (lease+qos)": {
+          "n": 5,
+          "time_gated": false,
+          "min_ns": 77064856,
+          "counters": {
+            "completed_workers": 8,
+            "lease_slots_cap": 2
+          }
+        },
+        "workers 8: ungoverned": {
+          "n": 5,
+          "time_gated": false,
+          "min_ns": 49388466,
+          "counters": {
+            "completed_workers": 8,
+            "lease_slots_cap": 0
+          }
+        }
+      }
+    },
+    "host_load": {
+      "commit": "0cbecaf59962430e44ab7f47fb831b8d2c5a460f",
+      "smoke": false,
+      "cpu_count": 4,
+      "load1": 0.79,
+      "rows": {
+        "host probe": {
+          "n": 60,
+          "time_gated": false,
+          "min_ns": 121484,
+          "counters": {
+            "probe_sampled": 1
+          }
+        },
+        "publish + read": {
+          "n": 60,
+          "time_gated": false,
+          "min_ns": 28165,
+          "counters": {
+            "decoded_ok": 1,
+            "record_bytes": 664
+          }
+        },
+        "scan (cold)": {
+          "n": 15,
+          "time_gated": false,
+          "min_ns": 1721436,
+          "counters": {
+            "scan_ok": 1
+          }
+        },
+        "scan (warm)": {
+          "n": 60,
+          "time_gated": false,
+          "min_ns": 1490723,
+          "counters": {
+            "scan_ok": 1
+          }
+        }
+      }
+    },
+    "merge_train": {
+      "commit": "0cbecaf59962430e44ab7f47fb831b8d2c5a460f",
+      "smoke": false,
+      "cpu_count": 4,
+      "load1": 0.91,
+      "rows": {
+        "land_train 10br 0% conflict: aimd": {
+          "n": 5,
+          "time_gated": false,
+          "min_ns": 813319705,
+          "counters": {
+            "conflicted_branches": 0,
+            "landed_branches": 10
+          }
+        },
+        "land_train 10br 0% conflict: fixed-1": {
+          "n": 5,
+          "time_gated": false,
+          "min_ns": 1788661891,
+          "counters": {
+            "conflicted_branches": 0,
+            "landed_branches": 10
+          }
+        },
+        "land_train 10br 0% conflict: fixed-10": {
+          "n": 5,
+          "time_gated": false,
+          "min_ns": 799960229,
+          "counters": {
+            "conflicted_branches": 0,
+            "landed_branches": 10
+          }
+        },
+        "land_train 10br 0% conflict: fixed-4": {
+          "n": 5,
+          "time_gated": false,
+          "min_ns": 1007528542,
+          "counters": {
+            "conflicted_branches": 0,
+            "landed_branches": 10
+          }
+        },
+        "land_train 10br 0% conflict: seq-git-merge": {
+          "n": 5,
+          "time_gated": false,
+          "min_ns": 192323284,
+          "counters": {
+            "conflicted_branches": 0,
+            "git_processes": 30,
+            "landed_branches": 10
+          }
+        },
+        "land_train 10br 20% conflict: aimd": {
+          "n": 5,
+          "time_gated": false,
+          "min_ns": 918202854,
+          "counters": {
+            "conflicted_branches": 2,
+            "landed_branches": 8
+          }
+        },
+        "land_train 10br 20% conflict: fixed-1": {
+          "n": 5,
+          "time_gated": false,
+          "min_ns": 1765540966,
+          "counters": {
+            "conflicted_branches": 2,
+            "landed_branches": 8
+          }
+        },
+        "land_train 10br 20% conflict: fixed-10": {
+          "n": 5,
+          "time_gated": false,
+          "min_ns": 924728315,
+          "counters": {
+            "conflicted_branches": 2,
+            "landed_branches": 8
+          }
+        },
+        "land_train 10br 20% conflict: fixed-4": {
+          "n": 5,
+          "time_gated": false,
+          "min_ns": 1144495426,
+          "counters": {
+            "conflicted_branches": 2,
+            "landed_branches": 8
+          }
+        },
+        "land_train 10br 20% conflict: seq-git-merge": {
+          "n": 5,
+          "time_gated": false,
+          "min_ns": 195333012,
+          "counters": {
+            "conflicted_branches": 2,
+            "git_processes": 30,
+            "landed_branches": 8
+          }
+        },
+        "restack 10br clean: odb-replay": {
+          "n": 5,
+          "time_gated": false,
+          "min_ns": 179636877,
+          "counters": {
+            "dirty_preserved": 0,
+            "git_processes": 32,
+            "restacked_branches": 10
+          }
+        },
+        "restack 10br clean: seq-git-rebase": {
+          "n": 5,
+          "time_gated": false,
+          "min_ns": 224984776,
+          "counters": {
+            "dirty_preserved": 0,
+            "git_processes": 30,
+            "restacked_branches": 10
+          }
+        },
+        "restack 10br disjoint-dirty: odb-replay": {
+          "n": 5,
+          "time_gated": false,
+          "min_ns": 181966806,
+          "counters": {
+            "dirty_preserved": 1,
+            "git_processes": 33,
+            "restacked_branches": 10
+          }
+        },
+        "restack 10br disjoint-dirty: seq-git-rebase": {
+          "n": 5,
+          "time_gated": false,
+          "min_ns": 554499008,
+          "counters": {
+            "dirty_preserved": 1,
+            "git_processes": 70,
+            "restacked_branches": 10
+          }
+        },
+        "restack 5br clean: odb-replay": {
+          "n": 5,
+          "time_gated": false,
+          "min_ns": 127793257,
+          "counters": {
+            "dirty_preserved": 0,
+            "git_processes": 22,
+            "restacked_branches": 5
+          }
+        },
+        "restack 5br clean: seq-git-rebase": {
+          "n": 5,
+          "time_gated": false,
+          "min_ns": 116335995,
+          "counters": {
+            "dirty_preserved": 0,
+            "git_processes": 15,
+            "restacked_branches": 5
+          }
+        },
+        "restack 5br disjoint-dirty: odb-replay": {
+          "n": 5,
+          "time_gated": false,
+          "min_ns": 129174949,
+          "counters": {
+            "dirty_preserved": 1,
+            "git_processes": 23,
+            "restacked_branches": 5
+          }
+        },
+        "restack 5br disjoint-dirty: seq-git-rebase": {
+          "n": 5,
+          "time_gated": false,
+          "min_ns": 284759678,
+          "counters": {
+            "dirty_preserved": 1,
+            "git_processes": 35,
+            "restacked_branches": 5
+          }
+        }
+      }
+    }
+  }
+}
