@@ -1,15 +1,11 @@
-//! Non-interactive OS Keychain credential lookup for multi-forge and tracker tokens.
+//! Non-interactive OS secret store credential lookup for multi-forge and tracker tokens.
 //!
-//! Never triggers interactive OS unlock dialogs (guarded by
-//! [`crate::harness::login_keychain::refusal`]) and never persists or transmits secrets.
+//! Routes through the shared cross-platform [`crate::secitem`] store (macOS
+//! `Security.framework`, Windows Credential Manager, Linux Secret Service).
+//! Never triggers interactive OS unlock dialogs and never persists or transmits secrets.
 
-use crate::engine::process::{build_capture_command, run_bounded_capped};
-use std::path::Path;
-use std::time::Duration;
-use zeroize::Zeroizing;
-
-const KEYCHAIN_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_SECRET_BYTES: usize = 8192;
+use crate::secitem::{GenericPasswords, SecretStoreUnavailable};
+use zeroize::{Zeroize, Zeroizing};
 
 pub(crate) fn validate_keychain_field(value: &str) -> Result<(), String> {
     if value.is_empty() || value.len() > 256 || value.chars().any(|c| c.is_control() || c == '\0') {
@@ -18,85 +14,91 @@ pub(crate) fn validate_keychain_field(value: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Attempts a non-interactive read from the OS Keychain for `(service, account)`.
-/// Returns `Ok(None)` when absent or unavailable on the current platform.
-pub(crate) fn load_non_interactive(
+/// Structured outcome of a non-interactive forge/tracker credential lookup.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ForgeKeychainLookup {
+    Found(Zeroizing<String>),
+    NotFound,
+    Unavailable(SecretStoreUnavailable),
+}
+
+/// Attempts a non-interactive read from the shared OS secret store for `(service, account)`,
+/// returning a structured unavailable status when no OS keyring daemon is active.
+pub(crate) fn load_non_interactive_status(
+    service: &str,
+    account: &str,
+) -> Result<ForgeKeychainLookup, String> {
+    validate_keychain_field(service)?;
+    validate_keychain_field(account)?;
+
+    let store = match crate::secitem::system_store() {
+        Ok(store) => store,
+        Err(unavailable) => return Ok(ForgeKeychainLookup::Unavailable(unavailable)),
+    };
+    match load_non_interactive_from(store.as_ref(), service, account)? {
+        Some(secret) => Ok(ForgeKeychainLookup::Found(secret)),
+        None => Ok(ForgeKeychainLookup::NotFound),
+    }
+}
+
+/// Reads and trims a secret from a specific [`GenericPasswords`] store.
+pub(crate) fn load_non_interactive_from(
+    store: &dyn GenericPasswords,
     service: &str,
     account: &str,
 ) -> Result<Option<Zeroizing<String>>, String> {
     validate_keychain_field(service)?;
     validate_keychain_field(account)?;
 
-    #[cfg(target_os = "macos")]
-    {
-        if crate::harness::login_keychain::refusal().is_some() {
-            return Ok(None);
-        }
-        let sec = "/usr/bin/security";
-        if !Path::new(sec).is_file() {
-            return Ok(None);
-        }
-        let cmd = build_capture_command(
-            sec,
-            &["find-generic-password", "-s", service, "-a", account, "-w"],
-            None,
-            &[],
-            None,
-            None,
-        );
-        let out = run_bounded_capped(cmd, "security", KEYCHAIN_TIMEOUT, None, MAX_SECRET_BYTES)
-            .map_err(|e| format!("Keychain read failed: {}", e.into_message()))?;
-        if !out.success {
-            return Ok(None);
-        }
-        let secret = String::from_utf8(out.stdout)
-            .map_err(|_| "Stored token is not valid UTF-8".to_string())?;
-        let trimmed = secret.trim_end_matches(['\r', '\n']).to_string();
-        if trimmed.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(Zeroizing::new(trimmed)))
-        }
-    }
-
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let Some(tool) = crate::engine::process::find_external_tool("secret-tool") else {
-            return Ok(None);
-        };
-        let _ = Path::new(&tool);
-        let cmd = build_capture_command(
-            &tool,
-            &["lookup", "service", service, "account", account],
-            None,
-            &[],
-            None,
-            None,
-        );
-        let out = run_bounded_capped(cmd, "secret-tool", KEYCHAIN_TIMEOUT, None, MAX_SECRET_BYTES)
-            .map_err(|e| format!("Secret service read failed: {}", e.into_message()))?;
-        if !out.success {
-            return Ok(None);
-        }
-        let secret = String::from_utf8(out.stdout)
-            .map_err(|_| "Stored token is not valid UTF-8".to_string())?;
-        let trimmed = secret.trim_end_matches(['\r', '\n']).to_string();
-        if trimmed.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(Zeroizing::new(trimmed)))
-        }
-    }
-
-    #[cfg(not(unix))]
-    {
-        let _ = (
-            KEYCHAIN_TIMEOUT,
-            MAX_SECRET_BYTES,
-            build_capture_command,
-            run_bounded_capped,
-            Path::new(""),
-        );
+    let Some(mut raw_bytes) = store.read(service, account)? else {
+        return Ok(None);
+    };
+    let secret = String::from_utf8(raw_bytes.clone());
+    raw_bytes.zeroize();
+    let secret = secret.map_err(|_| "Stored token is not valid UTF-8".to_string())?;
+    let trimmed = secret.trim_end_matches(['\r', '\n']).to_string();
+    if trimmed.is_empty() {
         Ok(None)
+    } else {
+        Ok(Some(Zeroizing::new(trimmed)))
+    }
+}
+
+/// Attempts a non-interactive read from the OS secret store for `(service, account)`.
+/// Returns `Ok(None)` when absent or when no OS keyring daemon is active.
+pub(crate) fn load_non_interactive(
+    service: &str,
+    account: &str,
+) -> Result<Option<Zeroizing<String>>, String> {
+    match load_non_interactive_status(service, account)? {
+        ForgeKeychainLookup::Found(secret) => Ok(Some(secret)),
+        ForgeKeychainLookup::NotFound | ForgeKeychainLookup::Unavailable(_) => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::secitem::MemGenericPasswords;
+
+    #[test]
+    fn load_non_interactive_from_reads_and_trims_secret_via_shared_store() {
+        let store = MemGenericPasswords::default();
+        assert_eq!(
+            load_non_interactive_from(&store, "waylode.gitlab", "token"),
+            Ok(None)
+        );
+        store.put("waylode.gitlab", "token", "glpat-secret-123\n");
+        let loaded = load_non_interactive_from(&store, "waylode.gitlab", "token")
+            .unwrap()
+            .expect("stored token must be returned");
+        assert_eq!(loaded.as_str(), "glpat-secret-123");
+    }
+
+    #[test]
+    fn load_non_interactive_rejects_invalid_fields() {
+        let store = MemGenericPasswords::default();
+        assert!(load_non_interactive_from(&store, "", "account").is_err());
+        assert!(load_non_interactive_from(&store, "service", "bad\naccount").is_err());
     }
 }

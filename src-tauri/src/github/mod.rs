@@ -277,6 +277,9 @@ fn request_workflow_runs_report(repo_path: &str) -> GitHubRunsReport {
     if let Some(reason) = gh_unavailable_reason(&gh) {
         return GitHubRunsReport::unavailable(cli_present, Some(&remote), reason);
     }
+    if let GhAuthProbe::Unauthenticated(reason) = probe_gh_auth(&remote.host) {
+        return GitHubRunsReport::unavailable(true, Some(&remote), reason);
+    }
     match list_workflow_runs(&remote) {
         Ok((runs, truncated)) => GitHubRunsReport {
             available: true,
@@ -326,6 +329,7 @@ pub struct DependabotAlertInfo {
 pub enum GithubUnavailableReason {
     NotGithubRemote,
     CliMissing,
+    Unauthenticated,
     ProductDisabled,
     Forbidden,
     RateLimited,
@@ -573,6 +577,134 @@ pub(crate) fn probe_gh_cli() -> ToolProbe {
         let cacheable = matches!(probe, ToolProbe::Present(_));
         (probe, cacheable)
     })
+}
+
+/// Result of a `gh auth status` preflight check for a GitHub host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GhAuthProbe {
+    Authenticated,
+    Unauthenticated(String),
+    Unavailable(String),
+}
+
+const GH_AUTH_CACHE_TTL: Duration = Duration::from_secs(60);
+const MAX_GH_AUTH_CACHE_ENTRIES: usize = 32;
+
+static GH_AUTH_PROBES: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<(String, String), (Instant, GhAuthProbe)>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+pub(crate) fn clear_gh_auth_cache() {
+    if let Some(cache) = GH_AUTH_PROBES.get() {
+        cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+}
+
+const GH_NOT_AUTHENTICATED_DEFAULT: &str =
+    "GitHub CLI (`gh`) is not authenticated. Run `gh auth login` to sign in.";
+
+pub(crate) fn is_unauthenticated_gh_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("not logged in")
+        || lower.contains("gh auth login")
+        || lower.contains("bad credentials")
+        || lower.contains("requires authentication")
+        || lower.contains("authentication failed")
+        || lower.contains("no oauth token")
+        || lower.contains("failed to log in")
+        || (lower.contains("token") && lower.contains("invalid"))
+}
+
+/// Cached `gh auth status` preflight check for `host`.
+///
+/// Prevents unauthenticated sessions from spawning repeated failing `gh api`
+/// sweeps on every repository open. Positive and confirmed unauthenticated
+/// results are cached for [`GH_AUTH_CACHE_TTL`]; transient spawn/timeout
+/// failures are never cached.
+pub(crate) fn probe_gh_auth(host: &str) -> GhAuthProbe {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    let path = crate::engine::process::extended_child_path(
+        std::env::var_os("PATH").as_deref(),
+        home.as_deref(),
+    );
+    let program =
+        crate::engine::process::resolve_spawn_program_with("gh", path.as_deref(), home.as_deref());
+    let host_key = host.trim().to_ascii_lowercase();
+    let cache_key = (program, host_key.clone());
+
+    #[cfg(test)]
+    let forced_failure = crate::engine::process::forced_failure_active();
+    #[cfg(not(test))]
+    let forced_failure = false;
+
+    if !forced_failure {
+        let cache =
+            GH_AUTH_PROBES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        if let Some((at, answer)) = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&cache_key)
+        {
+            if at.elapsed() < GH_AUTH_CACHE_TTL {
+                return answer.clone();
+            }
+        }
+    }
+
+    let args: Vec<&str> = if host_key.is_empty() || host_key == "github.com" {
+        vec!["auth", "status"]
+    } else {
+        vec!["auth", "status", "-h", &host_key]
+    };
+
+    let (answer, cacheable) = match capture_command("gh", &args, None, Duration::from_secs(10), &[])
+    {
+        Ok(out) if out.success => (GhAuthProbe::Authenticated, true),
+        Ok(out) => {
+            let stderr = bounded_error(out.stderr_text());
+            let stdout = bounded_error(out.stdout_text());
+            let detail = if !stderr.is_empty() {
+                stderr
+            } else if !stdout.is_empty() {
+                stdout
+            } else {
+                GH_NOT_AUTHENTICATED_DEFAULT.to_string()
+            };
+            let lower = detail.to_ascii_lowercase();
+            let looks_transport = lower.contains("timed out")
+                || lower.contains("connection refused")
+                || lower.contains("no such host")
+                || lower.contains("temporary failure in name resolution")
+                || lower.contains("network is unreachable");
+            if looks_transport
+                && http_status_from_gh_text(&detail) != Some(401)
+                && !is_unauthenticated_gh_message(&detail)
+            {
+                (GhAuthProbe::Unavailable(detail), false)
+            } else {
+                (GhAuthProbe::Unauthenticated(detail), true)
+            }
+        }
+        Err(err) => (GhAuthProbe::Unavailable(err.into_message()), false),
+    };
+
+    if cacheable && !forced_failure {
+        let cache =
+            GH_AUTH_PROBES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() >= MAX_GH_AUTH_CACHE_ENTRIES && !guard.contains_key(&cache_key) {
+            guard.clear();
+        }
+        guard.insert(cache_key, (Instant::now(), answer.clone()));
+    }
+
+    answer
 }
 
 /// True only when `gh` answered. A probe that hung, failed or never ran is
@@ -1485,6 +1617,19 @@ fn load_alert_outcome<T>(
     if let Some(reason) = gh_unavailable_reason(&gh) {
         return unavailable_alert_outcome(cli_present, true, remote.slug(), Some(reason));
     }
+    if let GhAuthProbe::Unauthenticated(reason) = probe_gh_auth(&remote.host) {
+        return AlertOutcome {
+            available: false,
+            cli_present: true,
+            is_github_remote: true,
+            slug: remote.slug(),
+            alerts: Vec::new(),
+            truncated: false,
+            partial_tiers: Vec::new(),
+            error: Some(reason),
+            unavailable_reason: Some(GithubUnavailableReason::Unauthenticated),
+        };
+    }
     match list(&remote) {
         Ok(listed) => AlertOutcome {
             available: true,
@@ -1911,12 +2056,14 @@ pub(crate) fn classify_github_unavailable(
     let status = http_status_from_gh_text(error);
     let product_disabled = is_product_disabled_message(error);
     match status {
+        Some(401) => GithubUnavailableReason::Unauthenticated,
         Some(429) => GithubUnavailableReason::RateLimited,
         Some(403) if is_rate_limit_message(error) => GithubUnavailableReason::RateLimited,
         Some(403) if product_disabled => GithubUnavailableReason::ProductDisabled,
         Some(404) if product_disabled => GithubUnavailableReason::ProductDisabled,
         Some(403) => GithubUnavailableReason::Forbidden,
         Some(_) => GithubUnavailableReason::Transport,
+        None if is_unauthenticated_gh_message(error) => GithubUnavailableReason::Unauthenticated,
         None if product_disabled => GithubUnavailableReason::ProductDisabled,
         None => GithubUnavailableReason::Unknown,
     }
@@ -2437,7 +2584,8 @@ fn classify_gh_mutation_error(err: &CommandError) -> GhMutationOutcome {
                     message,
                     retryable: true,
                 },
-                GithubUnavailableReason::Forbidden
+                GithubUnavailableReason::Unauthenticated
+                | GithubUnavailableReason::Forbidden
                 | GithubUnavailableReason::ProductDisabled
                 | GithubUnavailableReason::NotGithubRemote
                 | GithubUnavailableReason::CliMissing => GhMutationOutcome::DefinitiveFailure {
@@ -3225,6 +3373,30 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
         return GitHubContext {
             available: false,
             cli_present,
+            host: remote.host.clone(),
+            owner: remote.owner.clone(),
+            repo: remote.name.clone(),
+            html_url: remote.html_url(),
+            pull_requests: Vec::new(),
+            prs_truncated: false,
+            prs_error: None,
+            issues: Vec::new(),
+            issues_truncated: false,
+            runs_error: None,
+            issues_error: None,
+            workflow_runs: Vec::new(),
+            runs_truncated: false,
+            releases: Vec::new(),
+            releases_truncated: false,
+            releases_error: None,
+            error: Some(reason),
+            warnings: Vec::new(),
+        };
+    }
+    if let GhAuthProbe::Unauthenticated(reason) = probe_gh_auth(&remote.host) {
+        return GitHubContext {
+            available: false,
+            cli_present: true,
             host: remote.host.clone(),
             owner: remote.owner.clone(),
             repo: remote.name.clone(),
@@ -5026,6 +5198,20 @@ mod tests {
                 ProductDisabled,
             ),
             (
+                "unauthenticated-401",
+                true,
+                true,
+                Some("Bad credentials (HTTP 401)"),
+                Unauthenticated,
+            ),
+            (
+                "unauthenticated-prose",
+                true,
+                true,
+                Some("You are not logged into any GitHub hosts. To log in, run: gh auth login"),
+                Unauthenticated,
+            ),
+            (
                 "transport-502",
                 true,
                 true,
@@ -5774,6 +5960,74 @@ mod tests {
         );
         // The refusal did not evict the real answer, and nothing it saw was kept.
         assert!(matches!(probe_gh_cli(), ToolProbe::Present(_)));
+    }
+
+    /// Opening a GitHub repository while logged out of `gh` must run `gh auth status`
+    /// once, return `unavailable_reason: Unauthenticated`, and never spawn `gh api` sweeps.
+    #[cfg(unix)]
+    #[test]
+    fn unauthenticated_gh_preflight_is_cached_and_skips_api_sweeps() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let serial = crate::harness::sidecar::test_serial();
+        let fixture = tempfile::TempDir::new().unwrap();
+        let bin = fixture.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let log_file = fixture.path().join("gh.log");
+        let script = format!(
+            "#!/bin/sh\n\
+             echo \"$*\" >> {log}\n\
+             case \"$1\" in\n\
+               --version) echo 'gh version 2.102.0'; exit 0 ;;\n\
+               auth) echo 'You are not logged into any GitHub hosts. To log in, run: gh auth login' >&2; exit 1 ;;\n\
+               *) echo 'unexpected gh api call' >&2; exit 99 ;;\n\
+             esac\n",
+            log = crate::test_support::sh_quote(&log_file)
+        );
+        let gh = bin.join("gh");
+        std::fs::write(&gh, script).unwrap();
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let path = crate::test_support::prepend_path_dir(&bin);
+        let _env = crate::test_support::env::bind_env(&serial).set("PATH", path);
+        GH_PROBES.clear();
+        clear_gh_auth_cache();
+
+        let repo = crate::test_support::git_repo();
+        crate::test_support::git_in(
+            repo.path(),
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/acme/demo.git",
+            ],
+        );
+        let repo_str = repo.path().to_str().unwrap();
+
+        let first = load_dependabot_alerts(repo_str);
+        assert!(!first.available);
+        assert!(first.cli_present);
+        assert_eq!(
+            first.unavailable_reason,
+            Some(GithubUnavailableReason::Unauthenticated)
+        );
+
+        let second = load_code_scanning_alerts(repo_str);
+        assert!(!second.available);
+        assert_eq!(
+            second.unavailable_reason,
+            Some(GithubUnavailableReason::Unauthenticated)
+        );
+
+        let log = std::fs::read_to_string(&log_file).unwrap();
+        let auth_calls = log.lines().filter(|l| l.starts_with("auth status")).count();
+        let api_calls = log.lines().filter(|l| l.starts_with("api ")).count();
+        assert_eq!(auth_calls, 1, "gh auth status must be cached:\n{log}");
+        assert_eq!(
+            api_calls, 0,
+            "no gh api sweeps may run when unauthenticated:\n{log}"
+        );
     }
 
     /// A full first page (100 newest rows, all low) hides a critical alert

@@ -31,6 +31,12 @@ export interface ClaudeAccount {
   source: string;
 }
 
+/** Structured reason when no OS secret store daemon is active. */
+export interface SecretStoreUnavailable {
+  code: string;
+  message: string;
+}
+
 /** Where a Claude-selected Manvi gets its credential (`cmd_claude_key_status`). */
 export interface ClaudeCredentialStatus {
   /** Whether GitPulse's own Keychain entry holds a key. */
@@ -39,6 +45,8 @@ export interface ClaudeCredentialStatus {
   account: ClaudeAccount | null;
   /** A registry exists but could not be read: Manvi will not start on Claude. */
   accountError: string | null;
+  /** Present when no OS secret store daemon is active on this host. */
+  secretStoreUnavailable?: SecretStoreUnavailable;
 }
 
 /** `claude-sonnet-5-5` → `Sonnet 5.5`; an id of another shape is returned as is. */
@@ -75,7 +83,21 @@ export function claudeCredentialStatus(raw: unknown): ClaudeCredentialStatus {
     if (!name) throw new Error("The Anthropic account status named no account.");
     account = { name, workspace: text(found.workspace), source: text(found.source) ?? "default" };
   }
-  return { keySaved: value.key_saved, account, accountError: text(value.account_error) };
+  let secretStoreUnavailable: SecretStoreUnavailable | undefined;
+  if (value.secret_store_unavailable != null && typeof value.secret_store_unavailable === "object") {
+    const unavail = value.secret_store_unavailable as Record<string, unknown>;
+    const code = text(unavail.code);
+    const message = text(unavail.message);
+    if (code && message) {
+      secretStoreUnavailable = { code, message };
+    }
+  }
+  return {
+    keySaved: value.key_saved,
+    account,
+    accountError: text(value.account_error),
+    ...(secretStoreUnavailable ? { secretStoreUnavailable } : {}),
+  };
 }
 
 export const claudeKey = {

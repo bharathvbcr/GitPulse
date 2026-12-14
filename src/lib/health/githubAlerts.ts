@@ -94,7 +94,9 @@ function wasDeferredUnderLoad(snapshot: GithubAlertsSnapshot): boolean {
   );
 }
 
-/** Reasons that describe this attempt rather than the repository. */
+/** Reasons that describe this attempt rather than the repository.
+ *  `unauthenticated` is intentionally excluded so logged-out sessions stay
+ *  cached until the user explicitly refreshes after signing in. */
 const TRANSIENT_REASONS = new Set<string>(["transport", "unknown"]);
 
 function halfIsTransient(

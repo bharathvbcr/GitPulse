@@ -104,6 +104,15 @@ describe("parseDependabotReport / parseCodeScanningReport", () => {
     expect(parsed.available).toBe(false);
     expect(parsed.alerts).toEqual([]);
     expect(parsed.unavailable_reason).toBe("product_disabled");
+
+    const unauth = parseCodeScanningReport({
+      available: false,
+      error: "GitHub CLI (`gh`) is not authenticated. Run `gh auth login` to sign in.",
+      unavailable_reason: "unauthenticated",
+    });
+    expect(unauth.available).toBe(false);
+    expect(unauth.alerts).toEqual([]);
+    expect(unauth.unavailable_reason).toBe("unauthenticated");
   });
 
   it("carries the severity tiers a partial result could not read", () => {

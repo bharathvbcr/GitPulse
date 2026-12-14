@@ -3558,7 +3558,6 @@ mod tests {
             "GIT_NOGLOB_PATHSPECS",
             "GIT_ICASE_PATHSPECS",
             "GIT_SSH",
-            "GIT_SSH_COMMAND",
             "GIT_PROXY_COMMAND",
             "GIT_DIFF_OPTS",
         ] {
@@ -3569,6 +3568,28 @@ mod tests {
                 "the capture builder must remove {key}"
             );
         }
+        assert_eq!(
+            git.get("SSH_ASKPASS_REQUIRE").and_then(|v| v.as_deref()),
+            Some("never"),
+            "git_command must disable SSH_ASKPASS prompts"
+        );
+        assert_eq!(
+            capture
+                .get("SSH_ASKPASS_REQUIRE")
+                .and_then(|v| v.as_deref()),
+            Some("never"),
+            "capture builder must disable SSH_ASKPASS prompts"
+        );
+        assert_eq!(
+            git.get("GIT_SSH_COMMAND").and_then(|v| v.as_deref()),
+            Some("ssh -o BatchMode=yes"),
+            "git_command must pin GIT_SSH_COMMAND to BatchMode=yes"
+        );
+        assert_eq!(
+            capture.get("GIT_SSH_COMMAND").and_then(|v| v.as_deref()),
+            Some("ssh -o BatchMode=yes"),
+            "capture builder must pin GIT_SSH_COMMAND to BatchMode=yes"
+        );
     }
 
     /// Tracing floods stderr, of which only a few bytes are kept: the fatal

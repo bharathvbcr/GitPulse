@@ -402,6 +402,33 @@ describe("loadGithubAlerts production cache", () => {
     expect(githubAlertsCache.get("/forbidden")?.codeScanning.unavailable_reason).toBe("forbidden");
   });
 
+  it("caches unauthenticated snapshots so reopening does not repeat gh api sweeps", async () => {
+    let calls = 0;
+    mockGithubInvoke({
+      dependabot: async () => {
+        calls += 1;
+        return dependabotReport({
+          available: false,
+          error: "You are not logged into any GitHub hosts. To log in, run: gh auth login",
+          unavailable_reason: "unauthenticated",
+        });
+      },
+      codeScanning: async () =>
+        codeScanningReport({
+          available: false,
+          error: "You are not logged into any GitHub hosts. To log in, run: gh auth login",
+          unavailable_reason: "unauthenticated",
+        }),
+    });
+    const first = await loadGithubAlerts("/logged-out");
+    expect(first.dependabot.unavailable_reason).toBe("unauthenticated");
+    expect(githubAlertsCache.get("/logged-out")?.dependabot.unavailable_reason).toBe("unauthenticated");
+
+    const second = await loadGithubAlerts("/logged-out");
+    expect(second.dependabot.unavailable_reason).toBe("unauthenticated");
+    expect(calls).toBe(1);
+  });
+
   // G8: one transient timeout kept showing until a forced refresh, because any
   // failure but a deferral was cached for the session.
   it("does not cache a request that failed in transit, so reopening fetches again", async () => {

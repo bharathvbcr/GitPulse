@@ -220,35 +220,43 @@ pub(crate) fn validate_setup_token(raw: &str) -> Result<&str, String> {
     Ok(token)
 }
 
-/// The program and item store of the login Keychain, or `None` off macOS.
-fn system_backend() -> Option<(PathBuf, Arc<dyn GenericPasswords>)> {
+/// The optional macOS legacy `/usr/bin/security` binary and the shared
+/// cross-platform OS secret store backend.
+fn system_backend(
+) -> Result<(Option<PathBuf>, Arc<dyn GenericPasswords>), crate::secitem::SecretStoreUnavailable> {
+    let items = crate::secitem::system_store()?;
     #[cfg(target_os = "macos")]
-    {
-        Some((
-            PathBuf::from("/usr/bin/security"),
-            Arc::new(crate::secitem::SecItems),
-        ))
-    }
+    let legacy_program = Some(PathBuf::from("/usr/bin/security"));
     #[cfg(not(target_os = "macos"))]
-    {
-        None
-    }
+    let legacy_program = None;
+    Ok((legacy_program, items))
 }
 
-/// The login Keychain: the app-owned item through an in-process store, and the
-/// legacy items through one `security` program.
+/// The OS secret store for Waylode's Claude credentials: the app-owned item
+/// through the shared cross-platform [`GenericPasswords`] store, plus legacy
+/// macOS items through `/usr/bin/security` when present.
 pub(crate) struct Keychain {
-    program: PathBuf,
+    program: Option<PathBuf>,
     items: Arc<dyn GenericPasswords>,
 }
 
 impl Keychain {
-    /// The system's Keychain, for the Waylode app only: a process that has not
+    /// The system's OS secret store, for the Waylode app only: a process that has not
     /// called [`declare_key_owner`] is refused before anything touches the
-    /// Keychain or spawns `security`. This is the one constructor of a system
+    /// secret store or spawns `security`. This is the one constructor of a system
     /// [`Keychain`], so every caller (the spawn path, the status probes, the
     /// settings commands) is gated here and nowhere else.
     pub(crate) fn system() -> Result<Self, String> {
+        match Self::system_status()? {
+            Ok(keychain) => Ok(keychain),
+            Err(unavailable) => Err(unavailable.message),
+        }
+    }
+
+    /// Like [`Self::system`], but preserves a structured [`crate::secitem::SecretStoreUnavailable`]
+    /// when the process is the owner and no OS keyring daemon is active.
+    pub(crate) fn system_status(
+    ) -> Result<Result<Self, crate::secitem::SecretStoreUnavailable>, String> {
         Self::system_as(is_key_owner(), system_backend)
     }
 
@@ -257,22 +265,18 @@ impl Keychain {
     /// flag. `backend` is not called for a refusal.
     fn system_as(
         owner: bool,
-        backend: impl FnOnce() -> Option<(PathBuf, Arc<dyn GenericPasswords>)>,
-    ) -> Result<Self, String> {
+        backend: impl FnOnce() -> Result<
+            (Option<PathBuf>, Arc<dyn GenericPasswords>),
+            crate::secitem::SecretStoreUnavailable,
+        >,
+    ) -> Result<Result<Self, crate::secitem::SecretStoreUnavailable>, String> {
         if !owner {
             return Err(NOT_OWNER.into());
         }
-        #[cfg(target_os = "macos")]
-        if let Some(why) = super::login_keychain::refusal() {
-            return Err(format!(
-                "The Claude API key cannot use the login Keychain: {why}"
-            ));
+        match backend() {
+            Ok((program, items)) => Ok(Ok(Self { program, items })),
+            Err(unavailable) => Ok(Err(unavailable)),
         }
-        // Keychain storage exists only on macOS; on any other platform every
-        // operation is refused rather than silently storing nothing.
-        let (program, items) =
-            backend().ok_or("Saving a Claude API key needs the macOS Keychain.")?;
-        Ok(Self { program, items })
     }
 
     /// [`Self::system`] as `owner` would see it, over a fake program and item
@@ -283,12 +287,27 @@ impl Keychain {
         program: PathBuf,
         items: Arc<dyn GenericPasswords>,
     ) -> Result<Self, String> {
-        Self::system_as(owner, || Some((program, items)))
+        match Self::system_as(owner, || Ok((Some(program), items)))? {
+            Ok(keychain) => Ok(keychain),
+            Err(unavailable) => Err(unavailable.message),
+        }
     }
 
     #[cfg(all(test, unix))]
     pub(crate) fn at(program: PathBuf, items: Arc<dyn GenericPasswords>) -> Self {
-        Self { program, items }
+        Self {
+            program: Some(program),
+            items,
+        }
+    }
+
+    /// Test constructor for non-macOS backends that have no legacy `/usr/bin/security` binary.
+    #[cfg(test)]
+    pub(crate) fn with_store(items: Arc<dyn GenericPasswords>) -> Self {
+        Self {
+            program: None,
+            items,
+        }
     }
 
     /// Stores `raw` (validated first), replacing any key already saved.
@@ -309,6 +328,9 @@ impl Keychain {
     }
 
     fn remove_legacy_items(&self, item: Item<'_>) {
+        if self.program.is_none() {
+            return;
+        }
         for legacy in item.legacy {
             if let Err(error) = self.remove(item, legacy) {
                 log::warn!(target: "harness", "the earlier {what} item ({legacy}) was not removed: {error}", what = item.what, error = error.message());
@@ -353,6 +375,9 @@ impl Keychain {
     fn load_item(&self, item: Item<'_>) -> Result<Option<Zeroizing<String>>, CommandError> {
         if let Some(secret) = self.load_service(item, item.service)? {
             return Ok(Some(secret));
+        }
+        if self.program.is_none() {
+            return Ok(None);
         }
         for legacy in item.legacy {
             let Some(secret) = self.load_service(item, legacy)? else {
@@ -442,6 +467,9 @@ impl Keychain {
         if self.item_exists_in(item, item.service)? {
             return Ok(true);
         }
+        if self.program.is_none() {
+            return Ok(false);
+        }
         for legacy in item.legacy {
             if self.item_exists_in(item, legacy)? {
                 return Ok(true);
@@ -483,10 +511,12 @@ impl Keychain {
 
     fn delete_item(&self, item: Item<'_>) -> Result<(), CommandError> {
         let mut first_err = self.remove(item, item.service).err();
-        for legacy in item.legacy {
-            if let Err(err) = self.remove(item, legacy) {
-                if first_err.is_none() {
-                    first_err = Some(err);
+        if self.program.is_some() {
+            for legacy in item.legacy {
+                if let Err(err) = self.remove(item, legacy) {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
                 }
             }
         }
@@ -584,7 +614,15 @@ impl Keychain {
         stdin: Option<&[u8]>,
         secret: &str,
     ) -> Result<(bool, Zeroizing<String>, String, i32), CommandError> {
-        let mut command = Command::new(&self.program);
+        let Some(program) = self.program.as_ref() else {
+            return Ok((
+                false,
+                Zeroizing::new(String::new()),
+                String::new(),
+                NOT_FOUND,
+            ));
+        };
+        let mut command = Command::new(program);
         command.args(args).env_clear();
         // `security` finds the login keychain through the user's home.
         for name in ["HOME", "USER", "LOGNAME", "TMPDIR"] {
@@ -1379,5 +1417,44 @@ exit 2
         assert!(ask(Keychain::present).is_err());
         assert!(ask(Keychain::item_exists).is_err());
         assert!(mem.ops().is_empty());
+    }
+
+    /// Non-macOS backends have no `/usr/bin/security` binary and route every
+    /// operation through the shared `GenericPasswords` store.
+    #[test]
+    fn cross_platform_store_without_legacy_binary_supports_full_lifecycle() {
+        let mem = Arc::new(MemItems::default());
+        let keychain = Keychain::with_store(mem.clone());
+        assert_eq!(keychain.item_exists(), Ok(false));
+        assert_eq!(keychain.load(), Ok(None));
+        keychain.save(KEY).unwrap();
+        assert_eq!(keychain.item_exists(), Ok(true));
+        assert_eq!(keychain.load(), Ok(Some(KEY.to_string())));
+        keychain.delete().unwrap();
+        assert_eq!(keychain.item_exists(), Ok(false));
+    }
+
+    /// `item_exists` checks attributes only: it never calls `read` and leaves
+    /// legacy Keychain items untouched without migrating them.
+    #[test]
+    fn item_exists_checks_attributes_only_and_never_migrates_legacy_items() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (keychain, mem) = fake_security(dir.path());
+        let legacy = dir.path().join("item");
+        std::fs::write(&legacy, KEY).unwrap();
+
+        assert_eq!(keychain.item_exists(), Ok(true));
+        assert!(
+            !mem.ops().iter().any(|op| op.starts_with("read ")),
+            "item_exists must never call read: {:?}",
+            mem.ops()
+        );
+        assert!(
+            !mem.ops().iter().any(|op| op.starts_with("add ")),
+            "item_exists must never migrate legacy items: {:?}",
+            mem.ops()
+        );
+        assert!(legacy.exists(), "legacy item must remain untouched");
+        no_secret_flags(&argv(dir.path()));
     }
 }

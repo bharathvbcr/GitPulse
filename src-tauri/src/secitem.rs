@@ -13,6 +13,33 @@
 //! then [`GenericPasswords::add`]; only [`SecItems::upsert`], for items this app
 //! has always owned, updates in place.
 
+use std::fmt;
+use std::sync::Arc;
+
+/// Structured status returned when no OS secret store daemon or backend is
+/// available on the current host (for example, headless Linux without an active
+/// Secret Service daemon or macOS with a locked/unavailable login Keychain).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SecretStoreUnavailable {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl SecretStoreUnavailable {
+    pub(crate) fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for SecretStoreUnavailable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
 /// The generic-password operations Waylode needs, keyed by service and
 /// account. A seam so callers are testable without the login Keychain.
 pub(crate) trait GenericPasswords: Send + Sync {
@@ -27,10 +54,38 @@ pub(crate) trait GenericPasswords: Send + Sync {
     fn delete(&self, service: &str, account: &str) -> Result<(), String>;
 }
 
+/// Returns the active native OS secret store for this platform, or a structured
+/// [`SecretStoreUnavailable`] when no OS keyring daemon is available.
+pub(crate) fn system_store() -> Result<Arc<dyn GenericPasswords>, SecretStoreUnavailable> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(why) = crate::harness::login_keychain::refusal() {
+            return Err(SecretStoreUnavailable::new("keychain_unavailable", why));
+        }
+        Ok(Arc::new(macos::SecItems))
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        linux::LinuxSecretService::detect()
+            .map(|store| Arc::new(store) as Arc<dyn GenericPasswords>)
+    }
+    #[cfg(windows)]
+    {
+        Ok(Arc::new(windows::WindowsCredentials))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        Err(SecretStoreUnavailable::new(
+            "unsupported_platform",
+            "OS secret store is not supported on this platform.",
+        ))
+    }
+}
+
 /// An in-memory [`GenericPasswords`] that keeps its items and a log of every
 /// call, so tests of its callers can assert order and absence without the
 /// login Keychain.
-#[cfg(all(test, unix))]
+#[cfg(test)]
 #[derive(Default)]
 pub(crate) struct MemGenericPasswords {
     items: Mutex<HashMap<(String, String), Vec<u8>>>,
@@ -41,7 +96,7 @@ pub(crate) struct MemGenericPasswords {
     pub(crate) drop_add: AtomicBool,
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 impl MemGenericPasswords {
     pub(crate) fn put(&self, service: &str, account: &str, value: &str) {
         self.items.lock().unwrap().insert(
@@ -61,7 +116,7 @@ impl MemGenericPasswords {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 impl GenericPasswords for MemGenericPasswords {
     fn read(&self, service: &str, account: &str) -> Result<Option<Vec<u8>>, String> {
         self.ops.lock().unwrap().push(format!("read {service}"));
@@ -105,12 +160,11 @@ impl GenericPasswords for MemGenericPasswords {
     }
 }
 
-// For MemGenericPasswords, whose callers' tests are Unix-only.
-#[cfg(all(test, unix))]
+#[cfg(test)]
 use std::collections::HashMap;
-#[cfg(all(test, unix))]
+#[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(all(test, unix))]
+#[cfg(test)]
 use std::sync::Mutex;
 
 #[cfg(target_os = "macos")]
@@ -400,5 +454,428 @@ mod macos {
                 Err(format!("SecItemDelete failed with OSStatus {rc}"))
             }
         }
+    }
+}
+
+/// Builds the Windows Credential Manager `TargetName` for `(service, account)`.
+#[cfg(any(windows, test))]
+pub(crate) fn windows_target_name(service: &str, account: &str) -> String {
+    format!("{service}/{account}")
+}
+
+/// Encodes a Rust string as a NUL-terminated UTF-16 buffer for Win32 `*W` APIs.
+#[cfg(any(windows, test))]
+pub(crate) fn encode_utf16_nul(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(windows)]
+mod windows {
+    use super::{encode_utf16_nul, windows_target_name, GenericPasswords};
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_NOT_FOUND};
+    use windows_sys::Win32::Security::Credentials::{
+        CredDeleteW, CredFree, CredReadW, CredWriteW, CREDENTIALW, CRED_PERSIST_LOCAL_MACHINE,
+        CRED_TYPE_GENERIC,
+    };
+    use zeroize::Zeroizing;
+
+    /// Generic passwords in Windows Credential Manager via `windows-sys`.
+    #[derive(Debug, Default, Clone, Copy)]
+    pub(crate) struct WindowsCredentials;
+
+    impl GenericPasswords for WindowsCredentials {
+        fn read(&self, service: &str, account: &str) -> Result<Option<Vec<u8>>, String> {
+            let target = encode_utf16_nul(&windows_target_name(service, account));
+            let mut cred_ptr: *mut CREDENTIALW = std::ptr::null_mut();
+            // SAFETY: `target` is NUL-terminated UTF-16 and `cred_ptr` receives an OS-allocated
+            // `CREDENTIALW` freed via `CredFree` below.
+            let ok = unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut cred_ptr) };
+            if ok == 0 {
+                // SAFETY: `GetLastError` is thread-local and safe immediately after a Win32 failure.
+                let err = unsafe { GetLastError() };
+                if err == ERROR_NOT_FOUND {
+                    return Ok(None);
+                }
+                return Err(format!("CredReadW failed with Win32 error {err}"));
+            }
+            if cred_ptr.is_null() {
+                return Ok(None);
+            }
+            // SAFETY: `cred_ptr` is non-null and owned until `CredFree`.
+            let bytes = unsafe {
+                let cred = &*cred_ptr;
+                let len = cred.CredentialBlobSize as usize;
+                let result = if len == 0 || cred.CredentialBlob.is_null() {
+                    Vec::new()
+                } else {
+                    std::slice::from_raw_parts(cred.CredentialBlob, len).to_vec()
+                };
+                CredFree(cred_ptr.cast());
+                result
+            };
+            Ok(Some(bytes))
+        }
+
+        fn exists(&self, service: &str, account: &str) -> Result<bool, String> {
+            let target = encode_utf16_nul(&windows_target_name(service, account));
+            let mut cred_ptr: *mut CREDENTIALW = std::ptr::null_mut();
+            // SAFETY: `target` is NUL-terminated UTF-16; the returned buffer is freed immediately
+            // without copying the credential blob.
+            let ok = unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut cred_ptr) };
+            if ok == 0 {
+                // SAFETY: `GetLastError` is thread-local and safe immediately after a Win32 failure.
+                let err = unsafe { GetLastError() };
+                if err == ERROR_NOT_FOUND {
+                    return Ok(false);
+                }
+                return Err(format!("CredReadW failed with Win32 error {err}"));
+            }
+            if !cred_ptr.is_null() {
+                // SAFETY: `cred_ptr` was allocated by `CredReadW`.
+                unsafe { CredFree(cred_ptr.cast()) };
+            }
+            Ok(true)
+        }
+
+        fn add(&self, service: &str, account: &str, secret: &[u8]) -> Result<(), String> {
+            if self.exists(service, account)? {
+                return Err("duplicate item".into());
+            }
+            let blob_len = u32::try_from(secret.len())
+                .map_err(|_| "Secret exceeds Windows Credential Manager size limit".to_string())?;
+            let mut target = encode_utf16_nul(&windows_target_name(service, account));
+            let mut user = encode_utf16_nul(account);
+            let mut blob = Zeroizing::new(secret.to_vec());
+            // SAFETY: `CREDENTIALW` is a plain C struct; zero-initialization sets unused
+            // pointers/counts to null/0 before populating the required fields.
+            let mut cred: CREDENTIALW = unsafe { std::mem::zeroed() };
+            cred.Type = CRED_TYPE_GENERIC;
+            cred.TargetName = target.as_mut_ptr();
+            cred.UserName = user.as_mut_ptr();
+            cred.CredentialBlobSize = blob_len;
+            cred.CredentialBlob = if blob.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                blob.as_mut_ptr()
+            };
+            cred.Persist = CRED_PERSIST_LOCAL_MACHINE;
+            // SAFETY: all pointers inside `cred` remain valid for the duration of `CredWriteW`.
+            let ok = unsafe { CredWriteW(&cred, 0) };
+            if ok == 0 {
+                // SAFETY: `GetLastError` is thread-local and safe immediately after a Win32 failure.
+                let err = unsafe { GetLastError() };
+                return Err(format!("CredWriteW failed with Win32 error {err}"));
+            }
+            Ok(())
+        }
+
+        fn delete(&self, service: &str, account: &str) -> Result<(), String> {
+            let target = encode_utf16_nul(&windows_target_name(service, account));
+            // SAFETY: `target` is NUL-terminated UTF-16.
+            let ok = unsafe { CredDeleteW(target.as_ptr(), CRED_TYPE_GENERIC, 0) };
+            if ok != 0 {
+                return Ok(());
+            }
+            // SAFETY: `GetLastError` is thread-local and safe immediately after a Win32 failure.
+            let err = unsafe { GetLastError() };
+            if err == ERROR_NOT_FOUND {
+                Ok(())
+            } else {
+                Err(format!("CredDeleteW failed with Win32 error {err}"))
+            }
+        }
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+pub(crate) mod linux {
+    use super::{GenericPasswords, SecretStoreUnavailable};
+    use crate::engine::process::{build_capture_command, find_external_tool, run_bounded_capped};
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+    use zeroize::Zeroize;
+
+    const SECRET_TOOL_TIMEOUT: Duration = Duration::from_secs(10);
+    const MAX_SECRET_BYTES: usize = 16 * 1024;
+
+    /// Generic passwords in the Linux Secret Service (D-Bus `org.freedesktop.secrets`)
+    /// through `secret-tool`.
+    #[derive(Debug, Clone)]
+    pub(crate) struct LinuxSecretService {
+        program: PathBuf,
+    }
+
+    pub(crate) fn has_active_dbus_session() -> bool {
+        if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_some_and(|v| !v.is_empty()) {
+            return true;
+        }
+        std::env::var_os("XDG_RUNTIME_DIR").is_some_and(|dir| Path::new(&dir).join("bus").exists())
+    }
+
+    pub(crate) fn is_secret_service_daemon_error(stderr: &str) -> bool {
+        let lower = stderr.to_ascii_lowercase();
+        lower.contains("cannot autolaunch d-bus")
+            || lower.contains("org.freedesktop.secrets")
+            || lower.contains("org.freedesktop.dbus")
+            || lower.contains("no such interface")
+            || lower.contains("serviceunknown")
+            || lower.contains("failed to unlock")
+            || lower.contains("locked collection")
+            || lower.contains("cannot create an item in a locked")
+            || lower.contains("couldn't connect to session bus")
+            || lower.contains("could not connect")
+    }
+
+    impl LinuxSecretService {
+        pub(crate) fn detect() -> Result<Self, SecretStoreUnavailable> {
+            let Some(tool) = find_external_tool("secret-tool") else {
+                return Err(SecretStoreUnavailable::new(
+                    "secret_service_unavailable",
+                    "Linux Secret Service (`secret-tool`) is not installed or not on PATH.",
+                ));
+            };
+            if !has_active_dbus_session() {
+                return Err(SecretStoreUnavailable::new(
+                    "secret_service_unavailable",
+                    "No active Linux Secret Service (D-Bus session) daemon is running.",
+                ));
+            }
+            Ok(Self {
+                program: PathBuf::from(tool),
+            })
+        }
+
+        #[cfg(test)]
+        pub(crate) fn with_program(program: PathBuf) -> Self {
+            Self { program }
+        }
+
+        fn run(
+            &self,
+            args: &[&str],
+            stdin: Option<&[u8]>,
+        ) -> Result<crate::engine::process::BoundedRun, String> {
+            let program = self.program.to_string_lossy();
+            let cmd = build_capture_command(&program, args, None, &[], None, None);
+            run_bounded_capped(
+                cmd,
+                "secret-tool",
+                SECRET_TOOL_TIMEOUT,
+                stdin,
+                MAX_SECRET_BYTES,
+            )
+            .map_err(|e| format!("Secret service command failed: {}", e.into_message()))
+        }
+    }
+
+    impl GenericPasswords for LinuxSecretService {
+        fn read(&self, service: &str, account: &str) -> Result<Option<Vec<u8>>, String> {
+            let mut run = self.run(&["lookup", "service", service, "account", account], None)?;
+            if !run.success {
+                let stderr = String::from_utf8_lossy(&run.stderr).trim().to_string();
+                run.stdout.zeroize();
+                if is_secret_service_daemon_error(&stderr) {
+                    return Err(format!("Linux Secret Service unavailable: {stderr}"));
+                }
+                return Ok(None);
+            }
+            let mut end = run.stdout.len();
+            while end > 0 && matches!(run.stdout[end - 1], b'\r' | b'\n') {
+                end -= 1;
+            }
+            let out = if end == 0 {
+                None
+            } else {
+                Some(run.stdout[..end].to_vec())
+            };
+            run.stdout.zeroize();
+            Ok(out)
+        }
+
+        fn exists(&self, service: &str, account: &str) -> Result<bool, String> {
+            // `secret-tool search` inspects unencrypted item attributes without
+            // requesting or decrypting the secret payload.
+            let run = self.run(&["search", "service", service, "account", account], None)?;
+            let stderr = String::from_utf8_lossy(&run.stderr);
+            if is_secret_service_daemon_error(&stderr) {
+                return Err(format!(
+                    "Linux Secret Service unavailable: {}",
+                    stderr.trim()
+                ));
+            }
+            if !run.success {
+                return Ok(false);
+            }
+            let stdout = String::from_utf8_lossy(&run.stdout);
+            let combined = format!("{stdout}\n{stderr}");
+            let has_match = combined.contains(&format!("attribute.service = {service}"))
+                || combined.contains("/org/freedesktop/secrets/")
+                || combined.lines().any(|line| {
+                    let trimmed = line.trim();
+                    trimmed.starts_with('[') && trimmed.ends_with(']')
+                });
+            Ok(has_match)
+        }
+
+        fn add(&self, service: &str, account: &str, secret: &[u8]) -> Result<(), String> {
+            if self.exists(service, account)? {
+                return Err("duplicate item".into());
+            }
+            let label = format!("--label=Waylode ({service})");
+            let run = self.run(
+                &["store", &label, "service", service, "account", account],
+                Some(secret),
+            )?;
+            if run.success {
+                Ok(())
+            } else {
+                let stderr = String::from_utf8_lossy(&run.stderr).trim().to_string();
+                if stderr.is_empty() {
+                    Err(format!(
+                        "secret-tool store exited with status {}",
+                        run.status_code
+                    ))
+                } else {
+                    Err(format!("secret-tool store failed: {stderr}"))
+                }
+            }
+        }
+
+        fn delete(&self, service: &str, account: &str) -> Result<(), String> {
+            let run = self.run(&["clear", "service", service, "account", account], None)?;
+            if run.success {
+                return Ok(());
+            }
+            let stderr = String::from_utf8_lossy(&run.stderr).trim().to_string();
+            if is_secret_service_daemon_error(&stderr) {
+                return Err(format!("Linux Secret Service unavailable: {stderr}"));
+            }
+            // `secret-tool clear` may exit non-zero when no matching item exists.
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_target_name_and_utf16_encoding_are_deterministic() {
+        assert_eq!(
+            windows_target_name("dev.vbcr.waylode.anthropic-api-key.app", "manvi"),
+            "dev.vbcr.waylode.anthropic-api-key.app/manvi"
+        );
+        let wide = encode_utf16_nul("abc");
+        assert_eq!(wide, vec![b'a' as u16, b'b' as u16, b'c' as u16, 0]);
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn linux_secret_service_round_trip_uses_search_for_exists_and_stdin_for_store() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let store_file = dir.path().join("secret");
+        let argv_log = dir.path().join("argv.log");
+        let script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> '{argv}'
+cmd="$1"
+shift
+case "$cmd" in
+  store)
+    cat > '{store}'
+    exit 0
+    ;;
+  lookup)
+    [ -f '{store}' ] || exit 1
+    cat '{store}'
+    printf '\n'
+    exit 0
+    ;;
+  search)
+    [ -f '{store}' ] || exit 0
+    echo '[/org/freedesktop/secrets/collection/login/1]'
+    echo 'attribute.service = dev.vbcr.waylode.test'
+    echo 'attribute.account = manvi'
+    exit 0
+    ;;
+  clear)
+    rm -f '{store}'
+    exit 0
+    ;;
+esac
+exit 2
+"#,
+            argv = argv_log.display(),
+            store = store_file.display(),
+        );
+        let program = dir.path().join("secret-tool");
+        std::fs::write(&program, script).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let svc = linux::LinuxSecretService::with_program(program);
+        assert_eq!(svc.exists("dev.vbcr.waylode.test", "manvi"), Ok(false));
+        assert_eq!(svc.read("dev.vbcr.waylode.test", "manvi"), Ok(None));
+
+        svc.add("dev.vbcr.waylode.test", "manvi", b"sk-ant-secret-value")
+            .unwrap();
+        assert_eq!(svc.exists("dev.vbcr.waylode.test", "manvi"), Ok(true));
+        // Duplicate add must fail rather than silently overwrite.
+        assert!(svc
+            .add("dev.vbcr.waylode.test", "manvi", b"sk-ant-other")
+            .is_err());
+        assert_eq!(
+            svc.read("dev.vbcr.waylode.test", "manvi"),
+            Ok(Some(b"sk-ant-secret-value".to_vec()))
+        );
+
+        let log = std::fs::read_to_string(&argv_log).unwrap();
+        assert!(
+            !log.contains("sk-ant-secret-value"),
+            "secret must travel on stdin, never in argv: {log}"
+        );
+        assert!(
+            log.contains("search service dev.vbcr.waylode.test account manvi"),
+            "exists must use attribute-only search: {log}"
+        );
+
+        svc.delete("dev.vbcr.waylode.test", "manvi").unwrap();
+        assert_eq!(svc.exists("dev.vbcr.waylode.test", "manvi"), Ok(false));
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn linux_secret_service_reports_daemon_unavailable_errors() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let script = "#!/bin/sh\necho 'Cannot autolaunch D-Bus without X11 $DISPLAY' >&2\nexit 1\n";
+        let program = dir.path().join("secret-tool");
+        std::fs::write(&program, script).unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let svc = linux::LinuxSecretService::with_program(program);
+        let err = svc
+            .exists("dev.vbcr.waylode.test", "manvi")
+            .expect_err("D-Bus daemon error must surface");
+        assert!(err.contains("Linux Secret Service unavailable"), "{err}");
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn system_store_returns_structured_unavailable_without_dbus_or_secret_tool() {
+        let serial = crate::harness::sidecar::test_serial();
+        let empty = tempfile::TempDir::new().unwrap();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("PATH", empty.path())
+            .remove("DBUS_SESSION_BUS_ADDRESS")
+            .remove("XDG_RUNTIME_DIR");
+        let err = system_store()
+            .err()
+            .expect("missing secret-tool and D-Bus must return SecretStoreUnavailable");
+        assert_eq!(err.code, "secret_service_unavailable");
+        assert!(!err.message.is_empty());
     }
 }

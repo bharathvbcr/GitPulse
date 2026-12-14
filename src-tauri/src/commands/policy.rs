@@ -202,6 +202,9 @@ pub struct ClaudeCredentialStatus {
     /// Why a registry that exists could not be read. Manvi will not start on
     /// Claude until it is fixed, rather than fall back to the saved key.
     pub account_error: Option<String>,
+    /// Set when no OS secret store daemon is active on the current host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_store_unavailable: Option<crate::secitem::SecretStoreUnavailable>,
 }
 
 /// Which credential Manvi would use for Claude: the machine's
@@ -215,11 +218,16 @@ pub async fn cmd_claude_key_status() -> Result<ClaudeCredentialStatus, IpcError>
             Detection::Found { account, .. } => (Some(account), None),
             Detection::Broken(why) => (None, Some(why)),
         };
-        let key_saved = crate::harness::claude_key::Keychain::system()?.present()?;
+        let (key_saved, secret_store_unavailable) =
+            match crate::harness::claude_key::Keychain::system_status()? {
+                Ok(keychain) => (keychain.item_exists()?, None),
+                Err(unavailable) => (false, Some(unavailable)),
+            };
         Ok(ClaudeCredentialStatus {
             key_saved,
             account,
             account_error,
+            secret_store_unavailable,
         })
     })
     .await

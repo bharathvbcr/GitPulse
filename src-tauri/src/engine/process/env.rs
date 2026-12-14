@@ -130,7 +130,9 @@ pub(crate) fn pin_git_environment(cmd: &mut Command) {
     cmd.env_remove("LC_ALL");
     strip_injected_git_env(cmd);
     cmd.env("GIT_EDITOR", "true")
-        .env("GIT_SEQUENCE_EDITOR", "true");
+        .env("GIT_SEQUENCE_EDITOR", "true")
+        .env("SSH_ASKPASS_REQUIRE", "never")
+        .env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
 }
 
 /// Removes every name in [`STRIPPED_GIT_ENV`] and [`STRIPPED_GIT_ENV_PREFIXES`]
