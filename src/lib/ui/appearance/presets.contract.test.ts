@@ -169,11 +169,14 @@ describe("a wallpaper is any picture under the veil", () => {
       const shell = mix(p.shell, stack.veil, picture);
       for (const blob of [null, ...stack.blobs]) {
         const field = blob === null ? shell : mix(blob, stack.blobAlpha * stack.gain, shell);
+        const chrome = mix(stack.chrome.color, thick(stack.chrome.alpha), field);
+        const sidebar = mix(stack.sidebar.color, thick(stack.sidebar.alpha), field);
+        const glass = mix(stack.glass.color, thick(stack.glass.alpha), field);
         const plate = mix(stack.plate.color, thick(stack.plate.alpha), field);
         const panel = mix(stack.surface.color, thick(stack.surface.alpha), plate);
         const inset = mix(stack.fillBg.color, thick(stack.fillBg.alpha), plate);
         const hover = mix(stack.hover.color, thick(stack.hover.alpha), panel);
-        for (const ground of [panel, inset, hover]) {
+        for (const ground of [chrome, sidebar, glass, plate, panel, inset, hover]) {
           for (const ink of [p.text, p.textMuted]) {
             worst = Math.min(worst, contrastRatio(ink, ground as [number, number, number]));
           }

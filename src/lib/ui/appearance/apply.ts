@@ -51,7 +51,7 @@ import {
 } from "../color/oklch";
 import { setUserTransparencyReduced } from "../transparencyPreference";
 import { DEFAULT_MONO_STACK, DEFAULT_UI_STACK, fontStack, normalizeFamily } from "./fonts";
-import { derivedPalette, measureFloor } from "./materialModel";
+import { derivedPalette, measureFloor, shippedPalette } from "./materialModel";
 import { ANSI_COLOR_KEYS, RADIUS_SCALE_RANGE, THEME_SYNTAX_KEYS, validateTheme, type AnsiColorKey, type GitPulseTheme } from "./themeSchema";
 import { backdropCssValue, builtinBackdropUrl, isBackdropId, isBuiltinBackdrop, type BackdropId } from "./backdrops";
 import {
@@ -564,18 +564,29 @@ export function planAppearance(prefs: AppearancePrefs, context: AppearanceContex
   const fieldTheme = themeApplied && customTheme?.field ? customTheme.field : null;
   const hues = fieldTheme ? fieldTheme.hues.map((hex) => parseHex(hex) ?? shipped.hues[0]) : shipped.hues;
   const share = fieldTheme ? fieldTheme.gain : FIELD_GAIN[prefs.fieldLevel];
-  // The shipped palette's floor is measured once at load. An applied theme
-  // changes the veil, the surfaces and the inks, so its floor is measured over
-  // its own derived ladder: a theme is never held to a floor computed for a
-  // palette it does not draw.
+  // The shipped palette's floor is measured once at load for the default field.
+  // An applied theme changes the veil, surfaces and inks, and hue/level edits
+  // on the default theme change the field under every surface, so either one
+  // is measured live against the active stack.
+  const rotatedBlobs = hues.map((hue) => rotateHue(hue as Rgb, prefs.fieldHue));
+  const effectiveGain = shipped.gain * share;
   const materialFloor =
     appliedTokens === null
-      ? MATERIAL_FLOOR[theme]
+      ? prefs.fieldHue === 0 && prefs.fieldLevel === "vivid"
+        ? MATERIAL_FLOOR[theme]
+        : measureFloor(theme, {
+            ...shippedPalette(theme),
+            stack: {
+              ...shippedPalette(theme).stack,
+              blobs: rotatedBlobs,
+              gain: effectiveGain,
+            },
+          }).floor
       : measureFloor(
           theme,
           derivedPalette(theme, appliedTokens, {
-            blobs: hues.map((hue) => rotateHue(hue as Rgb, prefs.fieldHue)),
-            gain: shipped.gain * share,
+            blobs: rotatedBlobs,
+            gain: effectiveGain,
           }),
         ).floor;
 

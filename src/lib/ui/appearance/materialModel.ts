@@ -27,6 +27,12 @@ export interface Layer {
 export interface MaterialStack {
   /** `--mac-shell-veil`: `--c-bg` over the desktop. Not tuned by intensity. */
   readonly veil: number;
+  /** `--mac-chrome-fill`: title bar, view bar, and status bar over the shell. */
+  readonly chrome: Layer;
+  /** `.gp-sidebar`: sidebar card directly over the shell. */
+  readonly sidebar: Layer;
+  /** `--mac-glass-fill`: floating glass cards, menus, and dialogs. */
+  readonly glass: Layer;
   /** `--mac-plate-fill`: the workspace plate. */
   readonly plate: Layer;
   /** `--mac-fill-surface`: panels, cards, rows. */
@@ -49,6 +55,9 @@ const L = SHIPPED_LADDER;
 export const SHIPPED_STACK: Readonly<Record<Appearance, MaterialStack>> = {
   dark: {
     veil: 0.55,
+    chrome: { color: L.dark.bg, alpha: 0.46 },
+    sidebar: { color: L.dark.surface, alpha: 0.4 },
+    glass: { color: L.dark.surface, alpha: 0.4 },
     plate: { color: L.dark.bg, alpha: 0.46 },
     surface: { color: L.dark.surface, alpha: 0.5 },
     hover: { color: L.dark.surfaceHover, alpha: 0.78 },
@@ -64,6 +73,9 @@ export const SHIPPED_STACK: Readonly<Record<Appearance, MaterialStack>> = {
   },
   light: {
     veil: 0.62,
+    chrome: { color: L.light.bg, alpha: 0.6 },
+    sidebar: { color: L.light.surfaceHover, alpha: 0.6 },
+    glass: { color: [255, 255, 255], alpha: 0.58 },
     plate: { color: [255, 255, 255], alpha: 0.6 },
     surface: { color: L.light.surface, alpha: 0.6 },
     hover: { color: L.light.surfaceHover, alpha: 0.82 },
@@ -128,12 +140,17 @@ export function derivedPalette(
 ): Palette {
   const shipped = SHIPPED_STACK[appearance];
   const bg = triplet(tokens["--c-bg"]);
+  const surface = triplet(tokens["--c-surface"]);
+  const hover = triplet(tokens["--c-surface-hover"]);
   return {
     stack: {
       ...shipped,
+      chrome: { color: bg, alpha: shipped.chrome.alpha },
+      sidebar: { color: appearance === "dark" ? surface : hover, alpha: shipped.sidebar.alpha },
+      glass: { color: appearance === "dark" ? surface : shipped.glass.color, alpha: shipped.glass.alpha },
       plate: { color: appearance === "dark" ? bg : shipped.plate.color, alpha: shipped.plate.alpha },
-      surface: { color: triplet(tokens["--c-surface"]), alpha: shipped.surface.alpha },
-      hover: { color: triplet(tokens["--c-surface-hover"]), alpha: shipped.hover.alpha },
+      surface: { color: surface, alpha: shipped.surface.alpha },
+      hover: { color: hover, alpha: shipped.hover.alpha },
       fillBg: { color: bg, alpha: shipped.fillBg.alpha },
       blobs: field.blobs,
       gain: field.gain,
@@ -165,7 +182,7 @@ export function thicken(alpha: number, t: number): number {
   return alpha + (1 - alpha) * Math.min(1, Math.max(0, t));
 }
 
-export type GroundKind = "panel" | "field" | "hover";
+export type GroundKind = "chrome" | "sidebar" | "glass" | "plate" | "panel" | "field" | "hover";
 
 export interface Ground {
   readonly kind: GroundKind;
@@ -176,9 +193,9 @@ export interface Ground {
 }
 
 /**
- * Every ground text can sit on at intensity `t`: three surface kinds, over each
- * desktop, under each blob and under none. Nested panels only add coverage, so
- * one panel on the plate is the thinnest stack that exists.
+ * Every ground text can sit on at intensity `t`: all seven surface kinds, over
+ * each desktop, under each blob and under none. Nested panels only add
+ * coverage, so these seven stacks cover the thinnest grounds in the window.
  */
 export function grounds(appearance: Appearance, t: number, palette: Palette = shippedPalette(appearance)): Ground[] {
   const { stack } = palette;
@@ -189,8 +206,15 @@ export function grounds(appearance: Appearance, t: number, palette: Palette = sh
     for (const blob of choices) {
       const field =
         blob === "none" ? shell : over(stack.blobs[blob], stack.blobAlpha * stack.gain, shell);
+      const chrome = over(stack.chrome.color, thicken(stack.chrome.alpha, t), field);
+      const sidebar = over(stack.sidebar.color, thicken(stack.sidebar.alpha, t), field);
+      const glass = over(stack.glass.color, thicken(stack.glass.alpha, t), field);
       const plate = over(stack.plate.color, thicken(stack.plate.alpha, t), field);
       const panel = over(stack.surface.color, thicken(stack.surface.alpha, t), plate);
+      out.push({ kind: "chrome", desktop, blob, color: chrome });
+      out.push({ kind: "sidebar", desktop, blob, color: sidebar });
+      out.push({ kind: "glass", desktop, blob, color: glass });
+      out.push({ kind: "plate", desktop, blob, color: plate });
       out.push({ kind: "panel", desktop, blob, color: panel });
       out.push({
         kind: "field",

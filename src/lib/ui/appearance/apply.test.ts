@@ -62,9 +62,9 @@ afterEach(() => {
 });
 
 describe("planAppearance: defaults", () => {
-  it("changes nothing a fresh install does not already draw", () => {
+  it("clamps only --gp-material to the dark floor on a fresh macOS install", () => {
     const plan = planAppearance(prefs(), mac);
-    expect(plan.vars).toEqual({});
+    expect(plan.vars).toEqual({ "--gp-material": String(MATERIAL_FLOOR.dark) });
     expect(plan.accentOverride).toBeNull();
     expect(plan.transparencyReduced).toBe(false);
     expect(plan.attributes).toEqual({
@@ -98,14 +98,17 @@ describe("planAppearance: float blur", () => {
 
 describe("planAppearance: material intensity", () => {
   it("never draws thinner than the measured floor, and says so", () => {
-    const plan = planAppearance(prefs({ materialIntensity: both(0) }), macLight);
-    expect(Number(plan.vars["--gp-material"])).toBeCloseTo(MATERIAL_FLOOR.light, 5);
-    expect(plan.notes.map((note) => note.id)).toContain("material-floor");
+    const light = planAppearance(prefs({ materialIntensity: both(0) }), macLight);
+    expect(Number(light.vars["--gp-material"])).toBeCloseTo(MATERIAL_FLOOR.light, 5);
+    expect(light.notes.map((note) => note.id)).toContain("material-floor");
+    const dark = planAppearance(prefs({ materialIntensity: both(0) }), mac);
+    expect(Number(dark.vars["--gp-material"])).toBeCloseTo(MATERIAL_FLOOR.dark, 5);
+    expect(dark.notes.map((note) => note.id)).toContain("material-floor");
   });
 
-  it("lets the dark theme sit at the shipped alphas with no note", () => {
-    const plan = planAppearance(prefs({ materialIntensity: both(0) }), mac);
-    expect(plan.vars["--gp-material"]).toBeUndefined();
+  it("emits no floor note once the requested intensity meets the floor", () => {
+    const plan = planAppearance(prefs({ materialIntensity: both(MATERIAL_FLOOR.dark) }), mac);
+    expect(Number(plan.vars["--gp-material"])).toBeCloseTo(MATERIAL_FLOOR.dark, 5);
     expect(plan.notes).toEqual([]);
   });
 
@@ -300,7 +303,7 @@ describe("writeAppearance", () => {
     expect(root.values.get("--gp-material")).toBe("0.5");
     expect(root.attributes.get("data-density")).toBe("compact");
     writeAppearance(planAppearance(prefs(), mac), root);
-    expect(root.values.size).toBe(0);
+    expect([...root.values.entries()]).toEqual([["--gp-material", String(MATERIAL_FLOOR.dark)]]);
     expect(root.attributes.has("data-float-blur")).toBe(false);
     expect(root.attributes.get("data-density")).toBe("comfortable");
   });
@@ -315,6 +318,7 @@ describe("writeAppearance", () => {
     expect(root.values.get("--mac-fill-surface")).toBe("keep");
     expect(MANAGED_VARS).not.toContain("--mac-fill-surface");
     expect(MANAGED_VARS).not.toContain("--mac-glass-fill");
+    expect(MANAGED_VARS).not.toContain("--mac-chrome-fill");
     expect(MANAGED_VARS).not.toContain("--mac-glass-blur-float");
     expect(MANAGED_VARS).not.toContain("--c-accent");
     expect(MANAGED_ATTRIBUTES).not.toContain(TRANSPARENCY_ATTRIBUTE);
@@ -412,7 +416,7 @@ describe("installAppearance", () => {
     const stop = installAppearance({ prefs: store, theme, platform, target: root });
     expect(root.attributes.get("data-density")).toBe("comfortable");
     store.set(prefs({ materialIntensity: both(0) }));
-    expect(root.values.has("--gp-material")).toBe(false);
+    expect(Number(root.values.get("--gp-material"))).toBeCloseTo(MATERIAL_FLOOR.dark, 5);
     theme.set("light");
     expect(Number(root.values.get("--gp-material"))).toBeCloseTo(MATERIAL_FLOOR.light, 5);
     expect(get(appearanceNotes).map((note) => note.id)).toContain("material-floor");
@@ -482,7 +486,7 @@ describe("the wallpaper", () => {
   it("draws the reader's image only once it is ready, and says so when it is gone", () => {
     const loading = planAppearance(prefs({ backdrop: "custom" }), { ...mac, customBackdrop: { status: "loading" } });
     expect(loading.vars["--gp-backdrop"]).toBeUndefined();
-    expect(loading.notes).toEqual([]);
+    expect(loading.notes.map((note) => note.id)).not.toContain("backdrop-missing");
     const ready = planAppearance(prefs({ backdrop: "custom" }), {
       ...mac,
       customBackdrop: { status: "ready", url: "blob:http://localhost/abc-123" },
@@ -574,6 +578,16 @@ describe("the material floor follows the palette in force", () => {
     // And the window is held there, with the note the reader is owed.
     expect(Number(plan.vars["--gp-material"])).toBe(plan.materialFloor);
     expect(plan.notes.map((note) => note.id)).toContain("material-floor");
+  });
+
+  it("recomputes the floor on the default theme when fieldHue or fieldLevel changes", () => {
+    const rotated = planAppearance(prefs({ fieldHue: 60, materialIntensity: both(0) }), mac);
+    expect(rotated.materialFloor).toBeGreaterThan(MATERIAL_FLOOR.dark);
+    expect(Number(rotated.vars["--gp-material"])).toBeCloseTo(rotated.materialFloor, 5);
+
+    const mutedField = planAppearance(prefs({ fieldHue: 60, fieldLevel: "off", materialIntensity: both(0) }), mac);
+    expect(mutedField.materialFloor).toBeLessThan(rotated.materialFloor);
+    expect(Number(mutedField.vars["--gp-material"])).toBeCloseTo(mutedField.materialFloor, 5);
   });
 });
 

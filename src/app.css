@@ -1613,6 +1613,9 @@ html.macos {
      these OUTPUTS stay declared here, so the Reduce Transparency blocks that
      redeclare them as opaque colours keep winning over a user setting. */
   --mac-glass-fill: rgb(var(--c-surface) / calc(0.4 + 0.6 * var(--gp-material, 0)));
+  /* Chrome scrim for the title bar, view bar and status bar. Scales with
+     --gp-material so chrome text stays above 4.5:1 over bright desktops. */
+  --mac-chrome-fill: rgb(var(--c-bg) / calc(0.46 + 0.54 * var(--gp-material, 0)));
   /* The workspace plate. Denser than the chrome because dense text sits
      directly on it, thinner than opaque so the field carries under it. */
   --mac-plate-fill: rgb(var(--c-bg) / calc(0.46 + 0.54 * var(--gp-material, 0)));
@@ -1660,6 +1663,7 @@ html.macos.light {
   --mac-hue-d: 240 122 186;
   --mac-hue-gain: 0.5;
   --mac-glass-fill: rgb(255 255 255 / calc(0.58 + 0.42 * var(--gp-material, 0)));
+  --mac-chrome-fill: rgb(var(--c-bg) / calc(0.6 + 0.4 * var(--gp-material, 0)));
   --mac-plate-fill: rgb(255 255 255 / calc(0.6 + 0.4 * var(--gp-material, 0)));
   --mac-glass-edge: rgb(var(--c-border) / 0.24);
   --mac-glass-sheen: rgb(255 255 255 / 0.7);
@@ -2087,23 +2091,18 @@ html.macos .gp-welcome {
   background-color: transparent;
 }
 
-/* The title row and the view bar paint no fill: they are drawn straight on
-   the window's ground, the shell, and the sidebar and workspace float on that
-   same ground as cards. A fill of their own made the chrome a band across the
-   top of every page. The shell's veil (c-bg at 0.55 dark, 0.62 light) is
-   denser than the workspace plate (0.46 / 0.6), so the 12px labels keep at
-   least the contrast the page's own text has; the shared 40% chrome fill,
-   which let the hue field through, would not. */
+/* The title row and the view bar paint a --c-bg scrim scaled by --gp-material
+   rather than staying bare over the unscaled shell veil, so 12px chrome labels
+   stay above 4.5:1 over contrasting desktops while keeping no sheen or shadow. */
 html.macos .gp-glass.gp-repo-tabs {
-  background-color: transparent;
+  background-color: var(--mac-chrome-fill);
 }
 
-/* The status bar is the same chrome at the foot of the window: it paints no
-   band of its own and sits on the shell's ground like the two top rows. It has
-   its own class so the harnesses and contract tests that mean the top rows
-   (`gp-repo-tabs`) do not match it. */
+/* The status bar is the same chrome at the foot of the window: it shares the
+   scalable --mac-chrome-fill scrim with the top rows while keeping its own
+   class so harnesses and contract tests can distinguish them. */
 html.macos .gp-glass.gp-status-bar {
-  background-color: transparent;
+  background-color: var(--mac-chrome-fill);
 }
 
 html.macos .gp-welcome-card {
