@@ -3,6 +3,7 @@
   import { fade, scale } from "svelte/transition";
   import { themeStore, type ThemePreference } from "../stores/themeStore";
   import { interfaceStore, type StatusBarWidgetId } from "../stores/interfaceStore";
+  import { requestConfigureFocus } from "../agents/configureFocus";
   import LazyMount from "./LazyMount.svelte";
   import { REGISTERED_VIEWS } from "../views/viewRegistry";
   import type { GlobalSurfaceName } from "../features/catalog";
@@ -1731,6 +1732,31 @@
                 </div>
               {:else if entry.id === "agents"}
                 <div class="flex flex-col gap-4">
+                <section
+                  class="gp-card p-3.5 flex flex-wrap items-center justify-between gap-3 border-accent/35 bg-accent/5"
+                  data-testid="settings-agents-configure-banner"
+                >
+                  <div class="min-w-0">
+                    <h3 class="text-meta font-medium text-textPrimary">Configure agents in one workspace</h3>
+                    <p class="text-micro text-textMuted leading-snug">
+                      Edit repository rules files, manage MCP servers across hosts, inspect bundled skills, and customize MCP prompts in Agents &rarr; Configure.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    class="gp-btn shrink-0"
+                    data-variant="primary"
+                    data-size="sm"
+                    data-testid="settings-open-agents-configure"
+                    onclick={() => {
+                      requestConfigureFocus("defaults", $repoStore.currentPath);
+                      interfaceStore.setAgentsOpen(true);
+                      onClose?.();
+                    }}
+                  >
+                    Open Agents &rarr; Configure
+                  </button>
+                </section>
                 <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["agent-defaults"])}>
                   <div data-setting="agent-defaults" hidden={!shown("agent-defaults")}>
                     <AgentDefaultsSettings active={isOpen && activeSection === "agents"} />

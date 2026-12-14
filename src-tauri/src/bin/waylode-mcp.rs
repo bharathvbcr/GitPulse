@@ -414,6 +414,36 @@ impl Wire {
         }
     }
 
+    /// Write one JSON-RPC 2.0 server notification (no `id`). Returns false once
+    /// the pipe is gone.
+    fn send_notification(&self, method: &str, params: Option<Value>) -> bool {
+        if self.broken.load(Ordering::Relaxed) {
+            return false;
+        }
+        let payload = match params {
+            Some(p) => json!({ "jsonrpc": "2.0", "method": method, "params": p }),
+            None => json!({ "jsonrpc": "2.0", "method": method }),
+        };
+        let Ok(line) = serde_json::to_string(&payload) else {
+            return true;
+        };
+        let out = match &self.out {
+            Ok(out) => out,
+            Err(error) => {
+                log::error!(target: "mcp", "stdout worker could not start: {error}");
+                self.mark_broken();
+                return false;
+            }
+        };
+        match out.write(format!("{line}\n").as_bytes()) {
+            Ok(()) => true,
+            Err(error) => {
+                self.fail(&error);
+                false
+            }
+        }
+    }
+
     /// The error that stands in for a response of `bytes` that cannot be
     /// written, as a line; `None` when even that does not fit, in which case the
     /// request goes unanswered and the session keeps running.
@@ -716,6 +746,8 @@ struct LifecycleGuard {
     at_frame_boundary: Arc<AtomicBool>,
     retire_reason: Arc<std::sync::atomic::AtomicU8>,
     poll_interval: Duration,
+    prompts_initialized: Arc<AtomicBool>,
+    prompts_fingerprint: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl LifecycleGuard {
@@ -728,7 +760,27 @@ impl LifecycleGuard {
             at_frame_boundary: Arc::new(AtomicBool::new(true)),
             retire_reason: Arc::new(std::sync::atomic::AtomicU8::new(RETIRE_NONE)),
             poll_interval,
+            prompts_initialized: Arc::new(AtomicBool::new(false)),
+            prompts_fingerprint: Arc::new(std::sync::atomic::AtomicU64::new(
+                mcp::prompts::catalog_fingerprint(),
+            )),
         }
+    }
+
+    fn mark_initialized(&self) {
+        self.prompts_initialized.store(true, Ordering::Release);
+    }
+
+    fn notify_prompts_if_changed(&self, wire: &Wire) -> bool {
+        if !self.prompts_initialized.load(Ordering::Acquire) {
+            return true;
+        }
+        let current = mcp::prompts::catalog_fingerprint();
+        let previous = self.prompts_fingerprint.swap(current, Ordering::AcqRel);
+        if current != previous {
+            return wire.send_notification("notifications/prompts/list_changed", None);
+        }
+        true
     }
 
     fn live() -> Self {
@@ -869,6 +921,12 @@ impl Read for HostInput {
                                 "server retiring cleanly",
                             ));
                         }
+                        if !self.lifecycle.notify_prompts_if_changed(&self.wire) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::BrokenPipe,
+                                "stdout unavailable; input cancelled",
+                            ));
+                        }
                     }
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -960,6 +1018,12 @@ fn read_loop<R: std::io::BufRead>(
     loop {
         if let Some(stop) = lifecycle.check_now() {
             return stop;
+        }
+        if *era != Era::Unknown {
+            lifecycle.mark_initialized();
+            if !lifecycle.notify_prompts_if_changed(wire) {
+                return Stop::ClientGone;
+            }
         }
         lifecycle.at_frame_boundary.store(true, Ordering::Release);
         let line = match ndjson::read_frame(reader, MAX_FRAME_BYTES) {

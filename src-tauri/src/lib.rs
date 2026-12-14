@@ -108,6 +108,7 @@ pub mod tool_install;
 // The CLI grant path exists only where there is no desktop to grant: the
 // headless build ships it, and the desktop build compiles it for its tests
 // alone, so the shipped app carries no second way to grant trust.
+pub mod agents_configure;
 #[cfg(any(test, not(feature = "gui")))]
 pub mod trust_cli;
 pub mod updates;
@@ -1126,6 +1127,16 @@ pub fn run() {
             ledger::transcript_fts::cmd_transcript_fts_search,
             mcp::inspector::cmd_mcp_inspector_recent,
             workspace::importers::cmd_workspace_import_preview,
+            agents_configure::cmd_agents_configure_rules_list,
+            agents_configure::cmd_agents_configure_rule_save,
+            agents_configure::cmd_agents_configure_mcp_inventory,
+            agents_configure::cmd_agents_configure_mcp_preview,
+            agents_configure::cmd_agents_configure_mcp_apply,
+            agents_configure::cmd_agents_configure_skills_prompts_list,
+            agents_configure::cmd_agents_configure_prompt_override_save,
+            agents_configure::cmd_agents_configure_prompt_override_reset,
+            agents_configure::cmd_agents_configure_custom_prompt_save,
+            agents_configure::cmd_agents_configure_custom_prompt_delete,
             desktop::diagnostics::cmd_export_diagnostics_bundle,
             cmd_isolation_probe_backends,
             cmd_isolation_audit_devcontainer,

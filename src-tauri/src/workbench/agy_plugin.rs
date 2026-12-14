@@ -79,6 +79,78 @@ pub(crate) const LEGACY_PRODUCER_MARKER: &str = ".gitpulse-managed";
 /// show `waylode:insights`.
 pub(crate) const ANTIGRAVITY_SKILL_PREFIX: &str = "waylode-";
 
+/// Metadata and full markdown content for one of Waylode's 12 bundled skills.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct BundledSkill {
+    pub id: String,
+    pub plugin_slug: String,
+    pub antigravity_slug: String,
+    pub title: String,
+    pub description: String,
+    pub content: String,
+}
+
+fn parse_skill_frontmatter(id: &str, raw: &str) -> (String, String) {
+    let mut name: Option<String> = None;
+    let mut description: Option<String> = None;
+    let mut lines = raw.lines();
+    if lines.next().map(str::trim) == Some("---") {
+        for line in lines {
+            let trimmed = line.trim();
+            if trimmed == "---" {
+                break;
+            }
+            if let Some(rest) = trimmed.strip_prefix("name:") {
+                let val = rest.trim().trim_matches('"').trim_matches('\'');
+                if !val.is_empty() {
+                    name = Some(val.to_string());
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("description:") {
+                let val = rest.trim().trim_matches('"').trim_matches('\'');
+                if !val.is_empty() {
+                    description = Some(val.to_string());
+                }
+            }
+        }
+    }
+    let title = name.unwrap_or_else(|| id.to_string());
+    let desc = description.unwrap_or_default();
+    (title, desc)
+}
+
+/// Returns all 12 bundled Waylode skills embedded in the binary.
+pub fn bundled_skills() -> Vec<BundledSkill> {
+    const EMBEDDED: &[(&str, &str)] = &[
+        ("a2a", SKILL_A2A),
+        ("collisions", SKILL_COLLISIONS),
+        ("commit-and-merge", SKILL_COMMIT_AND_MERGE),
+        ("insights", SKILL_INSIGHTS),
+        ("load", SKILL_LOAD),
+        ("merge-prs", SKILL_MERGE_PRS),
+        ("merge-train", SKILL_MERGE_TRAIN),
+        ("parallel-tasks", SKILL_PARALLEL_TASKS),
+        ("tasks", SKILL_TASKS),
+        ("terminal", SKILL_TERMINAL),
+        ("worktrees", SKILL_WORKTREES),
+        ("wrap-up", SKILL_WRAP_UP),
+    ];
+
+    EMBEDDED
+        .iter()
+        .map(|(id, content)| {
+            let (title, description) = parse_skill_frontmatter(id, content);
+            BundledSkill {
+                id: (*id).to_string(),
+                plugin_slug: format!("waylode:{id}"),
+                antigravity_slug: format!("{ANTIGRAVITY_SKILL_PREFIX}{id}"),
+                title,
+                description,
+                content: (*content).to_string(),
+            }
+        })
+        .collect()
+}
+
 /// Highest Antigravity IDE version known to deny every `PreToolUse` response that
 /// is not `"decision":"allow"` (`{}` included). The `PreToolUse` canary stays
 /// unconditionally disabled at or below this version (Opus A2). Note: `agy` CLI

@@ -597,5 +597,22 @@ describe("AgentsView F11 attention UX and SSR rendering", () => {
     interfaceStore.setAgentsGroupByRepo("invalid" as never);
     expect(get(interfaceStore).agentsGroupByRepo).toBe("auto");
   });
+
+  it("exposes a lazy-loaded Configure workspace mode and SettingsModal banner without breaking SettingsModal catalog", () => {
+    const html = render(AgentsView).body;
+    expect(html).toContain('data-testid="agents-view-mode-plane"');
+    expect(html).toContain('data-testid="agents-view-mode-inbox"');
+    expect(html).toContain('data-testid="agents-view-mode-configure"');
+    expect(source).toContain('const loadAgentsConfigure = () => import("./agents/AgentsConfigureView.svelte")');
+    expect(source).toContain("<LazyView");
+    expect(source).toContain("configureFocusRequest");
+
+    const settingsModalSource = readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), "./SettingsModal.svelte"),
+      "utf8",
+    );
+    expect(settingsModalSource).toContain('data-testid="settings-agents-configure-banner"');
+    expect(settingsModalSource).toContain("requestConfigureFocus(");
+  });
 });
 

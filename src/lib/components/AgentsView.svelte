@@ -1,3 +1,9 @@
+<script module lang="ts">
+  // Stable module-scope loader so LazyView caches the Configure chunk across
+  // mode switches and startup / Plane rendering pay zero upfront bundle cost.
+  const loadAgentsConfigure = () => import("./agents/AgentsConfigureView.svelte");
+</script>
+
 <script lang="ts">
   /**
    * The Agents plane: the agent checkouts, terminals and task attempts the
@@ -40,6 +46,7 @@
     Rows3,
     Search,
     ShieldAlert,
+    SlidersHorizontal,
     SquareTerminal,
     X,
   } from "@lucide/svelte";
@@ -48,6 +55,7 @@
   import { terminalLaunchRequests } from "../terminal/launchRequests";
   import type { SessionKind, TabKind } from "../terminal/tabs";
   import AgentInbox from "./AgentInbox.svelte";
+  import LazyView from "./LazyView.svelte";
   import LauncherIcon from "./LauncherIcon.svelte";
   import PageHeader from "./PageHeader.svelte";
   import RepoLogo from "./RepoLogo.svelte";
@@ -79,6 +87,11 @@
   import { agentKindLabel } from "../work/agentWorktree";
   import { agentsRepositoryScope, setAgentsRepositoryScope } from "../agents/scope";
   import { inboxFocusRequest, takeInboxFocus } from "../agents/inboxFocus";
+  import {
+    configureFocusRequest,
+    takeConfigureFocus,
+    type ConfigureSubTab,
+  } from "../agents/configureFocus";
   import { displayName, sameRepo } from "../repos/paths";
   import { maviStore } from "../mavi/store.svelte";
   import { maviAgentRows, maviHeadline } from "../mavi/agentsRows";
@@ -131,9 +144,11 @@
   const hidden = $derived(new Set($interfaceStore.agentsHiddenColumns));
   const compact = $derived($interfaceStore.agentsCompact);
   const filter = $derived(isAgentFilter($interfaceStore.agentsFilter) ? $interfaceStore.agentsFilter : "all");
-  let activeView = $state<"plane" | "inbox">("plane");
+  let activeView = $state<"plane" | "inbox" | "configure">("plane");
   let focusedInboxThreadKey = $state<string | null>(null);
   let inboxFocusSeq = $state(0);
+  let focusedConfigureTab = $state<ConfigureSubTab>("defaults");
+  let configureFocusSeq = $state(0);
   const activeRepoPath = $derived($agentsRepositoryScope || $repoStore.currentPath || "");
   let peerBusCounts = $state<{ peers: number; handoffs: number }>({ peers: 0, handoffs: 0 });
 
@@ -165,6 +180,16 @@
     focusedInboxThreadKey = req.threadKey;
     inboxFocusSeq = req.seq;
     activeView = "inbox";
+  });
+
+  $effect(() => {
+    if (!$configureFocusRequest) return;
+    const req = takeConfigureFocus();
+    if (!req) return;
+    if (req.repoPath) setAgentsRepositoryScope(req.repoPath);
+    focusedConfigureTab = req.tab;
+    configureFocusSeq = req.seq;
+    activeView = "configure";
   });
 
   // The one mapping the header shares (`repoAttention.ts`): unknown stays
@@ -809,6 +834,17 @@
             </span>
           {/if}
         </button>
+        <button
+          type="button"
+          class="gp-seg-btn inline-flex items-center gap-1.5"
+          data-active={activeView === "configure"}
+          aria-pressed={activeView === "configure"}
+          onclick={() => (activeView = "configure")}
+          data-testid="agents-view-mode-configure"
+        >
+          <SlidersHorizontal size={12} />
+          <span>Configure</span>
+        </button>
       </div>
         <button
           type="button"
@@ -1041,6 +1077,19 @@
         focusThreadKey={focusedInboxThreadKey}
         focusSeq={inboxFocusSeq}
         onopenTask={openInboxTask}
+      />
+    </div>
+  {:else if activeView === "configure"}
+    <div class="flex-1 min-h-0 min-w-0 overflow-hidden flex flex-col" data-testid="agents-configure-container">
+      <LazyView
+        load={loadAgentsConfigure}
+        name="Agent configuration"
+        props={{
+          repoPath: activeRepoPath,
+          scopeLabel,
+          initialTab: focusedConfigureTab,
+          focusSeq: configureFocusSeq,
+        }}
       />
     </div>
   {:else}

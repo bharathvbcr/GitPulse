@@ -496,6 +496,16 @@
     "allow-cmd-transcript-fts-search",
     "allow-cmd-mcp-inspector-recent",
     "allow-cmd-workspace-import-preview",
+    "allow-cmd-agents-configure-rules-list",
+    "allow-cmd-agents-configure-rule-save",
+    "allow-cmd-agents-configure-mcp-inventory",
+    "allow-cmd-agents-configure-mcp-preview",
+    "allow-cmd-agents-configure-mcp-apply",
+    "allow-cmd-agents-configure-skills-prompts-list",
+    "allow-cmd-agents-configure-prompt-override-save",
+    "allow-cmd-agents-configure-prompt-override-reset",
+    "allow-cmd-agents-configure-custom-prompt-save",
+    "allow-cmd-agents-configure-custom-prompt-delete",
     "allow-cmd-export-diagnostics-bundle"
   ]
 }
