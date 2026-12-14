@@ -14,6 +14,7 @@
 import type { IssueInfo, ReleaseInfo } from "../ops/model";
 import type { PullRequestInfo, WorkflowRunInfo } from "./types";
 import { isAwaitingFirstReview } from "./prVelocity";
+import { formatPrHeadRef } from "./prLocalStatus";
 
 /** Which subset of the open pull requests is on screen. */
 export type PrFacet = "all" | "awaitingReview" | "failing" | "drafts";
@@ -70,9 +71,11 @@ export function prFacetCounts(
   return counts;
 }
 
-/** Text a pull request query is matched against: number, title and both refs. */
+/** Text a pull request query is matched against: number, title, fork owner and both refs. */
 export function prSearchText(pr: PullRequestInfo): string {
-  return `#${pr.number} ${pr.title} ${pr.head_ref} ${pr.base_ref}`.toLowerCase();
+  const owner = pr.head_owner?.trim() ?? "";
+  const formattedHead = formatPrHeadRef(pr);
+  return `#${pr.number} ${pr.title} ${owner} ${formattedHead} ${pr.head_ref} ${pr.base_ref}`.toLowerCase();
 }
 
 /** Open pull requests narrowed by facet and query, in payload order. */

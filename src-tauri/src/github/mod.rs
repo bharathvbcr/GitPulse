@@ -2823,6 +2823,14 @@ pub struct PullRequestDetail {
     pub merge_state: String,
     pub review_decision: String,
     pub ci_status: String,
+    /// The head branch lives in a fork. `head_ref` then names a branch of the
+    /// contributor's repository, so it must never be matched to a same-named
+    /// local branch or to `origin/<head_ref>`.
+    #[serde(default)]
+    pub is_cross_repository: bool,
+    /// Login of the head repository's owner; empty when gh did not say.
+    #[serde(default)]
+    pub head_owner: String,
 }
 
 /// How much of a pull request's description the detail view carries.
@@ -2859,6 +2867,10 @@ struct GhPullRequestDetail {
     review_decision: Option<String>,
     #[serde(rename = "statusCheckRollup")]
     status_check_rollup: Option<Value>,
+    #[serde(rename = "isCrossRepository", default)]
+    is_cross_repository: bool,
+    #[serde(rename = "headRepositoryOwner", default)]
+    head_repository_owner: Option<GhOwner>,
 }
 
 /// The `gh pr view` arguments for one pull request. Every field name is from
@@ -2870,7 +2882,7 @@ fn pr_view_leading_args(number: &str) -> Vec<&str> {
         "view",
         number,
         "--json",
-        "number,title,state,url,isDraft,author,headRefName,baseRefName,headRefOid,body,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup",
+        "number,title,state,url,isDraft,author,headRefName,baseRefName,headRefOid,body,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,isCrossRepository,headRepositoryOwner",
     ]
 }
 
@@ -2907,6 +2919,11 @@ fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
         merge_state: pr.merge_state_status,
         review_decision: pr.review_decision.unwrap_or_default(),
         ci_status: summarize_checks(&pr.status_check_rollup),
+        is_cross_repository: pr.is_cross_repository,
+        head_owner: pr
+            .head_repository_owner
+            .map(|o| o.login)
+            .unwrap_or_default(),
     })
 }
 
@@ -4337,12 +4354,39 @@ mod tests {
         );
         assert_eq!(detail.merge_state, "CLEAN");
         assert_eq!(detail.review_decision, "");
+        assert!(!detail.is_cross_repository);
+        assert_eq!(detail.head_owner, "");
         assert!(detail.body_truncated);
         assert_eq!(
             detail.body.len(),
             PR_BODY_DISPLAY_BYTES - 1,
             "cut before the 2-byte é"
         );
+
+        let fork_json = serde_json::json!({
+            "number": 6, "title": "Fork PR", "state": "OPEN", "url": "https://github.com/acme/gitpulse/pull/6",
+            "isDraft": false, "author": {"login": "bob"}, "headRefName": "main", "baseRefName": "main",
+            "headRefOid": "c".repeat(40), "body": "", "additions": 1, "deletions": 0, "changedFiles": 1,
+            "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "reviewDecision": null,
+            "statusCheckRollup": [], "isCrossRepository": true,
+            "headRepositoryOwner": {"login": "bob-fork"}
+        });
+        let fork_detail = parse_pr_view(fork_json.to_string().as_bytes()).unwrap();
+        assert!(fork_detail.is_cross_repository);
+        assert_eq!(fork_detail.head_owner, "bob-fork");
+
+        let deleted_fork_json = serde_json::json!({
+            "number": 7, "title": "Deleted fork PR", "state": "OPEN", "url": "https://github.com/acme/gitpulse/pull/7",
+            "isDraft": false, "author": {"login": "ghost"}, "headRefName": "patch-1", "baseRefName": "main",
+            "headRefOid": "d".repeat(40), "body": "", "additions": 1, "deletions": 0, "changedFiles": 1,
+            "mergeable": "UNKNOWN", "mergeStateStatus": "UNKNOWN", "reviewDecision": null,
+            "statusCheckRollup": [], "isCrossRepository": true,
+            "headRepositoryOwner": null
+        });
+        let deleted_fork_detail = parse_pr_view(deleted_fork_json.to_string().as_bytes()).unwrap();
+        assert!(deleted_fork_detail.is_cross_repository);
+        assert_eq!(deleted_fork_detail.head_owner, "");
+
         assert!(parse_pr_view(b"not json").is_err());
     }
 

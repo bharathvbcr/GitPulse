@@ -87,6 +87,11 @@
     withVerdict,
   } from "../github/prActions";
   import {
+    FORK_CHIP_TOOLTIP,
+    formatPrHeadRef,
+    resolvePrLocalState,
+  } from "../github/prLocalStatus";
+  import {
     filterIssues,
     filterPullRequests,
     filterReleases,
@@ -1277,6 +1282,7 @@
             {:else}
               <div class="space-y-2">
                 {#each visiblePrs as pr (pr.number)}
+                  {@const localState = resolvePrLocalState(pr, $repoStore)}
                   <div class="gp-card p-3.5 transition-colors hover:border-accent/35">
                   <div class="flex items-start justify-between gap-3">
                     <div class="min-w-0">
@@ -1287,9 +1293,17 @@
                         {#if pr.is_draft}
                           <span class="gp-chip" data-tone="neutral">draft</span>
                         {/if}
+                        {#if pr.is_cross_repository}
+                          <span class="gp-chip" data-tone="warn" title={FORK_CHIP_TOOLTIP}>fork</span>
+                        {/if}
+                        {#if localState}
+                          <span class="gp-chip" data-tone={localState.tone} title={localState.title}>
+                            {localState.label}
+                          </span>
+                        {/if}
                       </div>
                       <div class="mt-1 text-meta text-textMuted font-mono">
-                        {pr.head_ref} → {pr.base_ref}
+                        {formatPrHeadRef(pr)} → {pr.base_ref}
                         <span class="{ciClass(pr.ci_status)} ml-2">CI {pr.ci_status}</span>
                         <span class="ml-2" title="Open for {formatAge(openHours(pr, velocityNow))}">
                           open {formatAge(openHours(pr, velocityNow))}
@@ -1319,7 +1333,13 @@
                         onclick={() => void openPrWorktree(pr.number)}
                         disabled={prActionsLocked}
                         class="gp-icon-btn hover:text-accent disabled:opacity-40 disabled:cursor-not-allowed"
-                        title={openingWorktree.has(pr.number) ? "Opening worktree…" : "Open in new worktree"}
+                        title={openingWorktree.has(pr.number)
+                          ? "Opening worktree…"
+                          : localState?.kind === "worktree_open"
+                            ? `Reuse open worktree (${localState.branch})`
+                            : localState?.kind === "local_branch" && localState.isPrWorktreeBranch
+                              ? `Reuse local ${localState.branch} worktree`
+                              : "Open in new worktree"}
                         aria-label={openingWorktree.has(pr.number) ? `Opening pull request #${pr.number} in a worktree` : `Open pull request #${pr.number} in a new worktree`}
                       >
                         <FolderGit2 size={14} />
@@ -1329,7 +1349,11 @@
                         onclick={() => void checkoutPr(pr.number)}
                         disabled={prActionsLocked}
                         class="gp-icon-btn hover:text-accent disabled:opacity-40 disabled:cursor-not-allowed"
-                        title={checkingOut.has(pr.number) ? "Checking out…" : "Checkout in place"}
+                        title={checkingOut.has(pr.number)
+                          ? "Checking out…"
+                          : localState?.kind === "checked_out"
+                            ? `Checked out on ${localState.branch} — refresh checkout in place`
+                            : "Checkout in place"}
                         aria-label={checkingOut.has(pr.number) ? `Checking out PR #${pr.number}` : `Checkout pull request #${pr.number} in place`}
                       >
                         <GitBranch size={14} />

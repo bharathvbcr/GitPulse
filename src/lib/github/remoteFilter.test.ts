@@ -127,6 +127,15 @@ describe("filterPullRequests", () => {
   it("treats a whitespace query as no query", () => {
     expect(filterPullRequests(rows, "all", "  ")).toHaveLength(2);
   });
+
+  it("matches fork owner and owner:head_ref queries", () => {
+    const withFork = [
+      ...rows,
+      pr(3, { head_ref: "main", is_cross_repository: true, head_owner: "octocat" }),
+    ];
+    expect(filterPullRequests(withFork, "all", "octocat").map((p) => p.number)).toEqual([3]);
+    expect(filterPullRequests(withFork, "all", "octocat:main").map((p) => p.number)).toEqual([3]);
+  });
 });
 
 describe("filterIssues", () => {

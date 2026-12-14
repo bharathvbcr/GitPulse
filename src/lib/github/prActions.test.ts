@@ -58,6 +58,33 @@ describe("describePrAction", () => {
     expect(confirmation.message).toContain("cannot be undone");
   });
 
+  it("formats fork head refs as owner:branch and clarifies fork branch deletion on merge", () => {
+    const forkPr: PullRequestDetail = {
+      ...pr,
+      head_ref: "main",
+      is_cross_repository: true,
+      head_owner: "contributor",
+    };
+    const confirmation = describePrAction(
+      { kind: "merge", number: 7, method: "squash", delete_branch: true, head_oid: forkPr.head_oid },
+      "acme/gitpulse",
+      { pr: forkPr },
+    );
+    expect(confirmation.message).toContain(
+      "Merge #7 Add search from contributor:main into main as one squashed commit?",
+    );
+    expect(confirmation.message).toContain("fork branch contributor:main");
+    expect(confirmation.message).toContain("contributor's repository");
+    expect(confirmation.message).not.toContain("deleted on GitHub and locally");
+
+    const deletedFork = describePrAction(
+      { kind: "merge", number: 7, method: "merge", delete_branch: false, head_oid: forkPr.head_oid },
+      "acme/gitpulse",
+      { pr: { ...forkPr, head_owner: "" } },
+    );
+    expect(deletedFork.message).toContain("Merge #7 Add search from main into main as a merge commit?");
+  });
+
   it("states that creating never pushes, and quotes a review's text", () => {
     const create = describePrAction(
       { kind: "create", title: " Add search ", body: "", base: "main", draft: true },

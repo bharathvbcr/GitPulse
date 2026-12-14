@@ -22,7 +22,13 @@
     openPullRequestWorktree,
     withVerdict,
   } from "../../github/prActions";
+  import {
+    FORK_CHIP_TOOLTIP,
+    formatPrHeadRef,
+    resolvePrLocalState,
+  } from "../../github/prLocalStatus";
   import type { PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff } from "../../github/types";
+  import { repoStore } from "../../stores/repoStore";
   import { shortHash } from "../../format";
   import UnifiedPatchView from "../UnifiedPatchView.svelte";
   import {
@@ -110,6 +116,7 @@
   });
 
   const open = $derived(detail?.state === "OPEN");
+  const localState = $derived(detail ? resolvePrLocalState(detail, $repoStore) : null);
 
   async function run(action: Parameters<typeof confirmAndRunPrAction>[1], done: string) {
     if (busy) return;
@@ -270,9 +277,17 @@
   {:else if !detail}
     <Skeleton variant="text" count={2} />
   {:else}
-    <div class="flex flex-wrap gap-x-3 gap-y-1 text-meta text-textMuted font-mono">
+    <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-meta text-textMuted font-mono">
       <span>by {detail.author || "unknown"}</span>
-      <span>{detail.head_ref} → {detail.base_ref} @ {shortHash(detail.head_oid)}</span>
+      <span>{formatPrHeadRef(detail)} → {detail.base_ref} @ {shortHash(detail.head_oid)}</span>
+      {#if detail.is_cross_repository}
+        <span class="gp-chip font-sans" data-tone="warn" title={FORK_CHIP_TOOLTIP}>fork</span>
+      {/if}
+      {#if localState}
+        <span class="gp-chip font-sans" data-tone={localState.tone} title={localState.title}>
+          {localState.label}
+        </span>
+      {/if}
       <span><span class="text-ok">+{detail.additions}</span> <span class="text-danger">−{detail.deletions}</span> in {detail.changed_files} files</span>
       <span>CI {detail.ci_status}</span>
       <span>{detail.mergeable.toLowerCase()} · {detail.merge_state.toLowerCase()}</span>
@@ -389,15 +404,27 @@
         class="gp-btn"
         data-size="sm"
         disabled={busy || locked}
+        title={localState?.kind === "worktree_open"
+          ? localState.title
+          : localState?.kind === "local_branch" && localState.isPrWorktreeBranch
+            ? localState.title
+            : "Open this pull request in a linked worktree"}
         onclick={() => void openInWorktree()}
-      >Open in new worktree</button>
+      >{localState?.kind === "worktree_open"
+        ? "Reuse open worktree"
+        : localState?.kind === "local_branch" && localState.isPrWorktreeBranch
+          ? `Reuse ${localState.branch} worktree`
+          : "Open in new worktree"}</button>
       <button
         type="button"
         class="gp-btn"
         data-size="sm"
         disabled={busy || locked}
+        title={localState?.kind === "checked_out"
+          ? localState.title
+          : "Check out this pull request in the current working tree"}
         onclick={() => void checkoutInPlace()}
-      >Checkout in place</button>
+      >{localState?.kind === "checked_out" ? "Refresh checkout in place" : "Checkout in place"}</button>
     </div>
 
     {#if open}

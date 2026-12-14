@@ -1,4 +1,5 @@
 import type { PrAction, PullRequestDetail } from "./types";
+import { formatPrHeadRef } from "./prLocalStatus";
 import { shortHash } from "../format";
 import { invoke } from "../ipc/invoke";
 import { invalidateGitHubContext } from "../ipc/githubContext";
@@ -178,14 +179,21 @@ export function describePrAction(
     }
     case "merge": {
       const pr = context.pr;
+      const headLabel = pr ? formatPrHeadRef(pr) : "";
       const lines = [
-        `Merge #${action.number}${pr ? ` ${pr.title}` : ""}${pr ? ` from ${pr.head_ref} into ${pr.base_ref}` : ""} as ${METHOD_LABEL[action.method]}?`,
+        `Merge #${action.number}${pr ? ` ${pr.title}` : ""}${pr ? ` from ${headLabel} into ${pr.base_ref}` : ""} as ${METHOD_LABEL[action.method]}?`,
         `Only if its head is still ${shortHash(action.head_oid)} — a newer push makes gh refuse rather than merge commits not shown here.`,
       ];
       if (action.delete_branch) {
-        lines.push(
-          `The branch${pr ? ` ${pr.head_ref}` : ""} is then deleted on GitHub and locally; if you have it checked out, gh switches you to the base branch.`,
-        );
+        if (pr?.is_cross_repository) {
+          lines.push(
+            `Because this pull request is from a fork, gh only deletes the fork branch ${headLabel} if you have permission on the contributor's repository; unrelated local branches are left untouched.`,
+          );
+        } else {
+          lines.push(
+            `The branch${pr ? ` ${pr.head_ref}` : ""} is then deleted on GitHub and locally; if you have it checked out, gh switches you to the base branch.`,
+          );
+        }
       }
       lines.push(`${published} A merge cannot be undone from here.`);
       return {
