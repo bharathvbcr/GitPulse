@@ -289,6 +289,50 @@ pub async fn cmd_runner_bring_back(session_id: String) -> Result<SnapshotReview,
     .await
 }
 
+/// Resolves a brought-back session's base commit and local quarantine ref for
+/// in-app diff inspection.
+#[tauri::command(async)]
+pub async fn cmd_runner_quarantine_review(session_id: String) -> Result<SnapshotReview, IpcError> {
+    off_thread(move || {
+        RunnerService::global()
+            .quarantine_review(&session_id)
+            .map_err(CommandError::from)
+    })
+    .await
+}
+
+/// Lands a brought-back session's quarantine ref into the checked-out branch
+/// under full repository trust, the repository mutation lock, and the command
+/// policy/review gate.
+#[tauri::command(async)]
+pub async fn cmd_runner_land_quarantine(
+    session_id: String,
+    expected_tip: String,
+    mode: Option<MergeMode>,
+) -> Result<Guarded<String>, IpcError> {
+    off_thread(move || {
+        let fold = VerdictFold::default();
+        let output = RunnerService::global()
+            .land_quarantine(
+                &session_id,
+                &expected_tip,
+                mode.unwrap_or_default(),
+                &mut |repo_path, args| {
+                    let argv: Vec<&str> =
+                        std::iter::once("git").chain(args.iter().copied()).collect();
+                    fold.record(guard(repo_path, &argv)?);
+                    Ok(())
+                },
+            )
+            .map_err(CommandError::from)?;
+        Ok(Guarded {
+            policy: fold.finish().unwrap_or_else(no_git_verdict),
+            output,
+        })
+    })
+    .await
+}
+
 /// Removes a session's files from its runner.
 #[tauri::command(async)]
 pub async fn cmd_runner_cleanup(session_id: String) -> Result<(), IpcError> {
@@ -485,5 +529,241 @@ mod runner_command_tests {
             "{}",
             refused.message
         );
+    }
+
+    fn git_out(repo: &std::path::Path, args: &[&str]) -> String {
+        crate::engine::git_cli::git_text(repo, args)
+            .unwrap()
+            .trim()
+            .to_string()
+    }
+
+    fn seed_quarantine_fixture(
+        state_dir: &std::path::Path,
+        trusted: bool,
+        with_hook: bool,
+    ) -> (
+        tempfile::TempDir,
+        RunnerService,
+        String,
+        String,
+        String,
+        String,
+    ) {
+        let repo = crate::test_support::git_repo();
+        if with_hook {
+            // Setting a hook path makes the repository non-inert so
+            // `validate_repo_git_safe` refuses it while untrusted.
+            crate::test_support::git_in(repo.path(), &["config", "core.hooksPath", ".githooks"]);
+        }
+        std::fs::write(repo.path().join("shared.txt"), "base\n").unwrap();
+        crate::test_support::git_in(repo.path(), &["add", "shared.txt"]);
+        crate::test_support::git_in(repo.path(), &["commit", "-q", "-m", "base"]);
+        let base = git_out(repo.path(), &["rev-parse", "HEAD"]);
+        let repo_key = crate::runner::bundle::repo_key(repo.path()).unwrap();
+
+        crate::test_support::git_in(repo.path(), &["checkout", "-q", "--detach", &base]);
+        std::fs::write(repo.path().join("remote.txt"), "from runner\n").unwrap();
+        std::fs::write(repo.path().join("shared.txt"), "runner change\n").unwrap();
+        crate::test_support::git_in(repo.path(), &["add", "remote.txt", "shared.txt"]);
+        crate::test_support::git_in(repo.path(), &["commit", "-q", "-m", "remote work"]);
+        let tip = git_out(repo.path(), &["rev-parse", "HEAD"]);
+        let tree = git_out(repo.path(), &["rev-parse", "HEAD^{tree}"]);
+
+        let sid = "0123456789abcdef".to_string();
+        let qref = format!("refs/gitpulse/quarantine/runners/box/{sid}");
+        crate::test_support::git_in(repo.path(), &["update-ref", &qref, &tip]);
+        crate::test_support::git_in(repo.path(), &["switch", "-q", "main"]);
+        if !trusted {
+            let _ = crate::repository_trust::revoke(repo.path().to_str().unwrap());
+        }
+
+        let svc = stub_service(state_dir);
+        let runners_file = crate::runner::registry::RunnersFile {
+            version: crate::runner::registry::VERSION,
+            runners: vec![crate::runner::registry::Runner {
+                id: "r-000000000001".into(),
+                alias: "box".into(),
+                label: "Box".into(),
+                added_at: 1_700_000_000_000,
+                origin: crate::runner::registry::Origin::User,
+                ssh: crate::runner::registry::SshRef::user(),
+                target: "dev@box:22".into(),
+                provisioner: None,
+                last_probe: None,
+                tools: None,
+                last_used_at: None,
+                sessions: vec![crate::runner::registry::Session {
+                    id: sid.clone(),
+                    repo_path: repo.path().to_string_lossy().into_owned(),
+                    repo_key,
+                    head: base.clone(),
+                    launcher: "claude".into(),
+                    mode: Some("ask".into()),
+                    created_at: 1_700_000_000_000,
+                    state: crate::runner::registry::SessionState::Ended,
+                    brought_back_tree: Some(tree),
+                    run_id: None,
+                    active_since: None,
+                    missed: 0,
+                    last_missed_at: None,
+                }],
+                unsupported: Vec::new(),
+            }],
+            provision_budget: None,
+        };
+        crate::runner::registry::save(Some(&state_dir.join("runners.json")), &runners_file)
+            .unwrap();
+        (repo, svc, sid, base, tip, qref)
+    }
+
+    #[test]
+    fn quarantine_review_enforces_trust_and_handles_missing_ref() {
+        let state_dir = tempfile::tempdir().unwrap();
+        let (repo, svc, sid, base, tip, qref) =
+            seed_quarantine_fixture(state_dir.path(), false, true);
+        let _guard = RunnerService::override_global(&svc);
+
+        let err = run(cmd_runner_quarantine_review(sid.clone()))
+            .expect_err("untrusted non-inert repo must be refused");
+        assert!(
+            err.message.contains(crate::repository_trust::REQUIRED),
+            "expected repository trust refusal"
+        );
+
+        crate::test_support::trust_repo(repo.path());
+        let review = run(cmd_runner_quarantine_review(sid.clone())).unwrap();
+        assert_eq!(review.merge_base, base);
+        assert_eq!(review.manifest.tip_oid, tip);
+        assert_eq!(review.quarantine_ref, qref);
+        assert_eq!(review.files_total, 2);
+
+        crate::test_support::git_in(repo.path(), &["update-ref", "-d", &qref]);
+        let missing = run(cmd_runner_quarantine_review(sid))
+            .expect_err("pruned quarantine ref must be refused");
+        assert!(
+            missing.message.contains("[snapshot_refused]"),
+            "expected snapshot_refused code"
+        );
+        assert!(
+            missing.message.contains("Bring the session back again"),
+            "expected fresh bring-back guidance"
+        );
+    }
+
+    #[test]
+    fn land_quarantine_refuses_untrusted_repo() {
+        let state_dir = tempfile::tempdir().unwrap();
+        let (_repo, svc, sid, _base, tip, _qref) =
+            seed_quarantine_fixture(state_dir.path(), false, false);
+        let _guard = RunnerService::override_global(&svc);
+
+        let err = run(cmd_runner_land_quarantine(
+            sid,
+            tip,
+            Some(MergeMode::Default),
+        ))
+        .expect_err("untrusted repo must be refused for landing");
+        assert!(
+            err.message.contains(crate::repository_trust::REQUIRED),
+            "expected repository trust refusal"
+        );
+    }
+
+    #[test]
+    fn land_quarantine_is_blocked_by_review_gate() {
+        let state_dir = tempfile::tempdir().unwrap();
+        let (repo, svc, sid, base, tip, qref) =
+            seed_quarantine_fixture(state_dir.path(), true, false);
+        let _guard = RunnerService::override_global(&svc);
+
+        let common = crate::harness::review::common_dir(repo.path()).unwrap();
+        crate::tool_config::set_review_gate(Some(&common), Some(true)).unwrap();
+        let result = run(cmd_runner_land_quarantine(
+            sid,
+            tip.clone(),
+            Some(MergeMode::Default),
+        ));
+        let _ = crate::tool_config::set_review_gate(Some(&common), None);
+
+        let err = result.expect_err("review gate must block unreviewed quarantine ref");
+        assert!(
+            err.message.contains("review gate") || err.message.contains("no task run recorded"),
+            "expected review gate block"
+        );
+        assert_eq!(git_out(repo.path(), &["rev-parse", "HEAD"]), base);
+        assert_eq!(git_out(repo.path(), &["rev-parse", &qref]), tip);
+    }
+
+    #[test]
+    fn land_quarantine_clean_modes_dirty_tree_and_conflict_abort() {
+        for mode in [
+            MergeMode::Default,
+            MergeMode::FfOnly,
+            MergeMode::NoFf,
+            MergeMode::Squash,
+        ] {
+            let state_dir = tempfile::tempdir().unwrap();
+            let (repo, svc, sid, base, tip, _qref) =
+                seed_quarantine_fixture(state_dir.path(), true, false);
+            let _guard = RunnerService::override_global(&svc);
+
+            let landed = run(cmd_runner_land_quarantine(sid, tip.clone(), Some(mode))).unwrap();
+            assert!(!landed.output.is_empty());
+            assert!(repo.path().join("remote.txt").exists());
+            let head = git_out(repo.path(), &["rev-parse", "HEAD"]);
+            assert_ne!(head, base);
+            if matches!(mode, MergeMode::Default | MergeMode::FfOnly) {
+                assert_eq!(head, tip);
+            }
+        }
+
+        // Dirty working tree refuses and preserves quarantine ref.
+        {
+            let state_dir = tempfile::tempdir().unwrap();
+            let (repo, svc, sid, base, tip, qref) =
+                seed_quarantine_fixture(state_dir.path(), true, false);
+            let _guard = RunnerService::override_global(&svc);
+
+            std::fs::write(repo.path().join("dirty.txt"), "untracked").unwrap();
+            let err = run(cmd_runner_land_quarantine(
+                sid,
+                tip.clone(),
+                Some(MergeMode::Default),
+            ))
+            .expect_err("dirty working tree must be refused");
+            assert!(
+                err.message.contains("uncommitted changes"),
+                "expected dirty working tree refusal"
+            );
+            assert_eq!(git_out(repo.path(), &["rev-parse", "HEAD"]), base);
+            assert_eq!(git_out(repo.path(), &["rev-parse", &qref]), tip);
+        }
+
+        // Merge conflict aborts cleanly without deleting quarantine ref.
+        for mode in [MergeMode::Default, MergeMode::Squash] {
+            let state_dir = tempfile::tempdir().unwrap();
+            let (repo, svc, sid, _base, tip, qref) =
+                seed_quarantine_fixture(state_dir.path(), true, false);
+            let _guard = RunnerService::override_global(&svc);
+
+            std::fs::write(repo.path().join("shared.txt"), "local conflicting edit\n").unwrap();
+            crate::test_support::git_in(repo.path(), &["add", "shared.txt"]);
+            crate::test_support::git_in(repo.path(), &["commit", "-q", "-m", "local conflict"]);
+            let pre_head = git_out(repo.path(), &["rev-parse", "HEAD"]);
+
+            let err = run(cmd_runner_land_quarantine(sid, tip.clone(), Some(mode)))
+                .expect_err("conflicting merge must be refused");
+            assert!(
+                err.message.contains("aborted cleanly"),
+                "expected clean abort message"
+            );
+            assert_eq!(git_out(repo.path(), &["rev-parse", "HEAD"]), pre_head);
+            assert!(
+                git_out(repo.path(), &["status", "--porcelain"]).is_empty(),
+                "working tree must be clean after conflict abort"
+            );
+            assert_eq!(git_out(repo.path(), &["rev-parse", &qref]), tip);
+        }
     }
 }

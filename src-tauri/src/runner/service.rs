@@ -28,7 +28,10 @@ use super::types::{
 use super::wire::{self, is_session_id};
 #[cfg(feature = "gui")]
 use crate::desktop::confirm;
-use crate::engine::git_cli::{git_with_timeout, validate_repo};
+use crate::engine::git_cli::{
+    git_text, git_with_timeout, resolve_git_dir, validate_repo, validate_repo_git_safe,
+};
+use crate::engine::git_writer::{repo_mutation_lock, validate_ref_name, GitWriter, MergeMode};
 use crate::ipc_error::CommandError;
 use crate::terminal::session_identity::{Placement, Workspace};
 use crate::terminal::TerminalSpawned;
@@ -3942,6 +3945,212 @@ impl RunnerService {
             Ok(())
         })?;
         Ok(review)
+    }
+
+    /// Resolves `session.head` and `refs/gitpulse/quarantine/<lane>^{commit}` for
+    /// any brought-back session so the UI can open its diff in `DiffViewer`.
+    /// Read-only: admits repositories accepted by `validate_repo_git_safe`.
+    pub fn quarantine_review(&self, session_id: &str) -> Result<SnapshotReview, RunnerError> {
+        self.gate_features(false)?;
+        let file = self.load()?;
+        let (runner, session) = Self::session_in(&file, session_id)?;
+        let (runner, session) = (runner.clone(), session.clone());
+        if session.brought_back_tree.is_none() {
+            return Err(refuse(
+                Code::SnapshotRefused,
+                "This session has not been brought back yet. Bring it back first.",
+            )
+            .into());
+        }
+        let repo = validate_repo_git_safe(&session.repo_path)?;
+        if local_bundle::repo_key(&repo)? != session.repo_key {
+            return Err(refuse(
+                Code::SnapshotRefused,
+                "That repository is not the one the session came from.",
+            )
+            .into());
+        }
+        let lane = format!("runners/{}/{}", runner.alias, session.id);
+        let review = local_bundle::inspect_quarantine_ref(
+            &repo,
+            &lane,
+            &session.head,
+            &session.repo_key,
+            iso(session.created_at),
+        )?;
+        Ok(review)
+    }
+
+    /// Lands a brought-back session's quarantine ref into the repository's
+    /// checked-out branch under full repository trust, the repository mutation
+    /// lock, and the command policy/review gate.
+    ///
+    /// Dirty working trees and merge conflicts abort cleanly without deleting
+    /// `refs/gitpulse/quarantine/<lane>` so no remote work is lost.
+    pub fn land_quarantine(
+        &self,
+        session_id: &str,
+        expected_tip: &str,
+        mode: MergeMode,
+        gate: &mut dyn FnMut(&str, &[&str]) -> Result<(), CommandError>,
+    ) -> Result<String, RunnerError> {
+        self.gate_features(false)?;
+        if !is_hex_oid(expected_tip) {
+            return Err(refuse(
+                Code::SnapshotRefused,
+                "Expected quarantine commit OID is invalid.",
+            )
+            .into());
+        }
+        let file = self.load()?;
+        let (runner, session) = Self::session_in(&file, session_id)?;
+        let (runner, session) = (runner.clone(), session.clone());
+        if session.brought_back_tree.is_none() {
+            return Err(refuse(
+                Code::SnapshotRefused,
+                "This session has not been brought back yet. Bring it back first.",
+            )
+            .into());
+        }
+        let repo = validate_repo(&session.repo_path)?;
+        if local_bundle::repo_key(&repo)? != session.repo_key {
+            return Err(refuse(
+                Code::SnapshotRefused,
+                "That repository is not the one the session came from.",
+            )
+            .into());
+        }
+        let repo_lock = repo_mutation_lock(&repo);
+        let _lock_guard = repo_lock.lock().unwrap_or_else(PoisonError::into_inner);
+
+        let lane = format!("runners/{}/{}", runner.alias, session.id);
+        let quarantine_ref = format!("{}{lane}", local_bundle::QUARANTINE_PREFIX);
+        validate_ref_name(&quarantine_ref)?;
+
+        let resolved_tip = git_out(
+            &repo,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{quarantine_ref}^{{commit}}"),
+            ],
+        )
+        .map_err(|_| {
+            refuse(
+                Code::SnapshotRefused,
+                format!(
+                    "Quarantine ref {quarantine_ref} is missing or was pruned. Bring the session back again before landing."
+                ),
+            )
+        })?
+        .trim()
+        .to_string();
+
+        if resolved_tip != expected_tip {
+            return Err(refuse(
+                Code::SnapshotRefused,
+                format!(
+                    "Quarantine ref {quarantine_ref} now points to {}, not {}. Refresh the review before landing.",
+                    short(&resolved_tip),
+                    short(expected_tip)
+                ),
+            )
+            .into());
+        }
+
+        let status = git_text(&repo, &["status", "--porcelain"])?;
+        if !status.trim().is_empty() {
+            return Err(refuse(
+                Code::SnapshotRefused,
+                "Working tree has uncommitted changes. Commit or stash them before landing quarantine work.",
+            )
+            .into());
+        }
+
+        let clear_squash_msg = |repo: &Path| {
+            if let Ok(git_dir) = resolve_git_dir(repo) {
+                let _ = std::fs::remove_file(git_dir.join("SQUASH_MSG"));
+            }
+        };
+
+        if mode == MergeMode::Squash {
+            GitWriter::require_commit_identity(&repo)?;
+            let merge_argv = GitWriter::merge_argv(&quarantine_ref, MergeMode::Squash);
+            gate(&session.repo_path, &merge_argv)?;
+            if let Err(err) = git_text(&repo, &merge_argv) {
+                let _ = git_text(&repo, &["reset", "--merge"]);
+                clear_squash_msg(&repo);
+                return Err(refuse(
+                    Code::SnapshotRefused,
+                    format!(
+                        "Squash merge of {quarantine_ref} conflicted or failed and was aborted cleanly; the quarantine ref was preserved. ({})",
+                        err.message()
+                    ),
+                )
+                .into());
+            }
+            let staged = git_text(&repo, &["diff", "--cached", "--name-only"])?;
+            if staged.trim().is_empty() {
+                clear_squash_msg(&repo);
+                return Ok(format!(
+                    "Nothing to squash: {quarantine_ref} is already merged"
+                ));
+            }
+            let commit_argv = GitWriter::squash_commit_argv(&quarantine_ref);
+            let commit_refs: Vec<&str> = commit_argv.iter().map(String::as_str).collect();
+            if let Err(err) = gate(&session.repo_path, &commit_refs) {
+                let _ = git_text(&repo, &["reset", "--merge"]);
+                clear_squash_msg(&repo);
+                return Err(err.into());
+            }
+            if let Err(err) = git_text(&repo, &commit_refs) {
+                let _ = git_text(&repo, &["reset", "--merge"]);
+                clear_squash_msg(&repo);
+                return Err(refuse(
+                    Code::SnapshotRefused,
+                    format!(
+                        "Squash commit for {quarantine_ref} failed and staged changes were rolled back; the quarantine ref was preserved. ({})",
+                        err.message()
+                    ),
+                )
+                .into());
+            }
+            return Ok(format!("Squashed {quarantine_ref} into one commit"));
+        }
+
+        if mode != MergeMode::FfOnly {
+            GitWriter::require_commit_identity(&repo)?;
+        }
+        let merge_argv = GitWriter::merge_argv(&quarantine_ref, mode);
+        gate(&session.repo_path, &merge_argv)?;
+        match git_text(&repo, &merge_argv) {
+            Ok(out) => {
+                let trimmed = out.trim();
+                if trimmed.is_empty() {
+                    Ok(format!("Landed {quarantine_ref}"))
+                } else {
+                    Ok(trimmed.to_string())
+                }
+            }
+            Err(err) => {
+                if mode != MergeMode::FfOnly {
+                    if let Ok(git_dir) = resolve_git_dir(&repo) {
+                        if git_dir.join("MERGE_HEAD").exists() {
+                            let _ = git_text(&repo, &["merge", "--abort"]);
+                        }
+                    }
+                }
+                Err(refuse(
+                    Code::SnapshotRefused,
+                    format!(
+                        "Landing {quarantine_ref} failed and was aborted cleanly; the quarantine ref was preserved. ({})",
+                        err.message()
+                    ),
+                )
+                .into())
+            }
+        }
     }
 
     /// Removes a session's files from the runner. Refused while it runs; asks

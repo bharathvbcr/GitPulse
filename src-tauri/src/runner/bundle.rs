@@ -27,7 +27,7 @@ const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 const RAW_CAP: usize = 4 * 1024 * 1024;
 const NAMED: usize = 10;
 const BUNDLE_TIMEOUT: Duration = Duration::from_secs(600);
-const QUARANTINE_PREFIX: &str = "refs/gitpulse/quarantine/";
+pub(crate) const QUARANTINE_PREFIX: &str = "refs/gitpulse/quarantine/";
 
 #[cfg(windows)]
 const NO_HOOKS: &str = "core.hooksPath=NUL";
@@ -732,6 +732,97 @@ pub fn import_into_quarantine(
         lane: manifest.lane.clone(),
         quarantine_ref,
         merge_base: manifest.base_oid.clone(),
+        manifest,
+        files,
+        files_total,
+        files_truncated,
+    })
+}
+
+/// Builds a [`SnapshotReview`] for an already-imported quarantine ref without
+/// touching the network, working tree, or index.
+pub(crate) fn inspect_quarantine_ref(
+    repo: &Path,
+    lane: &str,
+    base_oid: &str,
+    repo_key: &str,
+    created_at: String,
+) -> Result<SnapshotReview, LocalBundleError> {
+    if !is_hex_oid(base_oid) {
+        return Err(snapshot_refused("Session base commit OID is invalid."));
+    }
+    let quarantine_ref = format!("{QUARANTINE_PREFIX}{lane}");
+    validate_ref_name(&quarantine_ref).map_err(git_failed)?;
+
+    git_out(
+        repo,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{base_oid}^{{commit}}"),
+        ],
+    )
+    .map_err(|_| {
+        snapshot_refused(format!(
+            "The base commit ({base_oid}) is missing from this repository."
+        ))
+    })?;
+
+    let tip_oid = git_out(
+        repo,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{quarantine_ref}^{{commit}}"),
+        ],
+    )
+    .map_err(|_| {
+        snapshot_refused(format!(
+            "Quarantine ref {quarantine_ref} is missing or was pruned. Bring the session back again to inspect its diff."
+        ))
+    })?
+    .trim()
+    .to_string();
+
+    let raw = git_bytes_capped(
+        repo,
+        &hardened(&[
+            "diff-tree",
+            "-r",
+            "--raw",
+            "-z",
+            "--no-commit-id",
+            base_oid,
+            &tip_oid,
+        ]),
+        RAW_CAP,
+    )
+    .map(|(bytes, _)| bytes)
+    .map_err(git_failed)?;
+
+    let mut files = parse_raw_diff_z(&raw);
+    let files_total = files.len();
+    let files_truncated = files_total > 500;
+    files.truncate(500);
+
+    let id = format!("review-{}", ID_SEQ.fetch_add(1, Ordering::Relaxed) + 1);
+    let manifest = SnapshotManifest {
+        format_version: FORMAT_VERSION,
+        source_repo_fingerprint: repo_key.to_string(),
+        lane: lane.to_string(),
+        base_oid: base_oid.to_string(),
+        tip_oid,
+        created_at,
+        files_changed: u32::try_from(files_total).unwrap_or(u32::MAX),
+    };
+
+    Ok(SnapshotReview {
+        id,
+        lane: lane.to_string(),
+        quarantine_ref,
+        merge_base: base_oid.to_string(),
         manifest,
         files,
         files_total,

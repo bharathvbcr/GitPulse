@@ -24,6 +24,10 @@ use crate::engine::git_cli;
 /// (`workbench::agent_worktree`).
 pub(crate) const ATTEMPT_BRANCH_PREFIX: &str = "gitpulse/";
 
+/// The ref prefix GitPulse gives a brought-back remote runner session
+/// (`runner::bundle::QUARANTINE_PREFIX`).
+pub(crate) const QUARANTINE_REF_PREFIX: &str = "refs/gitpulse/quarantine/";
+
 /// Upper bound on the attempt branches one gate decision considers. A
 /// repository with more is refused rather than judged on a prefix of them.
 const MAX_ATTEMPT_BRANCHES: usize = 512;
@@ -109,15 +113,19 @@ pub(crate) fn attempts_landed(
         repo,
         &[
             "for-each-ref",
-            "--format=%(refname:short) %(objectname)",
+            "--format=%(refname) %(objectname)",
             &format!("refs/heads/{ATTEMPT_BRANCH_PREFIX}"),
+            QUARANTINE_REF_PREFIX,
         ],
     )?;
     let attempts: Vec<Landed> = listing
         .lines()
         .filter_map(|line| line.split_once(' '))
-        .map(|(branch, tip)| Landed {
-            branch: branch.to_string(),
+        .map(|(refname, tip)| Landed {
+            branch: refname
+                .strip_prefix("refs/heads/")
+                .unwrap_or(refname)
+                .to_string(),
             tip: tip.to_string(),
         })
         .collect();
@@ -472,5 +480,45 @@ mod tests {
         assert_eq!(payload["files_changed"], 1);
         assert_eq!(payload["head_oid"], tip.as_str());
         assert_eq!(payload["diff_digest"].as_str().unwrap().len(), 64);
+    }
+
+    #[test]
+    fn a_quarantine_ref_is_found_by_name_by_commit_and_by_range() {
+        let dir = crate::test_support::git_repo();
+        std::fs::write(dir.path().join("a.txt"), "a").unwrap();
+        git_in(dir.path(), &["add", "a.txt"]);
+        git_in(dir.path(), &["commit", "-q", "-m", "base"]);
+        let base = git_cli::git_text(dir.path(), &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        git_in(dir.path(), &["checkout", "-q", "--detach", &base]);
+        std::fs::write(dir.path().join("remote.txt"), "remote").unwrap();
+        git_in(dir.path(), &["add", "remote.txt"]);
+        git_in(dir.path(), &["commit", "-q", "-m", "remote session"]);
+        let tip = git_cli::git_text(dir.path(), &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let qref = "refs/gitpulse/quarantine/runners/box/0123456789abcdef";
+        git_in(dir.path(), &["update-ref", qref, &tip]);
+        git_in(dir.path(), &["switch", "-q", "main"]);
+
+        let expect = vec![Landed {
+            branch: qref.to_string(),
+            tip: tip.clone(),
+        }];
+        for revision in [qref.to_string(), tip.clone(), format!("main..{tip}")] {
+            assert_eq!(
+                attempts_landed(dir.path(), std::slice::from_ref(&revision)).unwrap(),
+                expect,
+                "{revision}"
+            );
+        }
+        assert!(attempts_landed(dir.path(), &["main".to_string()])
+            .unwrap()
+            .is_empty());
     }
 }

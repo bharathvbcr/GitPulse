@@ -1107,6 +1107,8 @@ pub fn run() {
             cmd_runner_sessions,
             cmd_runner_stop,
             cmd_runner_bring_back,
+            cmd_runner_quarantine_review,
+            cmd_runner_land_quarantine,
             cmd_runner_cleanup,
             cmd_provision_status,
             cmd_provision_budget_set,

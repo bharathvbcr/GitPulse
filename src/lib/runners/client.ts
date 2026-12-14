@@ -1,4 +1,6 @@
 import { invoke } from "../ipc/invoke";
+import type { MergeMode } from "../branches/mergeSelection";
+import type { Guarded } from "../stores/harnessStore";
 import type { ChannelFactory, PtyBus } from "../terminal/ptyBus";
 import { ptyBus } from "../terminal/ptyBus.tauri";
 
@@ -466,6 +468,22 @@ export function bringBackRunnerSession(sessionId: string): Promise<SnapshotRevie
   return invoke<SnapshotReview>("cmd_runner_bring_back", { sessionId });
 }
 
+export function getRunnerQuarantineReview(sessionId: string): Promise<SnapshotReview> {
+  return invoke<SnapshotReview>("cmd_runner_quarantine_review", { sessionId });
+}
+
+export function landRunnerQuarantine(
+  sessionId: string,
+  expectedTip: string,
+  mode: MergeMode = "default",
+): Promise<Guarded<string>> {
+  return invoke<Guarded<string>>("cmd_runner_land_quarantine", {
+    sessionId,
+    expectedTip,
+    mode,
+  });
+}
+
 export function cleanupRunnerSession(sessionId: string): Promise<void> {
   return invoke<void>("cmd_runner_cleanup", { sessionId });
 }
@@ -542,10 +560,10 @@ export function probeNotice(probe: RunnerProbe): string {
 
 /** A sentence when the bring-back list is a capped sample; `null` when it is the whole list. */
 export function truncationNotice(
-  review: Pick<SnapshotReview, "files" | "files_total" | "files_truncated" | "merge_base" | "quarantine_ref">,
+  review: Pick<SnapshotReview, "files" | "files_total" | "files_truncated">,
 ): string | null {
   if (!review.files_truncated) return null;
-  return `Showing first ${review.files.length} of ${review.files_total} files. Inspect the rest with git diff ${review.merge_base}..${review.quarantine_ref}`;
+  return `Showing first ${review.files.length} of ${review.files_total} files. Open the full diff in DiffViewer to inspect all changes.`;
 }
 
 export type Parsed = { ok: true; value: number } | { ok: false; error: string };

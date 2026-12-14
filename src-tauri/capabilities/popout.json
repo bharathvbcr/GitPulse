@@ -406,6 +406,8 @@
     "allow-cmd-runner-sessions",
     "allow-cmd-runner-stop",
     "allow-cmd-runner-bring-back",
+    "allow-cmd-runner-quarantine-review",
+    "allow-cmd-runner-land-quarantine",
     "allow-cmd-runner-cleanup",
     "allow-cmd-provision-status",
     "allow-cmd-provision-budget-set",

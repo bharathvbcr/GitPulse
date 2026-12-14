@@ -14,9 +14,11 @@ import {
   formatRunnerBytes,
   getCloudVmsConfig,
   getProvisionStatus,
+  getRunnerQuarantineReview,
   getRunnerStatus,
   grantRunnerApproval,
   isValidHostPublicKeyFormat,
+  landRunnerQuarantine,
   listRunnerApprovals,
   parseBudgetCapCents,
   parseHourlyEstimateCents,
@@ -156,6 +158,23 @@ describe("runners/client — all 17 Wave-2 runner & cloud_vms IPCs", () => {
 
     await bringBackRunnerSession("s-1");
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_bring_back", { sessionId: "s-1" });
+
+    await getRunnerQuarantineReview("s-1");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_quarantine_review", { sessionId: "s-1" });
+
+    await landRunnerQuarantine("s-1", "deadbeef", "squash");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_land_quarantine", {
+      sessionId: "s-1",
+      expectedTip: "deadbeef",
+      mode: "squash",
+    });
+
+    await landRunnerQuarantine("s-1", "deadbeef");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_land_quarantine", {
+      sessionId: "s-1",
+      expectedTip: "deadbeef",
+      mode: "default",
+    });
 
     await cleanupRunnerSession("s-1");
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_cleanup", { sessionId: "s-1" });
@@ -335,10 +354,10 @@ describe("runner panel helpers", () => {
     expect(ready).toContain("Advisory: claude_signin");
   });
 
-  it("truncationNotice carries both numbers and the command, and is null for a whole list", () => {
-    const base = { files: [{ path: "a", status: "M", old_mode: "", new_mode: "" }], files_total: 900, merge_base: "m", quarantine_ref: "q" };
+  it("truncationNotice carries both numbers and directs users to DiffViewer, and is null for a whole list", () => {
+    const base = { files: [{ path: "a", status: "M", old_mode: "", new_mode: "" }], files_total: 900 };
     expect(truncationNotice({ ...base, files_truncated: true })).toBe(
-      "Showing first 1 of 900 files. Inspect the rest with git diff m..q",
+      "Showing first 1 of 900 files. Open the full diff in DiffViewer to inspect all changes.",
     );
     expect(truncationNotice({ ...base, files_truncated: false })).toBeNull();
   });

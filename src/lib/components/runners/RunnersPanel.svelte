@@ -4,6 +4,7 @@
     Cloud,
     Cpu,
     Download,
+    FileDiff,
     HardDrive,
     Play,
     Plus,
@@ -31,6 +32,7 @@
     formatRunnerBytes,
     getCloudVmsConfig,
     getProvisionStatus,
+    getRunnerQuarantineReview,
     getRunnerStatus,
     grantRunnerApproval,
     isValidHostPublicKeyFormat,
@@ -100,6 +102,7 @@
   /** The accounts this start can pick from; empty hides the picker. */
   const startChoices = $derived(startSigninChoices(approvals, startRunnerId, startLauncher));
   let lastBringBack = $state<SnapshotReview | null>(null);
+  let lastBringBackSessionId = $state<string | null>(null);
 
   // Cloud VMs config & budget form
   let budgetCapDollars = $state("50");
@@ -292,8 +295,24 @@
     try {
       const review = await bringBackRunnerSession(sessionId);
       lastBringBack = review;
+      lastBringBackSessionId = sessionId;
       notice = `Brought back ${review.files_total} file(s) to quarantine ref ${review.quarantine_ref}${review.files_truncated ? " (the list shown is partial)" : ""}.`;
       sessions = await listRunnerSessions($currentRepoPath);
+    } catch (err) {
+      error = formatError(err);
+    } finally {
+      busyId = null;
+    }
+  }
+
+  async function handleReviewQuarantine(sessionId: string) {
+    busyId = `review:${sessionId}`;
+    error = null;
+    try {
+      const review = await getRunnerQuarantineReview(sessionId);
+      lastBringBack = review;
+      lastBringBackSessionId = sessionId;
+      notice = `Loaded quarantine review for ${review.quarantine_ref} (${review.files_total} file(s)).`;
     } catch (err) {
       error = formatError(err);
     } finally {
@@ -853,6 +872,19 @@
                 <Download size={11} />
                 <span>Bring back</span>
               </button>
+              {#if session.brought_back}
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-size="sm"
+                  onclick={() => void handleReviewQuarantine(session.id)}
+                  disabled={busyId === `review:${session.id}`}
+                  data-testid="runner-session-review-btn"
+                >
+                  <FileDiff size={11} />
+                  <span>Review</span>
+                </button>
+              {/if}
               <button type="button" class="gp-btn" data-size="sm" onclick={() => void handleCleanup(session.id)} disabled={busyId === `cleanup:${session.id}`}>
                 <Trash2 size={11} />
                 <span>Cleanup</span>
@@ -865,6 +897,19 @@
   </div>
 
   {#if lastBringBack}
-    <BringBackReview review={lastBringBack} />
+    <BringBackReview
+      review={lastBringBack}
+      sessionId={lastBringBackSessionId}
+      onLanded={({ output }) => {
+        notice = output || `Landed ${lastBringBack?.quarantine_ref ?? "quarantine ref"}.`;
+        error = null;
+        void listRunnerSessions($currentRepoPath).then((next) => {
+          sessions = next;
+        });
+      }}
+      onError={(msg) => {
+        error = msg;
+      }}
+    />
   {/if}
 </section>
