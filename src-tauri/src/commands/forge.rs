@@ -222,6 +222,94 @@ pub async fn cmd_github_pr_action(
     .await
 }
 
+/// Fetches inline pull-request review threads (including resolved/outdated
+/// status) via `gh api`. Read-only and ungated; degrades honestly when `gh`
+/// or a GitHub remote is unavailable.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_review_comments(
+    repo_path: String,
+    number: u64,
+) -> Result<crate::diff::inline_review::PrReviewThreadsReport, IpcError> {
+    off_thread(move || {
+        Ok(crate::diff::inline_review::fetch_pr_review_threads(
+            &repo_path, number,
+        ))
+    })
+    .await
+}
+
+/// Posts a line-level pull-request inline review comment or thread reply via
+/// `gh api`. The argv is constructed once, judged by the Manvi command gate,
+/// and executed verbatim.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_post_review_comment(
+    repo_path: String,
+    input: crate::diff::inline_review::PrInlineCommentInput,
+) -> Result<Guarded<crate::diff::inline_review::PrReviewComment>, IpcError> {
+    off_thread(move || {
+        let remote = discover_github_remote(&repo_path)?
+            .ok_or_else(|| "No GitHub remote configured".to_string())?;
+        let argv = crate::diff::inline_review::build_pr_review_comment_argv(&remote, &input)?;
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let policy = guard(&repo_path, &refs)?;
+        let output = crate::diff::inline_review::post_pr_review_comment(&repo_path, &argv)?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
+/// Resolves or unresolves a GitHub GraphQL pull-request review thread.
+/// The argv is constructed once, judged by the Manvi command gate, and
+/// executed verbatim.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_set_thread_resolved(
+    repo_path: String,
+    thread_id: String,
+    resolved: bool,
+) -> Result<Guarded<crate::diff::inline_review::PrThreadResolutionResult>, IpcError> {
+    off_thread(move || {
+        let remote = discover_github_remote(&repo_path)?
+            .ok_or_else(|| "No GitHub remote configured".to_string())?;
+        let argv = crate::diff::inline_review::build_pr_thread_resolution_argv(
+            &remote, &thread_id, resolved,
+        )?;
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let policy = guard(&repo_path, &refs)?;
+        let output =
+            crate::diff::inline_review::set_pr_thread_resolved(&repo_path, &argv, resolved)?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
+/// Submits a batched pull-request review (verdict, optional summary, and
+/// anchored inline comments) in one atomic `gh api --input -` request.
+/// The argv is constructed once, judged by the Manvi command gate, and
+/// executed verbatim.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_submit_review(
+    repo_path: String,
+    input: crate::diff::inline_review::PrBatchedReviewInput,
+) -> Result<Guarded<crate::diff::inline_review::PrReviewSubmitted>, IpcError> {
+    off_thread(move || {
+        let remote = discover_github_remote(&repo_path)?
+            .ok_or_else(|| "No GitHub remote configured".to_string())?;
+        let comment_count = input.comments.len();
+        let (argv, stdin_bytes) =
+            crate::diff::inline_review::build_pr_submit_review_request(&remote, &input)?;
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let policy = guard(&repo_path, &refs)?;
+        let output = crate::diff::inline_review::submit_pr_review(
+            &repo_path,
+            &argv,
+            &stdin_bytes,
+            comment_count,
+        )?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
 /// The repository's Actions workflows (`gh workflow list`). A separate,
 /// lazily-loaded command rather than another section of
 /// [`cmd_github_context`]: that call already serializes four gh round trips,

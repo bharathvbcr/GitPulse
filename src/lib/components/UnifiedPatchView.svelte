@@ -1,7 +1,23 @@
 <script lang="ts">
-  import { ChevronDown, ChevronRight, FileDiff, Filter, MessageSquarePlus, Trash2 } from "@lucide/svelte";
+  import {
+    CheckCircle2,
+    ChevronDown,
+    ChevronRight,
+    FileDiff,
+    Filter,
+    MessageSquarePlus,
+    RotateCcw,
+    Send,
+    Trash2,
+  } from "@lucide/svelte";
   import { splitUnifiedPatch, type UnifiedFileStatus } from "../diff/unifiedPatch";
   import type { AddReviewCommentInput, ReviewComment, ReviewCommentSide } from "../diff/reviewComments";
+  import {
+    formatThreadTimestamp,
+    isResolvableThread,
+    threadsAtPrLine,
+    type PrReviewThread,
+  } from "../github/inlineReview";
 
   interface Props {
     patch: string;
@@ -13,6 +29,25 @@
     comments?: readonly ReviewComment[];
     onAddComment?: (input: Omit<AddReviewCommentInput, "scopeKey">) => void;
     onRemoveComment?: (id: string) => void;
+    /** Anchored GitHub inline review threads to render below matching diff lines. */
+    reviewThreads?: readonly PrReviewThread[];
+    /** Hide resolved GitHub review threads when true. */
+    hideResolvedThreads?: boolean;
+    /** True when the pull request is open and supports replies / resolution. */
+    canInteractThreads?: boolean;
+    /** Disables thread mutation buttons while a GitHub write is in flight. */
+    threadActionBusy?: boolean;
+    /** Posts a reply to an existing GitHub review thread; return true to close composer. */
+    onReplyThread?: (thread: PrReviewThread, body: string) => Promise<boolean> | boolean;
+    /** Resolves or unresolves a GraphQL GitHub review thread. */
+    onToggleThreadResolved?: (thread: PrReviewThread, resolved: boolean) => Promise<void> | void;
+    /** Publishes a standalone inline comment directly to GitHub; return true to close composer. */
+    onPostSingleComment?: (input: {
+      filePath: string;
+      lineNumber: number;
+      side: ReviewCommentSide;
+      note: string;
+    }) => Promise<boolean> | boolean;
   }
 
   let {
@@ -25,6 +60,13 @@
     comments = [],
     onAddComment,
     onRemoveComment,
+    reviewThreads = [],
+    hideResolvedThreads = false,
+    canInteractThreads = false,
+    threadActionBusy = false,
+    onReplyThread,
+    onToggleThreadResolved,
+    onPostSingleComment,
   }: Props = $props();
 
   let draftAnchor = $state<{
@@ -35,6 +77,13 @@
     rowKey: string;
   } | null>(null);
   let draftNote = $state("");
+  let replyThreadId = $state<string | null>(null);
+  let replyBody = $state("");
+  let expandedResolved = $state<Record<string, boolean>>({});
+
+  const visibleReviewThreads = $derived(
+    hideResolvedThreads ? reviewThreads.filter((t) => !t.is_resolved) : reviewThreads,
+  );
 
   function submitDraftComment() {
     if (!draftAnchor || !onAddComment || !draftNote.trim()) return;
@@ -50,6 +99,29 @@
     draftNote = "";
   }
 
+  async function submitSingleGitHubComment() {
+    if (!draftAnchor || !onPostSingleComment || !draftNote.trim() || threadActionBusy) return;
+    const posted = await onPostSingleComment({
+      filePath: draftAnchor.filePath,
+      lineNumber: draftAnchor.lineNumber,
+      side: draftAnchor.side,
+      note: draftNote.trim(),
+    });
+    if (posted) {
+      draftAnchor = null;
+      draftNote = "";
+    }
+  }
+
+  async function submitThreadReply(thread: PrReviewThread) {
+    if (!onReplyThread || !replyBody.trim() || threadActionBusy) return;
+    const posted = await onReplyThread(thread, replyBody.trim());
+    if (posted) {
+      replyThreadId = null;
+      replyBody = "";
+    }
+  }
+
   function commentsForLine(filePath: string, lineNumber: number, side: ReviewCommentSide): ReviewComment[] {
     return comments.filter(
       (c) => c.filePath === filePath && c.side === side && lineNumber >= c.startLine && lineNumber <= c.endLine,
@@ -58,6 +130,17 @@
 
   function fileCommentCount(filePath: string): number {
     return comments.filter((c) => c.filePath === filePath).length;
+  }
+
+  function fileThreadCounts(filePath: string): { open: number; resolved: number } {
+    let open = 0;
+    let resolved = 0;
+    for (const thread of reviewThreads) {
+      if (thread.path !== filePath) continue;
+      if (thread.is_resolved) resolved += 1;
+      else open += 1;
+    }
+    return { open, resolved };
   }
 
   const files = $derived(splitUnifiedPatch(patch));
@@ -201,6 +284,7 @@
     <div class="space-y-1.5">
       {#each indexedFiles as { file, key } (key)}
         {@const open = isExpanded(key)}
+        {@const threadCounts = fileThreadCounts(file.path)}
         <div class="rounded border border-border bg-background overflow-hidden">
           <button
             type="button"
@@ -223,6 +307,16 @@
               </span>
             </span>
             <span class="flex items-center gap-2 shrink-0 font-mono text-micro">
+              {#if threadCounts.open > 0}
+                <span class="gp-chip" data-tone="accent" data-testid="unified-file-thread-open-count" title="Unresolved GitHub review threads">
+                  {threadCounts.open} open
+                </span>
+              {/if}
+              {#if threadCounts.resolved > 0}
+                <span class="gp-chip" data-tone="ok" data-testid="unified-file-thread-resolved-count" title="Resolved GitHub review threads">
+                  {threadCounts.resolved} resolved
+                </span>
+              {/if}
               {#if fileCommentCount(file.path) > 0}
                 <span class="gp-chip" data-tone="accent" data-testid="unified-file-comment-count">
                   {fileCommentCount(file.path)} note{fileCommentCount(file.path) === 1 ? "" : "s"}
@@ -267,6 +361,7 @@
                       {@const lineNum = side === "old" ? (line.oldLine ?? 0) : (line.newLine ?? line.oldLine ?? 0)}
                       {@const rowKey = `${key}:${hunkIdx}:${lineIdx}`}
                       {@const lineComments = lineNum > 0 ? commentsForLine(file.path, lineNum, side) : []}
+                      {@const lineThreads = threadsAtPrLine(visibleReviewThreads, file.path, line.oldLine, line.newLine)}
                       <div
                         class="group flex items-stretch whitespace-pre {line.kind === 'add'
                           ? 'bg-ok/10 text-text'
@@ -302,6 +397,150 @@
                         <span class="w-5 shrink-0 text-center select-none">{line.kind === "add" ? "+" : line.kind === "del" ? "-" : line.kind === "meta" ? "\\" : " "}</span>
                         <span class="px-1.5 flex-1">{line.text}</span>
                       </div>
+                      {#each lineThreads as thread (thread.id)}
+                        {@const resolvedExpanded = !thread.is_resolved || expandedResolved[thread.id] === true}
+                        {@const resolvable = isResolvableThread(thread)}
+                        <div
+                          class="mx-4 my-1.5 rounded-lg border {thread.is_resolved ? 'border-edge/65 bg-surface/60' : 'border-accent/35 bg-surface'} p-2.5 font-sans space-y-2"
+                          data-testid="unified-pr-thread"
+                          data-pr-thread={thread.id}
+                          data-resolved={thread.is_resolved ? "true" : "false"}
+                        >
+                          <div class="flex flex-wrap items-center justify-between gap-2">
+                            <div class="flex flex-wrap items-center gap-1.5 text-micro">
+                              {#if thread.is_resolved}
+                                <span class="gp-chip" data-tone="ok" data-testid="pr-thread-resolved-badge">
+                                  <CheckCircle2 size={11} />
+                                  <span>Resolved</span>
+                                </span>
+                              {:else}
+                                <span class="gp-chip" data-tone="accent" data-testid="pr-thread-open-badge">Open thread</span>
+                              {/if}
+                              {#if thread.is_outdated}
+                                <span class="gp-chip" data-tone="warn" data-testid="pr-thread-outdated-badge">Outdated</span>
+                              {/if}
+                              <span class="text-textMuted">
+                                {thread.comments.length} {thread.comments.length === 1 ? "comment" : "comments"}
+                              </span>
+                            </div>
+                            <div class="flex items-center gap-1.5">
+                              {#if thread.is_resolved}
+                                <button
+                                  type="button"
+                                  class="gp-btn"
+                                  data-variant="ghost"
+                                  data-size="sm"
+                                  onclick={() =>
+                                    (expandedResolved = {
+                                      ...expandedResolved,
+                                      [thread.id]: !resolvedExpanded,
+                                    })}
+                                >
+                                  {resolvedExpanded ? "Hide" : "Show"}
+                                </button>
+                              {/if}
+                              {#if canInteractThreads && onToggleThreadResolved}
+                                <button
+                                  type="button"
+                                  class="gp-btn"
+                                  data-variant="ghost"
+                                  data-size="sm"
+                                  disabled={threadActionBusy || !resolvable}
+                                  data-testid="pr-thread-resolve-btn"
+                                  title={!resolvable
+                                    ? "Resolving threads requires GitHub GraphQL metadata (unavailable in REST fallback)."
+                                    : thread.is_resolved
+                                      ? "Unresolve this review thread on GitHub"
+                                      : "Mark this review thread resolved on GitHub"}
+                                  onclick={() => void onToggleThreadResolved(thread, !thread.is_resolved)}
+                                >
+                                  {#if thread.is_resolved}
+                                    <RotateCcw size={11} />
+                                    <span>Unresolve</span>
+                                  {:else}
+                                    <CheckCircle2 size={11} />
+                                    <span>Resolve</span>
+                                  {/if}
+                                </button>
+                              {/if}
+                              {#if canInteractThreads && onReplyThread && thread.comments.length > 0}
+                                <button
+                                  type="button"
+                                  class="gp-btn"
+                                  data-variant="ghost"
+                                  data-size="sm"
+                                  disabled={threadActionBusy}
+                                  data-testid="pr-thread-reply-btn"
+                                  onclick={() => {
+                                    replyThreadId = thread.id;
+                                    replyBody = "";
+                                  }}
+                                >
+                                  Reply
+                                </button>
+                              {/if}
+                            </div>
+                          </div>
+
+                          {#if resolvedExpanded}
+                            <div class="space-y-1.5">
+                              {#each thread.comments as comment (comment.id)}
+                                <div class="rounded bg-background/70 px-2.5 py-1.5">
+                                  <div class="flex items-center justify-between gap-2 text-micro text-textMuted">
+                                    <span class="font-medium text-textPrimary">{comment.author}</span>
+                                    <span class="font-mono">{formatThreadTimestamp(comment.created_at)}</span>
+                                  </div>
+                                  <p class="mt-0.5 whitespace-pre-wrap break-words text-xs text-textPrimary/90">{comment.body}</p>
+                                </div>
+                              {/each}
+                            </div>
+                          {/if}
+
+                          {#if replyThreadId === thread.id && onReplyThread}
+                            <div class="space-y-1.5 pt-1" data-testid="pr-thread-reply-composer">
+                              <textarea
+                                class="gp-field-multi w-full min-h-12 font-sans text-xs"
+                                placeholder="Write a reply to this thread…"
+                                aria-label={`Reply to thread on ${thread.path}`}
+                                bind:value={replyBody}
+                                disabled={threadActionBusy}
+                                onkeydown={(e) => {
+                                  if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                                    e.preventDefault();
+                                    void submitThreadReply(thread);
+                                  } else if (e.key === "Escape") {
+                                    e.preventDefault();
+                                    replyThreadId = null;
+                                  }
+                                }}
+                              ></textarea>
+                              <div class="flex items-center justify-end gap-1.5">
+                                <button
+                                  type="button"
+                                  class="gp-btn"
+                                  data-size="sm"
+                                  data-variant="ghost"
+                                  disabled={threadActionBusy}
+                                  onclick={() => (replyThreadId = null)}
+                                >
+                                  Cancel
+                                </button>
+                                <button
+                                  type="button"
+                                  class="gp-btn"
+                                  data-size="sm"
+                                  data-variant="primary"
+                                  disabled={threadActionBusy || !replyBody.trim()}
+                                  onclick={() => void submitThreadReply(thread)}
+                                >
+                                  <Send size={11} />
+                                  <span>Post reply…</span>
+                                </button>
+                              </div>
+                            </div>
+                          {/if}
+                        </div>
+                      {/each}
                       {#each lineComments as c (c.id)}
                         <div class="mx-4 my-1 flex items-start justify-between gap-2 rounded border border-accent/35 bg-accent/10 px-2.5 py-1.5 font-sans text-micro text-textPrimary" data-testid="unified-inline-comment">
                           <div class="min-w-0 flex-1">
@@ -343,6 +582,20 @@
                           ></textarea>
                           <div class="flex items-center justify-end gap-1.5">
                             <button type="button" class="gp-btn" data-size="sm" data-variant="ghost" onclick={() => (draftAnchor = null)}>Cancel</button>
+                            {#if onPostSingleComment && canInteractThreads}
+                              <button
+                                type="button"
+                                class="gp-btn"
+                                data-size="sm"
+                                disabled={threadActionBusy || !draftNote.trim()}
+                                data-testid="unified-post-single-comment"
+                                title="Publish this single comment immediately on GitHub"
+                                onclick={() => void submitSingleGitHubComment()}
+                              >
+                                <Send size={11} />
+                                <span>Post now…</span>
+                              </button>
+                            {/if}
                             <button type="button" class="gp-btn" data-size="sm" data-variant="primary" disabled={!draftNote.trim()} onclick={submitDraftComment}>Add comment</button>
                           </div>
                         </div>

@@ -15,7 +15,7 @@ use super::{
 };
 use crate::engine::git_cli::validate_repo;
 use crate::engine::git_writer::validate_ref_name;
-use crate::engine::process::capture_command;
+use crate::engine::process::{capture_command, capture_command_with_stdin};
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -262,6 +262,33 @@ pub(crate) fn run_gh_in(repo_path: &str, args: &[String]) -> Result<String, Comm
     let repo = validate_repo(repo_path)?;
     let refs: Vec<&str> = args.iter().skip(1).map(String::as_str).collect();
     let output = capture_command("gh", &refs, Some(&repo), GH_CALL_TIMEOUT, &[])?;
+    if !output.success {
+        let err = crate::engine::process::byte_tail(&output.stderr, MAX_GH_ERROR_BYTES);
+        return Err(if err.is_empty() {
+            format!("gh exited {}", output.status_code).into()
+        } else {
+            err.trim().to_string().into()
+        });
+    }
+    Ok(output.stdout_text().trim().to_string())
+}
+
+/// Runs one `gh` invocation inside the repository with a bounded stdin payload
+/// (e.g. `gh api --input -`). Flows through [`capture_command_with_stdin`] so
+/// `LockedSpawn` and `procguard` supervise the child identically to [`run_gh_in`].
+pub(crate) fn run_gh_in_with_stdin(
+    repo_path: &str,
+    args: &[String],
+    stdin_bytes: &[u8],
+) -> Result<String, CommandError> {
+    debug_assert!(
+        args.first().map(String::as_str) == Some("gh"),
+        "argv builders must include the program name"
+    );
+    let repo = validate_repo(repo_path)?;
+    let refs: Vec<&str> = args.iter().skip(1).map(String::as_str).collect();
+    let output =
+        capture_command_with_stdin("gh", &refs, Some(&repo), GH_CALL_TIMEOUT, &[], stdin_bytes)?;
     if !output.success {
         let err = crate::engine::process::byte_tail(&output.stderr, MAX_GH_ERROR_BYTES);
         return Err(if err.is_empty() {
