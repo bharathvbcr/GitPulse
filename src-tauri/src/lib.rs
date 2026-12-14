@@ -658,6 +658,9 @@ pub fn run() {
             // by it, and after the notification worker it may need exists.
             #[cfg(target_os = "macos")]
             desktop::launch::attach(app.handle());
+            #[cfg(not(target_os = "macos"))]
+            desktop::start_instance_ipc(app.handle());
+            alerts::control_plane::start_desktop_control_plane();
             Ok(())
         })
         .on_menu_event(|app, event| {

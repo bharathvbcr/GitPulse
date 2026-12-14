@@ -7,7 +7,6 @@ pub mod editor;
 pub mod exit;
 pub mod hibernate;
 pub mod identity_migration;
-#[cfg(target_os = "macos")]
 pub mod instance;
 #[cfg(target_os = "macos")]
 pub mod launch;
@@ -436,6 +435,9 @@ pub fn handle_run_event<R: Runtime>(app: &AppHandle<R>, event: &RunEvent) {
             // gone and take over, not hand its request to one that is leaving.
             #[cfg(target_os = "macos")]
             launch::shutdown();
+            #[cfg(not(target_os = "macos"))]
+            shutdown_instance_ipc();
+            crate::alerts::control_plane::shutdown_desktop_control_plane();
             if let Some(workbench) = app.try_state::<crate::workbench::WorkbenchState>() {
                 workbench.shutdown();
             }
@@ -516,10 +518,126 @@ pub fn launch_path(path: &str, cwd: &Path) -> std::path::PathBuf {
     }
 }
 
+/// Attaches the hooks/insights/git-op/turn-checkpoint sinks that do not need a
+/// Tauri `AppHandle`. Shared by macOS `launch::establish` and Linux/Windows
+/// `start_instance_ipc`.
+pub(crate) fn attach_pre_app_sinks(primary: &instance::Primary) {
+    // Agent hooks' command verdicts, answered here instead of by a
+    // `manvi serve` each hook would start.
+    primary.attach_gate(std::sync::Arc::new(|cwd, command| {
+        crate::hooks::serve_gate(cwd, command)
+    }));
+    // The collision scan every Edit/Write hook would otherwise run
+    // itself, remembered for a few seconds (`insights::collision_memo`).
+    primary.attach_collision(std::sync::Arc::new(|repo, path| {
+        crate::hooks::serve_collision(repo, path)
+    }));
+    // The git facets of `gitpulse_insights`, which every agent
+    // session's MCP process would otherwise scan for itself.
+    primary.attach_insights(std::sync::Arc::new(|repo| {
+        crate::hooks::serve_insights(repo)
+    }));
+    // App-side git operation log snapshots (`refs/gitpulse/ops/*`)
+    // requested over the mailbox by the decide-only command-gate hook.
+    primary.attach_op_recorder(std::sync::Arc::new(|request, received| {
+        crate::engine::GitWriter::serve_op_record(request, received)
+    }));
+    // Turn checkpoints (`refs/gitpulse/turns/*`) requested by the
+    // decide-only hook at turn boundaries, when the user enabled them.
+    primary.attach_turn_checkpointer(std::sync::Arc::new(|request| {
+        crate::engine::turn_checkpoint::serve_turn_checkpoint(request)
+    }));
+}
+
+/// Attaches the sinks that need a live Tauri `AppHandle` (`TerminalOrchestrate`,
+/// `AgentDeliver`, forwarded window/session requests, and `Awake*`).
+pub(crate) fn attach_app_sinks(primary: &instance::Primary, app: &AppHandle) {
+    let orchestrate_app = app.clone();
+    primary.attach_terminal_orchestrate(std::sync::Arc::new(move |call| {
+        use tauri::Manager as _;
+        let terminals = orchestrate_app.state::<crate::terminal::TerminalSessions>();
+        let ui = crate::terminal::orchestrate::AppOrchestrateUiSink::new(orchestrate_app.clone());
+        crate::terminal::orchestrate::execute(&terminals, &ui, call)
+    }));
+    let forwarded = app.clone();
+    primary.attach(move |request| answer_forwarded(&forwarded, request));
+    let deliver_app = app.clone();
+    primary.attach_agent_deliver(std::sync::Arc::new(move |request| {
+        serve_agent_deliver(&deliver_app, request)
+    }));
+    primary.attach_awake_status(std::sync::Arc::new(awake::mailbox_status_json));
+    primary.attach_awake_session(std::sync::Arc::new(|request| match request {
+        instance::Request::AwakeSession {
+            action,
+            duration_secs,
+            auto_agents,
+            screen_awake,
+            ..
+        } => awake::mailbox_session_action(action, *duration_secs, *auto_agents, *screen_awake),
+        _ => Err("not an awake session request".into()),
+    }));
+}
+
+#[cfg(not(target_os = "macos"))]
+static INSTANCE_IPC: std::sync::OnceLock<instance::Primary> = std::sync::OnceLock::new();
+
+/// Starts the local desktop IPC listener on Linux and Windows (where
+/// `tauri-plugin-single-instance` owns launch deduplication) and attaches all
+/// hook/MCP/terminal sinks.
+#[cfg(not(target_os = "macos"))]
+pub fn start_instance_ipc(app: &AppHandle) {
+    let Some(dir) = crate::tool_config::default_config_dir() else {
+        log::error!(
+            target: "desktop",
+            "desktop IPC listener did not start: the profile directory cannot be resolved"
+        );
+        return;
+    };
+    match instance::claim(&dir, instance::CLAIM_DEADLINE) {
+        instance::Claim::Primary(primary) => {
+            if let Some(error) = primary.mailbox_error() {
+                log::warn!(
+                    target: "desktop",
+                    "desktop IPC: owner, but hooks/MCP cannot reach it: {error}"
+                );
+            }
+            attach_pre_app_sinks(&primary);
+            attach_app_sinks(&primary, app);
+            let _ = INSTANCE_IPC.set(primary);
+        }
+        instance::Claim::Secondary(owner) => {
+            log::warn!(
+                target: "desktop",
+                "desktop IPC: another instance (pid {}) already owns the IPC endpoint",
+                owner.owner_pid()
+            );
+        }
+        instance::Claim::Blocked { pid, reason } => {
+            log::warn!(
+                target: "desktop",
+                "desktop IPC: endpoint blocked by pid {pid:?} ({reason})"
+            );
+        }
+        instance::Claim::Unavailable(reason) => {
+            log::error!(
+                target: "desktop",
+                "desktop IPC listener could not start: {reason}"
+            );
+        }
+    }
+}
+
+/// Stops answering local desktop IPC requests on Linux and Windows.
+#[cfg(not(target_os = "macos"))]
+pub fn shutdown_instance_ipc() {
+    if let Some(primary) = INSTANCE_IPC.get() {
+        primary.shutdown();
+    }
+}
+
 /// What a launch handed over through [`instance`] asks of this one. Runs on
 /// the main thread: revealing changes the Dock policy, which AppKit only
 /// accepts there.
-#[cfg(target_os = "macos")]
 pub fn answer_forwarded(app: &AppHandle, request: instance::Request) {
     let handle = app.clone();
     let scheduled = app.run_on_main_thread(move || match request {
@@ -678,23 +796,31 @@ pub fn answer_forwarded(app: &AppHandle, request: instance::Request) {
             }
         }
         instance::Request::Notification { id, snooze } => {
-            let main_was_live = !should_queue_for_main(&handle);
-            let forwarded = crate::workbench::notifications::forward(&handle, id.clone(), snooze);
-            if let Err(ref error) = forwarded {
-                log::warn!(target: "desktop", "A banner response from another launch was not delivered: {error}");
-                if !snooze && !main_was_live {
-                    handle
-                        .state::<DesktopState>()
-                        .hibernation
-                        .push_pending(hibernate::PendingMainEvent::Notification { id });
+            #[cfg(target_os = "macos")]
+            {
+                let main_was_live = !should_queue_for_main(&handle);
+                let forwarded =
+                    crate::workbench::notifications::forward(&handle, id.clone(), snooze);
+                if let Err(ref error) = forwarded {
+                    log::warn!(target: "desktop", "A banner response from another launch was not delivered: {error}");
+                    if !snooze && !main_was_live {
+                        handle
+                            .state::<DesktopState>()
+                            .hibernation
+                            .push_pending(hibernate::PendingMainEvent::Notification { id });
+                    }
+                }
+                // The click still asked for GitPulse (including waking a hibernated
+                // window). Snooze asked for nothing.
+                if !snooze && (forwarded.is_err() || !main_was_live) {
+                    if let Err(error) = reveal_main(&handle) {
+                        log::warn!(target: "desktop", "Could not reveal Waylode for a banner: {error}");
+                    }
                 }
             }
-            // The click still asked for GitPulse (including waking a hibernated
-            // window). Snooze asked for nothing.
-            if !snooze && (forwarded.is_err() || !main_was_live) {
-                if let Err(error) = reveal_main(&handle) {
-                    log::warn!(target: "desktop", "Could not reveal Waylode for a banner: {error}");
-                }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = (id, snooze);
             }
         }
     });
@@ -708,7 +834,6 @@ pub fn answer_forwarded(app: &AppHandle, request: instance::Request) {
 /// hosted terminal tab (`TerminalSession.svelte`), forwards a peer turn to a
 /// parked Managed run (`managed_run::deliver_peer_follow_up`), or spawns an
 /// unattended kickoff session (`gitpulse_kickoff_agent`).
-#[cfg(target_os = "macos")]
 pub fn serve_agent_deliver<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     request: &instance::Request,
@@ -1008,7 +1133,6 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
     }))
 }
 
-#[cfg(target_os = "macos")]
 #[allow(clippy::too_many_arguments)]
 fn serve_kickoff_spawn<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
@@ -1184,7 +1308,6 @@ fn serve_kickoff_spawn<R: tauri::Runtime>(
 
 /// The peer-message envelope a managed run receives. The recipient's own peer id rides along as
 /// `to`, as it does for hook deliveries, so the run replies as itself instead of guessing.
-#[cfg(any(target_os = "macos", test))]
 fn managed_peer_xml(
     msg_id: &str,
     m: &crate::engine::agent_bus::AgentBusMessage,
@@ -1237,11 +1360,10 @@ pub fn is_main_ready<R: Runtime>(app: &AppHandle<R>) -> bool {
         })
 }
 
-/// Records a wake for a hosted `agy` tab, posts the macOS banner, and tells a
+/// Records a wake for a hosted `agy` tab, posts the native banner, and tells a
 /// mounted tab now. Nothing has been written to the PTY when this returns: the
 /// tab's pill (or its auto-wake) does that later, so the outcome says the wake
 /// is scheduled, or queued while the window is hibernated.
-#[cfg(target_os = "macos")]
 fn schedule_agy_banner_wake<R: Runtime>(
     app: &AppHandle<R>,
     peer: &crate::engine::agent_bus::PeerRecord,
@@ -2391,7 +2513,6 @@ mod tests {
         crate::harness::hosted::reset_exit_choice();
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn serve_agent_deliver_rejects_ide_external_and_working_agy_peers_without_emitting_banner() {
         use tauri::Listener;
@@ -2547,7 +2668,6 @@ mod tests {
         assert_eq!(delivered.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn serve_kickoff_spawn_queues_terminal_when_main_is_hibernated() {
         let repo_dir = crate::codeintel::tests::repo_with_one_generation();
@@ -2582,7 +2702,6 @@ mod tests {
         ));
     }
 
-    #[cfg(target_os = "macos")]
     fn agy_record(auto_wake: bool, turn_state: &str) -> crate::engine::agent_bus::PeerRecord {
         crate::engine::agent_bus::PeerRecord {
             peer_id: "agy:wake-test".into(),
@@ -2613,7 +2732,6 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn a_live_window_gets_a_scheduled_wake_never_a_claimed_immediate_one() {
         let app = tauri::test::mock_builder()
@@ -2650,7 +2768,6 @@ mod tests {
         assert_eq!(manual, "awaiting_banner_confirm");
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn a_hibernated_window_keeps_the_wake_for_the_tab_to_pull() {
         let app = tauri::test::mock_builder()
@@ -2681,7 +2798,6 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn serve_kickoff_spawn_reports_a_request_not_a_start_when_main_is_live() {
         use tauri::{WebviewUrl, WebviewWindowBuilder};
@@ -2719,7 +2835,7 @@ mod tests {
         assert_eq!(desktop.hibernation.pending_len(), 0);
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     #[test]
     fn serve_agent_deliver_emits_banner_fallback_when_hosted_claude_waiter_expired() {
         use tauri::{Listener, WebviewUrl, WebviewWindowBuilder};

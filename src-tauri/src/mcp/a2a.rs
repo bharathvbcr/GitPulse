@@ -22,9 +22,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::path::Path;
-#[cfg(target_os = "macos")]
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -44,8 +42,6 @@ pub const MAX_WAIT_CALLS: usize = 8;
 pub const MAX_WAIT_TIMEOUT_MS: u64 = 45_000;
 
 static ACTIVE_WAIT_CALLS: AtomicUsize = AtomicUsize::new(0);
-// Only the macOS branch of `reach_desktop_agent_deliver` mints a request id.
-#[cfg(target_os = "macos")]
 static RPC_REQ_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn in_process_bus_waker() -> &'static (Mutex<u64>, Condvar) {
@@ -367,7 +363,6 @@ impl Drop for WaitCallSlot<'_> {
     }
 }
 
-#[cfg(target_os = "macos")]
 fn next_rpc_id(prefix: &str) -> String {
     let seq = RPC_REQ_SEQ.fetch_add(1, Ordering::Relaxed);
     let ms = SystemTime::now()
@@ -387,30 +382,20 @@ pub(crate) fn reach_desktop_agent_deliver(
     prompt: Option<String>,
     task_id: Option<String>,
 ) -> Option<Result<Value, String>> {
-    #[cfg(target_os = "macos")]
-    {
-        let profile = crate::browser::profile_dir()?;
-        let owner = crate::desktop::instance::reach_owner(&profile, Duration::from_millis(800))?;
-        let req = crate::desktop::instance::Request::AgentDeliver {
-            id: next_rpc_id("agtdlv"),
-            repo: repo_root.to_string(),
-            peer_id: peer_id.to_string(),
-            msg_id: msg_id.to_string(),
-            spawn,
-            provider,
-            branch,
-            prompt,
-            task_id,
-        };
-        Some(owner.agent_deliver(&req, Duration::from_millis(3_200)))
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (
-            repo_root, peer_id, msg_id, spawn, provider, branch, prompt, task_id,
-        );
-        None
-    }
+    let profile = crate::browser::profile_dir()?;
+    let owner = crate::desktop::instance::reach_owner(&profile, Duration::from_millis(800))?;
+    let req = crate::desktop::instance::Request::AgentDeliver {
+        id: next_rpc_id("agtdlv"),
+        repo: repo_root.to_string(),
+        peer_id: peer_id.to_string(),
+        msg_id: msg_id.to_string(),
+        spawn,
+        provider,
+        branch,
+        prompt,
+        task_id,
+    };
+    Some(owner.agent_deliver(&req, Duration::from_millis(3_200)))
 }
 
 pub(crate) struct KickoffSpawnOutcome {

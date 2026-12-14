@@ -6109,8 +6109,7 @@ fn plant_racing_op_refs(repo: &Path, oid: &str) {
     }
 }
 
-// Its only caller is a macOS-only hook test (`desktop::instance` is macOS only).
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 pub(crate) fn inject_next_op_snapshot_failure_for_test(repo_path: &str, reason: &str) {
     let canon = std::fs::canonicalize(repo_path).unwrap_or_else(|_| PathBuf::from(repo_path));
     op_snapshot_test_failures()
@@ -6146,7 +6145,7 @@ impl AskerDeadline {
         }
     }
 
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(test)]
     pub(crate) fn with_clock(expires_at: Instant, now: fn() -> Instant) -> Self {
         Self { expires_at, now }
     }
@@ -6850,7 +6849,6 @@ impl GitWriter {
     /// so the app's deadline never falls after the asker gave up. A refusal for a passed deadline is
     /// logged like any other failure (under the request's id), which is also
     /// what settles the hook's "unknown" row for the same write.
-    #[cfg(target_os = "macos")]
     pub fn serve_op_record(
         request: &crate::desktop::instance::Request,
         not_after_send: Instant,
@@ -6873,28 +6871,6 @@ impl GitWriter {
             task_id.as_deref(),
             not_after_send,
             crate::desktop::instance::OP_RECORD_DEADLINE,
-        )
-    }
-
-    /// Non-macOS entrypoint for op-record snapshot handling (delegates to
-    /// [`Self::serve_op_record_fields`] with the 2s default op-record budget).
-    #[cfg(not(target_os = "macos"))]
-    pub fn serve_op_record(
-        id: &str,
-        cwd: &str,
-        command: &str,
-        session_id: Option<&str>,
-        task_id: Option<&str>,
-        not_after_send: Instant,
-    ) -> Result<serde_json::Value, String> {
-        Self::serve_op_record_fields(
-            id,
-            cwd,
-            command,
-            session_id,
-            task_id,
-            not_after_send,
-            Duration::from_secs(2),
         )
     }
 }
@@ -12460,7 +12436,6 @@ mod bound_to_checked_state {
         );
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn serve_op_record_answers_snapshotted_when_only_the_prune_failed() {
         let (_dir, repo) = repo_with_unprunable_expired_snapshot();
@@ -13167,8 +13142,7 @@ mod adv_tests;
 #[path = "git_writer_adv_l1_tests.rs"]
 mod adv_l1_tests;
 
-// Every case builds a `desktop::instance::Request`, which exists on macOS only.
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 #[path = "git_writer_op_deadline_tests.rs"]
 mod op_deadline_tests;
 

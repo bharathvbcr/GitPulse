@@ -1460,37 +1460,34 @@ impl ApprovalBroker {
     }
 }
 
-/* ── Unix socket listener & client ───────────────────────────────────────── */
+/* ── Local IPC listener & client (Unix sockets + Windows Named Pipes) ───── */
 
-#[cfg(unix)]
 pub struct ApprovalBrokerServer {
     path: PathBuf,
     stop: Arc<AtomicBool>,
-    wake: Arc<crate::local_socket::Wake>,
+    wake: Arc<crate::desktop::instance::transport::WakeHandle>,
+    guard: crate::desktop::instance::transport::EndpointGuard,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
-#[cfg(unix)]
 impl ApprovalBrokerServer {
-    /// Binds `path` (`0600` inside `0700`, `peer_uid` verified on every
-    /// connection) and serves `broker` until dropped or stopped.
+    /// Binds `path` (private `0600` Unix socket inside `0700` with `peer_uid`
+    /// verification on Unix; current-user SID DACL Named Pipe with
+    /// `FILE_FLAG_FIRST_PIPE_INSTANCE | PIPE_REJECT_REMOTE_CLIENTS` on Windows)
+    /// and serves `broker` until dropped or stopped.
     pub fn bind_and_start(path: PathBuf, broker: Arc<ApprovalBroker>) -> Result<Self, String> {
-        let listener = crate::local_socket::bind_private(&path, "approval broker socket")?;
-        let wake = Arc::new(
-            crate::local_socket::Wake::new()
-                .map_err(|e| format!("could not create approval broker wake pipe: {e}"))?,
-        );
+        let (listener, wake, guard) =
+            crate::desktop::instance::transport::Listener::bind(&path, "approval broker socket")?;
+        let wake = Arc::new(wake);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = stop.clone();
         let wake_bg = wake.clone();
-        let path_bg = path.clone();
 
         let handle = crate::supervisor::spawn_once(
             "gitpulse-approval-broker",
             "approval broker accept",
             move || {
                 accept_loop(listener, broker, stop_bg, wake_bg);
-                let _ = std::fs::remove_file(&path_bg);
             },
         )
         .map_err(|e| format!("could not spawn approval broker accept thread: {e}"))?;
@@ -1499,6 +1496,7 @@ impl ApprovalBrokerServer {
             path,
             stop,
             wake,
+            guard,
             handle: Some(handle),
         })
     }
@@ -1513,45 +1511,33 @@ impl ApprovalBrokerServer {
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
-        let _ = std::fs::remove_file(&self.path);
+        self.guard.cleanup(&self.path);
     }
 }
 
-#[cfg(unix)]
 impl Drop for ApprovalBrokerServer {
     fn drop(&mut self) {
         self.shutdown();
     }
 }
 
-#[cfg(unix)]
 fn accept_loop(
-    listener: std::os::unix::net::UnixListener,
+    mut listener: crate::desktop::instance::transport::Listener,
     broker: Arc<ApprovalBroker>,
     stop: Arc<AtomicBool>,
-    wake: Arc<crate::local_socket::Wake>,
+    wake: Arc<crate::desktop::instance::transport::WakeHandle>,
 ) {
-    use std::os::unix::io::AsRawFd;
-    // SAFETY: `getuid` has no preconditions and cannot fail.
-    let own_uid = unsafe { libc::getuid() };
+    use crate::desktop::instance::transport::{current_uid, AcceptOutcome};
+
+    let own_uid = current_uid();
+    let accept_wakes = AtomicU64::new(0);
     loop {
         if stop.load(Ordering::SeqCst) {
             break;
         }
-        let ready =
-            crate::local_socket::wait_readable_or_woken(listener.as_raw_fd(), wake.reader_fd());
-        if ready.woken {
-            wake.drain();
-        }
-        if stop.load(Ordering::SeqCst) {
-            break;
-        }
-        if !ready.listener {
-            continue;
-        }
-        match crate::procguard::with_inheritance_lock(|| listener.accept()) {
-            Ok((stream, _)) => {
-                if crate::local_socket::peer_uid(&stream) != Some(own_uid) {
+        match listener.accept_next(&wake, &stop, &accept_wakes) {
+            AcceptOutcome::Stream(stream) => {
+                if stream.verify_peer(own_uid).is_err() {
                     continue;
                 }
                 let broker_conn = broker.clone();
@@ -1561,12 +1547,9 @@ fn accept_loop(
                     move || handle_connection(stream, broker_conn),
                 );
             }
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-                ) => {}
-            Err(e) => {
+            AcceptOutcome::Retry => continue,
+            AcceptOutcome::Closed => break,
+            AcceptOutcome::Error(e) => {
                 log::warn!(target: "alerts", "approval broker accept failed: {e}");
                 std::thread::sleep(Duration::from_millis(25));
             }
@@ -1575,14 +1558,12 @@ fn accept_loop(
     broker.release_all_holds("broker_shutdown");
 }
 
-#[cfg(unix)]
 fn read_json_line(
-    stream: &mut std::os::unix::net::UnixStream,
+    stream: &mut crate::desktop::instance::transport::Stream,
     timeout: Duration,
 ) -> Result<Vec<u8>, String> {
     use std::io::Read;
-    let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.prepare_server_stream(timeout);
     let mut buf = Vec::with_capacity(512);
     let mut byte = [0u8; 1];
     loop {
@@ -1603,18 +1584,19 @@ fn read_json_line(
     Ok(buf)
 }
 
-#[cfg(unix)]
-fn write_json_line(stream: &mut std::os::unix::net::UnixStream, value: &Value) {
+fn write_json_line(stream: &mut crate::desktop::instance::transport::Stream, value: &Value) {
     use std::io::Write;
     let mut line = serde_json::to_string(value).unwrap_or_else(|_| "{\"ok\":false}".to_owned());
     line.push('\n');
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_timeouts(Some(Duration::from_secs(2)));
     let _ = stream.write_all(line.as_bytes());
     let _ = stream.flush();
 }
 
-#[cfg(unix)]
-fn handle_connection(mut stream: std::os::unix::net::UnixStream, broker: Arc<ApprovalBroker>) {
+fn handle_connection(
+    mut stream: crate::desktop::instance::transport::Stream,
+    broker: Arc<ApprovalBroker>,
+) {
     let raw = match read_json_line(&mut stream, Duration::from_secs(2)) {
         Ok(bytes) if !bytes.is_empty() => bytes,
         _ => return,
@@ -1648,9 +1630,9 @@ fn handle_connection(mut stream: std::os::unix::net::UnixStream, broker: Arc<App
                 Ok((ticket_id, signal, deadline)) => {
                     let probe = stream.try_clone().ok();
                     broker.wait_for_ticket(&ticket_id, &signal, deadline, move || {
-                        probe
-                            .as_ref()
-                            .is_some_and(crate::local_socket::peer_hung_up_silently)
+                        probe.as_ref().is_some_and(
+                            crate::desktop::instance::transport::Stream::peer_hung_up_silently,
+                        )
                     })
                 }
                 Err(bypass) => bypass,
@@ -1710,38 +1692,27 @@ pub enum IssuanceAnswer {
     /// Something answered on the socket and did not verify it, or the exchange
     /// failed part way.
     Refused,
-    /// Nothing can listen: the socket file is missing, refuses connections, or
+    /// Nothing can listen: the endpoint is missing, refuses connections, or
     /// its path is too long to bind at all.
     NoBroker,
 }
 
 /// Sends a read-only `verify_human_issuance` query to `socket_path`.
 /// Any I/O error after connecting, or a malformed reply, is
-/// [`IssuanceAnswer::Refused`]. Only a socket nobody can be listening on is
-/// [`IssuanceAnswer::NoBroker`]: the file is missing, refuses connections, or
-/// its path is too long for `sun_path` (`InvalidInput`), so no broker could
-/// have bound it.
-#[cfg(unix)]
+/// [`IssuanceAnswer::Refused`]. Only an endpoint nobody can be listening on is
+/// [`IssuanceAnswer::NoBroker`].
 pub fn query_human_issuance_via_socket(
     socket_path: &Path,
     session_id: &str,
     request_id: &str,
     text_sha256: &str,
 ) -> IssuanceAnswer {
-    use std::os::unix::net::UnixStream;
-    let mut stream = match UnixStream::connect(socket_path) {
+    use crate::desktop::instance::transport::{connect_checked, ConnectError};
+
+    let mut stream = match connect_checked(socket_path, SHORT_QUERY_TIMEOUT) {
         Ok(stream) => stream,
-        Err(error)
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::NotFound
-                    | std::io::ErrorKind::ConnectionRefused
-                    | std::io::ErrorKind::InvalidInput
-            ) =>
-        {
-            return IssuanceAnswer::NoBroker;
-        }
-        Err(_) => return IssuanceAnswer::Refused,
+        Err(ConnectError::Absent) => return IssuanceAnswer::NoBroker,
+        Err(ConnectError::Other(_)) => return IssuanceAnswer::Refused,
     };
     let payload = json!({
         "op": "verify_human_issuance",
@@ -1767,7 +1738,6 @@ pub fn query_human_issuance_via_socket(
 
 /// [`query_human_issuance_via_socket`] as a verdict: `true` only when a broker
 /// verified the issuance.
-#[cfg(unix)]
 pub fn verify_human_issuance_via_socket(
     socket_path: &Path,
     session_id: &str,
@@ -1778,8 +1748,7 @@ pub fn verify_human_issuance_via_socket(
         == IssuanceAnswer::Verified
 }
 
-/// [`query_human_issuance_via_socket`] against the default broker socket.
-#[cfg(unix)]
+/// [`query_human_issuance_via_socket`] against the default broker endpoint.
 pub fn query_human_issuance_via_default_socket(
     session_id: &str,
     request_id: &str,
@@ -1796,15 +1765,13 @@ pub fn query_human_issuance_via_default_socket(
 ///
 /// Notice the client intentionally does **NOT** half-close its write side after
 /// writing the newline-terminated JSON request, so the broker can distinguish
-/// a live waiting hook from a hook killed by Esc / Ctrl-C (EOF on `MSG_PEEK`).
-#[cfg(unix)]
+/// a live waiting hook from a hook killed by Esc / Ctrl-C.
 pub fn register_permission_via_socket(
     socket_path: &Path,
     request: &RegisterApprovalRequest,
     wait_budget: Duration,
 ) -> Result<HookBrokerReply, String> {
-    use std::os::unix::net::UnixStream;
-    let mut stream = UnixStream::connect(socket_path)
+    let mut stream = crate::desktop::instance::transport::connect(socket_path, SHORT_QUERY_TIMEOUT)
         .map_err(|e| format!("could not connect to approval broker: {e}"))?;
     let payload = json!({
         "op": "register_or_attach",
@@ -1826,10 +1793,8 @@ pub fn register_permission_via_socket(
 }
 
 /// Queries read-only [`BrokerStatus`] over `socket_path`.
-#[cfg(unix)]
 pub fn query_status_via_socket(socket_path: &Path) -> Result<BrokerStatus, String> {
-    use std::os::unix::net::UnixStream;
-    let mut stream = UnixStream::connect(socket_path)
+    let mut stream = crate::desktop::instance::transport::connect(socket_path, SHORT_QUERY_TIMEOUT)
         .map_err(|e| format!("could not connect to approval broker: {e}"))?;
     write_json_line(&mut stream, &json!({"op": "query_status"}));
     let raw = read_json_line(&mut stream, SHORT_QUERY_TIMEOUT)?;
@@ -1843,12 +1808,10 @@ pub fn query_status_via_socket(socket_path: &Path) -> Result<BrokerStatus, Strin
 }
 
 /// Lists pending approval tickets over `socket_path` (read-only).
-#[cfg(unix)]
 pub fn list_pending_tickets_via_socket(
     socket_path: &Path,
 ) -> Result<Vec<ApprovalTicketSummary>, String> {
-    use std::os::unix::net::UnixStream;
-    let mut stream = UnixStream::connect(socket_path)
+    let mut stream = crate::desktop::instance::transport::connect(socket_path, SHORT_QUERY_TIMEOUT)
         .map_err(|e| format!("could not connect to approval broker: {e}"))?;
     write_json_line(&mut stream, &json!({"op": "list_pending_tickets"}));
     let raw = read_json_line(&mut stream, SHORT_QUERY_TIMEOUT)?;
@@ -2260,11 +2223,8 @@ mod tests {
         assert!(serde_json::from_value::<SignedApprovalDecision>(with_updated_perms).is_err());
     }
 
-    #[cfg(unix)]
     #[test]
     fn unix_socket_rejects_same_uid_resolve_and_cancels_on_hook_eof() {
-        use std::os::unix::net::UnixStream;
-
         let dir = tempfile::Builder::new()
             .prefix("gp-brk-")
             .tempdir()
@@ -2293,7 +2253,9 @@ mod tests {
             json!({"op": "approve", "ticket_id": "host-sock-1:tkt-1"}),
             json!({"op": "record_human_issuance", "session_id": "s", "request_id": "r", "text": "pwn"}),
         ] {
-            let mut client = UnixStream::connect(&sock).unwrap();
+            let mut client =
+                crate::desktop::instance::transport::connect(&sock, Duration::from_secs(2))
+                    .unwrap();
             write_json_line(&mut client, &rogue_op);
             let raw = read_json_line(&mut client, Duration::from_secs(2)).unwrap();
             let resp: Value = serde_json::from_slice(&raw).unwrap();
@@ -2303,7 +2265,8 @@ mod tests {
         assert_eq!(broker_arc.status().forbidden_socket_op_rejections, 3);
 
         // 2. Hook connects and holds, then drops socket (Esc / Ctrl-C) -> cancels ticket.
-        let mut hook_client = UnixStream::connect(&sock).unwrap();
+        let mut hook_client =
+            crate::desktop::instance::transport::connect(&sock, Duration::from_secs(2)).unwrap();
         write_json_line(
             &mut hook_client,
             &json!({

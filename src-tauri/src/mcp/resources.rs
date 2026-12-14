@@ -554,19 +554,12 @@ pub(crate) fn insights_document_from_facets(
     }
 }
 
-#[cfg(target_os = "macos")]
 fn ask_app_facets(repo: &str) -> Result<crate::insights::AppFacets, String> {
     let profile = crate::browser::profile_dir()
         .ok_or_else(|| "no profile directory to find the app in".to_string())?;
     ask_app_facets_in(&profile, repo, std::time::Duration::from_secs(2))
 }
 
-#[cfg(not(target_os = "macos"))]
-fn ask_app_facets(_repo: &str) -> Result<crate::insights::AppFacets, String> {
-    Err("only the macOS app answers an insights read".into())
-}
-
-#[cfg(target_os = "macos")]
 fn ask_app_facets_in(
     profile: &std::path::Path,
     repo: &str,

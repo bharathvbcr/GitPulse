@@ -46,12 +46,11 @@ pub struct ControlPlaneOwner {
     pub broker_socket: String,
 }
 
-/// Advisory `flock`-backed ownership lease on `control-plane.lock`.
+/// Advisory file-lock-backed ownership lease on `control-plane.lock`.
 /// Dropping releases the lock cleanly.
 pub struct ControlPlaneLock {
     path: PathBuf,
     owner: ControlPlaneOwner,
-    #[cfg_attr(not(unix), allow(dead_code))]
     file: File,
 }
 
@@ -109,6 +108,16 @@ impl ControlPlaneLock {
                 return Err(format!("could not flock {}: {err}", path.display()));
             }
         }
+        #[cfg(not(unix))]
+        {
+            match file.try_lock() {
+                Ok(()) => {}
+                Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
+                Err(std::fs::TryLockError::Error(err)) => {
+                    return Err(format!("could not lock {}: {err}", path.display()));
+                }
+            }
+        }
 
         let pid = std::process::id();
         let start_us = crate::sysload::process_start_us(pid).unwrap_or(0);
@@ -145,6 +154,10 @@ impl Drop for ControlPlaneLock {
             use std::os::unix::io::AsRawFd;
             // SAFETY: `self.file` remains valid until after `drop` returns.
             let _ = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = self.file.unlock();
         }
     }
 }
@@ -315,14 +328,12 @@ impl ControlPlaneService for InProcessControlPlane {
 /// `wayloded --relay`) holds `control-plane.lock`.
 ///
 /// Enforces Opus #15: mutating/resolution calls are rejected on the socket
-/// client and never sent over the local Unix socket.
-#[cfg(unix)]
+/// client and never sent over the local transport.
 pub struct SocketControlPlaneClient {
     broker_socket: PathBuf,
     snapshot_path: Option<PathBuf>,
 }
 
-#[cfg(unix)]
 impl SocketControlPlaneClient {
     pub fn new(broker_socket: PathBuf, snapshot_path: Option<PathBuf>) -> Self {
         Self {
@@ -332,7 +343,6 @@ impl SocketControlPlaneClient {
     }
 }
 
-#[cfg(unix)]
 impl ControlPlaneService for SocketControlPlaneClient {
     fn alerts_status(&self) -> SessionAlertStatus {
         super::status()
@@ -415,7 +425,96 @@ impl ControlPlaneService for SocketControlPlaneClient {
     }
 }
 
-#[cfg(all(test, unix))]
+struct DesktopControlPlaneHandle {
+    _plane: InProcessControlPlane,
+    server: super::approval_broker::ApprovalBrokerServer,
+}
+
+static DESKTOP_CONTROL_PLANE: std::sync::Mutex<Option<DesktopControlPlaneHandle>> =
+    std::sync::Mutex::new(None);
+
+/// Starts the desktop process's local [`ApprovalBrokerServer`](super::approval_broker::ApprovalBrokerServer)
+/// under [`ControlPlaneLock`] (`ControlPlaneOwnerMode::Desktop`).
+///
+/// Uses `config_dir/agent-mailbox` as the broker's `mailbox_root` so in-process
+/// `HumanConfirmed` deposits recorded in `process_human_issuance_ledger()` are
+/// verifiable over the local `verify_human_issuance` read-only transport op.
+/// If another live owner already holds `control-plane.lock`, desktop defers
+/// cleanly without stealing ownership.
+pub fn start_desktop_control_plane() {
+    let Some(config_dir) = crate::tool_config::default_config_dir() else {
+        log::error!(
+            target: "alerts",
+            "approval broker did not start: the profile directory cannot be resolved"
+        );
+        return;
+    };
+    let mut guard = DESKTOP_CONTROL_PLANE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.is_some() {
+        return;
+    }
+    let socket_path = config_dir.join(super::approval_broker::SOCKET_NAME);
+    let lock = match ControlPlaneLock::try_acquire(
+        &config_dir,
+        ControlPlaneOwnerMode::Desktop,
+        &socket_path,
+    ) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            log::info!(
+                target: "alerts",
+                "control-plane.lock is held by another owner; desktop deferring approval broker socket"
+            );
+            return;
+        }
+        Err(error) => {
+            log::warn!(
+                target: "alerts",
+                "could not acquire control-plane.lock for approval broker: {error}"
+            );
+            return;
+        }
+    };
+    let mailbox_root = config_dir.join("agent-mailbox");
+    let host_id = format!("desktop-{}", std::process::id());
+    let presence = super::approval_broker::default_presence_provider();
+    let keys = Arc::new(super::approval_broker::TrustedApprovalKeyStore::new());
+    let broker = Arc::new(ApprovalBroker::new(host_id, mailbox_root, presence, keys));
+    let server = match super::approval_broker::ApprovalBrokerServer::bind_and_start(
+        socket_path,
+        broker.clone(),
+    ) {
+        Ok(server) => server,
+        Err(error) => {
+            log::warn!(
+                target: "alerts",
+                "approval broker server failed to start: {error}"
+            );
+            return;
+        }
+    };
+    let plane = InProcessControlPlane::new(lock, broker, None);
+    *guard = Some(DesktopControlPlaneHandle {
+        _plane: plane,
+        server,
+    });
+}
+
+/// Stops the desktop [`ApprovalBrokerServer`](super::approval_broker::ApprovalBrokerServer)
+/// and releases `control-plane.lock`.
+pub fn shutdown_desktop_control_plane() {
+    let handle = DESKTOP_CONTROL_PLANE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let Some(mut handle) = handle {
+        handle.server.shutdown();
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::agent_mailbox::HumanIssuanceLedger;

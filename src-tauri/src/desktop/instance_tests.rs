@@ -10,6 +10,7 @@ use crate::procguard::LockedSpawn as _;
 use crate::test_support::{coverage_relaxed, isolated_libtest_command};
 use std::collections::BTreeSet;
 use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::{Child, Stdio};
 use std::sync::mpsc;
 
@@ -262,6 +263,7 @@ fn requests_are_bounded_before_anything_acts_on_them() {
 /// What `gitpulse_browser_open` sends reaches the owner's sink as is, and an
 /// owner that does not know the request (a GitPulse built before browser
 /// sessions) refuses it with a reason rather than accepting it silently.
+#[cfg(target_os = "macos")]
 #[test]
 fn a_browse_request_reaches_the_owner_and_an_older_owner_refuses_it() {
     let dir = profile();
@@ -300,6 +302,7 @@ fn a_browse_request_reaches_the_owner_and_an_older_owner_refuses_it() {
     drop(owner);
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn a_browse_request_with_no_app_running_says_so() {
     let dir = profile();
@@ -545,7 +548,8 @@ fn a_liveness_probe_that_sends_nothing_is_harmless() {
 /// Runs one conversation over a socket pair: `peer` is the client end, handed
 /// to the closure and dropped when it returns, then the owner answers it.
 fn converse(peer: impl FnOnce(&mut UnixStream)) -> (Result<(), Ended>, Shared) {
-    let (mut server, mut client) = UnixStream::pair().expect("socket pair");
+    let (server, mut client) = UnixStream::pair().expect("socket pair");
+    let mut server = transport::Stream::from_unix(server);
     peer(&mut client);
     drop(client);
     // SAFETY: `getuid` has no preconditions.
@@ -575,6 +579,7 @@ fn a_failed_greeting_is_a_probe_only_when_the_peer_is_gone_and_sent_nothing() {
     let epipe = || "write: Broken pipe (os error 32)".to_string();
 
     let (server, client) = UnixStream::pair().unwrap();
+    let server = transport::Stream::from_unix(server);
     drop(client);
     assert_eq!(
         Ended::before_first_frame(&server, epipe()),
@@ -583,6 +588,7 @@ fn a_failed_greeting_is_a_probe_only_when_the_peer_is_gone_and_sent_nothing() {
     );
 
     let (server, _held) = UnixStream::pair().unwrap();
+    let server = transport::Stream::from_unix(server);
     assert_eq!(
         Ended::before_first_frame(&server, epipe()),
         Ended::Refused(epipe()),
@@ -590,6 +596,7 @@ fn a_failed_greeting_is_a_probe_only_when_the_peer_is_gone_and_sent_nothing() {
     );
 
     let (server, mut client) = UnixStream::pair().unwrap();
+    let server = transport::Stream::from_unix(server);
     client.write_all(b"{\"v\":1").unwrap();
     drop(client);
     assert_eq!(
@@ -601,7 +608,8 @@ fn a_failed_greeting_is_a_probe_only_when_the_peer_is_gone_and_sent_nothing() {
 
 #[test]
 fn a_peer_that_leaves_after_the_greeting_without_a_frame_ends_quietly() {
-    let (mut server, client) = UnixStream::pair().unwrap();
+    let (server, client) = UnixStream::pair().unwrap();
+    let mut server = transport::Stream::from_unix(server);
     // SAFETY: `getuid` has no preconditions.
     let shared = Shared::new(unsafe { libc::getuid() });
     let reader = std::thread::spawn(move || {
@@ -617,7 +625,8 @@ fn a_peer_that_leaves_after_the_greeting_without_a_frame_ends_quietly() {
 #[test]
 fn a_peer_that_sent_part_of_a_frame_is_refused_at_warn() {
     // Hello reaches the peer, which answers with half a request and goes.
-    let (mut server, client) = UnixStream::pair().unwrap();
+    let (server, client) = UnixStream::pair().unwrap();
+    let mut server = transport::Stream::from_unix(server);
     // SAFETY: `getuid` has no preconditions.
     let shared = Shared::new(unsafe { libc::getuid() });
     let peer = std::thread::spawn(move || {
@@ -670,7 +679,7 @@ fn a_broken_pipe_while_answering_a_real_request_is_refused_at_warn() {
     // still succeeded, which is the failure this test showed in parallel runs.
     // Holding the inbox lock, which `admit` takes right before the ack, orders
     // the shutdown before the write.
-    let (mut server, client) = UnixStream::pair().unwrap();
+    let (server, client) = UnixStream::pair().unwrap();
     // SAFETY: `getuid` has no preconditions.
     let shared = Shared::new(unsafe { libc::getuid() });
     let line = serde_json::to_string(&Envelope {
@@ -679,6 +688,7 @@ fn a_broken_pipe_while_answering_a_real_request_is_refused_at_warn() {
     })
     .unwrap();
     let control = server.try_clone().unwrap();
+    let mut server = transport::Stream::from_unix(server);
     let held = shared.inbox.lock().unwrap();
     let outcome = std::thread::scope(|scope| {
         let served = scope.spawn(|| answer(&mut server, &shared));
@@ -712,7 +722,7 @@ fn a_broken_pipe_while_answering_a_real_request_is_refused_at_warn() {
 /// `Ended::before_first_frame` (shown: the rewritten test passes under it).
 #[test]
 fn a_full_frame_from_a_peer_that_then_left_is_refused_not_probed() {
-    let (mut server, client) = UnixStream::pair().unwrap();
+    let (server, client) = UnixStream::pair().unwrap();
     // SAFETY: `getuid` has no preconditions.
     let shared = Shared::new(unsafe { libc::getuid() });
     let line = serde_json::to_string(&Envelope {
@@ -727,6 +737,7 @@ fn a_full_frame_from_a_peer_that_then_left_is_refused_not_probed() {
     // is still open and the ack write succeeds. POLLHUP is the kernel saying
     // every copy is gone, and it is waited for, bounded.
     let control = server.try_clone().unwrap();
+    let mut server = transport::Stream::from_unix(server);
     let held = shared.inbox.lock().unwrap();
     let outcome = std::thread::scope(|scope| {
         let served = scope.spawn(|| answer(&mut server, &shared));
@@ -799,10 +810,11 @@ fn a_gate_asker_that_left_before_its_verdict_is_not_a_refused_launch() {
     // late verdict then meets a closed socket. Nothing was refused and no launch
     // was involved; what is worth keeping is which answer was late, and by how
     // much.
-    let (mut server, client) = UnixStream::pair().unwrap();
+    let (server, client) = UnixStream::pair().unwrap();
     // SAFETY: `getuid` has no preconditions.
     let shared = Shared::new(unsafe { libc::getuid() });
     let control = server.try_clone().unwrap();
+    let mut server = transport::Stream::from_unix(server);
     *shared.gate.lock().unwrap() = Some(Arc::new(move |_cwd: &str, _command: &str| {
         wait_for_hang_up(&control);
         Ok(serde_json::json!({ "decision": "allow" }))
@@ -848,6 +860,7 @@ fn an_undelivered_answer_stays_loud_unless_the_ask_was_read_only_and_its_asker_l
     // A delivery, orchestration or op record has already acted when its ack
     // cannot be written: the asker does not know it happened.
     let (server, client) = UnixStream::pair().unwrap();
+    let server = transport::Stream::from_unix(server);
     drop(client);
     let ended = Ended::after_ask(&server, "the agent delivery", false, started, epipe());
     assert!(matches!(ended, Ended::Refused(_)), "{ended:?}");
@@ -858,12 +871,14 @@ fn an_undelivered_answer_stays_loud_unless_the_ask_was_read_only_and_its_asker_l
     // A read-only ask whose asker is still connected: the failure is not
     // explained by its leaving.
     let (server, _held) = UnixStream::pair().unwrap();
+    let server = transport::Stream::from_unix(server);
     let ended = Ended::after_ask(&server, "the collision scan", true, started, epipe());
     assert!(matches!(ended, Ended::Refused(_)), "{ended:?}");
     assert_eq!(ended.log_line().0, log::Level::Warn);
 
     // A read-only ask whose asker is gone fell back on its own deadline.
     let (server, client) = UnixStream::pair().unwrap();
+    let server = transport::Stream::from_unix(server);
     drop(client);
     let ended = Ended::after_ask(&server, "the insights read", true, started, epipe());
     assert!(matches!(ended, Ended::Unheard(_)), "{ended:?}");
@@ -877,10 +892,11 @@ fn an_op_record_asker_that_gave_up_is_not_a_refused_launch() {
     // they are the op log. A git write's hook waits `OP_RECORD_DEADLINE`, lets
     // the write run and leaves; the snapshot's ack then meets a closed socket.
     // Nothing was refused and no launch was involved.
-    let (mut server, client) = UnixStream::pair().unwrap();
+    let (server, client) = UnixStream::pair().unwrap();
     // SAFETY: `getuid` has no preconditions.
     let shared = Shared::new(unsafe { libc::getuid() });
     let control = server.try_clone().unwrap();
+    let mut server = transport::Stream::from_unix(server);
     *shared.op_record.lock().unwrap() = Some(Arc::new(move |_, _| {
         wait_for_hang_up(&control);
         Ok(serde_json::json!({ "snapshotted": true }))
@@ -914,13 +930,16 @@ fn an_op_record_asker_that_gave_up_is_not_a_refused_launch() {
 /// A pair whose client end is gone, waited for until the server's socket says
 /// so. The ask is then abandoned before the owner so much as looks at it, which
 /// is the state a handler reaches after queueing behind a busy pool.
-fn abandoned_pair() -> (UnixStream, Shared) {
+fn abandoned_pair() -> (transport::Stream, Shared) {
     let (server, client) = UnixStream::pair().unwrap();
     let control = server.try_clone().unwrap();
     drop(client);
     wait_for_hang_up(&control);
     // SAFETY: `getuid` has no preconditions.
-    (server, Shared::new(unsafe { libc::getuid() }))
+    (
+        transport::Stream::from_unix(server),
+        Shared::new(unsafe { libc::getuid() }),
+    )
 }
 
 #[test]
@@ -1041,7 +1060,7 @@ fn gate_in_stages(
 /// it hangs up once the sink has started, then reports what the sink saw.
 fn gate_asker_leaves_midway(later: usize) -> (Result<(), String>, Stages) {
     let repo = crate::test_support::git_repo();
-    let (mut server, client) = UnixStream::pair().unwrap();
+    let (server, client) = UnixStream::pair().unwrap();
     // SAFETY: `getuid` has no preconditions.
     let shared = Shared::new(unsafe { libc::getuid() });
     let (started, running) = mpsc::channel();
@@ -1053,6 +1072,7 @@ fn gate_asker_leaves_midway(later: usize) -> (Result<(), String>, Stages) {
         later,
         Arc::clone(&seen),
     ));
+    let mut server = transport::Stream::from_unix(server);
     let answered = std::thread::scope(|scope| {
         let served = scope.spawn(|| answer_gate(&mut server, &shared, "g-mid", "/", "ls"));
         running
@@ -1094,6 +1114,7 @@ fn an_asker_that_left_midway_is_logged_as_leaving_not_as_a_refusal() {
     let (server, client) = UnixStream::pair().unwrap();
     drop(client);
     wait_for_hang_up(&server.try_clone().unwrap());
+    let server = transport::Stream::from_unix(server);
     let ended = Ended::after_ask(&server, "the gate", true, Instant::now(), reason);
     assert!(matches!(ended, Ended::Unheard(_)), "{ended:?}");
 }
@@ -1107,7 +1128,8 @@ fn a_cancelled_computation_does_not_leave_its_flag_on_the_handler_thread() {
     );
     // The handler thread of a pool is reused: a gate that follows an abandoned
     // one on the same thread starts with a live flag.
-    let (mut server, client) = UnixStream::pair().unwrap();
+    let (server, client) = UnixStream::pair().unwrap();
+    let mut server = transport::Stream::from_unix(server);
     // SAFETY: `getuid` has no preconditions.
     let shared = Shared::new(unsafe { libc::getuid() });
     let live = Arc::new(AtomicUsize::new(0));
@@ -1128,7 +1150,8 @@ fn a_cancelled_computation_does_not_leave_its_flag_on_the_handler_thread() {
 #[test]
 fn a_verdict_whose_asker_stays_is_computed_in_full_and_delivered() {
     let repo = crate::test_support::git_repo();
-    let (mut server, client) = UnixStream::pair().unwrap();
+    let (server, client) = UnixStream::pair().unwrap();
+    let mut server = transport::Stream::from_unix(server);
     // SAFETY: `getuid` has no preconditions.
     let shared = Shared::new(unsafe { libc::getuid() });
     let path = repo.path().to_path_buf();
@@ -1168,7 +1191,8 @@ fn an_asker_that_hangs_up_as_the_verdict_completes_ends_cleanly_either_way() {
     // its watch ends with it, and nothing is delivered to a closed socket as if
     // it had been heard: a verdict is either written or the ask ends as left.
     for round in 0..20 {
-        let (mut server, client) = UnixStream::pair().unwrap();
+        let (server, client) = UnixStream::pair().unwrap();
+        let mut server = transport::Stream::from_unix(server);
         // SAFETY: `getuid` has no preconditions.
         let shared = Shared::new(unsafe { libc::getuid() });
         let go = Arc::new(std::sync::Barrier::new(2));
@@ -1201,12 +1225,13 @@ fn an_asker_that_hangs_up_as_the_verdict_completes_ends_cleanly_either_way() {
 fn an_ask_that_acts_runs_under_no_cancel_flag_even_when_its_asker_leaves() {
     // An op record's work is for the world, not the asker: nothing may stop its
     // git children because the asker gave up.
-    let (mut server, client) = UnixStream::pair().unwrap();
+    let (server, client) = UnixStream::pair().unwrap();
     // SAFETY: `getuid` has no preconditions.
     let shared = Shared::new(unsafe { libc::getuid() });
     let flagged = Arc::new(AtomicUsize::new(0));
     let seen = Arc::clone(&flagged);
     let control = server.try_clone().unwrap();
+    let mut server = transport::Stream::from_unix(server);
     *shared.op_record.lock().unwrap() = Some(Arc::new(move |_, _| {
         wait_for_hang_up(&control);
         std::thread::sleep(Duration::from_millis(100));
@@ -1242,7 +1267,8 @@ fn many_askers_leaving_midway_each_stop_and_the_ones_that_stay_are_answered() {
                         (true, answered, stages)
                     } else {
                         let repo = crate::test_support::git_repo();
-                        let (mut server, client) = UnixStream::pair().unwrap();
+                        let (server, client) = UnixStream::pair().unwrap();
+                        let mut server = transport::Stream::from_unix(server);
                         // SAFETY: `getuid` has no preconditions.
                         let shared = Shared::new(unsafe { libc::getuid() });
                         let path = repo.path().to_path_buf();
@@ -1296,7 +1322,8 @@ fn an_ask_that_acts_is_still_carried_out_when_its_asker_hung_up() {
 
 #[test]
 fn a_read_only_ask_whose_asker_is_still_connected_is_answered_as_before() {
-    let (mut server, client) = UnixStream::pair().unwrap();
+    let (server, client) = UnixStream::pair().unwrap();
+    let mut server = transport::Stream::from_unix(server);
     // SAFETY: `getuid` has no preconditions.
     let shared = Shared::new(unsafe { libc::getuid() });
     let calls = Arc::new(AtomicUsize::new(0));
@@ -1336,7 +1363,8 @@ fn a_write_error_says_its_peer_left_only_for_the_errors_a_departed_peer_causes()
 
 #[test]
 fn a_valid_frame_is_handled_and_logs_nothing() {
-    let (mut server, client) = UnixStream::pair().unwrap();
+    let (server, client) = UnixStream::pair().unwrap();
+    let mut server = transport::Stream::from_unix(server);
     // SAFETY: `getuid` has no preconditions.
     let shared = Shared::new(unsafe { libc::getuid() });
     let line = serde_json::to_string(&Envelope {
@@ -1363,7 +1391,8 @@ fn a_valid_frame_is_handled_and_logs_nothing() {
 #[test]
 fn a_stranger_is_refused_at_warn_not_taken_for_a_probe() {
     // Held open: the peer is connected and silent, and it is not our user.
-    let (mut server, _client) = UnixStream::pair().unwrap();
+    let (server, _client) = UnixStream::pair().unwrap();
+    let mut server = transport::Stream::from_unix(server);
     // SAFETY: `getuid` has no preconditions.
     let own = unsafe { libc::getuid() };
     let shared = Shared::new(own.wrapping_add(1));
