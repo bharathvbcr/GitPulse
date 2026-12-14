@@ -107,6 +107,10 @@ pub enum PushRefs<'a> {
     Tag(&'a str),
     /// All local tags (`git push --tags`).
     AllTags,
+    /// All local branches (`git push --all`).
+    AllBranches,
+    /// Every local ref under `refs/` (`git push --mirror`).
+    Mirror,
     /// Explicit refspecs from a CLI push (`git push <remote> <refspec>...`).
     Refspecs(&'a [String]),
 }
@@ -315,6 +319,18 @@ pub fn resolve_push(
                 &mut non_commits,
                 &mut tags,
             )?;
+        }
+        PushRefs::AllBranches => {
+            ref_commits(
+                repo,
+                &["refs/heads/"],
+                &mut include,
+                &mut non_commits,
+                &mut tags,
+            )?;
+        }
+        PushRefs::Mirror => {
+            ref_commits(repo, &["refs/"], &mut include, &mut non_commits, &mut tags)?;
         }
         PushRefs::Refspecs(specs) => {
             for spec in specs {

@@ -325,7 +325,8 @@ fn match_auth_scheme(text: &str, at: usize) -> Option<(usize, usize)> {
     None
 }
 
-/// Finds the end of a quoted string `"..."` or `'...'` on the same line (not crossing `\r`/`\n`).
+/// Finds the end of a quoted string `"..."` or `'...'` on the same line (not crossing `\r`/`\n`),
+/// skipping backslash-escaped characters so escaped quotes do not terminate the literal early.
 fn quoted_same_line_end(text: &str, at: usize) -> Option<usize> {
     let bytes = text.as_bytes();
     let quote = *bytes.get(at)?;
@@ -337,6 +338,13 @@ fn quoted_same_line_end(text: &str, at: usize) -> Option<usize> {
         let b = bytes[i];
         if b == b'\r' || b == b'\n' {
             return None;
+        }
+        if b == b'\\' {
+            if i + 1 >= bytes.len() || matches!(bytes[i + 1], b'\r' | b'\n') {
+                return None;
+            }
+            i += 2;
+            continue;
         }
         if b == quote {
             return Some(i + 1);
@@ -393,6 +401,100 @@ fn embedded_quote_end(text: &str, at: usize) -> Option<(usize, usize)> {
         i += 1;
     }
     None
+}
+
+/// If `bytes[i]` starts a balanced quoted parameter value immediately after `=`
+/// (such as Digest `username="alice"` or Cookie `session="abc123"`), returns the
+/// byte offset immediately after its closing quote.
+fn skip_quoted_param_value(text: &str, at: usize, i: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if i > at && bytes[i - 1] == b'=' && matches!(bytes.get(i), Some(b'"' | b'\'')) {
+        quoted_same_line_end(text, i)
+    } else {
+        None
+    }
+}
+
+/// Header-aware variant of `embedded_double_quote_end` that skips balanced
+/// `key="value"` / `key='value'` parameter values before looking for an
+/// enclosing unescaped `"`.
+fn header_embedded_double_quote_end(text: &str, at: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = at;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\r' || b == b'\n' {
+            return None;
+        }
+        if let Some(next) = skip_quoted_param_value(text, at, i) {
+            i = next;
+            continue;
+        }
+        if b == b'\\' {
+            if i + 1 >= bytes.len() || matches!(bytes[i + 1], b'\r' | b'\n') {
+                return None;
+            }
+            i += 2;
+            continue;
+        }
+        if b == b'"' {
+            return (i > at).then_some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Header-aware variant of `embedded_quote_end` that skips balanced
+/// `key="value"` / `key='value'` parameter values before looking for an
+/// enclosing quote.
+fn header_embedded_quote_end(text: &str, at: usize) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut i = at;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\r' || b == b'\n' {
+            return None;
+        }
+        if let Some(next) = skip_quoted_param_value(text, at, i) {
+            i = next;
+            continue;
+        }
+        if b == b'\\' {
+            if matches!(bytes.get(i + 1), Some(b'"' | b'\'')) && i > at {
+                return Some((i, i + 2));
+            }
+            return None;
+        }
+        if matches!(b, b'"' | b'\'') {
+            return (i > at).then_some((i, i + 1));
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Scans a bare header value from `start..line_end`, allowing balanced
+/// `key="value"` / `key='value'` parameters and stopping before an unquoted `\`.
+/// Returns `None` if an unbalanced or non-parameter quote appears.
+fn header_bare_body_end(text: &str, start: usize, line_end: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = start;
+    while i < line_end {
+        let b = bytes[i];
+        if let Some(next) = skip_quoted_param_value(text, start, i) {
+            i = next.min(line_end);
+            continue;
+        }
+        if b == b'\\' {
+            return Some(i);
+        }
+        if matches!(b, b'"' | b'\'') {
+            return None;
+        }
+        i += 1;
+    }
+    Some(line_end)
 }
 
 /// Finds a trailing ` <scheme>://...` URL suffix inside `slice`.
@@ -459,7 +561,7 @@ fn redact_authorization_headers(value: Cow<'_, str>) -> Cow<'_, str> {
 
         // Form 2 & 3: embedded quote (only when header name was not quoted).
         if !name_quoted {
-            if let Some(quote_pos) = embedded_double_quote_end(text, raw_start) {
+            if let Some(quote_pos) = header_embedded_double_quote_end(text, raw_start) {
                 let raw = &text[raw_start..quote_pos];
                 if !already_redacted_value(raw) {
                     let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
@@ -470,7 +572,7 @@ fn redact_authorization_headers(value: Cow<'_, str>) -> Cow<'_, str> {
                 cursor = quote_pos + 1;
                 continue;
             }
-            if let Some((raw_end, suffix_end)) = embedded_quote_end(text, raw_start) {
+            if let Some((raw_end, suffix_end)) = header_embedded_quote_end(text, raw_start) {
                 let raw = &text[raw_start..raw_end];
                 if !already_redacted_value(raw) {
                     let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
@@ -485,14 +587,12 @@ fn redact_authorization_headers(value: Cow<'_, str>) -> Cow<'_, str> {
         }
 
         // Form 4: bare to EOL (stopping before trailing `\...` or ` scheme://...`,
-        // only if the remainder of the line contains no `"` or `'`).
+        // allowing balanced `key="value"` parameters such as Digest auth).
         let line_end = text[raw_start..]
             .find(['\r', '\n'])
             .map_or(text.len(), |n| raw_start + n);
-        let rest = &text[raw_start..line_end];
-        let body_end = rest.find('\\').map_or(line_end, |n| raw_start + n);
-        let body = &text[raw_start..body_end];
-        if !body.contains(['"', '\'']) {
+        if let Some(body_end) = header_bare_body_end(text, raw_start, line_end) {
+            let body = &text[raw_start..body_end];
             let (raw_part, url_suffix) = match find_trailing_url(body) {
                 Some(url_at) => (&body[..url_at], &body[url_at..]),
                 None => (body, ""),
@@ -565,7 +665,7 @@ fn redact_cookie_headers(value: Cow<'_, str>) -> Cow<'_, str> {
 
         // Form 2 & 3: embedded quotes.
         if !name_quoted {
-            if let Some(quote_pos) = embedded_double_quote_end(text, val_start) {
+            if let Some(quote_pos) = header_embedded_double_quote_end(text, val_start) {
                 let raw = &text[val_start..quote_pos];
                 if !already_redacted_value(raw) {
                     let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
@@ -576,7 +676,7 @@ fn redact_cookie_headers(value: Cow<'_, str>) -> Cow<'_, str> {
                 cursor = quote_pos + 1;
                 continue;
             }
-            if let Some((raw_end, suffix_end)) = embedded_quote_end(text, val_start) {
+            if let Some((raw_end, suffix_end)) = header_embedded_quote_end(text, val_start) {
                 let raw = &text[val_start..raw_end];
                 if !already_redacted_value(raw) {
                     let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
@@ -590,22 +690,22 @@ fn redact_cookie_headers(value: Cow<'_, str>) -> Cow<'_, str> {
             }
         }
 
-        // Form 4: bare to EOL (non-empty, no quotes before optional `\...`).
+        // Form 4: bare to EOL (non-empty, allowing balanced `key="value"` pairs).
         let line_end = text[val_start..]
             .find(['\r', '\n'])
             .map_or(text.len(), |n| val_start + n);
-        let rest = &text[val_start..line_end];
-        let body_end = rest.find('\\').map_or(line_end, |n| val_start + n);
-        let body = &text[val_start..body_end];
-        if !body.is_empty() && !body.contains(['"', '\'']) {
-            if !already_redacted_value(body) {
-                let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
-                buf.push_str(&text[copied..val_start]);
-                buf.push_str("<redacted>");
-                copied = line_end;
+        if let Some(body_end) = header_bare_body_end(text, val_start, line_end) {
+            let body = &text[val_start..body_end];
+            if !body.is_empty() {
+                if !already_redacted_value(body) {
+                    let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+                    buf.push_str(&text[copied..val_start]);
+                    buf.push_str("<redacted>");
+                    copied = line_end;
+                }
+                cursor = line_end;
+                continue;
             }
-            cursor = line_end;
-            continue;
         }
 
         cursor = val_start;
@@ -854,7 +954,7 @@ fn redact_named_assignments(value: Cow<'_, str>) -> Cow<'_, str> {
             && !bytes[bare_end].is_ascii_whitespace()
             && !matches!(
                 bytes[bare_end],
-                b',' | b';' | b'&' | b'\\' | b'"' | b'\'' | b']'
+                b',' | b';' | b'&' | b'\\' | b'"' | b'\'' | b']' | b'}'
             )
         {
             bare_end += 1;

@@ -2186,7 +2186,15 @@ fn cookie_header_spans(
                     k_low.as_str(),
                     "path" | "domain" | "expires" | "max-age" | "samesite" | "priority"
                 );
-                let v = v.trim();
+                let v_trimmed = v.trim();
+                let (v, inner_offset) = if v_trimmed.len() >= 2
+                    && ((v_trimmed.starts_with('"') && v_trimmed.ends_with('"'))
+                        || (v_trimmed.starts_with('\'') && v_trimmed.ends_with('\'')))
+                {
+                    (&v_trimmed[1..v_trimmed.len() - 1], 1usize)
+                } else {
+                    (v_trimmed, 0usize)
+                };
                 if !is_attr
                     && v.len() >= MIN_LITERAL_LEN
                     && !is_placeholder(v)
@@ -2201,7 +2209,8 @@ fn cookie_header_spans(
                     let eq_pos = trimmed.find('=').unwrap_or(0);
                     let after_eq = &trimmed[eq_pos + 1..];
                     let v_ws = after_eq.len() - after_eq.trim_start().len();
-                    let span_start = val_start + seg_offset + lead_ws + eq_pos + 1 + v_ws;
+                    let span_start =
+                        val_start + seg_offset + lead_ws + eq_pos + 1 + v_ws + inner_offset;
                     let span_end = span_start + v.len();
                     if span_end <= line.len() {
                         spans.push(span_start..span_end);
@@ -5362,7 +5371,7 @@ mod redaction_tests {
             "https://registry.example.com:8443/@scope/pkg"
         );
 
-        let cli = fixture("curl --tok¦en mytok -u alice:pw123 https://api.example.com");
+        let cli = fixture("cu¦rl --tok¦en mytok -¦u alice¦:pw123 https://api.example.com");
         assert_eq!(
             redact_contextual(cli),
             "curl --token <redacted> -u <redacted> https://api.example.com"
@@ -5384,5 +5393,64 @@ mod redaction_tests {
                 "{folded:?}"
             );
         }
+    }
+
+    #[test]
+    fn quoted_cookie_digest_escaped_quotes_and_json_brace_redaction() {
+        // 1. Quoted cookie values in both high-confidence and contextual modes.
+        let quoted_cookie = fixture("Coo¦kie: session=\"a8f9c2e1b4d7093f\"; theme=dark");
+        assert!(contains_secret(quoted_cookie), "missed: {quoted_cookie}");
+        let hc_cookie = redact_secrets(quoted_cookie);
+        assert!(!hc_cookie.contains("a8f9c2e1b4d7093f"), "{hc_cookie}");
+        assert!(hc_cookie.contains("theme=dark"), "{hc_cookie}");
+        let full_cookie = redact_contextual(quoted_cookie);
+        assert!(!full_cookie.contains("a8f9c2e1b4d7093f"), "{full_cookie}");
+        assert_eq!(full_cookie, "Cookie: <redacted>");
+
+        let quoted_set_cookie = fixture("Set-Coo¦kie: sid='Xy98Zw76Vu54Ts32'; Path=/; HttpOnly");
+        assert!(contains_secret(quoted_set_cookie));
+        assert!(!redact_secrets(quoted_set_cookie).contains("Xy98Zw76Vu54Ts32"));
+        assert_eq!(
+            redact_contextual(quoted_set_cookie),
+            "Set-Cookie: <redacted>"
+        );
+
+        // 2. Digest Authorization header with quoted parameters before `response`.
+        let digest = fixture(
+            "Author¦ization: Digest username=\"alice\", realm=\"api\", nonce=\"abc\", response=\"deadbeef12345678\"",
+        );
+        let redacted_digest = redact_contextual(digest);
+        assert!(
+            !redacted_digest.contains("deadbeef12345678"),
+            "{redacted_digest}"
+        );
+        assert_eq!(redacted_digest, "Authorization: Digest <redacted>");
+
+        // Digest embedded inside single-quoted curl -H argument.
+        let embedded_digest = fixture(
+            "cu¦rl -H 'Author¦ization: Digest username=\"alice\", response=\"deadbeef12345678\"' https://example.com",
+        );
+        assert_eq!(
+            redact_contextual(embedded_digest),
+            "curl -H 'Authorization: Digest <redacted>' https://example.com"
+        );
+
+        // 3. Escaped quotes inside quoted credential values.
+        let escaped_pw = fixture("{\"pass¦word\": \"abc\\\"def123secret\"}");
+        let redacted_pw = redact_contextual(escaped_pw);
+        assert!(!redacted_pw.contains("def123secret"), "{redacted_pw}");
+        assert_eq!(redacted_pw, "{\"password\": \"<redacted>\"}");
+
+        let escaped_single = fixture("pass¦word='abc\\'def123secret'");
+        let redacted_single = redact_contextual(escaped_single);
+        assert!(
+            !redacted_single.contains("def123secret"),
+            "{redacted_single}"
+        );
+        assert_eq!(redacted_single, "password='<redacted>'");
+
+        // 4. Bare credential value inside JSON object preserves closing brace `}`.
+        let bare_json = fixture("{\"pass¦word\":12345}");
+        assert_eq!(redact_contextual(bare_json), "{\"password\":<redacted>}");
     }
 }

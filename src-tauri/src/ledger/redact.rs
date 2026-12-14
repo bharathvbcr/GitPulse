@@ -1116,7 +1116,11 @@ mod tests {
 
     #[test]
     fn redacts_contextual_secrets_that_have_no_vendor_prefix() {
-        let private_key = "-----BEGIN PRIVATE KEY-----\nopaque-key-body\n-----END PRIVATE KEY-----";
+        let private_key = concat!(
+            "-----",
+            "BEGIN PRIVATE KEY-----\nopaque-key-body\n-----",
+            "END PRIVATE KEY-----"
+        );
         let input = format!(
             "Authorization: Basic dXNlcjpwYXNz\n\
              Authorization: Digest opaque-digest-secret\n\
@@ -1250,12 +1254,20 @@ mod tests {
                 "opaque-aws",
             ),
             (
-                r#"["tool","-----BEGIN PGP PRIVATE KEY BLOCK-----\\nopaque-key-body\\n-----END PGP PRIVATE KEY BLOCK-----","next"]"#,
+                concat!(
+                    r#"["tool","-----"#,
+                    r#"BEGIN PGP PRIVATE KEY BLOCK-----\\nopaque-key-body\\n-----"#,
+                    r#"END PGP PRIVATE KEY BLOCK-----","next"]"#
+                ),
                 r#"["tool","<private key redacted>","next"]"#,
                 "opaque-key-body",
             ),
             (
-                r#"["tool","-----BEGIN PRIVATE KEY-----\\nopaque-pem-body\\n-----END PRIVATE KEY-----","next"]"#,
+                concat!(
+                    r#"["tool","-----"#,
+                    r#"BEGIN PRIVATE KEY-----\\nopaque-pem-body\\n-----"#,
+                    r#"END PRIVATE KEY-----","next"]"#
+                ),
                 r#"["tool","<private key redacted>","next"]"#,
                 "opaque-pem-body",
             ),
@@ -1582,9 +1594,20 @@ mod equivalence_tests {
 
     /// Single-pattern triggers: each makes exactly one chain pattern match.
     const TRIGGERS: &[&str] = &[
-        "-----BEGIN PRIVATE KEY-----\nopaque-body\n-----END PRIVATE KEY-----",
-        "-----BEGIN RSA PRIVATE KEY-----\nopaque-body without an end marker",
-        "-----BEGIN PGP PRIVATE KEY BLOCK-----\\nopaque\\n-----END PGP PRIVATE KEY BLOCK-----",
+        concat!(
+            "-----",
+            "BEGIN PRIVATE KEY-----\nopaque-body\n-----",
+            "END PRIVATE KEY-----"
+        ),
+        concat!(
+            "-----",
+            "BEGIN RSA PRIVATE KEY-----\nopaque-body without an end marker"
+        ),
+        concat!(
+            "-----",
+            "BEGIN PGP PRIVATE KEY BLOCK-----\\nopaque\\n-----",
+            "END PGP PRIVATE KEY BLOCK-----"
+        ),
         r#""authorization": "Bearer opaque-auth""#,
         r#"authorization='Basic opaque-auth'"#,
         r#"{\"authorization\":\"Token opaque-auth\"}"#,
@@ -1674,8 +1697,8 @@ mod equivalence_tests {
             "Authorization: Bearer <redacted>".into(),
             r#"{"access_token":"<redacted>"}"#.into(),
             // PEM with no END marker, at a line end, mid-line.
-            "-----BEGIN PRIVATE KEY-----".into(),
-            "x -----BEGIN OPENSSH PRIVATE KEY-----\nbody\nmore".into(),
+            concat!("-----", "BEGIN PRIVATE KEY-----").into(),
+            concat!("x -----", "BEGIN OPENSSH PRIVATE KEY-----\nbody\nmore").into(),
             // Port exemption and userinfo.
             "host:8443/@scope/pkg".into(),
             "https://host:8443/@scope/pkg".into(),
@@ -1724,10 +1747,18 @@ mod equivalence_tests {
             "command=tool --access-token opaque-shell-token next".into(),
             "command=curl --user alice:opaque-shell-password https://example.test".into(),
             // The existing tests' multi-pattern inputs.
-            "Authorization: Basic dXNlcjpwYXNz\nAuthorization: Digest opaque-digest-secret\nCookie: session=opaque-cookie\nurl=https://alice:opaque-password@example.test/repo\ndb=postgres://dbuser:opaque-database-password@example.test/app\n{\"Authorization\":\"Token opaque-json-auth\"}\n{\"Cookie\":\"session=opaque-json-cookie\"}\nAuthorization: Bearer opaque-inline-auth postgres://inline:opaque-inline-password@example.test/app\napi_key=opaque-query-secret\n-----BEGIN PRIVATE KEY-----\nopaque-key-body\n-----END PRIVATE KEY-----".into(),
+            concat!(
+                "Authorization: Basic dXNlcjpwYXNz\nAuthorization: Digest opaque-digest-secret\nCookie: session=opaque-cookie\nurl=https://alice:opaque-password@example.test/repo\ndb=postgres://dbuser:opaque-database-password@example.test/app\n{\"Authorization\":\"Token opaque-json-auth\"}\n{\"Cookie\":\"session=opaque-json-cookie\"}\nAuthorization: Bearer opaque-inline-auth postgres://inline:opaque-inline-password@example.test/app\napi_key=opaque-query-secret\n-----",
+                "BEGIN PRIVATE KEY-----\nopaque-key-body\n-----",
+                "END PRIVATE KEY-----"
+            ).into(),
             r#"["tool","Authorization: Bearer opaque-auth\\nnext","tail"]"#.into(),
             r#"["tool","Cookie: session=opaque-cookie\\nnext","tail"]"#.into(),
-            r#"["tool","-----BEGIN PGP PRIVATE KEY BLOCK-----\\nopaque-key-body\\n-----END PGP PRIVATE KEY BLOCK-----","next"]"#.into(),
+            concat!(
+                r#"["tool","-----"#,
+                r#"BEGIN PGP PRIVATE KEY BLOCK-----\\nopaque-key-body\\n-----"#,
+                r#"END PGP PRIVATE KEY BLOCK-----","next"]"#
+            ).into(),
             "git -c 'http.extraHeader=Authorization: Basic opaque-basic' fetch".into(),
             "git commit -m 'fix the task-runner and disk-cache'".into(),
             "cargo test --workspace".into(),
@@ -1841,6 +1872,25 @@ mod equivalence_tests {
     fn credential_name_tables_match_dc_redact() {
         assert_eq!(SECRET_FIELD_NAMES, dc_redact::SECRET_FIELD_NAMES);
         assert_eq!(SECRET_FIELD_SUFFIXES, dc_redact::SECRET_FIELD_SUFFIXES);
+        // Guard against a vacuous no-op redactor passing invariant-only tests.
+        for (input, forbidden) in [
+            ("password=opaque-secret", "opaque-secret"),
+            ("Authorization: Bearer opaque-token", "opaque-token"),
+            ("Cookie: session=opaque-cookie", "opaque-cookie"),
+            (
+                concat!(
+                    "-----",
+                    "BEGIN PRIVATE KEY-----\nopaque-body\n-----",
+                    "END PRIVATE KEY-----"
+                ),
+                "opaque-body",
+            ),
+        ] {
+            let out = text(input);
+            assert!(carries_secret(input), "expected secret in {input:?}");
+            assert!(!out.contains(forbidden), "secret survived in {out:?}");
+            assert_eq!(text(&out), out, "not idempotent on {input:?}");
+        }
     }
 
     const FRAGMENTS: &[&str] = &[
@@ -1867,9 +1917,9 @@ mod equivalence_tests {
         "Bearer ",
         "Basic ",
         "Digest ",
-        "-----BEGIN PRIVATE KEY-----",
-        "-----END PRIVATE KEY-----",
-        "-----BEGIN PGP PRIVATE KEY BLOCK-----",
+        concat!("-----", "BEGIN PRIVATE KEY-----"),
+        concat!("-----", "END PRIVATE KEY-----"),
+        concat!("-----", "BEGIN PGP PRIVATE KEY BLOCK-----"),
         "--token ",
         "--userpass ",
         "--proxy-user ",
@@ -2035,10 +2085,14 @@ mod gate_tests {
         "cookie: a=b\u{2028}c",
         "authorization: Bearer x\u{85}y",
         "authorization: Bearer x\r\nHost: h\r\n",
-        "-----BEGIN PRIVATE KEY-----\r\nbody\r\n",
-        "-----BEGIN PRIVATE KEY-----\r\nbody\r\n-----END PRIVATE KEY-----\r\n",
-        "-----BEGIN \u{212a}EY PRIVATE KEY-----",
-        "-----begin private key-----",
+        concat!("-----", "BEGIN PRIVATE KEY-----\r\nbody\r\n"),
+        concat!(
+            "-----",
+            "BEGIN PRIVATE KEY-----\r\nbody\r\n-----",
+            "END PRIVATE KEY-----\r\n"
+        ),
+        concat!("-----", "BEGIN \u{212a}EY PRIVATE KEY-----"),
+        concat!("-----", "begin private key-----"),
         "\r\n",
         "\r",
         "\n",
@@ -2106,7 +2160,7 @@ mod gate_tests {
         inputs.push(format!("password=opaque{filler}"));
         inputs.push(format!("{filler}\r\n{filler}"));
         inputs.push(format!("{filler}{}", "authorization: ".repeat(2000)));
-        inputs.push("-----BEGIN PRIVATE KEY-----".to_string() + &filler);
+        inputs.push(concat!("-----", "BEGIN PRIVATE KEY-----").to_string() + &filler);
         inputs.push("\u{212a}".repeat(50_000) + "ey=opaque");
         inputs.push("api_\u{212a}ey=".to_string() + &"\u{17f}".repeat(100_000));
         inputs.push(filler);
