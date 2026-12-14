@@ -14,7 +14,7 @@
  * and {@link prepareRenderedMarkdown} namespaces the ids before insertion.
  */
 
-import { isOpenableUrl, MAX_URL_LENGTH, resolveRepoFile } from "../terminal/links";
+import { isOpenableUrl, MAX_URL_LENGTH, resolveRepoFile } from "./linkUtils";
 import { describeError } from "../ui/copy/describeFailure";
 
 /** Prefix every rendered id carries in the app's document. */

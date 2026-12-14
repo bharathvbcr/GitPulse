@@ -5,7 +5,7 @@
  * opening or closing a tab. Search surfaces read whatever was last written.
  */
 
-import { syncWorkspaceTabs } from "./client";
+import { syncWorkspaceTabs } from "./clientFacade";
 
 const DEBOUNCE_MS = 400;
 

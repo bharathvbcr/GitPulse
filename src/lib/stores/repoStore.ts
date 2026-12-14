@@ -38,8 +38,7 @@ import {
 } from "../repos/persist";
 import { emptyWorkspace, MAX_OPEN_TABS, type WorkspaceTabs } from "../repos/tabModel";
 import * as workspaceSync from "../codeintel/workspaceSync";
-import { autoInit } from "../codeintel/autoInit";
-import { liveIndex } from "../codeintel/liveIndex";
+import { autoInitFacade as autoInit, liveIndexFacade as liveIndex } from "../codeintel/backgroundFacade";
 import { familyFromCommonDir } from "../repos/repoFamily";
 import { noteActiveCheckout } from "../repos/stackState";
 import { type StashAction, type StashEntry, type StashSaveOptions } from "../repos/stash";

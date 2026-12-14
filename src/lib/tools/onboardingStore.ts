@@ -27,7 +27,7 @@ import {
   type VerifyReport,
 } from "./externalTools";
 
-import { getDevcouncilSuite } from "../codeintel/client";
+import { getDevcouncilSuite } from "../codeintel/clientFacade";
 import type { SuiteReport } from "../codeintel/types";
 import type { DevcouncilPreset } from "./devcouncilInstall";
 import { formatError } from "../ui/formatError";

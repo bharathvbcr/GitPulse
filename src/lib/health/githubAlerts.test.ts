@@ -159,7 +159,7 @@ describe("isProductDisabledMessage", () => {
       "is_product_disabled_message must list product-off phrases",
     ).not.toEqual([]);
 
-    const js = readFileSync(new URL("./githubAlerts.ts", import.meta.url), "utf8");
+    const js = readFileSync(new URL("./alertMessages.ts", import.meta.url), "utf8");
     const jsPhrases = quotedStrings(
       sourceFunctionBody(js, "export function isProductDisabledMessage"),
     );

@@ -309,22 +309,8 @@ export function seriousGithubFingerprint(snapshot: GithubAlertsSnapshot): string
  * Mirrors Rust `is_product_disabled_message` in `src-tauri/src/github/mod.rs`.
  * Empty or whitespace is false.
  */
-export function isProductDisabledMessage(message: string): boolean {
-  const text = message.trim().toLowerCase();
-  if (!text) {
-    return false;
-  }
-  return (
-    text.includes("code scanning is not enabled") ||
-    text.includes("code scanning is disabled") ||
-    text.includes("advanced security must be enabled") ||
-    text.includes("dependabot alerts are disabled") ||
-    text.includes("dependabot alerts are not enabled") ||
-    text.includes("dependabot is not enabled") ||
-    text.includes("dependabot is not currently enabled") ||
-    text.includes("no analysis found")
-  );
-}
+import { isProductDisabledMessage } from "./alertMessages";
+export { isProductDisabledMessage };
 
 /**
  * GitHub explaining that a security product is off for this repository is

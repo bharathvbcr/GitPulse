@@ -12,7 +12,7 @@
   } from "../stores/harnessStore";
   import { Send, Sparkles, AlertTriangle, ShieldCheck, ShieldAlert, Loader } from "@lucide/svelte";
   import AgentCommitMenu from "./AgentCommitMenu.svelte";
-  import { AGENT_COMMIT_CLEAN } from "../commit/agentCommit";
+  import { AGENT_COMMIT_CLEAN } from "../commit/agentCommitConstants";
   import Checkbox from "./Checkbox.svelte";
   import { hostPlatform } from "../stores/platformStore";
   import { shortcutTextLabel } from "../ui/platformCopy";
@@ -23,13 +23,9 @@
   import { describeFailure } from "../ui/copy/describeFailure";
   import { repoScope } from "../repos/repoScope.svelte";
   import { isImeComposition } from "../keyboard/imeGuard";
-  import { previewStore, previewSummary } from "../codeintel/previewStore";
-  import { getImpactLayeredMany, cancelCodeintelQuery, newCodeintelCancelToken } from "../codeintel/client";
-  import {
-    composeLayeredImpacts,
-    emptyComposedBlast,
-    type ComposedBlastRadius,
-  } from "../codeintel/blastCompose";
+  import { previewStoreFacade as previewStore, previewSummaryFacade as previewSummary } from "../codeintel/previewFacade";
+  import { getImpactLayeredMany, cancelCodeintelQuery, newCodeintelCancelToken } from "../codeintel/clientFacade";
+  import type { ComposedBlastRadius } from "../codeintel/blastCompose";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import LazyMount from "./LazyMount.svelte";
   import { loadBlastRadiusPanel } from "./lazyLoaders";
@@ -39,7 +35,6 @@
   // describe the same preview differently.
   import { fileGlance, markerForHonesty } from "../codeintel/previewSummary";
   import { formatPathParts } from "../files/formatPath";
-  import { capFanout, omittedLayeredImpact } from "../codeintel/fanout";
   import {
     appleIntelligenceStatus,
     appleReady,
@@ -136,19 +131,29 @@
         },
       };
       blastLoading = true;
-      const { kept, omitted } = capFanout(paths);
-      void getImpactLayeredMany(repo, kept, 800, cancelToken)
-        .then((results) => {
+      void Promise.all([
+        import("../codeintel/fanout"),
+        import("../codeintel/blastCompose"),
+      ])
+        .then(async ([fanoutMod, blastMod]) => {
           if (!guard.isLive()) return;
-          blast = composeLayeredImpacts(
-            [...results, ...omitted.map(omittedLayeredImpact)],
-            paths,
-          );
-          blastLoading = false;
+          const { kept, omitted } = fanoutMod.capFanout(paths);
+          try {
+            const results = await getImpactLayeredMany(repo, kept, 800, cancelToken);
+            if (!guard.isLive()) return;
+            blast = blastMod.composeLayeredImpacts(
+              [...results, ...omitted.map(fanoutMod.omittedLayeredImpact)],
+              paths,
+            );
+            blastLoading = false;
+          } catch {
+            if (!guard.isLive()) return;
+            blast = blastMod.emptyComposedBlast("layered impact request failed");
+            blastLoading = false;
+          }
         })
         .catch(() => {
           if (!guard.isLive()) return;
-          blast = emptyComposedBlast("layered impact request failed");
           blastLoading = false;
         });
     });

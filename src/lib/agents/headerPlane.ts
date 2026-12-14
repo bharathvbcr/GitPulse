@@ -4,9 +4,9 @@
  *
  * It is the plane the Agents surface projects (`projectAgentPlane`) over the
  * same stores, minus task attempts (`tasks: null`: the header does not watch
- * the board). A projection per tab, or per pill, would redo the same tree
- * walk, and `sessionActivity` publishes as often as once a second per session,
- * so the store re-emits only when what the plane reads has changed.
+ * the board). The projector itself (`./plane`) loads lazily once any terminal
+ * session or agent sweep probe exists so cold startup stays free of the 65 KB
+ * plane projector.
  */
 
 import { readable, type Readable } from "svelte/store";
@@ -15,7 +15,7 @@ import { sessionActivity, type SessionActivity } from "../terminal/sessionActivi
 import { terminalSessions } from "../terminal/sessionRegistry";
 import { agentDirectories } from "./cwd";
 import { planeTerminals } from "./repoAttention";
-import { projectAgentPlane, type AgentPlane, type PlaneProbe } from "./plane";
+import type { AgentPlane, PlaneProbe } from "./plane";
 import { agentPlaneStore } from "./store";
 
 export interface HeaderPlane {
@@ -26,10 +26,53 @@ export interface HeaderPlane {
 
 const paths = () => ({ caseInsensitive: isCaseInsensitiveFs() });
 
+const EMPTY_PLANE: AgentPlane = {
+  rows: [],
+  roots: [],
+  childSessions: 0,
+  unplacedSessions: 0,
+  shown: 0,
+  total: 0,
+  truncated: false,
+  gaps: [],
+  sessionsAreFloor: false,
+  checkouts: 0,
+  checkoutsFloor: false,
+  live: 0,
+  taskAttempts: null,
+  tasksWatched: false,
+  tasksFloor: false,
+  attention: { needing: 0, unread: 0 },
+  notifications: 0,
+  requested: 0,
+  read: 0,
+  failed: 0,
+  skipped: 0,
+};
+
 const EMPTY: HeaderPlane = {
-  plane: projectAgentPlane({ probes: [], terminals: [], tasks: null, paths: { caseInsensitive: false } }),
+  plane: EMPTY_PLANE,
   probes: [],
 };
+
+type ProjectFn = typeof import("./plane").projectAgentPlane;
+let cachedProjector: ProjectFn | null = null;
+let projectorPromise: Promise<ProjectFn> | null = null;
+
+function loadProjector(): Promise<ProjectFn> {
+  if (!projectorPromise) {
+    projectorPromise = import("./plane")
+      .then((mod) => {
+        cachedProjector = mod.projectAgentPlane;
+        return mod.projectAgentPlane;
+      })
+      .catch((err) => {
+        projectorPromise = null;
+        throw err;
+      });
+  }
+  return projectorPromise;
+}
 
 export const headerAgentPlane: Readable<HeaderPlane> = readable(EMPTY, (set) => {
   let sessions: Parameters<typeof planeTerminals>[0] = [];
@@ -39,23 +82,41 @@ export const headerAgentPlane: Readable<HeaderPlane> = readable(EMPTY, (set) => 
   let signature = "";
   let probesSeen: readonly PlaneProbe[] | null = null;
   let started = false;
+  let disposed = false;
+
+  let hasEmitted = false;
 
   const refresh = () => {
-    if (!started) return;
-    // Header pills (`repoAgentPill` in RepoTabBar and ViewBar) read presence
-    // and attention reasons only — never `PlaneTerminal.title`. Normalizing
-    // `title` here prevents 8–12 Hz OSC title updates from invalidating the
-    // JSON signature and re-running `projectAgentPlane` across every open tab.
+    if (!started || disposed) return;
     const terminals = planeTerminals(sessions, activity, directories).map((t) =>
       t.title === t.label ? t : { ...t, title: t.label },
     );
-    // Probes compare by identity (a sweep replaces the array); terminals by
-    // value, because an unrelated output tick republishes the same facts.
     const next = `${JSON.stringify(terminals)}|${probes.length}`;
     if (next === signature && probesSeen === probes) return;
     signature = next;
     probesSeen = probes;
-    set({ plane: projectAgentPlane({ probes, terminals, tasks: null, paths: paths() }), probes });
+    if (terminals.length === 0 && probes.length === 0) {
+      hasEmitted = true;
+      set(EMPTY);
+      return;
+    }
+    if (cachedProjector) {
+      hasEmitted = true;
+      set({ plane: cachedProjector({ probes, terminals, tasks: null, paths: paths() }), probes });
+      return;
+    }
+    if (hasEmitted) {
+      set({ plane: EMPTY_PLANE, probes });
+    } else {
+      hasEmitted = true;
+    }
+    void loadProjector().then((project) => {
+      if (disposed) return;
+      const latestTerminals = planeTerminals(sessions, activity, directories).map((t) =>
+        t.title === t.label ? t : { ...t, title: t.label },
+      );
+      set({ plane: project({ probes, terminals: latestTerminals, tasks: null, paths: paths() }), probes });
+    }).catch(() => {});
   };
 
   const stops = [
@@ -67,6 +128,7 @@ export const headerAgentPlane: Readable<HeaderPlane> = readable(EMPTY, (set) => 
   started = true;
   refresh();
   return () => {
+    disposed = true;
     for (const stop of stops) stop();
   };
 });

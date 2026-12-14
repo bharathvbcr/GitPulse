@@ -1,4 +1,4 @@
-import { buildDevmap, getCodeintelStatus } from "../codeintel/client";
+import { buildDevmap, getCodeintelStatus } from "../codeintel/clientFacade";
 import { buildFailureReason, type DevmapBuildOutcome } from "../codeintel/types";
 import { boundText } from "../codeintel/walkIncomplete";
 

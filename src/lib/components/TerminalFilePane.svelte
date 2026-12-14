@@ -41,7 +41,7 @@
   import { explorerBrowseFolder, isExplorerBrowseFolder } from "../files/explorerFolder";
   import { isCaseInsensitiveFs, sameRepo } from "../repos/paths";
   import { CONTEXT_UNKNOWN, type ContextRead } from "../terminal/sessionContext";
-  import { getNeighbors, symbolsForFile } from "../codeintel/client";
+  import { getNeighbors, symbolsForFile } from "../codeintel/clientFacade";
   import type { CodeintelFileSymbol } from "../codeintel/types";
   import {
     extractDirectCallers,

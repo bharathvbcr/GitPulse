@@ -1,5 +1,6 @@
 import { writable } from "svelte/store";
-import { isResumableSessionRef, isSessionId, normalizePaneFilePath, type LauncherKind, type ResumeLaunch, type SessionKind, type TabKind } from "./tabs";
+import { isResumableSessionRef, isSessionId, normalizePaneFilePath, type ResumeLaunch, type SessionKind, type TabKind } from "./tabs";
+import { PROMPT_LAUNCHERS, isPromptLauncher, type PromptLauncher } from "./promptLaunchers";
 import { PERMISSION_MODES, type PermissionMode } from "./agentDefaults";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { AGENT_PROMPT_MAX_BYTES } from "./agentPromptText";
@@ -9,7 +10,7 @@ import { formatError } from "../ui/formatError";
 import { AGENT_MESSAGE_MAX_BYTES } from "../workbench/sendToAgent";
 import { requestRepositoryTrust } from "../repos/repositoryTrust";
 
-export type PromptLauncher = Extract<LauncherKind, "claude" | "codex" | "grok" | "agy">;
+export { PROMPT_LAUNCHERS, isPromptLauncher, type PromptLauncher };
 
 /** The one text a canceled terminal start carries, so a caller that passes it on and a test that checks it cannot drift. */
 export const TERMINAL_SESSION_CANCELED = "Terminal session canceled";
@@ -23,12 +24,6 @@ export const TERMINAL_NOT_TRUSTED = "Not trusted, so nothing was started.";
  * today; it selects the model and nothing else.
  */
 export type LaunchPurpose = "commit";
-
-export const PROMPT_LAUNCHERS: readonly PromptLauncher[] = ["claude", "codex", "grok", "agy"];
-
-export function isPromptLauncher(value: unknown): value is PromptLauncher {
-  return PROMPT_LAUNCHERS.some((launcher) => launcher === value);
-}
 
 /*
  * The notification flags that make an agent CLI speak to this terminal are

@@ -49,7 +49,8 @@ import {
 } from "../async/deferral";
 import type { BackgroundScope } from "../async/pacedQueue";
 import { diagnostics } from "../diagnostics/diagnostics";
-import { initializeDevcouncil } from "./client";
+import { registerAutoInit } from "./backgroundFacade";
+import { initializeDevcouncil } from "./clientFacade";
 import type { InitReport } from "./types";
 import { describeError } from "../ui/copy/describeFailure";
 
@@ -327,3 +328,4 @@ export function createAutoInit(opts?: {
 
 /** App-wide controller — driven from `App.svelte`'s background scope. */
 export const autoInit = createAutoInit();
+registerAutoInit(autoInit);

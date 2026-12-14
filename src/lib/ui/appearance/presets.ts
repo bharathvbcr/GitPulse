@@ -451,7 +451,11 @@ export function themePreview(theme: GitPulseTheme): ThemePreview {
 }
 
 /** Same theme, by value: the validator's output is key-ordered, so its JSON is canonical. */
+import { registerClearThemePatch } from "./themePatches";
+
 export function sameTheme(a: GitPulseTheme | null, b: GitPulseTheme | null): boolean {
   if (a === null || b === null) return a === b;
   return JSON.stringify(a) === JSON.stringify(b);
 }
+
+registerClearThemePatch(clearThemePatch);

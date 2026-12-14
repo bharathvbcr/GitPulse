@@ -18,11 +18,9 @@
   import { isTauri } from "../platform";
   import { createListenerTracker } from "../dom/listenerTracker";
   import { sessionByNativeId, terminalSessions } from "../terminal/sessionRegistry";
-  import { adoptDetachedSessions } from "../terminal/detachedSessions";
+  import { focusTerminalSession } from "../terminal/sessionFocus";
   import { retryListing } from "../terminal/retryListing";
   import { repoStore } from "../stores/repoStore";
-  import { focusTerminalSession } from "../terminal/sessionFocus";
-  import { showMaviSession } from "../mavi/navigate";
   import { bindAttention, sessionActivity } from "../terminal/sessionActivity";
   import { standingAttention } from "../stores/sessionAlertsStore";
   import { LAYERS } from "../ui/layers";
@@ -43,11 +41,12 @@
   async function open(sessionId: unknown) {
     if (typeof sessionId !== "string" || !sessionId) return;
     // A Mavi thread's banner names its agent session (`mavi-…`), not a tab.
-    if (await showMaviSession(sessionId)) {
-      clear();
-      return;
-    }
     if (sessionId.startsWith("mavi-")) {
+      const { showMaviSession } = await import("../mavi/navigate");
+      if (await showMaviSession(sessionId)) {
+        clear();
+        return;
+      }
       say("That Mavi thread has ended.", 6000);
       return;
     }
@@ -87,12 +86,16 @@
     // Once per page. After a reload the host still runs what the previous
     // page started; without this they would be invisible and uncounted.
     // A failed listing is not an empty one: it is tried again (bounded) before the dock gives up on restoring.
-    void retryListing(() => adoptDetachedSessions({ familyOf: (path) => repoStore.familyOf(path) })).then(
-      (count) => {
-        if (count) say(`${count === 1 ? "A terminal session is" : `${count} terminal sessions are`} still running from before the window reloaded. Find ${count === 1 ? "it" : "them"} under Sessions in the dock.`, 10000);
-      },
-      (error: unknown) => say(`Terminal sessions left running before the window reloaded couldn't be listed: ${describeError(error, "session-notifications")}`, 15000),
-    );
+    void import("../terminal/detachedSessions")
+      .then(({ adoptDetachedSessions }) =>
+        retryListing(() => adoptDetachedSessions({ familyOf: (path) => repoStore.familyOf(path) })),
+      )
+      .then(
+        (count) => {
+          if (count) say(`${count === 1 ? "A terminal session is" : `${count} terminal sessions are`} still running from before the window reloaded. Find ${count === 1 ? "it" : "them"} under Sessions in the dock.`, 10000);
+        },
+        (error: unknown) => say(`Terminal sessions left running before the window reloaded couldn't be listed: ${describeError(error, "session-notifications")}`, 15000),
+      );
     const listeners = createListenerTracker();
     void listen<string>("gitpulse-session-notification-open", (event) => void open(event.payload))
       .then((unlisten) => listeners.track(unlisten))

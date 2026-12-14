@@ -7,7 +7,7 @@
  */
 import { invoke, type IpcErrorKind } from "../ipc/invoke";
 import { requestRepositoryTrust } from "../repos/repositoryTrust";
-import { autoInit } from "../codeintel/autoInit";
+import { autoInitFacade as autoInit } from "../codeintel/backgroundFacade";
 import { boundText } from "../codeintel/walkIncomplete";
 import type { RepoMapFailure } from "../codeintel/types";
 

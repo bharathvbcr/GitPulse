@@ -7,8 +7,7 @@
   import { listen } from "@tauri-apps/api/event";
   import { currentRepoPath, repoStore, pathsTrustedForBackground } from "./lib/stores/repoStore";
   import { repoMetrics } from "./lib/metrics/repoMetrics";
-  import { liveIndex } from "./lib/codeintel/liveIndex";
-  import { autoInit } from "./lib/codeintel/autoInit";
+  import { liveIndexFacade as liveIndex, autoInitFacade as autoInit } from "./lib/codeintel/backgroundFacade";
   import type { DevmapBuildProgress } from "./lib/codeintel/types";
   import { onDocsRepoChanged, setDocsVaultRefreshScope } from "./lib/docs/liveVault";
   import { installBackgroundScope } from "./lib/async/backgroundScope";
@@ -19,7 +18,6 @@
   import { eventMatchesBinding, resolveKeymap } from "./lib/keyboard/keymap";
   import { hostPlatform } from "./lib/stores/platformStore";
   import { toastStore } from "./lib/stores/toastStore";
-  import { watchIncidents } from "./lib/terminal/incidentWatch";
   import { preflightProblem } from "./lib/repos/gitPreflight";
   import { harnessStore } from "./lib/stores/harnessStore";
   import { applyPlatformClass, isMacOS, isTauri } from "./lib/platform";
@@ -42,9 +40,7 @@
     takePendingOpen,
   } from "./lib/desktop/nativeShell";
   import { gitActionCount, waitForGitIdle } from "./lib/desktop/exitGuard";
-  import { nativeMenuState } from "./lib/desktop/menuStateStore";
-  import { blockedWhilePrompting, canDispatchMenuEvent, createMenuPickGuard } from "./lib/desktop/menuState";
-  import { createMenuSync } from "./lib/desktop/menuSync";
+  import { blockedWhilePrompting, createMenuPickGuard } from "./lib/desktop/menuPickGuard";
   import { createLazyMenuCommands } from "./lib/desktop/menuCommandsLazy";
   import { repoWindowTitle, syncWindowChrome } from "./lib/desktop/windowChrome";
   import Logo from "./lib/components/Logo.svelte";
@@ -70,7 +66,7 @@
   import ToastContainer from "./lib/components/ToastContainer.svelte";
   import NativeNotificationBridge from "./lib/components/NativeNotificationBridge.svelte";
   import SessionNotificationBridge from "./lib/components/SessionNotificationBridge.svelte";
-  import MaviBridge from "./lib/components/mavi/MaviBridge.svelte";
+  const loadMaviBridge = () => import("./lib/components/mavi/MaviBridge.svelte");
   import StatusBar from "./lib/components/StatusBar.svelte";
   import CoachMark from "./lib/components/CoachMark.svelte";
   // The gate loads the tour's component only while the tour is open.
@@ -198,10 +194,6 @@
     describeUpdateCheck,
     maybeNotifyUpdate,
   } from "./lib/updates/updateCheck";
-  import {
-    loadGithubAlerts,
-    maybeNotifyGithubAlerts,
-  } from "./lib/health/githubAlerts";
   import { openExternal } from "./lib/desktop/openExternal";
   import { shouldSkipWebviewShortcut } from "./lib/ui/webviewShortcuts";
   import { applyUiScale, nativeZoomSetter } from "./lib/ui/uiScale";
@@ -214,11 +206,8 @@
   import { sessionByNativeId, terminalSessions } from "./lib/terminal/sessionRegistry";
   import { focusTerminalSession } from "./lib/terminal/sessionFocus";
   import { terminalDockExpanded } from "./lib/terminal/dockExpansion";
-  import { showMaviSession } from "./lib/mavi/navigate";
-  import { openTaskForRun } from "./lib/workbench/taskOpen";
-  import { maviStore } from "./lib/mavi/store.svelte";
-  import { nextNeedsYouThread } from "./lib/mavi/triageJump";
-  import { showMaviThread } from "./lib/mavi/navigate";
+  import { peekMaviStore } from "./lib/mavi/startupFacade.svelte";
+  import { listAllLiveRunsLazy, openTaskForRunLazy } from "./lib/workbench/facade";
   import { dirtyReviewQueue, stepReviewQueue } from "./lib/worktrees/reviewQueue";
   import type { WorktreeInfo } from "./lib/branches/types";
   import {
@@ -230,7 +219,6 @@
   import type { RegisteredActionId } from "./lib/palette/actionRegistry";
   import LeaderHud from "./lib/components/LeaderHud.svelte";
   import type { QuitTerminals } from "./lib/terminal/quitChoice";
-  import { listAllLiveRuns } from "./lib/workbench/client";
   import {
     hasUnsavedEditorDrafts,
     unsavedEditorDrafts,
@@ -579,7 +567,7 @@
       ask: askConfirm,
       askHosted: askChoice,
       hosted: async () => (await quitCode.readTerminalBackend()).managed?.hosted === true,
-      listRuns: listAllLiveRuns,
+      listRuns: listAllLiveRunsLazy,
       displayName,
       onError: (what, error) => diagnostics.warn("desktop:quit-guard", `Couldn't check ${what}. ${formatErrorRaw(error)}`),
     });
@@ -599,11 +587,14 @@
       onError: (what, error) => diagnostics.warn("desktop:quit-guard", `Couldn't check ${what}. ${formatErrorRaw(error)}`),
     });
     // Mavi agents end with the app whatever the terminal backend keeps.
-    const maviAgents = quitCode.maviQuitRisks(
-      maviStore.records,
-      (record) => maviStore.summaryOf(record),
-      (record) => maviStore.queues[record.key]?.length ?? 0,
-    );
+    const liveMavi = peekMaviStore();
+    const maviAgents = liveMavi
+      ? quitCode.maviQuitRisks(
+          liveMavi.records,
+          (record) => liveMavi.summaryOf(record),
+          (record) => liveMavi.queues[record.key]?.length ?? 0,
+        )
+      : [];
     const agents = [...terminalAgents, ...maviAgents];
     if (agents.length > 0) {
       const listed = agents.slice(0, 5).map((record) => `• ${record.label} — ${displayName(record.repoPath)}`).join("\n");
@@ -876,14 +867,24 @@
     track(() => window.removeEventListener("gitpulse:escape-browser", escapeBrowserFocus));
 
     const jumpMaviWaiting = (delta: 1 | -1) => {
-      const target = nextNeedsYouThread(
-        maviStore.records,
-        (record) => maviStore.status(record),
-        maviStore.openKey,
-        delta,
-      );
-      if (target) void showMaviThread(target.key);
-      else toastStore.info("No Mavi approvals or questions waiting.");
+      const liveMavi = peekMaviStore();
+      if (!liveMavi) {
+        toastStore.info("No Mavi approvals or questions waiting.");
+        return;
+      }
+      void Promise.all([
+        import("./lib/mavi/triageJump"),
+        import("./lib/mavi/navigate"),
+      ]).then(([{ nextNeedsYouThread }, { showMaviThread }]) => {
+        const target = nextNeedsYouThread(
+          liveMavi.records,
+          (record) => liveMavi.status(record),
+          liveMavi.openKey,
+          delta,
+        );
+        if (target) void showMaviThread(target.key);
+        else toastStore.info("No Mavi approvals or questions waiting.");
+      });
     };
 
     const stepWorktreeReviewFallback = async (delta: 1 | -1) => {
@@ -912,12 +913,15 @@
           return true;
         case "agent.next":
         case "agent.prev": {
-          const nextKey = stepMaviThreadKey(
-            maviStore.records,
-            maviStore.openKey,
-            action === "agent.next" ? 1 : -1,
-          );
-          if (nextKey) void showMaviThread(nextKey);
+          const liveMavi = peekMaviStore();
+          const nextKey = liveMavi
+            ? stepMaviThreadKey(
+                liveMavi.records,
+                liveMavi.openKey,
+                action === "agent.next" ? 1 : -1,
+              )
+            : null;
+          if (nextKey) void import("./lib/mavi/navigate").then(({ showMaviThread }) => showMaviThread(nextKey));
           else toastStore.info("No agent threads open yet.");
           return true;
         }
@@ -1207,6 +1211,12 @@
       (error) => diagnostics.warn("boot:window-state", error),
     );
 
+    let loadedMenuState: typeof import("./lib/desktop/menuState") | null = null;
+    let loadedMenuStateStore: typeof import("./lib/desktop/menuStateStore") | null = null;
+    let menuCancelled = false;
+    track(() => {
+      menuCancelled = true;
+    });
     if (isTauri()) {
       loadModsBoot()
         .then((boot) => boot.startMods(track, reportMods))
@@ -1214,33 +1224,49 @@
           diagnostics.warn("boot:mods", error);
           reportMods(modsFailureMessage("start", error));
         });
-      let notified = false;
-      const sync = createMenuSync(
-        (state) => invoke<void>("cmd_set_menu_state", { presentation: state }),
-        (error) => {
-          diagnostics.error("desktop:menu-state", error);
-          if (!notified) {
-            notified = true;
-            toastStore.error(`Native menu update failed: ${formatError(error)}`);
-          }
-        },
-      );
-      track(nativeMenuState.subscribe((state) => sync.update(state)));
-      track(() => sync.dispose());
+      void Promise.all([
+        import("./lib/desktop/menuSync"),
+        import("./lib/desktop/menuStateStore"),
+        import("./lib/desktop/menuState"),
+      ])
+        .then(([menuSyncMod, menuStateStoreMod, menuStateMod]) => {
+          if (menuCancelled) return;
+          loadedMenuState = menuStateMod;
+          loadedMenuStateStore = menuStateStoreMod;
+          let notified = false;
+          const sync = menuSyncMod.createMenuSync(
+            (state) => invoke<void>("cmd_set_menu_state", { presentation: state }),
+            (error) => {
+              diagnostics.error("desktop:menu-state", error);
+              if (!notified) {
+                notified = true;
+                toastStore.error(`Native menu update failed: ${formatError(error)}`);
+              }
+            },
+          );
+          track(menuStateStoreMod.nativeMenuState.subscribe((state) => sync.update(state)));
+          track(() => sync.dispose());
+        })
+        .catch((error) => {
+          diagnostics.warn("desktop:menu-state-load", error);
+        });
     }
 
     async function focusAgentRequest(id: string) {
       if (id.startsWith("term:")) {
         const sessionId = id.slice("term:".length);
         // A Mavi thread asking for the reader is listed by its agent session.
-        if (await showMaviSession(sessionId)) return;
+        if (sessionId.startsWith("mavi-")) {
+          const { showMaviSession } = await import("./lib/mavi/navigate");
+          if (await showMaviSession(sessionId)) return;
+        }
         const record = sessionByNativeId(get(terminalSessions), sessionId);
         if (record) {
           const outcome = await focusTerminalSession(record);
           if (outcome.ok) return;
           if (record.taskRunId) {
             try {
-              await openTaskForRun(record.taskRunId);
+              await openTaskForRunLazy(record.taskRunId);
               return;
             } catch {
               // Fall through to Agents surface + toast below.
@@ -1254,7 +1280,7 @@
       if (id.startsWith("run:")) {
         const runId = id.slice("run:".length);
         try {
-          await openTaskForRun(runId);
+          await openTaskForRunLazy(runId);
           return;
         } catch {
           toastStore.info("That agent run is no longer waiting.");
@@ -1265,7 +1291,9 @@
       if (id.startsWith("inbox:")) {
         const threadKey = id.slice("inbox:".length);
         const targetRepo =
-          get(nativeMenuState).agentRequests.find((req) => req.id === id)?.repoPath ?? null;
+          (loadedMenuStateStore
+            ? get(loadedMenuStateStore.nativeMenuState).agentRequests.find((req) => req.id === id)?.repoPath
+            : null) ?? null;
         requestInboxFocus(threadKey, targetRepo);
         interfaceStore.setAgentsOpen(true);
         window.dispatchEvent(new CustomEvent("gitpulse:inbox-changed"));
@@ -1285,10 +1313,16 @@
           promptOpen: isPromptOpen,
         }),
       ),
-      canDispatch: (event) =>
-        !exitRequestPending &&
-        !(isPromptOpen() && blockedWhilePrompting(event.id)) &&
-        canDispatchMenuEvent(event, get(nativeMenuState), get(repoStore)),
+      canDispatch: (event) => {
+        if (!loadedMenuState || !loadedMenuStateStore) return false;
+        const { canDispatchMenuEvent } = loadedMenuState;
+        const { nativeMenuState } = loadedMenuStateStore;
+        return (
+          !exitRequestPending &&
+          !(isPromptOpen() && blockedWhilePrompting(event.id)) &&
+          canDispatchMenuEvent(event, get(nativeMenuState), get(repoStore))
+        );
+      },
       open: () => void repoStore.pickAndOpenRepo(),
       clone: openCloneDialog,
       settings: () => {
@@ -1409,10 +1443,12 @@
 
     // Sessions ended together by one external signal: say what ended them and
     // offer to resume their Claude conversations.
-    const incidentsListenReady = watchIncidents(listen).then(
-      (unlisten) => track(unlisten),
-      (error) => diagnostics.warn("boot:terminal-incident", error),
-    );
+    const incidentsListenReady = import("./lib/terminal/incidentWatch")
+      .then(({ watchIncidents }) => watchIncidents(listen))
+      .then(
+        (unlisten) => track(unlisten),
+        (error) => diagnostics.warn("boot:terminal-incident", error),
+      );
 
     // Build progress. A cold index of a large repository is several minutes of
     // an otherwise empty Map pane, and the kernel already prints the stage it
@@ -1509,23 +1545,28 @@
     let githubScanPath = "";
     const notifiedGithub = new Map<string, string>();
     const scanGithubAlerts = (path: string) => {
-      void maybeNotifyGithubAlerts({
-        repoPath: path,
-        enabled: githubScanWanted(),
-        load: loadGithubAlerts,
-        notified: notifiedGithub,
-        notify: (_snapshot, message) => {
-          toastStore.warning(
-            message,
-            {
-              label: "Open Health",
-              onClick: () => repoStore.setActiveTab("insights", "health"),
+      if (!githubScanWanted()) return;
+      void import("./lib/health/githubAlerts")
+        .then(({ loadGithubAlerts, maybeNotifyGithubAlerts }) =>
+          maybeNotifyGithubAlerts({
+            repoPath: path,
+            enabled: githubScanWanted(),
+            load: loadGithubAlerts,
+            notified: notifiedGithub,
+            notify: (_snapshot, message) => {
+              toastStore.warning(
+                message,
+                {
+                  label: "Open Health",
+                  onClick: () => repoStore.setActiveTab("insights", "health"),
+                },
+                12_000,
+              );
             },
-            12_000,
-          );
-        },
-        onError: (message) => diagnostics.warn("github-alerts:check", message),
-      });
+            onError: (message) => diagnostics.warn("github-alerts:check", message),
+          }),
+        )
+        .catch((error) => diagnostics.warn("github-alerts:check", formatErrorRaw(error)));
     };
     track(
       repoStore.subscribe((state) => {
@@ -1871,7 +1912,7 @@
   {/if}
   <NativeNotificationBridge />
   <SessionNotificationBridge />
-  <MaviBridge />
+  <LazyMount load={loadMaviBridge} name="The Mavi bridge" />
 
   <!-- The repository surface. Hidden, not unmounted, while Fleet is open. -->
   <div class="flex-1 flex flex-col min-h-0" class:hidden={$interfaceStore.globalSurface !== "repository"}>

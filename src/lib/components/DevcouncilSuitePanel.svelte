@@ -21,7 +21,7 @@
   import { AlertTriangle, Check, RefreshCw, Wrench } from "@lucide/svelte";
   import { describeFailure } from "../ui/copy/describeFailure";
   import Skeleton from "./Skeleton.svelte";
-  import { getDevcouncilSuite } from "../codeintel/client";
+  import { getDevcouncilSuite } from "../codeintel/clientFacade";
   import {
     healthSummary,
     missingSummary,

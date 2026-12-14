@@ -21,7 +21,7 @@
  * killed halfway through writing a store.
  */
 
-import { buildDevmap, initializeDevcouncil } from "../codeintel/client";
+import { buildDevmap, initializeDevcouncil } from "../codeintel/clientFacade";
 import { buildFailureReason, type DevmapBuildOutcome, type InitReport } from "../codeintel/types";
 import { describeError } from "../ui/copy/describeFailure";
 

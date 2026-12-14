@@ -87,7 +87,7 @@
     getMapPreviewViz,
     getWorkspaceLinkCandidates,
     refreshDevmap,
-  } from "../codeintel/client";
+  } from "../codeintel/clientFacade";
   import { linkCandidatesHonesty } from "../codeintel/linkCandidates";
   import { boundText } from "../codeintel/walkIncomplete";
   import {

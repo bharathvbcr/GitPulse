@@ -57,15 +57,11 @@
   import { agentKind, agentKindLabel, agentSessionSlug, isAgentWorktree, isGitPulseLane } from "../work/agentWorktree";
   import { isCaseInsensitiveFs, sameRepo } from "../repos/paths";
   import { trustExtended } from "../repos/trustExtension";
-  import { listAllLiveRuns, type TaskRun } from "../workbench/client";
+  import { listAllLiveRunsLazy as listAllLiveRuns, openTaskForRunLazy as openTaskForRun, type TaskRun } from "../workbench/facade";
   import { liveRunIn } from "../workbench/liveRun";
   import { squashesByDefault } from "../workbench/attemptBranch";
   import { MERGE_MODES } from "../branches/mergeSelection";
-  import { runStateLabel } from "../workbench/taskHandoff";
-  import { openTaskForRun } from "../workbench/taskOpen";
-  import { hostedClaude, resolveClaudeForkSource, resolveTranscriptAnswer } from "../terminal/hostedClaude";
-  import { checkTranscripts } from "../terminal/transcripts";
-  import { terminalLaunchRequests } from "../terminal/launchRequests";
+  import { runStateLabel } from "../workbench/handoffSettings";
 
 
   let worktrees = $state<WorktreeInfo[]>([]);
@@ -654,6 +650,15 @@
         toastStore.warning(`Fork created at ${created.path}, but trust check failed: ${describeError(cause, "worktrees")}`);
         return;
       }
+      const [
+        { hostedClaude, resolveClaudeForkSource, resolveTranscriptAnswer },
+        { checkTranscripts },
+        { terminalLaunchRequests },
+      ] = await Promise.all([
+        import("../terminal/hostedClaude"),
+        import("../terminal/transcripts"),
+        import("../terminal/launchRequests"),
+      ]);
       const pathOpts = { caseInsensitive: isCaseInsensitiveFs() };
       const { sessionId: sourceSessionId, mode: resumeMode } = resolveClaudeForkSource(
         hostedClaude,

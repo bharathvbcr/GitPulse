@@ -2,7 +2,7 @@ import { writable, type Readable } from "svelte/store";
 import { formatErrorRaw, setProgrammingErrorSink } from "../ui/formatError";
 import { browserStorage, type StorageLike } from "../repos/persist";
 import { escapeRegExp } from "../text/lineSearch";
-import { isProductDisabledMessage } from "../health/githubAlerts";
+import { isProductDisabledMessage } from "../health/alertMessages";
 import { isDeferredUnderLoad } from "../async/deferral";
 import { createDeferredWrite, flushOnPageHide, type DeferredWriteTimers } from "../async/deferredWrite";
 

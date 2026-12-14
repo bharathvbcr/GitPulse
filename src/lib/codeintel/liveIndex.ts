@@ -28,7 +28,8 @@ import { get, writable } from "svelte/store";
 import { jitteredDelayMs, jitteredRetryDelayMs, MAX_DEFERRED_RETRIES } from "../async/deferral";
 import { createPacedQueue, type BackgroundScope } from "../async/pacedQueue";
 import { diagnostics } from "../diagnostics/diagnostics";
-import { maybeRefreshDevmap } from "./client";
+import { registerLiveIndex } from "./backgroundFacade";
+import { maybeRefreshDevmap } from "./clientFacade";
 import type { DevmapBuildOutcome, LiveRefreshDecision, LiveRefreshOutcome } from "./types";
 import { describeError } from "../ui/copy/describeFailure";
 
@@ -576,3 +577,4 @@ export function createLiveIndex(opts?: {
 export const liveIndex = createLiveIndex({
   scope: { activeKey: null, retainedKeys: [], visible: false },
 });
+registerLiveIndex(liveIndex);

@@ -1094,4 +1094,7 @@ class MaviStore {
   }
 }
 
+import { registerMaviStore } from "./startupFacade.svelte";
+
 export const maviStore = new MaviStore();
+registerMaviStore(maviStore);

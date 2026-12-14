@@ -360,7 +360,7 @@
     cancelCodeintelQuery,
     newCodeintelCancelToken,
     symbolsForFile,
-  } from "../codeintel/client";
+  } from "../codeintel/clientFacade";
   import {
     extractIdentifierAt,
     pickIdentifierOnLine,

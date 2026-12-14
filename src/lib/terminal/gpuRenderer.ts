@@ -599,7 +599,10 @@ export function createGpuSlots(
  * (`applyResourceBudgets`); a terminal on screen is never held back by it, up
  * to `MAX_VISIBLE_SESSIONS`.
  */
+import { registerGpuRuntime } from "./gpuBridge";
+
 export const gpuSlots = createGpuSlots(COMPACT_BUDGETS.gpu_contexts, MAX_VISIBLE_SESSIONS);
+registerGpuRuntime({ policy: gpuPolicy, slots: gpuSlots });
 
 export interface GpuRenderer {
   /**

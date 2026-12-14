@@ -78,7 +78,7 @@
     type TabColor,
   } from "../repos/tabColors";
   import { terminalSessions, sessionsByRepo } from "../terminal/sessionRegistry";
-  import { liveAgentCount, plural } from "../agents/plane";
+  import { liveAgentCount, plural } from "../agents/types";
   import { agentDirectories } from "../agents/cwd";
   import { headerAgentPlane } from "../agents/headerPlane";
   import { repoAgentPill, type RepoAgentPill } from "../agents/repoAttention";
@@ -91,7 +91,7 @@
   import RepoGroupPicker from "./RepoGroupPicker.svelte";
   import LazyMount from "./LazyMount.svelte";
   import { loadRepoLogoBrowser, loadRepoLogoChoices, loadWorkspaceActions } from "./lazyLoaders";
-  import { taskChrome } from "../workbench/taskTabs";
+  import { taskChrome } from "../workbench/taskChrome";
 
   let {
     onOpen,

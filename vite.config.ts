@@ -37,7 +37,25 @@ import { gitpulseIgnoreNestedWorktrees } from "./scripts/vite-watch.mjs";
  * Code and History then went lazy too, taking `main` to 564 KB, and the
  * ceiling came down to 640 KB so a tens-of-KB leak still trips it.
  */
-const MAX_PRODUCTION_CHUNK_BYTES = 640_000;
+export const MAX_PRODUCTION_CHUNK_BYTES = 640_000;
+
+/**
+ * Total startup JavaScript preloaded by `index.html` (entry `<script>` + every
+ * `<link rel="modulepreload">` JS chunk). Measured at 1,533,416 bytes across 79
+ * chunks before splitting lazy subsystem facades and consolidating startup
+ * shared micro-chunks via Rolldown `codeSplitting`.
+ */
+export const MAX_STARTUP_JS_BYTES = 1_150_000;
+
+/**
+ * Maximum number of startup JS chunks referenced by `index.html` (`<script>` +
+ * `<link rel="modulepreload">`). Keeps startup chunk fan-out bounded (< 20).
+ */
+export const MAX_STARTUP_CHUNK_COUNT = 19;
+
+function normalizeModuleId(id: string): string {
+  return id.replaceAll("\\", "/");
+}
 
 /**
  * Keep independently cacheable runtimes out of the application entry chunk.
@@ -50,7 +68,7 @@ const MAX_PRODUCTION_CHUNK_BYTES = 640_000;
  * this tree: 402 distinct icons across 60 files, 120 of them reachable only
  * through a `LazyView` boundary — so a third of a 176 KB chunk was parsed at
  * boot for views the session may never open, which is precisely what splitting
- * those views was meant to avoid. Left unlisted, Rollup's own shared-chunk pass
+ * those views was meant to avoid. Left unlisted, Rolldown's shared-chunk pass
  * puts glyphs used by both graphs in a common chunk and lazy-only glyphs inside
  * the view chunk that needs them.
  *
@@ -58,7 +76,7 @@ const MAX_PRODUCTION_CHUNK_BYTES = 640_000;
  * unsplit monolithic package would: an icon is placed with its importers.
  */
 export function gitpulseManualChunk(id: string): string | undefined {
-  const normalized = id.replaceAll("\\", "/");
+  const normalized = normalizeModuleId(id);
   if (!normalized.includes("/node_modules/")) return undefined;
   if (normalized.includes("/node_modules/@xterm/addon-")) return "vendor-xterm-addons";
   if (normalized.includes("/node_modules/@xterm/")) return "vendor-xterm";
@@ -68,22 +86,183 @@ export function gitpulseManualChunk(id: string): string | undefined {
   return "vendor";
 }
 
-/** Fail the build if later imports silently recreate the monolithic bundle. */
-function gitpulseBundleBudget(): Plugin {
+/**
+ * Rolldown `output.codeSplitting` configuration:
+ * - Preserves independent vendor runtime chunks (`vendor-xterm-addons`,
+ *   `vendor-xterm`, `vendor-svelte`, `vendor-tauri`, `vendor`) while keeping
+ *   `@lucide/svelte` out of any unconditional vendor chunk so lazy-only icons
+ *   never hoist into startup.
+ * - Consolidates shared `$initial` modules (statically reachable from `index.html`
+ *   or `status.html` and shared across chunks) into `startup-shared`, eliminating
+ *   dozens of sub-1 KB preloaded micro-chunks without ever pulling lazy-only
+ *   views or lazy-only icons into startup.
+ */
+export const gitpulseCodeSplitting = {
+  minSize: 4_096,
+  groups: [
+    {
+      name: "vendor-xterm-addons",
+      priority: 50,
+      test: (id: string) => normalizeModuleId(id).includes("/node_modules/@xterm/addon-"),
+    },
+    {
+      name: "vendor-xterm",
+      priority: 45,
+      test: (id: string) => normalizeModuleId(id).includes("/node_modules/@xterm/"),
+    },
+    {
+      name: "vendor-svelte",
+      priority: 40,
+      test: (id: string) => {
+        const normalized = normalizeModuleId(id);
+        return (
+          normalized.includes("/node_modules/svelte/") ||
+          normalized.includes("rolldown:runtime") ||
+          normalized.includes("rolldown/runtime")
+        );
+      },
+    },
+    {
+      name: "vendor-tauri",
+      priority: 35,
+      test: (id: string) => normalizeModuleId(id).includes("/node_modules/@tauri-apps/"),
+    },
+    {
+      name: "vendor",
+      priority: 30,
+      test: (id: string) => {
+        const normalized = normalizeModuleId(id);
+        return (
+          normalized.includes("/node_modules/") &&
+          !normalized.includes("/node_modules/@lucide/svelte/") &&
+          !normalized.includes("/node_modules/@xterm/") &&
+          !normalized.includes("/node_modules/svelte/") &&
+          !normalized.includes("/node_modules/@tauri-apps/")
+        );
+      },
+    },
+    {
+      name: "startup-shared",
+      priority: 20,
+      tags: ["$initial"] as ["$initial"],
+      minSize: 0,
+      includeDependenciesRecursively: false,
+      test: (id: string) => {
+        const normalized = normalizeModuleId(id);
+        return (
+          ((normalized.includes("/src/lib/") || normalized.includes("/scripts/fixtures/")) &&
+            !normalized.includes("/src/lib/components/") &&
+            !/\/src\/lib\/desktop\/(StatusApp\.svelte|StatusPopover\.svelte|statusConnection\.ts|statusResize\.ts|menuState\.ts|menuContract\.ts|menuStateStore\.ts|menuSync\.ts)$/.test(
+              normalized,
+            )) ||
+          normalized.includes("/node_modules/@lucide/svelte/")
+        );
+      },
+    },
+  ],
+};
+
+export interface StartupPreloadSummary {
+  files: Array<{ fileName: string; bytes: number }>;
+  totalBytes: number;
+  chunkCount: number;
+}
+
+/**
+ * Parses `index.html` in the emitted bundle to compute the exact set of startup
+ * JS chunks (`<script src="...">` and `<link rel="modulepreload" href="...">`)
+ * and their total UTF-8 byte size.
+ */
+export function analyzeStartupPreload(
+  bundle: Record<string, { type: string; fileName: string; code?: string; source?: string | Uint8Array }>,
+): StartupPreloadSummary | null {
+  const indexAsset = Object.values(bundle).find(
+    (output) => output.type === "asset" && output.fileName === "index.html",
+  );
+  if (!indexAsset || indexAsset.source === undefined) return null;
+
+  const html =
+    typeof indexAsset.source === "string"
+      ? indexAsset.source
+      : Buffer.from(indexAsset.source).toString("utf8");
+
+  const referenced = new Set<string>();
+  const scriptRe = /<script\b[^>]*\bsrc=["']([^"']+\.js)["'][^>]*>/gi;
+  for (const match of html.matchAll(scriptRe)) {
+    referenced.add(match[1].replace(/^\.?\//, ""));
+  }
+  const preloadRe = /<link\b[^>]*\brel=["']modulepreload["'][^>]*>/gi;
+  for (const match of html.matchAll(preloadRe)) {
+    const hrefMatch = match[0].match(/\bhref=["']([^"']+\.js)["']/i);
+    if (hrefMatch) referenced.add(hrefMatch[1].replace(/^\.?\//, ""));
+  }
+
+  const files: Array<{ fileName: string; bytes: number }> = [];
+  let totalBytes = 0;
+  for (const fileName of referenced) {
+    const chunk = bundle[fileName];
+    if (chunk && chunk.type === "chunk" && typeof chunk.code === "string") {
+      const bytes = Buffer.byteLength(chunk.code, "utf8");
+      files.push({ fileName, bytes });
+      totalBytes += bytes;
+    }
+  }
+  files.sort((a, b) => b.bytes - a.bytes);
+  return { files, totalBytes, chunkCount: files.length };
+}
+
+/**
+ * Fail the build if later imports silently recreate the monolithic bundle or
+ * blow past the startup preload byte / chunk-count budgets.
+ *
+ * Runs with `enforce: "post"` and a post-ordered `generateBundle` hook so it
+ * observes final chunk bytes AFTER `vite:build-import-analysis` injects
+ * `__vite__mapDeps` and `vite:build-html` emits `index.html`.
+ */
+export function gitpulseBundleBudget(limits?: {
+  maxChunkBytes?: number;
+  maxStartupBytes?: number;
+  maxStartupChunks?: number;
+}): Plugin {
+  const maxChunkBytes = limits?.maxChunkBytes ?? MAX_PRODUCTION_CHUNK_BYTES;
+  const maxStartupBytes = limits?.maxStartupBytes ?? MAX_STARTUP_JS_BYTES;
+  const maxStartupChunks = limits?.maxStartupChunks ?? MAX_STARTUP_CHUNK_COUNT;
+
   return {
     name: "gitpulse-bundle-budget",
     apply: "build",
-    generateBundle(_options, bundle) {
-      for (const output of Object.values(bundle)) {
-        if (output.type !== "chunk") continue;
-        const bytes = Buffer.byteLength(output.code, "utf8");
-        if (bytes > MAX_PRODUCTION_CHUNK_BYTES) {
-          this.error(
-            `production chunk ${output.fileName} is ${bytes} bytes; ` +
-              `the GitPulse limit is ${MAX_PRODUCTION_CHUNK_BYTES} bytes`,
-          );
+    enforce: "post",
+    generateBundle: {
+      order: "post",
+      handler(_options, bundle) {
+        for (const output of Object.values(bundle)) {
+          if (output.type !== "chunk") continue;
+          const bytes = Buffer.byteLength(output.code, "utf8");
+          if (bytes > maxChunkBytes) {
+            this.error(
+              `production chunk ${output.fileName} is ${bytes} bytes; ` +
+                `the GitPulse limit is ${maxChunkBytes} bytes`,
+            );
+          }
         }
-      }
+
+        const startup = analyzeStartupPreload(bundle);
+        if (startup) {
+          const breakdown = startup.files.map((f) => `${f.fileName} (${f.bytes}B)`).join(", ");
+          if (startup.totalBytes > maxStartupBytes) {
+            this.error(
+              `startup preloaded JS is ${startup.totalBytes} bytes across ${startup.chunkCount} chunks; ` +
+                `the GitPulse limit is ${maxStartupBytes} bytes [${breakdown}]`,
+            );
+          }
+          if (startup.chunkCount > maxStartupChunks) {
+            this.error(
+              `startup preloads ${startup.chunkCount} JS chunks; ` +
+                `the GitPulse limit is ${maxStartupChunks} chunks [${breakdown}]`,
+            );
+          }
+        }
+      },
     },
   };
 }
@@ -161,10 +340,10 @@ export default defineConfig({
     // WKWebView/WebKitGTK follow the system WebKit, WebView2 follows Edge.
     target: ["safari16.4", "chrome111", "edge111"],
     sourcemap: "hidden",
-    rollupOptions: {
+    rolldownOptions: {
       input: { main: "index.html", status: "status.html" },
       output: {
-        manualChunks: gitpulseManualChunk,
+        codeSplitting: gitpulseCodeSplitting,
       },
     },
   },

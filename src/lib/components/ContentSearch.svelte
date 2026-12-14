@@ -38,7 +38,7 @@
   import { invoke } from "../ipc/invoke";
   import { formatError } from "../ui/formatError";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
-  import { cancelCodeintelQuery, newCodeintelCancelToken } from "../codeintel/client";
+  import { cancelCodeintelQuery, newCodeintelCancelToken } from "../codeintel/clientFacade";
   import { describeSearchReport, groupByFile } from "../search/contentSearch";
   import { requestReveal } from "../files/revealRequests";
   import { setEditorLens } from "../files/explorerLens";

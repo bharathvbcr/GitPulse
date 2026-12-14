@@ -2,7 +2,7 @@ import {
   getNeighbors,
   searchSymbols,
   symbolsForFile,
-} from "./client";
+} from "./clientFacade";
 import type {
   CodeintelEdge,
   CodeintelFileSymbol,

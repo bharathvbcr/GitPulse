@@ -214,3 +214,68 @@ describe("entry-chunk budget: the mods store stays off the startup path", () => 
     expect(files.filter((file) => staticImport.test(file.text)).map((file) => file.path)).toEqual([]);
   });
 });
+
+describe("startup graph boundary: lazy subsystem facades stay off src/main.ts static reachability", () => {
+  const staticEntryGraph = new Set<string>();
+  const fileIndex = new Map(files.map((f) => [f.path.replace(/\\/g, "/"), f.text]));
+
+  function resolveRelative(fromPath: string, specifier: string): string | null {
+    if (!specifier.startsWith(".")) return null;
+    const base = join(dirname(fromPath), specifier).replace(/\\/g, "/");
+    for (const candidate of [
+      base,
+      `${base}.ts`,
+      `${base}.svelte.ts`,
+      `${base}.js`,
+      `${base}.svelte`,
+      `${base}/index.ts`,
+      `${base}/index.js`,
+    ]) {
+      if (fileIndex.has(candidate)) return candidate;
+    }
+    return null;
+  }
+
+  function walkStatic(filePath: string): void {
+    const normalized = filePath.replace(/\\/g, "/");
+    if (staticEntryGraph.has(normalized)) return;
+    const text = fileIndex.get(normalized);
+    if (text === undefined) return;
+    staticEntryGraph.add(normalized);
+    const re = /(?:^|\n)\s*(?:import|export)\s+(?!type\b)(?:[^"';]*?\s+from\s+)?["']([^"']+)["']/g;
+    for (const match of text.matchAll(re)) {
+      const next = resolveRelative(normalized, match[1]);
+      if (next) walkStatic(next);
+    }
+  }
+
+  walkStatic(join(src, "main.ts"));
+
+  const FORBIDDEN_STARTUP_MODULES = [
+    "lib/codeintel/codeMap.ts",
+    "lib/codeintel/client.ts",
+    "lib/codeintel/liveIndex.ts",
+    "lib/codeintel/autoInit.ts",
+    "lib/codeintel/previewStore.ts",
+    "lib/mavi/store.svelte.ts",
+    "lib/components/mavi/MaviBridge.svelte",
+    "lib/health/githubAlerts.ts",
+    "lib/workbench/client.ts",
+    "lib/workbench/taskHandoff.ts",
+    "lib/agents/plane.ts",
+    "lib/terminal/links.ts",
+    "lib/terminal/launchRequests.ts",
+    "lib/ui/appearance/apply.ts",
+    "lib/ui/appearance/presets.ts",
+    "lib/ui/appearance/backdrops.ts",
+    "lib/components/RepoPanel.svelte",
+    "lib/desktop/menuState.ts",
+  ];
+
+  for (const relPath of FORBIDDEN_STARTUP_MODULES) {
+    it(`src/main.ts does not statically reach ${relPath}`, () => {
+      const full = join(src, relPath).replace(/\\/g, "/");
+      expect(staticEntryGraph.has(full)).toBe(false);
+    });
+  }
+});

@@ -6,18 +6,24 @@ import {
 } from "../terminal/agentPromptText";
 import {
   isPromptLauncher,
-  TERMINAL_SESSION_CANCELED,
-  terminalLaunchRequests,
   type PromptLauncher,
-} from "../terminal/launchRequests";
-import { PROVIDER_LABELS } from "../workbench/taskHandoff";
+} from "../terminal/promptLaunchers";
+import { PROVIDER_LABELS } from "../workbench/vocabulary";
 import { describeError } from "../ui/copy/describeFailure";
 
-export const AGENT_COMMIT_NO_REPO = "Open a repository before asking an agent to commit.";
-export const AGENT_COMMIT_CONFLICTS = "Resolve merge conflicts before asking an agent to commit.";
-export const AGENT_COMMIT_CLEAN = "No uncommitted changes to commit.";
-export const AGENT_COMMIT_UNSUPPORTED_LAUNCHER =
-  "Unsupported agent launcher. Choose Antigravity or Claude.";
+import {
+  AGENT_COMMIT_CLEAN,
+  AGENT_COMMIT_CONFLICTS,
+  AGENT_COMMIT_NO_REPO,
+  AGENT_COMMIT_UNSUPPORTED_LAUNCHER,
+} from "./agentCommitConstants";
+
+export {
+  AGENT_COMMIT_CLEAN,
+  AGENT_COMMIT_CONFLICTS,
+  AGENT_COMMIT_NO_REPO,
+  AGENT_COMMIT_UNSUPPORTED_LAUNCHER,
+};
 
 export interface CommitFileRef {
   path: string;
@@ -197,10 +203,12 @@ export async function launchAgentCommit(
     return { ok: false, error: AGENT_COMMIT_UNSUPPORTED_LAUNCHER };
   }
   if (signal?.aborted) {
+    const { TERMINAL_SESSION_CANCELED } = await import("../terminal/launchRequests");
     return { ok: false, error: TERMINAL_SESSION_CANCELED };
   }
 
   try {
+    const { terminalLaunchRequests } = await import("../terminal/launchRequests");
     const requestPromise = terminalLaunchRequests.request(repoPath, launcher, prompt, signal, {
       purpose: "commit",
     });

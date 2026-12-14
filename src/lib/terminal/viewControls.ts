@@ -1,5 +1,5 @@
 import { isImeComposition } from "../keyboard/imeGuard";
-import { isPromptLauncher } from "./launchRequests";
+import { isPromptLauncher } from "./promptLaunchers";
 import type { LauncherKind } from "./tabs";
 
 export const TERMINAL_FONT_MIN = 10;

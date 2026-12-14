@@ -1,6 +1,6 @@
 import { createAsyncGuard } from "../async/guard";
 import { listRepoFiles } from "../files/repoListing";
-import { searchSymbols, searchWorkspaceSymbols, listWorkspaceRepos } from "../codeintel/client";
+import { searchSymbols, searchWorkspaceSymbols, listWorkspaceRepos } from "../codeintel/clientFacade";
 import type { CodeintelSymbolHit, WorkspaceFederatedHit, WorkspaceRepoEntry } from "../codeintel/types";
 import { boundText, boundedJoin, tooltipWalkIncomplete } from "../codeintel/walkIncomplete";
 import type { PaletteMode } from "./model";

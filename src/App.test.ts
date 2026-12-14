@@ -304,9 +304,9 @@ describe("App overlay wiring", () => {
     // Not inside the host-only branch: the sidecar closes its runs with the terminal host on or off.
     expect(managed).toBeGreaterThan(-1);
     expect(managed).toBeLessThan(body.indexOf("decideQuitTerminals({"));
-    expect(body).toContain("listRuns: listAllLiveRuns");
+    expect(body).toContain("listRuns: listAllLiveRunsLazy");
     expect(body).toMatch(/if \(managedRuns\.cancelled\) \{ cancelNativeExitRequest\(\); return; \}/);
-    expect(source).toContain('import { listAllLiveRuns } from "./lib/workbench/client"');
+    expect(source).toContain('import { listAllLiveRunsLazy, openTaskForRunLazy } from "./lib/workbench/facade"');
   });
 
   it("answers every native quit request it saw, so a held quit or logout is never stranded", () => {

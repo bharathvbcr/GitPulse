@@ -38,26 +38,30 @@ import {
   APPEARANCE_DEFAULTS,
   FLOAT_BLUR_MAX,
   WALLPAPER_INTENSITY_RANGE,
-  installAppearance,
-  sanitizeAppearance,
+  installStartupAppearance,
+  sanitizeStartupAppearance,
   type AppearancePrefs,
   type FieldLevel,
-} from "../ui/appearance/apply";
+} from "../ui/appearance/startupApply";
 import type { Appearance } from "../ui/color/derive";
 import { densityFromLegacy, type Density } from "../ui/appearance/density";
 import type { GitPulseTheme } from "../ui/appearance/themeSchema";
-import type { BackdropId } from "../ui/appearance/backdrops";
-import { clearThemePatch, presetPatch, themeSelectionPatch, type ThemePreset } from "../ui/appearance/presets";
+import type { BackdropId } from "../ui/appearance/backdropIds";
+import {
+  peekClearThemePatch,
+  presetPatch,
+  themeSelectionPatch,
+  withSavedTheme,
+  withoutSavedTheme,
+  type SaveOutcome,
+  type ThemePresetShape as ThemePreset,
+} from "../ui/appearance/themePatches";
 import type { BrandLogoPalette, BrandLogoStyle } from "../ui/appearance/brandLogo";
 import { syncBrandLogoStore } from "../ui/appearance/brandLogoStore";
-import { withSavedTheme, withoutSavedTheme, type SaveOutcome } from "../ui/appearance/savedThemes";
-import { customWallpaper } from "../ui/appearance/wallpaperStore";
-import { installWallpaperMotion } from "../ui/appearance/wallpaperMotion";
 import { hostLoadPulse, startHostLoad } from "./hostLoadStore";
 import { themeStore } from "./themeStore";
 import { hostPlatform } from "./platformStore";
-import { isAgentFilter, type AgentFilter } from "../agents/plane";
-import { isAgentGroupMode, type AgentGroupMode } from "../agents/viewModel";
+import { isAgentFilter, isAgentGroupMode, type AgentFilter, type AgentGroupMode } from "../agents/types";
 import {
   DEFAULT_TAB_WIDTH,
   isDiffLayout,
@@ -88,7 +92,7 @@ import {
   DEFAULT_TASK_REPOSITORY_SORT,
   isTaskRepositorySort,
   type TaskRepositorySort,
-} from "../workbench/taskRepositories";
+} from "../workbench/taskRepositorySort";
 import {
   deleteView,
   isSwimlane,
@@ -103,7 +107,7 @@ import {
   type TaskOrder,
   type TaskViewSnapshot,
 } from "../ui/taskBoardViews";
-import { defaultHandoff, reconcileHandoff, sanitizeHandoff, type HandoffSettings } from "../workbench/taskHandoff";
+import { defaultHandoff, reconcileHandoff, sanitizeHandoff, type HandoffSettings } from "../workbench/handoffSettings";
 import type { CodePercentageMode } from "../language/barStats";
 import {
   DEFAULT_EDITOR_CHOICE,
@@ -893,7 +897,7 @@ function readPrefs(): InterfacePrefs {
       keptUnknown += 1;
     }
     return {
-      ...sanitizeAppearance({
+      ...sanitizeStartupAppearance({
         ...parsed,
         // Before the density merge the preference lived under its own key.
         density: parsed.density ?? readLegacyDensity(),
@@ -1167,7 +1171,16 @@ function createInterfaceStore() {
      * Takes the theme out of force, with whatever it stamped that is still as it
      * left it: a preset's wallpaper and material, any theme's corner scale and fonts.
      */
-    clearTheme: () => patch((prefs) => clearThemePatch(prefs)),
+    clearTheme: () => {
+      const clearPatch = peekClearThemePatch();
+      if (clearPatch) {
+        patch((prefs) => clearPatch(prefs));
+        return;
+      }
+      void import("../ui/appearance/presets").then(({ clearThemePatch }) => {
+        patch((prefs) => clearThemePatch(prefs));
+      });
+    },
     /** Applies several appearance fields at once (an imported theme), as one save. */
     patchAppearance: (changes: Partial<AppearancePrefs>) => patch(changes),
     /**
@@ -1510,18 +1523,10 @@ export const interfaceStore = createInterfaceStore();
 // The document follows the preferences from here on, whichever window or test
 // harness imported the store first; there is one subscription and it lives as
 // long as the page. It is a no-op without a document.
-installAppearance({
+installStartupAppearance({
   prefs: interfaceStore,
   theme: themeStore,
   platform: hostPlatform,
-  customBackdrop: customWallpaper,
-});
-// The moving wallpaper, beside the still: it decides on its own inputs (the
-// host's power and load among them) and owns the one layer that moves.
-installWallpaperMotion({
-  prefs: interfaceStore,
-  platform: hostPlatform,
-  custom: customWallpaper,
   pulse: hostLoadPulse,
   startPulse: startHostLoad,
 });

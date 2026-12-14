@@ -19,11 +19,13 @@ import type { AgentRepoTarget } from "./store";
 import {
   ATTENTION_REASONS,
   scopeToRepository,
-  type AgentPlane,
-  type AgentRow,
   type AttentionReason,
-  type PlaneProbe,
-  type PlaneTerminal,
+} from "./types";
+import type {
+  AgentPlane,
+  AgentRow,
+  PlaneProbe,
+  PlaneTerminal,
 } from "./plane";
 
 /** Reasons that mean "this repository's agents are waiting on the reader". */

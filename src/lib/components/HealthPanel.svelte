@@ -131,7 +131,7 @@
     runPassed,
   } from "../terminal/runResult";
   import { reportPanelError } from "../diagnostics/report";
-  import { getCodeintelStatus, getDeadSymbols } from "../codeintel/client";
+  import { getCodeintelStatus, getDeadSymbols } from "../codeintel/clientFacade";
   import type { CodeintelDeadSymbol, CodeintelStatus } from "../codeintel/types";
   import Skeleton from "./Skeleton.svelte";
   import MissingToolNotice from "./MissingToolNotice.svelte";

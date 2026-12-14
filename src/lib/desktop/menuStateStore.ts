@@ -258,7 +258,6 @@ export const nativeMenuState = readable<MenuState>(INITIAL_MENU_STATE, (set) => 
         }
       });
       stops.push(unbindForeground);
-
       const onInboxChanged = () => {
         void refreshInbox(true);
       };

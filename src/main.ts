@@ -3,8 +3,6 @@ import App from "./App.svelte";
 import { mount } from "svelte";
 import { applyPlatformClass, isTauri } from "./lib/platform";
 import { installBrowseRequests } from "./lib/browser/browseRequests";
-import { installAgentKickoffRequests } from "./lib/terminal/launchRequests";
-import { installChildSpawnListener } from "./lib/terminal/agentEvents";
 import { loadHostPlatform } from "./lib/stores/platformStore";
 import { installNativeRendering } from "./lib/desktop/nativeRendering";
 import { installGlobalDiagnostics, diagnostics } from "./lib/diagnostics/diagnostics";
@@ -17,6 +15,7 @@ import { repoStore } from "./lib/stores/repoStore";
 import { configureReadCancellation, configureSharedReads } from "./lib/ipc/invoke";
 import { cancelRead, CANCELLABLE_READ_COMMANDS, SHARED_READ_COMMANDS } from "./lib/ipc/sharedReads";
 import { registerBootListenersPromise } from "./lib/runtime/idleShedderWiring";
+import { installChildSpawnListener } from "./lib/terminal/agentEvents";
 
 applyPlatformClass();
 
@@ -106,10 +105,12 @@ if (isTauri()) {
     console.warn("[browser] agent browser session requests are not being heard:", error);
     return null;
   });
-  const stopKickoffRequests = installAgentKickoffRequests().catch((error: unknown) => {
-    console.warn("[terminal] agent kickoff session requests are not being heard:", error);
-    return null;
-  });
+  const stopKickoffRequests = import("./lib/terminal/launchRequests")
+    .then(({ installAgentKickoffRequests }) => installAgentKickoffRequests())
+    .catch((error: unknown) => {
+      console.warn("[terminal] agent kickoff session requests are not being heard:", error);
+      return null;
+    });
   const stopChildSpawnListener = installChildSpawnListener().catch((error: unknown) => {
     console.warn("[terminal] child spawn boot listener is not active:", error);
     return null;

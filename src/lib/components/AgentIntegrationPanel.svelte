@@ -25,7 +25,7 @@
     applyDevmapIntegration,
     previewDevmapIntegration,
     surveyDevmapIntegration,
-  } from "../codeintel/client";
+  } from "../codeintel/clientFacade";
   import {
     acceptPreview,
     applyConfirmText,
