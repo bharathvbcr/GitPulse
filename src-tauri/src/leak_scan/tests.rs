@@ -50,30 +50,56 @@ fn a_line_hit_names_the_shape_path_and_line_and_never_the_value() {
 }
 
 #[test]
-fn the_detector_is_exactly_dc_redact_line_by_line() {
-    // Parity: the engine adds no shapes and drops none. Every line of a mixed
-    // corpus is judged by both, and they must agree on every one.
-    let corpus = [
+fn the_detector_catches_vendor_and_contextual_credentials_without_flagging_placeholders() {
+    let should_match = [
         format!("token = {}", github_pat()),
         format!("aws_access_key_id={}", aws_key_id()),
-        "let task_name = \"task-runner-disk-risk-skeleton\";".to_string(),
-        "integrity sha512-AbCdEf0123456789AbCdEf0123456789AbCdEf0123456789==".to_string(),
-        "id: 123e4567-e89b-12d3-a456-426614174000".to_string(),
-        "password = \"${DB_PASSWORD}\"".to_string(),
         format!(
             "url = https://{}:{}@example.com/x",
             "user", "hunter2hunter2"
         ),
-        String::new(),
-        "\u{00e9}t\u{00e9} \u{2014} plain prose".to_string(),
+        "-----BEGIN RSA PRIVATE KEY-----".to_string(),
+        "-----BEGIN PGP PRIVATE KEY BLOCK-----".to_string(),
+        "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload123.signature456".to_string(),
+        "Cookie: session_id=abc987def654ghi321".to_string(),
+        "password=super_secret_db_pass_99".to_string(),
+        r#"client_secret = "live_client_secret_98765""#.to_string(),
+        "signing_key = \"hmac_signing_key_prod_42\"".to_string(),
     ];
-    for line in &corpus {
+    for line in &should_match {
         let mut tally = Tally::default();
         tally.scan_line("f", 1, line.as_bytes());
         assert_eq!(
-            tally.hits_total == 1,
-            dc_redact::find_secret(line).is_some(),
-            "disagreement on {line:?}"
+            tally.hits_total, 1,
+            "expected contextual or vendor hit on line"
+        );
+    }
+
+    let should_ignore = [
+        "let task_name = \"task-runner-disk-risk-skeleton\";".to_string(),
+        "integrity sha512-AbCdEf0123456789AbCdEf0123456789AbCdEf0123456789==".to_string(),
+        "id: 123e4567-e89b-12d3-a456-426614174000".to_string(),
+        "password = \"${DB_PASSWORD}\"".to_string(),
+        "password = \"<redacted>\"".to_string(),
+        "password = \"changeme\"".to_string(),
+        "api_key = \"example\"".to_string(),
+        "token = \"\"".to_string(),
+        "Authorization: Bearer <redacted>".to_string(),
+        "Authorization: Bearer ${TOKEN}".to_string(),
+        "Cookie: session=<redacted>".to_string(),
+        "public_key = \"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockPublicKeyMaterial\"".to_string(),
+        "cache_key = \"build-cache-2026-12-13-abcdef0123456789\"".to_string(),
+        "primary_key = \"user_id_987654321\"".to_string(),
+        "https://registry.example.com:8443/@scope/pkg".to_string(),
+        String::new(),
+        "\u{00e9}t\u{00e9} \u{2014} plain prose".to_string(),
+    ];
+    for line in &should_ignore {
+        let mut tally = Tally::default();
+        tally.scan_line("f", 1, line.as_bytes());
+        assert_eq!(
+            tally.hits_total, 0,
+            "unexpected false positive on benign line: {line:?}"
         );
     }
 }

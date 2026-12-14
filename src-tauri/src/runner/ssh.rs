@@ -536,7 +536,7 @@ pub fn stderr_tail(stderr: &[u8]) -> String {
         .chars()
         .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
         .collect();
-    dc_redact::redact_secrets(clean.trim())
+    crate::ledger::redact::text(clean.trim())
 }
 
 /// What `ssh -G` printed: the first value of each option. `ssh -G` prints one

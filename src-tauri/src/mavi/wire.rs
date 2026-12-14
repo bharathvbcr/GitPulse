@@ -94,7 +94,7 @@ pub(crate) enum Signal {
 const MAX_CONTROL_ERROR_CHARS: usize = 500;
 
 fn sanitize_control_error(raw: &str) -> Option<String> {
-    let redacted = dc_redact::redact_secrets(raw);
+    let redacted = crate::ledger::redact::text(raw);
     let trimmed = redacted.trim();
     if trimmed.is_empty() {
         return None;
@@ -1315,7 +1315,7 @@ fn request_without_input(value: &Value, why: &str, bytes: usize) -> String {
             json!({"mavi_input_hidden": why, "bytes": bytes}),
         );
     }
-    dc_redact::redact_secrets(&copy.to_string())
+    crate::ledger::redact::text(&copy.to_string())
 }
 
 /// Classifies, slims and redacts one line. Credential shapes are redacted with
@@ -1329,7 +1329,7 @@ pub(crate) fn prepare(line: String) -> Prepared {
         // Plain text (a banner, a hook's output) is redacted like the rest.
         return Prepared {
             signal,
-            text: capped(dc_redact::redact_secrets(&line)),
+            text: capped(crate::ledger::redact::text(&line)),
             keep: true,
             value: None,
             raw: None,
@@ -1358,7 +1358,7 @@ pub(crate) fn prepare(line: String) -> Prepared {
             raw,
         };
     }
-    let redacted = dc_redact::redact_secrets(&text);
+    let redacted = crate::ledger::redact::text(&text);
     let (text, value) = if redacted == text {
         (text, value)
     } else {
@@ -1996,5 +1996,74 @@ mod tests {
             classify(r#"{"type":"control_response","response":{"subtype":"success"}}"#).0,
             Signal::None
         );
+    }
+
+    #[test]
+    fn prepare_and_control_error_redact_pem_bodies_and_contextual_credentials() {
+        let pem_body = "MIIEpAIBAAKCAQEA7fakeKeyBodyMaterial998877665544332211";
+        let pem =
+            format!("-----BEGIN RSA PRIVATE KEY-----\n{pem_body}\n-----END RSA PRIVATE KEY-----");
+        let bearer = "eyJhbGciOiJIUzI1NiJ9.superSecretPayload.signature123";
+        let url_pass = "s3cr3tUrlP4ssword";
+        let field_pass = "dbPass987654321";
+
+        let line = json!({
+            "type": "assistant",
+            "message": {
+                "content": [{
+                    "type": "text",
+                    "text": format!(
+                        "{pem}\nAuthorization: Bearer {bearer}\nhttps://alice:{url_pass}@git.example.com/org/repo.git\npassword={field_pass}"
+                    )
+                }]
+            }
+        })
+        .to_string();
+        let prepared = prepare(line);
+        assert!(
+            !prepared.text.contains(pem_body),
+            "PEM body leaked in prepared Mavi payload"
+        );
+        assert!(
+            !prepared.text.contains(bearer),
+            "Bearer token leaked in prepared Mavi payload"
+        );
+        assert!(
+            !prepared.text.contains(url_pass),
+            "URL password leaked in prepared Mavi payload"
+        );
+        assert!(
+            !prepared.text.contains(field_pass),
+            "password= assignment leaked in prepared Mavi payload"
+        );
+
+        let err_line = json!({
+            "type": "control_response",
+            "response": {
+                "subtype": "error",
+                "request_id": "mavi-ctx-1",
+                "error": format!("Authorization: Bearer {bearer} https://alice:{url_pass}@example.com password={field_pass}")
+            }
+        })
+        .to_string();
+        match classify(&err_line).0 {
+            Signal::ControlResponse {
+                error: Some(msg), ..
+            } => {
+                assert!(
+                    !msg.contains(bearer),
+                    "Bearer token leaked in control error"
+                );
+                assert!(
+                    !msg.contains(url_pass),
+                    "URL password leaked in control error"
+                );
+                assert!(
+                    !msg.contains(field_pass),
+                    "password= leaked in control error"
+                );
+            }
+            other => panic!("unexpected signal: {other:?}"),
+        }
     }
 }

@@ -15,7 +15,7 @@ use super::{
     note_scan_completed, pair_sections, parse_patch, parse_raw, BlobLines, Paired, RawEntry,
     SkipReason, Tally, ENGINE,
 };
-use crate::engine::git_cli::{git, git_observed, git_with_stdin};
+use crate::engine::git_cli::{git, git_observed, git_with_index, git_with_stdin};
 use crate::engine::process::{
     OutputStream, ProcessObserver, DEFAULT_TIMEOUT, MAX_DRAINED_OUTPUT_BYTES,
 };
@@ -80,13 +80,28 @@ fn diff_args<'a>(extra: &[&'a str], pathspec: &'a [String]) -> Vec<&'a str> {
 /// empty. Pass the exact pathspec strings the commit itself is given, so the
 /// scan and the commit cannot select different files.
 pub fn scan_staged(repo: &Path, pathspec: &[String]) -> Result<StagedScan, ScanFailure> {
+    scan_staged_with_index(repo, pathspec, None)
+}
+
+/// Like [`scan_staged`], optionally reading from a caller-provided
+/// `GIT_INDEX_FILE` (for example, the temporary index git hands to a
+/// `pre-commit` hook during `git commit -a` or `git commit <file>`).
+pub fn scan_staged_with_index(
+    repo: &Path,
+    pathspec: &[String],
+    index_file: Option<&Path>,
+) -> Result<StagedScan, ScanFailure> {
     let started = Instant::now();
-    let raw = git(repo, &diff_args(&["--raw", "-z", "--no-abbrev"], pathspec))
+    let run_diff = |args: &[&str]| match index_file {
+        Some(index) => git_with_index(repo, index, args, &[]),
+        None => git(repo, args),
+    };
+    let raw = run_diff(&diff_args(&["--raw", "-z", "--no-abbrev"], pathspec))
         .map_err(|_| ScanFailure("git could not list the staged changes".into()))?;
     let entries = parse_raw(&raw).ok_or_else(|| {
         ScanFailure("the staged-change listing was not in the expected form".into())
     })?;
-    let patch = git(repo, &diff_args(&["-p", "-U0"], pathspec))
+    let patch = run_diff(&diff_args(&["-p", "-U0"], pathspec))
         .map_err(|_| ScanFailure("git could not produce the staged diff".into()))?;
     let sections = parse_patch(&patch).map_err(|e| ScanFailure(e.describe().into()))?;
     // Both listings come from one diff queue; `pair_sections` is the one place
@@ -125,6 +140,36 @@ pub fn scan_staged(repo: &Path, pathspec: &[String]) -> Result<StagedScan, ScanF
         tally,
         duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
     })
+}
+
+/// Scan a commit message line-by-line into `tally`, ignoring `#` comment lines
+/// while preserving 1-based line numbers.
+pub fn scan_message_into(tally: &mut Tally, label: &str, message: &str) {
+    if message.is_empty() {
+        return;
+    }
+    for (idx, line) in message.split('\n').enumerate() {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.starts_with('#') {
+            continue;
+        }
+        tally.scan_line(label, (idx + 1) as u32, line.as_bytes());
+    }
+}
+
+/// Scan a commit message on its own (used by `waylode-hook git-commit-msg`).
+pub fn scan_commit_message(message: &str) -> StagedScan {
+    let started = Instant::now();
+    let mut tally = Tally::default();
+    if !message.is_empty() {
+        tally.inputs_scanned += 1;
+        scan_message_into(&mut tally, "<commit-message>", message);
+    }
+    note_scan_completed();
+    StagedScan {
+        tally,
+        duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+    }
 }
 
 /// Read and scan staged binary blobs by object id, within the per-blob cap
@@ -285,6 +330,18 @@ const NAMED_IN_MESSAGE: usize = 5;
 /// The commit gate. `Ok` means the staged changes were scanned and are clean,
 /// or a person overrode the gate.
 pub fn guard_commit(repo: &Path, pathspec: &[String], policy: Policy) -> Result<(), CommandError> {
+    guard_commit_with_index(repo, pathspec, None, None, policy)
+}
+
+/// Like [`guard_commit`], also scanning an optional commit message and reading
+/// from an optional `GIT_INDEX_FILE`.
+pub fn guard_commit_with_index(
+    repo: &Path,
+    pathspec: &[String],
+    message: Option<&str>,
+    index_file: Option<&Path>,
+    policy: Policy,
+) -> Result<(), CommandError> {
     if policy == Policy::HumanOverride {
         log::warn!(
             target: "leak_scan",
@@ -292,27 +349,46 @@ pub fn guard_commit(repo: &Path, pathspec: &[String], policy: Policy) -> Result<
         );
         return Ok(());
     }
-    match scan_staged(repo, pathspec) {
-        Ok(scan) if scan.tally.is_clean() => {
-            log::info!(
-                target: "leak_scan",
-                "staged changes scanned clean by {ENGINE}: {} inputs, {} lines, {} bytes in {} ms",
-                scan.tally.inputs_scanned,
-                scan.tally.lines_scanned,
-                scan.tally.bytes_scanned,
-                scan.duration_ms
-            );
-            Ok(())
+    match scan_staged_with_index(repo, pathspec, index_file) {
+        Ok(mut scan) => {
+            if let Some(msg) = message {
+                scan_message_into(&mut scan.tally, "<commit-message>", msg);
+            }
+            if scan.tally.is_clean() {
+                log::info!(
+                    target: "leak_scan",
+                    "staged changes scanned clean by {ENGINE}: {} inputs, {} lines, {} bytes in {} ms",
+                    scan.tally.inputs_scanned,
+                    scan.tally.lines_scanned,
+                    scan.tally.bytes_scanned,
+                    scan.duration_ms
+                );
+                Ok(())
+            } else {
+                Err(refusal(Gate::Commit, Some(&scan.tally), None))
+            }
         }
-        Ok(scan) => Err(refusal(Gate::Commit, Some(&scan.tally), None)),
         Err(failure) => Err(refusal(Gate::Commit, None, Some(&failure))),
+    }
+}
+
+/// The commit-message gate (for `waylode-hook git-commit-msg`).
+pub fn guard_commit_message(message: &str, policy: Policy) -> Result<(), CommandError> {
+    if policy == Policy::HumanOverride {
+        return Ok(());
+    }
+    let scan = scan_commit_message(message);
+    if scan.tally.is_clean() {
+        Ok(())
+    } else {
+        Err(refusal(Gate::Commit, Some(&scan.tally), None))
     }
 }
 
 /// A path as it may appear in a refusal: file names are text an agent wrote,
 /// so they pass the same redaction as everything else that is displayed.
 fn shown(path: &str) -> String {
-    dc_redact::redact_secrets(path)
+    crate::ledger::redact::text(path)
 }
 
 /// Which git write a refusal stops. The scan and its report are the same for

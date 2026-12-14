@@ -129,8 +129,8 @@ impl McpCallInspector {
     ) -> McpCallRecord {
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
         let timestamp = ids::iso8601_utc(ids::now_millis());
-        let sanitized_error = error.map(dc_redact::redact_secrets);
-        let sanitized_repo = repo_path.map(|r| dc_redact::redact_secrets(&r));
+        let sanitized_error = error.map(crate::ledger::redact::text);
+        let sanitized_repo = repo_path.map(|r| crate::ledger::redact::text(&r));
         let record = McpCallRecord {
             seq,
             timestamp,
@@ -479,5 +479,50 @@ mod tests {
             false,
         );
         assert!(!rec.error.unwrap().contains(&secret));
+    }
+
+    #[test]
+    fn inspector_redacts_pem_bodies_and_contextual_credentials() {
+        let insp = McpCallInspector::with_capacity(8);
+        let pem_body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC";
+        let bearer = "eyJhbGciOiJIUzI1NiJ9.inspectorSecretPayload.sig456";
+        let url_pass = "inspUrlP4ss999";
+        let field_pass = "inspFieldP4ss888";
+        let raw_err = format!(
+            "-----BEGIN PRIVATE KEY-----\n{pem_body}\n-----END PRIVATE KEY-----\nAuthorization: Bearer {bearer}\nhttps://bob:{url_pass}@example.com/repo\npassword={field_pass}"
+        );
+        let rec = insp.record(
+            "waylode_status",
+            Some(format!("https://bob:{url_pass}@example.com/repo")),
+            Duration::from_millis(2),
+            64,
+            false,
+            Some(&raw_err),
+            false,
+            false,
+            false,
+        );
+        let err = rec.error.expect("error recorded");
+        assert!(
+            !err.contains(pem_body),
+            "PEM body leaked in inspector error"
+        );
+        assert!(
+            !err.contains(bearer),
+            "Bearer token leaked in inspector error"
+        );
+        assert!(
+            !err.contains(url_pass),
+            "URL password leaked in inspector error"
+        );
+        assert!(
+            !err.contains(field_pass),
+            "password= leaked in inspector error"
+        );
+        let repo = rec.repo_path.expect("repo recorded");
+        assert!(
+            !repo.contains(url_pass),
+            "URL password leaked in inspector repo_path"
+        );
     }
 }

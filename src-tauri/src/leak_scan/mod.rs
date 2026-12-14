@@ -131,13 +131,16 @@ impl Tally {
     /// it matched.
     fn detect(&mut self, path: &str, line_no: u32, bytes: &[u8]) -> bool {
         let text = String::from_utf8_lossy(bytes);
-        let Some(found) = dc_redact::find_secret(&text) else {
+        let rule = dc_redact::find_secret(&text)
+            .map(|found| found.name)
+            .or_else(|| crate::ledger::redact::detect_contextual_secret(&text));
+        let Some(rule) = rule else {
             return false;
         };
         self.hits_total += 1;
         if self.hits.len() < MAX_REPORTED_HITS {
             self.hits.push(Hit {
-                rule: found.name,
+                rule,
                 path: path.to_string(),
                 line: line_no,
             });

@@ -12,4 +12,5 @@ disallowed-methods = [
     { path = "std::process::Command::spawn", reason = "spawn under the inheritance lock: procguard::spawn, or LockedSpawn::spawn_locked" },
     { path = "std::process::Command::output", reason = "spawn under the inheritance lock: LockedSpawn::output_locked" },
     { path = "std::process::Command::status", reason = "spawn under the inheritance lock: LockedSpawn::status_locked" },
+    { path = "dc_redact::redact_secrets", reason = "route all redaction through crate::ledger::redact::text so PEM private key bodies and contextual credentials are stripped before vendor token rewriting" },
 ]

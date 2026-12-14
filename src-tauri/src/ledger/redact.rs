@@ -339,6 +339,340 @@ fn redact_userinfo_tokens(value: Cow<'_, str>) -> String {
     out.into_owned()
 }
 
+/// High-confidence contextual credential detection derived from the same
+/// [`CONTEXTUAL_PATTERNS`] table as [`text`]. Returns the static rule name when
+/// `line` carries a non-placeholder contextual credential, never the value.
+pub(crate) fn detect_contextual_secret(line: &str) -> Option<&'static str> {
+    let stage = &CONTEXTUAL;
+    let contextual_possible = !stage.use_gate() || stage.gate().is_match(line);
+    if contextual_possible {
+        let chain = stage.chain();
+        if chain[PRIVATE_KEY].is_match(line) {
+            return Some("private key block");
+        }
+        for idx in [
+            QUOTED_AUTHORIZATION,
+            DOUBLE_QUOTED_AUTHORIZATION,
+            EMBEDDED_AUTHORIZATION,
+            AUTHORIZATION,
+        ] {
+            for caps in chain[idx].captures_iter(line) {
+                let raw = caps.get(3).map_or("", |m| m.as_str());
+                let stripped = strip_auth_scheme(strip_quotes(raw).0);
+                if is_non_placeholder_secret(stripped, false, false) {
+                    return Some("authorization header");
+                }
+            }
+        }
+        for idx in [QUOTED_COOKIE, DOUBLE_QUOTED_COOKIE, EMBEDDED_COOKIE, COOKIE] {
+            for caps in chain[idx].captures_iter(line) {
+                let raw = caps.get(2).map_or("", |m| m.as_str());
+                if cookie_has_non_placeholder_secret(raw) {
+                    return Some("cookie header");
+                }
+            }
+        }
+        for caps in chain[URL_PASSWORD].captures_iter(line) {
+            let pass = &caps[2];
+            let looks_like_port = pass.split_once('/').is_some_and(|(head, _)| {
+                !head.is_empty() && head.bytes().all(|b| b.is_ascii_digit())
+            });
+            if !looks_like_port && is_non_placeholder_secret(pass, false, false) {
+                return Some("url password");
+            }
+        }
+        for idx in [
+            DOUBLE_QUOTED_NAMED_SECRET,
+            EMBEDDED_NAMED_SECRET,
+            NAMED_SECRET,
+        ] {
+            for caps in chain[idx].captures_iter(line) {
+                let raw = caps.get(2).map_or("", |m| m.as_str());
+                let (unquoted, was_quoted) = strip_quotes(raw);
+                if is_non_placeholder_secret(unquoted, true, was_quoted) {
+                    return Some("named secret assignment");
+                }
+            }
+        }
+        for caps in chain[SHELL_SECRET_FLAG].captures_iter(line) {
+            let raw = caps.get(2).map_or("", |m| m.as_str());
+            let (unquoted, was_quoted) = strip_quotes(raw);
+            if is_non_placeholder_secret(unquoted, true, was_quoted) {
+                return Some("cli secret flag");
+            }
+        }
+        for caps in chain[SHELL_USERINFO_FLAG].captures_iter(line) {
+            let raw = caps.get(2).map_or("", |m| m.as_str());
+            let (unquoted, _) = strip_quotes(raw);
+            if let Some((_, pass)) = unquoted.split_once(':') {
+                if is_non_placeholder_secret(pass, false, false) {
+                    return Some("cli credential flag");
+                }
+            }
+        }
+    }
+    if line.contains("://") && line.contains('@') {
+        for caps in url_token_userinfo().captures_iter(line) {
+            let token = &caps[2];
+            if token.bytes().any(|b| b.is_ascii_digit())
+                && is_non_placeholder_secret(token, false, false)
+            {
+                return Some("url credential");
+            }
+        }
+    }
+    None
+}
+
+fn strip_quotes(raw: &str) -> (&str, bool) {
+    let trimmed = raw.trim();
+    if let Some(inner) = trimmed
+        .strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        .or_else(|| {
+            trimmed
+                .strip_prefix('\'')
+                .and_then(|v| v.strip_suffix('\''))
+        })
+        .or_else(|| {
+            trimmed
+                .strip_prefix("\\\"")
+                .and_then(|v| v.strip_suffix("\\\""))
+        })
+        .or_else(|| {
+            trimmed
+                .strip_prefix("\\'")
+                .and_then(|v| v.strip_suffix("\\'"))
+        })
+    {
+        (inner, true)
+    } else {
+        (trimmed, false)
+    }
+}
+
+fn strip_auth_scheme(value: &str) -> &str {
+    let trimmed = value.trim();
+    let Some((head, rest)) = trimmed.split_once(|c: char| c.is_ascii_whitespace()) else {
+        return trimmed;
+    };
+    if matches!(
+        head.to_ascii_lowercase().as_str(),
+        "basic" | "bearer" | "digest" | "token" | "negotiate" | "aws4-hmac-sha256"
+    ) {
+        rest.trim()
+    } else {
+        trimmed
+    }
+}
+
+fn cookie_has_non_placeholder_secret(raw: &str) -> bool {
+    let (unquoted, _) = strip_quotes(raw);
+    if unquoted.is_empty() {
+        return false;
+    }
+    let mut saw_pair = false;
+    for part in unquoted.split(';') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if let Some((name, val)) = part.split_once('=') {
+            saw_pair = true;
+            // Skip standard cookie attributes (`Path=/`, `SameSite=Strict`, `Max-Age=3600`, etc.).
+            let lower_name = name.trim().to_ascii_lowercase();
+            if matches!(
+                lower_name.as_str(),
+                "path" | "domain" | "expires" | "max-age" | "samesite" | "priority"
+            ) {
+                continue;
+            }
+            if is_non_placeholder_secret(val.trim(), false, false) {
+                return true;
+            }
+        }
+    }
+    if !saw_pair {
+        return is_non_placeholder_secret(unquoted, false, false);
+    }
+    false
+}
+
+/// Filters obvious placeholders, templates, empty/short strings, and unquoted
+/// source-code expressions so contextual scanning keeps false positives low.
+fn is_non_placeholder_secret(value: &str, is_named_assignment: bool, was_quoted: bool) -> bool {
+    let v = value.trim();
+    if v.len() < 4 || already_redacted_value(v) {
+        return false;
+    }
+    // Template / interpolation / angle-bracket placeholders.
+    if (v.starts_with('<') && v.ends_with('>'))
+        || (v.starts_with('{') && v.ends_with('}'))
+        || v.starts_with('$')
+        || v.starts_with("{{")
+        || v.starts_with("{%")
+        || v.starts_with("<%")
+        || v.starts_with("#{")
+        || v.starts_with("%{")
+        || v.contains("{{")
+        || v.contains("}}")
+        || v.contains("${")
+        || v.contains("$(")
+        || v.contains("<%")
+        || v.contains("<redacted>")
+        || v.ends_with("...")
+    {
+        return false;
+    }
+    // Masking runs like `********`, `xxxxxxxx`, `........`, `????????`.
+    if v.chars()
+        .all(|c| matches!(c, '*' | 'x' | 'X' | '.' | '-' | '_' | '#' | '?'))
+    {
+        return false;
+    }
+    let lower = v.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "redacted"
+            | "changeme"
+            | "change_me"
+            | "change-me"
+            | "example"
+            | "example_token"
+            | "example-token"
+            | "example_secret"
+            | "example-secret"
+            | "example_password"
+            | "example-password"
+            | "example_key"
+            | "example-key"
+            | "placeholder"
+            | "your_token"
+            | "your-token"
+            | "your_secret"
+            | "your-secret"
+            | "your_password"
+            | "your-password"
+            | "your_api_key"
+            | "your-api-key"
+            | "dummy"
+            | "fake"
+            | "test"
+            | "testing"
+            | "sample"
+            | "none"
+            | "null"
+            | "undefined"
+            | "true"
+            | "false"
+            | "empty"
+            | "todo"
+            | "fixme"
+            | "secret"
+            | "password"
+            | "passwd"
+            | "token"
+            | "apikey"
+            | "api_key"
+            | "bearer"
+            | "basic"
+            | "string"
+            | "number"
+            | "boolean"
+            | "bool"
+            | "object"
+            | "array"
+            | "option"
+            | "result"
+            | "usize"
+            | "isize"
+            | "void"
+            | "never"
+            | "bytes"
+            | "unknown"
+            | "default"
+            | "unset"
+            | "masked"
+            | "hidden"
+            | "omitted"
+            | "replace_me"
+            | "replace-me"
+            | "replaceme"
+            | "insert_here"
+            | "insert-here"
+            | "put_here"
+            | "my_secret"
+            | "my-secret"
+            | "my_token"
+            | "my-token"
+            | "my_password"
+            | "my-password"
+            | "test_token"
+            | "test-token"
+            | "test_secret"
+            | "test-secret"
+            | "test_password"
+            | "test-password"
+            | "fake_token"
+            | "fake-token"
+            | "fake_secret"
+            | "fake-secret"
+            | "dummy_token"
+            | "dummy-token"
+            | "dummy_secret"
+            | "dummy-secret"
+            | "mock_token"
+            | "mock-token"
+            | "mock_secret"
+            | "mock-secret"
+    ) {
+        return false;
+    }
+    if lower.contains("changeme")
+        || lower.contains("placeholder")
+        || lower.contains("your_token")
+        || lower.contains("your-token")
+        || lower.contains("your_secret")
+        || lower.contains("your-secret")
+        || lower.contains("your_api_key")
+        || lower.contains("your-api-key")
+        || lower.contains("your_password")
+        || lower.contains("your-password")
+        || lower.contains("replace_me")
+        || lower.contains("replace-me")
+    {
+        return false;
+    }
+    if is_named_assignment && !was_quoted {
+        // Unquoted values in source code are frequently expressions, calls, or types.
+        if v.contains(['(', ')', '[', ']', '{', '}', ';', '?'])
+            || v.contains("::")
+            || v.contains("->")
+            || v.contains("=>")
+            || v.contains("++")
+            || v.contains("--")
+            || v.contains("&&")
+            || v.contains("||")
+            || v.contains("==")
+            || v.contains("!=")
+            || v.starts_with(['&', '*', '!', '~', '.'])
+        {
+            return false;
+        }
+        // Reject dotted field/module references like `self.password` or `os.environ`
+        // when they carry no digits (real unquoted JWTs / tokens carry digits).
+        if v.contains('.')
+            && !v.bytes().any(|b| b.is_ascii_digit())
+            && v.split('.').all(|seg| {
+                !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            })
+        {
+            return false;
+        }
+    }
+    true
+}
+
 fn redact_vendor_tokens(value: Cow<'_, str>) -> Cow<'_, str> {
     // dc-redact defines a token boundary as whitespace, quote, or comma, but
     // its public helper returns only the first distinct value for one vendor
@@ -388,6 +722,13 @@ struct VendorRewrite {
     copied: usize,
 }
 
+/// Single internal wrapper around `dc_redact::redact_secrets` (banned outside
+/// this file by `clippy.toml` and `tests/redact_seam.rs`).
+#[allow(clippy::disallowed_methods)]
+fn dc_redact_vendor_secrets(segment: &str) -> String {
+    dc_redact::redact_secrets(segment)
+}
+
 impl VendorRewrite {
     fn segment(&mut self, text: &str, from: usize, to: usize) {
         let segment = &text[from..to];
@@ -398,7 +739,7 @@ impl VendorRewrite {
             .out
             .get_or_insert_with(|| String::with_capacity(text.len()));
         out.push_str(&text[self.copied..from]);
-        out.push_str(&dc_redact::redact_secrets(segment));
+        out.push_str(&dc_redact_vendor_secrets(segment));
         self.copied = to;
     }
 }
@@ -1108,13 +1449,13 @@ mod reference {
                 continue;
             }
             if start < index {
-                out.push_str(&dc_redact::redact_secrets(&value[start..index]));
+                out.push_str(&super::dc_redact_vendor_secrets(&value[start..index]));
             }
             out.push(ch);
             start = index + ch.len_utf8();
         }
         if start < value.len() {
-            out.push_str(&dc_redact::redact_secrets(&value[start..]));
+            out.push_str(&super::dc_redact_vendor_secrets(&value[start..]));
         }
         out
     }
@@ -2337,7 +2678,7 @@ mod equivalence_tests {
                     continue;
                 }
                 if !dc_redact::contains_secret(segment) {
-                    prop_assert_eq!(dc_redact::redact_secrets(segment), segment);
+                    prop_assert_eq!(super::dc_redact_vendor_secrets(segment), segment);
                     prop_assert!(dc_redact::find_secret(segment).is_none());
                 }
             }

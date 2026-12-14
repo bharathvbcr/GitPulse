@@ -179,6 +179,26 @@ fn decide() -> i32 {
         return run_term_cli(&args[1..]);
     }
 
+    if matches!(
+        subcommand.as_str(),
+        hooks::git_hooks::PRE_COMMIT_MODE
+            | hooks::git_hooks::COMMIT_MSG_MODE
+            | hooks::git_hooks::PRE_PUSH_MODE
+    ) {
+        let outcome = match subcommand.as_str() {
+            hooks::git_hooks::PRE_COMMIT_MODE => hooks::git_hooks::run_pre_commit(&args[1..]),
+            hooks::git_hooks::COMMIT_MSG_MODE => hooks::git_hooks::run_commit_msg(&args[1..]),
+            hooks::git_hooks::PRE_PUSH_MODE => {
+                hooks::git_hooks::run_pre_push(&args[1..], io::stdin())
+            }
+            _ => unreachable!(),
+        };
+        if let Some(stderr) = outcome.stderr {
+            emit_stderr(format!("{stderr}\n"));
+        }
+        return outcome.exit_code;
+    }
+
     if !SUBCOMMANDS.contains(&subcommand.as_str()) {
         log::warn!(target: "hook", "unknown hook subcommand {subcommand:?}; no decision");
         if antigravity_env {

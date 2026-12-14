@@ -259,7 +259,7 @@ pub fn sanitize_external_text(raw: &str, allow_newlines: bool, max_chars: usize)
         }
         cleaned.push(ch);
     }
-    let redacted = dc_redact::redact_secrets(cleaned.trim());
+    let redacted = crate::ledger::redact::text(cleaned.trim());
     redacted
         .chars()
         .take(max_chars)

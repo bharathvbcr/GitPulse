@@ -10,7 +10,7 @@ use crate::engine::process::{
 };
 use crate::ipc_error::CommandError;
 use crate::leak_scan::range::{guard_push as guard_pushed_secrets, PushRefs};
-use crate::leak_scan::staged::guard_commit as guard_staged_secrets;
+use crate::leak_scan::staged::guard_commit_with_index as guard_staged_secrets;
 pub use crate::leak_scan::staged::Policy as SecretPolicy;
 use crate::stack::{ParsedStackConfig, StackBranchMeta};
 use crate::storage::commit_graph::{CommitGraphWriteOutcome, CommitGraphWritePlan};
@@ -1843,7 +1843,13 @@ Unset the local override with `git config --local --unset-all user.name` and \
         let _guard = _repo_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard_staged_secrets(&repo, &[], secrets)?;
+        guard_staged_secrets(
+            &repo,
+            &[],
+            (!message.is_empty()).then_some(message),
+            None,
+            secrets,
+        )?;
         Self::commit_inner(&repo, message, amend)
     }
 
@@ -1909,7 +1915,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
             return Err("Resolve merge conflicts before committing.".into());
         }
         git_text(repo, Self::QUICK_COMMIT_ADD_ARGV)?;
-        guard_staged_secrets(repo, &[], secrets)?;
+        guard_staged_secrets(repo, &[], Some(message), None, secrets)?;
         Self::commit_inner(repo, message, false)
     }
 
@@ -1952,7 +1958,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         // reads exactly these paths: the same `:(literal)` strings the commit
         // is handed, so the two cannot match different files. Programmatic
         // callers have no person to override a refusal.
-        guard_staged_secrets(&repo, &paths, SecretPolicy::Enforce)?;
+        guard_staged_secrets(&repo, &paths, Some(message), None, SecretPolicy::Enforce)?;
         git_with_stdin(
             &repo,
             &[

@@ -45,11 +45,11 @@
 //! scan, plus [`super::staged`]'s blob budgets. Each bound reached is a
 //! counted skip, and a skip refuses the push like a finding does.
 //!
-//! **Not covered.** Commit messages and tag messages; a push GitPulse does
-//! not run (a shell or an agent's `git push`, the console's argv); and a ref
-//! that moves between this scan and the push, which sends what the ref then
-//! holds. Missing objects are not fetched from a promisor remote: a commit
-//! whose objects are not all here fails the scan.
+//! **Not covered.** A push GitPulse does not run when git hooks are not
+//! installed (the console's argv); and a ref that moves between this scan and
+//! the push, which sends what the ref then holds. Missing objects are not
+//! fetched from a promisor remote: a commit whose objects are not all here
+//! fails the scan.
 
 use super::staged::{refusal, scan_blobs, Gate, Policy, ScanFailure};
 use super::{
@@ -105,6 +105,13 @@ pub enum PushRefs<'a> {
     Tag(&'a str),
 }
 
+/// An annotated tag object whose message is scanned when pushed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnnotatedTag {
+    pub name: String,
+    pub oid: String,
+}
+
 /// What a push would send, by object id: the commits reachable from
 /// `include` and from none of `exclude`. Resolved once, so a ref moved by
 /// someone else while the scan runs cannot change what is read.
@@ -115,6 +122,8 @@ pub struct PushRange {
     pub exclude: Vec<String>,
     /// Refs the push would send that do not point at a commit.
     pub non_commits: Vec<String>,
+    /// Annotated tag objects being pushed, whose tag messages must be scanned.
+    pub annotated_tags: Vec<AnnotatedTag>,
 }
 
 /// A completed scan of a push's commits.
@@ -151,12 +160,14 @@ fn optional(repo: &Path, args: &[&str]) -> Result<Option<String>, ScanFailure> {
 }
 
 /// Commit ids the refs matching `patterns` point at, peeled through tags;
-/// refs that do not end at a commit go to `non_commits`.
+/// refs that do not end at a commit go to `non_commits`. Annotated tag objects
+/// are recorded in `annotated_tags` so their tag messages are scanned.
 fn ref_commits(
     repo: &Path,
     patterns: &[&str],
     include: &mut Vec<String>,
     non_commits: &mut Vec<String>,
+    annotated_tags: &mut Vec<AnnotatedTag>,
 ) -> Result<(), ScanFailure> {
     let mut args = vec![
         "for-each-ref",
@@ -177,7 +188,20 @@ fn ref_commits(
         };
         match (kind.as_str(), peeled_kind.as_str()) {
             ("commit", _) => include.push(oid.clone()),
-            ("tag", "commit") => include.push(peeled.clone()),
+            ("tag", "commit") => {
+                annotated_tags.push(AnnotatedTag {
+                    name: name.clone(),
+                    oid: oid.clone(),
+                });
+                include.push(peeled.clone());
+            }
+            ("tag", _) => {
+                annotated_tags.push(AnnotatedTag {
+                    name: name.clone(),
+                    oid: oid.clone(),
+                });
+                non_commits.push(name.clone());
+            }
             _ => non_commits.push(name.clone()),
         }
     }
@@ -191,8 +215,15 @@ fn named_commit(
     name: &str,
     include: &mut Vec<String>,
     non_commits: &mut Vec<String>,
+    annotated_tags: &mut Vec<AnnotatedTag>,
 ) -> Result<(), ScanFailure> {
     if let Some(oid) = optional(repo, &["rev-parse", "--verify", "--quiet", name])? {
+        if optional(repo, &["cat-file", "-t", &oid])?.as_deref() == Some("tag") {
+            annotated_tags.push(AnnotatedTag {
+                name: name.to_string(),
+                oid: oid.clone(),
+            });
+        }
         let peeled = format!("{oid}^{{commit}}");
         match optional(repo, &["rev-parse", "--verify", "--quiet", &peeled])? {
             Some(commit) => include.push(commit),
@@ -211,6 +242,7 @@ fn refspec_commits(
     refspec: &str,
     include: &mut Vec<String>,
     non_commits: &mut Vec<String>,
+    annotated_tags: &mut Vec<AnnotatedTag>,
 ) -> Result<(), ScanFailure> {
     let spec = refspec.trim_start_matches('+');
     if spec.starts_with('^') {
@@ -218,7 +250,13 @@ fn refspec_commits(
         return Ok(());
     }
     if spec == ":" {
-        return ref_commits(repo, &["refs/heads/", "refs/tags/"], include, non_commits);
+        return ref_commits(
+            repo,
+            &["refs/heads/", "refs/tags/"],
+            include,
+            non_commits,
+            annotated_tags,
+        );
     }
     let source = spec.split_once(':').map_or(spec, |(source, _)| source);
     if source.is_empty() {
@@ -231,9 +269,9 @@ fn refspec_commits(
                 Some(slash) => &prefix[..=slash],
                 None => "refs/",
             };
-            ref_commits(repo, &[prefix], include, non_commits)
+            ref_commits(repo, &[prefix], include, non_commits, annotated_tags)
         }
-        None => named_commit(repo, source, include, non_commits),
+        None => named_commit(repo, source, include, non_commits, annotated_tags),
     }
 }
 
@@ -273,13 +311,26 @@ pub fn resolve_push(
 
     let mut include = Vec::new();
     let mut non_commits = Vec::new();
+    let mut annotated_tags = Vec::new();
     match refs {
         PushRefs::Tag(tag) => {
             let pattern = format!("refs/tags/{tag}");
-            ref_commits(repo, &[&pattern], &mut include, &mut non_commits)?;
+            ref_commits(
+                repo,
+                &[&pattern],
+                &mut include,
+                &mut non_commits,
+                &mut annotated_tags,
+            )?;
         }
         PushRefs::Branch(Some(branch)) => {
-            named_commit(repo, branch, &mut include, &mut non_commits)?;
+            named_commit(
+                repo,
+                branch,
+                &mut include,
+                &mut non_commits,
+                &mut annotated_tags,
+            )?;
         }
         PushRefs::Branch(None) => {
             let refspecs = optional(
@@ -300,10 +351,22 @@ pub fn resolve_push(
             if mirror.as_deref() == Some("true") {
                 // `--mirror` sends every ref under refs/, not only branches
                 // and tags: backups, snapshots, notes, other remotes' refs.
-                ref_commits(repo, &["refs/"], &mut include, &mut non_commits)?;
+                ref_commits(
+                    repo,
+                    &["refs/"],
+                    &mut include,
+                    &mut non_commits,
+                    &mut annotated_tags,
+                )?;
             } else if let Some(refspecs) = refspecs {
                 for refspec in refspecs.lines().map(str::trim).filter(|r| !r.is_empty()) {
-                    refspec_commits(repo, refspec, &mut include, &mut non_commits)?;
+                    refspec_commits(
+                        repo,
+                        refspec,
+                        &mut include,
+                        &mut non_commits,
+                        &mut annotated_tags,
+                    )?;
                 }
             } else if default.as_deref() == Some("matching") {
                 ref_commits(
@@ -311,12 +374,19 @@ pub fn resolve_push(
                     &["refs/heads/", "refs/tags/"],
                     &mut include,
                     &mut non_commits,
+                    &mut annotated_tags,
                 )?;
             } else {
                 let branch = current.ok_or_else(|| {
                     ScanFailure("a push of the current branch needs a checked-out branch".into())
                 })?;
-                ref_commits(repo, &[branch], &mut include, &mut non_commits)?;
+                ref_commits(
+                    repo,
+                    &[branch],
+                    &mut include,
+                    &mut non_commits,
+                    &mut annotated_tags,
+                )?;
             }
         }
     }
@@ -362,6 +432,7 @@ pub fn resolve_push(
         include,
         exclude,
         non_commits,
+        annotated_tags,
     })
 }
 
@@ -385,6 +456,9 @@ fn commits_in(
     range: &PushRange,
     limit: usize,
 ) -> Result<(Vec<Commit>, u64), ScanFailure> {
+    if range.include.is_empty() {
+        return Ok((Vec::new(), 0));
+    }
     let mut request = Vec::new();
     for oid in &range.include {
         request.extend_from_slice(oid.as_bytes());
@@ -528,6 +602,65 @@ fn split_listing<'a>(
     Ok(bodies)
 }
 
+/// Read and scan annotated tag objects (headers + tag message) via
+/// `git cat-file --batch`.
+fn scan_annotated_tags(
+    repo: &Path,
+    tags: &[AnnotatedTag],
+    tally: &mut Tally,
+) -> Result<(), ScanFailure> {
+    if tags.is_empty() {
+        return Ok(());
+    }
+    let mut unique: Vec<&AnnotatedTag> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    for tag in tags {
+        if seen.insert(tag.oid.as_str()) {
+            unique.push(tag);
+        }
+    }
+    let mut request = Vec::new();
+    for tag in &unique {
+        request.extend_from_slice(tag.oid.as_bytes());
+        request.push(b'\n');
+    }
+    let out = without_lazy_fetch(|| git_with_stdin(repo, &["cat-file", "--batch"], &request))
+        .map_err(|_| {
+            ScanFailure("git could not read the annotated tags this push would send".into())
+        })?;
+    let mut at = 0usize;
+    for tag in unique {
+        let Some(header_end) = out[at..].iter().position(|b| *b == b'\n').map(|n| at + n) else {
+            return Err(ScanFailure(
+                "git returned fewer annotated tags than asked for".into(),
+            ));
+        };
+        let header = String::from_utf8_lossy(&out[at..header_end]);
+        let parts: Vec<&str> = header.split(' ').collect();
+        let body_start = header_end + 1;
+        match parts.as_slice() {
+            [oid, "tag", size_str] if *oid == tag.oid => {
+                let Some(size) = size_str.parse::<usize>().ok() else {
+                    return Err(ScanFailure(
+                        "git returned an annotated tag in an unexpected form".into(),
+                    ));
+                };
+                if body_start + size > out.len() {
+                    return Err(ScanFailure("git returned a truncated annotated tag".into()));
+                }
+                let label = format!("tag:{}", tag.name);
+                tally.scan_blob(&label, &out[body_start..body_start + size]);
+                at = body_start + size + 1;
+            }
+            _ => {
+                tally.skip(&format!("tag:{}", tag.name), SkipReason::Unreadable, None);
+                at = body_start;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Scan the push's commits, newest first, within `limits`.
 pub fn scan_range(
     repo: &Path,
@@ -540,6 +673,7 @@ pub fn scan_range(
     for name in &range.non_commits {
         tally.skip(name, SkipReason::Unsupported, None);
     }
+    scan_annotated_tags(repo, &range.annotated_tags, &mut tally)?;
     let (commits, past_limit) = commits_in(repo, range, limits.commits)?;
     if past_limit > 0 {
         tally.skip_many(
@@ -604,16 +738,27 @@ pub fn scan_range(
         let mut raw_args = LOG_OPTIONS.to_vec();
         raw_args.extend(["--format=%x00C %H", "--raw", "-z", "--no-abbrev"]);
         raw_args.extend(&oids);
+        let mut msg_args = vec![
+            "log",
+            "--no-walk=unsorted",
+            "--no-notes",
+            "--no-show-signature",
+            "--format=%x00C %H%n%n%B",
+        ];
+        msg_args.extend(&oids);
 
         let outcome = match run_log(repo, &patch_args, timeout)? {
             Run::Done(patch) => match run_log(repo, &raw_args, timeout)? {
-                Run::Done(raw) => Ok((patch, raw)),
+                Run::Done(raw) => match run_log(repo, &msg_args, timeout)? {
+                    Run::Done(messages) => Ok((patch, raw, messages)),
+                    other => Err(other),
+                },
                 other => Err(other),
             },
             other => Err(other),
         };
-        let (patch, raw) = match outcome {
-            Ok(pair) => pair,
+        let (patch, raw, messages) = match outcome {
+            Ok(triple) => triple,
             Err(Run::OverCap) if batch.len() > 1 => {
                 let (newer, older) = batch.split_at(batch.len() / 2);
                 queue.push(older.to_vec());
@@ -638,7 +783,18 @@ pub fn scan_range(
         patch_bytes += patch.len() as u64;
         let patches = split_listing(&patch, &batch, false)?;
         let listings = split_listing(&raw, &batch, true)?;
-        for ((commit, body), listing) in batch.iter().zip(patches).zip(listings) {
+        let commit_messages = split_listing(&messages, &batch, false)?;
+        for (((commit, body), listing), commit_msg) in
+            batch.iter().zip(patches).zip(listings).zip(commit_messages)
+        {
+            if !commit_msg.is_empty() {
+                let msg_path = format!("{}:<commit-message>", commit.short());
+                crate::leak_scan::staged::scan_message_into(
+                    &mut tally,
+                    &msg_path,
+                    &String::from_utf8_lossy(commit_msg),
+                );
+            }
             let sections = parse_patch(body).map_err(|e| ScanFailure(e.describe().into()))?;
             let sections: Vec<_> = sections.into_iter().filter(|s| !s.remerge_only).collect();
             let entries = parse_raw(listing).ok_or_else(|| {

@@ -327,7 +327,7 @@ fn pattern_matches(pattern: &str, value: &str) -> bool {
 /// Sanitizes an inline label (strips hidden/bidi chars and control chars).
 fn sanitize_inline_label(raw: &str) -> String {
     let (cleaned, _) = strip_bidi_and_control(raw, false);
-    dc_redact::redact_secrets(cleaned.trim())
+    crate::ledger::redact::text(cleaned.trim())
 }
 
 /// Strips bidi overrides/isolates (`Cf`/`Co`), ANSI CSI escapes, and unsafe

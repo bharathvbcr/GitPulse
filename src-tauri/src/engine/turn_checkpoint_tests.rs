@@ -1446,3 +1446,53 @@ fn restore_turn_checkpoint_works_for_linked_worktree_without_detaching_head() {
         "refs/heads/other"
     );
 }
+
+#[test]
+fn diff_turn_checkpoint_redacts_pem_bodies_and_contextual_credentials() {
+    let dir = init();
+    let pem_body = "MIIEpAIBAAKCAQEA7checkpointPemBodyMaterial1122334455";
+    let bearer = "eyJhbGciOiJIUzI1NiJ9.checkpointPayload.sig789";
+    let url_pass = "ckptUrlP4ss777";
+    let field_pass = "ckptFieldP4ss666";
+    std::fs::write(
+        dir.path().join("tracked.txt"),
+        format!(
+            "-----BEGIN RSA PRIVATE KEY-----\n{pem_body}\n-----END RSA PRIVATE KEY-----\n\
+             Authorization: Bearer {bearer}\n\
+             https://user:{url_pass}@example.com/repo.git\n\
+             password={field_pass}\n"
+        ),
+    )
+    .unwrap();
+
+    let rig = rig(4_000_000);
+    let captured = capture_turn_checkpoint(
+        &path_of(&dir),
+        &CaptureRequest {
+            event: TurnEvent::TurnEnd,
+            session_id: Some("sess-redact"),
+            label: Some("redact check"),
+        },
+        &rig.cfg,
+    );
+    assert_eq!(captured.outcome, CaptureOutcome::Captured, "{captured:?}");
+    let id = captured.id.unwrap();
+    let diff = diff_turn_checkpoint(&path_of(&dir), &id, None).expect("diff succeeds");
+    assert!(diff.redacted, "expected diff to report redaction");
+    assert!(
+        !diff.patch.contains(pem_body),
+        "PEM body leaked in checkpoint diff"
+    );
+    assert!(
+        !diff.patch.contains(bearer),
+        "Bearer token leaked in checkpoint diff"
+    );
+    assert!(
+        !diff.patch.contains(url_pass),
+        "URL password leaked in checkpoint diff"
+    );
+    assert!(
+        !diff.patch.contains(field_pass),
+        "password= leaked in checkpoint diff"
+    );
+}
