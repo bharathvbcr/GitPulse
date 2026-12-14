@@ -3,14 +3,18 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 import {
+  applyDiffHighlightBatch,
   composeLineSpans,
   composeSpans,
+  highlightDiffBatch,
   highlightDocument,
   exceedsUtf8Bytes,
+  MAX_HIGHLIGHT_BATCH_BYTES,
   MAX_HIGHLIGHT_DOCUMENT_BYTES,
   lineTokensFromSpans,
   MAX_HIGHLIGHT_CHARS,
   normalizeRanges,
+  prepareDiffHighlightBatch,
   resolveLineTokens,
   segmentRanges,
   shiftMatches,
@@ -21,13 +25,15 @@ import {
   usesTreeSitter,
   type TreeSitterSpan,
 } from "./highlight";
+import { createAsyncGuard } from "../async/guard";
 import { computeWordDiff, type DiffSegment } from "./wordDiff";
 
 vi.mock("../syntax/client", () => ({
   syntaxHighlight: vi.fn(),
+  syntaxHighlightBatch: vi.fn(),
 }));
 
-import { syntaxHighlight } from "../syntax/client";
+import { syntaxHighlight, syntaxHighlightBatch } from "../syntax/client";
 
 const text = (spans: ReturnType<typeof composeSpans>) => spans.map((span) => span.text).join("");
 
@@ -356,6 +362,179 @@ describe("tree-sitter and syntect backend highlight owner", () => {
   it("highlightDocument returns null when IPC fails rather than inventing tokens", async () => {
     vi.mocked(syntaxHighlight).mockRejectedValueOnce(new Error("backend down"));
     await expect(highlightDocument("rust", "fn main() {}")).resolves.toBeNull();
+  });
+
+  it("routes raw file paths for Swift, Java, Kotlin, Ruby, PHP, and C# without gating on plaintext", async () => {
+    for (const path of [
+      "Sources/App.swift",
+      "src/Service.java",
+      "app/Main.kt",
+      "lib/worker.rb",
+      "public/index.php",
+      "src/Program.cs",
+      "Dockerfile",
+      "path/to/Makefile",
+    ]) {
+      expect(usesBackendHighlight(path), path).toBe(true);
+      expect(usesTreeSitter(path), path).toBe(true);
+    }
+    expect(usesBackendHighlight("notes.txt")).toBe(false);
+    expect(usesBackendHighlight("changes.diff")).toBe(false);
+
+    vi.mocked(syntaxHighlight).mockResolvedValueOnce([
+      { start: 0, end: 6, kind: "keyword" },
+    ] satisfies TreeSitterSpan[]);
+    const lines = await highlightDocument("src/Service.java", "public class Service {}");
+    expect(syntaxHighlight).toHaveBeenCalledWith("src/Service.java", "public class Service {}");
+    expect(lines?.[0]?.[0]).toEqual({ text: "public", type: "keyword" });
+  });
+
+  it("resolveLineTokens applies backend documentTokens even when sync language is plaintext", () => {
+    const javaTokens = [
+      { text: "public", type: "keyword" as const },
+      { text: " class Service {}", type: "text" as const },
+    ];
+    expect(resolveLineTokens("public class Service {}", "plaintext", { documentTokens: javaTokens })).toEqual(
+      javaTokens,
+    );
+    expect(
+      resolveLineTokens("public class Service {}", "plaintext", { syntax: false, documentTokens: javaTokens }),
+    ).toEqual([{ text: "public class Service {}", type: "text" }]);
+  });
+});
+
+describe("batch diff highlighting", () => {
+  it("assembles old-side and new-side hunk buffers across multiple files in one batch", () => {
+    const prepared = prepareDiffHighlightBatch([
+      {
+        id: "0:src/Service.java",
+        filePath: "src/Service.java",
+        lines: [
+          { key: "ctx1", kind: "ctx", text: "class Service {" },
+          { key: "del1", kind: "del", text: "  int oldVal = 1;" },
+          { key: "add1", kind: "add", text: "  int newVal = 2;" },
+          { key: "ctx2", kind: "ctx", text: "}" },
+        ],
+      },
+      {
+        id: "1:src/New.kt",
+        filePath: "src/New.kt",
+        lines: [{ key: "kt1", kind: "add", text: "val x = 42" }],
+      },
+      {
+        id: "2:notes.txt",
+        filePath: "notes.txt",
+        lines: [{ key: "txt1", kind: "add", text: "plain note" }],
+      },
+    ]);
+
+    // Java file produces :old and :new; Kotlin add-only file produces only :new; .txt is skipped.
+    expect(prepared.items.map((item) => item.id)).toEqual([
+      "0:src/Service.java:old",
+      "0:src/Service.java:new",
+      "1:src/New.kt:new",
+    ]);
+    expect(prepared.items[0].code).toBe("class Service {\n  int oldVal = 1;\n}");
+    expect(prepared.items[1].code).toBe("class Service {\n  int newVal = 2;\n}");
+    expect(prepared.items[2].code).toBe("val x = 42");
+  });
+
+  it("skips oversized items and enforces the 4 MiB total batch byte cap", () => {
+    const halfMb = "x".repeat(600 * 1024);
+    const overOneMb = "y".repeat(MAX_HIGHLIGHT_DOCUMENT_BYTES + 10);
+    const files = [
+      { id: "oversized", filePath: "big.rs", lines: [{ key: 0, kind: "add" as const, text: overOneMb }] },
+      ...Array.from({ length: 10 }, (_, idx) => ({
+        id: `f${idx}`,
+        filePath: `file${idx}.rs`,
+        lines: [{ key: idx + 1, kind: "add" as const, text: halfMb }],
+      })),
+    ];
+    const prepared = prepareDiffHighlightBatch(files);
+    expect(prepared.items.some((item) => item.id.startsWith("oversized"))).toBe(false);
+    const totalBytes = prepared.items.reduce((acc, item) => acc + item.code.length, 0);
+    expect(totalBytes).toBeLessThanOrEqual(MAX_HIGHLIGHT_BATCH_BYTES);
+    expect(prepared.items.length).toBeGreaterThan(0);
+    expect(prepared.items.length).toBeLessThan(10);
+  });
+
+  it("invokes cmd_syntax_highlight_batch once and maps spans back to row keys", async () => {
+    vi.mocked(syntaxHighlightBatch).mockReset();
+    vi.mocked(syntaxHighlightBatch).mockResolvedValueOnce([
+      {
+        id: "0:a.rs:old",
+        spans: [{ start: 0, end: 3, kind: "keyword" }],
+      },
+      {
+        id: "0:a.rs:new",
+        spans: [{ start: 0, end: 3, kind: "keyword" }],
+      },
+    ]);
+
+    const tokens = await highlightDiffBatch([
+      {
+        id: "0:a.rs",
+        filePath: "a.rs",
+        lines: [
+          { key: 1, kind: "del", text: "let a = 1;" },
+          { key: 2, kind: "add", text: "let b = 2;" },
+        ],
+      },
+    ]);
+
+    expect(syntaxHighlightBatch).toHaveBeenCalledTimes(1);
+    expect(tokens.get(1)?.[0]).toEqual({ text: "let", type: "keyword" });
+    expect(tokens.get(2)?.[0]).toEqual({ text: "let", type: "keyword" });
+  });
+
+  it("falls back cleanly to empty map on batch IPC error and ignores stale responses", async () => {
+    vi.mocked(syntaxHighlightBatch).mockRejectedValueOnce(new Error("ipc timeout"));
+    const onErr = await highlightDiffBatch([
+      { id: "0:a.go", filePath: "a.go", lines: [{ key: 0, kind: "add", text: "package main" }] },
+    ]);
+    expect(onErr.size).toBe(0);
+
+    // Stale response cancellation with createAsyncGuard
+    let resolveFirst!: (val: { id: string; spans: TreeSitterSpan[] }[]) => void;
+    const firstPromise = new Promise<{ id: string; spans: TreeSitterSpan[] }>((r) => {
+      resolveFirst = r as never;
+    });
+    vi.mocked(syntaxHighlightBatch).mockReturnValueOnce(firstPromise as never);
+
+    const guard1 = createAsyncGuard();
+    let applied: Map<number, unknown> | null = null;
+    const pending = highlightDiffBatch([
+      { id: "0:a.go", filePath: "a.go", lines: [{ key: 0, kind: "add", text: "package main" }] },
+    ]).then((res) => {
+      if (!guard1.isLive()) return;
+      applied = res;
+    });
+
+    // Cancel before the first IPC resolves
+    guard1.cancel();
+    resolveFirst([{ id: "0:a.go:new", spans: [{ start: 0, end: 7, kind: "keyword" }] }]);
+    await pending;
+    expect(applied).toBeNull();
+
+    // Verify applyDiffHighlightBatch lets new-side tokens win on shared ctx lines
+    const prepared = prepareDiffHighlightBatch([
+      {
+        id: "0:a.go",
+        filePath: "a.go",
+        lines: [
+          { key: "ctx", kind: "ctx", text: "func main()" },
+          { key: "del", kind: "del", text: "var old = 1" },
+          { key: "add", kind: "add", text: "var next = 2" },
+        ],
+      },
+    ]);
+    const mapped = applyDiffHighlightBatch(prepared, [
+      { id: "0:a.go:old", spans: [{ start: 0, end: 4, kind: "comment" }, { start: 12, end: 15, kind: "keyword" }] },
+      { id: "0:a.go:new", spans: [{ start: 0, end: 4, kind: "keyword" }, { start: 12, end: 15, kind: "keyword" }] },
+    ]);
+    expect(mapped.get("ctx")?.[0]).toEqual({ text: "func", type: "keyword" });
+    expect(mapped.get("del")?.[0]).toEqual({ text: "var", type: "keyword" });
+    expect(mapped.get("add")?.[0]).toEqual({ text: "var", type: "keyword" });
   });
 });
 

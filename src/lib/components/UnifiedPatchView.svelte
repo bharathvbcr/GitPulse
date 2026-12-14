@@ -1,7 +1,21 @@
 <script lang="ts">
+  import { untrack } from "svelte";
   import { ChevronDown, ChevronRight, FileDiff, Filter, MessageSquarePlus, Trash2 } from "@lucide/svelte";
+  import { createAsyncGuard } from "../async/guard";
+  import {
+    highlightDiffBatch,
+    resolveLineTokens,
+    type DiffBufferFile,
+    type DiffBufferLine,
+  } from "../diff/highlight";
   import { splitUnifiedPatch, type UnifiedFileStatus } from "../diff/unifiedPatch";
   import type { AddReviewCommentInput, ReviewComment, ReviewCommentSide } from "../diff/reviewComments";
+  import {
+    detectLanguageFromPath,
+    tokenClass,
+    type SupportedLanguage,
+    type SyntaxToken,
+  } from "../files/syntaxHighlight";
 
   interface Props {
     patch: string;
@@ -87,6 +101,10 @@
 
   let expandedMap = $state<Record<string, boolean>>({});
   let lineLimits = $state<Record<string, number>>({});
+  let batchTokensByRow = $state.raw<Map<string, SyntaxToken[]>>(new Map());
+  let highlightGuard: ReturnType<typeof createAsyncGuard> | null = null;
+  let highlightedFileKeys = new Set<string>();
+  let highlightedPatchRef: string | null = null;
 
   const MAX_LINES_PER_FILE = 400;
   const LINE_CHUNK_SIZE = 400;
@@ -108,6 +126,88 @@
     lineLimits = {};
     fileFilter = "";
   });
+
+  $effect(() => {
+    const currentPatch = patch;
+    const currentFiles = files;
+    const expanded = expandedMap;
+
+    if (highlightedPatchRef !== currentPatch) {
+      highlightGuard?.cancel();
+      highlightedPatchRef = currentPatch;
+      highlightedFileKeys = new Set();
+      batchTokensByRow = new Map();
+    }
+
+    const batchFiles: DiffBufferFile<string>[] = [];
+    const pendingKeys: string[] = [];
+
+    for (let i = 0; i < currentFiles.length; i += 1) {
+      const file = currentFiles[i];
+      const key = `${i}:${file.path}`;
+      const open =
+        key in expanded
+          ? expanded[key]
+          : currentFiles.length <= defaultExpandLimit || i < 2;
+      if (!open || file.binary || file.hunks.length === 0 || highlightedFileKeys.has(key)) {
+        continue;
+      }
+
+      const bufLines: DiffBufferLine<string>[] = [];
+      let lineCount = 0;
+      for (let hunkIdx = 0; hunkIdx < file.hunks.length && lineCount < MAX_RENDERED_LINES_PER_FILE; hunkIdx += 1) {
+        const hunk = file.hunks[hunkIdx];
+        for (let lineIdx = 0; lineIdx < hunk.lines.length && lineCount < MAX_RENDERED_LINES_PER_FILE; lineIdx += 1) {
+          const line = hunk.lines[lineIdx];
+          lineCount += 1;
+          if (line.kind === "meta") continue;
+          bufLines.push({
+            key: `${key}:${hunkIdx}:${lineIdx}`,
+            kind: line.kind,
+            text: line.text,
+          });
+        }
+      }
+
+      if (bufLines.length > 0) {
+        batchFiles.push({ id: key, filePath: file.path, lines: bufLines });
+        pendingKeys.push(key);
+      }
+    }
+
+    if (batchFiles.length === 0) return;
+
+    highlightGuard?.cancel();
+    const guard = createAsyncGuard();
+    highlightGuard = guard;
+
+    void highlightDiffBatch(batchFiles).then((tokens) => {
+      if (!guard.isLive()) return;
+      for (const k of pendingKeys) {
+        highlightedFileKeys.add(k);
+      }
+      if (tokens.size === 0) return;
+      const merged = new Map(untrack(() => batchTokensByRow));
+      for (const [rowKey, rowTokens] of tokens) {
+        merged.set(rowKey, rowTokens);
+      }
+      batchTokensByRow = merged;
+    });
+
+    return () => {
+      guard.cancel();
+    };
+  });
+
+  function tokensForPatchLine(
+    text: string,
+    language: SupportedLanguage,
+    rowKey: string,
+  ): SyntaxToken[] {
+    return resolveLineTokens(text, language, {
+      documentTokens: batchTokensByRow.get(rowKey),
+    });
+  }
 
   function isExpanded(key: string): boolean {
     if (key in expandedMap) return expandedMap[key];
@@ -255,6 +355,7 @@
               {@const remaining = Math.max(0, totalLines - shownLines)}
               {@const canExpandMore = limit < MAX_RENDERED_LINES_PER_FILE}
               {@const nextStep = Math.min(LINE_CHUNK_SIZE, Math.max(0, MAX_RENDERED_LINES_PER_FILE - shownLines), remaining)}
+              {@const fileLang = detectLanguageFromPath(file.path)}
               <div class="overflow-x-auto font-mono text-micro leading-[18px] pb-1">
                 {#each file.hunks as hunk, hunkIdx (hunkIdx)}
                   {@const priorLines = file.hunks.slice(0, hunkIdx).reduce((acc, h) => acc + h.lines.length, 0)}
@@ -300,7 +401,13 @@
                         <span class="w-10 shrink-0 px-1.5 text-right select-none opacity-60">{line.oldLine ?? ""}</span>
                         <span class="w-10 shrink-0 pr-2 pl-1.5 text-right select-none opacity-60">{line.newLine ?? ""}</span>
                         <span class="w-5 shrink-0 text-center select-none">{line.kind === "add" ? "+" : line.kind === "del" ? "-" : line.kind === "meta" ? "\\" : " "}</span>
-                        <span class="px-1.5 flex-1">{line.text}</span>
+                        <span class="px-1.5 flex-1">
+                          {#if line.kind === "meta"}
+                            {line.text}
+                          {:else}
+                            {#each tokensForPatchLine(line.text, fileLang, rowKey) as token}<span class={tokenClass(token.type)}>{token.text}</span>{/each}
+                          {/if}
+                        </span>
                       </div>
                       {#each lineComments as c (c.id)}
                         <div class="mx-4 my-1 flex items-start justify-between gap-2 rounded border border-accent/35 bg-accent/10 px-2.5 py-1.5 font-sans text-micro text-textPrimary" data-testid="unified-inline-comment">

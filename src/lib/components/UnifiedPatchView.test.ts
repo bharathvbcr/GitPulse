@@ -24,4 +24,17 @@ describe("UnifiedPatchView", () => {
     expect(body).toContain("Show 400 more");
     expect(body).not.toContain("const line401");
   });
+
+  it("renders syntax-highlighted spans instead of raw plain text and wires batch highlighting", () => {
+    expect(source).toContain("highlightDiffBatch");
+    expect(source).toContain("createAsyncGuard");
+    expect(source).toContain("tokenClass(token.type)");
+
+    const { body } = render(UnifiedPatchView, {
+      props: { patch: buildLargePatch(3) },
+    });
+    expect(body).toContain("text-syntax-keyword");
+    expect(body).toContain("const");
+    expect(body).toContain("text-syntax-number");
+  });
 });

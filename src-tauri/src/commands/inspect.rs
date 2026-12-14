@@ -313,16 +313,29 @@ pub async fn cmd_create_file(
 
 /// Syntax highlight spans for one document (UTF-16 offsets).
 ///
-/// Uses MarkDev Tree-sitter grammars on the fast path and falls back to
-/// `syntect` for 100+ additional languages/extensions. Unknown languages return
-/// an empty list so the frontend keeps its regex tokenizer; oversized or
-/// malformed input is an error so a truncated answer cannot look complete.
+/// Uses MarkDev Tree-sitter grammars on the fast path, then the deterministic
+/// 29-family pure-Rust fallback lexer, and finally `syntect` for remaining
+/// extensions. Unknown languages return an empty list so the frontend keeps
+/// its regex tokenizer; oversized or malformed input is an error so a
+/// truncated answer cannot look complete.
 #[tauri::command(async)]
 pub async fn cmd_syntax_highlight(
     language: String,
     code: String,
 ) -> Result<Vec<crate::syntax::SyntaxHighlightSpan>, IpcError> {
     off_thread(move || crate::syntax::highlight(&language, &code).map_err(CommandError::from)).await
+}
+
+/// Batched syntax highlighting for multi-file diffs (UTF-16 offsets).
+///
+/// Resolves each item's language from `filePath` in Rust and highlights the
+/// batch off-thread in parallel with bounded per-item (1 MiB) and total
+/// (4 MiB) payload limits.
+#[tauri::command(async)]
+pub async fn cmd_syntax_highlight_batch(
+    items: Vec<crate::syntax::SyntaxHighlightBatchItem>,
+) -> Result<Vec<crate::syntax::SyntaxHighlightBatchResult>, IpcError> {
+    off_thread(move || crate::syntax::highlight_batch(items).map_err(CommandError::from)).await
 }
 
 #[tauri::command(async)]

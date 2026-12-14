@@ -1,11 +1,15 @@
-//! Syntax highlighting via MarkDev Tree-sitter (fast path) and `syntect`
-//! fallback (100+ languages).
+//! Syntax highlighting via MarkDev Tree-sitter (Tier 1), deterministic
+//! pure-Rust 29-family fallback lexer (Tier 2), and `syntect` 5.2 (Tier 3).
 //!
 //! Offsets are UTF-16 code units, matching JavaScript string indices. The
 //! six grammars MarkDev ships (rust, swift, js/ts, python, json, bash) run on
-//! Tree-sitter first; every other recognized language or extension falls back
-//! to a cached `syntect::parsing::SyntaxSet` (pure-Rust `fancy-regex` engine)
-//! mapping TextMate scopes onto the shared frontend token palette.
+//! Tree-sitter first; 29 language families covering 100+ extensions run on
+//! the deterministic linear-time pure-Rust lexer next; any remaining
+//! recognized language or extension falls back to a cached
+//! `syntect::parsing::SyntaxSet` mapping TextMate scopes onto the shared
+//! frontend token palette.
+
+pub mod highlight_fallback;
 
 use std::sync::OnceLock;
 
@@ -13,9 +17,15 @@ use markdev_highlight::{
     highlight_checked, supports_checked, HighlightError, HighlightKind, MAX_HIGHLIGHT_CODE_BYTES,
     MAX_HIGHLIGHT_LANGUAGE_BYTES, MAX_HIGHLIGHT_SPANS,
 };
-use serde::Serialize;
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 use syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxReference, SyntaxSet};
 use syntect::util::LinesWithEndings;
+
+/// Maximum total UTF-8 code bytes accepted in a single batch request (4 MiB).
+pub const MAX_BATCH_TOTAL_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum number of items accepted in a single batch request.
+pub const MAX_BATCH_ITEMS: usize = 256;
 
 /// Lines longer than this are skipped by the regex-based `syntect` fallback to
 /// keep worst-case line parsing bounded on minified files.
@@ -34,7 +44,36 @@ pub struct SyntaxHighlightSpan {
     pub kind: String,
 }
 
-/// Whether Waylode can highlight `language` (via Tree-sitter or `syntect`).
+/// One item in a `cmd_syntax_highlight_batch` request.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyntaxHighlightBatchItem {
+    /// Caller-assigned identifier echoed back in [`SyntaxHighlightBatchResult`].
+    pub id: String,
+    /// File path, filename, extension, or language identifier resolved in Rust.
+    pub file_path: String,
+    /// Source buffer to highlight.
+    pub code: String,
+}
+
+/// Highlighted spans for one item of a `cmd_syntax_highlight_batch` response.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SyntaxHighlightBatchResult {
+    /// Echoed item identifier from the request.
+    pub id: String,
+    /// UTF-16 highlight spans, or empty when unsupported or over per-item caps.
+    pub spans: Vec<SyntaxHighlightSpan>,
+}
+
+/// Whether MarkDev ships a Tree-sitter grammar for `language`: the Tier-1 fast
+/// path of [`highlight`], distinct from `highlight_fallback` and `syntect`.
+pub fn has_tree_sitter_grammar(language: &str) -> bool {
+    normalized_language(language)
+        .is_ok_and(|key| !key.is_empty() && supports_checked(key.as_str()).unwrap_or(false))
+}
+
+/// Whether Waylode can highlight `language` (via Tree-sitter, `highlight_fallback`, or `syntect`).
 pub fn supports(language: &str) -> bool {
     let Ok(key) = normalized_language(language) else {
         return false;
@@ -45,10 +84,17 @@ pub fn supports(language: &str) -> bool {
     if supports_checked(key.as_str()).unwrap_or(false) {
         return true;
     }
+    if highlight_fallback::supports_lexer(key.as_str()) {
+        return true;
+    }
     find_syntect_syntax(syntax_set(), key.as_str()).is_some()
 }
 
-/// Highlights `code` as `language`, returning UTF-16 spans.
+/// Highlights `code` as `language` (or file path / extension), returning UTF-16 spans.
+///
+/// Tier 1: MarkDev Tree-sitter grammars.
+/// Tier 2: Deterministic 29-family pure-Rust fallback lexer (`highlight_fallback`).
+/// Tier 3: `syntect` 5.2 TextMate grammars.
 ///
 /// An unknown language yields an empty list (not an error) — the frontend
 /// falls back to its regex tokenizer. Bound / grammar failures are errors
@@ -57,36 +103,84 @@ pub fn highlight(language: &str, code: &str) -> Result<Vec<SyntaxHighlightSpan>,
     if code.len() > MAX_HIGHLIGHT_CODE_BYTES {
         return Err("code exceeds highlight size limit".into());
     }
+    if code.as_bytes().contains(&0) {
+        return Err("language or code contains an interior NUL".into());
+    }
     let key = normalized_language(language)?;
     if code.is_empty() || key.is_empty() || matches!(key.as_str(), "plaintext" | "text" | "txt") {
         return Ok(Vec::new());
     }
 
+    // Tier 1: MarkDev Tree-sitter fast path.
     if supports_checked(key.as_str()).unwrap_or(false) {
         let spans = highlight_checked(key.as_str(), code).map_err(describe_error)?;
-        return Ok(spans
-            .into_iter()
-            .map(|span| SyntaxHighlightSpan {
-                start: span.start,
-                end: span.end,
-                kind: kind_name(span.kind).to_string(),
-            })
-            .collect());
+        if !spans.is_empty() {
+            return Ok(spans
+                .into_iter()
+                .map(|span| SyntaxHighlightSpan {
+                    start: span.start,
+                    end: span.end,
+                    kind: kind_name(span.kind).to_string(),
+                })
+                .collect());
+        }
     }
 
+    // Tier 2: Deterministic 29-family pure-Rust lexer (no regex backtracking).
+    if let Some(spans) = highlight_fallback::highlight_with_lexer(key.as_str(), code) {
+        return Ok(spans);
+    }
+
+    // Tier 3: syntect TextMate grammars for remaining extensions.
     highlight_with_syntect(key.as_str(), code)
 }
 
-fn normalized_language(language: &str) -> Result<String, String> {
-    if language.len() > MAX_HIGHLIGHT_LANGUAGE_BYTES {
-        return Err("language identifier too long".into());
+/// Highlights a batch of buffers in parallel, enforcing per-item and total byte caps.
+///
+/// Rejects batches exceeding [`MAX_BATCH_ITEMS`] or [`MAX_BATCH_TOTAL_BYTES`].
+/// Individual items that exceed [`MAX_HIGHLIGHT_CODE_BYTES`] or fail to parse
+/// yield an empty span list so the frontend keeps its synchronous fallback for
+/// that item without breaking the rest of the batch.
+pub fn highlight_batch(
+    items: Vec<SyntaxHighlightBatchItem>,
+) -> Result<Vec<SyntaxHighlightBatchResult>, String> {
+    if items.len() > MAX_BATCH_ITEMS {
+        return Err("batch exceeds maximum highlight item count".into());
     }
+    let mut total_bytes: usize = 0;
+    for item in &items {
+        total_bytes = total_bytes.saturating_add(item.code.len());
+        if total_bytes > MAX_BATCH_TOTAL_BYTES {
+            return Err("batch exceeds total highlight size limit".into());
+        }
+    }
+    if items.len() <= 1 {
+        return Ok(items
+            .into_iter()
+            .map(|item| {
+                let spans = highlight(&item.file_path, &item.code).unwrap_or_default();
+                SyntaxHighlightBatchResult { id: item.id, spans }
+            })
+            .collect());
+    }
+    Ok(items
+        .into_par_iter()
+        .map(|item| {
+            let spans = highlight(&item.file_path, &item.code).unwrap_or_default();
+            SyntaxHighlightBatchResult { id: item.id, spans }
+        })
+        .collect())
+}
+
+fn normalized_language(language: &str) -> Result<String, String> {
     if language.as_bytes().contains(&0) {
         return Err("language or code contains an interior NUL".into());
     }
-    let trimmed = language.trim();
-    let stripped = trimmed.strip_prefix('.').unwrap_or(trimmed);
-    Ok(stripped.to_lowercase())
+    let key = highlight_fallback::normalize_language(language);
+    if key.len() > MAX_HIGHLIGHT_LANGUAGE_BYTES {
+        return Err("language identifier too long".into());
+    }
+    Ok(key)
 }
 
 fn syntax_set() -> &'static SyntaxSet {
@@ -635,7 +729,81 @@ mod tests {
         let huge = "a".repeat(MAX_HIGHLIGHT_CODE_BYTES + 1);
         let err = highlight("rust", &huge).expect_err("should refuse");
         assert!(err.contains("size limit"), "{err}");
-        let err_go = highlight("go", &huge).expect_err("should refuse syntect too");
+        let err_go = highlight("go", &huge).expect_err("should refuse fallback too");
         assert!(err_go.contains("size limit"), "{err_go}");
+    }
+
+    #[test]
+    fn highlights_file_paths_for_swift_java_kotlin_ruby_php_csharp() {
+        let cases: &[(&str, &str)] = &[
+            ("Sources/App/Main.swift", "struct User { let name: String }"),
+            (
+                "src/main/java/com/example/very/deeply/nested/path/Service.java",
+                "public final class Service { int count = 42; }",
+            ),
+            ("app/src/Main.kt", "data class Item(val id: Int)"),
+            ("lib/worker.rb", "def run(x)\n  return x + 1\nend"),
+            (
+                "public/index.php",
+                "function greet($name) { return \"hi\"; }",
+            ),
+            (
+                "src/Program.cs",
+                "public class Program { static void Main() {} }",
+            ),
+        ];
+        for &(path, code) in cases {
+            assert!(supports(path), "expected supports({path}) to be true");
+            let spans = highlight(path, code).expect("highlight should succeed");
+            assert!(!spans.is_empty(), "expected spans for {path}");
+            assert_valid_spans(path, code, &spans);
+        }
+    }
+
+    #[test]
+    fn highlight_batch_preserves_order_and_enforces_limits() {
+        let items = vec![
+            SyntaxHighlightBatchItem {
+                id: "rust:new".into(),
+                file_path: "src/lib.rs".into(),
+                code: "pub fn add(a: i32, b: i32) -> i32 { a + b }".into(),
+            },
+            SyntaxHighlightBatchItem {
+                id: "java:new".into(),
+                file_path: "src/Service.java".into(),
+                code: "public class Service { int x = 1; }".into(),
+            },
+            SyntaxHighlightBatchItem {
+                id: "kotlin:new".into(),
+                file_path: "src/Main.kt".into(),
+                code: "val greeting = \"héllo 🚀\"".into(),
+            },
+            SyntaxHighlightBatchItem {
+                id: "oversized:new".into(),
+                file_path: "src/huge.go".into(),
+                code: "a".repeat(MAX_HIGHLIGHT_CODE_BYTES + 1),
+            },
+        ];
+        let results = highlight_batch(items).expect("batch should succeed");
+        assert_eq!(results.len(), 4);
+        assert_eq!(results[0].id, "rust:new");
+        assert!(!results[0].spans.is_empty());
+        assert_eq!(results[1].id, "java:new");
+        assert!(!results[1].spans.is_empty());
+        assert_eq!(results[2].id, "kotlin:new");
+        assert!(!results[2].spans.is_empty());
+        assert_eq!(results[3].id, "oversized:new");
+        assert!(results[3].spans.is_empty());
+
+        // Total batch cap > 4 MiB is refused.
+        let too_large = (0..5)
+            .map(|idx| SyntaxHighlightBatchItem {
+                id: format!("f{idx}"),
+                file_path: "a.go".into(),
+                code: "x".repeat(MAX_HIGHLIGHT_CODE_BYTES),
+            })
+            .collect();
+        let err = highlight_batch(too_large).expect_err("batch over 4 MiB must fail");
+        assert!(err.contains("size limit"), "{err}");
     }
 }

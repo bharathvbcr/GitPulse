@@ -155,14 +155,26 @@ describe("CodeViewer", () => {
   it("does not request a whole-document highlight for a file past the render cap", () => {
     // ft-0ff882a6: the byte limit lives in highlightDocument (diff/highlight
     // tests); the render cap is this viewer's, so the skip is here.
-    expect(source).toContain("if (!usesTreeSitter(lang) || isEditing || linesTruncated) return;");
+    expect(source).toContain("if (!usesTreeSitter(target) || isEditing || linesTruncated) return;");
   });
 
-  it("renders non-tree-sitter syntect languages cleanly without forcing plaintext", () => {
-    const { body } = render(CodeViewer, {
-      props: { filePath: "main.go", content: "package main\nfunc main() {}\n", readOnly: true },
-    });
-    expect(body).toContain("package");
+  it("renders non-tree-sitter languages via raw filePath without gating on the 18-language allowlist", () => {
+    expect(source).toContain("const target = filePath || lang;");
+    expect(source).toContain("void highlightDocument(target, text)");
+    for (const [filePath, content, token] of [
+      ["main.go", "package main\nfunc main() {}\n", "package"],
+      ["Sources/App.swift", "struct User { let name: String }\n", "struct"],
+      ["src/Service.java", "public class Service {}\n", "public"],
+      ["app/Main.kt", "data class Item(val id: Int)\n", "data"],
+      ["lib/worker.rb", "def run; end\n", "def"],
+      ["public/index.php", "<?php echo 1;\n", "echo"],
+      ["src/Program.cs", "public class Program {}\n", "class"],
+    ] as const) {
+      const { body } = render(CodeViewer, {
+        props: { filePath, content, readOnly: true },
+      });
+      expect(body, filePath).toContain(token);
+    }
   });
 
   it("scrolls long lines and chrome instead of letting them overlap", () => {

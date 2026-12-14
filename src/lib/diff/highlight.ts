@@ -21,10 +21,16 @@ import {
   type SyntaxToken,
   type TokenType,
 } from "../files/syntaxHighlight";
-import { syntaxHighlight, type TreeSitterSpan } from "../syntax/client";
+import {
+  syntaxHighlight,
+  syntaxHighlightBatch,
+  type SyntaxHighlightBatchItem,
+  type SyntaxHighlightBatchResult,
+  type TreeSitterSpan,
+} from "../syntax/client";
 import type { DiffChunkKind, DiffSegment } from "./wordDiff";
 
-export type { TreeSitterSpan };
+export type { SyntaxHighlightBatchItem, SyntaxHighlightBatchResult, TreeSitterSpan };
 
 export interface Range {
   start: number;
@@ -65,14 +71,40 @@ export const TREE_SITTER_LANGUAGES: ReadonlySet<SupportedLanguage> = new Set([
   "shell",
 ]);
 
-/** Whether `language` should be highlighted in Rust via `cmd_syntax_highlight` (Tree-sitter + syntect). */
-export function usesBackendHighlight(language: SupportedLanguage): boolean {
-  const name = language as string;
-  return name !== "plaintext" && name !== "diff";
+const NON_HIGHLIGHTED_KEYS = new Set(["", "plaintext", "text", "txt", "diff", "patch"]);
+
+function normalizedHighlightKey(languageOrPath: string): string {
+  const trimmed = languageOrPath.trim().toLowerCase();
+  if (!trimmed) return "";
+  const slash = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
+  const base = slash >= 0 ? trimmed.slice(slash + 1) : trimmed;
+  if (
+    base === "dockerfile" ||
+    base === "containerfile" ||
+    base === "makefile" ||
+    base === "gnumakefile" ||
+    base === "justfile" ||
+    base === "cmakelists.txt" ||
+    base === "caddyfile"
+  ) {
+    return base;
+  }
+  const dot = base.lastIndexOf(".");
+  if (dot >= 0 && dot < base.length - 1) {
+    return base.slice(dot + 1);
+  }
+  if (slash >= 0) return "";
+  return base.startsWith(".") ? base.slice(1) : base;
+}
+
+/** Whether `languageOrPath` should be highlighted in Rust via `cmd_syntax_highlight` / `cmd_syntax_highlight_batch`. */
+export function usesBackendHighlight(languageOrPath: string): boolean {
+  const key = normalizedHighlightKey(languageOrPath);
+  return !NON_HIGHLIGHTED_KEYS.has(key);
 }
 
 /**
- * The most UTF-8 bytes `cmd_syntax_highlight` accepts.
+ * The most UTF-8 bytes `cmd_syntax_highlight` accepts per document.
  *
  * Mirrors `MAX_HIGHLIGHT_CODE_BYTES` in the vendored markdev-highlight crate
  * (`src-tauri/vendored/markdev-highlight/src/lib.rs`) — keep in sync. Above
@@ -80,6 +112,29 @@ export function usesBackendHighlight(language: SupportedLanguage): boolean {
  * copies megabytes across IPC to be told no.
  */
 export const MAX_HIGHLIGHT_DOCUMENT_BYTES = 1024 * 1024;
+
+/** Maximum total UTF-8 bytes sent in one `cmd_syntax_highlight_batch` call (4 MiB). */
+export const MAX_HIGHLIGHT_BATCH_BYTES = 4 * 1024 * 1024;
+
+/** Maximum number of items sent in one `cmd_syntax_highlight_batch` call. */
+export const MAX_HIGHLIGHT_BATCH_ITEMS = 256;
+
+function utf8ByteLength(text: string): number {
+  let bytes = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const unit = text.charCodeAt(i);
+    if (unit < 0x80) bytes += 1;
+    else if (unit < 0x800) bytes += 2;
+    else if (unit >= 0xd800 && unit <= 0xdbff && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i += 1;
+      } else bytes += 3;
+    } else bytes += 3;
+  }
+  return bytes;
+}
 
 /**
  * Whether `text` encodes to more than `limit` UTF-8 bytes, without encoding it.
@@ -108,9 +163,9 @@ export function exceedsUtf8Bytes(text: string, limit: number): boolean {
   return false;
 }
 
-/** Whether `language` should be highlighted in Rust when a whole file is available. */
-export function usesTreeSitter(language: SupportedLanguage): boolean {
-  return usesBackendHighlight(language);
+/** Whether `languageOrPath` should be highlighted in Rust when a whole file is available. */
+export function usesTreeSitter(languageOrPath: string): boolean {
+  return usesBackendHighlight(languageOrPath);
 }
 
 /** Maps a MarkDev highlight kind name onto the shared TokenType palette. */
@@ -289,13 +344,14 @@ export function resolveLineTokens(
   options: { syntax?: boolean; documentTokens?: readonly SyntaxToken[] } = {},
 ): SyntaxToken[] {
   if (text.length === 0) return [];
-  const wantSyntax =
-    options.syntax !== false && language !== "plaintext" && text.length <= MAX_HIGHLIGHT_CHARS;
-  if (!wantSyntax) return [{ text, type: "text" }];
-  if (options.documentTokens) {
-    const joined = options.documentTokens.map((t) => t.text).join("");
-    return joined === text ? [...options.documentTokens] : tokenizeLine(text, language);
+  if (options.syntax === false || text.length > MAX_HIGHLIGHT_CHARS) {
+    return [{ text, type: "text" }];
   }
+  if (options.documentTokens && options.documentTokens.length > 0) {
+    const joined = options.documentTokens.map((t) => t.text).join("");
+    if (joined === text) return [...options.documentTokens];
+  }
+  if (language === "plaintext") return [{ text, type: "text" }];
   return tokenizeLine(text, language);
 }
 
@@ -396,26 +452,165 @@ export function composeLineSpans(
 }
 
 /**
- * Highlights a whole document in Rust (MarkDev tree-sitter fast path plus
- * 100+ language `syntect` fallback).
+ * Highlights a whole document in Rust (MarkDev tree-sitter Tier 1,
+ * 29-family pure-Rust fallback lexer Tier 2, and `syntect` Tier 3).
  *
- * Returns one token list per line, or `null` when the language is plain text,
+ * Accepts either a language identifier or a raw file path / extension so
+ * callers do not gate on the 18-language `detectLanguageFromPath` allowlist.
+ * Returns one token list per line, or `null` when the target is plain text,
  * the document is over the backend's size limit, the backend returns no spans,
- * or the IPC call fails — callers then keep the regex tokenizer. Never invents
- * an empty success: failure is `null`.
+ * or the IPC call fails — callers then keep the regex tokenizer.
  */
 export async function highlightDocument(
-  language: SupportedLanguage,
+  languageOrPath: string,
   code: string,
 ): Promise<SyntaxToken[][] | null> {
-  if (!usesBackendHighlight(language) || code.length === 0) return null;
+  if (!usesBackendHighlight(languageOrPath) || code.length === 0) return null;
   if (exceedsUtf8Bytes(code, MAX_HIGHLIGHT_DOCUMENT_BYTES)) return null;
   try {
-    const spans = await syntaxHighlight(language, code);
+    const spans = await syntaxHighlight(languageOrPath, code);
     if (spans.length === 0) return null;
     return lineTokensFromSpans(code, spans);
   } catch {
     return null;
+  }
+}
+
+export interface DiffBufferLine<Key> {
+  key: Key;
+  kind: "add" | "del" | "ctx";
+  text: string;
+}
+
+export interface DiffBufferFile<Key> {
+  id: string;
+  filePath: string;
+  lines: readonly DiffBufferLine<Key>[];
+}
+
+export interface PreparedDiffBatch<Key> {
+  items: SyntaxHighlightBatchItem[];
+  lineMaps: Map<string, { code: string; side: "old" | "new"; keys: Key[] }>;
+}
+
+/**
+ * Reconstructs old-side (`del` + `ctx`) and new-side (`add` + `ctx`) hunk
+ * buffers for a set of diff files, respecting per-item (1 MiB) and total
+ * batch (4 MiB / 256 items) byte caps.
+ */
+export function prepareDiffHighlightBatch<Key>(
+  files: readonly DiffBufferFile<Key>[],
+): PreparedDiffBatch<Key> {
+  const items: SyntaxHighlightBatchItem[] = [];
+  const lineMaps = new Map<string, { code: string; side: "old" | "new"; keys: Key[] }>();
+  let totalBytes = 0;
+
+  const tryEnqueue = (
+    fileId: string,
+    filePath: string,
+    side: "old" | "new",
+    texts: readonly string[],
+    keys: readonly Key[],
+  ) => {
+    if (texts.length === 0 || items.length >= MAX_HIGHLIGHT_BATCH_ITEMS) return;
+    const code = texts.join("\n");
+    if (code.length === 0 || exceedsUtf8Bytes(code, MAX_HIGHLIGHT_DOCUMENT_BYTES)) return;
+    const byteLen = utf8ByteLength(code);
+    if (totalBytes + byteLen > MAX_HIGHLIGHT_BATCH_BYTES) return;
+    totalBytes += byteLen;
+    const id = `${fileId}:${side}`;
+    items.push({ id, filePath, code });
+    lineMaps.set(id, { code, side, keys: [...keys] });
+  };
+
+  for (const file of files) {
+    if (!file.filePath || !usesBackendHighlight(file.filePath) || file.lines.length === 0) {
+      continue;
+    }
+    const oldTexts: string[] = [];
+    const oldKeys: Key[] = [];
+    const newTexts: string[] = [];
+    const newKeys: Key[] = [];
+    let hasDel = false;
+    let hasAdd = false;
+
+    for (const line of file.lines) {
+      if (line.kind === "del") {
+        hasDel = true;
+        oldTexts.push(line.text);
+        oldKeys.push(line.key);
+      } else if (line.kind === "add") {
+        hasAdd = true;
+        newTexts.push(line.text);
+        newKeys.push(line.key);
+      } else {
+        oldTexts.push(line.text);
+        oldKeys.push(line.key);
+        newTexts.push(line.text);
+        newKeys.push(line.key);
+      }
+    }
+
+    if (hasDel) {
+      tryEnqueue(file.id, file.filePath, "old", oldTexts, oldKeys);
+    }
+    if (hasAdd || (!hasDel && newTexts.length > 0)) {
+      tryEnqueue(file.id, file.filePath, "new", newTexts, newKeys);
+    }
+  }
+
+  return { items, lineMaps };
+}
+
+/**
+ * Slices a `cmd_syntax_highlight_batch` response back into per-row `SyntaxToken[]`
+ * keyed by caller row key. New-side tokens win for shared `ctx` lines while
+ * old-side tokens cover `del` lines (and delete-only files).
+ */
+export function applyDiffHighlightBatch<Key>(
+  prepared: PreparedDiffBatch<Key>,
+  results: readonly SyntaxHighlightBatchResult[],
+): Map<Key, SyntaxToken[]> {
+  const tokensByKey = new Map<Key, SyntaxToken[]>();
+  const oldResults: SyntaxHighlightBatchResult[] = [];
+  const newResults: SyntaxHighlightBatchResult[] = [];
+
+  for (const result of results) {
+    const entry = prepared.lineMaps.get(result.id);
+    if (!entry || result.spans.length === 0) continue;
+    if (entry.side === "old") oldResults.push(result);
+    else newResults.push(result);
+  }
+
+  for (const result of [...oldResults, ...newResults]) {
+    const entry = prepared.lineMaps.get(result.id);
+    if (!entry) continue;
+    const perLine = lineTokensFromSpans(entry.code, result.spans);
+    const count = Math.min(perLine.length, entry.keys.length);
+    for (let i = 0; i < count; i += 1) {
+      tokensByKey.set(entry.keys[i], perLine[i]);
+    }
+  }
+
+  return tokensByKey;
+}
+
+/**
+ * Highlights a batch of diff files in one `cmd_syntax_highlight_batch` IPC call.
+ *
+ * Returns an empty map cleanly when there are no highlightable items or if IPC
+ * fails, so callers keep their synchronous `tokenizeLine` fallback active.
+ */
+export async function highlightDiffBatch<Key>(
+  files: readonly DiffBufferFile<Key>[],
+): Promise<Map<Key, SyntaxToken[]>> {
+  const prepared = prepareDiffHighlightBatch(files);
+  if (prepared.items.length === 0) return new Map();
+  try {
+    const results = await syntaxHighlightBatch(prepared.items);
+    return applyDiffHighlightBatch(prepared, results);
+  } catch {
+    return new Map();
   }
 }
 

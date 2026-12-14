@@ -290,16 +290,17 @@
 
   $effect(() => {
     const lang = language;
+    const target = filePath || lang;
     const text = isEditing ? editDraft : content;
     treeSitterGuard?.cancel();
     treeSitterLines = null;
     // A file past the render cap is drawn only up to the cap, so a
     // whole-document pass would tokenize lines nobody can scroll to.
     // `highlightDocument` itself refuses anything over the backend's 1 MiB.
-    if (!usesTreeSitter(lang) || isEditing || linesTruncated) return;
+    if (!usesTreeSitter(target) || isEditing || linesTruncated) return;
     const guard = createAsyncGuard();
     treeSitterGuard = guard;
-    void highlightDocument(lang, text).then((lines) => {
+    void highlightDocument(target, text).then((lines) => {
       if (!guard.isLive()) return;
       treeSitterLines = lines;
     });

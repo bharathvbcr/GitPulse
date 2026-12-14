@@ -7,8 +7,16 @@
   import { parseHunkHeaderNumbers } from "../diff/patchBuilder";
   import { hostPlatform } from "../stores/platformStore";
   import { shortcutTextLabel } from "../ui/platformCopy";
-  import { composeLineSpans, shiftMatches, type DiffSpan, type Range } from "../diff/highlight";
-  import type { SupportedLanguage } from "../files/syntaxHighlight";
+  import {
+    composeLineSpans,
+    highlightDiffBatch,
+    shiftMatches,
+    type DiffBufferFile,
+    type DiffBufferLine,
+    type DiffSpan,
+    type Range,
+  } from "../diff/highlight";
+  import type { SupportedLanguage, SyntaxToken } from "../files/syntaxHighlight";
   import { get } from "svelte/store";
   import { densityStore } from "../stores/densityStore";
   import { interfaceStore } from "../stores/interfaceStore";
@@ -26,7 +34,10 @@
    * makes a WeakMap key work here; the signature covers everything that
    * changes what the spans should be.
    */
-  const spanCache = new WeakMap<AnnotatedDiffLine, { sig: string; spans: DiffSpan[] }>();
+  const spanCache = new WeakMap<
+    AnnotatedDiffLine,
+    { sig: string; docTokens: readonly SyntaxToken[] | undefined; spans: DiffSpan[] }
+  >();
 
   function spansFor(
     line: AnnotatedDiffLine,
@@ -34,21 +45,22 @@
     language: SupportedLanguage,
     syntax: boolean,
     matches: Range[],
+    docTokens?: readonly SyntaxToken[],
   ): DiffSpan[] {
     const sig = `${language}|${syntax ? 1 : 0}|${line.segments ? 1 : 0}|${matches
       .map((r) => `${r.start}:${r.end}`)
       .join(",")}`;
     const hit = spanCache.get(line);
-    if (hit && hit.sig === sig) return hit.spans;
+    if (hit && hit.sig === sig && hit.docTokens === docTokens) return hit.spans;
     const spans = composeLineSpans(
       text,
       language,
       line.segments,
       line.type === "del" ? "Removed" : "Added",
       matches,
-      { syntax },
+      { syntax, documentTokens: docTokens },
     );
-    spanCache.set(line, { sig, spans });
+    spanCache.set(line, { sig, docTokens, spans });
     return spans;
   }
 
@@ -779,6 +791,55 @@
 
   const syntaxAvailable = $derived(lines.length <= SYNTAX_MAX_LINES);
   const syntaxActive = $derived(syntaxOn && syntaxAvailable);
+
+  let batchTokensByLine = $state.raw<Map<number, SyntaxToken[]>>(new Map());
+  let batchHighlightGuard: AsyncGuard | null = null;
+
+  $effect(() => {
+    const currentLines = lines;
+    const currentOutline = outline;
+    const fallbackPath = $repoStore.selectedFilePath ?? "";
+    const active = syntaxActive;
+
+    batchHighlightGuard?.cancel();
+    batchTokensByLine = new Map();
+    if (!active || currentLines.length === 0) return;
+
+    const batchFiles: DiffBufferFile<number>[] = [];
+    for (let s = 0; s < currentOutline.files.length; s += 1) {
+      const section = currentOutline.files[s];
+      if (section.binary) continue;
+      const filePath = section.path || fallbackPath;
+      if (!filePath) continue;
+
+      const bufLines: DiffBufferLine<number>[] = [];
+      for (let i = section.index; i < section.end && i < currentLines.length; i += 1) {
+        const line = currentLines[i];
+        if (line.type !== "add" && line.type !== "del" && line.type !== "ctx") continue;
+        bufLines.push({
+          key: i,
+          kind: line.type,
+          text: renderedText(line),
+        });
+      }
+      if (bufLines.length > 0) {
+        batchFiles.push({ id: `${s}:${filePath}`, filePath, lines: bufLines });
+      }
+    }
+
+    if (batchFiles.length === 0) return;
+
+    const guard = createAsyncGuard();
+    batchHighlightGuard = guard;
+    void highlightDiffBatch(batchFiles).then((tokens) => {
+      if (!guard.isLive()) return;
+      batchTokensByLine = tokens;
+    });
+
+    return () => {
+      guard.cancel();
+    };
+  });
 
   // --- search --------------------------------------------------------------
 
@@ -2167,7 +2228,14 @@
     const text = renderedText(line);
     const hits = matchesByLine.get(index);
     const ranges = hits ? shiftMatches(hits, markerOffset(line), text.length) : [];
-    return spansFor(line, text, languageForLine(index), syntaxActive, ranges);
+    return spansFor(
+      line,
+      text,
+      languageForLine(index),
+      syntaxActive,
+      ranges,
+      batchTokensByLine.get(index),
+    );
   }
 
   /**
