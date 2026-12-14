@@ -82,6 +82,11 @@ export interface BestOfNCandidateResult {
   deletions: number;
   duration_ms: number;
   cost_usd: number;
+  has_spend: boolean;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_creation_tokens: number;
   score: number;
 }
 
@@ -153,6 +158,24 @@ export function promoteBestOfNWinner(
     repoPath,
     raceId,
     candidateId,
+  });
+}
+
+export function recordBestOfNCandidateRun(
+  repoPath: string,
+  raceId: string,
+  candidateId: string,
+  durationMs: number,
+  costUsd: number,
+  error: string | null = null,
+): Promise<BestOfNRaceView> {
+  return invoke<BestOfNRaceView>("cmd_best_of_n_record_run", {
+    repoPath,
+    raceId,
+    candidateId,
+    durationMs,
+    costUsd,
+    error,
   });
 }
 

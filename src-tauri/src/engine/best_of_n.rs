@@ -168,6 +168,16 @@ pub struct CandidateMetrics {
     pub diff: DiffMetrics,
     pub duration_ms: u64,
     pub cost_usd: f64,
+    #[serde(default)]
+    pub has_spend: bool,
+    #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub cache_read_tokens: u64,
+    #[serde(default)]
+    pub cache_creation_tokens: u64,
 }
 
 /// Deterministic verification score computed from [`CandidateMetrics`].
@@ -319,6 +329,11 @@ pub struct BestOfNCandidateResult {
     pub deletions: usize,
     pub duration_ms: u64,
     pub cost_usd: f64,
+    pub has_spend: bool,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_creation_tokens: u64,
     pub score: f64,
 }
 
@@ -337,6 +352,15 @@ pub struct BestOfNRaceView {
 
 impl BestOfNRace {
     pub fn to_view(&self) -> BestOfNRaceView {
+        self.to_view_with_spend(&BTreeMap::new())
+    }
+
+    /// Converts this race into its IPC view, enriching each candidate lane live
+    /// from worktree-scoped ledger `session.usage` spend summaries.
+    pub fn to_view_with_spend(
+        &self,
+        worktree_spend: &BTreeMap<String, crate::insights::spend::WorktreeSpendRow>,
+    ) -> BestOfNRaceView {
         BestOfNRaceView {
             id: self.id.clone(),
             repo_path: self.repo_path.clone(),
@@ -348,25 +372,86 @@ impl BestOfNRace {
             candidates: self
                 .candidates
                 .iter()
-                .map(|c| BestOfNCandidateResult {
-                    id: c.id.clone(),
-                    label: c.label.clone(),
-                    provider: c.provider.clone(),
-                    model: c.model.clone(),
-                    branch: c.branch.clone(),
-                    worktree_path: c.worktree_path.clone(),
-                    status: c.status.as_str().to_string(),
-                    ci_passed: c.score.ci_passed,
-                    files_changed: c.metrics.diff.files_changed,
-                    insertions: c.metrics.diff.insertions,
-                    deletions: c.metrics.diff.deletions,
-                    duration_ms: c.metrics.duration_ms,
-                    cost_usd: c.metrics.cost_usd,
-                    score: c.score.composite_score,
+                .map(|c| {
+                    let live = lookup_worktree_spend(worktree_spend, &c.worktree_path);
+                    let mut cost_usd = c.metrics.cost_usd;
+                    let mut has_spend = c.metrics.has_spend;
+                    let mut input_tokens = c.metrics.input_tokens;
+                    let mut output_tokens = c.metrics.output_tokens;
+                    let mut cache_read_tokens = c.metrics.cache_read_tokens;
+                    let mut cache_creation_tokens = c.metrics.cache_creation_tokens;
+                    let mut model = c.model.clone();
+
+                    if let Some(wt) = live {
+                        if wt.responses > 0 {
+                            has_spend = true;
+                            cost_usd = if c.metrics.has_spend {
+                                c.metrics.cost_usd.max(wt.cost_usd)
+                            } else {
+                                wt.cost_usd
+                            };
+                            input_tokens = wt.input_tokens;
+                            output_tokens = wt.output_tokens;
+                            cache_read_tokens = wt.cache_read_tokens;
+                            cache_creation_tokens = wt.cache_creation_tokens;
+                            if !wt.model.is_empty() {
+                                model = Some(wt.model.clone());
+                            }
+                        }
+                    }
+
+                    let score = if (cost_usd - c.metrics.cost_usd).abs() > f64::EPSILON {
+                        let mut live_metrics = c.metrics.clone();
+                        live_metrics.cost_usd = cost_usd;
+                        score_candidate(&live_metrics).composite_score
+                    } else {
+                        c.score.composite_score
+                    };
+
+                    BestOfNCandidateResult {
+                        id: c.id.clone(),
+                        label: c.label.clone(),
+                        provider: c.provider.clone(),
+                        model,
+                        branch: c.branch.clone(),
+                        worktree_path: c.worktree_path.clone(),
+                        status: c.status.as_str().to_string(),
+                        ci_passed: c.score.ci_passed,
+                        files_changed: c.metrics.diff.files_changed,
+                        insertions: c.metrics.diff.insertions,
+                        deletions: c.metrics.diff.deletions,
+                        duration_ms: c.metrics.duration_ms,
+                        cost_usd,
+                        has_spend,
+                        input_tokens,
+                        output_tokens,
+                        cache_read_tokens,
+                        cache_creation_tokens,
+                        score,
+                    }
                 })
                 .collect(),
         }
     }
+}
+
+fn lookup_worktree_spend<'a>(
+    worktree_spend: &'a BTreeMap<String, crate::insights::spend::WorktreeSpendRow>,
+    worktree_path: &str,
+) -> Option<&'a crate::insights::spend::WorktreeSpendRow> {
+    if worktree_spend.is_empty() {
+        return None;
+    }
+    if let Some(hit) = worktree_spend.get(worktree_path) {
+        return Some(hit);
+    }
+    if let Ok(canon) = std::fs::canonicalize(worktree_path) {
+        let key = canon.to_string_lossy();
+        if let Some(hit) = worktree_spend.get(key.as_ref()) {
+            return Some(hit);
+        }
+    }
+    None
 }
 
 /// Coordinates Best-of-N candidate worktree races in memory.
@@ -612,6 +697,7 @@ impl BestOfNCoordinator {
             .ok_or_else(|| CommandError::plain(format!("Unknown candidate '{candidate_id}'.")))?;
         cand.metrics.duration_ms = duration_ms;
         cand.metrics.cost_usd = cost_usd.max(0.0);
+        cand.metrics.has_spend = true;
         cand.metrics.diff = diff;
         cand.error = error.clone();
         cand.status = if error.is_some() {
@@ -986,13 +1072,21 @@ fn shared_coordinator() -> &'static BestOfNCoordinator {
     COORDINATOR.get_or_init(BestOfNCoordinator::new)
 }
 
-/// Wave-3 IPC helper: lists Best-of-N races for `repo_path`.
+/// Wave-3 IPC helper: lists Best-of-N races for `repo_path`, enriched live with
+/// worktree-scoped ledger `session.usage` spend summaries.
 #[cfg(feature = "gui")]
 #[tauri::command(async)]
 pub async fn cmd_best_of_n_list(repo_path: String) -> Result<Vec<BestOfNRaceView>, IpcError> {
     crate::commands::off_thread(move || {
         let races = shared_coordinator().list_races(Some(&repo_path));
-        Ok(races.into_iter().map(|r| r.to_view()).collect())
+        let spend_map = crate::insights::spend::worktree_spend_map(
+            &repo_path,
+            crate::insights::spend::effective_config_dir().as_deref(),
+        );
+        Ok(races
+            .into_iter()
+            .map(|r| r.to_view_with_spend(&spend_map))
+            .collect())
     })
     .await
 }
@@ -1010,7 +1104,47 @@ pub async fn cmd_best_of_n_start(
     crate::commands::off_thread(move || {
         let race =
             shared_coordinator().create_race(&repo_path, &title, &prompt, &candidates, None)?;
-        Ok(race.to_view())
+        let spend_map = crate::insights::spend::worktree_spend_map(
+            &repo_path,
+            crate::insights::spend::effective_config_dir().as_deref(),
+        );
+        Ok(race.to_view_with_spend(&spend_map))
+    })
+    .await
+}
+
+/// Wave-3 IPC helper: records an explicit candidate run completion (duration,
+/// USD spend, optional error) and returns the enriched race view.
+#[cfg(feature = "gui")]
+#[tauri::command(async)]
+pub async fn cmd_best_of_n_record_run(
+    repo_path: String,
+    race_id: String,
+    candidate_id: String,
+    duration_ms: u64,
+    cost_usd: f64,
+    error: Option<String>,
+) -> Result<BestOfNRaceView, IpcError> {
+    crate::commands::off_thread(move || {
+        let race = shared_coordinator().get_race(&race_id)?;
+        let expected_repo = validate_repo(&repo_path)?;
+        if Path::new(&race.repo_path) != expected_repo.as_path() {
+            return Err(CommandError::plain(
+                "Race does not belong to the requested repository.",
+            ));
+        }
+        let updated = shared_coordinator().record_candidate_run(
+            &race_id,
+            &candidate_id,
+            duration_ms,
+            cost_usd,
+            error,
+        )?;
+        let spend_map = crate::insights::spend::worktree_spend_map(
+            &repo_path,
+            crate::insights::spend::effective_config_dir().as_deref(),
+        );
+        Ok(updated.to_view_with_spend(&spend_map))
     })
     .await
 }
@@ -1042,7 +1176,11 @@ pub async fn cmd_best_of_n_promote(
             &mut gate,
         )?;
         let updated = shared_coordinator().get_race(&race_id)?;
-        Ok(updated.to_view())
+        let spend_map = crate::insights::spend::worktree_spend_map(
+            &repo_path,
+            crate::insights::spend::effective_config_dir().as_deref(),
+        );
+        Ok(updated.to_view_with_spend(&spend_map))
     })
     .await
 }
@@ -1142,6 +1280,7 @@ mod tests {
             },
             duration_ms: 5_000,
             cost_usd: 0.05,
+            ..CandidateMetrics::default()
         });
         let pass_bloated = score_candidate(&CandidateMetrics {
             ci: Some(CiVerdictSummary::from_report(&ci_report(4, 0, 60_000))),
@@ -1152,6 +1291,7 @@ mod tests {
             },
             duration_ms: 60_000,
             cost_usd: 0.80,
+            ..CandidateMetrics::default()
         });
         let fail_cheap = score_candidate(&CandidateMetrics {
             ci: Some(CiVerdictSummary::from_report(&ci_report(3, 1, 1_000))),
@@ -1162,6 +1302,7 @@ mod tests {
             },
             duration_ms: 1_000,
             cost_usd: 0.01,
+            ..CandidateMetrics::default()
         });
         assert!(pass_clean.composite_score > pass_bloated.composite_score);
         assert!(pass_bloated.composite_score > fail_cheap.composite_score);
@@ -1281,6 +1422,65 @@ mod tests {
         assert!(coordinator
             .promote_winner(&race.id, "cand-3", None, false, false, &mut gate)
             .is_err());
+    }
+
+    #[test]
+    fn to_view_with_spend_enriches_candidates_from_worktree_usage() {
+        let (_dir, root) = init_repo();
+        let coordinator = BestOfNCoordinator::new();
+        let race = coordinator
+            .create_race(
+                &root.to_string_lossy(),
+                "Spend test",
+                "Compare providers",
+                &[
+                    BestOfNCandidateSpec {
+                        label: "Claude".into(),
+                        provider: "claude".into(),
+                        model: None,
+                    },
+                    BestOfNCandidateSpec {
+                        label: "Codex".into(),
+                        provider: "codex".into(),
+                        model: None,
+                    },
+                ],
+                None,
+            )
+            .unwrap();
+
+        // Initially has_spend is false (pending state).
+        let pending_view = race.to_view();
+        assert!(!pending_view.candidates[0].has_spend);
+        assert!(!pending_view.candidates[1].has_spend);
+
+        // Enrich cand-1 from worktree spend map.
+        let wt1 = race.candidates[0].worktree_path.clone();
+        let mut spend_map = BTreeMap::new();
+        spend_map.insert(
+            wt1.clone(),
+            crate::insights::spend::WorktreeSpendRow {
+                worktree_path: wt1,
+                model: "claude-opus-5-5".into(),
+                input_tokens: 12_000,
+                output_tokens: 2_000,
+                cache_read_tokens: 5_000,
+                cache_creation_tokens: 1_000,
+                cost_usd: 0.094,
+                cost_nano_usd: 94_000_000,
+                responses: 2,
+            },
+        );
+        let live_view = race.to_view_with_spend(&spend_map);
+        assert!(live_view.candidates[0].has_spend);
+        assert!((live_view.candidates[0].cost_usd - 0.094).abs() < 1e-9);
+        assert_eq!(live_view.candidates[0].input_tokens, 12_000);
+        assert_eq!(live_view.candidates[0].output_tokens, 2_000);
+        assert_eq!(
+            live_view.candidates[0].model.as_deref(),
+            Some("claude-opus-5-5")
+        );
+        assert!(!live_view.candidates[1].has_spend);
     }
 
     #[test]

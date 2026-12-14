@@ -44,6 +44,17 @@ describe("spendApi", () => {
     await expect(spendApi.saveBreakers(config)).resolves.toEqual({ ...config, daily_cap_usd: 25 });
     expect(invoke).toHaveBeenCalledWith("cmd_spend_breakers_save", { config });
   });
+
+  it("triggers opt-in pricing catalog refresh via cmd_spend_pricing_refresh", async () => {
+    const res = {
+      pricing_source: "models.dev_cache",
+      model_count: 32,
+      updated_at_ms: 1763208000000,
+    };
+    invoke.mockResolvedValue(res);
+    await expect(spendApi.refreshPricing()).resolves.toEqual(res);
+    expect(invoke).toHaveBeenCalledWith("cmd_spend_pricing_refresh", { sourceUrl: null });
+  });
 });
 
 describe("live HUD from Mavi sessions alone", () => {

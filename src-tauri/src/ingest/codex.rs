@@ -160,6 +160,8 @@ struct CodexParser {
     thread: String,
     cwd: String,
     version: String,
+    model: Option<String>,
+    service_tier: Option<String>,
     /// A resume could not recover the context it needs (the rollout's start was
     /// not read in full), so no call after it can be placed.
     lost: bool,
@@ -309,6 +311,21 @@ impl CodexParser {
         if let Some(cwd) = payload["cwd"].as_str() {
             self.cwd = cwd.to_string();
         }
+        if let Some(model) = payload["model"]
+            .as_str()
+            .or_else(|| payload["model_name"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.model = Some(model.to_string());
+        }
+        if let Some(tier) = payload["service_tier"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.service_tier = Some(tier.to_string());
+        }
     }
 
     /// One model response's token counts, from a `token_usage_record` envelope.
@@ -337,6 +354,26 @@ impl CodexParser {
             return Parsed::skipped();
         }
         let cached = count("cached_input_tokens").unwrap_or(0);
+        let model = payload["model"]
+            .as_str()
+            .or_else(|| payload["model_name"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| self.model.clone());
+        let service_tier = payload["service_tier"]
+            .as_str()
+            .or_else(|| usage["service_tier"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| self.service_tier.clone());
+        let cache_write_1h = count("cache_write_1h_input_tokens").unwrap_or(0);
+        let reasoning_tokens = count("reasoning_output_tokens")
+            .or_else(|| count("reasoning_tokens"))
+            .or_else(|| usage["output_tokens_details"]["reasoning_tokens"].as_u64())
+            .unwrap_or(0);
+        let web_search_requests = count("web_search_requests").unwrap_or(0);
         Parsed {
             calls: vec![ToolCall {
                 session_id: self.thread.clone(),
@@ -345,11 +382,16 @@ impl CodexParser {
                 cwd: self.cwd.clone(),
                 tool: super::transcript::USAGE_TOOL.to_string(),
                 message_id: Some(response.to_string()),
+                model,
+                service_tier,
                 usage: Some(super::transcript::TokenUsage {
                     input: input.saturating_sub(cached),
                     output,
                     cache_read: cached,
                     cache_creation: count("cache_write_input_tokens").unwrap_or(0),
+                    cache_write_1h,
+                    reasoning_tokens,
+                    web_search_requests,
                 }),
                 ..ToolCall::default()
             }],
@@ -644,6 +686,8 @@ mod tests {
                 output: 1259,
                 cache_read: 5888,
                 cache_creation: 3,
+                reasoning_tokens: 86,
+                ..super::super::transcript::TokenUsage::default()
             })
         );
     }
@@ -672,5 +716,23 @@ mod tests {
             assert!(parsed.calls.is_empty(), "{bad}");
             assert_eq!(parsed.skipped, 1, "{bad}");
         }
+    }
+
+    #[test]
+    fn codex_usage_captures_model_tier_and_extended_counts() {
+        let mut parser = CodexParser::default();
+        parser.parse(r#"{"timestamp":"2026-09-01T12:00:00.000Z","type":"session_meta","payload":{"id":"T2","cwd":"/repo","cli_version":"0.150.0","model":"gpt-5","service_tier":"flex"}}"#);
+        let parsed = parser.parse(r#"{"timestamp":"2026-09-01T12:00:05.000Z","type":"token_usage_record","payload":{"response_id":"resp_9","usage":{"input_tokens":10000,"cached_input_tokens":2000,"output_tokens":500,"cache_write_input_tokens":1000,"cache_write_1h_input_tokens":400,"reasoning_output_tokens":250,"web_search_requests":2}}}"#);
+        assert_eq!(parsed.calls.len(), 1);
+        let call = &parsed.calls[0];
+        assert_eq!(call.model.as_deref(), Some("gpt-5"));
+        assert_eq!(call.service_tier.as_deref(), Some("flex"));
+        let u = call.usage.expect("usage");
+        assert_eq!(u.input, 8000);
+        assert_eq!(u.cache_read, 2000);
+        assert_eq!(u.cache_creation, 1000);
+        assert_eq!(u.cache_write_1h, 400);
+        assert_eq!(u.reasoning_tokens, 250);
+        assert_eq!(u.web_search_requests, 2);
     }
 }

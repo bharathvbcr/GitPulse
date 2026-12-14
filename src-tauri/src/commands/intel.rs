@@ -555,6 +555,16 @@ pub async fn cmd_spend_breakers_save(
     off_thread(move || crate::insights::spend::save_breaker_config(config)).await
 }
 
+/// Opt-in, explicitly user-triggered refresh of `models-pricing-cache.json`
+/// from a validated Manvi schema v1 pricing catalog.
+#[tauri::command(async)]
+#[allow(dead_code)]
+pub async fn cmd_spend_pricing_refresh(
+    source_url: Option<String>,
+) -> Result<crate::insights::spend::PricingCatalogRefreshResult, IpcError> {
+    off_thread(move || crate::insights::spend::refresh_pricing_catalog(source_url)).await
+}
+
 /// Discover configured Git forge remote (GitHub, GitLab, or Bitbucket).
 #[tauri::command(async)]
 pub async fn cmd_forge_discover(

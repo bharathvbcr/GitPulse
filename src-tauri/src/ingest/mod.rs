@@ -562,12 +562,28 @@ fn transcript_draft(
     }
     if let Some(usage) = call.usage {
         detail["message_id"] = call.message_id.clone().into();
-        detail["usage"] = serde_json::json!({
+        if let Some(model) = &call.model {
+            detail["model"] = model.clone().into();
+        }
+        if let Some(tier) = &call.service_tier {
+            detail["service_tier"] = tier.clone().into();
+        }
+        let mut usage_obj = serde_json::json!({
             "input": usage.input,
             "output": usage.output,
             "cache_read": usage.cache_read,
             "cache_creation": usage.cache_creation,
         });
+        if usage.cache_write_1h > 0 {
+            usage_obj["cache_write_1h"] = usage.cache_write_1h.into();
+        }
+        if usage.reasoning_tokens > 0 {
+            usage_obj["reasoning_tokens"] = usage.reasoning_tokens.into();
+        }
+        if usage.web_search_requests > 0 {
+            usage_obj["web_search_requests"] = usage.web_search_requests.into();
+        }
+        detail["usage"] = usage_obj;
     } else if let Some(word) = call.result.word() {
         // What the result said, in words the column cannot say: the column has
         // no "unknown", so a call whose result was never read is `ok` there

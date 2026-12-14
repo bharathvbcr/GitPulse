@@ -17,6 +17,8 @@
     type ReplayBundleExport,
   } from "../../campaigns/client";
   import { currentRepoPath } from "../../stores/repoStore";
+  import { spendStore } from "../../insights/spendStore.svelte";
+  import { formatCompactTokens } from "../../insights/spendHud";
   import { copyText } from "../../desktop/clipboard";
   import { formatError } from "../../ui/formatError";
 
@@ -30,6 +32,7 @@
   let error = $state<string | null>(null);
   let notice = $state<string | null>(null);
   let replayExport = $state<ReplayBundleExport | null>(null);
+  let expandedSpendId = $state<string | null>(null);
 
   // Campaign creator state
   let campTitle = $state("");
@@ -56,6 +59,7 @@
       const [nextCampaigns, nextRaces] = await Promise.all([
         listCampaigns(repo),
         listBestOfNRaces(repo),
+        spendStore.refresh(repo),
       ]);
       campaigns = nextCampaigns;
       races = nextRaces;
@@ -379,12 +383,21 @@
                 </thead>
                 <tbody>
                   {#each race.candidates as c (c.id)}
+                    {@const liveWt = spendStore.spendForWorktree(c.worktree_path)}
+                    {@const hasSpend = c.has_spend || (liveWt !== null && liveWt.responses > 0)}
+                    {@const displayCost = liveWt && liveWt.responses > 0 ? Math.max(c.cost_usd, liveWt.cost_usd) : c.cost_usd}
+                    {@const displayModel = (liveWt?.model || c.model) ?? null}
+                    {@const displayInput = liveWt && liveWt.responses > 0 ? liveWt.input_tokens : c.input_tokens}
+                    {@const displayOutput = liveWt && liveWt.responses > 0 ? liveWt.output_tokens : c.output_tokens}
+                    {@const displayCacheRead = liveWt && liveWt.responses > 0 ? liveWt.cache_read_tokens : c.cache_read_tokens}
+                    {@const displayCacheWrite = liveWt && liveWt.responses > 0 ? liveWt.cache_creation_tokens : c.cache_creation_tokens}
+                    {@const spendKey = `${race.id}:${c.id}`}
                     <tr class="hover:bg-surfaceHover/40" data-testid="best-of-n-candidate">
                       <td class="py-1.5 pr-3">
                         <div class="font-medium text-textPrimary">{c.label}</div>
                         <div class="text-micro text-textMuted font-mono flex items-center gap-1">
                           <GitBranch size={10} />
-                          <span>{c.branch} · {c.provider}{c.model ? `/${c.model}` : ""}</span>
+                          <span>{c.branch} · {c.provider}{displayModel ? `/${displayModel}` : ""}</span>
                         </div>
                       </td>
                       <td class="py-1.5 pr-3">
@@ -396,7 +409,34 @@
                         {c.files_changed}f · <span class="text-ok">+{c.insertions}</span> <span class="text-danger">-{c.deletions}</span>
                       </td>
                       <td class="py-1.5 pr-3 font-mono text-micro">{formatDurationMs(c.duration_ms)}</td>
-                      <td class="py-1.5 pr-3 font-mono text-micro">${c.cost_usd.toFixed(3)}</td>
+                      <td class="py-1.5 pr-3 font-mono text-micro">
+                        {#if !hasSpend}
+                          <span class="text-textMuted" data-testid="best-of-n-spend-pending" title="Waiting for worktree usage events">—</span>
+                        {:else}
+                          <button
+                            type="button"
+                            class="underline decoration-dotted underline-offset-2 text-textPrimary hover:text-accent cursor-pointer tabular-nums"
+                            data-testid="best-of-n-spend-value"
+                            aria-expanded={expandedSpendId === spendKey}
+                            title={`Model: ${displayModel ?? c.provider} · In ${formatCompactTokens(displayInput)} · Out ${formatCompactTokens(displayOutput)} · Cache R ${formatCompactTokens(displayCacheRead)} · Cache W ${formatCompactTokens(displayCacheWrite)}`}
+                            onclick={() => {
+                              expandedSpendId = expandedSpendId === spendKey ? null : spendKey;
+                            }}
+                          >
+                            ${displayCost.toFixed(3)}
+                          </button>
+                          {#if expandedSpendId === spendKey}
+                            <div
+                              class="mt-1 rounded border border-edge bg-surface px-2 py-1 text-micro text-textMuted flex flex-col gap-0.5"
+                              data-testid="best-of-n-spend-tooltip"
+                            >
+                              <div class="text-textPrimary font-medium">{displayModel ?? c.provider}</div>
+                              <div>In {formatCompactTokens(displayInput)} · Out {formatCompactTokens(displayOutput)}</div>
+                              <div>Cache R {formatCompactTokens(displayCacheRead)} · W {formatCompactTokens(displayCacheWrite)}</div>
+                            </div>
+                          {/if}
+                        {/if}
+                      </td>
                       <td class="py-1.5 pr-3 font-mono text-micro">{c.score.toFixed(2)}</td>
                       <td class="py-1.5 text-right">
                         {#if race.winner_id === c.id}

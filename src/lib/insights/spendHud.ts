@@ -16,9 +16,22 @@ export interface SessionSpendRow {
   output_tokens: number;
   cache_read_tokens: number;
   cache_creation_tokens: number;
+  last_turn_prompt_tokens: number;
   cost_usd: number;
   cost_nano_usd: number;
   tripped: boolean;
+}
+
+export interface WorktreeSpendRow {
+  worktree_path: string;
+  model: string;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_creation_tokens: number;
+  cost_usd: number;
+  cost_nano_usd: number;
+  responses: number;
 }
 
 export interface SpendBreakerStatus {
@@ -37,20 +50,42 @@ export interface SpendSummary {
   today_cost_nano_usd: number;
   month_cost_usd: number;
   month_cost_nano_usd: number;
+  today_input_tokens: number;
+  today_output_tokens: number;
+  today_cache_read_tokens: number;
+  today_cache_creation_tokens: number;
+  month_input_tokens: number;
+  month_output_tokens: number;
+  month_cache_read_tokens: number;
+  month_cache_creation_tokens: number;
   total_input_tokens: number;
   total_output_tokens: number;
   total_cache_read_tokens: number;
   total_cache_creation_tokens: number;
   sessions: SessionSpendRow[];
+  worktrees: WorktreeSpendRow[];
   breakers: SpendBreakerConfig;
   breaker_status: SpendBreakerStatus;
 }
 
+export interface PricingCatalogRefreshResult {
+  pricing_source: string;
+  model_count: number;
+  updated_at_ms: number;
+}
+
+export type SpendScope = "today" | "month" | "run";
 export type BudgetAlertLevel = "ok" | "warn" | "tripped";
 
 export interface LiveSpendHudModel {
+  scope: SpendScope;
   totalTokens: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheCreationTokens: number;
   costUsd: number;
+  activeModel: string | null;
   contextPercent: number | null;
   contextWindowTokens: number | null;
   alertLevel: BudgetAlertLevel;
@@ -91,59 +126,70 @@ export const spendApi = {
     invoke<SpendSummary>("cmd_spend_summary", { repoPath }),
   saveBreakers: async (config: SpendBreakerConfig): Promise<SpendBreakerConfig> =>
     invoke<SpendBreakerConfig>("cmd_spend_breakers_save", { config }),
+  refreshPricing: async (sourceUrl?: string | null): Promise<PricingCatalogRefreshResult> =>
+    invoke<PricingCatalogRefreshResult>("cmd_spend_pricing_refresh", {
+      sourceUrl: sourceUrl ?? null,
+    }),
 };
 
 /**
- * Estimates USD cost from token totals when no explicit `costUsd` was reported.
- * Uses conservative Sonnet-class blended rates as fallback only when `reportedUsd === 0`
- * and tokens > 0.
- */
-export function estimateUsdFromTokens(tokens: Pick<TokenTotals, "input" | "output" | "cacheRead" | "cacheCreation">): number {
-  const inputRate = 3 / 1_000_000;
-  const outputRate = 15 / 1_000_000;
-  const cacheReadRate = 0.3 / 1_000_000;
-  const cacheCreateRate = 3.75 / 1_000_000;
-  return (
-    tokens.input * inputRate +
-    tokens.output * outputRate +
-    tokens.cacheRead * cacheReadRate +
-    tokens.cacheCreation * cacheCreateRate
-  );
-}
-
-/**
- * Projects a compact live token / `$` spend / context-% HUD model from:
- * - Backend `SpendSummary` (when available from `author-w2-primary`),
- * - Live Mavi session summaries (`maviStore.summaryOf(record)`),
- * - Optional active `RunTimeline` token totals (e.g. in `RunActivity.svelte`).
+ * Projects a compact live token / `$` spend / single-turn context-% HUD model
+ * for the requested scope (`today`, `month`, or `run`) without mixing daily
+ * and monthly scopes or estimating USD from hardcoded fallback rates.
  */
 export function computeLiveSpendHud(input: {
   summary?: SpendSummary | null;
   maviSummaries?: readonly MaviSummary[];
   runTokens?: TokenTotals | null;
   model?: string | null;
+  scope?: SpendScope;
 }): LiveSpendHudModel {
   const summary = input.summary ?? null;
   const maviSummaries = input.maviSummaries ?? [];
   const runTokens = input.runTokens ?? null;
+  const scope: SpendScope = input.scope ?? (runTokens && !summary ? "run" : "today");
 
   const liveCostFromMavi = maviSummaries.reduce((acc, s) => {
     return acc + (Number.isFinite(s.cost_usd) ? s.cost_usd : 0);
   }, 0);
 
-  const summaryTokens = summary
-    ? summary.total_input_tokens +
-      summary.total_output_tokens +
-      summary.total_cache_read_tokens +
-      summary.total_cache_creation_tokens
-    : 0;
-  const runTokenTotal = runTokens ? runTokens.total : 0;
-  const totalTokens = Math.max(summaryTokens, runTokenTotal);
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let cacheReadTokens = 0;
+  let cacheCreationTokens = 0;
+  let totalTokens = 0;
+  let costUsd = 0;
 
-  const estimatedRunUsd =
-    runTokens && runTokens.total > 0 ? estimateUsdFromTokens(runTokens) : 0;
-  const summaryCost = summary ? summary.today_cost_usd : 0;
-  const costUsd = Math.max(summaryCost, liveCostFromMavi, estimatedRunUsd);
+  if (scope === "today") {
+    if (summary) {
+      inputTokens = summary.today_input_tokens;
+      outputTokens = summary.today_output_tokens;
+      cacheReadTokens = summary.today_cache_read_tokens;
+      cacheCreationTokens = summary.today_cache_creation_tokens;
+      totalTokens = inputTokens + outputTokens + cacheReadTokens + cacheCreationTokens;
+      costUsd = summary.today_cost_usd;
+    } else {
+      costUsd = liveCostFromMavi;
+    }
+  } else if (scope === "month") {
+    if (summary) {
+      inputTokens = summary.month_input_tokens;
+      outputTokens = summary.month_output_tokens;
+      cacheReadTokens = summary.month_cache_read_tokens;
+      cacheCreationTokens = summary.month_cache_creation_tokens;
+      totalTokens = inputTokens + outputTokens + cacheReadTokens + cacheCreationTokens;
+      costUsd = summary.month_cost_usd;
+    } else {
+      costUsd = liveCostFromMavi;
+    }
+  } else {
+    inputTokens = runTokens?.input ?? 0;
+    outputTokens = runTokens?.output ?? 0;
+    cacheReadTokens = runTokens?.cacheRead ?? 0;
+    cacheCreationTokens = runTokens?.cacheCreation ?? 0;
+    totalTokens = runTokens ? runTokens.total : 0;
+    costUsd = liveCostFromMavi;
+  }
 
   const activeModel =
     input.model ??
@@ -153,13 +199,20 @@ export function computeLiveSpendHud(input: {
     null;
   const contextWindowTokens = activeModel || totalTokens > 0 ? inferContextWindowTokens(activeModel) : null;
 
-  // Estimate context fill from latest session row or run tokens when available.
+  // Single-turn prompt fill: prefer backend per-session `last_turn_prompt_tokens`
+  // so multi-turn cumulative totals never saturate context fill to 100%.
   const latestSession = summary?.sessions[0];
-  const contextTokens = latestSession
-    ? latestSession.input_tokens + latestSession.cache_read_tokens + latestSession.cache_creation_tokens
-    : runTokens
-      ? runTokens.input + runTokens.cacheRead + runTokens.cacheCreation
-      : 0;
+  let contextTokens = 0;
+  if (scope === "run" && runTokens) {
+    contextTokens =
+      latestSession && latestSession.last_turn_prompt_tokens > 0
+        ? latestSession.last_turn_prompt_tokens
+        : runTokens.input + runTokens.cacheRead + runTokens.cacheCreation;
+  } else if (latestSession && latestSession.last_turn_prompt_tokens > 0) {
+    contextTokens = latestSession.last_turn_prompt_tokens;
+  } else if (runTokens) {
+    contextTokens = runTokens.input + runTokens.cacheRead + runTokens.cacheCreation;
+  }
   const contextPercent =
     contextWindowTokens && contextTokens > 0
       ? Math.min(100, Math.round((contextTokens / contextWindowTokens) * 100))
@@ -173,10 +226,10 @@ export function computeLiveSpendHud(input: {
   } else if (
     summary?.breakers.enabled &&
     summary.breakers.daily_cap_usd &&
-    costUsd >= summary.breakers.daily_cap_usd * 0.8
+    summary.today_cost_usd >= summary.breakers.daily_cap_usd * 0.8
   ) {
     alertLevel = "warn";
-    alertReason = `Daily spend at ${Math.round((costUsd / summary.breakers.daily_cap_usd) * 100)}% of ${formatUsd(summary.breakers.daily_cap_usd)} cap`;
+    alertReason = `Daily spend at ${Math.round((summary.today_cost_usd / summary.breakers.daily_cap_usd) * 100)}% of ${formatUsd(summary.breakers.daily_cap_usd)} cap`;
   } else if (contextPercent !== null && contextPercent >= 85) {
     alertLevel = "warn";
     alertReason = `Context window ${contextPercent}% full`;
@@ -190,8 +243,14 @@ export function computeLiveSpendHud(input: {
         : "live_sessions";
 
   return {
+    scope,
     totalTokens,
+    inputTokens,
+    outputTokens,
+    cacheReadTokens,
+    cacheCreationTokens,
     costUsd,
+    activeModel,
     contextPercent,
     contextWindowTokens,
     alertLevel,
