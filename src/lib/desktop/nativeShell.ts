@@ -12,17 +12,29 @@ import {
 } from "./nativeActions";
 import { createListenerTracker } from "../dom/listenerTracker";
 
-export interface DeepLinkRouteSummaryPayload {
-  scheme: string;
+export interface DeepLinkRouteSummary {
   kind: string;
+  scheme: string;
+  legacy_scheme: boolean;
+  repo_path: string | null;
+  file: string | null;
+  line: number | null;
+  column: number | null;
+  task_id: string | null;
+  session_id: string | null;
+  pr_owner: string | null;
+  pr_repo: string | null;
+  pr_number: number | null;
+  invite_code: string | null;
+  admin_fp: string | null;
+  referral_code?: string;
+  grant_token?: string;
   trusted: boolean;
-  trust_required?: boolean;
-  trust_reason?: string | null;
-  invite_code?: string | null;
-  admin_fp?: string | null;
-  referral_code?: string | null;
-  grant_token?: string | null;
+  trust_required: boolean;
+  trust_reason: string | null;
 }
+
+export type DeepLinkRouteSummaryPayload = DeepLinkRouteSummary;
 
 export async function takePendingOpen(): Promise<string | null> {
   if (!isTauri()) return null;
