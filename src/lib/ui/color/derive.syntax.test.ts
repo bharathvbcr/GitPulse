@@ -4,6 +4,8 @@ import { ACCENTS } from "../accents";
 import { TEXT_MIN } from "./guard";
 import {
   CODE_TINT_ALPHA,
+  DIFF_WORD_HOVER_ALPHA,
+  DIFF_WORD_REST_ALPHA,
   SHIPPED_BASE_HEX,
   SHIPPED_CONTRAST,
   SHIPPED_SYNTAX,
@@ -28,19 +30,24 @@ function rgbFunction(text: string): Rgb {
   return [Number(match[1]), Number(match[2]), Number(match[3])];
 }
 
-function mix(fill: Rgb, surface: Rgb): Rgb {
-  const at = (i: 0 | 1 | 2) => fill[i] * CODE_TINT_ALPHA + surface[i] * (1 - CODE_TINT_ALPHA);
+function mix(fill: Rgb, surface: Rgb, alpha = CODE_TINT_ALPHA): Rgb {
+  const at = (i: 0 | 1 | 2) => fill[i] * alpha + surface[i] * (1 - alpha);
   return [at(0), at(1), at(2)];
 }
 
-/** Every paint code is read over, built from a derived palette's own tokens. */
+/** Every paint code is read over, built from a derived palette's own tokens, including compounded rest and hover word diffs. */
 function codeBackgrounds(tokens: Record<string, string>): Rgb[] {
   const surfaces = ["--c-bg", "--c-surface", "--c-surface-hover"].map((key) => triplet(tokens[key]));
   return [
     ...surfaces,
-    ...surfaces.flatMap((surface) =>
-      ["--c-ok", "--c-danger", "--c-accent"].map((key) => mix(triplet(tokens[key]), surface)),
-    ),
+    ...surfaces.flatMap((surface) => [
+      mix(triplet(tokens["--c-accent"]), surface, CODE_TINT_ALPHA),
+      ...(["--c-ok", "--c-danger"] as const).flatMap((key) => [
+        mix(triplet(tokens[key]), surface, CODE_TINT_ALPHA),
+        mix(triplet(tokens[key]), surface, DIFF_WORD_REST_ALPHA),
+        mix(triplet(tokens[key]), surface, DIFF_WORD_HOVER_ALPHA),
+      ]),
+    ]),
   ];
 }
 
@@ -142,5 +149,25 @@ describe("syntax colours under a custom palette", () => {
         }
       }
     }
+  });
+
+  it("guards a low-contrast syntax override against compounded hover word-diff backgrounds", () => {
+    const result = deriveTokens(
+      {
+        base: SHIPPED_BASE_HEX.dark,
+        accent: "#809eff",
+        contrast: SHIPPED_CONTRAST,
+        syntax: { "--c-syntax-string": "#24472f" },
+      },
+      "dark",
+    );
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const backgrounds = codeBackgrounds(result.tokens);
+    const colour = rgbFunction(result.syntax["--c-syntax-string"]);
+    for (const bg of backgrounds) {
+      expect(contrastRatio(colour, bg)).toBeGreaterThanOrEqual(TEXT_MIN);
+    }
+    expect(result.report.find((entry) => entry.key === "--c-syntax-string")?.adjusted).toBe(true);
   });
 });

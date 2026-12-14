@@ -22,7 +22,7 @@ import {
 } from "./apply";
 import { setAccentOverride } from "../accents";
 import { contrastRatio, parseHex } from "../color/oklch";
-import { SHIPPED_LADDER, SYNTAX_KEYS } from "../color/derive";
+import { ANSI_KEYS, SHIPPED_LADDER, SYNTAX_KEYS } from "../color/derive";
 import { TEXT_MIN } from "../color/guard";
 import { TRANSPARENCY_ATTRIBUTE, applyTransparency, setUserTransparencyReduced } from "../transparencyPreference";
 import { exportTheme } from "./themeSchema";
@@ -265,14 +265,38 @@ describe("imported theme", () => {
     expect(light.notes.map((note) => note.id)).toContain("theme-other-mode");
   });
 
-  it("writes the guarded syntax colours with the palette, and clears them when no palette applies", () => {
+  it("writes the guarded syntax and ANSI colours with the palette, and clears them when no palette applies", () => {
     const on = planAppearance(prefs({ customTheme: theme }), mac);
     for (const key of SYNTAX_KEYS) {
       expect(on.vars[key], key).toMatch(/^rgb\(\d+ \d+ \d+\)$/);
       expect(MANAGED_VARS).toContain(key);
     }
+    for (const key of ANSI_KEYS) {
+      expect(on.vars[key], key).toMatch(/^#[0-9a-f]{6}$/);
+      expect(MANAGED_VARS).toContain(key);
+    }
     const off = planAppearance(prefs(), mac);
     for (const key of SYNTAX_KEYS) expect(off.vars[key], key).toBeUndefined();
+    for (const key of ANSI_KEYS) expect(off.vars[key], key).toBeUndefined();
+  });
+
+  it("guards low-contrast imported syntax and ANSI overrides and reports adjustments in notes", () => {
+    const imported = exportTheme({
+      name: "LowContrastImport",
+      appearance: "dark",
+      colors: { base: "#14101f", accent: "#c08cff", contrast: 0.5 },
+      syntax: { keyword: "#221a30" },
+      ansi: { black: "#181424" },
+    });
+    if (!imported.ok) throw new Error("fixture theme invalid");
+    const plan = planAppearance(prefs({ customTheme: imported.theme }), mac);
+    const surface = plan.vars["--c-surface"].split(" ").map(Number) as [number, number, number];
+    const ansiBlack = parseHex(plan.vars["--gp-ansi-black"])!;
+    expect(plan.vars["--gp-ansi-black"]).not.toBe("#181424");
+    expect(contrastRatio(ansiBlack, surface)).toBeGreaterThanOrEqual(TEXT_MIN);
+    expect(plan.vars["--c-syntax-keyword"]).toMatch(/^rgb\(\d+ \d+ \d+\)$/);
+    expect(plan.notes.map((n) => n.id)).toContain("syntax-adjusted");
+    expect(plan.notes.map((n) => n.id)).toContain("ansi-adjusted");
   });
 
   it("hands the accent to applyAccent, the one writer of --c-accent", () => {

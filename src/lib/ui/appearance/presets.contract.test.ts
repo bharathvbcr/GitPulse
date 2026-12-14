@@ -1,13 +1,20 @@
 import { describe, expect, it } from "vitest";
-import { deriveTokens, SHIPPED_CONTRAST } from "../color/derive";
-import { TEXT_MIN } from "../color/guard";
-import { contrastRatio } from "../color/oklch";
+import {
+  ANSI_KEYS,
+  DIFF_WORD_HOVER_ALPHA,
+  DIFF_WORD_REST_ALPHA,
+  SHIPPED_CONTRAST,
+  SYNTAX_KEYS,
+  deriveTokens,
+  type AnsiKey,
+} from "../color/derive";
+import { NON_TEXT_MIN, TEXT_MIN } from "../color/guard";
+import { contrastRatio, parseHex, type Rgb } from "../color/oklch";
 import { APPEARANCE_DEFAULTS, planAppearance, type AppearancePrefs } from "./apply";
 import { isBackdropId } from "./backdrops";
 import { derivedPalette, measureFloor, shippedPalette, worstContrast } from "./materialModel";
 import { THEME_PRESETS, presetById, presetPatch, sameTheme, themeSelectionPatch } from "./presets";
 import { validateTheme } from "./themeSchema";
-import { parseHex } from "../color/oklch";
 
 /**
  * Every built-in preset, checked the way an imported theme is: it validates,
@@ -71,11 +78,58 @@ describe.each(THEME_PRESETS.map((preset) => [preset.id, preset] as const))("pres
     );
     expect(result.ok, result.ok ? "" : JSON.stringify(result.failures)).toBe(true);
     if (!result.ok) return;
-    const bg = result.tokens["--c-bg"].split(" ").map(Number) as [number, number, number];
-    const text = result.tokens["--c-text"].split(" ").map(Number) as [number, number, number];
-    const muted = result.tokens["--c-text-muted"].split(" ").map(Number) as [number, number, number];
+    const triplet = (key: keyof typeof result.tokens): Rgb =>
+      result.tokens[key].split(" ").map(Number) as [number, number, number];
+    const bg = triplet("--c-bg");
+    const surface = triplet("--c-surface");
+    const surfaceHover = triplet("--c-surface-hover");
+    const border = triplet("--c-border");
+    const text = triplet("--c-text");
+    const muted = triplet("--c-text-muted");
     expect(contrastRatio(text, bg)).toBeGreaterThanOrEqual(TEXT_MIN);
     expect(contrastRatio(muted, bg)).toBeGreaterThanOrEqual(TEXT_MIN);
+    for (const s of [bg, surface, surfaceHover]) {
+      expect(contrastRatio(border, s), `${preset.id} border`).toBeGreaterThanOrEqual(NON_TEXT_MIN);
+    }
+
+    // Inline word diffs at rest (22.56%) and hover (26.08%) stay >= 4.5:1 for all syntax tokens.
+    const mix = (fill: Rgb, s: Rgb, alpha: number): Rgb => [
+      fill[0] * alpha + s[0] * (1 - alpha),
+      fill[1] * alpha + s[1] * (1 - alpha),
+      fill[2] * alpha + s[2] * (1 - alpha),
+    ];
+    const wordBgs: Rgb[] = [];
+    for (const s of [bg, surface, surfaceHover]) {
+      for (const fill of [triplet("--c-ok"), triplet("--c-danger")]) {
+        wordBgs.push(mix(fill, s, DIFF_WORD_REST_ALPHA), mix(fill, s, DIFF_WORD_HOVER_ALPHA));
+      }
+    }
+    for (const key of SYNTAX_KEYS) {
+      const m = result.syntax[key].match(/^rgb\((\d+) (\d+) (\d+)\)$/);
+      expect(m, `${preset.id} ${key}`).toBeTruthy();
+      const rgb: Rgb = [Number(m![1]), Number(m![2]), Number(m![3])];
+      for (const wordBg of wordBgs) {
+        expect(contrastRatio(rgb, wordBg), `${preset.id} ${key}`).toBeGreaterThanOrEqual(TEXT_MIN);
+      }
+    }
+
+    // All 16 ANSI terminal channels clear 4.5:1 against --c-surface and have 8 distinct bright variants.
+    for (const key of ANSI_KEYS) {
+      expect(contrastRatio(parseHex(result.ansi[key])!, surface), `${preset.id} ${key}`).toBeGreaterThanOrEqual(TEXT_MIN);
+    }
+    const pairs: ReadonlyArray<readonly [AnsiKey, AnsiKey]> = [
+      ["--gp-ansi-black", "--gp-ansi-bright-black"],
+      ["--gp-ansi-red", "--gp-ansi-bright-red"],
+      ["--gp-ansi-green", "--gp-ansi-bright-green"],
+      ["--gp-ansi-yellow", "--gp-ansi-bright-yellow"],
+      ["--gp-ansi-blue", "--gp-ansi-bright-blue"],
+      ["--gp-ansi-magenta", "--gp-ansi-bright-magenta"],
+      ["--gp-ansi-cyan", "--gp-ansi-bright-cyan"],
+      ["--gp-ansi-white", "--gp-ansi-bright-white"],
+    ];
+    for (const [normal, bright] of pairs) {
+      expect(result.ansi[bright], `${preset.id} ${bright} vs ${normal}`).not.toBe(result.ansi[normal]);
+    }
   });
 
   it("applies without a refusal note, switching nothing the window must undo", () => {

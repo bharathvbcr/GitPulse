@@ -2,9 +2,18 @@ import { readFileSync, readdirSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { tokenClass } from "../files/syntaxHighlight";
 import { ACCENTS } from "./accents";
-import { TEXT_MIN } from "./color/guard";
-import { SHIPPED_BASE_HEX, SHIPPED_CONTRAST, deriveTokens, type TokenKey } from "./color/derive";
-import { contrastRatio, formatHex, inSrgbGamut, oklchToRgb, type Rgb } from "./color/oklch";
+import { NON_TEXT_MIN, TEXT_MIN } from "./color/guard";
+import {
+  ANSI_KEYS,
+  DIFF_WORD_HOVER_ALPHA,
+  DIFF_WORD_REST_ALPHA,
+  SHIPPED_BASE_HEX,
+  SHIPPED_CONTRAST,
+  deriveTokens,
+  type AnsiKey,
+  type TokenKey,
+} from "./color/derive";
+import { contrastRatio, formatHex, inSrgbGamut, oklchToRgb, parseHex, type Rgb } from "./color/oklch";
 
 const css = readFileSync(new URL("../../app.css", import.meta.url), "utf8");
 const lightCss = css.match(/html\.light\s*\{([\s\S]*?)\n\}/)?.[1] ?? "";
@@ -124,6 +133,13 @@ describe("foundation color roles meet the contrast guard in both themes", () => 
       }
     });
 
+    it("keeps --c-border at 3.0:1 (NON_TEXT_MIN) on every surface", () => {
+      const border = triplet(theme, "c-border");
+      for (const surface of surfaces) {
+        expect(contrastRatio(border, surface)).toBeGreaterThanOrEqual(NON_TEXT_MIN);
+      }
+    });
+
     it.each([...ROLES, "accent"])("keeps the ink on a %s fill at 4.5:1", (role) => {
       expect(contrastRatio(triplet(theme, `c-on-${role}`), triplet(theme, `c-${role}`))).toBeGreaterThanOrEqual(TEXT_MIN);
     });
@@ -161,13 +177,17 @@ describe("foundation color roles meet the contrast guard in both themes", () => 
 
     describe("syntax roles", () => {
       // The code background (viewer pane, panels it can sit in) plus the paints
-      // that land under code: the added and removed row tints the diff viewer
-      // uses (bg-ok/15, bg-danger/15) and the selected-line accent tint.
+      // that land under code: the added and removed row tints, compounded rest
+      // and hover inline word-diff tints, and the selected-line accent tint.
       const codeBackgrounds: Rgb[] = [
         ...surfaces,
         ...surfaces.flatMap((surface) => [
           over(triplet(theme, "c-ok"), surface, 0.15),
           over(triplet(theme, "c-danger"), surface, 0.15),
+          over(triplet(theme, "c-ok"), surface, DIFF_WORD_REST_ALPHA),
+          over(triplet(theme, "c-danger"), surface, DIFF_WORD_REST_ALPHA),
+          over(triplet(theme, "c-ok"), surface, DIFF_WORD_HOVER_ALPHA),
+          over(triplet(theme, "c-danger"), surface, DIFF_WORD_HOVER_ALPHA),
           over(triplet(theme, "c-accent"), surface, 0.15),
         ]),
       ];
@@ -232,10 +252,31 @@ describe("foundation color roles meet the contrast guard in both themes", () => 
       );
       expect(result.ok).toBe(true);
       if (!result.ok) return;
-      const names = ["c-text-faint", "c-on-accent", ...ROLES.flatMap((role) => [`c-${role}`, `c-on-${role}`])];
+      const names = ["c-border", "c-text-faint", "c-on-accent", ...ROLES.flatMap((role) => [`c-${role}`, `c-on-${role}`])];
       for (const name of names) {
         // The key is built from a name this test wrote, so a typo fails as undefined.
         expect(triplet(theme, name).join(" "), `--${name}`).toBe(result.tokens[`--${name}` as TokenKey]);
+      }
+      const terminalBg = triplet(theme, "c-surface");
+      for (const key of ANSI_KEYS) {
+        const match = blocks[theme].match(new RegExp(`${key}:\\s*(#[0-9a-f]{6})`, "i"));
+        expect(match, `${key} in ${theme}`).toBeTruthy();
+        const hex = match![1].toLowerCase();
+        expect(hex, `${key} drifted from deriveTokens`).toBe(result.ansi[key]);
+        expect(contrastRatio(parseHex(hex)!, terminalBg), `${key} on terminal surface`).toBeGreaterThanOrEqual(TEXT_MIN);
+      }
+      const brightPairs: ReadonlyArray<readonly [AnsiKey, AnsiKey]> = [
+        ["--gp-ansi-black", "--gp-ansi-bright-black"],
+        ["--gp-ansi-red", "--gp-ansi-bright-red"],
+        ["--gp-ansi-green", "--gp-ansi-bright-green"],
+        ["--gp-ansi-yellow", "--gp-ansi-bright-yellow"],
+        ["--gp-ansi-blue", "--gp-ansi-bright-blue"],
+        ["--gp-ansi-magenta", "--gp-ansi-bright-magenta"],
+        ["--gp-ansi-cyan", "--gp-ansi-bright-cyan"],
+        ["--gp-ansi-white", "--gp-ansi-bright-white"],
+      ];
+      for (const [normal, bright] of brightPairs) {
+        expect(result.ansi[bright], `${theme} ${bright} vs ${normal}`).not.toBe(result.ansi[normal]);
       }
     });
   });

@@ -113,6 +113,7 @@ describe("TerminalSession theme", () => {
     expect(theme.background).toBe("#141a29");
     expect(theme.foreground).toBe("#e9edf8");
     expect(theme.cursor).toBe("#809eff");
+    expect(theme.black).not.toBe(theme.background);
   });
 
   it("treats a theme with the same colours as unchanged", () => {

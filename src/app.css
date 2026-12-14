@@ -1083,6 +1083,18 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
   box-shadow: 0 1.5px 0 rgb(var(--c-border));
 }
 
+@utility gp-diff-word-add {
+  /* Bounded inline word-diff highlight: 12% tint over 12%/16% row stays <= 26.1% compounded alpha. */
+  @apply rounded-t-sm bg-ok/12 font-semibold;
+  border-bottom: 2px solid rgb(var(--c-ok));
+}
+
+@utility gp-diff-word-del {
+  /* Bounded inline word-diff highlight: 12% tint over 12%/16% row stays <= 26.1% compounded alpha. */
+  @apply rounded-t-sm bg-danger/12 font-semibold;
+  border-bottom: 2px solid rgb(var(--c-danger));
+}
+
 @layer utilities {
   /*
  * GitPulse design tokens — "soft bubble" language.
@@ -1100,7 +1112,7 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
     --c-bg: 11 14 23;
     --c-surface: 20 26 41;
     --c-surface-hover: 31 39 58;
-    --c-border: 44 54 78;
+    --c-border: 100 112 139;
     --c-accent: 128 158 255;
     --c-text: 233 237 248;
     --c-text-muted: 148 161 190;
@@ -1125,35 +1137,36 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
     --c-on-unknown: 3 3 6;
 
     /* Syntax roles (see the light block for how they are held). */
-    --c-syntax-keyword: oklch(0.8 0.125 305);
+    --c-syntax-keyword: oklch(0.815 0.116 305);
     --c-syntax-type: oklch(0.8 0.11 205);
     --c-syntax-string: oklch(0.8 0.12 150);
     --c-syntax-number: oklch(0.82 0.13 70);
-    --c-syntax-function: oklch(0.8 0.1 255);
-    --c-syntax-operator: oklch(0.8 0.115 10);
+    --c-syntax-function: oklch(0.805 0.099 255);
+    --c-syntax-operator: oklch(0.82 0.103 10);
     --c-syntax-attribute: oklch(0.82 0.11 100);
     --c-syntax-property: oklch(0.82 0.105 235);
     --c-syntax-regex: oklch(0.82 0.125 345);
-    --c-syntax-variable: oklch(0.8 0.1 280);
-    --c-syntax-punctuation: oklch(0.76 0.03 265);
+    --c-syntax-variable: oklch(0.81 0.097 280);
+    --c-syntax-punctuation: oklch(0.805 0.03 265);
 
-    /* Terminal ANSI defaults (overridden by `.waylode-theme.json` / mod themes). */
-    --gp-ansi-black: rgb(var(--c-surface));
-    --gp-ansi-red: rgb(var(--c-danger));
-    --gp-ansi-green: rgb(var(--c-ok));
-    --gp-ansi-yellow: rgb(var(--c-warn));
-    --gp-ansi-blue: rgb(var(--c-info));
-    --gp-ansi-magenta: var(--c-syntax-keyword);
-    --gp-ansi-cyan: var(--c-syntax-type);
-    --gp-ansi-white: rgb(var(--c-text));
-    --gp-ansi-bright-black: rgb(var(--c-text-muted));
-    --gp-ansi-bright-red: rgb(var(--c-danger));
-    --gp-ansi-bright-green: rgb(var(--c-ok));
-    --gp-ansi-bright-yellow: rgb(var(--c-warn));
-    --gp-ansi-bright-blue: rgb(var(--c-info));
-    --gp-ansi-bright-magenta: var(--c-syntax-keyword);
-    --gp-ansi-bright-cyan: var(--c-syntax-type);
-    --gp-ansi-bright-white: rgb(var(--c-text));
+    /* Terminal ANSI defaults (derived by deriveTokens() in lib/ui/color/derive.ts;
+       overridden by `.waylode-theme.json` / mod themes). */
+    --gp-ansi-black: #818693;
+    --gp-ansi-red: #ff9495;
+    --gp-ansi-green: #67d283;
+    --gp-ansi-yellow: #efa831;
+    --gp-ansi-blue: #64c1ff;
+    --gp-ansi-magenta: #d4afff;
+    --gp-ansi-cyan: #56d2df;
+    --gp-ansi-white: #dadee8;
+    --gp-ansi-bright-black: #9da4b8;
+    --gp-ansi-bright-red: #ffb9b8;
+    --gp-ansi-bright-green: #66ee8d;
+    --gp-ansi-bright-yellow: #ffc268;
+    --gp-ansi-bright-blue: #9bd5ff;
+    --gp-ansi-bright-magenta: #e4ceff;
+    --gp-ansi-bright-cyan: #38eeff;
+    --gp-ansi-bright-white: #f4f5f8;
 
     /* Elevation. Soft, layered, low-contrast — bubbles, not boxes. */
     /* The drop alone, for a surface whose top edge joins another (the view
@@ -1211,38 +1224,40 @@ html[data-transparency~="reduced"] .gp-scroll-diffuse {
     --c-on-unknown: 255 255 255;
 
     /* Syntax roles, in OKLCH so lightness is the one number that was tuned.
-       Each holds 4.5:1 against the code background, the diff row tints and
-       the selected-line tint (themeContrast.test.ts re-measures every one
-       from this block and fails on a token that loses contrast). */
-    --c-syntax-keyword: oklch(0.48 0.15 305);
-    --c-syntax-type: oklch(0.455 0.075 205);
-    --c-syntax-string: oklch(0.45 0.12 150);
-    --c-syntax-number: oklch(0.47 0.1 70);
-    --c-syntax-function: oklch(0.465 0.15 255);
-    --c-syntax-operator: oklch(0.48 0.15 10);
-    --c-syntax-attribute: oklch(0.46 0.095 100);
-    --c-syntax-property: oklch(0.46 0.095 235);
-    --c-syntax-regex: oklch(0.48 0.14 345);
-    --c-syntax-variable: oklch(0.475 0.15 280);
-    --c-syntax-punctuation: oklch(0.45 0.03 265);
+       Each holds 4.5:1 against the code background, the diff row tints,
+       compounded inline word-diff tints, and the selected-line tint
+       (themeContrast.test.ts re-measures every one from this block and fails
+       on a token that loses contrast). */
+    --c-syntax-keyword: oklch(0.45 0.15 305);
+    --c-syntax-type: oklch(0.425 0.072 205);
+    --c-syntax-string: oklch(0.42 0.115 150);
+    --c-syntax-number: oklch(0.44 0.095 70);
+    --c-syntax-function: oklch(0.435 0.143 255);
+    --c-syntax-operator: oklch(0.45 0.15 10);
+    --c-syntax-attribute: oklch(0.43 0.089 100);
+    --c-syntax-property: oklch(0.43 0.091 235);
+    --c-syntax-regex: oklch(0.45 0.14 345);
+    --c-syntax-variable: oklch(0.445 0.15 280);
+    --c-syntax-punctuation: oklch(0.435 0.03 265);
 
-    /* Terminal ANSI defaults (overridden by `.waylode-theme.json` / mod themes). */
-    --gp-ansi-black: rgb(var(--c-surface));
-    --gp-ansi-red: rgb(var(--c-danger));
-    --gp-ansi-green: rgb(var(--c-ok));
-    --gp-ansi-yellow: rgb(var(--c-warn));
-    --gp-ansi-blue: rgb(var(--c-info));
-    --gp-ansi-magenta: var(--c-syntax-keyword);
-    --gp-ansi-cyan: var(--c-syntax-type);
-    --gp-ansi-white: rgb(var(--c-text));
-    --gp-ansi-bright-black: rgb(var(--c-text-muted));
-    --gp-ansi-bright-red: rgb(var(--c-danger));
-    --gp-ansi-bright-green: rgb(var(--c-ok));
-    --gp-ansi-bright-yellow: rgb(var(--c-warn));
-    --gp-ansi-bright-blue: rgb(var(--c-info));
-    --gp-ansi-bright-magenta: var(--c-syntax-keyword);
-    --gp-ansi-bright-cyan: var(--c-syntax-type);
-    --gp-ansi-bright-white: rgb(var(--c-text));
+    /* Terminal ANSI defaults (derived by deriveTokens() in lib/ui/color/derive.ts;
+       overridden by `.waylode-theme.json` / mod themes). */
+    --gp-ansi-black: #191a22;
+    --gp-ansi-red: #9d343b;
+    --gp-ansi-green: #007131;
+    --gp-ansi-yellow: #7e5400;
+    --gp-ansi-blue: #006495;
+    --gp-ansi-magenta: #693996;
+    --gp-ansi-cyan: #025961;
+    --gp-ansi-white: #61636c;
+    --gp-ansi-bright-black: #4f5161;
+    --gp-ansi-bright-red: #8f0021;
+    --gp-ansi-bright-green: #005a26;
+    --gp-ansi-bright-yellow: #654200;
+    --gp-ansi-bright-blue: #005078;
+    --gp-ansi-bright-magenta: #5a148c;
+    --gp-ansi-bright-cyan: #00444b;
+    --gp-ansi-bright-white: #3d3d40;
 
     --shadow-card-drop: 0 1px 2px rgb(38 46 76 / 0.06), 0 12px 32px -20px rgb(38 46 76 / 0.25);
     --shadow-card: inset 0 1px 0 rgb(255 255 255 / 0.8), var(--shadow-card-drop);

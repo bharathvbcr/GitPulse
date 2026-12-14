@@ -30,14 +30,17 @@ import {
   type AccentId,
 } from "../accents";
 import {
+  ANSI_KEYS,
   SHIPPED_BASE_HEX,
   SHIPPED_CONTRAST,
   SYNTAX_KEYS,
   TOKEN_KEYS,
   deriveTokens,
+  type AnsiKey,
   type Appearance,
   type DeriveInputs,
   type GuardReportEntry,
+  type SyntaxKey,
 } from "../color/derive";
 import {
   clampToGamut,
@@ -383,8 +386,8 @@ export interface AppearanceContext {
   readonly modThemes?: readonly GitPulseTheme[];
 }
 
-function ansiVarName(key: AnsiColorKey): string {
-  return `--gp-ansi-${key.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`)}`;
+function ansiVarName(key: AnsiColorKey): AnsiKey {
+  return `--gp-ansi-${key.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`)}` as AnsiKey;
 }
 
 /** Every inline property this module may set, so a plan can clear what it no longer sets. */
@@ -417,6 +420,22 @@ export const MANAGED_ATTRIBUTES: readonly string[] = [
 
 function themeInputs(theme: GitPulseTheme, accent: string): DeriveInputs {
   const { colors } = theme;
+  let syntax: Partial<Record<SyntaxKey, string>> | undefined;
+  if (theme.syntax) {
+    syntax = {};
+    for (const key of THEME_SYNTAX_KEYS) {
+      const hex = theme.syntax[key];
+      if (hex !== undefined) syntax[`--c-syntax-${key}`] = hex;
+    }
+  }
+  let ansi: Partial<Record<AnsiKey, string>> | undefined;
+  if (theme.ansi) {
+    ansi = {};
+    for (const key of ANSI_COLOR_KEYS) {
+      const hex = theme.ansi[key];
+      if (hex !== undefined) ansi[ansiVarName(key)] = hex;
+    }
+  }
   return {
     base: colors.base,
     accent,
@@ -427,6 +446,8 @@ function themeInputs(theme: GitPulseTheme, accent: string): DeriveInputs {
     ...(colors.info === undefined ? {} : { info: colors.info }),
     ...(colors.text === undefined ? {} : { text: colors.text }),
     ...(colors.textMuted === undefined ? {} : { textMuted: colors.textMuted }),
+    ...(syntax === undefined ? {} : { syntax }),
+    ...(ansi === undefined ? {} : { ansi }),
   };
 }
 
@@ -483,20 +504,10 @@ export function planAppearance(prefs: AppearancePrefs, context: AppearanceContex
         if (key === "--c-accent") accentOverride = result.tokens[key];
         else vars[key] = result.tokens[key];
       }
-      // The code colours follow the palette: guarded against its own code background.
+      // The code and terminal ANSI colours follow the palette: guarded against
+      // its own code backgrounds and terminal surface (including any imported overrides).
       for (const key of SYNTAX_KEYS) vars[key] = result.syntax[key];
-      if (customTheme.syntax) {
-        for (const key of THEME_SYNTAX_KEYS) {
-          const hex = customTheme.syntax[key];
-          if (hex) vars[`--c-syntax-${key}`] = hex;
-        }
-      }
-      if (customTheme.ansi) {
-        for (const key of ANSI_COLOR_KEYS) {
-          const hex = customTheme.ansi[key];
-          if (hex) vars[ansiVarName(key)] = hex;
-        }
-      }
+      for (const key of ANSI_KEYS) vars[key] = result.ansi[key];
       const entry = accentEntry(result.report);
       if (entry?.adjusted) {
         notes.push({
@@ -504,6 +515,34 @@ export function planAppearance(prefs: AppearancePrefs, context: AppearanceContex
           tone: "info",
           text: `The accent was adjusted to ${entry.ratio.toFixed(1)}:1 so it stays readable on this theme.`,
         });
+      }
+      if (customTheme.syntax) {
+        const adjustedSyntax = THEME_SYNTAX_KEYS.filter(
+          (key) =>
+            customTheme.syntax?.[key] !== undefined &&
+            result.report.find((reportEntry) => reportEntry.key === `--c-syntax-${key}`)?.adjusted,
+        );
+        if (adjustedSyntax.length > 0) {
+          notes.push({
+            id: "syntax-adjusted",
+            tone: "info",
+            text: `${adjustedSyntax.length === 1 ? "1 imported syntax colour was" : `${adjustedSyntax.length} imported syntax colours were`} adjusted so code stays readable on this theme.`,
+          });
+        }
+      }
+      if (customTheme.ansi) {
+        const adjustedAnsi = ANSI_COLOR_KEYS.filter(
+          (key) =>
+            customTheme.ansi?.[key] !== undefined &&
+            result.report.find((reportEntry) => reportEntry.key === ansiVarName(key))?.adjusted,
+        );
+        if (adjustedAnsi.length > 0) {
+          notes.push({
+            id: "ansi-adjusted",
+            tone: "info",
+            text: `${adjustedAnsi.length === 1 ? "1 imported terminal ANSI colour was" : `${adjustedAnsi.length} imported terminal ANSI colours were`} adjusted so terminal output stays readable on this theme.`,
+          });
+        }
       }
     } else {
       const detail = result.failures

@@ -120,7 +120,7 @@
       // opaque even when the surface behind it does not.
       cursorAccent: v("--bg-surface", "#141a29"),
       selectionBackground: hexWithAlpha(accent, 0.32),
-      black: v("--gp-ansi-black", v("--bg-surface", "#1e293b")),
+      black: v("--gp-ansi-black", v("--text-muted", "#94a1be")),
       red,
       green,
       yellow,

@@ -14,14 +14,16 @@
  * through `ensureContrast` against the worst surface. A colour the guard
  * refuses is reported by key; it is never returned as if it had passed.
  */
-import { TEXT_MIN, ensureContrast } from "./guard";
+import { NON_TEXT_MIN, TEXT_MIN, ensureContrast } from "./guard";
 import {
   clampToGamut,
   contrastRatio,
+  formatHex,
   formatTriplet,
   normalizeHue,
   oklchToRgb,
   parseHex,
+  relativeLuminance,
   rgbToOklch,
   type Oklch,
   type Rgb,
@@ -77,6 +79,32 @@ export const SYNTAX_KEYS = [
 export type SyntaxKey = (typeof SYNTAX_KEYS)[number];
 
 /**
+ * The 16 terminal ANSI roles (`--gp-ansi-*`), derived in OKLCH and guarded
+ * against `--c-surface` (`--bg-terminal`) at `TEXT_MIN` (4.5:1). Emitted as
+ * solid `#rrggbb` hex strings so xterm preserves its opaque WebGL fast-path.
+ */
+export const ANSI_KEYS = [
+  "--gp-ansi-black",
+  "--gp-ansi-red",
+  "--gp-ansi-green",
+  "--gp-ansi-yellow",
+  "--gp-ansi-blue",
+  "--gp-ansi-magenta",
+  "--gp-ansi-cyan",
+  "--gp-ansi-white",
+  "--gp-ansi-bright-black",
+  "--gp-ansi-bright-red",
+  "--gp-ansi-bright-green",
+  "--gp-ansi-bright-yellow",
+  "--gp-ansi-bright-blue",
+  "--gp-ansi-bright-magenta",
+  "--gp-ansi-bright-cyan",
+  "--gp-ansi-bright-white",
+] as const;
+
+export type AnsiKey = (typeof ANSI_KEYS)[number];
+
+/**
  * The syntax colours app.css ships, per appearance, as the OKLCH it declares.
  * Transcribed; `derive.syntax.test.ts` compares every one with the stylesheet.
  * They are the starting point for a custom palette: the guard moves lightness
@@ -84,35 +112,43 @@ export type SyntaxKey = (typeof SYNTAX_KEYS)[number];
  */
 export const SHIPPED_SYNTAX: Readonly<Record<Appearance, Readonly<Record<SyntaxKey, Oklch>>>> = {
   dark: {
-    "--c-syntax-keyword": { l: 0.8, c: 0.125, h: 305 },
+    "--c-syntax-keyword": { l: 0.815, c: 0.116, h: 305 },
     "--c-syntax-type": { l: 0.8, c: 0.11, h: 205 },
     "--c-syntax-string": { l: 0.8, c: 0.12, h: 150 },
     "--c-syntax-number": { l: 0.82, c: 0.13, h: 70 },
-    "--c-syntax-function": { l: 0.8, c: 0.1, h: 255 },
-    "--c-syntax-operator": { l: 0.8, c: 0.115, h: 10 },
+    "--c-syntax-function": { l: 0.805, c: 0.099, h: 255 },
+    "--c-syntax-operator": { l: 0.82, c: 0.103, h: 10 },
     "--c-syntax-attribute": { l: 0.82, c: 0.11, h: 100 },
     "--c-syntax-property": { l: 0.82, c: 0.105, h: 235 },
     "--c-syntax-regex": { l: 0.82, c: 0.125, h: 345 },
-    "--c-syntax-variable": { l: 0.8, c: 0.1, h: 280 },
-    "--c-syntax-punctuation": { l: 0.76, c: 0.03, h: 265 },
+    "--c-syntax-variable": { l: 0.81, c: 0.097, h: 280 },
+    "--c-syntax-punctuation": { l: 0.805, c: 0.03, h: 265 },
   },
   light: {
-    "--c-syntax-keyword": { l: 0.48, c: 0.15, h: 305 },
-    "--c-syntax-type": { l: 0.455, c: 0.075, h: 205 },
-    "--c-syntax-string": { l: 0.45, c: 0.12, h: 150 },
-    "--c-syntax-number": { l: 0.47, c: 0.1, h: 70 },
-    "--c-syntax-function": { l: 0.465, c: 0.15, h: 255 },
-    "--c-syntax-operator": { l: 0.48, c: 0.15, h: 10 },
-    "--c-syntax-attribute": { l: 0.46, c: 0.095, h: 100 },
-    "--c-syntax-property": { l: 0.46, c: 0.095, h: 235 },
-    "--c-syntax-regex": { l: 0.48, c: 0.14, h: 345 },
-    "--c-syntax-variable": { l: 0.475, c: 0.15, h: 280 },
-    "--c-syntax-punctuation": { l: 0.45, c: 0.03, h: 265 },
+    "--c-syntax-keyword": { l: 0.45, c: 0.15, h: 305 },
+    "--c-syntax-type": { l: 0.425, c: 0.072, h: 205 },
+    "--c-syntax-string": { l: 0.42, c: 0.115, h: 150 },
+    "--c-syntax-number": { l: 0.44, c: 0.095, h: 70 },
+    "--c-syntax-function": { l: 0.435, c: 0.143, h: 255 },
+    "--c-syntax-operator": { l: 0.45, c: 0.15, h: 10 },
+    "--c-syntax-attribute": { l: 0.43, c: 0.089, h: 100 },
+    "--c-syntax-property": { l: 0.43, c: 0.091, h: 235 },
+    "--c-syntax-regex": { l: 0.45, c: 0.14, h: 345 },
+    "--c-syntax-variable": { l: 0.445, c: 0.15, h: 280 },
+    "--c-syntax-punctuation": { l: 0.435, c: 0.03, h: 265 },
   },
 };
 
-/** Alpha of the diff row tints and the selected-line tint that code is read over. */
+/** Alpha of the selected-line tint and legacy single diff tint that code is read over. */
 export const CODE_TINT_ALPHA = 0.15;
+/** Bounded diff row and inline word-diff alphas (matching DiffViewer.svelte). */
+export const DIFF_ROW_REST_ALPHA = 0.12;
+export const DIFF_ROW_HOVER_ALPHA = 0.16;
+export const DIFF_WORD_ALPHA = 0.12;
+/** Effective alpha of a word-diff span layered over a resting diff row (22.56%). */
+export const DIFF_WORD_REST_ALPHA = 1 - (1 - DIFF_ROW_REST_ALPHA) * (1 - DIFF_WORD_ALPHA);
+/** Effective alpha of a word-diff span layered over a hovered diff row (26.08%, <= 26.1% ceiling). */
+export const DIFF_WORD_HOVER_ALPHA = 1 - (1 - DIFF_ROW_HOVER_ALPHA) * (1 - DIFF_WORD_ALPHA);
 
 /** The syntax floor: 4.5:1 plus headroom for the rounding to whole `rgb()` channels. */
 export const SYNTAX_MIN = TEXT_MIN + 0.05;
@@ -130,6 +166,10 @@ export interface DeriveInputs {
   readonly info?: string;
   readonly text?: string;
   readonly textMuted?: string;
+  /** Optional hex overrides for syntax tokens; still guarded against codeBackgrounds. */
+  readonly syntax?: Readonly<Partial<Record<SyntaxKey, string>>>;
+  /** Optional hex overrides for ANSI terminal channels; still guarded against `--c-surface`. */
+  readonly ansi?: Readonly<Partial<Record<AnsiKey, string>>>;
 }
 
 /**
@@ -141,7 +181,7 @@ export const SHIPPED_LADDER = {
     bg: [11, 14, 23],
     surface: [20, 26, 41],
     surfaceHover: [31, 39, 58],
-    border: [44, 54, 78],
+    border: [100, 112, 139],
     text: [233, 237, 248],
     textMuted: [148, 161, 190],
   },
@@ -244,8 +284,8 @@ export function ladderOffsets(appearance: Appearance): Readonly<Record<LadderRol
 }
 
 export interface GuardReportEntry {
-  readonly key: TokenKey | SyntaxKey;
-  /** The colour before the guard, as `#rrggbb`. */
+  readonly key: TokenKey | SyntaxKey | AnsiKey;
+  /** The colour before the guard, as RGB channels. */
   readonly requested: Rgb;
   readonly minimum: number;
   readonly ratio: number;
@@ -268,6 +308,8 @@ export type DeriveResult =
       readonly tokens: Readonly<Record<TokenKey, string>>;
       /** `rgb()` colours for the code roles, each held to 4.5:1 on the derived code background. */
       readonly syntax: Readonly<Record<SyntaxKey, string>>;
+      /** Solid `#rrggbb` colours for the 16 terminal ANSI channels, each held to 4.5:1 on `--c-surface`. */
+      readonly ansi: Readonly<Record<AnsiKey, string>>;
       /** One entry per guarded token: what the guard measured and whether it moved. */
       readonly report: readonly GuardReportEntry[];
     }
@@ -323,6 +365,24 @@ export function deriveTokens(inputs: DeriveInputs, appearance: Appearance): Deri
     text: optional("text"),
     textMuted: optional("textMuted"),
   };
+  const syntaxOverrides = new Map<SyntaxKey, Rgb>();
+  if (inputs.syntax) {
+    for (const key of SYNTAX_KEYS) {
+      const value: unknown = inputs.syntax[key];
+      if (value === undefined) continue;
+      const rgb = parsed(key, value);
+      if (rgb) syntaxOverrides.set(key, rgb);
+    }
+  }
+  const ansiOverrides = new Map<AnsiKey, Rgb>();
+  if (inputs.ansi) {
+    for (const key of ANSI_KEYS) {
+      const value: unknown = inputs.ansi[key];
+      if (value === undefined) continue;
+      const rgb = parsed(key, value);
+      if (rgb) ansiOverrides.set(key, rgb);
+    }
+  }
   if (typeof inputs.contrast !== "number" || !Number.isFinite(inputs.contrast) || inputs.contrast < 0 || inputs.contrast > 1) {
     failures.push({ key: "contrast", message: "must be a number from 0 to 1" });
   }
@@ -339,22 +399,46 @@ export function deriveTokens(inputs: DeriveInputs, appearance: Appearance): Deri
   const border = oklchToRgb(placeAt(anchor, offsets.border, scale));
   const surfaces: readonly Rgb[] = [bg, surface, surfaceHover];
 
-  const resolved = new Map<TokenKey | SyntaxKey, Rgb>([
+  const resolved = new Map<TokenKey | SyntaxKey | AnsiKey, Rgb>([
     ["--c-bg", bg],
     ["--c-surface", surface],
     ["--c-surface-hover", surfaceHover],
-    ["--c-border", border],
   ]);
   const report: GuardReportEntry[] = [];
 
   /** Runs `requested` through the guard against the worst of `against`. */
   const guard = (
-    key: TokenKey | SyntaxKey,
+    key: TokenKey | SyntaxKey | AnsiKey,
     requested: Rgb,
     against: readonly Rgb[],
     minimum: number,
+    allowFlip = false,
   ): Rgb => {
-    const result = ensureContrast(requested, worstSurface(requested, against), minimum);
+    const firstWorst = worstSurface(requested, against);
+    let result = ensureContrast(requested, firstWorst, minimum);
+    let adjusted = result.ok ? result.adjusted : false;
+    if (!result.ok && allowFlip) {
+      // An imported dark syntax/ANSI colour in a dark theme can sit slightly
+      // darker than a hover-tinted surface, causing ensureContrast to walk
+      // toward black. Retry from the legible side of the surface in the same hue.
+      const bgLum = relativeLuminance(firstWorst);
+      const fgLum = relativeLuminance(requested);
+      const wrongSide = bgLum < 0.18 ? fgLum <= bgLum : fgLum >= bgLum;
+      if (wrongSide) {
+        const lch = rgbToOklch(requested);
+        const bgLightnesses = against.map((s) => rgbToOklch(s).l);
+        const targetL =
+          bgLum < 0.18
+            ? Math.min(0.95, Math.max(...bgLightnesses) + 0.05)
+            : Math.max(0.05, Math.min(...bgLightnesses) - 0.05);
+        const flipped = oklchToRgb(clampToGamut({ l: targetL, c: lch.c, h: lch.h }));
+        const retry = ensureContrast(flipped, worstSurface(flipped, against), minimum);
+        if (retry.ok) {
+          result = retry;
+          adjusted = true;
+        }
+      }
+    }
     if (!result.ok) {
       failures.push({
         key,
@@ -364,8 +448,20 @@ export function deriveTokens(inputs: DeriveInputs, appearance: Appearance): Deri
       });
       return requested;
     }
-    // Moving away from the worst surface must not strand it on another one.
-    const weakest = Math.min(...against.map((surfaceRgb) => contrastRatio(result.color, surfaceRgb)));
+    // Moving away from the initial worst surface can make another surface the
+    // new worst (e.g. a light border moving darker past a white hover surface
+    // toward a grey bg); allow one convergence pass against the new worst.
+    let color = result.color;
+    let weakest = Math.min(...against.map((surfaceRgb) => contrastRatio(color, surfaceRgb)));
+    if (weakest < minimum) {
+      const nextWorst = worstSurface(color, against);
+      const converged = ensureContrast(color, nextWorst, minimum);
+      if (converged.ok) {
+        color = converged.color;
+        adjusted = adjusted || converged.adjusted;
+        weakest = Math.min(...against.map((surfaceRgb) => contrastRatio(color, surfaceRgb)));
+      }
+    }
     if (weakest < minimum) {
       failures.push({
         key,
@@ -374,10 +470,13 @@ export function deriveTokens(inputs: DeriveInputs, appearance: Appearance): Deri
         minimum,
       });
     }
-    report.push({ key, requested, minimum, ratio: weakest, adjusted: result.adjusted });
-    resolved.set(key, result.color);
-    return result.color;
+    report.push({ key, requested, minimum, ratio: weakest, adjusted });
+    resolved.set(key, color);
+    return color;
   };
+
+  // Borders and panel outlines: WCAG 2.1 non-text contrast (3.0:1) over every surface.
+  guard("--c-border", border, surfaces, NON_TEXT_MIN);
 
   // Ink.
   const mutedPlaced = placeAt(anchor, offsets.textMuted, scale);
@@ -427,24 +526,107 @@ export function deriveTokens(inputs: DeriveInputs, appearance: Appearance): Deri
   inkOn("--c-on-unknown", unknown);
 
   // Code. It is read over the three surfaces and over the paints the viewers
-  // lay on them: the added and removed row tints and the selected-line tint.
-  // The same guard, against the worst of those, so a palette that moves the
-  // code background cannot strand the syntax colours that were tuned for the
-  // shipped one.
-  const tintFills = (["--c-ok", "--c-danger", "--c-accent"] as const).map((key) => resolved.get(key));
+  // lay on them: the added and removed row tints, compounded rest and hover
+  // inline word-diff tints, and the selected-line tint.
+  const okFill = resolved.get("--c-ok");
+  const dangerFill = resolved.get("--c-danger");
+  const accentFill = resolved.get("--c-accent");
   // A refused status or accent colour has already failed the palette; there is
   // no tint to measure against, and the palette is not applied either way.
-  if (failures.length === 0 && tintFills.every((fill) => fill !== undefined)) {
+  if (failures.length === 0 && okFill && dangerFill && accentFill) {
+    const mixOver = (fill: Rgb, surfaceRgb: Rgb, alpha: number): Rgb => [
+      fill[0] * alpha + surfaceRgb[0] * (1 - alpha),
+      fill[1] * alpha + surfaceRgb[1] * (1 - alpha),
+      fill[2] * alpha + surfaceRgb[2] * (1 - alpha),
+    ];
     const codeBackgrounds: Rgb[] = [...surfaces];
     for (const surfaceRgb of surfaces) {
-      for (const fill of tintFills) {
-        if (!fill) continue;
-        const mix = (i: 0 | 1 | 2): number => fill[i] * CODE_TINT_ALPHA + surfaceRgb[i] * (1 - CODE_TINT_ALPHA);
-        codeBackgrounds.push([mix(0), mix(1), mix(2)]);
+      codeBackgrounds.push(mixOver(accentFill, surfaceRgb, CODE_TINT_ALPHA));
+      for (const fill of [okFill, dangerFill]) {
+        codeBackgrounds.push(
+          mixOver(fill, surfaceRgb, CODE_TINT_ALPHA),
+          mixOver(fill, surfaceRgb, DIFF_WORD_REST_ALPHA),
+          mixOver(fill, surfaceRgb, DIFF_WORD_HOVER_ALPHA),
+        );
       }
     }
     for (const key of SYNTAX_KEYS) {
-      guard(key, oklchToRgb(clampToGamut(SHIPPED_SYNTAX[appearance][key])), codeBackgrounds, SYNTAX_MIN);
+      const requested = syntaxOverrides.get(key) ?? oklchToRgb(clampToGamut(SHIPPED_SYNTAX[appearance][key]));
+      guard(key, requested, codeBackgrounds, SYNTAX_MIN, true);
+    }
+  }
+
+  // Terminal ANSI (16 channels) derived in OKLCH and guarded against `--c-surface` (`--bg-terminal`).
+  if (failures.length === 0) {
+    const terminalBg: readonly Rgb[] = [surface];
+    const surfaceDark = relativeLuminance(surface) < 0.18;
+    const dangerRgb = resolved.get("--c-danger")!;
+    const okRgb = resolved.get("--c-ok")!;
+    const warnRgb = resolved.get("--c-warn")!;
+    const infoRgb = resolved.get("--c-info")!;
+    const keywordRgb = resolved.get("--c-syntax-keyword")!;
+    const typeRgb = resolved.get("--c-syntax-type")!;
+
+    const normalSeeds: ReadonlyArray<readonly [AnsiKey, Rgb]> = [
+      [
+        "--gp-ansi-black",
+        oklchToRgb(clampToGamut({ l: surfaceDark ? 0.62 : 0.22, c: surfaceDark ? 0.02 : 0.015, h: anchor.h })),
+      ],
+      ["--gp-ansi-red", dangerRgb],
+      ["--gp-ansi-green", okRgb],
+      ["--gp-ansi-yellow", warnRgb],
+      ["--gp-ansi-blue", infoRgb],
+      ["--gp-ansi-magenta", keywordRgb],
+      ["--gp-ansi-cyan", typeRgb],
+      [
+        "--gp-ansi-white",
+        oklchToRgb(clampToGamut({ l: surfaceDark ? 0.9 : 0.5, c: 0.015, h: anchor.h })),
+      ],
+    ];
+
+    const normalResolved = new Map<AnsiKey, Rgb>();
+    for (const [key, fallbackRgb] of normalSeeds) {
+      const override = ansiOverrides.get(key);
+      normalResolved.set(key, guard(key, override ?? fallbackRgb, terminalBg, TEXT_MIN, override !== undefined));
+    }
+
+    const sameRgb = (a: Rgb, b: Rgb): boolean => a[0] === b[0] && a[1] === b[1] && a[2] === b[2];
+    const shiftBright = (normalRgb: Rgb, lDelta: number, cDelta: number): Rgb => {
+      const lch = rgbToOklch(normalRgb);
+      const primary = oklchToRgb(
+        clampToGamut({
+          l: Math.min(0.97, Math.max(0.16, lch.l + lDelta)),
+          c: Math.min(0.24, Math.max(0, lch.c + cDelta)),
+          h: lch.h,
+        }),
+      );
+      if (!sameRgb(primary, normalRgb)) return primary;
+      // Fallback if the normal channel already sat at the lightness boundary.
+      return oklchToRgb(
+        clampToGamut({
+          l: Math.min(0.97, Math.max(0.16, lch.l - lDelta)),
+          c: Math.min(0.24, Math.max(0, lch.c + cDelta)),
+          h: lch.h,
+        }),
+      );
+    };
+
+    const brightPairs: ReadonlyArray<readonly [AnsiKey, AnsiKey, number, number]> = [
+      ["--gp-ansi-bright-black", "--gp-ansi-black", surfaceDark ? 0.1 : 0.22, 0.01],
+      ["--gp-ansi-bright-red", "--gp-ansi-red", surfaceDark ? 0.07 : -0.07, 0.03],
+      ["--gp-ansi-bright-green", "--gp-ansi-green", surfaceDark ? 0.07 : -0.07, 0.03],
+      ["--gp-ansi-bright-yellow", "--gp-ansi-yellow", surfaceDark ? 0.07 : -0.07, 0.03],
+      ["--gp-ansi-bright-blue", "--gp-ansi-blue", surfaceDark ? 0.07 : -0.07, 0.03],
+      ["--gp-ansi-bright-magenta", "--gp-ansi-magenta", surfaceDark ? 0.07 : -0.07, 0.03],
+      ["--gp-ansi-bright-cyan", "--gp-ansi-cyan", surfaceDark ? 0.07 : -0.07, 0.03],
+      ["--gp-ansi-bright-white", "--gp-ansi-white", surfaceDark ? 0.07 : -0.14, -0.01],
+    ];
+
+    for (const [brightKey, normalKey, lDelta, cDelta] of brightPairs) {
+      const override = ansiOverrides.get(brightKey);
+      const normalRgb = normalResolved.get(normalKey)!;
+      const requested = override ?? shiftBright(normalRgb, lDelta, cDelta);
+      guard(brightKey, requested, terminalBg, TEXT_MIN, override !== undefined);
     }
   }
 
@@ -495,5 +677,28 @@ export function deriveTokens(inputs: DeriveInputs, appearance: Appearance): Deri
     "--c-syntax-variable": pickSyntax("--c-syntax-variable"),
     "--c-syntax-punctuation": pickSyntax("--c-syntax-punctuation"),
   };
-  return { ok: true, tokens, syntax, report };
+  const pickAnsi = (key: AnsiKey): string => {
+    const rgb = resolved.get(key);
+    if (!rgb) throw new Error(`deriveTokens did not produce ${key}`);
+    return formatHex(rgb);
+  };
+  const ansi: Record<AnsiKey, string> = {
+    "--gp-ansi-black": pickAnsi("--gp-ansi-black"),
+    "--gp-ansi-red": pickAnsi("--gp-ansi-red"),
+    "--gp-ansi-green": pickAnsi("--gp-ansi-green"),
+    "--gp-ansi-yellow": pickAnsi("--gp-ansi-yellow"),
+    "--gp-ansi-blue": pickAnsi("--gp-ansi-blue"),
+    "--gp-ansi-magenta": pickAnsi("--gp-ansi-magenta"),
+    "--gp-ansi-cyan": pickAnsi("--gp-ansi-cyan"),
+    "--gp-ansi-white": pickAnsi("--gp-ansi-white"),
+    "--gp-ansi-bright-black": pickAnsi("--gp-ansi-bright-black"),
+    "--gp-ansi-bright-red": pickAnsi("--gp-ansi-bright-red"),
+    "--gp-ansi-bright-green": pickAnsi("--gp-ansi-bright-green"),
+    "--gp-ansi-bright-yellow": pickAnsi("--gp-ansi-bright-yellow"),
+    "--gp-ansi-bright-blue": pickAnsi("--gp-ansi-bright-blue"),
+    "--gp-ansi-bright-magenta": pickAnsi("--gp-ansi-bright-magenta"),
+    "--gp-ansi-bright-cyan": pickAnsi("--gp-ansi-bright-cyan"),
+    "--gp-ansi-bright-white": pickAnsi("--gp-ansi-bright-white"),
+  };
+  return { ok: true, tokens, syntax, ansi, report };
 }

@@ -2,13 +2,16 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { ACCENTS } from "../accents";
 import {
+  ANSI_KEYS,
   SHIPPED_BASE_HEX,
   SHIPPED_CONTRAST,
   SHIPPED_LADDER,
   STATUS_HUES,
+  SYNTAX_KEYS,
   TOKEN_KEYS,
   deriveTokens,
   ladderOffsets,
+  type AnsiKey,
   type Appearance,
   type DeriveInputs,
   type TokenKey,
@@ -111,7 +114,7 @@ describe.each(["dark", "light"] as const)("the shipped %s ladder", (appearance) 
 });
 
 describe("derive: the contrast input", () => {
-  it("moves the ladder monotonically in dark: 0 collapses it, 1 doubles it", () => {
+  it("moves the surface ladder monotonically in dark (0 collapses surfaces, 1 doubles them) while keeping border guarded", () => {
     const l = (contrast: number): number[] => {
       const { tokens } = derive("dark", { contrast });
       return ["--c-bg", "--c-surface", "--c-surface-hover", "--c-border"].map(
@@ -121,7 +124,8 @@ describe("derive: the contrast input", () => {
     const [flat0, flat1, flat2, flat3] = l(0);
     expect(flat1).toBeCloseTo(flat0, 2);
     expect(flat2).toBeCloseTo(flat0, 2);
-    expect(flat3).toBeCloseTo(flat0, 2);
+    // Border is guarded against NON_TEXT_MIN (3.0:1) even when contrast collapses the surfaces.
+    expect(flat3).toBeGreaterThan(flat0);
     const half = l(0.5);
     const full = l(1);
     for (let i = 1; i < 4; i += 1) {
@@ -158,6 +162,41 @@ describe.each(["dark", "light"] as const)("derive: guarded roles (%s)", (appeara
       for (const surface of surfaces) {
         expect(contrastRatio(triplet(tokens[key]), surface), `${key} on ${surface}`).toBeGreaterThanOrEqual(TEXT_MIN);
       }
+    }
+  });
+
+  it("keeps --c-border at or above 3.0:1 (NON_TEXT_MIN) on all three surfaces at every contrast", () => {
+    for (const contrast of [0, 0.25, 0.5, 1]) {
+      const { tokens } = derive(appearance, { contrast });
+      const border = triplet(tokens["--c-border"]);
+      const surfaces = ["--c-bg", "--c-surface", "--c-surface-hover"].map((key) => triplet(tokens[key as TokenKey]));
+      for (const surface of surfaces) {
+        expect(contrastRatio(border, surface), `${appearance} contrast=${contrast}`).toBeGreaterThanOrEqual(NON_TEXT_MIN);
+      }
+    }
+  });
+
+  it("derives all 16 ANSI terminal channels at >= 4.5:1 against --c-surface with 8 distinct bright variants", () => {
+    const { tokens, ansi } = derive(appearance);
+    const terminalSurface = triplet(tokens["--c-surface"]);
+    expect(Object.keys(ansi).sort()).toEqual([...ANSI_KEYS].sort());
+    for (const key of ANSI_KEYS) {
+      expect(ansi[key], key).toMatch(/^#[0-9a-f]{6}$/);
+      const rgb = parseHex(ansi[key])!;
+      expect(contrastRatio(rgb, terminalSurface), `${appearance} ${key}`).toBeGreaterThanOrEqual(TEXT_MIN);
+    }
+    const pairs: ReadonlyArray<readonly [AnsiKey, AnsiKey]> = [
+      ["--gp-ansi-black", "--gp-ansi-bright-black"],
+      ["--gp-ansi-red", "--gp-ansi-bright-red"],
+      ["--gp-ansi-green", "--gp-ansi-bright-green"],
+      ["--gp-ansi-yellow", "--gp-ansi-bright-yellow"],
+      ["--gp-ansi-blue", "--gp-ansi-bright-blue"],
+      ["--gp-ansi-magenta", "--gp-ansi-bright-magenta"],
+      ["--gp-ansi-cyan", "--gp-ansi-bright-cyan"],
+      ["--gp-ansi-white", "--gp-ansi-bright-white"],
+    ];
+    for (const [normal, bright] of pairs) {
+      expect(ansi[bright], `${appearance} ${bright} vs ${normal}`).not.toBe(ansi[normal]);
     }
   });
 
@@ -237,6 +276,35 @@ describe("derive: accent and overrides", () => {
     const result = derive("dark", { ok: "#1a3d24" });
     expect(contrastRatio(triplet(result.tokens["--c-ok"]), triplet(result.tokens["--c-surface-hover"]))).toBeGreaterThanOrEqual(TEXT_MIN);
     expect(result.report.find((e) => e.key === "--c-ok")?.adjusted).toBe(true);
+  });
+
+  it("guards optional syntax and ANSI overrides through ensureContrast", () => {
+    const result = derive("dark", {
+      syntax: { "--c-syntax-keyword": "#261a36" },
+      ansi: { "--gp-ansi-black": "#141a29" },
+    });
+    const surface = triplet(result.tokens["--c-surface"]);
+    const ansiBlack = parseHex(result.ansi["--gp-ansi-black"])!;
+    expect(contrastRatio(ansiBlack, surface)).toBeGreaterThanOrEqual(TEXT_MIN);
+    expect(result.report.find((e) => e.key === "--gp-ansi-black")?.adjusted).toBe(true);
+    expect(result.report.find((e) => e.key === "--c-syntax-keyword")?.adjusted).toBe(true);
+    expect(SYNTAX_KEYS).toContain("--c-syntax-keyword");
+  });
+
+  it("refuses malformed syntax and ANSI override hex values by key", () => {
+    const result = deriveTokens(
+      {
+        ...inputsFor("dark"),
+        syntax: { "--c-syntax-string": "not-a-hex" },
+        ansi: { "--gp-ansi-red": "rgb(1,2,3)" },
+      },
+      "dark",
+    );
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.failures.map((f) => f.key)).toContain("--c-syntax-string");
+      expect(result.failures.map((f) => f.key)).toContain("--gp-ansi-red");
+    }
   });
 
   it("caps a vivid base's chroma so the ladder stays a grey", () => {
