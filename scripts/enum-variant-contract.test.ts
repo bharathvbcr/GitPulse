@@ -364,6 +364,10 @@ const NO_TS_MIRROR = new Map<string, string>([
     "RateWaitReason",
     "rides in workbench RateLimitWait, used only by rate_governor.rs and queue_driver.rs helpers (dead code outside tests); no command or event returns it",
   ],
+  [
+    "LandError",
+    "serialized internally to SQLite (`land_queue_items.error_json`) for cross-process landing broker delivery in engine/land_queue.rs; mapped to status/message strings at the Tauri IPC (`commands/worktrees.rs`) and MCP (`mcp/mod.rs`) boundaries and never crosses IPC directly",
+  ],
 ]);
 
 /** serde's rename_all, for the rules this repo uses. */
