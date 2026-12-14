@@ -14,13 +14,19 @@ import { createMapView } from "./mapView";
 
 export function mountCodeGraphPage(root: HTMLElement, DATA: Record<string, unknown>): void {
   const view = readView(DATA);
-  const rows = new Map<string, Record<string, unknown>>();
-  if (Array.isArray(DATA.nodes)) {
-    for (const raw of DATA.nodes) {
-      const row = asRecord(raw);
-      if (row && typeof row.id === "string") rows.set(row.id, row);
+  let rows: Map<string, Record<string, unknown>> | null = null;
+  const getRow = (id: string): Record<string, unknown> | undefined => {
+    if (!rows) {
+      rows = new Map<string, Record<string, unknown>>();
+      if (Array.isArray(DATA.nodes)) {
+        for (const raw of DATA.nodes) {
+          const row = asRecord(raw);
+          if (row && typeof row.id === "string") rows.set(row.id, row);
+        }
+      }
     }
-  }
+    return rows.get(id);
+  };
   const map = createMapView({
     payload: DATA,
     title: `${view.title} — ${view.suffix}`,
@@ -36,7 +42,7 @@ export function mountCodeGraphPage(root: HTMLElement, DATA: Record<string, unkno
     },
     emptyHint: "This generation has no nodes at this level to draw. Build the index first, or switch level.",
     detailFor: (node) => {
-      const row = rows.get(node.id);
+      const row = getRow(node.id);
       if (!row) return [];
       return view.detailFields.flatMap(([label, key]): Array<[string, string]> => {
         const value = row[key];

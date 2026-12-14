@@ -5,7 +5,14 @@
  * vs total when the sample is capped.
  */
 
-import { DOC_GRAPH_EXTENT, type GraphVizCounts, type GraphVizLink, type GraphVizNode } from "./types";
+import {
+  DOC_GRAPH_EXTENT,
+  type CodeGraphBuffers,
+  type CodeGraphStreamProgress,
+  type GraphVizCounts,
+  type GraphVizLink,
+  type GraphVizNode,
+} from "./types";
 import { languageDisplayName, resolveLanguageKey, type LanguageKey } from "./languages";
 import { nodeFilePath } from "./nodeLabel";
 import { disambiguateSuffixes, splitSegments } from "./labelDisambiguation";
@@ -73,6 +80,51 @@ export interface CodeGraphModel {
   level: string | null;
   generationId: string | null;
   warnings: string[];
+  /** Optional Structure-of-Arrays typed buffers populated by the streaming worker or buildTypedBuffers. */
+  buffers?: CodeGraphBuffers;
+  /** Optional streaming status while the worker is ingesting or refining. */
+  streaming?: CodeGraphStreamProgress | null;
+  /** Optional precomputed language legend to avoid rescanning 100k+ nodes on the main thread. */
+  languageLegend?: Array<{ key: LanguageKey; name: string; count: number }>;
+}
+
+/** Memory guardrail caps for the worker-backed streaming pipeline. */
+export const MAX_STREAMING_NODES = 250_000;
+export const MAX_STREAMING_LINKS = 1_000_000;
+
+/**
+ * Populate Structure-of-Arrays typed buffers from an array of laid-out nodes and links.
+ * Keeps flat geometry in cache-friendly Float32Array / Uint32Array buffers.
+ */
+export function buildTypedBuffers(
+  nodes: readonly LaidOutNode[],
+  links: ReadonlyArray<{ sourceIndex: number; targetIndex: number }>,
+  communities: readonly GraphCommunity[],
+): CodeGraphBuffers {
+  const nodeCount = nodes.length;
+  const linkCount = links.length;
+  const x = new Float32Array(nodeCount);
+  const y = new Float32Array(nodeCount);
+  const radius = new Float32Array(nodeCount);
+  const communityId = new Uint32Array(nodeCount);
+  const degree = new Uint32Array(nodeCount);
+  const sourceIndex = new Uint32Array(linkCount);
+  const targetIndex = new Uint32Array(linkCount);
+  const communityIndex = new Map<string, number>();
+  for (let i = 0; i < communities.length; i++) communityIndex.set(communities[i].name, i);
+  for (let i = 0; i < nodeCount; i++) {
+    const n = nodes[i];
+    x[i] = n.x;
+    y[i] = n.y;
+    radius[i] = n.radius;
+    communityId[i] = communityIndex.get(nodeCommunity(n)) ?? 0;
+    degree[i] = Math.max(0, Math.floor(Number.isFinite(n.degree) ? (n.degree as number) : 0));
+  }
+  for (let i = 0; i < linkCount; i++) {
+    sourceIndex[i] = links[i].sourceIndex;
+    targetIndex[i] = links[i].targetIndex;
+  }
+  return { nodeCount, linkCount, x, y, radius, communityId, degree, sourceIndex, targetIndex };
 }
 
 export interface TruncationLegend {
@@ -129,6 +181,7 @@ function graphCoverageLabel(raw: unknown): string | null {
 export function truncationLegend(
   counts: GraphVizCounts | null,
   coverage?: unknown,
+  streaming?: CodeGraphStreamProgress | null,
 ): TruncationLegend {
   const coverageLabel = graphCoverageLabel(coverage);
   if (!counts) {
@@ -142,10 +195,13 @@ export function truncationLegend(
     };
   }
 
+  const isStreaming = Boolean(streaming && !streaming.converged);
   const nodesTruncated = counts.nodes_truncated || counts.nodes_shown < counts.nodes_total;
-  const nodesLabel = nodesTruncated
+  const nodesLabel = isStreaming
     ? `${counts.nodes_shown} of ${counts.nodes_total} nodes`
-    : `${counts.nodes_total} nodes`;
+    : nodesTruncated
+      ? `${counts.nodes_shown} of ${counts.nodes_total} nodes`
+      : `${counts.nodes_total} nodes`;
 
   let linksLabel: string | null = null;
   if (counts.links_shown != null && counts.links_total != null) {
@@ -158,20 +214,25 @@ export function truncationLegend(
   }
 
   const maxNodes = counts.max_nodes ?? null;
-  let honesty = nodesTruncated
-    ? maxNodes != null
-      ? `Showing ${counts.nodes_shown} of ${counts.nodes_total} nodes (cap ${maxNodes}). This is not the whole graph.`
-      : `Showing ${counts.nodes_shown} of ${counts.nodes_total}. This is not the whole graph.`
-    : null;
+  let honesty: string | null;
+  if (isStreaming) {
+    honesty = `Streaming ${counts.nodes_shown} of ${counts.nodes_total} nodes…`;
+  } else {
+    honesty = nodesTruncated
+      ? maxNodes != null
+        ? `Showing ${counts.nodes_shown} of ${counts.nodes_total} nodes (cap ${maxNodes}). This is not the whole graph.`
+        : `Showing ${counts.nodes_shown} of ${counts.nodes_total}. This is not the whole graph.`
+      : null;
 
-  if (counts.links_shown != null && counts.links_total != null && counts.links_shown < counts.links_total) {
-    honesty = [honesty, `Showing ${counts.links_shown} of ${counts.links_total} links; some relationships are outside this view.`].filter(Boolean).join(" ");
+    if (counts.links_shown != null && counts.links_total != null && counts.links_shown < counts.links_total) {
+      honesty = [honesty, `Showing ${counts.links_shown} of ${counts.links_total} links; some relationships are outside this view.`].filter(Boolean).join(" ");
+    }
   }
 
   return {
     nodesLabel,
     linksLabel,
-    nodesTruncated,
+    nodesTruncated: isStreaming ? false : nodesTruncated,
     maxNodes,
     honesty,
     coverageLabel,
@@ -436,7 +497,10 @@ export function buildCodeGraphModel(
       community: textValue(row.community), area: textValue(row.area), language: textValue(row.language), lang: textValue(row.lang),
       degree: Math.max(0, asFinite(row.degree, asFinite(row.val, 1))),
       val: asFinite(row.val), file_count: count(row.file_count), summary: textValue(row.summary),
-      line: count(row.line), entry: row.entry === true, flags,
+      line: count(row.line), entry: row.entry === true,
+      boundary_hub: row.boundary_hub === true,
+      boundary_count: count(row.boundary_count),
+      flags,
       documentation: row.documentation === true,
       x: typeof row.x === "number" && Number.isFinite(row.x) && Math.abs(row.x) <= 1e7 ? row.x : undefined,
       y: typeof row.y === "number" && Number.isFinite(row.y) && Math.abs(row.y) <= 1e7 ? row.y : undefined,
@@ -456,7 +520,9 @@ export function buildCodeGraphModel(
   const indexById = new Map(nodesRaw.map((n, i) => [n.id, i]));
 
   const links: CodeGraphModel["links"] = [];
-  const linkKeys = new Set<string>();
+  const kindIds = new Map<string, number>();
+  const seenByKind = new Map<number, Set<number>>();
+  const nodeStride = Math.max(1, nodesRaw.length);
   let invalidLinks = 0, duplicateLinks = 0;
   const scanLinks = Math.min(linkRows.length, 500_000);
   for (let i = 0; i < scanLinks; i++) {
@@ -466,9 +532,20 @@ export function buildCodeGraphModel(
     const sourceIndex = indexById.get(source), targetIndex = indexById.get(target);
     if (sourceIndex == null || targetIndex == null) continue;
     const kind = textValue(row.kind);
-    const key = JSON.stringify([source, target, kind ?? ""]);
-    if (linkKeys.has(key)) { duplicateLinks++; continue; }
-    linkKeys.add(key);
+    const kindKey = kind ?? "";
+    let kindId = kindIds.get(kindKey);
+    if (kindId === undefined) {
+      kindId = kindIds.size;
+      kindIds.set(kindKey, kindId);
+    }
+    let seen = seenByKind.get(kindId);
+    if (!seen) {
+      seen = new Set<number>();
+      seenByKind.set(kindId, seen);
+    }
+    const edgeKey = sourceIndex * nodeStride + targetIndex;
+    if (seen.has(edgeKey)) { duplicateLinks++; continue; }
+    seen.add(edgeKey);
     if (links.length >= 50_000) continue;
     const confidence = typeof row.confidence === "number" && Number.isFinite(row.confidence) && row.confidence >= 0 && row.confidence <= 1 ? row.confidence : null;
     links.push({ source, target, sourceIndex, targetIndex, kind, confidence,

@@ -20,8 +20,10 @@
     CODE_GRAPH_LAYOUT_HEIGHT,
     CODE_GRAPH_LAYOUT_WIDTH,
     graphLanguageLegend,
+    streamCodeGraphModel,
     truncationLegend,
     type CodeGraphModel,
+    type CodeGraphStreamHandle,
     clampPitch,
     layoutOnSphere,
     lerpRotation,
@@ -82,6 +84,7 @@
   const FOCUS_TWEEN_MS = 280;
   const KEY_ROTATION = (10 * Math.PI) / 180;
   const GLOBE_ZOOM_MIN = 0.4, GLOBE_ZOOM_MAX = 4;
+  const STREAM_SYNC_THRESHOLD = 1500;
 
   let canvasEl: HTMLCanvasElement | null = $state(null);
   let hostEl: HTMLDivElement | null = $state(null);
@@ -135,22 +138,88 @@
   const hoverScheduler = createFrameScheduler();
   let gpuCtx: CanvasRenderingContext2D | null = null;
   let stopResize: (() => void) | null = null;
+  let streamedModel = $state.raw<CodeGraphModel | null>(null);
+  let activeStreamHandle: CodeGraphStreamHandle | null = null;
 
   const payload = $derived(
     load?.available ? load.payload ?? null : null,
   );
+  const shouldStream = $derived(
+    typeof window !== "undefined" &&
+      payload !== null &&
+      Array.isArray(payload.nodes) &&
+      payload.nodes.length > STREAM_SYNC_THRESHOLD,
+  );
+
+  $effect(() => {
+    const nextPayload = payload;
+    const stream = shouldStream;
+    activeStreamHandle?.cancel();
+    activeStreamHandle = null;
+    if (!stream || !nextPayload) {
+      streamedModel = null;
+      return;
+    }
+    const rawCount = Array.isArray(nextPayload.nodes) ? nextPayload.nodes.length : 0;
+    streamedModel = {
+      nodes: [],
+      links: [],
+      communities: [],
+      counts: nextPayload.counts ?? {
+        nodes_shown: 0,
+        nodes_total: rawCount,
+        nodes_truncated: rawCount > 0,
+      },
+      level: typeof nextPayload.level === "string" ? nextPayload.level : null,
+      generationId: nextPayload.generation_id == null ? null : String(nextPayload.generation_id),
+      warnings: [],
+      streaming: {
+        phase: "coarse",
+        converged: false,
+        nodesLoaded: 0,
+        nodesTotal: rawCount,
+        linksLoaded: 0,
+        linksTotal: 0,
+        pass: 0,
+        totalPasses: 8,
+      },
+    };
+    const handle = streamCodeGraphModel(nextPayload, {
+      width: CODE_GRAPH_LAYOUT_WIDTH,
+      height: CODE_GRAPH_LAYOUT_HEIGHT,
+      onSnapshot(next) {
+        streamedModel = next;
+      },
+    });
+    activeStreamHandle = handle;
+    return () => {
+      handle.cancel();
+      if (activeStreamHandle === handle) activeStreamHandle = null;
+    };
+  });
+
   // Laid out once per payload in a fixed content space. The viewport is only
   // a pan/zoom window onto it, so a splitter drag repaints but never re-lays
   // out (up to 100k nodes and millions of neighbour visits per frame).
-  const model = $derived.by((): CodeGraphModel =>
-    buildCodeGraphModel(payload, CODE_GRAPH_LAYOUT_WIDTH, CODE_GRAPH_LAYOUT_HEIGHT),
-  );
+  const model = $derived.by((): CodeGraphModel => {
+    if (shouldStream && streamedModel) return streamedModel;
+    return buildCodeGraphModel(payload, CODE_GRAPH_LAYOUT_WIDTH, CODE_GRAPH_LAYOUT_HEIGHT);
+  });
   const legend = $derived(
     truncationLegend(
       model.counts,
       payload?.meta?.coverage,
+      model.streaming,
     ),
   );
+  const isStreaming = $derived(Boolean(model.streaming && !model.streaming.converged));
+  const streamingStatusLabel = $derived.by(() => {
+    const s = model.streaming;
+    if (!s || s.converged) return null;
+    if (s.phase === "refining") return "Refining layout…";
+    const pct = s.nodesTotal > 0 ? Math.min(100, Math.round((s.nodesLoaded * 100) / s.nodesTotal)) : 0;
+    return `Streaming ${pct}%…`;
+  });
   const index = $derived(buildGraphIndex(model));
   const selectedNode = $derived(selectedId ? index.nodes.get(selectedId) ?? null : null);
 
@@ -162,9 +231,10 @@
   const unitPoints = $derived.by(() => globeActive ? layoutOnSphere(model) : []);
   const nodeOrder = $derived(new Map(model.nodes.map((node, i) => [node.id, i])));
 
-  const matches = $derived(filterGraphNodes(model, index, {query, community:activeCommunity, language:selectedLanguage, hideTests, hideGenerated, hideNotes, connectedOnly}));
-  const visibleIds = $derived(new Set(matches.map(n => n.id)));
   const filtersActive = $derived(Boolean(query || activeCommunity || selectedLanguage || hideTests || hideGenerated || hideNotes || connectedOnly));
+  const matches = $derived(filtersActive ? filterGraphNodes(model, index, {query, community:activeCommunity, language:selectedLanguage, hideTests, hideGenerated, hideNotes, connectedOnly}) : model.nodes);
+  const visibleIds = $derived(new Set(matches.map(n => n.id)));
+  const paintVisibleIds = $derived(filtersActive ? visibleIds : null);
   const inspectedNode = $derived(selectedNode ?? (hoveredId ? index.nodes.get(hoveredId) ?? null : null));
   const openPath = $derived(inspectedNode ? graphNodeOpenPath(inspectedNode) : null);
   const trace = $derived(selectedId || hoveredId ? traceGraph(index, selectedId || hoveredId || "", direction, depth, visibleIds) : null);
@@ -238,7 +308,7 @@
     // directly: counts/generation are not a valid cache key for graph content.
     paintCodeGraph(gpuCtx, {
       model, widthCss: width, heightCss: height, panX, panY, scale,
-      selectedId, hoveredId, visibleIds, traceIds:trace?.ids, traceEdges:trace?.edges, showLabels, light,
+      selectedId, hoveredId, visibleIds: paintVisibleIds, traceIds:trace?.ids, traceEdges:trace?.edges, showLabels, light,
       theme: currentTheme(), activeCommunity, globe: globeFrame(),
     });
   }
@@ -291,7 +361,7 @@
     hoverScheduler.schedule(() => {
       if (!canvasEl || dragging) return;
       const rect = canvasEl.getBoundingClientRect();
-      const hit = hitTestCodeGraph(model, pt.x - rect.left, pt.y - rect.top, panX, panY, scale, visibleIds, globeFrame());
+      const hit = hitTestCodeGraph(model, pt.x - rect.left, pt.y - rect.top, panX, panY, scale, paintVisibleIds, globeFrame());
       const next = hit?.kind === "node" ? hit.id : null;
       if (next !== hoveredId) {
         hoveredId = next;
@@ -506,6 +576,8 @@
   });
 
   onDestroy(() => {
+    activeStreamHandle?.cancel();
+    activeStreamHandle = null;
     scheduler.cancel();
     hoverScheduler.cancel();
     cancelTween();
@@ -581,11 +653,17 @@
   });
 
   $effect(() => {
+    if (globeActive && activeStreamHandle && model.nodes.length > STREAM_SYNC_THRESHOLD && !model.buffers?.sphereX) {
+      activeStreamHandle.requestSphere();
+    }
+  });
+
+  $effect(() => {
     // Repaint when model, viewport, or visual state changes.
     void model;
     void width;
     void height;
-    void visibleIds;
+    void paintVisibleIds;
     void trace;
     void activeCommunity;
     void selectedId;
@@ -627,6 +705,7 @@
             {#if legend.linksLabel}<span>· {legend.linksLabel}</span>{/if}
             <span>· {model.communities.length} groups</span>
             <span>·</span><span data-testid="graph-filter-count">{matches.length} of {model.nodes.length} match filters</span>
+            {#if streamingStatusLabel}<span class="map-stream-status" data-testid="code-graph-streaming">{streamingStatusLabel}</span>{/if}
             {#if filtersActive}<button type="button" class="gp-btn" data-size="sm" data-testid="map-clear-filters" onclick={clearFilters}>Clear filters</button>{/if}
           {/if}
         </div>
@@ -767,9 +846,9 @@
       </aside>
     {/if}
 
-    {#if !loading && load?.available && model.nodes.length === 0}
+    {#if !loading && !isStreaming && load?.available && model.nodes.length === 0}
       <div class="map-empty"><EmptyState icon={Network} title="No nodes to display" hint="This graph payload is empty." compact /></div>
-    {:else if !loading && load?.available && matches.length === 0}
+    {:else if !loading && !isStreaming && load?.available && matches.length === 0}
       <div class="map-empty"><EmptyState icon={Filter} title="No nodes match the current filters" hint="Clear filters to show all loaded nodes." compact /></div>
     {/if}
 
@@ -813,6 +892,7 @@
   .map-about:hover { color: rgb(var(--c-text)); }
   .map-about:focus-visible { outline: 2px solid rgb(var(--c-accent)); outline-offset: 2px; }
   .map-counts { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 5px; font-size: var(--text-meta); color: var(--map-muted); }
+  .map-stream-status { display: inline-flex; align-items: center; padding: 1px 8px; border-radius: var(--gp-r-full); background: rgb(var(--c-accent) / 0.14); color: rgb(var(--c-accent)); font-size: var(--text-micro); font-weight: 500; font-variant-numeric: tabular-nums; }
   canvas:focus-visible { outline: 2px solid rgb(var(--c-accent)); outline-offset: 2px; }
   .map-honesty { margin: 0; padding: 0 20px 10px; color: rgb(var(--c-warn)); font-size: var(--text-meta); }
   .map-group-row { display: flex; min-width: 0; }

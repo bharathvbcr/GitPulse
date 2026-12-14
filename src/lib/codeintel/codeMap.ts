@@ -33,17 +33,31 @@ import {
   type CodeGraphModel,
   type LaidOutNode,
 } from "../../../src-tauri/vendored/devmap-query/assets/code-map/src/graphPayload";
-import type { GraphVizLink, GraphVizNode } from "../../../src-tauri/vendored/devmap-query/assets/code-map/src/types";
+import {
+  streamCodeGraphModel as packageStreamCodeGraphModel,
+  type CodeGraphStreamHandle,
+  type CodeGraphStreamOptions,
+} from "../../../src-tauri/vendored/devmap-query/assets/code-map/src/graphWorker";
+import type {
+  CodeGraphBuffers,
+  CodeGraphStreamPhase,
+  CodeGraphStreamProgress,
+  GraphVizLink,
+  GraphVizNode,
+} from "../../../src-tauri/vendored/devmap-query/assets/code-map/src/types";
 
 export * from "../../../src-tauri/vendored/devmap-query/assets/code-map/src/areaTree";
 export * from "../../../src-tauri/vendored/devmap-query/assets/code-map/src/areaTreeNav";
 export * from "../../../src-tauri/vendored/devmap-query/assets/code-map/src/globeLayout";
 export * from "../../../src-tauri/vendored/devmap-query/assets/code-map/src/graphNavigation";
 export {
+  buildTypedBuffers,
   CODE_GRAPH_LAYOUT_HEIGHT,
   CODE_GRAPH_LAYOUT_WIDTH,
   graphLanguageLegend,
   isGraphTestPath,
+  MAX_STREAMING_LINKS,
+  MAX_STREAMING_NODES,
   nodeCommunity,
   nodeLanguageKey,
   normalizeCounts,
@@ -53,6 +67,16 @@ export {
   type LaidOutNode,
   type TruncationLegend,
 } from "../../../src-tauri/vendored/devmap-query/assets/code-map/src/graphPayload";
+export {
+  createInlineWorkerSource,
+  type CodeGraphStreamHandle,
+  type CodeGraphStreamOptions,
+} from "../../../src-tauri/vendored/devmap-query/assets/code-map/src/graphWorker";
+export type {
+  CodeGraphBuffers,
+  CodeGraphStreamPhase,
+  CodeGraphStreamProgress,
+};
 export * from "../../../src-tauri/vendored/devmap-query/assets/code-map/src/labelDisambiguation";
 export * from "../../../src-tauri/vendored/devmap-query/assets/code-map/src/nodeLabel";
 export {
@@ -108,6 +132,15 @@ export function buildCodeGraphModel(
   // without double-counting.
   layoutCount += 1;
   return packageBuildCodeGraphModel(payload, width, height);
+}
+
+/** Stream a render model progressively from an inline Blob Web Worker and count its layout pass. */
+export function streamCodeGraphModel(
+  payload: unknown,
+  options: CodeGraphStreamOptions,
+): CodeGraphStreamHandle {
+  layoutCount += 1;
+  return packageStreamCodeGraphModel(payload, options);
 }
 
 /** Hit-test in CSS pixel space and count each invocation. */

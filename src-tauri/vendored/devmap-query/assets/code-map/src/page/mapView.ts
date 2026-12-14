@@ -22,10 +22,12 @@ import {
   CODE_GRAPH_LAYOUT_HEIGHT,
   CODE_GRAPH_LAYOUT_WIDTH,
   graphLanguageLegend,
+  normalizeCounts,
   truncationLegend,
   type CodeGraphModel,
   type LaidOutNode,
 } from "../graphPayload";
+import { streamCodeGraphModel, type CodeGraphStreamHandle } from "../graphWorker";
 import {
   clampPitch,
   layoutOnSphere,
@@ -36,7 +38,7 @@ import {
   type GlobeView,
   type ProjectedPoint,
 } from "../globeLayout";
-import { buildGraphIndex, filterGraphNodes, fitGraphView, graphNodeOpenPath, traceGraph, type TraceDirection } from "../graphNavigation";
+import { buildGraphIndex, filterGraphNodes, fitGraphView, graphNodeOpenPath, traceGraph, type GraphIndex, type TraceDirection } from "../graphNavigation";
 import type { LanguageColorFor, LanguageKey } from "../languages";
 import { defaultLanguageColor } from "../languages";
 import { copyToClipboard } from "./clipboard";
@@ -115,15 +117,66 @@ function pathText(node: { path?: string; id: string }): string {
   return node.path || node.id;
 }
 
+const STREAM_SYNC_THRESHOLD = 1500;
+
+function readRawPayloadMeta(payload: unknown): { nodeCount: number; level: string | null; counts: ReturnType<typeof normalizeCounts> } {
+  if (payload === null || typeof payload !== "object") return { nodeCount: 0, level: null, counts: null };
+  const nodes: unknown = Reflect.get(payload, "nodes");
+  const levelVal: unknown = Reflect.get(payload, "level");
+  const countsVal: unknown = Reflect.get(payload, "counts");
+  return {
+    nodeCount: Array.isArray(nodes) ? nodes.length : 0,
+    level: typeof levelVal === "string" ? levelVal : null,
+    counts: normalizeCounts(countsVal),
+  };
+}
+
 export function createMapView(options: MapViewOptions): MapViewHandle {
-  const model = buildCodeGraphModel(options.payload, CODE_GRAPH_LAYOUT_WIDTH, CODE_GRAPH_LAYOUT_HEIGHT);
-  const index = buildGraphIndex(model);
-  const legend = truncationLegend(model.counts, readCoverage(options.payload));
-  const languages = graphLanguageLegend(model.nodes);
-  const nodeOrder = new Map(model.nodes.map((node, i) => [node.id, i]));
+  const rawMeta = readRawPayloadMeta(options.payload);
+  const useStreaming = rawMeta.nodeCount > STREAM_SYNC_THRESHOLD;
+  let model: CodeGraphModel = useStreaming
+    ? {
+        nodes: [],
+        links: [],
+        communities: [],
+        counts: rawMeta.counts ?? {
+          nodes_shown: 0,
+          nodes_total: rawMeta.nodeCount,
+          nodes_truncated: rawMeta.nodeCount > 0,
+        },
+        level: rawMeta.level,
+        generationId: null,
+        warnings: [],
+        streaming: {
+          phase: "coarse",
+          converged: false,
+          nodesLoaded: 0,
+          nodesTotal: rawMeta.nodeCount,
+          linksLoaded: 0,
+          linksTotal: 0,
+          pass: 0,
+          totalPasses: 8,
+        },
+      }
+    : buildCodeGraphModel(options.payload, CODE_GRAPH_LAYOUT_WIDTH, CODE_GRAPH_LAYOUT_HEIGHT);
+  let cachedIndex: GraphIndex | null = useStreaming ? null : buildGraphIndex(model);
+  const getIndex = (): GraphIndex => {
+    if (!cachedIndex) cachedIndex = buildGraphIndex(model);
+    return cachedIndex;
+  };
+  let legend = truncationLegend(model.counts, readCoverage(options.payload), model.streaming);
+  let languages = useStreaming ? [] : graphLanguageLegend(model.nodes);
+  let nodeOrder: Map<string, number> | null = useStreaming ? null : new Map(model.nodes.map((node, i) => [node.id, i]));
+  const getNodeOrder = (): Map<string, number> => {
+    if (!nodeOrder) nodeOrder = new Map(model.nodes.map((node, i) => [node.id, i]));
+    return nodeOrder;
+  };
   const colorFor = options.colorFor ?? defaultLanguageColor;
   const flagFilters = options.flagFilters ?? [];
-  const globeAvailable = /^(?:file|symbol)s?$/.test(model.level ?? "");
+  const globeAvailable = /^(?:file|symbol)s?$/.test((model.level ?? rawMeta.level) ?? "");
+  let streamHandle: CodeGraphStreamHandle | null = null;
+  let hasFitted = false;
+  let userMovedView = false;
 
   // ---- state ---------------------------------------------------------------
   let width = 640;
@@ -164,11 +217,13 @@ export function createMapView(options: MapViewOptions): MapViewHandle {
   let theme: CodeGraphTheme = DEFAULT_CODE_GRAPH_THEME;
   let themeFor: boolean | null = null;
   let matches: LaidOutNode[] = model.nodes;
-  let visibleIds: ReadonlySet<string> = new Set(model.nodes.map((n) => n.id));
+  let visibleIds: ReadonlySet<string> | null = null;
   let destroyed = false;
   const projectionScratch: ProjectedPoint[] = [];
   let unitPoints: ReturnType<typeof layoutOnSphere> = [];
   const cleanups: Array<() => void> = [];
+
+  const isNodeVisible = (id: string): boolean => visibleIds === null || visibleIds.has(id);
 
   const globeActive = (): boolean => globeOn && globeAvailable;
 
@@ -240,14 +295,27 @@ export function createMapView(options: MapViewOptions): MapViewHandle {
 
   // ---- derived -------------------------------------------------------------
   function recompute(): void {
-    const base = filterGraphNodes(model, index, {
-      query, community: activeCommunity, language: selectedLanguage, hideTests, hideGenerated, hideNotes, connectedOnly,
-    });
-    matches = requiredFlags.size === 0
-      ? base
-      : base.filter((node) => [...requiredFlags].every((flag) => (node.flags ?? []).some((f) => f.flag === flag)));
-    visibleIds = new Set(matches.map((n) => n.id));
-    if (globeActive() && unitPoints.length === 0) unitPoints = layoutOnSphere(model);
+    if (!filtersActive()) {
+      matches = model.nodes;
+      visibleIds = null;
+    } else {
+      const base = filterGraphNodes(model, getIndex(), {
+        query, community: activeCommunity, language: selectedLanguage, hideTests, hideGenerated, hideNotes, connectedOnly,
+      });
+      matches = requiredFlags.size === 0
+        ? base
+        : base.filter((node) => [...requiredFlags].every((flag) => (node.flags ?? []).some((f) => f.flag === flag)));
+      visibleIds = new Set(matches.map((n) => n.id));
+    }
+    if (globeActive() && unitPoints.length !== model.nodes.length) {
+      if (model.buffers?.sphereX && model.buffers.sphereX.length === model.nodes.length) {
+        unitPoints = layoutOnSphere(model);
+      } else if (streamHandle && model.nodes.length > STREAM_SYNC_THRESHOLD) {
+        streamHandle.requestSphere();
+      } else {
+        unitPoints = layoutOnSphere(model);
+      }
+    }
   }
 
   const filtersActive = (): boolean =>
@@ -272,7 +340,16 @@ export function createMapView(options: MapViewOptions): MapViewHandle {
 
   function globeFrame(): CodeGraphGlobeFrame | null {
     if (!globeActive()) return null;
-    if (unitPoints.length === 0) unitPoints = layoutOnSphere(model);
+    if (unitPoints.length !== model.nodes.length) {
+      if (model.buffers?.sphereX && model.buffers.sphereX.length === model.nodes.length) {
+        unitPoints = layoutOnSphere(model);
+      } else if (streamHandle && model.nodes.length > STREAM_SYNC_THRESHOLD) {
+        streamHandle.requestSphere();
+        return null;
+      } else {
+        unitPoints = layoutOnSphere(model);
+      }
+    }
     const view = globeView();
     return { projection: projectOrthographic(unitPoints, view, projectionScratch), cx: view.cx, cy: view.cy, radius: view.radius * view.zoom };
   }
@@ -296,7 +373,7 @@ export function createMapView(options: MapViewOptions): MapViewHandle {
       canvas.height = wantH;
     }
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    const trace = selectedId || hoveredId ? traceGraph(index, selectedId || hoveredId || "", direction, depth, visibleIds) : null;
+    const trace = selectedId || hoveredId ? traceGraph(getIndex(), selectedId || hoveredId || "", direction, depth, visibleIds ?? undefined) : null;
     paintCodeGraph(ctx, {
       model, widthCss: width, heightCss: height, panX, panY, scale, selectedId, hoveredId, visibleIds,
       traceIds: trace?.ids, traceEdges: trace?.edges, showLabels, light, colorFor,
@@ -323,6 +400,7 @@ export function createMapView(options: MapViewOptions): MapViewHandle {
   }
 
   function zoomAt(factor: number, x = width / 2, y = height / 2): void {
+    userMovedView = true;
     if (globeActive()) {
       globeZoom = Math.min(GLOBE_ZOOM_MAX, Math.max(GLOBE_ZOOM_MIN, globeZoom * factor));
     } else {
@@ -357,7 +435,7 @@ export function createMapView(options: MapViewOptions): MapViewHandle {
   }
 
   function faceNode(id: string): void {
-    const at = nodeOrder.get(id);
+    const at = getNodeOrder().get(id);
     const point = at === undefined ? undefined : unitPoints[at];
     if (!point) return;
     cancelTween();
@@ -382,8 +460,9 @@ export function createMapView(options: MapViewOptions): MapViewHandle {
   }
 
   function focusNodeById(id: string): void {
-    const node = index.nodes.get(id);
-    if (!node || !visibleIds.has(id)) return;
+    const node = getIndex().nodes.get(id);
+    if (!node || !isNodeVisible(id)) return;
+    userMovedView = true;
     selectedId = id;
     query = "";
     searchInput.value = "";
@@ -473,6 +552,7 @@ export function createMapView(options: MapViewOptions): MapViewHandle {
   canvas.addEventListener("pointermove", (e) => {
     const pt = { x: e.clientX, y: e.clientY };
     if (dragging) {
+      userMovedView = true;
       dragDistance = Math.max(dragDistance, Math.hypot(pt.x - pointerStart.x, pt.y - pointerStart.y));
       if (globeActive()) {
         const turned = rotateByDrag({ yaw, pitch }, pt.x - lastPointer.x, pt.y - lastPointer.y, globeRadius() * globeZoom);
@@ -546,9 +626,10 @@ export function createMapView(options: MapViewOptions): MapViewHandle {
     else if (e.key === "-") zoomAt(1 / 1.2);
     else if (e.key === "0") resetView();
     else if (e.key === "Enter") {
-      const node = selectedId ? index.nodes.get(selectedId) : undefined;
+      const node = selectedId ? getIndex().nodes.get(selectedId) : undefined;
       if (node) void copyPath(node);
     } else if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(e.key)) {
+      userMovedView = true;
       if (globeActive()) {
         cancelTween();
         yaw += e.key === "ArrowLeft" ? KEY_ROTATION : e.key === "ArrowRight" ? -KEY_ROTATION : 0;
@@ -618,6 +699,11 @@ export function createMapView(options: MapViewOptions): MapViewHandle {
     if (legend.linksLabel) parts.push(h("span", { text: `· ${legend.linksLabel}` }));
     parts.push(h("span", { text: `· ${model.communities.length} groups` }));
     parts.push(h("span", { text: `· ${matches.length} of ${model.nodes.length} match filters`, attrs: { "data-testid": "graph-filter-count" } }));
+    if (model.streaming && !model.streaming.converged) {
+      const pct = model.streaming.nodesTotal > 0 ? Math.min(100, Math.round((model.streaming.nodesLoaded * 100) / model.streaming.nodesTotal)) : 0;
+      const stageText = model.streaming.phase === "refining" ? "Refining layout…" : `Streaming ${pct}%…`;
+      parts.push(h("span", { class: "cm-stream-status", text: stageText, attrs: { "data-testid": "code-graph-streaming" } }));
+    }
     if (filtersActive()) parts.push(clearFiltersBtn);
     replaceChildren(counts, ...parts);
     const lines = composeMapNoteLines({
@@ -746,18 +832,19 @@ export function createMapView(options: MapViewOptions): MapViewHandle {
   }
 
   function refreshNeighbors(): void {
-    const selected = selectedId ? index.nodes.get(selectedId) : undefined;
+    const idx = selectedId ? getIndex() : null;
+    const selected = selectedId && idx ? idx.nodes.get(selectedId) : undefined;
     neighbors.hidden = !selected || !results.hidden;
-    if (!selected || !results.hidden) return;
-    const trace = traceGraph(index, selected.id, direction, depth, visibleIds);
+    if (!selected || !idx || !results.hidden) return;
+    const trace = traceGraph(idx, selected.id, direction, depth, visibleIds ?? undefined);
     const rows = (["outgoing", "incoming", "related"] as const).flatMap((side) =>
-      (index[side].get(selected.id) ?? []).flatMap((edgeIndex) => {
+      (idx[side].get(selected.id) ?? []).flatMap((edgeIndex) => {
         const link = model.links[edgeIndex];
-        const other = index.nodes.get(side === "related" ? (link.source === selected.id ? link.target : link.source) : side === "outgoing" ? link.target : link.source);
+        const other = idx.nodes.get(side === "related" ? (link.source === selected.id ? link.target : link.source) : side === "outgoing" ? link.target : link.source);
         return other ? [{ side, edgeIndex, node: other, link }] : [];
       }),
     );
-    const shownRows = rows.filter((row) => visibleIds.has(row.node.id) && (row.side === "related" || direction === "both" || row.side === direction));
+    const shownRows = rows.filter((row) => isNodeVisible(row.node.id) && (row.side === "related" || direction === "both" || row.side === direction));
     const pages = Math.max(1, Math.ceil(shownRows.length / CONNECTION_PAGE));
     connectionPage = Math.min(connectionPage, pages - 1);
     const dirSelect = h(
@@ -792,13 +879,14 @@ export function createMapView(options: MapViewOptions): MapViewHandle {
   }
 
   function refreshInspector(): void {
-    const selected = selectedId ? index.nodes.get(selectedId) : undefined;
-    const node = selected ?? (hoveredId ? index.nodes.get(hoveredId) : undefined);
-    if (!node) {
+    const idx = selectedId || hoveredId ? getIndex() : null;
+    const selected = selectedId && idx ? idx.nodes.get(selectedId) : undefined;
+    const node = selected ?? (hoveredId && idx ? idx.nodes.get(hoveredId) : undefined);
+    if (!node || !idx) {
       replaceChildren(inspector, h("span", { class: "cm-muted cm-grow", text: "Select a node to inspect its file and connections." }), h("span", { class: "cm-muted", text: "Node size reflects connectivity" }));
       return;
     }
-    const connected = new Set([...(index.outgoing.get(node.id) ?? []), ...(index.incoming.get(node.id) ?? []), ...(index.related.get(node.id) ?? [])]).size;
+    const connected = new Set([...(idx.outgoing.get(node.id) ?? []), ...(idx.incoming.get(node.id) ?? []), ...(idx.related.get(node.id) ?? [])]).size;
     const details = (options.detailFor?.(node) ?? []).filter(([, value]) => value);
     const open = graphNodeOpenPath(node);
     replaceChildren(
@@ -815,8 +903,9 @@ export function createMapView(options: MapViewOptions): MapViewHandle {
   }
 
   function refreshEmpty(): void {
-    const none = model.nodes.length === 0;
-    const filtered = !none && matches.length === 0;
+    const streaming = Boolean(model.streaming && !model.streaming.converged);
+    const none = !streaming && model.nodes.length === 0;
+    const filtered = !none && !streaming && matches.length === 0;
     empty.hidden = !(none || filtered);
     if (empty.hidden) return;
     replaceChildren(
@@ -868,17 +957,17 @@ export function createMapView(options: MapViewOptions): MapViewHandle {
     value: () => {
       const globe = globeFrame();
       const nodes = model.nodes.flatMap((node, i) => {
-        if (!visibleIds.has(node.id)) return [];
+        if (!isNodeVisible(node.id)) return [];
         const at = globe ? globe.projection[i] : null;
         return [{
           id: node.id,
-          x: at ? at.x : node.x * scale + panX,
-          y: at ? at.y : node.y * scale + panY,
-          r: node.radius * (at ? 1 : scale),
+          x: at ? at.x : (model.buffers ? model.buffers.x[i] : node.x) * scale + panX,
+          y: at ? at.y : (model.buffers ? model.buffers.y[i] : node.y) * scale + panY,
+          r: (model.buffers ? model.buffers.radius[i] : node.radius) * (at ? 1 : scale),
           front: at ? at.front : true,
         }];
       });
-      return { globe: globe !== null, width, height, scale, panX, panY, yaw, pitch, zoom: globeZoom, flatZoomMin: FLAT_ZOOM_MIN, flatZoomMax: FLAT_ZOOM_MAX, nodes };
+      return { globe: globe !== null, width, height, scale, panX, panY, yaw, pitch, zoom: globeZoom, flatZoomMin: FLAT_ZOOM_MIN, flatZoomMax: FLAT_ZOOM_MAX, streaming: model.streaming ?? null, nodes };
     },
   });
 
@@ -887,26 +976,58 @@ export function createMapView(options: MapViewOptions): MapViewHandle {
   resizeObserver?.observe(stage);
   cleanups.push(onSchemeChange(() => { light = prefersLight(); themeFor = null; refresh(); }));
 
+  if (useStreaming) {
+    streamHandle = streamCodeGraphModel(options.payload, {
+      width: CODE_GRAPH_LAYOUT_WIDTH,
+      height: CODE_GRAPH_LAYOUT_HEIGHT,
+      onSnapshot(nextModel) {
+        if (destroyed) return;
+        model = nextModel;
+        cachedIndex = null;
+        nodeOrder = null;
+        legend = truncationLegend(model.counts, readCoverage(options.payload), model.streaming);
+        if (nextModel.streaming?.converged) {
+          languages = model.languageLegend ?? (model.nodes.length <= 20_000 ? graphLanguageLegend(model.nodes) : []);
+        }
+        recompute();
+        if (!hasFitted && !userMovedView && model.nodes.length > 0) {
+          hasFitted = true;
+          resetFlatView();
+        }
+        refresh();
+      },
+    });
+    cleanups.push(() => {
+      streamHandle?.cancel();
+      streamHandle = null;
+    });
+  }
+
   recompute();
   refresh();
   // The first fit needs the real stage size, which exists once the host attaches the element.
   requestAnimationFrame(() => {
     measure();
-    resetFlatView();
+    if (!userMovedView && model.nodes.length > 0) {
+      hasFitted = true;
+      resetFlatView();
+    }
     refreshZoom();
     schedulePaint();
   });
 
   return {
     element,
-    model,
+    get model() {
+      return model;
+    },
     focusNode(id) {
-      if (!index.nodes.has(id)) return false;
-      if (!visibleIds.has(id)) clearFilters();
+      if (!getIndex().nodes.has(id)) return false;
+      if (!isNodeVisible(id)) clearFilters();
       focusNodeById(id);
       return true;
     },
-    hasNode: (id) => index.nodes.has(id),
+    hasNode: (id) => getIndex().nodes.has(id),
     measure,
     destroy() {
       destroyed = true;

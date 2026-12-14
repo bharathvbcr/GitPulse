@@ -43,6 +43,8 @@ export interface GraphVizNode {
   file_count?: number;
   summary?: string;
   entry?: boolean;
+  boundary_hub?: boolean;
+  boundary_count?: number;
   /** Optional layout coordinates when the payload supplies them. */
   x?: number;
   y?: number;
@@ -85,3 +87,36 @@ export interface GraphVizPayload {
     [key: string]: unknown;
   };
 }
+
+/**
+ * Structure-of-Arrays (SoA) typed-array storage for flat and sphere layouts.
+ * Transferred zero-copy between the inline Blob Web Worker and the main thread.
+ */
+export interface CodeGraphBuffers {
+  nodeCount: number;
+  linkCount: number;
+  x: Float32Array;
+  y: Float32Array;
+  radius: Float32Array;
+  communityId: Uint32Array;
+  degree: Uint32Array;
+  sourceIndex: Uint32Array;
+  targetIndex: Uint32Array;
+  sphereX?: Float32Array;
+  sphereY?: Float32Array;
+  sphereZ?: Float32Array;
+}
+
+export type CodeGraphStreamPhase = "coarse" | "streaming" | "refining" | "converged";
+
+export interface CodeGraphStreamProgress {
+  phase: CodeGraphStreamPhase;
+  converged: boolean;
+  nodesLoaded: number;
+  nodesTotal: number;
+  linksLoaded: number;
+  linksTotal: number;
+  pass: number;
+  totalPasses: number;
+}
+

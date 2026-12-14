@@ -9,7 +9,7 @@
  * `sourceIndex`/`targetIndex` stay valid without remapping.
  */
 
-import type { GraphVizNode } from "./types";
+import type { CodeGraphBuffers, GraphVizNode } from "./types";
 
 export interface SpherePoint {
   x: number;
@@ -20,6 +20,7 @@ export interface SpherePoint {
 /** The slice of `CodeGraphModel` the layout reads. */
 export interface GlobeModelInput {
   nodes: ReadonlyArray<Pick<GraphVizNode, "id" | "community" | "area" | "degree" | "val">>;
+  buffers?: Pick<CodeGraphBuffers, "sphereX" | "sphereY" | "sphereZ"> | null;
 }
 
 export interface GlobeView {
@@ -151,6 +152,12 @@ export function layoutOnSphere(model: GlobeModelInput): SpherePoint[] {
   const nodes = model.nodes;
   const total = nodes.length;
   if (total === 0) return [];
+  const sx = model.buffers?.sphereX, sy = model.buffers?.sphereY, sz = model.buffers?.sphereZ;
+  if (sx && sy && sz && sx.length === total && sy.length === total && sz.length === total) {
+    const out: SpherePoint[] = new Array<SpherePoint>(total);
+    for (let i = 0; i < total; i++) out[i] = { x: sx[i], y: sy[i], z: sz[i] };
+    return out;
+  }
 
   const byKey = new Map<string, number[]>();
   nodes.forEach((node, index) => {
