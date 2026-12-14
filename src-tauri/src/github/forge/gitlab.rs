@@ -4,8 +4,11 @@
 //! with `GITLAB_TOKEN` / `GL_TOKEN` environment fallback. Zero proxy/relay coupling.
 
 use super::{
-    forge_http_request, lookup_forge_token, validate_https_api_base, ForgeIssue, ForgeKind,
-    ForgeNoteReceipt, ForgePipelineRun, ForgeProvider, ForgePullRequest, ForgeRepoRef,
+    forge_http_request, lookup_forge_token, normalize_review_side, validate_https_api_base,
+    validate_review_comment_body, validate_review_path, validate_thread_id,
+    ForgeBatchedReviewInput, ForgeInlineCommentInput, ForgeIssue, ForgeKind, ForgeNoteReceipt,
+    ForgePipelineRun, ForgeProvider, ForgePullRequest, ForgeRepoRef, ForgeReviewCapabilities,
+    ForgeReviewComment, ForgeReviewThread,
 };
 use crate::ipc_error::CommandError;
 use http::Method;
@@ -81,6 +84,15 @@ impl ForgeProvider for GitLabProvider {
         ForgeKind::GitLab
     }
 
+    fn review_capabilities(&self) -> ForgeReviewCapabilities {
+        ForgeReviewCapabilities {
+            supports_inline_comments: true,
+            supports_replies: true,
+            supports_resolve: true,
+            supports_batched_review: false,
+        }
+    }
+
     fn list_pull_requests(
         &self,
         repo: &ForgeRepoRef,
@@ -126,6 +138,125 @@ impl ForgeProvider for GitLabProvider {
             )));
         }
         parse_gitlab_note(&resp.body)
+    }
+
+    fn list_review_threads(
+        &self,
+        repo: &ForgeRepoRef,
+        mr_iid: u64,
+    ) -> Result<Vec<ForgeReviewThread>, CommandError> {
+        if mr_iid == 0 {
+            return Err(CommandError::plain("Invalid GitLab merge request number"));
+        }
+        let body = self.get_json(
+            repo,
+            &format!("merge_requests/{mr_iid}/discussions?per_page=100"),
+        )?;
+        parse_gitlab_discussions(&body)
+    }
+
+    fn post_inline_comment(
+        &self,
+        repo: &ForgeRepoRef,
+        input: &ForgeInlineCommentInput,
+    ) -> Result<ForgeReviewComment, CommandError> {
+        if input.pr_number == 0 {
+            return Err(CommandError::plain("Invalid GitLab merge request number"));
+        }
+        let body = validate_review_comment_body(&input.body)?;
+        let token = Self::auth_token(&repo.host).ok_or_else(|| {
+            CommandError::from(format!(
+                "Posting a GitLab inline comment to {} requires a token in Keychain or GITLAB_TOKEN",
+                repo.host
+            ))
+        })?;
+        let headers = [("PRIVATE-TOKEN", token.as_str(), true)];
+
+        let reply_discussion_id = input
+            .thread_id
+            .as_deref()
+            .or(input.in_reply_to_id.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        if let Some(discussion_raw) = reply_discussion_id {
+            let discussion_id = validate_thread_id(discussion_raw)?;
+            let url = Self::project_endpoint(
+                repo,
+                &format!(
+                    "merge_requests/{}/discussions/{discussion_id}/notes",
+                    input.pr_number
+                ),
+            )?;
+            let payload = serde_json::json!({ "body": body });
+            let resp = forge_http_request(Method::POST, url, &headers, Some(&payload))?;
+            if !(200..300).contains(&resp.status) {
+                return Err(CommandError::from(format!(
+                    "GitLab discussion reply failed with HTTP {}",
+                    resp.status
+                )));
+            }
+            return parse_gitlab_discussion_note_response(&resp.body, Some(discussion_id));
+        }
+
+        let mr_bytes = self.get_json(repo, &format!("merge_requests/{}", input.pr_number))?;
+        let diff_refs = parse_gitlab_mr_diff_refs(&mr_bytes)?;
+        let payload = build_gitlab_inline_discussion_payload(input, &diff_refs)?;
+        let url = Self::project_endpoint(
+            repo,
+            &format!("merge_requests/{}/discussions", input.pr_number),
+        )?;
+        let resp = forge_http_request(Method::POST, url, &headers, Some(&payload))?;
+        if !(200..300).contains(&resp.status) {
+            return Err(CommandError::from(format!(
+                "GitLab inline discussion post failed with HTTP {}",
+                resp.status
+            )));
+        }
+        parse_gitlab_created_discussion_comment(&resp.body)
+    }
+
+    fn set_thread_resolved(
+        &self,
+        repo: &ForgeRepoRef,
+        mr_iid: u64,
+        thread_id: &str,
+        resolved: bool,
+    ) -> Result<bool, CommandError> {
+        if mr_iid == 0 {
+            return Err(CommandError::plain("Invalid GitLab merge request number"));
+        }
+        let discussion_id = validate_thread_id(thread_id)?;
+        let token = Self::auth_token(&repo.host).ok_or_else(|| {
+            CommandError::from(format!(
+                "Resolving a GitLab discussion on {} requires a token in Keychain or GITLAB_TOKEN",
+                repo.host
+            ))
+        })?;
+        let url = Self::project_endpoint(
+            repo,
+            &format!("merge_requests/{mr_iid}/discussions/{discussion_id}"),
+        )?;
+        let payload = serde_json::json!({ "resolved": resolved });
+        let headers = [("PRIVATE-TOKEN", token.as_str(), true)];
+        let resp = forge_http_request(Method::PUT, url, &headers, Some(&payload))?;
+        if !(200..300).contains(&resp.status) {
+            return Err(CommandError::from(format!(
+                "GitLab discussion resolve update failed with HTTP {}",
+                resp.status
+            )));
+        }
+        Ok(resolved)
+    }
+
+    fn submit_batched_review(
+        &self,
+        _repo: &ForgeRepoRef,
+        _input: &ForgeBatchedReviewInput,
+    ) -> Result<ForgeNoteReceipt, CommandError> {
+        Err(CommandError::plain(
+            "GitLab does not support batched pending reviews via this API.",
+        ))
     }
 }
 
@@ -277,6 +408,235 @@ pub fn parse_gitlab_note(bytes: &[u8]) -> Result<ForgeNoteReceipt, CommandError>
     })
 }
 
+/// GitLab MR `diff_refs` SHAs required to anchor new inline diff discussions.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct GitLabDiffRefs {
+    pub base_sha: String,
+    pub start_sha: String,
+    pub head_sha: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitLabMrDetailRaw {
+    diff_refs: Option<GitLabDiffRefs>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitLabPositionRaw {
+    #[serde(default)]
+    new_path: Option<String>,
+    #[serde(default)]
+    old_path: Option<String>,
+    #[serde(default)]
+    new_line: Option<u64>,
+    #[serde(default)]
+    old_line: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitLabDiscussionNoteRaw {
+    id: u64,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    created_at: String,
+    #[serde(default)]
+    author: Option<GitLabUser>,
+    #[serde(default)]
+    system: bool,
+    #[serde(default)]
+    resolvable: bool,
+    #[serde(default)]
+    resolved: bool,
+    #[serde(default)]
+    position: Option<GitLabPositionRaw>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitLabDiscussionRaw {
+    id: String,
+    #[serde(default)]
+    notes: Vec<GitLabDiscussionNoteRaw>,
+}
+
+pub fn parse_gitlab_mr_diff_refs(bytes: &[u8]) -> Result<GitLabDiffRefs, CommandError> {
+    let raw: GitLabMrDetailRaw = serde_json::from_slice(bytes)
+        .map_err(|e| CommandError::from(format!("Invalid GitLab MR metadata JSON: {e}")))?;
+    let refs = raw.diff_refs.ok_or_else(|| {
+        CommandError::plain("GitLab merge request response omitted diff_refs SHAs")
+    })?;
+    if refs.base_sha.trim().is_empty()
+        || refs.start_sha.trim().is_empty()
+        || refs.head_sha.trim().is_empty()
+    {
+        return Err(CommandError::plain(
+            "GitLab merge request diff_refs contains empty SHA values",
+        ));
+    }
+    Ok(refs)
+}
+
+pub fn build_gitlab_inline_discussion_payload(
+    input: &ForgeInlineCommentInput,
+    diff_refs: &GitLabDiffRefs,
+) -> Result<serde_json::Value, CommandError> {
+    let body = validate_review_comment_body(&input.body)?;
+    let path = validate_review_path(&input.path)?;
+    if input.line == 0 {
+        return Err(CommandError::plain("Line number must be at least 1"));
+    }
+    let side = normalize_review_side(&input.side)?;
+    let mut position = serde_json::Map::new();
+    position.insert(
+        "position_type".to_string(),
+        serde_json::Value::String("text".to_string()),
+    );
+    position.insert(
+        "base_sha".to_string(),
+        serde_json::Value::String(diff_refs.base_sha.trim().to_string()),
+    );
+    position.insert(
+        "start_sha".to_string(),
+        serde_json::Value::String(diff_refs.start_sha.trim().to_string()),
+    );
+    position.insert(
+        "head_sha".to_string(),
+        serde_json::Value::String(diff_refs.head_sha.trim().to_string()),
+    );
+    position.insert(
+        "old_path".to_string(),
+        serde_json::Value::String(path.to_string()),
+    );
+    position.insert(
+        "new_path".to_string(),
+        serde_json::Value::String(path.to_string()),
+    );
+    if side == "LEFT" {
+        position.insert("old_line".to_string(), serde_json::json!(input.line));
+    } else {
+        position.insert("new_line".to_string(), serde_json::json!(input.line));
+    }
+
+    Ok(serde_json::json!({
+        "body": body,
+        "position": serde_json::Value::Object(position),
+    }))
+}
+
+pub fn parse_gitlab_discussions(bytes: &[u8]) -> Result<Vec<ForgeReviewThread>, CommandError> {
+    let raw: Vec<GitLabDiscussionRaw> = serde_json::from_slice(bytes)
+        .map_err(|e| CommandError::from(format!("Invalid GitLab discussions JSON: {e}")))?;
+
+    let mut threads = Vec::new();
+    for disc in raw {
+        let user_notes: Vec<&GitLabDiscussionNoteRaw> =
+            disc.notes.iter().filter(|n| !n.system).collect();
+        let Some(anchor_pos) = user_notes.iter().find_map(|n| n.position.as_ref()) else {
+            continue;
+        };
+        let path = anchor_pos
+            .new_path
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or(anchor_pos.old_path.as_deref())
+            .unwrap_or_default()
+            .to_string();
+        if path.is_empty() {
+            continue;
+        }
+        let side = if anchor_pos.old_line.is_some() && anchor_pos.new_line.is_none() {
+            "LEFT".to_string()
+        } else {
+            "RIGHT".to_string()
+        };
+        let line = if side == "LEFT" {
+            anchor_pos.old_line
+        } else {
+            anchor_pos.new_line.or(anchor_pos.old_line)
+        };
+        let original_line = anchor_pos.old_line.or(anchor_pos.new_line);
+        let is_resolved = user_notes.iter().any(|n| n.resolvable && n.resolved);
+
+        let root_id = user_notes.first().map(|n| n.id.to_string());
+        let comments: Vec<ForgeReviewComment> = user_notes
+            .into_iter()
+            .enumerate()
+            .map(|(idx, n)| ForgeReviewComment {
+                id: n.id.to_string(),
+                author: n
+                    .author
+                    .as_ref()
+                    .map(|u| u.username.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "ghost".to_string()),
+                body: n.body.clone(),
+                created_at: n.created_at.clone(),
+                html_url: String::new(),
+                in_reply_to_id: if idx == 0 { None } else { root_id.clone() },
+            })
+            .collect();
+
+        if comments.is_empty() {
+            continue;
+        }
+        threads.push(ForgeReviewThread {
+            id: disc.id,
+            path,
+            line,
+            original_line,
+            side,
+            is_resolved,
+            is_outdated: line.is_none(),
+            comments,
+        });
+    }
+    Ok(threads)
+}
+
+pub fn parse_gitlab_discussion_note_response(
+    bytes: &[u8],
+    in_reply_to_id: Option<&str>,
+) -> Result<ForgeReviewComment, CommandError> {
+    let raw: GitLabDiscussionNoteRaw = serde_json::from_slice(bytes)
+        .map_err(|e| CommandError::from(format!("Invalid GitLab note JSON: {e}")))?;
+    Ok(ForgeReviewComment {
+        id: raw.id.to_string(),
+        author: raw
+            .author
+            .map(|u| u.username)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "you".to_string()),
+        body: raw.body,
+        created_at: raw.created_at,
+        html_url: String::new(),
+        in_reply_to_id: in_reply_to_id.map(ToString::to_string),
+    })
+}
+
+pub fn parse_gitlab_created_discussion_comment(
+    bytes: &[u8],
+) -> Result<ForgeReviewComment, CommandError> {
+    let raw: GitLabDiscussionRaw = serde_json::from_slice(bytes)
+        .map_err(|e| CommandError::from(format!("Invalid GitLab discussion JSON: {e}")))?;
+    let first = raw
+        .notes
+        .into_iter()
+        .next()
+        .ok_or_else(|| CommandError::plain("GitLab returned empty discussion notes"))?;
+    Ok(ForgeReviewComment {
+        id: first.id.to_string(),
+        author: first
+            .author
+            .map(|u| u.username)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "you".to_string()),
+        body: first.body,
+        created_at: first.created_at,
+        html_url: String::new(),
+        in_reply_to_id: None,
+    })
+}
+
 fn normalize_gitlab_mr_state(state: &str) -> String {
     match state.to_ascii_lowercase().as_str() {
         "opened" => "OPEN".to_string(),
@@ -381,5 +741,101 @@ mod tests {
         let note = parse_gitlab_note(br#"{"id": 555, "body": "LGTM"}"#).unwrap();
         assert_eq!(note.id, "555");
         assert_eq!(note.body, "LGTM");
+    }
+
+    #[test]
+    fn parses_gitlab_discussions_and_builds_anchored_position_payload() {
+        let discs_json = br#"[
+          {
+            "id": "disc-abc123",
+            "notes": [
+              {
+                "id": 901,
+                "body": "Check null case",
+                "created_at": "2026-03-01T10:00:00Z",
+                "author": {"username": "ada"},
+                "system": false,
+                "resolvable": true,
+                "resolved": true,
+                "position": {
+                  "new_path": "src/auth.rs",
+                  "old_path": "src/auth.rs",
+                  "new_line": 24,
+                  "old_line": null
+                }
+              },
+              {
+                "id": 902,
+                "body": "Handled in follow-up commit",
+                "created_at": "2026-03-01T10:15:00Z",
+                "author": {"username": "grace"},
+                "system": false,
+                "resolvable": true,
+                "resolved": true,
+                "position": {
+                  "new_path": "src/auth.rs",
+                  "old_path": "src/auth.rs",
+                  "new_line": 24,
+                  "old_line": null
+                }
+              }
+            ]
+          },
+          {
+            "id": "disc-top-level",
+            "notes": [
+              {
+                "id": 903,
+                "body": "General MR comment without position",
+                "created_at": "2026-03-01T10:20:00Z",
+                "author": {"username": "linus"},
+                "system": false
+              }
+            ]
+          }
+        ]"#;
+        let threads = parse_gitlab_discussions(discs_json).unwrap();
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].id, "disc-abc123");
+        assert_eq!(threads[0].path, "src/auth.rs");
+        assert_eq!(threads[0].line, Some(24));
+        assert_eq!(threads[0].side, "RIGHT");
+        assert!(threads[0].is_resolved);
+        assert_eq!(threads[0].comments.len(), 2);
+        assert_eq!(
+            threads[0].comments[1].in_reply_to_id.as_deref(),
+            Some("901")
+        );
+
+        let refs = parse_gitlab_mr_diff_refs(
+            br#"{"diff_refs":{"base_sha":"aaaa111","start_sha":"bbbb222","head_sha":"cccc333"}}"#,
+        )
+        .unwrap();
+        let payload = build_gitlab_inline_discussion_payload(
+            &ForgeInlineCommentInput {
+                pr_number: 42,
+                path: "src/auth.rs".to_string(),
+                line: 24,
+                side: "LEFT".to_string(),
+                body: "Restore guard".to_string(),
+                commit_id: None,
+                in_reply_to_id: None,
+                thread_id: None,
+            },
+            &refs,
+        )
+        .unwrap();
+        assert_eq!(payload["body"], "Restore guard");
+        assert_eq!(payload["position"]["base_sha"], "aaaa111");
+        assert_eq!(payload["position"]["start_sha"], "bbbb222");
+        assert_eq!(payload["position"]["head_sha"], "cccc333");
+        assert_eq!(payload["position"]["old_line"], 24);
+        assert!(payload["position"].get("new_line").is_none());
+
+        let caps = GitLabProvider::new().review_capabilities();
+        assert!(caps.supports_inline_comments);
+        assert!(caps.supports_replies);
+        assert!(caps.supports_resolve);
+        assert!(!caps.supports_batched_review);
     }
 }

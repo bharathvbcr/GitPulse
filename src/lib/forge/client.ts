@@ -1,5 +1,7 @@
 import { invoke } from "../ipc/invoke";
 import type { GitHubContext } from "../github/types";
+import { askConfirm } from "../stores/modalStore";
+import { harnessStore, type Guarded } from "../stores/harnessStore";
 import { taskWrite, type Task, type TaskDraft, type TaskStatus } from "../workbench/client";
 
 /** Mirrors Rust `ForgeKind` (`#[serde(rename_all = "snake_case")]`). */
@@ -17,6 +19,69 @@ export interface ForgeNoteReceipt {
   id: string;
   url: string | null;
   body: string;
+}
+
+/** Mirrors Rust `ForgeReviewCapabilities` in `src-tauri/src/github/forge/mod.rs`. */
+export interface ForgeReviewCapabilities {
+  supports_inline_comments: boolean;
+  supports_replies: boolean;
+  supports_resolve: boolean;
+  supports_batched_review: boolean;
+}
+
+/** Mirrors Rust `ForgeReviewComment` in `src-tauri/src/github/forge/mod.rs`. */
+export interface ForgeReviewComment {
+  id: string;
+  author: string;
+  body: string;
+  created_at: string;
+  html_url: string;
+  in_reply_to_id: string | null;
+}
+
+/** Mirrors Rust `ForgeReviewThread` in `src-tauri/src/github/forge/mod.rs`. */
+export interface ForgeReviewThread {
+  id: string;
+  path: string;
+  line: number | null;
+  original_line: number | null;
+  side: string;
+  is_resolved: boolean;
+  is_outdated: boolean;
+  comments: ForgeReviewComment[];
+}
+
+/** Mirrors Rust `ForgeInlineCommentInput` in `src-tauri/src/github/forge/mod.rs`. */
+export interface ForgeInlineCommentInput {
+  pr_number: number;
+  path: string;
+  line: number;
+  side: string;
+  body: string;
+  commit_id: string | null;
+  in_reply_to_id: string | null;
+  thread_id: string | null;
+}
+
+/** Mirrors Rust `ForgeBatchedReviewInput` in `src-tauri/src/github/forge/mod.rs`. */
+export interface ForgeBatchedReviewInput {
+  pr_number: number;
+  commit_id: string | null;
+  event: string;
+  body: string;
+  comments: ForgeInlineCommentInput[];
+}
+
+/** Mirrors Rust `ForgeReviewThreadsReport` in `src-tauri/src/github/forge/mod.rs`. */
+export interface ForgeReviewThreadsReport {
+  forge: ForgeKind;
+  pr_number: number;
+  available: boolean;
+  capabilities: ForgeReviewCapabilities;
+  threads: ForgeReviewThread[];
+  resolved_count: number;
+  unresolved_count: number;
+  error: string | null;
 }
 
 export type TrackerKind = "linear" | "jira";
@@ -79,6 +144,125 @@ export function postForgeNote(
     prNumber,
     body,
   });
+}
+
+export function loadForgeReviewThreads(
+  repoPath: string,
+  prNumber: number,
+): Promise<ForgeReviewThreadsReport> {
+  return invoke<ForgeReviewThreadsReport>("cmd_forge_review_threads", {
+    repoPath,
+    prNumber,
+  });
+}
+
+export async function postForgeInlineComment(
+  repoPath: string,
+  input: ForgeInlineCommentInput,
+): Promise<Guarded<ForgeReviewComment>> {
+  const result = await invoke<Guarded<ForgeReviewComment>>("cmd_forge_post_inline_comment", {
+    repoPath,
+    input,
+  });
+  harnessStore.recordVerdict(result.policy, repoPath);
+  return result;
+}
+
+export async function setForgeThreadResolved(
+  repoPath: string,
+  prNumber: number,
+  threadId: string,
+  resolved: boolean,
+): Promise<Guarded<boolean>> {
+  const result = await invoke<Guarded<boolean>>("cmd_forge_set_thread_resolved", {
+    repoPath,
+    prNumber,
+    threadId,
+    resolved,
+  });
+  harnessStore.recordVerdict(result.policy, repoPath);
+  return result;
+}
+
+export async function submitForgeBatchedReview(
+  repoPath: string,
+  input: ForgeBatchedReviewInput,
+): Promise<Guarded<ForgeNoteReceipt>> {
+  const result = await invoke<Guarded<ForgeNoteReceipt>>("cmd_forge_submit_review", {
+    repoPath,
+    input,
+  });
+  harnessStore.recordVerdict(result.policy, repoPath);
+  return result;
+}
+
+export async function confirmAndPostForgeInlineComment(
+  repoPath: string,
+  input: ForgeInlineCommentInput,
+  slug: string,
+  forge: ForgeKind,
+): Promise<Guarded<ForgeReviewComment> | null> {
+  const isReply = Boolean(input.in_reply_to_id || input.thread_id);
+  const forgeLabel = forgeKindLabel(forge);
+  const confirmed = await askConfirm({
+    title: isReply ? "Post Reply" : "Post Inline Review Comment",
+    message: [
+      isReply
+        ? `Reply to review thread on #${input.pr_number}?`
+        : `Post inline comment on ${input.path}:${input.line} (#${input.pr_number})?`,
+      input.body.trim(),
+      `This is published on ${forgeLabel} (${slug}) under your account.`,
+    ].join("\n\n"),
+    confirmLabel: isReply ? "Post Reply" : "Post Comment",
+    destructive: false,
+  });
+  if (!confirmed) return null;
+  return postForgeInlineComment(repoPath, input);
+}
+
+export async function confirmAndSetForgeThreadResolved(
+  repoPath: string,
+  prNumber: number,
+  threadId: string,
+  resolved: boolean,
+  slug: string,
+  forge: ForgeKind,
+): Promise<Guarded<boolean> | null> {
+  const forgeLabel = forgeKindLabel(forge);
+  const action = resolved ? "Resolve" : "Reopen";
+  const confirmed = await askConfirm({
+    title: `${action} Review Thread`,
+    message: [
+      `${action} this inline review thread on #${prNumber}?`,
+      `This updates the thread state on ${forgeLabel} (${slug}).`,
+    ].join("\n\n"),
+    confirmLabel: action,
+    destructive: false,
+  });
+  if (!confirmed) return null;
+  return setForgeThreadResolved(repoPath, prNumber, threadId, resolved);
+}
+
+export async function confirmAndSubmitForgeBatchedReview(
+  repoPath: string,
+  input: ForgeBatchedReviewInput,
+  slug: string,
+  forge: ForgeKind,
+): Promise<Guarded<ForgeNoteReceipt> | null> {
+  const forgeLabel = forgeKindLabel(forge);
+  const count = input.comments.length;
+  const confirmed = await askConfirm({
+    title: "Submit Batched Review",
+    message: [
+      `Submit ${input.event.toLowerCase().replace("_", " ")} review on #${input.pr_number} with ${count} inline comment${count === 1 ? "" : "s"}?`,
+      input.body.trim() ? `Summary:\n${input.body.trim()}` : "No top-level summary.",
+      `This is published on ${forgeLabel} (${slug}) under your account.`,
+    ].join("\n\n"),
+    confirmLabel: "Submit Review",
+    destructive: false,
+  });
+  if (!confirmed) return null;
+  return submitForgeBatchedReview(repoPath, input);
 }
 
 export function importLinearIssues(

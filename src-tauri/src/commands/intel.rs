@@ -593,6 +593,163 @@ pub async fn cmd_forge_post_note(
     .await
 }
 
+/// Fetch normalized inline review threads and provider capabilities for a PR/MR
+/// across GitHub, GitLab, or Bitbucket. Read-only and degrades to a structured
+/// unavailable report without breaking diff viewing.
+#[tauri::command(async)]
+pub async fn cmd_forge_review_threads(
+    repo_path: String,
+    pr_number: u64,
+) -> Result<crate::github::forge::ForgeReviewThreadsReport, IpcError> {
+    off_thread(move || {
+        Ok(crate::github::forge::load_forge_review_threads_report(
+            &repo_path, pr_number,
+        ))
+    })
+    .await
+}
+
+/// Post an inline review comment or reply on a PR/MR across GitHub, GitLab, or Bitbucket.
+/// CLI-backed writes (GitHub) are judged by the Manvi command gate before execution;
+/// HTTPS-backed writes (GitLab/Bitbucket) enforce explicit repository trust.
+#[tauri::command(async)]
+pub async fn cmd_forge_post_inline_comment(
+    repo_path: String,
+    input: crate::github::forge::ForgeInlineCommentInput,
+) -> Result<Guarded<crate::github::forge::ForgeReviewComment>, IpcError> {
+    off_thread(move || {
+        use crate::github::forge::{
+            bitbucket::BitbucketProvider, discover_forge_remote, github::GitHubForgeProvider,
+            gitlab::GitLabProvider, ForgeKind, ForgeProvider,
+        };
+        let repo = discover_forge_remote(&repo_path)?
+            .ok_or_else(|| CommandError::plain("No supported Git forge remote configured"))?;
+        match repo.kind {
+            ForgeKind::GitHub => {
+                let argv = GitHubForgeProvider::build_inline_comment_argv(&repo, &input)?;
+                let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+                let policy = guard(&repo_path, &refs)?;
+                let output =
+                    GitHubForgeProvider::new(&repo_path).execute_inline_comment_argv(&argv)?;
+                Ok(Guarded { policy, output })
+            }
+            ForgeKind::GitLab => {
+                crate::repository_trust::require(std::path::Path::new(&repo_path))?;
+                let output = GitLabProvider::new().post_inline_comment(&repo, &input)?;
+                Ok(Guarded {
+                    policy: no_git_verdict(),
+                    output,
+                })
+            }
+            ForgeKind::Bitbucket => {
+                crate::repository_trust::require(std::path::Path::new(&repo_path))?;
+                let output = BitbucketProvider::new().post_inline_comment(&repo, &input)?;
+                Ok(Guarded {
+                    policy: no_git_verdict(),
+                    output,
+                })
+            }
+        }
+    })
+    .await
+}
+
+/// Resolve or unresolve an inline review thread on GitHub or GitLab.
+/// CLI-backed writes (GitHub) are judged by the Manvi command gate before execution;
+/// HTTPS-backed writes (GitLab/Bitbucket) enforce explicit repository trust.
+#[tauri::command(async)]
+pub async fn cmd_forge_set_thread_resolved(
+    repo_path: String,
+    pr_number: u64,
+    thread_id: String,
+    resolved: bool,
+) -> Result<Guarded<bool>, IpcError> {
+    off_thread(move || {
+        use crate::github::forge::{
+            bitbucket::BitbucketProvider, discover_forge_remote, github::GitHubForgeProvider,
+            gitlab::GitLabProvider, ForgeKind, ForgeProvider,
+        };
+        let repo = discover_forge_remote(&repo_path)?
+            .ok_or_else(|| CommandError::plain("No supported Git forge remote configured"))?;
+        match repo.kind {
+            ForgeKind::GitHub => {
+                let argv =
+                    GitHubForgeProvider::build_resolve_thread_argv(&repo, &thread_id, resolved)?;
+                let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+                let policy = guard(&repo_path, &refs)?;
+                let output = GitHubForgeProvider::new(&repo_path)
+                    .execute_resolve_thread_argv(&argv, resolved)?;
+                Ok(Guarded { policy, output })
+            }
+            ForgeKind::GitLab => {
+                crate::repository_trust::require(std::path::Path::new(&repo_path))?;
+                let output = GitLabProvider::new()
+                    .set_thread_resolved(&repo, pr_number, &thread_id, resolved)?;
+                Ok(Guarded {
+                    policy: no_git_verdict(),
+                    output,
+                })
+            }
+            ForgeKind::Bitbucket => {
+                crate::repository_trust::require(std::path::Path::new(&repo_path))?;
+                let output = BitbucketProvider::new()
+                    .set_thread_resolved(&repo, pr_number, &thread_id, resolved)?;
+                Ok(Guarded {
+                    policy: no_git_verdict(),
+                    output,
+                })
+            }
+        }
+    })
+    .await
+}
+
+/// Submit a batched pull request review (supported natively on GitHub).
+/// CLI-backed writes (GitHub) are judged by the Manvi command gate before execution;
+/// HTTPS-backed writes (GitLab/Bitbucket) enforce explicit repository trust.
+#[tauri::command(async)]
+pub async fn cmd_forge_submit_review(
+    repo_path: String,
+    input: crate::github::forge::ForgeBatchedReviewInput,
+) -> Result<Guarded<crate::github::forge::ForgeNoteReceipt>, IpcError> {
+    off_thread(move || {
+        use crate::github::forge::{
+            bitbucket::BitbucketProvider, discover_forge_remote, github::GitHubForgeProvider,
+            gitlab::GitLabProvider, ForgeKind, ForgeProvider,
+        };
+        let repo = discover_forge_remote(&repo_path)?
+            .ok_or_else(|| CommandError::plain("No supported Git forge remote configured"))?;
+        match repo.kind {
+            ForgeKind::GitHub => {
+                let (argv, payload) =
+                    GitHubForgeProvider::build_batched_review_argv_and_payload(&repo, &input)?;
+                let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+                let policy = guard(&repo_path, &refs)?;
+                let output = GitHubForgeProvider::new(&repo_path)
+                    .execute_batched_review_argv(&argv, &payload)?;
+                Ok(Guarded { policy, output })
+            }
+            ForgeKind::GitLab => {
+                crate::repository_trust::require(std::path::Path::new(&repo_path))?;
+                let output = GitLabProvider::new().submit_batched_review(&repo, &input)?;
+                Ok(Guarded {
+                    policy: no_git_verdict(),
+                    output,
+                })
+            }
+            ForgeKind::Bitbucket => {
+                crate::repository_trust::require(std::path::Path::new(&repo_path))?;
+                let output = BitbucketProvider::new().submit_batched_review(&repo, &input)?;
+                Ok(Guarded {
+                    policy: no_git_verdict(),
+                    output,
+                })
+            }
+        }
+    })
+    .await
+}
+
 /// Import issues from Linear GraphQL using local keychain or `LINEAR_API_KEY`.
 #[tauri::command(async)]
 pub async fn cmd_tracker_import_linear(

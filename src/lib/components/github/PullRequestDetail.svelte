@@ -30,6 +30,16 @@
     reviewCommentsStore,
     type AddReviewCommentInput,
   } from "../../diff/reviewComments";
+  import {
+    confirmAndPostForgeInlineComment,
+    confirmAndSetForgeThreadResolved,
+    confirmAndSubmitForgeBatchedReview,
+    forgeKindLabel,
+    loadForgeReviewThreads,
+    type ForgeInlineCommentInput,
+    type ForgeReviewThread,
+    type ForgeReviewThreadsReport,
+  } from "../../forge/client";
   import { sendToAgentFromPage } from "../../terminal/sendFromPage";
   import { composeMaviThread } from "../../mavi/navigate";
   import { toastStore } from "../../stores/toastStore";
@@ -178,6 +188,14 @@
   let diffGuard: AsyncGuard | null = null;
   let loadedDiffKey = "";
   let sendingComments = $state(false);
+  let threadsReport = $state<ForgeReviewThreadsReport | null>(null);
+  let threadsLoading = $state(false);
+  let threadsBusy = $state(false);
+  let threadsGuard: AsyncGuard | null = null;
+  let loadedThreadsKey = "";
+  let pendingBatchComments = $state<ForgeInlineCommentInput[]>([]);
+  let batchReviewEvent = $state<"COMMENT" | "APPROVE" | "REQUEST_CHANGES">("COMMENT");
+  let batchReviewBody = $state("");
 
   const reviewScopeKey = $derived(`pr:${repoPath}:${number}:${detail?.head_oid ?? ""}`);
   const prComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
@@ -235,21 +253,206 @@
     }
   }
 
+  async function loadThreads(force = false) {
+    const key = `${repoPath}:${number}`;
+    if (!force && loadedThreadsKey === key && threadsReport !== null) return;
+    threadsGuard?.cancel();
+    const guard = createAsyncGuard();
+    threadsGuard = guard;
+    threadsLoading = true;
+    try {
+      const next = await loadForgeReviewThreads(repoPath, number);
+      if (guard.isLive()) {
+        threadsReport = next;
+        loadedThreadsKey = key;
+      }
+    } catch (error) {
+      if (guard.isLive()) {
+        threadsReport = {
+          forge: "git_hub",
+          pr_number: number,
+          available: false,
+          capabilities: {
+            supports_inline_comments: false,
+            supports_replies: false,
+            supports_resolve: false,
+            supports_batched_review: false,
+          },
+          threads: [],
+          resolved_count: 0,
+          unresolved_count: 0,
+          error: failure("load", `#${number} review threads`, error),
+        };
+      }
+    } finally {
+      if (guard.isLive()) threadsLoading = false;
+    }
+  }
+
+  async function postForgeInline(input: {
+    path: string;
+    line: number;
+    side: "LEFT" | "RIGHT";
+    body: string;
+  }) {
+    if (threadsBusy || !threadsReport) return;
+    threadsBusy = true;
+    actionError = null;
+    try {
+      const result = await confirmAndPostForgeInlineComment(
+        repoPath,
+        {
+          pr_number: number,
+          path: input.path,
+          line: input.line,
+          side: input.side,
+          body: input.body,
+          commit_id: detail?.head_oid ?? null,
+          in_reply_to_id: null,
+          thread_id: null,
+        },
+        slug,
+        threadsReport.forge,
+      );
+      if (!result) return;
+      toastStore.success(`Posted inline comment on ${input.path}:${input.line}.`);
+      await loadThreads(true);
+    } catch (error) {
+      actionError = failure("post", "the inline comment", error);
+    } finally {
+      threadsBusy = false;
+    }
+  }
+
+  async function replyForgeThread(thread: ForgeReviewThread, body: string) {
+    if (threadsBusy || !threadsReport) return;
+    threadsBusy = true;
+    actionError = null;
+    try {
+      const rootCommentId = thread.comments[0]?.id ?? null;
+      const result = await confirmAndPostForgeInlineComment(
+        repoPath,
+        {
+          pr_number: number,
+          path: thread.path,
+          line: thread.line ?? thread.original_line ?? 1,
+          side: thread.side || "RIGHT",
+          body,
+          commit_id: detail?.head_oid ?? null,
+          in_reply_to_id: rootCommentId,
+          thread_id: thread.id,
+        },
+        slug,
+        threadsReport.forge,
+      );
+      if (!result) return;
+      toastStore.success("Posted thread reply.");
+      await loadThreads(true);
+    } catch (error) {
+      actionError = failure("post", "the thread reply", error);
+    } finally {
+      threadsBusy = false;
+    }
+  }
+
+  async function toggleForgeThreadResolved(thread: ForgeReviewThread, resolved: boolean) {
+    if (threadsBusy || !threadsReport) return;
+    threadsBusy = true;
+    actionError = null;
+    try {
+      const result = await confirmAndSetForgeThreadResolved(
+        repoPath,
+        number,
+        thread.id,
+        resolved,
+        slug,
+        threadsReport.forge,
+      );
+      if (!result) return;
+      toastStore.success(resolved ? "Resolved review thread." : "Reopened review thread.");
+      await loadThreads(true);
+    } catch (error) {
+      actionError = failure(resolved ? "resolve" : "reopen", "the review thread", error);
+    } finally {
+      threadsBusy = false;
+    }
+  }
+
+  function queueBatchedComment(input: {
+    path: string;
+    line: number;
+    side: "LEFT" | "RIGHT";
+    body: string;
+  }) {
+    pendingBatchComments = [
+      ...pendingBatchComments,
+      {
+        pr_number: number,
+        path: input.path,
+        line: input.line,
+        side: input.side,
+        body: input.body,
+        commit_id: detail?.head_oid ?? null,
+        in_reply_to_id: null,
+        thread_id: null,
+      },
+    ];
+  }
+
+  async function submitBatchedReview() {
+    if (threadsBusy || !threadsReport || pendingBatchComments.length === 0) return;
+    threadsBusy = true;
+    actionError = null;
+    try {
+      const result = await confirmAndSubmitForgeBatchedReview(
+        repoPath,
+        {
+          pr_number: number,
+          commit_id: detail?.head_oid ?? null,
+          event: batchReviewEvent,
+          body: batchReviewBody,
+          comments: pendingBatchComments,
+        },
+        slug,
+        threadsReport.forge,
+      );
+      if (!result) return;
+      pendingBatchComments = [];
+      batchReviewBody = "";
+      toastStore.success("Submitted batched review.");
+      await loadThreads(true);
+    } catch (error) {
+      actionError = failure("submit", "the batched review", error);
+    } finally {
+      threadsBusy = false;
+    }
+  }
+
   function selectTab(tab: "overview" | "files") {
     activeTab = tab;
-    if (tab === "files") void loadDiff();
+    if (tab === "files") {
+      void loadDiff();
+      void loadThreads();
+    }
   }
 
   $effect(() => {
     void `${repoPath}:${number}`;
     diffGuard?.cancel();
+    threadsGuard?.cancel();
     activeTab = "overview";
     diff = null;
     diffLoading = false;
     diffError = null;
     loadedDiffKey = "";
+    threadsReport = null;
+    threadsLoading = false;
+    loadedThreadsKey = "";
+    pendingBatchComments = [];
+    batchReviewBody = "";
     return () => {
       diffGuard?.cancel();
+      threadsGuard?.cancel();
     };
   });
 
@@ -326,6 +529,69 @@
           <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadDiff(true)}>Try again</button>
         </div>
       {:else if diff}
+        {#if threadsReport}
+          <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-surface/60 px-2.5 py-1.5 text-micro" data-testid="pr-forge-threads-bar">
+            <div class="flex flex-wrap items-center gap-1.5">
+              <span class="gp-chip" data-tone="neutral">{forgeKindLabel(threadsReport.forge)}</span>
+              {#if threadsReport.available}
+                <span class="text-textMuted font-mono">
+                  {threadsReport.unresolved_count} open · {threadsReport.resolved_count} resolved
+                </span>
+              {:else}
+                <span class="text-warn">{threadsReport.error ?? "Inline review threads unavailable."}</span>
+              {/if}
+            </div>
+            <button
+              type="button"
+              class="gp-btn shrink-0"
+              data-size="sm"
+              disabled={threadsLoading || threadsBusy}
+              data-testid="pr-forge-threads-refresh"
+              onclick={() => void loadThreads(true)}
+            >
+              {threadsLoading ? "Refreshing…" : "Refresh threads"}
+            </button>
+          </div>
+          {#if threadsReport.capabilities.supports_batched_review && pendingBatchComments.length > 0}
+            <div class="rounded-lg border border-accent/35 bg-surface p-2 text-micro space-y-1.5" data-testid="pr-batched-review-bar">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <span class="gp-chip" data-tone="accent">
+                  {pendingBatchComments.length} queued inline comment{pendingBatchComments.length === 1 ? "" : "s"}
+                </span>
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-size="sm"
+                  data-variant="ghost"
+                  onclick={() => (pendingBatchComments = [])}
+                >Clear queue</button>
+              </div>
+              <textarea
+                class="gp-field-multi w-full min-h-12 text-xs"
+                placeholder="Optional review summary for batched submission…"
+                aria-label="Batched review summary"
+                bind:value={batchReviewBody}
+                disabled={threadsBusy}
+              ></textarea>
+              <div class="flex flex-wrap items-center justify-end gap-2">
+                <select class="gp-select" bind:value={batchReviewEvent} disabled={threadsBusy} aria-label="Batched review verdict">
+                  <option value="COMMENT">Comment</option>
+                  <option value="APPROVE">Approve</option>
+                  <option value="REQUEST_CHANGES">Request changes</option>
+                </select>
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-size="sm"
+                  data-variant="primary"
+                  disabled={threadsBusy}
+                  data-testid="pr-submit-batched-review"
+                  onclick={() => void submitBatchedReview()}
+                >Submit batched review…</button>
+              </div>
+            </div>
+          {/if}
+        {/if}
         {#if prComments.length > 0}
           <div class="flex flex-wrap items-center gap-2 rounded-lg border border-accent/35 bg-accent/10 px-2.5 py-1.5 text-micro" data-testid="pr-review-comments-bar">
             <span class="gp-chip" data-tone="accent" data-testid="pr-review-comments-count">
@@ -371,6 +637,13 @@
           comments={prComments}
           onAddComment={addPrComment}
           onRemoveComment={removePrComment}
+          forgeThreads={threadsReport?.threads ?? []}
+          forgeCapabilities={threadsReport?.available ? threadsReport.capabilities : null}
+          forgeBusy={threadsBusy}
+          onPostForgeComment={postForgeInline}
+          onReplyForgeThread={replyForgeThread}
+          onToggleForgeThreadResolved={toggleForgeThreadResolved}
+          onQueueBatchedComment={queueBatchedComment}
         />
       {/if}
     {:else}

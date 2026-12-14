@@ -4,13 +4,17 @@
 //! (`com.gitpulse.desktop.forge.bitbucket`) with `BITBUCKET_TOKEN` / `BITBUCKET_APP_PASSWORD` fallback.
 
 use super::{
-    forge_http_request, lookup_forge_token, validate_https_api_base, ForgeIssue, ForgeKind,
-    ForgeNoteReceipt, ForgePipelineRun, ForgeProvider, ForgePullRequest, ForgeRepoRef,
+    forge_http_request, lookup_forge_token, normalize_review_side, validate_https_api_base,
+    validate_review_comment_body, validate_review_path, ForgeBatchedReviewInput,
+    ForgeInlineCommentInput, ForgeIssue, ForgeKind, ForgeNoteReceipt, ForgePipelineRun,
+    ForgeProvider, ForgePullRequest, ForgeRepoRef, ForgeReviewCapabilities, ForgeReviewComment,
+    ForgeReviewThread,
 };
 use crate::ipc_error::CommandError;
 use base64::Engine;
 use http::Method;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
 use url::Url;
 
 pub const BITBUCKET_KEYCHAIN_SERVICE: &str = "com.gitpulse.desktop.forge.bitbucket";
@@ -95,6 +99,15 @@ impl ForgeProvider for BitbucketProvider {
         ForgeKind::Bitbucket
     }
 
+    fn review_capabilities(&self) -> ForgeReviewCapabilities {
+        ForgeReviewCapabilities {
+            supports_inline_comments: true,
+            supports_replies: true,
+            supports_resolve: false,
+            supports_batched_review: false,
+        }
+    }
+
     fn list_pull_requests(
         &self,
         repo: &ForgeRepoRef,
@@ -139,6 +152,69 @@ impl ForgeProvider for BitbucketProvider {
             )));
         }
         parse_bitbucket_comment(&resp.body)
+    }
+
+    fn list_review_threads(
+        &self,
+        repo: &ForgeRepoRef,
+        pr_number: u64,
+    ) -> Result<Vec<ForgeReviewThread>, CommandError> {
+        if pr_number == 0 {
+            return Err(CommandError::plain("Invalid Bitbucket pull request number"));
+        }
+        let body = self.get_json(
+            repo,
+            &format!("pullrequests/{pr_number}/comments?pagelen=100"),
+        )?;
+        parse_bitbucket_inline_threads(&body)
+    }
+
+    fn post_inline_comment(
+        &self,
+        repo: &ForgeRepoRef,
+        input: &ForgeInlineCommentInput,
+    ) -> Result<ForgeReviewComment, CommandError> {
+        if input.pr_number == 0 {
+            return Err(CommandError::plain("Invalid Bitbucket pull request number"));
+        }
+        let payload = build_bitbucket_inline_comment_payload(input)?;
+        let auth = Self::auth_header_value(&repo.host).ok_or_else(|| {
+            CommandError::from(
+                "Posting a Bitbucket inline comment requires a token in Keychain or BITBUCKET_TOKEN",
+            )
+        })?;
+        let url = Self::repo_endpoint(repo, &format!("pullrequests/{}/comments", input.pr_number))?;
+        let headers = [("Authorization", auth.as_str(), true)];
+        let resp = forge_http_request(Method::POST, url, &headers, Some(&payload))?;
+        if !(200..300).contains(&resp.status) {
+            return Err(CommandError::from(format!(
+                "Bitbucket inline comment post failed with HTTP {}",
+                resp.status
+            )));
+        }
+        parse_bitbucket_inline_comment_response(&resp.body)
+    }
+
+    fn set_thread_resolved(
+        &self,
+        _repo: &ForgeRepoRef,
+        _pr_number: u64,
+        _thread_id: &str,
+        _resolved: bool,
+    ) -> Result<bool, CommandError> {
+        Err(CommandError::plain(
+            "Bitbucket does not support resolving review threads via API.",
+        ))
+    }
+
+    fn submit_batched_review(
+        &self,
+        _repo: &ForgeRepoRef,
+        _input: &ForgeBatchedReviewInput,
+    ) -> Result<ForgeNoteReceipt, CommandError> {
+        Err(CommandError::plain(
+            "Bitbucket does not support batched pending reviews via API.",
+        ))
     }
 }
 
@@ -289,12 +365,37 @@ struct BbCommentContent {
 }
 
 #[derive(Debug, Deserialize)]
+struct BbInlineAnchor {
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    from: Option<u64>,
+    #[serde(default)]
+    to: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BbParentRef {
+    id: u64,
+}
+
+#[derive(Debug, Deserialize)]
 struct BbCommentRaw {
     id: u64,
     #[serde(default)]
     content: Option<BbCommentContent>,
     #[serde(default)]
     links: Option<BbLinks>,
+    #[serde(default)]
+    created_on: String,
+    #[serde(default)]
+    user: Option<BbAuthor>,
+    #[serde(default)]
+    inline: Option<BbInlineAnchor>,
+    #[serde(default)]
+    parent: Option<BbParentRef>,
+    #[serde(default)]
+    deleted: bool,
 }
 
 pub fn parse_bitbucket_prs(bytes: &[u8]) -> Result<Vec<ForgePullRequest>, CommandError> {
@@ -466,6 +567,168 @@ pub fn parse_bitbucket_comment(bytes: &[u8]) -> Result<ForgeNoteReceipt, Command
     })
 }
 
+pub fn build_bitbucket_inline_comment_payload(
+    input: &ForgeInlineCommentInput,
+) -> Result<serde_json::Value, CommandError> {
+    let body = validate_review_comment_body(&input.body)?;
+    let reply_raw = input
+        .in_reply_to_id
+        .as_deref()
+        .or(input.thread_id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let Some(parent_str) = reply_raw {
+        let parent_id: u64 = parent_str
+            .parse()
+            .ok()
+            .filter(|&n| n > 0)
+            .ok_or_else(|| CommandError::plain("Invalid Bitbucket parent comment id"))?;
+        return Ok(serde_json::json!({
+            "content": { "raw": body },
+            "parent": { "id": parent_id },
+        }));
+    }
+
+    let path = validate_review_path(&input.path)?;
+    if input.line == 0 {
+        return Err(CommandError::plain("Line number must be at least 1"));
+    }
+    let side = normalize_review_side(&input.side)?;
+    let mut inline = serde_json::Map::new();
+    inline.insert(
+        "path".to_string(),
+        serde_json::Value::String(path.to_string()),
+    );
+    if side == "LEFT" {
+        inline.insert("from".to_string(), serde_json::json!(input.line));
+    } else {
+        inline.insert("to".to_string(), serde_json::json!(input.line));
+    }
+    Ok(serde_json::json!({
+        "content": { "raw": body },
+        "inline": serde_json::Value::Object(inline),
+    }))
+}
+
+pub fn parse_bitbucket_inline_threads(
+    bytes: &[u8],
+) -> Result<Vec<ForgeReviewThread>, CommandError> {
+    let page: BbPage<BbCommentRaw> = serde_json::from_slice(bytes)
+        .map_err(|e| CommandError::from(format!("Invalid Bitbucket comments JSON: {e}")))?;
+
+    let mut parent_map: HashMap<u64, u64> = HashMap::new();
+    for item in &page.values {
+        if let Some(ref parent) = item.parent {
+            parent_map.insert(item.id, parent.id);
+        }
+    }
+
+    let resolve_root = |mut id: u64| -> u64 {
+        let mut hops = 0usize;
+        while let Some(&p) = parent_map.get(&id) {
+            if p == id || hops > 64 {
+                break;
+            }
+            id = p;
+            hops += 1;
+        }
+        id
+    };
+
+    let mut by_root: BTreeMap<u64, ForgeReviewThread> = BTreeMap::new();
+    for item in page.values {
+        if item.deleted {
+            continue;
+        }
+        let root_id = resolve_root(item.id);
+        let author = item
+            .user
+            .map(|u| {
+                if !u.nickname.is_empty() {
+                    u.nickname
+                } else {
+                    u.display_name
+                }
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "ghost".to_string());
+        let comment = ForgeReviewComment {
+            id: item.id.to_string(),
+            author,
+            body: item.content.map(|c| c.raw).unwrap_or_default(),
+            created_at: item.created_on,
+            html_url: item
+                .links
+                .and_then(|l| l.html)
+                .map(|h| h.href)
+                .unwrap_or_default(),
+            in_reply_to_id: item.parent.as_ref().map(|p| p.id.to_string()),
+        };
+
+        if let Some(anchor) = item.inline {
+            if anchor.path.is_empty() {
+                continue;
+            }
+            let side = if anchor.from.is_some() && anchor.to.is_none() {
+                "LEFT".to_string()
+            } else {
+                "RIGHT".to_string()
+            };
+            let line = if side == "LEFT" {
+                anchor.from
+            } else {
+                anchor.to.or(anchor.from)
+            };
+            let entry = by_root.entry(root_id).or_insert_with(|| ForgeReviewThread {
+                id: root_id.to_string(),
+                path: anchor.path,
+                line,
+                original_line: anchor.from.or(anchor.to),
+                side,
+                is_resolved: false,
+                is_outdated: line.is_none(),
+                comments: Vec::new(),
+            });
+            entry.comments.push(comment);
+        } else if let Some(entry) = by_root.get_mut(&root_id) {
+            entry.comments.push(comment);
+        }
+    }
+
+    Ok(by_root.into_values().collect())
+}
+
+pub fn parse_bitbucket_inline_comment_response(
+    bytes: &[u8],
+) -> Result<ForgeReviewComment, CommandError> {
+    let raw: BbCommentRaw = serde_json::from_slice(bytes)
+        .map_err(|e| CommandError::from(format!("Invalid Bitbucket comment JSON: {e}")))?;
+    let author = raw
+        .user
+        .map(|u| {
+            if !u.nickname.is_empty() {
+                u.nickname
+            } else {
+                u.display_name
+            }
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "you".to_string());
+    Ok(ForgeReviewComment {
+        id: raw.id.to_string(),
+        author,
+        body: raw.content.map(|c| c.raw).unwrap_or_default(),
+        created_at: raw.created_on,
+        html_url: raw
+            .links
+            .and_then(|l| l.html)
+            .map(|h| h.href)
+            .unwrap_or_default(),
+        in_reply_to_id: raw.parent.map(|p| p.id.to_string()),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -513,5 +776,82 @@ mod tests {
         .unwrap();
         assert_eq!(comment.id, "77");
         assert_eq!(comment.body, "Looks solid");
+    }
+
+    #[test]
+    fn parses_bitbucket_inline_threads_and_builds_payloads() {
+        let threads = parse_bitbucket_inline_threads(
+            br#"{"values":[
+              {
+                "id": 100,
+                "content": {"raw": "Prefer slice here"},
+                "created_on": "2026-02-03T10:00:00Z",
+                "user": {"nickname": "ada", "display_name": "Ada"},
+                "inline": {"path": "src/lib.rs", "to": 31},
+                "links": {"html": {"href": "https://bitbucket.org/acme/app/pull-requests/12#comment-100"}}
+              },
+              {
+                "id": 101,
+                "content": {"raw": "Updated!"},
+                "created_on": "2026-02-03T10:05:00Z",
+                "user": {"nickname": "linus", "display_name": "Linus"},
+                "parent": {"id": 100},
+                "links": {"html": {"href": "https://bitbucket.org/acme/app/pull-requests/12#comment-101"}}
+              },
+              {
+                "id": 102,
+                "content": {"raw": "Top-level PR note"},
+                "created_on": "2026-02-03T10:06:00Z",
+                "user": {"nickname": "grace"}
+              }
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].id, "100");
+        assert_eq!(threads[0].path, "src/lib.rs");
+        assert_eq!(threads[0].line, Some(31));
+        assert_eq!(threads[0].side, "RIGHT");
+        assert!(!threads[0].is_resolved);
+        assert_eq!(threads[0].comments.len(), 2);
+        assert_eq!(
+            threads[0].comments[1].in_reply_to_id.as_deref(),
+            Some("100")
+        );
+
+        let new_payload = build_bitbucket_inline_comment_payload(&ForgeInlineCommentInput {
+            pr_number: 12,
+            path: "src/lib.rs".to_string(),
+            line: 14,
+            side: "LEFT".to_string(),
+            body: "Why removed?".to_string(),
+            commit_id: None,
+            in_reply_to_id: None,
+            thread_id: None,
+        })
+        .unwrap();
+        assert_eq!(new_payload["content"]["raw"], "Why removed?");
+        assert_eq!(new_payload["inline"]["path"], "src/lib.rs");
+        assert_eq!(new_payload["inline"]["from"], 14);
+        assert!(new_payload["inline"].get("to").is_none());
+
+        let reply_payload = build_bitbucket_inline_comment_payload(&ForgeInlineCommentInput {
+            pr_number: 12,
+            path: String::new(),
+            line: 0,
+            side: String::new(),
+            body: "Good catch".to_string(),
+            commit_id: None,
+            in_reply_to_id: Some("100".to_string()),
+            thread_id: None,
+        })
+        .unwrap();
+        assert_eq!(reply_payload["parent"]["id"], 100);
+
+        let caps = BitbucketProvider::new().review_capabilities();
+        assert!(caps.supports_inline_comments);
+        assert!(caps.supports_replies);
+        assert!(!caps.supports_resolve);
+        assert!(!caps.supports_batched_review);
     }
 }

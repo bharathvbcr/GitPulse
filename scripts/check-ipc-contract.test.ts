@@ -414,8 +414,19 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // cmd_workspace_import_preview. 416 + 49 = 465.
     // 473 with the crash dialog's eight commands: pending, resolve, preflight,
     // post, comment, bundle, and the two safe-mode ones.
+    // 477 with the four multi-forge inline review commands:
+    // cmd_forge_review_threads, cmd_forge_post_inline_comment,
+    // cmd_forge_set_thread_resolved, and cmd_forge_submit_review.
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(473);
+    expect(found.size).toBe(477);
+    for (const forgeReviewCmd of [
+      "cmd_forge_review_threads",
+      "cmd_forge_post_inline_comment",
+      "cmd_forge_set_thread_resolved",
+      "cmd_forge_submit_review",
+    ]) {
+      expect(found.has(forgeReviewCmd)).toBe(true);
+    }
     for (const isoCmd of [
       "cmd_isolation_probe_backends",
       "cmd_isolation_audit_devcontainer",

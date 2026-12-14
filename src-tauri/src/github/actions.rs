@@ -273,6 +273,38 @@ pub(crate) fn run_gh_in(repo_path: &str, args: &[String]) -> Result<String, Comm
     Ok(output.stdout_text().trim().to_string())
 }
 
+/// Runs one `gh` invocation inside the repository with a JSON/text payload
+/// streamed over stdin (e.g. `gh api --input -`) using `capture_command_with_stdin`.
+pub(crate) fn run_gh_in_with_stdin(
+    repo_path: &str,
+    args: &[String],
+    stdin_bytes: &[u8],
+) -> Result<String, CommandError> {
+    debug_assert!(
+        args.first().map(String::as_str) == Some("gh"),
+        "argv builders must include the program name"
+    );
+    let repo = validate_repo(repo_path)?;
+    let refs: Vec<&str> = args.iter().skip(1).map(String::as_str).collect();
+    let output = crate::engine::process::capture_command_with_stdin(
+        "gh",
+        &refs,
+        Some(&repo),
+        GH_CALL_TIMEOUT,
+        &[],
+        stdin_bytes,
+    )?;
+    if !output.success {
+        let err = crate::engine::process::byte_tail(&output.stderr, MAX_GH_ERROR_BYTES);
+        return Err(if err.is_empty() {
+            format!("gh exited {}", output.status_code).into()
+        } else {
+            err.trim().to_string().into()
+        });
+    }
+    Ok(output.stdout_text().trim().to_string())
+}
+
 /// Loads the workflow list for the opened repository, degrading exactly like
 /// [`super::load_github_context`] does: every preventing condition comes back
 /// as an unavailable report with an explicit reason, never as "no workflows".

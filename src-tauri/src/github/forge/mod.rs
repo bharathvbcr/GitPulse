@@ -5,6 +5,7 @@
 //! zero corporate proxy hooks, zero relay dependency, and zero sign-in gating.
 
 pub mod bitbucket;
+pub mod github;
 pub mod gitlab;
 pub mod keychain;
 pub mod trackers;
@@ -191,9 +192,202 @@ pub struct ForgeNoteReceipt {
     pub body: String,
 }
 
-/// Common provider interface implemented by GitLab and Bitbucket (and extensible to GitHub).
+/// Review capabilities supported natively by a forge provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ForgeReviewCapabilities {
+    pub supports_inline_comments: bool,
+    pub supports_replies: bool,
+    pub supports_resolve: bool,
+    pub supports_batched_review: bool,
+}
+
+/// One comment inside a normalized pull request / merge request inline review thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForgeReviewComment {
+    pub id: String,
+    pub author: String,
+    pub body: String,
+    pub created_at: String,
+    pub html_url: String,
+    pub in_reply_to_id: Option<String>,
+}
+
+/// One anchored inline review thread on a pull request / merge request diff.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForgeReviewThread {
+    pub id: String,
+    pub path: String,
+    pub line: Option<u64>,
+    pub original_line: Option<u64>,
+    /// `"LEFT"` (old/removed side) or `"RIGHT"` (new/added/context side).
+    pub side: String,
+    pub is_resolved: bool,
+    pub is_outdated: bool,
+    pub comments: Vec<ForgeReviewComment>,
+}
+
+/// Request payload for posting a line-level inline review comment or reply.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForgeInlineCommentInput {
+    pub pr_number: u64,
+    pub path: String,
+    pub line: u64,
+    /// `"LEFT"` or `"RIGHT"` (defaults to `"RIGHT"` when empty).
+    pub side: String,
+    pub body: String,
+    pub commit_id: Option<String>,
+    pub in_reply_to_id: Option<String>,
+    pub thread_id: Option<String>,
+}
+
+/// Request payload for submitting a batched pending review (e.g. GitHub PR reviews).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForgeBatchedReviewInput {
+    pub pr_number: u64,
+    pub commit_id: Option<String>,
+    /// `"APPROVE"`, `"REQUEST_CHANGES"`, or `"COMMENT"`.
+    pub event: String,
+    pub body: String,
+    pub comments: Vec<ForgeInlineCommentInput>,
+}
+
+/// Complete inline review thread report for a pull request / merge request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForgeReviewThreadsReport {
+    pub forge: ForgeKind,
+    pub pr_number: u64,
+    pub available: bool,
+    pub capabilities: ForgeReviewCapabilities,
+    pub threads: Vec<ForgeReviewThread>,
+    pub resolved_count: usize,
+    pub unresolved_count: usize,
+    pub error: Option<String>,
+}
+
+impl ForgeReviewThreadsReport {
+    pub fn from_threads(
+        forge: ForgeKind,
+        pr_number: u64,
+        capabilities: ForgeReviewCapabilities,
+        threads: Vec<ForgeReviewThread>,
+    ) -> Self {
+        let resolved_count = threads.iter().filter(|t| t.is_resolved).count();
+        let unresolved_count = threads.len().saturating_sub(resolved_count);
+        Self {
+            forge,
+            pr_number,
+            available: true,
+            capabilities,
+            threads,
+            resolved_count,
+            unresolved_count,
+            error: None,
+        }
+    }
+
+    pub fn unavailable(
+        forge: ForgeKind,
+        pr_number: u64,
+        capabilities: ForgeReviewCapabilities,
+        reason: String,
+    ) -> Self {
+        Self {
+            forge,
+            pr_number,
+            available: false,
+            capabilities,
+            threads: Vec::new(),
+            resolved_count: 0,
+            unresolved_count: 0,
+            error: Some(reason),
+        }
+    }
+}
+
+pub(crate) const MAX_REVIEW_COMMENT_BYTES: usize = 32 * 1024;
+pub(crate) const MAX_REVIEW_PATH_BYTES: usize = 1024;
+pub(crate) const MAX_THREAD_ID_BYTES: usize = 256;
+
+pub(crate) fn validate_review_comment_body(raw: &str) -> Result<&str, CommandError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CommandError::plain("Comment text is required"));
+    }
+    if trimmed.len() > MAX_REVIEW_COMMENT_BYTES || trimmed.contains('\0') {
+        return Err(CommandError::plain(
+            "Comment text is invalid or exceeds size limit",
+        ));
+    }
+    Ok(trimmed)
+}
+
+pub(crate) fn validate_review_path(raw: &str) -> Result<&str, CommandError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_REVIEW_PATH_BYTES
+        || trimmed.contains('\0')
+        || trimmed.starts_with('-')
+    {
+        return Err(CommandError::plain(
+            "File path is required for an inline line comment",
+        ));
+    }
+    Ok(trimmed)
+}
+
+pub(crate) fn normalize_review_side(raw: &str) -> Result<&'static str, CommandError> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("LEFT") || trimmed.eq_ignore_ascii_case("old") {
+        Ok("LEFT")
+    } else if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("RIGHT")
+        || trimmed.eq_ignore_ascii_case("new")
+        || trimmed.eq_ignore_ascii_case("ctx")
+    {
+        Ok("RIGHT")
+    } else {
+        Err(CommandError::plain("Side must be LEFT or RIGHT"))
+    }
+}
+
+pub(crate) fn validate_review_commit_id(raw: &str) -> Result<&str, CommandError> {
+    let trimmed = raw.trim();
+    if !trimmed.chars().all(|c| c.is_ascii_hexdigit()) || trimmed.len() < 7 || trimmed.len() > 64 {
+        return Err(CommandError::plain(
+            "Invalid commit id for pull request comment",
+        ));
+    }
+    Ok(trimmed)
+}
+
+pub(crate) fn normalize_review_event(raw: &str) -> Result<&'static str, CommandError> {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "APPROVE" => Ok("APPROVE"),
+        "REQUEST_CHANGES" => Ok("REQUEST_CHANGES"),
+        "COMMENT" | "" => Ok("COMMENT"),
+        _ => Err(CommandError::plain(
+            "Review event must be APPROVE, REQUEST_CHANGES, or COMMENT",
+        )),
+    }
+}
+
+pub(crate) fn validate_thread_id(raw: &str) -> Result<&str, CommandError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_THREAD_ID_BYTES
+        || trimmed.contains('\0')
+        || trimmed.starts_with('-')
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(CommandError::plain("Invalid review thread id"));
+    }
+    Ok(trimmed)
+}
+
+/// Common provider interface implemented by GitHub, GitLab, and Bitbucket.
 pub trait ForgeProvider: Send + Sync {
     fn kind(&self) -> ForgeKind;
+    fn review_capabilities(&self) -> ForgeReviewCapabilities;
     fn list_pull_requests(
         &self,
         repo: &ForgeRepoRef,
@@ -206,6 +400,82 @@ pub trait ForgeProvider: Send + Sync {
         pr_number: u64,
         body: &str,
     ) -> Result<ForgeNoteReceipt, CommandError>;
+    fn list_review_threads(
+        &self,
+        repo: &ForgeRepoRef,
+        pr_number: u64,
+    ) -> Result<Vec<ForgeReviewThread>, CommandError>;
+    fn post_inline_comment(
+        &self,
+        repo: &ForgeRepoRef,
+        input: &ForgeInlineCommentInput,
+    ) -> Result<ForgeReviewComment, CommandError>;
+    fn set_thread_resolved(
+        &self,
+        repo: &ForgeRepoRef,
+        pr_number: u64,
+        thread_id: &str,
+        resolved: bool,
+    ) -> Result<bool, CommandError>;
+    fn submit_batched_review(
+        &self,
+        repo: &ForgeRepoRef,
+        input: &ForgeBatchedReviewInput,
+    ) -> Result<ForgeNoteReceipt, CommandError>;
+}
+
+/// Loads inline review threads for a PR/MR across any supported forge.
+/// Degrades cleanly to a structured unavailable report when no remote is found,
+/// a token or `gh` CLI is missing, or the forge API fails.
+pub fn load_forge_review_threads_report(
+    repo_path: &str,
+    pr_number: u64,
+) -> ForgeReviewThreadsReport {
+    if pr_number == 0 {
+        return ForgeReviewThreadsReport::unavailable(
+            ForgeKind::GitHub,
+            pr_number,
+            ForgeReviewCapabilities::default(),
+            "Invalid pull request number".to_string(),
+        );
+    }
+    let repo = match discover_forge_remote(repo_path) {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            return ForgeReviewThreadsReport::unavailable(
+                ForgeKind::GitHub,
+                pr_number,
+                ForgeReviewCapabilities::default(),
+                "No supported Git forge remote configured".to_string(),
+            );
+        }
+        Err(err) => {
+            return ForgeReviewThreadsReport::unavailable(
+                ForgeKind::GitHub,
+                pr_number,
+                ForgeReviewCapabilities::default(),
+                err.into_message(),
+            );
+        }
+    };
+
+    let provider: Box<dyn ForgeProvider> = match repo.kind {
+        ForgeKind::GitHub => Box::new(github::GitHubForgeProvider::new(repo_path)),
+        ForgeKind::GitLab => Box::new(gitlab::GitLabProvider::new()),
+        ForgeKind::Bitbucket => Box::new(bitbucket::BitbucketProvider::new()),
+    };
+    let capabilities = provider.review_capabilities();
+    match provider.list_review_threads(&repo, pr_number) {
+        Ok(threads) => {
+            ForgeReviewThreadsReport::from_threads(repo.kind, pr_number, capabilities, threads)
+        }
+        Err(err) => ForgeReviewThreadsReport::unavailable(
+            repo.kind,
+            pr_number,
+            capabilities,
+            err.into_message(),
+        ),
+    }
 }
 
 /// Classifies a hostname into a [`ForgeKind`], supporting GitHub, GitLab (including

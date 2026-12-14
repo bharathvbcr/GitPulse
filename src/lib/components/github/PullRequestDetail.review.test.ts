@@ -83,5 +83,72 @@ describe("PullRequestDetail & UnifiedPatchView inline review comments", () => {
     expect(prSource).toContain('data-testid="pr-send-review-comments"');
     expect(prSource).toContain('data-testid="pr-send-review-comments-mavi"');
     expect(prSource).toContain("Send {prComments.length} review comment");
+    expect(prSource).toContain('data-testid="pr-forge-threads-bar"');
+    expect(prSource).toContain('data-testid="pr-forge-threads-refresh"');
+  });
+
+  it("renders ForgeReviewThread items and gates resolve controls on ForgeReviewCapabilities", () => {
+    const thread = {
+      id: "PRRT_42",
+      path: "src/auth.ts",
+      line: 11,
+      original_line: 11,
+      side: "RIGHT",
+      is_resolved: false,
+      is_outdated: false,
+      comments: [
+        {
+          id: "501",
+          author: "ada",
+          body: "Please return a typed error here.",
+          created_at: "2026-12-01T10:00:00Z",
+          html_url: "https://github.com/acme/app/pull/42#discussion_r501",
+          in_reply_to_id: null,
+        },
+      ],
+    };
+
+    // GitHub / GitLab: supports_resolve = true -> Resolve button rendered
+    const ghRender = render(UnifiedPatchView, {
+      props: {
+        patch: SAMPLE_PATCH,
+        forgeThreads: [thread],
+        forgeCapabilities: {
+          supports_inline_comments: true,
+          supports_replies: true,
+          supports_resolve: true,
+          supports_batched_review: true,
+        },
+        onPostForgeComment: () => {},
+        onReplyForgeThread: () => {},
+        onToggleForgeThreadResolved: () => {},
+        onQueueBatchedComment: () => {},
+      },
+    });
+    expect(ghRender.body).toContain('data-testid="unified-forge-thread"');
+    expect(ghRender.body).toContain("Please return a typed error here.");
+    expect(ghRender.body).toContain('data-testid="forge-thread-resolve-btn"');
+    expect(ghRender.body).toContain('data-testid="forge-thread-reply-btn"');
+
+    // Bitbucket: supports_resolve = false, supports_batched_review = false -> Resolve button hidden
+    const bbRender = render(UnifiedPatchView, {
+      props: {
+        patch: SAMPLE_PATCH,
+        forgeThreads: [thread],
+        forgeCapabilities: {
+          supports_inline_comments: true,
+          supports_replies: true,
+          supports_resolve: false,
+          supports_batched_review: false,
+        },
+        onPostForgeComment: () => {},
+        onReplyForgeThread: () => {},
+        onToggleForgeThreadResolved: () => {},
+      },
+    });
+    expect(bbRender.body).toContain('data-testid="unified-forge-thread"');
+    expect(bbRender.body).toContain("Please return a typed error here.");
+    expect(bbRender.body).not.toContain('data-testid="forge-thread-resolve-btn"');
+    expect(bbRender.body).toContain('data-testid="forge-thread-reply-btn"');
   });
 });
