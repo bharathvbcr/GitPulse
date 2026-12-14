@@ -179,7 +179,11 @@ mod imp {
         ));
         let cases: Vec<Case> = [0usize, 1, 8, 32]
             .into_iter()
-            .map(|n| Case::new(format!("idle {n} sessions"), move || idle_with(n)).ungated())
+            .map(|n| {
+                Case::new(format!("idle {n} sessions"), move || idle_with(n))
+                    .ungated()
+                    .gated_metric(NAMES.0)
+            })
             .collect();
         let repos: Vec<String> = (0..24)
             .map(|n| {
@@ -355,27 +359,49 @@ mod imp {
                 .elapsed(elapsed)
         };
         let mut cases = cases;
-        cases.push(Case::new("idle 1 child wait", idle_child_wait).ungated());
+        cases.push(
+            Case::new("idle 1 child wait", idle_child_wait)
+                .ungated()
+                .gated_metric(NAMES.0),
+        );
         cases.push(
             Case::new("idle external_changes (hidden)", move || {
                 idle_external(false)
             })
-            .ungated(),
+            .ungated()
+            .gated_metric(NAMES.0),
         );
         cases.push(
             Case::new("idle external_changes (visible)", move || {
                 idle_external(true)
             })
-            .ungated(),
+            .ungated()
+            .gated_metric(NAMES.0),
         );
         #[cfg(target_os = "macos")]
-        cases.push(Case::new("idle mailbox", idle_mailbox).ungated());
-        cases.push(Case::new("idle alerts bridge", idle_alerts_bridge).ungated());
-        cases.push(Case::new("idle host-load sampler", idle_host_load).ungated());
+        cases.push(
+            Case::new("idle mailbox", idle_mailbox)
+                .ungated()
+                .gated_metric(NAMES.0),
+        );
+        cases.push(
+            Case::new("idle alerts bridge", idle_alerts_bridge)
+                .ungated()
+                .gated_metric(NAMES.0),
+        );
+        cases.push(
+            Case::new("idle host-load sampler", idle_host_load)
+                .ungated()
+                .gated_metric(NAMES.0),
+        );
         for n in [8usize, 24] {
-            cases.push(Case::new(format!("idle {n} watches"), move || idle_watches(n)).ungated());
+            cases.push(
+                Case::new(format!("idle {n} watches"), move || idle_watches(n))
+                    .ungated()
+                    .gated_metric(NAMES.0),
+            );
         }
-        let rows = interleave(cases, report.opts.samples(3), 0);
+        let rows = interleave(cases, report.opts.samples(9), 0);
         let wake = |name: &str| {
             rows.iter()
                 .find(|r| r.name == name)

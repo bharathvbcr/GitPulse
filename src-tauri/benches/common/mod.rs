@@ -55,9 +55,9 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 /// Samples per row in `--smoke` mode.
-pub const SMOKE_SAMPLES: usize = 3;
+pub const SMOKE_SAMPLES: usize = 9;
 /// Warmup rounds in `--smoke` mode.
-pub const SMOKE_WARMUP: usize = 1;
+pub const SMOKE_WARMUP: usize = 2;
 
 /// Parsed command line.
 pub struct Opts {
@@ -136,10 +136,13 @@ impl Sample {
 
 /// One thing to measure. `time_gated: false` keeps the row in the report and
 /// its counters in the gate but exempts its wall clock (a row whose time is a
-/// property of the OS scheduler, not of the code).
+/// property of the OS scheduler, not of the code). `gated_metrics` opts
+/// specific metrics (such as wakeups/s on an idle window) into the statistical
+/// regression gate.
 pub struct Case<'a> {
     pub name: String,
     pub time_gated: bool,
+    pub gated_metrics: Vec<&'static str>,
     pub run: Box<dyn FnMut() -> Sample + 'a>,
 }
 
@@ -148,6 +151,7 @@ impl<'a> Case<'a> {
         Self {
             name: name.into(),
             time_gated: true,
+            gated_metrics: Vec::new(),
             run: Box::new(run),
         }
     }
@@ -156,12 +160,23 @@ impl<'a> Case<'a> {
         self.time_gated = false;
         self
     }
+
+    /// Opts a metric into the statistical regression gate (e.g. wakeups/s on a
+    /// row whose wall clock is the fixed idle window itself).
+    pub fn gated_metric(mut self, name: &'static str) -> Self {
+        if !self.gated_metrics.contains(&name) {
+            self.gated_metrics.push(name);
+        }
+        self
+    }
 }
 
 /// A finished row.
 pub struct Row {
     pub name: String,
     pub time_gated: bool,
+    /// Metric names opted into the statistical regression gate.
+    pub gated_metrics: Vec<&'static str>,
     /// Sorted ascending, nanoseconds.
     pub ns: Vec<u64>,
     pub counters: BTreeMap<&'static str, u64>,
@@ -170,6 +185,9 @@ pub struct Row {
     /// Smallest and largest sample of each metric, so a median is never read
     /// without its spread.
     pub metric_ranges: BTreeMap<&'static str, (f64, f64)>,
+    /// Raw per-sample values of each metric (sorted ascending), emitted in
+    /// `schema: 2` for non-parametric distribution tests.
+    pub metric_samples: BTreeMap<&'static str, Vec<f64>>,
 }
 
 impl Row {
@@ -193,13 +211,16 @@ impl Row {
         json!({
             "n": self.ns.len(),
             "time_gated": self.time_gated,
+            "gated_metrics": self.gated_metrics,
             "min_ns": self.ns[0],
             "p50_ns": percentile(&self.ns, 0.50),
             "p95_ns": percentile(&self.ns, 0.95),
             "max_ns": self.ns.last(),
+            "samples_ns": self.ns,
             "counters": self.counters,
             "metrics": self.metrics,
             "metric_ranges": self.metric_ranges,
+            "metric_samples": self.metric_samples,
         })
     }
 }
@@ -268,16 +289,22 @@ pub fn interleave(cases: Vec<Case<'_>>, rounds: usize, warmup: usize) -> Vec<Row
                     (*name, (low, high))
                 })
                 .collect();
+            let mut metric_medians = BTreeMap::new();
+            let mut metric_samples = BTreeMap::new();
+            for (name, mut values) in metrics {
+                let med = median(&mut values);
+                metric_medians.insert(name, med);
+                metric_samples.insert(name, values);
+            }
             Row {
                 name: case.name,
                 time_gated: case.time_gated,
+                gated_metrics: case.gated_metrics,
                 ns,
                 counters: counters.unwrap_or_default(),
-                metrics: metrics
-                    .into_iter()
-                    .map(|(name, mut values)| (name, median(&mut values)))
-                    .collect(),
+                metrics: metric_medians,
                 metric_ranges,
+                metric_samples,
             }
         })
         .collect()
@@ -521,7 +548,7 @@ impl Report {
             .map(|row| (row.name.as_str(), row.to_json()))
             .collect();
         let report = json!({
-            "schema": 1,
+            "schema": 2,
             "bench": self.bench,
             "commit": commit,
             "dirty": dirty,

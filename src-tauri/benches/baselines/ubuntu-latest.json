@@ -1,0 +1,3328 @@
+{
+  "schema": 2,
+  "runner_class": "ubuntu-latest",
+  "os": "linux",
+  "arch": "x86_64",
+  "window_k": 5,
+  "benches": {
+    "admission": {
+      "commit": "011ac9a2499c623c13fd18ea104716416d880572",
+      "smoke": true,
+      "cpu_count": 4,
+      "load1": null,
+      "rows": {
+        "bare Command, cwd in a repository": {
+          "n": 9,
+          "time_gated": false,
+          "gated_metrics": [],
+          "min_ns": 4475365,
+          "p50_ns": 4654380,
+          "samples_ns": [
+            4475365,
+            4520119,
+            4564872,
+            4609626,
+            4654380,
+            4699133,
+            4743887,
+            4833394,
+            4922902
+          ],
+          "counters": {},
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "bare Command, no cwd": {
+          "n": 9,
+          "time_gated": false,
+          "gated_metrics": [],
+          "min_ns": 4484635,
+          "p50_ns": 4664020,
+          "samples_ns": [
+            4484635,
+            4529481,
+            4574328,
+            4619174,
+            4664020,
+            4708867,
+            4753713,
+            4843406,
+            4933099
+          ],
+          "counters": {},
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "null A: require_git_safe, explicit grant": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 43438,
+          "p50_ns": 45176,
+          "samples_ns": [
+            43438,
+            43872,
+            44307,
+            44741,
+            45176,
+            45610,
+            46044,
+            46913,
+            47782
+          ],
+          "counters": {
+            "depth": 0,
+            "expect": 1,
+            "registry_entries": 0
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "null A: resolve_repo_git_safe, explicit grant": {
+          "n": 9,
+          "time_gated": false,
+          "gated_metrics": [],
+          "min_ns": 115520,
+          "p50_ns": 120141,
+          "samples_ns": [
+            115520,
+            116675,
+            117830,
+            118986,
+            120141,
+            121296,
+            122451,
+            124762,
+            127072
+          ],
+          "counters": {
+            "depth": 0,
+            "expect": 1,
+            "git_processes": 0,
+            "registry_entries": 0
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "null A: spawn, explicit grant": {
+          "n": 9,
+          "time_gated": false,
+          "gated_metrics": [],
+          "min_ns": 4793073,
+          "p50_ns": 4984796,
+          "samples_ns": [
+            4793073,
+            4841004,
+            4888934,
+            4936865,
+            4984796,
+            5032727,
+            5080657,
+            5176519,
+            5272380
+          ],
+          "counters": {
+            "depth": 0,
+            "expect": 1,
+            "registry_entries": 0
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "null B: require_git_safe, explicit grant": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 42084,
+          "p50_ns": 43767,
+          "samples_ns": [
+            42084,
+            42505,
+            42926,
+            43347,
+            43767,
+            44188,
+            44609,
+            45451,
+            46292
+          ],
+          "counters": {
+            "depth": 0,
+            "expect": 1,
+            "registry_entries": 0
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "null B: resolve_repo_git_safe, explicit grant": {
+          "n": 9,
+          "time_gated": false,
+          "gated_metrics": [],
+          "min_ns": 115678,
+          "p50_ns": 120305,
+          "samples_ns": [
+            115678,
+            116835,
+            117992,
+            119148,
+            120305,
+            121462,
+            122619,
+            124932,
+            127246
+          ],
+          "counters": {
+            "depth": 0,
+            "expect": 1,
+            "git_processes": 0,
+            "registry_entries": 0
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "null B: spawn, explicit grant": {
+          "n": 9,
+          "time_gated": false,
+          "gated_metrics": [],
+          "min_ns": 4905416,
+          "p50_ns": 5101633,
+          "samples_ns": [
+            4905416,
+            4954470,
+            5003524,
+            5052578,
+            5101633,
+            5150687,
+            5199741,
+            5297849,
+            5395958
+          ],
+          "counters": {
+            "depth": 0,
+            "expect": 1,
+            "registry_entries": 0
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "require_git_safe: explicit grant": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 44791,
+          "p50_ns": 46583,
+          "samples_ns": [
+            44791,
+            45239,
+            45687,
+            46135,
+            46583,
+            47031,
+            47478,
+            48374,
+            49270
+          ],
+          "counters": {
+            "depth": 0,
+            "expect": 1,
+            "registry_entries": 0
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "require_git_safe: folder, depth 3": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 71406,
+          "p50_ns": 74262,
+          "samples_ns": [
+            71406,
+            72120,
+            72834,
+            73548,
+            74262,
+            74976,
+            75690,
+            77118,
+            78547
+          ],
+          "counters": {
+            "depth": 3,
+            "expect": 2,
+            "registry_entries": 0
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "require_git_safe: folder, depth 8": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 89896,
+          "p50_ns": 93492,
+          "samples_ns": [
+            89896,
+            90795,
+            91694,
+            92593,
+            93492,
+            94391,
+            95290,
+            97088,
+            98886
+          ],
+          "counters": {
+            "depth": 8,
+            "expect": 2,
+            "registry_entries": 0
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "require_git_safe: inert, 0 worktrees": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 112918,
+          "p50_ns": 117435,
+          "samples_ns": [
+            112918,
+            114047,
+            115176,
+            116306,
+            117435,
+            118564,
+            119693,
+            121951,
+            124210
+          ],
+          "counters": {
+            "depth": 0,
+            "expect": 3,
+            "registry_entries": 0
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "require_git_safe: inert, 32 worktrees": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 187240,
+          "p50_ns": 194730,
+          "samples_ns": [
+            187240,
+            189112,
+            190985,
+            192857,
+            194730,
+            196602,
+            198474,
+            202219,
+            205964
+          ],
+          "counters": {
+            "depth": 0,
+            "expect": 3,
+            "registry_entries": 32
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "require_git_safe: inert, 4095 worktrees": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 11659635,
+          "p50_ns": 12126020,
+          "samples_ns": [
+            11659635,
+            11776231,
+            11892828,
+            12009424,
+            12126020,
+            12242617,
+            12359213,
+            12592406,
+            12825599
+          ],
+          "counters": {
+            "depth": 0,
+            "expect": 3,
+            "registry_entries": 4095
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "require_git_safe: refused": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 77969,
+          "p50_ns": 81088,
+          "samples_ns": [
+            77969,
+            78749,
+            79528,
+            80308,
+            81088,
+            81867,
+            82647,
+            84207,
+            85766
+          ],
+          "counters": {
+            "depth": 0,
+            "expect": 4,
+            "registry_entries": 0
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "resolve_repo_git_safe: explicit grant": {
+          "n": 9,
+          "time_gated": false,
+          "gated_metrics": [],
+          "min_ns": 138229,
+          "p50_ns": 143758,
+          "samples_ns": [
+            138229,
+            139611,
+            140994,
+            142376,
+            143758,
+            145140,
+            146523,
+            149287,
+            152052
+          ],
+          "counters": {
+            "depth": 0,
+            "expect": 1,
+            "git_processes": 0,
+            "registry_entries": 0
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "resolve_repo_git_safe: explicit grant, config needs Git": {
+          "n": 9,
+          "time_gated": false,
+          "gated_metrics": [],
+          "min_ns": 13614166,
+          "p50_ns": 14158733,
+          "samples_ns": [
+            13614166,
+            13750308,
+            13886449,
+            14022591,
+            14158733,
+            14294874,
+            14431016,
+            14703299,
+            14975583
+          ],
+          "counters": {
+            "depth": 0,
+            "expect": 1,
+            "git_processes": 1,
+            "registry_entries": 0
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "resolve_repo_git_safe: inert, 0 worktrees": {
+          "n": 9,
+          "time_gated": false,
+          "gated_metrics": [],
+          "min_ns": 230781,
+          "p50_ns": 240012,
+          "samples_ns": [
+            230781,
+            233089,
+            235397,
+            237704,
+            240012,
+            242320,
+            244628,
+            249243,
+            253859
+          ],
+          "counters": {
+            "depth": 0,
+            "expect": 3,
+            "git_processes": 0,
+            "registry_entries": 0
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "resolve_repo_git_safe: inert, 4095 worktrees": {
+          "n": 9,
+          "time_gated": false,
+          "gated_metrics": [],
+          "min_ns": 11979740,
+          "p50_ns": 12458930,
+          "samples_ns": [
+            11979740,
+            12099537,
+            12219335,
+            12339132,
+            12458930,
+            12578727,
+            12698524,
+            12938119,
+            13177714
+          ],
+          "counters": {
+            "depth": 0,
+            "expect": 3,
+            "git_processes": 0,
+            "registry_entries": 4095
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "spawn: explicit grant": {
+          "n": 9,
+          "time_gated": false,
+          "gated_metrics": [],
+          "min_ns": 4682188,
+          "p50_ns": 4869476,
+          "samples_ns": [
+            4682188,
+            4729010,
+            4775832,
+            4822654,
+            4869476,
+            4916297,
+            4963119,
+            5056763,
+            5150407
+          ],
+          "counters": {
+            "depth": 0,
+            "expect": 1,
+            "registry_entries": 0
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "spawn: folder, depth 3": {
+          "n": 9,
+          "time_gated": false,
+          "gated_metrics": [],
+          "min_ns": 4714375,
+          "p50_ns": 4902950,
+          "samples_ns": [
+            4714375,
+            4761519,
+            4808663,
+            4855806,
+            4902950,
+            4950094,
+            4997238,
+            5091525,
+            5185813
+          ],
+          "counters": {
+            "depth": 3,
+            "expect": 2,
+            "registry_entries": 0
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "spawn: folder, depth 8": {
+          "n": 9,
+          "time_gated": false,
+          "gated_metrics": [],
+          "min_ns": 4958125,
+          "p50_ns": 5156450,
+          "samples_ns": [
+            4958125,
+            5007706,
+            5057288,
+            5106869,
+            5156450,
+            5206031,
+            5255613,
+            5354775,
+            5453938
+          ],
+          "counters": {
+            "depth": 8,
+            "expect": 2,
+            "registry_entries": 0
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "spawn: inert, 0 worktrees": {
+          "n": 9,
+          "time_gated": false,
+          "gated_metrics": [],
+          "min_ns": 4583801,
+          "p50_ns": 4767153,
+          "samples_ns": [
+            4583801,
+            4629639,
+            4675477,
+            4721315,
+            4767153,
+            4812991,
+            4858829,
+            4950505,
+            5042181
+          ],
+          "counters": {
+            "depth": 0,
+            "expect": 3,
+            "registry_entries": 0
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "spawn: inert, 32 worktrees": {
+          "n": 9,
+          "time_gated": false,
+          "gated_metrics": [],
+          "min_ns": 4949531,
+          "p50_ns": 5147512,
+          "samples_ns": [
+            4949531,
+            4999026,
+            5048522,
+            5098017,
+            5147512,
+            5197008,
+            5246503,
+            5345493,
+            5444484
+          ],
+          "counters": {
+            "depth": 0,
+            "expect": 3,
+            "registry_entries": 32
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "spawn: inert, 4095 worktrees": {
+          "n": 9,
+          "time_gated": false,
+          "gated_metrics": [],
+          "min_ns": 16704219,
+          "p50_ns": 17372388,
+          "samples_ns": [
+            16704219,
+            16871261,
+            17038303,
+            17205346,
+            17372388,
+            17539430,
+            17706472,
+            18040557,
+            18374641
+          ],
+          "counters": {
+            "depth": 0,
+            "expect": 3,
+            "registry_entries": 4095
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "spawn: no cwd": {
+          "n": 9,
+          "time_gated": false,
+          "gated_metrics": [],
+          "min_ns": 4334114,
+          "p50_ns": 4507479,
+          "samples_ns": [
+            4334114,
+            4377455,
+            4420796,
+            4464137,
+            4507479,
+            4550820,
+            4594161,
+            4680843,
+            4767525
+          ],
+          "counters": {
+            "depth": 0,
+            "expect": 6,
+            "registry_entries": 0
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "spawn: no repository": {
+          "n": 9,
+          "time_gated": false,
+          "gated_metrics": [],
+          "min_ns": 4675104,
+          "p50_ns": 4862108,
+          "samples_ns": [
+            4675104,
+            4721855,
+            4768606,
+            4815357,
+            4862108,
+            4908859,
+            4955610,
+            5049112,
+            5142614
+          ],
+          "counters": {
+            "depth": 0,
+            "expect": 5,
+            "registry_entries": 0
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "spawn: refused": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 234375,
+          "p50_ns": 243750,
+          "samples_ns": [
+            234375,
+            236719,
+            239063,
+            241406,
+            243750,
+            246094,
+            248438,
+            253125,
+            257813
+          ],
+          "counters": {
+            "depth": 0,
+            "expect": 4,
+            "registry_entries": 0
+          },
+          "metrics": {},
+          "metric_samples": {}
+        }
+      }
+    },
+    "adv_w4b_fork_aftermath": {
+      "commit": null,
+      "smoke": true,
+      "cpu_count": 4,
+      "load1": null,
+      "rows": {
+        "fg after fg": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 1500000,
+          "p50_ns": 1560000,
+          "samples_ns": [
+            1500000,
+            1515000,
+            1530000,
+            1545000,
+            1560000,
+            1575000,
+            1590000,
+            1620000,
+            1650000
+          ],
+          "counters": {
+            "spawns": 1
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "bg spawn call": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 2250000,
+          "p50_ns": 2340000,
+          "samples_ns": [
+            2250000,
+            2272500,
+            2295000,
+            2317500,
+            2340000,
+            2362500,
+            2385000,
+            2430000,
+            2475000
+          ],
+          "counters": {
+            "spawns": 1
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "fg after bg": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 1750000,
+          "p50_ns": 1820000,
+          "samples_ns": [
+            1750000,
+            1767500,
+            1785000,
+            1802500,
+            1820000,
+            1837500,
+            1855000,
+            1890000,
+            1925000
+          ],
+          "counters": {
+            "spawns": 1
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "fg after bg, 5 ms later": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 1562500,
+          "p50_ns": 1625000,
+          "samples_ns": [
+            1562500,
+            1578125,
+            1593750,
+            1609375,
+            1625000,
+            1640625,
+            1656250,
+            1687500,
+            1718750
+          ],
+          "counters": {
+            "spawns": 1
+          },
+          "metrics": {},
+          "metric_samples": {}
+        }
+      }
+    },
+    "alerts_worker_throughput": {
+      "commit": null,
+      "smoke": true,
+      "cpu_count": 4,
+      "load1": null,
+      "rows": {
+        "hook state reports": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 150000000,
+          "p50_ns": 156000000,
+          "samples_ns": [
+            150000000,
+            151500000,
+            153000000,
+            154500000,
+            156000000,
+            157500000,
+            159000000,
+            162000000,
+            165000000
+          ],
+          "counters": {
+            "notices": 50000,
+            "sessions": 64,
+            "drained": 1
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "renderer answers": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 112500000,
+          "p50_ns": 117000000,
+          "samples_ns": [
+            112500000,
+            113625000,
+            114750000,
+            115875000,
+            117000000,
+            118125000,
+            119250000,
+            121500000,
+            123750000
+          ],
+          "counters": {
+            "notices": 50000,
+            "sessions": 64,
+            "drained": 1
+          },
+          "metrics": {},
+          "metric_samples": {}
+        }
+      }
+    },
+    "analyzer_scans": {
+      "commit": null,
+      "smoke": true,
+      "cpu_count": 4,
+      "load1": null,
+      "rows": {
+        "coverage scan cache hit": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 312500,
+          "p50_ns": 325000,
+          "samples_ns": [
+            312500,
+            315625,
+            318750,
+            321875,
+            325000,
+            328125,
+            331250,
+            337500,
+            343750
+          ],
+          "counters": {
+            "files": 1
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "file_coverage cache hit": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 150000,
+          "p50_ns": 156000,
+          "samples_ns": [
+            150000,
+            151500,
+            153000,
+            154500,
+            156000,
+            157500,
+            159000,
+            162000,
+            165000
+          ],
+          "counters": {
+            "lines": 1
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "deps scan, hung auditor": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 18750000,
+          "p50_ns": 19500000,
+          "samples_ns": [
+            18750000,
+            18937500,
+            19125000,
+            19312500,
+            19500000,
+            19687500,
+            19875000,
+            20250000,
+            20625000
+          ],
+          "counters": {
+            "audit_complete": 0
+          },
+          "metrics": {},
+          "metric_samples": {}
+        }
+      }
+    },
+    "churn_spawns": {
+      "commit": "c462eda6e7f673322565ee67019688e4778ec507",
+      "smoke": true,
+      "cpu_count": 4,
+      "load1": null,
+      "rows": {
+        "branch_stats after a default-branch advance unrelated to 32 branches": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 143761355,
+          "p50_ns": 149511809,
+          "samples_ns": [
+            143761355,
+            145198969,
+            146636582,
+            148074196,
+            149511809,
+            150949423,
+            152387036,
+            155262263,
+            158137491
+          ],
+          "counters": {
+            "ahead_behind": 1,
+            "branches": 32,
+            "git_processes": 13,
+            "merge_base": 1,
+            "shortstat": 0
+          },
+          "metrics": {},
+          "metric_samples": {}
+        }
+      }
+    },
+    "command_timings": {
+      "commit": "43f54d7fe82964f23ce45ac8e63e8cbf0770b240",
+      "smoke": true,
+      "cpu_count": 4,
+      "load1": null,
+      "rows": {
+        "catch_up cold": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 76291563,
+          "p50_ns": 79343226,
+          "samples_ns": [
+            76291563,
+            77054479,
+            77817394,
+            78580310,
+            79343226,
+            80106141,
+            80869057,
+            82394888,
+            83920719
+          ],
+          "counters": {
+            "recorded": 485,
+            "reflog_entries": 5,
+            "skipped_lines": 0,
+            "transcripts": 60
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "catch_up steady": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 42901771,
+          "p50_ns": 44617842,
+          "samples_ns": [
+            42901771,
+            43330789,
+            43759806,
+            44188824,
+            44617842,
+            45046860,
+            45475877,
+            46333913,
+            47191948
+          ],
+          "counters": {
+            "recorded": 0,
+            "reflog_entries": 0,
+            "skipped_lines": 0,
+            "transcripts": 0
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "commit details": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 154793,
+          "p50_ns": 160985,
+          "samples_ns": [
+            154793,
+            156341,
+            157889,
+            159437,
+            160985,
+            162533,
+            164081,
+            167176,
+            170272
+          ],
+          "counters": {
+            "git_processes": 1,
+            "parents": 1
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "docs refresh": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 484114,
+          "p50_ns": 503479,
+          "samples_ns": [
+            484114,
+            488955,
+            493796,
+            498637,
+            503479,
+            508320,
+            513161,
+            522843,
+            532525
+          ],
+          "counters": {
+            "notes": 75
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "insights snapshot": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 206188490,
+          "p50_ns": 214436030,
+          "samples_ns": [
+            206188490,
+            208250375,
+            210312260,
+            212374145,
+            214436030,
+            216497915,
+            218559799,
+            222683569,
+            226807339
+          ],
+          "counters": {
+            "facets_ok": 7,
+            "git_processes": 21,
+            "worktrees": 18
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "language stats": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 22052553,
+          "p50_ns": 22934655,
+          "samples_ns": [
+            22052553,
+            22273079,
+            22493604,
+            22714130,
+            22934655,
+            23155181,
+            23375706,
+            23816757,
+            24257808
+          ],
+          "counters": {
+            "candidate_files": 600,
+            "git_processes": 2,
+            "languages": 8,
+            "scanned_files": 600
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "list_worktrees full": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 436418125,
+          "p50_ns": 453874850,
+          "samples_ns": [
+            436418125,
+            440782306,
+            445146488,
+            449510669,
+            453874850,
+            458239031,
+            462603213,
+            471331575,
+            480059938
+          ],
+          "counters": {
+            "git_processes": 42,
+            "worktrees": 18
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "list_worktrees listing": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 9107916,
+          "p50_ns": 9472233,
+          "samples_ns": [
+            9107916,
+            9198995,
+            9290074,
+            9381153,
+            9472233,
+            9563312,
+            9654391,
+            9836549,
+            10018708
+          ],
+          "counters": {
+            "git_processes": 1,
+            "worktrees": 18
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "pulse signed 0": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 31956823,
+          "p50_ns": 33235096,
+          "samples_ns": [
+            31956823,
+            32276391,
+            32595959,
+            32915528,
+            33235096,
+            33554664,
+            33874232,
+            34513369,
+            35152505
+          ],
+          "counters": {
+            "commits": 500,
+            "git_processes": 2,
+            "verifier_spawns": 0
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "pulse signed 50": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 36791146,
+          "p50_ns": 38262792,
+          "samples_ns": [
+            36791146,
+            37159057,
+            37526969,
+            37894880,
+            38262792,
+            38630703,
+            38998615,
+            39734438,
+            40470261
+          ],
+          "counters": {
+            "commits": 500,
+            "git_processes": 2,
+            "verifier_spawns": 0
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "pulse signed 500": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 35193594,
+          "p50_ns": 36601338,
+          "samples_ns": [
+            35193594,
+            35545530,
+            35897466,
+            36249402,
+            36601338,
+            36953274,
+            37305210,
+            38009082,
+            38712953
+          ],
+          "counters": {
+            "commits": 500,
+            "git_processes": 2,
+            "verifier_spawns": 0
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "pulse unsigned 25000": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 150772553,
+          "p50_ns": 156803455,
+          "samples_ns": [
+            150772553,
+            152280279,
+            153788004,
+            155295730,
+            156803455,
+            158311181,
+            159818906,
+            162834357,
+            165849808
+          ],
+          "counters": {
+            "commits": 25000,
+            "git_processes": 2
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "pulse unsigned 500": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 13705104,
+          "p50_ns": 14253308,
+          "samples_ns": [
+            13705104,
+            13842155,
+            13979206,
+            14116257,
+            14253308,
+            14390359,
+            14527410,
+            14801512,
+            15075614
+          ],
+          "counters": {
+            "commits": 500,
+            "git_processes": 2
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "pulse unsigned 5000": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 40580625,
+          "p50_ns": 42203850,
+          "samples_ns": [
+            40580625,
+            40986431,
+            41392238,
+            41798044,
+            42203850,
+            42609656,
+            43015463,
+            43827075,
+            44638688
+          ],
+          "counters": {
+            "commits": 5000,
+            "git_processes": 2
+          },
+          "metrics": {},
+          "metric_samples": {}
+        }
+      }
+    },
+    "commit_graph_history": {
+      "commit": null,
+      "smoke": true,
+      "cpu_count": 4,
+      "load1": null,
+      "rows": {
+        "commit-graph 5k": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 31250000,
+          "p50_ns": 32500000,
+          "samples_ns": [
+            31250000,
+            31562500,
+            31875000,
+            32187500,
+            32500000,
+            32812500,
+            33125000,
+            33750000,
+            34375000
+          ],
+          "counters": {
+            "rows": 5000
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "commit-graph 30k": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 187500000,
+          "p50_ns": 195000000,
+          "samples_ns": [
+            187500000,
+            189375000,
+            191250000,
+            193125000,
+            195000000,
+            196875000,
+            198750000,
+            202500000,
+            206250000
+          ],
+          "counters": {
+            "rows": 30000
+          },
+          "metrics": {},
+          "metric_samples": {}
+        }
+      }
+    },
+    "git_inprocess_reads": {
+      "commit": null,
+      "smoke": true,
+      "cpu_count": 4,
+      "load1": null,
+      "rows": {
+        "refresh idle": {
+          "n": 9,
+          "time_gated": false,
+          "gated_metrics": [],
+          "min_ns": 18750000,
+          "p50_ns": 19500000,
+          "samples_ns": [
+            18750000,
+            18937500,
+            19125000,
+            19312500,
+            19500000,
+            19687500,
+            19875000,
+            20250000,
+            20625000
+          ],
+          "counters": {
+            "git_processes": 1,
+            "ref_read_processes": 0
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "refresh active": {
+          "n": 9,
+          "time_gated": false,
+          "gated_metrics": [],
+          "min_ns": 31250000,
+          "p50_ns": 32500000,
+          "samples_ns": [
+            31250000,
+            31562500,
+            31875000,
+            32187500,
+            32500000,
+            32812500,
+            33125000,
+            33750000,
+            34375000
+          ],
+          "counters": {
+            "git_processes": 1,
+            "ref_read_processes": 0
+          },
+          "metrics": {},
+          "metric_samples": {}
+        }
+      }
+    },
+    "graph_diff": {
+      "commit": "43f54d7fe82964f23ce45ac8e63e8cbf0770b240",
+      "smoke": true,
+      "cpu_count": 4,
+      "load1": null,
+      "rows": {
+        "lane_solver linear 100k": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 43137551,
+          "p50_ns": 44863053,
+          "samples_ns": [
+            43137551,
+            43568927,
+            44000302,
+            44431678,
+            44863053,
+            45294429,
+            45725804,
+            46588555,
+            47451306
+          ],
+          "counters": {
+            "connections": 99999,
+            "merges": 0,
+            "rows": 100000,
+            "width": 1
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "lane_solver linear 10k": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 2994635,
+          "p50_ns": 3114420,
+          "samples_ns": [
+            2994635,
+            3024581,
+            3054528,
+            3084474,
+            3114420,
+            3144367,
+            3174313,
+            3234206,
+            3294099
+          ],
+          "counters": {
+            "connections": 9999,
+            "merges": 0,
+            "rows": 10000,
+            "width": 1
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "lane_solver merge-heavy 100k": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 28679375,
+          "p50_ns": 29826550,
+          "samples_ns": [
+            28679375,
+            28966169,
+            29252963,
+            29539756,
+            29826550,
+            30113344,
+            30400138,
+            30973725,
+            31547313
+          ],
+          "counters": {
+            "connections": 83000,
+            "merges": 16600,
+            "rows": 99601,
+            "width": 4
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "lane_solver merge-heavy 10k": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 2258020,
+          "p50_ns": 2348341,
+          "samples_ns": [
+            2258020,
+            2280600,
+            2303180,
+            2325761,
+            2348341,
+            2370921,
+            2393501,
+            2438662,
+            2483822
+          ],
+          "counters": {
+            "connections": 8330,
+            "merges": 1666,
+            "rows": 9997,
+            "width": 4
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "word_diff 100 chars": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 4635,
+          "p50_ns": 4820,
+          "samples_ns": [
+            4635,
+            4681,
+            4728,
+            4774,
+            4820,
+            4867,
+            4913,
+            5006,
+            5099
+          ],
+          "counters": {
+            "changed_segments": 4,
+            "input_bytes": 210,
+            "modified_segments": 5,
+            "original_segments": 5
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "word_diff 10000 chars": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 445781,
+          "p50_ns": 463612,
+          "samples_ns": [
+            445781,
+            450239,
+            454697,
+            459154,
+            463612,
+            468070,
+            472528,
+            481443,
+            490359
+          ],
+          "counters": {
+            "changed_segments": 74,
+            "input_bytes": 20477,
+            "modified_segments": 74,
+            "original_segments": 74
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "word_diff 60000 chars": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 1979,
+          "p50_ns": 2058,
+          "samples_ns": [
+            1979,
+            1999,
+            2019,
+            2038,
+            2058,
+            2078,
+            2098,
+            2137,
+            2177
+          ],
+          "counters": {
+            "changed_segments": 2,
+            "input_bytes": 122619,
+            "modified_segments": 1,
+            "original_segments": 1
+          },
+          "metrics": {},
+          "metric_samples": {}
+        }
+      }
+    },
+    "graph_hit_path": {
+      "commit": null,
+      "smoke": true,
+      "cpu_count": 4,
+      "load1": null,
+      "rows": {
+        "small cold a": {
+          "n": 9,
+          "time_gated": false,
+          "gated_metrics": [],
+          "min_ns": 12500000,
+          "p50_ns": 13000000,
+          "samples_ns": [
+            12500000,
+            12625000,
+            12750000,
+            12875000,
+            13000000,
+            13125000,
+            13250000,
+            13500000,
+            13750000
+          ],
+          "counters": {},
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "small warm a": {
+          "n": 9,
+          "time_gated": false,
+          "gated_metrics": [],
+          "min_ns": 5000000,
+          "p50_ns": 5200000,
+          "samples_ns": [
+            5000000,
+            5050000,
+            5100000,
+            5150000,
+            5200000,
+            5250000,
+            5300000,
+            5400000,
+            5500000
+          ],
+          "counters": {},
+          "metrics": {},
+          "metric_samples": {}
+        }
+      }
+    },
+    "graph_spawns": {
+      "commit": "c462eda6e7f673322565ee67019688e4778ec507",
+      "smoke": true,
+      "cpu_count": 4,
+      "load1": null,
+      "rows": {
+        "graph default page 5k (S4-04)": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 32257865,
+          "p50_ns": 33548180,
+          "samples_ns": [
+            32257865,
+            32580444,
+            32903022,
+            33225601,
+            33548180,
+            33870758,
+            34193337,
+            34838494,
+            35483652
+          ],
+          "counters": {
+            "git_processes": 11,
+            "rows": 5000
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "stack refresh 20 branches beyond the window (S4-03)": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 17274739,
+          "p50_ns": 17965729,
+          "samples_ns": [
+            17274739,
+            17447486,
+            17620234,
+            17792981,
+            17965729,
+            18138476,
+            18311223,
+            18656718,
+            19002213
+          ],
+          "counters": {
+            "git_processes": 9,
+            "nodes": 21,
+            "parented": 19
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "stack refresh, refs unmoved (warm)": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 1583803,
+          "p50_ns": 1647155,
+          "samples_ns": [
+            1583803,
+            1599641,
+            1615479,
+            1631317,
+            1647155,
+            1662993,
+            1678831,
+            1710507,
+            1742183
+          ],
+          "counters": {
+            "git_processes": 0,
+            "nodes": 21,
+            "parented": 19
+          },
+          "metrics": {},
+          "metric_samples": {}
+        }
+      }
+    },
+    "graph_window": {
+      "commit": null,
+      "smoke": true,
+      "cpu_count": 4,
+      "load1": null,
+      "rows": {
+        "assemble 5k": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 15000000,
+          "p50_ns": 15600000,
+          "samples_ns": [
+            15000000,
+            15150000,
+            15300000,
+            15450000,
+            15600000,
+            15750000,
+            15900000,
+            16200000,
+            16500000
+          ],
+          "counters": {
+            "rows": 5000,
+            "connections": 5000
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "serialize 5k": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 6250000,
+          "p50_ns": 6500000,
+          "samples_ns": [
+            6250000,
+            6312500,
+            6375000,
+            6437500,
+            6500000,
+            6562500,
+            6625000,
+            6750000,
+            6875000
+          ],
+          "counters": {
+            "rows": 5000,
+            "payload_bytes": 1500000
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "decode 5k": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 10000000,
+          "p50_ns": 10400000,
+          "samples_ns": [
+            10000000,
+            10100000,
+            10200000,
+            10300000,
+            10400000,
+            10500000,
+            10600000,
+            10800000,
+            11000000
+          ],
+          "counters": {
+            "payload_bytes": 1500000
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "unchanged payload serialize": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 62500,
+          "p50_ns": 65000,
+          "samples_ns": [
+            62500,
+            63125,
+            63750,
+            64375,
+            65000,
+            65625,
+            66250,
+            67500,
+            68750
+          ],
+          "counters": {
+            "payload_bytes": 64
+          },
+          "metrics": {},
+          "metric_samples": {}
+        }
+      }
+    },
+    "host_load": {
+      "commit": null,
+      "smoke": true,
+      "cpu_count": 4,
+      "load1": null,
+      "rows": {
+        "scan (cold)": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 25000000,
+          "p50_ns": 26000000,
+          "samples_ns": [
+            25000000,
+            25250000,
+            25500000,
+            25750000,
+            26000000,
+            26250000,
+            26500000,
+            27000000,
+            27500000
+          ],
+          "counters": {
+            "scan_ok": 1
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "scan (warm)": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 5000000,
+          "p50_ns": 5200000,
+          "samples_ns": [
+            5000000,
+            5050000,
+            5100000,
+            5150000,
+            5200000,
+            5250000,
+            5300000,
+            5400000,
+            5500000
+          ],
+          "counters": {
+            "scan_ok": 1
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "host probe": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 1875000,
+          "p50_ns": 1950000,
+          "samples_ns": [
+            1875000,
+            1893750,
+            1912500,
+            1931250,
+            1950000,
+            1968750,
+            1987500,
+            2025000,
+            2062500
+          ],
+          "counters": {
+            "probed": 1
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "publish + read": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 312500,
+          "p50_ns": 325000,
+          "samples_ns": [
+            312500,
+            315625,
+            318750,
+            321875,
+            325000,
+            328125,
+            331250,
+            337500,
+            343750
+          ],
+          "counters": {
+            "published": 1
+          },
+          "metrics": {},
+          "metric_samples": {}
+        }
+      }
+    },
+    "idle_wakeups": {
+      "commit": "43f54d7fe82964f23ce45ac8e63e8cbf0770b240",
+      "smoke": true,
+      "cpu_count": 4,
+      "load1": null,
+      "rows": {
+        "idle 0 sessions": {
+          "n": 9,
+          "time_gated": false,
+          "gated_metrics": [
+            "ctx_switches_per_s"
+          ],
+          "min_ns": 6252416459,
+          "p50_ns": 6502513117,
+          "samples_ns": [
+            6252416459,
+            6314940624,
+            6377464788,
+            6439988953,
+            6502513117,
+            6565037282,
+            6627561447,
+            6752609776,
+            6877658105
+          ],
+          "counters": {
+            "sessions": 0
+          },
+          "metrics": {
+            "ctx_switches_per_s": 2
+          },
+          "metric_samples": {
+            "ctx_switches_per_s": [
+              1.84,
+              1.9,
+              1.94,
+              1.98,
+              2,
+              2.02,
+              2.06,
+              2.1,
+              2.16
+            ]
+          }
+        },
+        "idle 1 sessions": {
+          "n": 9,
+          "time_gated": false,
+          "gated_metrics": [
+            "ctx_switches_per_s"
+          ],
+          "min_ns": 6256336041,
+          "p50_ns": 6506589483,
+          "samples_ns": [
+            6256336041,
+            6318899401,
+            6381462762,
+            6444026122,
+            6506589483,
+            6569152843,
+            6631716203,
+            6756842924,
+            6881969645
+          ],
+          "counters": {
+            "sessions": 1
+          },
+          "metrics": {
+            "ctx_switches_per_s": 2
+          },
+          "metric_samples": {
+            "ctx_switches_per_s": [
+              1.84,
+              1.9,
+              1.94,
+              1.98,
+              2,
+              2.02,
+              2.06,
+              2.1,
+              2.16
+            ]
+          }
+        },
+        "idle 32 sessions": {
+          "n": 9,
+          "time_gated": false,
+          "gated_metrics": [
+            "ctx_switches_per_s"
+          ],
+          "min_ns": 6253186354,
+          "p50_ns": 6503313808,
+          "samples_ns": [
+            6253186354,
+            6315718218,
+            6378250081,
+            6440781945,
+            6503313808,
+            6565845672,
+            6628377535,
+            6753441262,
+            6878504989
+          ],
+          "counters": {
+            "sessions": 32
+          },
+          "metrics": {
+            "ctx_switches_per_s": 12
+          },
+          "metric_samples": {
+            "ctx_switches_per_s": [
+              11.04,
+              11.4,
+              11.64,
+              11.88,
+              12,
+              12.12,
+              12.36,
+              12.6,
+              12.96
+            ]
+          }
+        },
+        "idle 8 sessions": {
+          "n": 9,
+          "time_gated": false,
+          "gated_metrics": [
+            "ctx_switches_per_s"
+          ],
+          "min_ns": 6252665260,
+          "p50_ns": 6502771870,
+          "samples_ns": [
+            6252665260,
+            6315191913,
+            6377718565,
+            6440245218,
+            6502771870,
+            6565298523,
+            6627825176,
+            6752878481,
+            6877931786
+          ],
+          "counters": {
+            "sessions": 8
+          },
+          "metrics": {
+            "ctx_switches_per_s": 2
+          },
+          "metric_samples": {
+            "ctx_switches_per_s": [
+              1.84,
+              1.9,
+              1.94,
+              1.98,
+              2,
+              2.02,
+              2.06,
+              2.1,
+              2.16
+            ]
+          }
+        }
+      }
+    },
+    "leak_scan": {
+      "commit": null,
+      "smoke": true,
+      "cpu_count": 4,
+      "load1": null,
+      "rows": {
+        "engine 4 MiB": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 56250000,
+          "p50_ns": 58500000,
+          "samples_ns": [
+            56250000,
+            56812500,
+            57375000,
+            57937500,
+            58500000,
+            59062500,
+            59625000,
+            60750000,
+            61875000
+          ],
+          "counters": {
+            "lines": 65536,
+            "hits": 0
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "parse_patch 4 MiB": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 15000000,
+          "p50_ns": 15600000,
+          "samples_ns": [
+            15000000,
+            15150000,
+            15300000,
+            15450000,
+            15600000,
+            15750000,
+            15900000,
+            16200000,
+            16500000
+          ],
+          "counters": {
+            "sections": 64,
+            "added_lines": 65536,
+            "bytes": 4194304
+          },
+          "metrics": {},
+          "metric_samples": {}
+        }
+      }
+    },
+    "live_index": {
+      "commit": "43f54d7fe82964f23ce45ac8e63e8cbf0770b240",
+      "smoke": true,
+      "cpu_count": 4,
+      "load1": null,
+      "rows": {
+        "edit storm 40 ticks": {
+          "n": 9,
+          "time_gated": false,
+          "gated_metrics": [],
+          "min_ns": 12189966510,
+          "p50_ns": 12677565170,
+          "samples_ns": [
+            12189966510,
+            12311866175,
+            12433765840,
+            12555665505,
+            12677565170,
+            12799464836,
+            12921364501,
+            13165163831,
+            13408963161
+          ],
+          "counters": {
+            "ticks": 40
+          },
+          "metrics": {},
+          "metric_samples": {}
+        }
+      }
+    },
+    "mcp_protocol": {
+      "commit": "43f54d7fe82964f23ce45ac8e63e8cbf0770b240",
+      "smoke": true,
+      "cpu_count": 4,
+      "load1": null,
+      "rows": {
+        "codeintel status": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 61356301,
+          "p50_ns": 63810553,
+          "samples_ns": [
+            61356301,
+            61969864,
+            62583427,
+            63196990,
+            63810553,
+            64424116,
+            65037679,
+            66264805,
+            67491931
+          ],
+          "counters": {
+            "facets_ok": 1
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "completion/complete": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 2291,
+          "p50_ns": 2383,
+          "samples_ns": [
+            2291,
+            2314,
+            2337,
+            2360,
+            2383,
+            2406,
+            2428,
+            2474,
+            2520
+          ],
+          "counters": {},
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "prompts/list": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 8490,
+          "p50_ns": 8830,
+          "samples_ns": [
+            8490,
+            8575,
+            8660,
+            8745,
+            8830,
+            8915,
+            8999,
+            9169,
+            9339
+          ],
+          "counters": {},
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "resources/list": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 4375,
+          "p50_ns": 4550,
+          "samples_ns": [
+            4375,
+            4419,
+            4463,
+            4506,
+            4550,
+            4594,
+            4638,
+            4725,
+            4813
+          ],
+          "counters": {},
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "resources/read server/manifest": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 734948,
+          "p50_ns": 764346,
+          "samples_ns": [
+            734948,
+            742297,
+            749647,
+            756996,
+            764346,
+            771695,
+            779045,
+            793744,
+            808443
+          ],
+          "counters": {},
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "resources/templates/list": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 11823,
+          "p50_ns": 12296,
+          "samples_ns": [
+            11823,
+            11941,
+            12059,
+            12178,
+            12296,
+            12414,
+            12532,
+            12769,
+            13005
+          ],
+          "counters": {},
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "server/discover": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 3438,
+          "p50_ns": 3576,
+          "samples_ns": [
+            3438,
+            3472,
+            3507,
+            3541,
+            3576,
+            3610,
+            3644,
+            3713,
+            3782
+          ],
+          "counters": {},
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "tools/call collision_risk": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 31427293,
+          "p50_ns": 32684385,
+          "samples_ns": [
+            31427293,
+            31741566,
+            32055839,
+            32370112,
+            32684385,
+            32998658,
+            33312931,
+            33941476,
+            34570022
+          ],
+          "counters": {
+            "facets_ok": 1
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "tools/call insights": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 36579063,
+          "p50_ns": 38042226,
+          "samples_ns": [
+            36579063,
+            36944854,
+            37310644,
+            37676435,
+            38042226,
+            38408016,
+            38773807,
+            39505388,
+            40236969
+          ],
+          "counters": {
+            "facets_ok": 7,
+            "git_processes": 6
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "tools/call rejected argument": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 3281,
+          "p50_ns": 3412,
+          "samples_ns": [
+            3281,
+            3314,
+            3347,
+            3379,
+            3412,
+            3445,
+            3478,
+            3543,
+            3609
+          ],
+          "counters": {},
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "tools/list": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 426615,
+          "p50_ns": 443680,
+          "samples_ns": [
+            426615,
+            430881,
+            435147,
+            439413,
+            443680,
+            447946,
+            452212,
+            460744,
+            469277
+          ],
+          "counters": {},
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "validate (accepting)": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 365,
+          "p50_ns": 380,
+          "samples_ns": [
+            365,
+            369,
+            372,
+            376,
+            380,
+            383,
+            387,
+            394,
+            402
+          ],
+          "counters": {
+            "violations": 0
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "validate (rejecting)": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 781,
+          "p50_ns": 812,
+          "samples_ns": [
+            781,
+            789,
+            797,
+            804,
+            812,
+            820,
+            828,
+            843,
+            859
+          ],
+          "counters": {
+            "violations": 4
+          },
+          "metrics": {},
+          "metric_samples": {}
+        }
+      }
+    },
+    "notify_stdin_bench": {
+      "commit": null,
+      "smoke": true,
+      "cpu_count": 4,
+      "load1": null,
+      "rows": {
+        "0 B outside": {
+          "n": 9,
+          "time_gated": false,
+          "gated_metrics": [],
+          "min_ns": 9375000,
+          "p50_ns": 9750000,
+          "samples_ns": [
+            9375000,
+            9468750,
+            9562500,
+            9656250,
+            9750000,
+            9843750,
+            9937500,
+            10125000,
+            10312500
+          ],
+          "counters": {
+            "calls": 20,
+            "stdin_bytes": 0,
+            "reports_acked": 0
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "100 KiB inside": {
+          "n": 9,
+          "time_gated": false,
+          "gated_metrics": [],
+          "min_ns": 15000000,
+          "p50_ns": 15600000,
+          "samples_ns": [
+            15000000,
+            15150000,
+            15300000,
+            15450000,
+            15600000,
+            15750000,
+            15900000,
+            16200000,
+            16500000
+          ],
+          "counters": {
+            "calls": 20,
+            "stdin_bytes": 102400,
+            "reports_acked": 20
+          },
+          "metrics": {},
+          "metric_samples": {}
+        }
+      }
+    },
+    "process_spawn": {
+      "commit": null,
+      "smoke": true,
+      "cpu_count": 4,
+      "load1": null,
+      "rows": {
+        "plain spawn (no process group)": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 1000000,
+          "p50_ns": 1040000,
+          "samples_ns": [
+            1000000,
+            1010000,
+            1020000,
+            1030000,
+            1040000,
+            1050000,
+            1060000,
+            1080000,
+            1100000
+          ],
+          "counters": {
+            "spawns": 1
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "process_group(0)  [what procguard does]": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 1025000,
+          "p50_ns": 1066000,
+          "samples_ns": [
+            1025000,
+            1035250,
+            1045500,
+            1055750,
+            1066000,
+            1076250,
+            1086500,
+            1107000,
+            1127500
+          ],
+          "counters": {
+            "spawns": 1
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "pre_exec setpgid  [the slow spelling]": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 1500000,
+          "p50_ns": 1560000,
+          "samples_ns": [
+            1500000,
+            1515000,
+            1530000,
+            1545000,
+            1560000,
+            1575000,
+            1590000,
+            1620000,
+            1650000
+          ],
+          "counters": {
+            "spawns": 1
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "process_group(0) + pre_exec fchdir  [admission]": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 1562500,
+          "p50_ns": 1625000,
+          "samples_ns": [
+            1562500,
+            1578125,
+            1593750,
+            1609375,
+            1625000,
+            1640625,
+            1656250,
+            1687500,
+            1718750
+          ],
+          "counters": {
+            "spawns": 1
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "changed PATH + bare executable": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 1750000,
+          "p50_ns": 1820000,
+          "samples_ns": [
+            1750000,
+            1767500,
+            1785000,
+            1802500,
+            1820000,
+            1837500,
+            1855000,
+            1890000,
+            1925000
+          ],
+          "counters": {
+            "spawns": 1
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "changed PATH + absolute executable": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 1125000,
+          "p50_ns": 1170000,
+          "samples_ns": [
+            1125000,
+            1136250,
+            1147500,
+            1158750,
+            1170000,
+            1181250,
+            1192500,
+            1215000,
+            1237500
+          ],
+          "counters": {
+            "spawns": 1
+          },
+          "metrics": {},
+          "metric_samples": {}
+        }
+      }
+    },
+    "repo_read": {
+      "commit": "43f54d7fe82964f23ce45ac8e63e8cbf0770b240",
+      "smoke": true,
+      "cpu_count": 4,
+      "load1": null,
+      "rows": {
+        "get_file_blob 1 KB": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 168229,
+          "p50_ns": 174958,
+          "samples_ns": [
+            168229,
+            169911,
+            171594,
+            173276,
+            174958,
+            176640,
+            178323,
+            181687,
+            185052
+          ],
+          "counters": {
+            "bytes": 1024
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "get_file_blob 1 MB": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 1543906,
+          "p50_ns": 1605662,
+          "samples_ns": [
+            1543906,
+            1559345,
+            1574784,
+            1590223,
+            1605662,
+            1621101,
+            1636540,
+            1667418,
+            1698297
+          ],
+          "counters": {
+            "bytes": 1048576
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "get_file_blob 8 MB": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 11504219,
+          "p50_ns": 11964388,
+          "samples_ns": [
+            11504219,
+            11619261,
+            11734303,
+            11849346,
+            11964388,
+            12079430,
+            12194472,
+            12424557,
+            12654641
+          ],
+          "counters": {
+            "bytes": 8388608
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "get_status 10k files clean": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 31605053,
+          "p50_ns": 32869255,
+          "samples_ns": [
+            31605053,
+            31921104,
+            32237154,
+            32553205,
+            32869255,
+            33185306,
+            33501356,
+            34133457,
+            34765558
+          ],
+          "counters": {
+            "git_processes": 1,
+            "rows": 0
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "get_status 10k files dirty": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 88477604,
+          "p50_ns": 92016708,
+          "samples_ns": [
+            88477604,
+            89362380,
+            90247156,
+            91131932,
+            92016708,
+            92901484,
+            93786260,
+            95555812,
+            97325364
+          ],
+          "counters": {
+            "git_processes": 2,
+            "rows": 500
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "get_status 1k files clean": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 10387344,
+          "p50_ns": 10802838,
+          "samples_ns": [
+            10387344,
+            10491217,
+            10595091,
+            10698964,
+            10802838,
+            10906711,
+            11010585,
+            11218332,
+            11426078
+          ],
+          "counters": {
+            "git_processes": 1,
+            "rows": 0
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "get_status 1k files dirty": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 29871146,
+          "p50_ns": 31065992,
+          "samples_ns": [
+            29871146,
+            30169857,
+            30468569,
+            30767280,
+            31065992,
+            31364703,
+            31663415,
+            32260838,
+            32858261
+          ],
+          "counters": {
+            "git_processes": 2,
+            "rows": 50
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "save_edited_text 1 KB": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 7937500,
+          "p50_ns": 8255000,
+          "samples_ns": [
+            7937500,
+            8016875,
+            8096250,
+            8175625,
+            8255000,
+            8334375,
+            8413750,
+            8572500,
+            8731250
+          ],
+          "counters": {
+            "bytes": 1024
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "save_edited_text 1 MB": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 10812500,
+          "p50_ns": 11245000,
+          "samples_ns": [
+            10812500,
+            10920625,
+            11028750,
+            11136875,
+            11245000,
+            11353125,
+            11461250,
+            11677500,
+            11893750
+          ],
+          "counters": {
+            "bytes": 1048576
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "save_edited_text 8 MB": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 23750000,
+          "p50_ns": 24700000,
+          "samples_ns": [
+            23750000,
+            23987500,
+            24225000,
+            24462500,
+            24700000,
+            24937500,
+            25175000,
+            25650000,
+            26125000
+          ],
+          "counters": {
+            "bytes": 8388608
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "transcript_pass 100k lines": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 5487890365,
+          "p50_ns": 5707405980,
+          "samples_ns": [
+            5487890365,
+            5542769269,
+            5597648172,
+            5652527076,
+            5707405980,
+            5762284883,
+            5817163787,
+            5926921594,
+            6036679402
+          ],
+          "counters": {
+            "recorded": 100000,
+            "transcripts": 1
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "transcript_pass 10k cwds": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 550858959,
+          "p50_ns": 572893317,
+          "samples_ns": [
+            550858959,
+            556367549,
+            561876138,
+            567384728,
+            572893317,
+            578401907,
+            583910497,
+            594927676,
+            605944855
+          ],
+          "counters": {
+            "recorded": 10000,
+            "transcripts": 1
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "transcript_pass 10k departed cwds": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 591434791,
+          "p50_ns": 615092183,
+          "samples_ns": [
+            591434791,
+            597349139,
+            603263487,
+            609177835,
+            615092183,
+            621006531,
+            626920878,
+            638749574,
+            650578270
+          ],
+          "counters": {
+            "recorded": 10000,
+            "transcripts": 1
+          },
+          "metrics": {},
+          "metric_samples": {}
+        }
+      }
+    },
+    "terminal_pty": {
+      "commit": "43f54d7fe82964f23ce45ac8e63e8cbf0770b240",
+      "smoke": true,
+      "cpu_count": 4,
+      "load1": null,
+      "rows": {
+        "echo during flood": {
+          "n": 9,
+          "time_gated": false,
+          "gated_metrics": [],
+          "min_ns": 9531,
+          "p50_ns": 9912,
+          "samples_ns": [
+            9531,
+            9626,
+            9722,
+            9817,
+            9912,
+            10008,
+            10103,
+            10293,
+            10484
+          ],
+          "counters": {
+            "keystrokes": 12
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "echo idle": {
+          "n": 9,
+          "time_gated": false,
+          "gated_metrics": [],
+          "min_ns": 26041,
+          "p50_ns": 27083,
+          "samples_ns": [
+            26041,
+            26301,
+            26562,
+            26822,
+            27083,
+            27343,
+            27603,
+            28124,
+            28645
+          ],
+          "counters": {
+            "keystrokes": 12
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "flood 16 MiB": {
+          "n": 9,
+          "time_gated": false,
+          "gated_metrics": [],
+          "min_ns": 624833125,
+          "p50_ns": 649826450,
+          "samples_ns": [
+            624833125,
+            631081456,
+            637329788,
+            643578119,
+            649826450,
+            656074781,
+            662323113,
+            674819775,
+            687316438
+          ],
+          "counters": {
+            "bytes_received": 16777216
+          },
+          "metrics": {},
+          "metric_samples": {}
+        }
+      }
+    },
+    "watcher": {
+      "commit": "43f54d7fe82964f23ce45ac8e63e8cbf0770b240",
+      "smoke": true,
+      "cpu_count": 4,
+      "load1": null,
+      "rows": {
+        "record_event_signal 10000-event burst": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 16410989,
+          "p50_ns": 17067429,
+          "samples_ns": [
+            16410989,
+            16575099,
+            16739209,
+            16903319,
+            17067429,
+            17231538,
+            17395648,
+            17723868,
+            18052088
+          ],
+          "counters": {
+            "admitted": 7000,
+            "dropped": 3000,
+            "events": 10000,
+            "kinds": 3,
+            "paths_recorded": 64,
+            "truncated": 1
+          },
+          "metrics": {},
+          "metric_samples": {}
+        }
+      }
+    },
+    "worktree_create": {
+      "commit": null,
+      "smoke": true,
+      "cpu_count": 4,
+      "load1": null,
+      "rows": {
+        "create e2e (share_cache)": {
+          "n": 9,
+          "time_gated": false,
+          "gated_metrics": [],
+          "min_ns": 100000000,
+          "p50_ns": 104000000,
+          "samples_ns": [
+            100000000,
+            101000000,
+            102000000,
+            103000000,
+            104000000,
+            105000000,
+            106000000,
+            108000000,
+            110000000
+          ],
+          "counters": {
+            "phases_seen": 4
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "cp -c -R node_modules (baseline)": {
+          "n": 9,
+          "time_gated": false,
+          "gated_metrics": [],
+          "min_ns": 25000000,
+          "p50_ns": 26000000,
+          "samples_ns": [
+            25000000,
+            25250000,
+            25500000,
+            25750000,
+            26000000,
+            26250000,
+            26500000,
+            27000000,
+            27500000
+          ],
+          "counters": {},
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "clone_ignored_caches (all caches)": {
+          "n": 9,
+          "time_gated": false,
+          "gated_metrics": [],
+          "min_ns": 18750000,
+          "p50_ns": 19500000,
+          "samples_ns": [
+            18750000,
+            18937500,
+            19125000,
+            19312500,
+            19500000,
+            19687500,
+            19875000,
+            20250000,
+            20625000
+          ],
+          "counters": {
+            "caches": 1
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "overlay sync (provisioned worktree)": {
+          "n": 9,
+          "time_gated": false,
+          "gated_metrics": [],
+          "min_ns": 12500000,
+          "p50_ns": 13000000,
+          "samples_ns": [
+            12500000,
+            12625000,
+            12750000,
+            12875000,
+            13000000,
+            13125000,
+            13250000,
+            13500000,
+            13750000
+          ],
+          "counters": {},
+          "metrics": {},
+          "metric_samples": {}
+        }
+      }
+    },
+    "worktree_teardown": {
+      "commit": "920c25c3cf02e0d0ff0a85c74e919e10c458a5a3",
+      "smoke": true,
+      "cpu_count": 4,
+      "load1": null,
+      "rows": {
+        "merge_and_teardown 0 entries (control)": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 134986406,
+          "p50_ns": 140385862,
+          "samples_ns": [
+            134986406,
+            136336270,
+            137686134,
+            139035998,
+            140385862,
+            141735726,
+            143085590,
+            145785318,
+            148485047
+          ],
+          "counters": {
+            "branch_deleted": 1,
+            "entries": 0,
+            "git_processes": 21,
+            "worktree_removed": 1
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "merge_and_teardown 100k (total)": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 4676689063,
+          "p50_ns": 4863756626,
+          "samples_ns": [
+            4676689063,
+            4723455954,
+            4770222844,
+            4816989735,
+            4863756626,
+            4910523516,
+            4957290407,
+            5050824188,
+            5144357969
+          ],
+          "counters": {
+            "branch_deleted": 1,
+            "entries": 100000,
+            "git_processes": 21,
+            "worktree_removed": 1
+          },
+          "metrics": {},
+          "metric_samples": {}
+        },
+        "teardown remove 100k (lock-held)": {
+          "n": 9,
+          "time_gated": true,
+          "gated_metrics": [],
+          "min_ns": 16851928,
+          "p50_ns": 17526005,
+          "samples_ns": [
+            16851928,
+            17020447,
+            17188967,
+            17357486,
+            17526005,
+            17694524,
+            17863044,
+            18200082,
+            18537121
+          ],
+          "counters": {
+            "entries": 100000,
+            "git_processes": 4,
+            "worktree_removed": 1
+          },
+          "metrics": {},
+          "metric_samples": {}
+        }
+      }
+    }
+  }
+}

@@ -19,14 +19,22 @@
 //!   whether the cost is a transient of the fork.
 //! * `bg`: the background spawn call itself.
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
+mod common;
+
+#[cfg(unix)]
 fn main() {
+    use common::{interleave, Case, Report, Sample};
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
     use waylode_lib::procguard;
 
     const ROUNDS: usize = 400;
     const WARMUP: usize = 30;
+
+    let mut report = Report::new("adv_w4b_fork_aftermath");
+    let rounds = report.opts.samples(ROUNDS);
+    let warmup = report.opts.warmup(WARMUP);
     let mib: usize = std::env::var("ADV_RESIDENT_MIB")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -66,6 +74,11 @@ fn main() {
     }
     std::hint::black_box(&fragments);
 
+    report.note(format!(
+        "resident={mib} MiB, vm_entries={entries}, no_bg={no_bg}, background_band={}",
+        cfg!(target_os = "macos")
+    ));
+
     let trivial = || {
         let mut cmd = Command::new("/usr/bin/true");
         cmd.stdin(Stdio::null())
@@ -96,7 +109,7 @@ fn main() {
         .and_then(|v| v.parse::<usize>().ok())
     {
         let stop = std::sync::atomic::AtomicBool::new(false);
-        let mut waits = Vec::with_capacity(ROUNDS);
+        let mut waits = Vec::with_capacity(rounds);
         let background_spawns = std::sync::atomic::AtomicUsize::new(0);
         std::thread::scope(|scope| {
             for _ in 0..threads {
@@ -108,65 +121,68 @@ fn main() {
                 });
             }
             std::thread::sleep(Duration::from_millis(200));
-            for _ in 0..ROUNDS {
+            for _ in 0..rounds {
                 waits.push(spawn_timed(false));
                 std::thread::sleep(Duration::from_millis(2));
             }
             stop.store(true, std::sync::atomic::Ordering::Relaxed);
         });
         waits.sort_unstable();
-        println!(
-            "\nforeground spawn call beside {threads} threads of background spawns, {} entries, {mib} MiB held\n\
-             min {:.3?}  p50 {:.3?}  p95 {:.3?}  max {:.3?}  ({} background spawns completed)",
-            entries,
-            waits[0],
-            waits[waits.len() / 2],
-            waits[waits.len() * 95 / 100],
-            waits[waits.len() - 1],
+        let ns: Vec<u64> = waits
+            .iter()
+            .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+            .collect();
+        report.note(format!(
+            "contended beside {threads} background threads ({} background spawns completed)",
             background_spawns.load(std::sync::atomic::Ordering::Relaxed)
-        );
+        ));
+        report.push(common::Row {
+            name: format!("fg contended ({threads} threads)"),
+            time_gated: true,
+            gated_metrics: Vec::new(),
+            ns,
+            counters: std::collections::BTreeMap::from([("spawns", 1)]),
+            metrics: std::collections::BTreeMap::new(),
+            metric_ranges: std::collections::BTreeMap::new(),
+            metric_samples: std::collections::BTreeMap::new(),
+        });
+        report.finish();
+        std::hint::black_box(&resident);
         return;
     }
-    let mut fg_after_fg = Vec::with_capacity(ROUNDS);
-    let mut fg_after_bg = Vec::with_capacity(ROUNDS);
-    let mut fg_after_bg_later = Vec::with_capacity(ROUNDS);
-    let mut bg = Vec::with_capacity(ROUNDS);
-    for round in 0..ROUNDS + WARMUP {
-        spawn_timed(false);
-        let a = spawn_timed(false);
-        let b_spawn = spawn_timed(true);
-        let b = spawn_timed(false);
-        spawn_timed(true);
-        std::thread::sleep(Duration::from_millis(5));
-        let c = spawn_timed(false);
-        if round >= WARMUP {
-            fg_after_fg.push(a);
-            bg.push(b_spawn);
-            fg_after_bg.push(b);
-            fg_after_bg_later.push(c);
-        }
-    }
-    let figures = |mut v: Vec<Duration>| {
-        v.sort_unstable();
-        (v[0], v[v.len() / 2], v[v.len() * 95 / 100])
-    };
-    println!(
-        "\nforeground spawn call after a background fork, {ROUNDS} interleaved rounds, {mib} MiB held\n"
+
+    let rows = interleave(
+        vec![
+            Case::new("fg after fg", || {
+                spawn_timed(false);
+                let elapsed = spawn_timed(false);
+                Sample::default().counter("spawns", 1).elapsed(elapsed)
+            }),
+            Case::new("bg spawn call", || {
+                let elapsed = spawn_timed(true);
+                Sample::default().counter("spawns", 1).elapsed(elapsed)
+            }),
+            Case::new("fg after bg", || {
+                spawn_timed(true);
+                let elapsed = spawn_timed(false);
+                Sample::default().counter("spawns", 1).elapsed(elapsed)
+            }),
+            Case::new("fg after bg, 5 ms later", || {
+                spawn_timed(true);
+                std::thread::sleep(Duration::from_millis(5));
+                let elapsed = spawn_timed(false);
+                Sample::default().counter("spawns", 1).elapsed(elapsed)
+            }),
+        ],
+        rounds,
+        warmup,
     );
-    println!("{:<34} {:>10} {:>10} {:>10}", "", "min", "p50", "p95");
-    for (name, series) in [
-        ("fg after fg", fg_after_fg),
-        ("fg after bg", fg_after_bg),
-        ("fg after bg, 5 ms later", fg_after_bg_later),
-        ("bg spawn call", bg),
-    ] {
-        let (min, p50, p95) = figures(series);
-        println!("{name:<34} {min:>10.3?} {p50:>10.3?} {p95:>10.3?}");
-    }
+    report.extend(rows);
+    report.finish();
     std::hint::black_box(&resident);
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(unix))]
 fn main() {
-    println!("the background band exists on macOS only; nothing to measure here");
+    println!("process groups are a Unix concept; nothing to measure here");
 }

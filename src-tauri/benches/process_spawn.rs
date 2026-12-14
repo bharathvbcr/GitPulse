@@ -30,9 +30,14 @@
 // touches none of it. Ungated, all of it is dead code on Windows and fails
 // clippy's `-D warnings` there.
 #[cfg(unix)]
-use std::process::{Command, Stdio};
+mod common;
+
 #[cfg(unix)]
-use std::time::{Duration, Instant};
+use std::process::{Command, Stdio};
+#[cfg(target_os = "macos")]
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 #[cfg(unix)]
 use waylode_lib::procguard::LockedSpawn;
 
@@ -40,14 +45,6 @@ use waylode_lib::procguard::LockedSpawn;
 const SAMPLES: usize = 200;
 #[cfg(unix)]
 const WARMUP: usize = 20;
-
-#[cfg(unix)]
-struct Row {
-    name: &'static str,
-    p50: Duration,
-    p95: Duration,
-    worst: Duration,
-}
 
 #[cfg(unix)]
 fn trivial() -> Command {
@@ -67,90 +64,76 @@ fn spawn_and_reap(cmd: &mut Command) {
 }
 
 #[cfg(unix)]
-fn measure(name: &'static str, mut build: impl FnMut() -> Command) -> Row {
-    for _ in 0..WARMUP {
-        spawn_and_reap(&mut build());
-    }
-    let mut samples = Vec::with_capacity(SAMPLES);
-    for _ in 0..SAMPLES {
+fn spawn_case<'a>(name: &'static str, mut build: impl FnMut() -> Command + 'a) -> common::Case<'a> {
+    common::Case::new(name, move || {
         let mut cmd = build();
         let started = Instant::now();
         spawn_and_reap(&mut cmd);
-        samples.push(started.elapsed());
-    }
-    samples.sort_unstable();
-    Row {
-        name,
-        p50: samples[samples.len() / 2],
-        p95: samples[samples.len() * 95 / 100],
-        worst: *samples.last().expect("samples"),
-    }
+        common::Sample::default()
+            .counter("spawns", 1)
+            .elapsed(started.elapsed())
+    })
 }
 
 #[cfg(unix)]
 fn main() {
+    use common::{interleave, Report};
     use std::os::unix::process::CommandExt;
 
-    let rows = vec![
-        measure("plain spawn (no process group)", trivial),
-        measure("process_group(0)  [what procguard does]", || {
-            let mut cmd = trivial();
-            cmd.process_group(0);
-            cmd
-        }),
-        measure("pre_exec setpgid  [the slow spelling]", || {
-            let mut cmd = trivial();
-            // SAFETY: the closure calls only `setpgid`, which is
-            // async-signal-safe, and touches no shared memory.
-            unsafe {
-                cmd.pre_exec(|| {
-                    if libc::setpgid(0, 0) != 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
-            }
-            cmd
-        }),
-        // What process admission now costs. `repository_trust::check_command`
-        // re-anchors the child onto a pinned descriptor, because
-        // `current_dir` stores a path the OS resolves again at spawn and a
-        // substituted component would otherwise run the child in a checkout
-        // that was never approved. `fchdir` is cheap; the price is the
-        // `pre_exec` closure itself, which is the row above measured again on
-        // the syscall admission actually makes.
-        measure("process_group(0) + pre_exec fchdir  [admission]", || {
-            let mut cmd = trivial();
-            cmd.process_group(0);
-            let dir = std::fs::File::open("/").expect("pin /");
-            // SAFETY: `fchdir` is async-signal-safe and the closure touches no
-            // shared memory; the descriptor stays open until exec.
-            unsafe {
-                cmd.pre_exec(move || {
-                    if libc::fchdir(std::os::fd::AsRawFd::as_raw_fd(&dir)) != 0 {
-                        return Err(std::io::Error::last_os_error());
-                    }
-                    Ok(())
-                });
-            }
-            cmd
-        }),
-    ];
+    let mut report = Report::new("process_spawn");
+    let samples = report.opts.samples(SAMPLES);
+    let warmup = report.opts.warmup(WARMUP);
 
-    println!("\n{SAMPLES} samples per row, {WARMUP} warmup\n");
-    println!("{:<42}  {:>10}  {:>10}  {:>10}", "", "p50", "p95", "worst");
-    let baseline = rows[0].p50;
-    for row in &rows {
-        println!(
-            "{:<42}  {:>10.3?}  {:>10.3?}  {:>10.3?}   {:+.1}% vs plain",
-            row.name,
-            row.p50,
-            row.p95,
-            row.worst,
-            (row.p50.as_secs_f64() / baseline.as_secs_f64() - 1.0) * 100.0
-        );
-    }
-    println!();
+    let spawn_rows = interleave(
+        vec![
+            spawn_case("plain spawn (no process group)", trivial),
+            spawn_case("process_group(0)  [what procguard does]", || {
+                let mut cmd = trivial();
+                cmd.process_group(0);
+                cmd
+            }),
+            spawn_case("pre_exec setpgid  [the slow spelling]", || {
+                let mut cmd = trivial();
+                // SAFETY: the closure calls only `setpgid`, which is
+                // async-signal-safe, and touches no shared memory.
+                unsafe {
+                    cmd.pre_exec(|| {
+                        if libc::setpgid(0, 0) != 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+                cmd
+            }),
+            // What process admission now costs. `repository_trust::check_command`
+            // re-anchors the child onto a pinned descriptor, because
+            // `current_dir` stores a path the OS resolves again at spawn and a
+            // substituted component would otherwise run the child in a checkout
+            // that was never approved. `fchdir` is cheap; the price is the
+            // `pre_exec` closure itself, which is the row above measured again on
+            // the syscall admission actually makes.
+            spawn_case("process_group(0) + pre_exec fchdir  [admission]", || {
+                let mut cmd = trivial();
+                cmd.process_group(0);
+                let dir = std::fs::File::open("/").expect("pin /");
+                // SAFETY: `fchdir` is async-signal-safe and the closure touches no
+                // shared memory; the descriptor stays open until exec.
+                unsafe {
+                    cmd.pre_exec(move || {
+                        if libc::fchdir(std::os::fd::AsRawFd::as_raw_fd(&dir)) != 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+                cmd
+            }),
+        ],
+        samples,
+        warmup,
+    );
+    report.extend(spawn_rows);
 
     // Match the GUI's actual Git launch shape. A changed PATH with a bare
     // executable also disqualifies Rust's posix_spawn path, even with the
@@ -169,30 +152,36 @@ fn main() {
             .process_group(0);
         cmd
     };
-    let bare = measure("changed PATH + bare executable", || build("true"));
-    let resolved = measure("changed PATH + absolute executable", || {
-        build("/usr/bin/true")
-    });
-    for row in [&bare, &resolved] {
-        println!(
-            "{:<42} p50={:.3?} p95={:.3?} worst={:.3?}",
-            row.name, row.p50, row.p95, row.worst
-        );
-    }
-    println!(
-        "resolved p50 change: {:+.1}%",
-        (resolved.p50.as_secs_f64() / bare.p50.as_secs_f64() - 1.0) * 100.0
+    let path_rows = interleave(
+        vec![
+            spawn_case("changed PATH + bare executable", || build("true")),
+            spawn_case("changed PATH + absolute executable", || {
+                build("/usr/bin/true")
+            }),
+        ],
+        samples,
+        warmup,
     );
+    report.extend(path_rows);
     std::hint::black_box(&resident);
 
     #[cfg(target_os = "macos")]
-    git_binaries(&cwd);
-    #[cfg(target_os = "macos")]
-    background_band(&resident);
+    {
+        if !report.opts.smoke {
+            git_binaries(&cwd);
+            background_band(&resident);
+        }
+    }
     drop(resident);
     // Again with nothing held, the cheapest `fork` this process can make.
     #[cfg(target_os = "macos")]
-    background_band(&[]);
+    {
+        if !report.opts.smoke {
+            background_band(&[]);
+        }
+    }
+
+    report.finish();
 }
 
 /// What a spawn costs a child that must run in the macOS background band, and

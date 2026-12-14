@@ -56,44 +56,12 @@
 //! | `mcp_sessions` (`insights::sessions`, 4 repo sessions) | 11.90 ms | 16.03 ms | 32.16 ms | 36.49 ms |
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-use std::time::{Duration, Instant};
+mod common;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 const SAMPLES: usize = 60;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 const WARMUP: usize = 5;
-
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-struct Row {
-    name: &'static str,
-    min: Duration,
-    p50: Duration,
-    p95: Duration,
-    worst: Duration,
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn measure(name: &'static str, samples: usize, mut run: impl FnMut()) -> Row {
-    for _ in 0..WARMUP {
-        run();
-    }
-    let mut times: Vec<Duration> = (0..samples)
-        .map(|_| {
-            let started = Instant::now();
-            run();
-            started.elapsed()
-        })
-        .collect();
-    times.sort();
-    let at = |q: f64| times[((times.len() - 1) as f64 * q).round() as usize];
-    Row {
-        name,
-        min: times[0],
-        p50: at(0.5),
-        p95: at(0.95),
-        worst: *times.last().unwrap(),
-    }
-}
 
 /// One sample in this process, then exit.
 ///
@@ -198,11 +166,13 @@ fn main() {
     if one_shot() {
         return;
     }
+    use common::{interleave, measure, Case, Report, Sample};
     use waylode_lib::sysload::{
         Clock, OsSensor, ProcessScanner, ScanContext, Sensor, Snapshot, SnapshotWriter,
         WriterIdentity,
     };
 
+    let mut report = Report::new("host_load");
     let ctx = ScanContext::here();
     let mut probe_scan = ProcessScanner::os();
     let view = probe_scan.scan(&ctx);
@@ -211,30 +181,35 @@ fn main() {
         "the process table could not be read: {:?}",
         view.error
     );
-    println!(
+    report.note(format!(
         "real: {} processes in the table ({} other users', {} unreadable), {} agent sessions",
         view.processes,
         view.other_users,
         view.unreadable,
         view.sessions.len()
+    ));
+
+    let cold_samples = report.opts.samples(SAMPLES / 4);
+    let steady_samples = report.opts.samples(SAMPLES);
+    let warmup = report.opts.warmup(WARMUP);
+
+    // A cold scan reads every identity; fewer samples, it is the slow one.
+    let cold_row = measure(
+        Case::new("scan (cold)", || {
+            let mut fresh = ProcessScanner::os();
+            let view = std::hint::black_box(fresh.scan(&ScanContext::here()));
+            Sample::default()
+                .counter("scan_ok", u64::from(view.ok))
+                .metric("processes", view.processes as f64)
+        }),
+        cold_samples,
+        warmup,
     );
 
-    let mut rows = Vec::new();
-    // A cold scan reads every identity; fewer samples, it is the slow one.
-    rows.push(measure("scan (cold)", SAMPLES / 4, || {
-        let mut fresh = ProcessScanner::os();
-        std::hint::black_box(fresh.scan(&ScanContext::here()));
-    }));
     let mut warm = ProcessScanner::os();
     warm.scan(&ctx);
-    rows.push(measure("scan (warm)", SAMPLES, || {
-        std::hint::black_box(warm.scan(&ScanContext::here()));
-    }));
     let dir = tempfile::tempdir().expect("temp dir");
     let mut sensor = OsSensor::new(dir.path());
-    rows.push(measure("host probe", SAMPLES, || {
-        std::hint::black_box(sensor.sample());
-    }));
     let snapshot_dir = tempfile::tempdir().expect("temp dir");
     let path = snapshot_dir
         .path()
@@ -243,25 +218,36 @@ fn main() {
         .expect("elect")
         .expect("a fresh directory has no other writer");
     let snap = Snapshot::empty(Clock::now(), WriterIdentity::default(), true);
-    rows.push(measure("publish + read", SAMPLES, || {
-        writer.publish(&snap).expect("publish");
-        std::hint::black_box(waylode_lib::sysload::read(&path).expect("decodes"));
-    }));
 
-    println!(
-        "{:<16} {:>10} {:>10} {:>10} {:>10}",
-        "row", "min", "p50", "p95", "worst"
+    let steady_rows = interleave(
+        vec![
+            Case::new("scan (warm)", || {
+                let view = std::hint::black_box(warm.scan(&ScanContext::here()));
+                Sample::default()
+                    .counter("scan_ok", u64::from(view.ok))
+                    .metric("processes", view.processes as f64)
+            }),
+            Case::new("host probe", || {
+                std::hint::black_box(sensor.sample());
+                Sample::default().counter("probed", 1)
+            }),
+            Case::new("publish + read", || {
+                writer.publish(&snap).expect("publish");
+                std::hint::black_box(waylode_lib::sysload::read(&path).expect("decodes"));
+                Sample::default().counter("published", 1)
+            }),
+        ],
+        steady_samples,
+        warmup,
     );
-    for row in &rows {
-        println!(
-            "{:<16} {:>10.2?} {:>10.2?} {:>10.2?} {:>10.2?}",
-            row.name, row.min, row.p50, row.p95, row.worst
-        );
-    }
-    let tick = rows[1].p95 + rows[2].p95 + rows[3].p95;
-    println!(
+
+    let tick = steady_rows[0].p95() + steady_rows[1].p95() + steady_rows[2].p95();
+    report.note(format!(
         "steady-state tick (warm scan + probe + publish, p95 sum): {tick:.2?} of the 2 s cadence"
-    );
+    ));
+    report.push(cold_row);
+    report.extend(steady_rows);
+    report.finish();
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]

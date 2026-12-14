@@ -169,6 +169,19 @@ fn render(title: &str, procs: &[GitProc], report: &mut Report) {
         println!("{line}");
         report.note(line);
     }
+    let mut counters = std::collections::BTreeMap::new();
+    counters.insert("git_processes", total);
+    counters.insert("ref_read_processes", ref_count);
+    report.push(common::Row {
+        name: format!("refresh {title}"),
+        time_gated: false,
+        gated_metrics: Vec::new(),
+        ns: vec![total_ns.max(1)],
+        counters,
+        metrics: std::collections::BTreeMap::new(),
+        metric_ranges: std::collections::BTreeMap::new(),
+        metric_samples: std::collections::BTreeMap::new(),
+    });
 }
 
 fn main() {
