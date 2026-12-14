@@ -125,6 +125,166 @@ pub async fn cmd_build_resolved_proposal_tree(
     .await
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerifyAndLandProposalInput {
+    pub proposal_ref: String,
+    pub target_branch: Option<String>,
+    pub expected_proposal_commit_oid: Option<String>,
+    pub expected_target_tip_oid: Option<String>,
+    pub resolutions: Vec<ProposalFileResolutionInput>,
+    pub origin: Option<String>,
+    pub commit_message: Option<String>,
+    pub squash: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerifyAndLandProposalOutcome {
+    pub proposal_ref: String,
+    pub target_branch: String,
+    pub source_oid: String,
+    pub landed_oid: String,
+    pub already_landed: bool,
+    pub proposal_dropped: bool,
+    pub checkout_advanced: bool,
+    pub checkout_note: Option<String>,
+    pub green_ref_note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DropProposalOutcome {
+    pub proposal_ref: String,
+    pub dropped: bool,
+}
+
+/// Verifies a resolved ODB conflict proposal in scratch, evaluates `decide_land`,
+/// and CAS-lands it onto `target_branch` through [`crate::engine::land_queue::global_land_queue`].
+#[tauri::command(async)]
+pub async fn cmd_verify_and_land_proposal(
+    repo_path: String,
+    request: VerifyAndLandProposalInput,
+) -> Result<Guarded<VerifyAndLandProposalOutcome>, IpcError> {
+    off_thread(move || {
+        use crate::engine::land_proposals as lp;
+        use crate::engine::land_queue::{
+            global_land_queue, LandRequest, ProposalResolutionOrigin, ResolvedProposalLandInput,
+        };
+
+        crate::engine::process::mark_user_action(&repo_path);
+        let repo = crate::engine::git_cli::validate_repo(&repo_path)?;
+        lp::validate_proposal_ref(&request.proposal_ref)?;
+        let pkg = lp::read_proposal_by_ref(&repo, &request.proposal_ref)?
+            .ok_or_else(|| format!("Proposal ref {} does not exist", request.proposal_ref))?;
+
+        let target_branch = match request
+            .target_branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(branch) => branch.to_string(),
+            None => lp::resolve_target_branch_for_proposal(&repo, &pkg.summary.branch_hash)?,
+        };
+        let target_ref = format!("refs/heads/{target_branch}");
+        let policy = guard(
+            &repo_path,
+            &["git", "update-ref", "--no-deref", &target_ref],
+        )?;
+
+        let origin = match request.origin.as_deref().unwrap_or("human") {
+            "human" => ProposalResolutionOrigin::Human,
+            "cache" => ProposalResolutionOrigin::Cache,
+            "model" => ProposalResolutionOrigin::Model,
+            other => {
+                return Err(format!(
+                    "Unsupported proposal resolution origin {other:?}; expected 'human', 'model', or 'cache'"
+                )
+                .into());
+            }
+        };
+
+        let mut land_req = LandRequest::new(
+            repo.clone(),
+            format!("proposal:{}", &pkg.summary.source_commit_oid[..8.min(pkg.summary.source_commit_oid.len())]),
+            target_branch.clone(),
+            pkg.summary.source_commit_oid.clone(),
+        );
+        land_req.verify_in_scratch = true;
+        land_req.squash = request.squash.unwrap_or(false);
+        land_req.commit_message = request.commit_message;
+        land_req.resolved_proposal = Some(ResolvedProposalLandInput {
+            proposal_ref: request.proposal_ref.clone(),
+            expected_proposal_commit_oid: request.expected_proposal_commit_oid,
+            expected_target_tip_oid: request.expected_target_tip_oid,
+            resolutions: request
+                .resolutions
+                .into_iter()
+                .map(|r| conflict_session::ProposalFileResolution {
+                    file_path: r.file_path,
+                    revision: r.revision,
+                    choice: r.choice.into(),
+                })
+                .collect(),
+            origin,
+            held_reason: None,
+            resolver: Some(match origin {
+                ProposalResolutionOrigin::Human => "desktop-user".to_string(),
+                ProposalResolutionOrigin::Cache => "cache".to_string(),
+                ProposalResolutionOrigin::Model => pkg.summary.resolver.clone(),
+            }),
+            requested_by: Some("desktop-ui".to_string()),
+        });
+
+        let outcome = global_land_queue()
+            .submit_static(land_req)
+            .map_err(|err| CommandError::plain(err.to_string()))?;
+        let proposal_dropped = lp::read_proposal_by_ref(&repo, &request.proposal_ref)?.is_none();
+
+        Ok(Guarded {
+            policy,
+            output: VerifyAndLandProposalOutcome {
+                proposal_ref: request.proposal_ref,
+                target_branch: outcome.target_branch,
+                source_oid: outcome.source_oid,
+                landed_oid: outcome.landed_oid,
+                already_landed: outcome.already_landed,
+                proposal_dropped,
+                checkout_advanced: outcome.checkout_advanced,
+                checkout_note: outcome.checkout_note,
+                green_ref_note: outcome.green_ref_note,
+            },
+        })
+    })
+    .await
+}
+
+/// Policy-gated atomic CAS deletion of an ODB conflict proposal ref.
+#[tauri::command(async)]
+pub async fn cmd_drop_conflict_proposal(
+    repo_path: String,
+    proposal_ref: String,
+) -> Result<Guarded<DropProposalOutcome>, IpcError> {
+    off_thread(move || {
+        use crate::engine::land_proposals as lp;
+
+        crate::engine::process::mark_user_action(&repo_path);
+        let repo = crate::engine::git_cli::validate_repo(&repo_path)?;
+        lp::validate_proposal_ref(&proposal_ref)?;
+        let policy = guard(
+            &repo_path,
+            &["git", "update-ref", "-d", "--no-deref", &proposal_ref],
+        )?;
+        let dropped = lp::drop_proposal_by_ref(&repo, &proposal_ref)?;
+        Ok(Guarded {
+            policy,
+            output: DropProposalOutcome {
+                proposal_ref,
+                dropped,
+            },
+        })
+    })
+    .await
+}
+
 #[cfg(test)]
 #[path = "conflict_tests.rs"]
 mod tests;

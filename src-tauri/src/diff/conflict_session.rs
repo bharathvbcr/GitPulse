@@ -4,11 +4,13 @@
 
 use super::conflict::{ConflictDocument, ConflictResolutionChoice, ConflictResolver, FileSegment};
 use crate::engine::git_cli::{
-    git, git_captured_with_stdin, git_text, git_with_index, git_with_stdin, resolve_git_dir,
-    sandbox_join, validate_repo,
+    git, git_captured_quarantined_with_index_and_stdin, git_captured_with_stdin, git_text,
+    git_with_index, git_with_stdin, resolve_git_dir, sandbox_join, validate_repo,
 };
 use crate::engine::git_writer::{absent_oid_for_len, repo_mutation_lock};
-use crate::engine::land_proposals::{self, ConflictFileKey};
+use crate::engine::land_proposals::{self, ConflictFileKey, ProposalPackage};
+use crate::engine::object_quarantine::ObjectQuarantine;
+use crate::engine::process::DEFAULT_TIMEOUT;
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
@@ -1313,15 +1315,39 @@ pub fn load_proposal_for_session(
     })
 }
 
-/// Resolves an ODB proposal ref atomically in a private temporary index (never
-/// mutating the user's working tree or `.git/index`) and returns the resulting
-/// Git tree OID ready for verification and landing.
-pub fn build_resolved_proposal_tree(
-    repo_path: &str,
+/// Result of constructing a resolved proposal tree strictly inside an
+/// [`ObjectQuarantine`] (zero writes to the main ODB, `.git/index`, or working
+/// tree).
+#[derive(Debug, Clone)]
+pub(crate) struct QuarantinedProposalBuild {
+    pub pkg: ProposalPackage,
+    #[allow(dead_code)]
+    pub target_tip_oid: String,
+    pub tree_oid: String,
+    #[allow(dead_code)]
+    pub resolved_files: Vec<String>,
+    pub keys: Vec<ConflictFileKey>,
+}
+
+struct PreparedProposalResolution {
+    path: String,
+    mode: String,
+    oid_or_bytes: Option<Result<String, (String, Vec<u8>)>>,
+}
+
+fn prepare_proposal_resolutions(
+    repo: &Path,
     request: &BuildProposalTreeRequest,
-) -> Result<ResolvedProposalTree, CommandError> {
-    let repo = validate_repo(repo_path)?;
-    let pkg = land_proposals::read_proposal_by_ref(&repo, &request.proposal_ref)?
+    target_tip_oid: &str,
+) -> Result<
+    (
+        ProposalPackage,
+        Vec<PreparedProposalResolution>,
+        Vec<ConflictFileKey>,
+    ),
+    CommandError,
+> {
+    let pkg = land_proposals::read_proposal_by_ref(repo, &request.proposal_ref)?
         .ok_or_else(|| format!("Proposal ref {} does not exist", request.proposal_ref))?;
 
     if let Some(expected) = &request.expected_proposal_commit_oid {
@@ -1334,10 +1360,6 @@ pub fn build_resolved_proposal_tree(
         }
     }
 
-    let target_tip_oid = request
-        .target_tip_oid
-        .as_deref()
-        .unwrap_or(&pkg.summary.tip_oid);
     if !land_proposals::is_full_lowercase_oid(target_tip_oid) {
         return Err(format!("Invalid target_tip_oid: {target_tip_oid:?}").into());
     }
@@ -1362,16 +1384,16 @@ pub fn build_resolved_proposal_tree(
     }
 
     // Inspect conflicts in quarantine first so invalid/missing resolutions fail
-    // before writing anything to the repository ODB.
+    // before writing anything to any ODB.
     let inspection = land_proposals::inspect_merge_conflicts_quarantined(
-        &repo,
+        repo,
         target_tip_oid,
         &pkg.summary.source_commit_oid,
     )?;
 
     let recorded_keys: Option<Vec<ConflictFileKey>> = if target_tip_oid != pkg.summary.tip_oid {
         Some(land_proposals::extract_conflict_keys(
-            &repo,
+            repo,
             &pkg.summary.tip_oid,
             &pkg.summary.source_commit_oid,
         )?)
@@ -1387,12 +1409,6 @@ pub fn build_resolved_proposal_tree(
         }
     }
 
-    // Prepare every conflicted file's resolved bytes/oid/mode before mutating the ODB.
-    struct PreparedResolution {
-        path: String,
-        mode: String,
-        oid_or_bytes: Option<Result<String, (String, Vec<u8>)>>,
-    }
     let mut prepared = Vec::with_capacity(inspection.conflicts.len());
     let mut keys = Vec::with_capacity(inspection.conflicts.len());
 
@@ -1406,7 +1422,7 @@ pub fn build_resolved_proposal_tree(
         let proposed = pkg.files.iter().find(|f| f.path == *path);
         if let Some(expected_rev) = &res.revision {
             let actual_rev = proposal_file_revision(
-                &repo,
+                repo,
                 &request.proposal_ref,
                 &pkg.summary.proposal_commit_oid,
                 &conflict.key,
@@ -1420,8 +1436,8 @@ pub fn build_resolved_proposal_tree(
             }
         }
 
-        let stages = hydrate_conflict_stages(&repo, &conflict.stages)?;
-        let marker_size = conflict_marker_size(&repo, path)?;
+        let stages = hydrate_conflict_stages(repo, &conflict.stages)?;
+        let marker_size = conflict_marker_size(repo, path)?;
 
         let item = match &res.choice {
             ProposalResolutionChoice::AcceptProposal => {
@@ -1444,7 +1460,7 @@ pub fn build_resolved_proposal_tree(
                         ConflictResolver::validate_marker_free(text, marker_size)?;
                     }
                 }
-                PreparedResolution {
+                PreparedProposalResolution {
                     path: path.clone(),
                     mode: entry.mode.clone(),
                     oid_or_bytes: Some(Err((entry.mode.clone(), entry.bytes.clone()))),
@@ -1468,12 +1484,12 @@ pub fn build_resolved_proposal_tree(
                     3
                 };
                 match stages.iter().find(|s| s.stage == side) {
-                    Some(stage) => PreparedResolution {
+                    Some(stage) => PreparedProposalResolution {
                         path: path.clone(),
                         mode: stage.mode.clone(),
                         oid_or_bytes: Some(Ok(stage.oid.clone())),
                     },
-                    None => PreparedResolution {
+                    None => PreparedProposalResolution {
                         path: path.clone(),
                         mode: String::new(),
                         oid_or_bytes: None,
@@ -1483,7 +1499,7 @@ pub fn build_resolved_proposal_tree(
             ProposalResolutionChoice::SessionChoice(ConflictFileChoice::Chunks(choices)) => {
                 let blob_mode = conflict.conflict_blob_mode.as_deref().unwrap_or("100644");
                 let (doc_opt, reason) = parse_conflict_document_from_bytes(
-                    &repo,
+                    repo,
                     path,
                     blob_mode,
                     conflict.conflict_blob_bytes.as_deref(),
@@ -1505,7 +1521,7 @@ pub fn build_resolved_proposal_tree(
                 let mode = merged_regular_mode(&stages)
                     .unwrap_or(blob_mode)
                     .to_string();
-                PreparedResolution {
+                PreparedProposalResolution {
                     path: path.clone(),
                     mode: mode.clone(),
                     oid_or_bytes: Some(Err((mode, bytes))),
@@ -1524,6 +1540,245 @@ pub fn build_resolved_proposal_tree(
         .into());
     }
 
+    Ok((pkg, prepared, keys))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_quarantined_proposal_git(
+    repo: &Path,
+    quarantine: &ObjectQuarantine,
+    alternates: &std::ffi::OsStr,
+    index_file: Option<&Path>,
+    args: &[&str],
+    stdin: &[u8],
+    deadline: std::time::Instant,
+    accepted_codes: &[i32],
+) -> Result<Vec<u8>, CommandError> {
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    if remaining.is_zero() {
+        return Err("Quarantined proposal build deadline exceeded".into());
+    }
+    let run = git_captured_quarantined_with_index_and_stdin(
+        repo,
+        args,
+        quarantine.path(),
+        alternates,
+        index_file,
+        stdin,
+        remaining.min(DEFAULT_TIMEOUT),
+    )?
+    .require_complete("git")?;
+    if !accepted_codes.contains(&run.status_code) {
+        return Err(format!(
+            "quarantined git {} failed (exit {}): {}",
+            args.first().copied().unwrap_or_default(),
+            run.status_code,
+            String::from_utf8_lossy(&run.stderr).trim()
+        )
+        .into());
+    }
+    Ok(run.stdout)
+}
+
+/// Builds a resolved proposal tree strictly inside `quarantine` using an
+/// isolated temporary index (never mutating the main repository ODB,
+/// `.git/index`, or the user's working tree).
+pub(crate) fn build_resolved_proposal_tree_in_quarantine(
+    repo: &Path,
+    quarantine: &ObjectQuarantine,
+    alternates: &std::ffi::OsStr,
+    deadline: std::time::Instant,
+    target_tip_oid: &str,
+    request: &BuildProposalTreeRequest,
+) -> Result<QuarantinedProposalBuild, CommandError> {
+    let (pkg, prepared, keys) = prepare_proposal_resolutions(repo, request, target_tip_oid)?;
+
+    let merge_stdout = run_quarantined_proposal_git(
+        repo,
+        quarantine,
+        alternates,
+        None,
+        &[
+            "merge-tree",
+            "--write-tree",
+            "--name-only",
+            "--no-messages",
+            "-z",
+            target_tip_oid,
+            &pkg.summary.source_commit_oid,
+        ],
+        b"",
+        deadline,
+        &[0, 1],
+    )?;
+    let merged_tree_oid =
+        String::from_utf8_lossy(merge_stdout.split(|&b| b == 0).next().unwrap_or_default())
+            .trim()
+            .to_string();
+    if !land_proposals::is_full_lowercase_oid(&merged_tree_oid) {
+        return Err(format!("merge-tree returned invalid tree OID {merged_tree_oid:?}").into());
+    }
+
+    let git_dir = resolve_git_dir(repo)?;
+    let (private_index, _file) = create_temp(&git_dir, "proposal-index")?;
+
+    let mut read_tree_args: Vec<&str> = PROPOSAL_INDEX_FLAGS.to_vec();
+    read_tree_args.extend(["read-tree", &merged_tree_oid]);
+    run_quarantined_proposal_git(
+        repo,
+        quarantine,
+        alternates,
+        Some(&private_index.path),
+        &read_tree_args,
+        b"",
+        deadline,
+        &[0],
+    )?;
+
+    let zero = absent_oid_for_len(target_tip_oid.len());
+    let mut resolved_files = Vec::with_capacity(prepared.len());
+
+    for item in prepared {
+        let blob_oid = match item.oid_or_bytes {
+            None => None,
+            Some(Ok(existing_oid)) => Some(existing_oid),
+            Some(Err((mode, bytes))) => {
+                let filter_arg = if mode == "120000" {
+                    "--no-filters".to_string()
+                } else {
+                    format!("--path={}", item.path)
+                };
+                let oid_bytes = run_quarantined_proposal_git(
+                    repo,
+                    quarantine,
+                    alternates,
+                    None,
+                    &["hash-object", "-w", &filter_arg, "--stdin"],
+                    &bytes,
+                    deadline,
+                    &[0],
+                )?;
+                let oid = String::from_utf8(oid_bytes)
+                    .map_err(|e| e.to_string())?
+                    .trim()
+                    .to_string();
+                if !land_proposals::is_full_lowercase_oid(&oid) {
+                    return Err(format!("hash-object returned invalid OID {oid:?}").into());
+                }
+                Some(oid)
+            }
+        };
+
+        let mut index_info = format!("0 {zero}\t{}\0", item.path);
+        if let Some(oid) = &blob_oid {
+            index_info.push_str(&format!("{} {oid}\t{}\0", item.mode, item.path));
+        }
+        let mut update_args: Vec<&str> = PROPOSAL_INDEX_FLAGS.to_vec();
+        update_args.extend(["update-index", "-z", "--index-info"]);
+        run_quarantined_proposal_git(
+            repo,
+            quarantine,
+            alternates,
+            Some(&private_index.path),
+            &update_args,
+            index_info.as_bytes(),
+            deadline,
+            &[0],
+        )?;
+
+        let literal = format!(":(literal){}", item.path);
+        let mut check_args: Vec<&str> = PROPOSAL_INDEX_FLAGS.to_vec();
+        check_args.extend([
+            "-c",
+            "core.whitespace=-blank-at-eol,-blank-at-eof,-space-before-tab,-indent-with-non-tab,-tab-in-indent,cr-at-eol",
+            "diff",
+            "--cached",
+            "--check",
+            "--no-ext-diff",
+            "--no-color",
+            "--",
+            &literal,
+        ]);
+        run_quarantined_proposal_git(
+            repo,
+            quarantine,
+            alternates,
+            Some(&private_index.path),
+            &check_args,
+            b"",
+            deadline,
+            &[0],
+        )
+        .map_err(|error| {
+            error.wrap(|msg| {
+                format!(
+                    "Prepared proposal object for {} failed staged integrity check: {msg}",
+                    item.path
+                )
+            })
+        })?;
+        resolved_files.push(item.path);
+    }
+
+    let mut unmerged_args: Vec<&str> = PROPOSAL_INDEX_FLAGS.to_vec();
+    unmerged_args.extend(["ls-files", "--unmerged", "-z"]);
+    let unmerged = run_quarantined_proposal_git(
+        repo,
+        quarantine,
+        alternates,
+        Some(&private_index.path),
+        &unmerged_args,
+        b"",
+        deadline,
+        &[0],
+    )?;
+    if !unmerged.is_empty() {
+        return Err("Private proposal index still contains unmerged entries".into());
+    }
+
+    let mut write_tree_args: Vec<&str> = PROPOSAL_INDEX_FLAGS.to_vec();
+    write_tree_args.push("write-tree");
+    let tree_bytes = run_quarantined_proposal_git(
+        repo,
+        quarantine,
+        alternates,
+        Some(&private_index.path),
+        &write_tree_args,
+        b"",
+        deadline,
+        &[0],
+    )?;
+    let tree_oid = String::from_utf8_lossy(&tree_bytes).trim().to_string();
+    if !land_proposals::is_full_lowercase_oid(&tree_oid) {
+        return Err(format!("write-tree returned invalid tree OID {tree_oid:?}").into());
+    }
+
+    Ok(QuarantinedProposalBuild {
+        pkg,
+        target_tip_oid: target_tip_oid.to_string(),
+        tree_oid,
+        resolved_files,
+        keys,
+    })
+}
+
+/// Resolves an ODB proposal ref atomically in a private temporary index (never
+/// mutating the user's working tree or `.git/index`) and returns the resulting
+/// Git tree OID ready for verification and landing.
+pub fn build_resolved_proposal_tree(
+    repo_path: &str,
+    request: &BuildProposalTreeRequest,
+) -> Result<ResolvedProposalTree, CommandError> {
+    let repo = validate_repo(repo_path)?;
+    let pkg = land_proposals::read_proposal_by_ref(&repo, &request.proposal_ref)?
+        .ok_or_else(|| format!("Proposal ref {} does not exist", request.proposal_ref))?;
+    let target_tip_oid = request
+        .target_tip_oid
+        .as_deref()
+        .unwrap_or(&pkg.summary.tip_oid)
+        .to_string();
+    let (pkg, prepared, keys) = prepare_proposal_resolutions(&repo, request, &target_tip_oid)?;
+
     // Run merge-tree --write-tree against `(target_tip_oid, source_commit_oid)` in
     // the repo ODB to materialize the base merged tree, then resolve all conflicted
     // entries inside an isolated private temp index (never touching `.git/index` or
@@ -1536,7 +1791,7 @@ pub fn build_resolved_proposal_tree(
             "--name-only",
             "--no-messages",
             "-z",
-            target_tip_oid,
+            &target_tip_oid,
             &pkg.summary.source_commit_oid,
         ],
         b"",
@@ -1654,7 +1909,7 @@ pub fn build_resolved_proposal_tree(
     Ok(ResolvedProposalTree {
         proposal_ref: pkg.summary.ref_name,
         proposal_commit_oid: pkg.summary.proposal_commit_oid,
-        target_tip_oid: target_tip_oid.to_string(),
+        target_tip_oid,
         source_commit_oid: pkg.summary.source_commit_oid,
         tree_oid,
         resolved_files,

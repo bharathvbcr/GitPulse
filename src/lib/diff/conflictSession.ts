@@ -1,4 +1,5 @@
 import { invoke } from "../ipc/invoke";
+import type { Guarded } from "../stores/harnessStore";
 import { recordEditorDrafts } from "../files/editorDraftRegistry";
 import { flushOnPageHide } from "../async/deferredWrite";
 import type { ConflictDocument, ConflictResolutionChoice } from "./conflict";
@@ -60,6 +61,34 @@ export interface ResolvedProposalTree {
   keys: ConflictFileKey[];
 }
 
+export interface VerifyAndLandProposalInput {
+  proposal_ref: string;
+  target_branch: string | null;
+  expected_proposal_commit_oid: string | null;
+  expected_target_tip_oid: string | null;
+  resolutions: ProposalFileResolutionInput[];
+  origin: string | null;
+  commit_message: string | null;
+  squash: boolean | null;
+}
+
+export interface VerifyAndLandProposalOutcome {
+  proposal_ref: string;
+  target_branch: string;
+  source_oid: string;
+  landed_oid: string;
+  already_landed: boolean;
+  proposal_dropped: boolean;
+  checkout_advanced: boolean;
+  checkout_note: string | null;
+  green_ref_note: string | null;
+}
+
+export interface DropProposalOutcome {
+  proposal_ref: string;
+  dropped: boolean;
+}
+
 export async function loadConflictProposal(
   repoPath: string,
   proposalRef: string,
@@ -72,6 +101,26 @@ export async function buildResolvedProposalTree(
   request: BuildProposalTreeInput,
 ): Promise<ResolvedProposalTree> {
   return invoke<ResolvedProposalTree>("cmd_build_resolved_proposal_tree", { repoPath, request });
+}
+
+export async function verifyAndLandProposal(
+  repoPath: string,
+  request: VerifyAndLandProposalInput,
+): Promise<Guarded<VerifyAndLandProposalOutcome>> {
+  return invoke<Guarded<VerifyAndLandProposalOutcome>>("cmd_verify_and_land_proposal", {
+    repoPath,
+    request,
+  });
+}
+
+export async function dropConflictProposal(
+  repoPath: string,
+  proposalRef: string,
+): Promise<Guarded<DropProposalOutcome>> {
+  return invoke<Guarded<DropProposalOutcome>>("cmd_drop_conflict_proposal", {
+    repoPath,
+    proposalRef,
+  });
 }
 
 export interface ConflictStage {

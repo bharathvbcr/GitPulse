@@ -2281,28 +2281,48 @@ tool_args! {
     }
 }
 
-const LAND_PROPOSAL_ACTIONS: &[&str] = &["list", "read", "decide", "drop"];
+const LAND_PROPOSAL_ACTIONS: &[&str] = &["list", "read", "decide", "land", "drop"];
 const LAND_PROPOSAL_ORIGINS: &[&str] = &["human", "model", "cache"];
+const PROPOSAL_FILE_CHOICES: &[&str] = &["accept_proposal", "ours", "theirs"];
+
+tool_args! {
+    struct ProposalFileResolutionArg {
+        file_path: String = Spec::bytes(
+            "Repo-relative path of the conflicted file",
+            1,
+            512,
+        ),
+        choice: String = Spec::one_of(
+            "Resolution choice: 'accept_proposal' (apply proposed blob), 'ours' (keep target side), or 'theirs' (keep source side)",
+            PROPOSAL_FILE_CHOICES,
+        ),
+        revision: Option<String> = Spec::bytes(
+            "Optional optimistic-concurrency file revision from load_proposal_for_session",
+            1,
+            128,
+        ),
+    }
+}
 
 tool_args! {
     struct LandProposalsArgs {
         repo_path: String = repo_spec(),
         action: String = Spec::one_of(
-            "Action to perform: 'list' proposals, 'read' a proposal package, 'decide' auto-land eligibility, or 'drop' a proposal ref via CAS",
+            "Action to perform: 'list' proposals, 'read' a proposal package, 'decide' auto-land eligibility, 'land' a resolved proposal through LandQueue with scratch verification, or 'drop' a proposal ref via CAS",
             LAND_PROPOSAL_ACTIONS,
         ),
         branch: Option<String> = Spec::bytes(
-            "Optional branch filter (for list) or branch name (with source_oid for read/drop)",
+            "Optional branch filter (for list) or target branch name (for read/decide/land/drop)",
             1,
             256,
         ),
         source_oid: Option<String> = Spec::bytes(
-            "40-character commit OID for read/drop when ref_name is omitted",
+            "40-character commit OID for read/decide/land/drop when ref_name is omitted",
             1,
             64,
         ),
         ref_name: Option<String> = Spec::bytes(
-            "Exact proposal ref (refs/gitpulse/proposals/<hash16>/<oid>) for read/drop",
+            "Exact proposal ref (refs/gitpulse/proposals/<hash16>/<oid>) for read/decide/land/drop",
             1,
             256,
         ),
@@ -2320,14 +2340,56 @@ tool_args! {
             64,
         ),
         origin: Option<String> = Spec::one_of(
-            "Resolution origin for action 'decide': 'human', 'model', or 'cache'",
+            "Resolution origin for action 'decide' or 'land': 'human', 'model', or 'cache'",
             LAND_PROPOSAL_ORIGINS,
         ),
         held: Option<bool> = Spec::flag(
-            "Whether any conflicted file has a hold/disagreement for action 'decide' (default false)",
+            "Whether any conflicted file has a hold/disagreement for action 'decide' or 'land' (default false)",
         ),
         policy_allows_auto_land: Option<bool> = Spec::flag(
             "Whether repository policy permits auto-landing without explicit verification for action 'decide' (default false)",
+        ),
+        resolutions: Option<Vec<ProposalFileResolutionArg>> = Spec::ObjArray {
+            desc: "Per-file conflict resolutions for action 'land' (1 to 512 entries)",
+            min_items: 1,
+            max_items: 512,
+            item: ProposalFileResolutionArg::object_schema,
+        },
+        expected_proposal_commit_oid: Option<String> = Spec::bytes(
+            "Optional expected proposal commit OID for CAS validation on action 'land'",
+            1,
+            64,
+        ),
+        expected_target_tip_oid: Option<String> = Spec::bytes(
+            "Optional expected target branch tip OID the caller resolved against for action 'land'",
+            1,
+            64,
+        ),
+        commit_message: Option<String> = Spec::chars(
+            "Optional commit message for action 'land' (provenance trailers are appended automatically)",
+            1,
+            4096,
+        ),
+        squash: Option<bool> = Spec::flag(
+            "Squash resolved proposal into a single-parent commit on target branch for action 'land' (default false)",
+        ),
+        resolver: Option<String> = Spec::bytes(
+            "Optional Resolver provenance trailer override for action 'land'",
+            1,
+            256,
+        ),
+        requested_by: Option<String> = Spec::bytes(
+            "Optional Requested-By provenance trailer override for action 'land'",
+            1,
+            256,
+        ),
+        hot_files: Option<Vec<String>> = Spec::bytes_array(
+            "Optional repo-relative hot file paths requiring cross-process FIFO tickets for action 'land'",
+            64,
+            512,
+        ),
+        branch_wide_ticket: Option<bool> = Spec::flag(
+            "Acquire a branch-wide FIFO ticket before landing the proposal for action 'land' (default false)",
         ),
     }
 }
@@ -4885,21 +4947,22 @@ fn build_tools() -> Vec<Value> {
         ),
         mutating_tool(
             "waylode_land_proposals",
-            "Inspect, evaluate, or drop ODB conflict resolution proposals",
-            "Manage ODB conflict resolution proposals under refs/gitpulse/proposals/: action 'list' lists proposals, 'read' inspects a proposal package (optionally including bounded UTF-8 blobs), 'decide' evaluates the fail-safe decide_land verification gate, and 'drop' atomically deletes a proposal ref via CAS (policy-gated)",
+            "Inspect, evaluate, verify-and-land, or drop ODB conflict resolution proposals",
+            "Manage ODB conflict resolution proposals under refs/gitpulse/proposals/: action 'list' sweeps expired/excess refs and lists proposals, 'read' inspects a proposal package (optionally including bounded UTF-8 blobs), 'decide' evaluates the fail-safe decide_land verification gate against real ConflictFileKey verdicts, 'land' routes per-file resolutions through LandQueue with quarantined tree build, scratch verification, decide_land gating, provenance trailers, and CAS publishing, and 'drop' atomically deletes a proposal ref via CAS (policy-gated)",
             LandProposalsArgs::properties(),
             &LandProposalsArgs::required(),
             json!({
                 "type": "object",
                 "properties": {
                     "ok": { "type": "boolean" },
-                    "action": { "type": "string", "enum": ["list", "read", "decide", "drop"] },
+                    "action": { "type": "string", "enum": ["list", "read", "decide", "land", "drop"] },
                     "repo_path": { "type": "string" },
                     "proposals": { "type": "array" },
                     "total": { "type": "integer", "minimum": 0 },
                     "malformed_refs": { "type": "integer", "minimum": 0 },
                     "proposal": { "type": ["object", "null"] },
                     "decision": { "type": ["object", "null"] },
+                    "land": { "type": ["object", "null"] },
                     "dropped": { "type": ["boolean", "null"] }
                 },
                 "required": ["ok", "action", "repo_path"]
@@ -8234,7 +8297,7 @@ fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
 
     match a.action.as_str() {
         "list" => {
-            let report = lp::list_proposals_report(&repo, a.branch.as_deref())
+            let report = lp::list_proposals_report_with_sweep(&repo, a.branch.as_deref())
                 .map_err(CommandError::into_message)?;
             Ok(json!({
                 "ok": true,
@@ -8299,27 +8362,67 @@ fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
                 .as_deref()
                 .ok_or("action 'decide' requires candidate_tree_oid")?;
             let origin = a.origin.as_deref().unwrap_or("model");
-            let dummy_key = lp::ConflictFileKey::new(
-                "proposal",
-                "0".repeat(40),
-                "0".repeat(40),
-                "0".repeat(40),
-                "100644",
-                "100644",
-                "100644",
-            );
-            let verdict = if a.held.unwrap_or(false) {
-                let mut v = lp::FileResolutionVerdict::proposed_by_model(dummy_key, None, None);
-                v.hold_reason = Some("held for manual review".to_string());
-                v
-            } else if matches!(origin, "human" | "cache") {
-                lp::FileResolutionVerdict::resolved_by_rule(dummy_key, None, None)
+            let keys: Vec<lp::ConflictFileKey> = if let Some(ref ref_name) = a.ref_name {
+                let pkg = lp::read_proposal_by_ref(&repo, ref_name)
+                    .map_err(CommandError::into_message)?
+                    .ok_or_else(|| format!("proposal ref {ref_name} does not exist"))?;
+                let extracted = lp::extract_conflict_keys(
+                    &repo,
+                    &pkg.summary.tip_oid,
+                    &pkg.summary.source_commit_oid,
+                )
+                .map_err(CommandError::into_message)?;
+                if extracted.is_empty() {
+                    return Err(format!(
+                        "proposal {ref_name} has no conflicted files to evaluate"
+                    ));
+                }
+                extracted
+            } else if let (Some(branch), Some(oid)) = (a.branch.as_deref(), a.source_oid.as_deref())
+            {
+                let pkg = lp::read_proposal(&repo, branch, oid)
+                    .map_err(CommandError::into_message)?
+                    .ok_or_else(|| format!("proposal for {branch}/{oid} does not exist"))?;
+                let extracted = lp::extract_conflict_keys(
+                    &repo,
+                    &pkg.summary.tip_oid,
+                    &pkg.summary.source_commit_oid,
+                )
+                .map_err(CommandError::into_message)?;
+                if extracted.is_empty() {
+                    return Err(format!(
+                        "proposal for {branch}/{oid} has no conflicted files to evaluate"
+                    ));
+                }
+                extracted
             } else {
-                lp::FileResolutionVerdict::proposed_by_model(dummy_key, None, None)
+                vec![lp::ConflictFileKey::new(
+                    "proposal",
+                    "0".repeat(40),
+                    "0".repeat(40),
+                    "0".repeat(40),
+                    "100644",
+                    "100644",
+                    "100644",
+                )]
             };
-            let answer = lp::LandAnswer {
-                files: vec![verdict],
-            };
+            let is_held = a.held.unwrap_or(false);
+            let files: Vec<lp::FileResolutionVerdict> = keys
+                .iter()
+                .cloned()
+                .map(|key| {
+                    if is_held {
+                        let mut v = lp::FileResolutionVerdict::proposed_by_model(key, None, None);
+                        v.hold_reason = Some("held for manual review".to_string());
+                        v
+                    } else if matches!(origin, "human" | "cache") {
+                        lp::FileResolutionVerdict::resolved_by_rule(key, None, None)
+                    } else {
+                        lp::FileResolutionVerdict::proposed_by_model(key, None, None)
+                    }
+                })
+                .collect();
+            let answer = lp::LandAnswer { files };
             let decision = lp::decide_land(&lp::LandDecisionInput {
                 answer: Some(&answer),
                 candidate_tree_oid: candidate,
@@ -8334,6 +8437,123 @@ fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
                     "allowed": decision.allowed,
                     "proposes": decision.proposes,
                     "reason": decision.reason_message(),
+                    "conflict_keys": keys,
+                }
+            }))
+        }
+        "land" => {
+            use crate::diff::conflict_session::{
+                ConflictFileChoice, ProposalFileResolution, ProposalResolutionChoice,
+            };
+            use crate::engine::land_queue::{
+                global_land_queue, LandRequest, ProposalResolutionOrigin, ResolvedProposalLandInput,
+            };
+
+            let exact_ref = if let Some(ref ref_name) = a.ref_name {
+                lp::validate_proposal_ref(ref_name).map_err(CommandError::into_message)?;
+                ref_name.clone()
+            } else {
+                let branch = a
+                    .branch
+                    .as_deref()
+                    .ok_or("action 'land' requires ref_name or both branch and source_oid")?;
+                let oid = a
+                    .source_oid
+                    .as_deref()
+                    .ok_or("action 'land' requires ref_name or both branch and source_oid")?;
+                lp::proposal_ref_name(branch, oid).map_err(CommandError::into_message)?
+            };
+            let pkg = lp::read_proposal_by_ref(&repo, &exact_ref)
+                .map_err(CommandError::into_message)?
+                .ok_or_else(|| format!("proposal ref {exact_ref} does not exist"))?;
+            let target_branch = match a.branch.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(b) => b.to_string(),
+                None => lp::resolve_target_branch_for_proposal(&repo, &pkg.summary.branch_hash)
+                    .map_err(CommandError::into_message)?,
+            };
+            let raw_resolutions = a
+                .resolutions
+                .ok_or("action 'land' requires resolutions (at least one file resolution)")?;
+            let mut resolutions = Vec::with_capacity(raw_resolutions.len());
+            for item in raw_resolutions {
+                let choice = match item.choice.as_str() {
+                    "accept_proposal" => ProposalResolutionChoice::AcceptProposal,
+                    "ours" => ProposalResolutionChoice::SessionChoice(ConflictFileChoice::Ours),
+                    "theirs" => ProposalResolutionChoice::SessionChoice(ConflictFileChoice::Theirs),
+                    other => {
+                        return Err(format!("unsupported proposal resolution choice {other:?}"));
+                    }
+                };
+                resolutions.push(ProposalFileResolution {
+                    file_path: item.file_path,
+                    revision: item.revision,
+                    choice,
+                });
+            }
+
+            let target_ref = format!("refs/heads/{target_branch}");
+            crate::harness::guard_command(
+                &a.repo_path,
+                &["git", "update-ref", "--no-deref", &target_ref],
+            )?;
+
+            let origin = match a.origin.as_deref().unwrap_or("model") {
+                "human" => ProposalResolutionOrigin::Human,
+                "cache" => ProposalResolutionOrigin::Cache,
+                _ => ProposalResolutionOrigin::Model,
+            };
+            let held_reason = if a.held.unwrap_or(false) {
+                Some("held for manual review".to_string())
+            } else {
+                None
+            };
+
+            let mut land_req = LandRequest::new(
+                repo.clone(),
+                format!(
+                    "proposal:{}",
+                    &pkg.summary.source_commit_oid[..8.min(pkg.summary.source_commit_oid.len())]
+                ),
+                target_branch.clone(),
+                pkg.summary.source_commit_oid.clone(),
+            );
+            land_req.verify_in_scratch = true;
+            land_req.squash = a.squash.unwrap_or(false);
+            land_req.commit_message = a.commit_message;
+            land_req.hot_files = a.hot_files.unwrap_or_default();
+            land_req.branch_wide_ticket = a.branch_wide_ticket.unwrap_or(false);
+            land_req.resolved_proposal = Some(ResolvedProposalLandInput {
+                proposal_ref: exact_ref.clone(),
+                expected_proposal_commit_oid: a.expected_proposal_commit_oid,
+                expected_target_tip_oid: a.expected_target_tip_oid,
+                resolutions,
+                origin,
+                held_reason,
+                resolver: a.resolver,
+                requested_by: a.requested_by.or_else(|| Some("mcp-agent".to_string())),
+            });
+
+            let outcome = global_land_queue()
+                .submit_static(land_req)
+                .map_err(|err| err.to_string())?;
+            let proposal_dropped = lp::read_proposal_by_ref(&repo, &exact_ref)
+                .map_err(CommandError::into_message)?
+                .is_none();
+
+            Ok(json!({
+                "ok": true,
+                "action": "land",
+                "repo_path": a.repo_path,
+                "land": {
+                    "proposal_ref": exact_ref,
+                    "target_branch": outcome.target_branch,
+                    "source_oid": outcome.source_oid,
+                    "landed_oid": outcome.landed_oid,
+                    "already_landed": outcome.already_landed,
+                    "proposal_dropped": proposal_dropped,
+                    "checkout_advanced": outcome.checkout_advanced,
+                    "checkout_note": outcome.checkout_note,
+                    "green_ref_note": outcome.green_ref_note,
                 }
             }))
         }
@@ -18403,6 +18623,144 @@ mod deferral_retry_tests {
         )
         .expect("decide held");
         assert_eq!(held["decision"]["allowed"], false, "{held}");
+    }
+
+    #[test]
+    fn waylode_land_proposals_decide_uses_real_conflict_keys_and_land_fails_closed_when_held() {
+        let repo = crate::test_support::git_repo();
+        let repo_path = repo.path().to_str().unwrap();
+
+        // Create a real conflict proposal on main.
+        std::fs::write(repo.path().join("c.txt"), "base\n").unwrap();
+        crate::engine::git_cli::git_text(repo.path(), &["add", "c.txt"]).unwrap();
+        crate::engine::git_cli::git_text(repo.path(), &["commit", "-m", "base"]).unwrap();
+        let base_oid = crate::engine::git_cli::git_text(repo.path(), &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        crate::engine::git_cli::git_text(repo.path(), &["checkout", "-b", "feat-mcp"]).unwrap();
+        std::fs::write(repo.path().join("c.txt"), "theirs\n").unwrap();
+        crate::engine::git_cli::git_text(repo.path(), &["add", "c.txt"]).unwrap();
+        crate::engine::git_cli::git_text(repo.path(), &["commit", "-m", "theirs"]).unwrap();
+        let source_oid = crate::engine::git_cli::git_text(repo.path(), &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        crate::engine::git_cli::git_text(repo.path(), &["checkout", "main"]).unwrap();
+        std::fs::write(repo.path().join("c.txt"), "ours\n").unwrap();
+        crate::engine::git_cli::git_text(repo.path(), &["add", "c.txt"]).unwrap();
+        crate::engine::git_cli::git_text(repo.path(), &["commit", "-m", "ours"]).unwrap();
+        let main_oid = crate::engine::git_cli::git_text(repo.path(), &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let base_blob = crate::engine::git_cli::git_text(
+            repo.path(),
+            &["rev-parse", &format!("{base_oid}:c.txt")],
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        let ours_blob = crate::engine::git_cli::git_text(
+            repo.path(),
+            &["rev-parse", &format!("{main_oid}:c.txt")],
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+        let theirs_blob = crate::engine::git_cli::git_text(
+            repo.path(),
+            &["rev-parse", &format!("{source_oid}:c.txt")],
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+
+        let pkg = crate::engine::land_proposals::create_proposal(
+            repo.path(),
+            &crate::engine::land_proposals::CreateProposalRequest {
+                branch: "main".into(),
+                tip_oid: main_oid.clone(),
+                source_commit_oid: source_oid.clone(),
+                resolver: "mcp-test".into(),
+                requested_by: "test".into(),
+                files: vec![crate::engine::land_proposals::ProposedFileInput {
+                    path: "c.txt".into(),
+                    mode: "100644".into(),
+                    bytes: b"merged\n".to_vec(),
+                }],
+                expected_old_oid: None,
+            },
+        )
+        .expect("create proposal");
+        let _ = (base_blob, ours_blob, theirs_blob);
+
+        // List sweeps and returns the proposal.
+        let listed = handle_tool_call(
+            "waylode_land_proposals",
+            &json!({
+                "repo_path": repo_path,
+                "action": "list",
+                "branch": "main",
+            }),
+        )
+        .expect("list proposals");
+        assert_eq!(listed["total"], 1, "{listed}");
+
+        // Decide with ref_name extracts real ConflictFileKey entries from the proposal.
+        let tree_oid = "b".repeat(40);
+        let decided = handle_tool_call(
+            "waylode_land_proposals",
+            &json!({
+                "repo_path": repo_path,
+                "action": "decide",
+                "ref_name": pkg.ref_name,
+                "candidate_tree_oid": tree_oid,
+                "verified_tree_oid": tree_oid,
+                "origin": "model",
+            }),
+        )
+        .expect("decide with ref_name");
+        assert_eq!(decided["decision"]["allowed"], true, "{decided}");
+        let keys = decided["decision"]["conflict_keys"]
+            .as_array()
+            .expect("conflict_keys array");
+        assert_eq!(keys.len(), 1, "{decided}");
+        assert_eq!(keys[0]["path"], "c.txt", "{decided}");
+
+        // Land with held=true fails closed and leaves main unchanged.
+        let err = handle_tool_call(
+            "waylode_land_proposals",
+            &json!({
+                "repo_path": repo_path,
+                "action": "land",
+                "ref_name": pkg.ref_name,
+                "branch": "main",
+                "origin": "model",
+                "held": true,
+                "resolutions": [
+                    { "file_path": "c.txt", "choice": "accept_proposal" }
+                ],
+            }),
+        )
+        .expect_err("held proposal land must fail closed");
+        assert!(
+            err.contains("held")
+                || err.contains("blocked")
+                || err.contains("verification")
+                || err.contains("verify")
+                || err.contains("land"),
+            "{err}"
+        );
+        let still_main =
+            crate::engine::git_cli::git_text(repo.path(), &["rev-parse", "refs/heads/main"])
+                .unwrap()
+                .trim()
+                .to_string();
+        assert_eq!(still_main, main_oid, "main must not move on held land");
     }
 }
 

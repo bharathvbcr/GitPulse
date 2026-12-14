@@ -1318,6 +1318,63 @@ pub fn list_proposals(
     Ok(list_proposals_report(repo, branch)?.proposals)
 }
 
+/// Runs a best-effort coalesced [`ProposalSweeper`] pass before listing
+/// proposals so expired (>7d) and excess (>20) proposal refs are pruned on
+/// production listing paths without failing the list call if a sweep times out.
+pub fn list_proposals_report_with_sweep(
+    repo: &Path,
+    branch: Option<&str>,
+) -> Result<ProposalListReport, CommandError> {
+    let sweeper = ProposalSweeper::default();
+    let sweep_res = match branch {
+        Some(b) => sweeper.sweep_branch(repo, b),
+        None => sweeper.sweep_all_branches(repo),
+    };
+    if let Err(err) = sweep_res {
+        log::warn!(
+            target: "land_proposals",
+            "best-effort proposal sweep on list failed: {}",
+            err.message()
+        );
+    }
+    list_proposals_report(repo, branch)
+}
+
+/// Resolves the local branch name under `refs/heads/` whose proposal hash
+/// matches `branch_hash`. Returns an error if no local branch matches or if
+/// multiple branches collide.
+pub fn resolve_target_branch_for_proposal(
+    repo: &Path,
+    branch_hash: &str,
+) -> Result<String, CommandError> {
+    let raw = git_text(
+        repo,
+        &["for-each-ref", "--format=%(refname:short)", "refs/heads/"],
+    )?;
+    let mut matches: Vec<String> = Vec::new();
+    for line in raw.lines() {
+        let name = line.trim();
+        if name.is_empty() {
+            continue;
+        }
+        if branch_proposal_hash(name).ok().as_deref() == Some(branch_hash) {
+            matches.push(name.to_string());
+        }
+    }
+    match matches.len() {
+        1 => Ok(matches.remove(0)),
+        0 => Err(format!(
+            "No local branch matches proposal branch hash {branch_hash}; specify target_branch explicitly"
+        )
+        .into()),
+        _ => Err(format!(
+            "Multiple local branches match proposal branch hash {branch_hash} ({}); specify target_branch explicitly",
+            matches.join(", ")
+        )
+        .into()),
+    }
+}
+
 /// Idempotently drops a proposal ref on successful land via CAS (`OldOID = observed,
 /// NewOID = ZeroOID`). Returns `Ok(true)` if deleted, `Ok(false)` if already absent
 /// (or concurrently deleted by a sweep). Refuses symbolic/non-commit refs or a
@@ -1432,6 +1489,48 @@ impl ProposalSweeper {
         self.sweep_branch_coalesced_at(repo, branch, now_unix)
     }
 
+    /// Coalesced sweep across all branch namespaces currently present under
+    /// `refs/gitpulse/proposals/` using the current wall-clock time.
+    pub fn sweep_all_branches(&self, repo: &Path) -> Result<SweepReport, CommandError> {
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or(Duration::ZERO)
+            .as_secs() as i64;
+        let raw = git_text(
+            repo,
+            &["for-each-ref", "--format=%(refname)", PROPOSAL_REF_PREFIX],
+        )?;
+        let mut hashes: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for line in raw.lines() {
+            let Some(rest) = line.trim().strip_prefix(PROPOSAL_REF_PREFIX) else {
+                continue;
+            };
+            let Some((hash16, _)) = rest.split_once('/') else {
+                continue;
+            };
+            if hash16.len() == BRANCH_HASH_HEX_LEN
+                && hash16
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                && seen.insert(hash16.to_string())
+            {
+                hashes.push(hash16.to_string());
+            }
+        }
+        let mut total = SweepReport::default();
+        for hash16 in hashes {
+            let part = self.sweep_branch_hash_coalesced_at(repo, &hash16, now_unix)?;
+            total.deleted_expired += part.deleted_expired;
+            total.deleted_excess += part.deleted_excess;
+            total.kept += part.kept;
+            total.skipped += part.skipped;
+            total.cas_conflicts += part.cas_conflicts;
+            total.already_gone += part.already_gone;
+        }
+        Ok(total)
+    }
+
     /// Coalesced sweep at an explicit unix timestamp (in seconds).
     pub fn sweep_branch_coalesced_at(
         &self,
@@ -1440,7 +1539,16 @@ impl ProposalSweeper {
         now_unix: i64,
     ) -> Result<SweepReport, CommandError> {
         let branch_hash = branch_proposal_hash(branch)?;
-        let coord = coordinator_for(repo, &branch_hash);
+        self.sweep_branch_hash_coalesced_at(repo, &branch_hash, now_unix)
+    }
+
+    fn sweep_branch_hash_coalesced_at(
+        &self,
+        repo: &Path,
+        branch_hash: &str,
+        now_unix: i64,
+    ) -> Result<SweepReport, CommandError> {
+        let coord = coordinator_for(repo, branch_hash);
         let deadline = Instant::now() + self.timeout;
 
         let ticket = {
@@ -1489,7 +1597,7 @@ impl ProposalSweeper {
             state.arrivals.max(ticket)
         };
 
-        let result = self.sweep_branch_at(repo, branch, now_unix);
+        let result = self.sweep_branch_hash_with_hook(repo, branch_hash, now_unix, |_, _| {});
 
         let mut state = coord
             .state
@@ -1527,9 +1635,19 @@ impl ProposalSweeper {
         repo: &Path,
         branch: &str,
         now_unix: i64,
-        mut before_delete: impl FnMut(&str, &str),
+        before_delete: impl FnMut(&str, &str),
     ) -> Result<SweepReport, CommandError> {
         let branch_hash = branch_proposal_hash(branch)?;
+        self.sweep_branch_hash_with_hook(repo, &branch_hash, now_unix, before_delete)
+    }
+
+    fn sweep_branch_hash_with_hook(
+        &self,
+        repo: &Path,
+        branch_hash: &str,
+        now_unix: i64,
+        mut before_delete: impl FnMut(&str, &str),
+    ) -> Result<SweepReport, CommandError> {
         let prefix = format!("{PROPOSAL_REF_PREFIX}{branch_hash}/");
         let raw = git_text(
             repo,

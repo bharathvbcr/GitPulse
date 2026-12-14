@@ -13,8 +13,8 @@
 
 use crate::engine::cow_clone::{clone_ignored_caches, CacheSelection};
 use crate::engine::git_cli::{
-    git_captured, git_supports, git_text, resolve_git_common_dir, resolve_git_dir,
-    without_lazy_fetch, HOOK_LIST, MERGE_TREE_WRITE_TREE,
+    git_captured, git_supports, git_text, git_text_with_alternates, resolve_git_common_dir,
+    resolve_git_dir, without_lazy_fetch, HOOK_LIST, MERGE_TREE_WRITE_TREE,
 };
 use crate::engine::git_writer::{is_full_oid, GitWriter};
 use crate::engine::object_quarantine::{
@@ -512,13 +512,15 @@ impl ScratchFallback {
 }
 
 /// What a scratch checkout did, beyond its verdict.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ScratchReport {
     /// `Some` when the pooled worktree was not used.
     pub fallback: Option<ScratchFallback>,
     /// `true` only when a verifier ran against the checkout and passed.
     /// A checkout with no verifier is not a verdict.
     pub verified: bool,
+    /// Exact Git tree OID (`<candidate>^{tree}`) verified by the scratch run.
+    pub verified_tree_oid: Option<String>,
 }
 
 /// Checks `candidate` out in scratch and, when `verify` is `Some`, runs it.
@@ -534,6 +536,38 @@ pub(crate) fn verify_in_scratch_with_free_space(
     gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
     free_space: FreeSpace,
 ) -> Result<ScratchReport, IntegrateFailure> {
+    verify_in_scratch_with_free_space_and_alternates(
+        repo, candidate, verify, gate, free_space, None,
+    )
+}
+
+/// Like [`verify_in_scratch_with_free_space`], with an optional extra object
+/// directory (`GIT_ALTERNATE_OBJECT_DIRECTORIES`) so unmigrated quarantined
+/// commits can be checked out and verified in an isolated detached worktree
+/// without writing objects into the repository's main ODB.
+pub(crate) fn verify_in_scratch_with_free_space_and_alternates(
+    repo: &Path,
+    candidate: &str,
+    verify: Option<&mut CandidateVerifier<'_>>,
+    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    free_space: FreeSpace,
+    extra_object_dir: Option<&Path>,
+) -> Result<ScratchReport, IntegrateFailure> {
+    if let Some(obj_dir) = extra_object_dir {
+        let alternates = std::env::join_paths([obj_dir]).map_err(|e| {
+            refused_text(format!(
+                "Could not build alternates path for quarantine verification: {e}"
+            ))
+        })?;
+        return verify_in_detached_temp_dir(
+            repo,
+            candidate,
+            verify,
+            gate,
+            ScratchFallback::PoolBusy,
+            Some(alternates.as_os_str()),
+        );
+    }
     let Ok(common) = resolve_git_common_dir(repo) else {
         log::warn!("Cold scratch fallback (pool unavailable): the git common dir of {} could not be resolved", repo.display());
         return verify_in_detached_temp_dir(
@@ -542,6 +576,7 @@ pub(crate) fn verify_in_scratch_with_free_space(
             verify,
             gate,
             ScratchFallback::PoolUnavailable,
+            None,
         );
     };
     let pool_root = common.join("gitpulse").join("verify-scratch");
@@ -556,6 +591,7 @@ pub(crate) fn verify_in_scratch_with_free_space(
             verify,
             gate,
             ScratchFallback::PoolUnavailable,
+            None,
         );
     }
 
@@ -570,6 +606,7 @@ pub(crate) fn verify_in_scratch_with_free_space(
                 verify,
                 gate,
                 ScratchFallback::LowDisk,
+                None,
             );
         }
     }
@@ -586,6 +623,7 @@ pub(crate) fn verify_in_scratch_with_free_space(
             verify,
             gate,
             ScratchFallback::PoolBusy,
+            None,
         );
     };
 
@@ -610,6 +648,7 @@ pub(crate) fn verify_in_scratch_with_free_space(
                 verify,
                 gate,
                 ScratchFallback::PoolSetupFailed,
+                None,
             );
         }
         Err(failure) => return Err(failure),
@@ -619,14 +658,17 @@ pub(crate) fn verify_in_scratch_with_free_space(
         return Ok(ScratchReport {
             fallback: None,
             verified: false,
+            verified_tree_oid: None,
         });
     };
     match verify(&checkout_dir, candidate) {
         Ok(()) => {
+            let tree_oid = resolve_candidate_tree_oid(repo, candidate, None)?;
             record_verified_candidate(repo, candidate);
             Ok(ScratchReport {
                 fallback: None,
                 verified: true,
+                verified_tree_oid: Some(tree_oid),
             })
         }
         Err(why) => Err(IntegrateFailure::CandidateFailed {
@@ -637,6 +679,24 @@ pub(crate) fn verify_in_scratch_with_free_space(
             candidate: candidate.to_string(),
         }),
     }
+}
+
+fn resolve_candidate_tree_oid(
+    repo: &Path,
+    candidate: &str,
+    alternates: Option<&std::ffi::OsStr>,
+) -> Result<String, IntegrateFailure> {
+    let spec = format!("{candidate}^{{tree}}");
+    let tree = git_text_with_alternates(repo, &["rev-parse", "--verify", &spec], alternates)
+        .map_err(refused)?
+        .trim()
+        .to_string();
+    if !is_full_oid(&tree) {
+        return Err(refused_text(format!(
+            "Candidate {candidate} resolved to invalid tree OID {tree:?}"
+        )));
+    }
+    Ok(tree)
 }
 
 struct PoolLockGuard {
@@ -787,6 +847,7 @@ fn verify_in_detached_temp_dir(
     verify: Option<&mut CandidateVerifier<'_>>,
     gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
     fallback: ScratchFallback,
+    alternates: Option<&std::ffi::OsStr>,
 ) -> Result<ScratchReport, IntegrateFailure> {
     let scratch = std::env::temp_dir().join(format!(
         "gitpulse-candidate-{}-{}",
@@ -807,12 +868,17 @@ fn verify_in_detached_temp_dir(
     })?;
     let add = ["worktree", "add", "--detach", path, candidate];
     gate(&add).map_err(refused)?;
-    git_text(repo, &add).map_err(refused)?;
+    git_text_with_alternates(repo, &add, alternates).map_err(refused)?;
 
     let ran = verify.is_some();
     let verdict = match verify {
         Some(verify) => verify(Path::new(path), candidate),
         None => Ok(()),
+    };
+    let verified_tree_oid = if ran && verdict.is_ok() {
+        Some(resolve_candidate_tree_oid(repo, candidate, alternates)?)
+    } else {
+        None
     };
 
     let remove = ["worktree", "remove", "--force", path];
@@ -840,6 +906,7 @@ fn verify_in_detached_temp_dir(
                 Ok(ScratchReport {
                     fallback: Some(fallback),
                     verified: ran,
+                    verified_tree_oid,
                 })
             }
             Err(_) => Err(refused_text(format!(

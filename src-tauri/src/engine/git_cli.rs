@@ -1497,6 +1497,57 @@ pub(crate) fn git_captured_quarantined(
     run_bounded(command, &label, timeout, None)
 }
 
+/// [`git_captured_quarantined`] with optional private `GIT_INDEX_FILE` and
+/// bounded stdin bytes so tree/blob construction stays completely isolated from
+/// both the main ODB and `.git/index`.
+pub(crate) fn git_captured_quarantined_with_index_and_stdin(
+    repo: &Path,
+    args: &[&str],
+    object_dir: &Path,
+    alternates: &std::ffi::OsStr,
+    index_file: Option<&Path>,
+    stdin: &[u8],
+    timeout: Duration,
+) -> Result<BoundedRun, CommandError> {
+    crate::repository_trust::require_git_safe(repo)?;
+    let label = format!("git {}", subcommand(args));
+    let mut command = git_command(Some(repo), args);
+    command.env("GIT_OBJECT_DIRECTORY", object_dir);
+    command.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", alternates);
+    if let Some(index) = index_file {
+        command.env("GIT_INDEX_FILE", index);
+    }
+    run_bounded(command, &label, timeout, Some(stdin))
+}
+
+/// Runs `git <args>` with `GIT_ALTERNATE_OBJECT_DIRECTORIES` set so scratch
+/// checkouts can read unmigrated quarantined commits without mutating the main
+/// repository ODB.
+pub(crate) fn git_text_with_alternates(
+    repo: &Path,
+    args: &[&str],
+    alternates: Option<&std::ffi::OsStr>,
+) -> Result<String, CommandError> {
+    let Some(alt) = alternates else {
+        return git_text(repo, args);
+    };
+    crate::repository_trust::require_git_safe(repo)?;
+    let label = format!("git {}", subcommand(args));
+    let mut command = git_command(Some(repo), args);
+    command.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", alt);
+    let output = run_bounded(command, &label, DEFAULT_TIMEOUT, None)?;
+    let output = output.require_complete(&label)?;
+    if !output.success {
+        return Err(format!(
+            "{label} failed (exit {}): {}",
+            output.status_code,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )
+        .into());
+    }
+    Ok(text_from_bytes(output.stdout))
+}
+
 /// Spawns a quarantined git child process for lockstep stdin/stdout streaming
 /// under one held spawn-gate permit.
 pub(crate) fn git_spawn_quarantined_streaming(

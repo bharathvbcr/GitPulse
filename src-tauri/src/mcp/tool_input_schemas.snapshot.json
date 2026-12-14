@@ -2449,21 +2449,26 @@
     "additionalProperties": false,
     "properties": {
       "action": {
-        "description": "Action to perform: 'list' proposals, 'read' a proposal package, 'decide' auto-land eligibility, or 'drop' a proposal ref via CAS",
+        "description": "Action to perform: 'list' proposals, 'read' a proposal package, 'decide' auto-land eligibility, 'land' a resolved proposal through LandQueue with scratch verification, or 'drop' a proposal ref via CAS",
         "enum": [
           "list",
           "read",
           "decide",
+          "land",
           "drop"
         ],
         "maxLength": 32,
         "type": "string"
       },
       "branch": {
-        "description": "Optional branch filter (for list) or branch name (with source_oid for read/drop) (at most 256 bytes, UTF-8)",
+        "description": "Optional branch filter (for list) or target branch name (for read/decide/land/drop) (at most 256 bytes, UTF-8)",
         "maxLength": 256,
         "minLength": 1,
         "type": "string"
+      },
+      "branch_wide_ticket": {
+        "description": "Acquire a branch-wide FIFO ticket before landing the proposal for action 'land' (default false)",
+        "type": "boolean"
       },
       "candidate_tree_oid": {
         "description": "Candidate merged tree OID (40-char lowercase hex) for action 'decide' (at most 64 bytes, UTF-8)",
@@ -2471,16 +2476,43 @@
         "minLength": 1,
         "type": "string"
       },
+      "commit_message": {
+        "description": "Optional commit message for action 'land' (provenance trailers are appended automatically) (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "expected_proposal_commit_oid": {
+        "description": "Optional expected proposal commit OID for CAS validation on action 'land' (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
+      "expected_target_tip_oid": {
+        "description": "Optional expected target branch tip OID the caller resolved against for action 'land' (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
       "held": {
-        "description": "Whether any conflicted file has a hold/disagreement for action 'decide' (default false)",
+        "description": "Whether any conflicted file has a hold/disagreement for action 'decide' or 'land' (default false)",
         "type": "boolean"
+      },
+      "hot_files": {
+        "description": "Optional repo-relative hot file paths requiring cross-process FIFO tickets for action 'land' (each item at most 512 bytes, UTF-8)",
+        "items": {
+          "maxLength": 512,
+          "type": "string"
+        },
+        "maxItems": 64,
+        "type": "array"
       },
       "include_blobs": {
         "description": "Include UTF-8 file contents (bounded) when action is 'read' (default false)",
         "type": "boolean"
       },
       "origin": {
-        "description": "Resolution origin for action 'decide': 'human', 'model', or 'cache'",
+        "description": "Resolution origin for action 'decide' or 'land': 'human', 'model', or 'cache'",
         "enum": [
           "human",
           "model",
@@ -2494,7 +2526,7 @@
         "type": "boolean"
       },
       "ref_name": {
-        "description": "Exact proposal ref (refs/gitpulse/proposals/<hash16>/<oid>) for read/drop (at most 256 bytes, UTF-8)",
+        "description": "Exact proposal ref (refs/gitpulse/proposals/<hash16>/<oid>) for read/decide/land/drop (at most 256 bytes, UTF-8)",
         "maxLength": 256,
         "minLength": 1,
         "type": "string"
@@ -2505,11 +2537,65 @@
         "minLength": 1,
         "type": "string"
       },
+      "requested_by": {
+        "description": "Optional Requested-By provenance trailer override for action 'land' (at most 256 bytes, UTF-8)",
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+      },
+      "resolutions": {
+        "description": "Per-file conflict resolutions for action 'land' (1 to 512 entries)",
+        "items": {
+          "additionalProperties": false,
+          "properties": {
+            "choice": {
+              "description": "Resolution choice: 'accept_proposal' (apply proposed blob), 'ours' (keep target side), or 'theirs' (keep source side)",
+              "enum": [
+                "accept_proposal",
+                "ours",
+                "theirs"
+              ],
+              "maxLength": 32,
+              "type": "string"
+            },
+            "file_path": {
+              "description": "Repo-relative path of the conflicted file (at most 512 bytes, UTF-8)",
+              "maxLength": 512,
+              "minLength": 1,
+              "type": "string"
+            },
+            "revision": {
+              "description": "Optional optimistic-concurrency file revision from load_proposal_for_session (at most 128 bytes, UTF-8)",
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "file_path",
+            "choice"
+          ],
+          "type": "object"
+        },
+        "maxItems": 512,
+        "minItems": 1,
+        "type": "array"
+      },
+      "resolver": {
+        "description": "Optional Resolver provenance trailer override for action 'land' (at most 256 bytes, UTF-8)",
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+      },
       "source_oid": {
-        "description": "40-character commit OID for read/drop when ref_name is omitted (at most 64 bytes, UTF-8)",
+        "description": "40-character commit OID for read/decide/land/drop when ref_name is omitted (at most 64 bytes, UTF-8)",
         "maxLength": 64,
         "minLength": 1,
         "type": "string"
+      },
+      "squash": {
+        "description": "Squash resolved proposal into a single-parent commit on target branch for action 'land' (default false)",
+        "type": "boolean"
       },
       "verified_tree_oid": {
         "description": "Verified tree OID (40-char lowercase hex) for action 'decide' (at most 64 bytes, UTF-8)",

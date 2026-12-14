@@ -171,6 +171,10 @@ describe("Source wiring contracts for DiffViewer, FileViewer, WorktreesPanel, Co
     expect(source).toContain("nonStandardRefInventory");
     expect(source).toContain('data-testid="odb-proposal-panel"');
     expect(source).toContain('data-testid="proposal-build-tree-btn"');
+    expect(source).toContain("verifyAndLandProposal");
+    expect(source).toContain("dropConflictProposal");
+    expect(source).toContain('data-testid="proposal-verify-land-btn"');
+    expect(source).toContain('data-testid="proposal-drop-btn"');
 
     // Guard against passing serialized `reviewedRepository` instead of raw `$currentRepoPath`.
     const proposalSection = source.slice(
