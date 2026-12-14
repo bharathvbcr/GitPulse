@@ -4022,17 +4022,21 @@ pub(crate) mod tests {
             .expect("insert fts row");
         }
 
-        // Since schema v18 `generation_edges` is a view over `edge_rows`
-        // joined to generations by validity range.
-        conn.execute(
-            "INSERT INTO edge_rows
-               (edge_id, source_file_id, target_file_id,
-                source_symbol, target_symbol, edge_kind, confidence,
-                valid_from, valid_to)
-             VALUES (0, 1, 2, 'probe_caller', 'probe_callee', 'Calls', 0.9, 1, NULL)",
-            [],
-        )
-        .expect("insert edge");
+        // Since schema v40 edges are stored exclusively in
+        // `generation_edge_snapshots` as delta-varint CSR blobs.
+        write_edge_snapshot(
+            &conn,
+            1,
+            vec![devmap_store::StoredEdge {
+                source_file: "src/caller.rs".to_string(),
+                target_file: "src/callee.rs".to_string(),
+                source_symbol: "probe_caller".to_string(),
+                target_symbol: "probe_callee".to_string(),
+                edge_kind: "Calls".to_string(),
+                confidence: 0.9,
+                resolution: None,
+            }],
+        );
         conn.execute(
             "INSERT INTO build_history
                (generation_id, built_at, head_sha, files, symbols, edges,
@@ -4044,6 +4048,26 @@ pub(crate) mod tests {
         .expect("insert build history");
         conn.close().expect("close fixture db");
         dir
+    }
+
+    fn write_edge_snapshot(
+        conn: &rusqlite::Connection,
+        generation_id: u32,
+        edges: Vec<devmap_store::StoredEdge>,
+    ) {
+        let edge_count = edges.len() as i64;
+        let index = devmap_store::GenerationEdges::build(std::sync::Arc::new(edges), None)
+            .expect("build edge index");
+        let blob = index
+            .encode_snapshot(generation_id)
+            .expect("encode edge snapshot");
+        conn.execute(
+            "INSERT OR REPLACE INTO generation_edge_snapshots
+                (generation_id, format_version, edge_count, snapshot_blob)
+             VALUES (?1, 2, ?2, ?3)",
+            rusqlite::params![generation_id as i64, edge_count, blob],
+        )
+        .expect("insert generation edge snapshot");
     }
 
     /// Commits `src/` of a `repo_with_one_generation` fixture and stamps that
@@ -4391,15 +4415,30 @@ pub(crate) mod tests {
             [],
         )
         .unwrap();
-        conn.execute(
-            "INSERT INTO edge_rows
-               (edge_id, source_file_id, target_file_id,
-                source_symbol, target_symbol, edge_kind, confidence,
-                valid_from, valid_to)
-             VALUES (1, 2, 3, 'probe_callee', 'probe_island', 'Calls', 0.3, 1, NULL)",
-            [],
-        )
-        .unwrap();
+        write_edge_snapshot(
+            &conn,
+            1,
+            vec![
+                devmap_store::StoredEdge {
+                    source_file: "tests/probe_test.rs".to_string(),
+                    target_file: "src/callee.rs".to_string(),
+                    source_symbol: "probe_caller".to_string(),
+                    target_symbol: "probe_callee".to_string(),
+                    edge_kind: "Calls".to_string(),
+                    confidence: 0.9,
+                    resolution: None,
+                },
+                devmap_store::StoredEdge {
+                    source_file: "src/callee.rs".to_string(),
+                    target_file: "src/island.rs".to_string(),
+                    source_symbol: "probe_callee".to_string(),
+                    target_symbol: "probe_island".to_string(),
+                    edge_kind: "Calls".to_string(),
+                    confidence: 0.3,
+                    resolution: None,
+                },
+            ],
+        );
         drop(conn);
         let store = Store::open_read_only(map_path(repo.path())).unwrap();
         let targets = vec!["probe_island".to_owned()];
@@ -4425,6 +4464,19 @@ pub(crate) mod tests {
             [],
         )
         .unwrap();
+        write_edge_snapshot(
+            &conn,
+            1,
+            vec![devmap_store::StoredEdge {
+                source_file: "tests/probe_test.rs".to_string(),
+                target_file: "src/callee.rs".to_string(),
+                source_symbol: "probe_caller".to_string(),
+                target_symbol: "probe_callee".to_string(),
+                edge_kind: "Calls".to_string(),
+                confidence: 0.9,
+                resolution: None,
+            }],
+        );
         drop(conn);
         let store = Store::open_read_only(map_path(repo.path())).unwrap();
         let targets = vec!["probe_callee".to_owned()];
@@ -4462,6 +4514,19 @@ pub(crate) mod tests {
             [],
         )
         .unwrap();
+        write_edge_snapshot(
+            &conn,
+            1,
+            vec![devmap_store::StoredEdge {
+                source_file: "tests/probe_test.rs".to_string(),
+                target_file: "src/callee.rs".to_string(),
+                source_symbol: "probe_caller".to_string(),
+                target_symbol: "probe_callee".to_string(),
+                edge_kind: "Calls".to_string(),
+                confidence: 0.9,
+                resolution: None,
+            }],
+        );
         drop(conn);
         let store = Store::open_read_only(map_path(repo.path())).unwrap();
         let report =
@@ -4492,6 +4557,19 @@ pub(crate) mod tests {
             [],
         )
         .unwrap();
+        write_edge_snapshot(
+            &conn,
+            1,
+            vec![devmap_store::StoredEdge {
+                source_file: "tests/probe_test.rs".to_string(),
+                target_file: "src/callee.rs".to_string(),
+                source_symbol: "probe_caller".to_string(),
+                target_symbol: "probe_callee".to_string(),
+                edge_kind: "Calls".to_string(),
+                confidence: 0.9,
+                resolution: None,
+            }],
+        );
         drop(conn);
         let store = Store::open_read_only(map_path(repo.path())).unwrap();
         let targets = vec!["probe_callee".to_owned(); MAX_NEIGHBOR_TARGETS + 1];
@@ -5931,16 +6009,30 @@ pub(crate) mod tests {
             )
             .unwrap();
         }
-        conn.execute(
-            "INSERT INTO edge_rows
-               (edge_id, source_file_id, target_file_id,
-                source_symbol, target_symbol, edge_kind, confidence,
-                valid_from, valid_to)
-             VALUES (0, 2, 1, 'src/base_caller.rs::base_caller', 'src/lib.rs::target_fn', 'Calls', 0.95, 1, NULL),
-                    (1, 3, 2, 'tests/base_test.rs::base_smoke', 'src/base_caller.rs::base_caller', 'Calls', 0.95, 1, NULL)",
-            [],
-        )
-        .unwrap();
+        write_edge_snapshot(
+            &conn,
+            1,
+            vec![
+                devmap_store::StoredEdge {
+                    source_file: "src/base_caller.rs".to_string(),
+                    target_file: "src/lib.rs".to_string(),
+                    source_symbol: "src/base_caller.rs::base_caller".to_string(),
+                    target_symbol: "src/lib.rs::target_fn".to_string(),
+                    edge_kind: "Calls".to_string(),
+                    confidence: 0.95,
+                    resolution: None,
+                },
+                devmap_store::StoredEdge {
+                    source_file: "tests/base_test.rs".to_string(),
+                    target_file: "src/base_caller.rs".to_string(),
+                    source_symbol: "tests/base_test.rs::base_smoke".to_string(),
+                    target_symbol: "src/base_caller.rs::base_caller".to_string(),
+                    edge_kind: "Calls".to_string(),
+                    confidence: 0.95,
+                    resolution: None,
+                },
+            ],
+        );
         conn.execute(
             "INSERT INTO build_history
                (generation_id, built_at, head_sha, files, symbols, edges,

@@ -33,6 +33,7 @@ export const PAGE_CSS = `
   --cm-dead: #c93545;
   --cm-unwired: #b8700a;
   --cm-entry: #12875f;
+  --cm-boundary: #6d4aff;
   --cm-font: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   --cm-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
@@ -58,6 +59,7 @@ export const PAGE_CSS = `
     --cm-dead: #ef6b7a;
     --cm-unwired: #f0ad4e;
     --cm-entry: #34d399;
+    --cm-boundary: #a78bfa;
   }
 }
 * { box-sizing: border-box; }
@@ -131,7 +133,11 @@ ul { padding: 0; list-style: none; }
 .nav-row-line { display: flex; gap: 6px; align-items: center; }
 .nav-row-label { font-family: var(--cm-mono); font-size: 12px; min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .nav-row-summary { font-size: 11px; opacity: 0.8; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.nav-badge { font-size: 11px; padding: 0 6px; border-radius: 999px; background: var(--cm-surface-3); }
+.nav-badge { font-size: 11px; padding: 0 6px; border-radius: 999px; background: var(--cm-surface-3); flex: none; }
+.nav-badge.is-entry { color: var(--cm-entry); box-shadow: inset 0 0 0 1px var(--cm-entry); background: transparent; }
+.nav-badge.is-boundary { color: var(--cm-boundary); box-shadow: inset 0 0 0 1px var(--cm-boundary); background: transparent; }
+.nav-surface-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.nav-surface-meta { font-size: 11px; color: var(--cm-muted); font-variant-numeric: tabular-nums; }
 .nav-empty { padding: 8px; color: var(--cm-muted); }
 .nav-detail { display: flex; flex-direction: column; gap: 14px; padding-top: 6px; }
 .nav-detail-head { display: flex; gap: 10px; align-items: flex-start; justify-content: space-between; }

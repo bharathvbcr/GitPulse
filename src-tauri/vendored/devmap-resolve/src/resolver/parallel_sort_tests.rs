@@ -90,9 +90,9 @@ fn ledger() -> Vec<UnresolvedReference> {
             source_symbol: format!("a{}", rng.below(4)),
             callee_name: format!("c{}", rng.below(4)),
             kind: UnresolvedKind::Call,
-            resolution: Resolution::Unresolved {
+            resolution: std::sync::Arc::new(Resolution::Unresolved {
                 reason: format!("reason {i}"),
-            },
+            }),
             class: UnresolvedClass::Unresolved,
             // Not a sort key: unique per row, so every tie is visible.
             receiver: Some(format!("recv{i}")),
@@ -137,4 +137,105 @@ fn the_ledger_sorts_to_the_same_bytes_as_the_serial_sort() {
         "the fixture must be full of ties to prove anything: {ties}"
     );
     assert_eq!(serial, parallel);
+}
+
+#[test]
+fn unresolved_reference_arc_resolution_wire_format_is_unchanged() {
+    let raw = Resolution::AmbiguousGlobal {
+        family: LangFamily::Python,
+        candidates: vec![
+            ("a.py".into(), "a.py::run".into()),
+            ("b.py".into(), "b.py::run".into()),
+        ]
+        .into(),
+    };
+    let row = UnresolvedReference {
+        source_file: "main.py".into(),
+        source_symbol: "main.py::main".into(),
+        callee_name: "run".into(),
+        kind: UnresolvedKind::Call,
+        resolution: Arc::new(raw.clone()),
+        class: UnresolvedClass::Unresolved,
+        receiver: None,
+        site: None,
+    };
+
+    let row_val = serde_json::to_value(&row).unwrap();
+    let raw_val = serde_json::to_value(&raw).unwrap();
+    assert_eq!(
+        row_val.get("resolution"),
+        Some(&raw_val),
+        "Arc<Resolution> must serialize byte-identically to raw Resolution"
+    );
+
+    let json = serde_json::to_string(&row).unwrap();
+    let roundtrip: UnresolvedReference = serde_json::from_str(&json).unwrap();
+    assert_eq!(roundtrip, row);
+}
+
+#[test]
+#[cfg(feature = "parse")]
+fn owned_reuse_survives_degrade_serial_retry() {
+    use devmap_extract::extract_file;
+
+    let extractions = vec![
+        extract_file("reused.py", "def dup():\n    return 1\n"),
+        extract_file("other.py", "def dup():\n    return 2\n"),
+        extract_file("extra.py", "def dup():\n    return 3\n"),
+        extract_file("caller.py", "def entry():\n    return dup()\n"),
+    ];
+    let reused_hash = extractions[0].content_hash;
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&extractions);
+
+    let cached_edge = ResolvedEdge::resolved(
+        "reused.py".into(),
+        "reused.py".into(),
+        "reused.py".into(),
+        "reused.py::dup".into(),
+        EdgeKind::Contains,
+        Arc::new(Resolution::Structural {
+            target_symbol: "reused.py::dup".into(),
+            target_file: "reused.py".into(),
+        }),
+        None,
+    );
+    let mut reused = BTreeMap::new();
+    reused.insert(
+        "reused.py".into(),
+        ReusedFileResolution {
+            content_hash: reused_hash,
+            edges: vec![cached_edge],
+            unresolved: vec![],
+            package_groups: BTreeMap::new(),
+            index_deps: Vec::new(),
+        },
+    );
+
+    let tight_limits = ResolutionLimits {
+        candidate_visits: 1,
+        on_exceed: LimitPolicy::Degrade,
+        ..ResolutionLimits::default()
+    };
+
+    let outcome = resolver
+        .resolve_all_with_limits_reusing(&extractions, tight_limits, reused)
+        .expect("LimitPolicy::Degrade must retry serially and succeed");
+
+    assert!(
+        !outcome.produced.contains_key("reused.py"),
+        "reused.py must be moved from the cache, not re-produced on serial retry"
+    );
+    assert!(
+        outcome.result.edges.iter().any(|e| {
+            e.source_file == "reused.py"
+                && e.target_symbol == "reused.py::dup"
+                && e.edge_kind == EdgeKind::Contains
+        }),
+        "cached edge from reused.py must survive the serial Degrade retry"
+    );
+    assert!(
+        !outcome.result.budget_gaps().is_empty(),
+        "tight candidate_visits budget must actually trigger the Degrade serial retry"
+    );
 }

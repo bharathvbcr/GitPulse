@@ -818,6 +818,8 @@ pub fn strip_staged_literals(staged: &Path) -> Result<()> {
         conn.execute_batch("PRAGMA trusted_schema = OFF; PRAGMA secure_delete = ON;")?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         for table in [
+            "payload_literals_norm",
+            "literal_symbols",
             "payload_literals",
             "generation_literals",
             "extraction_cache",
@@ -909,6 +911,34 @@ pub fn strip_staged_literals(staged: &Path) -> Result<()> {
             for (payload_id, compressed, digest) in updates {
                 upd.execute(rusqlite::params![compressed, digest, payload_id])?;
             }
+        }
+        let has_ask_fts: i64 = tx.query_row(
+            "SELECT COUNT(1) FROM sqlite_master WHERE type = 'table' AND name = 'ask_fts'",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_ask_fts > 0 {
+            tx.execute("INSERT INTO ask_fts(ask_fts) VALUES('delete-all')", [])?;
+            let rows: Vec<(i64, String, String)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT (payload_id << 24) | ord_in_file, name, qualified_name
+                       FROM payload_nodes
+                      ORDER BY payload_id, ord_in_file",
+                )?;
+                let mapped =
+                    stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+                mapped.collect::<rusqlite::Result<Vec<_>>>()?
+            };
+            let mut ins = tx.prepare(
+                "INSERT INTO ask_fts (rowid, name, qualified_name, docstring)
+                 VALUES (?1, ?2, ?3, '')",
+            )?;
+            for (rowid, name, qualified_name) in rows {
+                let name_tokens = crate::ask_fts::tokenize_for_fts(&name, None);
+                let qualified_tokens = crate::ask_fts::tokenize_for_fts(&qualified_name, None);
+                ins.execute(rusqlite::params![rowid, name_tokens, qualified_tokens])?;
+            }
+            tx.execute("INSERT INTO ask_fts(ask_fts) VALUES('optimize')", [])?;
         }
         tx.commit()?;
 

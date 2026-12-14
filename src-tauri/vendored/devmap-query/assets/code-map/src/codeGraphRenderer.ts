@@ -42,6 +42,7 @@ export interface CodeGraphTheme {
   dead: string;
   unwired: string;
   entry: string;
+  boundary?: string;
 }
 
 export const DEFAULT_CODE_GRAPH_THEME: CodeGraphTheme = {
@@ -56,6 +57,7 @@ export const DEFAULT_CODE_GRAPH_THEME: CodeGraphTheme = {
   dead: "#e35d6a",
   unwired: "#f0ad4e",
   entry: "#34d399",
+  boundary: "#a78bfa",
 };
 
 /**
@@ -138,6 +140,7 @@ function flagColor(node: LaidOutNode, theme: CodeGraphTheme): string | null {
   if (flags.some((f) => f.flag === "dead")) return theme.dead;
   if (flags.some((f) => f.flag === "unwired")) return theme.unwired;
   if (flags.some((f) => f.flag === "entry") || node.entry) return theme.entry;
+  if (flags.some((f) => f.flag === "boundary_hub") || node.boundary_hub) return theme.boundary ?? theme.selection;
   return null;
 }
 

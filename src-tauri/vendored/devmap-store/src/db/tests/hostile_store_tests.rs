@@ -31,8 +31,8 @@ fn tampered_store(label: &str, sql: &str) -> std::path::PathBuf {
     path
 }
 
-const PERSISTENCE_TRIGGER: &str = "CREATE TRIGGER inject AFTER INSERT ON payload_literals
-     BEGIN UPDATE payload_literals SET value = 'INJECTED-BY-SHIPPED-STORE'
+const PERSISTENCE_TRIGGER: &str = "CREATE TRIGGER inject AFTER INSERT ON payload_literals_norm
+     BEGIN UPDATE payload_literals_norm SET value = 'INJECTED-BY-SHIPPED-STORE'
       WHERE payload_id = NEW.payload_id AND span_start = NEW.span_start; END;";
 
 const SPINNING_TRIGGER: &str = "CREATE TRIGGER spin AFTER INSERT ON generations BEGIN
@@ -198,17 +198,58 @@ fn the_missing_index_refusal_names_a_remedy_that_exists() {
             &format!("DROP INDEX \"{index}\";"),
         );
         if let Err(error) = Store::open_read_only(&path) {
-            assert!(
-                error.to_string().contains("was not recreated"),
-                "{index}: refused, but not for the index: {error}"
+            assert_eq!(
+                Store::missing_declared_indexes(&error),
+                Some(std::slice::from_ref(&index)),
+                "{index}: refused, but not with typed MissingDeclaredIndexes: {error}"
             );
-            assert_names_the_remedy_that_exists(&error, &index);
+            let text = error.to_string();
+            assert!(
+                text.contains("run `devmap build` to recreate missing indexes"),
+                "{index}: refusal must advise `devmap build` to recreate missing indexes: {text}"
+            );
+            assert!(
+                !text.contains("move or delete")
+                    && !text.contains("doctor")
+                    && !text.contains("quarantines"),
+                "{index}: refusal must not tell users to delete the store or run a nonexistent command: {text}"
+            );
             refused += 1;
         }
     }
     assert!(
         refused > 0,
         "no dropped index was refused: the test proves nothing"
+    );
+}
+
+#[test]
+fn multiple_missing_declared_indexes_are_all_collected() {
+    let all = crate::schema::declared_index_names();
+    assert!(all.len() >= 2, "expected at least two declared indexes");
+    let dropped = vec![all[0].clone(), all[1].clone()];
+    let sql = format!(
+        "DROP INDEX \"{}\"; DROP INDEX \"{}\";",
+        dropped[0], dropped[1]
+    );
+    let path = tampered_store("remedy-multi-index", &sql);
+    let error = Store::open_read_only(&path)
+        .err()
+        .expect("dropping two declared indexes must be refused on read-only open");
+    assert_eq!(
+        Store::missing_declared_indexes(&error),
+        Some(dropped.as_slice()),
+        "all missing declared indexes must be collected: {error}"
+    );
+    let text = error.to_string();
+    assert!(
+        text.contains(&dropped[0]) && text.contains(&dropped[1]),
+        "{text}"
+    );
+    assert!(
+        text.contains("run `devmap build` to recreate missing indexes")
+            && !text.contains("move or delete"),
+        "{text}"
     );
 }
 

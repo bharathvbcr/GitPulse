@@ -32,8 +32,8 @@ use serde_json::{json, Map, Value};
 
 use crate::workspace::workspace_path;
 use crate::{
-    federate_impact_in, link_candidates, workspace_search, Cancel, FederateOptions, Freshness,
-    OpenedWorkspace, WorkspaceBound,
+    federate_clones_in, federate_dead_in, federate_impact_in, link_candidates, parse_clone_kind,
+    workspace_search, Cancel, FederateOptions, Freshness, OpenedWorkspace, WorkspaceBound,
 };
 
 /// One workspace question.
@@ -46,6 +46,18 @@ pub enum WorkspaceQuestion {
     /// `devmap_federate_impact`.
     Impact {
         symbol: String,
+        source_repo: Option<String>,
+        limit: u32,
+    },
+    /// `devmap_workspace_clones`.
+    Clones {
+        kind: Option<String>,
+        min_nodes: u32,
+        cross_repo_only: bool,
+        limit: u32,
+    },
+    /// `devmap_workspace_dead`.
+    Dead {
         source_repo: Option<String>,
         limit: u32,
     },
@@ -130,6 +142,22 @@ pub fn answer_within(
             source_repo,
             limit,
         } => impact(&workspace, &symbol, source_repo.as_deref(), limit, &roots)?,
+        WorkspaceQuestion::Clones {
+            kind,
+            min_nodes,
+            cross_repo_only,
+            limit,
+        } => clones(
+            &workspace,
+            kind.as_deref(),
+            min_nodes,
+            cross_repo_only,
+            limit,
+            &roots,
+        )?,
+        WorkspaceQuestion::Dead { source_repo, limit } => {
+            dead(&workspace, source_repo.as_deref(), limit, &roots)?
+        }
     };
     let complete = unavailable.is_empty();
     body.insert("registry_root".into(), json!(owner.display().to_string()));
@@ -274,6 +302,18 @@ fn impact(
         .map(|row| unavailable_row(&row.repo, &row.degraded_reason, roots))
         .collect();
     let mut body = object(serde_json::to_value(&report)?)?;
+    // Normalize `walk_incomplete` to `string | null` (omitted when null),
+    // matching `Response<T>` across all tools.
+    if report.walk_incomplete {
+        let reason = if report.walk_incomplete_reasons.is_empty() {
+            "federated walk incomplete".to_string()
+        } else {
+            report.walk_incomplete_reasons.join("; ")
+        };
+        body.insert("walk_incomplete".into(), json!(reason));
+    } else {
+        body.remove("walk_incomplete");
+    }
     if let Some(Value::Array(hits)) = body.get_mut("hits") {
         for hit in hits.iter_mut() {
             let name = hit["repo"].as_str().unwrap_or_default().to_string();
@@ -298,6 +338,78 @@ fn impact(
             "namesake_reference": "0.45-0.5: the same, for a non-call reference."
         }),
     );
+    Ok((body, unavailable))
+}
+
+fn clones(
+    workspace: &OpenedWorkspace,
+    kind: Option<&str>,
+    min_nodes: u32,
+    cross_repo_only: bool,
+    limit: u32,
+    roots: &BTreeMap<String, String>,
+) -> anyhow::Result<Answer> {
+    let parsed_kind = match kind {
+        Some(raw) => Some(parse_clone_kind(raw).ok_or_else(|| {
+            anyhow::anyhow!("unknown clone kind {raw:?}: expected `exact` or `structural`")
+        })?),
+        None => None,
+    };
+    let report = federate_clones_in(
+        workspace,
+        parsed_kind,
+        min_nodes,
+        cross_repo_only,
+        limit as usize,
+    )?;
+    let unavailable = report
+        .repos_degraded
+        .iter()
+        .filter(|row| report.repos_unexamined.contains(&row.repo))
+        .map(|row| unavailable_row(&row.repo, &row.degraded_reason, roots))
+        .collect();
+    let mut body = object(serde_json::to_value(&report)?)?;
+    if let Some(Value::Array(groups)) = body.get_mut("groups") {
+        for group in groups.iter_mut() {
+            if let Some(Value::Array(members)) = group.get_mut("members") {
+                for member in members.iter_mut() {
+                    let name = member["repo"].as_str().unwrap_or_default().to_string();
+                    member["repository"] = repository(&name, roots);
+                }
+            }
+        }
+    }
+    Ok((body, unavailable))
+}
+
+fn dead(
+    workspace: &OpenedWorkspace,
+    source_repo: Option<&str>,
+    limit: u32,
+    roots: &BTreeMap<String, String>,
+) -> anyhow::Result<Answer> {
+    let report = federate_dead_in(workspace, source_repo, limit as usize)?;
+    let unavailable = report
+        .repos_degraded
+        .iter()
+        .filter(|row| report.repos_unexamined.contains(&row.repo))
+        .map(|row| unavailable_row(&row.repo, &row.degraded_reason, roots))
+        .collect();
+    let mut body = object(serde_json::to_value(&report)?)?;
+    for key in ["unused_exports", "active_exports"] {
+        if let Some(Value::Array(items)) = body.get_mut(key) {
+            for item in items.iter_mut() {
+                let name = item["repo"].as_str().unwrap_or_default().to_string();
+                item["repository"] = repository(&name, roots);
+                if let Some(Value::Array(consumers)) = item.get_mut("consumers") {
+                    for consumer in consumers.iter_mut() {
+                        let cname = consumer["repo"].as_str().unwrap_or_default().to_string();
+                        consumer["repository"] = repository(&cname, roots);
+                    }
+                }
+            }
+        }
+    }
     Ok((body, unavailable))
 }
 

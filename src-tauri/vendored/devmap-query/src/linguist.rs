@@ -69,6 +69,7 @@ const TABLE: &[(&str, Option<&str>, &str)] = &[
     ("liquid", Some("#67b8de"), "Liquid"),
     ("lua", Some("#000080"), "Lua"),
     ("luau", Some("#00A2FF"), "Luau"),
+    ("makefile", Some("#427819"), "Makefile"),
     ("markdown", Some("#083fa1"), "Markdown"),
     ("nix", Some("#7e7eff"), "Nix"),
     ("notebook", Some("#DA5B0B"), "Notebook"),

@@ -44,24 +44,27 @@ use rusqlite::types::ValueRef;
 
 use crate::db::refusal;
 
-/// zstd level for a stored document.
+/// zstd level for a stored document (schema v40).
 ///
-/// Chosen by measurement over this repository's 1,896 stored extractions
-/// (200.6 MB, per-document frames with a checksum, min of 5 in one process,
-/// Appendix C of `docs/devmap/design/store-write-cost-proposal.md`):
+/// Raised from level 1 to level 6 paired with the trained 112 KiB extraction
+/// dictionary (`extraction_v40.zdict`), reducing `file_payloads.extraction_json`
+/// storage by ~13–15% while keeping per-document checksums intact.
+pub(crate) const ZSTD_LEVEL: i32 = 6;
+
+/// Immutable 112 KiB zstd dictionary trained on DevMap extraction JSON documents.
 ///
-/// ```text
-///   level   ratio   compress (whole corpus)   decompress
-///     1     11.17x        130 ms                 58 ms
-///     3     11.03x        144 ms                 56 ms
-///     5     11.76x        437 ms                 56 ms
-///     9     13.29x        886 ms                 50 ms
-/// ```
-///
-/// Level 1 is as small as level 3 on this data and the cheapest to write. The
-/// next ratio gain, level 9's two points, costs six times the write for a store
-/// whose biggest column is already 11x smaller.
-pub(crate) const ZSTD_LEVEL: i32 = 1;
+/// Never mutate this file in place: existing frames embed its dictionary ID in
+/// their zstd frame header and require byte-identical dictionary content to
+/// decompress deterministically. Any future dictionary must be added under a
+/// new dictionary ID while keeping this one registered for reads.
+pub(crate) const EXTRACTION_DICT_V1: &[u8] = include_bytes!("extraction_v40.zdict");
+
+/// Versioned dictionary ID stored in `store_metadata` (`extraction_dict_id`)
+/// and embedded in every v40 `file_payloads.extraction_json` zstd frame header.
+pub const EXTRACTION_DICT_ID_V1: u32 = 1610472731;
+
+/// Metadata key recording the active extraction dictionary ID in `store_metadata`.
+pub const STORE_METADATA_EXTRACTION_DICT_ID_KEY: &str = "extraction_dict_id";
 
 /// The most a stored document may decompress to, and so the most a writer will
 /// store and a reader will allocate for one.
@@ -76,13 +79,16 @@ thread_local! {
     // A zstd context is a few hundred KB to set up and the writer compresses
     // one document per changed file on a pool of threads, so each thread keeps
     // its own rather than building one per call.
-    static COMPRESSOR: RefCell<Option<zstd::bulk::Compressor<'static>>> =
+    static DICT_COMPRESSOR: RefCell<Option<zstd::bulk::Compressor<'static>>> =
         const { RefCell::new(None) };
     static DECOMPRESSOR: RefCell<Option<zstd::bulk::Decompressor<'static>>> =
         const { RefCell::new(None) };
+    static DICT_DECOMPRESSOR: RefCell<Option<zstd::bulk::Decompressor<'static>>> =
+        const { RefCell::new(None) };
 }
 
-/// Compress one extraction document for storage.
+/// Compress one extraction document for storage using zstd-L6 and the versioned
+/// 112 KiB extraction dictionary.
 pub(crate) fn compress_document(json: &str) -> rusqlite::Result<Vec<u8>> {
     if json.len() > MAX_DOCUMENT_BYTES {
         return Err(refusal(format!(
@@ -91,11 +97,12 @@ pub(crate) fn compress_document(json: &str) -> rusqlite::Result<Vec<u8>> {
             json.len()
         )));
     }
-    COMPRESSOR.with(|slot| {
+    DICT_COMPRESSOR.with(|slot| {
         let mut slot = slot.borrow_mut();
         if slot.is_none() {
-            let mut compressor = zstd::bulk::Compressor::new(ZSTD_LEVEL)
-                .map_err(|error| refusal(format!("zstd could not start: {error}")))?;
+            let mut compressor =
+                zstd::bulk::Compressor::with_dictionary(ZSTD_LEVEL, EXTRACTION_DICT_V1)
+                    .map_err(|error| refusal(format!("zstd could not start: {error}")))?;
             // Four bytes a document buy detection of a flipped bit: without
             // them a damaged frame can decode to different, well-formed bytes
             // and reach the JSON parser as though it were what was written.
@@ -112,6 +119,10 @@ pub(crate) fn compress_document(json: &str) -> rusqlite::Result<Vec<u8>> {
 }
 
 /// Decompress a stored frame. `what` names the payload for the refusal.
+///
+/// Inspects the zstd frame header's dictionary ID so both dictionary-free
+/// frames (legacy v29–v39 or hand-crafted frames) and v40 dictionary frames
+/// decompress deterministically, while unknown dictionary IDs are refused.
 pub(crate) fn inflate_document(frame: &[u8], what: &str) -> rusqlite::Result<String> {
     let declared = match zstd::zstd_safe::get_frame_content_size(frame) {
         Ok(Some(declared)) => declared,
@@ -137,25 +148,53 @@ pub(crate) fn inflate_document(frame: &[u8], what: &str) -> rusqlite::Result<Str
                  {MAX_DOCUMENT_BYTES}-byte limit; refusing to allocate for it"
             ))
         })?;
-    let bytes = DECOMPRESSOR.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        if slot.is_none() {
-            *slot = Some(
-                zstd::bulk::Decompressor::new()
-                    .map_err(|error| refusal(format!("zstd could not start: {error}")))?,
-            );
+    let frame_dict_id = zstd::zstd_safe::get_dict_id_from_frame(frame).map(|id| id.get());
+    let bytes = match frame_dict_id {
+        None => DECOMPRESSOR.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(
+                    zstd::bulk::Decompressor::new()
+                        .map_err(|error| refusal(format!("zstd could not start: {error}")))?,
+                );
+            }
+            slot.as_mut()
+                .expect("the decompressor was just created")
+                .decompress(frame, declared)
+                .map_err(|error| {
+                    refusal(format!(
+                        "stored extraction for {what} did not decompress (a damaged or truncated \
+                         frame of {} bytes): {error}",
+                        frame.len()
+                    ))
+                })
+        })?,
+        Some(EXTRACTION_DICT_ID_V1) => DICT_DECOMPRESSOR.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(
+                    zstd::bulk::Decompressor::with_dictionary(EXTRACTION_DICT_V1)
+                        .map_err(|error| refusal(format!("zstd could not start: {error}")))?,
+                );
+            }
+            slot.as_mut()
+                .expect("the dictionary decompressor was just created")
+                .decompress(frame, declared)
+                .map_err(|error| {
+                    refusal(format!(
+                        "stored extraction for {what} did not decompress (a damaged or truncated \
+                         frame of {} bytes): {error}",
+                        frame.len()
+                    ))
+                })
+        })?,
+        Some(other_id) => {
+            return Err(refusal(format!(
+                "stored extraction for {what} requires unknown zstd dictionary ID {other_id} \
+                 (this binary knows {EXTRACTION_DICT_ID_V1})"
+            )));
         }
-        slot.as_mut()
-            .expect("the decompressor was just created")
-            .decompress(frame, declared)
-            .map_err(|error| {
-                refusal(format!(
-                    "stored extraction for {what} did not decompress (a damaged or truncated \
-                     frame of {} bytes): {error}",
-                    frame.len()
-                ))
-            })
-    })?;
+    };
     if bytes.len() != declared {
         return Err(refusal(format!(
             "stored extraction for {what} decompressed to {} bytes, not the {declared} its frame \
@@ -211,17 +250,19 @@ pub(crate) fn decode_value<'a>(value: ValueRef<'a>, what: &str) -> rusqlite::Res
 
 /// A stored extraction taken off the connection but not yet decoded.
 ///
-/// The cached-read path of an incremental build decodes one document per
-/// unchanged file on rayon, and the connection mutex is held for the SELECT
-/// alone. Taking the bytes under the guard and decoding after it is released
-/// keeps decompression off the mutex exactly as parsing already is.
-#[cfg(feature = "parse")]
+/// Both the cached-read path of an incremental build and
+/// [`Store::latest_extractions_until`](crate::Store::latest_extractions_until)
+/// decode stored documents on rayon, holding the connection mutex for the
+/// SELECT alone; [`Store::latest_extraction_for_path`](crate::Store::latest_extraction_for_path)
+/// and [`Store::latest_test_entry_symbols`](crate::Store::latest_test_entry_symbols)
+/// do the same per file. Taking the bytes under the guard and decoding after it
+/// is released keeps zstd decompression and JSON parsing off the mutex, so
+/// CPU-bound reads do not stall concurrent queries on the shared `Store`.
 pub(crate) enum StoredDocument {
     Text(String),
     Frame(Vec<u8>),
 }
 
-#[cfg(feature = "parse")]
 impl StoredDocument {
     pub(crate) fn from_value(value: ValueRef<'_>, what: &str) -> rusqlite::Result<Self> {
         match value {

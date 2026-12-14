@@ -28,7 +28,7 @@ rayon = { version = "1.10" }
 regex = { version = "1.10" }
 toml = { version = "1.1", default-features = false, features = ["parse", "preserve_order", "serde", "std"] }
 anyhow = { version = "1.0" }
-tree-sitter = { version = "0.25", optional = true }
+tree-sitter = { version = "0.26", optional = true }
 tree-sitter-language = { version = "0.1", optional = true }
 tree-sitter-python = { version = "0.23", optional = true }
 tree-sitter-javascript = { version = "0.23", optional = true }
@@ -60,6 +60,8 @@ tree-sitter-nix = { version = "0.3", optional = true }
 tree-sitter-kotlin-ng = { version = "1.1", optional = true }
 tree-sitter-svelte-ng = { version = "1.0", optional = true }
 tree-sitter-astro-next = { version = "0.1", optional = true }
+tree-sitter-proto = { version = "0.6", optional = true }
+tree-sitter-powershell = { version = "0.26", optional = true }
 ignore = { version = "0.4" }
 
 # `kill(2)` against a process *group*, which `std` has no way to express: the
@@ -120,6 +122,8 @@ parse = [
     "dep:tree-sitter-kotlin-ng",
     "dep:tree-sitter-svelte-ng",
     "dep:tree-sitter-astro-next",
+    "dep:tree-sitter-proto",
+    "dep:tree-sitter-powershell",
 ]
 
 # Which integration tests need a grammar.

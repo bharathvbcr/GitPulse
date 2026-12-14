@@ -47,6 +47,8 @@ pub(crate) mod lua;
 pub(crate) mod nix;
 pub(crate) mod pascal;
 pub(crate) mod php;
+pub(crate) mod powershell;
+pub(crate) mod protobuf;
 pub(crate) mod r;
 pub(crate) mod ruby;
 pub(crate) mod rust;
@@ -116,6 +118,8 @@ fn extractor_for(lang: &str) -> Option<ImportExtractor> {
         "nix" => nix::extract_import,
         "pascal" => pascal::extract_uses,
         "php" => php::extract_use_and_require,
+        "powershell" => powershell::extract_import,
+        "protobuf" => protobuf::extract_import,
         "r" => r::extract_source,
         "ruby" => ruby::extract_require,
         // Only `mod`; the `use_declaration` arm stays in
@@ -158,8 +162,31 @@ pub fn extracts_imports(lang: &str) -> bool {
 /// *it* — so an arm added without an entry, or an entry without an arm, fails
 /// the build.
 pub const IMPORT_EXTRACTION_LANGUAGES: &[&str] = &[
-    "c", "cfml", "cpp", "csharp", "cuda", "dart", "erlang", "hcl", "java", "kotlin", "lua", "luau",
-    "nix", "objc", "pascal", "php", "r", "ruby", "rust", "scala", "shell", "solidity", "swift",
+    "c",
+    "cfml",
+    "cpp",
+    "csharp",
+    "cuda",
+    "dart",
+    "erlang",
+    "hcl",
+    "java",
+    "kotlin",
+    "lua",
+    "luau",
+    "nix",
+    "objc",
+    "pascal",
+    "php",
+    "powershell",
+    "protobuf",
+    "r",
+    "ruby",
+    "rust",
+    "scala",
+    "shell",
+    "solidity",
+    "swift",
 ];
 
 /// A quoted specifier with its quotes removed, or `None` when the node is not a
@@ -209,6 +236,30 @@ pub(crate) fn named_import(
         imported_names,
         local_names: Vec::new(),
         alias: None,
+        span,
+        path_load: None,
+    }
+}
+
+/// One import that binds a named symbol with an optional local alias.
+///
+/// PHP's `use App\Services\Billing as BillingSvc;` and grouped
+/// `use A\B\{C, D as AliasD};` record the namespace-qualified specifier, the
+/// imported bare symbol name, the local bound name, and the explicit alias.
+pub(crate) fn aliased_import(
+    raw: &str,
+    specifier: String,
+    imported_name: String,
+    alias: Option<String>,
+    span: crate::model::Span,
+) -> ExtractedImport {
+    let local_name = alias.clone().unwrap_or_else(|| imported_name.clone());
+    ExtractedImport {
+        raw_import: raw.to_string(),
+        module_specifier: specifier,
+        imported_names: vec![imported_name],
+        local_names: vec![local_name],
+        alias,
         span,
         path_load: None,
     }

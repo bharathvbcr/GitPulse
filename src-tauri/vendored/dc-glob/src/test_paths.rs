@@ -44,9 +44,12 @@ pub fn is_test_file_name(file_name: &str) -> bool {
     let lowered_stem = lowered.split('.').next().unwrap_or(&lowered);
     lowered.starts_with("test_")
         || lowered.starts_with("spec_")
-        || [".test.", ".spec.", "_test.", "_spec.", "-test.", "-spec."]
-            .iter()
-            .any(|infix| lowered.contains(infix))
+        || [
+            ".test.", ".tests.", ".spec.", "_test.", "_tests.", "_spec.", "-test.", "-tests.",
+            "-spec.",
+        ]
+        .iter()
+        .any(|infix| lowered.contains(infix))
         || matches!(lowered_stem, "test" | "tests" | "spec" | "specs")
         || ["Test", "Tests", "Spec", "Specs"]
             .iter()
