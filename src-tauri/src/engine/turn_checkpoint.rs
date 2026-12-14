@@ -74,8 +74,8 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-// Only the macOS handler resolves a request's cwd to its repository root.
-#[cfg(target_os = "macos")]
+// Cross-platform: both the macOS mailbox handler and the local recorder
+// resolve a request's cwd to its repository root.
 use crate::engine::git_cli::find_git_root;
 use crate::engine::git_cli::{
     git_captured, git_captured_with_stdin, git_text_capped, git_with_index, resolve_git_common_dir,
@@ -420,6 +420,46 @@ impl Drop for CaptureGuard {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&self.0);
+    }
+}
+
+/// Cross-process per-worktree capture lock under `<git-common-dir>/gitpulse/`.
+/// Ensures concurrent hook processes on Linux, macOS, and Windows coalesce on
+/// the same worktree without blocking sibling worktrees.
+struct CrossProcessLock {
+    file: std::fs::File,
+}
+
+impl CrossProcessLock {
+    fn try_acquire(repo: &Path, key: &str) -> Result<Option<Self>, String> {
+        let common = resolve_git_common_dir(repo).map_err(|e| e.message().to_string())?;
+        let dir = common.join("gitpulse");
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        let lock_path = dir.join(format!("turn-checkpoint-{key}.lock"));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts
+            .open(&lock_path)
+            .map_err(|e| format!("cannot open capture lock {}: {e}", lock_path.display()))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Self { file })),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => {
+                Err(format!("capture lock {} failed: {e}", lock_path.display()))
+            }
+        }
+    }
+}
+
+impl Drop for CrossProcessLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
     }
 }
 
@@ -997,6 +1037,13 @@ fn capture_inner(
         ));
     };
     let line = resolve_line(repo)?;
+    let Some(_xproc_lock) = CrossProcessLock::try_acquire(repo, &line.key)? else {
+        return Ok(CaptureResult::bare(
+            CaptureOutcome::Coalesced,
+            request.event,
+            Some("a capture of this worktree is already running in another process".into()),
+        ));
+    };
 
     let temp = TempIndex::create(cfg.index_dir.as_deref())?;
     let real_index = run_ok(
@@ -1057,6 +1104,16 @@ fn capture_inner(
     if let Some(newest) = tips.last() {
         let (newest_tree, newest_parent) = commit_tree_and_parent(repo, &newest.oid)?;
         if newest_tree == tree && newest_parent.as_deref() == Some(head.as_str()) {
+            let _ = crate::insights::turn_ledger::record_turn_paths(
+                repo,
+                line.branch.as_deref(),
+                &head,
+                request.event.as_str(),
+                Some(&newest.ref_name),
+                request.session_id,
+                None,
+                cfg.now_ms,
+            );
             let mut result = CaptureResult::bare(CaptureOutcome::Unchanged, request.event, None);
             result.reason = Some("the newest checkpoint already holds this tree".into());
             result.key = Some(line.key);
@@ -1132,6 +1189,17 @@ fn capture_inner(
         Err(e) => (0, Some(e)),
     };
 
+    let _ = crate::insights::turn_ledger::record_turn_paths(
+        repo,
+        line.branch.as_deref(),
+        &head,
+        request.event.as_str(),
+        Some(&ref_name),
+        request.session_id,
+        None,
+        cfg.now_ms,
+    );
+
     let mut result = CaptureResult::bare(CaptureOutcome::Captured, request.event, None);
     result.key = Some(line.key);
     result.id = Some(stamp);
@@ -1143,6 +1211,147 @@ fn capture_inner(
     result.pruned = pruned;
     result.prune_error = prune_error;
     Ok(result)
+}
+
+/// Lightweight metadata-only turn capture: records touched file paths and
+/// `HEAD`/`default_base` in the repo-local append-only ledger
+/// (`<git-common-dir>/gitpulse/turn-paths.jsonl`) without writing any Git tree
+/// or commit objects under `refs/gitpulse/turns/*` and without touching any
+/// index.
+pub fn capture_turn_metadata(
+    repo_path: &str,
+    request: &CaptureRequest<'_>,
+    now_ms: u64,
+) -> CaptureResult {
+    let repo = match validate_repo(repo_path) {
+        Ok(repo) => repo,
+        Err(e) => {
+            return CaptureResult::bare(
+                CaptureOutcome::Failed,
+                request.event,
+                Some(e.message().to_string()),
+            );
+        }
+    };
+    let Some(_guard) = CaptureGuard::try_acquire(&repo) else {
+        return CaptureResult::bare(
+            CaptureOutcome::Coalesced,
+            request.event,
+            Some("a capture of this worktree is already running".into()),
+        );
+    };
+    let head = match resolve_head(&repo) {
+        Ok(Some(head)) => head,
+        Ok(None) => {
+            return CaptureResult::bare(
+                CaptureOutcome::Skipped,
+                request.event,
+                Some(
+                    "no commit yet: the branch is unborn, so there is nothing to record on".into(),
+                ),
+            );
+        }
+        Err(e) => return CaptureResult::bare(CaptureOutcome::Failed, request.event, Some(e)),
+    };
+    let line = match resolve_line(&repo) {
+        Ok(line) => line,
+        Err(e) => return CaptureResult::bare(CaptureOutcome::Failed, request.event, Some(e)),
+    };
+    let _xproc_lock = match CrossProcessLock::try_acquire(&repo, &line.key) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            return CaptureResult::bare(
+                CaptureOutcome::Coalesced,
+                request.event,
+                Some("a capture of this worktree is already running in another process".into()),
+            );
+        }
+        Err(e) => return CaptureResult::bare(CaptureOutcome::Failed, request.event, Some(e)),
+    };
+    match crate::insights::turn_ledger::record_turn_paths(
+        &repo,
+        line.branch.as_deref(),
+        &head,
+        request.event.as_str(),
+        None,
+        request.session_id,
+        None,
+        now_ms,
+    ) {
+        Ok(_) => {
+            let mut result = CaptureResult::bare(CaptureOutcome::Captured, request.event, None);
+            result.key = Some(line.key);
+            result.head = Some(head);
+            result.reason = Some("metadata_only".into());
+            result
+        }
+        Err(e) => CaptureResult::bare(CaptureOutcome::Failed, request.event, Some(e)),
+    }
+}
+
+/// Cross-platform local recorder used by hooks on Linux, Windows, and on macOS
+/// when the desktop mailbox is unavailable or when running in lightweight
+/// metadata-only mode.
+pub fn record_local_turn_checkpoint(
+    cwd: &str,
+    mode: crate::tool_config::TurnCheckpointMode,
+    event: TurnEvent,
+    session_id: Option<&str>,
+    label: Option<&str>,
+) -> CaptureResult {
+    use crate::tool_config::TurnCheckpointMode;
+    if mode == TurnCheckpointMode::Off {
+        return CaptureResult::bare(
+            CaptureOutcome::Skipped,
+            event,
+            Some("turn checkpoints are off".into()),
+        );
+    }
+    let root = find_git_root(Path::new(cwd))
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| cwd.to_string());
+    let cfg = CaptureConfig::production();
+    let req = CaptureRequest {
+        event,
+        session_id,
+        label,
+    };
+    match mode {
+        TurnCheckpointMode::Off => unreachable!(),
+        TurnCheckpointMode::Metadata => capture_turn_metadata(&root, &req, cfg.now_ms),
+        TurnCheckpointMode::Full => {
+            let result = capture_turn_checkpoint(&root, &req, &cfg);
+            crate::ledger::record_turn_checkpoint_event(
+                &root,
+                session_id,
+                result.event.as_str(),
+                result.outcome.as_str(),
+                result.reason.as_deref(),
+                result.ref_name.as_deref(),
+                result.head.as_deref(),
+                &serde_json::json!({
+                    "untracked_found": result.omissions.untracked_found,
+                    "untracked_admitted": result.omissions.untracked_admitted,
+                    "untracked_omitted": result.omissions.untracked_omitted(),
+                    "env_files": result.omissions.env_files,
+                    "secret_flagged": result.omissions.secret_flagged,
+                    "unreadable_or_special": result.omissions.unreadable_or_special,
+                    "too_large": result.omissions.too_large,
+                    "nested_repos": result.omissions.nested_repos,
+                    "tool_state": result.omissions.tool_state,
+                    "wholesale": result.omissions.wholesale,
+                    "wholesale_detail": result.omissions.wholesale_detail,
+                    "cap_files": result.omissions.cap_files,
+                    "cap_bytes": result.omissions.cap_bytes,
+                    "found_bytes": result.omissions.found_bytes,
+                    "pruned": result.pruned,
+                    "prune_error": result.prune_error,
+                }),
+                cfg.now_ms,
+            );
+            result
+        }
+    }
 }
 
 /// Creates `ref_name` at `oid` only if it does not exist (`absent` is Git's

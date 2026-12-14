@@ -21,6 +21,7 @@ pub mod merge_conflicts;
 #[cfg(test)]
 mod merge_conflicts_bench_tests;
 pub mod spend;
+pub mod turn_ledger;
 
 pub use crate::engine::worktree::ScanDeadline;
 pub use app_facets::{
@@ -2116,6 +2117,20 @@ struct CollisionScope<'a> {
 /// answer of [`changed_paths_within`], or of a memo standing in for it.
 type PathsRead = Result<(Vec<String>, bool), CommandError>;
 
+/// Unmerged committed/checkpointed paths for one worktree relative to `base_oid`.
+type CommittedPathsRead<'a> =
+    &'a (dyn Fn(&WorktreeInfo, &str, &[turn_ledger::TurnPathEntry]) -> Vec<String> + Sync);
+
+fn default_committed_paths(
+    wt: &WorktreeInfo,
+    base_oid: &str,
+    entries: &[turn_ledger::TurnPathEntry],
+) -> Vec<String> {
+    turn_ledger::unmerged_paths_for_worktree(&wt.path, &wt.head, base_oid, entries)
+        .map(|(paths, _)| paths)
+        .unwrap_or_default()
+}
+
 /// [`collision_from_list`] reading each unread worktree through `read`.
 ///
 /// The only other caller is the memoized scan the app answers hooks with
@@ -2126,6 +2141,27 @@ fn collision_from_list_reading(
     live: &LiveSessionFacet,
     deadline: Option<&worktree::ScanDeadline>,
     read: &(dyn Fn(&str, Option<&worktree::ScanDeadline>) -> PathsRead + Sync),
+    scope: CollisionScope<'_>,
+) -> CollisionRisk {
+    collision_from_list_reading_with_committed(
+        list,
+        live,
+        deadline,
+        read,
+        &default_committed_paths,
+        scope,
+    )
+}
+
+/// [`collision_from_list_reading`] with a pluggable reader for unmerged
+/// committed/checkpointed paths (used by [`collision_memo`] to cache immutable
+/// `(head, base_oid)` commit pairs).
+fn collision_from_list_reading_with_committed(
+    list: &[WorktreeInfo],
+    live: &LiveSessionFacet,
+    deadline: Option<&worktree::ScanDeadline>,
+    read: &(dyn Fn(&str, Option<&worktree::ScanDeadline>) -> PathsRead + Sync),
+    committed_read: CommittedPathsRead<'_>,
     scope: CollisionScope<'_>,
 ) -> CollisionRisk {
     let shared = shared_paths(live);
@@ -2191,6 +2227,41 @@ fn collision_from_list_reading(
     let mut truncated_worktrees: Vec<String> = Vec::new();
     let mut target_clean_untruncated = false;
     let mut shared_scans: HashMap<&str, (Vec<String>, bool)> = HashMap::new();
+
+    // Resolve `default_base` and load the append-only turn path ledger once per
+    // scan (lock-free, read-only, zero git spawns on the common path) so
+    // committed/checkpointed sibling edits enter the unified collision view and
+    // automatically clear once landed on base.
+    let anchor_wt = list
+        .iter()
+        .find(|w| !w.is_bare && !w.head.is_empty() && Path::new(&w.path).exists());
+    let has_diverged_heads = anchor_wt.is_some_and(|anchor| {
+        list.iter()
+            .any(|w| !w.is_bare && !w.head.is_empty() && w.head != anchor.head)
+    });
+    let base_oid = if deadline.is_some_and(worktree::ScanDeadline::expired) {
+        None
+    } else {
+        anchor_wt.and_then(|w| {
+            turn_ledger::resolve_default_base_oid_fast(Path::new(&w.path)).or_else(|| {
+                if has_diverged_heads {
+                    turn_ledger::resolve_default_base_oid(Path::new(&w.path))
+                } else {
+                    None
+                }
+            })
+        })
+    };
+    let ledger_entries: Vec<turn_ledger::TurnPathEntry> = match (anchor_wt, &base_oid) {
+        (Some(w), Some(_)) => {
+            turn_ledger::read_for_worktree(Path::new(&w.path), turn_ledger::now_ms())
+                .map(|r| r.entries)
+                .unwrap_or_default()
+        }
+        _ => Vec::new(),
+    };
+    let normalized_focus = scope.focus.and_then(turn_ledger::normalize_rel_path);
+
     for (wt, result) in scans {
         match result.unwrap_or_else(|| Err("the worktree was not read".to_string().into())) {
             Ok((paths, truncated)) => {
@@ -2199,23 +2270,42 @@ fn collision_from_list_reading(
                 if truncated {
                     truncated_worktrees.push(wt.path.clone());
                 }
+                if shared.contains(wt.path.as_str()) {
+                    shared_scans.insert(wt.path.as_str(), (paths.clone(), truncated));
+                }
+                let mut merged_paths = paths;
+                if let Some(ref base) = base_oid {
+                    if !wt.head.is_empty()
+                        && wt.head != *base
+                        && !deadline.is_some_and(worktree::ScanDeadline::expired)
+                    {
+                        let committed = committed_read(wt, base, &ledger_entries);
+                        for path in committed {
+                            if let Some(ref wanted) = normalized_focus {
+                                if &path != wanted && Some(path.as_str()) != scope.focus {
+                                    continue;
+                                }
+                            }
+                            if !merged_paths.contains(&path) {
+                                merged_paths.push(path);
+                            }
+                        }
+                    }
+                }
                 if scope
                     .involving
                     .is_some_and(|target| same_path(&wt.path, target))
                     && !truncated
-                    && paths.is_empty()
+                    && merged_paths.is_empty()
                 {
                     target_clean_untruncated = true;
-                }
-                if shared.contains(wt.path.as_str()) {
-                    shared_scans.insert(wt.path.as_str(), (paths.clone(), truncated));
                 }
                 let party = CollisionParty {
                     path: wt.path.clone(),
                     branch: wt.branch.clone(),
                     agent_kind: agent_labels(&wt.path).0,
                 };
-                for path in paths {
+                for path in merged_paths {
                     by_path.entry(path).or_default().push(party.clone());
                 }
             }

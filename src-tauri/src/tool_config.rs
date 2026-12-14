@@ -1381,22 +1381,112 @@ where
     }))
 }
 
-/// Whether the hooks ask the app for a turn checkpoint at each agent turn
-/// boundary (`turn_checkpoints.enabled` in `tools.json`, under the platform
-/// config directory, or the file `GITPULSE_TOOL_CONFIG` names).
+/// How turn checkpoints run at agent turn boundaries (`turn_checkpoints` in
+/// `tools.json`, under the platform config directory, or the file
+/// `GITPULSE_TOOL_CONFIG` names).
 ///
-/// Off unless turned on: a checkpoint hashes the worktree's files, so it is
-/// the person's choice, never a default. A block this cannot read is read as
-/// off, and says so in the log. No UI sets it yet; write the key by hand:
-/// `{ "turn_checkpoints": { "enabled": true } }`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+/// - `off`: disabled; neither hidden refs nor the turn path ledger are written.
+/// - `metadata` (default): lightweight metadata-only mode that records touched
+///   file paths and `HEAD`/`default_base` in the repo-local append-only ledger
+///   (`<git-common-dir>/gitpulse/turn-paths.jsonl`) without writing Git tree or
+///   commit objects under `refs/gitpulse/turns/*`.
+/// - `full`: captures full tree snapshots under `refs/gitpulse/turns/<key>/<stamp>`
+///   AND updates the turn path ledger.
+///
+/// # Security trade-off
+///
+/// Full tree snapshots (`mode: "full"` or `enabled: true`) hash tracked files as
+/// they stand in the worktree without running a credential scan on tracked edits
+/// (untracked files remain strictly `.env`-excluded, size-capped, and
+/// `dc_redact`-scanned). Keeping `metadata` as the default avoids storing
+/// unscanned tracked-file contents by default while still powering live
+/// cross-worktree collision detection for committed sibling edits.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnCheckpointMode {
+    Off,
+    #[default]
+    Metadata,
+    Full,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RawTurnCheckpointSettings {
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    mode: Option<TurnCheckpointMode>,
+}
+
+/// Whether and how the hooks record a turn checkpoint at each agent turn
+/// boundary (`turn_checkpoints` in `tools.json`, under the platform config
+/// directory, or the file `GITPULSE_TOOL_CONFIG` names).
+///
+/// Defaults to lightweight metadata-only mode (`enabled: false`, `mode:
+/// "metadata"`), which records touched file paths in the repo-local turn path
+/// ledger without snapshotting file trees under `refs/gitpulse/turns/*`. Full
+/// tree snapshots are opt-in via `{ "turn_checkpoints": { "enabled": true } }`
+/// or `{ "turn_checkpoints": { "mode": "full" } }`. Writing
+/// `{ "turn_checkpoints": { "enabled": false } }` or
+/// `{ "turn_checkpoints": { "mode": "off" } }` disables both. A block this
+/// cannot read fails closed to `off`, and says so in the log.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct TurnCheckpointSettings {
     #[serde(default)]
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "is_default_turn_checkpoint_mode")]
+    pub mode: TurnCheckpointMode,
+}
+
+fn is_default_turn_checkpoint_mode(mode: &TurnCheckpointMode) -> bool {
+    *mode == TurnCheckpointMode::default()
+}
+
+impl Default for TurnCheckpointSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: TurnCheckpointMode::Metadata,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for TurnCheckpointSettings {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = RawTurnCheckpointSettings::deserialize(deserializer)?;
+        let (enabled, mode) = match (raw.enabled, raw.mode) {
+            (_, Some(TurnCheckpointMode::Off)) => (false, TurnCheckpointMode::Off),
+            (_, Some(TurnCheckpointMode::Full)) => (true, TurnCheckpointMode::Full),
+            (Some(true), Some(TurnCheckpointMode::Metadata)) => (true, TurnCheckpointMode::Full),
+            (_, Some(TurnCheckpointMode::Metadata)) => (false, TurnCheckpointMode::Metadata),
+            (Some(true), None) => (true, TurnCheckpointMode::Full),
+            (Some(false), None) => (false, TurnCheckpointMode::Off),
+            (None, None) => (false, TurnCheckpointMode::Metadata),
+        };
+        Ok(Self { enabled, mode })
+    }
 }
 
 impl TurnCheckpointSettings {
+    pub fn off() -> Self {
+        Self {
+            enabled: false,
+            mode: TurnCheckpointMode::Off,
+        }
+    }
+
+    pub fn effective_mode(&self) -> TurnCheckpointMode {
+        if self.enabled {
+            TurnCheckpointMode::Full
+        } else {
+            self.mode
+        }
+    }
+
     pub fn is_default(&self) -> bool {
         *self == Self::default()
     }
@@ -1412,7 +1502,7 @@ where
             target: "tool_config",
             "ignoring unreadable turn_checkpoints block, checkpoints stay off: {error}"
         );
-        TurnCheckpointSettings::default()
+        TurnCheckpointSettings::off()
     }))
 }
 
@@ -4213,11 +4303,12 @@ pub fn set_host_load_supervisor(mode: SupervisorMode) -> Result<(), String> {
     })
 }
 
-/// The stored turn-checkpoint switch. Any failure to read it is "off": a
-/// checkpoint is work the person opted into, and an unreadable file must not
-/// be what turns it on.
+/// The stored turn-checkpoint policy. Any failure to read `tools.json` fails
+/// closed to [`TurnCheckpointSettings::off`].
 pub fn turn_checkpoint_settings() -> TurnCheckpointSettings {
-    load().map(|cfg| cfg.turn_checkpoints).unwrap_or_default()
+    load()
+        .map(|cfg| cfg.turn_checkpoints)
+        .unwrap_or_else(|_| TurnCheckpointSettings::off())
 }
 
 /// [`turn_checkpoint_settings`] read from `tools.json` in `dir`, for callers
@@ -4225,7 +4316,7 @@ pub fn turn_checkpoint_settings() -> TurnCheckpointSettings {
 pub fn turn_checkpoint_settings_in(dir: &Path) -> TurnCheckpointSettings {
     read_disk(&dir.join("tools.json"))
         .map(|cfg| cfg.turn_checkpoints)
-        .unwrap_or_default()
+        .unwrap_or_else(|_| TurnCheckpointSettings::off())
 }
 
 pub fn set_turn_checkpoint_settings(next: TurnCheckpointSettings) -> Result<(), String> {

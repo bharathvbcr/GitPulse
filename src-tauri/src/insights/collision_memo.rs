@@ -52,8 +52,8 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    collision_from_list_reading, empty_collisions, entity_collision, live_in, live_sessions,
-    CollisionRisk, CollisionScope, PathsRead,
+    collision_from_list_reading_with_committed, empty_collisions, entity_collision, live_in,
+    live_sessions, turn_ledger, CollisionRisk, CollisionScope, PathsRead,
 };
 use crate::engine::process::read_cancel;
 use crate::engine::worktree::{self, changed_paths_since, WorktreeInfo};
@@ -76,6 +76,11 @@ pub const TTL: Duration = Duration::from_secs(5);
 const MAX_LISTS: usize = 32;
 /// Symbol verdicts kept at once.
 const MAX_VERDICTS: usize = 128;
+/// Immutable `(head, base_oid)` committed path sets kept at once.
+const MAX_COMMITTED_SETS: usize = 256;
+/// Committed path sets are keyed by immutable commit OIDs `(head, base_oid)`,
+/// so they remain valid far longer than dirty-status TTL.
+const COMMITTED_TTL: Duration = Duration::from_secs(300);
 
 /// A collision scan and how old the oldest part of it was.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -222,6 +227,7 @@ pub(crate) struct CollisionMemo {
     ttl: Duration,
     lists: Memo<Vec<WorktreeInfo>>,
     verdicts: Memo<entity_collision::EntityCollisionVerdict>,
+    committed_paths: Memo<Vec<String>>,
 }
 
 impl CollisionMemo {
@@ -230,6 +236,7 @@ impl CollisionMemo {
             ttl,
             lists: Memo::new(MAX_LISTS),
             verdicts: Memo::new(MAX_VERDICTS),
+            committed_paths: Memo::new(MAX_COMMITTED_SETS),
         }
     }
 
@@ -361,13 +368,31 @@ impl CollisionMemo {
             );
             Ok((paths, read.truncated))
         };
+        let committed_read = |wt: &WorktreeInfo,
+                              base_oid: &str,
+                              entries: &[turn_ledger::TurnPathEntry]|
+         -> Vec<String> {
+            let pair_key = format!("{}\0{}", wt.head, base_oid);
+            if refresh.iter().any(|named| named == &wt.path) {
+                self.committed_paths.forget(&pair_key);
+            }
+            let (paths, _age) = self
+                .committed_paths
+                .get_or_fill(&pair_key, COMMITTED_TTL, || {
+                    turn_ledger::unmerged_paths_for_worktree(&wt.path, &wt.head, base_oid, entries)
+                        .map(|(p, _)| p)
+                        .map_err(CommandError::from)
+                });
+            paths.unwrap_or_default()
+        };
         let live = live_in(observation, &list);
         (
-            collision_from_list_reading(
+            collision_from_list_reading_with_committed(
                 &list,
                 &live,
                 None,
                 &read,
+                &committed_read,
                 CollisionScope {
                     focus: Some(focus),
                     involving: None,

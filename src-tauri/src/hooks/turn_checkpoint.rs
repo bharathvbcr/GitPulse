@@ -1,55 +1,61 @@
 //! The hooks' side of turn checkpoints (`engine::turn_checkpoint`): at the two
-//! turn boundaries, ask the running app to take one.
+//! turn boundaries, record a turn checkpoint or metadata path summary.
 //!
-//! This process only decides to ask and only sends a request over the
-//! UID-authenticated mailbox; the app writes the ref and the ledger row. It
-//! asks only when `turn_checkpoints.enabled` is set in `tools.json`
-//! ([`crate::tool_config::TurnCheckpointSettings`]), and when it is not, this
-//! returns before any connection, process or ledger row.
+//! Policy is read from `turn_checkpoints` in `tools.json`
+//! ([`crate::tool_config::TurnCheckpointSettings`]):
+//! - `off` (or unreadable): returns [`Outcome::Disabled`] before any
+//!   connection, Git process, or ledger row.
+//! - `metadata` (default): records touched file paths and `HEAD`/`default_base`
+//!   in `<git-common-dir>/gitpulse/turn-paths.jsonl` via the bounded local
+//!   recorder without writing `refs/gitpulse/turns/*` objects.
+//! - `full` (`enabled: true` or `mode: "full"`): on macOS, asks the running
+//!   desktop app over the UID-authenticated mailbox first and falls back to the
+//!   bounded local recorder when no app is answering; on Linux and Windows,
+//!   uses the bounded local recorder directly under a cross-process file lock.
 //!
 //! It never fails the hook, never waits past [`TURN_CHECKPOINT_APP_DEADLINE`],
 //! and never prints to the agent: a turn boundary happens every turn, and a
 //! warning each time is noise the person cannot act on. What happened is the
-//! returned [`Outcome`] (logged at debug) and, for every attempt that reaches
-//! the app, the app's ledger row.
+//! returned [`Outcome`] (logged at debug) and, for full captures, the ledger row.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::HookInput;
 use crate::engine::turn_checkpoint::TurnEvent;
+use crate::tool_config::TurnCheckpointMode;
 
-/// How long a hook waits for the app's answer. Short: the agent is waiting. A
-/// capture that outlasts it finishes in the app and is recorded there.
+/// How long a hook waits for a checkpoint capture. Short: the agent is waiting.
 pub(super) const TURN_CHECKPOINT_APP_DEADLINE: Duration = Duration::from_millis(1000);
 
-/// The longest label sent to the app.
-#[cfg(target_os = "macos")]
+/// The longest label kept on a turn checkpoint.
 const MAX_LABEL_BYTES: usize = 1000;
+
+#[cfg(target_os = "macos")]
+const NO_APP_ANSWERING: &str = "no GitPulse app is answering";
 
 /// What one boundary call came to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Outcome {
     /// The setting is off (or unreadable): nothing was attempted.
     Disabled,
-    /// The app answered: `captured`, `unchanged`, `coalesced`, `skipped` or
-    /// `failed`, with its reason. Built only where the app-side recorder exists.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    /// The recorder answered: `captured`, `unchanged`, `coalesced`, `skipped` or
+    /// `failed`, with its reason.
     Answered {
         outcome: String,
         reason: Option<String>,
     },
-    /// The request did not reach a checkpoint: no app, no deadline met, an
-    /// older app, an unsupported platform. The reason says which.
+    /// The request did not reach a checkpoint: deadline missed or incompatible
+    /// app. The reason says which.
     NotCaptured(String),
 }
 
-/// The turn is starting (`UserPromptSubmit`).
+/// The turn is starting (`UserPromptSubmit`, `PreInvocation`, `beforeSubmitPrompt`, `turn_start`).
 pub(super) fn at_turn_start(input: &HookInput) -> Outcome {
     at_boundary(input, TurnEvent::TurnStart)
 }
 
-/// The turn is really ending: a `Stop` that did not continue.
+/// The turn is really ending: a `Stop` that did not continue, `notify turn_finished`, or `turn_end`.
 pub(super) fn at_turn_end(input: &HookInput) -> Outcome {
     at_boundary(input, TurnEvent::TurnEnd)
 }
@@ -77,7 +83,7 @@ fn at_boundary(input: &HookInput, event: TurnEvent) -> Outcome {
 
 #[cfg(target_os = "macos")]
 fn profile_dir(root: &str) -> Option<PathBuf> {
-    super::scan_profile(root)
+    super::scan_profile(root).or_else(crate::tool_config::default_config_dir)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -86,7 +92,7 @@ fn profile_dir(_root: &str) -> Option<PathBuf> {
 }
 
 /// The boundary call with its profile directory, deadline and transport
-/// passed in, so a test can see that a disabled setting never reaches `reach`.
+/// passed in, so tests can verify disabled settings and transport fallbacks.
 fn at_boundary_in<R>(
     dir: Option<PathBuf>,
     root: &str,
@@ -101,41 +107,87 @@ where
     let Some(dir) = dir else {
         return Outcome::Disabled;
     };
-    if !crate::tool_config::turn_checkpoint_settings_in(&dir).enabled {
+    let mode = crate::tool_config::turn_checkpoint_settings_in(&dir).effective_mode();
+    if mode == TurnCheckpointMode::Off {
         return Outcome::Disabled;
     }
+
+    let label = (event == TurnEvent::TurnEnd)
+        .then(|| label_of(&input.last_assistant_message))
+        .filter(|l| !l.is_empty());
+    let session_id = (!input.session_id.trim().is_empty()).then(|| input.session_id.clone());
+
+    if mode == TurnCheckpointMode::Metadata {
+        let _ = reach;
+        return record_local_bounded(root, mode, event, session_id, label, deadline);
+    }
+
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (root, input, event, deadline, reach);
-        Outcome::NotCaptured("not captured: the app-side recorder is unavailable off macOS".into())
+        let _ = reach;
+        record_local_bounded(root, mode, event, session_id, label, deadline)
     }
     #[cfg(target_os = "macos")]
     {
-        let label = (event == TurnEvent::TurnEnd).then(|| label_of(&input.last_assistant_message));
         let request = crate::desktop::instance::Request::RecordTurnCheckpoint {
             id: super::mailbox_id("turn"),
             cwd: root.to_string(),
-            session_id: (!input.session_id.trim().is_empty()).then(|| input.session_id.clone()),
+            session_id: session_id.clone(),
             event: event.as_str().to_string(),
-            label: label.filter(|l| !l.is_empty()),
+            label: label.clone(),
         };
+        let started = std::time::Instant::now();
         let answer = super::within_budget(deadline + Duration::from_millis(100), move || {
             reach(dir, request, deadline)
         });
         match answer {
             Some(Ok(reply)) => answered(&reply),
+            Some(Err(why)) if why == NO_APP_ANSWERING => {
+                let remaining = deadline.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    Outcome::NotCaptured("not captured: the app missed its deadline".into())
+                } else {
+                    record_local_bounded(root, mode, event, session_id, label, remaining)
+                }
+            }
             Some(Err(why)) => Outcome::NotCaptured(not_captured_reason(&why)),
             None => Outcome::NotCaptured("not captured: the app missed its deadline".into()),
         }
     }
 }
 
-/// What the hook sends the app. `desktop::instance` exists on macOS only, so
-/// elsewhere there is no request to build, and this says so in the type.
+fn record_local_bounded(
+    root: &str,
+    mode: TurnCheckpointMode,
+    event: TurnEvent,
+    session_id: Option<String>,
+    label: Option<String>,
+    deadline: Duration,
+) -> Outcome {
+    let root = root.to_string();
+    let answer = super::within_budget(deadline, move || {
+        crate::engine::turn_checkpoint::record_local_turn_checkpoint(
+            &root,
+            mode,
+            event,
+            session_id.as_deref(),
+            label.as_deref(),
+        )
+    });
+    match answer {
+        Some(result) => Outcome::Answered {
+            outcome: result.outcome.as_str().to_string(),
+            reason: result.reason,
+        },
+        None => Outcome::NotCaptured("not captured: local checkpoint missed its deadline".into()),
+    }
+}
+
+/// What the hook sends the app when the desktop mailbox exists.
 #[cfg(target_os = "macos")]
 type AppRequest = crate::desktop::instance::Request;
 #[cfg(not(target_os = "macos"))]
-type AppRequest = std::convert::Infallible;
+type AppRequest = ();
 
 #[cfg(target_os = "macos")]
 fn reach_app(
@@ -144,7 +196,7 @@ fn reach_app(
     deadline: Duration,
 ) -> Result<serde_json::Value, String> {
     crate::desktop::instance::reach_owner(&dir, deadline)
-        .ok_or_else(|| "no GitPulse app is answering".to_string())?
+        .ok_or_else(|| NO_APP_ANSWERING.to_string())?
         .record_turn_checkpoint(&request, deadline)
 }
 
@@ -154,11 +206,10 @@ fn reach_app(
     _request: AppRequest,
     _deadline: Duration,
 ) -> Result<serde_json::Value, String> {
-    Err("the app-side recorder is unavailable off macOS".into())
+    Err("no GitPulse desktop mailbox on this platform".into())
 }
 
 /// One redacted, control-free line of the agent's last words, bounded.
-#[cfg(target_os = "macos")]
 fn label_of(text: &str) -> String {
     let line = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
     let clean: String = crate::ledger::redact::text(line)
@@ -197,6 +248,6 @@ fn not_captured_reason(why: &str) -> String {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 #[path = "turn_checkpoint_tests.rs"]
 mod tests;

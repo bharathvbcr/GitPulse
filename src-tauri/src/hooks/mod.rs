@@ -5631,7 +5631,7 @@ fn report_agent_touched_file(_input: &HookInput) {}
 /* ── Dispatch ─────────────────────────────────────────────────────────────── */
 
 /// Every subcommand `gitpulse-hook` answers to.
-pub const SUBCOMMANDS: [&str; 10] = [
+pub const SUBCOMMANDS: [&str; 11] = [
     "collision-guard",
     "command-gate",
     "session-brief",
@@ -5640,6 +5640,7 @@ pub const SUBCOMMANDS: [&str; 10] = [
     "peer-inbox",
     "stop-or-notify",
     "permission-bridge",
+    "turn-checkpoint",
     // `worktree::CREATE` and `worktree::REMOVE`, spelled out because
     // `plugin-contract.test.ts` reads this list as literals.
     "worktree-create",
@@ -5673,6 +5674,9 @@ fn summary(name: &str) -> &'static str {
         "peer-inbox" => "Hand the agent the messages its peer sessions left for it",
         "stop-or-notify" => "Stop: deliver a waiting message, else notify",
         "permission-bridge" => "PermissionRequest: route the prompt to the app's permission queue",
+        "turn-checkpoint" => {
+            "Turn boundary: record a turn checkpoint or path summary (turn_start | turn_end)"
+        }
         "worktree-create" => {
             "WorktreeCreate: make the worktree and print its path (exit 75: use plain git)"
         }
@@ -5758,6 +5762,7 @@ pub fn dispatch(
         "peer-inbox" => Ok(run_peer_inbox(input)),
         "stop-or-notify" => run_stop_or_notify(input),
         "permission-bridge" => permission_bridge::dispatch_fallback(input),
+        "turn-checkpoint" => Ok(run_turn_checkpoint(argument, input)),
         // Not a JSON answer: the worktree events take a path on stdout and an
         // exit code, so the binary runs them through `worktree::run` before it
         // gets here.
@@ -6210,13 +6215,39 @@ fn upsert_hook_peers_fanout(primary: &Path, input: &HookInput, turn_state: &str)
 /// its budget. A budget that runs out abandons the worker but cannot make it
 /// consume anything later, so the messages are still pending and the next hook
 /// call delivers them: a human-confirmed message has no copy on the bus.
+fn is_turn_start_event(input: &HookInput) -> bool {
+    match input.hook_event_name.as_str() {
+        "UserPromptSubmit" | "userPromptSubmit" | "beforeSubmitPrompt" | "turn_start"
+        | "TurnStart" => true,
+        "PreInvocation" => input.invocation_num.unwrap_or(1) <= 1,
+        _ => false,
+    }
+}
+
+/// Cross-agent turn-boundary hook (`waylode-hook turn-checkpoint [turn_start|turn_end]`).
+/// Exposes turn checkpointing to non-Claude agents (Codex, Cursor, Antigravity,
+/// OpenCode, custom wrappers) without ever failing or printing to stdout.
+pub fn run_turn_checkpoint(argument: Option<&str>, input: &HookInput) -> HookOutput {
+    let is_start = match argument {
+        Some("turn_start" | "turn-start" | "start") => true,
+        Some("turn_end" | "turn-end" | "end") => false,
+        _ => is_turn_start_event(input),
+    };
+    if is_start {
+        let _ = turn_checkpoint::at_turn_start(input);
+    } else {
+        let _ = turn_checkpoint::at_turn_end(input);
+    }
+    HookOutput::silent()
+}
+
 pub fn run_peer_inbox(input: &HookInput) -> HookOutput {
     let owned = input.clone();
     let output = deliver_within(PEER_INBOX_BUDGET, input, move || {
         peer_inbox_in_default(&owned)
     });
     let output = split_notice::attach(output, input);
-    if input.hook_event_name == "UserPromptSubmit" {
+    if is_turn_start_event(input) {
         let _ = turn_checkpoint::at_turn_start(input);
     }
     output
@@ -6690,6 +6721,9 @@ fn run_notify(
         if let Some(root) = trusted_hook_root(input) {
             let _ = upsert_hook_peers_fanout(&root, input, "idle");
         }
+        let _ = turn_checkpoint::at_turn_end(input);
+    } else if argument == Some("prompt_submitted") {
+        let _ = turn_checkpoint::at_turn_start(input);
     } else if argument == Some("session_ended") {
         if let Some(root) = trusted_hook_root(input) {
             let owned_input = input.clone();
