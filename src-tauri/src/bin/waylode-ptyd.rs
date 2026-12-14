@@ -103,9 +103,9 @@ fn main() {
             0
         }
         Parsed::Version => {
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             let protocol = waylode_lib::terminal::host::PROTOCOL.to_string();
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, windows)))]
             let protocol = "none".to_string();
             println!(
                 "waylode-ptyd {} protocol {protocol}",
@@ -122,7 +122,7 @@ fn main() {
     waylode_lib::procguard::exit(code);
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn run(dir: Option<std::path::PathBuf>, idle_exit: Option<Duration>) -> i32 {
     use waylode_lib::terminal::host;
     let Some(dir) = dir.or_else(host::default_dir) else {
@@ -136,7 +136,7 @@ fn run(dir: Option<std::path::PathBuf>, idle_exit: Option<Duration>) -> i32 {
     })
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn run(_dir: Option<std::path::PathBuf>, _idle_exit: Option<Duration>) -> i32 {
     eprintln!("waylode-ptyd: this platform has no terminal host; terminals stay in the app");
     2

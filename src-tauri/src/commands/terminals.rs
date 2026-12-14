@@ -633,14 +633,14 @@ pub async fn cmd_terminal_ack(
     session_id: String,
     bytes: usize,
 ) -> Result<(), String> {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         crate::terminal::control_async(&state, "terminal_ack", move |state| {
             crate::terminal::acknowledge_output(state, &session_id, bytes)
         })
         .await
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         crate::terminal::acknowledge_output(&state, &session_id, bytes)
     }

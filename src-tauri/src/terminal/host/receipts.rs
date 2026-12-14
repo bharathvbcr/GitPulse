@@ -52,7 +52,7 @@ pub(super) struct Receipts {
 impl Receipts {
     /// The receipts directory, created private and refused if it is a link.
     pub(super) fn open(dir: PathBuf) -> Result<Self, String> {
-        crate::local_socket::private_dir(&dir)?;
+        super::transport::private_dir(&dir)?;
         Ok(Self { dir })
     }
 
@@ -65,16 +65,9 @@ impl Receipts {
 
     fn append(&self, session: &str, line: &Line) -> Result<(), String> {
         let path = self.path(session)?;
-        let mut options = std::fs::OpenOptions::new();
-        options.append(true).create(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-        }
         let mut text = serde_json::to_string(line).map_err(|e| e.to_string())?;
         text.push('\n');
-        let mut file = options.open(&path).map_err(|e| e.to_string())?;
+        let mut file = super::transport::open_private_append(&path, false)?;
         file.write_all(text.as_bytes())
             .and_then(|()| file.sync_all())
             .map_err(|e| format!("could not record {}: {e}", path.display()))
@@ -205,14 +198,15 @@ impl Receipts {
 
 /// A receipt's spawn line and exit line, either of which may be missing.
 fn read(path: &Path) -> Result<(Option<Spawned>, Option<WireEnded>), String> {
-    let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    let Some((file, meta)) = super::transport::open_private_read(path)? else {
+        return Err(format!("{} does not exist", path.display()));
+    };
     if !meta.file_type().is_file() || meta.len() > MAX_RECEIPT_BYTES {
         return Err(format!(
             "{} is not a receipt this host wrote",
             path.display()
         ));
     }
-    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let mut spawned = None;
     let mut ended = None;
     for line in std::io::BufReader::new(file).lines() {

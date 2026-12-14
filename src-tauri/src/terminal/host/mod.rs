@@ -17,6 +17,8 @@ pub mod proto;
 mod receipts;
 pub mod server;
 mod transcripts;
+pub(crate) mod transport;
+pub mod windows_pipe;
 
 use std::path::PathBuf;
 
@@ -58,6 +60,14 @@ pub fn lock_name(protocol: u32) -> String {
 pub fn socket_protocol(name: &str) -> Option<u32> {
     name.strip_prefix("ptyd-v")?
         .strip_suffix(".sock")?
+        .parse()
+        .ok()
+}
+
+/// The protocol a lock name in the host directory is for.
+pub fn lock_protocol(name: &str) -> Option<u32> {
+    name.strip_prefix("ptyd-v")?
+        .strip_suffix(".lock")?
         .parse()
         .ok()
 }

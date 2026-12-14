@@ -22,9 +22,9 @@
 //! answer.
 
 use super::compat_v4 as v4;
+use super::transport::{self, HostStream};
 use serde::Serialize;
 use std::io::{self, Read};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -300,7 +300,7 @@ fn inspect_with(dir: &Path, protocol: u32, deadline: Duration) -> LegacyStatus {
 
 /// A connection to a host of an earlier protocol.
 pub struct LegacyHost {
-    stream: UnixStream,
+    stream: HostStream,
     info: LegacyHostInfo,
     next_id: u64,
     broken: bool,
@@ -310,7 +310,7 @@ pub struct LegacyHost {
 /// Reads from a socket until an absolute instant, however slowly the peer
 /// sends: each read is given only the time that is left.
 struct UntilDeadline<'a> {
-    stream: &'a UnixStream,
+    stream: &'a HostStream,
     end: Instant,
 }
 
@@ -341,9 +341,8 @@ impl LegacyHost {
         if !can_speak_legacy(protocol) {
             return Err(LegacyError::NoCompat(protocol));
         }
-        let path = dir.join(super::socket_name(protocol));
-        let stream = UnixStream::connect(&path)
-            .map_err(|error| LegacyError::Unreachable(format!("{}: {error}", path.display())))?;
+        let stream = transport::connect(dir, protocol)
+            .map_err(|error| LegacyError::Unreachable(format!("{}: {error}", dir.display())))?;
         let mut host = Self {
             stream,
             info: LegacyHostInfo {
@@ -556,6 +555,6 @@ fn current_transcript(read: v4::TranscriptRead) -> crate::terminal::TranscriptRe
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "legacy_tests.rs"]
 mod tests;

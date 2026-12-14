@@ -462,7 +462,7 @@ pub fn run() {
                 // Sessions a terminal host kept from an earlier app report
                 // here, and a task run among them is observed again.
                 terminals.bind_app(app.handle());
-                #[cfg(unix)]
+                #[cfg(any(unix, windows))]
                 {
                     let (handle, runs) = (app.handle().clone(), state.clone());
                     terminals.set_adopter(std::sync::Arc::new(move |run_id: &str| {

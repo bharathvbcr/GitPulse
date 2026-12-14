@@ -16,6 +16,7 @@
 use super::proto::{
     self, Envelope, Hello, HostFrame, Request, Retired, SpawnReply, WireEnded, PROTOCOL,
 };
+use super::transport::{self, HostStream};
 use crate::terminal::executor::Executor;
 use crate::terminal::sink::OutputSlot;
 use crate::terminal::{
@@ -25,7 +26,6 @@ use crate::terminal::{
 use serde::de::DeserializeOwned;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::BufReader;
-use std::os::unix::net::UnixStream;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -137,8 +137,8 @@ pub(crate) type Adopter = Arc<dyn Fn(&str) -> Option<Arc<dyn SessionObserver>> +
 
 /// One open connection to the host.
 struct Connection {
-    writer: Mutex<UnixStream>,
-    control: UnixStream,
+    writer: Mutex<HostStream>,
+    control: HostStream,
     next_id: AtomicU64,
     pending: Mutex<HashMap<u64, (Instant, Waiter)>>,
     closed: AtomicBool,
@@ -170,7 +170,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Connection {
     /// A connection over `stream`, with nothing pending and no sweeper yet.
-    fn over(stream: &UnixStream) -> Result<Arc<Self>, String> {
+    fn over(stream: &HostStream) -> Result<Arc<Self>, String> {
         Ok(Arc::new(Self {
             writer: Mutex::new(stream.try_clone().map_err(|e| e.to_string())?),
             control: stream.try_clone().map_err(|e| e.to_string())?,
@@ -336,7 +336,7 @@ impl Connection {
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
         }
-        let _ = self.control.shutdown(std::net::Shutdown::Both);
+        self.control.shutdown();
         let pending: Vec<Waiter> = lock(&self.pending).drain().map(|(_, (_, w))| w).collect();
         // After the lock above: a sweeper that read `closed` as false still
         // held it, so it is waiting by now and hears this.
@@ -1518,8 +1518,8 @@ impl Inner {
         if let Some(conn) = self.current() {
             return Ok(conn);
         }
-        let socket = self.config.dir.join(super::socket_name(PROTOCOL));
-        let stream = match UnixStream::connect(&socket) {
+        let dir = &self.config.dir;
+        let stream = match transport::connect(dir, PROTOCOL) {
             Ok(stream) => stream,
             Err(error)
                 if matches!(
@@ -1529,12 +1529,12 @@ impl Inner {
             {
                 self.start_host()
                     .inspect_err(|trouble| self.note_trouble(trouble.clone()))?;
-                self.wait_for_socket(&socket)?
+                self.wait_for_socket(dir, PROTOCOL)?
             }
             Err(error) => {
                 let trouble = format!(
-                    "The terminal host at {} could not be reached: {error}",
-                    socket.display()
+                    "The terminal host in {} could not be reached: {error}",
+                    dir.display()
                 );
                 self.note_trouble(trouble.clone());
                 return Err(trouble);
@@ -1550,8 +1550,8 @@ impl Inner {
                 let stale_build = hello.build.clone();
                 let stale_pid = hello.pid;
                 conn.close();
-                if try_retire_idle_socket(&socket) {
-                    wait_for_socket_gone(&socket);
+                if try_retire_idle_host(dir, PROTOCOL) {
+                    wait_for_host_gone(dir, PROTOCOL);
                     log::info!(
                         target: "terminal",
                         "retired idle terminal host build {stale_build} (pid {stale_pid}) to start {}",
@@ -1559,12 +1559,12 @@ impl Inner {
                     );
                     self.start_host()
                         .inspect_err(|trouble| self.note_trouble(trouble.clone()))?;
-                    let fresh_stream = self.wait_for_socket(&socket)?;
+                    let fresh_stream = self.wait_for_socket(dir, PROTOCOL)?;
                     conn = self.open_with_hello(fresh_stream)?.0;
                 } else {
                     // Could not retire (e.g. a session started meanwhile, or the
                     // idle host exited on its own between close and retire).
-                    match UnixStream::connect(&socket) {
+                    match transport::connect(dir, PROTOCOL) {
                         Ok(retry_stream) => {
                             conn = self.open_with_hello(retry_stream)?.0;
                         }
@@ -1577,13 +1577,13 @@ impl Inner {
                         {
                             self.start_host()
                                 .inspect_err(|trouble| self.note_trouble(trouble.clone()))?;
-                            let fresh_stream = self.wait_for_socket(&socket)?;
+                            let fresh_stream = self.wait_for_socket(dir, PROTOCOL)?;
                             conn = self.open_with_hello(fresh_stream)?.0;
                         }
                         Err(error) => {
                             let trouble = format!(
-                                "The terminal host at {} could not be reached: {error}",
-                                socket.display()
+                                "The terminal host in {} could not be reached: {error}",
+                                dir.display()
                             );
                             self.note_trouble(trouble.clone());
                             return Err(trouble);
@@ -1650,15 +1650,14 @@ impl Inner {
     /// trouble for a refusal that was never about this app.
     fn open_with_hello(
         self: &Arc<Self>,
-        stream: UnixStream,
+        stream: HostStream,
     ) -> Result<(Arc<Connection>, Hello), String> {
         let result = match self.hello_on(stream) {
             Err(HelloFailure::Retiring) => {
-                let socket = self.config.dir.join(super::socket_name(PROTOCOL));
-                wait_for_socket_gone(&socket);
+                wait_for_host_gone(&self.config.dir, PROTOCOL);
                 self.start_host()
                     .inspect_err(|trouble| self.note_trouble(trouble.clone()))?;
-                let fresh = self.wait_for_socket(&socket)?;
+                let fresh = self.wait_for_socket(&self.config.dir, PROTOCOL)?;
                 self.hello_on(fresh)
             }
             other => other,
@@ -1673,7 +1672,7 @@ impl Inner {
     /// One attempt at [`Self::open_with_hello`]: no trouble is recorded here.
     fn hello_on(
         self: &Arc<Self>,
-        stream: UnixStream,
+        stream: HostStream,
     ) -> Result<(Arc<Connection>, Hello), HelloFailure> {
         stream
             .set_write_timeout(Some(super::server::WRITE_DEADLINE))
@@ -2349,19 +2348,9 @@ impl Inner {
             )
             .map_err(|error| format!("The terminal host could not start: {error}"))?,
         };
-        crate::local_socket::private_dir(&self.config.dir)?;
+        transport::private_dir(&self.config.dir)?;
         let log_path = self.config.dir.join("ptyd.log");
-        let log = {
-            use std::os::unix::fs::OpenOptionsExt;
-            std::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(&log_path)
-                .map_err(|e| format!("{}: {e}", log_path.display()))?
-        };
+        let log = transport::open_private_truncate(&log_path)?;
         let mut command = std::process::Command::new(&binary);
         command.arg("--dir").arg(&self.config.dir);
         if let Some(dir) = &self.config.log_dir {
@@ -2376,7 +2365,8 @@ impl Inner {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(log);
-        {
+        #[cfg(unix)]
+        let mut child = {
             use std::os::unix::process::CommandExt;
             // SAFETY: `setsid` is async-signal-safe and touches nothing but
             // the child's own session, between fork and exec.
@@ -2388,15 +2378,33 @@ impl Inner {
                     Ok(())
                 });
             }
-        }
-        // Under the inheritance lock, and not registered with procguard: its
-        // quit sweep must never reach the host.
-        let mut child = crate::procguard::LockedSpawn::spawn_locked(&mut command).map_err(|e| {
-            format!(
-                "The terminal host ({}) could not start: {e}",
-                binary.display()
+            // Under the inheritance lock, and not registered with procguard: its
+            // quit sweep must never reach the host.
+            crate::procguard::LockedSpawn::spawn_locked(&mut command).map_err(|e| {
+                format!(
+                    "The terminal host ({}) could not start: {e}",
+                    binary.display()
+                )
+            })?
+        };
+        #[cfg(windows)]
+        let mut child = {
+            use windows_sys::Win32::System::Threading::{
+                CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, DETACHED_PROCESS,
+            };
+            // Detached outside procguard's job/sweep registry so app exit sweeps
+            // never kill `waylode-ptyd`.
+            crate::procguard::spawn_locked_with_flags(
+                &mut command,
+                DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW,
             )
-        })?;
+            .map_err(|e| {
+                format!(
+                    "The terminal host ({}) could not start: {e}",
+                    binary.display()
+                )
+            })?
+        };
         log::info!(target: "terminal", "started the terminal host (pid {})", child.id());
         // Reaped when it ends, so a host that exits while this app runs is not
         // left a zombie. The app never signals it.
@@ -2416,10 +2424,10 @@ impl Inner {
         Ok(())
     }
 
-    fn wait_for_socket(&self, socket: &std::path::Path) -> Result<UnixStream, String> {
+    fn wait_for_socket(&self, dir: &std::path::Path, protocol: u32) -> Result<HostStream, String> {
         let deadline = Instant::now() + START_DEADLINE;
         loop {
-            match UnixStream::connect(socket) {
+            match transport::connect(dir, protocol) {
                 Ok(stream) => return Ok(stream),
                 Err(error) if Instant::now() >= deadline => {
                     let log = std::fs::read_to_string(self.config.dir.join("ptyd.log"))
@@ -2469,7 +2477,16 @@ impl Inner {
         if let Ok(entries) = std::fs::read_dir(dir) {
             for entry in entries.flatten().take(64) {
                 let name = entry.file_name();
-                let Some(protocol) = name.to_str().and_then(super::socket_protocol) else {
+                let Some(protocol) = name.to_str().and_then(|s| {
+                    #[cfg(unix)]
+                    {
+                        super::socket_protocol(s)
+                    }
+                    #[cfg(windows)]
+                    {
+                        super::lock_protocol(s)
+                    }
+                }) else {
                     continue;
                 };
                 if protocol == current {
@@ -2488,8 +2505,9 @@ impl Inner {
                         status,
                     });
                 };
-                match probe(
-                    &path,
+                match probe_host(
+                    dir,
+                    protocol,
                     Request::Hello {
                         protocol: current,
                         build: crate::updates::CURRENT_VERSION.to_owned(),
@@ -2498,7 +2516,7 @@ impl Inner {
                 .and_then(|value| serde_json::from_value::<Hello>(value).map_err(|e| e.to_string()))
                 {
                     Ok(hello) if hello.sessions == 0 => {
-                        match probe(&path, Request::Retire).and_then(|value| {
+                        match probe_host(dir, protocol, Request::Retire).and_then(|value| {
                             serde_json::from_value::<Retired>(value).map_err(|e| e.to_string())
                         }) {
                             Ok(Retired { retired: true, .. }) => {
@@ -2546,12 +2564,22 @@ impl Inner {
         };
         for entry in entries.flatten().take(64) {
             let name = entry.file_name();
-            let Some(protocol) = name.to_str().and_then(super::socket_protocol) else {
+            let Some(protocol) = name.to_str().and_then(|s| {
+                #[cfg(unix)]
+                {
+                    super::socket_protocol(s)
+                }
+                #[cfg(windows)]
+                {
+                    super::lock_protocol(s)
+                }
+            }) else {
                 continue;
             };
             let path = entry.path();
-            if let Ok(hello) = probe(
-                &path,
+            if let Ok(hello) = probe_host(
+                legacy_dir,
+                protocol,
                 Request::Hello {
                     protocol,
                     build: crate::updates::CURRENT_VERSION.to_owned(),
@@ -2560,7 +2588,7 @@ impl Inner {
             .and_then(|value| serde_json::from_value::<Hello>(value).map_err(|e| e.to_string()))
             {
                 if hello.sessions == 0 {
-                    let _ = try_retire_idle_socket(&path);
+                    let _ = try_retire_idle_host(legacy_dir, protocol);
                 } else {
                     let status = super::legacy::inspect(legacy_dir, protocol);
                     let listed = matches!(status, super::legacy::LegacyStatus::Listed { .. });
@@ -2603,24 +2631,42 @@ impl HelloFailure {
     }
 }
 
-/// Waits, at most two seconds, until nothing accepts on `socket`: the host
-/// that held it has exited, so a new one can bind it.
-fn wait_for_socket_gone(socket: &std::path::Path) {
+/// Waits, at most two seconds, until nothing accepts on `(dir, protocol)`: the
+/// host that held it has exited, so a new one can bind it.
+fn wait_for_host_gone(dir: &std::path::Path, protocol: u32) {
     let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline {
-        if UnixStream::connect(socket).is_err() {
+        if transport::connect(dir, protocol).is_err() {
             break;
         }
         std::thread::sleep(Duration::from_millis(25));
     }
 }
 
-/// Sends `Request::Retire` to a terminal host socket and returns `true` when
+/// Sends `Request::Retire` to a terminal host and returns `true` when
 /// the host confirmed retirement (`sessions == 0` and no connected app).
-pub(crate) fn try_retire_idle_socket(path: &std::path::Path) -> bool {
-    probe(path, Request::Retire)
+pub(crate) fn try_retire_idle_host(dir: &std::path::Path, protocol: u32) -> bool {
+    probe_host(dir, protocol, Request::Retire)
         .and_then(|value| serde_json::from_value::<Retired>(value).map_err(|e| e.to_string()))
         .is_ok_and(|retired| retired.retired)
+}
+
+/// Sends `Request::Retire` to a terminal host socket path (Unix helper kept for
+/// existing callers/tests).
+#[cfg(unix)]
+#[allow(dead_code)]
+pub(crate) fn try_retire_idle_socket(path: &std::path::Path) -> bool {
+    let Some(dir) = path.parent() else {
+        return false;
+    };
+    let Some(protocol) = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(super::socket_protocol)
+    else {
+        return false;
+    };
+    try_retire_idle_host(dir, protocol)
 }
 
 fn skew(
@@ -2646,8 +2692,12 @@ fn skew(
 }
 
 /// One request on a connection of its own, for a host this app will not use.
-fn probe(path: &std::path::Path, request: Request) -> Result<serde_json::Value, String> {
-    let mut stream = UnixStream::connect(path).map_err(|e| e.to_string())?;
+fn probe_host(
+    dir: &std::path::Path,
+    protocol: u32,
+    request: Request,
+) -> Result<serde_json::Value, String> {
+    let mut stream = transport::connect(dir, protocol).map_err(|e| e.to_string())?;
     stream
         .set_read_timeout(Some(PROBE_DEADLINE))
         .map_err(|e| e.to_string())?;
@@ -2677,7 +2727,7 @@ fn probe(path: &std::path::Path, request: Request) -> Result<serde_json::Value, 
 /// that answers output with a call to the host (an acknowledgement, a write)
 /// then waits on a reply this thread is free to read; done here, it would wait
 /// on itself.
-fn read_loop(inner: Weak<Inner>, conn: Arc<Connection>, mut reader: BufReader<UnixStream>) {
+fn read_loop(inner: Weak<Inner>, conn: Arc<Connection>, mut reader: BufReader<HostStream>) {
     let (deliver, deliveries) = mpsc::channel::<(HostFrame, Vec<u8>)>();
     let delivering = {
         let (inner, conn) = (inner.clone(), conn.clone());
@@ -2765,30 +2815,31 @@ pub(crate) fn registry_holds(state: &crate::terminal::TerminalSessions, key: &st
     state.host.holds_session(key)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "client_tests.rs"]
 mod tests;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "client_adversarial_tests.rs"]
 mod adversarial;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "client_reconnect_tests.rs"]
 mod reconnect_tests;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "client_upgrade_tests.rs"]
 mod upgrade_tests;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod sweep_tests {
     use super::*;
+    use std::os::unix::net::UnixStream;
 
     /// A connection to a peer that never answers, with its sweeper running.
     fn silent_connection() -> (Arc<Connection>, UnixStream) {
         let (ours, peer) = UnixStream::pair().expect("socket pair");
-        let conn = Connection::over(&ours).expect("connection");
+        let conn = Connection::over(&HostStream::from_unix(ours)).expect("connection");
         let sweeping = conn.clone();
         crate::supervisor::spawn_one_of_many(
             "unit-host-sweep",
