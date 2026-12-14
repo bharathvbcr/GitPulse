@@ -55,7 +55,8 @@ pub(crate) use self::trace::PathSearch;
 pub use self::traversal::EDGE_TOKENS;
 use self::traversal::{
     bare_callee_name, blast_radius_from_edges, component_note, family_of_path,
-    indexed_traversal_starts, indexed_traversed_edges, node_id_of, reached_by, BlastBand,
+    indexed_traversal_starts, indexed_traversed_edges, node_id_of, reached_by,
+    refuse_ambiguous_endpoint, BlastBand,
     BlastWalk, NamesakeRead, AFFECTED_SYMBOL_SAMPLE, DEAD_SYMBOL_TOKENS,
     EXPLORE_DEFINITION_OVERHEAD_TOKENS, TRAVERSAL_MAX_NODES,
 };
@@ -1205,6 +1206,11 @@ impl<'a> StoreQueryEngine<'a> {
                     ),
                 }));
             }
+            // Enforce bare-name disambiguation on both endpoints before
+            // walking the graph, aligned with `impact`, single-target `trace`,
+            // `neighbors`, and `affected_tests`.
+            refuse_ambiguous_endpoint(&index, from, req.min_confidence, &self.cancel)?;
+            refuse_ambiguous_endpoint(&index, to, req.min_confidence, &self.cancel)?;
             let edges = self.resolved_edges(&index, req.min_confidence)?;
             let (search, mut walked) = trace::shortest_path_walked(
                 &edges,

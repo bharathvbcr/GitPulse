@@ -499,11 +499,9 @@ impl CodeGraph for StoreGraph<'_> {
             return vec![symptom.to_string()];
         }
         // Otherwise match by name against the symbol table directly rather
-        // than through `search`. `SymbolHit` carries a *bare* `symbol_name`
-        // and a `file_path` but no qualified name, and rebuilding the node id
-        // from those two is wrong for anything a type owns — `Thing.method`
-        // would be reconstructed as `file::method`, which names nothing. The
-        // table already holds the qualified name, so this reads it.
+        // than through `search`: the table already holds every exact
+        // `qualified_name` (including type-owned methods such as
+        // `file::Thing.method`), so reading it avoids an extra search query.
         let mut matches: Vec<String> = self
             .by_file
             .values()

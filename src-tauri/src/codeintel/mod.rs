@@ -53,6 +53,8 @@ pub const MAX_NEIGHBOR_TARGETS: usize = 16;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CodeintelSymbolHit {
     pub symbol_name: String,
+    #[serde(default)]
+    pub qualified_name: String,
     pub file_path: String,
     pub kind: String,
     pub span_start_line: u32,
@@ -1618,6 +1620,7 @@ pub fn search_with(
                 );
                 CodeintelSymbolHit {
                     symbol_name: hit.symbol_name,
+                    qualified_name: hit.qualified_name,
                     file_path: hit.file_path,
                     kind: hit.kind,
                     span_start_line: hit.span.0,
@@ -3407,6 +3410,7 @@ pub fn preview(
 pub struct CodeintelEvidenceUnit {
     #[serde(flatten)]
     pub hit: CodeintelSymbolHit,
+    #[serde(skip_serializing)]
     pub qualified_name: String,
     pub role: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -3545,9 +3549,15 @@ pub fn ask_evidence_with(
                                 &mut source_unavailable_reason,
                                 &mut source_span_omitted_bytes,
                             );
+                            let qualified_name = if unit.hit.qualified_name.is_empty() {
+                                unit.qualified_name.clone()
+                            } else {
+                                unit.hit.qualified_name
+                            };
                             CodeintelEvidenceUnit {
                                 hit: CodeintelSymbolHit {
                                     symbol_name: unit.hit.symbol_name,
+                                    qualified_name: qualified_name.clone(),
                                     file_path: unit.hit.file_path,
                                     kind: unit.hit.kind,
                                     span_start_line: unit.hit.span.0,
@@ -5982,5 +5992,242 @@ pub(crate) mod tests {
         sync_worktree_overlay(lane.to_str().unwrap()).unwrap();
 
         (sandbox, anchor, lane, c1, c2, devmap)
+    }
+
+    #[test]
+    fn search_exposes_qualified_name_and_trace_between_refuses_ambiguous_bare_endpoints() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let a_src = "pub struct Thing;\nimpl Thing {\n    pub fn run(&self) { validate(); }\n}\npub fn validate() {}\n";
+        let b_src = "pub struct Other;\nimpl Other {\n    pub fn run(&self) { other(); }\n}\npub fn validate() {}\npub fn other() {}\n";
+        std::fs::write(repo.join("src/a.rs"), a_src).unwrap();
+        std::fs::write(repo.join("src/b.rs"), b_src).unwrap();
+
+        let canon_repo = repo.canonicalize().unwrap();
+        let store = open_fixture_store(repo);
+        store.bind_repo_root(&canon_repo).unwrap();
+        drop(store);
+
+        let conn = rusqlite::Connection::open(map_path(repo)).unwrap();
+        let files = [(1i64, "src/a.rs", a_src), (2i64, "src/b.rs", b_src)];
+        for (id, path, _) in files {
+            conn.execute("INSERT INTO paths (id, path) VALUES (?1, ?2)", (id, path))
+                .unwrap();
+        }
+        let analysis = r#"{"total_files":2,"total_symbols":5,"total_edges":2,"dead_symbols":[],"communities":[],"status":"Ok","unresolved_calls":0}"#;
+        conn.execute(
+            "INSERT INTO generations (id, created_at, head_sha, analysis_json, repo_root)
+             VALUES (1, 0.0, 'deadbeef', ?1, ?2)",
+            (analysis, canon_repo.to_string_lossy().as_ref()),
+        )
+        .unwrap();
+        let (grammar_ver, analyzer_ver) = devmap_extract::cache::current_payload_identity("rust");
+        crate::test_support::stamp_current_resolver_epoch(&conn);
+        let engine_json = serde_json::to_string(&devmap_extract::ExtractionEngine::TreeSitter {
+            grammar: "rust".to_string(),
+            grammar_version: grammar_ver.parse::<u32>().unwrap_or(1),
+        })
+        .unwrap();
+
+        for (id, path, src) in files {
+            let content_hash = devmap_extract::source_identity(src) as i64;
+            let extraction_json = serde_json::json!({
+                "file_path": path,
+                "language": "rust",
+                "content_hash": content_hash as u64,
+                "parse_outcome": "Clean",
+                "symbols": [],
+                "imports": [],
+                "calls": []
+            })
+            .to_string();
+            conn.execute(
+                "INSERT INTO file_payloads
+                   (payload_id, file_id, content_hash, language,
+                    parse_outcome_json, engine_json, extraction_json,
+                    entry_wiring_json, grammar_version, analyzer_version)
+                 VALUES (?1, ?1, ?2, 'rust', '\"Clean\"', ?3, ?4, '[]', ?5, ?6)",
+                (
+                    id,
+                    content_hash,
+                    &engine_json,
+                    &extraction_json,
+                    &grammar_ver,
+                    &analyzer_ver,
+                ),
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO file_rows (file_id, payload_id, valid_from, valid_to)
+                 VALUES (?1, ?1, 1, NULL)",
+                [id],
+            )
+            .unwrap();
+        }
+
+        let nodes = [
+            (
+                1i64,
+                0i64,
+                "run",
+                "src/a.rs::Thing.run",
+                "Method",
+                "src/a.rs",
+                a_src.len() as i64,
+            ),
+            (
+                1i64,
+                1i64,
+                "validate",
+                "src/a.rs::validate",
+                "Function",
+                "src/a.rs",
+                a_src.len() as i64,
+            ),
+            (
+                2i64,
+                0i64,
+                "run",
+                "src/b.rs::Other.run",
+                "Method",
+                "src/b.rs",
+                b_src.len() as i64,
+            ),
+            (
+                2i64,
+                1i64,
+                "validate",
+                "src/b.rs::validate",
+                "Function",
+                "src/b.rs",
+                b_src.len() as i64,
+            ),
+            (
+                2i64,
+                2i64,
+                "other",
+                "src/b.rs::other",
+                "Function",
+                "src/b.rs",
+                b_src.len() as i64,
+            ),
+        ];
+        for (pid, ord, name, qname, kind, path, span_end) in nodes {
+            conn.execute(
+                "INSERT INTO payload_nodes
+                   (payload_id, ord_in_file, name, qualified_name, kind,
+                    span_start, span_end, is_exported)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, 1)",
+                (pid, ord, name, qname, kind, span_end),
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO nodes_fts (rowid, name, qualified_name, path)
+                 VALUES (?1, ?2, ?3, ?4)",
+                ((pid << 24) | ord, name, qname, path),
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO edge_rows
+               (edge_id, source_file_id, target_file_id,
+                source_symbol, target_symbol, edge_kind, confidence,
+                valid_from, valid_to)
+             VALUES (0, 1, 1, 'src/a.rs::Thing.run', 'src/a.rs::validate', 'Calls', 0.95, 1, NULL),
+                    (1, 2, 2, 'src/b.rs::Other.run', 'src/b.rs::other', 'Calls', 0.95, 1, NULL)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO build_history
+               (generation_id, built_at, head_sha, files, symbols, edges,
+                dead_confident, dead_ambiguous, parse_failed, languages_covered,
+                build_ms, db_bytes)
+             VALUES (1, 0.0, 'deadbeef', 2, 5, 2, 0, 0, 0, 1, NULL, 0)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let engine_store = open_fixture_store(repo);
+        let engine = StoreQueryEngine::new(&engine_store);
+
+        // 1. `SymbolHit.qualified_name` carries `src/a.rs::Thing.run` for type-owned methods.
+        let search_res = engine
+            .search(Request {
+                query: "run".to_string(),
+                token_budget: 20_000,
+                min_confidence: 0.0,
+                max_depth: 1,
+            })
+            .unwrap();
+        let mapped: Vec<CodeintelSymbolHit> = search_res
+            .items
+            .into_iter()
+            .map(|hit| CodeintelSymbolHit {
+                symbol_name: hit.symbol_name,
+                qualified_name: hit.qualified_name,
+                file_path: hit.file_path,
+                kind: hit.kind,
+                span_start_line: hit.span.0,
+                span_end_line: hit.span.1,
+                source_span: hit.source_span,
+                source_unavailable_reason: hit.source_unavailable_reason,
+                source_span_omitted_bytes: hit.source_span_omitted_bytes,
+                score: hit.score,
+            })
+            .collect();
+        let thing_run = mapped
+            .iter()
+            .find(|h| h.file_path == "src/a.rs" && h.symbol_name == "run")
+            .expect("should find Thing.run");
+        assert_eq!(thing_run.qualified_name, "src/a.rs::Thing.run");
+
+        // 2. `CodeintelEvidenceUnit` serializes `qualified_name` exactly once.
+        let unit = CodeintelEvidenceUnit {
+            hit: thing_run.clone(),
+            qualified_name: thing_run.qualified_name.clone(),
+            role: "implementation".to_string(),
+            calls: Vec::new(),
+            called_by: Vec::new(),
+            contained_in: None,
+        };
+        let unit_json = serde_json::to_string(&unit).unwrap();
+        assert_eq!(
+            unit_json.matches("\"qualified_name\"").count(),
+            1,
+            "CodeintelEvidenceUnit must not emit duplicate qualified_name keys: {unit_json}"
+        );
+
+        // 3. `trace_between` refuses ambiguous bare `from` even when one namesake connects.
+        let err = engine
+            .trace_between(Request {
+                query: ("run".to_string(), "src/a.rs::validate".to_string()),
+                token_budget: 20_000,
+                min_confidence: 0.0,
+                max_depth: 4,
+            })
+            .expect_err("ambiguous bare `run` must be refused");
+        let msg = err.to_string();
+        assert!(msg.contains("ambiguous symbol 'run'"), "{msg}");
+        assert!(msg.contains("src/a.rs::Thing.run"), "{msg}");
+        assert!(msg.contains("src/b.rs::Other.run"), "{msg}");
+
+        // 4. Exact qualified endpoints succeed.
+        let exact = engine
+            .trace_between(Request {
+                query: (
+                    "src/a.rs::Thing.run".to_string(),
+                    "src/a.rs::validate".to_string(),
+                ),
+                token_budget: 20_000,
+                min_confidence: 0.0,
+                max_depth: 4,
+            })
+            .expect("exact qualified endpoints should succeed");
+        assert_eq!(exact.items.len(), 1);
+        assert_eq!(exact.items[0].source_symbol, "src/a.rs::Thing.run");
+        assert_eq!(exact.items[0].target_symbol, "src/a.rs::validate");
     }
 }

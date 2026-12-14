@@ -115,6 +115,7 @@ impl<'a> QueryEngine<'a> {
 
                 hits.push(SymbolHit {
                     symbol_name: sym.name.clone(),
+                    qualified_name: sym.qualified_name.clone(),
                     file_path: ext.file_path.clone(),
                     kind: format!("{:?}", sym.kind),
                     span: line_span,

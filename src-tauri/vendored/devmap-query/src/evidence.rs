@@ -71,6 +71,7 @@ impl EvidenceRole {
 pub struct EvidenceUnit {
     #[serde(flatten)]
     pub hit: SymbolHit,
+    #[serde(skip_serializing)]
     pub qualified_name: String,
     pub role: EvidenceRole,
     /// Qualified names of other hits this one calls, over admitted edges.
@@ -157,17 +158,22 @@ pub fn assemble(
     let mut units: Vec<EvidenceUnit> = items
         .into_iter()
         .zip(qualified.iter().cloned())
-        .map(|(hit, qualified_name)| EvidenceUnit {
-            role: if is_test_path(&hit.file_path) || test_symbols.contains(&qualified_name) {
-                EvidenceRole::Test
-            } else {
-                EvidenceRole::Implementation
-            },
-            hit,
-            qualified_name,
-            calls: Vec::new(),
-            called_by: Vec::new(),
-            contained_in: None,
+        .map(|(mut hit, qualified_name)| {
+            if hit.qualified_name.is_empty() {
+                hit.qualified_name = qualified_name.clone();
+            }
+            EvidenceUnit {
+                role: if is_test_path(&hit.file_path) || test_symbols.contains(&qualified_name) {
+                    EvidenceRole::Test
+                } else {
+                    EvidenceRole::Implementation
+                },
+                hit,
+                qualified_name,
+                calls: Vec::new(),
+                called_by: Vec::new(),
+                contained_in: None,
+            }
         })
         .collect();
 
@@ -395,6 +401,7 @@ mod tests {
     fn hit(path: &str, name: &str, span: (u32, u32), source: &str, score: f32) -> SymbolHit {
         SymbolHit {
             symbol_name: name.to_string(),
+            qualified_name: format!("{path}::{name}"),
             file_path: path.to_string(),
             kind: "function".to_string(),
             span,

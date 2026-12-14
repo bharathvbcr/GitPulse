@@ -576,6 +576,10 @@ pub struct CloneReport {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SymbolHit {
     pub symbol_name: String,
+    /// Exact canonical symbol node ID (`file::symbol`, including type-owned
+    /// methods such as `file::Thing.method`) copied from `StoredSymbol`.
+    #[serde(default)]
+    pub qualified_name: String,
     pub file_path: String,
     pub kind: String,
     pub span: (u32, u32),

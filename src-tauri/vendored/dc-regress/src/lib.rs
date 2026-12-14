@@ -145,6 +145,11 @@ impl BlobIdentity {
     }
 }
 
+/// Maximum number of candidate qualified IDs listed in
+/// [`Unavailable::SymptomAmbiguous`] before truncating with an `omitted` count.
+/// Kept aligned with `devmap_query::params::MAX_LISTED_ALTERNATIVES`.
+pub const MAX_LISTED_ALTERNATIVES: usize = 20;
+
 fn is_zero(count: &usize) -> bool {
     *count == 0
 }
@@ -162,6 +167,15 @@ pub enum Unavailable {
     GraphEmpty { reason: String },
     /// The symptom named no symbol the graph knows.
     SymptomNotFound { symptom: String },
+    /// The symptom matched multiple distinct symbols; the caller must name one
+    /// by its exact qualified ID (`file::symbol`) rather than letting unrelated
+    /// namesakes be unioned.
+    SymptomAmbiguous {
+        symptom: String,
+        candidates: Vec<String>,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        omitted: usize,
+    },
     /// `git` could not be run at all.
     GitUnavailable { reason: String },
     /// Blame was refused for one file, with the reason it was refused for.
@@ -256,6 +270,21 @@ impl Unavailable {
             }
             Unavailable::SymptomNotFound { symptom } => {
                 format!("`{symptom}` matched no symbol in the graph")
+            }
+            Unavailable::SymptomAmbiguous {
+                symptom,
+                candidates,
+                omitted,
+            } => {
+                let mut shown = candidates.clone();
+                if *omitted > 0 {
+                    shown.push(format!("… and {omitted} more"));
+                }
+                format!(
+                    "ambiguous symptom `{symptom}`; use an exact qualified ID (file::symbol); \
+                     candidates: {}",
+                    shown.join(", ")
+                )
             }
             Unavailable::GitUnavailable { reason } => format!("git could not be run: {reason}"),
             Unavailable::BlameRefused { path, reason } => {
@@ -469,6 +498,10 @@ pub struct ConeEntry {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SuspectReport {
     pub symptom: String,
+    /// Exact qualified symbol ID(s) or file node(s) analyzed. Empty when the
+    /// analysis was refused before resolving a single target.
+    #[serde(default)]
+    pub resolved_targets: Vec<String>,
     /// Ranked most-suspect first.
     pub suspects: Vec<Suspect>,
     /// How many symbols the cone held, and how many of them were blamed.
@@ -498,12 +531,19 @@ impl SuspectReport {
         let complete = unavailable.is_empty();
         Self {
             symptom,
+            resolved_targets: Vec::new(),
             suspects,
             cone_size,
             blamed_symbols,
             unavailable,
             complete,
         }
+    }
+
+    /// Attach the exact resolved target or file node analyzed by this report.
+    pub fn with_resolved_targets(mut self, resolved_targets: Vec<String>) -> Self {
+        self.resolved_targets = resolved_targets;
+        self
     }
 
     /// An empty answer that says why it is empty, for the cases where the
