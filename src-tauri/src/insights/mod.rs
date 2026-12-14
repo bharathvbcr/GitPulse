@@ -39,6 +39,7 @@ pub use live_sessions::{
 };
 
 use crate::codeintel::{self, CodeintelStatus};
+#[cfg(test)]
 use crate::engine::git_cli::git_text;
 use crate::engine::git_reader::{FileStatus, GitReader};
 use crate::engine::process::read_cancel::CallerScope;
@@ -1783,22 +1784,34 @@ fn fleet_log_args(since_as_filter: bool, since_epoch: i64) -> Vec<String> {
     args
 }
 
+/// Quantization step (in seconds) for `--since-as-filter` in [`fleet_commit_stats_walking`].
+///
+/// Flooring `since_epoch` downward to an hour boundary keeps the `git log` argv
+/// stable across repeated sweeps in the same hour so `ref_cache::git_text_head`
+/// hits instead of missing on every wall-clock second. `bucket_commit_log` still
+/// buckets strictly against the sweep's exact `anchor_epoch` and drops commits
+/// older than `window_days`.
+const FLEET_SINCE_QUANTUM: i64 = 3600;
+
 fn fleet_commit_stats_walking(
     repo: &Path,
     anchor_epoch: i64,
     window_days: u32,
     since_as_filter: bool,
 ) -> Result<FleetCommitStats, CommandError> {
-    let since_epoch = anchor_epoch.saturating_sub(i64::from(window_days) * BUCKET_SECONDS);
+    let raw_since = anchor_epoch.saturating_sub(i64::from(window_days) * BUCKET_SECONDS);
+    let since_epoch = raw_since.saturating_sub(raw_since.rem_euclid(FLEET_SINCE_QUANTUM));
     let args = fleet_log_args(since_as_filter, since_epoch);
     let argv: Vec<&str> = args.iter().map(String::as_str).collect();
-    let text = match git_text(repo, &argv) {
+    let text = match crate::engine::ref_cache::git_text_head(repo, &argv) {
         Ok(text) => text,
         Err(error) => {
             // The same discrimination `last_commit_epoch` makes: no HEAD is an
             // empty repository, which is data; anything else is a probe that
             // could not run, which is not.
-            if git_text(repo, &["rev-parse", "--verify", "HEAD"]).is_err() {
+            if crate::engine::ref_cache::git_text_head(repo, &["rev-parse", "--verify", "HEAD"])
+                .is_err()
+            {
                 return Ok(empty_commit_stats(anchor_epoch, window_days));
             }
             return Err(error);
@@ -1896,12 +1909,14 @@ fn unreadable_facet(repo_path: &str, error: String) -> FleetRepoFacet {
 /// readable answer — "no commits yet" — rather than a broken probe, so it
 /// comes back as `Ok(0)` and only a genuine failure becomes `Err`.
 fn last_commit_epoch(repo: &Path) -> Result<i64, CommandError> {
-    match git_text(repo, &["log", "-1", "--format=%ct", "--"]) {
+    match crate::engine::ref_cache::git_text_head(repo, &["log", "-1", "--format=%ct", "--"]) {
         Ok(text) => Ok(text.trim().parse::<i64>().unwrap_or(0)),
         Err(error) => {
             // `git rev-parse HEAD` failing the same way confirms there is no
             // commit at all, rather than a git that could not run.
-            if git_text(repo, &["rev-parse", "--verify", "HEAD"]).is_err() {
+            if crate::engine::ref_cache::git_text_head(repo, &["rev-parse", "--verify", "HEAD"])
+                .is_err()
+            {
                 Ok(0)
             } else {
                 Err(error)
@@ -1928,8 +1943,12 @@ fn fleet_facet(
         Err(error) => return unreadable_facet(repo_path, error.into_message()),
     };
 
+    let memo_key = crate::engine::git_cli::resolve_git_common_dir(&repo)
+        .unwrap_or_else(|_| repo.clone())
+        .to_string_lossy()
+        .into_owned();
     let (worktrees_ok, worktrees_error, worktree_count, agents) =
-        match worktree::list_worktrees_lite(repo_path) {
+        match collision_memo::shared().listing(&memo_key, repo_path).0 {
             Ok(list) => {
                 // `summarise_worktree` is reused for its agent-kind and slug
                 // derivation, with an empty operation kind: probing every
@@ -2029,11 +2048,43 @@ pub fn fleet_snapshot(repo_paths: &[String], window_days: Option<u32>) -> FleetS
     let over_cap = targets.len() > MAX_FLEET_REPOS;
     targets.truncate(MAX_FLEET_REPOS);
 
+    // Validate repository trust before resolving `common_dir` so an untrusted
+    // path cannot share a canonical slot with a trusted repository. Trusted
+    // linked worktrees of the same repository collapse to one canonical scan
+    // and each requested tab path maps to that shared facet.
+    enum TargetResolution {
+        Trusted(usize),
+        Untrusted(String),
+    }
+
+    let mut canonical_index: HashMap<String, usize> = HashMap::new();
+    let mut canonical_reps: Vec<&String> = Vec::new();
+    let mut resolutions: Vec<(&String, TargetResolution)> = Vec::with_capacity(targets.len());
+    for path in &targets {
+        match validate_repo_git_safe(path) {
+            Ok(validated) => {
+                let key = crate::engine::git_cli::resolve_git_common_dir(&validated)
+                    .unwrap_or(validated)
+                    .to_string_lossy()
+                    .into_owned();
+                let idx = *canonical_index.entry(key).or_insert_with(|| {
+                    let next = canonical_reps.len();
+                    canonical_reps.push(*path);
+                    next
+                });
+                resolutions.push((*path, TargetResolution::Trusted(idx)));
+            }
+            Err(error) => {
+                resolutions.push((*path, TargetResolution::Untrusted(error.into_message())));
+            }
+        }
+    }
+
     // One look at the running agents for the whole sweep; each repository
     // only attributes it to its own worktrees.
     let observation = live_sessions::observe();
     let expired = AtomicBool::new(false);
-    let repos: Vec<FleetRepoFacet> = targets
+    let canonical_facets: Vec<FleetRepoFacet> = canonical_reps
         .par_iter()
         .map(|path| {
             if started.elapsed() >= FLEET_DEADLINE {
@@ -2043,6 +2094,18 @@ pub fn fleet_snapshot(repo_paths: &[String], window_days: Option<u32>) -> FleetS
                 return unreadable_facet(path, "the fleet sweep ran out of time".to_string());
             }
             fleet_facet(path, anchor_epoch, window_days, &observation)
+        })
+        .collect();
+
+    let repos: Vec<FleetRepoFacet> = resolutions
+        .into_iter()
+        .map(|(path, resolution)| match resolution {
+            TargetResolution::Trusted(idx) => {
+                let mut facet = canonical_facets[idx].clone();
+                facet.repo_path = path.clone();
+                facet
+            }
+            TargetResolution::Untrusted(error) => unreadable_facet(path, error),
         })
         .collect();
 
@@ -2536,8 +2599,17 @@ fn scan_holders_observed(
 ) -> CollisionRisk {
     match worktree::list_worktrees_lite(repo_path) {
         Ok(list) => {
+            let not_before = deadline.map_or_else(Instant::now, worktree::ScanDeadline::started);
             let read = |worktree: &str, deadline: Option<&worktree::ScanDeadline>| -> PathsRead {
-                worktree::changed_paths_only(worktree, path, deadline)
+                let read = worktree::changed_paths_since(worktree, deadline, not_before)?;
+                let mut paths = read.paths;
+                worktree::fold_status_paths_for_focus(
+                    std::path::Path::new(worktree),
+                    path,
+                    &mut paths,
+                );
+                paths.retain(|p| p == path);
+                Ok((paths, read.truncated))
             };
             collision_from_list_reading(
                 &list,
@@ -2568,10 +2640,7 @@ fn collision_risk_observed(
     repo_path: &str,
     observation: &live_sessions::Observation,
 ) -> CollisionRisk {
-    let mut risk = match worktree::list_worktrees_lite(repo_path) {
-        Ok(list) => collision_from_list(&list, &live_in(observation, &list), None),
-        Err(error) => empty_collisions(error.into_message()),
-    };
+    let mut risk = collision_memo::shared().risk(repo_path, observation);
     attach_file_claims(&mut risk, repo_path, None);
     risk
 }
@@ -6937,6 +7006,287 @@ mod tests {
         );
         assert!(slow_snap.deadline_expired, "{slow_snap:?}");
         assert!(!slow_snap.changes.ok, "{:?}", slow_snap.changes);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collision_risk_reuses_cached_listing_and_vouched_status_when_watched_and_idle() {
+        let (main, _parent, linked) = repo_with_linked_worktrees(2);
+        let root = main.path().canonicalize().unwrap();
+        let repo = root.to_str().unwrap();
+        let mut dirs = vec![root.clone()];
+        dirs.extend(linked);
+
+        let _guards: Vec<_> = dirs
+            .iter()
+            .map(|dir| crate::watcher::vouch::test_seam::arm(dir))
+            .collect();
+
+        let first = collision_risk(repo);
+        assert!(first.ok, "{first:?}");
+        assert_eq!(first.scanned_worktrees, 3, "{first:?}");
+        assert_eq!(first.overlapping_files, 0, "{first:?}");
+
+        let spawn_marks: Vec<usize> = dirs
+            .iter()
+            .map(|dir| crate::engine::process::spawn_log::spawns_in(dir).len())
+            .collect();
+        let vouched_before: Vec<usize> = dirs
+            .iter()
+            .map(|dir| crate::engine::worktree::status_reads::vouched_in(dir))
+            .collect();
+
+        let second = collision_risk(repo);
+        assert!(second.ok, "{second:?}");
+        assert_eq!(second.scanned_worktrees, 3, "{second:?}");
+        assert_eq!(second.overlapping_files, 0, "{second:?}");
+
+        for (i, dir) in dirs.iter().enumerate() {
+            let spawns = crate::engine::process::spawn_log::spawns_in(dir);
+            let fresh = &spawns[spawn_marks[i]..];
+            assert!(
+                fresh.is_empty(),
+                "watched idle poll must spawn zero git processes in {dir:?}: {fresh:?}"
+            );
+            let vouched_after = crate::engine::worktree::status_reads::vouched_in(dir);
+            assert!(
+                vouched_after > vouched_before[i],
+                "expected vouched status_cell hit for {dir:?} (before={}, after={vouched_after})",
+                vouched_before[i]
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collision_risk_rereads_contended_worktrees_without_reuse_when_dirty_in_two() {
+        let (main, wt) = repo_with_one_worktree("contended");
+        let root = main.path().canonicalize().unwrap();
+        let wt_canon = wt.canonicalize().unwrap();
+        let repo = root.to_str().unwrap();
+
+        let guard_main = crate::watcher::vouch::test_seam::arm(&root);
+        let guard_wt = crate::watcher::vouch::test_seam::arm(&wt_canon);
+
+        // Prime clean vouched state.
+        let clean = collision_risk(repo);
+        assert!(clean.ok && clean.overlapping_files == 0, "{clean:?}");
+
+        // Dirty the same untracked file in both worktrees and advance both watch epochs.
+        fs::write(root.join("overlap_untracked.txt"), "main-edit").unwrap();
+        fs::write(wt_canon.join("overlap_untracked.txt"), "wt-edit").unwrap();
+        guard_main.filter.skip().event();
+        guard_wt.filter.skip().event();
+
+        let reads_before_main = crate::engine::worktree::status_reads::in_dir(&root).len();
+        let reads_before_wt = crate::engine::worktree::status_reads::in_dir(&wt_canon).len();
+        let overlap = collision_risk(repo);
+        assert!(overlap.ok, "{overlap:?}");
+        assert_eq!(overlap.overlapping_files, 1, "{overlap:?}");
+        assert_eq!(overlap.items[0].path, "overlap_untracked.txt");
+        assert_eq!(overlap.items[0].worktrees.len(), 2);
+        assert!(
+            crate::engine::worktree::status_reads::in_dir(&root).len() > reads_before_main
+                && crate::engine::worktree::status_reads::in_dir(&wt_canon).len() > reads_before_wt,
+            "contended worktrees must be read fresh"
+        );
+
+        // Remove the dirty file in `wt` WITHOUT bumping the watcher epoch so
+        // Pass 1 sees a stale vouched overlap; Pass 2 must re-read both
+        // contended worktrees without reuse and clear the false positive.
+        fs::remove_file(wt_canon.join("overlap_untracked.txt")).unwrap();
+        let cleared = collision_risk(repo);
+        assert!(cleared.ok, "{cleared:?}");
+        assert_eq!(
+            cleared.overlapping_files, 0,
+            "re-read without reuse must clear stale positive: {cleared:?}"
+        );
+    }
+
+    #[test]
+    fn collision_for_path_uses_status_cell_and_gix_status_without_only_paths_spawn() {
+        let (main, _parent, linked) = repo_with_linked_worktrees(2);
+        let root = main.path().canonicalize().unwrap();
+        let repo = root.to_str().unwrap();
+        fs::write(linked[0].join("shared.txt"), "agent-edit").unwrap();
+
+        let mut dirs = vec![root.clone()];
+        dirs.extend(linked);
+
+        let spawn_marks: Vec<usize> = dirs
+            .iter()
+            .map(|dir| crate::engine::process::spawn_log::spawns_in(dir).len())
+            .collect();
+        let read_marks: Vec<usize> = dirs
+            .iter()
+            .map(|dir| crate::engine::worktree::status_reads::in_dir(dir).len())
+            .collect();
+
+        let risk = collision_for_path(repo, "shared.txt", None);
+        assert!(risk.ok, "{risk:?}");
+        assert_eq!(risk.items.len(), 1, "{risk:?}");
+        assert_eq!(risk.items[0].path, "shared.txt");
+        assert_eq!(risk.items[0].worktrees.len(), 1);
+
+        for (i, dir) in dirs.iter().enumerate() {
+            let reads = crate::engine::worktree::status_reads::in_dir(dir);
+            let fresh_reads = &reads[read_marks[i]..];
+            assert!(
+                fresh_reads.iter().any(|(backend, _)| *backend
+                    == crate::engine::worktree::status_reads::StatusBackend::Gix),
+                "expected in-process gix_status read via status_cell in {dir:?}: {fresh_reads:?}"
+            );
+            let spawns = crate::engine::process::spawn_log::spawns_in(dir);
+            let status_spawns: Vec<_> = spawns[spawn_marks[i]..]
+                .iter()
+                .filter(|argv| argv.iter().any(|arg| arg == "status"))
+                .collect();
+            assert!(
+                status_spawns.is_empty(),
+                "collision_for_path must not spawn git status -- <pathspec> in {dir:?}: {status_spawns:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fleet_snapshot_deduplicates_linked_worktree_tabs_by_common_dir() {
+        let (main, wt) = repo_with_one_worktree("tab-wt");
+        let main_path = main.path().canonicalize().unwrap();
+        let wt_path = wt.canonicalize().unwrap();
+        let main_str = main_path.to_str().unwrap().to_string();
+        let wt_str = wt_path.to_str().unwrap().to_string();
+
+        let mark_main = crate::engine::process::spawn_log::spawns_in(&main_path).len();
+        let mark_wt = crate::engine::process::spawn_log::spawns_in(&wt_path).len();
+
+        let snap = fleet_snapshot(&[main_str.clone(), wt_str.clone()], None);
+        assert_eq!(snap.requested, 2);
+        assert_eq!(snap.repos.len(), 2, "{snap:?}");
+        assert_eq!(snap.repos[0].repo_path, main_str);
+        assert_eq!(snap.repos[1].repo_path, wt_str);
+        assert!(snap.repos[0].ok && snap.repos[1].ok, "{snap:?}");
+        assert_eq!(snap.repos[0].worktrees, 2);
+        assert_eq!(snap.repos[1].worktrees, 2);
+        assert_eq!(
+            snap.repos[0].last_commit_epoch,
+            snap.repos[1].last_commit_epoch
+        );
+
+        let all_spawns: Vec<Vec<String>> = crate::engine::process::spawn_log::spawns_in(&main_path)
+            .into_iter()
+            .skip(mark_main)
+            .chain(
+                crate::engine::process::spawn_log::spawns_in(&wt_path)
+                    .into_iter()
+                    .skip(mark_wt),
+            )
+            .collect();
+        let worktree_spawns = all_spawns
+            .iter()
+            .filter(|argv| argv.iter().any(|a| a == "worktree"))
+            .count();
+        let log_spawns = all_spawns
+            .iter()
+            .filter(|argv| argv.iter().any(|a| a == "log"))
+            .count();
+        assert_eq!(
+            worktree_spawns, 1,
+            "linked worktree tabs must share one worktree probe: {all_spawns:?}"
+        );
+        assert_eq!(
+            log_spawns, 1,
+            "linked worktree tabs must share one commit probe: {all_spawns:?}"
+        );
+    }
+
+    #[test]
+    fn fleet_snapshot_reuses_ref_cache_for_commit_stats_and_last_commit_epoch() {
+        let _keep = crate::engine::ref_cache::retention();
+
+        // Active repository: `fleet_commit_stats_walking` answers both rhythm and last_commit_epoch.
+        let active = init_repo();
+        let active_root = active.path().canonicalize().unwrap();
+
+        // Quiet repository: commit is older than the 90-day window so `last_commit_epoch`
+        // fallback (`git log -1`) also runs.
+        let quiet = tempfile::TempDir::new().unwrap();
+        git_in(quiet.path(), &["init", "-b", "main"]);
+        let long_ago = (crate::ledger::ids::now_millis() / 1000) as i64 - 400 * 86_400;
+        commit_at(quiet.path(), "old", long_ago, "quiet@example.com");
+        let quiet_root = quiet.path().canonicalize().unwrap();
+
+        // Settle git metadata timestamps (including test-harness global config)
+        // past `ref_cache`'s 3s racy window so stamps from the first sweep are
+        // stored across rayon worker threads even when this test runs standalone.
+        let past = std::time::SystemTime::now() - Duration::from_secs(10);
+        for var in ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"] {
+            if let Some(cfg) = std::env::var_os(var).filter(|v| !v.is_empty()) {
+                if let Ok(file) = fs::OpenOptions::new().write(true).open(cfg) {
+                    let _ = file.set_modified(past);
+                }
+            }
+        }
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            let gitconfig = std::path::PathBuf::from(home).join(".gitconfig");
+            if let Ok(file) = fs::OpenOptions::new().write(true).open(gitconfig) {
+                let _ = file.set_modified(past);
+            }
+        }
+        for root in [&active_root, &quiet_root] {
+            let git_dir = root.join(".git");
+            for rel in ["HEAD", "config", "refs/heads/main", "packed-refs"] {
+                let p = git_dir.join(rel);
+                if let Ok(file) = fs::OpenOptions::new().write(true).open(&p) {
+                    let _ = file.set_modified(past);
+                }
+            }
+        }
+
+        // Sweep each repository individually: under `#[cfg(test)]`,
+        // `ref_cache::kept()` is thread-local (while production uses a single
+        // process-wide table), so a 1-element `par_iter` stays on the calling
+        // thread and deterministically hits the same test-thread table.
+        for (label, root, expected_last_commit) in [
+            ("active", &active_root, None),
+            ("quiet", &quiet_root, Some(long_ago)),
+        ] {
+            let paths = vec![root.to_str().unwrap().to_string()];
+            let first = fleet_snapshot(&paths, None);
+            assert_eq!(first.repos.len(), 1, "{first:?}");
+            assert!(first.repos[0].commits_ok && first.repos[0].last_commit_ok);
+            if let Some(expected) = expected_last_commit {
+                assert_eq!(first.repos[0].last_commit_epoch, expected);
+            }
+
+            let mark = crate::engine::process::spawn_log::spawns_in(root).len();
+            let second = fleet_snapshot(&paths, None);
+            assert_eq!(second.repos.len(), 1, "{second:?}");
+            assert_eq!(
+                second.repos[0].last_commit_epoch,
+                first.repos[0].last_commit_epoch
+            );
+
+            let fresh: Vec<_> = crate::engine::process::spawn_log::spawns_in(root)
+                .into_iter()
+                .skip(mark)
+                .collect();
+            let log_spawns: Vec<_> = fresh
+                .iter()
+                .filter(|argv| argv.iter().any(|a| a == "log"))
+                .collect();
+            assert!(
+                log_spawns.is_empty(),
+                "second fleet_snapshot on unchanged {label} repo must serve git log from ref_cache: {log_spawns:?}"
+            );
+            let worktree_spawns: Vec<_> = fresh
+                .iter()
+                .filter(|argv| argv.iter().any(|a| a == "worktree"))
+                .collect();
+            assert!(
+                worktree_spawns.is_empty(),
+                "second fleet_snapshot on unchanged {label} repo must reuse CollisionMemo::listing: {worktree_spawns:?}"
+            );
+        }
     }
 }
 

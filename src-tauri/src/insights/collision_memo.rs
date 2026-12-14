@@ -241,9 +241,27 @@ impl CollisionMemo {
         focus: &str,
         observation: &live_sessions::Observation,
     ) -> MemoizedCollision {
+        if let Err(error) = crate::engine::git_cli::validate_repo_git_safe(repo_path) {
+            return MemoizedCollision {
+                risk: empty_collisions(error.into_message()),
+                age_ms: 0,
+            };
+        }
         let key = memo_key(repo_path);
         let oldest = AtomicU64::new(0);
-        let (mut risk, list_age) = self.assemble(&key, repo_path, focus, observation, &oldest, &[]);
+        let floor = Instant::now()
+            .checked_sub(self.ttl)
+            .unwrap_or_else(Instant::now);
+        let (mut risk, list_age) = self.assemble(
+            &key,
+            repo_path,
+            Some(focus),
+            None,
+            observation,
+            &oldest,
+            &[],
+            floor,
+        );
 
         // A failure beside a listing served from memory may be the listing
         // itself being out of date. One scan from scratch settles it; a failure
@@ -251,7 +269,16 @@ impl CollisionMemo {
         if !risk.ok && list_age > Duration::ZERO {
             self.lists.forget(&key);
             risk = self
-                .assemble(&key, repo_path, focus, observation, &oldest, &[])
+                .assemble(
+                    &key,
+                    repo_path,
+                    Some(focus),
+                    None,
+                    observation,
+                    &oldest,
+                    &[],
+                    floor,
+                )
                 .0;
         }
 
@@ -264,7 +291,16 @@ impl CollisionMemo {
             .collect();
         if !contended.is_empty() {
             risk = self
-                .assemble(&key, repo_path, focus, observation, &oldest, &contended)
+                .assemble(
+                    &key,
+                    repo_path,
+                    Some(focus),
+                    None,
+                    observation,
+                    &oldest,
+                    &contended,
+                    floor,
+                )
                 .0;
         }
 
@@ -291,6 +327,85 @@ impl CollisionMemo {
             risk,
             age_ms: oldest.load(Ordering::Relaxed),
         }
+    }
+
+    /// Repo-wide collision scan for `repo_path`, reusing the cached worktree
+    /// listing within [`TTL`] and vouched `status_cell` reads on watched
+    /// worktrees. Any worktree reporting an overlapping file (or a dirty shared
+    /// worktree) is re-read without reuse so positive alerts never rely on
+    /// stale memory.
+    pub(crate) fn risk(
+        &self,
+        repo_path: &str,
+        observation: &live_sessions::Observation,
+    ) -> CollisionRisk {
+        if let Err(error) = crate::engine::git_cli::validate_repo_git_safe(repo_path) {
+            return empty_collisions(error.into_message());
+        }
+        let key = memo_key(repo_path);
+        let oldest = AtomicU64::new(0);
+        let mut scan_started = Instant::now();
+        let (mut risk, list_age) = self.assemble(
+            &key,
+            repo_path,
+            None,
+            None,
+            observation,
+            &oldest,
+            &[],
+            scan_started,
+        );
+
+        // A failure beside a listing served from memory may be the listing
+        // itself being out of date (e.g. a worktree removed within TTL).
+        if !risk.ok && list_age > Duration::ZERO {
+            self.lists.forget(&key);
+            scan_started = Instant::now();
+            risk = self
+                .assemble(
+                    &key,
+                    repo_path,
+                    None,
+                    None,
+                    observation,
+                    &oldest,
+                    &[],
+                    scan_started,
+                )
+                .0;
+        }
+
+        // Any worktree reporting an overlapping file or dirty shared-worktree
+        // files is re-read without reuse before the positive is believed.
+        let mut contended: Vec<String> = risk
+            .items
+            .iter()
+            .flat_map(|item| item.worktrees.iter().map(|party| party.path.clone()))
+            .chain(
+                risk.shared_worktrees
+                    .iter()
+                    .filter(|wt| !wt.files.is_empty())
+                    .map(|wt| wt.path.clone()),
+            )
+            .collect();
+        contended.sort();
+        contended.dedup();
+        if !contended.is_empty() {
+            risk = self
+                .assemble(
+                    &key,
+                    repo_path,
+                    None,
+                    None,
+                    observation,
+                    &oldest,
+                    &contended,
+                    scan_started,
+                )
+                .0;
+        }
+
+        risk
     }
 
     /// The worktree listing of `repo_path` (`key` is its canonical path) and
@@ -322,43 +437,46 @@ impl CollisionMemo {
         self.lists.forget(key);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn assemble(
         &self,
         key: &str,
         repo_path: &str,
-        focus: &str,
+        focus: Option<&str>,
+        deadline: Option<&worktree::ScanDeadline>,
         observation: &live_sessions::Observation,
         oldest: &AtomicU64,
         refresh: &[String],
+        not_before: Instant,
     ) -> (CollisionRisk, Duration) {
-        let ttl = self.ttl;
         let (listed, list_age) = self.listing(key, repo_path);
         oldest.fetch_max(list_age.as_millis() as u64, Ordering::Relaxed);
         let list = match listed {
             Ok(list) => list,
             Err(error) => return (empty_collisions(error.into_message()), list_age),
         };
-        let read = |path: &str, _deadline: Option<&worktree::ScanDeadline>| -> PathsRead {
-            // No deadline: a shared read must not end at one caller's clock.
-            // A worktree named in `refresh` is read for this call, whatever the
-            // cell holds.
-            // Any other worktree may be answered from a kept read its live
-            // watch vouches for (no event since it was read); a named one is
-            // always a real read.
-            let now = Instant::now();
+        let read = |path: &str, deadline: Option<&worktree::ScanDeadline>| -> PathsRead {
+            // A worktree named in `refresh` is read for this call without
+            // reuse, whatever the cell holds. Any other worktree may be
+            // answered from a kept read its live watch vouches for (no event
+            // since it was read) or from a read begun at or after `not_before`.
             let read = if refresh.iter().any(|named| named == path) {
-                read_cancel::without_reuse(|| changed_paths_since(path, None, now))?
+                let now = Instant::now();
+                read_cancel::without_reuse(|| changed_paths_since(path, deadline, now))?
             } else {
-                let not_before = now.checked_sub(ttl).unwrap_or(now);
-                read_cancel::with_reuse_unchanged(|| changed_paths_since(path, None, not_before))?
+                read_cancel::with_reuse_unchanged(|| {
+                    changed_paths_since(path, deadline, not_before)
+                })?
             };
             oldest.fetch_max(read.age.as_millis() as u64, Ordering::Relaxed);
             let mut paths = read.paths;
-            crate::engine::worktree::fold_status_paths_for_focus(
-                std::path::Path::new(path),
-                focus,
-                &mut paths,
-            );
+            if let Some(focus) = focus {
+                crate::engine::worktree::fold_status_paths_for_focus(
+                    std::path::Path::new(path),
+                    focus,
+                    &mut paths,
+                );
+            }
             Ok((paths, read.truncated))
         };
         let live = live_in(observation, &list);
@@ -366,10 +484,10 @@ impl CollisionMemo {
             collision_from_list_reading(
                 &list,
                 &live,
-                None,
+                deadline,
                 &read,
                 CollisionScope {
-                    focus: Some(focus),
+                    focus,
                     involving: None,
                 },
             ),
