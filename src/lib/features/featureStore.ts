@@ -121,11 +121,18 @@ export function createFeatureStore(deps: FeatureStoreDeps = {}): FeatureStore {
   }
 
   if (isTauri()) {
-    void listen(FEATURES_CHANGED_EVENT, () => {
-      void load();
-    }).catch(() => {
+    try {
+      const result = listen(FEATURES_CHANGED_EVENT, () => {
+        void load();
+      });
+      if (result && typeof result.catch === "function") {
+        void result.catch(() => {
+          /* ignore listener setup failures in non-Tauri or test contexts */
+        });
+      }
+    } catch {
       /* ignore listener setup failures in non-Tauri or test contexts */
-    });
+    }
   }
 
   return {

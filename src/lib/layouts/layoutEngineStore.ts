@@ -298,13 +298,20 @@ export function createLayoutEngineStore(deps: LayoutEngineStoreDeps = {}): Layou
   }
 
   if (isDesktop()) {
-    void listenFn(LAYOUT_CHANGED_EVENT, () => {
-      syncFromStorage();
-      const repo = get(state).lastRepoPath;
-      void refresh(repo);
-    }).catch(() => {
+    try {
+      const result = listenFn(LAYOUT_CHANGED_EVENT, () => {
+        syncFromStorage();
+        const repo = get(state).lastRepoPath;
+        void refresh(repo);
+      });
+      if (result && typeof result.catch === "function") {
+        void result.catch(() => {
+          /* ignore listener setup failures in non-Tauri or test contexts */
+        });
+      }
+    } catch {
       /* ignore listener setup failures in non-Tauri or test contexts */
-    });
+    }
   }
 
   return {

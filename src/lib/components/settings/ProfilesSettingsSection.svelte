@@ -44,9 +44,11 @@
   let statusMsg = $state<string | null>(null);
   let errorMsg = $state<string | null>(null);
 
+  const currentRepoPath = $derived($repoStore.currentPath ?? null);
+
   $effect(() => {
     if (part === "layouts") {
-      void layoutEngineStore.refresh($repoStore.currentPath ?? null);
+      void layoutEngineStore.refresh(currentRepoPath);
     }
   });
 
@@ -393,7 +395,7 @@
       <div>
         <h3 class="gp-label">Declarative Split Layouts</h3>
         <p class="text-micro text-textMuted mt-0.5">
-          User layouts from <code>~/.config/waylode/layouts/*.json</code> and repository layouts from <code>.gitpulse/layouts.json</code>.
+          User layouts from JSON files in <code>~/.config/waylode/layouts/</code> and repository layouts from <code>.gitpulse/layouts.json</code>.
         </p>
       </div>
       <div class="flex items-center gap-1.5 shrink-0">
