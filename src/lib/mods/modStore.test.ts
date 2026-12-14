@@ -269,11 +269,13 @@ describe("projectSlots and slot node validation", () => {
         { id: "   ", slot: "sidebar:footer", node: { kind: "spacer" } },
         { id: "unknown-slot", slot: "sidebar:header", node: { kind: "spacer" } },
         { id: "ok-spacer", slot: "sidebar:footer", node: { kind: "spacer" } },
+        { id: "ok-spacer", slot: "sidebar:footer", node: { kind: "divider" } },
       ]),
     );
 
     expect(projected).toHaveLength(1);
     expect(projected[0].id).toBe("demo:ok-spacer");
+    expect(projected[0].node).toEqual({ kind: "spacer" });
     expect(parseSlotContributionNode(null)).toBeNull();
     expect(parseSlotContributionNode([])).toBeNull();
   });

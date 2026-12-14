@@ -72,14 +72,19 @@ function applyInjectedCss(snapshot: ModsSnapshot) {
 export function projectSlots(snapshot: ModsSnapshot): SlotContribution[] {
   if (snapshot.safeMode) return [];
   const out: SlotContribution[] = [];
+  const seenIds = new Set<string>();
   for (const mod of snapshot.mods) {
     if (!mod.active) continue;
     for (const entry of mod.manifest.slots) {
-      if (!isSlotId(entry.slot) || !entry.id.trim()) continue;
+      const entryId = entry.id.trim();
+      if (!isSlotId(entry.slot) || !entryId) continue;
+      const fullId = `${mod.manifest.id}:${entryId}`;
+      if (seenIds.has(fullId)) continue;
       const node = parseSlotContributionNode(entry.node);
       if (!node) continue;
+      seenIds.add(fullId);
       out.push({
-        id: `${mod.manifest.id}:${entry.id}`,
+        id: fullId,
         modId: mod.manifest.id,
         slot: entry.slot,
         priority: entry.priority ?? undefined,

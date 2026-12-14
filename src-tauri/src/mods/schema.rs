@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashSet;
 
 pub const MOD_SCHEMA_ID: &str = "waylode-mod/1";
 pub const MAX_MOD_MANIFEST_BYTES: usize = 256 * 1024;
@@ -34,7 +35,7 @@ pub enum SlotTone {
 /// Typed in Rust so malformed nodes are rejected at manifest validation time
 /// rather than reaching the webview.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SlotNode {
     Text {
         text: String,
@@ -274,8 +275,9 @@ pub fn validate_manifest_value(val: &Value) -> Result<ModManifest, Vec<String>> 
     if manifest.slots.len() > MAX_SLOTS {
         errors.push("Too many slot contributions".into());
     }
+    let mut seen_slot_ids = HashSet::new();
     for (idx, entry) in manifest.slots.iter().enumerate() {
-        validate_slot_contribution(entry, idx, &mut errors);
+        validate_slot_contribution(entry, idx, &mut seen_slot_ids, &mut errors);
     }
 
     if errors.is_empty() {
@@ -285,9 +287,17 @@ pub fn validate_manifest_value(val: &Value) -> Result<ModManifest, Vec<String>> 
     }
 }
 
-fn validate_slot_contribution(entry: &ModSlotContribution, idx: usize, errors: &mut Vec<String>) {
-    if entry.id.trim().is_empty() {
+fn validate_slot_contribution<'a>(
+    entry: &'a ModSlotContribution,
+    idx: usize,
+    seen_ids: &mut HashSet<&'a str>,
+    errors: &mut Vec<String>,
+) {
+    let trimmed_id = entry.id.trim();
+    if trimmed_id.is_empty() {
         errors.push(format!("slots[{idx}].id must not be empty"));
+    } else if !seen_ids.insert(trimmed_id) {
+        errors.push(format!("slots[{idx}].id '{trimmed_id}' is duplicated"));
     }
     if !is_valid_slot_id(&entry.slot) {
         errors.push(format!(
@@ -553,6 +563,7 @@ mod tests {
     #[test]
     fn rejects_non_finite_progress_values() {
         let mut errors = Vec::new();
+        let mut seen_ids = HashSet::new();
         let nan_entry = ModSlotContribution {
             id: "nan".into(),
             slot: "sidebar:footer".into(),
@@ -564,9 +575,51 @@ mod tests {
                 max: Some(f64::INFINITY),
             },
         };
-        validate_slot_contribution(&nan_entry, 0, &mut errors);
+        validate_slot_contribution(&nan_entry, 0, &mut seen_ids, &mut errors);
         let joined = errors.join("\n");
         assert!(joined.contains("slots[0].node.value must be a finite non-negative number"));
         assert!(joined.contains("slots[0].node.max must be a finite positive number"));
+    }
+
+    #[test]
+    fn rejects_duplicate_slot_ids_and_unknown_node_fields() {
+        let dup_json = serde_json::json!({
+            "schema": MOD_SCHEMA_ID,
+            "id": "dup-slots",
+            "name": "Dup Slots",
+            "version": "1.0.0",
+            "slots": [
+                {
+                    "id": "same",
+                    "slot": "sidebar:footer",
+                    "node": { "kind": "text", "text": "One" }
+                },
+                {
+                    "id": "same",
+                    "slot": "statusbar:left",
+                    "node": { "kind": "text", "text": "Two" }
+                }
+            ]
+        });
+        let dup_errs = validate_manifest_value(&dup_json).unwrap_err();
+        assert!(dup_errs
+            .iter()
+            .any(|e| e.contains("slots[1].id 'same' is duplicated")));
+
+        let unknown_field_json = serde_json::json!({
+            "schema": MOD_SCHEMA_ID,
+            "id": "typo-slot",
+            "name": "Typo Slot",
+            "version": "1.0.0",
+            "slots": [
+                {
+                    "id": "txt",
+                    "slot": "sidebar:footer",
+                    "node": { "kind": "text", "text": "Hi", "tnoe": "ok" }
+                }
+            ]
+        });
+        let typo_errs = validate_manifest_value(&unknown_field_json).unwrap_err();
+        assert!(typo_errs.iter().any(|e| e.contains("Schema mismatch")));
     }
 }
