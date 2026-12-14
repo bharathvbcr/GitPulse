@@ -9,6 +9,7 @@ pub mod avatars;
 pub mod ci_watch_playbook;
 pub mod forge;
 pub mod outcome;
+pub mod pr_gate;
 pub mod pr_worktree;
 /// Used by the crash report's commands, which only the app registers.
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
@@ -2795,6 +2796,91 @@ pub fn execute_outbox_update_issue(
     }
 }
 
+/// Structured remote check/status entry extracted from `statusCheckRollup`
+/// (such as `devcouncil/pr-gate` commit statuses or check runs).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PrGateRemoteCheck {
+    pub context: String,
+    pub state: String,
+    pub raw_state: String,
+    pub description: String,
+    pub target_url: String,
+}
+
+fn sanitize_http_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        trimmed.to_string()
+    } else {
+        String::new()
+    }
+}
+
+fn normalize_pr_gate_state(raw: &str) -> String {
+    match raw {
+        "SUCCESS" => "success".into(),
+        "FAILURE" | "TIMED_OUT" | "ACTION_REQUIRED" | "CANCELLED" | "STARTUP_FAILURE" => {
+            "failure".into()
+        }
+        "ERROR" => "error".into(),
+        "PENDING" | "IN_PROGRESS" | "QUEUED" | "EXPECTED" | "WAITING" => "pending".into(),
+        _ => "unknown".into(),
+    }
+}
+
+fn extract_pr_gate_checks(value: &Option<serde_json::Value>) -> Vec<PrGateRemoteCheck> {
+    let Some(v) = value else {
+        return Vec::new();
+    };
+    let checks: Vec<&serde_json::Value> = match v {
+        serde_json::Value::Array(items) => items.iter().collect(),
+        other => vec![other],
+    };
+    let mut out = Vec::new();
+    for check in checks {
+        let context = check
+            .get("context")
+            .or_else(|| check.get("name"))
+            .and_then(|s| s.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        let lower = context.to_ascii_lowercase();
+        if lower != pr_gate::PR_GATE_STATUS_CONTEXT && !lower.starts_with("devcouncil/pr-gate") {
+            continue;
+        }
+        let raw_state = check
+            .get("state")
+            .or_else(|| check.get("conclusion"))
+            .or_else(|| check.get("status"))
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_uppercase();
+        let state = normalize_pr_gate_state(&raw_state);
+        let description = check
+            .get("description")
+            .or_else(|| check.get("title"))
+            .or_else(|| check.get("workflowName"))
+            .and_then(|s| s.as_str())
+            .map(sanitize_gh_title)
+            .unwrap_or_default();
+        let target_url = check
+            .get("targetUrl")
+            .or_else(|| check.get("detailsUrl"))
+            .and_then(|s| s.as_str())
+            .map(sanitize_http_url)
+            .unwrap_or_default();
+        out.push(PrGateRemoteCheck {
+            context: sanitize_gh_title(context),
+            state,
+            raw_state,
+            description,
+            target_url,
+        });
+    }
+    out
+}
+
 /// One pull request in detail, from `gh pr view`: what a reader needs before
 /// reviewing or merging it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2811,6 +2897,8 @@ pub struct PullRequestDetail {
     /// `--match-head-commit`, so a push after the reader looked refuses the
     /// merge instead of merging commits nobody reviewed here.
     pub head_oid: String,
+    /// The base commit as gh saw it (`baseRefOid`), used by local `pr-gate`.
+    pub base_oid: String,
     pub body: String,
     /// True when `body` was cut at [`PR_BODY_DISPLAY_BYTES`].
     pub body_truncated: bool,
@@ -2823,6 +2911,9 @@ pub struct PullRequestDetail {
     pub merge_state: String,
     pub review_decision: String,
     pub ci_status: String,
+    /// Structured `devcouncil/pr-gate` entries preserved from `statusCheckRollup`.
+    #[serde(default)]
+    pub pr_gate_checks: Vec<PrGateRemoteCheck>,
 }
 
 /// How much of a pull request's description the detail view carries.
@@ -2843,6 +2934,8 @@ struct GhPullRequestDetail {
     base_ref_name: String,
     #[serde(rename = "headRefOid", default)]
     head_ref_oid: String,
+    #[serde(rename = "baseRefOid", default)]
+    base_ref_oid: String,
     #[serde(default)]
     body: String,
     #[serde(default)]
@@ -2870,7 +2963,7 @@ fn pr_view_leading_args(number: &str) -> Vec<&str> {
         "view",
         number,
         "--json",
-        "number,title,state,url,isDraft,author,headRefName,baseRefName,headRefOid,body,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup",
+        "number,title,state,url,isDraft,author,headRefName,baseRefName,headRefOid,baseRefOid,body,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup",
     ]
 }
 
@@ -2898,6 +2991,7 @@ fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
         head_ref: pr.head_ref_name,
         base_ref: pr.base_ref_name,
         head_oid: pr.head_ref_oid,
+        base_oid: pr.base_ref_oid,
         body,
         body_truncated,
         additions: pr.additions,
@@ -2907,6 +3001,7 @@ fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
         merge_state: pr.merge_state_status,
         review_decision: pr.review_decision.unwrap_or_default(),
         ci_status: summarize_checks(&pr.status_check_rollup),
+        pr_gate_checks: extract_pr_gate_checks(&pr.status_check_rollup),
     })
 }
 

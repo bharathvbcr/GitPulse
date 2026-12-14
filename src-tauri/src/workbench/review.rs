@@ -294,11 +294,14 @@ pub struct AttemptReview {
 }
 
 /// Reads one attempt's review — and, with `decision`, records the person's
-/// decision on its current range first.
+/// decision on its current range first. When `pre_review` is supplied, the
+/// structured report is attached to the `change_review` payload and `approve`
+/// is refused fail-closed if the report recommends `deny`.
 pub(crate) fn attempt_review(
     state: &WorkbenchState,
     run_id: &str,
     decision: Option<(&str, Option<&str>)>,
+    pre_review: Option<&super::pre_review::PreReviewReport>,
 ) -> Result<AttemptReview, CommandError> {
     let run = state
         .request("runs.get", &json!({"id": run_id}).to_string())
@@ -336,7 +339,14 @@ pub(crate) fn attempt_review(
                 "this attempt has not ended; its commits can be reviewed once it has".into(),
             );
         }
-        record(state, &run, &payload, decision, note).map_err(|e| e.message)?;
+        if let Some(report) = pre_review {
+            super::pre_review::record_pre_review_in_change_review(
+                state, &run, &payload, report, decision, note,
+            )
+            .map_err(|e| e.message)?;
+        } else {
+            record(state, &run, &payload, decision, note).map_err(|e| e.message)?;
+        }
     }
     let review = review_of(state, run_id, &tip).map_err(|e| e.message)?;
     let gate = crate::harness::review::common_dir(repo)
@@ -552,5 +562,89 @@ mod tests {
         crate::tool_config::set_review_gate(Some(&gate::common_dir(&root).unwrap()), Some(false))
             .unwrap();
         assert!(gate::gate(repo, &["git", "merge", BRANCH]).is_ok());
+    }
+
+    #[test]
+    fn attempt_review_attaches_pre_review_and_blocks_approve_on_deny() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let profile = dir.path().join("profile.sqlite");
+        let _profile = use_test_profile(&profile);
+        let state = WorkbenchState(Arc::new(super::super::Inner {
+            path: Some(profile.clone()),
+            ..super::super::Inner::default()
+        }));
+        let (run, tip) = ended_attempt(&root, &state);
+        let base = run["head_oid"].as_str().unwrap();
+
+        let deny_report = super::super::pre_review::build_pre_review_report(
+            BRANCH,
+            base,
+            &tip,
+            vec![super::super::pre_review::PreReviewFinding {
+                file: "agent.txt".into(),
+                line: 1,
+                severity: super::super::pre_review::PreReviewSeverity::Critical,
+                category: super::super::pre_review::PreReviewCategory::Security,
+                message: "Hardcoded credential detected".into(),
+                suggestion: None,
+                redacted: true,
+            }],
+            false,
+        );
+        let err = attempt_review(
+            &state,
+            "attempt",
+            Some(("approve", None)),
+            Some(&deny_report),
+        )
+        .unwrap_err();
+        assert!(
+            err.message().contains("critical or security-error"),
+            "{}",
+            err.message()
+        );
+
+        let clean_report = super::super::pre_review::build_pre_review_report(
+            BRANCH,
+            base,
+            &tip,
+            Vec::new(),
+            false,
+        );
+        let approved = attempt_review(
+            &state,
+            "attempt",
+            Some(("approve", Some("pre-review clean"))),
+            Some(&clean_report),
+        )
+        .unwrap();
+        assert_eq!(
+            approved.review,
+            ReviewStatus::Approved {
+                note: Some("pre-review clean".into())
+            }
+        );
+
+        let page = state
+            .with_store(|store| {
+                query(
+                    store,
+                    "decisions.list",
+                    &json!({"run_id": "attempt", "limit": 20}).to_string(),
+                )
+            })
+            .unwrap();
+        let item = page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["kind"] == "change_review")
+            .expect("change_review decision persisted");
+        let stored_payload: Value =
+            serde_json::from_str(item["payload"].as_str().unwrap()).unwrap();
+        assert_eq!(stored_payload["pre_review"]["mode"], "inspect");
+        assert_eq!(stored_payload["pre_review"]["read_only"], true);
+        assert_eq!(stored_payload["pre_review"]["recommendation"], "approve");
     }
 }

@@ -38,6 +38,7 @@ pub(crate) mod notifications;
 #[path = "workbench/notifications_headless.rs"]
 pub(crate) mod notifications;
 mod organize;
+pub mod pre_review;
 pub(crate) mod process_birth;
 mod queue_driver;
 pub(crate) mod rate_governor;

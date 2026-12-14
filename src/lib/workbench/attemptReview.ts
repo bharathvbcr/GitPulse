@@ -32,14 +32,82 @@ export interface AttemptReview {
   gate_error: string | null;
 }
 
+export type PreReviewSeverity = "info" | "warning" | "error" | "critical";
+
+export type PreReviewCategory = "correctness" | "security" | "tests" | "scope" | "performance" | "style";
+
+export type PreReviewRecommendation = "approve" | "request_changes" | "deny";
+
+/** Mirrors `PreReviewFinding` in src-tauri/src/workbench/pre_review.rs. */
+export interface PreReviewFinding {
+  file: string;
+  line: number;
+  severity: PreReviewSeverity;
+  category: PreReviewCategory;
+  message: string;
+  suggestion?: string;
+  redacted: boolean;
+}
+
+/** Mirrors `PreReviewReport` in src-tauri/src/workbench/pre_review.rs. */
+export interface PreReviewReport {
+  mode: string;
+  read_only: boolean;
+  branch: string;
+  base_oid: string;
+  head_oid: string;
+  findings: PreReviewFinding[];
+  counts: Record<string, number>;
+  recommendation: PreReviewRecommendation;
+  truncated: boolean;
+  redactions_applied: number;
+  degraded: boolean;
+  degraded_reason?: string;
+}
+
+export interface AttemptPreReviewScanParams {
+  branch: string;
+  baseOid: string;
+  headOid: string;
+  diffText?: string;
+  repoPath?: string | null;
+}
+
 export function readAttemptReview(runId: string): Promise<AttemptReview> {
   return invoke<AttemptReview>("cmd_attempt_review", { runId });
 }
 
-/** `merge_unreviewed` needs a note: the store refuses an override without one. */
-export function recordAttemptReview(runId: string, decision: ReviewDecision, note: string): Promise<AttemptReview> {
+/**
+ * Runs a local read-only pre-review scan (`devcouncil pr-gate` when available
+ * outside the repository, or static diff fallback with `degraded: true`).
+ */
+export function runAttemptPreReviewScan(params: AttemptPreReviewScanParams): Promise<PreReviewReport> {
+  return invoke<PreReviewReport>("cmd_pre_review_scan", {
+    branch: params.branch,
+    baseOid: params.baseOid,
+    headOid: params.headOid,
+    diffText: params.diffText ?? "",
+    repoPath: params.repoPath ?? null,
+  });
+}
+
+/**
+ * `merge_unreviewed` needs a note: the store refuses an override without one.
+ * When `preReview` is provided, the host attaches it to the `change_review`
+ * payload and refuses `approve` if `recommendation` is `"deny"`.
+ */
+export function recordAttemptReview(
+  runId: string,
+  decision: ReviewDecision,
+  note: string,
+  preReview?: PreReviewReport | null,
+): Promise<AttemptReview> {
   const trimmed = note.trim();
-  return invoke<AttemptReview>("cmd_attempt_review_record", { runId, decision, note: trimmed ? trimmed : null });
+  const args: Record<string, unknown> = { runId, decision, note: trimmed ? trimmed : null };
+  if (preReview) {
+    args.preReview = preReview;
+  }
+  return invoke<AttemptReview>("cmd_attempt_review_record", args);
 }
 
 export function setReviewGate(repoPath: string, enabled: boolean): Promise<void> {
