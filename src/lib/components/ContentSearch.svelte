@@ -13,6 +13,8 @@
     fixedStrings: boolean;
     ignoreCase: boolean;
     revision: string;
+    includeGlobs: string;
+    excludeGlobs: string;
     report: RememberedReport | null;
     executedPattern: string;
     executedFixedStrings: boolean;
@@ -80,6 +82,8 @@
   let fixedStrings = $state(true);
   let ignoreCase = $state(true);
   let revision = $state("");
+  let includeGlobs = $state("");
+  let excludeGlobs = $state("");
   // Replaced wholesale by each answer, never edited in place.
   let report = $state.raw<ContentSearchReport | null>(null);
   let executedPattern = $state("");
@@ -120,6 +124,13 @@
     token = null;
   }
 
+  function parseGlobList(raw: string): string[] {
+    return raw
+      .split(",")
+      .map((entry) => entry.trim())
+      .filter(Boolean);
+  }
+
   /** Runs the search for the current pattern; the host's field calls it on Enter. */
   export async function run() {
     const repo = effectiveRepoPath;
@@ -134,10 +145,14 @@
     const submittedPattern = pattern;
     const submittedFixed = fixedStrings;
     const submittedIgnoreCase = ignoreCase;
+    const parsedIncludeGlobs = parseGlobList(includeGlobs);
+    const parsedExcludeGlobs = parseGlobList(excludeGlobs);
     const options: ContentSearchOptions = {
       fixed_strings: submittedFixed,
       ignore_case: submittedIgnoreCase,
       revision: revision.trim() || null,
+      ...(parsedIncludeGlobs.length > 0 ? { include_globs: parsedIncludeGlobs } : {}),
+      ...(parsedExcludeGlobs.length > 0 ? { exclude_globs: parsedExcludeGlobs } : {}),
     };
     try {
       const next = await invoke<ContentSearchReport>("cmd_search_content", {
@@ -208,6 +223,8 @@
       fixedStrings = memo?.fixedStrings ?? true;
       ignoreCase = memo?.ignoreCase ?? true;
       revision = memo?.revision ?? "";
+      includeGlobs = memo?.includeGlobs ?? "";
+      excludeGlobs = memo?.excludeGlobs ?? "";
       report = memo?.report ?? null;
       executedPattern = memo?.executedPattern ?? "";
       executedFixedStrings = memo?.executedFixedStrings ?? true;
@@ -222,6 +239,8 @@
       fixedStrings,
       ignoreCase,
       revision,
+      includeGlobs,
+      excludeGlobs,
       report,
       executedPattern,
       executedFixedStrings,
@@ -248,6 +267,22 @@
       {:else}
         <button type="submit" class="gp-btn shrink-0 px-2.5! text-meta!" data-size="sm" disabled={!pattern}>Search</button>
       {/if}
+    </div>
+    <div class="flex flex-col gap-1 min-w-0">
+      <input
+        class="gp-field min-w-0 font-mono"
+        placeholder="Include globs (e.g. src/**/*.ts)"
+        aria-label="Include path globs"
+        data-search-include-globs
+        bind:value={includeGlobs}
+      />
+      <input
+        class="gp-field min-w-0 font-mono"
+        placeholder="Exclude globs (e.g. **/*.test.ts, dist/**)"
+        aria-label="Exclude path globs"
+        data-search-exclude-globs
+        bind:value={excludeGlobs}
+      />
     </div>
     <div class="flex flex-wrap items-center gap-x-3 gap-y-1 px-0.5">
       <label class="flex items-center gap-1 text-meta text-textMuted"><Checkbox ariaLabel="Regex" checked={!fixedStrings} onchange={(next) => (fixedStrings = !next)} /> regex</label>

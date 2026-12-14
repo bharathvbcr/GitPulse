@@ -228,6 +228,7 @@
   } from "./lib/stores/keymapStore";
   import { focusModeStore } from "./lib/stores/focusModeStore";
   import type { RegisteredActionId } from "./lib/palette/actionRegistry";
+  import type { PaletteMode } from "./lib/palette/modes";
   import LeaderHud from "./lib/components/LeaderHud.svelte";
   import type { QuitTerminals } from "./lib/terminal/quitChoice";
   import { listAllLiveRuns } from "./lib/workbench/client";
@@ -276,6 +277,7 @@
   // can reach it; see the global keydown handler.
   let paletteMounted = $state(false);
   let paletteOpenSignal = $state(0);
+  let paletteInitialMode = $state<PaletteMode>("commands");
 
   function openCloneDialog() { isCloneModalOpen = true; }
   function openRebaseDialog() { isRebaseModalOpen = true; }
@@ -283,6 +285,14 @@
 
   /** Arms the palette chunk and asks it to open once it is there. */
   function openCommandPalette() {
+    paletteInitialMode = "commands";
+    paletteMounted = true;
+    paletteOpenSignal += 1;
+  }
+
+  /** Arms the palette chunk directly in file quick-open mode. */
+  function openFileQuickOpen() {
+    paletteInitialMode = "files";
     paletteMounted = true;
     paletteOpenSignal += 1;
   }
@@ -969,6 +979,9 @@
         case "palette.open":
           openCommandPalette();
           return true;
+        case "palette.files":
+          openFileQuickOpen();
+          return true;
         case "shortcuts.open":
           isShortcutsOpen = true;
           return true;
@@ -1000,6 +1013,7 @@
      */
     const APP_KEYMAP_ACTIONS: ReadonlySet<string> = new Set([
       "palette.open",
+      "palette.files",
       "shortcuts.open",
       "settings.open",
       "terminal.dock",
@@ -1093,6 +1107,13 @@
             if (!paletteMounted) {
               e.preventDefault();
               openCommandPalette();
+              return;
+            }
+            break;
+          case "palette.files":
+            if (!paletteMounted) {
+              e.preventDefault();
+              openFileQuickOpen();
               return;
             }
             break;
@@ -2141,7 +2162,7 @@
       <LazyMount load={loadShortcutsModal} name="The shortcuts sheet" props={{ isOpen: isShortcutsOpen, onClose: () => (isShortcutsOpen = false) }} />
     {/if}
     {#if paletteMounted}
-      <LazyMount load={loadCommandPalette} name="The command palette" props={{ openSignal: paletteOpenSignal, onClone: openCloneDialog, onRebase: openRebaseDialog }} />
+      <LazyMount load={loadCommandPalette} name="The command palette" props={{ openSignal: paletteOpenSignal, initialMode: paletteInitialMode, onClone: openCloneDialog, onRebase: openRebaseDialog }} />
     {/if}
     {#if branchCleanupMounted}
       <LazyMount load={loadBranchCleanupModal} name="Branch cleanup" props={{ isOpen: isBranchCleanupOpen, onClose: () => (isBranchCleanupOpen = false) }} />

@@ -189,6 +189,26 @@ pub async fn cmd_move_path(
     .await
 }
 
+/// Duplicates a file or directory inside the repository without overwriting
+/// existing paths. Checks destination write permission via `guard_file`.
+#[tauri::command(async)]
+pub async fn cmd_copy_path(
+    repo_path: String,
+    from: String,
+    to: String,
+) -> Result<Guarded<()>, IpcError> {
+    off_thread(move || {
+        let mut policy = None;
+        GitWriter::copy_path(&repo_path, &from, &to, |dest| {
+            policy = Some(guard_file(&repo_path, dest, "modify")?);
+            Ok(())
+        })?;
+        let policy = policy.ok_or("Copy did not produce a verdict")?;
+        Ok(Guarded { policy, output: () })
+    })
+    .await
+}
+
 /// Deletes a file or directory from the file tree: `git rm -r` for tracked
 /// content, `git clean -f -d` for untracked content, every line judged before
 /// the first runs. The frontend confirms first; this does not second-guess.

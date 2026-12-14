@@ -216,6 +216,9 @@ describe("built-in defaults keep the leniency the app always had", () => {
   it("opens the palette and the shortcut list with Ctrl on macOS", () => {
     expect(hits("palette.open", ev("k", { ctrlKey: true }))).toBe(true);
     expect(hits("palette.open", ev("K", { metaKey: true, shiftKey: true }))).toBe(true);
+    expect(hits("palette.files", ev("p", { metaKey: true }))).toBe(true);
+    expect(hits("palette.files", ev("p", { ctrlKey: true }))).toBe(true);
+    expect(hits("palette.files", ev("P", { metaKey: true, shiftKey: true }))).toBe(true);
     expect(hits("shortcuts.open", ev("/", { ctrlKey: true }))).toBe(true);
   });
 

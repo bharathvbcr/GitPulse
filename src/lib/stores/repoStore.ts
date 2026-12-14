@@ -1026,6 +1026,13 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         (path) => invokeFn("cmd_move_path", { repoPath: path, from, to }),
         { target },
       ),
+    copyPath: async (from: string, to: string, target?: MutationTarget | null) =>
+      runMutating(
+        "copy",
+        `${from} → ${to}`,
+        (path) => invokeFn("cmd_copy_path", { repoPath: path, from, to }),
+        { target },
+      ),
     deletePath: async (filePath: string, target?: MutationTarget | null) =>
       runMutating<DeleteOutcome>(
         "delete",

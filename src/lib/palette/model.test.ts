@@ -30,6 +30,7 @@ describe("palette query and relevance", () => {
     const files = [item("a", "CommandPalette.svelte", "src/lib/components/CommandPalette.svelte"), item("b", "Palette.ts", "src/canvas/Palette.ts")];
     expect(rankItems(files, "components palette").map(i => i.id)).toEqual(["a"]);
     expect(rankItems(files, "cmdplt").map(i => i.id)).toEqual(["a"]);
+    expect(rankItems(files, "slc/cmdplt").map(i => i.id)).toEqual(["a"]);
     expect(rankItems(files, "(a+)+$")).toEqual([]);
   });
   it("ranks a named destination above a broad view that mentions it later", () => {

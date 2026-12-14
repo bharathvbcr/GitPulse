@@ -9,7 +9,7 @@
   import { requestTreeReveal, revealRequest, treeRevealRequest } from "../files/revealRequests";
   import { overwriteNote } from "../files/overwriteNote";
   import { draftPaths } from "../files/openDocuments";
-  import { loadPersistedEditorTabs, savePersistedEditorTabs } from "../files/editorTabPersist";
+  import { loadPersistedEditorTabs, loadPersistedSplitTabs, savePersistedEditorTabs } from "../files/editorTabPersist";
   import {
     createLatestOwnerRegistry,
     editorFileSaveQueue,
@@ -18,6 +18,8 @@
 
   const tabCache = createRepoPanelCache<{
     tabs: EditorTabState;
+    secondaryTabs: EditorTabState;
+    splitRequested: boolean;
     explorerOpen: boolean;
     preferredSidePane: FileSidePane;
   }>({
@@ -124,7 +126,9 @@
 
   /** Id of the editor region the open-file tabs control. */
   const EDITOR_PANE_ID = "gitpulse-editor-pane";
+  const SECONDARY_EDITOR_PANE_ID = "gitpulse-editor-pane-secondary";
   let tabStrip: HTMLDivElement | undefined = $state();
+  let secondaryTabStrip: HTMLDivElement | undefined = $state();
   let livePulseToggle: HTMLButtonElement | undefined = $state();
   let pathStrip: HTMLElement | undefined = $state();
 
@@ -134,6 +138,9 @@
   // pulse sticks across repository switches and restarts.
   const dashboardOpen = $derived($livePulsePref.visible);
   let tabState = $state<Tabs>(emptyEditorTabs());
+  let secondaryTabState = $state<Tabs>(emptyEditorTabs());
+  let splitRequested = $state(false);
+  let activePane = $state<"primary" | "secondary">("primary");
   let fileViewRoot: HTMLDivElement | undefined = $state();
   let fileViewWidth = $state(0);
   let preferredSidePane = $state<FileSidePane>("explorer");
@@ -141,18 +148,23 @@
 
   /** How this page names itself to the open-file store, which owns every file's text, draft and save. */
   const HOLDER = "code-page";
+  const SECONDARY_HOLDER = "code-page-secondary";
   let prevLoadKey = "";
+  let prevSecondaryLoadKey = "";
   let hydratedRepo: string | null = null;
   let lastAppliedStoreFile = "";
   let viewerLease: LatestOwnerLease | null = null;
 
   let openTabs = $derived(tabState.tabs);
   let activeTabPath = $derived(tabState.active);
+  let secondaryOpenTabs = $derived(secondaryTabState.tabs);
+  let secondaryActiveTabPath = $derived(secondaryTabState.active);
   const browseFolderPath = $derived($explorerBrowseFolder?.folderPath ?? null);
   const isBrowseFolder = $derived(browseFolderPath !== null);
   const activeRoot = $derived(browseFolderPath ?? $currentRepoPath);
   /** The open file's document: its text, its one draft, and a refused save's conflict. */
   const activeDoc = $derived(documentIn($openDocuments, activeRoot, activeTabPath));
+  const secondaryDoc = $derived(documentIn($openDocuments, activeRoot, secondaryActiveTabPath));
   /**
    * A reload of the open file (a status change, an agent edit, a refused save)
    * swaps the blob in place, so the viewer keeps its scroll, selection, find
@@ -164,6 +176,12 @@
   const fileError = $derived(activeDoc?.error ?? null);
   let activeDraft = $derived(activeDoc?.draft ?? undefined);
   let activeTabDirty = $derived(activeDraft !== undefined);
+  const secondaryBlob = $derived(secondaryDoc?.blob ?? null);
+  const isLoadingSecondaryFile = $derived(Boolean(secondaryDoc?.loading));
+  const secondaryFileError = $derived(secondaryDoc?.error ?? null);
+  let secondaryDraft = $derived(secondaryDoc?.draft ?? undefined);
+  let secondaryTabDirty = $derived(secondaryDraft !== undefined);
+  let secondaryConflict = $derived(documentConflict(secondaryDoc));
   /** True when `path` carries a draft in the repository on screen; tracked when read in a template. */
   function isTabDirty(path: string): boolean {
     return documentIn($openDocuments, activeRoot, path)?.draft != null;
@@ -203,6 +221,7 @@
     containerWidth: fileViewWidth,
     explorerRequested: effectiveExplorerOpen,
     dashboardRequested: dashboardOpen,
+    splitRequested,
     preferredPane: preferredSidePane,
     compactPane,
   }));
@@ -210,7 +229,9 @@
   // which stays a fixed rail beside it. Each side column is a floating card
   // whose margins the editor has to leave room for too.
   let explorerReserve = $derived(
-    FILE_EDITOR_MIN_WIDTH + FILE_SIDE_CARD_GUTTERS + (paneLayout.dashboardVisible ? FILE_DASHBOARD_WIDTH + FILE_SIDE_CARD_GUTTERS : 0),
+    (paneLayout.secondaryEditorVisible ? 2 * FILE_EDITOR_MIN_WIDTH : FILE_EDITOR_MIN_WIDTH) +
+      FILE_SIDE_CARD_GUTTERS +
+      (paneLayout.dashboardVisible ? FILE_DASHBOARD_WIDTH + FILE_SIDE_CARD_GUTTERS : 0),
   );
 
   let pathSegments = $derived.by(() => (activeTabPath ? activeTabPath.split("/") : []));
@@ -229,22 +250,49 @@
         tabs: tabState.tabs,
         active: tabState.active,
       },
+      secondaryTabs: {
+        tabs: secondaryTabState.tabs,
+        active: secondaryTabState.active,
+      },
+      splitRequested,
       explorerOpen,
       preferredSidePane,
     });
     // Open tabs outlive this component (the cache, then storage), so they are
     // claimed in the store whether or not they are on screen.
     claimDocuments(repo, HOLDER, tabState.tabs.map((tab) => tab.path));
+    claimDocuments(repo, SECONDARY_HOLDER, secondaryTabState.tabs.map((tab) => tab.path));
     if (isExplorerBrowseFolder(repo)) return;
     savePersistedEditorTabs(repo, {
       tabs: tabState.tabs.map((tab) => ({ path: tab.path, preview: tab.preview })),
       active: tabState.active,
+      splitRequested,
+      secondaryTabs: secondaryTabState.tabs.map((tab) => ({ path: tab.path, preview: tab.preview })),
+      secondaryActive: secondaryTabState.active,
     }, commit);
+  }
+
+  function toggleSplit() {
+    splitRequested = !splitRequested;
+    if (splitRequested) {
+      if (secondaryTabState.tabs.length === 0 && tabState.active) {
+        secondaryTabState = openPinned(secondaryTabState, tabState.active);
+      }
+      activePane = "secondary";
+    } else {
+      activePane = "primary";
+    }
+    persistTabs(hydratedRepo);
   }
 
   function previewFile(path: string) {
     if (!path) return;
     compactPane = null;
+    if (paneLayout.secondaryEditorVisible && activePane === "secondary") {
+      secondaryTabState = openPreview(secondaryTabState, path, isDirtyHere);
+      persistTabs(hydratedRepo);
+      return;
+    }
     tabState = openPreview(tabState, path, isDirtyHere);
     repoStore.selectFilePath(path);
     persistTabs(hydratedRepo);
@@ -253,6 +301,11 @@
   function pinFile(path: string) {
     if (!path) return;
     compactPane = null;
+    if (paneLayout.secondaryEditorVisible && activePane === "secondary") {
+      secondaryTabState = openPinned(secondaryTabState, path);
+      persistTabs(hydratedRepo);
+      return;
+    }
     tabState = openPinned(tabState, path);
     repoStore.selectFilePath(path);
     persistTabs(hydratedRepo);
@@ -260,9 +313,51 @@
 
   function activateTab(path: string) {
     if (!path) return;
+    activePane = "primary";
     tabState = activateEditorTab(tabState, path);
     repoStore.selectFilePath(path);
     persistTabs(hydratedRepo);
+  }
+
+  function activateSecondaryTab(path: string) {
+    if (!path) return;
+    activePane = "secondary";
+    secondaryTabState = activateEditorTab(secondaryTabState, path);
+    persistTabs(hydratedRepo);
+  }
+
+  function pinSecondaryFile(path: string) {
+    if (!path) return;
+    activePane = "secondary";
+    secondaryTabState = openPinned(secondaryTabState, path);
+    persistTabs(hydratedRepo);
+  }
+
+  async function closeSecondaryTab(path: string, event?: MouseEvent) {
+    event?.stopPropagation();
+    const repo = hydratedRepo;
+    if (!repo) return;
+    const saveKeys = [documentKey(repo, path)];
+    await fileSaveQueue.whenIdle(saveKeys);
+    if (!isCurrentViewer(repo)) return;
+    const dirtyPaths = dirtyEditorTabPaths(
+      secondaryTabState,
+      [path],
+      (p) => hasDraft(repo, p) && !isHeldElsewhere(repo, p, SECONDARY_HOLDER),
+    );
+    if (dirtyPaths.length > 0) {
+      const confirmed = await askConfirm({
+        title: "Discard Unsaved Edits?",
+        message: `These editor drafts have not been saved:\n• ${path}`,
+        confirmLabel: "Discard Unsaved Edits",
+        cancelLabel: "Keep Editing",
+      });
+      if (!confirmed || !isCurrentViewer(repo)) return;
+      discardDraft(repo, path);
+    }
+    secondaryTabState = closeEditorTabs(secondaryTabState, [path]);
+    persistTabs(repo, true);
+    if (!secondaryTabState.active) prevSecondaryLoadKey = "";
   }
 
   /**
@@ -402,10 +497,11 @@
   }
 
   /** Overwrite: save the draft over exactly the disk version the refusal saw. */
-  async function overwriteDraft() {
-    const path = activeTabPath;
-    const draft = activeDraft;
-    const conflict = activeConflict;
+  async function overwriteDraft(
+    path: string | null = activeTabPath,
+    draft = activeDraft,
+    conflict = activeConflict,
+  ) {
     if (!path || !draft || !conflict) return;
     // With no version on record the write is unconditional, so it is asked for.
     if (
@@ -430,8 +526,7 @@
   }
 
   /** Reload: discard the draft (after confirming) and show what is on disk. */
-  async function reloadFromDisk() {
-    const path = activeTabPath;
+  async function reloadFromDisk(path: string | null = activeTabPath) {
     if (!path) return;
     if (!(await requestDiscardDraft(path))) return;
     const repo = hydratedRepo;
@@ -645,8 +740,12 @@
       untrack(() => {
         compactPane = null;
         tabState = emptyEditorTabs();
+        secondaryTabState = emptyEditorTabs();
+        splitRequested = false;
+        activePane = "primary";
       });
       prevLoadKey = "";
+      prevSecondaryLoadKey = "";
       return;
     }
     const browsingNow = isExplorerBrowseFolder(repo);
@@ -663,9 +762,12 @@
     let cached = tabCache.get(repo);
     if (!cached && !browsingNow) {
       const disk = loadPersistedEditorTabs(repo);
-      if (disk && disk.tabs.length > 0) {
+      const diskSplit = loadPersistedSplitTabs(repo);
+      if ((disk && disk.tabs.length > 0) || diskSplit) {
         cached = {
-          tabs: disk,
+          tabs: disk ?? emptyEditorTabs(),
+          secondaryTabs: diskSplit?.secondary ?? emptyEditorTabs(),
+          splitRequested: diskSplit?.splitRequested ?? false,
           explorerOpen: true,
           preferredSidePane: "explorer",
         };
@@ -674,17 +776,23 @@
     }
     untrack(() => {
       compactPane = null;
+      activePane = "primary";
       if (cached) {
         tabState = cached.tabs;
+        secondaryTabState = cached.secondaryTabs ?? emptyEditorTabs();
+        splitRequested = cached.splitRequested ?? false;
         explorerOpen = cached.explorerOpen;
         preferredSidePane = cached.preferredSidePane ?? "explorer";
       } else {
         tabState = emptyEditorTabs();
+        secondaryTabState = emptyEditorTabs();
+        splitRequested = false;
         explorerOpen = true;
         preferredSidePane = "explorer";
       }
       // Tabs restored from storage are open before any mutation announces them.
       claimDocuments(repo, HOLDER, tabState.tabs.map((tab) => tab.path));
+      claimDocuments(repo, SECONDARY_HOLDER, secondaryTabState.tabs.map((tab) => tab.path));
       // Leaving a read-only browse folder restores the repository's own active tab
       // so a browse-only file name does not try to load inside the Git repository.
       if (prevWasBrowse && !browsingNow) {
@@ -693,6 +801,7 @@
       }
     });
     prevLoadKey = "";
+    prevSecondaryLoadKey = "";
   });
 
   const storeSelection = $derived($repoStore.selectedFilePath);
@@ -778,20 +887,33 @@
     return holdDocument(repo, path, HOLDER);
   });
 
+  $effect(() => {
+    const repo = activeRoot;
+    const path = secondaryTabState.active;
+    if (!repo || !path || !paneLayout.secondaryEditorVisible) return;
+    return holdDocument(repo, path, SECONDARY_HOLDER);
+  });
+
   // A tab that owns unsaved work is kept: the draft may have been typed in a
   // terminal split, which this page's own handlers never see.
   $effect(() => {
     const docs = $openDocuments;
     const repo = activeRoot;
     const tabs = tabState.tabs;
+    const secTabs = secondaryTabState.tabs;
     if (!repo) return;
     untrack(() => {
       let next = tabState;
       for (const tab of tabs) {
         if (tab.preview && documentIn(docs, repo, tab.path)?.draft) next = pinEditorTab(next, tab.path);
       }
-      if (next === tabState) return;
+      let nextSecondary = secondaryTabState;
+      for (const tab of secTabs) {
+        if (tab.preview && documentIn(docs, repo, tab.path)?.draft) nextSecondary = pinEditorTab(nextSecondary, tab.path);
+      }
+      if (next === tabState && nextSecondary === secondaryTabState) return;
       tabState = next;
+      secondaryTabState = nextSecondary;
       persistTabs(hydratedRepo);
     });
   });
@@ -811,6 +933,23 @@
     if (!repo || !path) return;
     // Forced: the open file is read again on every activation and status
     // change, kept on screen meanwhile. Held above, so the store keeps it.
+    void loadDocument(repo, path, { force: true });
+  });
+
+  const secondaryStatusCode = $derived(
+    secondaryTabState.active && !isBrowseFolder
+      ? ($repoStore.statuses.find((s) => s.path === secondaryTabState.active)?.status_code ?? "")
+      : "",
+  );
+  $effect(() => {
+    const repo = activeRoot;
+    const path = secondaryTabState.active;
+    const visible = paneLayout.secondaryEditorVisible;
+    const code = secondaryStatusCode;
+    const key = visible ? `${repo ?? ""}\u0000${path ?? ""}\u0000${code}` : "";
+    if (key === prevSecondaryLoadKey) return;
+    prevSecondaryLoadKey = key;
+    if (!visible || !repo || !path) return;
     void loadDocument(repo, path, { force: true });
   });
 
@@ -1014,6 +1153,19 @@
 
       <button
         type="button"
+        onclick={toggleSplit}
+        aria-pressed={splitRequested}
+        data-split-toggle
+        aria-label="{splitRequested ? 'Close' : 'Open'} split editor"
+        title="{splitRequested ? 'Close split editor' : 'Split editor side by side'}"
+        class="gp-icon-btn shrink-0 {paneLayout.secondaryEditorVisible ? 'text-accent bg-accent/15' : splitRequested ? 'text-accent/70' : 'text-textMuted hover:text-textPrimary'}"
+        data-size="sm"
+      >
+        <Columns2 size={13} />
+      </button>
+
+      <button
+        type="button"
         bind:this={livePulseToggle}
         onclick={() => toggleSidePane("dashboard")}
         aria-pressed={paneLayout.dashboardVisible}
@@ -1176,7 +1328,10 @@
       <div
         id={EDITOR_PANE_ID}
         role="tabpanel"
-        class="flex-1 flex flex-col min-w-0 h-full bg-background overflow-hidden relative"
+        tabindex="-1"
+        data-editor-pane="primary"
+        onpointerdown={() => (activePane = "primary")}
+        class="flex-1 flex flex-col min-w-0 h-full bg-background overflow-hidden relative {paneLayout.secondaryEditorVisible && activePane === 'primary' ? 'ring-1 ring-inset ring-accent/30' : ''}"
       >
         {#if $explorerLens.lens === "blame" && activeTabPath}
           <!-- Blame reads the same selection the tabs drive, so it follows
@@ -1200,8 +1355,8 @@
               overwriteNote={overwriteNote(activeBlob)}
               disk={activeBlob.text ?? ""}
               draft={activeDraft.content}
-              onReload={() => void reloadFromDisk()}
-              onOverwrite={() => void overwriteDraft()}
+              onReload={() => void reloadFromDisk(activeTabPath)}
+              onOverwrite={() => void overwriteDraft(activeTabPath, activeDraft, activeConflict)}
             />
           {/if}
           <MediaViewer
@@ -1227,6 +1382,132 @@
           />
         {/if}
       </div>
+
+      {#if paneLayout.secondaryEditorVisible}
+        <div class="w-px bg-border/60 shrink-0" aria-hidden="true"></div>
+        <div
+          id={SECONDARY_EDITOR_PANE_ID}
+          role="tabpanel"
+          tabindex="-1"
+          data-editor-pane="secondary"
+          onpointerdown={() => (activePane = "secondary")}
+          class="flex-1 flex flex-col min-w-0 h-full bg-background overflow-hidden relative {activePane === 'secondary' ? 'ring-1 ring-inset ring-accent/30' : ''}"
+        >
+          <div class="flex items-center px-1.5 shrink-0 h-8 gap-1 gp-section-edge">
+            {#if secondaryOpenTabs.length === 0}
+              <span class="text-xs text-faint italic pl-1 flex-1">Select a file to open in split pane</span>
+            {:else}
+              <div class="relative min-w-0 flex-1 h-full">
+                <div
+                  bind:this={secondaryTabStrip}
+                  class="flex items-stretch gap-1 min-w-0 h-full overflow-x-auto gp-header-scroll py-0.5"
+                  role="tablist"
+                  aria-label="Split pane open files"
+                  tabindex="-1"
+                >
+                  {#each secondaryOpenTabs as tab (tab.path)}
+                    {@const isActive = tab.path === secondaryActiveTabPath}
+                    {@const tabDirty = isTabDirty(tab.path)}
+                    <div
+                      role="tab"
+                      data-secondary-editor-tab={tab.path}
+                      tabindex={isActive ? 0 : -1}
+                      aria-selected={isActive}
+                      aria-controls={SECONDARY_EDITOR_PANE_ID}
+                      onclick={() => activateSecondaryTab(tab.path)}
+                      ondblclick={() => pinSecondaryFile(tab.path)}
+                      onkeydown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          activateSecondaryTab(tab.path);
+                        }
+                      }}
+                      class="px-2 flex items-center gap-1.5 rounded-lg text-xs transition-colors shrink-0 max-w-[190px] group cursor-pointer {isActive
+                        ? 'bg-background text-textPrimary font-semibold shadow-card'
+                        : 'text-textMuted hover:bg-surfaceHover hover:text-textPrimary'} {tab.preview ? 'italic' : ''}"
+                      title={tabDirty ? `${tab.path} — Unsaved changes` : tab.path}
+                    >
+                      <LanguageLogo filePath={tab.path} size={13} class="shrink-0" />
+                      <span class="truncate">{tab.name}</span>
+                      {#if tabDirty}
+                        <span
+                          class="w-1.5 h-1.5 rounded-full bg-warn not-italic shrink-0"
+                          title="Unsaved changes"
+                          aria-label="Unsaved changes"
+                        ></span>
+                      {/if}
+                      <button
+                        type="button"
+                        tabindex="-1"
+                        onclick={(e) => closeSecondaryTab(tab.path, e)}
+                        class="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-surfaceHover text-textMuted hover:text-danger transition-opacity shrink-0"
+                        aria-label={`Close ${tab.name} in split pane`}
+                        title="Close tab"
+                      >
+                        <X size={11} />
+                      </button>
+                    </div>
+                  {/each}
+                </div>
+                <ScrollCue target={secondaryTabStrip} axis="x" />
+              </div>
+            {/if}
+            <button
+              type="button"
+              onclick={toggleSplit}
+              class="gp-icon-btn text-textMuted hover:text-textPrimary shrink-0"
+              data-size="sm"
+              aria-label="Close split pane"
+              title="Close split pane"
+            >
+              <X size={12} />
+            </button>
+          </div>
+
+          {#if isLoadingSecondaryFile && !secondaryBlob}
+            <div class="flex-1 flex flex-col items-center justify-center text-textMuted text-xs gap-2">
+              <span>Loading file contents…</span>
+            </div>
+          {:else if secondaryFileError}
+            <div class="flex-1 flex flex-col items-center justify-center text-danger text-xs p-6 text-center">
+              <ShieldAlert size={28} class="mb-2 text-danger" />
+              <span class="font-semibold text-sm text-danger mb-1">Couldn't read this file.</span>
+              <span class="max-w-md font-mono text-meta">{secondaryFileError}</span>
+            </div>
+          {:else if secondaryBlob && secondaryActiveTabPath}
+            {#if secondaryConflict && secondaryDraft}
+              <EditorConflictBanner
+                path={secondaryActiveTabPath}
+                unbased={secondaryConflict.actual === null}
+                overwriteNote={overwriteNote(secondaryBlob)}
+                disk={secondaryBlob.text ?? ""}
+                draft={secondaryDraft.content}
+                onReload={() => void reloadFromDisk(secondaryActiveTabPath)}
+                onOverwrite={() => void overwriteDraft(secondaryActiveTabPath, secondaryDraft, secondaryConflict)}
+              />
+            {/if}
+            <MediaViewer
+              filePath={secondaryActiveTabPath}
+              blob={secondaryBlob}
+              repoPath={activeRoot}
+              readOnly={isBrowseFolder}
+              draftContent={secondaryDraft?.content ?? null}
+              dirty={secondaryTabDirty}
+              onSave={(newContent) => saveDraft(secondaryActiveTabPath, newContent)}
+              onDraftChange={(newContent, sourceContent) =>
+                handleDraftChange(secondaryActiveTabPath, newContent, sourceContent)}
+              onRequestDiscard={() => requestDiscardDraft(secondaryActiveTabPath)}
+              onSendSelectionToAgent={(text, checkout) => void sendToAgentFromPage(text, checkout)}
+            />
+          {:else}
+            <EmptyState
+              icon={FileText}
+              title="Split pane empty"
+              hint="Click any file in the Explorer while this pane is active to open it side by side."
+            />
+          {/if}
+        </div>
+      {/if}
     {/if}
 
     {#if paneLayout.dashboardVisible}

@@ -20,6 +20,7 @@ describe("resolveFilePaneLayout", () => {
       explorerVisible: true,
       dashboardVisible: false,
       editorVisible: true,
+      secondaryEditorVisible: false,
     });
   });
 
@@ -38,6 +39,7 @@ describe("resolveFilePaneLayout", () => {
       explorerVisible: true,
       dashboardVisible: true,
       editorVisible: true,
+      secondaryEditorVisible: false,
     });
   });
 
@@ -101,6 +103,7 @@ describe("resolveFilePaneLayout", () => {
       explorerVisible: false,
       dashboardVisible: true,
       editorVisible: false,
+      secondaryEditorVisible: false,
     });
   });
 
@@ -118,18 +121,21 @@ describe("resolveFilePaneLayout", () => {
       explorerVisible: false,
       dashboardVisible: false,
       editorVisible: true,
+      secondaryEditorVisible: false,
     });
     expect(resolveFilePaneLayout({ ...base, compactPane: "explorer" })).toEqual({
       mode: "compact",
       explorerVisible: true,
       dashboardVisible: false,
       editorVisible: false,
+      secondaryEditorVisible: false,
     });
     expect(resolveFilePaneLayout({ ...base, compactPane: "dashboard" })).toEqual({
       mode: "compact",
       explorerVisible: false,
       dashboardVisible: true,
       editorVisible: false,
+      secondaryEditorVisible: false,
     });
   });
 
@@ -145,6 +151,7 @@ describe("resolveFilePaneLayout", () => {
       explorerVisible: false,
       dashboardVisible: false,
       editorVisible: true,
+      secondaryEditorVisible: false,
     });
   });
 
@@ -161,7 +168,61 @@ describe("resolveFilePaneLayout", () => {
         explorerVisible: false,
         dashboardVisible: false,
         editorVisible: true,
+        secondaryEditorVisible: false,
       });
     }
+  });
+
+  it("allocates a secondary editor pane only when 2 * FILE_EDITOR_MIN_WIDTH plus visible rails fit", () => {
+    const explorerFootprint = FILE_EXPLORER_WIDTH + FILE_SIDE_CARD_GUTTERS;
+    const exactSplitWithExplorer = 2 * FILE_EDITOR_MIN_WIDTH + explorerFootprint;
+
+    expect(resolveFilePaneLayout({
+      containerWidth: exactSplitWithExplorer - 1,
+      explorerRequested: true,
+      dashboardRequested: false,
+      splitRequested: true,
+      preferredPane: "explorer",
+      compactPane: null,
+    })).toEqual({
+      mode: "wide",
+      explorerVisible: true,
+      dashboardVisible: false,
+      editorVisible: true,
+      secondaryEditorVisible: false,
+    });
+
+    expect(resolveFilePaneLayout({
+      containerWidth: exactSplitWithExplorer,
+      explorerRequested: true,
+      dashboardRequested: false,
+      splitRequested: true,
+      preferredPane: "explorer",
+      compactPane: null,
+    })).toEqual({
+      mode: "wide",
+      explorerVisible: true,
+      dashboardVisible: false,
+      editorVisible: true,
+      secondaryEditorVisible: true,
+    });
+
+    expect(resolveFilePaneLayout({
+      containerWidth: 2 * FILE_EDITOR_MIN_WIDTH,
+      explorerRequested: false,
+      dashboardRequested: false,
+      splitRequested: true,
+      preferredPane: "explorer",
+      compactPane: null,
+    }).secondaryEditorVisible).toBe(true);
+
+    expect(resolveFilePaneLayout({
+      containerWidth: 2 * FILE_EDITOR_MIN_WIDTH - 1,
+      explorerRequested: false,
+      dashboardRequested: false,
+      splitRequested: true,
+      preferredPane: "explorer",
+      compactPane: null,
+    }).secondaryEditorVisible).toBe(false);
   });
 });

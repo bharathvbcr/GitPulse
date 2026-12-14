@@ -26,6 +26,10 @@ pub const MAX_SEARCH_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_LINE_CHARS: usize = 400;
 /// The longest pattern accepted.
 pub const MAX_PATTERN_BYTES: usize = 1024;
+/// Maximum number of include or exclude glob filters accepted per search.
+pub const MAX_GLOB_FILTERS: usize = 32;
+/// Maximum byte length of a single include or exclude glob filter.
+pub const MAX_GLOB_BYTES: usize = 256;
 /// Below the shared cancel registry's 30 s auto-trip, so a slow search ends
 /// at the child's deadline and is reported as `deadline`, not as `cancelled`.
 pub(crate) const SEARCH_TIMEOUT: Duration = Duration::from_secs(25);
@@ -73,6 +77,12 @@ pub struct ContentSearchOptions {
     /// clamped to [`MAX_MATCHES_CEILING`].
     #[serde(default)]
     pub max_matches: Option<usize>,
+    /// Glob patterns restricting which repository-relative paths are searched.
+    #[serde(default)]
+    pub include_globs: Vec<String>,
+    /// Glob patterns excluding matching repository-relative paths from search.
+    #[serde(default)]
+    pub exclude_globs: Vec<String>,
 }
 
 /// Counts complete records as they stream and stops git one past the limit,
@@ -125,15 +135,57 @@ fn validate_pattern(pattern: &str) -> Result<(), CommandError> {
     Ok(())
 }
 
+fn validate_globs(globs: &[String], label: &str) -> Result<Vec<String>, CommandError> {
+    let mut cleaned = Vec::new();
+    for raw in globs {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.len() > MAX_GLOB_BYTES {
+            return Err(format!("Each {label} glob must be at most {MAX_GLOB_BYTES} bytes").into());
+        }
+        if trimmed.chars().any(|c| c == '\0' || c == '\n' || c == '\r') {
+            return Err(format!("Each {label} glob must be a single line without NUL").into());
+        }
+        if trimmed.starts_with('/') || trimmed.starts_with('\\') {
+            return Err(format!("{label} globs must be repository-relative").into());
+        }
+        if trimmed.starts_with(":(") {
+            return Err(format!("{label} globs must not use raw pathspec magic").into());
+        }
+        if trimmed.split(['/', '\\']).any(|seg| seg == "..") {
+            return Err(format!("{label} globs must not traverse parent directories").into());
+        }
+        cleaned.push(trimmed.replace('\\', "/"));
+        if cleaned.len() > MAX_GLOB_FILTERS {
+            return Err(format!("At most {MAX_GLOB_FILTERS} {label} globs are allowed").into());
+        }
+    }
+    Ok(cleaned)
+}
+
+fn build_glob_pathspecs(
+    include_globs: &[String],
+    exclude_globs: &[String],
+) -> Result<Vec<String>, CommandError> {
+    let includes = validate_globs(include_globs, "include")?;
+    let excludes = validate_globs(exclude_globs, "exclude")?;
+    let mut specs = Vec::with_capacity(includes.len() + excludes.len());
+    for pat in includes {
+        specs.push(format!(":(glob){pat}"));
+    }
+    for pat in excludes {
+        specs.push(format!(":(exclude,glob){pat}"));
+    }
+    Ok(specs)
+}
+
 /// The `git grep` argv after `git`. `-e` always introduces the pattern, so a
 /// pattern beginning with `-` is a pattern, never an option; `--` closes the
-/// options before the (absent) pathspec.
-fn grep_args<'a>(
-    pattern: &'a str,
-    options: &ContentSearchOptions,
-    revision: Option<&'a str>,
-) -> Vec<&'a str> {
-    let mut args = vec![
+/// options before any glob pathspecs.
+fn grep_args(pattern: &str, options: &ContentSearchOptions, revision: Option<&str>) -> Vec<String> {
+    let mut args: Vec<String> = [
         "-c",
         "core.quotepath=off",
         "grep",
@@ -143,19 +195,39 @@ fn grep_args<'a>(
         "-I",
         "--no-color",
         "--full-name",
-    ];
-    args.push(if options.fixed_strings { "-F" } else { "-E" });
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    args.push((if options.fixed_strings { "-F" } else { "-E" }).into());
     if options.ignore_case {
-        args.push("-i");
+        args.push("-i".into());
     }
     if revision.is_none() {
-        args.push("--untracked");
+        args.push("--untracked".into());
     }
-    args.extend(["-e", pattern]);
+    args.push("-e".into());
+    args.push(pattern.into());
     if let Some(revision) = revision {
-        args.push(revision);
+        args.push(revision.into());
     }
-    args.push("--");
+    args.push("--".into());
+    for pat in options
+        .include_globs
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        args.push(format!(":(glob){}", pat.replace('\\', "/")));
+    }
+    for pat in options
+        .exclude_globs
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        args.push(format!(":(exclude,glob){}", pat.replace('\\', "/")));
+    }
     args
 }
 
@@ -245,8 +317,8 @@ fn cancelled_report(revision: Option<String>) -> ContentSearchReport {
     }
 }
 
-fn grep_tracked_args<'a>(pattern: &'a str, options: &ContentSearchOptions) -> Vec<&'a str> {
-    let mut args = vec![
+fn grep_tracked_args(pattern: &str, options: &ContentSearchOptions) -> Vec<String> {
+    let mut args: Vec<String> = [
         "-c",
         "core.quotepath=off",
         "grep",
@@ -256,12 +328,33 @@ fn grep_tracked_args<'a>(pattern: &'a str, options: &ContentSearchOptions) -> Ve
         "-I",
         "--no-color",
         "--full-name",
-    ];
-    args.push(if options.fixed_strings { "-F" } else { "-E" });
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    args.push((if options.fixed_strings { "-F" } else { "-E" }).into());
     if options.ignore_case {
-        args.push("-i");
+        args.push("-i".into());
     }
-    args.extend(["-e", pattern, "--"]);
+    args.push("-e".into());
+    args.push(pattern.into());
+    args.push("--".into());
+    for pat in options
+        .include_globs
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        args.push(format!(":(glob){}", pat.replace('\\', "/")));
+    }
+    for pat in options
+        .exclude_globs
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        args.push(format!(":(exclude,glob){}", pat.replace('\\', "/")));
+    }
     args
 }
 
@@ -313,23 +406,29 @@ fn has_devcouncil_dcgrep_segment(path: &str) -> bool {
 
 fn list_tracked_ignored_paths(
     repo: &Path,
+    glob_specs: &[String],
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Result<Vec<String>, ContentSearchReport>, CommandError> {
     let mut observer = CancelOnlyObserver {
         user_cancel: cancelled,
         user_cancelled: false,
     };
+    let mut ls_args: Vec<&str> = vec![
+        "-c",
+        "core.quotepath=off",
+        "ls-files",
+        "-c",
+        "-i",
+        "--exclude-standard",
+        "-z",
+    ];
+    if !glob_specs.is_empty() {
+        ls_args.push("--");
+        ls_args.extend(glob_specs.iter().map(String::as_str));
+    }
     let run = match git_cli::git_observed(
         repo,
-        &[
-            "-c",
-            "core.quotepath=off",
-            "ls-files",
-            "-c",
-            "-i",
-            "--exclude-standard",
-            "-z",
-        ],
+        &ls_args,
         SEARCH_TIMEOUT,
         MAX_SEARCH_OUTPUT_BYTES,
         &mut observer,
@@ -418,6 +517,7 @@ pub fn search(
     cancelled: &dyn Fn() -> bool,
 ) -> Result<ContentSearchReport, CommandError> {
     validate_pattern(pattern)?;
+    let glob_specs = build_glob_pathspecs(&options.include_globs, &options.exclude_globs)?;
     let repo = validate_repo(repo_path)?;
     let limit = options
         .max_matches
@@ -432,7 +532,9 @@ pub fn search(
         Some(revision) => Some(peel_commit(&repo, revision)?),
         None => None,
     };
-    if revision.is_none() {
+    // Skip dcgrep when include/exclude globs are present so `git grep` enforces
+    // exact pathspec semantics.
+    if revision.is_none() && glob_specs.is_empty() {
         if let Some(report) =
             crate::engine::dcgrep::search_working_tree(&repo, pattern, options, limit, cancelled)?
         {
@@ -450,9 +552,10 @@ pub fn search(
 
     let mut args = grep_args(pattern, options, revision.as_deref());
     if revision.is_none() {
-        args.extend_from_slice(EXCLUDED_DCGREP_PATHSPECS);
+        args.extend(EXCLUDED_DCGREP_PATHSPECS.iter().copied().map(String::from));
     }
-    let mut report = run_git_grep(&repo, &args, limit, revision.clone(), cancelled)?;
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let mut report = run_git_grep(&repo, &arg_refs, limit, revision.clone(), cancelled)?;
     if revision.is_some()
         || cancelled()
         || report.truncated_reason.as_deref() == Some("cancelled")
@@ -466,7 +569,7 @@ pub fn search(
     // ignored paths via `git ls-files -c -i --exclude-standard -z` and search
     // them through the tracked index view so File Explorer and Content Search
     // cover the exact same working-tree files.
-    let tracked_ignored = match list_tracked_ignored_paths(&repo, cancelled)? {
+    let tracked_ignored = match list_tracked_ignored_paths(&repo, &glob_specs, cancelled)? {
         Ok(paths) => paths,
         Err(early_report) => {
             if early_report.truncated_reason.as_deref() == Some("cancelled") || cancelled() {
@@ -495,13 +598,25 @@ pub fn search(
         MAX_TRACKED_SPEC_BYTES_PER_BATCH,
         MAX_TRACKED_SPEC_BATCHES,
     ) {
+        // `tracked_ignored` was already filtered by `glob_specs` in
+        // `list_tracked_ignored_paths`, so passing literal paths alone avoids
+        // unioning positive include globs with explicit batch paths.
+        let batch_options = ContentSearchOptions {
+            fixed_strings: options.fixed_strings,
+            ignore_case: options.ignore_case,
+            revision: None,
+            max_matches: options.max_matches,
+            include_globs: Vec::new(),
+            exclude_globs: Vec::new(),
+        };
         for batch in batches {
             if cancelled() {
                 return Ok(cancelled_report(None));
             }
-            let mut tracked_args = grep_tracked_args(pattern, options);
-            tracked_args.extend(batch.iter().map(String::as_str));
-            let batch_report = run_git_grep(&repo, &tracked_args, limit, None, cancelled)?;
+            let mut tracked_args = grep_tracked_args(pattern, &batch_options);
+            tracked_args.extend(batch);
+            let tracked_refs: Vec<&str> = tracked_args.iter().map(String::as_str).collect();
+            let batch_report = run_git_grep(&repo, &tracked_refs, limit, None, cancelled)?;
             if batch_report.truncated_reason.as_deref() == Some("cancelled") || cancelled() {
                 return Ok(cancelled_report(None));
             }
@@ -513,8 +628,9 @@ pub fn search(
         }
     } else {
         let mut tracked_args = grep_tracked_args(pattern, options);
-        tracked_args.extend_from_slice(EXCLUDED_DCGREP_PATHSPECS);
-        let extra = run_git_grep(&repo, &tracked_args, limit, None, cancelled)?;
+        tracked_args.extend(EXCLUDED_DCGREP_PATHSPECS.iter().copied().map(String::from));
+        let tracked_refs: Vec<&str> = tracked_args.iter().map(String::as_str).collect();
+        let extra = run_git_grep(&repo, &tracked_refs, limit, None, cancelled)?;
         if extra.truncated_reason.as_deref() == Some("cancelled") || cancelled() {
             return Ok(cancelled_report(None));
         }
@@ -710,15 +826,19 @@ mod tests {
         let args = grep_args("-rf /", &ContentSearchOptions::default(), None);
         let at = args.iter().position(|a| *a == "-e").unwrap();
         assert_eq!(args[at + 1], "-rf /");
-        assert!(args.contains(&"--untracked") && args.contains(&"-E"));
-        assert_eq!(args.last(), Some(&"--"));
+        assert!(args.iter().any(|a| a == "--untracked") && args.iter().any(|a| a == "-E"));
+        assert_eq!(args.last().map(String::as_str), Some("--"));
         let fixed = ContentSearchOptions {
             fixed_strings: true,
             ignore_case: true,
             ..Default::default()
         };
         let args = grep_args("x", &fixed, Some("abc"));
-        assert!(args.contains(&"-F") && args.contains(&"-i") && !args.contains(&"--untracked"));
+        assert!(
+            args.iter().any(|a| a == "-F")
+                && args.iter().any(|a| a == "-i")
+                && !args.iter().any(|a| a == "--untracked")
+        );
         assert_eq!(&args[args.len() - 2..], ["abc", "--"]);
     }
 
@@ -862,7 +982,7 @@ mod tests {
         git(&["add", "-f", "ign", "sub/.devcouncil/dcgrep/idx.txt"]);
         git(&["commit", "-q", "-m", "init"]);
 
-        let tracked = list_tracked_ignored_paths(root, &|| false)
+        let tracked = list_tracked_ignored_paths(root, &[], &|| false)
             .unwrap()
             .expect("tracked paths ok");
         assert_eq!(tracked.len(), 215);
@@ -871,18 +991,20 @@ mod tests {
         // Run git-grep batch merge directly (testing >200 pathspec chunking regardless of dcgrep).
         let opts = ContentSearchOptions::default();
         let mut args = grep_args("common_needle", &opts, None);
-        args.push(":(exclude,icase).devcouncil/dcgrep");
-        args.push(":(exclude,glob,icase)**/.devcouncil/dcgrep");
-        args.push(":(exclude,glob,icase)**/.devcouncil/dcgrep/**");
-        let mut report = run_git_grep(root, &args, 500, None, &|| false).unwrap();
+        args.push(":(exclude,icase).devcouncil/dcgrep".into());
+        args.push(":(exclude,glob,icase)**/.devcouncil/dcgrep".into());
+        args.push(":(exclude,glob,icase)**/.devcouncil/dcgrep/**".into());
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let mut report = run_git_grep(root, &arg_refs, 500, None, &|| false).unwrap();
         let batches = chunk_tracked_pathspecs(&tracked, 200, 32 * 1024, 8).unwrap();
         assert_eq!(batches.len(), 2);
         let mut extra = Vec::new();
         for batch in batches {
             let mut t_args = grep_tracked_args("common_needle", &opts);
-            t_args.extend(batch.iter().map(String::as_str));
+            t_args.extend(batch);
+            let t_refs: Vec<&str> = t_args.iter().map(String::as_str).collect();
             extra.extend(
-                run_git_grep(root, &t_args, 500, None, &|| false)
+                run_git_grep(root, &t_refs, 500, None, &|| false)
                     .unwrap()
                     .matches,
             );
@@ -894,5 +1016,65 @@ mod tests {
             .iter()
             .any(|m| m.path == "sub/.devcouncil/config.yaml"));
         assert!(!report.matches.iter().any(|m| m.path.contains("dcgrep")));
+    }
+
+    #[test]
+    fn glob_filters_scope_working_tree_and_revision_searches() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .output()
+                .expect("run git");
+            assert!(out.status.success(), "git {:?} failed", args);
+            if args.first() == Some(&"init") {
+                crate::test_support::trust_repo(root);
+            }
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "t@e.com"]);
+        git(&["config", "user.name", "T"]);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("dist")).unwrap();
+        std::fs::write(root.join("src/app.ts"), b"const needle = 1;\n").unwrap();
+        std::fs::write(root.join("src/app.test.ts"), b"const needle = 2;\n").unwrap();
+        std::fs::write(root.join("dist/bundle.ts"), b"const needle = 3;\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+
+        let repo_str = root.to_str().unwrap();
+        let opts = ContentSearchOptions {
+            fixed_strings: true,
+            ignore_case: false,
+            revision: None,
+            max_matches: None,
+            include_globs: vec!["src/**/*.ts".into()],
+            exclude_globs: vec!["**/*.test.ts".into()],
+        };
+        let working = search(repo_str, "needle", &opts, &|| false).unwrap();
+        let working_paths: Vec<&str> = working.matches.iter().map(|m| m.path.as_str()).collect();
+        assert_eq!(working_paths, vec!["src/app.ts"]);
+
+        let rev_opts = ContentSearchOptions {
+            revision: Some("HEAD".into()),
+            ..opts
+        };
+        let rev = search(repo_str, "needle", &rev_opts, &|| false).unwrap();
+        let rev_paths: Vec<&str> = rev.matches.iter().map(|m| m.path.as_str()).collect();
+        assert_eq!(rev_paths, vec!["src/app.ts"]);
+    }
+
+    #[test]
+    fn glob_validation_rejects_traversal_control_chars_and_limits() {
+        assert!(validate_globs(&["../escape.ts".into()], "include").is_err());
+        assert!(validate_globs(&["src/a\0b.ts".into()], "include").is_err());
+        assert!(validate_globs(&["src/a\nb.ts".into()], "include").is_err());
+        assert!(validate_globs(&[":(glob)src/*.ts".into()], "include").is_err());
+        assert!(validate_globs(&["/abs/path.ts".into()], "include").is_err());
+        assert!(validate_globs(&["a".repeat(MAX_GLOB_BYTES + 1)], "include").is_err());
+        let too_many: Vec<String> = (0..=MAX_GLOB_FILTERS).map(|i| format!("f{i}.ts")).collect();
+        assert!(validate_globs(&too_many, "exclude").is_err());
     }
 }

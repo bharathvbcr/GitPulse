@@ -1,5 +1,22 @@
 import { describe, expect, it } from "vitest";
-import { describeDelete, isAtOrUnder, remapPath } from "./fileOps";
+import { describeDelete, isAtOrUnder, remapPath, suggestDuplicatePath } from "./fileOps";
+
+describe("suggestDuplicatePath", () => {
+  it("appends copy before the extension and increments past existing paths", () => {
+    expect(suggestDuplicatePath("src/app.ts")).toBe("src/app copy.ts");
+    expect(
+      suggestDuplicatePath("src/app.ts", new Set(["src/app copy.ts", "src/app copy 2.ts"])),
+    ).toBe("src/app copy 3.ts");
+  });
+
+  it("handles folders and dotfiles without mangling names", () => {
+    expect(suggestDuplicatePath("src/components")).toBe("src/components copy");
+    expect(suggestDuplicatePath(".env")).toBe(".env copy");
+    expect(suggestDuplicatePath("dir/.gitignore", new Set(["dir/.gitignore copy"]))).toBe(
+      "dir/.gitignore copy 2",
+    );
+  });
+});
 
 describe("isAtOrUnder", () => {
   it("matches the path and its contents, not a sibling sharing a prefix", () => {

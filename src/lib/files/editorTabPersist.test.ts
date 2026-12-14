@@ -3,6 +3,7 @@ import { memoryStorage } from "../repos/persist";
 import {
   EDITOR_TAB_STORAGE_KEY,
   loadPersistedEditorTabs,
+  loadPersistedSplitTabs,
   MAX_EDITOR_TABS,
   savePersistedEditorTabs,
 } from "./editorTabPersist";
@@ -69,5 +70,41 @@ describe("editor tab persistence", () => {
     const storage = memoryStorage();
     savePersistedEditorTabs(repo, { tabs: files(MAX_EDITOR_TABS + 30), active: null }, true, storage);
     expect(loadPersistedEditorTabs(repo, storage)?.tabs).toHaveLength(MAX_EDITOR_TABS);
+  });
+
+  it("persists optional split pane tabs without breaking existing v1 blobs", () => {
+    const legacy = memoryStorage({
+      [EDITOR_TAB_STORAGE_KEY]:
+        '{"version":1,"repos":{"/Users/dev/Code/GitPulse":{"epoch":1,"tabs":[{"path":"src/a.ts","preview":false}],"active":"src/a.ts"}}}',
+    });
+    expect(loadPersistedEditorTabs(repo, legacy)?.active).toBe("src/a.ts");
+    expect(loadPersistedSplitTabs(repo, legacy)).toBeNull();
+
+    const storage = memoryStorage();
+    expect(
+      savePersistedEditorTabs(
+        repo,
+        {
+          tabs: [{ path: "src/a.ts", preview: false }],
+          active: "src/a.ts",
+          splitRequested: true,
+          secondaryTabs: [
+            { path: "src/b.ts", preview: false },
+            { path: "../evil.ts", preview: true },
+          ],
+          secondaryActive: "src/b.ts",
+        },
+        true,
+        storage,
+      ),
+    ).toBe(true);
+    expect(loadPersistedEditorTabs(repo, storage)?.tabs.map((t) => t.path)).toEqual(["src/a.ts"]);
+    expect(loadPersistedSplitTabs(repo, storage)).toEqual({
+      splitRequested: true,
+      secondary: {
+        tabs: [{ path: "src/b.ts", name: "b.ts", preview: false }],
+        active: "src/b.ts",
+      },
+    });
   });
 });

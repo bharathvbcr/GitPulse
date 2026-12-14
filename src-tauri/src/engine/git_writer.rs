@@ -826,6 +826,87 @@ fn create_destination_parents(
     }
 }
 
+fn copy_entry_noreplace(
+    repo_canon: &std::path::Path,
+    src: &std::path::Path,
+    dst: &std::path::Path,
+) -> Result<(), CommandError> {
+    let meta = std::fs::symlink_metadata(src)
+        .map_err(|e| CommandError::from(format!("Failed to stat {}: {e}", src.display())))?;
+    let file_type = meta.file_type();
+    if file_type.is_symlink() {
+        if dst
+            .file_name()
+            .is_some_and(crate::engine::git_cli::is_gitmodules_component)
+        {
+            return Err(
+                "A symlink cannot be copied to .gitmodules: git refuses a symlinked .gitmodules"
+                    .into(),
+            );
+        }
+        let target = std::fs::read_link(src)
+            .map_err(|e| CommandError::from(format!("Failed to read symlink: {e}")))?;
+        if target.is_absolute() {
+            return Err("Cannot copy symlink pointing outside the repository".into());
+        }
+        let resolved_parent = src
+            .parent()
+            .ok_or_else(|| CommandError::from("Symlink has no parent directory"))?;
+        let candidate = resolved_parent.join(&target);
+        let canon = std::fs::canonicalize(&candidate).map_err(|_| {
+            CommandError::from("Cannot copy symlink pointing outside the repository")
+        })?;
+        if !canon.starts_with(repo_canon) {
+            return Err("Cannot copy symlink pointing outside the repository".into());
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&target, dst)
+                .map_err(|e| CommandError::from(format!("Failed to copy symlink: {e}")))?;
+            return Ok(());
+        }
+        #[cfg(not(unix))]
+        {
+            return Err("Copying symlinks is not supported on this platform".into());
+        }
+    }
+    if file_type.is_dir() {
+        std::fs::create_dir(dst)
+            .map_err(|e| CommandError::from(format!("Failed to create directory: {e}")))?;
+        let entries = std::fs::read_dir(src)
+            .map_err(|e| CommandError::from(format!("Failed to read directory: {e}")))?;
+        for entry in entries {
+            let entry = entry
+                .map_err(|e| CommandError::from(format!("Failed to read directory entry: {e}")))?;
+            let name = entry.file_name();
+            if name == ".git" {
+                return Err("Cannot copy a directory containing a nested .git directory".into());
+            }
+            copy_entry_noreplace(repo_canon, &entry.path(), &dst.join(name))?;
+        }
+        return Ok(());
+    }
+    if file_type.is_file() {
+        let mut reader = std::fs::OpenOptions::new()
+            .read(true)
+            .open(src)
+            .map_err(|e| CommandError::from(format!("Failed to open source file: {e}")))?;
+        let mut writer = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dst)
+            .map_err(|e| CommandError::from(format!("Failed to create destination file: {e}")))?;
+        std::io::copy(&mut reader, &mut writer)
+            .map_err(|e| CommandError::from(format!("Failed to copy file contents: {e}")))?;
+        #[cfg(unix)]
+        {
+            let _ = std::fs::set_permissions(dst, meta.permissions());
+        }
+        return Ok(());
+    }
+    Err("Unsupported file type cannot be copied".into())
+}
+
 /// The pinned destination parent: one descriptor on unix, the whole handle
 /// chain on Windows (see [`crate::fs_entry::pin_dir_chain`]).
 #[cfg(unix)]
@@ -1313,6 +1394,76 @@ impl GitWriter {
             return Err(error);
         }
         Ok(plan)
+    }
+
+    /// Duplicates a file or directory inside the repository under one
+    /// mutation-lock acquisition without overwriting existing paths or
+    /// following symlinks outside the repository sandbox.
+    pub fn copy_path(
+        repo_path: &str,
+        from: &str,
+        to: &str,
+        gate: impl FnOnce(&str) -> Result<(), CommandError>,
+    ) -> Result<(), CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let _repo_lock = repo_mutation_lock(&repo);
+        let _guard = _repo_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let from = from.trim_end_matches('/');
+        let to = to.trim_end_matches('/');
+        if from.is_empty() || to.is_empty() {
+            return Err("Source and destination must name a path inside the repository".into());
+        }
+        if from == to {
+            return Err("Source and destination are the same path".into());
+        }
+        if to.starts_with(&format!("{from}/")) {
+            return Err(format!("Cannot copy {from} into itself").into());
+        }
+        let from_abs = crate::engine::git_cli::sandbox_join_write_entry(&repo, from)?;
+        let to_abs = crate::engine::git_cli::sandbox_join_write_entry(&repo, to)?;
+        let from_meta = std::fs::symlink_metadata(&from_abs)
+            .map_err(|_| CommandError::from(format!("{from} does not exist")))?;
+        if std::fs::symlink_metadata(&to_abs).is_ok() {
+            return Err(format!("destination already exists: {to}").into());
+        }
+        crate::engine::git_cli::refuse_nested_gitdir_below(&from_abs, from)?;
+        if from_meta.file_type().is_symlink()
+            && to_abs
+                .file_name()
+                .is_some_and(crate::engine::git_cli::is_gitmodules_component)
+        {
+            return Err(format!(
+                "A symlink cannot be copied to {to}: git refuses a symlinked .gitmodules"
+            )
+            .into());
+        }
+        let repo_canon = std::fs::canonicalize(&repo)
+            .map_err(|e| CommandError::from(format!("Failed to canonicalize repository: {e}")))?;
+        gate(to)?;
+        let mut created: Vec<std::path::PathBuf> = Vec::new();
+        let copied = (|| -> Result<(), CommandError> {
+            let _to_parent = create_destination_parents(&to_abs, &mut created)
+                .map_err(|e| format!("Failed to create destination parent: {e}"))?;
+            copy_entry_noreplace(&repo_canon, &from_abs, &to_abs)
+        })();
+        if let Err(error) = copied {
+            if let Ok(meta) = std::fs::symlink_metadata(&to_abs) {
+                if meta.file_type().is_dir() {
+                    let _ = std::fs::remove_dir_all(&to_abs);
+                } else {
+                    let _ = std::fs::remove_file(&to_abs);
+                }
+            }
+            for dir in created.iter().rev() {
+                if std::fs::remove_dir(dir).is_err() {
+                    break;
+                }
+            }
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Deletes a file or directory from the working tree, under one
@@ -13156,6 +13307,77 @@ mod move_path_leftovers {
             "{err:?}"
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), future);
+    }
+
+    #[test]
+    fn copy_path_duplicates_files_and_dirs_without_overwriting_or_escaping_sandbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .status()
+                .expect("git");
+            assert!(status.success(), "git {args:?} failed");
+            if args.first() == Some(&"init") {
+                crate::test_support::trust_repo(root);
+            }
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "t@e.com"]);
+        git(&["config", "user.name", "T"]);
+        std::fs::create_dir_all(root.join("src/nested")).unwrap();
+        std::fs::write(root.join("src/a.txt"), "hello").unwrap();
+        std::fs::write(root.join("src/nested/b.txt"), "world").unwrap();
+
+        let repo_str = root.to_str().unwrap();
+        // File copy succeeds and preserves original.
+        GitWriter::copy_path(repo_str, "src/a.txt", "src/a copy.txt", |_| Ok(())).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("src/a.txt")).unwrap(),
+            "hello"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("src/a copy.txt")).unwrap(),
+            "hello"
+        );
+
+        // Existing destination is never overwritten.
+        let err = GitWriter::copy_path(repo_str, "src/a.txt", "src/a copy.txt", |_| Ok(()))
+            .expect_err("must refuse existing destination");
+        assert!(err.message().contains("already exists"), "{err:?}");
+
+        // Gate denial leaves destination untouched and creates no parent folders.
+        let err = GitWriter::copy_path(repo_str, "src/a.txt", "denied/dir/a.txt", |_| {
+            Err("policy denied".into())
+        })
+        .expect_err("gate denial must fail");
+        assert!(err.message().contains("policy denied"), "{err:?}");
+        assert!(!root.join("denied").exists());
+
+        // Directory copy duplicates nested files and refuses copying into itself.
+        GitWriter::copy_path(repo_str, "src/nested", "src/nested copy", |_| Ok(())).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("src/nested copy/b.txt")).unwrap(),
+            "world"
+        );
+        let err = GitWriter::copy_path(repo_str, "src/nested", "src/nested/sub", |_| Ok(()))
+            .expect_err("must refuse copying folder into itself");
+        assert!(err.message().contains("into itself"), "{err:?}");
+
+        // Symlink outside sandbox is refused.
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            let secret = outside.path().join("secret.txt");
+            std::fs::write(&secret, "top-secret").unwrap();
+            std::os::unix::fs::symlink(&secret, root.join("src/escape")).unwrap();
+            let err = GitWriter::copy_path(repo_str, "src/escape", "src/escape copy", |_| Ok(()))
+                .expect_err("must refuse symlink pointing outside sandbox");
+            assert!(err.message().contains("outside the repository"), "{err:?}");
+            assert!(!root.join("src/escape copy").exists());
+        }
     }
 }
 

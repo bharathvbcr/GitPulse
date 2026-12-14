@@ -15,6 +15,30 @@ export function remapPath(selected: string, from: string, to: string): string {
 }
 
 /**
+ * Suggests a non-colliding sibling copy path for duplicating `path` (file or
+ * directory). Preserves file extensions (e.g. `src/foo.ts` -> `src/foo copy.ts`,
+ * then `src/foo copy 2.ts`) while keeping dotfiles like `.env` intact.
+ */
+export function suggestDuplicatePath(
+  path: string,
+  existing: ReadonlySet<string> = new Set(),
+): string {
+  const trimmed = path.replace(/\/+$/, "");
+  const slash = trimmed.lastIndexOf("/");
+  const dir = slash === -1 ? "" : trimmed.slice(0, slash + 1);
+  const name = slash === -1 ? trimmed : trimmed.slice(slash + 1);
+  const dot = name.lastIndexOf(".");
+  const hasExt = dot > 0 && dot < name.length - 1;
+  const stem = hasExt ? name.slice(0, dot) : name;
+  const ext = hasExt ? name.slice(dot) : "";
+  for (let attempt = 1; ; attempt += 1) {
+    const suffix = attempt === 1 ? " copy" : ` copy ${attempt}`;
+    const candidate = `${dir}${stem}${suffix}${ext}`;
+    if (!existing.has(candidate)) return candidate;
+  }
+}
+
+/**
  * The confirmation a file-tree delete shows.
  *
  * `files` is the explorer's listing (tracked plus untracked, never ignored),

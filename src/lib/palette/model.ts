@@ -65,7 +65,7 @@ function usageScore(usage: Usage | undefined, now: number): number {
 }
 
 /** Match all tokens, weight labels above metadata, and never let usage beat relevance. */
-export function rankItems<T extends Pick<PaletteItem, "id" | "label" | "description" | "keywords" | "category" | "badge" | "disabledReason">>(
+export function rankItems<T extends Pick<PaletteItem, "id" | "label" | "description" | "keywords" | "category" | "badge" | "disabledReason" | "filePath">>(
   items: readonly T[], query: string, history: Frecency = new Map(), now = Date.now(),
 ): T[] {
   const text = query.trim().toLowerCase().slice(0, MAX_QUERY_LENGTH);
@@ -76,7 +76,8 @@ export function rankItems<T extends Pick<PaletteItem, "id" | "label" | "descript
     if (seen.has(item.id)) return;
     seen.add(item.id);
     const label = item.label.toLowerCase();
-    const metadata = `${item.description ?? ""} ${item.keywords ?? ""} ${item.category} ${item.badge ?? ""}`.toLowerCase();
+    const pathTarget = (item.filePath ?? item.description ?? "").toLowerCase();
+    const metadata = `${item.filePath ?? ""} ${item.description ?? ""} ${item.keywords ?? ""} ${item.category} ${item.badge ?? ""}`.toLowerCase();
     let score = 0;
     for (const token of tokens) {
       if (label === token) score += 120;
@@ -84,6 +85,7 @@ export function rankItems<T extends Pick<PaletteItem, "id" | "label" | "descript
       else if (label.includes(token)) score += 80 + 15 / (1 + label.indexOf(token));
       else if (metadata.includes(token)) score += 50;
       else if (fuzzyMatch(token, label)) score += 20;
+      else if (pathTarget && fuzzyMatch(token, pathTarget)) score += 15;
       else return;
     }
     if (text && label === text) score += 200;

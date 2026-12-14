@@ -30,6 +30,14 @@ interface PersistedEditorRepo {
   epoch: number;
   tabs: PersistedEditorTab[];
   active: string | null;
+  splitRequested?: boolean;
+  secondaryTabs?: PersistedEditorTab[];
+  secondaryActive?: string | null;
+}
+
+export interface PersistedSplitEditorState {
+  splitRequested: boolean;
+  secondary: EditorTabState;
 }
 
 interface EditorBlob {
@@ -55,6 +63,22 @@ function repoKey(value: string): string | null {
   return value.replace(/\\/g, "/");
 }
 
+function sanitizeTabList(raw: unknown): PersistedEditorTab[] {
+  const tabs: PersistedEditorTab[] = [];
+  const seen = new Set<string>();
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (!item || typeof item !== "object") continue;
+      const path = cleanPath((item as { path?: unknown }).path);
+      if (!path || seen.has(path)) continue;
+      seen.add(path);
+      tabs.push({ path, preview: (item as { preview?: unknown }).preview === true });
+      if (tabs.length >= MAX_EDITOR_TABS) break;
+    }
+  }
+  return tabs;
+}
+
 function readBlob(storage: StorageLike): EditorBlob {
   try {
     const parsed: unknown = JSON.parse(storage.getItem(EDITOR_TAB_STORAGE_KEY) ?? "");
@@ -65,27 +89,36 @@ function readBlob(storage: StorageLike): EditorBlob {
     for (const [repo, raw] of Object.entries(repos as Record<string, unknown>)) {
       const repoPath = repoKey(repo);
       if (!repoPath || !raw || typeof raw !== "object" || Array.isArray(raw)) continue;
-      const record = raw as { epoch?: unknown; tabs?: unknown; active?: unknown };
-      const tabs: PersistedEditorTab[] = [];
-      const seen = new Set<string>();
-      if (Array.isArray(record.tabs)) {
-        for (const item of record.tabs) {
-          if (!item || typeof item !== "object") continue;
-          const path = cleanPath((item as { path?: unknown }).path);
-          if (!path || seen.has(path)) continue;
-          seen.add(path);
-          tabs.push({ path, preview: (item as { preview?: unknown }).preview === true });
-          if (tabs.length >= MAX_EDITOR_TABS) break;
-        }
-      }
+      const record = raw as {
+        epoch?: unknown;
+        tabs?: unknown;
+        active?: unknown;
+        splitRequested?: unknown;
+        secondaryTabs?: unknown;
+        secondaryActive?: unknown;
+      };
+      const tabs = sanitizeTabList(record.tabs);
       const active = cleanPath(record.active);
       const epoch = typeof record.epoch === "number" && Number.isInteger(record.epoch) && record.epoch >= 0
         ? record.epoch
         : 0;
+      const secondaryTabs = sanitizeTabList(record.secondaryTabs);
+      const secondaryActive = cleanPath(record.secondaryActive);
+      const splitRequested = record.splitRequested === true;
       out.repos[repoPath] = {
         epoch,
         tabs,
         active: active && tabs.some((tab) => tab.path === active) ? active : tabs[0]?.path ?? null,
+        ...(splitRequested || secondaryTabs.length > 0
+          ? {
+              splitRequested,
+              secondaryTabs,
+              secondaryActive:
+                secondaryActive && secondaryTabs.some((tab) => tab.path === secondaryActive)
+                  ? secondaryActive
+                  : secondaryTabs[0]?.path ?? null,
+            }
+          : {}),
       };
     }
     return out;
@@ -94,14 +127,18 @@ function readBlob(storage: StorageLike): EditorBlob {
   }
 }
 
-function toState(record: PersistedEditorRepo): EditorTabState {
+function toTabState(rawTabs: readonly PersistedEditorTab[], active: string | null): EditorTabState {
   let previewSeen = false;
-  const tabs = record.tabs.map((tab) => {
+  const tabs = rawTabs.map((tab) => {
     const preview = tab.preview && !previewSeen;
     if (preview) previewSeen = true;
     return { path: tab.path, name: formatPathParts(tab.path).name, preview };
   });
-  return { tabs, active: record.active };
+  return { tabs, active };
+}
+
+function toState(record: PersistedEditorRepo): EditorTabState {
+  return toTabState(record.tabs, record.active);
 }
 
 export function loadPersistedEditorTabs(
@@ -115,13 +152,37 @@ export function loadPersistedEditorTabs(
   return toState(record);
 }
 
+/** Loads optional split-pane editor state persisted alongside primary tabs. */
+export function loadPersistedSplitTabs(
+  repo: string,
+  storage: StorageLike | null = browserStorage(),
+): PersistedSplitEditorState | null {
+  const key = repoKey(repo);
+  if (!storage || !key) return null;
+  const record = readBlob(storage).repos[key];
+  if (!record) return null;
+  const secondaryTabs = record.secondaryTabs ?? [];
+  const splitRequested = record.splitRequested === true;
+  if (!splitRequested && secondaryTabs.length === 0) return null;
+  return {
+    splitRequested,
+    secondary: toTabState(secondaryTabs, record.secondaryActive ?? secondaryTabs[0]?.path ?? null),
+  };
+}
+
 /**
  * @param commit when true, a shorter list replaces the saved one. Otherwise
  * a shorter list is ignored and the saved files stay open.
  */
 export function savePersistedEditorTabs(
   repo: string,
-  state: { tabs: readonly { path: string; preview: boolean }[]; active: string | null },
+  state: {
+    tabs: readonly { path: string; preview: boolean }[];
+    active: string | null;
+    splitRequested?: boolean;
+    secondaryTabs?: readonly { path: string; preview: boolean }[];
+    secondaryActive?: string | null;
+  },
   commit: boolean,
   storage: StorageLike | null = browserStorage(),
 ): boolean {
@@ -129,24 +190,38 @@ export function savePersistedEditorTabs(
   if (!storage || !key) return false;
   const blob = readBlob(storage);
   const previous = blob.repos[key];
-  const nextTabs: PersistedEditorTab[] = [];
-  const seen = new Set<string>();
-  for (const tab of state.tabs) {
-    const path = cleanPath(tab.path);
-    if (!path || seen.has(path)) continue;
-    seen.add(path);
-    nextTabs.push({ path, preview: tab.preview === true });
-    if (nextTabs.length >= MAX_EDITOR_TABS) break;
-  }
+  const nextTabs = sanitizeTabList(state.tabs);
+  const seen = new Set(nextTabs.map((tab) => tab.path));
   const previousPaths = new Set(previous?.tabs.map((tab) => tab.path) ?? []);
   const lost = [...previousPaths].some((path) => !seen.has(path));
   if (lost && !commit) return false;
   const active = cleanPath(state.active);
+  const hasSplitInput = state.splitRequested !== undefined || state.secondaryTabs !== undefined;
+  const nextSecondaryTabs = hasSplitInput
+    ? sanitizeTabList(state.secondaryTabs ?? [])
+    : (previous?.secondaryTabs ?? []);
+  const nextSplitRequested = hasSplitInput
+    ? state.splitRequested === true
+    : (previous?.splitRequested === true);
+  const rawSecondaryActive = hasSplitInput
+    ? cleanPath(state.secondaryActive)
+    : (previous?.secondaryActive ?? null);
+  const nextSecondaryActive =
+    rawSecondaryActive && nextSecondaryTabs.some((tab) => tab.path === rawSecondaryActive)
+      ? rawSecondaryActive
+      : nextSecondaryTabs[0]?.path ?? null;
   delete blob.repos[key];
   blob.repos[key] = {
     epoch: (previous?.epoch ?? 0) + (lost ? 1 : 0),
     tabs: nextTabs,
     active: active && seen.has(active) ? active : nextTabs[0]?.path ?? null,
+    ...(nextSplitRequested || nextSecondaryTabs.length > 0
+      ? {
+          splitRequested: nextSplitRequested,
+          secondaryTabs: nextSecondaryTabs,
+          secondaryActive: nextSecondaryActive,
+        }
+      : {}),
   };
   const repos = Object.keys(blob.repos);
   if (repos.length > MAX_EDITOR_REPOS) {

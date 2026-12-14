@@ -44,7 +44,7 @@
     onactive?: (id: string | undefined) => void;
   }
 
-  let { openSignal = 0, onClone, onRebase, dropdown = null }: { openSignal?: number; dropdown?: DropdownHost | null } & PaletteHostActions = $props();
+  let { openSignal = 0, initialMode = "commands", onClone, onRebase, dropdown = null }: { openSignal?: number; initialMode?: PaletteMode; dropdown?: DropdownHost | null } & PaletteHostActions = $props();
   /** Ids differ per presentation: the inline card and the ⌘K dialog can both be on screen. */
   const idp = untrack(() => (dropdown ? "page-palette" : "palette"));
   const listboxId = untrack(() => (dropdown ? "page-palette-listbox" : "command-palette-listbox"));
@@ -229,13 +229,21 @@
     return isPromptOpen() || Boolean(document.querySelector('[aria-modal="true"]:not([data-command-palette])'));
   }
 
-  function requestOpen() {
+  function requestOpen(requestedMode: PaletteMode = "commands") {
     if (modalOccupied()) return;
     openEpoch += 1;
     history = readFrecency(storage());
-    dialogQuery = ""; page = 0; highlighted = 0; actionError = null; actionNotice = null;
+    const prefix = requestedMode === "commands"
+      ? ""
+      : (PALETTE_MODES.find(entry => entry.mode === requestedMode)?.prefix ?? "");
+    dialogQuery = prefix; page = 0; highlighted = 0; actionError = null; actionNotice = null;
     dialogOpen = true;
-    inputEl?.focus();
+    void tick().then(() => {
+      if (!inputEl) return;
+      inputEl.focus();
+      const end = dialogQuery.length;
+      inputEl.setSelectionRange(end, end);
+    });
   }
 
   function changePage(next: number) {
@@ -262,7 +270,15 @@
       if (shellOwnsKey(event)) return;
       if (modalOccupied()) return;
       event.preventDefault(); event.stopImmediatePropagation();
-      if (isOpen) close(); else requestOpen();
+      if (isOpen) close(); else requestOpen("commands");
+      return;
+    }
+    if (!dropdown && (event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "p") {
+      // Ctrl+P typed into a terminal is previous-history, not quick-open.
+      if (shellOwnsKey(event)) return;
+      if (modalOccupied()) return;
+      event.preventDefault(); event.stopImmediatePropagation();
+      if (isOpen && mode === "files") close(); else requestOpen("files");
       return;
     }
     if (!isOpen) return;
@@ -285,7 +301,8 @@
   $effect(() => {
     if (openSignal > servedSignal) {
       servedSignal = openSignal;
-      untrack(requestOpen);
+      const modeToOpen = initialMode;
+      untrack(() => requestOpen(modeToOpen));
     }
   });
   // Inline, each opening is a fresh session, as `requestOpen` is for the
@@ -304,11 +321,17 @@
     dropdown?.onactive?.(isOpen && activeCommand ? `${idp}-option-${highlighted}` : undefined);
   });
   onMount(() => {
+    const onPaletteEvent = () => requestOpen("commands");
+    const onPaletteFilesEvent = () => requestOpen("files");
     window.addEventListener("keydown", handleKeyDown, true);
-    if (!dropdown) window.addEventListener("gitpulse:palette", requestOpen);
+    if (!dropdown) {
+      window.addEventListener("gitpulse:palette", onPaletteEvent);
+      window.addEventListener("gitpulse:palette-files", onPaletteFilesEvent);
+    }
     return () => {
       window.removeEventListener("keydown", handleKeyDown, true);
-      window.removeEventListener("gitpulse:palette", requestOpen);
+      window.removeEventListener("gitpulse:palette", onPaletteEvent);
+      window.removeEventListener("gitpulse:palette-files", onPaletteFilesEvent);
     };
   });
 

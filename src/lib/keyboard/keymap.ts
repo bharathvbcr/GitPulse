@@ -2,6 +2,7 @@ import type { HostOS } from "../platform";
 
 export type KeybindingActionId =
   | "palette.open"
+  | "palette.files"
   | "shortcuts.open"
   | "settings.open"
   | "dock.toggle"
@@ -36,6 +37,7 @@ export interface KeybindingSpec {
 
 export const KEYBINDING_SPECS: readonly KeybindingSpec[] = [
   { id: "palette.open", label: "Open Command Palette", category: "Navigation", defaultMac: "⌘K", defaultOther: "Ctrl+K", allowInInput: true },
+  { id: "palette.files", label: "Quick Open File", category: "Navigation", defaultMac: "⌘P", defaultOther: "Ctrl+P", allowInInput: true },
   { id: "shortcuts.open", label: "Keyboard Shortcuts", category: "Navigation", defaultMac: "⌘/", defaultOther: "Ctrl+/", allowInInput: true },
   { id: "settings.open", label: "Open Settings", category: "Workspace", defaultMac: "⌘,", defaultOther: "Ctrl+,", allowInInput: true },
   { id: "dock.toggle", label: "Toggle Terminal Dock", category: "Workspace", defaultMac: "⌃`", defaultOther: "Ctrl+`", allowInInput: true, feature: "hide:terminal" },
@@ -197,6 +199,7 @@ const LENIENT_DEFAULTS: Readonly<Record<string, (event: KeyEventLike) => boolean
   "zoom.out": (e) => (e.metaKey || e.ctrlKey) && e.key === "-",
   "zoom.reset": (e) => (e.metaKey || e.ctrlKey) && e.key === "0",
   "palette.open": (e) => (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k",
+  "palette.files": (e) => (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "p",
   "shortcuts.open": (e) => (e.metaKey || e.ctrlKey) && e.key === "/",
   "dock.toggle": (e) => e.ctrlKey && !e.metaKey && !e.altKey && e.key === "`",
 };

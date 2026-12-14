@@ -16,6 +16,8 @@ export interface FilePaneLayoutInput {
   containerWidth: number;
   explorerRequested: boolean;
   dashboardRequested: boolean;
+  /** Whether the user requested a side-by-side secondary editor pane. */
+  splitRequested?: boolean;
   /** The side pane most recently requested by the user at an intermediate width. */
   preferredPane: FileSidePane;
   /** A side pane temporarily occupying the workspace when no rail can fit. */
@@ -27,13 +29,15 @@ export interface FilePaneLayout {
   explorerVisible: boolean;
   dashboardVisible: boolean;
   editorVisible: boolean;
+  secondaryEditorVisible: boolean;
 }
 
-const editorOnly = (mode: "unmeasured" | "compact"): FilePaneLayout => ({
+const editorOnly = (mode: "unmeasured" | "compact", secondaryEditorVisible = false): FilePaneLayout => ({
   mode,
   explorerVisible: false,
   dashboardVisible: false,
   editorVisible: true,
+  secondaryEditorVisible,
 });
 
 /**
@@ -45,6 +49,7 @@ export function resolveFilePaneLayout(input: FilePaneLayoutInput): FilePaneLayou
     containerWidth,
     explorerRequested,
     dashboardRequested,
+    splitRequested = false,
     preferredPane,
     compactPane,
   } = input;
@@ -61,6 +66,8 @@ export function resolveFilePaneLayout(input: FilePaneLayoutInput): FilePaneLayou
       explorerVisible: explorerRequested,
       dashboardVisible: dashboardRequested,
       editorVisible: true,
+      secondaryEditorVisible:
+        splitRequested && containerWidth >= 2 * FILE_EDITOR_MIN_WIDTH + requestedWidth,
     };
   }
 
@@ -78,6 +85,7 @@ export function resolveFilePaneLayout(input: FilePaneLayoutInput): FilePaneLayou
       explorerVisible: compactPane === "explorer",
       dashboardVisible: compactPane === "dashboard",
       editorVisible: false,
+      secondaryEditorVisible: false,
     };
   }
   const preferenceOrder: readonly FileSidePane[] =
@@ -86,19 +94,25 @@ export function resolveFilePaneLayout(input: FilePaneLayoutInput): FilePaneLayou
     pane === "explorer" ? canFitExplorer : canFitDashboard,
   );
   if (singlePane) {
+    const railWidth = singlePane === "explorer" ? EXPLORER_FOOTPRINT : DASHBOARD_FOOTPRINT;
     return {
       mode: "single",
       explorerVisible: singlePane === "explorer",
       dashboardVisible: singlePane === "dashboard",
       editorVisible: true,
+      secondaryEditorVisible:
+        splitRequested && containerWidth >= 2 * FILE_EDITOR_MIN_WIDTH + railWidth,
     };
   }
 
-  if (!compactPane || !compactPaneRequested) return editorOnly("compact");
+  if (!compactPane || !compactPaneRequested) {
+    return editorOnly("compact", splitRequested && containerWidth >= 2 * FILE_EDITOR_MIN_WIDTH);
+  }
   return {
     mode: "compact",
     explorerVisible: compactPane === "explorer",
     dashboardVisible: compactPane === "dashboard",
     editorVisible: false,
+    secondaryEditorVisible: false,
   };
 }

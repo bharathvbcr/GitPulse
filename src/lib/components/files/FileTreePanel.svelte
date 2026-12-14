@@ -90,7 +90,7 @@
   import { askConfirm, askText } from "../../stores/modalStore";
   import { reportFailure } from "../../stores/mutationOutcome";
   import type { MutationTarget } from "../../repos/storeTypes";
-  import { describeDelete, isAtOrUnder, remapPath } from "../../files/fileOps";
+  import { describeDelete, isAtOrUnder, remapPath, suggestDuplicatePath } from "../../files/fileOps";
   import { isHtmlFile, requestHtmlViewMode, type HtmlViewMode } from "../../files/htmlPreview";
   import { isSvgFile, requestSvgViewMode, type SvgViewMode } from "../../files/svgPreview";
   import { consumeReveal } from "../../files/revealRequests";
@@ -1201,6 +1201,35 @@
     else if (selected && isAtOrUnder(selected, row.path)) chooseFile(remapPath(selected, row.path, to));
   }
 
+  async function duplicatePath(row: FileRow) {
+    closeContextMenu();
+    const repo = $repoStore.currentPath;
+    const target = repoStore.captureTarget();
+    if (!repo || !target) return;
+    const existing = new Set<string>(files);
+    for (const file of files) {
+      let slash = file.indexOf("/");
+      while (slash !== -1) {
+        existing.add(file.slice(0, slash));
+        slash = file.indexOf("/", slash + 1);
+      }
+    }
+    const suggested = suggestDuplicatePath(row.path, existing);
+    const answer = await askText({
+      title: row.kind === "dir" ? "Duplicate folder" : "Duplicate file",
+      message: `Destination repository-relative path for copy of ${row.path}`,
+      initialValue: suggested,
+      confirmLabel: "Duplicate",
+    });
+    const to = answer?.trim().replace(/\/+$/, "");
+    if (!to || to === row.path) return;
+    const copied = await repoStore.copyPath(row.path, to, target);
+    if (!reportFailure(copied, "Couldn't duplicate it")) return;
+    if (repo !== $repoStore.currentPath) return;
+    await loadFiles(repo, true);
+    if (row.kind === "file") chooseFile(to);
+  }
+
   /**
    * Delete a file or folder after a confirmation that separates what git can
    * restore (tracked, removed with `git rm`) from what it cannot (untracked,
@@ -2079,6 +2108,10 @@
           <PencilLine size={13} class="text-textMuted" />
           <span>Rename or move folder…</span>
         </button>
+        <button type="button" role="menuitem" class="gp-menu-item" data-testid="file-ctx-duplicate-dir" onclick={() => duplicatePath(row)}>
+          <Copy size={13} class="text-textMuted" />
+          <span>Duplicate…</span>
+        </button>
         <button type="button" role="menuitem" class="gp-menu-item text-danger" onclick={() => deletePath(row)}>
           <Trash2 size={13} />
           <span>Delete folder…</span>
@@ -2194,6 +2227,10 @@
         <button type="button" role="menuitem" class="gp-menu-item" onclick={() => movePath(row)}>
           <PencilLine size={13} class="text-textMuted" />
           <span>Rename or move…</span>
+        </button>
+        <button type="button" role="menuitem" class="gp-menu-item" data-testid="file-ctx-duplicate-file" onclick={() => duplicatePath(row)}>
+          <Copy size={13} class="text-textMuted" />
+          <span>Duplicate…</span>
         </button>
         <button type="button" role="menuitem" class="gp-menu-item text-danger" onclick={() => deletePath(row)}>
           <Trash2 size={13} />
