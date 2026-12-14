@@ -17,9 +17,9 @@ ARG NODE_VERSION=22.14.0
 ARG BUN_VERSION=1.4.2
 ARG NEXTEST_VERSION=0.9.150
 ARG TAURI_DRIVER_VERSION=2.0.5
-ARG GO_VERSION=1.27.4
+ARG GO_VERSION=1.27.5
 ARG DEVMAP_REV=50c59247868fa3ffa0a9958ffefe97ce8e29e918
-ARG MANVI_REV=1b32e25ad3fdc3a9ceb7100a345b0fa885d6526f
+ARG MANVI_TAG=v0.2.5
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
@@ -150,8 +150,8 @@ RUN set -eux; \
     command -v devmap; \
     devmap --version
 
-# Build pinned `manvi` CLI into /usr/local/bin matching ci.yml/release.yml's
-# MANVI_REV (CGO_ENABLED=0) so MANVI gate tests run against the real binary.
+# Install pinned `manvi` CLI into /usr/local/bin from the tagged unified
+# DevCouncil release matching ci.yml/release.yml's MANVI_TAG (CGO_ENABLED=0).
 RUN set -eux; \
     arch="$(dpkg --print-architecture)"; \
     case "$arch" in \
@@ -162,15 +162,11 @@ RUN set -eux; \
     curl -fsSL -o /tmp/go.tar.gz "https://go.dev/dl/go${GO_VERSION}.linux-${go_arch}.tar.gz"; \
     tar -xzf /tmp/go.tar.gz -C /tmp; \
     rm -f /tmp/go.tar.gz; \
-    mkdir -p /tmp/manvi-src; \
-    git clone --quiet --filter=blob:none https://github.com/bharathvbcr/Manvi.git /tmp/manvi-src/Manvi; \
-    git -C /tmp/manvi-src/Manvi checkout --quiet "${MANVI_REV}"; \
-    bash /tmp/manvi-src/Manvi/scripts/fetch-modules.sh; \
-    CGO_ENABLED=0 GOTOOLCHAIN=local GOCACHE=/tmp/go-build-cache GOPATH=/tmp/gopath \
-      /tmp/go/bin/go -C /tmp/manvi-src/Manvi/manvi build -trimpath -o /usr/local/bin/manvi ./cmd/manvi; \
+    CGO_ENABLED=0 GOTOOLCHAIN=local GOBIN=/usr/local/bin GOCACHE=/tmp/go-build-cache GOPATH=/tmp/gopath \
+      /tmp/go/bin/go install -trimpath "github.com/bharathvbcr/DevCouncil/manvi/manvi/cmd/manvi@${MANVI_TAG}"; \
     chmod 0755 /usr/local/bin/manvi; \
     chmod -R u+w /tmp/gopath 2>/dev/null || true; \
-    rm -rf /tmp/go /tmp/manvi-src /tmp/go-build-cache /tmp/gopath; \
+    rm -rf /tmp/go /tmp/go-build-cache /tmp/gopath; \
     command -v manvi; \
     manvi --version
 

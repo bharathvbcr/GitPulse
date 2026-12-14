@@ -33,7 +33,7 @@ env:
   # Keep in lockstep with ci.yml / coverage.yml / test-parallel.yml so preflight
   # tests the exact devmap and manvi commits CI verifies.
   DEVMAP_REV: 50c59247868fa3ffa0a9958ffefe97ce8e29e918
-  MANVI_REV: 1b32e25ad3fdc3a9ceb7100a345b0fa885d6526f
+  MANVI_TAG: v0.2.5
 
 jobs:
   # The checks every later job depends on, and nothing else: the checkout is the
@@ -247,25 +247,17 @@ jobs:
       # Two lib tests drive a real `manvi` under its default gate; build from
       # pinned MANVI_REV (reusing ci.yml's cache key) so preflight does not fail
       # with "No MANVI harness is installed".
-      - name: Check out Manvi at MANVI_REV
-        shell: bash
-        run: |
-          set -euo pipefail
-          src="$RUNNER_TEMP/manvi-src/Manvi"
-          git clone --quiet --filter=blob:none https://github.com/bharathvbcr/Manvi.git "$src"
-          git -C "$src" checkout --quiet "$MANVI_REV"
-
       - name: Setup Go for Manvi
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
-          go-version-file: ${{ runner.temp }}/manvi-src/Manvi/manvi/go.mod
+          go-version-file: go/go.mod
           cache: false
 
       - name: Cache manvi
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/gitpulse-ci/manvi
-          key: manvi-${{ runner.os }}-${{ runner.arch }}-${{ env.MANVI_REV }}
+          key: manvi-${{ runner.os }}-${{ runner.arch }}-${{ env.MANVI_TAG }}
 
       - name: Install manvi
         shell: bash
@@ -274,9 +266,10 @@ jobs:
           root="$HOME/.cache/gitpulse-ci/manvi"
           exe=manvi
           if [ ! -x "$root/bin/$exe" ]; then
-            src="$RUNNER_TEMP/manvi-src/Manvi"
-            bash "$src/scripts/fetch-modules.sh"
-            CGO_ENABLED=0 go -C "$src/manvi" build -trimpath -o "$root/bin/$exe" ./cmd/manvi
+            mkdir -p "$root/bin"
+            gobin="$root/bin"
+            if command -v cygpath >/dev/null 2>&1; then gobin="$(cygpath -w "$root/bin")"; fi
+            CGO_ENABLED=0 GOBIN="$gobin" go install -trimpath "github.com/bharathvbcr/DevCouncil/manvi/manvi/cmd/manvi@${MANVI_TAG}"
           fi
           echo "$root/bin" >> "$GITHUB_PATH"
           "$root/bin/$exe" --version
@@ -285,7 +278,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/gitpulse-ci/manvi
-          key: manvi-${{ runner.os }}-${{ runner.arch }}-${{ env.MANVI_REV }}
+          key: manvi-${{ runner.os }}-${{ runner.arch }}-${{ env.MANVI_TAG }}
 
       - name: Rust Cargo Format Check
         run: cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check

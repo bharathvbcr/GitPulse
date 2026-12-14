@@ -321,20 +321,18 @@ describe("check:workflows", () => {
     };
     for (const [file, { jobs, testStep }] of Object.entries(suites)) {
       const text = read(file);
-      expect(text, file).toMatch(/^ {2}MANVI_REV: [0-9a-f]{40}$/m);
+      expect(text, file).toMatch(/^ {2}MANVI_TAG: v\d+\.\d+\.\d+/m);
       const all = jobsOf(text);
       for (const name of jobs) {
         const job = all.get(name);
         expect(job, `${file} ${name}`).toBeDefined();
-        const checkout = job!.indexOf('git -C "$src" checkout --quiet "$MANVI_REV"');
         const install = job!.indexOf("- name: Install manvi");
         const test = job!.search(testStep);
-        expect(checkout, `${file} ${name} checks Manvi out at MANVI_REV`).toBeGreaterThan(-1);
-        expect(install, `${file} ${name} installs manvi`).toBeGreaterThan(checkout);
+        expect(install, `${file} ${name} installs manvi`).toBeGreaterThan(-1);
         expect(test, `${file} ${name} runs its tests after manvi`).toBeGreaterThan(install);
-        // The pins Manvi's own commit names, never whatever sibling happens to exist.
-        expect(job!.slice(install, test)).toContain('bash "$src/scripts/fetch-modules.sh"');
         const steps = job!.slice(install, test);
+        expect(steps).toContain('go install -trimpath "github.com/bharathvbcr/DevCouncil/manvi/manvi/cmd/manvi@${MANVI_TAG}"');
+        expect(steps).not.toContain("fetch-modules.sh");
         // On a Windows runner the directory goes on PATH in its native spelling:
         // the Rust test step's own PATH walk drops a `/c/...` entry as not absolute.
         if (name.includes("windows") || job!.includes("windows-latest")) {
@@ -507,7 +505,7 @@ describe("check:workflows", () => {
     expect(write).toBeGreaterThan(verdict);
   });
 
-  it("keeps DEVMAP_REV, MANVI_REV, NEXTEST_VERSION, TAURI_DRIVER_VERSION, BUN_VERSION, and Node major identical across workflows, package.json, and Containerfile.linux-test", () => {
+  it("keeps DEVMAP_REV, MANVI_TAG, NEXTEST_VERSION, TAURI_DRIVER_VERSION, BUN_VERSION, and Node major identical across workflows, package.json, and Containerfile.linux-test", () => {
     const readWf = (name: string) =>
       readFileSync(fileURLToPath(new URL(`../.github/workflows/${name}`, import.meta.url)), "utf8");
     const containerfile = readFileSync(fileURLToPath(new URL("../Containerfile.linux-test", import.meta.url)), "utf8");
@@ -517,24 +515,24 @@ describe("check:workflows", () => {
 
     const files = ["ci.yml", "coverage.yml", "test-parallel.yml", "release.yml"];
     const devmapPins = new Set<string>();
-    const manviPins = new Set<string>();
+    const manviTags = new Set<string>();
     for (const file of files) {
       const text = readWf(file);
       const devmap = /^ {2}DEVMAP_REV: ([0-9a-f]{40})$/m.exec(text)?.[1];
-      const manvi = /^ {2}MANVI_REV: ([0-9a-f]{40})$/m.exec(text)?.[1];
+      const manvi = /^ {2}MANVI_TAG: (v\d+\.\d+\.\d+\S*)$/m.exec(text)?.[1];
       expect(devmap, `${file} missing 40-char DEVMAP_REV`).toBeDefined();
-      expect(manvi, `${file} missing 40-char MANVI_REV`).toBeDefined();
+      expect(manvi, `${file} missing tagged MANVI_TAG`).toBeDefined();
       devmapPins.add(devmap!);
-      manviPins.add(manvi!);
+      manviTags.add(manvi!);
     }
     const cfDevmap = /^ARG DEVMAP_REV=([0-9a-f]{40})$/m.exec(containerfile)?.[1];
-    const cfManvi = /^ARG MANVI_REV=([0-9a-f]{40})$/m.exec(containerfile)?.[1];
+    const cfManvi = /^ARG MANVI_TAG=(v\d+\.\d+\.\d+\S*)$/m.exec(containerfile)?.[1];
     expect(cfDevmap, "Containerfile.linux-test missing 40-char ARG DEVMAP_REV").toBeDefined();
-    expect(cfManvi, "Containerfile.linux-test missing 40-char ARG MANVI_REV").toBeDefined();
+    expect(cfManvi, "Containerfile.linux-test missing tagged ARG MANVI_TAG").toBeDefined();
     devmapPins.add(cfDevmap!);
-    manviPins.add(cfManvi!);
+    manviTags.add(cfManvi!);
     expect([...devmapPins]).toHaveLength(1);
-    expect([...manviPins]).toHaveLength(1);
+    expect([...manviTags]).toHaveLength(1);
 
     // cargo-nextest version across all 7 ci.yml install sites and Containerfile.linux-test.
     const ci = readWf("ci.yml");

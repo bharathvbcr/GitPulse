@@ -25,8 +25,7 @@ import { failOnGitBound, findSibling } from "./vendor-crates.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const GO_DIR = path.join(REPO_ROOT, "go");
-const DEVCOUNCIL_MODULE = "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator";
-const GUSSET_MODULE = "github.com/bharathvbcr/gusset";
+const DEVCOUNCIL_MODULE = "github.com/bharathvbcr/DevCouncil";
 
 // cgo-env.sh may build the engine archive cold with cargo; `go run` compiles
 // the cgo program. Both are bounded so a wedged toolchain cannot hold a CI leg
@@ -71,19 +70,13 @@ export function parseEnvLines(text) {
  * @param {{ goDir: string, devcouncil: string, gusset: string, goVersion: string }} roots
  * @returns {string | null}
  */
-export function workspaceFor({ goDir, devcouncil, gusset, goVersion }) {
-  const defaults = {
-    devcouncil: path.resolve(goDir, "..", "..", "DevCouncil"),
-    gusset: path.resolve(goDir, "..", "..", "gusset"),
-  };
-  if (path.resolve(devcouncil) === defaults.devcouncil && path.resolve(gusset) === defaults.gusset) return null;
+export function workspaceFor({ goDir, devcouncil, goVersion }) {
   return [
     `go ${goVersion}`,
     "",
     `use ${JSON.stringify(goDir)}`,
     "",
-    `replace ${DEVCOUNCIL_MODULE} => ${JSON.stringify(path.join(devcouncil, "backend", "go_orchestrator"))}`,
-    `replace ${GUSSET_MODULE} => ${JSON.stringify(gusset)}`,
+    `replace ${DEVCOUNCIL_MODULE} => ${JSON.stringify(devcouncil)}`,
     "",
   ].join("\n");
 }
