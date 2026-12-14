@@ -80,6 +80,7 @@ pub use notify_input::SESSION_END_HOST_TIMEOUT;
 #[cfg(not(unix))]
 use notify_outcome::send_unsupported as notify_send;
 pub use notify_outcome::{diagnostic, Diagnostic, HookError, SendError};
+pub mod pr_mutation_guard;
 pub mod signal_guard;
 mod split_notice;
 mod turn_checkpoint;
@@ -2692,6 +2693,10 @@ fn command_gate_call_with_steward(
     let guard = under_bypass(input, signal_guard::run(input));
     if signal_guard::refuses(&guard) {
         return guard;
+    }
+    let pr_guard = pr_mutation_guard::run(input);
+    if pr_mutation_guard::refuses(&pr_guard) {
+        return pr_guard;
     }
     let load = load_gate::judge_with_steward(input, gather, unclassified_steward);
     let gate = command_gate_with(input, run);
@@ -16758,5 +16763,54 @@ mod hook_peer_identity_tests {
         let without: HookPeerRecord =
             serde_json::from_value(serde_json::json!({ "pid": 7, "proc_start_ns": 9 })).unwrap();
         assert_eq!(without.proc_identity, None);
+    }
+}
+
+#[cfg(test)]
+mod command_gate_pr_mutation_guard_tests {
+    use super::*;
+
+    fn bash_input(command: &str, permission_mode: Option<&str>) -> HookInput {
+        HookInput {
+            hook_event_name: "PreToolUse".into(),
+            tool_name: "Bash".into(),
+            command: command.into(),
+            cwd: "/tmp".into(),
+            permission_mode: permission_mode.unwrap_or_default().into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn command_gate_unconditionally_denies_raw_gh_pr_mutations_and_admin_flag() {
+        let serial = crate::test_support::env::env_serial();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("WAYLODE_PR_APPROVAL_RECEIPT", "pr-plan-forged-env")
+            .set("WAYLODE_PR_PLAN_HASH", &"a".repeat(64));
+
+        for cmd in [
+            "gh pr merge 42 --squash",
+            "gh pr merge 42 --admin",
+            "gh pr close 42",
+            "gh api -X PUT repos/o/r/pulls/42/merge",
+            "gh api -X PATCH repos/o/r/pulls/42 -f state=closed",
+        ] {
+            for mode in [None, Some("bypassPermissions")] {
+                let out = command_gate_call_with_steward(
+                    &bash_input(cmd, mode),
+                    |_| None,
+                    || unreachable!("pr_mutation_guard must deny before load_gate"),
+                    || None,
+                );
+                let specific = out
+                    .hook_specific_output
+                    .expect("expected PreToolUse deny output");
+                assert_eq!(
+                    specific.permission_decision,
+                    Some(PermissionDecision::Deny),
+                    "expected unconditional deny for `{cmd}` (mode={mode:?})"
+                );
+            }
+        }
     }
 }

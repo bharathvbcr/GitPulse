@@ -34,7 +34,6 @@
 //!    `deny_and_interrupt` — never `updatedInput` or `updatedPermissions`.
 
 use serde::{Deserialize, Serialize};
-#[cfg(any(unix, test))]
 use serde_json::json;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -655,6 +654,22 @@ pub fn default_presence_provider() -> Arc<dyn PresenceProvider> {
 
 /* ── Ticket model & resolution outcomes ──────────────────────────────────── */
 
+/// Default TTL for a PR-plan approval ticket (seconds).
+pub const DEFAULT_PR_PLAN_TTL_SECS: u64 = 600;
+
+/// Maximum retained PR-plan approval receipts (approved or consumed).
+const MAX_PR_PLAN_RECEIPTS: usize = 512;
+
+/// Distinguishes a Claude `PermissionRequest` hold from a hash-pinned PR plan
+/// approval ticket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalTicketKind {
+    #[default]
+    ToolPermission,
+    PrPlan,
+}
+
 /// Summary of an open approval ticket surfaced to Desktop AttentionInbox and
 /// mobile `inbox_snapshot`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -663,6 +678,8 @@ pub struct ApprovalTicketSummary {
     pub host_id: String,
     pub session_id: String,
     pub dedup_key: String,
+    #[serde(default)]
+    pub ticket_kind: ApprovalTicketKind,
     pub tool_name: String,
     pub tool_summary: String,
     pub cwd: String,
@@ -671,6 +688,55 @@ pub struct ApprovalTicketSummary {
     pub waiter_count: usize,
     pub issued_at: i64,
     pub expires_at: i64,
+}
+
+/// Payload submitted to register a hash-pinned PR plan approval ticket.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisterPrPlanRequest {
+    pub repo_path: String,
+    pub plan_hash: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub ttl_secs: Option<u64>,
+}
+
+/// Outcome of verifying and consuming a single-use PR plan approval receipt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum PrPlanApprovalStatus {
+    Approved { ticket_id: String },
+    InvalidReceipt { reason: String },
+    PendingApproval { ticket_id: String },
+    Denied { reason: String },
+    Expired { reason: String },
+    AlreadyConsumed { ticket_id: String },
+    PlanHashMismatch { expected: String, actual: String },
+    RepoPathMismatch,
+    BrokerUnavailable { reason: String },
+}
+
+/// Returns `true` when `receipt` has the broker-issued `<host_id>:pr-<seq>` shape.
+pub fn is_plausible_pr_plan_receipt_id(receipt: &str) -> bool {
+    let trimmed = receipt.trim();
+    let Some((host, seq)) = trimmed.rsplit_once(":pr-") else {
+        return false;
+    };
+    !host.trim().is_empty() && !seq.is_empty() && seq.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn canonical_repo_key(repo_path: &str) -> String {
+    let trimmed = repo_path.trim();
+    std::fs::canonicalize(trimmed)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| trimmed.to_owned())
 }
 
 /// Terminal disposition of a ticket resolution attempt (aligned with
@@ -757,6 +823,19 @@ struct OpenTicket {
     waiter_count: usize,
     resolution: TicketResolution,
     signal: TicketSignal,
+    pr_plan_hash: Option<String>,
+    pr_repo_key: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct ApprovedPrPlanReceipt {
+    ticket_id: String,
+    repo_key: String,
+    plan_hash: String,
+    expires_at: i64,
+    deadline: Instant,
+    consumed: bool,
+    recorded_seq: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -772,10 +851,46 @@ struct TicketBook {
     by_id: HashMap<String, OpenTicket>,
     by_dedup: HashMap<String, String>,
     closed: HashMap<String, ClosedTicket>,
+    pr_plan_receipts: HashMap<String, ApprovedPrPlanReceipt>,
     seen_nonces: HashMap<String, i64>,
 }
 
 impl TicketBook {
+    fn record_pr_plan_receipt(
+        &mut self,
+        ticket_id: String,
+        repo_key: String,
+        plan_hash: String,
+        expires_at: i64,
+        deadline: Instant,
+    ) {
+        self.next_closed_seq = self.next_closed_seq.saturating_add(1);
+        let seq = self.next_closed_seq;
+        if self.pr_plan_receipts.len() >= MAX_PR_PLAN_RECEIPTS
+            && !self.pr_plan_receipts.contains_key(&ticket_id)
+        {
+            if let Some(oldest) = self
+                .pr_plan_receipts
+                .iter()
+                .min_by_key(|(_, entry)| entry.recorded_seq)
+                .map(|(k, _)| k.clone())
+            {
+                self.pr_plan_receipts.remove(&oldest);
+            }
+        }
+        self.pr_plan_receipts.insert(
+            ticket_id.clone(),
+            ApprovedPrPlanReceipt {
+                ticket_id,
+                repo_key,
+                plan_hash,
+                expires_at,
+                deadline,
+                consumed: false,
+                recorded_seq: seq,
+            },
+        );
+    }
     fn record_closed(&mut self, ticket_id: String, reason: impl Into<String>) {
         self.next_closed_seq = self.next_closed_seq.saturating_add(1);
         let seq = self.next_closed_seq;
@@ -998,12 +1113,23 @@ impl ApprovalBroker {
     /// Immediately releases all open held tickets back to their native terminal
     /// prompts (called when the user returns, on WS `4003` revocation/downgrade,
     /// or when the revocation list goes stale).
+    ///
+    /// `PrPlan` tickets remain open for Desktop approval unless the broker
+    /// itself is shutting down (`reason == "broker_shutdown"`).
     pub fn release_all_holds(&self, reason: &str) {
         let mut guard = self
             .book
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let ids: Vec<String> = guard.by_id.keys().cloned().collect();
+        let release_pr_plans = reason == "broker_shutdown";
+        let ids: Vec<String> = guard
+            .by_id
+            .iter()
+            .filter(|(_, t)| {
+                release_pr_plans || t.summary.ticket_kind != ApprovalTicketKind::PrPlan
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
         for id in ids {
             if let Some(mut ticket) = guard.by_id.remove(&id) {
                 guard.by_dedup.remove(&ticket.summary.dedup_key);
@@ -1015,6 +1141,205 @@ impl ApprovalBroker {
                 let _sig = lock.lock();
                 cvar.notify_all();
             }
+        }
+    }
+
+    /// Registers a pending hash-pinned PR plan approval ticket bound to
+    /// `(repo_path, plan_hash)`.
+    ///
+    /// Registration ONLY creates a `Pending` ticket; it NEVER approves it.
+    /// Approval requires an in-process Desktop click (`resolve_in_process`) or
+    /// a cryptographically verified P-256 hardware signature (`resolve_signed`).
+    pub fn register_pr_plan_ticket(
+        &self,
+        req: &RegisterPrPlanRequest,
+    ) -> Result<ApprovalTicketSummary, BrokerError> {
+        let repo_trimmed = req.repo_path.trim();
+        if repo_trimmed.is_empty() {
+            return Err(BrokerError::Io("repo_path must not be empty".into()));
+        }
+        let plan_hash = req.plan_hash.trim().to_ascii_lowercase();
+        if !is_sha256_hex(&plan_hash) {
+            return Err(BrokerError::Io(
+                "plan_hash must be a 64-character lowercase hex SHA-256 digest".into(),
+            ));
+        }
+
+        let repo_key = canonical_repo_key(repo_trimmed);
+        let tool_name = "waylode_pr_execute_plan";
+        let tool_input = json!({
+            "plan_hash": plan_hash,
+            "repo_path": repo_key,
+        });
+        let canonical_input = canonical_tool_input_bytes(tool_name, &tool_input, &repo_key)
+            .map_err(|e| BrokerError::Io(format!("canonical PR plan input error: {e}")))?;
+        let input_sha256 = input_sha256_hex(tool_name, &tool_input, &repo_key)
+            .map_err(|e| BrokerError::Io(format!("PR plan input hash error: {e}")))?;
+
+        let ttl_secs = req
+            .ttl_secs
+            .unwrap_or(DEFAULT_PR_PLAN_TTL_SECS)
+            .clamp(1, u64::try_from(MAX_DECISION_TTL_SECS).unwrap_or(3600));
+        let ttl = Duration::from_secs(ttl_secs);
+
+        let mut guard = self
+            .book
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.by_id.len() >= MAX_OPEN_TICKETS {
+            return Err(BrokerError::Io("approval broker at capacity".into()));
+        }
+
+        guard.next_ticket_seq = guard.next_ticket_seq.saturating_add(1);
+        let seq = guard.next_ticket_seq;
+        let ticket_id = format!("{}:pr-{seq}", self.host_id);
+        let now_secs = wall_now_secs();
+        let expires_at = now_secs.saturating_add(i64::try_from(ttl_secs).unwrap_or(600));
+        let deadline = Instant::now() + ttl;
+        let dkey = format!("pr-plan:{ticket_id}");
+        let tool_summary = if req.summary.trim().is_empty() {
+            format!("Approve PR plan {}", &plan_hash[..12.min(plan_hash.len())])
+        } else {
+            req.summary.trim().to_owned()
+        };
+
+        let summary = ApprovalTicketSummary {
+            ticket_id: ticket_id.clone(),
+            host_id: self.host_id.clone(),
+            session_id: "pr-orchestrate".to_owned(),
+            dedup_key: dkey.clone(),
+            ticket_kind: ApprovalTicketKind::PrPlan,
+            tool_name: tool_name.to_owned(),
+            tool_summary,
+            cwd: repo_key.clone(),
+            input_sha256,
+            canonical_input,
+            waiter_count: 0,
+            issued_at: now_secs,
+            expires_at,
+        };
+
+        guard.by_dedup.insert(dkey, ticket_id.clone());
+        guard.by_id.insert(
+            ticket_id,
+            OpenTicket {
+                summary: summary.clone(),
+                deadline,
+                waiter_count: 0,
+                resolution: TicketResolution::Pending,
+                signal: Arc::new((Mutex::new(()), Condvar::new())),
+                pr_plan_hash: Some(plan_hash),
+                pr_repo_key: Some(repo_key),
+            },
+        );
+        Ok(summary)
+    }
+
+    /// Atomically verifies and consumes a single-use human-approved PR plan
+    /// ticket bound to `(repo_path, plan_hash)`.
+    ///
+    /// Fails closed on any unknown, pending, denied, expired, already-consumed,
+    /// wrong-repo, or wrong-`plan_hash` ticket.
+    pub fn consume_pr_plan_approval(
+        &self,
+        receipt: &str,
+        repo_path: &str,
+        plan_hash: &str,
+    ) -> PrPlanApprovalStatus {
+        let receipt = receipt.trim();
+        let plan_hash = plan_hash.trim();
+        if receipt.is_empty() || !is_plausible_pr_plan_receipt_id(receipt) {
+            return PrPlanApprovalStatus::InvalidReceipt {
+                reason: "approval_receipt is not a valid broker-issued PR plan ticket".into(),
+            };
+        }
+        let repo_key = canonical_repo_key(repo_path);
+        let now_instant = Instant::now();
+        let now_secs = wall_now_secs();
+
+        let mut guard = self
+            .book
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        if let Some(entry) = guard.pr_plan_receipts.get_mut(receipt) {
+            if entry.consumed {
+                return PrPlanApprovalStatus::AlreadyConsumed {
+                    ticket_id: entry.ticket_id.clone(),
+                };
+            }
+            if now_instant >= entry.deadline || now_secs > entry.expires_at {
+                return PrPlanApprovalStatus::Expired {
+                    reason: "PR plan approval ticket has expired".into(),
+                };
+            }
+            if entry.repo_key != repo_key {
+                return PrPlanApprovalStatus::RepoPathMismatch;
+            }
+            if !entry.plan_hash.eq_ignore_ascii_case(plan_hash) {
+                return PrPlanApprovalStatus::PlanHashMismatch {
+                    expected: entry.plan_hash.clone(),
+                    actual: plan_hash.to_owned(),
+                };
+            }
+            entry.consumed = true;
+            return PrPlanApprovalStatus::Approved {
+                ticket_id: entry.ticket_id.clone(),
+            };
+        }
+
+        if let Some(open) = guard.by_id.get(receipt) {
+            if open.summary.ticket_kind != ApprovalTicketKind::PrPlan {
+                return PrPlanApprovalStatus::InvalidReceipt {
+                    reason: "ticket is not a PR plan approval ticket".into(),
+                };
+            }
+            if now_instant >= open.deadline || now_secs > open.summary.expires_at {
+                let id = receipt.to_owned();
+                if let Some(removed) = guard.by_id.remove(&id) {
+                    guard.by_dedup.remove(&removed.summary.dedup_key);
+                }
+                guard.record_closed(id, "expired");
+                return PrPlanApprovalStatus::Expired {
+                    reason: "PR plan approval ticket has expired".into(),
+                };
+            }
+            return match &open.resolution {
+                TicketResolution::Pending => PrPlanApprovalStatus::PendingApproval {
+                    ticket_id: receipt.to_owned(),
+                },
+                TicketResolution::Decided {
+                    decision: ApprovalDecision::Deny | ApprovalDecision::DenyAndInterrupt,
+                    reason,
+                } => PrPlanApprovalStatus::Denied {
+                    reason: reason
+                        .clone()
+                        .unwrap_or_else(|| "PR plan approval was denied".into()),
+                },
+                TicketResolution::Expired => PrPlanApprovalStatus::Expired {
+                    reason: "PR plan approval ticket has expired".into(),
+                },
+                _ => PrPlanApprovalStatus::InvalidReceipt {
+                    reason: "PR plan approval ticket is not approved".into(),
+                },
+            };
+        }
+
+        if let Some(closed) = guard.closed.get(receipt) {
+            if closed.reason == "denied" {
+                return PrPlanApprovalStatus::Denied {
+                    reason: "PR plan approval was denied".into(),
+                };
+            }
+            if closed.reason == "expired" {
+                return PrPlanApprovalStatus::Expired {
+                    reason: "PR plan approval ticket has expired".into(),
+                };
+            }
+        }
+
+        PrPlanApprovalStatus::InvalidReceipt {
+            reason: "unknown PR plan approval receipt".into(),
         }
     }
 
@@ -1140,14 +1465,57 @@ impl ApprovalBroker {
                 reason: Some("already_resolved".to_owned()),
             };
         }
+        if open.summary.ticket_kind == ApprovalTicketKind::PrPlan
+            && (Instant::now() >= open.deadline || wall_now_secs() > open.summary.expires_at)
+        {
+            let dedup = open.summary.dedup_key.clone();
+            guard.by_id.remove(ticket_id);
+            guard.by_dedup.remove(&dedup);
+            guard.record_closed(ticket_id.to_owned(), "expired");
+            return ResolveOutcome {
+                ticket_id: ticket_id.to_owned(),
+                status: ResolveStatus::NotApplied,
+                applied_decision: None,
+                reason: Some("expired".to_owned()),
+            };
+        }
         open.resolution = TicketResolution::Decided {
             decision,
             reason: reason.clone(),
         };
+        let is_pr_plan = open.summary.ticket_kind == ApprovalTicketKind::PrPlan;
         let dedup = open.summary.dedup_key.clone();
         let signal = open.signal.clone();
+        let pr_meta = if is_pr_plan {
+            Some((
+                open.pr_repo_key.clone().unwrap_or_default(),
+                open.pr_plan_hash.clone().unwrap_or_default(),
+                open.summary.expires_at,
+                open.deadline,
+            ))
+        } else {
+            None
+        };
         guard.by_dedup.remove(&dedup);
-        guard.record_closed(ticket_id.to_owned(), "already_resolved");
+        if is_pr_plan {
+            guard.by_id.remove(ticket_id);
+            if decision == ApprovalDecision::AllowOnce {
+                if let Some((repo_key, plan_hash, expires_at, deadline)) = pr_meta {
+                    guard.record_pr_plan_receipt(
+                        ticket_id.to_owned(),
+                        repo_key,
+                        plan_hash,
+                        expires_at,
+                        deadline,
+                    );
+                }
+                guard.record_closed(ticket_id.to_owned(), "already_resolved");
+            } else {
+                guard.record_closed(ticket_id.to_owned(), "denied");
+            }
+        } else {
+            guard.record_closed(ticket_id.to_owned(), "already_resolved");
+        }
         let (lock, cvar) = &*signal;
         let _sig = lock.lock();
         cvar.notify_all();
@@ -1261,6 +1629,7 @@ impl ApprovalBroker {
             host_id: self.host_id.clone(),
             session_id: req.session_id.clone(),
             dedup_key: dkey.clone(),
+            ticket_kind: ApprovalTicketKind::ToolPermission,
             tool_name: req.tool_name.clone(),
             tool_summary: req.tool_summary.clone(),
             cwd: req.cwd.clone(),
@@ -1280,6 +1649,8 @@ impl ApprovalBroker {
                 waiter_count: 1,
                 resolution: TicketResolution::Pending,
                 signal: signal.clone(),
+                pr_plan_hash: None,
+                pr_repo_key: None,
             },
         );
         Ok((ticket_id, signal, deadline))
@@ -1684,6 +2055,44 @@ fn handle_connection(mut stream: std::os::unix::net::UnixStream, broker: Arc<App
             let tickets = broker.pending_tickets();
             write_json_line(&mut stream, &json!({"ok": true, "tickets": tickets}));
         }
+        "register_pr_plan" => {
+            let req: RegisterPrPlanRequest =
+                match serde_json::from_value(parsed.get("request").cloned().unwrap_or(Value::Null))
+                {
+                    Ok(r) => r,
+                    Err(_) => {
+                        write_json_line(
+                            &mut stream,
+                            &json!({"ok": false, "error": "malformed_request"}),
+                        );
+                        return;
+                    }
+                };
+            match broker.register_pr_plan_ticket(&req) {
+                Ok(ticket) => {
+                    write_json_line(&mut stream, &json!({"ok": true, "ticket": ticket}));
+                }
+                Err(err) => {
+                    write_json_line(&mut stream, &json!({"ok": false, "error": err.to_string()}));
+                }
+            }
+        }
+        "consume_pr_plan_approval" => {
+            let receipt = parsed
+                .get("receipt")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let repo_path = parsed
+                .get("repo_path")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let plan_hash = parsed
+                .get("plan_hash")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let result = broker.consume_pr_plan_approval(receipt, repo_path, plan_hash);
+            write_json_line(&mut stream, &json!({"ok": true, "result": result}));
+        }
         // SECURITY INVARIANT (Opus P0-3 / #15): Resolve, Approve, Deny,
         // RecordHumanIssuance, EnrollKey, etc. are NEVER valid socket ops.
         _ => {
@@ -1859,6 +2268,125 @@ pub fn list_pending_tickets_via_socket(
     }
     serde_json::from_value(envelope.get("tickets").cloned().unwrap_or(Value::Null))
         .map_err(|e| format!("malformed broker tickets: {e}"))
+}
+
+/// Registers a pending hash-pinned PR plan approval ticket over `socket_path`.
+#[cfg(unix)]
+pub fn register_pr_plan_via_socket(
+    socket_path: &Path,
+    request: &RegisterPrPlanRequest,
+) -> Result<ApprovalTicketSummary, String> {
+    use std::os::unix::net::UnixStream;
+    let mut stream = UnixStream::connect(socket_path)
+        .map_err(|e| format!("could not connect to approval broker: {e}"))?;
+    write_json_line(
+        &mut stream,
+        &json!({
+            "op": "register_pr_plan",
+            "request": request,
+        }),
+    );
+    let raw = read_json_line(&mut stream, SHORT_QUERY_TIMEOUT)?;
+    let envelope: Value =
+        serde_json::from_slice(&raw).map_err(|e| format!("malformed broker reply: {e}"))?;
+    if envelope.get("ok").and_then(Value::as_bool) != Some(true) {
+        let err = envelope
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("broker_rejected");
+        return Err(format!("broker refused PR plan registration: {err}"));
+    }
+    serde_json::from_value(envelope.get("ticket").cloned().unwrap_or(Value::Null))
+        .map_err(|e| format!("malformed broker ticket: {e}"))
+}
+
+/// Verifies and atomically consumes a single-use PR plan approval receipt over
+/// `socket_path`. Fails closed on any connection or protocol error.
+#[cfg(unix)]
+pub fn consume_pr_plan_approval_via_socket(
+    socket_path: &Path,
+    receipt: &str,
+    repo_path: &str,
+    plan_hash: &str,
+) -> PrPlanApprovalStatus {
+    use std::os::unix::net::UnixStream;
+    let mut stream = match UnixStream::connect(socket_path) {
+        Ok(stream) => stream,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound
+                    | std::io::ErrorKind::ConnectionRefused
+                    | std::io::ErrorKind::InvalidInput
+            ) =>
+        {
+            return PrPlanApprovalStatus::BrokerUnavailable {
+                reason: format!(
+                    "ApprovalBroker socket {} is unreachable ({error})",
+                    socket_path.display()
+                ),
+            };
+        }
+        Err(error) => {
+            return PrPlanApprovalStatus::BrokerUnavailable {
+                reason: format!("could not connect to ApprovalBroker: {error}"),
+            };
+        }
+    };
+    let payload = json!({
+        "op": "consume_pr_plan_approval",
+        "receipt": receipt,
+        "repo_path": repo_path,
+        "plan_hash": plan_hash,
+    });
+    write_json_line(&mut stream, &payload);
+    let Ok(raw) = read_json_line(&mut stream, SHORT_QUERY_TIMEOUT) else {
+        return PrPlanApprovalStatus::InvalidReceipt {
+            reason: "timed out or failed reading ApprovalBroker response".into(),
+        };
+    };
+    let Ok(envelope) = serde_json::from_slice::<Value>(&raw) else {
+        return PrPlanApprovalStatus::InvalidReceipt {
+            reason: "malformed JSON from ApprovalBroker".into(),
+        };
+    };
+    if envelope.get("ok").and_then(Value::as_bool) != Some(true) {
+        return PrPlanApprovalStatus::InvalidReceipt {
+            reason: "ApprovalBroker refused PR plan verification request".into(),
+        };
+    }
+    serde_json::from_value(envelope.get("result").cloned().unwrap_or(Value::Null)).unwrap_or_else(
+        |_| PrPlanApprovalStatus::InvalidReceipt {
+            reason: "malformed PR plan verification result from ApprovalBroker".into(),
+        },
+    )
+}
+
+/// Verifies and consumes a single-use PR plan approval receipt against the
+/// default `ApprovalBroker` socket.
+#[cfg(unix)]
+pub fn consume_pr_plan_approval_via_default_socket(
+    receipt: &str,
+    repo_path: &str,
+    plan_hash: &str,
+) -> PrPlanApprovalStatus {
+    let Some(path) = default_socket_path() else {
+        return PrPlanApprovalStatus::BrokerUnavailable {
+            reason: "ApprovalBroker socket path is not configured".into(),
+        };
+    };
+    consume_pr_plan_approval_via_socket(&path, receipt, repo_path, plan_hash)
+}
+
+#[cfg(not(unix))]
+pub fn consume_pr_plan_approval_via_default_socket(
+    _receipt: &str,
+    _repo_path: &str,
+    _plan_hash: &str,
+) -> PrPlanApprovalStatus {
+    PrPlanApprovalStatus::BrokerUnavailable {
+        reason: "ApprovalBroker local control-plane socket is unsupported on this platform".into(),
+    }
 }
 
 #[cfg(test)]
@@ -2498,5 +3026,170 @@ mod tests {
             }
         );
         assert!(broker.pending_tickets().is_empty());
+    }
+
+    #[test]
+    fn pr_plan_ticket_binds_plan_hash_single_use_and_accepts_desktop_and_p256() {
+        let dir = tempfile::tempdir().unwrap();
+        let presence = Arc::new(MockPresenceProvider::new(UserPresence::Present));
+        let (broker, keys) = make_broker(presence, dir.path().to_path_buf());
+        enroll_test_mobile_device(&keys, "mob-pr-1");
+
+        let plan_a = "a".repeat(64);
+        let plan_b = "b".repeat(64);
+        let repo = dir.path().to_string_lossy().into_owned();
+
+        // 1. Register PR plan ticket (pending until human approves).
+        let ticket_a = broker
+            .register_pr_plan_ticket(&RegisterPrPlanRequest {
+                repo_path: repo.clone(),
+                plan_hash: plan_a.clone(),
+                summary: "Land PR #1".into(),
+                ttl_secs: Some(120),
+            })
+            .expect("register PR plan ticket");
+        assert_eq!(ticket_a.ticket_kind, ApprovalTicketKind::PrPlan);
+        assert!(is_plausible_pr_plan_receipt_id(&ticket_a.ticket_id));
+
+        // Unapproved ticket fails closed as PendingApproval.
+        assert_eq!(
+            broker.consume_pr_plan_approval(&ticket_a.ticket_id, &repo, &plan_a),
+            PrPlanApprovalStatus::PendingApproval {
+                ticket_id: ticket_a.ticket_id.clone()
+            }
+        );
+
+        // Arbitrary 4-character receipt fails closed as InvalidReceipt.
+        assert!(matches!(
+            broker.consume_pr_plan_approval("ok12", &repo, &plan_a),
+            PrPlanApprovalStatus::InvalidReceipt { .. }
+        ));
+
+        // 2. Desktop click approves ticket A.
+        let outcome =
+            broker.resolve_in_process(&ticket_a.ticket_id, ApprovalDecision::AllowOnce, None);
+        assert_eq!(outcome.status, ResolveStatus::Applied);
+
+        // Wrong plan_hash fails closed without burning the receipt.
+        assert_eq!(
+            broker.consume_pr_plan_approval(&ticket_a.ticket_id, &repo, &plan_b),
+            PrPlanApprovalStatus::PlanHashMismatch {
+                expected: plan_a.clone(),
+                actual: plan_b.clone(),
+            }
+        );
+
+        // Exact plan_hash succeeds once.
+        assert_eq!(
+            broker.consume_pr_plan_approval(&ticket_a.ticket_id, &repo, &plan_a),
+            PrPlanApprovalStatus::Approved {
+                ticket_id: ticket_a.ticket_id.clone()
+            }
+        );
+
+        // Replay is rejected.
+        assert_eq!(
+            broker.consume_pr_plan_approval(&ticket_a.ticket_id, &repo, &plan_a),
+            PrPlanApprovalStatus::AlreadyConsumed {
+                ticket_id: ticket_a.ticket_id.clone()
+            }
+        );
+
+        // 3. P-256 mobile hardware-signed approval works for a PR plan ticket.
+        let ticket_b = broker
+            .register_pr_plan_ticket(&RegisterPrPlanRequest {
+                repo_path: repo.clone(),
+                plan_hash: plan_b.clone(),
+                summary: "Land PR #2".into(),
+                ttl_secs: Some(120),
+            })
+            .expect("register PR plan ticket B");
+        let signed = sign_decision(
+            &TEST_P256_SECRET,
+            "host-dev-1",
+            &ticket_b,
+            ApprovalDecision::AllowOnce,
+            "nonce-pr-p256-1",
+            "mob-pr-1",
+        );
+        let signed_outcome = broker.resolve_signed(&signed).expect("P-256 resolve");
+        assert_eq!(signed_outcome.status, ResolveStatus::Applied);
+
+        assert_eq!(
+            broker.consume_pr_plan_approval(&ticket_b.ticket_id, &repo, &plan_b),
+            PrPlanApprovalStatus::Approved {
+                ticket_id: ticket_b.ticket_id.clone()
+            }
+        );
+        assert_eq!(
+            broker.consume_pr_plan_approval(&ticket_b.ticket_id, &repo, &plan_b),
+            PrPlanApprovalStatus::AlreadyConsumed {
+                ticket_id: ticket_b.ticket_id
+            }
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pr_plan_socket_roundtrip_and_unavailable_broker_fail_closed() {
+        let dir = tempfile::Builder::new()
+            .prefix("gp-prp-")
+            .tempdir()
+            .unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let sock = base.join(SOCKET_NAME);
+        let presence = Arc::new(MockPresenceProvider::new(UserPresence::Present));
+        let (broker, _) = make_broker(presence, base.join("mailbox"));
+        let _server = ApprovalBrokerServer::bind_and_start(sock.clone(), broker.clone())
+            .expect("bind broker socket");
+
+        let plan_hash = "c".repeat(64);
+        let repo = base.to_string_lossy().into_owned();
+        let ticket = register_pr_plan_via_socket(
+            &sock,
+            &RegisterPrPlanRequest {
+                repo_path: repo.clone(),
+                plan_hash: plan_hash.clone(),
+                summary: "Socket PR plan".into(),
+                ttl_secs: Some(120),
+            },
+        )
+        .expect("register via socket");
+
+        // Still pending until in-process approval.
+        assert_eq!(
+            consume_pr_plan_approval_via_socket(&sock, &ticket.ticket_id, &repo, &plan_hash),
+            PrPlanApprovalStatus::PendingApproval {
+                ticket_id: ticket.ticket_id.clone()
+            }
+        );
+
+        let resolved =
+            broker.resolve_in_process(&ticket.ticket_id, ApprovalDecision::AllowOnce, None);
+        assert_eq!(resolved.status, ResolveStatus::Applied);
+
+        assert_eq!(
+            consume_pr_plan_approval_via_socket(&sock, &ticket.ticket_id, &repo, &plan_hash),
+            PrPlanApprovalStatus::Approved {
+                ticket_id: ticket.ticket_id.clone()
+            }
+        );
+        assert_eq!(
+            consume_pr_plan_approval_via_socket(&sock, &ticket.ticket_id, &repo, &plan_hash),
+            PrPlanApprovalStatus::AlreadyConsumed {
+                ticket_id: ticket.ticket_id
+            }
+        );
+
+        // Missing socket returns explicit BrokerUnavailable.
+        assert!(matches!(
+            consume_pr_plan_approval_via_socket(
+                &base.join("missing.sock"),
+                "host-1:pr-1",
+                &repo,
+                &plan_hash,
+            ),
+            PrPlanApprovalStatus::BrokerUnavailable { .. }
+        ));
     }
 }
