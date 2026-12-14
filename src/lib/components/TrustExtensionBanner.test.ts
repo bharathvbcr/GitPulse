@@ -74,7 +74,7 @@ describe("where the banner sits", () => {
     // repositories that have enough worktrees to need it.
     const banner = sidebar.indexOf("<TrustExtensionBanner />");
     const branches = sidebar.indexOf("<BranchList />");
-    const worktrees = sidebar.indexOf("<WorktreesPanel />");
+    const worktrees = sidebar.indexOf("load={loadWorktreesPanel}");
     expect(banner, "Sidebar must mount the banner").toBeGreaterThan(-1);
     expect(branches, "Sidebar must still mount the branch list").toBeGreaterThan(-1);
     expect(worktrees, "Sidebar must still mount the worktrees panel").toBeGreaterThan(-1);

@@ -29,6 +29,20 @@ export const loadLanguageSegment: MountLoader = () => import("./LanguageSegment.
 export const loadSlotHost: MountLoader = () => import("./mods/SlotHost.svelte");
 export const loadWorkspacePresetPicker: MountLoader = () =>
   import("./onboarding/WorkspacePresetPicker.svelte");
+/**
+ * Background Mavi store bootstrap, file-change bridge, and thread toast
+ * notifier. Deferred past first paint so cold startup skips the Mavi store
+ * and notification routing graph until the initial workspace has painted.
+ */
+export const loadMaviBridge: MountLoader = () => import("./mavi/MaviBridge.svelte");
+/** Hidden behind the collapsed "Remotes, submodules and stash" disclosure in WorkView. */
+export const loadRepoPanel: MountLoader = () => import("./RepoPanel.svelte");
+/** Fetches worktrees and live task runs asynchronously after the sidebar mounts. */
+export const loadWorktreesPanel: MountLoader = () => import("./WorktreesPanel.svelte");
+/** Commit message composer and blast-radius preview at the foot of the sidebar. */
+export const loadCommitComposer: MountLoader = () => import("./CommitComposer.svelte");
+/** AI-assisted commit menu shown only when the working tree has changes. */
+export const loadAgentCommitMenu: MountLoader = () => import("./AgentCommitMenu.svelte");
 
 /**
  * Chunks worth having before the first interaction asks for them. Each is

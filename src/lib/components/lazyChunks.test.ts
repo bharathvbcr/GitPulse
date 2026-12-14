@@ -61,6 +61,7 @@ const DEFERRED = [
   "onboarding/SetupWizard",
   "NativeNotificationBridgeView",
   "InterruptedAgentsNotice",
+  "mavi/MaviBridge",
 ];
 const files = sourceFiles(src).map((path) => ({ path, text: readFileSync(path, "utf8") }));
 
@@ -212,5 +213,32 @@ describe("entry-chunk budget: the mods store stays off the startup path", () => 
   it("lib/mods/boot is only reached through a dynamic import", () => {
     const staticImport = /^\s*import\s+(?!type\b)[^;]*?from\s+["'][^"']*\/mods\/boot["']/m;
     expect(files.filter((file) => staticImport.test(file.text)).map((file) => file.path)).toEqual([]);
+  });
+});
+
+describe("entry-chunk budget: startup barrel leaks stay off eager App and paths graphs", () => {
+  const app = readFileSync(join(src, "App.svelte"), "utf8");
+  const paths = readFileSync(join(src, "lib", "repos", "paths.ts"), "utf8");
+
+  it("paths.ts imports disambiguateSuffixes from the standalone labelDisambiguation seam, not codeMap.ts", () => {
+    expect(paths).not.toMatch(/^\s*import\s+(?!type\b)[^;]*from\s+["'][^"']*\/codeintel\/codeMap["']/m);
+    expect(paths).toContain('from "../codeintel/labelDisambiguation"');
+  });
+
+  it("App.svelte keeps codeMap, MaviBridge, githubAlerts, mavi store/navigate, and workbench/client off its static imports", () => {
+    for (const module of [
+      "codeintel/codeMap",
+      "mavi/MaviBridge.svelte",
+      "health/githubAlerts",
+      "mavi/store.svelte",
+      "mavi/navigate",
+      "workbench/client",
+    ]) {
+      const staticImport = new RegExp(`^\\s*import\\s+(?!type\\b)[^;]*from\\s+["'][^"']*/${module.replace(".", "\\.")}["']`, "m");
+      expect(app, `${module} is statically imported by App.svelte`).not.toMatch(staticImport);
+    }
+    expect(app).toContain('import("./lib/health/githubAlerts")');
+    expect(app).toContain('import("./lib/workbench/client")');
+    expect(app).toContain("loadMaviBridge");
   });
 });

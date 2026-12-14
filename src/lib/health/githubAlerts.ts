@@ -15,6 +15,8 @@ import { invoke } from "../ipc/invoke";
 import { createRepoPanelCache } from "../panels/repoPanelCache";
 import { formatError } from "../ui/formatError";
 import { normalizeSeverity } from "./format";
+import { isProductDisabledMessage } from "./productDisabled";
+export { isProductDisabledMessage };
 import {
   parseCodeScanningReport,
   parseDependabotReport,
@@ -301,29 +303,6 @@ export function seriousGithubFingerprint(snapshot: GithubAlertsSnapshot): string
     .filter(Boolean)
     .join(",");
   return `${ids.join(",")}|${truncated}`;
-}
-
-/**
- * True when GitHub's own message says the security product is off or has
- * never produced a result — not a missing scope, not a transport failure.
- * Mirrors Rust `is_product_disabled_message` in `src-tauri/src/github/mod.rs`.
- * Empty or whitespace is false.
- */
-export function isProductDisabledMessage(message: string): boolean {
-  const text = message.trim().toLowerCase();
-  if (!text) {
-    return false;
-  }
-  return (
-    text.includes("code scanning is not enabled") ||
-    text.includes("code scanning is disabled") ||
-    text.includes("advanced security must be enabled") ||
-    text.includes("dependabot alerts are disabled") ||
-    text.includes("dependabot alerts are not enabled") ||
-    text.includes("dependabot is not enabled") ||
-    text.includes("dependabot is not currently enabled") ||
-    text.includes("no analysis found")
-  );
 }
 
 /**

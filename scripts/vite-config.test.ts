@@ -1,10 +1,12 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
+  gitpulseBundleBudget,
   gitpulseManualChunk,
   gitpulseTauriFullReload,
+  MAX_PRODUCTION_CHUNK_BYTES,
   tauriHotUpdateDecision,
 } from "../vite.config.ts";
 import vitestConfig from "../vitest.config.ts";
@@ -66,6 +68,39 @@ describe("tauriHotUpdateDecision", () => {
       reloadClient: false,
       modules: [],
     });
+  });
+});
+
+describe("gitpulseBundleBudget", () => {
+  it("runs after import analysis with a 640,000 byte default cap", () => {
+    expect(MAX_PRODUCTION_CHUNK_BYTES).toBe(640_000);
+    const plugin = gitpulseBundleBudget();
+    expect(plugin.name).toBe("gitpulse-bundle-budget");
+    expect(plugin.apply).toBe("build");
+    expect(plugin.enforce).toBe("post");
+    expect(plugin.generateBundle).toMatchObject({ order: "post" });
+  });
+
+  it("fails the build with filename and byte count when a chunk exceeds the budget", () => {
+    const plugin = gitpulseBundleBudget(100);
+    const hook = plugin.generateBundle;
+    expect(hook && typeof hook === "object" && "handler" in hook).toBe(true);
+    const handler = (hook as { handler: (options: unknown, bundle: Record<string, unknown>) => void }).handler;
+    const error = vi.fn();
+
+    handler.call({ error }, {}, {
+      "assets/main-ok.js": { type: "chunk", fileName: "assets/main-ok.js", code: "a".repeat(100) },
+      "assets/logo.svg": { type: "asset", fileName: "assets/logo.svg", source: "x".repeat(500) },
+    });
+    expect(error).not.toHaveBeenCalled();
+
+    handler.call({ error }, {}, {
+      "assets/main-over.js": { type: "chunk", fileName: "assets/main-over.js", code: "a".repeat(101) },
+    });
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(error).toHaveBeenCalledWith(
+      "production chunk assets/main-over.js is 101 bytes; the GitPulse limit is 100 bytes",
+    );
   });
 });
 

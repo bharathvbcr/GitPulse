@@ -13,6 +13,8 @@
   import { onMount, untrack } from "svelte";
   import { get } from "svelte/store";
   import { maviStore } from "../../mavi/store.svelte";
+  import { maviStartupBridge } from "../../mavi/startupBridge.svelte";
+  import type { MaviSummary } from "../../mavi/types";
   import { childTabNotice, maviNotices, moveMaviAttendance } from "../../mavi/notify";
   import { childTabs } from "../../mavi/childTabs.svelte";
   import { showMaviThread } from "../../mavi/navigate";
@@ -31,6 +33,12 @@
   import { terminalAttendance } from "../../stores/sessionAlertsStore";
 
   let ready = $state(false);
+  $effect(() => {
+    maviStartupBridge.attention = maviStore.attention();
+    maviStartupBridge.summaries = maviStore.records
+      .map((record) => maviStore.summaryOf(record))
+      .filter((summary): summary is MaviSummary => summary !== null);
+  });
   // The whole store publishes on every poll; a derived of the one field read
   // here compares by value, so the attendance effect below re-runs on a tab
   // switch, not on every status refresh.

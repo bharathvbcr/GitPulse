@@ -53,9 +53,8 @@
   import { displayName } from "../repos/paths";
   import { repoScope } from "../repos/repoScope.svelte";
   import BranchList from "./BranchList.svelte";
-  import CommitComposer from "./CommitComposer.svelte";
-  import AgentCommitMenu from "./AgentCommitMenu.svelte";
-  import WorktreesPanel from "./WorktreesPanel.svelte";
+  import LazyMount from "./LazyMount.svelte";
+  import { loadAgentCommitMenu, loadCommitComposer, loadWorktreesPanel } from "./lazyLoaders";
   import TrustExtensionBanner from "./TrustExtensionBanner.svelte";
   import LanguageLogo from "./LanguageLogo.svelte";
   import VirtualList from "./VirtualList.svelte";
@@ -641,7 +640,7 @@
                   </span>
                 {/if}
               </button>
-              <AgentCommitMenu compact={true} align="right" />
+              <LazyMount load={loadAgentCommitMenu} name="The AI commit menu" props={{ compact: true, align: "right" }} />
             </div>
           {/if}
           <div
@@ -728,7 +727,7 @@
       </div>
 
       <div bind:this={worktreesSection}>
-        <WorktreesPanel />
+        <LazyMount load={loadWorktreesPanel} name="Worktrees" />
       </div>
 
       <!-- Shared file filter -->
@@ -926,7 +925,7 @@
     <ScrollCue target={bodyScroller} axis="y" endLabel={sectionBelow?.label} onEnd={sectionBelow ? revealSectionBelow : undefined} />
     </div>
 
-    <CommitComposer />
+    <LazyMount load={loadCommitComposer} name="The commit composer" />
     </div>
 
     {#if $repoStore.currentPath}
@@ -1025,7 +1024,7 @@
           {dirtyCount}
         </button>
         {#if dirtyCount > 0}
-          <AgentCommitMenu compact={true} iconOnly={true} align="left" />
+          <LazyMount load={loadAgentCommitMenu} name="The AI commit menu" props={{ compact: true, iconOnly: true, align: "left" }} />
         {/if}
         <button
           type="button"

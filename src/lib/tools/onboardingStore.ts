@@ -27,7 +27,6 @@ import {
   type VerifyReport,
 } from "./externalTools";
 
-import { getDevcouncilSuite } from "../codeintel/client";
 import type { SuiteReport } from "../codeintel/types";
 import type { DevcouncilPreset } from "./devcouncilInstall";
 import { formatError } from "../ui/formatError";
@@ -150,6 +149,7 @@ export function resetEnsureToolsStatus(): void {
 
 export async function refreshSuiteStatus(repoPath: string | null = null): Promise<SuiteReport | null> {
   try {
+    const { getDevcouncilSuite } = await import("../codeintel/client");
     const next = await getDevcouncilSuite(repoPath);
     suite.set(next);
     return next;

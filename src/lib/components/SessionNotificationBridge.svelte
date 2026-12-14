@@ -22,7 +22,6 @@
   import { retryListing } from "../terminal/retryListing";
   import { repoStore } from "../stores/repoStore";
   import { focusTerminalSession } from "../terminal/sessionFocus";
-  import { showMaviSession } from "../mavi/navigate";
   import { bindAttention, sessionActivity } from "../terminal/sessionActivity";
   import { standingAttention } from "../stores/sessionAlertsStore";
   import { LAYERS } from "../ui/layers";
@@ -43,11 +42,12 @@
   async function open(sessionId: unknown) {
     if (typeof sessionId !== "string" || !sessionId) return;
     // A Mavi thread's banner names its agent session (`mavi-…`), not a tab.
-    if (await showMaviSession(sessionId)) {
-      clear();
-      return;
-    }
     if (sessionId.startsWith("mavi-")) {
+      const { showMaviSession } = await import("../mavi/navigate");
+      if (await showMaviSession(sessionId)) {
+        clear();
+        return;
+      }
       say("That Mavi thread has ended.", 6000);
       return;
     }

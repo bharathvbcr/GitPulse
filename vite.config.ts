@@ -37,7 +37,7 @@ import { gitpulseIgnoreNestedWorktrees } from "./scripts/vite-watch.mjs";
  * Code and History then went lazy too, taking `main` to 564 KB, and the
  * ceiling came down to 640 KB so a tens-of-KB leak still trips it.
  */
-const MAX_PRODUCTION_CHUNK_BYTES = 640_000;
+export const MAX_PRODUCTION_CHUNK_BYTES = 640_000;
 
 /**
  * Keep independently cacheable runtimes out of the application entry chunk.
@@ -69,21 +69,25 @@ export function gitpulseManualChunk(id: string): string | undefined {
 }
 
 /** Fail the build if later imports silently recreate the monolithic bundle. */
-function gitpulseBundleBudget(): Plugin {
+export function gitpulseBundleBudget(limit = MAX_PRODUCTION_CHUNK_BYTES): Plugin {
   return {
     name: "gitpulse-bundle-budget",
     apply: "build",
-    generateBundle(_options, bundle) {
-      for (const output of Object.values(bundle)) {
-        if (output.type !== "chunk") continue;
-        const bytes = Buffer.byteLength(output.code, "utf8");
-        if (bytes > MAX_PRODUCTION_CHUNK_BYTES) {
-          this.error(
-            `production chunk ${output.fileName} is ${bytes} bytes; ` +
-              `the GitPulse limit is ${MAX_PRODUCTION_CHUNK_BYTES} bytes`,
-          );
+    enforce: "post",
+    generateBundle: {
+      order: "post",
+      handler(_options, bundle) {
+        for (const output of Object.values(bundle)) {
+          if (output.type !== "chunk") continue;
+          const bytes = Buffer.byteLength(output.code, "utf8");
+          if (bytes > limit) {
+            this.error(
+              `production chunk ${output.fileName} is ${bytes} bytes; ` +
+                `the GitPulse limit is ${limit} bytes`,
+            );
+          }
         }
-      }
+      },
     },
   };
 }

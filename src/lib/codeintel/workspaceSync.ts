@@ -5,8 +5,6 @@
  * opening or closing a tab. Search surfaces read whatever was last written.
  */
 
-import { syncWorkspaceTabs } from "./client";
-
 const DEBOUNCE_MS = 400;
 
 let timer: ReturnType<typeof setTimeout> | null = null;
@@ -33,9 +31,11 @@ export function scheduleWorkspaceSync(
     const job = pending;
     pending = null;
     if (!job || ticket !== generation) return;
-    void syncWorkspaceTabs(job.registryRoot, job.paths).catch((err) => {
-      console.warn("[workspace] sync failed:", err);
-    });
+    void import("./client")
+      .then(({ syncWorkspaceTabs }) => syncWorkspaceTabs(job.registryRoot, job.paths))
+      .catch((err) => {
+        console.warn("[workspace] sync failed:", err);
+      });
   }, DEBOUNCE_MS);
 }
 
@@ -48,6 +48,7 @@ export async function flushWorkspaceSyncForTests(): Promise<void> {
   const job = pending;
   pending = null;
   if (!job) return;
+  const { syncWorkspaceTabs } = await import("./client");
   await syncWorkspaceTabs(job.registryRoot, job.paths);
 }
 

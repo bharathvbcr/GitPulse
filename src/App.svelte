@@ -70,7 +70,6 @@
   import ToastContainer from "./lib/components/ToastContainer.svelte";
   import NativeNotificationBridge from "./lib/components/NativeNotificationBridge.svelte";
   import SessionNotificationBridge from "./lib/components/SessionNotificationBridge.svelte";
-  import MaviBridge from "./lib/components/mavi/MaviBridge.svelte";
   import StatusBar from "./lib/components/StatusBar.svelte";
   import CoachMark from "./lib/components/CoachMark.svelte";
   // The gate loads the tour's component only while the tour is open.
@@ -110,7 +109,7 @@
   // The first-run walkthrough is mounted at startup (it decides for itself whether
   // to open) but its code is its own chunk; see lazyLoaders.ts for why the loader
   // lives there.
-  import { loadCrashReportDialog, loadInterruptedAgentsNotice, loadSlotHost, loadWorkspacePresetPicker, warmLazyChunks } from "./lib/components/lazyLoaders";
+  import { loadCrashReportDialog, loadInterruptedAgentsNotice, loadMaviBridge, loadSlotHost, loadWorkspacePresetPicker, warmLazyChunks } from "./lib/components/lazyLoaders";
   import { crashDeps } from "./lib/diagnostics/crashIpc";
   import TerminalDock from "./lib/components/TerminalDock.svelte";
   import Splash from "./lib/components/Splash.svelte";
@@ -198,10 +197,6 @@
     describeUpdateCheck,
     maybeNotifyUpdate,
   } from "./lib/updates/updateCheck";
-  import {
-    loadGithubAlerts,
-    maybeNotifyGithubAlerts,
-  } from "./lib/health/githubAlerts";
   import { openExternal } from "./lib/desktop/openExternal";
   import { shouldSkipWebviewShortcut } from "./lib/ui/webviewShortcuts";
   import { applyUiScale, nativeZoomSetter } from "./lib/ui/uiScale";
@@ -214,11 +209,6 @@
   import { sessionByNativeId, terminalSessions } from "./lib/terminal/sessionRegistry";
   import { focusTerminalSession } from "./lib/terminal/sessionFocus";
   import { terminalDockExpanded } from "./lib/terminal/dockExpansion";
-  import { showMaviSession } from "./lib/mavi/navigate";
-  import { openTaskForRun } from "./lib/workbench/taskOpen";
-  import { maviStore } from "./lib/mavi/store.svelte";
-  import { nextNeedsYouThread } from "./lib/mavi/triageJump";
-  import { showMaviThread } from "./lib/mavi/navigate";
   import { dirtyReviewQueue, stepReviewQueue } from "./lib/worktrees/reviewQueue";
   import type { WorktreeInfo } from "./lib/branches/types";
   import {
@@ -230,7 +220,6 @@
   import type { RegisteredActionId } from "./lib/palette/actionRegistry";
   import LeaderHud from "./lib/components/LeaderHud.svelte";
   import type { QuitTerminals } from "./lib/terminal/quitChoice";
-  import { listAllLiveRuns } from "./lib/workbench/client";
   import {
     hasUnsavedEditorDrafts,
     unsavedEditorDrafts,
@@ -272,6 +261,7 @@
   let diagnosticsMounted = $state(false);
   let branchCleanupMounted = $state(false);
   let setupWizardMounted = $state(false);
+  let maviBridgeMounted = $state(false);
   // The palette owns ⌘K itself, so App has to arm it before the first press
   // can reach it; see the global keydown handler.
   let paletteMounted = $state(false);
@@ -529,15 +519,21 @@
   }
 
   const loadQuitCode = () =>
-    Promise.all([import("./lib/terminal/quitChoice"), import("./lib/terminal/quitGuard"), import("./lib/mavi/quit")]).then(
-      ([choice, guard, mavi]) => ({
-        decideQuitManagedRuns: choice.decideQuitManagedRuns,
-        decideQuitTerminals: choice.decideQuitTerminals,
-        readTerminalBackend: choice.readTerminalBackend,
-        quitRisks: guard.quitRisks,
-        maviQuitRisks: mavi.maviQuitRisks,
-      }),
-    );
+    Promise.all([
+      import("./lib/terminal/quitChoice"),
+      import("./lib/terminal/quitGuard"),
+      import("./lib/mavi/quit"),
+      import("./lib/mavi/store.svelte"),
+      import("./lib/workbench/client"),
+    ]).then(([choice, guard, mavi, maviState, workbench]) => ({
+      decideQuitManagedRuns: choice.decideQuitManagedRuns,
+      decideQuitTerminals: choice.decideQuitTerminals,
+      readTerminalBackend: choice.readTerminalBackend,
+      quitRisks: guard.quitRisks,
+      maviQuitRisks: mavi.maviQuitRisks,
+      maviStore: maviState.maviStore,
+      listAllLiveRuns: workbench.listAllLiveRuns,
+    }));
   let exitRequestPending = false;
   let exitApproved = false;
 
@@ -579,7 +575,7 @@
       ask: askConfirm,
       askHosted: askChoice,
       hosted: async () => (await quitCode.readTerminalBackend()).managed?.hosted === true,
-      listRuns: listAllLiveRuns,
+      listRuns: quitCode.listAllLiveRuns,
       displayName,
       onError: (what, error) => diagnostics.warn("desktop:quit-guard", `Couldn't check ${what}. ${formatErrorRaw(error)}`),
     });
@@ -600,9 +596,9 @@
     });
     // Mavi agents end with the app whatever the terminal backend keeps.
     const maviAgents = quitCode.maviQuitRisks(
-      maviStore.records,
-      (record) => maviStore.summaryOf(record),
-      (record) => maviStore.queues[record.key]?.length ?? 0,
+      quitCode.maviStore.records,
+      (record) => quitCode.maviStore.summaryOf(record),
+      (record) => quitCode.maviStore.queues[record.key]?.length ?? 0,
     );
     const agents = [...terminalAgents, ...maviAgents];
     if (agents.length > 0) {
@@ -876,14 +872,25 @@
     track(() => window.removeEventListener("gitpulse:escape-browser", escapeBrowserFocus));
 
     const jumpMaviWaiting = (delta: 1 | -1) => {
-      const target = nextNeedsYouThread(
-        maviStore.records,
-        (record) => maviStore.status(record),
-        maviStore.openKey,
-        delta,
-      );
-      if (target) void showMaviThread(target.key);
-      else toastStore.info("No Mavi approvals or questions waiting.");
+      void Promise.all([
+        import("./lib/mavi/store.svelte"),
+        import("./lib/mavi/triageJump"),
+        import("./lib/mavi/navigate"),
+      ])
+        .then(([{ maviStore }, { nextNeedsYouThread }, { showMaviThread }]) => {
+          const target = nextNeedsYouThread(
+            maviStore.records,
+            (record) => maviStore.status(record),
+            maviStore.openKey,
+            delta,
+          );
+          if (target) void showMaviThread(target.key);
+          else toastStore.info("No Mavi approvals or questions waiting.");
+        })
+        .catch((error) => {
+          diagnostics.error("mavi:triage-jump", error);
+          toastStore.error("That shortcut could not run: part of the app failed to load.");
+        });
     };
 
     const stepWorktreeReviewFallback = async (delta: 1 | -1) => {
@@ -912,13 +919,21 @@
           return true;
         case "agent.next":
         case "agent.prev": {
-          const nextKey = stepMaviThreadKey(
-            maviStore.records,
-            maviStore.openKey,
-            action === "agent.next" ? 1 : -1,
-          );
-          if (nextKey) void showMaviThread(nextKey);
-          else toastStore.info("No agent threads open yet.");
+          const delta = action === "agent.next" ? 1 : -1;
+          void Promise.all([import("./lib/mavi/store.svelte"), import("./lib/mavi/navigate")])
+            .then(([{ maviStore }, { showMaviThread }]) => {
+              const nextKey = stepMaviThreadKey(
+                maviStore.records,
+                maviStore.openKey,
+                delta,
+              );
+              if (nextKey) void showMaviThread(nextKey);
+              else toastStore.info("No agent threads open yet.");
+            })
+            .catch((error) => {
+              diagnostics.error("mavi:step-thread", error);
+              toastStore.error("That shortcut could not run: part of the app failed to load.");
+            });
           return true;
         }
         case "agent.next_urgent":
@@ -1233,6 +1248,7 @@
       if (id.startsWith("term:")) {
         const sessionId = id.slice("term:".length);
         // A Mavi thread asking for the reader is listed by its agent session.
+        const { showMaviSession } = await import("./lib/mavi/navigate");
         if (await showMaviSession(sessionId)) return;
         const record = sessionByNativeId(get(terminalSessions), sessionId);
         if (record) {
@@ -1240,6 +1256,7 @@
           if (outcome.ok) return;
           if (record.taskRunId) {
             try {
+              const { openTaskForRun } = await import("./lib/workbench/taskOpen");
               await openTaskForRun(record.taskRunId);
               return;
             } catch {
@@ -1254,6 +1271,7 @@
       if (id.startsWith("run:")) {
         const runId = id.slice("run:".length);
         try {
+          const { openTaskForRun } = await import("./lib/workbench/taskOpen");
           await openTaskForRun(runId);
           return;
         } catch {
@@ -1490,6 +1508,16 @@
       clearWakeSkeletonHint();
     }
 
+    // Mount MaviBridge after first paint so startup skips Mavi store & routing code.
+    if (typeof requestAnimationFrame === "function") {
+      const frame = requestAnimationFrame(() => {
+        maviBridgeMounted = true;
+      });
+      track(() => cancelAnimationFrame(frame));
+    } else {
+      maviBridgeMounted = true;
+    }
+
     // GitHub Dependabot / code scanning at repository open. Detached from
     // boot the same way as the release check: a slow `gh api` must not delay
     // workspace restore. Preference off means no request at all.
@@ -1509,23 +1537,28 @@
     let githubScanPath = "";
     const notifiedGithub = new Map<string, string>();
     const scanGithubAlerts = (path: string) => {
-      void maybeNotifyGithubAlerts({
-        repoPath: path,
-        enabled: githubScanWanted(),
-        load: loadGithubAlerts,
-        notified: notifiedGithub,
-        notify: (_snapshot, message) => {
-          toastStore.warning(
-            message,
-            {
-              label: "Open Health",
-              onClick: () => repoStore.setActiveTab("insights", "health"),
+      if (!githubScanWanted()) return;
+      void import("./lib/health/githubAlerts")
+        .then(({ loadGithubAlerts, maybeNotifyGithubAlerts }) =>
+          maybeNotifyGithubAlerts({
+            repoPath: path,
+            enabled: githubScanWanted(),
+            load: loadGithubAlerts,
+            notified: notifiedGithub,
+            notify: (_snapshot, message) => {
+              toastStore.warning(
+                message,
+                {
+                  label: "Open Health",
+                  onClick: () => repoStore.setActiveTab("insights", "health"),
+                },
+                12_000,
+              );
             },
-            12_000,
-          );
-        },
-        onError: (message) => diagnostics.warn("github-alerts:check", message),
-      });
+            onError: (message) => diagnostics.warn("github-alerts:check", message),
+          }),
+        )
+        .catch((error) => diagnostics.warn("github-alerts:check", formatErrorRaw(error)));
     };
     track(
       repoStore.subscribe((state) => {
@@ -1871,7 +1904,9 @@
   {/if}
   <NativeNotificationBridge />
   <SessionNotificationBridge />
-  <MaviBridge />
+  {#if maviBridgeMounted}
+    <LazyMount load={loadMaviBridge} name="The Mavi bridge" />
+  {/if}
 
   <!-- The repository surface. Hidden, not unmounted, while Fleet is open. -->
   <div class="flex-1 flex flex-col min-h-0" class:hidden={$interfaceStore.globalSurface !== "repository"}>
