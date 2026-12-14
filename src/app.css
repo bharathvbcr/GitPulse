@@ -3129,7 +3129,7 @@ html.light .gp-markdown {
 /* Pure-Rust inline Mermaid SVG diagrams (.mermaid-diagram / .mermaid-svg) */
 .gp-markdown .mermaid-diagram {
   margin: 1rem 0;
-  border: 1px solid rgb(var(--c-border) / 0.7);
+  border: 1px solid rgb(var(--c-border) / 0.65);
   border-radius: var(--gp-r-md);
   background: rgb(var(--c-surface-hover) / 0.45);
   overflow: hidden;
@@ -3146,8 +3146,8 @@ html.light .gp-markdown {
   display: block;
 }
 .gp-markdown .mermaid-source {
-  border-top: 1px solid rgb(var(--c-border) / 0.5);
-  font-size: 0.82em;
+  border-top: 1px solid rgb(var(--c-border) / 0.35);
+  font-size: var(--text-meta);
 }
 .gp-markdown .mermaid-source > summary {
   cursor: pointer;
@@ -3159,28 +3159,28 @@ html.light .gp-markdown {
   margin: 0;
   border-radius: 0;
   border: 0;
-  border-top: 1px solid rgb(var(--c-border) / 0.4);
+  border-top: 1px solid rgb(var(--c-border) / 0.35);
 }
 .gp-markdown .mermaid-fallback {
   margin: 1rem 0;
   padding: 0.75rem 0.9rem;
-  border: 1px solid rgb(var(--c-amber, 217 119 6) / 0.55);
+  border: 1px solid rgb(var(--c-warn) / 0.65);
   border-radius: var(--gp-r-md);
-  background: rgb(var(--c-amber, 217 119 6) / 0.08);
+  background: rgb(var(--c-warn) / 0.08);
 }
 .gp-markdown .mermaid-error {
   margin: 0 0 0.5rem 0;
-  font-size: 0.86em;
+  font-size: var(--text-xs);
   color: rgb(var(--c-text));
 }
 .gp-markdown .mermaid-svg .md-node {
   fill: rgb(var(--c-surface));
-  stroke: rgb(var(--c-accent, 96 165 250));
+  stroke: rgb(var(--c-accent));
   stroke-width: 1.5;
 }
 .gp-markdown .mermaid-svg .md-node-accent {
-  fill: rgb(var(--c-accent, 96 165 250) / 0.14);
-  stroke: rgb(var(--c-accent, 96 165 250));
+  fill: rgb(var(--c-accent) / 0.14);
+  stroke: rgb(var(--c-accent));
   stroke-width: 1.5;
 }
 .gp-markdown .mermaid-svg .md-node-muted {
@@ -3190,12 +3190,12 @@ html.light .gp-markdown {
 }
 .gp-markdown .mermaid-svg .md-label {
   fill: rgb(var(--c-text));
-  font-size: 13px;
+  font-size: var(--text-sm);
   font-weight: 500;
 }
 .gp-markdown .mermaid-svg .md-label-muted {
   fill: rgb(var(--c-text-muted));
-  font-size: 12px;
+  font-size: var(--text-xs);
 }
 .gp-markdown .mermaid-svg .md-edge {
   fill: none;
@@ -3213,12 +3213,12 @@ html.light .gp-markdown {
 }
 .gp-markdown .mermaid-svg .md-edge-label-bg {
   fill: rgb(var(--c-surface));
-  stroke: rgb(var(--c-border) / 0.7);
+  stroke: rgb(var(--c-border) / 0.65);
   stroke-width: 0.75;
 }
 .gp-markdown .mermaid-svg .md-edge-label {
   fill: rgb(var(--c-text));
-  font-size: 11px;
+  font-size: var(--text-meta);
 }
 .gp-markdown .mermaid-svg .md-subgraph {
   fill: rgb(var(--c-surface-hover) / 0.5);
@@ -3228,7 +3228,7 @@ html.light .gp-markdown {
 }
 .gp-markdown .mermaid-svg .md-subgraph-title {
   fill: rgb(var(--c-text));
-  font-size: 11.5px;
+  font-size: var(--text-meta);
   font-weight: 600;
 }
 .gp-markdown .mermaid-svg .md-lifeline {
@@ -3237,47 +3237,47 @@ html.light .gp-markdown {
   stroke-dasharray: 4 4;
 }
 .gp-markdown .mermaid-svg .md-state-start {
-  fill: rgb(var(--c-accent, 96 165 250));
+  fill: rgb(var(--c-accent));
 }
 .gp-markdown .mermaid-svg .md-state-end-outer {
   fill: none;
-  stroke: rgb(var(--c-accent, 96 165 250));
+  stroke: rgb(var(--c-accent));
   stroke-width: 1.5;
 }
 .gp-markdown .mermaid-svg .md-class-header {
-  fill: rgb(var(--c-accent, 96 165 250) / 0.14);
-  stroke: rgb(var(--c-accent, 96 165 250));
+  fill: rgb(var(--c-accent) / 0.14);
+  stroke: rgb(var(--c-accent));
   stroke-width: 1.25;
 }
 .gp-markdown .mermaid-svg .md-class-title {
   fill: rgb(var(--c-text));
-  font-size: 13px;
+  font-size: var(--text-sm);
   font-weight: 600;
 }
 .gp-markdown .mermaid-svg .md-class-member {
   fill: rgb(var(--c-text));
-  font-size: 11.5px;
-  font-family: ui-monospace, monospace;
+  font-size: var(--text-meta);
+  font-family: var(--font-mono);
 }
 .gp-markdown .mermaid-svg .md-class-sep {
   stroke: rgb(var(--c-border));
   stroke-width: 1;
 }
 .gp-markdown .mermaid-svg .md-er-key {
-  fill: rgb(var(--c-accent, 96 165 250));
-  font-size: 10.5px;
+  fill: rgb(var(--c-accent));
+  font-size: var(--text-micro);
   font-weight: 700;
-  font-family: ui-monospace, monospace;
+  font-family: var(--font-mono);
 }
 .gp-markdown .mermaid-svg .md-er-type {
   fill: rgb(var(--c-text-muted));
-  font-size: 11px;
-  font-family: ui-monospace, monospace;
+  font-size: var(--text-meta);
+  font-family: var(--font-mono);
 }
 .gp-markdown .mermaid-svg .md-er-name {
   fill: rgb(var(--c-text));
-  font-size: 11.5px;
-  font-family: ui-monospace, monospace;
+  font-size: var(--text-meta);
+  font-family: var(--font-mono);
 }
 .gp-markdown .mermaid-svg .md-er-circle {
   fill: rgb(var(--c-surface));
@@ -3286,40 +3286,40 @@ html.light .gp-markdown {
 }
 .gp-markdown .mermaid-svg .md-gantt-title {
   fill: rgb(var(--c-text));
-  font-size: 14px;
+  font-size: var(--text-sm);
   font-weight: 600;
 }
 .gp-markdown .mermaid-svg .md-gantt-grid {
-  stroke: rgb(var(--c-border) / 0.6);
+  stroke: rgb(var(--c-border) / 0.65);
   stroke-width: 0.75;
 }
 .gp-markdown .mermaid-svg .md-gantt-axis {
   fill: rgb(var(--c-text-muted));
-  font-size: 10.5px;
+  font-size: var(--text-micro);
 }
 .gp-markdown .mermaid-svg .md-gantt-section {
   fill: rgb(var(--c-surface-hover) / 0.55);
 }
 .gp-markdown .mermaid-svg .md-gantt-bar {
-  fill: rgb(var(--c-accent, 96 165 250));
+  fill: rgb(var(--c-accent));
 }
 .gp-markdown .mermaid-svg .md-gantt-bar-done {
-  fill: rgb(var(--c-green, 34 197 94));
+  fill: rgb(var(--c-ok));
 }
 .gp-markdown .mermaid-svg .md-gantt-bar-active {
-  fill: rgb(var(--c-accent, 59 130 246));
+  fill: rgb(var(--c-accent));
 }
 .gp-markdown .mermaid-svg .md-gantt-bar-crit {
-  fill: rgb(var(--c-red, 239 68 68));
+  fill: rgb(var(--c-danger));
 }
 .gp-markdown .mermaid-svg .md-gantt-bar-label {
-  fill: #ffffff;
-  font-size: 11px;
+  fill: rgb(var(--c-on-accent));
+  font-size: var(--text-meta);
   font-weight: 500;
 }
 .gp-markdown .mermaid-svg .md-gantt-task-label {
   fill: rgb(var(--c-text));
-  font-size: 12px;
+  font-size: var(--text-xs);
 }
 /* Commit messages and verdicts: the same structure at the panel's size. */
 .gp-markdown.gp-markdown-compact {
