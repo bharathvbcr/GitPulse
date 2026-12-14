@@ -1,0 +1,4 @@
+github.com/bharathvbcr/DevCouncil/backend/go_orchestrator v0.0.0-20260928214651-3b58dd7ce790 h1:F8AwIcfRroXyHopvbHkghVZGGz9iM69CRKl5SeFkUKY=
+github.com/bharathvbcr/DevCouncil/backend/go_orchestrator v0.0.0-20260928214651-3b58dd7ce790/go.mod h1:fqAhlND24scaTZzoP7YaYxrVqGppFpGxEQIt2Fu/WJ0=
+github.com/bharathvbcr/gusset v0.0.3-0.20260928195058-92c205609f02 h1:KpGhC30rI53LlTq/8+Xs+tbP4Bj6kTELmaHB5naEeBs=
+github.com/bharathvbcr/gusset v0.0.3-0.20260928195058-92c205609f02/go.mod h1:gOd83HJcZi0MbZF0daf/oavuGfv2KLuXKbs2YgYGxnQ=

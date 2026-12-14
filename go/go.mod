@@ -1,12 +1,8 @@
 module github.com/bharathvbcr/gitpulse/go
 
-go 1.27.4
+go 1.27.5
 
 require (
-	github.com/bharathvbcr/DevCouncil/backend/go_orchestrator v0.0.0
-	github.com/bharathvbcr/gusset v0.0.0
+	github.com/bharathvbcr/DevCouncil/backend/go_orchestrator v0.0.0-20260928214651-3b58dd7ce790
+	github.com/bharathvbcr/gusset v0.0.3-0.20260928195058-92c205609f02
 )
-
-replace github.com/bharathvbcr/DevCouncil/backend/go_orchestrator => ../../DevCouncil/backend/go_orchestrator
-
-replace github.com/bharathvbcr/gusset => ../../gusset
