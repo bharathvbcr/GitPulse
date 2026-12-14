@@ -4823,6 +4823,8 @@ mod tests {
             })
             .collect();
 
+        use crate::procguard::LockedSpawn;
+
         let exe = std::env::current_exe().expect("current test binary");
         let mut spawned = Vec::new();
         for (branch, oid) in &specs {
@@ -4835,7 +4837,7 @@ mod tests {
                 .env("GITPULSE_TEST_LAND_CHILD_OID", oid)
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())
-                .spawn()
+                .spawn_locked()
                 .expect("spawn child test process");
             spawned.push((branch.clone(), child));
         }
