@@ -14,14 +14,48 @@ pub async fn cmd_codeintel_status(
     off_thread(move || Ok(crate::codeintel::status(&repo_path))).await
 }
 
-/// Symbol search across indexed code files.
+/// Symbol search across indexed code files, optionally ref-checked against `head_sha`.
 #[tauri::command(async)]
 pub async fn cmd_codeintel_search(
     repo_path: String,
     query: String,
     token_budget: Option<u32>,
+    head_sha: Option<String>,
 ) -> Result<crate::codeintel::CodeintelResponse<crate::codeintel::CodeintelSymbolHit>, IpcError> {
-    off_thread(move || Ok(crate::codeintel::search(&repo_path, &query, token_budget))).await
+    off_thread(move || {
+        Ok(crate::codeintel::search_at_ref(
+            &repo_path,
+            &query,
+            token_budget,
+            head_sha.as_deref(),
+        ))
+    })
+    .await
+}
+
+/// Composite symbol hover preview: definition location, bounded ref-matched snippet,
+/// and caller/callee counts in a single IPC round trip.
+#[tauri::command(async)]
+pub async fn cmd_codeintel_symbol_preview(
+    repo_path: String,
+    symbol: String,
+    current_file_path: Option<String>,
+    head_sha: Option<String>,
+    cancel_token: Option<String>,
+) -> Result<crate::codeintel::CodeintelSymbolPreview, IpcError> {
+    off_thread(move || {
+        let cancel = crate::codeintel::begin_cancellable_query(cancel_token.as_deref());
+        let result = crate::codeintel::symbol_preview(
+            &repo_path,
+            &symbol,
+            current_file_path.as_deref(),
+            head_sha.as_deref(),
+            Some(cancel),
+        );
+        crate::codeintel::finish_cancellable_query(cancel_token.as_deref());
+        Ok(result)
+    })
+    .await
 }
 
 /// Bounded symbols-in-file span read for one path at a named head SHA.

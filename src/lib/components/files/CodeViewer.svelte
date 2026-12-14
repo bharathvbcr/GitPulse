@@ -86,6 +86,7 @@
     onDraftChange,
     onRequestDiscard,
     revealTarget = null,
+    targetRef = null,
     onSendSelectionToAgent,
     agentSend,
   }: {
@@ -105,6 +106,8 @@
     onRequestDiscard?: () => Promise<boolean>;
     /** Pane-local line reveal target (used by `TerminalFilePane` so split panes never collide on the global `revealRequest` store). */
     revealTarget?: { line: number | null; column?: number | null; seq: number } | null;
+    /** Optional commit SHA / git ref for ref-aware symbol queries (defaults to HEAD). */
+    targetRef?: string | null;
     /**
      * Inserts text (`@path#Lstart-Lend` for `⌘L`, a fenced block for `⌘⇧L`) into an
      * agent terminal, unsubmitted. `checkout` is the checkout of this file, so
@@ -164,7 +167,7 @@
     }
     const guard = createAsyncGuard();
     symbolIntelGuard = guard;
-    void loadFileSymbolIntelligence(repo, path, "HEAD")
+    void loadFileSymbolIntelligence(repo, path, targetRef || "HEAD")
       .then((intel) => {
         if (!guard.isLive()) return;
         symbolIntel = intel;
@@ -183,7 +186,7 @@
   async function jumpToSymbolDefinition(symbolName: string) {
     const repo = $repoStore.currentPath;
     if (!repo || !symbolName) return;
-    const resolved = await resolveSymbolDefinition(repo, symbolName, filePath);
+    const resolved = await resolveSymbolDefinition(repo, symbolName, filePath, targetRef);
     if (!resolved) {
       toastStore.info(`No DevMap definition found for "${symbolName}".`);
       return;

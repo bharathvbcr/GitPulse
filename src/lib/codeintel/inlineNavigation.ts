@@ -1,5 +1,9 @@
+import { writable, type Readable } from "svelte/store";
 import {
+  cancelCodeintelQuery,
   getNeighbors,
+  getSymbolPreview,
+  newCodeintelCancelToken,
   searchSymbols,
   symbolsForFile,
 } from "./client";
@@ -7,6 +11,7 @@ import type {
   CodeintelEdge,
   CodeintelFileSymbol,
   CodeintelNeighbors,
+  CodeintelSymbolPreview,
 } from "./types";
 
 export interface ResolvedDefinition {
@@ -162,17 +167,20 @@ function rankDefinitionMatch(
 
 /**
  * Resolves Go-to-Definition for `symbolName` via DevMap `cmd_codeintel_search`,
- * refining a hit that carries no start line through the file's symbol list.
+ * refining a hit that carries no start line through the file's symbol list at
+ * `targetRef` (defaulting to `"HEAD"` when omitted).
  */
 export async function resolveSymbolDefinition(
   repoPath: string,
   symbolName: string,
   currentFilePath = "",
+  targetRef?: string | null,
 ): Promise<ResolvedDefinition | null> {
   const query = symbolName.trim();
   if (!repoPath || !query) return null;
 
-  const searchRes = await searchSymbols(repoPath, query).catch(() => null);
+  const ref = targetRef?.trim() || undefined;
+  const searchRes = await searchSymbols(repoPath, query, undefined, ref).catch(() => null);
 
   const candidates: Array<ResolvedDefinition & { score: number }> = [];
 
@@ -201,7 +209,7 @@ export async function resolveSymbolDefinition(
   // A search hit with no start line takes its line from the file's symbols.
   if (best.line <= 1) {
     try {
-      const fileSyms = await symbolsForFile(repoPath, best.filePath, "HEAD");
+      const fileSyms = await symbolsForFile(repoPath, best.filePath, ref ?? "HEAD");
       const matched = fileSyms.items.find(
         (item) =>
           item.symbol_name === best.symbolName ||
@@ -226,6 +234,155 @@ export async function resolveSymbolDefinition(
     filePath: best.filePath,
     line: best.line,
     kind: best.kind,
+  };
+}
+
+/** Required dwell delay before fetching a symbol hover preview. */
+export const SYMBOL_HOVER_DELAY_MS = 250;
+const SYMBOL_HOVER_CACHE_CAPACITY = 128;
+
+export interface SymbolHoverTarget {
+  repoPath: string;
+  symbolName: string;
+  currentFilePath?: string;
+  targetRef?: string | null;
+}
+
+export type SymbolHoverState =
+  | { state: "loading"; target: SymbolHoverTarget }
+  | { state: "ready"; target: SymbolHoverTarget; preview: CodeintelSymbolPreview }
+  | { state: "error"; target: SymbolHoverTarget; error: string };
+
+export interface SymbolHoverDeps {
+  fetchPreview?: (
+    repoPath: string,
+    symbol: string,
+    options?: { currentFilePath?: string; headSha?: string | null; cancelToken?: string },
+  ) => Promise<CodeintelSymbolPreview>;
+  cancelQuery?: (cancelToken: string) => Promise<boolean>;
+  mintCancelToken?: () => string;
+  delayMs?: number;
+  capacity?: number;
+  setTimer?: (fn: () => void, ms: number) => unknown;
+  clearTimer?: (handle: unknown) => void;
+}
+
+export interface SymbolHoverController extends Readable<SymbolHoverState | null> {
+  show(target: SymbolHoverTarget): void;
+  hide(): void;
+  reset(): void;
+}
+
+/**
+ * Debounced, cancellable symbol hover preview controller (250 ms dwell delay).
+ * Cancels superseded in-flight queries via `cmd_codeintel_cancel`.
+ */
+export function createSymbolHoverController(deps: SymbolHoverDeps = {}): SymbolHoverController {
+  const fetchPreviewFn = deps.fetchPreview ?? getSymbolPreview;
+  const cancelQueryFn = deps.cancelQuery ?? cancelCodeintelQuery;
+  const mintToken = deps.mintCancelToken ?? newCodeintelCancelToken;
+  const delayMs = deps.delayMs ?? SYMBOL_HOVER_DELAY_MS;
+  const capacity = Math.max(1, deps.capacity ?? SYMBOL_HOVER_CACHE_CAPACITY);
+  const setTimer = deps.setTimer ?? ((fn: () => void, ms: number) => setTimeout(fn, ms));
+  const clearTimer =
+    deps.clearTimer ?? ((handle: unknown) => clearTimeout(handle as ReturnType<typeof setTimeout>));
+
+  const { subscribe, set } = writable<SymbolHoverState | null>(null);
+  const cache = new Map<string, CodeintelSymbolPreview>();
+  let timer: unknown = null;
+  let epoch = 0;
+  let inflightToken: string | null = null;
+  let currentKey: string | null = null;
+
+  const keyOf = (t: SymbolHoverTarget) =>
+    `${t.repoPath}\u0000${t.targetRef ?? ""}\u0000${t.currentFilePath ?? ""}\u0000${t.symbolName}`;
+
+  function remember(key: string, preview: CodeintelSymbolPreview): void {
+    cache.delete(key);
+    cache.set(key, preview);
+    while (cache.size > capacity) {
+      const oldest = cache.keys().next().value;
+      if (oldest === undefined) break;
+      cache.delete(oldest);
+    }
+  }
+
+  function cancelPending(): void {
+    if (timer !== null) clearTimer(timer);
+    timer = null;
+    if (inflightToken !== null) {
+      const token = inflightToken;
+      inflightToken = null;
+      void Promise.resolve(cancelQueryFn(token)).catch(() => {});
+    }
+  }
+
+  return {
+    subscribe,
+    show(target) {
+      const symbolName = target.symbolName.trim();
+      if (!target.repoPath || !symbolName) return;
+      const normalized: SymbolHoverTarget = {
+        repoPath: target.repoPath,
+        symbolName,
+        currentFilePath: target.currentFilePath,
+        targetRef: target.targetRef ?? null,
+      };
+      const key = keyOf(normalized);
+      if (currentKey === key) return;
+      cancelPending();
+      const mine = ++epoch;
+      currentKey = key;
+
+      const cached = cache.get(key);
+      if (cached) {
+        set({ state: "ready", target: normalized, preview: cached });
+        return;
+      }
+
+      set({ state: "loading", target: normalized });
+      timer = setTimer(() => {
+        timer = null;
+        if (mine !== epoch || currentKey !== key) return;
+        const cancelToken = mintToken();
+        inflightToken = cancelToken;
+        fetchPreviewFn(normalized.repoPath, normalized.symbolName, {
+          currentFilePath: normalized.currentFilePath,
+          headSha: normalized.targetRef,
+          cancelToken,
+        }).then(
+          (preview) => {
+            if (inflightToken === cancelToken) inflightToken = null;
+            if (preview.available && preview.found) {
+              remember(key, preview);
+            }
+            if (mine === epoch && currentKey === key) {
+              set({ state: "ready", target: normalized, preview });
+            }
+          },
+          (err: unknown) => {
+            if (inflightToken === cancelToken) inflightToken = null;
+            if (mine === epoch && currentKey === key) {
+              const message = err instanceof Error ? err.message : String(err);
+              set({ state: "error", target: normalized, error: message });
+            }
+          },
+        );
+      }, delayMs);
+    },
+    hide() {
+      cancelPending();
+      epoch += 1;
+      currentKey = null;
+      set(null);
+    },
+    reset() {
+      cancelPending();
+      epoch += 1;
+      cache.clear();
+      currentKey = null;
+      set(null);
+    },
   };
 }
 

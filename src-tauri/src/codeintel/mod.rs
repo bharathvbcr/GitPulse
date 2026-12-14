@@ -196,6 +196,93 @@ pub struct CodeintelResponse<T> {
     /// the scoped and whole corpus sizes. Absent when nothing was narrowed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<ScopeReport>,
+    /// Whether the indexed generation matches the requested `head_sha`, when a ref was supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_matches: Option<bool>,
+    /// Commit SHA of the indexed generation behind this response, when checked against a ref.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_head_sha: Option<String>,
+}
+
+/// Composite symbol hover preview returned in a single IPC round trip:
+/// resolved definition location, ref-matched bounded source snippet, and
+/// caller/callee counts.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CodeintelSymbolPreview {
+    pub available: bool,
+    pub found: bool,
+    pub reason: Option<String>,
+    pub requested_head_sha: Option<String>,
+    pub generation_head_sha: Option<String>,
+    pub head_matches: bool,
+    pub symbol_name: String,
+    pub file_path: String,
+    pub kind: String,
+    pub span_start_line: u32,
+    pub span_end_line: u32,
+    pub snippet: String,
+    pub snippet_start_line: u32,
+    pub snippet_truncated: bool,
+    pub caller_count: u32,
+    pub callee_count: u32,
+    pub callers_walk_incomplete: bool,
+    pub callees_walk_incomplete: bool,
+    pub source_from_requested_ref: bool,
+}
+
+impl CodeintelSymbolPreview {
+    fn unavailable(requested_head_sha: Option<&str>, reason: impl Into<String>) -> Self {
+        Self {
+            available: false,
+            found: false,
+            reason: Some(reason.into()),
+            requested_head_sha: requested_head_sha.map(ToOwned::to_owned),
+            generation_head_sha: None,
+            head_matches: false,
+            symbol_name: String::new(),
+            file_path: String::new(),
+            kind: String::new(),
+            span_start_line: 0,
+            span_end_line: 0,
+            snippet: String::new(),
+            snippet_start_line: 0,
+            snippet_truncated: false,
+            caller_count: 0,
+            callee_count: 0,
+            callers_walk_incomplete: false,
+            callees_walk_incomplete: false,
+            source_from_requested_ref: false,
+        }
+    }
+
+    fn not_found(
+        requested_head_sha: Option<&str>,
+        generation_head_sha: Option<String>,
+        head_matches: bool,
+        reason: Option<String>,
+    ) -> Self {
+        Self {
+            available: true,
+            found: false,
+            reason,
+            requested_head_sha: requested_head_sha.map(ToOwned::to_owned),
+            generation_head_sha,
+            head_matches,
+            symbol_name: String::new(),
+            file_path: String::new(),
+            kind: String::new(),
+            span_start_line: 0,
+            span_end_line: 0,
+            snippet: String::new(),
+            snippet_start_line: 0,
+            snippet_truncated: false,
+            caller_count: 0,
+            callee_count: 0,
+            callers_walk_incomplete: false,
+            callees_walk_incomplete: false,
+            source_from_requested_ref: false,
+        }
+    }
 }
 
 impl<T> CodeintelResponse<T> {
@@ -218,6 +305,8 @@ impl<T> CodeintelResponse<T> {
             overlay_note: None,
             rungs: None,
             scope: None,
+            head_matches: None,
+            generation_head_sha: None,
         }
     }
 
@@ -234,6 +323,8 @@ impl<T> CodeintelResponse<T> {
             overlay_note: None,
             rungs: None,
             scope: None,
+            head_matches: None,
+            generation_head_sha: None,
         }
     }
 }
@@ -1574,6 +1665,393 @@ pub fn search(
     token_budget: Option<u32>,
 ) -> CodeintelResponse<CodeintelSymbolHit> {
     search_with(repo_path, query, token_budget, &NameQueryOptions::default())
+}
+
+/// Validates a caller-supplied ref/SHA before passing it to git rev-parse.
+fn validate_optional_ref(head_sha: &str) -> Result<&str, String> {
+    let trimmed = head_sha.trim();
+    if trimmed.is_empty() {
+        return Err("head_sha must not be blank".to_string());
+    }
+    if trimmed.chars().any(char::is_whitespace)
+        || trimmed.len() > 128
+        || trimmed.contains(':')
+        || trimmed.starts_with('-')
+    {
+        return Err("head_sha must be a valid ref or commit SHA".to_string());
+    }
+    Ok(trimmed)
+}
+
+/// Resolves a local git ref or commit OID to its full commit SHA without fetching.
+fn resolve_local_commit_oid(repo: &Path, rev: &str) -> Option<String> {
+    let spec = format!("{rev}^{{commit}}");
+    crate::engine::git_cli::git_text(repo, &["rev-parse", "--verify", "--quiet", &spec])
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Searches symbols with an optional target `head_sha` (commit SHA or PR head OID).
+///
+/// Never indexes arbitrary un-fetched remote commits in SQLite. When `head_sha`
+/// differs from the indexed generation or is absent locally, degrades to the
+/// closest indexed generation and reports `head_matches: Some(false)`.
+pub fn search_at_ref(
+    repo_path: &str,
+    query: &str,
+    token_budget: Option<u32>,
+    head_sha: Option<&str>,
+) -> CodeintelResponse<CodeintelSymbolHit> {
+    let Some(raw_ref) = head_sha.map(str::trim).filter(|s| !s.is_empty()) else {
+        return search(repo_path, query, token_budget);
+    };
+    let req_ref = match validate_optional_ref(raw_ref) {
+        Ok(r) => r,
+        Err(e) => return CodeintelResponse::unavailable(e),
+    };
+    let mut out = search_with(repo_path, query, token_budget, &NameQueryOptions::default());
+    if !out.available {
+        return out;
+    }
+    let Ok(repo) = resolve_repo(repo_path) else {
+        return out;
+    };
+    let gen_head = open_indexed_store(&repo)
+        .ok()
+        .and_then(|store| store.latest_generation_head_sha().ok().flatten());
+    let resolved_oid = resolve_local_commit_oid(&repo, req_ref);
+    let head_matches = match (resolved_oid.as_deref(), gen_head.as_deref()) {
+        (Some(a), Some(b)) => a == b,
+        _ => gen_head.as_deref() == Some(req_ref),
+    };
+    out.head_matches = Some(head_matches);
+    out.generation_head_sha = gen_head.clone();
+    if !head_matches && out.overlay_note.is_none() {
+        let note = if resolved_oid.is_none() {
+            format!(
+                "requested ref {req_ref} is not present locally; degraded to indexed generation"
+            )
+        } else if let Some(gen) = gen_head {
+            format!("indexed generation {gen} differs from requested ref {req_ref}")
+        } else {
+            format!("indexed generation head unknown for requested ref {req_ref}")
+        };
+        out.overlay_note = Some(note);
+    }
+    out
+}
+
+const PREVIEW_MAX_LINES: usize = 14;
+const PREVIEW_MAX_BYTES: usize = 1400;
+
+fn symbol_tail(name: &str) -> &str {
+    name.rsplit([':', '.']).next().unwrap_or(name)
+}
+
+fn rank_symbol_match(
+    candidate_name: &str,
+    candidate_path: &str,
+    query: &str,
+    current_file_path: Option<&str>,
+) -> i32 {
+    let mut score = 0;
+    if candidate_name == query {
+        score += 100;
+    } else if symbol_tail(candidate_name) == query {
+        score += 70;
+    } else if candidate_name.eq_ignore_ascii_case(query) {
+        score += 40;
+    }
+    if current_file_path.is_some_and(|p| !p.is_empty() && p == candidate_path) {
+        score += 20;
+    }
+    score
+}
+
+fn extract_bounded_snippet(text: &str, start_line: u32, end_line: u32) -> (String, u32, bool) {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.is_empty() {
+        return (String::new(), start_line.max(1), false);
+    }
+    let start_idx = (start_line.max(1) as usize)
+        .saturating_sub(1)
+        .min(lines.len().saturating_sub(1));
+    let desired_end = if end_line >= start_line && end_line > 0 {
+        (end_line as usize).min(lines.len())
+    } else {
+        (start_idx + PREVIEW_MAX_LINES).min(lines.len())
+    };
+    let capped_end = desired_end.min(start_idx + PREVIEW_MAX_LINES);
+    let mut out = String::new();
+    let mut truncated = capped_end < desired_end;
+    for (offset, line) in lines[start_idx..capped_end].iter().enumerate() {
+        if offset > 0 {
+            if out.len() + 1 > PREVIEW_MAX_BYTES {
+                truncated = true;
+                break;
+            }
+            out.push('\n');
+        }
+        if out.len() + line.len() > PREVIEW_MAX_BYTES {
+            let remaining = PREVIEW_MAX_BYTES.saturating_sub(out.len());
+            let mut cut = remaining.min(line.len());
+            while cut > 0 && !line.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            out.push_str(&line[..cut]);
+            truncated = true;
+            break;
+        }
+        out.push_str(line);
+    }
+    (out, (start_idx + 1) as u32, truncated)
+}
+
+/// Composite symbol hover preview: resolves definition location, extracts a
+/// bounded source snippet at `head_sha` (degrading cleanly when absent locally),
+/// and counts callers/callees in a single round trip.
+pub fn symbol_preview(
+    repo_path: &str,
+    symbol: &str,
+    current_file_path: Option<&str>,
+    head_sha: Option<&str>,
+    cancel: Option<QueryCancel>,
+) -> CodeintelSymbolPreview {
+    let requested_ref = head_sha.map(str::trim).filter(|s| !s.is_empty());
+    if cancel.as_ref().is_some_and(QueryCancel::is_cancelled) {
+        return CodeintelSymbolPreview::unavailable(requested_ref, "query cancelled");
+    }
+    if let Err(e) = require_argument("symbol", symbol) {
+        return CodeintelSymbolPreview::unavailable(requested_ref, e);
+    }
+    let query = symbol.trim();
+    if let Some(req) = requested_ref {
+        if let Err(e) = validate_optional_ref(req) {
+            return CodeintelSymbolPreview::unavailable(requested_ref, e);
+        }
+    }
+
+    let repo = match resolve_repo(repo_path) {
+        Ok(r) => r,
+        Err(e) => return CodeintelSymbolPreview::unavailable(requested_ref, e.into_message()),
+    };
+    let (store, stacked) = match open_repo_map_with_stacked(repo_path) {
+        Ok(pair) => pair,
+        Err(e) => return CodeintelSymbolPreview::unavailable(requested_ref, e.into_message()),
+    };
+    if cancel.as_ref().is_some_and(QueryCancel::is_cancelled) {
+        return CodeintelSymbolPreview::unavailable(requested_ref, "query cancelled");
+    }
+
+    let generation_head_sha = store.latest_generation_head_sha().ok().flatten();
+    let resolved_oid = match requested_ref {
+        Some(r) => resolve_local_commit_oid(&repo, r),
+        None => resolve_local_commit_oid(&repo, "HEAD"),
+    };
+    let head_matches = match (resolved_oid.as_deref(), generation_head_sha.as_deref()) {
+        (Some(a), Some(b)) => a == b,
+        _ => requested_ref.is_some_and(|r| generation_head_sha.as_deref() == Some(r)),
+    };
+
+    let engine = StoreQueryEngine::new(&store).with_stacked(stacked.as_ref());
+    let req = Request {
+        query: query.to_string(),
+        token_budget: 600,
+        min_confidence: 0.0,
+        max_depth: 10,
+    };
+    let res = match engine.search_filtered(req, None) {
+        Ok(r) => r,
+        Err(e) => {
+            return CodeintelSymbolPreview::unavailable(
+                requested_ref,
+                format!("Search failed: {e}"),
+            )
+        }
+    };
+    if cancel.as_ref().is_some_and(QueryCancel::is_cancelled) {
+        return CodeintelSymbolPreview::unavailable(requested_ref, "query cancelled");
+    }
+    if let ResolutionAvailability::Unavailable { reason } = res.resolution {
+        return CodeintelSymbolPreview::unavailable(requested_ref, reason);
+    }
+
+    let mut ranked: Vec<(i32, devmap_query::SymbolHit)> = res
+        .items
+        .into_iter()
+        .filter(|hit| {
+            hit.symbol_name == query
+                || symbol_tail(&hit.symbol_name) == query
+                || hit.symbol_name.eq_ignore_ascii_case(query)
+        })
+        .map(|hit| {
+            let score =
+                rank_symbol_match(&hit.symbol_name, &hit.file_path, query, current_file_path);
+            (score, hit)
+        })
+        .collect();
+    ranked.sort_by_key(|a| std::cmp::Reverse(a.0));
+
+    let Some((_, best)) = ranked.into_iter().next() else {
+        return CodeintelSymbolPreview::not_found(
+            requested_ref,
+            generation_head_sha,
+            head_matches,
+            None,
+        );
+    };
+
+    let mut span_start_line = best.span.0;
+    let mut span_end_line = best.span.1;
+    let mut kind = best.kind.clone();
+    let mut neighbor_target = best.symbol_name.clone();
+
+    if span_start_line <= 1 {
+        if let Ok(Some(page)) = store.latest_symbols_for_file(&best.file_path) {
+            if let Some(row) = page.rows.iter().find(|r| {
+                r.name == best.symbol_name
+                    || r.qualified_name == best.symbol_name
+                    || symbol_tail(&r.name) == symbol_tail(&best.symbol_name)
+            }) {
+                neighbor_target = if !row.qualified_name.is_empty() {
+                    row.qualified_name.clone()
+                } else {
+                    row.name.clone()
+                };
+                if !row.kind.is_empty() {
+                    kind = row.kind.clone();
+                }
+                if let Some(source) =
+                    blob_for_line_spans(repo_path, &best.file_path, &page.head_sha, &page.rows)
+                {
+                    let span = devmap_extract::model::Span {
+                        start_byte: row.span_start,
+                        end_byte: row.span_end,
+                    };
+                    let (s, e) = span.line_range(&source);
+                    if s >= 1 {
+                        span_start_line = s;
+                        span_end_line = e.max(s);
+                    }
+                }
+            }
+        }
+    }
+    let span_start_line = span_start_line.max(1);
+    let span_end_line = span_end_line.max(span_start_line);
+
+    let mut source_from_requested_ref = false;
+    let blob_text = if let Some(ref oid) = resolved_oid {
+        if let Ok(blob) = crate::engine::git_reader::GitReader::get_file_blob_view(
+            repo_path,
+            &best.file_path,
+            Some(oid.as_str()),
+        ) {
+            if let Some(text) = blob.text {
+                source_from_requested_ref = requested_ref.is_some();
+                Some(text)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+    .or_else(|| {
+        generation_head_sha.as_deref().and_then(|gen| {
+            crate::engine::git_reader::GitReader::get_file_blob_view(
+                repo_path,
+                &best.file_path,
+                Some(gen),
+            )
+            .ok()
+            .and_then(|b| b.text)
+        })
+    })
+    .or_else(|| {
+        crate::engine::git_reader::GitReader::get_file_blob_view(repo_path, &best.file_path, None)
+            .ok()
+            .and_then(|b| b.text)
+    });
+
+    let (snippet, snippet_start_line, snippet_truncated) = if let Some(text) = blob_text {
+        extract_bounded_snippet(&text, span_start_line, span_end_line)
+    } else {
+        extract_bounded_snippet(&best.source_span, 1, PREVIEW_MAX_LINES as u32)
+    };
+
+    if cancel.as_ref().is_some_and(QueryCancel::is_cancelled) {
+        return CodeintelSymbolPreview::unavailable(requested_ref, "query cancelled");
+    }
+
+    let (caller_count, callee_count, callers_walk_incomplete, callees_walk_incomplete) =
+        match WalkBounds::default()
+            .resolve()
+            .ok()
+            .and_then(|(min_conf, max_depth)| {
+                engine
+                    .neighbors_at_rung(&[neighbor_target], 500, min_conf, max_depth, None)
+                    .ok()
+            }) {
+            Some(mut entries) => {
+                if let Some(entry) = entries.pop() {
+                    let callers = from_engine(entry.callers, map_edge);
+                    let callees = from_engine(entry.callees, map_edge);
+                    (
+                        callers.total,
+                        callees.total,
+                        callers.walk_incomplete.is_some() || callers.truncated,
+                        callees.walk_incomplete.is_some() || callees.truncated,
+                    )
+                } else {
+                    (0, 0, false, false)
+                }
+            }
+            None => (0, 0, false, false),
+        };
+
+    let reason = if !head_matches {
+        if let Some(req) = requested_ref {
+            if resolved_oid.is_none() {
+                Some(format!(
+                    "ref {req} is not present locally; showing indexed generation"
+                ))
+            } else if let Some(ref gen) = generation_head_sha {
+                Some(format!("indexed at {gen}, requested {req}"))
+            } else {
+                Some(format!("indexed generation differs from {req}"))
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    CodeintelSymbolPreview {
+        available: true,
+        found: true,
+        reason,
+        requested_head_sha: requested_ref.map(ToOwned::to_owned),
+        generation_head_sha,
+        head_matches,
+        symbol_name: best.symbol_name,
+        file_path: best.file_path,
+        kind,
+        span_start_line,
+        span_end_line,
+        snippet,
+        snippet_start_line,
+        snippet_truncated,
+        caller_count,
+        callee_count,
+        callers_walk_incomplete,
+        callees_walk_incomplete,
+        source_from_requested_ref,
+    }
 }
 
 /// [`search`] narrowed by path, language and kind, optionally with a verified
@@ -5982,5 +6460,71 @@ pub(crate) mod tests {
         sync_worktree_overlay(lane.to_str().unwrap()).unwrap();
 
         (sandbox, anchor, lane, c1, c2, devmap)
+    }
+
+    #[test]
+    fn search_at_ref_and_symbol_preview_report_head_match_and_degrade_on_mismatch() {
+        let (_sandbox, anchor, _lane, c1, c2, _devmap) = setup_stacked_worktree_fixture();
+        let repo_str = anchor.to_str().unwrap();
+
+        // Matching head_sha (c2 is the indexed generation head_sha).
+        let matched = search_at_ref(repo_str, "target_fn", None, Some(&c2));
+        assert!(matched.available);
+        assert_eq!(matched.head_matches, Some(true));
+        assert_eq!(matched.generation_head_sha.as_deref(), Some(c2.as_str()));
+        assert!(matched.items.iter().any(|h| h.symbol_name == "target_fn"));
+
+        // Older commit c1 exists locally but differs from indexed generation c2:
+        // search must degrade cleanly to indexed generation and report head_matches = false.
+        let mismatched = search_at_ref(repo_str, "target_fn", None, Some(&c1));
+        assert!(mismatched.available);
+        assert_eq!(mismatched.head_matches, Some(false));
+        assert_eq!(mismatched.generation_head_sha.as_deref(), Some(c2.as_str()));
+        assert!(mismatched.reason.as_deref().unwrap_or("").contains(&c2));
+
+        // Un-fetched remote commit SHA must never trigger indexing and must report head_matches = false.
+        let fake_remote_sha = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+        let remote_miss = search_at_ref(repo_str, "target_fn", None, Some(fake_remote_sha));
+        assert!(remote_miss.available);
+        assert_eq!(remote_miss.head_matches, Some(false));
+
+        // Composite symbol_preview at matching head returns definition, snippet, and caller count.
+        let preview = symbol_preview(
+            repo_str,
+            "target_fn",
+            Some("src/base_caller.rs"),
+            Some(&c2),
+            None,
+        );
+        assert!(preview.available);
+        assert!(preview.found);
+        assert!(preview.head_matches);
+        assert_eq!(preview.symbol_name, "target_fn");
+        assert_eq!(preview.file_path, "src/lib.rs");
+        assert!(preview.snippet.contains("target_fn"));
+        assert!(preview.caller_count >= 1);
+
+        // Symbol preview at mismatched ref reports head_matches = false cleanly.
+        let preview_old = symbol_preview(
+            repo_str,
+            "target_fn",
+            Some("src/base_caller.rs"),
+            Some(&c1),
+            None,
+        );
+        assert!(preview_old.available);
+        assert!(preview_old.found);
+        assert!(!preview_old.head_matches);
+
+        // Pre-cancelled query returns unavailable immediately.
+        let cancel = QueryCancel::new();
+        cancel.cancel();
+        let cancelled = symbol_preview(repo_str, "target_fn", None, Some(&c2), Some(cancel));
+        assert!(!cancelled.available);
+        assert!(cancelled
+            .reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("cancelled"));
     }
 }

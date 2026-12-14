@@ -3,6 +3,7 @@ import {
   parseCodeintelResponse,
   parseCodeintelStatus,
   parseCodeintelFileSymbols,
+  parseCodeintelSymbolPreview,
   parseInitReport,
   parseIntegrationPlan,
   parseSuiteReport,
@@ -17,6 +18,7 @@ import {
   type CodeintelRung,
   type CodeintelStatus,
   type CodeintelSymbolHit,
+  type CodeintelSymbolPreview,
   type InitReport,
   type SuiteReport,
   type DevmapBuildOutcome,
@@ -47,12 +49,39 @@ export async function searchSymbols(
   repoPath: string,
   query: string,
   tokenBudget?: number,
+  headSha?: string | null,
 ): Promise<CodeintelResponse<CodeintelSymbolHit>> {
   return invoke("cmd_codeintel_search", {
     repoPath,
     query,
     tokenBudget,
+    ...(headSha ? { headSha } : {}),
   }).then(asResponse("cmd_codeintel_search"));
+}
+
+/**
+ * Composite symbol hover preview: definition location, ref-matched bounded
+ * source snippet, and caller/callee counts in a single IPC round trip.
+ */
+export async function getSymbolPreview(
+  repoPath: string,
+  symbol: string,
+  options?: {
+    currentFilePath?: string;
+    headSha?: string | null;
+    cancelToken?: string;
+  },
+): Promise<CodeintelSymbolPreview> {
+  return parseCodeintelSymbolPreview(
+    await invoke("cmd_codeintel_symbol_preview", {
+      repoPath,
+      symbol,
+      ...(options?.currentFilePath ? { currentFilePath: options.currentFilePath } : {}),
+      ...(options?.headSha ? { headSha: options.headSha } : {}),
+      ...(options?.cancelToken ? { cancelToken: options.cancelToken } : {}),
+    }),
+    "cmd_codeintel_symbol_preview",
+  );
 }
 
 /** Bounded symbols-in-file span read for hunk grouping and collision joins. */

@@ -25,6 +25,16 @@
   import type { PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff } from "../../github/types";
   import { shortHash } from "../../format";
   import UnifiedPatchView from "../UnifiedPatchView.svelte";
+  import InDiffCodeDrawer from "../InDiffCodeDrawer.svelte";
+  import { resolveSymbolDefinition } from "../../codeintel/inlineNavigation";
+  import {
+    emptyDrawerHistory,
+    pushDrawerLocation,
+    stepDrawerBack,
+    stepDrawerForward,
+    type DrawerHistoryState,
+    type DrawerLocation,
+  } from "../../codeintel/drawerHistory";
   import {
     dispatchReviewCommentsToAgent,
     reviewCommentsStore,
@@ -178,6 +188,32 @@
   let diffGuard: AsyncGuard | null = null;
   let loadedDiffKey = "";
   let sendingComments = $state(false);
+  let drawerHistory = $state<DrawerHistoryState>(emptyDrawerHistory());
+  let prFilesWidth = $state(1100);
+  const prDrawerOverlay = $derived(prFilesWidth < 900);
+
+  function pushPrDrawerTarget(loc: DrawerLocation) {
+    drawerHistory = pushDrawerLocation(drawerHistory, loc);
+  }
+
+  async function navigatePrSymbol(
+    symbolName: string,
+    filePath: string,
+    targetRef: string | null,
+  ): Promise<void> {
+    if (!repoPath || !symbolName) return;
+    const resolved = await resolveSymbolDefinition(repoPath, symbolName, filePath, targetRef);
+    if (!resolved) {
+      toastStore.info(`No DevMap definition found for "${symbolName}".`);
+      return;
+    }
+    pushPrDrawerTarget({
+      filePath: resolved.filePath,
+      line: resolved.line,
+      symbolName: resolved.symbolName,
+      targetRef,
+    });
+  }
 
   const reviewScopeKey = $derived(`pr:${repoPath}:${number}:${detail?.head_oid ?? ""}`);
   const prComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
@@ -248,6 +284,7 @@
     diffLoading = false;
     diffError = null;
     loadedDiffKey = "";
+    drawerHistory = emptyDrawerHistory();
     return () => {
       diffGuard?.cancel();
     };
@@ -363,15 +400,38 @@
             </button>
           </div>
         {/if}
-        <UnifiedPatchView
-          patch={diff.patch}
-          truncated={diff.truncated}
-          totalBytes={diff.total_bytes}
-          emptyMessage="No textual file changes in this pull request."
-          comments={prComments}
-          onAddComment={addPrComment}
-          onRemoveComment={removePrComment}
-        />
+        <div
+          bind:clientWidth={prFilesWidth}
+          class="relative flex min-h-0 gap-0 overflow-hidden rounded-lg"
+        >
+          <div class="min-w-0 flex-1 overflow-auto">
+            <UnifiedPatchView
+              patch={diff.patch}
+              truncated={diff.truncated}
+              totalBytes={diff.total_bytes}
+              emptyMessage="No textual file changes in this pull request."
+              comments={prComments}
+              onAddComment={addPrComment}
+              onRemoveComment={removePrComment}
+              {repoPath}
+              targetRef={detail.head_oid || null}
+              onSymbolNavigate={(sym, path, ref) => void navigatePrSymbol(sym, path, ref)}
+            />
+          </div>
+          {#if drawerHistory.cursor >= 0}
+            <div class="max-h-[640px] flex min-h-[320px]">
+              <InDiffCodeDrawer
+                {repoPath}
+                history={drawerHistory}
+                overlay={prDrawerOverlay}
+                onNavigate={pushPrDrawerTarget}
+                onBack={() => (drawerHistory = stepDrawerBack(drawerHistory))}
+                onForward={() => (drawerHistory = stepDrawerForward(drawerHistory))}
+                onClose={() => (drawerHistory = emptyDrawerHistory())}
+              />
+            </div>
+          {/if}
+        </div>
       {/if}
     {:else}
       {#if detail.body.trim()}

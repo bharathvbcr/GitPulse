@@ -190,6 +190,16 @@ pub async fn cmd_github_pr_view(
     off_thread(move || crate::github::view_pull_request(&repo_path, number)).await
 }
 
+/// Backend-cached, request-coalesced pull request summary for hover previews.
+/// Shares the in-memory TTL cache and in-flight coalescer with [`cmd_github_pr_view`].
+#[tauri::command(async)]
+pub async fn cmd_github_pr_preview(
+    repo_path: String,
+    number: u64,
+) -> Result<crate::github::PullRequestPreview, IpcError> {
+    off_thread(move || crate::github::preview_pull_request(&repo_path, number)).await
+}
+
 #[tauri::command(async)]
 pub async fn cmd_github_pr_diff(
     repo_path: String,
@@ -217,6 +227,13 @@ pub async fn cmd_github_pr_action(
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;
         let output = crate::github::run_pr_action(&repo_path, &argv)?;
+        match action {
+            crate::github::PrAction::Review { number, .. }
+            | crate::github::PrAction::Merge { number, .. } => {
+                crate::github::invalidate_pr_view_cache(&repo_path, number);
+            }
+            crate::github::PrAction::Create { .. } => {}
+        }
         Ok(Guarded { policy, output })
     })
     .await

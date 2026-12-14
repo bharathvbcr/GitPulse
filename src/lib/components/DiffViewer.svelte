@@ -352,7 +352,7 @@
     stepMatch,
     type LineMatch,
   } from "../text/lineSearch";
-  import { detectLanguageFromPath, tokenClass } from "../files/syntaxHighlight";
+  import { detectLanguageFromPath } from "../files/syntaxHighlight";
   import {
     getImpactAtRung,
     getImpactLayeredMany,
@@ -362,11 +362,22 @@
     symbolsForFile,
   } from "../codeintel/client";
   import {
-    extractIdentifierAt,
+    createSymbolHoverController,
     pickIdentifierOnLine,
     resolveSymbolDefinition,
+    type SymbolHoverState,
   } from "../codeintel/inlineNavigation";
-  import { requestReveal } from "../files/revealRequests";
+  import {
+    emptyDrawerHistory,
+    pushDrawerLocation,
+    stepDrawerBack,
+    stepDrawerForward,
+    type DrawerHistoryState,
+    type DrawerLocation,
+  } from "../codeintel/drawerHistory";
+  import TokenizedCodeLine from "./TokenizedCodeLine.svelte";
+  import SymbolHoverCard from "./SymbolHoverCard.svelte";
+  import InDiffCodeDrawer from "./InDiffCodeDrawer.svelte";
   import { hunkSymbolLabels, type HunkLineRange } from "../diff/symbolGroups";
   import { openSuspectsFor } from "../codeintel/openSuspects";
   import { previewMarkers } from "../codeintel/previewStore";
@@ -1579,34 +1590,86 @@
   let pendingDiffGdPrefix = false;
   let pendingDiffGdTimer: ReturnType<typeof setTimeout> | null = null;
 
+  // In-diff split-pane code drawer state & responsive width tracking.
+  let drawerHistory = $state<DrawerHistoryState>(emptyDrawerHistory());
+  let diffWorkspaceWidth = $state(1200);
+  const drawerOverlay = $derived(diffWorkspaceWidth < 900);
+
+  // Debounced symbol hover card (250 ms dwell + cancel token).
+  const symbolHoverCtrl = createSymbolHoverController();
+  let symbolHoverState = $state<SymbolHoverState | null>(null);
+  let symbolHoverAnchor = $state<DOMRect | null>(null);
+  let symbolHoverLeaveTimer: ReturnType<typeof setTimeout> | null = null;
+  let pointerInSymbolCard = false;
+
+  $effect(() => {
+    const unsub = symbolHoverCtrl.subscribe((value) => {
+      symbolHoverState = value;
+    });
+    return () => {
+      unsub();
+      symbolHoverCtrl.hide();
+      if (symbolHoverLeaveTimer !== null) clearTimeout(symbolHoverLeaveTimer);
+    };
+  });
+
+  function clearSymbolHoverTimer(): void {
+    if (symbolHoverLeaveTimer !== null) {
+      clearTimeout(symbolHoverLeaveTimer);
+      symbolHoverLeaveTimer = null;
+    }
+  }
+
+  function handleDiffSymbolHover(symbolName: string, anchorEl: HTMLElement): void {
+    const repo = $currentRepoPath;
+    if (!repo || !symbolName) return;
+    clearSymbolHoverTimer();
+    symbolHoverAnchor = anchorEl.getBoundingClientRect();
+    const currentPath = activeViewedPath ?? currentSection?.path ?? currentFilePath ?? "";
+    symbolHoverCtrl.show({
+      repoPath: repo,
+      symbolName,
+      currentFilePath: currentPath,
+      targetRef: currentCommitId ?? null,
+    });
+  }
+
+  function handleDiffSymbolLeave(): void {
+    clearSymbolHoverTimer();
+    symbolHoverLeaveTimer = setTimeout(() => {
+      if (!pointerInSymbolCard) {
+        symbolHoverCtrl.hide();
+        symbolHoverAnchor = null;
+      }
+    }, 120);
+  }
+
+  function pushDrawerTarget(loc: DrawerLocation): void {
+    drawerHistory = pushDrawerLocation(drawerHistory, loc);
+  }
+
+  function handleDiffTokenClick(symbolName: string): void {
+    void jumpToDiffSymbol(symbolName);
+  }
+
   async function jumpToDiffSymbol(symbolName: string): Promise<void> {
     const repo = $currentRepoPath;
     if (!repo || !symbolName) return;
     const currentPath = activeViewedPath ?? currentSection?.path ?? currentFilePath ?? "";
-    const resolved = await resolveSymbolDefinition(repo, symbolName, currentPath);
+    const targetRef = currentCommitId ?? null;
+    const resolved = await resolveSymbolDefinition(repo, symbolName, currentPath, targetRef);
     if (!resolved) {
       toastStore.info(`No DevMap definition found for "${symbolName}".`);
       return;
     }
-    requestReveal(resolved.filePath, resolved.line, 1);
-    repoStore.selectFilePath(resolved.filePath);
-    repoStore.setActiveTab("code");
-  }
-
-  function handleDiffTokenClick(event: MouseEvent, line: AnnotatedDiffLine, spanText: string): void {
-    if (!(event.metaKey || event.ctrlKey) || event.altKey) return;
-    const body =
-      line.content.length > 0 && (line.content[0] === "+" || line.content[0] === "-" || line.content[0] === " ")
-        ? line.content.slice(1)
-        : line.content;
-    const ident =
-      pickIdentifierOnLine(spanText, 1) ??
-      extractIdentifierAt(body, 1)?.name ??
-      pickIdentifierOnLine(body, 1);
-    if (!ident) return;
-    event.preventDefault();
-    event.stopPropagation();
-    void jumpToDiffSymbol(ident);
+    symbolHoverCtrl.hide();
+    symbolHoverAnchor = null;
+    pushDrawerTarget({
+      filePath: resolved.filePath,
+      line: resolved.line,
+      symbolName: resolved.symbolName,
+      targetRef,
+    });
   }
 
   function activeDiffIdentifier(): string | null {
@@ -2953,7 +3016,12 @@
            landed inside the diff needs to be told the content under it is
            being replaced, and a spinner is a picture of nothing to a screen
            reader. -->
-      <div bind:this={bodyEl} class="relative flex min-h-0 flex-1" aria-busy={pending}>
+      <div
+        bind:this={bodyEl}
+        bind:clientWidth={diffWorkspaceWidth}
+        class="relative flex min-h-0 flex-1"
+        aria-busy={pending}
+      >
         {#if pending}
           <div
             class="flex flex-1 flex-col items-center justify-center gap-3 px-6 text-meta text-textMuted font-sans"
@@ -3078,9 +3146,35 @@
             {/each}
           </div>
         {/if}
+
+        {#if $currentRepoPath && drawerHistory.cursor >= 0}
+          <InDiffCodeDrawer
+            repoPath={$currentRepoPath}
+            history={drawerHistory}
+            overlay={drawerOverlay}
+            onNavigate={pushDrawerTarget}
+            onBack={() => (drawerHistory = stepDrawerBack(drawerHistory))}
+            onForward={() => (drawerHistory = stepDrawerForward(drawerHistory))}
+            onClose={() => (drawerHistory = emptyDrawerHistory())}
+          />
+        {/if}
       </div>
     </div>
   </div>
+
+  <SymbolHoverCard
+    state={symbolHoverState}
+    anchorRect={symbolHoverAnchor}
+    onInspect={(sym) => void jumpToDiffSymbol(sym)}
+    onPointerEnter={() => {
+      pointerInSymbolCard = true;
+      clearSymbolHoverTimer();
+    }}
+    onPointerLeave={() => {
+      pointerInSymbolCard = false;
+      handleDiffSymbolLeave();
+    }}
+  />
 
   <!-- Anchored comment composer -->
   {#if commentComposer}
@@ -3258,20 +3352,18 @@
        `onLinePointerDown` looks for to tell a text drag from a line-range
        drag. Both layouts render through this one snippet, so the marker
        cannot be present on some rows and missing on others. -->
-  <span class="gp-diff-text min-w-0 {wrapping ? 'whitespace-pre-wrap wrap-break-word' : 'whitespace-pre'}"
-    >{#each rowSpans(line, index) as span}<!-- Justified: Cmd/Ctrl+click navigates to symbol definition without adding thousands of tab stops. --><!-- svelte-ignore a11y_no_static_element_interactions --><!-- svelte-ignore a11y_click_events_have_key_events --><span
-        class="{syntaxActive ? tokenClass(span.token) : ''} {span.changed
-          ? line.type === 'del'
-            ? 'rounded-sm bg-danger/35 font-semibold'
-            : 'rounded-sm bg-ok/35 font-semibold'
-          : ''} {span.match
-          ? activeMatch?.lineIndex === index
-            ? 'rounded-sm bg-warn text-onWarn'
-            : 'rounded-sm bg-warn/30'
-          : ''} {span.token === 'variable' || span.token === 'property' || span.token === 'type' || span.token === 'function' ? 'hover:underline decoration-accent/50' : ''}"
-        onclick={(e) => handleDiffTokenClick(e, line, span.text)}>{span.text}</span
-      >{/each}</span
-  >
+  <TokenizedCodeLine
+    spans={rowSpans(line, index)}
+    lineText={renderedText(line)}
+    {syntaxActive}
+    lineKind={line.type}
+    isActiveMatch={activeMatch?.lineIndex === index}
+    {wrapping}
+    className="gp-diff-text min-w-0"
+    onSymbolClick={handleDiffTokenClick}
+    onSymbolHover={handleDiffSymbolHover}
+    onSymbolLeave={handleDiffSymbolLeave}
+  />
 {/snippet}
 
 {#snippet stageBox(index: number)}

@@ -227,6 +227,28 @@ export interface PullRequestDetail {
   ci_status: string;
 }
 
+/** Mirrors `PullRequestPreview` in src-tauri/src/github/mod.rs (`cmd_github_pr_preview`). */
+export interface PullRequestPreview {
+  number: number;
+  title: string;
+  state: string;
+  is_draft: boolean;
+  author: string;
+  head_ref: string;
+  base_ref: string;
+  head_oid: string;
+  body_excerpt: string;
+  body_truncated: boolean;
+  additions: number;
+  deletions: number;
+  changed_files: number;
+  mergeable: string;
+  merge_state: string;
+  review_decision: string;
+  ci_status: string;
+  cached: boolean;
+}
+
 /** Mirrors `PullRequestDiff` in src-tauri/src/github/mod.rs (`gh pr diff`). */
 export interface PullRequestDiff {
   number: number;

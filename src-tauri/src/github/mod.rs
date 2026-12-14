@@ -2910,12 +2910,198 @@ fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
     })
 }
 
-/// Reads one pull request with `gh pr view`. Read-only, like the listings.
-pub fn view_pull_request(repo_path: &str, number: u64) -> Result<PullRequestDetail, CommandError> {
-    if number == 0 {
-        return Err("Invalid pull request number".into());
+/// Lightweight cached pull request summary for hover previews in GitHubPanel.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestPreview {
+    pub number: u64,
+    pub title: String,
+    pub state: String,
+    pub is_draft: bool,
+    pub author: String,
+    pub head_ref: String,
+    pub base_ref: String,
+    pub head_oid: String,
+    pub body_excerpt: String,
+    pub body_truncated: bool,
+    pub additions: u64,
+    pub deletions: u64,
+    pub changed_files: u64,
+    pub mergeable: String,
+    pub merge_state: String,
+    pub review_decision: String,
+    pub ci_status: String,
+    pub cached: bool,
+}
+
+/// Byte cap on `PullRequestPreview.body_excerpt`.
+pub const PR_PREVIEW_EXCERPT_BYTES: usize = 480;
+/// Short-lived in-memory TTL for cached `gh pr view` payloads.
+pub const PR_VIEW_CACHE_TTL: Duration = Duration::from_secs(60);
+const PR_VIEW_CACHE_MAX_ENTRIES: usize = 128;
+
+impl PullRequestPreview {
+    pub fn from_detail(detail: PullRequestDetail, cached: bool) -> Self {
+        let trimmed = detail.body.trim();
+        let excerpt_cut = trimmed.len() > PR_PREVIEW_EXCERPT_BYTES;
+        let body_excerpt = if excerpt_cut {
+            let mut cut = PR_PREVIEW_EXCERPT_BYTES;
+            while cut > 0 && !trimmed.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            format!("{}…", trimmed[..cut].trim_end())
+        } else {
+            trimmed.to_string()
+        };
+        Self {
+            number: detail.number,
+            title: detail.title,
+            state: detail.state,
+            is_draft: detail.is_draft,
+            author: detail.author,
+            head_ref: detail.head_ref,
+            base_ref: detail.base_ref,
+            head_oid: detail.head_oid,
+            body_excerpt,
+            body_truncated: detail.body_truncated || excerpt_cut,
+            additions: detail.additions,
+            deletions: detail.deletions,
+            changed_files: detail.changed_files,
+            mergeable: detail.mergeable,
+            merge_state: detail.merge_state,
+            review_decision: detail.review_decision,
+            ci_status: detail.ci_status,
+            cached,
+        }
     }
-    let repo = validate_repo(repo_path)?;
+}
+
+struct CachedPrEntry {
+    detail: PullRequestDetail,
+    fetched_at: std::time::Instant,
+}
+
+type PrInflightSlot = std::sync::Arc<(
+    std::sync::Mutex<Option<Result<PullRequestDetail, String>>>,
+    std::sync::Condvar,
+)>;
+
+#[derive(Default)]
+struct PrViewCacheState {
+    entries: std::collections::HashMap<(String, u64), CachedPrEntry>,
+    inflight: std::collections::HashMap<(String, u64), PrInflightSlot>,
+}
+
+fn pr_view_cache() -> &'static std::sync::Mutex<PrViewCacheState> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<PrViewCacheState>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(PrViewCacheState::default()))
+}
+
+/// Drops a cached PR detail entry (e.g. after a review or merge action).
+pub fn invalidate_pr_view_cache(repo_path: &str, number: u64) {
+    let key_repo = validate_repo(repo_path)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| repo_path.to_string());
+    if let Ok(mut guard) = pr_view_cache().lock() {
+        guard.entries.remove(&(key_repo, number));
+    }
+}
+
+fn fetch_pr_detail_coalesced_in<F>(
+    cache: &std::sync::Mutex<PrViewCacheState>,
+    key: (String, u64),
+    ttl: Duration,
+    fetcher: F,
+) -> Result<(PullRequestDetail, bool), CommandError>
+where
+    F: FnOnce() -> Result<PullRequestDetail, CommandError>,
+{
+    let now = std::time::Instant::now();
+    let existing_slot = {
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = guard.entries.get(&key) {
+            if now.saturating_duration_since(entry.fetched_at) <= ttl {
+                return Ok((entry.detail.clone(), true));
+            }
+            guard.entries.remove(&key);
+        }
+        if let Some(slot) = guard.inflight.get(&key) {
+            Some(std::sync::Arc::clone(slot))
+        } else {
+            let slot: PrInflightSlot =
+                std::sync::Arc::new((std::sync::Mutex::new(None), std::sync::Condvar::new()));
+            guard
+                .inflight
+                .insert(key.clone(), std::sync::Arc::clone(&slot));
+            None
+        }
+    };
+
+    if let Some(slot) = existing_slot {
+        let (lock, cvar) = &*slot;
+        let mut res_guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while res_guard.is_none() {
+            res_guard = cvar
+                .wait(res_guard)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        return match res_guard.as_ref().expect("coalesced result populated") {
+            Ok(detail) => Ok((detail.clone(), true)),
+            Err(msg) => Err(CommandError::from(msg.clone())),
+        };
+    }
+
+    let result = fetcher();
+    let finished_slot = {
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Ok(ref detail) = result {
+            if guard.entries.len() >= PR_VIEW_CACHE_MAX_ENTRIES {
+                let oldest = guard
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, v)| v.fetched_at)
+                    .map(|(k, _)| k.clone());
+                if let Some(old_key) = oldest {
+                    guard.entries.remove(&old_key);
+                }
+            }
+            guard.entries.insert(
+                key.clone(),
+                CachedPrEntry {
+                    detail: detail.clone(),
+                    fetched_at: std::time::Instant::now(),
+                },
+            );
+        }
+        guard.inflight.remove(&key)
+    };
+
+    if let Some(slot) = finished_slot {
+        let (lock, cvar) = &*slot;
+        let mut res_guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *res_guard = Some(match &result {
+            Ok(detail) => Ok(detail.clone()),
+            Err(err) => Err(err.message().to_string()),
+        });
+        cvar.notify_all();
+    }
+
+    result.map(|detail| (detail, false))
+}
+
+fn view_pull_request_uncached(
+    repo_path: &str,
+    repo: &Path,
+    number: u64,
+) -> Result<PullRequestDetail, CommandError> {
     if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
         return Err(reason.into());
     }
@@ -2926,9 +3112,42 @@ pub fn view_pull_request(repo_path: &str, number: u64) -> Result<PullRequestDeta
         &remote,
         &pr_view_leading_args(&number),
         Duration::from_secs(45),
-        Some(&repo),
+        Some(repo),
     )?;
     parse_pr_view(&stdout).map_err(CommandError::from)
+}
+
+/// Reads one pull request with `gh pr view`, sharing a short-lived TTL cache
+/// and in-flight request coalescer with [`preview_pull_request`].
+pub fn view_pull_request(repo_path: &str, number: u64) -> Result<PullRequestDetail, CommandError> {
+    if number == 0 {
+        return Err("Invalid pull request number".into());
+    }
+    let repo = validate_repo(repo_path)?;
+    let key = (repo.to_string_lossy().into_owned(), number);
+    let (detail, _) =
+        fetch_pr_detail_coalesced_in(pr_view_cache(), key, PR_VIEW_CACHE_TTL, || {
+            view_pull_request_uncached(repo_path, &repo, number)
+        })?;
+    Ok(detail)
+}
+
+/// Returns a bounded, backend-cached pull request preview for hover cards,
+/// coalescing concurrent fetches with [`view_pull_request`].
+pub fn preview_pull_request(
+    repo_path: &str,
+    number: u64,
+) -> Result<PullRequestPreview, CommandError> {
+    if number == 0 {
+        return Err("Invalid pull request number".into());
+    }
+    let repo = validate_repo(repo_path)?;
+    let key = (repo.to_string_lossy().into_owned(), number);
+    let (detail, cached) =
+        fetch_pr_detail_coalesced_in(pr_view_cache(), key, PR_VIEW_CACHE_TTL, || {
+            view_pull_request_uncached(repo_path, &repo, number)
+        })?;
+    Ok(PullRequestPreview::from_detail(detail, cached))
 }
 
 /// Cap on inline pull request unified-diff payloads returned to the WebView.
@@ -6430,5 +6649,102 @@ mod non_ascii_tail_tests {
         assert_eq!(capped.total_bytes, huge.len());
         assert!(capped.patch.len() <= MAX_PR_DIFF_BYTES);
         assert!(capped.patch.ends_with('é'));
+    }
+
+    #[test]
+    fn pr_preview_truncates_utf8_and_coalesces_cached_fetches() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier, Mutex};
+
+        let make_detail = |number: u64, body: String| PullRequestDetail {
+            number,
+            title: format!("PR #{number}"),
+            body,
+            body_truncated: false,
+            state: "OPEN".into(),
+            is_draft: false,
+            author: "octocat".into(),
+            url: format!("https://github.com/acme/repo/pull/{number}"),
+            head_ref: "feat/test".into(),
+            base_ref: "main".into(),
+            head_oid: "abc1234567890".into(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: "2026-01-02T00:00:00Z".into(),
+            additions: 12,
+            deletions: 4,
+            changed_files: 2,
+            mergeable: "MERGEABLE".into(),
+            merge_state: "CLEAN".into(),
+            review_decision: "APPROVED".into(),
+            ci_status: "success".into(),
+            labels: vec![],
+            files: vec![],
+            reviews: vec![],
+            comments: vec![],
+        };
+
+        // 1. UTF-8 safe body excerpt truncation.
+        let long_body = "é".repeat(PR_PREVIEW_EXCERPT_BYTES);
+        let preview = PullRequestPreview::from_detail(make_detail(7, long_body), false);
+        assert!(preview.body_truncated);
+        assert!(preview.body_excerpt.ends_with('…'));
+        assert!(preview.body_excerpt.len() <= PR_PREVIEW_EXCERPT_BYTES + "…".len());
+        assert!(!preview.cached);
+
+        // 2. Concurrent coalescing: 2 threads requesting the same PR invoke fetcher once.
+        let cache = Arc::new(Mutex::new(PrViewCacheState::default()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(2));
+        let key = ("/repo".to_string(), 42u64);
+
+        let results: Vec<_> = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..2 {
+                let cache = Arc::clone(&cache);
+                let calls = Arc::clone(&calls);
+                let barrier = Arc::clone(&barrier);
+                let key = key.clone();
+                handles.push(scope.spawn(move || {
+                    barrier.wait();
+                    fetch_pr_detail_coalesced_in(&cache, key, Duration::from_secs(60), || {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(40));
+                        Ok(make_detail(42, "hello".into()))
+                    })
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap().unwrap())
+                .collect()
+        });
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(results.iter().all(|(d, _)| d.number == 42));
+
+        // 3. Subsequent read within TTL hits the cache without invoking fetcher.
+        let (cached_detail, was_cached) =
+            fetch_pr_detail_coalesced_in(&cache, key.clone(), Duration::from_secs(60), || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(make_detail(42, "fresh".into()))
+            })
+            .unwrap();
+        assert!(was_cached);
+        assert_eq!(cached_detail.body, "hello");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // 4. Errors are never cached.
+        let err_key = ("/repo".to_string(), 99u64);
+        let err =
+            fetch_pr_detail_coalesced_in(&cache, err_key.clone(), Duration::from_secs(60), || {
+                Err("transient gh failure".into())
+            });
+        assert!(err.is_err());
+        let (recovered, recovered_cached) =
+            fetch_pr_detail_coalesced_in(&cache, err_key, Duration::from_secs(60), || {
+                Ok(make_detail(99, "ok".into()))
+            })
+            .unwrap();
+        assert!(!recovered_cached);
+        assert_eq!(recovered.number, 99);
     }
 }

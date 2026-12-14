@@ -48,6 +48,10 @@
     ChevronDown,
   } from "@lucide/svelte";
   import { openExternal as openExternalUrl } from "../desktop/openExternal";
+  import { createPrHover, type PrHoverState } from "../github/prHover";
+  import { portal } from "../dom/portal";
+  import { LAYERS } from "../ui/layers";
+  import { shortHash } from "../format";
   import PullRequestDetail from "./github/PullRequestDetail.svelte";
   import PullRequestCreate from "./github/PullRequestCreate.svelte";
   import FreshnessBadge from "./FreshnessBadge.svelte";
@@ -209,6 +213,76 @@
   let creatingPr = $state(false);
   const currentBranch = $derived($repoStore.branches.find((b) => b.is_current)?.name ?? null);
   let actionError = $state<string | null>(null);
+
+  // --- Debounced PR hover preview card (350 ms dwell) ---
+  const prHoverCtrl = createPrHover();
+  let prHoverState = $state<PrHoverState | null>(null);
+  let prHoverAnchor = $state<{ x: number; y: number } | null>(null);
+  let prHoverLeaveTimer: ReturnType<typeof setTimeout> | null = null;
+  let pointerInPrCard = false;
+
+  $effect(() => {
+    const unsub = prHoverCtrl.subscribe((value) => {
+      prHoverState = value;
+    });
+    return () => {
+      unsub();
+      if (prHoverLeaveTimer) {
+        clearTimeout(prHoverLeaveTimer);
+        prHoverLeaveTimer = null;
+      }
+      prHoverCtrl.hide();
+    };
+  });
+
+  $effect(() => {
+    // Clear hover preview whenever the active repo changes or a PR is expanded.
+    void $currentRepoPath;
+    if (expandedPr !== null) {
+      prHoverCtrl.hide();
+      prHoverAnchor = null;
+    }
+  });
+
+  function clearPrHoverLeaveTimer() {
+    if (prHoverLeaveTimer) {
+      clearTimeout(prHoverLeaveTimer);
+      prHoverLeaveTimer = null;
+    }
+  }
+
+  function handlePrRowHover(prNumber: number, el: HTMLElement) {
+    const repo = $currentRepoPath;
+    if (!repo) return;
+    clearPrHoverLeaveTimer();
+    const rect = el.getBoundingClientRect();
+    const x = Math.max(12, Math.min(rect.left + 16, window.innerWidth - 380));
+    const y = Math.min(rect.bottom + 6, window.innerHeight - 240);
+    prHoverAnchor = { x, y };
+    prHoverCtrl.show(repo, prNumber);
+  }
+
+  function handlePrRowLeave() {
+    clearPrHoverLeaveTimer();
+    prHoverLeaveTimer = setTimeout(() => {
+      prHoverLeaveTimer = null;
+      if (!pointerInPrCard) {
+        prHoverCtrl.hide();
+        prHoverAnchor = null;
+      }
+    }, 120);
+  }
+
+  function handlePrCardEnter() {
+    pointerInPrCard = true;
+    clearPrHoverLeaveTimer();
+  }
+
+  function handlePrCardLeave() {
+    pointerInPrCard = false;
+    prHoverCtrl.hide();
+    prHoverAnchor = null;
+  }
 
   /* --- narrowing ----------------------------------------------------------
      Five listings on one screen with no way into any of them: thirty open
@@ -1277,7 +1351,17 @@
             {:else}
               <div class="space-y-2">
                 {#each visiblePrs as pr (pr.number)}
-                  <div class="gp-card p-3.5 transition-colors hover:border-accent/35">
+                  <!-- Justified: PR card hovers show a debounced preview without adding extra tab stops. -->
+                  <!-- svelte-ignore a11y_no_static_element_interactions -->
+                  <div
+                    class="gp-card p-3.5 transition-colors hover:border-accent/35"
+                    data-testid="pr-list-row"
+                    onpointerenter={(e) => {
+                      if (expandedPr === pr.number) return;
+                      handlePrRowHover(pr.number, e.currentTarget);
+                    }}
+                    onpointerleave={handlePrRowLeave}
+                  >
                   <div class="flex items-start justify-between gap-3">
                     <div class="min-w-0">
                       <div class="flex items-center gap-2 text-textPrimary font-medium flex-wrap">
@@ -1778,6 +1862,77 @@
     </div>
   {/if}
   </PageBody>
+  {#if prHoverState && prHoverAnchor}
+    <div
+      use:portal
+      role="tooltip"
+      data-testid="pr-hover-card"
+      data-width-cap="floating PR hover card"
+      style="position: fixed; left: {prHoverAnchor.x}px; top: {prHoverAnchor.y}px; z-index: {LAYERS.TOOLTIP}; max-width: calc(100vw - 24px);"
+      class="w-92 rounded-xl border border-edgeStrong bg-surface shadow-elevated p-3 text-xs text-textPrimary"
+      onpointerenter={handlePrCardEnter}
+      onpointerleave={handlePrCardLeave}
+    >
+      {#if prHoverState.state === "loading"}
+        <div class="flex items-center gap-2 text-textMuted">
+          <LoaderCircle size={13} class="animate-spin text-accent" />
+          <span>Loading PR #{prHoverState.number} preview…</span>
+        </div>
+      {:else if prHoverState.state === "error"}
+        <div class="text-danger text-meta">
+          Couldn't preview PR #{prHoverState.number}: {prHoverState.error}
+        </div>
+      {:else}
+        {@const preview = prHoverState.preview}
+        <div class="flex items-start justify-between gap-2">
+          <div class="min-w-0">
+            <div class="font-medium text-textPrimary truncate">
+              #{preview.number} {preview.title}
+            </div>
+            <div class="mt-0.5 text-micro font-mono text-textMuted truncate">
+              {preview.author} · {preview.head_ref} → {preview.base_ref}
+              {#if preview.head_oid}
+                · @{shortHash(preview.head_oid)}
+              {/if}
+            </div>
+          </div>
+          {#if preview.is_draft}
+            <span class="gp-chip shrink-0" data-tone="neutral">draft</span>
+          {:else if preview.state}
+            <span class="gp-chip shrink-0" data-tone={preview.state === "OPEN" ? "ok" : "neutral"}>
+              {preview.state.toLowerCase()}
+            </span>
+          {/if}
+        </div>
+        {#if preview.body_excerpt}
+          <p class="mt-2 text-meta text-textSecondary whitespace-pre-line line-clamp-4">
+            {preview.body_excerpt}{#if preview.body_truncated}…{/if}
+          </p>
+        {:else}
+          <p class="mt-2 text-meta text-textMuted italic">No description provided.</p>
+        {/if}
+        <div class="mt-2.5 pt-2 rounded-lg bg-background/50 px-2 py-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-micro font-mono text-textMuted">
+          <span>
+            <span class="text-ok">+{preview.additions}</span>
+            <span class="text-danger ml-1">−{preview.deletions}</span>
+            <span class="ml-1">in {preview.changed_files} {preview.changed_files === 1 ? "file" : "files"}</span>
+          </span>
+          {#if preview.mergeable && preview.mergeable !== "UNKNOWN"}
+            <span>{preview.mergeable.toLowerCase()}</span>
+          {/if}
+          {#if preview.review_decision}
+            <span>{preview.review_decision.toLowerCase().replaceAll("_", " ")}</span>
+          {/if}
+          {#if preview.ci_status}
+            <span class={ciClass(preview.ci_status)}>CI {preview.ci_status}</span>
+          {/if}
+          {#if preview.cached}
+            <span class="ml-auto text-textMuted/70">cached</span>
+          {/if}
+        </div>
+      {/if}
+    </div>
+  {/if}
   {#if forgeModalMounted}
     <LazyMount
       load={loadForgeImportModal}

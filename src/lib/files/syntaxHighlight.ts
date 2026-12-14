@@ -434,6 +434,16 @@ export function tokenizeLineWithCarry(
         // line[j] here could never match, which left every YAML key and CSS
         // property rendering as plain text.
         type = "property";
+      } else if (
+        language !== "markdown" &&
+        language !== "yaml" &&
+        language !== "css" &&
+        language !== "html" &&
+        language !== "xml" &&
+        language !== "toml" &&
+        /^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(word)
+      ) {
+        type = "variable";
       }
 
       tokens.push({ text: word, type });

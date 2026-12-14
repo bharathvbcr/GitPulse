@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import {
   getCodeintelStatus,
   searchSymbols,
+  getSymbolPreview,
   symbolsForFile,
   getImpactAtRung,
   getImpactLayeredMany,
@@ -320,5 +321,70 @@ describe("codeintel client", () => {
     expect(res.available).toBe(false);
     expect(res.items).toEqual([]);
     expect(res.reason).toBe("index missing");
+  });
+
+  it("forwards optional headSha in searchSymbols and preserves head_matches metadata", async () => {
+    vi.mocked(invoke).mockResolvedValueOnce({
+      source_freshness: sourceFreshness,
+      available: true,
+      reason: "indexed generation differs",
+      head_matches: false,
+      generation_head_sha: "11112222",
+      items: [],
+      total: 0,
+      shown: 0,
+      truncated: false,
+    });
+
+    const res = await searchSymbols("/repo", "computeDiff", 800, "abcdef01");
+    expect(invoke).toHaveBeenCalledWith("cmd_codeintel_search", {
+      repoPath: "/repo",
+      query: "computeDiff",
+      tokenBudget: 800,
+      headSha: "abcdef01",
+    });
+    expect(res.head_matches).toBe(false);
+    expect(res.generation_head_sha).toBe("11112222");
+  });
+
+  it("requests a composite symbol preview via cmd_codeintel_symbol_preview", async () => {
+    vi.mocked(invoke).mockResolvedValueOnce({
+      available: true,
+      found: true,
+      reason: null,
+      symbol_name: "buildPlan",
+      qualified_name: "planner::buildPlan",
+      file_path: "src/planner.ts",
+      kind: "function",
+      span_start_line: 12,
+      span_end_line: 25,
+      snippet: "export function buildPlan() {}",
+      snippet_start_line: 12,
+      snippet_truncated: false,
+      caller_count: 5,
+      callee_count: 2,
+      callers_walk_incomplete: false,
+      callees_walk_incomplete: true,
+      head_matches: true,
+      requested_head_sha: "abc123",
+      generation_head_sha: "abc123",
+    });
+
+    const preview = await getSymbolPreview("/repo", "buildPlan", {
+      currentFilePath: "src/main.ts",
+      headSha: "abc123",
+      cancelToken: "tok-9",
+    });
+    expect(invoke).toHaveBeenCalledWith("cmd_codeintel_symbol_preview", {
+      repoPath: "/repo",
+      symbol: "buildPlan",
+      currentFilePath: "src/main.ts",
+      headSha: "abc123",
+      cancelToken: "tok-9",
+    });
+    expect(preview.found).toBe(true);
+    expect(preview.caller_count).toBe(5);
+    expect(preview.callees_walk_incomplete).toBe(true);
+    expect(preview.head_matches).toBe(true);
   });
 });

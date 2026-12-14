@@ -214,6 +214,25 @@ describe("syntaxHighlight — language-specific keywords", () => {
     // A word without a colon is not a property.
     expect(typeOf("name value", "yaml", "name")).not.toBe("property");
   });
+
+  it("classifies plain identifiers as variable tokens in code languages", () => {
+    expect(typeOf("const count = computeScore(alpha, beta);", "typescript", "count")).toBe("variable");
+    expect(typeOf("const count = computeScore(alpha, beta);", "typescript", "alpha")).toBe("variable");
+    expect(typeOf("const count = computeScore(alpha, beta);", "typescript", "beta")).toBe("variable");
+    expect(typeOf("const count = computeScore(alpha, beta);", "typescript", "computeScore")).toBe("function");
+    expect(typeOf("const count = computeScore(alpha, beta);", "typescript", "const")).toBe("keyword");
+
+    expect(typeOf("let total = helper(item_count);", "rust", "total")).toBe("variable");
+    expect(typeOf("let total = helper(item_count);", "rust", "item_count")).toBe("variable");
+    expect(typeOf("result = transform(payload)", "python", "payload")).toBe("variable");
+    expect(typeOf("total := sumValues(items)", "go", "items")).toBe("variable");
+
+    // Types (PascalCase) and keywords remain distinct from variables.
+    expect(typeOf("const cfg: RepoConfig = loadConfig();", "typescript", "RepoConfig")).toBe("type");
+    // Plaintext and YAML values stay text (not code variables).
+    expect(typeOf("hello world", "plaintext", "hello world")).toBe("text");
+    expect(typeOf("name: value", "yaml", "value")).toBe("text");
+  });
 });
 
 describe("syntaxHighlight — json", () => {

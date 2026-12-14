@@ -2,6 +2,13 @@
   import { ChevronDown, ChevronRight, FileDiff, Filter, MessageSquarePlus, Trash2 } from "@lucide/svelte";
   import { splitUnifiedPatch, type UnifiedFileStatus } from "../diff/unifiedPatch";
   import type { AddReviewCommentInput, ReviewComment, ReviewCommentSide } from "../diff/reviewComments";
+  import {
+    createSymbolHoverController,
+    pickIdentifierOnLine,
+    type SymbolHoverState,
+  } from "../codeintel/inlineNavigation";
+  import TokenizedCodeLine from "./TokenizedCodeLine.svelte";
+  import SymbolHoverCard from "./SymbolHoverCard.svelte";
 
   interface Props {
     patch: string;
@@ -13,6 +20,12 @@
     comments?: readonly ReviewComment[];
     onAddComment?: (input: Omit<AddReviewCommentInput, "scopeKey">) => void;
     onRemoveComment?: (id: string) => void;
+    /** Optional repository path for ref-aware symbol hover previews and navigation. */
+    repoPath?: string;
+    /** Optional target commit SHA / PR head OID for symbol previews and navigation. */
+    targetRef?: string | null;
+    /** Called when a reviewer triggers Cmd/Ctrl+Click, F12, or gd on an identifier. */
+    onSymbolNavigate?: (symbolName: string, filePath: string, targetRef: string | null) => void;
   }
 
   let {
@@ -25,7 +38,108 @@
     comments = [],
     onAddComment,
     onRemoveComment,
+    repoPath = "",
+    targetRef = null,
+    onSymbolNavigate,
   }: Props = $props();
+
+  let activeRow = $state<{ filePath: string; text: string; rowKey: string } | null>(null);
+  let pendingGd = false;
+  let pendingGdTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const hoverCtrl = createSymbolHoverController();
+  let hoverState = $state<SymbolHoverState | null>(null);
+  let hoverAnchorRect = $state<DOMRect | null>(null);
+  let hoverLeaveTimer: ReturnType<typeof setTimeout> | null = null;
+  let pointerInHoverCard = false;
+
+  $effect(() => {
+    const unsub = hoverCtrl.subscribe((value) => {
+      hoverState = value;
+    });
+    return () => {
+      unsub();
+      hoverCtrl.hide();
+      if (hoverLeaveTimer !== null) clearTimeout(hoverLeaveTimer);
+      if (pendingGdTimer !== null) clearTimeout(pendingGdTimer);
+    };
+  });
+
+  function clearHoverTimer(): void {
+    if (hoverLeaveTimer !== null) {
+      clearTimeout(hoverLeaveTimer);
+      hoverLeaveTimer = null;
+    }
+  }
+
+  function handleSymbolHover(symbolName: string, filePath: string, anchorEl: HTMLElement): void {
+    if (!repoPath || !symbolName) return;
+    clearHoverTimer();
+    hoverAnchorRect = anchorEl.getBoundingClientRect();
+    hoverCtrl.show({
+      repoPath,
+      symbolName,
+      currentFilePath: filePath,
+      targetRef: targetRef ?? null,
+    });
+  }
+
+  function handleSymbolLeave(): void {
+    clearHoverTimer();
+    hoverLeaveTimer = setTimeout(() => {
+      if (!pointerInHoverCard) {
+        hoverCtrl.hide();
+        hoverAnchorRect = null;
+      }
+    }, 120);
+  }
+
+  function triggerSymbolNavigate(symbolName: string, filePath: string): void {
+    if (!onSymbolNavigate || !symbolName) return;
+    hoverCtrl.hide();
+    hoverAnchorRect = null;
+    onSymbolNavigate(symbolName, filePath, targetRef ?? null);
+  }
+
+  function handlePatchKeydown(event: KeyboardEvent): void {
+    if (!onSymbolNavigate || !activeRow) return;
+    const target = event.target as HTMLElement | null;
+    const tag = target?.tagName;
+    if (target?.isContentEditable || tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+      return;
+    }
+    if (event.key === "F12") {
+      const ident = pickIdentifierOnLine(activeRow.text, 1);
+      if (ident) {
+        event.preventDefault();
+        event.stopPropagation();
+        triggerSymbolNavigate(ident, activeRow.filePath);
+      }
+      return;
+    }
+    if (!event.metaKey && !event.ctrlKey && !event.altKey && event.key === "g") {
+      pendingGd = true;
+      if (pendingGdTimer !== null) clearTimeout(pendingGdTimer);
+      pendingGdTimer = setTimeout(() => {
+        pendingGd = false;
+        pendingGdTimer = null;
+      }, 800);
+      return;
+    }
+    if (pendingGd && !event.metaKey && !event.ctrlKey && !event.altKey && event.key === "d") {
+      pendingGd = false;
+      if (pendingGdTimer !== null) {
+        clearTimeout(pendingGdTimer);
+        pendingGdTimer = null;
+      }
+      const ident = pickIdentifierOnLine(activeRow.text, 1);
+      if (ident) {
+        event.preventDefault();
+        event.stopPropagation();
+        triggerSymbolNavigate(ident, activeRow.filePath);
+      }
+    }
+  }
 
   let draftAnchor = $state<{
     filePath: string;
@@ -142,7 +256,9 @@
   }
 </script>
 
-<div class="space-y-2 text-meta">
+<!-- Justified: diff container listens for F12 / gd symbol navigation shortcuts on the active line. -->
+<!-- svelte-ignore a11y_no_static_element_interactions -->
+<div class="space-y-2 text-meta" tabindex="-1" onkeydown={handlePatchKeydown}>
   {#if redacted || truncated}
     <div class="flex flex-wrap items-center gap-2 rounded border border-warn/35 bg-warn/10 px-2.5 py-1.5 text-micro text-text">
       {#if redacted}
@@ -267,6 +383,9 @@
                       {@const lineNum = side === "old" ? (line.oldLine ?? 0) : (line.newLine ?? line.oldLine ?? 0)}
                       {@const rowKey = `${key}:${hunkIdx}:${lineIdx}`}
                       {@const lineComments = lineNum > 0 ? commentsForLine(file.path, lineNum, side) : []}
+                      <!-- Justified: clicking a diff line selects it as the active line for F12 / gd navigation. -->
+                      <!-- svelte-ignore a11y_no_static_element_interactions -->
+                      <!-- svelte-ignore a11y_click_events_have_key_events -->
                       <div
                         class="group flex items-stretch whitespace-pre {line.kind === 'add'
                           ? 'bg-ok/10 text-text'
@@ -274,7 +393,12 @@
                             ? 'bg-danger/10 text-text'
                             : line.kind === 'meta'
                               ? 'text-textMuted italic'
-                              : 'text-textMuted'}"
+                              : 'text-textMuted'} {activeRow?.rowKey === rowKey ? 'ring-1 ring-inset ring-accent/40' : ''}"
+                        onclick={() => {
+                          if (line.kind !== "meta") {
+                            activeRow = { filePath: file.path, text: line.text, rowKey };
+                          }
+                        }}
                       >
                         {#if onAddComment && lineNum > 0 && line.kind !== "meta"}
                           <button
@@ -300,7 +424,16 @@
                         <span class="w-10 shrink-0 px-1.5 text-right select-none opacity-60">{line.oldLine ?? ""}</span>
                         <span class="w-10 shrink-0 pr-2 pl-1.5 text-right select-none opacity-60">{line.newLine ?? ""}</span>
                         <span class="w-5 shrink-0 text-center select-none">{line.kind === "add" ? "+" : line.kind === "del" ? "-" : line.kind === "meta" ? "\\" : " "}</span>
-                        <span class="px-1.5 flex-1">{line.text}</span>
+                        <TokenizedCodeLine
+                          lineText={line.text}
+                          filePath={file.path}
+                          syntaxActive={line.kind !== "meta"}
+                          lineKind={line.kind}
+                          className="px-1.5 flex-1 min-w-0"
+                          onSymbolClick={onSymbolNavigate ? (sym) => triggerSymbolNavigate(sym, file.path) : undefined}
+                          onSymbolHover={repoPath ? (sym, el) => handleSymbolHover(sym, file.path, el) : undefined}
+                          onSymbolLeave={repoPath ? handleSymbolLeave : undefined}
+                        />
                       </div>
                       {#each lineComments as c (c.id)}
                         <div class="mx-4 my-1 flex items-start justify-between gap-2 rounded border border-accent/35 bg-accent/10 px-2.5 py-1.5 font-sans text-micro text-textPrimary" data-testid="unified-inline-comment">
@@ -375,3 +508,19 @@
     </div>
   {/if}
 </div>
+
+<SymbolHoverCard
+  state={hoverState}
+  anchorRect={hoverAnchorRect}
+  onInspect={onSymbolNavigate && hoverState?.target.currentFilePath
+    ? (sym) => triggerSymbolNavigate(sym, hoverState?.target.currentFilePath ?? "")
+    : undefined}
+  onPointerEnter={() => {
+    pointerInHoverCard = true;
+    clearHoverTimer();
+  }}
+  onPointerLeave={() => {
+    pointerInHoverCard = false;
+    handleSymbolLeave();
+  }}
+/>

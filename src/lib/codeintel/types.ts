@@ -118,6 +118,36 @@ export interface CodeintelResponse<T> {
   rungs?: CodeintelRungHistogram;
   /** The path, language and kind filters the answer was restricted to, with the scoped and whole corpus sizes. */
   scope?: ScopeReport;
+  /** Whether the indexed generation matches the requested `head_sha`, when a ref was supplied. */
+  head_matches?: boolean;
+  /** Commit SHA of the indexed generation behind this response, when checked against a ref. */
+  generation_head_sha?: string;
+}
+
+/**
+ * Composite symbol hover preview returned in a single IPC round trip by
+ * `cmd_codeintel_symbol_preview`.
+ */
+export interface CodeintelSymbolPreview {
+  available: boolean;
+  found: boolean;
+  reason?: string | null;
+  requested_head_sha?: string | null;
+  generation_head_sha?: string | null;
+  head_matches: boolean;
+  symbol_name: string;
+  file_path: string;
+  kind: string;
+  span_start_line: number;
+  span_end_line: number;
+  snippet: string;
+  snippet_start_line: number;
+  snippet_truncated: boolean;
+  caller_count: number;
+  callee_count: number;
+  callers_walk_incomplete: boolean;
+  callees_walk_incomplete: boolean;
+  source_from_requested_ref: boolean;
 }
 
 export interface CodeintelStatus {
@@ -311,6 +341,8 @@ export function parseCodeintelResponse<T>(
     throw new Error(`${command} returned a corrupt walk_incomplete`);
   }
   const foldedWalk = typeof walk === "string" ? foldWalkIncomplete(walk) : undefined;
+  const headMatches = value.head_matches;
+  const generationHeadSha = value.generation_head_sha;
   return {
     source_freshness: parseSourceFreshness(value.source_freshness, command),
     available: value.available,
@@ -325,8 +357,46 @@ export function parseCodeintelResponse<T>(
     shown,
     truncated: value.truncated === true,
     ...(foldedWalk !== undefined ? { walk_incomplete: foldedWalk } : {}),
+    ...(typeof value.overlay_note === "string" ? { overlay_note: value.overlay_note } : {}),
     ...(histogram ? { rungs: histogram } : {}),
     ...(scope ? { scope } : {}),
+    ...(typeof headMatches === "boolean" ? { head_matches: headMatches } : {}),
+    ...(typeof generationHeadSha === "string" ? { generation_head_sha: generationHeadSha } : {}),
+  };
+}
+
+/** Unwraps `cmd_codeintel_symbol_preview`. */
+export function parseCodeintelSymbolPreview(
+  value: unknown,
+  command = "cmd_codeintel_symbol_preview",
+): CodeintelSymbolPreview {
+  if (!isRecord(value)) {
+    throw new Error(`${command} returned no payload`);
+  }
+  if (typeof value.available !== "boolean" || typeof value.found !== "boolean") {
+    throw new Error(`${command} returned a corrupt symbol preview`);
+  }
+  const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? Math.max(0, Math.trunc(v)) : 0);
+  return {
+    available: value.available,
+    found: value.found,
+    reason: boundReason(optionalString(value.reason)),
+    requested_head_sha: optionalString(value.requested_head_sha) ?? null,
+    generation_head_sha: optionalString(value.generation_head_sha) ?? null,
+    head_matches: value.head_matches === true,
+    symbol_name: typeof value.symbol_name === "string" ? value.symbol_name : "",
+    file_path: typeof value.file_path === "string" ? value.file_path : "",
+    kind: typeof value.kind === "string" ? value.kind : "",
+    span_start_line: num(value.span_start_line),
+    span_end_line: num(value.span_end_line),
+    snippet: typeof value.snippet === "string" ? value.snippet : "",
+    snippet_start_line: num(value.snippet_start_line),
+    snippet_truncated: value.snippet_truncated === true,
+    caller_count: num(value.caller_count),
+    callee_count: num(value.callee_count),
+    callers_walk_incomplete: value.callers_walk_incomplete === true,
+    callees_walk_incomplete: value.callees_walk_incomplete === true,
+    source_from_requested_ref: value.source_from_requested_ref === true,
   };
 }
 
