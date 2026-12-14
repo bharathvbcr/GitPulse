@@ -6976,10 +6976,21 @@ dependencies = [
  "tree-sitter-javascript",
  "url",
  "vt100",
+ "waylode-audit",
  "waylode-protocol",
  "windows-sys 0.61.2",
  "wry",
  "zeroize",
+]
+
+[[package]]
+name = "waylode-audit"
+version = "0.1.0"
+dependencies = [
+ "dc-redact",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]

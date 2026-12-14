@@ -5705,7 +5705,94 @@ fn with_current_board_status<'a>(name: &str, arguments: &'a Value) -> std::borro
     std::borrow::Cow::Borrowed(arguments)
 }
 
+fn extract_mcp_audit_repo(arguments: &Value) -> Option<String> {
+    let candidate = arguments
+        .get("repo_path")
+        .and_then(Value::as_str)
+        .or_else(|| arguments.get("worktree_path").and_then(Value::as_str))?;
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() || !std::path::Path::new(trimmed).is_dir() {
+        return None;
+    }
+    crate::engine::git_cli::validate_repo(trimmed)
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+fn record_mcp_tool_audit(
+    requested: &str,
+    canonical_name: &str,
+    arguments: &Value,
+    result: &Result<Value, String>,
+    refused: bool,
+    elapsed: std::time::Duration,
+) {
+    let outcome = match result {
+        Ok(_) => crate::ledger::Outcome::Ok,
+        Err(_) if refused => crate::ledger::Outcome::Blocked,
+        Err(_) => crate::ledger::Outcome::Failed,
+    };
+    let duration_ms = i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX);
+    let mut arg_keys: Vec<&str> = arguments
+        .as_object()
+        .map(|obj| obj.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+    arg_keys.sort_unstable();
+    arg_keys.truncate(32);
+
+    let repo_target = extract_mcp_audit_repo(arguments);
+    let routed = if repo_target.is_some() {
+        "repo"
+    } else {
+        "user_fallback"
+    };
+    let detail_json = serde_json::to_string(&json!({
+        "tool": canonical_name,
+        "requested": requested,
+        "arg_keys": arg_keys,
+        "routed": routed,
+    }))
+    .ok();
+
+    let draft = crate::ledger::Draft {
+        repo_path: repo_target
+            .clone()
+            .unwrap_or_else(|| "__user_fallback__".to_string()),
+        action: format!("mcp.{canonical_name}"),
+        actor_kind: Some(crate::ledger::ActorKind::Agent),
+        actor_id: Some("waylode-mcp".to_string()),
+        object: Some(canonical_name.to_string()),
+        outcome: Some(outcome),
+        duration_ms: Some(duration_ms),
+        detail_json,
+        ..Default::default()
+    };
+
+    if repo_target.is_some() {
+        crate::ledger::append_nonblocking(draft);
+    } else {
+        crate::ledger::append_fallback_nonblocking(draft);
+    }
+}
+
 pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Value, String> {
+    let started = std::time::Instant::now();
+    let canonical = canonical_tool_name(requested);
+    let name = canonical.as_ref();
+    let refused = crate::tool_config::mcp_tool_refusal(name).is_some();
+    let result = handle_tool_call_inner(requested, arguments);
+    record_mcp_tool_audit(
+        requested,
+        name,
+        arguments,
+        &result,
+        refused,
+        started.elapsed(),
+    );
+    result
+}
+
+fn handle_tool_call_inner(requested: &str, arguments: &Value) -> Result<Value, String> {
     // Read an alias as the listed name before anything keys on it: schema
     // validation is skipped for a name the catalog does not list, so mapping
     // later would let an aliased call past it.
@@ -18403,6 +18490,75 @@ mod deferral_retry_tests {
         )
         .expect("decide held");
         assert_eq!(held["decision"]["allowed"], false, "{held}");
+    }
+
+    #[test]
+    fn mcp_audit_middleware_routes_repo_scoped_and_repoless_calls() {
+        let repo_dir = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .arg(repo_dir.path())
+            .status_locked()
+            .unwrap();
+        assert!(status.success());
+        let repo_str = repo_dir.path().to_str().unwrap().to_string();
+
+        let fallback_dir = tempfile::tempdir().unwrap();
+        crate::ledger::set_fallback_ledger_dir_for_tests(Some(fallback_dir.path().to_path_buf()));
+
+        // Repo-scoped call writes to .devcouncil/ledger.sqlite
+        let _ = handle_tool_call("waylode_status", &json!({ "repo_path": repo_str }));
+        // Repo-less call writes to the user-level fallback audit ledger
+        let _ = handle_tool_call("waylode_open_repos", &json!({}));
+
+        crate::ledger::flush_nonblocking_for_tests();
+        crate::ledger::set_fallback_ledger_dir_for_tests(None);
+
+        let repo_chain = crate::ledger::verify_local_chain(&repo_str).expect("verify repo chain");
+        assert!(repo_chain.valid, "repo chain valid: {:?}", repo_chain);
+        assert!(
+            repo_chain.verified_count >= 1,
+            "expected at least 1 repo-scoped MCP audit event"
+        );
+        let repo_page = crate::ledger::query_readonly_page(
+            &repo_str,
+            &crate::ledger::EventQuery {
+                action: Some("mcp.waylode_status".to_string()),
+                limit: 10,
+                ..Default::default()
+            },
+            1024 * 1024,
+        )
+        .expect("query repo ledger")
+        .expect("repo ledger exists");
+        assert!(
+            repo_page
+                .events
+                .iter()
+                .any(|e| e.action == "mcp.waylode_status"),
+            "expected mcp.waylode_status in repo ledger"
+        );
+
+        let fallback_db = crate::ledger::user_fallback_ledger_path_in_dir(fallback_dir.path());
+        let fallback_chain =
+            crate::ledger::verify_fallback_chain_at_path(&fallback_db).expect("verify fallback");
+        assert!(
+            fallback_chain.valid,
+            "fallback chain valid: {:?}",
+            fallback_chain
+        );
+        assert!(
+            fallback_chain.verified_count >= 1,
+            "expected at least 1 repo-less MCP audit event in fallback ledger"
+        );
+        let fallback_events =
+            crate::ledger::query_fallback_readonly_at_path(&fallback_db, 10).expect("query");
+        assert!(
+            fallback_events
+                .iter()
+                .any(|e| e.action == "mcp.waylode_open_repos"),
+            "expected mcp.waylode_open_repos in fallback ledger"
+        );
     }
 }
 

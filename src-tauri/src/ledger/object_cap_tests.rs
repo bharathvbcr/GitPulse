@@ -271,6 +271,9 @@ fn a_legacy_row_over_the_cap_is_capped_through_the_append_path_and_a_capped_one_
         after_ref: None,
         duration_ms: None,
         detail_json: detail,
+        chain_seq: None,
+        prev_sha256: None,
+        row_sha256: None,
     };
     let long = "l".repeat(9000);
     let imported = normalize_legacy_event(
@@ -319,6 +322,9 @@ fn legacy_row(action: &str, object: Option<&str>, detail: Option<&str>) -> Ledge
         after_ref: None,
         duration_ms: None,
         detail_json: detail.map(str::to_string),
+        chain_seq: None,
+        prev_sha256: None,
+        row_sha256: None,
     }
 }
 

@@ -761,6 +761,9 @@ fn legacy_import_keeps_two_identical_reflog_rows_like_the_migration_does() {
         after_ref: None,
         duration_ms: None,
         detail_json: None,
+        chain_seq: None,
+        prev_sha256: None,
+        row_sha256: None,
     };
     let page = [
         event(1, "01AAAAAAAAAAAAAAAAAAAAAAAA"),

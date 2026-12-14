@@ -347,6 +347,16 @@ pub async fn cmd_list_capability_grants(
     .await
 }
 
+/// Generates a redacted, hash-chained local ledger audit export payload with SHA-256 digest
+/// (`json`, `csv`, `ndjson`, `ocsf`, or `cef`), backed strictly by the local-only `waylode-audit`
+/// feature set.
+#[tauri::command(async)]
+pub async fn cmd_audit_export_generate(
+    req: crate::ledger::audit_export::AuditExportRequest,
+) -> Result<crate::ledger::audit_export::AuditExportReport, IpcError> {
+    off_thread(move || crate::ledger::audit_export::build_audit_export(&req)).await
+}
+
 #[cfg(test)]
 mod policy_command_tests {
     use crate::procguard::LockedSpawn;

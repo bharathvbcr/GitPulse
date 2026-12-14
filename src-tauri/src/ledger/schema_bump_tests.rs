@@ -134,7 +134,10 @@ fn a_fresh_ledger_has_every_new_column_table_and_index() {
     let conn = open(&db).expect("a fresh ledger opens");
     assert_new_shape(&conn);
     assert_eq!(version(&db), WRITER_VERSION);
-    assert_eq!(WRITER_VERSION, 2, "exactly one bump for the five changes");
+    assert_eq!(
+        WRITER_VERSION, 3,
+        "writer generation 3 adds on-disk SHA-256 hash chain columns"
+    );
 }
 
 #[test]
@@ -747,4 +750,69 @@ fn a_current_ledger_missing_any_one_schema_object_is_repaired_on_the_next_open()
         let reopened = open(&db_path).unwrap();
         assert!(has_current_schema(&reopened).unwrap(), "{dropped:?}");
     }
+}
+
+#[test]
+fn migrating_to_writer_3_chains_new_rows_and_detects_tampering() {
+    let (_dir, repo) = repo_dir();
+    let db = old_ledger(&repo);
+    {
+        let old = Connection::open(&db).unwrap();
+        old_insert(&old, "LEGACY1", None, "git.commit", Some("legacy-1"), None);
+        old_insert(&old, "LEGACY2", None, "git.commit", Some("legacy-2"), None);
+    }
+
+    // Opening migrates from writer 1 -> 2 -> 3 while keeping legacy rows readable.
+    let conn = open(&db).expect("migration to writer 3 succeeds");
+    assert_eq!(version(&db), 3);
+    assert!(columns(&conn, "events").contains(&"chain_seq".to_string()));
+    assert!(columns(&conn, "events").contains(&"prev_sha256".to_string()));
+    assert!(columns(&conn, "events").contains(&"row_sha256".to_string()));
+    drop(conn);
+
+    // Append new events after migration: they receive monotonic chain_seq and linked SHA-256 hashes.
+    append(Draft {
+        repo_path: repo.clone(),
+        action: "git.commit".into(),
+        actor_kind: Some(ActorKind::Agent),
+        actor_id: Some("agent-1".into()),
+        object: Some("refs/heads/main".into()),
+        outcome: Some(Outcome::Ok),
+        ..Default::default()
+    })
+    .expect("append e1");
+
+    append(Draft {
+        repo_path: repo.clone(),
+        action: "git.push".into(),
+        actor_kind: Some(ActorKind::Agent),
+        actor_id: Some("agent-1".into()),
+        object: Some("refs/heads/main".into()),
+        outcome: Some(Outcome::Blocked),
+        ..Default::default()
+    })
+    .expect("append e2");
+
+    let verification = verify_local_chain(&repo).expect("verify_local_chain");
+    assert!(
+        verification.valid,
+        "chain must be valid: {:?}",
+        verification
+    );
+    assert_eq!(verification.legacy_unchained_count, 2);
+    assert_eq!(verification.verified_count, 2);
+    assert_eq!(verification.head_seq, Some(2));
+    assert!(verification.genesis_event_id.is_some());
+    assert!(verification.head_sha256.is_some());
+
+    // Tamper with a chained row's outcome directly in SQLite and confirm verification fails.
+    {
+        let raw = Connection::open(&db).unwrap();
+        raw.execute("UPDATE events SET outcome = 'ok' WHERE chain_seq = 2", [])
+            .unwrap();
+    }
+    let tampered = verify_local_chain(&repo).expect("verify_local_chain after tamper");
+    assert!(!tampered.valid, "tampered row must fail verification");
+    assert!(tampered.mismatch_event_id.is_some());
+    assert!(tampered.mismatch_reason.is_some());
 }

@@ -1,0 +1,32 @@
+[package]
+name = "waylode-audit"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.87"
+description = "Shared hash-chaining, redaction, and local audit export formatting crate for Waylode (with feature-gated enterprise SIEM transports)"
+license = "MIT OR Apache-2.0"
+
+[features]
+# Default feature set is strictly local-only: zero network, HTTP, or TLS crates.
+# Primary builds MUST NOT enable `enterprise-siem`.
+default = []
+enterprise-siem = [
+    "dep:reqwest",
+    "dep:rustls",
+    "dep:rustls-native-certs",
+    "dep:tokio",
+    "dep:url",
+]
+
+[dependencies]
+dc-redact = { path = "../../vendored/dc-redact" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+
+# Enterprise-only transport dependencies (gated strictly behind `enterprise-siem`).
+reqwest = { version = "0.13.4", default-features = false, features = ["rustls-no-provider"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+rustls-native-certs = { version = "0.8", optional = true }
+tokio = { version = "=1.53.3", features = ["sync", "time", "net", "io-util"], optional = true }
+url = { version = "2", optional = true }

@@ -30,6 +30,7 @@
 
 mod anchor;
 pub mod attribution;
+pub mod audit_export;
 pub mod bindings;
 mod blob_id;
 mod cap;
@@ -88,7 +89,10 @@ CREATE TABLE IF NOT EXISTS events (
   duration_ms    INTEGER,
   detail_json    TEXT,
   occurred_at    TEXT,
-  reflog_ordinal INTEGER
+  reflog_ordinal INTEGER,
+  chain_seq      INTEGER,
+  prev_sha256    TEXT,
+  row_sha256     TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_events_repo_ts ON events(repo_path, ts_utc);
 CREATE INDEX IF NOT EXISTS idx_events_reflog   ON events(worktree_path, object)
@@ -267,7 +271,12 @@ pub const SCHEMA_VERSION: i64 = 1;
 /// append). Nothing can change a binary that is already running, so after an
 /// upgrade every running GitPulse process (the app, `gitpulsed`, `gitpulse-mcp`)
 /// must be restarted.
-pub const WRITER_VERSION: i64 = 2;
+/// Generation 3 adds on-disk SHA-256 hash chaining columns (`events.chain_seq`,
+/// `events.prev_sha256`, `events.row_sha256`) and `idx_events_chain_seq`
+/// ([`migrate_to_writer_3`]). Legacy rows written before generation 3 remain
+/// readable with NULL chain columns; the first chained row (`chain_seq = 1`,
+/// `prev_sha256 = "0"*64`) marks the genesis boundary.
+pub const WRITER_VERSION: i64 = 3;
 
 /// The unique index a reflog entry's identity is held to (CARD 27 / S6-08):
 /// the worktree, `object` (the commit id plus the message, as stored), the
@@ -460,10 +469,12 @@ fn ensure_schema(conn: &Connection, db_path: &Path) -> Result<(), LedgerError> {
     if stamped < WRITER_VERSION {
         tx.execute_batch(SCHEMA).map_err(failed)?;
         migrate_to_writer_2(&tx).map_err(failed)?;
+        migrate_to_writer_3(&tx).map_err(failed)?;
         tx.pragma_update(None, "user_version", WRITER_VERSION)
             .map_err(failed)?;
     } else if !has_current_schema(&tx)? {
         tx.execute_batch(SCHEMA).map_err(failed)?;
+        migrate_to_writer_3(&tx).map_err(failed)?;
     }
     tx.commit().map_err(failed)
 }
@@ -508,6 +519,97 @@ fn add_column_if_missing(
 ///
 /// An index of the same name with another definition (an earlier build's) is
 /// dropped and rebuilt rather than trusted.
+fn migrate_to_writer_3(conn: &Connection) -> rusqlite::Result<()> {
+    add_column_if_missing(conn, "events", "chain_seq", "INTEGER")?;
+    add_column_if_missing(conn, "events", "prev_sha256", "TEXT")?;
+    add_column_if_missing(conn, "events", "row_sha256", "TEXT")?;
+    conn.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_events_chain_seq ON events(chain_seq) WHERE chain_seq IS NOT NULL;",
+    )?;
+    Ok(())
+}
+
+fn has_chain_columns(conn: &Connection) -> bool {
+    conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('events') WHERE name IN ('chain_seq', 'prev_sha256', 'row_sha256')",
+        [],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|count| count == 3)
+    .unwrap_or(false)
+}
+
+pub use waylode_audit::{
+    compute_event_row_sha256, LocalChainVerification, CHAIN_GENESIS_PREV_SHA256,
+};
+
+/// Computes the expected `row_sha256` for a [`LedgerEvent`] given its `prev_sha256` and `chain_seq`.
+pub fn compute_ledger_event_row_sha256(
+    ev: &LedgerEvent,
+    prev_sha256: &str,
+    chain_seq: i64,
+) -> String {
+    waylode_audit::compute_audit_event_row_sha256(&ev.to_audit_row(), prev_sha256, chain_seq)
+}
+
+fn next_chain_head(conn: &Connection) -> Result<(i64, String), LedgerError> {
+    let head: Option<(i64, String)> = conn
+        .query_row(
+            "SELECT chain_seq, row_sha256 FROM events WHERE chain_seq IS NOT NULL ORDER BY chain_seq DESC LIMIT 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| LedgerError::new("chain_head_failed", e.to_string()))?;
+    match head {
+        Some((seq, hash)) => Ok((seq + 1, hash)),
+        None => Ok((1, CHAIN_GENESIS_PREV_SHA256.to_string())),
+    }
+}
+
+/// Verifies every chained row in `conn` ordered by `id ASC` using `waylode_audit::verify_local_chain`.
+///
+/// Legacy rows written prior to writer generation 3 (where `chain_seq`, `prev_sha256`,
+/// and `row_sha256` are all NULL) are allowed only before the genesis boundary.
+pub fn verify_local_chain_in_conn(
+    conn: &Connection,
+) -> Result<LocalChainVerification, LedgerError> {
+    let has_chain = has_chain_columns(conn);
+    let select_sql = if has_chain {
+        "SELECT id, ulid, ts_utc, schema_version, repo_path, worktree_path,
+                actor_kind, actor_id, session_id, task_id, action, object,
+                argv_json, outcome, verdict_json, before_ref, after_ref,
+                duration_ms, detail_json, chain_seq, prev_sha256, row_sha256
+         FROM events ORDER BY id ASC"
+    } else {
+        "SELECT id, ulid, ts_utc, schema_version, repo_path, worktree_path,
+                actor_kind, actor_id, session_id, task_id, action, object,
+                argv_json, outcome, verdict_json, before_ref, after_ref,
+                duration_ms, detail_json, NULL, NULL, NULL
+         FROM events ORDER BY id ASC"
+    };
+    let mut stmt = conn
+        .prepare(select_sql)
+        .map_err(|e| LedgerError::new("verify_prepare_failed", e.to_string()))?;
+    let rows = stmt
+        .query_map([], event_from_row)
+        .map_err(|e| LedgerError::new("verify_query_failed", e.to_string()))?;
+    let mut audit_rows = Vec::new();
+    for row_res in rows {
+        let ev = row_res.map_err(|e| LedgerError::new("verify_row_failed", e.to_string()))?;
+        audit_rows.push(ev.to_audit_row());
+    }
+    Ok(waylode_audit::verify_local_chain(&audit_rows))
+}
+
+/// Read-only verification of a repository's on-disk SQLite hash chain.
+pub fn verify_local_chain(repo_path: &str) -> Result<LocalChainVerification, LedgerError> {
+    if !is_initialised(repo_path) {
+        return Ok(LocalChainVerification::empty());
+    }
+    with_access(repo_path, Access::ReadOnly, verify_local_chain_in_conn)
+}
+
 fn migrate_to_writer_2(conn: &Connection) -> rusqlite::Result<()> {
     add_column_if_missing(conn, "events", "occurred_at", "TEXT")?;
     add_column_if_missing(conn, "events", "reflog_ordinal", "INTEGER")?;
@@ -898,6 +1000,42 @@ pub struct LedgerEvent {
     pub after_ref: Option<String>,
     pub duration_ms: Option<i64>,
     pub detail_json: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain_seq: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_sha256: Option<String>,
+}
+
+impl LedgerEvent {
+    /// Converts this row into the shared [`waylode_audit::AuditEventRow`] representation.
+    pub fn to_audit_row(&self) -> waylode_audit::AuditEventRow {
+        waylode_audit::AuditEventRow {
+            id: self.id,
+            ulid: self.ulid.clone(),
+            ts_utc: self.ts_utc.clone(),
+            schema_version: self.schema_version,
+            repo_path: self.repo_path.clone(),
+            worktree_path: self.worktree_path.clone(),
+            actor_kind: self.actor_kind.clone(),
+            actor_id: self.actor_id.clone(),
+            session_id: self.session_id.clone(),
+            task_id: self.task_id.clone(),
+            action: self.action.clone(),
+            object: self.object.clone(),
+            argv_json: self.argv_json.clone(),
+            outcome: self.outcome.clone(),
+            verdict_json: self.verdict_json.clone(),
+            before_ref: self.before_ref.clone(),
+            after_ref: self.after_ref.clone(),
+            duration_ms: self.duration_ms,
+            detail_json: self.detail_json.clone(),
+            chain_seq: self.chain_seq,
+            prev_sha256: self.prev_sha256.clone(),
+            row_sha256: self.row_sha256.clone(),
+        }
+    }
 }
 
 fn event_from_row(row: &Row<'_>) -> rusqlite::Result<LedgerEvent> {
@@ -921,6 +1059,9 @@ fn event_from_row(row: &Row<'_>) -> rusqlite::Result<LedgerEvent> {
         after_ref: row.get(16)?,
         duration_ms: row.get(17)?,
         detail_json: row.get(18)?,
+        chain_seq: row.get(19)?,
+        prev_sha256: row.get(20)?,
+        row_sha256: row.get(21)?,
     })
 }
 
@@ -1946,11 +2087,41 @@ fn secure_ledger_files(_db_path: &Path, _repo: &Path) -> Result<(), LedgerError>
 /// An open that fails is not remembered. A connection whose database file was
 /// deleted or replaced is dropped and reopened, rather than appending to an
 /// unlinked inode while [`status`] reports `recording`.
-fn with_conn<T>(
-    repo_path: &str,
+/// Filename of the user-level fallback audit ledger used for repo-less MCP tool calls.
+pub const USER_FALLBACK_LEDGER_FILE: &str = "audit-ledger.sqlite";
+
+#[cfg(test)]
+static FALLBACK_LEDGER_DIR_OVERRIDE: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// Overrides the user-level fallback audit ledger directory during tests.
+#[cfg(test)]
+pub fn set_fallback_ledger_dir_for_tests(dir: Option<PathBuf>) {
+    if let Ok(mut guard) = FALLBACK_LEDGER_DIR_OVERRIDE.lock() {
+        *guard = dir;
+    }
+}
+
+/// Returns the user-level fallback audit ledger path inside `config_dir`.
+pub fn user_fallback_ledger_path_in_dir(config_dir: &Path) -> PathBuf {
+    config_dir.join(USER_FALLBACK_LEDGER_FILE)
+}
+
+/// Returns the user-level fallback audit ledger path (`<config_dir>/audit-ledger.sqlite`),
+/// or `None` when no user config directory is configured (e.g. scrubbed hermetic tests).
+pub fn user_fallback_ledger_path() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Ok(guard) = FALLBACK_LEDGER_DIR_OVERRIDE.lock() {
+        if let Some(dir) = guard.as_ref() {
+            return Some(user_fallback_ledger_path_in_dir(dir));
+        }
+    }
+    crate::tool_config::default_config_dir().map(|dir| user_fallback_ledger_path_in_dir(&dir))
+}
+
+fn with_conn_at_path<T>(
+    db_path: PathBuf,
     f: impl FnOnce(&Connection) -> Result<T, LedgerError>,
 ) -> Result<T, LedgerError> {
-    let db_path = ledger_path(repo_path);
     let slot = {
         let mut reg = registry().lock().map_err(|_| {
             LedgerError::new("registry_poisoned", "ledger registry mutex was poisoned")
@@ -1988,6 +2159,13 @@ fn with_conn<T>(
     drop(guard);
     arm_idle_close();
     result
+}
+
+fn with_conn<T>(
+    repo_path: &str,
+    f: impl FnOnce(&Connection) -> Result<T, LedgerError>,
+) -> Result<T, LedgerError> {
+    with_conn_at_path(ledger_path(repo_path), f)
 }
 
 /// Runs `f` on this process's already-open connection to the ledger, or returns
@@ -2091,7 +2269,13 @@ pub fn append_numbered(draft: Draft, ordinal: i64) -> Result<i64, LedgerError> {
     if event.reflog_ordinal.is_some() {
         event.reflog_ordinal = Some(ordinal);
     }
-    let result = with_conn(&draft.repo_path, |conn| insert(conn, &event));
+    let result = with_conn(&draft.repo_path, |conn| {
+        let tx = write_tx(conn).map_err(|e| LedgerError::new("tx_failed", e.to_string()))?;
+        let id = insert(&tx, &event)?;
+        tx.commit()
+            .map_err(|e| LedgerError::new("commit_failed", e.to_string()))?;
+        Ok(id)
+    });
 
     match &result {
         Ok(cursor) => announce(&draft.repo_path, *cursor),
@@ -2104,6 +2288,147 @@ pub fn append_numbered(draft: Draft, ordinal: i64) -> Result<i64, LedgerError> {
         }
     }
     result
+}
+
+/// Appends one redacted, hash-chained event to the user-level fallback audit ledger
+/// at `db_path` using the exact same writer generation 3 schema and redaction rules.
+pub fn append_fallback_at_path(db_path: &Path, draft: Draft) -> Result<i64, LedgerError> {
+    let event = prepare(&draft)?;
+    with_conn_at_path(db_path.to_path_buf(), |conn| {
+        let tx = write_tx(conn).map_err(|e| LedgerError::new("tx_failed", e.to_string()))?;
+        let id = insert(&tx, &event)?;
+        tx.commit()
+            .map_err(|e| LedgerError::new("commit_failed", e.to_string()))?;
+        Ok(id)
+    })
+}
+
+/// Appends one redacted, hash-chained event to the default user-level fallback audit ledger.
+pub fn append_fallback(draft: Draft) -> Result<i64, LedgerError> {
+    let Some(db_path) = user_fallback_ledger_path() else {
+        return Err(LedgerError::new(
+            "fallback_dir_unavailable",
+            "user config directory unavailable for fallback audit ledger",
+        ));
+    };
+    append_fallback_at_path(&db_path, draft)
+}
+
+/// Read-only verification of a user-level fallback audit ledger at `db_path`.
+pub fn verify_fallback_chain_at_path(
+    db_path: &Path,
+) -> Result<LocalChainVerification, LedgerError> {
+    let Some(conn) = open_readonly(db_path)? else {
+        return Ok(LocalChainVerification::empty());
+    };
+    verify_local_chain_in_conn(&conn)
+}
+
+/// Read-only query of events from a user-level fallback audit ledger at `db_path`.
+pub fn query_fallback_readonly_at_path(
+    db_path: &Path,
+    limit: u32,
+) -> Result<Vec<LedgerEvent>, LedgerError> {
+    let Some(conn) = open_readonly(db_path)? else {
+        return Ok(Vec::new());
+    };
+    let chain_cols = if has_chain_columns(&conn) {
+        "chain_seq, prev_sha256, row_sha256"
+    } else {
+        "NULL, NULL, NULL"
+    };
+    let sql = format!(
+        "SELECT id, ulid, ts_utc, schema_version, repo_path, worktree_path,
+                actor_kind, actor_id, session_id, task_id, action, object,
+                argv_json, outcome, verdict_json, before_ref, after_ref,
+                duration_ms, detail_json, {chain_cols}
+         FROM events ORDER BY id ASC LIMIT ?1"
+    );
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| LedgerError::new("prepare_failed", e.to_string()))?;
+    let rows = stmt
+        .query_map(params![i64::from(limit.clamp(1, 1000))], event_from_row)
+        .map_err(|e| LedgerError::new("query_failed", e.to_string()))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| LedgerError::new("row_failed", e.to_string()))
+}
+
+enum NonBlockingAuditJob {
+    Repo(Draft),
+    Fallback {
+        db_path: PathBuf,
+        draft: Draft,
+    },
+    #[cfg(test)]
+    Flush(std::sync::mpsc::SyncSender<()>),
+}
+
+const NONBLOCKING_AUDIT_QUEUE_CAP: usize = 256;
+
+fn nonblocking_audit_sender() -> Option<&'static std::sync::mpsc::SyncSender<NonBlockingAuditJob>> {
+    static SENDER: OnceLock<Option<std::sync::mpsc::SyncSender<NonBlockingAuditJob>>> =
+        OnceLock::new();
+    SENDER
+        .get_or_init(|| {
+            let (tx, rx) =
+                std::sync::mpsc::sync_channel::<NonBlockingAuditJob>(NONBLOCKING_AUDIT_QUEUE_CAP);
+            let spawn_res = crate::supervisor::spawn_once(
+                "ledger-mcp-audit-writer",
+                "non-blocking MCP audit ledger writer",
+                move || {
+                    for job in rx {
+                        match job {
+                            NonBlockingAuditJob::Repo(draft) => {
+                                let _ = append(draft);
+                            }
+                            NonBlockingAuditJob::Fallback { db_path, draft } => {
+                                let _ = append_fallback_at_path(&db_path, draft);
+                            }
+                            #[cfg(test)]
+                            NonBlockingAuditJob::Flush(done) => {
+                                let _ = done.send(());
+                            }
+                        }
+                    }
+                },
+            );
+            match spawn_res {
+                Ok(_) => Some(tx),
+                Err(_) => None,
+            }
+        })
+        .as_ref()
+}
+
+/// Fail-open, non-blocking append to a repository ledger (`.devcouncil/ledger.sqlite`).
+/// Never blocks the caller on SQLite lock contention and never fails the caller.
+pub fn append_nonblocking(draft: Draft) {
+    if let Some(tx) = nonblocking_audit_sender() {
+        let _ = tx.try_send(NonBlockingAuditJob::Repo(draft));
+    }
+}
+
+/// Fail-open, non-blocking append to the user-level fallback audit ledger.
+/// Never blocks the caller on SQLite lock contention and never fails the caller.
+pub fn append_fallback_nonblocking(draft: Draft) {
+    let Some(db_path) = user_fallback_ledger_path() else {
+        return;
+    };
+    if let Some(tx) = nonblocking_audit_sender() {
+        let _ = tx.try_send(NonBlockingAuditJob::Fallback { db_path, draft });
+    }
+}
+
+/// Drains all previously enqueued non-blocking audit writes so tests can assert deterministically.
+#[cfg(test)]
+pub fn flush_nonblocking_for_tests() {
+    if let Some(tx) = nonblocking_audit_sender() {
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+        if tx.send(NonBlockingAuditJob::Flush(done_tx)).is_ok() {
+            let _ = done_rx.recv();
+        }
+    }
 }
 
 /// A draft validated, stamped and redacted: exactly what one row will hold.
@@ -2296,8 +2621,9 @@ const INSERT_SQL: &str = "INSERT INTO events (
              ulid, ts_utc, schema_version, repo_path, worktree_path,
              actor_kind, actor_id, session_id, task_id, action, object,
              argv_json, outcome, verdict_json, before_ref, after_ref,
-             duration_ms, detail_json, occurred_at, reflog_ordinal
-         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)";
+             duration_ms, detail_json, occurred_at, reflog_ordinal,
+             chain_seq, prev_sha256, row_sha256
+         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)";
 
 /// What [`insert_transcript_row`] did.
 enum TranscriptInsert {
@@ -2353,6 +2679,29 @@ fn insert_transcript_row(
 /// Runs `sql` (an [`INSERT_SQL`] with an optional conflict clause) for `event`;
 /// `None` when the conflict clause turned the insert into nothing.
 fn insert_with(conn: &Connection, event: &Prepared, sql: &str) -> Result<Option<i64>, LedgerError> {
+    let (chain_seq, prev_sha256) = next_chain_head(conn)?;
+    let row_sha256 = compute_event_row_sha256(
+        &prev_sha256,
+        chain_seq,
+        &event.ulid,
+        &event.ts,
+        SCHEMA_VERSION,
+        &event.repo_path,
+        event.worktree_path.as_deref(),
+        event.actor_kind,
+        event.actor_id.as_deref(),
+        event.session_id.as_deref(),
+        event.task_id.as_deref(),
+        &event.action,
+        event.object.as_deref(),
+        event.argv.as_deref(),
+        event.outcome,
+        event.verdict.as_deref(),
+        event.before_ref.as_deref(),
+        event.after_ref.as_deref(),
+        event.duration_ms,
+        event.detail.as_deref(),
+    );
     let changed = conn
         .execute(
             sql,
@@ -2377,6 +2726,9 @@ fn insert_with(conn: &Connection, event: &Prepared, sql: &str) -> Result<Option<
                 event.detail,
                 event.occurred_at,
                 event.reflog_ordinal,
+                chain_seq,
+                prev_sha256,
+                row_sha256,
             ],
         )
         .map_err(|e| match e {
@@ -3435,7 +3787,12 @@ impl EventQuery {
     /// the planner is never handed an `? IS NULL OR col = ?` it cannot index.
     ///
     /// `since` says how a `since_ts`-only read is planned (see [`SincePlan`]).
-    fn sql(&self, limit: u32, since: SincePlan) -> (String, Vec<rusqlite::types::Value>) {
+    fn sql(
+        &self,
+        limit: u32,
+        since: SincePlan,
+        include_chain_columns: bool,
+    ) -> (String, Vec<rusqlite::types::Value>) {
         use rusqlite::types::Value;
         let source = if since == SincePlan::Index {
             "events INDEXED BY idx_events_ts"
@@ -3473,11 +3830,16 @@ impl EventQuery {
         }
         values.push(Value::Integer(i64::from(limit)));
         let order = if self.descending { "DESC" } else { "ASC" };
+        let chain_cols = if include_chain_columns {
+            "chain_seq, prev_sha256, row_sha256"
+        } else {
+            "NULL, NULL, NULL"
+        };
         let sql = format!(
             "SELECT id, ulid, ts_utc, schema_version, repo_path, worktree_path,
                     actor_kind, actor_id, session_id, task_id, action, object,
                     argv_json, outcome, verdict_json, before_ref, after_ref,
-                    duration_ms, detail_json
+                    duration_ms, detail_json, {chain_cols}
              FROM {source} WHERE {} ORDER BY id {order} LIMIT ?",
             clauses.join(" AND ")
         );
@@ -3514,7 +3876,7 @@ pub fn query_readonly_page(
 #[cfg(test)]
 fn explain_query(conn: &Connection, query: &EventQuery) -> Vec<String> {
     let since = query.since_plan(conn, query.limit).expect("since plan");
-    let (sql, values) = query.sql(query.limit, since);
+    let (sql, values) = query.sql(query.limit, since, has_chain_columns(conn));
     let mut stmt = conn
         .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
         .expect("prepare plan");
@@ -3543,7 +3905,7 @@ fn read_events(
     let stored_repo_path = redact::text(&canonical_repo_path);
     with_access(repo_path, access, |conn| {
         let since = query.since_plan(conn, limit)?;
-        let (sql, values) = query.sql(limit + 1, since);
+        let (sql, values) = query.sql(limit + 1, since, has_chain_columns(conn));
         let mut stmt = conn
             .prepare(&sql)
             .map_err(|e| LedgerError::new("prepare_failed", e.to_string()))?;
@@ -4240,13 +4602,15 @@ fn import_legacy_page(
                  ulid, ts_utc, schema_version, repo_path, worktree_path,
                  actor_kind, actor_id, session_id, task_id, action, object,
                  argv_json, outcome, verdict_json, before_ref, after_ref,
-                 duration_ms, detail_json, occurred_at, reflog_ordinal
+                 duration_ms, detail_json, occurred_at, reflog_ordinal,
+                 chain_seq, prev_sha256, row_sha256
              ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,
                  {imported_time},
                  CASE WHEN ?10 LIKE 'reflog.%' AND ?11 IS NOT NULL THEN
                      (SELECT COALESCE(MAX(COALESCE(reflog_ordinal, 0)) + 1, 0)
                       FROM events WHERE {REFLOG_ROWS} AND {group})
-                 WHEN ?10 LIKE 'reflog.%' THEN 0 END)
+                 WHEN ?10 LIKE 'reflog.%' THEN 0 END,
+                 ?19, ?20, ?21)
              ON CONFLICT(ulid) DO NOTHING"
         );
         for source_event in page {
@@ -4258,6 +4622,8 @@ fn import_legacy_page(
                 }
                 None => source_event,
             };
+            let (chain_seq, prev_sha256) = next_chain_head(&transaction)?;
+            let row_sha256 = compute_ledger_event_row_sha256(event, &prev_sha256, chain_seq);
             let changed = transaction
                 .execute(
                     &insert_sql,
@@ -4280,6 +4646,9 @@ fn import_legacy_page(
                         event.after_ref,
                         event.duration_ms,
                         event.detail_json,
+                        chain_seq,
+                        prev_sha256,
+                        row_sha256,
                     ],
                 )
                 .map_err(|error| LedgerError::new("legacy_import_failed", error.to_string()))?;
@@ -4295,7 +4664,7 @@ fn import_legacy_page(
                     "SELECT id, ulid, ts_utc, schema_version, repo_path, worktree_path,
                             actor_kind, actor_id, session_id, task_id, action, object,
                             argv_json, outcome, verdict_json, before_ref, after_ref,
-                            duration_ms, detail_json
+                            duration_ms, detail_json, chain_seq, prev_sha256, row_sha256
                      FROM events WHERE ulid = ?1",
                     params![event.ulid],
                     event_from_row,
@@ -4502,15 +4871,21 @@ fn import_source(
         );
         let source_label = authority.label(&source_name);
 
+        let source_chain_cols = if has_chain_columns(&source_transaction) {
+            "chain_seq, prev_sha256, row_sha256"
+        } else {
+            "NULL, NULL, NULL"
+        };
+        let source_select_sql = format!(
+            "SELECT id, ulid, ts_utc, schema_version, repo_path, worktree_path,
+                    actor_kind, actor_id, session_id, task_id, action, object,
+                    argv_json, outcome, verdict_json, before_ref, after_ref,
+                    duration_ms, detail_json, {source_chain_cols}
+             FROM events WHERE id > ?1 AND id <= ?2 ORDER BY id ASC LIMIT 1000"
+        );
         while cursor < source_max {
             let mut statement = source_transaction
-                .prepare(
-                    "SELECT id, ulid, ts_utc, schema_version, repo_path, worktree_path,
-                            actor_kind, actor_id, session_id, task_id, action, object,
-                            argv_json, outcome, verdict_json, before_ref, after_ref,
-                            duration_ms, detail_json
-                     FROM events WHERE id > ?1 AND id <= ?2 ORDER BY id ASC LIMIT 1000",
-                )
+                .prepare(&source_select_sql)
                 .map_err(|error| LedgerError::new("legacy_read_failed", error.to_string()))?;
             let source_page = statement
                 .query_map(params![cursor, source_max], event_from_row)
