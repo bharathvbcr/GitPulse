@@ -30,7 +30,7 @@ pub mod lifecycle;
 pub mod orchestrate;
 pub mod port_probe;
 #[cfg(unix)]
-mod readiness;
+pub(crate) mod readiness;
 mod ring;
 pub mod scratch_media;
 mod screen_feed;

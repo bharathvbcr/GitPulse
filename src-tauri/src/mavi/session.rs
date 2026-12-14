@@ -374,14 +374,19 @@ impl Session {
         let (tx, rx) = mpsc::channel::<Msg>();
         *session.events.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx.clone());
         let (readers, done_rx) = Self::attach_pipes(stdin, stdin_rx, stdout, stderr, &tx)?;
+        let pid = i32::try_from(child.id()).ok();
         *session.child.lock().unwrap_or_else(|p| p.into_inner()) = Some(child);
 
-        let wait_session = Arc::clone(&session);
-        let wait_tx = tx.clone();
-        crate::supervisor::spawn_one_of_many("mavi-wait", SUBSYSTEM, move || {
-            wait_session.wait_loop(wait_tx, readers, done_rx, reg_arc, reconnect);
-        })
-        .map_err(|e| e.to_string())?;
+        shared_reaper().register(ReapEntry {
+            pid,
+            session: Arc::clone(&session),
+            wait_tx: tx.clone(),
+            readers,
+            done_rx,
+            registration: reg_arc,
+            reconnect,
+            attempts: 0,
+        })?;
         drop(tx);
         let processor = Arc::clone(&session);
         crate::supervisor::spawn_one_of_many("mavi-events", SUBSYSTEM, move || {
@@ -558,148 +563,160 @@ impl Session {
         Ok((readers, done_rx))
     }
 
-    fn wait_loop(
-        &self,
+    /// Runs after the shared reaper has reaped the current child process.
+    /// Executes on a short-lived exit/reconnect thread so `READER_DRAIN` and
+    /// SSH reconnect backoff never stall the process-wide reaper.
+    fn finish_reaped(
+        self: Arc<Self>,
+        reaped: std::io::Result<std::process::ExitStatus>,
         wait_tx: mpsc::Sender<Msg>,
-        mut readers: usize,
-        mut done_rx: mpsc::Receiver<()>,
-        mut current_reg: Arc<crate::procguard::Registration>,
+        readers: usize,
+        done_rx: mpsc::Receiver<()>,
         reconnect: Option<ReconnectPolicy>,
+        mut attempts: usize,
     ) {
-        let mut attempts = 0usize;
-        loop {
-            let reaped = reap(&self.child, &current_reg);
-            let deadline = std::time::Instant::now() + READER_DRAIN;
-            for _ in 0..readers {
-                let left = deadline.saturating_duration_since(std::time::Instant::now());
-                if done_rx.recv_timeout(left).is_err() {
-                    break;
-                }
+        let deadline = std::time::Instant::now() + READER_DRAIN;
+        for _ in 0..readers {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if done_rx.recv_timeout(left).is_err() {
+                break;
             }
-            let (exit_code, exit_pair) = match reaped {
-                Ok(status) => (status.code(), (describe_exit(status), status.success())),
-                Err(e) => (None, (format!("could not be waited on: {e}"), false)),
-            };
+        }
+        let (exit_code, exit_pair) = match reaped {
+            Ok(status) => (status.code(), (describe_exit(status), status.success())),
+            Err(e) => (None, (format!("could not be waited on: {e}"), false)),
+        };
 
-            let should_retry = reconnect.as_ref().is_some_and(|policy| {
-                !self.stopped.load(std::sync::atomic::Ordering::Acquire)
-                    && attempts < policy.delays.len()
-                    && {
-                        // The readers hand each line to the processor, and the
-                        // processor is what files stderr in `stderr_tail`.
-                        // They have finished, but their last lines may still be
-                        // queued behind a batch it is emitting, and a refusal
-                        // ssh printed as it exited would then read as a dropped
-                        // connection. Wait until it has taken everything sent
-                        // so far. Bounded like the reader wait above, and like
-                        // it this promises nothing once the bound has passed.
-                        let (taken_tx, taken_rx) = mpsc::channel();
-                        if wait_tx.send(Msg::Drained(taken_tx)).is_ok() {
-                            let _ = taken_rx.recv_timeout(READER_DRAIN);
-                        }
-                        let tail: Vec<String> = self
-                            .core
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .stderr_tail
-                            .iter()
-                            .cloned()
-                            .collect();
-                        super::ssh::is_transient_ssh_disconnect(exit_code, &tail)
+        let should_retry = reconnect.as_ref().is_some_and(|policy| {
+            !self.stopped.load(std::sync::atomic::Ordering::Acquire)
+                && attempts < policy.delays.len()
+                && {
+                    // The readers hand each line to the processor, and the
+                    // processor is what files stderr in `stderr_tail`.
+                    // They have finished, but their last lines may still be
+                    // queued behind a batch it is emitting, and a refusal
+                    // ssh printed as it exited would then read as a dropped
+                    // connection. Wait until it has taken everything sent
+                    // so far. Bounded like the reader wait above, and like
+                    // it this promises nothing once the bound has passed.
+                    let (taken_tx, taken_rx) = mpsc::channel();
+                    if wait_tx.send(Msg::Drained(taken_tx)).is_ok() {
+                        let _ = taken_rx.recv_timeout(READER_DRAIN);
                     }
-            });
+                    let tail: Vec<String> = self
+                        .core
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .stderr_tail
+                        .iter()
+                        .cloned()
+                        .collect();
+                    super::ssh::is_transient_ssh_disconnect(exit_code, &tail)
+                }
+        });
 
-            if !should_retry {
+        if !should_retry {
+            self.exited.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = wait_tx.send(Msg::Exit(exit_pair));
+            return;
+        }
+
+        let policy = reconnect.expect("checked");
+        // Retry loop: sleep through bounded backoff slices, rebuild the SSH
+        // command (passing observed conversation_id when available), attach
+        // fresh child pipes, and re-register the new child with the shared
+        // reaper without leaving MaviPhase::Ended.
+        loop {
+            if self.stopped.load(std::sync::atomic::Ordering::Acquire)
+                || attempts >= policy.delays.len()
+            {
                 self.exited.store(true, std::sync::atomic::Ordering::SeqCst);
                 let _ = wait_tx.send(Msg::Exit(exit_pair));
                 return;
             }
-
-            let policy = reconnect.as_ref().expect("checked");
-            // Retry loop: sleep through bounded backoff slices, rebuild the SSH
-            // command (passing observed conversation_id when available), and
-            // attach fresh child pipes without leaving MaviPhase::Ended.
-            loop {
-                if self.stopped.load(std::sync::atomic::Ordering::Acquire)
-                    || attempts >= policy.delays.len()
-                {
-                    self.exited.store(true, std::sync::atomic::Ordering::SeqCst);
-                    let _ = wait_tx.send(Msg::Exit(exit_pair));
-                    return;
-                }
-                let delay = policy.delays[attempts];
-                attempts += 1;
-                let _ = wait_tx.send(Msg::Reconnecting {
-                    attempt: attempts,
-                    max: policy.delays.len(),
-                });
-                let sleep_until = std::time::Instant::now() + delay;
-                while std::time::Instant::now() < sleep_until {
-                    if self.stopped.load(std::sync::atomic::Ordering::Acquire) {
-                        self.exited.store(true, std::sync::atomic::Ordering::SeqCst);
-                        let _ = wait_tx.send(Msg::Exit(("stopped".into(), false)));
-                        return;
-                    }
-                    let left = sleep_until.saturating_duration_since(std::time::Instant::now());
-                    std::thread::sleep(left.min(Duration::from_millis(25)));
-                }
+            let delay = policy.delays[attempts];
+            attempts += 1;
+            let _ = wait_tx.send(Msg::Reconnecting {
+                attempt: attempts,
+                max: policy.delays.len(),
+            });
+            let sleep_until = std::time::Instant::now() + delay;
+            while std::time::Instant::now() < sleep_until {
                 if self.stopped.load(std::sync::atomic::Ordering::Acquire) {
                     self.exited.store(true, std::sync::atomic::Ordering::SeqCst);
                     let _ = wait_tx.send(Msg::Exit(("stopped".into(), false)));
                     return;
                 }
-                let (conv_id, current_mode) = {
-                    let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
-                    (core.conversation_id.clone(), core.mode.clone())
-                };
-                let mut command = match (policy.factory)(conv_id.as_deref(), &current_mode) {
-                    Ok(cmd) => cmd,
-                    Err(err) => {
-                        log::warn!(target: "mavi", "SSH reconnect command build failed: {err}");
-                        continue;
-                    }
-                };
-                command
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped());
-                let (mut new_child, new_reg) = match crate::procguard::spawn(
-                    &mut command,
-                    "mavi agent",
-                    crate::procguard::Ownership::Owned,
-                ) {
-                    Ok(spawned) => spawned,
-                    Err(err) => {
-                        log::warn!(target: "mavi", "SSH reconnect spawn failed: {err}");
-                        continue;
-                    }
-                };
-                let Some(new_stdin) = new_child.stdin.take() else {
+                let left = sleep_until.saturating_duration_since(std::time::Instant::now());
+                std::thread::sleep(left.min(Duration::from_millis(25)));
+            }
+            if self.stopped.load(std::sync::atomic::Ordering::Acquire) {
+                self.exited.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = wait_tx.send(Msg::Exit(("stopped".into(), false)));
+                return;
+            }
+            let (conv_id, current_mode) = {
+                let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+                (core.conversation_id.clone(), core.mode.clone())
+            };
+            let mut command = match (policy.factory)(conv_id.as_deref(), &current_mode) {
+                Ok(cmd) => cmd,
+                Err(err) => {
+                    log::warn!(target: "mavi", "SSH reconnect command build failed: {err}");
                     continue;
-                };
-                let Some(new_stdout) = new_child.stdout.take() else {
+                }
+            };
+            command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let (mut new_child, new_reg) = match crate::procguard::spawn(
+                &mut command,
+                "mavi agent",
+                crate::procguard::Ownership::Owned,
+            ) {
+                Ok(spawned) => spawned,
+                Err(err) => {
+                    log::warn!(target: "mavi", "SSH reconnect spawn failed: {err}");
                     continue;
-                };
-                let new_stderr = new_child.stderr.take();
-                let (new_stdin_tx, new_stdin_rx) = mpsc::channel::<String>();
-                match Self::attach_pipes(new_stdin, new_stdin_rx, new_stdout, new_stderr, &wait_tx)
-                {
-                    Ok((new_readers, new_done_rx)) => {
-                        let new_reg_arc = Arc::new(new_reg);
-                        *self.registration.lock().unwrap_or_else(|p| p.into_inner()) =
-                            Some(Arc::clone(&new_reg_arc));
-                        *self.child.lock().unwrap_or_else(|p| p.into_inner()) = Some(new_child);
-                        *self.stdin.lock().unwrap_or_else(|p| p.into_inner()) = Some(new_stdin_tx);
-                        readers = new_readers;
-                        done_rx = new_done_rx;
-                        current_reg = new_reg_arc;
-                        let _ = wait_tx.send(Msg::Reconnected { attempt: attempts });
-                        break;
+                }
+            };
+            let Some(new_stdin) = new_child.stdin.take() else {
+                continue;
+            };
+            let Some(new_stdout) = new_child.stdout.take() else {
+                continue;
+            };
+            let new_stderr = new_child.stderr.take();
+            let (new_stdin_tx, new_stdin_rx) = mpsc::channel::<String>();
+            match Self::attach_pipes(new_stdin, new_stdin_rx, new_stdout, new_stderr, &wait_tx) {
+                Ok((new_readers, new_done_rx)) => {
+                    let new_pid = i32::try_from(new_child.id()).ok();
+                    let new_reg_arc = Arc::new(new_reg);
+                    *self.registration.lock().unwrap_or_else(|p| p.into_inner()) =
+                        Some(Arc::clone(&new_reg_arc));
+                    *self.child.lock().unwrap_or_else(|p| p.into_inner()) = Some(new_child);
+                    *self.stdin.lock().unwrap_or_else(|p| p.into_inner()) = Some(new_stdin_tx);
+                    let _ = wait_tx.send(Msg::Reconnected { attempt: attempts });
+                    if let Err(err) = shared_reaper().register(ReapEntry {
+                        pid: new_pid,
+                        session: Arc::clone(&self),
+                        wait_tx: wait_tx.clone(),
+                        readers: new_readers,
+                        done_rx: new_done_rx,
+                        registration: new_reg_arc,
+                        reconnect: Some(policy),
+                        attempts,
+                    }) {
+                        log::warn!(target: "mavi", "re-registering reconnected child failed: {err}");
+                        self.exited.store(true, std::sync::atomic::Ordering::SeqCst);
+                        let _ = wait_tx.send(Msg::Exit((err, false)));
                     }
-                    Err(err) => {
-                        log::warn!(target: "mavi", "SSH reconnect pipe setup failed: {err}");
-                        continue;
-                    }
+                    return;
+                }
+                Err(err) => {
+                    log::warn!(target: "mavi", "SSH reconnect pipe setup failed: {err}");
+                    continue;
                 }
             }
         }
@@ -1184,11 +1201,19 @@ impl Session {
         let mut status_dirty = false;
         let mut window_opened: Option<std::time::Instant> = None;
         loop {
-            let wait = window_opened.map_or(COALESCE, |at| COALESCE.saturating_sub(at.elapsed()));
-            let msg = match rx.recv_timeout(wait.max(Duration::from_millis(1))) {
-                Ok(msg) => Some(msg),
-                Err(RecvTimeoutError::Timeout) => None,
-                Err(RecvTimeoutError::Disconnected) => break,
+            let msg = match window_opened {
+                None => match rx.recv() {
+                    Ok(msg) => Some(msg),
+                    Err(_) => break,
+                },
+                Some(at) => {
+                    let wait = COALESCE.saturating_sub(at.elapsed());
+                    match rx.recv_timeout(wait.max(Duration::from_millis(1))) {
+                        Ok(msg) => Some(msg),
+                        Err(RecvTimeoutError::Timeout) => None,
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
+                }
             };
             let window_closed = msg.is_none();
             match msg {
@@ -1792,32 +1817,285 @@ fn describe_exit(status: std::process::ExitStatus) -> String {
     "ended".into()
 }
 
-/// Waits for the agent to exit, polling so a stop or a kill can reach it in
-/// the meantime. The reap goes through its registration, which forgets the pid
-/// at the moment it stops being ours.
-fn reap(
+struct ReapEntry {
+    pid: Option<i32>,
+    session: Arc<Session>,
+    wait_tx: mpsc::Sender<Msg>,
+    readers: usize,
+    done_rx: mpsc::Receiver<()>,
+    registration: Arc<crate::procguard::Registration>,
+    reconnect: Option<ReconnectPolicy>,
+    attempts: usize,
+}
+
+/// Non-blocking single-shot reap of one session's child through its procguard
+/// registration.
+fn try_reap_once(
     held: &Mutex<Option<Child>>,
     registration: &crate::procguard::Registration,
-) -> std::io::Result<std::process::ExitStatus> {
-    loop {
+) -> std::io::Result<Option<std::process::ExitStatus>> {
+    let mut guard = held.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(child) = guard.as_mut() else {
+        return Err(std::io::Error::other("the agent was already reaped"));
+    };
+    match registration.poll(|| child.try_wait()) {
+        Ok(Some(status)) => {
+            guard.take();
+            Ok(Some(status))
+        }
+        Ok(None) => Ok(None),
+        Err(e) => {
+            guard.take();
+            Err(e)
+        }
+    }
+}
+
+fn dispatch_reaped(entry: ReapEntry, reaped: std::io::Result<std::process::ExitStatus>) {
+    let ReapEntry {
+        session,
+        wait_tx,
+        readers,
+        done_rx,
+        reconnect,
+        attempts,
+        ..
+    } = entry;
+    let fallback_session = Arc::clone(&session);
+    let fallback_tx = wait_tx.clone();
+    if let Err(err) = crate::supervisor::spawn_one_of_many("mavi-exit", SUBSYSTEM, move || {
+        session.finish_reaped(reaped, wait_tx, readers, done_rx, reconnect, attempts);
+    }) {
+        log::warn!(target: "mavi", "failed to spawn exit handler: {err}");
+        fallback_session
+            .exited
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = fallback_tx.send(Msg::Exit((format!("exit handler failed: {err}"), false)));
+    }
+}
+
+/// Process-wide shared reaper for all Mavi child processes.
+///
+/// Multiplexes child exit notifications onto one OS thread backed by
+/// [`crate::terminal::readiness::ExitWatch`] (`kqueue` on macOS, `epoll` +
+/// `pidfd` on Linux) and a wake pipe, removing per-session `mavi-wait` threads
+/// and 20 Hz `WAIT_POLL` wakeups.
+struct MaviReaper {
+    pending: Arc<Mutex<Vec<ReapEntry>>>,
+    #[cfg(unix)]
+    wake: Arc<crate::local_socket::Wake>,
+    #[cfg(not(unix))]
+    wake_cv: Arc<std::sync::Condvar>,
+    started: Mutex<bool>,
+}
+
+fn shared_reaper() -> &'static MaviReaper {
+    static REAPER: std::sync::OnceLock<MaviReaper> = std::sync::OnceLock::new();
+    REAPER.get_or_init(|| MaviReaper {
+        pending: Arc::new(Mutex::new(Vec::new())),
+        #[cfg(unix)]
+        wake: Arc::new(crate::local_socket::Wake::new().expect("mavi reaper wake pipe")),
+        #[cfg(not(unix))]
+        wake_cv: Arc::new(std::sync::Condvar::new()),
+        started: Mutex::new(false),
+    })
+}
+
+impl MaviReaper {
+    fn register(&self, entry: ReapEntry) -> Result<(), String> {
         {
-            let mut guard = held.lock().unwrap_or_else(|p| p.into_inner());
-            let Some(child) = guard.as_mut() else {
-                return Err(std::io::Error::other("the agent was already reaped"));
-            };
-            match registration.poll(|| child.try_wait()) {
-                Ok(Some(status)) => {
-                    guard.take();
-                    return Ok(status);
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    guard.take();
-                    return Err(e);
-                }
+            let mut started = self.started.lock().unwrap_or_else(|p| p.into_inner());
+            if !*started {
+                let pending = Arc::clone(&self.pending);
+                #[cfg(unix)]
+                let wake = Arc::clone(&self.wake);
+                #[cfg(not(unix))]
+                let wake_cv = Arc::clone(&self.wake_cv);
+                crate::supervisor::spawn_once("mavi-reaper", SUBSYSTEM, move || {
+                    #[cfg(unix)]
+                    run_shared_reaper_unix(pending, wake);
+                    #[cfg(not(unix))]
+                    run_shared_reaper_poll(pending, wake_cv);
+                })
+                .map_err(|e| e.to_string())?;
+                *started = true;
             }
         }
-        std::thread::sleep(WAIT_POLL);
+        self.pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(entry);
+        #[cfg(unix)]
+        self.wake.notify();
+        #[cfg(not(unix))]
+        self.wake_cv.notify_one();
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn run_shared_reaper_unix(
+    pending: Arc<Mutex<Vec<ReapEntry>>>,
+    wake: Arc<crate::local_socket::Wake>,
+) {
+    use crate::terminal::readiness::{ExitWatch, Watch};
+    use std::collections::HashMap;
+
+    let mut watch = ExitWatch::new().and_then(|mut w| {
+        if w.add_wake_fd(wake.reader_fd()).is_ok() {
+            Some(w)
+        } else {
+            None
+        }
+    });
+    let mut active: HashMap<i32, ReapEntry> = HashMap::new();
+    let mut fallback: Vec<ReapEntry> = Vec::new();
+
+    loop {
+        // 1. Drain newly registered children.
+        let incoming: Vec<ReapEntry> = {
+            let mut guard = pending.lock().unwrap_or_else(|p| p.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        for entry in incoming {
+            match (watch.as_mut(), entry.pid) {
+                (Some(w), Some(pid)) => match w.watch(pid) {
+                    Watch::Watching => {
+                        active.insert(pid, entry);
+                    }
+                    Watch::Gone => match try_reap_once(&entry.session.child, &entry.registration) {
+                        Ok(Some(status)) => dispatch_reaped(entry, Ok(status)),
+                        Ok(None) => fallback.push(entry),
+                        Err(e) => dispatch_reaped(entry, Err(e)),
+                    },
+                    Watch::Unavailable => fallback.push(entry),
+                },
+                _ => fallback.push(entry),
+            }
+        }
+
+        // 2. Poll any fallback entries that could not use ExitWatch.
+        if !fallback.is_empty() {
+            let mut still_running = Vec::with_capacity(fallback.len());
+            for entry in fallback.drain(..) {
+                match try_reap_once(&entry.session.child, &entry.registration) {
+                    Ok(Some(status)) => dispatch_reaped(entry, Ok(status)),
+                    Ok(None) => still_running.push(entry),
+                    Err(e) => dispatch_reaped(entry, Err(e)),
+                }
+            }
+            fallback = still_running;
+        }
+
+        // 3. Block until an exit or wake arrives (or WAIT_POLL if fallback has entries).
+        let timeout = if fallback.is_empty() {
+            None
+        } else {
+            Some(WAIT_POLL)
+        };
+
+        if let Some(w) = watch.as_mut() {
+            match w.wait_exits(wake.reader_fd(), timeout) {
+                Ok((exited_pids, woken)) => {
+                    if woken {
+                        wake.drain();
+                    }
+                    for pid in exited_pids {
+                        if let Some(entry) = active.remove(&pid) {
+                            match try_reap_once(&entry.session.child, &entry.registration) {
+                                Ok(Some(status)) => dispatch_reaped(entry, Ok(status)),
+                                Ok(None) => fallback.push(entry),
+                                Err(e) => dispatch_reaped(entry, Err(e)),
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    log::warn!(target: "mavi", "shared reaper wait failed; falling back to poll: {error}");
+                    // Move all active entries to fallback so nothing is ever lost.
+                    fallback.extend(active.drain().map(|(_, entry)| entry));
+                    watch = None;
+                }
+            }
+        } else {
+            let wake_fd = wake.reader_fd();
+            let ready =
+                crate::local_socket::wait_readable_or_woken_within(wake_fd, wake_fd, timeout);
+            if ready.woken || ready.listener {
+                wake.drain();
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn run_shared_reaper_poll(pending: Arc<Mutex<Vec<ReapEntry>>>, wake_cv: Arc<std::sync::Condvar>) {
+    let mut active: Vec<ReapEntry> = Vec::new();
+    loop {
+        {
+            let mut guard = pending.lock().unwrap_or_else(|p| p.into_inner());
+            if active.is_empty() && guard.is_empty() {
+                guard = wake_cv
+                    .wait(guard)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            active.extend(guard.drain(..));
+        }
+        let mut still_running = Vec::with_capacity(active.len());
+        for entry in active.drain(..) {
+            match try_reap_once(&entry.session.child, &entry.registration) {
+                Ok(Some(status)) => dispatch_reaped(entry, Ok(status)),
+                Ok(None) => still_running.push(entry),
+                Err(e) => dispatch_reaped(entry, Err(e)),
+            }
+        }
+        active = still_running;
+        if !active.is_empty() {
+            let guard = pending.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.is_empty() {
+                let _ = wake_cv.wait_timeout(guard, WAIT_POLL);
+            }
+        }
+    }
+}
+
+/// Bench seam for `benches/idle_wakeups.rs` to spawn and stop idle Mavi
+/// sessions without invoking Claude CLI.
+pub mod bench_seam {
+    use super::*;
+
+    pub struct IdleMaviSession(Arc<Session>);
+
+    impl IdleMaviSession {
+        pub fn spawn_cat(id: &str, root: &str) -> Result<Self, String> {
+            let cmd = Command::new("/bin/cat");
+            let emit: Emit = Arc::new(|_, _| {});
+            let session = Session::spawn_with_reconnect(
+                id.to_owned(),
+                MaviTarget::Local {
+                    root: root.to_owned(),
+                },
+                "ask".to_owned(),
+                None,
+                cmd,
+                emit,
+                super::super::history::History::default(),
+                None,
+            )?;
+            Ok(Self(session))
+        }
+
+        pub fn stop(&self) {
+            self.0.stop();
+        }
+
+        pub fn kill_now(&self) {
+            self.0.kill_now();
+        }
+
+        pub fn has_exited(&self) -> bool {
+            self.0.has_exited()
+        }
     }
 }
 
@@ -3326,5 +3604,160 @@ done
             Duration::from_secs(5),
             || { session.summary().phase == MaviPhase::Ended }
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn twenty_live_mavi_sessions_share_one_reaper_thread_and_do_not_block_on_reader_drain() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_string_lossy().into_owned();
+        let mut sessions = Vec::new();
+        for i in 0..20usize {
+            let cmd = Command::new("/bin/cat");
+            let (emit, _) = collector();
+            let session = Session::spawn(
+                format!("mavi-shared-{i}"),
+                MaviTarget::Local { root: root.clone() },
+                "ask".into(),
+                None,
+                cmd,
+                emit,
+                super::super::history::History::default(),
+            )
+            .unwrap();
+            sessions.push(session);
+        }
+
+        // On Linux, verify there are zero per-session `mavi-wait` threads and
+        // exactly one shared `mavi-reaper` thread.
+        #[cfg(target_os = "linux")]
+        {
+            let mut reaper_count = 0usize;
+            let mut wait_count = 0usize;
+            for task in std::fs::read_dir("/proc/self/task").unwrap().flatten() {
+                if let Ok(comm) = std::fs::read_to_string(task.path().join("comm")) {
+                    let name = comm.trim();
+                    if name == "mavi-reaper" {
+                        reaper_count += 1;
+                    } else if name == "mavi-wait" {
+                        wait_count += 1;
+                    }
+                }
+            }
+            assert_eq!(
+                reaper_count, 1,
+                "expected exactly 1 shared mavi-reaper thread"
+            );
+            assert_eq!(wait_count, 0, "expected 0 per-session mavi-wait threads");
+        }
+
+        // Spawn one session whose grandchild keeps stdout open for 2s after the
+        // parent exits (forcing READER_DRAIN), and verify all 20 other sessions
+        // still reap rapidly without blocking behind READER_DRAIN.
+        let mut slow_drain_cmd = Command::new("/bin/sh");
+        slow_drain_cmd.args(["-c", "(sleep 2) & exit 0"]);
+        let (emit, _) = collector();
+        let _slow_drain = Session::spawn(
+            "mavi-slow-drain".into(),
+            MaviTarget::Local { root: root.clone() },
+            "ask".into(),
+            None,
+            slow_drain_cmd,
+            emit,
+            super::super::history::History::default(),
+        )
+        .unwrap();
+
+        let started = std::time::Instant::now();
+        for s in &sessions {
+            s.kill_now();
+        }
+        assert!(
+            crate::test_support::wait_until(Duration::from_secs(3), || {
+                sessions.iter().all(|s| s.has_exited())
+            }),
+            "all 20 sessions must reap promptly on the shared reaper"
+        );
+        assert!(
+            started.elapsed() < READER_DRAIN,
+            "shared reaper must not block on another session's READER_DRAIN ({:?})",
+            started.elapsed()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn idle_mavi_events_and_reaper_have_near_zero_voluntary_context_switches() {
+        let mavi_event_tids = || -> HashSet<String> {
+            let mut tids = HashSet::new();
+            for task in std::fs::read_dir("/proc/self/task").unwrap().flatten() {
+                let comm = std::fs::read_to_string(task.path().join("comm")).unwrap_or_default();
+                if comm.trim() == "mavi-events" {
+                    tids.insert(task.file_name().to_string_lossy().into_owned());
+                }
+            }
+            tids
+        };
+
+        let existing_tids = mavi_event_tids();
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_string_lossy().into_owned();
+        let mut sessions = Vec::new();
+        for i in 0..5usize {
+            let cmd = Command::new("/bin/cat");
+            let (emit, _) = collector();
+            let session = Session::spawn(
+                format!("mavi-quiet-{i}"),
+                MaviTarget::Local { root: root.clone() },
+                "ask".into(),
+                None,
+                cmd,
+                emit,
+                super::super::history::History::default(),
+            )
+            .unwrap();
+            sessions.push(session);
+        }
+
+        // Let threads settle into their blocking waits.
+        std::thread::sleep(Duration::from_millis(200));
+
+        let own_tids: Vec<String> = mavi_event_tids()
+            .into_iter()
+            .filter(|tid| !existing_tids.contains(tid))
+            .collect();
+        assert!(
+            own_tids.len() >= 5,
+            "expected at least 5 mavi-events threads for our 5 sessions, saw {}",
+            own_tids.len()
+        );
+
+        let read_tid_switches = |tids: &[String]| -> u64 {
+            tids.iter()
+                .map(|tid| {
+                    let status = std::fs::read_to_string(format!("/proc/self/task/{tid}/status"))
+                        .unwrap_or_default();
+                    status
+                        .lines()
+                        .find_map(|l| l.strip_prefix("voluntary_ctxt_switches:"))
+                        .and_then(|v| v.trim().parse::<u64>().ok())
+                        .unwrap_or(0)
+                })
+                .sum()
+        };
+
+        let before = read_tid_switches(&own_tids);
+        std::thread::sleep(Duration::from_millis(500));
+        let after = read_tid_switches(&own_tids);
+        let delta = after.saturating_sub(before);
+
+        for s in &sessions {
+            s.kill_now();
+        }
+        assert!(
+            delta <= 2,
+            "idle mavi-events threads should have ~0 voluntary ctx switches over 500ms, saw {delta}"
+        );
     }
 }

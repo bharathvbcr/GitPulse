@@ -48,6 +48,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+pub mod broker;
+
 /// The longest message stored directly in a mailbox file, in bytes of UTF-8.
 pub(crate) const MAX_MESSAGE_BYTES: usize = 8 * 1024;
 /// Maximum peer payload stored inline before writing a preview + `msg_id`
@@ -437,7 +439,8 @@ fn same_steward_repo(existing_root: &str, new_root: &str) -> bool {
 }
 
 /// Which waiter quota pool a `Stop` `deliver` process belongs to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum WaitPool {
     /// Spawned inside a GitPulse terminal (`GITPULSE_SESSION_ID` set).
     Hosted,
@@ -505,14 +508,14 @@ pub(crate) struct Deposit {
 }
 
 /// A message a hook took.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Claim {
     pub(crate) request_id: String,
     pub(crate) text: String,
 }
 
 /// A claimed message paired with its verified provenance and deposit timestamp.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ClaimedEnvelope {
     pub(crate) claim: Claim,
     pub(crate) provenance: EnvelopeProvenance,
@@ -877,6 +880,54 @@ impl Mailbox {
                 query_broker_socket: true,
             })
             .ok_or_else(|| MailboxError::Io("There is no GitPulse configuration directory.".into()))
+    }
+
+    /// Root directory of this mailbox (`<config_dir>/agent-mailbox`).
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// The Unix socket broker path associated with this mailbox, if any.
+    pub(crate) fn broker_socket_path(&self) -> Option<PathBuf> {
+        if self.query_broker_socket {
+            if let Ok(explicit) = std::env::var(broker::SOCKET_ENV) {
+                let trimmed = explicit.trim();
+                if !trimmed.is_empty() {
+                    return Some(PathBuf::from(trimmed));
+                }
+            }
+        }
+        broker::socket_path_for_root(&self.root)
+    }
+
+    /// Reads the current `turn_epoch` counter for `session`.
+    pub(crate) fn read_turn_epoch(&self, session: &str) -> Result<u64, MailboxError> {
+        let key = session_key(session)?;
+        self.read_u64_counter(".epochs", &key)
+    }
+
+    /// Restores a claimed `c-*` file back to `p-*` when a broker waiter socket
+    /// dies mid-write before receiving the envelope.
+    pub(crate) fn unclaim_to_pending(
+        &self,
+        session: &str,
+        envelope: &ClaimedEnvelope,
+    ) -> Result<(), MailboxError> {
+        let key = session_key(session)?;
+        let dir = self.root.join(&key);
+        let _session_lock = self.lock_session(&key)?;
+        let claimed = dir.join(format!(
+            "c-{:013}-{}.msg",
+            envelope.created_at_ms, envelope.claim.request_id
+        ));
+        let pending = dir.join(format!(
+            "p-{:013}-{}.msg",
+            envelope.created_at_ms, envelope.claim.request_id
+        ));
+        if claimed.exists() {
+            let _ = crate::fs_entry::rename_noreplace(&claimed, &pending);
+        }
+        Ok(())
     }
 
     fn record_human_issuance(
@@ -1523,6 +1574,9 @@ impl Mailbox {
         if provenance == EnvelopeProvenance::HumanConfirmed {
             self.record_human_issuance(&key, request_id, normalized.as_ref(), created);
         }
+        drop(_session_lock);
+        drop(_in_proc);
+        broker::notify_deposit_for_root(&self.root, &key);
         Ok(Deposit {
             request_id: request_id.to_owned(),
             created_at_ms: created,
@@ -2037,6 +2091,8 @@ impl Mailbox {
         self.write_u64_counter(".epochs", &key, next, now)?;
         self.write_u64_counter(".continuations", &key, 0, now)?;
         self.write_u64_counter(".stop_continued", &key, 0, now)?;
+        drop(_session_lock);
+        broker::notify_epoch_for_root(&self.root, &key);
         Ok(next)
     }
 
@@ -2057,6 +2113,8 @@ impl Mailbox {
         self.write_u64_counter(".epochs", &key, next, now)?;
         self.write_u64_counter(".continuations", &key, 0, now)?;
         self.write_u64_counter(".stop_continued", &key, 0, now)?;
+        drop(_session_lock);
+        broker::notify_epoch_for_root(&self.root, &key);
         Ok(true)
     }
 

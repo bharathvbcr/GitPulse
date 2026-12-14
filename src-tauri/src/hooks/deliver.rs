@@ -556,7 +556,30 @@ pub(super) fn run_in_pool(
     }
     let provider = super::peer_provider_and_surface(input).0;
     let fallback_reader = format!("{provider}:{sid_key}");
-    match mailbox.wait_in_pool_filtered(&sid_key, wait, pool, wake_filter) {
+    let wait_result = match mailbox.broker_socket_path() {
+        Some(sock_path) => match crate::agent_mailbox::broker::wait_via_broker(
+            &sock_path,
+            &sid_key,
+            pool,
+            wait,
+            crate::agent_mailbox::broker::WaitFilter::Wake,
+        ) {
+            crate::agent_mailbox::broker::BrokerWaitOutcome::Wait(outcome) => Ok(outcome),
+            crate::agent_mailbox::broker::BrokerWaitOutcome::Unavailable => {
+                mailbox.wait_in_pool_filtered(&sid_key, wait, pool, wake_filter)
+            }
+            crate::agent_mailbox::broker::BrokerWaitOutcome::Disconnected(spent) => {
+                let remaining = wait.saturating_sub(spent);
+                if remaining.is_zero() {
+                    Ok(EnvelopeWait::TimedOut)
+                } else {
+                    mailbox.wait_in_pool_filtered(&sid_key, remaining, pool, wake_filter)
+                }
+            }
+        },
+        None => mailbox.wait_in_pool_filtered(&sid_key, wait, pool, wake_filter),
+    };
+    match wait_result {
         Ok(EnvelopeWait::Message(envelope)) => {
             let _ = mailbox.bump_turn_epoch(&sid_key);
             // The reader's registered peer id, when the hook can name it, is the one the

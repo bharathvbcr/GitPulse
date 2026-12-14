@@ -354,7 +354,65 @@ mod imp {
                 .metric(NAMES.1, after.1.saturating_sub(before.1) as f64 / secs)
                 .elapsed(elapsed)
         };
+        let idle_hosted_mailbox_waiters = || -> Sample {
+            let dir = tempfile::Builder::new()
+                .prefix("gpmb")
+                .tempdir_in(SHORT_TMP)
+                .expect("short mailbox dir");
+            let broker =
+                waylode_lib::agent_mailbox::broker::bench_seam::BenchBroker::start_with_idle_waiters(
+                    dir.path(),
+                    20,
+                )
+                .unwrap_or_else(|error| panic!("mailbox broker: {error}"));
+            std::thread::sleep(Duration::from_millis(400));
+            let (before, started) = (counters(), Instant::now());
+            std::thread::sleep(window);
+            let (elapsed, after) = (started.elapsed(), counters());
+            broker.stop();
+            std::thread::sleep(Duration::from_millis(200));
+            let secs = elapsed.as_secs_f64();
+            Sample::default()
+                .counter("waiters", 20)
+                .metric(NAMES.0, after.0.saturating_sub(before.0) as f64 / secs)
+                .metric(NAMES.1, after.1.saturating_sub(before.1) as f64 / secs)
+                .elapsed(elapsed)
+        };
+        let mavi_repo = repo_path.clone();
+        let idle_mavi_sessions = move || -> Sample {
+            let sessions: Vec<_> = (0..20usize)
+                .map(|i| {
+                    waylode_lib::mavi::session::bench_seam::IdleMaviSession::spawn_cat(
+                        &format!("bench-mavi-{i}"),
+                        &mavi_repo,
+                    )
+                    .unwrap_or_else(|error| panic!("spawn mavi cat {i}: {error}"))
+                })
+                .collect();
+            std::thread::sleep(Duration::from_millis(600));
+            let (before, started) = (counters(), Instant::now());
+            std::thread::sleep(window);
+            let (elapsed, after) = (started.elapsed(), counters());
+            for s in &sessions {
+                s.kill_now();
+            }
+            std::thread::sleep(Duration::from_millis(400));
+            let secs = elapsed.as_secs_f64();
+            Sample::default()
+                .counter("mavi_sessions", 20)
+                .metric(NAMES.0, after.0.saturating_sub(before.0) as f64 / secs)
+                .metric(NAMES.1, after.1.saturating_sub(before.1) as f64 / secs)
+                .elapsed(elapsed)
+        };
         let mut cases = cases;
+        cases.push(
+            Case::new(
+                "idle 20 hosted mailbox waiters",
+                idle_hosted_mailbox_waiters,
+            )
+            .ungated(),
+        );
+        cases.push(Case::new("idle 20 mavi sessions", idle_mavi_sessions).ungated());
         cases.push(Case::new("idle 1 child wait", idle_child_wait).ungated());
         cases.push(
             Case::new("idle external_changes (hidden)", move || {

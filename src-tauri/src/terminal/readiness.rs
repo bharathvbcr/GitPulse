@@ -408,7 +408,7 @@ fn open(_master: RawFd, _child: Option<u32>) -> io::Result<(Backend, bool)> {
 
 /// What registering one process's exit came to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Watch {
+pub(crate) enum Watch {
     /// Its exit will end a [`ExitWatch::wait`].
     Watching,
     /// It was already gone when it was registered.
@@ -427,7 +427,7 @@ pub(super) enum Watch {
 /// replace a 20 ms loop that read the whole process table each lap. It is a
 /// hint, as there: whether a process is still in a session is decided by
 /// listing the session, never by this.
-pub(super) struct ExitWatch {
+pub(crate) struct ExitWatch {
     #[cfg(target_os = "macos")]
     kq: OwnedFd,
     #[cfg(target_os = "linux")]
@@ -439,12 +439,17 @@ pub(super) struct ExitWatch {
 
 /// Most exits one wait collects. More are collected by the next call.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-const EXITS_PER_WAIT: usize = 32;
+pub(crate) const EXITS_PER_WAIT: usize = 32;
+
+/// Sentinel epoll `u64` tag for a caller-supplied wake pipe descriptor.
+/// PIDs are positive `i32`s cast to `u64`, so `u64::MAX` can never collide.
+#[cfg(target_os = "linux")]
+const EXIT_WATCH_WAKE_TAG: u64 = u64::MAX;
 
 impl ExitWatch {
     /// `None` where the platform has no such facility or refused to start it.
     #[cfg(target_os = "macos")]
-    pub(super) fn new() -> Option<Self> {
+    pub(crate) fn new() -> Option<Self> {
         match new_kqueue() {
             Ok(kq) => Some(Self { kq }),
             Err(error) => {
@@ -455,7 +460,7 @@ impl ExitWatch {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn new() -> Option<Self> {
+    pub(crate) fn new() -> Option<Self> {
         use std::os::fd::FromRawFd;
         // SAFETY: epoll_create1 takes flags only; the result is checked below.
         let ep = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
@@ -475,13 +480,39 @@ impl ExitWatch {
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    pub(super) fn new() -> Option<Self> {
+    pub(crate) fn new() -> Option<Self> {
         None
+    }
+
+    /// Registers a persistent readable wake descriptor (e.g. a non-blocking
+    /// wake pipe reader) so [`Self::wait_exits`] wakes immediately when a
+    /// caller writes a byte to it.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn add_wake_fd(&mut self, fd: RawFd) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        kevent_change(
+            self.kq.as_raw_fd(),
+            fd as libc::uintptr_t,
+            libc::EVFILT_READ,
+            libc::EV_ADD | libc::EV_ENABLE,
+            0,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn add_wake_fd(&mut self, fd: RawFd) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        epoll_add(self.ep.as_raw_fd(), fd, EXIT_WATCH_WAKE_TAG)
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    pub(crate) fn add_wake_fd(&mut self, _fd: RawFd) -> io::Result<()> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
     }
 
     /// Registers `pid`. Register a pid once.
     #[cfg(target_os = "macos")]
-    pub(super) fn watch(&mut self, pid: i32) -> Watch {
+    pub(crate) fn watch(&mut self, pid: i32) -> Watch {
         use std::os::fd::AsRawFd;
         match kevent_change(
             self.kq.as_raw_fd(),
@@ -497,7 +528,7 @@ impl ExitWatch {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn watch(&mut self, pid: i32) -> Watch {
+    pub(crate) fn watch(&mut self, pid: i32) -> Watch {
         use std::os::fd::{AsRawFd, FromRawFd};
         // SAFETY: pidfd_open(pid, 0) takes no pointers; the result is checked.
         let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
@@ -518,14 +549,14 @@ impl ExitWatch {
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    pub(super) fn watch(&mut self, _pid: i32) -> Watch {
+    pub(crate) fn watch(&mut self, _pid: i32) -> Watch {
         Watch::Unavailable
     }
 
     /// Sleeps until a registered process exits or `timeout` passes, and says
     /// how many exited. An interruption returns early with none.
     #[cfg(target_os = "macos")]
-    pub(super) fn wait(&mut self, timeout: Duration) -> io::Result<usize> {
+    pub(crate) fn wait(&mut self, timeout: Duration) -> io::Result<usize> {
         use std::os::fd::AsRawFd;
         let limit = libc::timespec {
             tv_sec: timeout.as_secs().min(i64::MAX as u64) as libc::time_t,
@@ -562,7 +593,7 @@ impl ExitWatch {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn wait(&mut self, timeout: Duration) -> io::Result<usize> {
+    pub(crate) fn wait(&mut self, timeout: Duration) -> io::Result<usize> {
         use std::os::fd::AsRawFd;
         let millis = timeout.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as libc::c_int;
         let mut events = [libc::epoll_event { events: 0, u64: 0 }; EXITS_PER_WAIT];
@@ -595,8 +626,109 @@ impl ExitWatch {
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    pub(super) fn wait(&mut self, _timeout: Duration) -> io::Result<usize> {
+    pub(crate) fn wait(&mut self, _timeout: Duration) -> io::Result<usize> {
         Ok(0)
+    }
+
+    /// Sleeps until one or more registered processes exit, `wake_fd` becomes
+    /// readable, or `timeout` elapses (`None` blocks indefinitely). Returns
+    /// `(exited_pids, woken)`.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn wait_exits(
+        &mut self,
+        wake_fd: RawFd,
+        timeout: Option<Duration>,
+    ) -> io::Result<(Vec<i32>, bool)> {
+        use std::os::fd::AsRawFd;
+        let limit = timeout.map(|t| libc::timespec {
+            tv_sec: t.as_secs().min(i64::MAX as u64) as libc::time_t,
+            tv_nsec: libc::c_long::from(t.subsec_nanos() as i32),
+        });
+        let limit_ptr = limit.as_ref().map_or(std::ptr::null(), |ts| ts as *const _);
+        // SAFETY: an all-zero kevent is a valid (empty) record.
+        let mut events: [libc::kevent; EXITS_PER_WAIT] = unsafe { std::mem::zeroed() };
+        // SAFETY: the event list is initialized records and `limit` outlives
+        // the call.
+        let ready = unsafe {
+            libc::kevent(
+                self.kq.as_raw_fd(),
+                std::ptr::null(),
+                0,
+                events.as_mut_ptr(),
+                events.len() as libc::c_int,
+                limit_ptr,
+            )
+        };
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            return if error.kind() == io::ErrorKind::Interrupted {
+                Ok((Vec::new(), false))
+            } else {
+                Err(error)
+            };
+        }
+        let mut exited = Vec::new();
+        let mut woken = false;
+        for event in &events[..ready as usize] {
+            if event.filter == libc::EVFILT_READ && event.ident == wake_fd as libc::uintptr_t {
+                woken = true;
+            } else if event.filter == libc::EVFILT_PROC && event.fflags & libc::NOTE_EXIT != 0 {
+                exited.push(event.ident as i32);
+            }
+        }
+        Ok((exited, woken))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn wait_exits(
+        &mut self,
+        _wake_fd: RawFd,
+        timeout: Option<Duration>,
+    ) -> io::Result<(Vec<i32>, bool)> {
+        use std::os::fd::AsRawFd;
+        let millis = timeout.map_or(-1, |t| {
+            t.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as libc::c_int
+        });
+        let mut events = [libc::epoll_event { events: 0, u64: 0 }; EXITS_PER_WAIT];
+        // SAFETY: the event list is initialized records.
+        let ready = unsafe {
+            libc::epoll_wait(
+                self.ep.as_raw_fd(),
+                events.as_mut_ptr(),
+                events.len() as libc::c_int,
+                millis,
+            )
+        };
+        if ready < 0 {
+            let error = io::Error::last_os_error();
+            return if error.kind() == io::ErrorKind::Interrupted {
+                Ok((Vec::new(), false))
+            } else {
+                Err(error)
+            };
+        }
+        let mut exited = Vec::new();
+        let mut woken = false;
+        for event in &events[..ready as usize] {
+            if event.u64 == EXIT_WATCH_WAKE_TAG {
+                woken = true;
+            } else {
+                let pid = event.u64 as i32;
+                if self.pidfds.remove(&pid).is_some() {
+                    exited.push(pid);
+                }
+            }
+        }
+        Ok((exited, woken))
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    pub(crate) fn wait_exits(
+        &mut self,
+        _wake_fd: RawFd,
+        _timeout: Option<Duration>,
+    ) -> io::Result<(Vec<i32>, bool)> {
+        Ok((Vec::new(), false))
     }
 }
 
