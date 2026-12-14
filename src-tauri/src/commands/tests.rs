@@ -2124,3 +2124,119 @@ fn the_app_ui_commands_still_post_as_a_person_at_hop_zero() {
     .expect("the inbox command accepts the person's name");
     assert_eq!(posted.message.hop, Some(0));
 }
+
+#[test]
+fn cmd_discard_selective_patch_and_undo_enforce_repo_scope_and_expire_on_conflict() {
+    use crate::diff::{DiffLineType, FilePatch, UnifiedDiffHunk, UnifiedDiffLine};
+
+    let dir = repo_with_tracked_and_untracked();
+    let other_dir = repo_with_tracked_and_untracked();
+    let root = dir.path().to_string_lossy().to_string();
+    let other_root = other_dir.path().to_string_lossy().to_string();
+
+    let readme = dir.path().join("README.md");
+    std::fs::write(&readme, "# t\ndebug line\n").unwrap();
+
+    let patch = FilePatch {
+        old_path: "README.md".into(),
+        new_path: "README.md".into(),
+        hunks: vec![UnifiedDiffHunk {
+            old_start: 1,
+            old_lines: 1,
+            new_start: 1,
+            new_lines: 2,
+            header: "@@ -1,1 +1,2 @@".into(),
+            lines: vec![
+                UnifiedDiffLine {
+                    line_type: DiffLineType::Context,
+                    old_line_no: Some(1),
+                    new_line_no: Some(1),
+                    content: "# t".into(),
+                    is_selected: false,
+                    no_newline: false,
+                },
+                UnifiedDiffLine {
+                    line_type: DiffLineType::Addition,
+                    old_line_no: None,
+                    new_line_no: Some(2),
+                    content: "debug line".into(),
+                    is_selected: true,
+                    no_newline: false,
+                },
+            ],
+        }],
+    };
+
+    let receipt = tauri::async_runtime::block_on(staging::cmd_discard_selective_patch(
+        root.clone(),
+        patch.clone(),
+    ))
+    .expect("selective discard should succeed");
+    assert_eq!(std::fs::read_to_string(&readme).unwrap(), "# t\n");
+
+    // Cross-repo replay must be rejected.
+    let wrong_repo = tauri::async_runtime::block_on(staging::cmd_undo_selective_discard(
+        other_root,
+        receipt.undo_token.clone(),
+    ));
+    assert!(
+        wrong_repo.is_err(),
+        "undo token must be scoped to its originating repository"
+    );
+
+    // Valid undo restores the discarded line.
+    tauri::async_runtime::block_on(staging::cmd_undo_selective_discard(
+        root.clone(),
+        receipt.undo_token.clone(),
+    ))
+    .expect("undo in originating repository should restore line");
+    assert_eq!(
+        std::fs::read_to_string(&readme).unwrap(),
+        "# t\ndebug line\n"
+    );
+
+    // Reusing an already consumed token must fail.
+    let reused = tauri::async_runtime::block_on(staging::cmd_undo_selective_discard(
+        root.clone(),
+        receipt.undo_token,
+    ));
+    assert!(reused.is_err(), "undo token should be single-use");
+
+    // Discard again, then create a conflicting edit before undoing.
+    let receipt2 =
+        tauri::async_runtime::block_on(staging::cmd_discard_selective_patch(root.clone(), patch))
+            .expect("second discard should succeed");
+    std::fs::write(&readme, "completely different content\n").unwrap();
+
+    let conflicted = tauri::async_runtime::block_on(staging::cmd_undo_selective_discard(
+        root.clone(),
+        receipt2.undo_token.clone(),
+    ));
+    assert!(
+        conflicted.is_err(),
+        "undo must fail cleanly when working tree diverged"
+    );
+
+    // Token must be expired after conflict even if the file is later restored.
+    std::fs::write(&readme, "# t\n").unwrap();
+    let expired = tauri::async_runtime::block_on(staging::cmd_undo_selective_discard(
+        root,
+        receipt2.undo_token,
+    ));
+    assert!(expired.is_err(), "conflicted undo token must expire");
+}
+
+#[test]
+fn cmd_search_fixup_targets_returns_recent_commits() {
+    let dir = repo_with_tracked_and_untracked();
+    let root = dir.path().to_string_lossy().to_string();
+
+    let candidates = tauri::async_runtime::block_on(inspect::cmd_search_fixup_targets(
+        root,
+        Some("seed".into()),
+        Some(10),
+    ))
+    .expect("search fixup targets should succeed");
+    assert_eq!(candidates.len(), 1);
+    assert_eq!(candidates[0].summary, "seed");
+}

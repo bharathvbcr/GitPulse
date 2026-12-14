@@ -3,6 +3,68 @@
 use super::*;
 use crate::engine::git_writer::SecretPolicy;
 use crate::ipc_error::CommandError;
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+const MAX_DISCARD_UNDO_ENTRIES: usize = 64;
+
+#[derive(Debug, Clone)]
+struct DiscardUndoEntry {
+    repo_canonical: PathBuf,
+    blob_oid: String,
+    file_path: String,
+}
+
+#[derive(Default)]
+struct DiscardUndoRegistry {
+    entries: HashMap<String, DiscardUndoEntry>,
+    order: VecDeque<String>,
+}
+
+impl DiscardUndoRegistry {
+    fn insert(&mut self, token: String, entry: DiscardUndoEntry) {
+        self.entries.insert(token.clone(), entry);
+        self.order.push_back(token);
+        while self.order.len() > MAX_DISCARD_UNDO_ENTRIES {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            }
+        }
+    }
+
+    fn peek(&self, token: &str) -> Option<DiscardUndoEntry> {
+        self.entries.get(token).cloned()
+    }
+
+    fn take(&mut self, token: &str) -> Option<DiscardUndoEntry> {
+        let removed = self.entries.remove(token);
+        if removed.is_some() {
+            self.order.retain(|t| t != token);
+        }
+        removed
+    }
+}
+
+fn discard_undo_registry() -> &'static Mutex<DiscardUndoRegistry> {
+    static REGISTRY: OnceLock<Mutex<DiscardUndoRegistry>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(DiscardUndoRegistry::default()))
+}
+
+fn next_discard_undo_token(blob_oid: &str) -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{blob_oid}:{seq}")
+}
+
+fn patch_target_path(file_patch: &FilePatch) -> &str {
+    if file_patch.new_path != "/dev/null" {
+        &file_patch.new_path
+    } else {
+        &file_patch.old_path
+    }
+}
 
 #[tauri::command(async)]
 pub async fn cmd_stage_file(repo_path: String, file_path: String) -> Result<Guarded<()>, IpcError> {
@@ -98,6 +160,99 @@ pub async fn cmd_unstage_selective_patch(
     .await
 }
 
+/// Discards selected hunks or lines from the working tree while storing the
+/// forward patch as an ephemeral loose Git blob so the user can undo the
+/// discard cleanly before conflicting edits occur.
+#[tauri::command(async)]
+pub async fn cmd_discard_selective_patch(
+    repo_path: String,
+    file_patch: FilePatch,
+) -> Result<Guarded<DiscardReceipt>, IpcError> {
+    off_thread(move || {
+        PatchBuilder::validate_file_patch(&file_patch)?;
+        let repo = validate_repo(&repo_path)?;
+        let target_path = patch_target_path(&file_patch).to_string();
+        let file_policy = guard_file(&repo_path, &target_path, "modify")?;
+        let cmd_policy = guard(&repo_path, &GitWriter::apply_patch_to_worktree_argv())?;
+        let policy = strictest_verdict(file_policy, cmd_policy);
+
+        let forward_patch = PatchBuilder::build_selective_patch(&file_patch, true);
+        let reverse_patch = PatchBuilder::build_selective_patch(&file_patch, false);
+        let blob_oid = GitWriter::store_discard_undo_patch(&repo_path, &forward_patch)?;
+        GitWriter::apply_patch_to_worktree(&repo_path, &reverse_patch)?;
+
+        let undo_token = next_discard_undo_token(&blob_oid);
+        {
+            let mut reg = discard_undo_registry()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            reg.insert(
+                undo_token.clone(),
+                DiscardUndoEntry {
+                    repo_canonical: repo,
+                    blob_oid,
+                    file_path: target_path,
+                },
+            );
+        }
+
+        Ok(Guarded {
+            policy,
+            output: DiscardReceipt { undo_token },
+        })
+    })
+    .await
+}
+
+/// Restores a previously discarded selective patch if its repository-scoped
+/// undo token is still active and the forward patch applies cleanly.
+#[tauri::command(async)]
+pub async fn cmd_undo_selective_discard(
+    repo_path: String,
+    undo_token: String,
+) -> Result<Guarded<()>, IpcError> {
+    off_thread(move || {
+        let repo = validate_repo(&repo_path)?;
+        let entry = {
+            let reg = discard_undo_registry()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            reg.peek(&undo_token)
+        }
+        .ok_or_else(|| CommandError::from("Undo token expired or not found"))?;
+
+        if entry.repo_canonical != repo {
+            return Err("Undo token does not belong to this repository".into());
+        }
+
+        let file_policy = guard_file(&repo_path, &entry.file_path, "modify")?;
+        let cmd_policy = guard(&repo_path, &GitWriter::apply_patch_to_worktree_argv())?;
+        let policy = strictest_verdict(file_policy, cmd_policy);
+
+        // Consume the token before applying so a failed clean match expires it
+        // immediately and stale patches can never corrupt newer edits.
+        let taken = {
+            let mut reg = discard_undo_registry()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            reg.take(&undo_token)
+        };
+        let Some(entry) = taken else {
+            return Err("Undo token expired or already used".into());
+        };
+
+        let forward_patch = GitWriter::read_discard_undo_patch(&repo_path, &entry.blob_oid)?;
+        GitWriter::apply_patch_to_worktree(&repo_path, &forward_patch).map_err(|err| {
+            CommandError::from(format!(
+                "Could not restore discarded changes because the file changed; undo expired: {err}"
+            ))
+        })?;
+
+        Ok(Guarded { policy, output: () })
+    })
+    .await
+}
+
 /// The secret gate's policy for a commit or push the webview asked for.
 /// `allow_secrets` is sent only by the commit view's "Commit anyway" button
 /// and the "Push anyway" / "Publish anyway" actions on a push refusal, which
@@ -119,25 +274,19 @@ pub async fn cmd_commit(
     message: String,
     amend: bool,
     allow_secrets: Option<bool>,
+    target_mode: Option<CommitTargetMode>,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
-        // Mirror GitWriter::commit_inner's branching exactly so the judged
-        // line is the line that would run: an amend with an empty message is
-        // `commit --amend --no-edit`, never a fictional `-m ''`.
-        let argv: Vec<&str> = if amend && message.is_empty() {
-            vec!["git", "commit", "--amend", "--no-edit"]
-        } else {
-            let mut argv = vec!["git", "commit", "-m", message.as_str()];
-            if amend {
-                argv.push("--amend");
-            }
-            argv
-        };
+        // Mirror GitWriter::commit_argv exactly so the judged command line is
+        // always the exact command line GitWriter executes.
+        let owned_argv = GitWriter::commit_argv(&message, amend, target_mode.as_ref())?;
+        let argv: Vec<&str> = owned_argv.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &argv)?;
-        let output = GitWriter::commit_with_policy(
+        let output = GitWriter::commit_with_policy_and_target(
             &repo_path,
             &message,
             amend,
+            target_mode.as_ref(),
             secret_policy(allow_secrets),
         )?;
         // After the commit landed, and unable to fail it: a local caller

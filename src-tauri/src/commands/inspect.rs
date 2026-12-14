@@ -439,3 +439,14 @@ pub async fn cmd_get_language_stats(repo_path: String) -> Result<LanguageStatsRe
 pub async fn cmd_get_head_id(repo_path: String) -> Result<String, IpcError> {
     off_thread(move || GitReader::head_id(&repo_path)).await
 }
+
+/// Queries recent first-parent commits on the current branch by hash or
+/// subject so the commit composer can pick a `--fixup` or `--squash` target.
+#[tauri::command(async)]
+pub async fn cmd_search_fixup_targets(
+    repo_path: String,
+    query: Option<String>,
+    limit: Option<usize>,
+) -> Result<Vec<FixupTargetCandidate>, IpcError> {
+    off_thread(move || GitReader::search_fixup_targets(&repo_path, query.as_deref(), limit)).await
+}

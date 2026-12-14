@@ -10,7 +10,11 @@
     type AiGeneration,
     type PolicyVerdict,
   } from "../stores/harnessStore";
-  import { Send, Sparkles, AlertTriangle, ShieldCheck, ShieldAlert, Loader } from "@lucide/svelte";
+  import { Send, Sparkles, AlertTriangle, ShieldCheck, ShieldAlert, Loader, X } from "@lucide/svelte";
+  import { commitTargetStore, type CommitTargetKind } from "../stores/commitTargetStore";
+  import { ipcErrorKind, type IpcErrorKind } from "../ipc/invoke";
+  import type { CommitTargetMode, FixupTargetCandidate } from "../repos/storeTypes";
+  const loadCommitTargetPicker = () => import("./CommitTargetPicker.svelte");
   import AgentCommitMenu from "./AgentCommitMenu.svelte";
   import { AGENT_COMMIT_CLEAN } from "../commit/agentCommit";
   import Checkbox from "./Checkbox.svelte";
@@ -18,7 +22,6 @@
   import { shortcutTextLabel } from "../ui/platformCopy";
   import HookRunNotice from "./HookRunNotice.svelte";
   import IdentityPrompt from "./IdentityPrompt.svelte";
-  import { ipcErrorKind, type IpcErrorKind } from "../ipc/invoke";
   import MarkdownBody from "./MarkdownBody.svelte";
   import { describeFailure } from "../ui/copy/describeFailure";
   import { repoScope } from "../repos/repoScope.svelte";
@@ -78,21 +81,62 @@
   let lastAttemptQuick = false;
   let isCommitting = $state(false);
   let lastVerdict = $state<PolicyVerdict | null>(null);
+  let targetPickerOpen = $state(false);
+  let targetPickerMode = $state<CommitTargetKind>("fixup");
+  let lastHandledFocusNonce = 0;
 
-  let quickCommit = $derived(includeUnstaged && !isAmending);
+  let activeTarget = $derived(
+    $commitTargetStore && $commitTargetStore.repoPath === $currentRepoPath
+      ? $commitTargetStore
+      : null,
+  );
+
+  $effect(() => {
+    const target = activeTarget;
+    if (target && target.focusNonce !== lastHandledFocusNonce) {
+      lastHandledFocusNonce = target.focusNonce;
+      includeUnstaged = false;
+      targetPickerOpen = false;
+      void focusMessage();
+    }
+  });
+
+  function openTargetPicker(mode: CommitTargetKind = "fixup") {
+    targetPickerMode = mode;
+    targetPickerOpen = !targetPickerOpen;
+  }
+
+  function selectTargetCandidate(mode: CommitTargetKind, candidate: FixupTargetCandidate) {
+    const repo = $currentRepoPath;
+    if (!repo) return;
+    repoStore.setAmending(false);
+    includeUnstaged = false;
+    commitTargetStore.setTarget({
+      repoPath: repo,
+      mode,
+      oid: candidate.oid,
+      shortOid: candidate.short_oid,
+      summary: candidate.summary,
+    });
+    targetPickerOpen = false;
+  }
+
+  let quickCommit = $derived(includeUnstaged && !isAmending && !activeTarget);
   let commitCount = $derived(quickCommit ? dirtyCount : stagedFiles.length);
   let nothingToCommit = $derived(
     quickCommit ? dirtyCount === 0 : stagedFiles.length === 0 && !isAmending,
   );
   let commitDisabled = $derived(
-    !commitMessage.trim() || conflictedCount > 0 || nothingToCommit,
+    (!activeTarget && !commitMessage.trim()) || conflictedCount > 0 || nothingToCommit,
   );
   let commitTitle = $derived(
     nothingToCommit
       ? AGENT_COMMIT_CLEAN
-      : quickCommit
-        ? `Stage all changes and commit (${shortcutTextLabel("⌘⇧↵", $hostPlatform.os)})`
-        : `Commit staged files (${shortcutTextLabel("⌘↵", $hostPlatform.os)})`,
+      : activeTarget
+        ? `${activeTarget.mode === "fixup" ? "Create fixup!" : "Create squash!"} commit targeting ${activeTarget.shortOid} (${shortcutTextLabel("⌘↵", $hostPlatform.os)})`
+        : quickCommit
+          ? `Stage all changes and commit (${shortcutTextLabel("⌘⇧↵", $hostPlatform.os)})`
+          : `Commit staged files (${shortcutTextLabel("⌘↵", $hostPlatform.os)})`,
   );
 
   // A1: one preview batch for staged paths — DiffFileRail reads the same store.
@@ -174,6 +218,8 @@
       commitError = null;
       isCommitting = false;
       lastVerdict = null;
+      targetPickerOpen = false;
+      commitTargetStore.clearIfOtherRepo($currentRepoPath);
       // Cancelled once, here, and let go: the blast effect cancels whatever
       // guard it finds when it re-runs for the new repository, and a guard
       // that is still held would be cancelled (and its query cancelled over
@@ -226,6 +272,7 @@
     }
     commitDraft.set("");
     repoStore.setAmending(false);
+    commitTargetStore.clear();
     generation = null;
   }
 
@@ -236,19 +283,25 @@
    */
   async function handleCommit(forceQuick = false, allowSecrets = false) {
     const message = commitMessage.trim();
-    const useQuick = (forceQuick || includeUnstaged) && !isAmending;
+    const target = activeTarget;
+    const useQuick = (forceQuick || includeUnstaged) && !isAmending && !target;
     lastAttemptQuick = useQuick;
-    if (!message) return;
+    if (!target && !message) return;
     if (conflictedCount > 0) return;
     if (useQuick ? dirtyCount === 0 : stagedFiles.length === 0 && !isAmending) return;
     const epoch = tabScope.epoch;
     commitError = null;
     isCommitting = true;
+    const targetMode: CommitTargetMode | null = target
+      ? { kind: target.mode, oid: target.oid }
+      : null;
     try {
       await finishCommit(
         useQuick
           ? await repoStore.quickCommit(message, allowSecrets)
-          : await repoStore.commit(message, isAmending, allowSecrets),
+          : targetMode
+            ? await repoStore.commit(message, false, allowSecrets, targetMode)
+            : await repoStore.commit(message, isAmending, allowSecrets),
         epoch,
       );
     } finally {
@@ -437,6 +490,40 @@
     />
   {/if}
 
+  {#if activeTarget}
+    <div
+      class="flex items-center justify-between gap-1.5 rounded-lg border border-edge bg-surfaceHover px-2 py-1"
+      data-testid="commit-target-chip"
+    >
+      <span class="min-w-0 truncate text-micro font-medium text-accent">
+        {activeTarget.mode === "fixup" ? "Fixup" : "Squash"} → {activeTarget.shortOid} {activeTarget.summary}
+      </span>
+      <button
+        type="button"
+        class="shrink-0 rounded p-0.5 text-textMuted hover:bg-surface hover:text-textPrimary"
+        onclick={() => commitTargetStore.clear()}
+        aria-label="Clear fixup or squash target"
+        title="Clear target"
+        data-testid="commit-target-clear-btn"
+      >
+        <X size={12} />
+      </button>
+    </div>
+  {/if}
+
+  {#if targetPickerOpen}
+    <LazyMount
+      load={loadCommitTargetPicker}
+      name="Commit target picker"
+      props={{
+        repoPath: $currentRepoPath,
+        initialMode: targetPickerMode,
+        onSelect: selectTargetCandidate,
+        onClose: () => { targetPickerOpen = false; },
+      }}
+    />
+  {/if}
+
   <textarea
     bind:this={messageEl}
     value={commitMessage}
@@ -444,7 +531,11 @@
     onkeydown={onMessageKeydown}
     aria-label="Commit message"
     aria-describedby={keysId}
-    placeholder="Commit message (e.g. feat: add auth)…"
+    placeholder={activeTarget
+      ? activeTarget.mode === "fixup"
+        ? `fixup! ${activeTarget.summary || activeTarget.shortOid} (generated by Git)`
+        : `Optional extra notes for squash! ${activeTarget.shortOid}…`
+      : "Commit message (e.g. feat: add auth)…"}
     rows="3"
     class="gp-field-multi w-full resize-none font-mono"
   ></textarea>
@@ -547,7 +638,8 @@
       <span class="shrink-0 whitespace-nowrap">
         <Checkbox
           label="Amend"
-          checked={isAmending}
+          checked={isAmending && !activeTarget}
+          disabled={Boolean(activeTarget)}
           onchange={(next) => repoStore.setAmending(next)}
         />
       </span>
@@ -558,11 +650,20 @@
         <Checkbox
           label="Include unstaged"
           ariaLabel="Include unstaged files in this commit"
-          checked={includeUnstaged}
-          disabled={isAmending}
+          checked={includeUnstaged && !activeTarget}
+          disabled={isAmending || Boolean(activeTarget)}
           onchange={(next) => (includeUnstaged = next)}
         />
       </span>
+      <button
+        type="button"
+        class="ml-auto flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-micro text-textMuted hover:bg-surfaceHover hover:text-textPrimary"
+        onclick={() => openTargetPicker(activeTarget?.mode ?? "fixup")}
+        title="Search branch commits to create a --fixup or --squash commit"
+        data-testid="commit-target-search-btn"
+      >
+        <span>{activeTarget ? "Change target" : "Fixup / Squash"}</span>
+      </button>
     </div>
     <div
       role="group"

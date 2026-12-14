@@ -928,6 +928,31 @@ impl ResetMode {
     }
 }
 
+/// Receipt returned after a selective working-tree discard. The `undo_token`
+/// names a repository-scoped forward patch blob that can restore the discarded
+/// lines while the working tree still matches cleanly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscardReceipt {
+    pub undo_token: String,
+}
+
+/// Optional commit target mode for creating `--fixup=<oid>` or `--squash=<oid>`
+/// commits targeting an ancestor commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "oid", rename_all = "lowercase")]
+pub enum CommitTargetMode {
+    Fixup(String),
+    Squash(String),
+}
+
+impl CommitTargetMode {
+    pub fn oid(&self) -> &str {
+        match self {
+            CommitTargetMode::Fixup(oid) | CommitTargetMode::Squash(oid) => oid.as_str(),
+        }
+    }
+}
+
 /// Where [`GitWriter::set_identity`] writes `user.name` / `user.email`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -1825,6 +1850,53 @@ Unset the local override with `git config --local --unset-all user.name` and \
         Self::commit_with_policy(repo_path, message, amend, SecretPolicy::Enforce)
     }
 
+    /// Exact `git commit` argv for `(message, amend, target_mode)`, shared
+    /// between the command gate and [`Self::commit_inner`] so the judged
+    /// command line is always the command line that runs.
+    pub fn commit_argv(
+        message: &str,
+        amend: bool,
+        target_mode: Option<&CommitTargetMode>,
+    ) -> Result<Vec<String>, CommandError> {
+        if let Some(mode) = target_mode {
+            if amend {
+                return Err("Cannot combine --amend with --fixup or --squash".into());
+            }
+            let oid = mode.oid().trim();
+            validate_oid_or_revision(oid)?;
+            let mut argv = vec!["git".to_string(), "commit".to_string()];
+            match mode {
+                CommitTargetMode::Fixup(_) => {
+                    argv.push(format!("--fixup={oid}"));
+                    argv.push("--no-edit".to_string());
+                }
+                CommitTargetMode::Squash(_) => {
+                    argv.push(format!("--squash={oid}"));
+                    if message.trim().is_empty() {
+                        argv.push("--no-edit".to_string());
+                    } else {
+                        argv.push("-m".to_string());
+                        argv.push(message.to_string());
+                    }
+                }
+            }
+            return Ok(argv);
+        }
+
+        let mut argv = vec!["git".to_string(), "commit".to_string()];
+        if amend && message.is_empty() {
+            argv.push("--amend".to_string());
+            argv.push("--no-edit".to_string());
+        } else {
+            argv.push("-m".to_string());
+            argv.push(message.to_string());
+            if amend {
+                argv.push("--amend".to_string());
+            }
+        }
+        Ok(argv)
+    }
+
     /// [`Self::commit`] with the secret gate's policy named. The staged
     /// changes are scanned under the mutation lock, so the index that was
     /// scanned is the index this process commits; a refusal leaves it as it was.
@@ -1834,32 +1906,44 @@ Unset the local override with `git config --local --unset-all user.name` and \
         amend: bool,
         secrets: SecretPolicy,
     ) -> Result<String, CommandError> {
+        Self::commit_with_policy_and_target(repo_path, message, amend, None, secrets)
+    }
+
+    /// [`Self::commit_with_policy`] extended with optional `--fixup` or
+    /// `--squash` target mode.
+    pub fn commit_with_policy_and_target(
+        repo_path: &str,
+        message: &str,
+        amend: bool,
+        target_mode: Option<&CommitTargetMode>,
+        secrets: SecretPolicy,
+    ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
-        if message.trim().is_empty() && !(amend && message.is_empty()) {
+        if target_mode.is_none() && message.trim().is_empty() && !(amend && message.is_empty()) {
             return Err("Commit message must not be empty".into());
         }
+        let argv = Self::commit_argv(message, amend, target_mode)?;
         Self::require_identity(&repo)?;
         let _repo_lock = repo_mutation_lock(&repo);
         let _guard = _repo_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard_staged_secrets(&repo, &[], secrets)?;
-        Self::commit_inner(&repo, message, amend)
+        Self::commit_inner_argv(&repo, &argv, amend)
     }
 
     fn commit_inner(repo: &Path, message: &str, amend: bool) -> Result<String, CommandError> {
+        let argv = Self::commit_argv(message, amend, None)?;
+        Self::commit_inner_argv(repo, &argv, amend)
+    }
+
+    fn commit_inner_argv(
+        repo: &Path,
+        argv: &[String],
+        amend: bool,
+    ) -> Result<String, CommandError> {
         Self::refuse_fixture_identity(repo, amend)?;
-        let mut args = vec!["commit"];
-        if amend && message.is_empty() {
-            args.push("--amend");
-            args.push("--no-edit");
-        } else {
-            args.push("-m");
-            args.push(message);
-            if amend {
-                args.push("--amend");
-            }
-        }
+        let args: Vec<&str> = argv.iter().skip(1).map(String::as_str).collect();
         git_text(repo, &args)
     }
 
@@ -2202,6 +2286,13 @@ Unset the local override with `git config --local --unset-all user.name` and \
             "--recount",
             "-",
         ]
+    }
+
+    /// Git's argv for `apply --unidiff-zero --recount -`: the line both
+    /// selective worktree discard and its undo judge and
+    /// [`Self::apply_patch_to_worktree`] runs.
+    pub fn apply_patch_to_worktree_argv() -> Vec<&'static str> {
+        vec!["git", "apply", "--unidiff-zero", "--recount", "-"]
     }
 
     /// Git's argv for creating a tag (annotated when `message` is given),
@@ -2707,6 +2798,53 @@ Unset the local override with `git config --local --unset-all user.name` and \
         let argv = Self::apply_patch_to_index_argv();
         git_with_stdin(&repo, &argv[1..], patch_content.as_bytes())?;
         Ok(())
+    }
+
+    /// Applies a unified diff patch directly to the working tree (without
+    /// `--cached`), used for selective hunk/line discard and undo recovery.
+    pub fn apply_patch_to_worktree(
+        repo_path: &str,
+        patch_content: &str,
+    ) -> Result<(), CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let _repo_lock = repo_mutation_lock(&repo);
+        let _guard = _repo_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let argv = Self::apply_patch_to_worktree_argv();
+        git_with_stdin(&repo, &argv[1..], patch_content.as_bytes())?;
+        Ok(())
+    }
+
+    /// Persists a forward patch as an ephemeral loose Git blob via
+    /// `git hash-object -w --stdin` and returns its validated OID.
+    pub fn store_discard_undo_patch(
+        repo_path: &str,
+        forward_patch: &str,
+    ) -> Result<String, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let _repo_lock = repo_mutation_lock(&repo);
+        let _guard = _repo_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let raw = git_with_stdin(
+            &repo,
+            &["hash-object", "-w", "--stdin"],
+            forward_patch.as_bytes(),
+        )?;
+        let oid = String::from_utf8_lossy(&raw).trim().to_string();
+        validate_oid(&oid)?;
+        Ok(oid)
+    }
+
+    /// Reads back a previously stored forward patch blob via `git cat-file -p`.
+    pub fn read_discard_undo_patch(
+        repo_path: &str,
+        blob_oid: &str,
+    ) -> Result<String, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        validate_oid(blob_oid)?;
+        git_text(&repo, &["cat-file", "-p", blob_oid])
     }
 
     pub fn execute_rebase_sequence(

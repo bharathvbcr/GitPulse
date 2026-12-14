@@ -62,6 +62,20 @@ export interface CheckoutOutcome {
 export type ResetMode = "soft" | "mixed" | "keep" | "hard";
 export type IndexAction = "stage" | "unstage";
 
+/** Mirrors the Rust `CommitTargetMode` tagged enum for `--fixup` / `--squash`. */
+export type CommitTargetMode =
+  | { kind: "fixup"; oid: string }
+  | { kind: "squash"; oid: string };
+
+/** Mirrors the Rust `FixupTargetCandidate` returned by `cmd_search_fixup_targets`. */
+export interface FixupTargetCandidate {
+  oid: string;
+  short_oid: string;
+  summary: string;
+  author_name: string;
+  timestamp: number;
+}
+
 /** How the current selection was created; decides what a preference flip may refetch. */
 export type SelectionKind = "file" | "commit" | "range" | "compare";
 

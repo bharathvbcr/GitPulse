@@ -367,6 +367,22 @@ pub struct ResetPreview {
     /// Commits in `HEAD..target` the branch would gain (a forward or
     /// sideways move rather than a rewind).
     pub gaining_total: usize,
+    /// Number of staged entries currently in the index (`git status --porcelain`).
+    #[serde(default)]
+    pub dirty_staged_count: usize,
+    /// Number of unstaged/untracked entries currently in the working tree.
+    #[serde(default)]
+    pub dirty_unstaged_count: usize,
+}
+
+/// Recent first-parent commit candidate for `--fixup` or `--squash` targeting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FixupTargetCandidate {
+    pub oid: String,
+    pub short_oid: String,
+    pub summary: String,
+    pub author_name: String,
+    pub timestamp: i64,
 }
 
 /// How many leaving commits a [`ResetPreview`] lists by name.
@@ -2344,6 +2360,9 @@ impl GitReader {
                 })
             })
             .collect();
+        let (dirty_staged_count, dirty_unstaged_count) =
+            Self::count_dirty_porcelain(&git_text(&repo, &["status", "--porcelain"])?);
+
         Ok(ResetPreview {
             branch,
             head,
@@ -2352,7 +2371,103 @@ impl GitReader {
             leaving_total,
             unreachable_total,
             gaining_total,
+            dirty_staged_count,
+            dirty_unstaged_count,
         })
+    }
+
+    fn count_dirty_porcelain(porcelain: &str) -> (usize, usize) {
+        let mut staged = 0usize;
+        let mut unstaged = 0usize;
+        for line in porcelain.lines() {
+            let bytes = line.as_bytes();
+            if bytes.len() < 2 {
+                continue;
+            }
+            let x = bytes[0];
+            let y = bytes[1];
+            if x == b'?' && y == b'?' {
+                unstaged += 1;
+                continue;
+            }
+            if x == b'!' && y == b'!' {
+                continue;
+            }
+            if x != b' ' {
+                staged += 1;
+            }
+            if y != b' ' {
+                unstaged += 1;
+            }
+        }
+        (staged, unstaged)
+    }
+
+    /// Queries recent first-parent branch commits for `--fixup` / `--squash`
+    /// targeting, optionally filtered case-insensitively by hash or subject.
+    pub fn search_fixup_targets(
+        repo_path: &str,
+        query: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<Vec<FixupTargetCandidate>, CommandError> {
+        let repo = validate_repo_git_safe(repo_path)?;
+        let desired = limit.unwrap_or(25).clamp(1, 100);
+        let needle = query.map(str::trim).unwrap_or("").to_lowercase();
+        let scan_cap = if needle.is_empty() {
+            desired
+        } else {
+            desired.max(200)
+        };
+        let max_arg = format!("--max-count={scan_cap}");
+        let output = git_text(
+            &repo,
+            &[
+                "log",
+                "--first-parent",
+                max_arg.as_str(),
+                "--format=%H%x00%h%x00%ct%x00%an%x00%s",
+            ],
+        );
+        let text = match output {
+            Ok(t) => t,
+            Err(_) => return Ok(Vec::new()),
+        };
+
+        let mut results = Vec::new();
+        for line in text.lines() {
+            let mut parts = line.splitn(5, '\0');
+            let Some(oid) = parts.next() else {
+                continue;
+            };
+            let Some(short_oid) = parts.next() else {
+                continue;
+            };
+            let timestamp = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+            let author_name = parts.next().unwrap_or("").to_string();
+            let summary = parts.next().unwrap_or("").to_string();
+            if validate_oid(oid).is_err() {
+                continue;
+            }
+            if !needle.is_empty() {
+                let matches = oid.to_lowercase().contains(&needle)
+                    || short_oid.to_lowercase().contains(&needle)
+                    || summary.to_lowercase().contains(&needle);
+                if !matches {
+                    continue;
+                }
+            }
+            results.push(FixupTargetCandidate {
+                oid: oid.to_string(),
+                short_oid: short_oid.to_string(),
+                summary,
+                author_name,
+                timestamp,
+            });
+            if results.len() >= desired {
+                break;
+            }
+        }
+        Ok(results)
     }
 
     /// Language statistics for the working tree, bounded by

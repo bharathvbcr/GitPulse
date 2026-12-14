@@ -21,8 +21,12 @@
     Bug,
     GitBranchPlus,
     RotateCcw,
+    Wrench,
+    ChevronDown,
   } from "@lucide/svelte";
-  import { createBranchAt, resetKeepTo } from "../branches/commitActions";
+  import { createBranchAt, resetToMode } from "../branches/commitActions";
+  import { handoffCommitTarget } from "../stores/commitTargetStore";
+  import type { ResetMode } from "../repos/storeTypes";
   import { historySelectionLabel, labelFor } from "../views/historyList";
   import {
     suspectsQuery,
@@ -51,6 +55,7 @@
   import FreshnessBadge from "./FreshnessBadge.svelte";
   import type { ProvenanceFreshness } from "../provenance/types";
   import { interfaceStore } from "../stores/interfaceStore";
+  import { LAYERS } from "../ui/layers";
   import { observeResize } from "../dom/observeResize";
   import {
     COMMIT_PANE_BOUNDS,
@@ -60,6 +65,38 @@
     nudgedPaneHeight,
     startPaneDrag,
   } from "../ui/paneHeight";
+
+  let resetMenuOpen = $state(false);
+  let dirtyFileCount = $derived($repoStore.statuses.length);
+
+  function closeResetMenu() {
+    resetMenuOpen = false;
+  }
+
+  async function runReset(mode: ResetMode) {
+    closeResetMenu();
+    if (!selectedCommit) return;
+    await resetToMode(selectedCommit.id, mode, actionLabel);
+  }
+
+  function startFixupOrSquash(mode: "fixup" | "squash") {
+    if (!selectedCommit) return;
+    handoffCommitTarget(mode, selectedCommit.id, selectedCommit.summary || "");
+  }
+
+  function handleWindowClickForReset(e: MouseEvent) {
+    if (!resetMenuOpen) return;
+    const target = e.target as HTMLElement | null;
+    if (!target?.closest("[data-commit-reset-split]")) {
+      resetMenuOpen = false;
+    }
+  }
+
+  function handleWindowKeydownForReset(e: KeyboardEvent) {
+    if (resetMenuOpen && e.key === "Escape") {
+      resetMenuOpen = false;
+    }
+  }
 
   // The pane's height is the reader's: dragged on its top edge or nudged with
   // the arrow keys, kept in the interface preferences, and capped against the
@@ -499,13 +536,100 @@
         </button>
         <button
           type="button"
-          class="flex items-center gap-1 rounded px-1 py-0.5 text-textMuted hover:bg-surfaceHover hover:text-danger"
-          onclick={() => void resetKeepTo(selectedCommit.id, actionLabel)}
-          title="Reset the current branch here (keeps local changes)… — previews which commits would leave the branch first"
-          aria-label="Reset the current branch to this commit"
+          class="flex items-center gap-1 rounded px-1 py-0.5 text-textMuted hover:bg-surfaceHover hover:text-textPrimary"
+          onclick={() => startFixupOrSquash("fixup")}
+          title="Bind this commit as a --fixup target in the commit composer"
+          aria-label="Fixup this commit"
+          data-testid="commit-details-fixup-btn"
         >
-          <RotateCcw size={13} /> Reset
+          <Wrench size={13} /> Fixup
         </button>
+        <button
+          type="button"
+          class="flex items-center gap-1 rounded px-1 py-0.5 text-textMuted hover:bg-surfaceHover hover:text-textPrimary"
+          onclick={() => startFixupOrSquash("squash")}
+          title="Bind this commit as a --squash target in the commit composer"
+          aria-label="Squash into this commit"
+          data-testid="commit-details-squash-btn"
+        >
+          Squash
+        </button>
+        <div class="relative inline-flex items-center" data-commit-reset-split>
+          <button
+            type="button"
+            class="flex items-center gap-1 rounded-l px-1.5 py-0.5 text-textMuted hover:bg-surfaceHover hover:text-danger"
+            onclick={() => void runReset("keep")}
+            title="Reset the current branch here (keeps local changes)… — previews leaving commits and dirty files first"
+            aria-label="Reset the current branch to this commit"
+            data-testid="commit-details-reset-primary-btn"
+          >
+            <RotateCcw size={13} /> Reset
+          </button>
+          <button
+            type="button"
+            class="flex items-center justify-center rounded-r px-1 py-0.5 text-textMuted hover:bg-surfaceHover hover:text-textPrimary"
+            onclick={(e) => {
+              e.stopPropagation();
+              resetMenuOpen = !resetMenuOpen;
+            }}
+            aria-haspopup="menu"
+            aria-expanded={resetMenuOpen}
+            aria-label="Choose reset mode"
+            title="Choose reset mode (Keep, Soft, Mixed, Hard)"
+            data-testid="commit-details-reset-menu-btn"
+          >
+            <ChevronDown size={12} />
+          </button>
+          {#if resetMenuOpen}
+            <div
+              role="menu"
+              aria-label="Reset mode options"
+              data-testid="commit-details-reset-dropdown"
+              class="absolute right-0 bottom-full mb-1 w-72 rounded-xl border border-edge bg-surface p-1 shadow-xl"
+              style="z-index: {LAYERS.POPOVER}"
+            >
+              <button
+                type="button"
+                role="menuitem"
+                class="flex w-full flex-col rounded-lg px-2.5 py-1.5 text-left hover:bg-surfaceHover"
+                onclick={() => void runReset("keep")}
+              >
+                <span class="text-meta font-medium text-textPrimary">Reset Keep (default)</span>
+                <span class="text-micro text-textMuted">Protect local edits while resetting branch</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                class="flex w-full flex-col rounded-lg px-2.5 py-1.5 text-left hover:bg-surfaceHover"
+                onclick={() => void runReset("soft")}
+              >
+                <span class="text-meta font-medium text-textPrimary">Reset Soft</span>
+                <span class="text-micro text-textMuted">Keep staged and working tree changes</span>
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                class="flex w-full flex-col rounded-lg px-2.5 py-1.5 text-left hover:bg-surfaceHover"
+                onclick={() => void runReset("mixed")}
+              >
+                <span class="text-meta font-medium text-textPrimary">Reset Mixed</span>
+                <span class="text-micro text-textMuted">Keep working tree, unstage changes</span>
+              </button>
+              <div class="gp-menu-sep my-1" role="separator"></div>
+              <button
+                type="button"
+                role="menuitem"
+                class="flex w-full flex-col rounded-lg px-2.5 py-1.5 text-left hover:bg-danger/10"
+                onclick={() => void runReset("hard")}
+              >
+                <span class="text-meta font-medium text-danger">
+                  Reset Hard{dirtyFileCount > 0 ? ` (discards ${dirtyFileCount} modified file${dirtyFileCount === 1 ? "" : "s"})` : ""}
+                </span>
+                <span class="text-micro text-danger/80">Discard all uncommitted changes</span>
+              </button>
+            </div>
+          {/if}
+        </div>
         <button
           type="button"
           class="flex items-center gap-1 rounded px-1 py-0.5 text-textMuted hover:bg-surfaceHover hover:text-textPrimary"
@@ -690,3 +814,5 @@
     </div>
   </div>
 {/if}
+
+<svelte:window onclick={handleWindowClickForReset} onkeydown={handleWindowKeydownForReset} />

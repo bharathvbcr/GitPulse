@@ -22,13 +22,16 @@
     Undo2,
     Hash,
     RotateCcw,
+    Wrench,
+    ChevronRight,
   } from "@lucide/svelte";
   import { copyText } from "../desktop/clipboard";
   import { toastStore } from "../stores/toastStore";
   import { reportFailure } from "../stores/mutationOutcome";
-  import { repoStore } from "../stores/repoStore";
+  import { repoStore, type ResetMode } from "../stores/repoStore";
   import { filterStore } from "../stores/filterStore";
-  import { createBranchAt, resetKeepTo } from "../branches/commitActions";
+  import { createBranchAt, resetToMode } from "../branches/commitActions";
+  import { handoffCommitTarget } from "../stores/commitTargetStore";
   import { shortRefLabel } from "../graph/refScope";
   import { portal } from "../dom/portal";
   import { LAYERS } from "../ui/layers";
@@ -87,6 +90,7 @@
 
   let isCopied = $state(false);
   let isMenuOpen = $state(false);
+  let resetSubmenuOpen = $state(false);
   let menuAnchor = $state<{ x: number; y: number }>({ x: 0, y: 0 });
   let menuEl = $state<HTMLDivElement | undefined>();
 
@@ -161,6 +165,7 @@
 
   function closeMenu() {
     isMenuOpen = false;
+    resetSubmenuOpen = false;
   }
 
   // One owner for both (branches/commitActions.ts), shared with the details
@@ -170,9 +175,14 @@
     await createBranchAt(row.id);
   }
 
-  async function resetHere() {
+  async function resetHere(mode: ResetMode = "keep") {
     closeMenu();
-    await resetKeepTo(row.id);
+    await resetToMode(row.id, mode);
+  }
+
+  function startCommitTarget(mode: "fixup" | "squash") {
+    closeMenu();
+    handoffCommitTarget(mode, row.id, row.summary || "");
   }
 
   async function checkoutHere() {
@@ -476,11 +486,63 @@
     <button
       role="menuitem"
       class="gp-menu-item"
-      onclick={() => void resetHere()}
+      onclick={() => startCommitTarget("fixup")}
     >
-      <RotateCcw size={12} class="text-textMuted" />
-      <span>Reset Branch Here (keep changes)…</span>
+      <Wrench size={12} class="text-textMuted" />
+      <span>Fixup this commit</span>
     </button>
+    <button
+      role="menuitem"
+      class="gp-menu-item"
+      onclick={() => startCommitTarget("squash")}
+    >
+      <Wrench size={12} class="text-textMuted" />
+      <span>Squash into this commit</span>
+    </button>
+    <button
+      role="menuitem"
+      class="gp-menu-item justify-between"
+      aria-expanded={resetSubmenuOpen}
+      onclick={() => (resetSubmenuOpen = !resetSubmenuOpen)}
+    >
+      <span class="flex items-center gap-2">
+        <RotateCcw size={12} class="text-textMuted" />
+        <span>Reset Branch Here</span>
+      </span>
+      <ChevronRight size={12} class="text-textMuted transition-transform {resetSubmenuOpen ? 'rotate-90' : ''}" />
+    </button>
+    {#if resetSubmenuOpen}
+      <div class="pl-4 space-y-0.5" role="group" aria-label="Reset modes">
+        <button
+          role="menuitem"
+          class="gp-menu-item"
+          onclick={() => void resetHere("keep")}
+        >
+          <span>Keep (default)</span>
+        </button>
+        <button
+          role="menuitem"
+          class="gp-menu-item"
+          onclick={() => void resetHere("soft")}
+        >
+          <span>Soft (keep staged &amp; worktree)</span>
+        </button>
+        <button
+          role="menuitem"
+          class="gp-menu-item"
+          onclick={() => void resetHere("mixed")}
+        >
+          <span>Mixed (unstage, keep worktree)</span>
+        </button>
+        <button
+          role="menuitem"
+          class="gp-menu-item text-danger"
+          onclick={() => void resetHere("hard")}
+        >
+          <span>Hard (discard all changes)</span>
+        </button>
+      </div>
+    {/if}
     <button
       role="menuitem"
       class="gp-menu-item"

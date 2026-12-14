@@ -23,6 +23,7 @@ import { plural, shortHash } from "../format";
 import { describeResetPreview } from "./resetPreview";
 import { historySelectionLabel } from "../views/historyList";
 import type { ResetPreview } from "./types";
+import type { ResetMode } from "../repos/storeTypes";
 
 /**
  * A new branch at `commitId`. The non-destructive way back to a commit a
@@ -47,16 +48,20 @@ export async function createBranchAt(commitId: string, label?: string): Promise<
 }
 
 /**
- * Moves the current branch to `commitId` with `reset --keep`.
+ * Moves the current branch to `commitId` with the chosen reset mode
+ * (`soft`, `mixed`, `keep`, or `hard`).
  *
  * The preview is read first so the confirmation names every commit the
- * branch would drop — and how many of them nothing else still reaches.
- * `--keep` never destroys uncommitted work: git refuses the reset when a
- * local change would be overwritten, and that refusal is what is shown. The
- * reset goes to the oid that was previewed, not to a name that could have
- * moved meanwhile. Resolves true when the branch moved.
+ * branch would drop — how many of them nothing else still reaches — plus
+ * exact staged and unstaged file counts. The reset goes to the oid that was
+ * previewed, not to a name that could have moved meanwhile. Resolves true
+ * when the branch moved.
  */
-export async function resetKeepTo(commitId: string, label?: string): Promise<boolean> {
+export async function resetToMode(
+  commitId: string,
+  mode: ResetMode,
+  label?: string,
+): Promise<boolean> {
   const repo = get(repoStore).currentPath;
   if (!repo || !commitId) return false;
   const target = repoStore.captureTarget();
@@ -69,22 +74,29 @@ export async function resetKeepTo(commitId: string, label?: string): Promise<boo
   }
   // The preview belongs to the repository it was read from.
   if (repo !== get(repoStore).currentPath) return false;
-  const described = describeResetPreview(preview, label);
+  const described = describeResetPreview(preview, label, mode);
   const confirmed = await askConfirm({
     title: described.title,
     message: described.message,
-    confirmLabel: "Reset",
-    destructive: preview.leaving_total > 0,
+    confirmLabel: mode === "hard" ? "Reset Hard" : "Reset",
+    destructive: mode === "hard" || preview.leaving_total > 0,
   });
   if (!confirmed) return false;
-  const outcome = await repoStore.resetTo("keep", preview.target, target);
+  const outcome = await repoStore.resetTo(mode, preview.target, target);
   if (!reportFailure(outcome, "Couldn't reset")) return false;
   // HEAD moved, so every reflog selector shifted: the label the details pane
   // would put in the next prompt (`HEAD@{2}`) now names a different entry.
   historySelectionLabel.set(null);
   toastStore.success(
-    `${preview.branch ?? "HEAD"} reset to ${shortHash(preview.target)}` +
+    `${preview.branch ?? "HEAD"} reset (${mode}) to ${shortHash(preview.target)}` +
       (preview.leaving_total > 0 ? ` — ${plural(preview.leaving_total, "commit")} left the branch` : ""),
   );
   return true;
+}
+
+/**
+ * Moves the current branch to `commitId` with `reset --keep`.
+ */
+export async function resetKeepTo(commitId: string, label?: string): Promise<boolean> {
+  return resetToMode(commitId, "keep", label);
 }

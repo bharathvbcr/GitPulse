@@ -22,9 +22,9 @@ use crate::engine::git_writer::{
 };
 use crate::engine::process::read_cancel::ReadScope;
 use crate::engine::{
-    BranchInfo, BranchStatsReport, FileStatus, GitReader, GitWriter, OperationAction, RemoteChange,
-    RemoteList, RepoOperation, ResetMode, StashAction, SubmoduleChange, SubmoduleList,
-    WorktreeInfo,
+    BranchInfo, BranchStatsReport, CommitTargetMode, DiscardReceipt, FileStatus,
+    FixupTargetCandidate, GitReader, GitWriter, OperationAction, RemoteChange, RemoteList,
+    RepoOperation, ResetMode, StashAction, SubmoduleChange, SubmoduleList, WorktreeInfo,
 };
 use crate::github::avatars::{load_author_avatars, AuthorAvatarQuery, AuthorAvatarReport};
 use crate::github::{

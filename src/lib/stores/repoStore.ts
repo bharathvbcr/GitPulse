@@ -98,7 +98,7 @@ import { watchStatesEqual, type WatchState } from "../repos/watchState";
 import { createSessionBook } from "../repos/sessionBook";
 import { createCommitDraftStore } from "./commitDraftStore";
 import { flushOnPageHide } from "../async/deferredWrite";
-import type { FilePatch } from "../diff/patchBuilder";
+import type { DiscardReceipt, FilePatch } from "../diff/patchBuilder";
 import type { ReleasePublishResult } from "../ops/model";
 import {
   ACTIVATION_FRESH_MS,
@@ -128,6 +128,7 @@ import {
   WORKTREE_ONLY,
 } from "../repos/mutationRunner";
 import type {
+  CommitTargetMode,
   MutationOutcome,
   MutationTarget,
   ResetMode,
@@ -146,6 +147,7 @@ import type {
 import { createProjectionCache, emptyProjected, project } from "../repos/projection";
 
 export type {
+  CommitTargetMode,
   MutationOutcome,
   MutationTarget,
   ResetMode,
@@ -852,6 +854,26 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         );
       }
     },
+    discardSelectivePatch: async (
+      filePatch: FilePatch,
+      target?: MutationTarget | null,
+    ): Promise<MutationOutcome<DiscardReceipt>> =>
+      runMutating<DiscardReceipt>(
+        "discard-patch",
+        filePatch.new_path,
+        (path) => invokeFn("cmd_discard_selective_patch", { repoPath: path, filePatch }),
+        { target, ...WORKTREE_ONLY },
+      ),
+    undoSelectiveDiscard: async (
+      undoToken: string,
+      target?: MutationTarget | null,
+    ): Promise<MutationOutcome<void>> =>
+      runMutating<void>(
+        "undo-discard-patch",
+        "restore discarded lines",
+        (path) => invokeFn("cmd_undo_selective_discard", { repoPath: path, undoToken }),
+        { target, ...WORKTREE_ONLY },
+      ),
     stageAll: () => runStageBatch("stage"),
     unstageAll: () => runStageBatch("unstage"),
     discardChanges: async (filePath: string, target?: MutationTarget | null) =>
@@ -863,9 +885,24 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       ),
     // `allowSecrets` is the person's "Commit anyway" after the secret scan
     // refused this commit (`secret_scan_blocked`); nothing else passes it.
-    commit: async (message: string, amend: boolean = false, allowSecrets: boolean = false) =>
-      runMutating("commit", message.split("\n")[0].slice(0, 80), (path) =>
-        invokeFn("cmd_commit", { repoPath: path, message, amend, allowSecrets }),
+    commit: async (
+      message: string,
+      amend: boolean = false,
+      allowSecrets: boolean = false,
+      targetMode?: CommitTargetMode | null,
+    ) =>
+      runMutating(
+        "commit",
+        message.split("\n")[0].slice(0, 80) ||
+          (targetMode ? `${targetMode.kind} ${targetMode.oid.slice(0, 7)}` : "commit"),
+        (path) =>
+          invokeFn("cmd_commit", {
+            repoPath: path,
+            message,
+            amend,
+            allowSecrets,
+            ...(targetMode ? { targetMode } : {}),
+          }),
       ),
     quickCommit: async (message: string, allowSecrets: boolean = false) =>
       runMutating("commit", message.split("\n")[0].slice(0, 80), (path) =>

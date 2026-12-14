@@ -223,6 +223,10 @@ export interface ResetPreview {
   /** Leaving commits no other branch, tag or remote ref reaches. */
   unreachable_total: number;
   gaining_total: number;
+  /** Staged index entries reported by `git status --porcelain`. */
+  dirty_staged_count?: number;
+  /** Unstaged/untracked working-tree entries reported by `git status --porcelain`. */
+  dirty_unstaged_count?: number;
 }
 
 export interface WorktreeDiffStat {

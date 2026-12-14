@@ -57,7 +57,7 @@ vi.mock("../stores/toastStore", () => ({
   },
 }));
 
-const { createBranchAt, resetKeepTo } = await import("./commitActions");
+const { createBranchAt, resetKeepTo, resetToMode } = await import("./commitActions");
 
 const OID = "a".repeat(40);
 const TARGET = "b".repeat(40);
@@ -171,5 +171,55 @@ describe("resetKeepTo", () => {
   it("never resets hard", async () => {
     await resetKeepTo(OID);
     expect(resetTo.mock.calls.every((call) => call[0] === "keep")).toBe(true);
+  });
+});
+
+describe("resetToMode", () => {
+  it("marks hard reset destructive even when no commit leaves the branch and renders dirty file counts", async () => {
+    preview = {
+      ...preview,
+      leaving: [],
+      leaving_total: 0,
+      unreachable_total: 0,
+      dirty_staged_count: 2,
+      dirty_unstaged_count: 3,
+    };
+    expect(await resetToMode(OID, "hard")).toBe(true);
+    const confirm = askConfirm.mock.calls[0]![0] as {
+      title: string;
+      message: string;
+      confirmLabel: string;
+      destructive: boolean;
+    };
+    expect(confirm.destructive).toBe(true);
+    expect(confirm.confirmLabel).toBe("Reset Hard");
+    expect(confirm.message).toContain("2 staged files");
+    expect(confirm.message).toContain("3 unstaged files");
+    expect(confirm.message).toContain("git reset --hard");
+    expect(resetTo).toHaveBeenCalledWith("hard", TARGET, { tabId: "tab-a", path: "/r/a" });
+  });
+
+  it("supports soft and mixed reset modes with mode-specific dirty-tree copy", async () => {
+    preview = {
+      ...preview,
+      leaving: [],
+      leaving_total: 0,
+      unreachable_total: 0,
+      dirty_staged_count: 1,
+      dirty_unstaged_count: 2,
+    };
+    expect(await resetToMode(OID, "mixed")).toBe(true);
+    expect((askConfirm.mock.calls[0]![0] as { message: string }).message).toContain(
+      "1 staged file will be unstaged",
+    );
+    expect(resetTo).toHaveBeenCalledWith("mixed", TARGET, { tabId: "tab-a", path: "/r/a" });
+
+    askConfirm.mockClear();
+    resetTo.mockClear();
+    expect(await resetToMode(OID, "soft")).toBe(true);
+    expect((askConfirm.mock.calls[0]![0] as { message: string }).message).toContain(
+      "git reset --soft",
+    );
+    expect(resetTo).toHaveBeenCalledWith("soft", TARGET, { tabId: "tab-a", path: "/r/a" });
   });
 });

@@ -64,13 +64,14 @@ pub use git_cli::{
 };
 pub use git_reader::{
     AuthorOwnership, BlameLine, BranchInfo, BranchStatsReport, BranchStatsUpdate,
-    CodeAgeDistribution, CommitDetails, CommitFileChange, DoraReport, FileStatus, GitReader,
-    KnowledgeReport, OrphanedFile, PulseCommitSummary, PulseExtensionChurn, PulseFileChurn,
-    PulseReport, ReflogEntry, RepoLanguageStat, TagInfo, TagList,
+    CodeAgeDistribution, CommitDetails, CommitFileChange, DoraReport, FileStatus,
+    FixupTargetCandidate, GitReader, KnowledgeReport, OrphanedFile, PulseCommitSummary,
+    PulseExtensionChurn, PulseFileChurn, PulseReport, ReflogEntry, RepoLanguageStat, TagInfo,
+    TagList,
 };
 pub use git_writer::{
-    GitWriter, OpRefEntry, OpSnapshotList, OpSnapshotSummary, OpUndoExpectation, OpUndoOutcome,
-    OpUndoPlan, RebaseActionKind, RebaseStep, ResetMode,
+    CommitTargetMode, DiscardReceipt, GitWriter, OpRefEntry, OpSnapshotList, OpSnapshotSummary,
+    OpUndoExpectation, OpUndoOutcome, OpUndoPlan, RebaseActionKind, RebaseStep, ResetMode,
 };
 pub use provenance::{ProvenanceFreshness, SessionEpisodeNote, VerificationNote};
 pub use remotes::{RemoteChange, RemoteInfo, RemoteList};

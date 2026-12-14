@@ -34,6 +34,10 @@ export interface FilePatch {
   hunks: UnifiedDiffHunk[];
 }
 
+export interface DiscardReceipt {
+  undo_token: string;
+}
+
 const HUNK_HEADER_RE = /^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@/;
 
 /**
