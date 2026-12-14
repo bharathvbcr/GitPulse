@@ -702,6 +702,32 @@ see [TRADEMARKS.md](TRADEMARKS.md).
 - Issues labelled [`good first issue`](https://github.com/bharathvbcr/GitPulse/labels/good%20first%20issue)
   and [`help wanted`](https://github.com/bharathvbcr/GitPulse/labels/help%20wanted).
 
+### Early-Tester Bounty Program
+
+The [Waylode Labs Bounty Portal](https://waylode.vbcr.dev/bounties) pairs scoped
+issues in this repository (labelled `bounty:eligible`) with non-transferable
+compute credit grants for the 50-slot early-tester cohort:
+
+| Tier | Scope | Manvi AWS Bedrock | Sandboxed Agent VM | Total |
+| --- | --- | --- | --- | --- |
+| **T1 Bug** | Reproducible bug report with clean fix & regression test | $10 | $5 | $15 |
+| **T2 Fix** | Scoped defect, UI polish, or edge-case fix with tests | $25 | $10 | $35 |
+| **T3 Feature** | Scoped feature or multi-layer improvement with full CI pass | $50 | $25 | $75 |
+
+Program rules:
+
+- **Escrow lock:** Claiming an open issue on the bounty portal reserves a 7-day
+  escrow lock (one active lock per GitHub account; expired locks return to the
+  pool automatically).
+- **Eligibility & authorship:** GitHub account age must be at least 30 days, and
+  the pull request author must match the claimant.
+- **Submission requirements:** Reference `Fixes #<issue>` in the pull request,
+  follow Conventional Commits, sign off every commit with DCO 1.1
+  (`git commit -s`), and pass required CI checks.
+- **Grant issuance:** Credits are granted after maintainer approval and merge.
+  Grants are non-transferable and scoped exclusively to the Manvi AWS Bedrock
+  pool and sandboxed agent VMs.
+
 ### Recognition
 
 Every kind of contribution counts — code, documentation, design, bug reports, testing,
