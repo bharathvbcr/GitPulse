@@ -5714,6 +5714,26 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
     if let Some(refusal) = crate::tool_config::mcp_tool_refusal(name) {
         return Err(refusal);
     }
+    if let Some(repo_arg) = arguments
+        .get("repo_path")
+        .or_else(|| arguments.get("worktree_path"))
+        .or_else(|| arguments.get("cwd"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if crate::insights::spend::resolve_git_root_from_path(repo_arg).is_some() {
+            let sid = arguments
+                .get("session_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(refusal) = crate::insights::spend_governor::check_mcp_budget(repo_arg, sid)
+            {
+                return Err(refusal);
+            }
+        }
+    }
     let arguments = &*with_current_board_status(name, arguments);
     // The schema refuses what it can say (bounds, enums, unknown keys); `parse`
     // then reads the accepted call into the tool's struct, and refuses what the

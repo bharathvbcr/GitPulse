@@ -2,10 +2,20 @@ import { invoke } from "../ipc/invoke";
 import type { MaviSummary } from "../mavi/types";
 import type { TokenTotals } from "../ledger/runTimeline";
 
+export interface SpendOverrideLease {
+  id: string;
+  expires_at_utc: string;
+  extra_daily_usd: number;
+  extra_session_usd: number;
+  session_id?: string;
+  reason?: string;
+}
+
 export interface SpendBreakerConfig {
   enabled: boolean;
   daily_cap_usd: number | null;
   session_cap_usd: number | null;
+  overrides?: SpendOverrideLease[];
 }
 
 export interface SessionSpendRow {
@@ -19,6 +29,7 @@ export interface SessionSpendRow {
   cost_usd: number;
   cost_nano_usd: number;
   tripped: boolean;
+  active_today?: boolean;
 }
 
 export interface SpendBreakerStatus {
@@ -27,6 +38,9 @@ export interface SpendBreakerStatus {
   daily_tripped: boolean;
   tripped_sessions: string[];
   reason?: string;
+  effective_daily_cap_usd?: number;
+  effective_session_cap_usd?: number;
+  active_overrides?: SpendOverrideLease[];
 }
 
 export interface SpendSummary {
@@ -86,11 +100,108 @@ export function inferContextWindowTokens(model: string | null | undefined): numb
   return 200_000;
 }
 
+export interface SpendBoostPreset {
+  id: string;
+  label: string;
+  extraUsd: number;
+  durationMinutes: number;
+}
+
+export const SPEND_BOOST_PRESETS: readonly SpendBoostPreset[] = [
+  { id: "boost-5-30m", label: "+$5 / 30m", extraUsd: 5, durationMinutes: 30 },
+  { id: "boost-10-60m", label: "+$10 / 1h", extraUsd: 10, durationMinutes: 60 },
+  { id: "boost-25-120m", label: "+$25 / 2h", extraUsd: 25, durationMinutes: 120 },
+];
+
+export function getActiveOverrides(
+  overrides: readonly SpendOverrideLease[] | undefined,
+  nowMs: number = Date.now(),
+): SpendOverrideLease[] {
+  if (!overrides || overrides.length === 0) return [];
+  return overrides.filter((lease) => {
+    const exp = Date.parse(lease.expires_at_utc);
+    return Number.isFinite(exp) && exp > nowMs;
+  });
+}
+
+export function formatRemainingTime(
+  expiresAtUtc: string,
+  nowMs: number = Date.now(),
+): string | null {
+  const exp = Date.parse(expiresAtUtc);
+  if (!Number.isFinite(exp)) return null;
+  const diffSec = Math.floor((exp - nowMs) / 1000);
+  if (diffSec <= 0) return null;
+  const hours = Math.floor(diffSec / 3600);
+  const mins = Math.floor((diffSec % 3600) / 60);
+  const secs = diffSec % 60;
+  if (hours > 0) return `${hours}h ${mins}m`;
+  if (mins > 0) return `${mins}m ${secs}s`;
+  return `${secs}s`;
+}
+
+export function computeBurnRateUsdPerHour(
+  maviSummaries: readonly MaviSummary[],
+  nowMs: number = Date.now(),
+): number | null {
+  let totalCost = 0;
+  let earliestStart = Number.POSITIVE_INFINITY;
+  for (const s of maviSummaries) {
+    if (s.phase === "ended") continue;
+    if (Number.isFinite(s.cost_usd) && s.cost_usd > 0) {
+      totalCost += s.cost_usd;
+    }
+    if (Number.isFinite(s.started_at_ms) && s.started_at_ms > 0) {
+      earliestStart = Math.min(earliestStart, s.started_at_ms);
+    }
+  }
+  if (totalCost <= 0 || !Number.isFinite(earliestStart)) return null;
+  const elapsedMs = Math.max(nowMs - earliestStart, 60_000);
+  return totalCost / (elapsedMs / 3_600_000);
+}
+
+export function buildTimedOverrideLease(opts: {
+  extraDailyUsd: number;
+  extraSessionUsd: number;
+  durationMinutes: number;
+  sessionId?: string | null;
+  reason?: string;
+  nowMs?: number;
+}): SpendOverrideLease {
+  const now = opts.nowMs ?? Date.now();
+  const expiresAt = new Date(now + opts.durationMinutes * 60_000).toISOString();
+  const rand = Math.random().toString(36).slice(2, 8);
+  const lease: SpendOverrideLease = {
+    id: `ovr-${now}-${rand}`,
+    expires_at_utc: expiresAt,
+    extra_daily_usd: opts.extraDailyUsd,
+    extra_session_usd: opts.extraSessionUsd,
+  };
+  if (opts.sessionId && opts.sessionId.trim()) {
+    lease.session_id = opts.sessionId.trim();
+  }
+  if (opts.reason && opts.reason.trim()) {
+    lease.reason = opts.reason.trim();
+  }
+  return lease;
+}
+
 export const spendApi = {
   summary: async (repoPath: string): Promise<SpendSummary> =>
     invoke<SpendSummary>("cmd_spend_summary", { repoPath }),
-  saveBreakers: async (config: SpendBreakerConfig): Promise<SpendBreakerConfig> =>
-    invoke<SpendBreakerConfig>("cmd_spend_breakers_save", { config }),
+  saveBreakers: async (
+    config: SpendBreakerConfig,
+    repoPath?: string | null,
+  ): Promise<SpendBreakerConfig> => {
+    const trimmed = repoPath?.trim();
+    if (trimmed) {
+      return invoke<SpendBreakerConfig>("cmd_spend_breakers_save", {
+        config,
+        repoPath: trimmed,
+      });
+    }
+    return invoke<SpendBreakerConfig>("cmd_spend_breakers_save", { config });
+  },
 };
 
 /**

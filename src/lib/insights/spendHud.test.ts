@@ -1,9 +1,14 @@
 import { describe, expect, it } from "vitest";
 import {
+  buildTimedOverrideLease,
+  computeBurnRateUsdPerHour,
   computeLiveSpendHud,
   formatCompactTokens,
+  formatRemainingTime,
   formatUsd,
+  getActiveOverrides,
   inferContextWindowTokens,
+  SPEND_BOOST_PRESETS,
   type SpendSummary,
 } from "./spendHud";
 
@@ -93,5 +98,57 @@ describe("spendHud", () => {
     });
     expect(hud.alertLevel).toBe("tripped");
     expect(hud.alertReason).toBe("Daily $25.00 cap reached");
+  });
+
+  it("filters active timed overrides, formats countdowns, and builds preset leases", () => {
+    const now = Date.UTC(2026, 11, 14, 12, 0, 0);
+    const activeLease = buildTimedOverrideLease({
+      extraDailyUsd: 5,
+      extraSessionUsd: 5,
+      durationMinutes: 30,
+      sessionId: "sess-1",
+      reason: "HUD boost",
+      nowMs: now,
+    });
+    const expiredLease = {
+      ...activeLease,
+      id: "ovr-expired",
+      expires_at_utc: new Date(now - 10_000).toISOString(),
+    };
+
+    expect(SPEND_BOOST_PRESETS.length).toBeGreaterThanOrEqual(3);
+    expect(getActiveOverrides([activeLease, expiredLease], now)).toEqual([activeLease]);
+    expect(formatRemainingTime(activeLease.expires_at_utc, now)).toBe("30m 0s");
+    expect(formatRemainingTime(expiredLease.expires_at_utc, now)).toBeNull();
+    expect(activeLease.session_id).toBe("sess-1");
+  });
+
+  it("computes live burn rate in USD/hr from active Mavi sessions", () => {
+    const now = Date.UTC(2026, 11, 14, 12, 30, 0);
+    const rate = computeBurnRateUsdPerHour(
+      [
+        {
+          id: "m1",
+          backend: "claude",
+          target: { kind: "local", root: "/repo" },
+          mode: "edit",
+          model: "claude-sonnet-4-6",
+          phase: "working",
+          conversation_id: null,
+          pending: 0,
+          turns: 2,
+          cost_usd: 2.5,
+          touched: [],
+          background_tasks: 0,
+          started_at_ms: now - 30 * 60_000,
+          last_activity_ms: now,
+          exit: null,
+          exit_ok: false,
+          last_turn: null,
+        },
+      ],
+      now,
+    );
+    expect(rate).toBeCloseTo(5.0, 4);
   });
 });

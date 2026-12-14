@@ -21,6 +21,7 @@ pub mod merge_conflicts;
 #[cfg(test)]
 mod merge_conflicts_bench_tests;
 pub mod spend;
+pub mod spend_governor;
 
 pub use crate::engine::worktree::ScanDeadline;
 pub use app_facets::{

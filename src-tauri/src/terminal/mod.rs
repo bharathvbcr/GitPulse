@@ -3460,6 +3460,13 @@ pub fn spawn_session_recorded_isolated<R: tauri::Runtime>(
     hints: session_ledger::SpawnHints,
     isolation: Option<crate::isolation::policy::IsolationSpawnSpec>,
 ) -> Result<TerminalSpawned, CommandError> {
+    if crate::insights::spend::resolve_git_root_from_path(repo_path).is_some() {
+        let budget =
+            crate::insights::spend_governor::SpendGovernor::global().check_budget(repo_path, None);
+        if !budget.allowed {
+            return Err(CommandError::plain(budget.refusal_message()));
+        }
+    }
     spawn_session_with_isolation(
         app, state, repo_path, start_dir, rows, cols, program, args, env, output, None, hints,
         isolation,

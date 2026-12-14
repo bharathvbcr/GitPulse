@@ -407,6 +407,21 @@ pub fn nano_to_usd(nano: u64) -> f64 {
     (nano as f64) / NANO_PER_USD
 }
 
+/// Time-bounded, audited budget boost lease stored inside `spend-breakers.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpendOverrideLease {
+    pub id: String,
+    pub expires_at_utc: String,
+    #[serde(default)]
+    pub extra_daily_usd: f64,
+    #[serde(default)]
+    pub extra_session_usd: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 /// Configurable solo daily & per-session USD runaway circuit breakers (100% local & free in Primary).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SpendBreakerConfig {
@@ -415,6 +430,8 @@ pub struct SpendBreakerConfig {
     pub daily_cap_usd: Option<f64>,
     #[serde(default)]
     pub session_cap_usd: Option<f64>,
+    #[serde(default)]
+    pub overrides: Vec<SpendOverrideLease>,
 }
 
 impl Default for SpendBreakerConfig {
@@ -423,8 +440,135 @@ impl Default for SpendBreakerConfig {
             enabled: true,
             daily_cap_usd: Some(25.0),
             session_cap_usd: Some(5.0),
+            overrides: Vec::new(),
         }
     }
+}
+
+const MAX_OVERRIDES: usize = 64;
+
+pub(crate) fn now_utc_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(0))
+}
+
+/// Parses an ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ` or `YYYY-MM-DDTHH:MM:SS.sssZ`)
+/// into Unix epoch milliseconds without external dependencies.
+pub fn parse_iso8601_utc_ms(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    let s = s.strip_suffix('Z').or_else(|| s.strip_suffix('z'))?;
+    let (date_part, time_part) = s.split_once('T')?;
+    let mut d_iter = date_part.split('-');
+    let year: i64 = d_iter.next()?.parse().ok()?;
+    let month: u32 = d_iter.next()?.parse().ok()?;
+    let day: u32 = d_iter.next()?.parse().ok()?;
+    if d_iter.next().is_some() || !(1970..=9999).contains(&year) || !(1..=12).contains(&month) {
+        return None;
+    }
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => return None,
+    };
+    if day < 1 || day > max_day {
+        return None;
+    }
+    let (hms_part, frac_part) = match time_part.split_once('.') {
+        Some((hms, frac)) => (hms, Some(frac)),
+        None => (time_part, None),
+    };
+    let mut t_iter = hms_part.split(':');
+    let hour: u64 = t_iter.next()?.parse().ok()?;
+    let min: u64 = t_iter.next()?.parse().ok()?;
+    let sec: u64 = t_iter.next()?.parse().ok()?;
+    if t_iter.next().is_some() || hour > 23 || min > 59 || sec > 59 {
+        return None;
+    }
+    let millis: u64 = match frac_part {
+        None => 0,
+        Some(frac) => {
+            if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let padded = format!("{frac:0<3}");
+            padded.get(0..3)?.parse().ok()?
+        }
+    };
+    // Howard Hinnant's civil-from-days inverse: days since 1970-01-01.
+    let y = year - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(month);
+    let d = u64::from(day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days_since_epoch = era * 146_097 + doe as i64 - 719_468;
+    if days_since_epoch < 0 {
+        return None;
+    }
+    let total_secs = (days_since_epoch as u64)
+        .checked_mul(86_400)?
+        .checked_add(hour * 3600 + min * 60 + sec)?;
+    total_secs.checked_mul(1000)?.checked_add(millis)
+}
+
+/// Returns non-expired override leases at `now_ms`.
+pub fn active_overrides_at<'a>(
+    breakers: &'a SpendBreakerConfig,
+    now_ms: u64,
+) -> Vec<&'a SpendOverrideLease> {
+    breakers
+        .overrides
+        .iter()
+        .filter(|lease| {
+            parse_iso8601_utc_ms(&lease.expires_at_utc).is_some_and(|exp_ms| exp_ms > now_ms)
+        })
+        .collect()
+}
+
+/// Computes effective daily and per-session USD caps at `now_ms`, adding active
+/// override boosts (respecting optional `session_id` scoping).
+pub fn effective_caps_at(
+    breakers: &SpendBreakerConfig,
+    session_id: Option<&str>,
+    now_ms: u64,
+) -> (Option<f64>, Option<f64>) {
+    let active = active_overrides_at(breakers, now_ms);
+    let target_sid = session_id.map(str::trim).filter(|s| !s.is_empty());
+    let extra_daily: f64 = active
+        .iter()
+        .filter(|lease| match (lease.session_id.as_deref(), target_sid) {
+            (None, _) => true,
+            (Some(scope), Some(sid)) => scope.trim() == sid,
+            (Some(_), None) => true,
+        })
+        .map(|lease| lease.extra_daily_usd.max(0.0))
+        .sum();
+    let extra_session: f64 = active
+        .iter()
+        .filter(|lease| match (lease.session_id.as_deref(), target_sid) {
+            (None, _) => true,
+            (Some(scope), Some(sid)) => scope.trim() == sid,
+            (Some(_), None) => false,
+        })
+        .map(|lease| lease.extra_session_usd.max(0.0))
+        .sum();
+    let eff_daily = breakers
+        .daily_cap_usd
+        .map(|base| (base + extra_daily).min(MAX_CAP_USD * 2.0));
+    let eff_session = breakers
+        .session_cap_usd
+        .map(|base| (base + extra_session).min(MAX_CAP_USD * 2.0));
+    (eff_daily, eff_session)
 }
 
 pub fn validate_breaker_config(cfg: &SpendBreakerConfig) -> Result<(), String> {
@@ -440,31 +584,83 @@ pub fn validate_breaker_config(cfg: &SpendBreakerConfig) -> Result<(), String> {
             }
         }
     }
+    if cfg.overrides.len() > MAX_OVERRIDES {
+        return Err(format!(
+            "At most {MAX_OVERRIDES} spend override leases may be stored."
+        ));
+    }
+    for lease in &cfg.overrides {
+        if lease.id.trim().is_empty() || lease.id.len() > 128 {
+            return Err("Spend override lease id must be non-empty (<= 128 chars).".to_string());
+        }
+        if parse_iso8601_utc_ms(&lease.expires_at_utc).is_none() {
+            return Err(format!(
+                "Spend override '{}' has invalid expires_at_utc '{}'.",
+                lease.id, lease.expires_at_utc
+            ));
+        }
+        if !lease.extra_daily_usd.is_finite()
+            || lease.extra_daily_usd < 0.0
+            || lease.extra_daily_usd > MAX_CAP_USD
+        {
+            return Err(format!(
+                "Spend override '{}' extra_daily_usd must be between $0 and ${MAX_CAP_USD:.0}.",
+                lease.id
+            ));
+        }
+        if !lease.extra_session_usd.is_finite()
+            || lease.extra_session_usd < 0.0
+            || lease.extra_session_usd > MAX_CAP_USD
+        {
+            return Err(format!(
+                "Spend override '{}' extra_session_usd must be between $0 and ${MAX_CAP_USD:.0}.",
+                lease.id
+            ));
+        }
+        if lease.extra_daily_usd <= 0.0 && lease.extra_session_usd <= 0.0 {
+            return Err(format!(
+                "Spend override '{}' must add positive daily or session headroom.",
+                lease.id
+            ));
+        }
+    }
     Ok(())
 }
 
-pub fn load_breaker_config_in_dir(config_dir: Option<&Path>) -> SpendBreakerConfig {
+/// Strictly loads `spend-breakers.json`. Missing config directory or missing file
+/// returns `Ok(SpendBreakerConfig::default())`; an unreadable, corrupt, or invalid
+/// existing file returns `Err` so armed execution paths can fail closed.
+pub fn load_breaker_config_strict_in_dir(
+    config_dir: Option<&Path>,
+) -> Result<SpendBreakerConfig, String> {
     let Some(dir) = config_dir else {
-        return SpendBreakerConfig::default();
+        return Ok(SpendBreakerConfig::default());
     };
     let path = dir.join(SPEND_BREAKERS_FILE);
-    let Ok(meta) = std::fs::symlink_metadata(&path) else {
-        return SpendBreakerConfig::default();
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(SpendBreakerConfig::default());
+        }
+        Err(e) => {
+            return Err(format!("Could not stat {SPEND_BREAKERS_FILE}: {e}"));
+        }
     };
     if !meta.is_file() || meta.len() > MAX_CONFIG_BYTES {
-        return SpendBreakerConfig::default();
+        return Err(format!(
+            "{SPEND_BREAKERS_FILE} is not a regular file or exceeds {MAX_CONFIG_BYTES} bytes."
+        ));
     }
-    let Ok(bytes) = std::fs::read(&path) else {
-        return SpendBreakerConfig::default();
-    };
-    let Ok(cfg) = serde_json::from_slice::<SpendBreakerConfig>(&bytes) else {
-        return SpendBreakerConfig::default();
-    };
-    if validate_breaker_config(&cfg).is_ok() {
-        cfg
-    } else {
-        SpendBreakerConfig::default()
-    }
+    let bytes =
+        std::fs::read(&path).map_err(|e| format!("Could not read {SPEND_BREAKERS_FILE}: {e}"))?;
+    let cfg = serde_json::from_slice::<SpendBreakerConfig>(&bytes)
+        .map_err(|e| format!("Could not parse {SPEND_BREAKERS_FILE}: {e}"))?;
+    validate_breaker_config(&cfg)?;
+    Ok(cfg)
+}
+
+pub fn load_breaker_config_in_dir(config_dir: Option<&Path>) -> SpendBreakerConfig {
+    load_breaker_config_strict_in_dir(config_dir).unwrap_or_default()
 }
 
 pub fn save_breaker_config_in_dir(
@@ -491,6 +687,8 @@ pub struct SessionSpendRow {
     pub cost_usd: f64,
     pub cost_nano_usd: u64,
     pub tripped: bool,
+    #[serde(default)]
+    pub active_today: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -501,6 +699,12 @@ pub struct SpendBreakerStatus {
     pub tripped_sessions: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_daily_cap_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_session_cap_usd: Option<f64>,
+    #[serde(default)]
+    pub active_overrides: Vec<SpendOverrideLease>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -603,12 +807,21 @@ fn parse_usage_detail(detail_json: Option<&str>) -> Option<(TokenUsage, Option<S
     Some((usage, model))
 }
 
-/// Evaluates solo daily/session runaway circuit breakers (100% local & free in Primary).
-pub fn evaluate_breakers(
+/// Evaluates solo daily/session runaway circuit breakers at `now_ms`, ignoring
+/// expired overrides and scoping session caps to active-today sessions (or an
+/// explicitly targeted `session_id`) so historical over-cap sessions never latch
+/// the breaker on later days.
+pub fn evaluate_breakers_at(
     breakers: &SpendBreakerConfig,
     today_cost_usd: f64,
     sessions: &[SessionSpendRow],
+    target_session_id: Option<&str>,
+    now_ms: u64,
 ) -> SpendBreakerStatus {
+    let active_overrides: Vec<SpendOverrideLease> = active_overrides_at(breakers, now_ms)
+        .into_iter()
+        .cloned()
+        .collect();
     if !breakers.enabled {
         return SpendBreakerStatus {
             armed: false,
@@ -616,33 +829,52 @@ pub fn evaluate_breakers(
             daily_tripped: false,
             tripped_sessions: Vec::new(),
             reason: None,
+            effective_daily_cap_usd: None,
+            effective_session_cap_usd: None,
+            active_overrides,
         };
     }
-    let daily_tripped = breakers
-        .daily_cap_usd
-        .is_some_and(|cap| cap > 0.0 && today_cost_usd >= cap);
-    let tripped_sessions: Vec<String> = breakers
-        .session_cap_usd
-        .map(|cap| {
-            sessions
-                .iter()
-                .filter(|s| cap > 0.0 && s.cost_usd >= cap)
-                .map(|s| s.session_id.clone())
-                .collect()
-        })
-        .unwrap_or_default();
+    let (effective_daily_cap_usd, effective_session_cap_usd) =
+        effective_caps_at(breakers, target_session_id, now_ms);
+    let daily_tripped =
+        effective_daily_cap_usd.is_some_and(|cap| cap > 0.0 && today_cost_usd >= cap);
+    let target_sid = target_session_id.map(str::trim).filter(|s| !s.is_empty());
+    let tripped_sessions: Vec<String> = if breakers.session_cap_usd.is_some() {
+        sessions
+            .iter()
+            .filter(|s| {
+                let in_scope = match target_sid {
+                    Some(sid) => s.session_id == sid,
+                    None => s.active_today,
+                };
+                if !in_scope {
+                    return false;
+                }
+                let (_, eff_cap) = effective_caps_at(breakers, Some(&s.session_id), now_ms);
+                eff_cap.is_some_and(|cap| cap > 0.0 && s.cost_usd >= cap)
+            })
+            .map(|s| s.session_id.clone())
+            .collect()
+    } else {
+        Vec::new()
+    };
     let tripped = daily_tripped || !tripped_sessions.is_empty();
     let reason = if daily_tripped {
         Some(format!(
             "Daily AI spend cap reached (${:.2} / ${:.2}).",
             today_cost_usd,
-            breakers.daily_cap_usd.unwrap_or(0.0)
+            effective_daily_cap_usd.unwrap_or(0.0)
         ))
     } else if !tripped_sessions.is_empty() {
+        let cap_shown = tripped_sessions
+            .first()
+            .and_then(|sid| effective_caps_at(breakers, Some(sid), now_ms).1)
+            .or(effective_session_cap_usd)
+            .unwrap_or(0.0);
         Some(format!(
             "{} session(s) reached the ${:.2} per-session runaway cap.",
             tripped_sessions.len(),
-            breakers.session_cap_usd.unwrap_or(0.0)
+            cap_shown
         ))
     } else {
         None
@@ -653,7 +885,19 @@ pub fn evaluate_breakers(
         daily_tripped,
         tripped_sessions,
         reason,
+        effective_daily_cap_usd,
+        effective_session_cap_usd,
+        active_overrides,
     }
+}
+
+/// Evaluates solo daily/session runaway circuit breakers (100% local & free in Primary).
+pub fn evaluate_breakers(
+    breakers: &SpendBreakerConfig,
+    today_cost_usd: f64,
+    sessions: &[SessionSpendRow],
+) -> SpendBreakerStatus {
+    evaluate_breakers_at(breakers, today_cost_usd, sessions, None, now_utc_ms())
 }
 
 /// Computes local AI spend summary and circuit-breaker verdict from ingested
@@ -674,7 +918,7 @@ pub fn spend_summary_in_dir(
         None => default_period,
     };
     let (catalog, pricing_source) = load_pricing_catalog(config_dir);
-    let breakers = load_breaker_config_in_dir(config_dir);
+    let breakers = load_breaker_config_strict_in_dir(config_dir).map_err(CommandError::plain)?;
 
     let mut today_nano: u64 = 0;
     let mut month_nano: u64 = 0;
@@ -689,6 +933,7 @@ pub fn spend_summary_in_dir(
         model: String,
         usage: TokenUsage,
         cost_nano: u64,
+        active_today: bool,
     }
     let mut by_session: BTreeMap<String, SessionAccum> = BTreeMap::new();
 
@@ -728,8 +973,9 @@ pub fn spend_summary_in_dir(
             let pricing = resolve_model_pricing(&catalog, model_opt.as_deref(), &agent_kind);
             let nano = compute_cost_nano_usd(usage, pricing);
 
+            let is_today = ev.ts_utc.starts_with(today_prefix);
             month_nano = month_nano.saturating_add(nano);
-            if ev.ts_utc.starts_with(today_prefix) {
+            if is_today {
                 today_nano = today_nano.saturating_add(nano);
             }
             total_input = total_input.saturating_add(usage.input);
@@ -745,6 +991,9 @@ pub fn spend_summary_in_dir(
                 .unwrap_or("unknown")
                 .to_string();
             let entry = by_session.entry(sid).or_default();
+            if is_today {
+                entry.active_today = true;
+            }
             if entry.agent_kind.is_empty() {
                 entry.agent_kind = agent_kind;
             }
@@ -766,16 +1015,18 @@ pub fn spend_summary_in_dir(
         after_id = last_id;
     }
 
-    let session_cap = if breakers.enabled {
-        breakers.session_cap_usd
-    } else {
-        None
-    };
+    let now_ms = now_utc_ms();
     let mut sessions: Vec<SessionSpendRow> = by_session
         .into_iter()
         .map(|(session_id, acc)| {
             let cost_usd = nano_to_usd(acc.cost_nano);
-            let tripped = session_cap.is_some_and(|cap| cap > 0.0 && cost_usd >= cap);
+            let (_, eff_cap) = if breakers.enabled {
+                effective_caps_at(&breakers, Some(&session_id), now_ms)
+            } else {
+                (None, None)
+            };
+            let tripped =
+                acc.active_today && eff_cap.is_some_and(|cap| cap > 0.0 && cost_usd >= cap);
             SessionSpendRow {
                 session_id,
                 agent_kind: acc.agent_kind,
@@ -787,6 +1038,7 @@ pub fn spend_summary_in_dir(
                 cost_usd,
                 cost_nano_usd: acc.cost_nano,
                 tripped,
+                active_today: acc.active_today,
             }
         })
         .collect();
@@ -797,7 +1049,7 @@ pub fn spend_summary_in_dir(
     });
 
     let today_cost_usd = nano_to_usd(today_nano);
-    let breaker_status = evaluate_breakers(&breakers, today_cost_usd, &sessions);
+    let breaker_status = evaluate_breakers_at(&breakers, today_cost_usd, &sessions, None, now_ms);
 
     Ok(SpendSummary {
         repo_path: repo_str,
@@ -818,7 +1070,7 @@ pub fn spend_summary_in_dir(
 }
 
 /// Walks ancestors of `raw` to locate the enclosing git repository or worktree root.
-fn resolve_git_root_from_path(raw: &str) -> Option<String> {
+pub(crate) fn resolve_git_root_from_path(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -835,53 +1087,102 @@ fn resolve_git_root_from_path(raw: &str) -> Option<String> {
     None
 }
 
+fn evaluate_repo_refusal_in_dir(
+    repo_root: &str,
+    session_id: &str,
+    config_dir: Option<&Path>,
+    breakers: &SpendBreakerConfig,
+) -> Option<String> {
+    let summary = match spend_summary_in_dir(repo_root, config_dir, None, None) {
+        Ok(s) => s,
+        Err(e) => {
+            if e.contains("REPOSITORY_TRUST_REQUIRED") {
+                return None;
+            }
+            return Some(format!(
+                "spend_breaker_tripped: Could not verify spend ledger ({}). Failing closed while spend circuit breaker is armed. Check Settings -> Agents -> Spend Circuit Breakers.",
+                e.message()
+            ));
+        }
+    };
+    let sid = session_id.trim();
+    let target_sid = if sid.is_empty() { None } else { Some(sid) };
+    let now_ms = now_utc_ms();
+    let status = evaluate_breakers_at(
+        breakers,
+        summary.today_cost_usd,
+        &summary.sessions,
+        target_sid,
+        now_ms,
+    );
+    if status.daily_tripped {
+        let detail = status
+            .reason
+            .unwrap_or_else(|| "Daily AI spend cap reached.".to_string());
+        return Some(format!(
+            "spend_breaker_tripped: {detail} Grant a timed override or adjust caps in Settings -> Agents to resume."
+        ));
+    }
+    if let Some(sid) = target_sid {
+        if status.tripped_sessions.iter().any(|s| s == sid) {
+            let cap = status
+                .effective_session_cap_usd
+                .or(breakers.session_cap_usd)
+                .unwrap_or(0.0);
+            return Some(format!(
+                "spend_breaker_tripped: Session {sid} reached the ${cap:.2} per-session AI spend circuit breaker cap. Grant a timed override or adjust caps in Settings -> Agents to resume."
+            ));
+        }
+    }
+    None
+}
+
 /// Fail-closed PreToolUse circuit-breaker gate.
 pub fn hook_refusal_in_dir(
     cwd: &str,
     session_id: &str,
     config_dir: Option<&Path>,
 ) -> Option<String> {
-    let repo_root = resolve_git_root_from_path(cwd)?;
-    let breakers = load_breaker_config_in_dir(config_dir);
+    let breakers = match load_breaker_config_strict_in_dir(config_dir) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            return Some(format!(
+                "spend_breaker_tripped: Could not read spend breaker configuration ({e}). Failing closed until spend-breakers.json is fixed."
+            ));
+        }
+    };
     if !breakers.enabled {
         return None;
     }
-    let Ok(summary) = spend_summary_in_dir(&repo_root, config_dir, None, None) else {
-        return None;
+    let Some(repo_root) = resolve_git_root_from_path(cwd) else {
+        return Some(
+            "spend_breaker_tripped: Could not resolve Git repository root to verify spend budget. Failing closed while spend circuit breaker is armed."
+                .to_string(),
+        );
     };
-    if summary.breaker_status.daily_tripped {
-        let detail = summary
-            .breaker_status
-            .reason
-            .unwrap_or_else(|| "Daily AI spend cap reached.".to_string());
-        return Some(format!(
-            "spend_breaker_tripped: {detail} Raise or disable the solo spend circuit breaker in Settings to resume."
-        ));
-    }
-    let sid = session_id.trim();
-    if !sid.is_empty()
-        && summary
-            .breaker_status
-            .tripped_sessions
-            .iter()
-            .any(|s| s == sid)
-    {
-        return Some(format!(
-            "spend_breaker_tripped: Session {sid} reached the ${:.2} per-session AI spend circuit breaker cap.",
-            breakers.session_cap_usd.unwrap_or(0.0)
-        ));
-    }
-    None
+    evaluate_repo_refusal_in_dir(&repo_root, session_id, config_dir, &breakers)
 }
 
-/// Checks `cwd` first, then falls back to `file_path`.
+/// Checks `cwd` first, then falls back to `file_path`, failing closed if armed
+/// and neither resolves to a verifiable repository.
 pub fn hook_refusal_for_target_in_dir(
     cwd: &str,
     file_path: &str,
     session_id: &str,
     config_dir: Option<&Path>,
 ) -> Option<String> {
-    hook_refusal_in_dir(cwd, session_id, config_dir).or_else(|| {
+    let breakers = match load_breaker_config_strict_in_dir(config_dir) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            return Some(format!(
+                "spend_breaker_tripped: Could not read spend breaker configuration ({e}). Failing closed until spend-breakers.json is fixed."
+            ));
+        }
+    };
+    if !breakers.enabled {
+        return None;
+    }
+    let resolved_root = resolve_git_root_from_path(cwd).or_else(|| {
         let raw = file_path.trim();
         if raw.is_empty() {
             return None;
@@ -892,9 +1193,15 @@ pub fn hook_refusal_for_target_in_dir(
         } else {
             Path::new(cwd.trim()).join(target)
         };
-        let candidate_str = candidate.to_string_lossy();
-        hook_refusal_in_dir(&candidate_str, session_id, config_dir)
-    })
+        resolve_git_root_from_path(&candidate.to_string_lossy())
+    });
+    let Some(repo_root) = resolved_root else {
+        return Some(
+            "spend_breaker_tripped: Could not resolve Git repository root to verify spend budget. Failing closed while spend circuit breaker is armed."
+                .to_string(),
+        );
+    };
+    evaluate_repo_refusal_in_dir(&repo_root, session_id, config_dir, &breakers)
 }
 
 /// Production hook entry point reading `effective_config_dir()`.
@@ -916,10 +1223,119 @@ pub fn spend_summary(repo_path: &str) -> Result<SpendSummary, CommandError> {
     spend_summary_in_dir(repo_path, effective_config_dir().as_deref(), None, None)
 }
 
+/// Records granted and revoked timed overrides to the local audit ledger for each
+/// target repository so users can trace why a cap was temporarily raised.
+pub fn record_override_audit_events(
+    prev: &SpendBreakerConfig,
+    next: &SpendBreakerConfig,
+    audit_repos: &[String],
+    now_ms: u64,
+) {
+    if audit_repos.is_empty() {
+        return;
+    }
+    let prev_active: std::collections::HashMap<&str, &SpendOverrideLease> =
+        active_overrides_at(prev, now_ms)
+            .into_iter()
+            .map(|lease| (lease.id.as_str(), lease))
+            .collect();
+    let next_active: std::collections::HashMap<&str, &SpendOverrideLease> =
+        active_overrides_at(next, now_ms)
+            .into_iter()
+            .map(|lease| (lease.id.as_str(), lease))
+            .collect();
+
+    for (id, lease) in &next_active {
+        if !prev_active.contains_key(id) {
+            let detail = serde_json::json!({
+                "override_id": lease.id,
+                "expires_at_utc": lease.expires_at_utc,
+                "extra_daily_usd": lease.extra_daily_usd,
+                "extra_session_usd": lease.extra_session_usd,
+                "session_id": lease.session_id,
+                "reason": lease.reason,
+            })
+            .to_string();
+            for repo in audit_repos {
+                let _ = crate::ledger::append(crate::ledger::Draft {
+                    repo_path: repo.clone(),
+                    action: "spend.override_granted".into(),
+                    actor_kind: Some(crate::ledger::ActorKind::Human),
+                    actor_id: Some("waylode-ui".into()),
+                    session_id: lease.session_id.clone(),
+                    outcome: Some(crate::ledger::Outcome::Ok),
+                    detail_json: Some(detail.clone()),
+                    ..Default::default()
+                });
+            }
+        }
+    }
+
+    for (id, lease) in &prev_active {
+        if !next_active.contains_key(id) {
+            let detail = serde_json::json!({
+                "override_id": lease.id,
+                "expires_at_utc": lease.expires_at_utc,
+                "extra_daily_usd": lease.extra_daily_usd,
+                "extra_session_usd": lease.extra_session_usd,
+                "session_id": lease.session_id,
+                "reason": lease.reason,
+            })
+            .to_string();
+            for repo in audit_repos {
+                let _ = crate::ledger::append(crate::ledger::Draft {
+                    repo_path: repo.clone(),
+                    action: "spend.override_revoked".into(),
+                    actor_kind: Some(crate::ledger::ActorKind::Human),
+                    actor_id: Some("waylode-ui".into()),
+                    session_id: lease.session_id.clone(),
+                    outcome: Some(crate::ledger::Outcome::Ok),
+                    detail_json: Some(detail.clone()),
+                    ..Default::default()
+                });
+            }
+        }
+    }
+}
+
+pub fn save_breaker_config_in_dir_with_audit(
+    config_dir: &Path,
+    cfg: &SpendBreakerConfig,
+    audit_repos: &[String],
+) -> Result<SpendBreakerConfig, String> {
+    let prev = load_breaker_config_in_dir(Some(config_dir));
+    let saved = save_breaker_config_in_dir(config_dir, cfg)?;
+    record_override_audit_events(&prev, &saved, audit_repos, now_utc_ms());
+    Ok(saved)
+}
+
 pub fn save_breaker_config(cfg: SpendBreakerConfig) -> Result<SpendBreakerConfig, CommandError> {
+    save_breaker_config_with_repo(cfg, None)
+}
+
+pub fn save_breaker_config_with_repo(
+    cfg: SpendBreakerConfig,
+    repo_path: Option<String>,
+) -> Result<SpendBreakerConfig, CommandError> {
     let dir = effective_config_dir()
         .ok_or_else(|| CommandError::plain("Could not resolve configuration directory."))?;
-    save_breaker_config_in_dir(&dir, &cfg).map_err(CommandError::plain)
+    let mut audit_repos: Vec<String> = Vec::new();
+    if let Some(repo) = repo_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(root) = resolve_git_root_from_path(repo) {
+            audit_repos.push(root);
+        }
+    }
+    if audit_repos.is_empty() {
+        audit_repos = super::spend_governor::SpendGovernor::global().known_repos();
+    }
+    let saved = save_breaker_config_in_dir_with_audit(&dir, &cfg, &audit_repos)
+        .map_err(CommandError::plain)?;
+    super::spend_governor::SpendGovernor::global().invalidate_all();
+    Ok(saved)
 }
 
 #[cfg(test)]
@@ -1022,6 +1438,7 @@ mod tests {
                 enabled: true,
                 daily_cap_usd: Some(1.0),
                 session_cap_usd: Some(0.5),
+                overrides: Vec::new(),
             },
         )
         .unwrap();
@@ -1149,21 +1566,25 @@ mod tests {
                 enabled: true,
                 daily_cap_usd: Some(0.0),
                 session_cap_usd: None,
+                overrides: Vec::new(),
             },
             SpendBreakerConfig {
                 enabled: true,
                 daily_cap_usd: Some(-5.0),
                 session_cap_usd: None,
+                overrides: Vec::new(),
             },
             SpendBreakerConfig {
                 enabled: true,
                 daily_cap_usd: Some(f64::NAN),
                 session_cap_usd: None,
+                overrides: Vec::new(),
             },
             SpendBreakerConfig {
                 enabled: true,
                 daily_cap_usd: None,
                 session_cap_usd: Some(250_000.0),
+                overrides: Vec::new(),
             },
         ] {
             assert!(validate_breaker_config(&bad).is_err());

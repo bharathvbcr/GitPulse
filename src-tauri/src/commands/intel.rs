@@ -537,22 +537,27 @@ exit 2
     }
 }
 
-/// Solo AI Spend summary (`models.dev` catalog + ledger `session.usage` aggregation + circuit breakers).
+/// Solo AI Spend summary (`models.dev` catalog + ledger `session.usage` aggregation + live governor usage + circuit breakers).
 #[tauri::command(async)]
 #[allow(dead_code)]
 pub async fn cmd_spend_summary(
     repo_path: String,
 ) -> Result<crate::insights::spend::SpendSummary, IpcError> {
-    off_thread(move || crate::insights::spend::spend_summary(&repo_path)).await
+    off_thread(move || {
+        crate::insights::spend_governor::SpendGovernor::global().summary_with_live(&repo_path)
+    })
+    .await
 }
 
-/// Persist solo daily & per-session USD runaway circuit breakers locally.
+/// Persist solo daily & per-session USD runaway circuit breakers and timed overrides locally.
 #[tauri::command(async)]
 #[allow(dead_code)]
 pub async fn cmd_spend_breakers_save(
     config: crate::insights::spend::SpendBreakerConfig,
+    repo_path: Option<String>,
 ) -> Result<crate::insights::spend::SpendBreakerConfig, IpcError> {
-    off_thread(move || crate::insights::spend::save_breaker_config(config)).await
+    off_thread(move || crate::insights::spend::save_breaker_config_with_repo(config, repo_path))
+        .await
 }
 
 /// Discover configured Git forge remote (GitHub, GitLab, or Bitbucket).

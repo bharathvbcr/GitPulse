@@ -300,6 +300,28 @@ impl AcpShared {
             }
             IncomingFrame::Notification { method, params } => {
                 if method == "session/update" {
+                    // Track live streaming token/cost deltas if carried in the notification.
+                    let cwd_str = self.config.cwd.to_string_lossy();
+                    if let Some(sid) = params.get("sessionId").and_then(Value::as_str) {
+                        let usage = params
+                            .pointer("/update/usage")
+                            .or_else(|| params.get("usage"))
+                            .and_then(crate::insights::spend_governor::parse_live_token_usage);
+                        let cost = params
+                            .pointer("/update/totalCostUsd")
+                            .or_else(|| params.pointer("/update/total_cost_usd"))
+                            .or_else(|| params.get("totalCostUsd"))
+                            .or_else(|| params.get("total_cost_usd"))
+                            .and_then(Value::as_f64);
+                        if usage.is_some() || cost.is_some() {
+                            let model = params
+                                .pointer("/update/model")
+                                .or_else(|| params.get("model"))
+                                .and_then(Value::as_str);
+                            crate::insights::spend_governor::SpendGovernor::global()
+                                .record_live_usage(&cwd_str, sid, "acp", model, usage, cost);
+                        }
+                    }
                     if let Ok(update) = serde_json::from_value::<SessionUpdateNotification>(params)
                     {
                         let _ = self.events_tx.try_send(AcpEvent::SessionUpdate(update));
@@ -325,6 +347,25 @@ impl AcpShared {
                             return;
                         }
                     };
+                    // Enforce SpendGovernor mid-run before allowing any tool permission request.
+                    let cwd_str = self.config.cwd.to_string_lossy();
+                    if crate::insights::spend::resolve_git_root_from_path(&cwd_str).is_some() {
+                        let budget = crate::insights::spend_governor::SpendGovernor::global()
+                            .check_budget(&cwd_str, Some(&parsed.session_id));
+                        if !budget.allowed {
+                            let me = Arc::clone(self);
+                            let frame = encode_response(
+                                &id,
+                                json!({ "outcome": PermissionOutcome::Cancelled }),
+                            );
+                            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                                handle.spawn(async move {
+                                    let _ = me.send_json(&frame).await;
+                                });
+                            }
+                            return;
+                        }
+                    }
                     let request_id = if !parsed.tool_call.tool_call_id.is_empty() {
                         parsed.tool_call.tool_call_id.clone()
                     } else {
@@ -559,8 +600,19 @@ impl AcpClient {
         cwd: impl Into<String>,
         mcp_servers: Vec<AcpMcpServer>,
     ) -> Result<NewSessionResult, AcpError> {
+        let cwd_str = cwd.into();
+        if crate::insights::spend::resolve_git_root_from_path(&cwd_str).is_some() {
+            let budget = crate::insights::spend_governor::SpendGovernor::global()
+                .check_budget(&cwd_str, None);
+            if !budget.allowed {
+                return Err(AcpError::RpcError {
+                    code: -32002,
+                    message: budget.refusal_message(),
+                });
+            }
+        }
         let params = NewSessionParams {
-            cwd: cwd.into(),
+            cwd: cwd_str,
             mcp_servers,
         };
         let params_val =
@@ -579,8 +631,20 @@ impl AcpClient {
         session_id: impl Into<String>,
         prompt: Vec<ContentBlock>,
     ) -> Result<PromptResult, AcpError> {
+        let session_id = session_id.into();
+        let cwd_str = self.shared.config.cwd.to_string_lossy().into_owned();
+        if crate::insights::spend::resolve_git_root_from_path(&cwd_str).is_some() {
+            let budget = crate::insights::spend_governor::SpendGovernor::global()
+                .check_budget(&cwd_str, Some(&session_id));
+            if !budget.allowed {
+                return Err(AcpError::RpcError {
+                    code: -32002,
+                    message: budget.refusal_message(),
+                });
+            }
+        }
         let params = PromptParams {
-            session_id: session_id.into(),
+            session_id: session_id.clone(),
             prompt,
         };
         let params_val =
@@ -593,8 +657,23 @@ impl AcpClient {
                 self.shared.config.prompt_timeout,
             )
             .await?;
-        serde_json::from_value::<PromptResult>(raw)
-            .map_err(|e| AcpError::InvalidFrame(format!("session/prompt result: {e}")))
+        let result = serde_json::from_value::<PromptResult>(raw)
+            .map_err(|e| AcpError::InvalidFrame(format!("session/prompt result: {e}")))?;
+        let usage = result
+            .usage
+            .as_ref()
+            .and_then(crate::insights::spend_governor::parse_live_token_usage);
+        if usage.is_some() || result.total_cost_usd.is_some() {
+            crate::insights::spend_governor::SpendGovernor::global().record_live_usage(
+                &cwd_str,
+                &session_id,
+                "acp",
+                None,
+                usage,
+                result.total_cost_usd,
+            );
+        }
+        Ok(result)
     }
 
     /// Sends a `session/cancel` notification for `session_id` and fails closed

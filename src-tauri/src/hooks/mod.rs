@@ -2026,6 +2026,14 @@ fn collision_guard_with(
     )
 }
 
+fn spend_hook_deny(cwd: &str, file_path: &str, session_id: &str) -> Option<HookOutput> {
+    let reason = crate::insights::spend_governor::check_hook_budget(cwd, file_path, session_id)?;
+    Some(HookOutput {
+        hook_specific_output: Some(decision(PRE_TOOL_USE, PermissionDecision::Deny, reason)),
+        system_message: None,
+    })
+}
+
 /// [`collision_guard_with`] with an explicit [`SharedCheckoutGuardMode`]
 /// (tests inject `Off`/`Ask`/`Enforce` directly or via `WAYLODE_TOOL_CONFIG`).
 fn collision_guard_with_mode(
@@ -2034,6 +2042,14 @@ fn collision_guard_with_mode(
     shared_mode: crate::tool_config::SharedCheckoutGuardMode,
     run: impl FnOnce(WriteJob) -> Option<harness::FileScopeCheck>,
 ) -> HookOutput {
+    if find_git_root(Path::new(&input.cwd)).is_some()
+        || (!input.file_path.is_empty()
+            && crate::insights::spend::resolve_git_root_from_path(&input.file_path).is_some())
+    {
+        if let Some(deny) = spend_hook_deny(&input.cwd, &input.file_path, &input.session_id) {
+            return deny;
+        }
+    }
     let (waivable, enforced, pending) = collision_guard_evaluated(input, budget, shared_mode, run);
     let after_bypass = under_bypass(input, waivable);
     let final_output = match enforced {
@@ -2689,6 +2705,11 @@ fn command_gate_call_with_steward(
     gather: impl FnOnce() -> load_gate::Gathered,
     unclassified_steward: impl FnOnce() -> Option<crate::harness::steward::ActiveThrottleRecord>,
 ) -> HookOutput {
+    if find_git_root(Path::new(&input.cwd)).is_some() {
+        if let Some(deny) = spend_hook_deny(&input.cwd, "", &input.session_id) {
+            return deny;
+        }
+    }
     let guard = under_bypass(input, signal_guard::run(input));
     if signal_guard::refuses(&guard) {
         return guard;

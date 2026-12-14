@@ -155,6 +155,7 @@
   import HygieneDefaultsPanel from "./HygieneDefaultsPanel.svelte";
   import KeybindingsSettings from "./KeybindingsSettings.svelte";
   import CustomLaunchersEditor from "./settings/CustomLaunchersEditor.svelte";
+  import SpendBreakersSettings from "./settings/SpendBreakersSettings.svelte";
   import DiagnosticsBundleCard from "./settings/DiagnosticsBundleCard.svelte";
 
   const loadWorkspaceImporter = () => import("./settings/WorkspaceImportModal.svelte");
@@ -1804,6 +1805,14 @@
                   </div>
                   <div data-setting="agent-models" hidden={!shown("agent-models")}>
                     <AgentModelSettings active={isOpen && activeSection === "agents"} />
+                  </div>
+                </section>
+                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["spend-breakers"])}>
+                  <div data-setting="spend-breakers" hidden={!shown("spend-breakers")}>
+                    <SpendBreakersSettings
+                      active={isOpen && activeSection === "agents"}
+                      repoPath={$repoStore.currentPath}
+                    />
                   </div>
                 </section>
                 <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["custom-launchers"])}>

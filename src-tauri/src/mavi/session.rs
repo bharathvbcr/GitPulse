@@ -149,6 +149,7 @@ struct LineOutcome {
     dirty: bool,
     turn_ended: Option<(Option<Fingerprint>, u32)>,
     mode_reply: Option<(SummaryReply, Result<MaviSummary, String>)>,
+    permission_request_id: Option<String>,
 }
 
 struct Core {
@@ -873,6 +874,13 @@ impl Session {
             MaviTarget::Local { root } => Some(root.as_str()),
             MaviTarget::Ssh { .. } => None,
         };
+        if let Some(root) = local_root {
+            let budget = crate::insights::spend_governor::SpendGovernor::global()
+                .check_budget(root, Some(&self.id));
+            if !budget.allowed {
+                return Err(budget.refusal_message());
+            }
+        }
         let (line, timeline_attachments) =
             wire::user_message_with_attachments(text, attachments, local_root)?;
         let started = std::time::Instant::now();
@@ -1200,6 +1208,19 @@ impl Session {
                         batch.push(mode_entry);
                     }
                     status_dirty |= outcome.dirty;
+                    if let Some(req_id) = outcome.permission_request_id {
+                        if let MaviTarget::Local { root } = &self.target {
+                            let budget = crate::insights::spend_governor::SpendGovernor::global()
+                                .check_budget(root, Some(&self.id));
+                            if !budget.allowed {
+                                let _ = self.answer(
+                                    &req_id,
+                                    wire::Decision::Deny,
+                                    Some(&budget.refusal_message()),
+                                );
+                            }
+                        }
+                    }
                     if let Some((baseline, turn)) = outcome.turn_ended {
                         self.flush(&mut batch, &mut status_dirty);
                         self.finish_turn(baseline, turn);
@@ -1419,6 +1440,7 @@ impl Session {
         let mut confirmed_mode: Option<String> = None;
         let mut pending_reply: Option<(SummaryReply, Result<(), String>)> = None;
         let mut mode_reply = None;
+        let mut permission_request_id: Option<String> = None;
         match &prepared.signal {
             Signal::PermissionRequest { request_id } => {
                 // The input is recorded as the agent sent it, before the page
@@ -1430,6 +1452,7 @@ impl Session {
                 if core.phase != MaviPhase::Ended {
                     core.phase = MaviPhase::Approval;
                 }
+                permission_request_id = Some(request_id.clone());
                 dirty = true;
             }
             Signal::TurnEnded => {
@@ -1468,6 +1491,25 @@ impl Session {
                     .and_then(Value::as_f64)
                 {
                     core.cost_usd = cost;
+                    if let MaviTarget::Local { root } = &self.target {
+                        let agent_kind = match self.backend {
+                            MaviBackend::Claude => "claude",
+                            MaviBackend::Codex => "codex",
+                            MaviBackend::Acp => "acp",
+                        };
+                        let usage = prepared
+                            .value
+                            .as_ref()
+                            .and_then(crate::insights::spend_governor::parse_live_token_usage);
+                        crate::insights::spend_governor::SpendGovernor::global().record_live_usage(
+                            root,
+                            &self.id,
+                            agent_kind,
+                            self.model.as_deref(),
+                            usage,
+                            Some(cost),
+                        );
+                    }
                 }
                 dirty = true;
             }
@@ -1567,6 +1609,7 @@ impl Session {
             dirty,
             turn_ended,
             mode_reply,
+            permission_request_id,
         }
     }
 
@@ -1575,6 +1618,32 @@ impl Session {
         let mut dirty = false;
         match value.get("type").and_then(Value::as_str) {
             Some("assistant") => {
+                if let MaviTarget::Local { root } = &self.target {
+                    if let Some(usage_val) = value.pointer("/message/usage") {
+                        if let Some(usage) =
+                            crate::insights::spend_governor::parse_live_token_usage(usage_val)
+                        {
+                            let model = value
+                                .pointer("/message/model")
+                                .and_then(Value::as_str)
+                                .or(self.model.as_deref());
+                            let agent_kind = match self.backend {
+                                MaviBackend::Claude => "claude",
+                                MaviBackend::Codex => "codex",
+                                MaviBackend::Acp => "acp",
+                            };
+                            crate::insights::spend_governor::SpendGovernor::global()
+                                .record_live_usage(
+                                    root,
+                                    &self.id,
+                                    agent_kind,
+                                    model,
+                                    Some(usage),
+                                    None,
+                                );
+                        }
+                    }
+                }
                 let blocks = value.pointer("/message/content").and_then(Value::as_array);
                 for block in blocks.into_iter().flatten() {
                     if block.get("type").and_then(Value::as_str) != Some("tool_use") {
@@ -1639,6 +1708,17 @@ impl Session {
                 if let Some(cost) = value.get("cost_usd").and_then(Value::as_f64) {
                     core.cost_usd = cost;
                     dirty = true;
+                    if let MaviTarget::Local { root } = &self.target {
+                        let usage = crate::insights::spend_governor::parse_live_token_usage(value);
+                        crate::insights::spend_governor::SpendGovernor::global().record_live_usage(
+                            root,
+                            &self.id,
+                            "codex",
+                            self.model.as_deref(),
+                            usage,
+                            Some(cost),
+                        );
+                    }
                 }
             }
             _ => {}

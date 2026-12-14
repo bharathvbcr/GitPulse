@@ -385,6 +385,11 @@ fn start(
             // reports use the ordinary one (no `\\?\` prefix on Windows),
             // so that is the root its paths are matched against.
             let root_text = crate::engine::process::plain_path_text(&root.to_string_lossy());
+            let budget = crate::insights::spend_governor::SpendGovernor::global()
+                .check_budget(&root_text, request.resume.as_deref());
+            if !budget.allowed {
+                return Err(CommandError::plain(budget.refusal_message()));
+            }
             let cmd = if let Some(args) = &claude_command_args {
                 let (program, path) = resolve("claude")?;
                 let mut command = command_for(&program, path);
