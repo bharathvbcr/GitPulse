@@ -62,7 +62,11 @@ function rpmFor(version, rpm) {
  * @type {Readonly<Record<string, (version: string) => string[]>>}
  */
 export const PLATFORM_INSTALLERS = Object.freeze({
-  "macos-latest": (version) => [`Waylode_${version}_universal.dmg`, `Waylode_${version}_universal.app.tar.gz`],
+  "macos-latest": (version) => [
+    `Waylode_${version}_universal.dmg`,
+    `Waylode_${version}_universal.app.tar.gz`,
+    `Waylode_${version}_universal.pkg`,
+  ],
   "ubuntu-22.04": (version) => [
     ...rpmFor(version, `Waylode-${version}-1.x86_64.rpm`), `Waylode_${version}_amd64.AppImage`, `Waylode_${version}_amd64.deb`,
   ],
@@ -128,26 +132,81 @@ export function inspectBundles({ platform, version, paths }) {
 /**
  * Files the attest stage of release.yml adds once every installer is on the
  * draft: the SHA-256 manifest of every other asset, an SPDX SBOM of the whole
- * build tree (Cargo, npm, Go, Actions) and a CycloneDX SBOM of the Rust graph.
+ * build tree (Cargo, npm, Go, Actions), a CycloneDX SBOM of the Rust graph,
+ * and a keyless Sigstore Cosign bundle for each of those three files.
  *
  * @param {string} version
  */
 export function supplementNames(version) {
+  const checksums = `Waylode_${version}_SHA256SUMS.txt`;
+  const spdx = `Waylode_${version}_sbom.spdx.json`;
+  const cargo = `Waylode_${version}_sbom.cargo.cdx.json`;
   return {
-    checksums: `Waylode_${version}_SHA256SUMS.txt`,
-    spdx: `Waylode_${version}_sbom.spdx.json`,
-    cargo: `Waylode_${version}_sbom.cargo.cdx.json`,
+    checksums,
+    checksumsBundle: `${checksums}.sigstore.json`,
+    spdx,
+    spdxBundle: `${spdx}.sigstore.json`,
+    cargo,
+    cargoBundle: `${cargo}.sigstore.json`,
   };
 }
 
 /**
- * The complete published set: every installer plus every supplement.
+ * The workflow artifacts the build matrix uploads, one per runner, by exact
+ * name. Every consumer (sign, publish) downloads exactly these, never a glob.
+ *
+ * @returns {string[]}
+ */
+export function releaseArtifactNames() {
+  return Object.keys(PLATFORM_INSTALLERS).map((platform) => `release-assets-${platform}`).sort();
+}
+
+/**
+ * Linux installers that receive a detached ASCII-armored GPG signature (`.asc`)
+ * in the `release-signing` environment before publishing.
+ *
+ * @param {string} version
+ * @returns {string[]}
+ */
+export function gpgSignedInstallerNames(version) {
+  return expectedInstallerNames(version)
+    .filter((name) => /\.(?:deb|rpm|AppImage)$/.test(name))
+    .sort();
+}
+
+/**
+ * The detached ASCII-armored GPG signature asset of each Linux installer.
+ *
+ * @param {string} version
+ * @returns {string[]}
+ */
+export function expectedGpgSignatureNames(version) {
+  return gpgSignedInstallerNames(version).map((name) => `${name}.asc`).sort();
+}
+
+/**
+ * What the publish job uploads: every OS-signed desktop installer (including
+ * macOS `.pkg`) and every detached Linux GPG `.asc` signature. The attest
+ * stage then adds the checksums manifest, SBOMs, and Sigstore bundles.
+ *
+ * @param {string} version
+ * @returns {string[]}
+ */
+export function expectedUploadNames(version) {
+  return [
+    ...expectedInstallerNames(version),
+    ...expectedGpgSignatureNames(version),
+  ].sort();
+}
+
+/**
+ * The complete published set: every uploaded installer/signature plus every supplement.
  *
  * @param {string} version
  * @returns {string[]}
  */
 export function expectedAssetNames(version) {
-  return [...expectedInstallerNames(version), ...Object.values(supplementNames(version))].sort();
+  return [...expectedUploadNames(version), ...Object.values(supplementNames(version))].sort();
 }
 
 /** @param {unknown} error */
@@ -1312,14 +1371,184 @@ export function inspectAppBundle({
   }
 }
 
+/**
+ * Checks whether a text payload is a well-formed ASCII-armored detached PGP
+ * signature block.
+ *
+ * @param {string} text
+ * @returns {boolean}
+ */
+export function verifyArmoredPgpSignature(text) {
+  if (typeof text !== "string") return false;
+  const trimmed = text.trim();
+  if (!trimmed.startsWith("-----BEGIN PGP SIGNATURE-----")) return false;
+  if (!trimmed.endsWith("-----END PGP SIGNATURE-----")) return false;
+  const lines = trimmed.split(/\r?\n/);
+  return lines.length >= 4 && lines.some((line) => /^[A-Za-z0-9+/=]{16,}$/.test(line.trim()));
+}
+
+/**
+ * Checks whether a Windows PE executable buffer carries a non-empty
+ * Authenticode Certificate Table (DataDirectory[4]) within file bounds.
+ *
+ * @param {Buffer} buf
+ * @returns {boolean}
+ */
+export function hasPeAuthenticodeSignature(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 0x100) return false;
+  if (buf[0] !== 0x4d || buf[1] !== 0x5a) return false; // "MZ"
+  const peOffset = buf.readUInt32LE(0x3c);
+  if (peOffset + 24 > buf.length) return false;
+  if (buf.subarray(peOffset, peOffset + 4).toString("latin1") !== "PE\0\0") return false;
+  const optOffset = peOffset + 24;
+  if (optOffset + 2 > buf.length) return false;
+  const magic = buf.readUInt16LE(optOffset);
+  // PE32 (0x10b): DataDirectory starts at optOffset + 96; PE32+ (0x20b): optOffset + 112.
+  const dataDirOffset = magic === 0x10b ? optOffset + 96 : magic === 0x20b ? optOffset + 112 : -1;
+  if (dataDirOffset === -1) return false;
+  const securityDirOffset = dataDirOffset + 4 * 8; // IMAGE_DIRECTORY_ENTRY_SECURITY = 4
+  if (securityDirOffset + 8 > buf.length) return false;
+  const certOffset = buf.readUInt32LE(securityDirOffset);
+  const certSize = buf.readUInt32LE(securityDirOffset + 4);
+  return certOffset > 0 && certSize >= 8 && certOffset + certSize <= buf.length;
+}
+
+/**
+ * Verifies OS-level installer assets (`.pkg`, `.asc`) and OS signatures in a
+ * staging directory before release upload.
+ *
+ * @param {{
+ *   dir: string,
+ *   version: string,
+ *   platform?: string,
+ *   scope?: "all" | "macos" | "windows" | "linux",
+ *   gpgVerify?: boolean,
+ *   requireAuthenticode?: boolean,
+ *   runner?: (cmd: string, args: string[]) => { status: number | null, stdout?: string, stderr?: string },
+ * }} options
+ * @returns {{ ok: boolean, checked: string[], violations: string[] }}
+ */
+export function verifyOsSignatures({
+  dir,
+  version,
+  platform = process.platform,
+  scope = "all",
+  gpgVerify = false,
+  requireAuthenticode = false,
+  runner = (cmd, args) => {
+    const res = spawnSync(cmd, args, { encoding: "utf8", timeout: 60_000 });
+    return { status: res.error ? null : res.status, stdout: res.stdout ?? "", stderr: res.stderr ?? "" };
+  },
+}) {
+  if (!existsSync(dir) || !statSync(dir).isDirectory()) {
+    return { ok: false, checked: [], violations: [`staging directory does not exist: ${dir}`] };
+  }
+  /** @type {string[]} */
+  const checked = [];
+  /** @type {string[]} */
+  const violations = [];
+
+  const checkMacos = scope === "all" || scope === "macos";
+  const checkWindows = scope === "all" || scope === "windows";
+  const checkLinux = scope === "all" || scope === "linux";
+
+  if (checkMacos) {
+    const macAssets = PLATFORM_INSTALLERS["macos-latest"](version);
+    for (const name of macAssets) {
+      const full = path.join(dir, name);
+      if (!existsSync(full) || !statSync(full).isFile() || statSync(full).size === 0) {
+        violations.push(`missing or empty macOS asset: ${name}`);
+        continue;
+      }
+      checked.push(name);
+      if (platform === "darwin") {
+        if (name.endsWith(".dmg")) {
+          const cs = runner("codesign", ["--verify", "--verbose=2", full]);
+          if (cs.status !== 0) violations.push(`codesign verify failed for ${name}: ${(cs.stderr ?? "").trim()}`);
+          const st = runner("xcrun", ["stapler", "validate", full]);
+          if (st.status !== 0) violations.push(`stapler validate failed for ${name}: ${(st.stderr ?? "").trim()}`);
+        } else if (name.endsWith(".pkg")) {
+          const pk = runner("pkgutil", ["--check-signature", full]);
+          if (pk.status !== 0) violations.push(`pkgutil signature check failed for ${name}: ${(pk.stderr ?? "").trim()}`);
+          const st = runner("xcrun", ["stapler", "validate", full]);
+          if (st.status !== 0) violations.push(`stapler validate failed for ${name}: ${(st.stderr ?? "").trim()}`);
+        }
+      }
+    }
+  }
+
+  if (checkWindows) {
+    const winAssets = [
+      ...PLATFORM_INSTALLERS["windows-latest"](version),
+      ...PLATFORM_INSTALLERS["windows-11-arm"](version),
+    ];
+    for (const name of winAssets) {
+      const full = path.join(dir, name);
+      if (!existsSync(full) || !statSync(full).isFile() || statSync(full).size === 0) {
+        violations.push(`missing or empty Windows asset: ${name}`);
+        continue;
+      }
+      checked.push(name);
+      if (platform === "win32") {
+        const res = runner("signtool.exe", ["verify", "/pa", "/v", full]);
+        if (res.status !== 0) violations.push(`Authenticode verification failed for ${name}: ${(res.stderr ?? "").trim()}`);
+      } else if (requireAuthenticode && name.endsWith(".exe")) {
+        const buf = readFileSync(full);
+        if (!hasPeAuthenticodeSignature(buf)) {
+          violations.push(`missing PE Authenticode signature table in ${name}`);
+        }
+      }
+    }
+  }
+
+  if (checkLinux) {
+    for (const installer of gpgSignedInstallerNames(version)) {
+      const instPath = path.join(dir, installer);
+      const ascName = `${installer}.asc`;
+      const ascPath = path.join(dir, ascName);
+      if (!existsSync(instPath) || !statSync(instPath).isFile() || statSync(instPath).size === 0) {
+        violations.push(`missing or empty Linux installer: ${installer}`);
+        continue;
+      }
+      if (!existsSync(ascPath) || !statSync(ascPath).isFile() || statSync(ascPath).size === 0) {
+        violations.push(`missing or empty GPG signature: ${ascName}`);
+        continue;
+      }
+      const ascText = readFileSync(ascPath, "utf8");
+      if (!verifyArmoredPgpSignature(ascText)) {
+        violations.push(`malformed ASCII-armored PGP signature: ${ascName}`);
+        continue;
+      }
+      if (gpgVerify) {
+        const res = runner("gpg", ["--batch", "--verify", ascPath, instPath]);
+        if (res.status !== 0) {
+          violations.push(`gpg --verify failed for ${ascName}: ${(res.stderr ?? "").trim()}`);
+          continue;
+        }
+      }
+      checked.push(ascName);
+    }
+  }
+
+  return { ok: violations.length === 0, checked: checked.sort(), violations };
+}
+
 /** @param {string[]} argv */
 function parseArgs(argv) {
-  /** @type {{ tag: string | null, jsonPath: string | null, bundles: string | null, platform: string | null, contents: string | null, app: string | null, universal: boolean, bundleArgs: string | null }} */
-  const options = { tag: null, jsonPath: null, bundles: null, platform: null, contents: null, app: null, universal: false, bundleArgs: null };
+  /** @type {{ tag: string | null, jsonPath: string | null, bundles: string | null, platform: string | null, contents: string | null, app: string | null, universal: boolean, bundleArgs: string | null, verifySignatures: string | null, scope: "all" | "macos" | "windows" | "linux", gpgVerify: boolean, requireAuthenticode: boolean }} */
+  const options = { tag: null, jsonPath: null, bundles: null, platform: null, contents: null, app: null, universal: false, bundleArgs: null, verifySignatures: null, scope: "all", gpgVerify: false, requireAuthenticode: false };
   for (let index = 0; index < argv.length; index += 1) {
     const flag = argv[index];
     if (flag === "--universal") {
       options.universal = true;
+      continue;
+    }
+    if (flag === "--gpg-verify") {
+      options.gpgVerify = true;
+      continue;
+    }
+    if (flag === "--require-authenticode") {
+      options.requireAuthenticode = true;
       continue;
     }
     const value = argv[index + 1];
@@ -1331,8 +1560,22 @@ function parseArgs(argv) {
     else if (flag === "--contents") options.contents = path.resolve(value);
     else if (flag === "--app") options.app = path.resolve(value);
     else if (flag === "--bundle-args") options.bundleArgs = value;
+    else if (flag === "--verify-signatures") options.verifySignatures = path.resolve(value);
+    else if (flag === "--scope") {
+      if (value !== "all" && value !== "macos" && value !== "windows" && value !== "linux") {
+        throw new Error(`invalid --scope ${JSON.stringify(value)}; expected all, macos, windows or linux`);
+      }
+      options.scope = value;
+    }
     else throw new Error(`unknown option ${flag}`);
     index += 1;
+  }
+  if (options.verifySignatures !== null) {
+    if (!options.tag) throw new Error("--verify-signatures needs --tag");
+    if (options.jsonPath || options.bundles || options.platform || options.contents || options.app || options.bundleArgs) {
+      throw new Error("--verify-signatures cannot be combined with --json, --bundles, --platform, --contents, --app or --bundle-args");
+    }
+    return options;
   }
   if (options.bundleArgs !== null) {
     if (options.tag || options.jsonPath || options.bundles || options.platform || options.contents || options.app || options.universal) {
@@ -1388,6 +1631,7 @@ export function usage() {
       { flag: "--contents <dir> --tag <tag>", description: "instead: open the macOS archive, debs, MSIs and NSIS installers in <dir> and require every src-tauri/Cargo.toml [[bin]] inside with no source maps (needs 7z; the dmg, rpm and AppImage are not opened)" },
       { flag: "--app <path> [--universal]", description: "instead: inspect a built macOS .app bundle directory on disk for every src-tauri/Cargo.toml [[bin]] and no source maps" },
       { flag: "--bundle-args <label>", description: "instead: print the extra `tauri build` arguments that release runner needs at the src-tauri/tauri.conf.json version (`--bundles deb,appimage` on a Linux leg building a beta, which ships no rpm; otherwise nothing)" },
+      { flag: "--verify-signatures <dir> --tag <tag>", description: "instead: verify macOS .pkg, Linux .asc GPG signatures, and OS-level signatures in <dir> before release upload (optional: --scope all|macos|windows|linux, --gpg-verify, --require-authenticode)" },
       { flag: "--help, -h".replace(/^"|"$/g, ""), description: "print this message and exit 0" }
     ],
     exits: "0 every expected asset is present · 1 one is missing, lacks a binary or ships source maps · 2 the check could not run",
@@ -1401,6 +1645,21 @@ export function main(argv = process.argv.slice(2)) {
   }
   try {
     const options = parseArgs(argv);
+    if (options.verifySignatures !== null) {
+      const parsedTag = parseTag(options.tag ?? "");
+      if (!parsedTag.ok) throw new Error(parsedTag.reason);
+      const result = verifyOsSignatures({
+        dir: options.verifySignatures,
+        version: parsedTag.version,
+        scope: options.scope,
+        gpgVerify: options.gpgVerify,
+        requireAuthenticode: options.requireAuthenticode,
+      });
+      for (const violation of result.violations) console.error(`FAIL: OS signature verification ${violation}`);
+      if (!result.ok) return 1;
+      console.log(`OK: verified ${result.checked.length} signed release assets for ${options.tag}`);
+      return 0;
+    }
     if (options.bundleArgs !== null) {
       console.log(bundleArgs(options.bundleArgs, tauriConfVersion()).join(" "));
       return 0;

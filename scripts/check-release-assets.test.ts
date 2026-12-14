@@ -18,12 +18,19 @@ import {
   declaredBinaryNames,
   extractWithSevenZip,
   expectedAssetNames,
+  expectedGpgSignatureNames,
   expectedInstallerNames,
+  expectedUploadNames,
+  gpgSignedInstallerNames,
+  hasPeAuthenticodeSignature,
   inspectAppBundle,
   inspectBundleContents,
   inspectBundles,
   inspectReleaseAssets,
+  releaseArtifactNames,
   supplementNames,
+  verifyArmoredPgpSignature,
+  verifyOsSignatures,
 } from "./check-release-assets.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -138,10 +145,12 @@ describe("release asset completeness contract", () => {
     expect(result.violations.filter((violation) => !violation.startsWith("missing: "))).toEqual([]);
     const supplements = Object.values(supplementNames("0.0.3"));
     const arm = expectedInstallerNames("0.0.3").filter((name) => /aarch64|arm64/.test(name));
+    const pkg = "Waylode_0.0.3_universal.pkg";
+    const gpgSigs = expectedGpgSignatureNames("0.0.3");
     expect(arm).toHaveLength(5);
     expect(result.violations.map((violation) => violation.slice("missing: ".length)).sort())
-      .toEqual([...arm, ...supplements].sort());
-    expect(result.actual).toEqual(expectedInstallerNames("0.0.3").filter((name) => !arm.includes(name)));
+      .toEqual([...arm, pkg, ...gpgSigs, ...supplements].sort());
+    expect(result.actual).toEqual(expectedInstallerNames("0.0.3").filter((name) => !arm.includes(name) && name !== pkg));
   });
 
   it("rejects the pre-v1 archive name, so the rename cannot silently come back", () => {
@@ -234,10 +243,10 @@ describe("a beta ships no rpm", () => {
   const beta = "0.2.0-beta.1";
   const rpms = (names: string[]) => names.filter((name) => name.endsWith(".rpm"));
 
-  it("expects ten installers and no rpm for a beta, twelve with both rpms for a stable release", () => {
-    expect(expectedInstallerNames(beta)).toHaveLength(10);
+  it("expects eleven installers and no rpm for a beta, thirteen with both rpms for a stable release", () => {
+    expect(expectedInstallerNames(beta)).toHaveLength(11);
     expect(rpms(expectedInstallerNames(beta))).toEqual([]);
-    expect(expectedInstallerNames("0.2.0")).toHaveLength(12);
+    expect(expectedInstallerNames("0.2.0")).toHaveLength(13);
     expect(rpms(expectedInstallerNames("0.2.0"))).toEqual(["Waylode-0.2.0-1.aarch64.rpm", "Waylode-0.2.0-1.x86_64.rpm"]);
     // Only the rpms differ: every other installer is the same set by name.
     const stableWithoutRpm = expectedInstallerNames("0.2.0").filter((name) => !name.endsWith(".rpm"));
@@ -253,10 +262,12 @@ describe("a beta ships no rpm", () => {
   });
 
   it("verifies a complete beta draft without rpms, and still requires both rpms of a stable one", () => {
-    // Built from the stable set minus its rpms, not from the manifest under
+    // Built from the stable set minus its rpms (and their .asc signatures), not from the manifest under
     // test, so a manifest that still wanted rpms for a beta fails here.
-    const betaDraft = expectedAssetNames("0.2.0").filter((name) => !name.endsWith(".rpm")).map((name) => name.replace("0.2.0", beta));
-    expect(betaDraft).toHaveLength(13);
+    const betaDraft = expectedAssetNames("0.2.0")
+      .filter((name) => !name.endsWith(".rpm") && !name.endsWith(".rpm.asc"))
+      .map((name) => name.replace("0.2.0", beta));
+    expect(betaDraft).toHaveLength(21);
     expect(inspectReleaseAssets({ tag: `v${beta}`, json: payload(beta, betaDraft) })).toMatchObject({ ok: true, violations: [] });
     const stable = expectedAssetNames("0.2.0").filter((name) => !name.endsWith(".rpm"));
     const result = inspectReleaseAssets({ tag: "v0.2.0", json: payload("0.2.0", stable) });
@@ -282,7 +293,7 @@ describe("a beta ships no rpm", () => {
     expect(bundleSpecs(beta).map((spec) => spec.asset.replace(beta, "1.2.3")).sort())
       .toEqual(bundleSpecs("1.2.3").map((spec) => spec.asset).sort());
     const result = inspectBundleContents({ version: beta, binaries: BINS, files: {} });
-    expect(result.coverage).toBe("opened 0 of 10 installers; AppImage and dmg are not opened");
+    expect(result.coverage).toBe("opened 0 of 11 installers; AppImage, dmg and pkg are not opened");
   });
 
   it("prints a runner's bundle args at tauri.conf.json's version from the CLI", async () => {
@@ -328,9 +339,9 @@ describe("local bundle names", () => {
 
   it("accepts a beta Linux ARM build with .deb and .AppImage only, and rejects .rpm", () => {
     const beta = "0.2.0-beta.1";
-    expect(expectedInstallerNames(beta)).toHaveLength(10);
+    expect(expectedInstallerNames(beta)).toHaveLength(11);
     expect(expectedInstallerNames(beta).some((name) => name.endsWith(".rpm"))).toBe(false);
-    expect(expectedInstallerNames("0.2.0")).toHaveLength(12);
+    expect(expectedInstallerNames("0.2.0")).toHaveLength(13);
     const betaLinuxArm = [
       `/w/bundle/deb/Waylode_${beta}_arm64.deb`,
       `/w/bundle/appimage/Waylode_${beta}_aarch64.AppImage`,
@@ -751,7 +762,7 @@ describe("bundle contents", () => {
     expect(result.violations).toEqual([]);
     expect(result.ok).toBe(true);
     expect(result.opened).toHaveLength(7);
-    expect(result.coverage).toBe("opened 7 of 12 installers; AppImage, dmg and rpm are not opened");
+    expect(result.coverage).toBe("opened 7 of 13 installers; AppImage, dmg, pkg and rpm are not opened");
   });
 
   it("names the binary and the installer when one is missing from each format", async () => {
@@ -1052,7 +1063,7 @@ describe("bundle contents", () => {
     const absent = await execFileAsync(process.execPath, [scriptPath, ...args], { env }).catch((error) => error);
     expect(absent.code).toBe(1);
     expect(String(absent.stderr)).toContain(`missing: ${MSI} was not provided`);
-    expect(String(absent.stdout)).toContain("opened 3 of 12 installers");
+    expect(String(absent.stdout)).toContain("opened 3 of 13 installers");
   });
 });
 
@@ -1427,5 +1438,105 @@ describe.skipIf(process.platform === "win32")("app bundle on disk", () => {
 
     const universalOnlyErr = await execFileAsync(process.execPath, [scriptPath, "--universal"]).catch((error) => error);
     expect(universalOnlyErr.code).toBe(2);
+  });
+});
+
+describe("OS code signing and release artifact manifest", () => {
+  const stable = "0.2.6";
+  const beta = "0.2.6-beta.1";
+
+  it("uploads installers plus Linux GPG .asc signatures and expects supplements after them", () => {
+    for (const version of [stable, beta]) {
+      expect(expectedUploadNames(version)).toEqual([
+        ...expectedInstallerNames(version),
+        ...expectedGpgSignatureNames(version),
+      ].sort());
+      expect(expectedAssetNames(version)).toEqual([
+        ...expectedUploadNames(version),
+        ...Object.values(supplementNames(version)),
+      ].sort());
+    }
+    expect(releaseArtifactNames()).toEqual(
+      Object.keys(PLATFORM_INSTALLERS).map((platform) => `release-assets-${platform}`).sort(),
+    );
+  });
+
+  it("verifies .pkg, .asc GPG signatures, and OS-level signatures before release upload", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "waylode-os-sig-"));
+    tempDirs.push(dir);
+    const validAsc = [
+      "-----BEGIN PGP SIGNATURE-----",
+      "",
+      "iQIzBAABCAAdFiEEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACgkQAAAAAAAAAA==",
+      "=abcd",
+      "-----END PGP SIGNATURE-----",
+    ].join("\n");
+    expect(verifyArmoredPgpSignature(validAsc)).toBe(true);
+    expect(verifyArmoredPgpSignature("not a pgp signature")).toBe(false);
+
+    // Build a minimal PE32+ executable buffer with a valid Authenticode Security Directory.
+    const signedPe = Buffer.alloc(512);
+    signedPe[0] = 0x4d;
+    signedPe[1] = 0x5a;
+    signedPe.writeUInt32LE(0x80, 0x3c); // e_lfanew
+    signedPe.write("PE\0\0", 0x80, "latin1");
+    signedPe.writeUInt16LE(0x20b, 0x80 + 24); // PE32+
+    // Security Directory = DataDirectory[4] at optOffset + 112 + 32 = 0x80 + 24 + 144 = 0x128
+    signedPe.writeUInt32LE(0x180, 0x128);
+    signedPe.writeUInt32LE(0x40, 0x12c);
+    expect(hasPeAuthenticodeSignature(signedPe)).toBe(true);
+
+    const unsignedPe = Buffer.from(signedPe);
+    unsignedPe.writeUInt32LE(0, 0x128);
+    unsignedPe.writeUInt32LE(0, 0x12c);
+    expect(hasPeAuthenticodeSignature(unsignedPe)).toBe(false);
+
+    for (const name of expectedInstallerNames(stable)) {
+      writeFileSync(path.join(dir, name), name.endsWith(".exe") ? signedPe : Buffer.from("signed-installer"));
+    }
+    for (const asc of expectedGpgSignatureNames(stable)) {
+      writeFileSync(path.join(dir, asc), validAsc);
+    }
+
+    expect(gpgSignedInstallerNames(stable)).toHaveLength(6);
+    expect(expectedGpgSignatureNames(stable)).toHaveLength(6);
+    expect(gpgSignedInstallerNames(beta)).toHaveLength(4);
+    expect(expectedGpgSignatureNames(beta)).toHaveLength(4);
+
+    const ok = verifyOsSignatures({ dir, version: stable, platform: "linux", requireAuthenticode: true });
+    expect(ok.ok).toBe(true);
+    expect(ok.violations).toEqual([]);
+    expect(ok.checked).toContain(`Waylode_${stable}_universal.pkg`);
+    expect(ok.checked).toContain(`Waylode_${stable}_amd64.deb.asc`);
+
+    // Missing .pkg fails verification.
+    rmSync(path.join(dir, `Waylode_${stable}_universal.pkg`));
+    const missingPkg = verifyOsSignatures({ dir, version: stable, platform: "linux" });
+    expect(missingPkg.ok).toBe(false);
+    expect(missingPkg.violations.join("\n")).toContain(`Waylode_${stable}_universal.pkg`);
+
+    // Unsigned PE .exe fails when requireAuthenticode is enabled.
+    writeFileSync(path.join(dir, `Waylode_${stable}_universal.pkg`), "signed-pkg");
+    writeFileSync(path.join(dir, `Waylode_${stable}_x64-setup.exe`), unsignedPe);
+    const unsignedWin = verifyOsSignatures({ dir, version: stable, platform: "linux", requireAuthenticode: true });
+    expect(unsignedWin.ok).toBe(false);
+    expect(unsignedWin.violations.join("\n")).toContain("Authenticode");
+
+    // macOS verifier invokes codesign, pkgutil, and stapler.
+    const calls: string[] = [];
+    const macOk = verifyOsSignatures({
+      dir,
+      version: stable,
+      platform: "darwin",
+      scope: "macos",
+      runner: (cmd, args) => {
+        calls.push(`${cmd} ${args[0]}`);
+        return { status: 0, stdout: "", stderr: "" };
+      },
+    });
+    expect(macOk.ok).toBe(true);
+    expect(calls).toContain("codesign --verify");
+    expect(calls).toContain("pkgutil --check-signature");
+    expect(calls).toContain("xcrun stapler");
   });
 });
