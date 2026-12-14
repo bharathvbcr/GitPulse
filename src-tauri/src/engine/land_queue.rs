@@ -56,6 +56,7 @@ pub const DEFAULT_KEY_STATE_TTL: Duration = Duration::from_secs(300);
 pub const DEFAULT_MAX_REBUILDS: usize = 10;
 pub const DEFAULT_TICKET_TTL: Duration = Duration::from_secs(60);
 pub const DEFAULT_TICKET_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+pub const DEFAULT_VERIFIED_TICKET_WAIT_TIMEOUT: Duration = Duration::from_secs(600);
 
 const CAS_BACKOFF_MIN_MS: u64 = 2;
 const CAS_BACKOFF_MAX_MS: u64 = 100;
@@ -76,6 +77,28 @@ pub struct LandQueueConfig {
     pub target_latency: Duration,
     pub key_state_ttl: Duration,
     pub max_rebuilds: usize,
+    /// TTL for cross-process SQLite land tickets; renewed on a background heartbeat
+    /// while a batch holds the ticket.
+    pub ticket_ttl: Duration,
+    /// Maximum time an unverified batch waits to reach the head of the SQLite
+    /// ticket queue.
+    pub ticket_wait_timeout: Duration,
+    /// Maximum time a verified batch (`verify_in_scratch == true`) waits to reach
+    /// the head of the SQLite ticket queue while an active holder runs local CI.
+    pub verified_ticket_wait_timeout: Duration,
+}
+
+impl LandQueueConfig {
+    /// Returns the ticket wait timeout appropriate for a batch based on whether
+    /// any remaining lane runs scratch verification.
+    pub fn effective_ticket_wait_timeout(&self, has_verified: bool) -> Duration {
+        if has_verified {
+            self.verified_ticket_wait_timeout
+                .max(self.ticket_wait_timeout)
+        } else {
+            self.ticket_wait_timeout
+        }
+    }
 }
 
 impl Default for LandQueueConfig {
@@ -87,6 +110,9 @@ impl Default for LandQueueConfig {
             target_latency: DEFAULT_TARGET_LATENCY,
             key_state_ttl: DEFAULT_KEY_STATE_TTL,
             max_rebuilds: DEFAULT_MAX_REBUILDS,
+            ticket_ttl: DEFAULT_TICKET_TTL,
+            ticket_wait_timeout: DEFAULT_TICKET_WAIT_TIMEOUT,
+            verified_ticket_wait_timeout: DEFAULT_VERIFIED_TICKET_WAIT_TIMEOUT,
         }
     }
 }
@@ -135,8 +161,8 @@ impl LandRequest {
             commit_message: None,
             allow_solo_hook_fallback: true,
             hot_files: Vec::new(),
-            branch_wide_ticket: false,
-            verify_in_scratch: false,
+            branch_wide_ticket: true,
+            verify_in_scratch: true,
             cancel: None,
         }
     }
@@ -647,34 +673,37 @@ impl LandQueueRegistry {
                 break;
             }
 
-            // Acquire per-batch hot-file FIFO ticket if any remaining item requests one.
-            let ticket_guard = match acquire_batch_ticket(&repo, key, &batch, &remaining) {
-                Ok(guard) => guard,
-                Err(LandError::Canceled) => {
-                    let mut canceled_any = false;
-                    remaining.retain(|&idx| {
-                        if batch[idx].is_canceled() {
-                            final_outcomes[idx] = Some(Err(LandError::Canceled));
-                            canceled_any = true;
-                            false
-                        } else {
-                            true
+            // Acquire cross-process FIFO ticket (branch-wide by default when no
+            // fine-grained hot_files are supplied) so concurrent OS processes
+            // serialize cleanly instead of exhausting CAS retries.
+            let ticket_guard =
+                match acquire_batch_ticket(&repo, key, &batch, &remaining, &self.config) {
+                    Ok(guard) => guard,
+                    Err(LandError::Canceled) => {
+                        let mut canceled_any = false;
+                        remaining.retain(|&idx| {
+                            if batch[idx].is_canceled() {
+                                final_outcomes[idx] = Some(Err(LandError::Canceled));
+                                canceled_any = true;
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                        if !canceled_any {
+                            for idx in remaining.drain(..) {
+                                final_outcomes[idx] = Some(Err(LandError::Canceled));
+                            }
                         }
-                    });
-                    if !canceled_any {
+                        continue;
+                    }
+                    Err(err) => {
                         for idx in remaining.drain(..) {
-                            final_outcomes[idx] = Some(Err(LandError::Canceled));
+                            final_outcomes[idx] = Some(Err(err.clone()));
                         }
+                        break;
                     }
-                    continue;
-                }
-                Err(err) => {
-                    for idx in remaining.drain(..) {
-                        final_outcomes[idx] = Some(Err(err.clone()));
-                    }
-                    break;
-                }
-            };
+                };
 
             let tip = match read_target_tip(&repo, &key.target_branch) {
                 Ok(tip) => tip,
@@ -985,7 +1014,7 @@ impl LandQueueRegistry {
     ) -> Result<LandOutcome, LandError> {
         let mut rebuilds = 0usize;
         loop {
-            let ticket_guard = acquire_single_ticket(&req.repo, key, req)?;
+            let ticket_guard = acquire_single_ticket(&req.repo, key, req, &self.config)?;
             let tip = read_target_tip(&req.repo, &key.target_branch)?;
             *quarantine_runs += 1;
             let solo_entries = [Arc::new(QueueEntry {
@@ -2506,8 +2535,85 @@ pub struct LandTicketStore {
     db_path: PathBuf,
 }
 
-/// Held FIFO hot-file ticket guard. Automatically releases all held ticket rows
-/// on drop. Supports deadlock-free [`Self::upgrade`] (release-before-upgrade).
+/// Scoped background heartbeat that periodically renews a held ticket's TTL
+/// until [`Self::stop_and_join`] is called from [`LandTicketGuard::release`]
+/// or `Drop`.
+struct TicketHeartbeat {
+    stop: Arc<(Mutex<bool>, Condvar)>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl TicketHeartbeat {
+    fn start(db_path: PathBuf, holder_id: String, ttl: Duration) -> Option<Self> {
+        let interval = (ttl / 3).max(Duration::from_millis(10));
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let stop_bg = Arc::clone(&stop);
+        let thread_name = format!("land-ticket-hb-{holder_id}");
+        let spawned = std::thread::Builder::new()
+            .name(thread_name)
+            .spawn(move || {
+                let (lock, cv) = &*stop_bg;
+                let mut stopped = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                loop {
+                    if *stopped {
+                        break;
+                    }
+                    let (guard, wait_res) = cv
+                        .wait_timeout(stopped, interval)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    stopped = guard;
+                    if *stopped {
+                        break;
+                    }
+                    if wait_res.timed_out() {
+                        drop(stopped);
+                        if let Err(err) = renew_ticket_ttl(&db_path, &holder_id, ttl) {
+                            log::warn!(
+                                target: "land_queue",
+                                "land_tickets heartbeat renewal failed for {holder_id}: {err}"
+                            );
+                        }
+                        stopped = lock
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                }
+            });
+        match spawned {
+            Ok(handle) => Some(Self {
+                stop,
+                handle: Some(handle),
+            }),
+            Err(err) => {
+                log::warn!(
+                    target: "land_queue",
+                    "failed spawning land_tickets heartbeat thread: {err}"
+                );
+                None
+            }
+        }
+    }
+
+    fn stop_and_join(&mut self) {
+        let (lock, cv) = &*self.stop;
+        {
+            let mut stopped = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *stopped = true;
+        }
+        cv.notify_all();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Held FIFO hot-file ticket guard. Automatically renews its TTL on a scoped
+/// background heartbeat while held and releases all held ticket rows on drop.
+/// Supports deadlock-free [`Self::upgrade`] (release-before-upgrade).
 pub struct LandTicketGuard {
     db_path: PathBuf,
     repo_key: String,
@@ -2516,6 +2622,7 @@ pub struct LandTicketGuard {
     keys: Vec<String>,
     branch_wide: bool,
     released: bool,
+    heartbeat: Option<TicketHeartbeat>,
 }
 
 impl LandTicketGuard {
@@ -2552,7 +2659,13 @@ impl LandTicketGuard {
         cancel: Option<&AtomicBool>,
     ) -> Result<(), LandError> {
         if self.covers(paths, branch_wide) {
-            return renew_ticket_ttl(&self.db_path, &self.holder_id, ttl);
+            renew_ticket_ttl(&self.db_path, &self.holder_id, ttl)?;
+            if let Some(mut hb) = self.heartbeat.take() {
+                hb.stop_and_join();
+            }
+            self.heartbeat =
+                TicketHeartbeat::start(self.db_path.clone(), self.holder_id.clone(), ttl);
+            return Ok(());
         }
         // Release-before-upgrade invariant: drop all held keys first so no
         // partial-hold cycle can ever form.
@@ -2586,6 +2699,9 @@ impl LandTicketGuard {
             return;
         }
         self.released = true;
+        if let Some(mut hb) = self.heartbeat.take() {
+            hb.stop_and_join();
+        }
         let _ = delete_holder_tickets(&self.db_path, &self.holder_id);
     }
 }
@@ -2724,6 +2840,7 @@ impl LandTicketStore {
             keys: sorted_keys.clone(),
             branch_wide: actual_branch_wide,
             released: false,
+            heartbeat: None,
         };
 
         loop {
@@ -2782,6 +2899,8 @@ impl LandTicketStore {
             })?;
 
             if all_head {
+                guard.heartbeat =
+                    TicketHeartbeat::start(guard.db_path.clone(), guard.holder_id.clone(), ttl);
                 return Ok(guard);
             }
             if Instant::now() >= deadline {
@@ -2819,18 +2938,23 @@ fn acquire_batch_ticket(
     key: &LaneKey,
     batch: &[Arc<QueueEntry>],
     remaining: &[usize],
-) -> Result<Option<LandTicketGuard>, LandError> {
+    config: &LandQueueConfig,
+) -> Result<LandTicketGuard, LandError> {
     let mut paths = Vec::new();
     let mut branch_wide = false;
+    let mut has_verified = false;
     for &idx in remaining {
         let req = &batch[idx].req;
-        if req.branch_wide_ticket {
+        if req.branch_wide_ticket || req.hot_files.is_empty() {
             branch_wide = true;
+        }
+        if req.verify_in_scratch {
+            has_verified = true;
         }
         paths.extend(req.hot_files.iter().cloned());
     }
-    if !branch_wide && paths.is_empty() {
-        return Ok(None);
+    if paths.is_empty() {
+        branch_wide = true;
     }
     let store = LandTicketStore::for_repo(repo)?;
     let repo_key = resolve_git_common_dir(repo)
@@ -2840,37 +2964,36 @@ fn acquire_batch_ticket(
         .unwrap_or_else(|| repo.to_path_buf())
         .to_string_lossy()
         .into_owned();
-    let guard = store.acquire_at_key_with(
+    let wait_timeout = config.effective_ticket_wait_timeout(has_verified);
+    store.acquire_at_key_with(
         &repo_key,
         &key.target_branch,
         &paths,
         branch_wide,
-        DEFAULT_TICKET_TTL,
-        DEFAULT_TICKET_WAIT_TIMEOUT,
+        config.ticket_ttl,
+        wait_timeout,
         || remaining.iter().any(|&idx| batch[idx].is_canceled()),
-    )?;
-    Ok(Some(guard))
+    )
 }
 
 fn acquire_single_ticket(
     repo: &Path,
     key: &LaneKey,
     req: &LandRequest,
-) -> Result<Option<LandTicketGuard>, LandError> {
-    if !req.branch_wide_ticket && req.hot_files.is_empty() {
-        return Ok(None);
-    }
+    config: &LandQueueConfig,
+) -> Result<LandTicketGuard, LandError> {
+    let branch_wide = req.branch_wide_ticket || req.hot_files.is_empty();
+    let wait_timeout = config.effective_ticket_wait_timeout(req.verify_in_scratch);
     let store = LandTicketStore::for_repo(repo)?;
-    let guard = store.acquire(
+    store.acquire(
         repo,
         &key.target_branch,
         &req.hot_files,
-        req.branch_wide_ticket,
-        DEFAULT_TICKET_TTL,
-        DEFAULT_TICKET_WAIT_TIMEOUT,
+        branch_wide,
+        config.ticket_ttl,
+        wait_timeout,
         req.cancel.as_deref(),
-    )?;
-    Ok(Some(guard))
+    )
 }
 
 const TICKETS_SCHEMA_VERSION: i64 = 1;
@@ -3317,10 +3440,22 @@ mod tests {
         oid
     }
 
-    /// `verify_in_scratch` in a repository with no verification command to run
-    /// is refused, not landed unverified: the target and the green ref stay
-    /// where they were, the error says verification failed, and nothing is
-    /// recorded as a landing that would be refused (nothing landed).
+    fn unverified_request(
+        repo: impl Into<PathBuf>,
+        branch: impl Into<String>,
+        target_branch: impl Into<String>,
+        source_oid: impl Into<String>,
+    ) -> LandRequest {
+        let mut req = LandRequest::new(repo, branch, target_branch, source_oid);
+        req.verify_in_scratch = false;
+        req
+    }
+
+    /// `verify_in_scratch` (enabled by default in `LandRequest::new`) in a
+    /// repository with no verification command to run is refused, not landed
+    /// unverified: the target and the green ref stay where they were, the error
+    /// says verification failed, and nothing is recorded as a landing that
+    /// would be refused (nothing landed).
     #[test]
     fn verify_in_scratch_with_no_command_is_refused_not_landed_unverified() {
         let dir = init_repo();
@@ -3329,8 +3464,9 @@ mod tests {
         let oid = make_branch_commit(repo, "lane-v", "v.txt", "v\n", &base);
 
         let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
-        let mut req = LandRequest::new(repo.to_path_buf(), "lane-v", "main", oid);
-        req.verify_in_scratch = true;
+        let req = LandRequest::new(repo.to_path_buf(), "lane-v", "main", oid);
+        assert!(req.verify_in_scratch);
+        assert!(req.branch_wide_ticket);
         let err = registry
             .submit(req)
             .expect_err("a candidate nothing could verify does not land");
@@ -3434,8 +3570,13 @@ mod tests {
 
         let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
         let outcome = registry
-            .submit(LandRequest::new(repo.to_path_buf(), "lane-n", "main", oid))
-            .expect("lands");
+            .submit(unverified_request(
+                repo.to_path_buf(),
+                "lane-n",
+                "main",
+                oid,
+            ))
+            .expect("explicit verify_in_scratch=false override lands");
         let reason = outcome.would_refuse.expect("no verification ran");
         assert!(reason.starts_with("not_verified:"), "{reason}");
         assert_eq!(would_refuse_events(repo).len(), 1);
@@ -3523,7 +3664,7 @@ mod tests {
                 b.wait();
                 // Tiny deterministic stagger so queue order is 1, 2, 3, 4, 5 inside the 250ms window.
                 std::thread::sleep(Duration::from_millis((idx as u64) * 10));
-                let mut req = LandRequest::new(repo_path, branch, "main", oid);
+                let mut req = unverified_request(repo_path, branch, "main", oid);
                 req.squash = true;
                 reg.submit(req)
             }));
@@ -3601,7 +3742,7 @@ mod tests {
         let source_oid = make_branch_commit(repo, "lane-r", "feature.txt", "feature\n", &base);
 
         let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
-        let mut req = LandRequest::new(repo, "lane-r", "main", &source_oid);
+        let mut req = unverified_request(repo, "lane-r", "main", &source_oid);
         req.squash = true;
         let first = registry.submit(req.clone()).unwrap();
         assert!(!first.already_landed);
@@ -3799,13 +3940,13 @@ mod tests {
         let r1 = repo.to_path_buf();
         let r2 = repo.to_path_buf();
         let h1 = std::thread::spawn(move || {
-            let mut req = LandRequest::new(r1, "l1", "main", oid1);
+            let mut req = unverified_request(r1, "l1", "main", oid1);
             req.squash = true;
             reg1.submit(req)
         });
         let h2 = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(10));
-            let mut req = LandRequest::new(r2, "l2", "main", oid2);
+            let mut req = unverified_request(r2, "l2", "main", oid2);
             req.squash = true;
             reg2.submit(req)
         });
@@ -3845,10 +3986,11 @@ mod tests {
         let reg2 = Arc::clone(&registry);
         let r1 = repo.to_path_buf();
         let r2 = repo.to_path_buf();
-        let h1 = std::thread::spawn(move || reg1.submit(LandRequest::new(r1, "s1", "main", oid1)));
+        let h1 =
+            std::thread::spawn(move || reg1.submit(unverified_request(r1, "s1", "main", oid1)));
         let h2 = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(10));
-            reg2.submit(LandRequest::new(r2, "s2", "main", oid2))
+            reg2.submit(unverified_request(r2, "s2", "main", oid2))
         });
 
         let out1 = h1.join().unwrap().unwrap();
@@ -3901,10 +4043,11 @@ mod tests {
         let reg2 = Arc::clone(&registry);
         let r1 = repo.to_path_buf();
         let r2 = repo.to_path_buf();
-        let h1 = std::thread::spawn(move || reg1.submit(LandRequest::new(r1, "d1", "main", oid1)));
+        let h1 =
+            std::thread::spawn(move || reg1.submit(unverified_request(r1, "d1", "main", oid1)));
         let h2 = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(10));
-            reg2.submit(LandRequest::new(r2, "d2", "main", oid2))
+            reg2.submit(unverified_request(r2, "d2", "main", oid2))
         });
 
         assert!(matches!(h1.join().unwrap(), Err(LandError::Failed { .. })));
@@ -4058,7 +4201,7 @@ mod tests {
             let b = Arc::clone(&barrier);
             handles.push(std::thread::spawn(move || {
                 b.wait();
-                let mut req = LandRequest::new(repo_p, format!("c-{}", i + 1), "main", oid);
+                let mut req = unverified_request(repo_p, format!("c-{}", i + 1), "main", oid);
                 req.cancel = Some(flag);
                 reg.submit(req)
             }));
@@ -4109,9 +4252,9 @@ mod tests {
 
         let registry = global_land_queue();
         let outcomes = registry.submit_batch_static(vec![
-            LandRequest::new(repo, "batch-a", "main", oid_a),
-            LandRequest::new(repo, "batch-conflict", "main", oid_conflict),
-            LandRequest::new(repo, "batch-b", "main", oid_b),
+            unverified_request(repo, "batch-a", "main", oid_a),
+            unverified_request(repo, "batch-conflict", "main", oid_conflict),
+            unverified_request(repo, "batch-b", "main", oid_b),
         ]);
         assert_eq!(outcomes.len(), 3);
         assert!(
@@ -4161,7 +4304,7 @@ mod tests {
         );
 
         let recovered = registry
-            .submit(LandRequest::new(repo, "spawn-fail", "main", oid))
+            .submit(unverified_request(repo, "spawn-fail", "main", oid))
             .expect("subsequent submit must spawn a fresh worker and succeed");
         assert!(!recovered.already_landed);
         assert_eq!(git(repo, &["show", "main:sf.txt"]), "ok");
@@ -4221,11 +4364,14 @@ mod tests {
         }));
 
         let cancel_flag = Arc::new(AtomicBool::new(false));
-        let mut req_canceled = LandRequest::new(repo, "c-hot", "main", oid_canceled);
+        let mut req_canceled = unverified_request(repo, "c-hot", "main", oid_canceled);
         req_canceled.hot_files = vec!["hot.txt".into()];
+        req_canceled.branch_wide_ticket = false;
         req_canceled.cancel = Some(Arc::clone(&cancel_flag));
 
-        let req_clean = LandRequest::new(repo, "ok-lane", "main", oid_clean);
+        let mut req_clean = unverified_request(repo, "ok-lane", "main", oid_clean);
+        req_clean.hot_files = vec!["ok.txt".into()];
+        req_clean.branch_wide_ticket = false;
 
         let reg1 = Arc::clone(&registry);
         let reg2 = Arc::clone(&registry);
@@ -4262,11 +4408,11 @@ mod tests {
 
         let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
         registry
-            .submit(LandRequest::new(repo, "ours-lane", "main", oid_ours))
+            .submit(unverified_request(repo, "ours-lane", "main", oid_ours))
             .expect("first lane lands cleanly");
 
         let conflict_res = registry
-            .submit(LandRequest::new(repo, "theirs-lane", "main", &oid_theirs))
+            .submit(unverified_request(repo, "theirs-lane", "main", &oid_theirs))
             .expect_err("conflicting lane must return Conflict");
         assert!(matches!(conflict_res, LandError::Conflict { .. }));
 
@@ -4283,7 +4429,7 @@ mod tests {
         // and verify landing drops the proposal ref for oid_theirs.
         git(repo, &["reset", "--hard", &base]);
         let landed = registry
-            .submit(LandRequest::new(repo, "theirs-lane", "main", &oid_theirs))
+            .submit(unverified_request(repo, "theirs-lane", "main", &oid_theirs))
             .expect("clean re-submit lands");
         assert!(!landed.already_landed);
 
@@ -4446,8 +4592,8 @@ mod tests {
         let oid = make_branch_commit(repo, "no-ci", "plain.txt", "hello\n", &base);
 
         let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
-        let mut req = LandRequest::new(repo, "no-ci", "main", &oid);
-        req.verify_in_scratch = true;
+        let req = LandRequest::new(repo, "no-ci", "main", &oid);
+        assert!(req.verify_in_scratch);
         let err = registry
             .submit(req)
             .expect_err("default CI runner must fail closed when repo has no CI manifests");
@@ -4517,5 +4663,198 @@ mod tests {
         std::os::unix::fs::symlink(&real, &link).unwrap();
         let err = open_tickets_db(&link).expect_err("symlinked db must be refused");
         assert!(err.to_string().contains("symlink"), "{err:?}");
+    }
+
+    #[test]
+    fn default_land_request_and_ticket_helpers_acquire_branch_wide_tickets() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let req = LandRequest::new(repo, "feat/default", "main", &base);
+        assert!(req.branch_wide_ticket);
+        assert!(req.verify_in_scratch);
+
+        let cfg = LandQueueConfig::default();
+        assert_eq!(
+            cfg.effective_ticket_wait_timeout(true),
+            DEFAULT_VERIFIED_TICKET_WAIT_TIMEOUT
+        );
+        assert_eq!(
+            cfg.effective_ticket_wait_timeout(false),
+            DEFAULT_TICKET_WAIT_TIMEOUT
+        );
+
+        // Even when a caller clears branch_wide_ticket while leaving hot_files empty,
+        // acquire_single_ticket and acquire_batch_ticket acquire TICKET_BRANCH_WIDE_KEY.
+        let mut empty_hot = LandRequest::new(repo, "feat/default", "main", &base);
+        empty_hot.branch_wide_ticket = false;
+        let key = lane_key(repo, "main");
+        let mut single_guard =
+            acquire_single_ticket(repo, &key, &empty_hot, &cfg).expect("single ticket");
+        assert!(single_guard.is_branch_wide());
+        assert_eq!(single_guard.keys(), &[TICKET_BRANCH_WIDE_KEY.to_string()]);
+        single_guard.release();
+
+        let entry = Arc::new(QueueEntry {
+            id: 1,
+            req: empty_hot,
+            enqueued: Instant::now(),
+            state: Mutex::new(EntryState::Executing),
+            outcome: Mutex::new(None),
+            done_cv: Condvar::new(),
+        });
+        let mut batch_guard =
+            acquire_batch_ticket(repo, &key, &[entry], &[0], &cfg).expect("batch ticket");
+        assert!(batch_guard.is_branch_wide());
+        assert_eq!(batch_guard.keys(), &[TICKET_BRANCH_WIDE_KEY.to_string()]);
+        batch_guard.release();
+    }
+
+    #[test]
+    fn ticket_heartbeat_renews_ttl_during_long_scratch_verification_without_preemption() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let oid1 = make_branch_commit(repo, "hb-1", "hb1.txt", "first\n", &base);
+        let oid2 = make_branch_commit(repo, "hb-2", "hb2.txt", "second\n", &base);
+
+        // Use a short ticket TTL (150ms) and sleep 450ms (3x TTL) inside scratch
+        // verification to confirm the heartbeat renews the SQLite TTL and blocks
+        // a second independent registry from preempting refs/heads/main.
+        let cfg = LandQueueConfig {
+            ticket_ttl: Duration::from_millis(150),
+            ticket_wait_timeout: Duration::from_secs(5),
+            verified_ticket_wait_timeout: Duration::from_secs(5),
+            ..LandQueueConfig::default()
+        };
+
+        let entered = Arc::new(AtomicBool::new(false));
+        let finished_first = Arc::new(AtomicBool::new(false));
+        let entered_v1 = Arc::clone(&entered);
+        let finished_v1 = Arc::clone(&finished_first);
+        let reg1 = Arc::new(LandQueueRegistry::with_verifier(
+            cfg.clone(),
+            Arc::new(move |_scratch, _candidate| {
+                entered_v1.store(true, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(450));
+                finished_v1.store(true, Ordering::SeqCst);
+                Ok(())
+            }),
+        ));
+
+        let saw_first_finished = Arc::new(AtomicBool::new(false));
+        let saw_first_v2 = Arc::clone(&saw_first_finished);
+        let finished_v2 = Arc::clone(&finished_first);
+        let reg2 = Arc::new(LandQueueRegistry::with_verifier(
+            cfg,
+            Arc::new(move |_scratch, _candidate| {
+                saw_first_v2.store(finished_v2.load(Ordering::SeqCst), Ordering::SeqCst);
+                Ok(())
+            }),
+        ));
+
+        let r1 = repo.to_path_buf();
+        let r2 = repo.to_path_buf();
+        let h1 =
+            std::thread::spawn(move || reg1.submit(LandRequest::new(r1, "hb-1", "main", oid1)));
+
+        while !entered.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let h2 =
+            std::thread::spawn(move || reg2.submit(LandRequest::new(r2, "hb-2", "main", oid2)));
+
+        let out1 = h1.join().unwrap().expect("first verified land succeeds");
+        let out2 = h2.join().unwrap().expect("second verified land succeeds");
+        assert!(
+            saw_first_finished.load(Ordering::SeqCst),
+            "second registry must not preempt first holder while heartbeat renews TTL"
+        );
+        assert_eq!(out1.telemetry.cas_attempts, 1);
+        assert_eq!(out2.telemetry.cas_attempts, 1);
+        assert_eq!(
+            git(repo, &["rev-parse", "refs/heads/main"]),
+            out2.landed_oid
+        );
+        assert_eq!(
+            git(repo, &["rev-parse", "refs/gitpulse/green/main"]),
+            out2.landed_oid
+        );
+    }
+
+    #[test]
+    fn multi_process_concurrent_lands_serialize_via_sqlite_tickets_with_zero_cas_exhausted() {
+        if let (Ok(repo_str), Ok(branch), Ok(oid)) = (
+            std::env::var("GITPULSE_TEST_LAND_CHILD_REPO"),
+            std::env::var("GITPULSE_TEST_LAND_CHILD_BRANCH"),
+            std::env::var("GITPULSE_TEST_LAND_CHILD_OID"),
+        ) {
+            let repo = PathBuf::from(&repo_str);
+            crate::test_support::trust_repo(&repo);
+            let mut req = LandRequest::new(&repo, &branch, "main", &oid);
+            req.verify_in_scratch = false;
+            assert!(req.branch_wide_ticket);
+            let outcomes = global_land_queue().submit_batch_static(vec![req]);
+            assert_eq!(outcomes.len(), 1);
+            let out = outcomes[0]
+                .as_ref()
+                .unwrap_or_else(|e| panic!("child {branch} failed: {e:?}"));
+            assert_eq!(
+                out.telemetry.cas_attempts, 1,
+                "child {branch} should serialize via SQLite ticket with 1 CAS attempt"
+            );
+            return;
+        }
+
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let specs: Vec<(String, String)> = (1..=3)
+            .map(|i| {
+                let branch = format!("mp-lane-{i}");
+                let oid = make_branch_commit(
+                    repo,
+                    &branch,
+                    &format!("mp-{i}.txt"),
+                    &format!("from process {i}\n"),
+                    &base,
+                );
+                (branch, oid)
+            })
+            .collect();
+
+        let exe = std::env::current_exe().expect("current test binary");
+        let mut spawned = Vec::new();
+        for (branch, oid) in &specs {
+            let child = std::process::Command::new(&exe)
+                .arg("--exact")
+                .arg("engine::land_queue::tests::multi_process_concurrent_lands_serialize_via_sqlite_tickets_with_zero_cas_exhausted")
+                .arg("--nocapture")
+                .env("GITPULSE_TEST_LAND_CHILD_REPO", repo)
+                .env("GITPULSE_TEST_LAND_CHILD_BRANCH", branch)
+                .env("GITPULSE_TEST_LAND_CHILD_OID", oid)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn child test process");
+            spawned.push((branch.clone(), child));
+        }
+
+        for (branch, child) in spawned {
+            let out = child.wait_with_output().expect("wait child");
+            assert!(
+                out.status.success(),
+                "child process for {branch} failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+        }
+
+        for i in 1..=3 {
+            assert_eq!(
+                git(repo, &["show", &format!("main:mp-{i}.txt")]),
+                format!("from process {i}")
+            );
+        }
     }
 }
