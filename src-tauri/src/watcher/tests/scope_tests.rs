@@ -483,7 +483,6 @@ mod live {
     #[test]
     fn a_live_watch_is_re_registered_when_a_different_scope_is_asked_for_and_back() {
         narrowed_session(ignore_target, |state, path, root, _, rx, registration| {
-            let git_dir = root.join(".git");
             let again = |scope| {
                 start_watch_scoped(state, path.to_string(), scope, |_| {}, |_| {}).unwrap();
             };
@@ -505,10 +504,9 @@ mod live {
             assert_eq!(registration.scope(), WatchScope::Whole);
             assert!(!registration.narrowed());
             assert_eq!(registration.reregistrations(), 1);
-            assert_eq!(
-                registration.registered_paths(),
-                vec![git_dir, root.to_path_buf()]
-            );
+            // `.git` is shared through CommonDirHub; the per-worktree stream
+            // covers only the worktree root.
+            assert_eq!(registration.registered_paths(), vec![root.to_path_buf()]);
             again(Some(WatchScope::Narrow));
             assert_eq!(registration.scope(), WatchScope::Narrow);
             assert!(registration.narrowed());
@@ -530,10 +528,9 @@ mod live {
             WatchScope::Whole,
         )
         .unwrap();
-        assert_eq!(
-            whole.registration().registered_paths(),
-            vec![git_dir.clone(), root.clone()]
-        );
+        // When `common_dir` is supplied, `<common_dir>` is multiplexed through
+        // CommonDirHub rather than duplicated on the per-worktree stream.
+        assert_eq!(whole.registration().registered_paths(), vec![root.clone()]);
         // The default is the narrowed set: no root, the files and directories in it.
         let narrow = RepoFileWatcher::watch_repo(&git_dir, Some(&root), None).unwrap();
         let paths = narrow.registration().registered_paths();

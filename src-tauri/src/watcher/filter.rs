@@ -94,7 +94,7 @@ pub(crate) struct EventFilter {
     #[cfg(all(test, target_os = "macos"))]
     loads: std::sync::atomic::AtomicU64,
     /// Native callback invocations, whether or not they were forwarded.
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(test)]
     callbacks: std::sync::atomic::AtomicU64,
 }
 
@@ -120,7 +120,7 @@ impl EventFilter {
             examined: std::sync::atomic::AtomicU64::new(0),
             #[cfg(all(test, target_os = "macos"))]
             loads: std::sync::atomic::AtomicU64::new(0),
-            #[cfg(all(test, target_os = "macos"))]
+            #[cfg(test)]
             callbacks: std::sync::atomic::AtomicU64::new(0),
         })
     }
@@ -220,13 +220,13 @@ impl EventFilter {
 
     /// Called by the native callback before [`Self::admit`], so a measurement
     /// can count what the backend delivered to us.
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(test)]
     pub(crate) fn count_callback(&self) {
         self.callbacks
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(test)]
     pub(crate) fn callbacks(&self) -> u64 {
         self.callbacks.load(std::sync::atomic::Ordering::Relaxed)
     }

@@ -3,6 +3,7 @@ mod ancestors;
 /// The door `benches/watcher.rs` measures the event classifier through.
 #[doc(hidden)]
 pub mod bench_seam;
+pub(crate) mod common_dir_hub;
 pub mod debouncer;
 pub(crate) mod filter;
 #[cfg(test)]
@@ -663,6 +664,8 @@ fn rules_due(
 fn event_may_change_ignore_rules(
     event: &Event,
     internal_roots: &[PathBuf],
+    worktree: &Path,
+    worktree_canonical: Option<&Path>,
     recursive: bool,
 ) -> bool {
     let rule_file =
@@ -673,16 +676,37 @@ fn event_may_change_ignore_rules(
                 _ => false,
             },
         );
-    rule_file
-        || (recursive
-            && matches!(
-                event.kind,
-                EventKind::Create(notify::event::CreateKind::Folder)
-            )
-            && event
-                .paths
-                .iter()
-                .any(|path| !internal_roots.iter().any(|root| path.starts_with(root))))
+    if rule_file {
+        return true;
+    }
+    if !recursive
+        || !matches!(
+            event.kind,
+            EventKind::Create(notify::event::CreateKind::Folder)
+        )
+    {
+        return false;
+    }
+    event.paths.iter().any(|path| {
+        if internal_roots.iter().any(|root| path.starts_with(root)) {
+            return false;
+        }
+        let Some(relative) = worktree_relative(path, worktree, worktree_canonical) else {
+            return false;
+        };
+        // Only top-level worktree folders (e.g. a newly generated `dist/`) or
+        // known build-output directory names can affect ignore filtering; nested
+        // source folder creations (`src/components/new_dir`) do not warrant a
+        // `git ls-files` reload.
+        let mut comps = relative.components();
+        let first = comps.next();
+        let is_top_level = first.is_some() && comps.next().is_none();
+        let is_build_leaf = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(is_build_dir_name);
+        is_top_level || is_build_leaf
+    })
 }
 
 /// True when `event` carries at least one path that can move repository state.
@@ -973,7 +997,7 @@ pub(crate) fn is_git_internal_noise(path: &Path, internal_roots: &[std::path::Pa
 /// moves no branch, tag, remote or op-log ref and changes nothing the UI
 /// shows, so it must not refresh the repository. `refs/gitpulse/ops/` and
 /// every other ref stay `Refs`.
-fn is_turn_checkpoint_ref(path: &Path, internal_roots: &[PathBuf]) -> bool {
+pub(super) fn is_turn_checkpoint_ref(path: &Path, internal_roots: &[PathBuf]) -> bool {
     const TURNS: [&str; 3] = ["refs", "gitpulse", "turns"];
     internal_roots.iter().any(|root| {
         let Ok(relative) = path.strip_prefix(root) else {
@@ -1033,7 +1057,7 @@ fn is_other_checkout_state(path: &Path, internal_roots: &[PathBuf]) -> bool {
 /// worktree's private directory, `worktrees/<name>/`, inside the common one.
 /// Only those positions are consulted, so a ref that happens to be named
 /// `refs/heads/fsmonitor--daemon` still moves the repository.
-fn is_fsmonitor_daemon_path(path: &Path, internal_roots: &[PathBuf]) -> bool {
+pub(super) fn is_fsmonitor_daemon_path(path: &Path, internal_roots: &[PathBuf]) -> bool {
     let is_daemon = |component: Option<Component<'_>>| {
         component.is_some_and(|c| {
             matches!(
@@ -1062,7 +1086,7 @@ fn is_fsmonitor_daemon_path(path: &Path, internal_roots: &[PathBuf]) -> bool {
 /// (`engine::worktree::TEARDOWN_DIR`). The delete is one unlink per file, tens
 /// of thousands of them, in a directory that is watched recursively and that
 /// no git state lives in.
-fn is_teardown_aside_path(path: &Path, internal_roots: &[PathBuf]) -> bool {
+pub(super) fn is_teardown_aside_path(path: &Path, internal_roots: &[PathBuf]) -> bool {
     internal_roots.iter().any(|root| {
         path.strip_prefix(root).is_ok_and(|relative| {
             relative
@@ -1079,7 +1103,7 @@ fn is_teardown_aside_path(path: &Path, internal_roots: &[PathBuf]) -> bool {
 /// merely shares a noise name (`refs`-adjacent tooling, odd user dirs) is
 /// kept: the rules target transient FILES, so a deny-list hit is confirmed as
 /// a non-directory via symlink metadata before it is dropped.
-fn is_noise_leaf_name(path: &Path) -> bool {
+pub(super) fn is_noise_leaf_name(path: &Path) -> bool {
     // Conservative containment check: any literal `refs` component wins over
     // the name rules below.
     if path.components().any(|c| c.as_os_str() == "refs") {
@@ -1141,6 +1165,11 @@ fn should_emit(
 /// one waits out the coalesce window so a busy checkout cannot refresh at
 /// the debounce rate for hours.
 const SCAN_COALESCE: Duration = DEBOUNCE_MAX_WAIT;
+/// Minimum interval between tracked-path revalidations (`git ls-files`)
+/// triggered by index writes. Keeps rapid `git add` / `git commit` bursts
+/// from spawning repeated subprocesses while still catching `git add -f`
+/// into an excluded directory promptly.
+const REVALIDATE_COALESCE: Duration = Duration::from_secs(10);
 
 fn scan_is_due(
     pending: bool,
@@ -1360,7 +1389,8 @@ where
     let mut dead_misses: u32 = 0;
     let mut exit = WatchLoopExit::Stopped;
     'outer: while !stop.is_stopped() {
-        if !git_dir.exists() {
+        let repo_alive = git_dir.exists() && internal_roots.iter().all(|root| root.exists());
+        if !repo_alive {
             dead_misses += 1;
             if dead_misses >= DEAD_MISSES {
                 exit = WatchLoopExit::DeadRepo;
@@ -1381,7 +1411,7 @@ where
         }
         if revalidate_wanted
             && last_revalidate
-                .is_none_or(|at| env.now().saturating_duration_since(at) >= SCAN_COALESCE)
+                .is_none_or(|at| env.now().saturating_duration_since(at) >= REVALIDATE_COALESCE)
         {
             revalidate_wanted = false;
             last_revalidate = Some(env.now());
@@ -1399,8 +1429,9 @@ where
             rules_retry_at: [
                 rules_retry_at(&rules, last_rules_load),
                 reload_wanted.then(|| last_rules_load + SCAN_COALESCE),
-                revalidate_wanted
-                    .then(|| last_revalidate.map_or_else(|| env.now(), |at| at + SCAN_COALESCE)),
+                revalidate_wanted.then(|| {
+                    last_revalidate.map_or_else(|| env.now(), |at| at + REVALIDATE_COALESCE)
+                }),
                 registration.pending_at(),
             ]
             .into_iter()
@@ -1421,8 +1452,13 @@ where
                 let worktree = Path::new(&path);
                 // One canonicalize per batch — never per drained leftover.
                 let worktree_canonical = worktree.canonicalize().ok();
-                reload_wanted |=
-                    event_may_change_ignore_rules(&event, &internal_roots, filter.recursive());
+                reload_wanted |= event_may_change_ignore_rules(
+                    &event,
+                    &internal_roots,
+                    worktree,
+                    worktree_canonical.as_deref(),
+                    filter.recursive(),
+                );
                 revalidate_wanted |= event_writes_own_index(&event, &internal_roots)
                     && registration.has_exclusions();
                 let mut significant = record_event_signal(
@@ -1439,6 +1475,8 @@ where
                             reload_wanted |= event_may_change_ignore_rules(
                                 &event,
                                 &internal_roots,
+                                worktree,
+                                worktree_canonical.as_deref(),
                                 filter.recursive(),
                             );
                             revalidate_wanted |= event_writes_own_index(&event, &internal_roots)
@@ -1481,7 +1519,7 @@ where
                     last_event = env.now();
                 }
                 if scan_is_due(pending, last_event, first_pending, last_scan, env.now()) {
-                    if !git_dir.exists() {
+                    if !git_dir.exists() || internal_roots.iter().any(|root| !root.exists()) {
                         exit = WatchLoopExit::DeadRepo;
                         break 'outer;
                     }
@@ -1521,7 +1559,7 @@ where
                     reload_wanted = false;
                 }
                 if scan_is_due(pending, last_event, first_pending, last_scan, env.now()) {
-                    if !git_dir.exists() {
+                    if !git_dir.exists() || internal_roots.iter().any(|root| !root.exists()) {
                         exit = WatchLoopExit::DeadRepo;
                         break 'outer;
                     }
@@ -6317,11 +6355,13 @@ mod tests {
     #[test]
     fn only_a_rule_file_or_a_new_directory_asks_for_the_rules_again() {
         let roots = vec![PathBuf::from("/repo/.git")];
+        let worktree = Path::new("/repo");
         let event = |kind: EventKind, path: &str| Event::new(kind).add_path(PathBuf::from(path));
         let modify = EventKind::Modify(notify::event::ModifyKind::Any);
         let folder = EventKind::Create(notify::event::CreateKind::Folder);
         for recursive in [true, false] {
-            let asks = |e: &Event| event_may_change_ignore_rules(e, &roots, recursive);
+            let asks =
+                |e: &Event| event_may_change_ignore_rules(e, &roots, worktree, None, recursive);
             assert!(asks(&event(modify, "/repo/.gitignore")));
             assert!(asks(&event(modify, "/repo/a/.gitignore")));
             assert!(asks(&event(modify, "/repo/.git/info/exclude")));
@@ -6331,19 +6371,35 @@ mod tests {
             assert!(!asks(&event(modify, "/repo/.git/config")));
             assert!(!asks(&event(modify, "/repo/src/main.rs")));
         }
-        // A new directory asks only where the root watch is recursive: where
-        // it is not (Linux, Windows) nothing below it is delivered, so a stale
-        // list hides nothing and a `git ls-files` per directory would be new
-        // cost.
+        // Top-level new directories (e.g. `/repo/dist`) and nested build-output
+        // directories ask when recursive; nested source folder creations do not.
         assert!(event_may_change_ignore_rules(
             &event(folder, "/repo/dist"),
             &roots,
+            worktree,
+            None,
             true
         ));
         assert!(!event_may_change_ignore_rules(
             &event(folder, "/repo/dist"),
             &roots,
+            worktree,
+            None,
             false
+        ));
+        assert!(!event_may_change_ignore_rules(
+            &event(folder, "/repo/src/components/new_dir"),
+            &roots,
+            worktree,
+            None,
+            true
+        ));
+        assert!(event_may_change_ignore_rules(
+            &event(folder, "/repo/packages/web/node_modules"),
+            &roots,
+            worktree,
+            None,
+            true
         ));
     }
 

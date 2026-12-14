@@ -38,6 +38,7 @@
 //! ancestors are also watched by a kqueue ([`super::ancestors`]), which asks the
 //! registration to rebuild itself when their entry names change.
 
+use super::common_dir_hub::git_dir_covered_by_common;
 use super::{is_build_dir_name, IgnoreRules, IGNORE_QUERY_TIMEOUT};
 use crate::engine::git_cli::git_captured_with_stdin_timeout;
 use notify::RecursiveMode;
@@ -146,15 +147,20 @@ pub(crate) fn plan(
     finish(root, git_dir, common, excluded_set(root, rules))
 }
 
-/// The plan for the exclusions `current` once (a) and (b) are asked again: what
-/// a write to the index (`git add -f target/x`) may have changed.
+/// The plan for the exclusions `current` once (b) — tracked paths under each
+/// excluded directory — is asked again: what a write to the index
+/// (`git add -f target/x`) may have changed.
+///
+/// An index write cannot alter `.gitignore` or `info/exclude` rules, so
+/// `git check-ignore` (a) is skipped here; rule-file changes go through
+/// [`plan`] instead.
 pub(crate) fn replan(
     root: &Path,
     git_dir: &Path,
     common: Option<&Path>,
     current: &[String],
 ) -> Plan {
-    let survivors = confirm(root, current).map(drop_nested);
+    let survivors = confirm_untracked(root, current).map(drop_nested);
     finish(root, git_dir, common, survivors)
 }
 
@@ -240,6 +246,13 @@ fn exists(path: &Path) -> Result<bool, String> {
 /// directory itself and that hold no tracked path. A directory named `:target`
 /// or `a*b` is itself to both queries (see the comments below).
 pub(crate) fn confirm(root: &Path, candidates: &[String]) -> Result<Vec<String>, String> {
+    let ignored = confirm_ignored(root, candidates)?;
+    confirm_untracked(root, &ignored)
+}
+
+/// (a) for `candidates`: the ones git ignores by a rule matching the directory
+/// itself (`git check-ignore -z --stdin`).
+fn confirm_ignored(root: &Path, candidates: &[String]) -> Result<Vec<String>, String> {
     if candidates.is_empty() {
         return Ok(Vec::new());
     }
@@ -277,16 +290,21 @@ pub(crate) fn confirm(root: &Path, candidates: &[String]) -> Result<Vec<String>,
         .filter(|name| !name.is_empty())
         .map(|name| name.strip_prefix(b"./").unwrap_or(name))
         .collect();
-    let ignored: Vec<&String> = candidates
+    Ok(candidates
         .iter()
         .filter(|candidate| named.contains(candidate.as_bytes()))
-        .collect();
-    if ignored.is_empty() {
+        .cloned()
+        .collect())
+}
+
+/// (b) for `candidates`: the ones that hold no tracked path
+/// (`git --literal-pathspecs ls-files -z -- <candidates...>`).
+pub(crate) fn confirm_untracked(root: &Path, candidates: &[String]) -> Result<Vec<String>, String> {
+    if candidates.is_empty() {
         return Ok(Vec::new());
     }
-
     let mut args = vec!["--literal-pathspecs", "ls-files", "-z", "--"];
-    args.extend(ignored.iter().map(|candidate| candidate.as_str()));
+    args.extend(candidates.iter().map(String::as_str));
     let run = git_captured_with_stdin_timeout(root, &args, &[], IGNORE_QUERY_TIMEOUT)
         .map_err(|e| format!("ls-files failed: {}", e.message()))?;
     if let Some(reason) = &run.incomplete {
@@ -301,8 +319,8 @@ pub(crate) fn confirm(root: &Path, candidates: &[String]) -> Result<Vec<String>,
     }
     let tracked = String::from_utf8_lossy(&run.stdout);
     let tracked: Vec<&str> = tracked.split('\0').filter(|p| !p.is_empty()).collect();
-    Ok(ignored
-        .into_iter()
+    Ok(candidates
+        .iter()
         .filter(|candidate| {
             !tracked
                 .iter()
@@ -374,11 +392,12 @@ fn layout(
             }
         }
     }
-    let mut paths = vec![(git_dir.to_path_buf(), RecursiveMode::Recursive)];
-    if let Some(common) = common {
-        if common != git_dir && common.exists() {
-            paths.push((common.to_path_buf(), RecursiveMode::Recursive));
-        }
+    let mut paths = Vec::new();
+    let common_handled_by_hub = common.is_some_and(Path::exists);
+    let git_dir_in_hub =
+        common_handled_by_hub && common.is_some_and(|c| git_dir_covered_by_common(git_dir, c));
+    if !git_dir_in_hub {
+        paths.push((git_dir.to_path_buf(), RecursiveMode::Recursive));
     }
     let mut entries = BTreeMap::new();
     for ancestor in &ancestors {
@@ -815,5 +834,96 @@ mod tests {
         );
         write(&root, "new.txt", "n");
         assert!(entries_changed(&root, &layout));
+    }
+
+    #[test]
+    fn replan_skips_check_ignore_and_still_drops_force_added_exclusions() {
+        use crate::engine::process::spawn_log::spawns_in;
+        let (_dir, root) = repo();
+        write(&root, ".gitignore", "target/\n");
+        write(&root, "target/a.o", "x");
+        write(&root, "a.txt", "a");
+        let git_dir = root.join(".git");
+
+        let before = spawns_in(&root).len();
+        let kept = replan(&root, &git_dir, Some(&git_dir), &["target".to_string()]);
+        let after_first = spawns_in(&root);
+        let first_spawns = &after_first[before..];
+        assert!(
+            first_spawns
+                .iter()
+                .all(|argv| !argv.iter().any(|a| a == "check-ignore")),
+            "replan must not spawn git check-ignore: {first_spawns:?}"
+        );
+        assert!(
+            first_spawns
+                .iter()
+                .any(|argv| argv.iter().any(|a| a == "ls-files")),
+            "replan must still check tracked paths via ls-files: {first_spawns:?}"
+        );
+        assert_eq!(excluded_of(&kept), vec!["target".to_string()]);
+
+        // Force-adding a file under `target/` must still drop `target` from exclusions.
+        write(&root, "target/keep.rs", "fn main() {}");
+        git_in(&root, &["add", "-f", "target/keep.rs"]);
+        let dropped = replan(&root, &git_dir, Some(&git_dir), &["target".to_string()]);
+        assert_eq!(excluded_of(&dropped), Vec::<String>::new());
+        assert_eq!(dropped, Plan::Whole(None));
+    }
+
+    #[test]
+    fn layout_omits_common_dir_and_hub_covered_git_dir_but_keeps_external_git_dir() {
+        let (_dir, root) = repo();
+        write(&root, ".gitignore", "target/\n");
+        write(&root, "target/a.o", "x");
+        write(&root, "src/main.rs", "fn main() {}");
+        let common = root.join(".git");
+        let linked_git = common.join("worktrees").join("wt-a");
+        std::fs::create_dir_all(&linked_git).unwrap();
+
+        let main_layout =
+            layout(&root, &common, Some(&common), vec!["target".to_string()]).expect("main layout");
+        assert!(
+            !main_layout.paths.iter().any(|(p, _)| p == &common),
+            "main layout must not register hub-managed common_dir: {:?}",
+            main_layout.paths
+        );
+
+        let linked_layout = layout(
+            &root,
+            &linked_git,
+            Some(&common),
+            vec!["target".to_string()],
+        )
+        .expect("linked layout");
+        assert!(
+            !linked_layout
+                .paths
+                .iter()
+                .any(|(p, _)| p == &common || p == &linked_git),
+            "linked layout must not register common_dir or its child git_dir: {:?}",
+            linked_layout.paths
+        );
+
+        let external_dir = TempDir::new().unwrap();
+        let external_git = external_dir.path().canonicalize().unwrap().join("ext.git");
+        std::fs::create_dir_all(&external_git).unwrap();
+        let ext_layout = layout(
+            &root,
+            &external_git,
+            Some(&common),
+            vec!["target".to_string()],
+        )
+        .expect("external layout");
+        assert!(
+            ext_layout.paths.iter().any(|(p, _)| p == &external_git),
+            "external git_dir outside common_dir must stay registered: {:?}",
+            ext_layout.paths
+        );
+        assert!(
+            !ext_layout.paths.iter().any(|(p, _)| p == &common),
+            "common_dir itself must still be omitted: {:?}",
+            ext_layout.paths
+        );
     }
 }

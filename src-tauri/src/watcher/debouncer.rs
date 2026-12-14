@@ -1,3 +1,4 @@
+use super::common_dir_hub::{git_dir_covered_by_common, CommonDirHub, HubSubscription};
 use super::filter::{EventFilter, ROOT_WATCH_MODE};
 use super::scope::{self, EntryKind, Plan, WatchScope};
 use super::{IgnoreRules, SCAN_COALESCE};
@@ -42,11 +43,24 @@ pub struct RepoFileWatcher {
 pub(crate) struct Forwarder {
     tx: SyncSender<Result<Event, notify::Error>>,
     overflow: Arc<AtomicBool>,
-    filter: Arc<EventFilter>,
+    pub(crate) filter: Arc<EventFilter>,
 }
 
 impl Forwarder {
-    fn deliver(&self, res: Result<Event, notify::Error>) {
+    #[cfg(test)]
+    pub(crate) fn new(
+        tx: SyncSender<Result<Event, notify::Error>>,
+        overflow: Arc<AtomicBool>,
+        filter: Arc<EventFilter>,
+    ) -> Self {
+        Self {
+            tx,
+            overflow,
+            filter,
+        }
+    }
+
+    pub(crate) fn deliver(&self, res: Result<Event, notify::Error>) {
         if self.filter.admit(&res) {
             forward_event(&self.tx, &self.overflow, res);
         }
@@ -106,6 +120,7 @@ struct Target {
 
 struct State {
     watcher: Option<RecommendedWatcher>,
+    hub_sub: Option<HubSubscription>,
     plan: Plan,
     registered: Vec<(PathBuf, RecursiveMode)>,
     /// What the caller last asked for. An evidence-driven widening does not
@@ -174,11 +189,15 @@ struct BuiltWatcher {
 impl Registration {
     fn whole_paths(&self) -> Vec<(PathBuf, RecursiveMode)> {
         let target = &self.target;
-        let mut paths = vec![(target.git_dir.clone(), RecursiveMode::Recursive)];
-        if let Some(common) = &target.common {
-            if *common != target.git_dir && common.exists() {
-                paths.push((common.clone(), RecursiveMode::Recursive));
-            }
+        let mut paths = Vec::new();
+        let common_handled_by_hub = target.common.as_deref().is_some_and(Path::exists);
+        let git_dir_in_hub = common_handled_by_hub
+            && target
+                .common
+                .as_deref()
+                .is_some_and(|common| git_dir_covered_by_common(&target.git_dir, common));
+        if !git_dir_in_hub {
+            paths.push((target.git_dir.clone(), RecursiveMode::Recursive));
         }
         if let Some(root) = &target.root {
             paths.push((root.clone(), target.root_mode));
@@ -257,7 +276,7 @@ impl Registration {
                 // The sender's lifetime follows every native callback owner.
                 // It is never sent to: disconnect is the shutdown receipt.
                 std::hint::black_box(&life);
-                #[cfg(all(test, target_os = "macos"))]
+                #[cfg(test)]
                 forwarder.filter.count_callback();
                 forwarder.deliver(res);
             },
@@ -316,6 +335,17 @@ impl Registration {
                 rules = loaded;
             }
         }
+        let hub_sub = if let Some(common) = target.common.as_deref().filter(|c| c.exists()) {
+            Some(CommonDirHub::global().subscribe(
+                common,
+                &target.git_dir,
+                Arc::downgrade(&forwarder),
+                lifetime.clone(),
+            )?)
+        } else {
+            None
+        };
+        let hub_degradation = hub_sub.as_ref().and_then(HubSubscription::degradation);
         let planned_from = initial_rules.clone();
         let registration = Arc::new_cyclic(|me| Registration {
             me: me.clone(),
@@ -325,6 +355,7 @@ impl Registration {
             refresh_lock: Mutex::new(()),
             state: Mutex::new(State {
                 watcher: None,
+                hub_sub,
                 plan: Plan::Whole(None),
                 registered: Vec::new(),
                 requested: scope,
@@ -335,28 +366,33 @@ impl Registration {
                 planned_from,
                 initial_rules,
                 logged_reason: None,
-                degradation: None,
+                degradation: hub_degradation,
                 shut: false,
                 #[cfg(target_os = "macos")]
                 ancestors: None,
             }),
             reregistrations: AtomicU64::new(0),
         });
-        {
+        let start_result = {
             let mut state = lock_or_recover(&registration.state);
             let narrow_first = matches!(plan, Plan::Narrow(_));
             match registration.swap_in(&mut state, plan, false) {
-                Ok(()) => {}
+                Ok(()) => Ok(()),
                 Err(reason) if narrow_first => {
                     log::info!(
                         target: "watcher",
                         "{}: registering the whole worktree: {reason}",
                         registration.describe()
                     );
-                    registration.swap_in(&mut state, Plan::Whole(Some(reason)), false)?;
+                    registration.swap_in(&mut state, Plan::Whole(Some(reason)), false)
                 }
-                Err(reason) => return Err(reason),
+                Err(reason) => Err(reason),
             }
+        };
+        if let Err(reason) = start_result {
+            let hub_sub = lock_or_recover(&registration.state).hub_sub.take();
+            drop(hub_sub);
+            return Err(reason);
         }
         filter.bind(&registration);
         Ok(registration)
@@ -384,14 +420,23 @@ impl Registration {
         };
         #[cfg(target_os = "macos")]
         self.sync_ancestors(state, &plan)?;
-        let BuiltWatcher {
-            watcher,
-            paths: effective_paths,
-            degradation,
-        } = self.build_with_fallback(&paths)?;
-        // The new stream is running; only now does the old one stop.
-        let old = state.watcher.replace(watcher);
-        drop(old);
+        let (effective_paths, degradation) = if paths.is_empty() {
+            // Bare repo or checkout whose git_dir is fully covered by CommonDirHub
+            // and has no separate worktree root: no per-worktree stream needed.
+            let old = state.watcher.take();
+            drop(old);
+            (Vec::new(), None)
+        } else {
+            let BuiltWatcher {
+                watcher,
+                paths: effective_paths,
+                degradation,
+            } = self.build_with_fallback(&paths)?;
+            // The new stream is running; only now does the old one stop.
+            let old = state.watcher.replace(watcher);
+            drop(old);
+            (effective_paths, degradation)
+        };
         // A wider registration now covers directories whose earlier writes no
         // event announced, so no read kept before the swap may vouch past it.
         self.forwarder.filter.skip().event();
@@ -710,26 +755,37 @@ impl Registration {
         self.refresh(Mode::Recompute, true);
     }
 
-    /// Stops the native watcher. True when this call released one. Waits no
-    /// more than half a second for the kqueue thread.
+    /// Stops the native watcher and detaches from [`CommonDirHub`]. True when
+    /// this call released a watcher or hub subscription. Waits no more than
+    /// half a second for the kqueue thread.
     pub(crate) fn shutdown(&self) -> bool {
         let mut released = false;
-        let ancestors = {
+        let (hub_sub, watcher, ancestors) = {
             let mut state = lock_or_recover(&self.state);
             state.shut = true;
-            // Before the watcher is dropped: its callbacks hold the other
-            // clones, and the loss of the last one is the shutdown receipt.
-            drop(lock_or_recover(&self.lifetime).take());
-            if let Some(watcher) = state.watcher.take() {
-                drop(watcher);
-                released = true;
-            }
+            let hub_sub = state.hub_sub.take();
+            let watcher = state.watcher.take();
             #[cfg(target_os = "macos")]
             let ancestors = state.ancestors.take();
             #[cfg(not(target_os = "macos"))]
             let ancestors = None::<()>;
-            ancestors
+            (hub_sub, watcher, ancestors)
         };
+        // Detach from CommonDirHub BEFORE releasing our own shutdown receipt
+        // sender and outside `self.state` to preserve lock ordering and keep
+        // `retired` semantics deterministic.
+        if let Some(sub) = hub_sub {
+            if sub.detach() {
+                released = true;
+            }
+        }
+        // Before the per-worktree watcher is dropped: its callbacks hold the
+        // remaining clones, and the loss of the last one is the shutdown receipt.
+        drop(lock_or_recover(&self.lifetime).take());
+        if let Some(watcher) = watcher {
+            drop(watcher);
+            released = true;
+        }
         #[cfg(target_os = "macos")]
         if let Some(mut ancestors) = ancestors {
             ancestors.stop();
@@ -778,9 +834,16 @@ impl Registration {
             .collect()
     }
 
-    /// Current degradation diagnostic state, if the watch hit an OS ceiling.
+    /// Current degradation diagnostic state, if either this registration or the
+    /// shared `<common_dir>` hub hit an OS ceiling.
     pub(crate) fn degradation(&self) -> Option<WatchDegradation> {
-        lock_or_recover(&self.state).degradation.clone()
+        let state = lock_or_recover(&self.state);
+        state.degradation.clone().or_else(|| {
+            state
+                .hub_sub
+                .as_ref()
+                .and_then(HubSubscription::degradation)
+        })
     }
 
     /// Records explicit diagnostic state when an `inotify` watch-limit error
