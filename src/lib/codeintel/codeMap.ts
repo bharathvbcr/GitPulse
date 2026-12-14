@@ -26,6 +26,13 @@ import {
   type CodeGraphPaintRequest,
 } from "../../../src-tauri/vendored/devmap-query/assets/code-map/src/codeGraphRenderer";
 import {
+  createCodeGraphRenderer as packageCreateCodeGraphRenderer,
+  paintCodeGraphBatched as packagePaintCodeGraphBatched,
+  paintCodeGraphOverlay as packagePaintCodeGraphOverlay,
+  type CodeGraphRenderer,
+  type CodeGraphRendererOptions,
+} from "../../../src-tauri/vendored/devmap-query/assets/code-map/src/webglCodeGraphRenderer";
+import {
   buildCodeGraphModel as packageBuildCodeGraphModel,
   CODE_GRAPH_LAYOUT_HEIGHT,
   CODE_GRAPH_LAYOUT_WIDTH,
@@ -64,6 +71,19 @@ export {
   type CodeGraphPaintRequest,
   type CodeGraphTheme,
 } from "../../../src-tauri/vendored/devmap-query/assets/code-map/src/codeGraphRenderer";
+export {
+  DEFAULT_WEBGL_NODE_THRESHOLD,
+  WEBGL_EDGE_BYTES_PER_INSTANCE,
+  WEBGL_NODE_BYTES_PER_INSTANCE,
+  detectSoftwareWebGL,
+  parseCssColor,
+  type CodeGraphRenderer,
+  type CodeGraphRendererBackend,
+  type CodeGraphRendererMode,
+  type CodeGraphRendererOptions,
+  type CodeGraphRendererStats,
+  type SoftwareWebGLInfo,
+} from "../../../src-tauri/vendored/devmap-query/assets/code-map/src/webglCodeGraphRenderer";
 
 let layoutCount = 0;
 let hitTestCount = 0;
@@ -133,4 +153,29 @@ export function getCodeGraphColor(node: GraphVizNode, light = false): string {
 /** Paint the code graph, in the app's language palette unless the caller supplies one. */
 export function paintCodeGraph(ctx: CanvasRenderingContext2D, req: CodeGraphPaintRequest): void {
   packagePaintCodeGraph(ctx, { ...req, colorFor: req.colorFor ?? getLanguageIconColor });
+}
+
+/** Paint the code graph with batched Canvas2D paths, defaulting to the app's language palette. */
+export function paintCodeGraphBatched(ctx: CanvasRenderingContext2D, req: CodeGraphPaintRequest): void {
+  packagePaintCodeGraphBatched(ctx, { ...req, colorFor: req.colorFor ?? getLanguageIconColor });
+}
+
+/** Paint the 2D overlay layer (community fields, globe limb, labels) using the app's language palette. */
+export function paintCodeGraphOverlay(
+  ctx: CanvasRenderingContext2D,
+  req: CodeGraphPaintRequest,
+  clearFirst = true,
+): void {
+  packagePaintCodeGraphOverlay(ctx, { ...req, colorFor: req.colorFor ?? getLanguageIconColor }, clearFirst);
+}
+
+/** Create a dual-canvas WebGL2 + batched 2D fallback renderer with the app's language palette. */
+export function createCodeGraphRenderer(options: CodeGraphRendererOptions): CodeGraphRenderer {
+  const inner = packageCreateCodeGraphRenderer(options);
+  return {
+    ...inner,
+    paint(req: CodeGraphPaintRequest, dpr?: number): void {
+      inner.paint({ ...req, colorFor: req.colorFor ?? getLanguageIconColor }, dpr);
+    },
+  };
 }

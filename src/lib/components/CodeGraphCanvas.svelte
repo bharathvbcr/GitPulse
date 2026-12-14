@@ -11,10 +11,12 @@
   import { acquireGpu2dContext, syncCanvasBackingStore } from "../canvas/gpuContext";
   import {
     DEFAULT_CODE_GRAPH_THEME,
+    createCodeGraphRenderer,
     getCodeGraphColor,
     hitTestCodeGraph,
     paintCodeGraph,
     type CodeGraphGlobeFrame,
+    type CodeGraphRenderer,
     type CodeGraphTheme,
     buildCodeGraphModel,
     CODE_GRAPH_LAYOUT_HEIGHT,
@@ -83,6 +85,7 @@
   const KEY_ROTATION = (10 * Math.PI) / 180;
   const GLOBE_ZOOM_MIN = 0.4, GLOBE_ZOOM_MAX = 4;
 
+  let glCanvasEl: HTMLCanvasElement | null = $state(null);
   let canvasEl: HTMLCanvasElement | null = $state(null);
   let hostEl: HTMLDivElement | null = $state(null);
   let width = $state(640);
@@ -134,6 +137,7 @@
   // newest pointer position, instead of one per pointer event.
   const hoverScheduler = createFrameScheduler();
   let gpuCtx: CanvasRenderingContext2D | null = null;
+  let renderer: CodeGraphRenderer | null = null;
   let stopResize: (() => void) | null = null;
 
   const payload = $derived(
@@ -230,17 +234,30 @@
 
   function paint() {
     if (!canvasEl) return;
-    if (!gpuCtx) gpuCtx = acquireGpu2dContext(canvasEl, false);
-    if (!gpuCtx) return;
     const dpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
-    syncCanvasBackingStore(canvasEl, gpuCtx, width, height, dpr);
-    // The frame scheduler coalesces interaction. Paint the current model
-    // directly: counts/generation are not a valid cache key for graph content.
-    paintCodeGraph(gpuCtx, {
+    const req = {
       model, widthCss: width, heightCss: height, panX, panY, scale,
       selectedId, hoveredId, visibleIds, traceIds:trace?.ids, traceEdges:trace?.edges, showLabels, light,
       theme: currentTheme(), activeCommunity, globe: globeFrame(),
-    });
+    };
+    if (!renderer) {
+      renderer = createCodeGraphRenderer({
+        glCanvas: glCanvasEl,
+        overlayCanvas: canvasEl,
+        acquire2dContext: (c) => {
+          gpuCtx = acquireGpu2dContext(c, false);
+          return gpuCtx;
+        },
+      });
+    }
+    if (renderer) {
+      renderer.paint(req, dpr);
+      return;
+    }
+    if (!gpuCtx) gpuCtx = acquireGpu2dContext(canvasEl, false);
+    if (!gpuCtx) return;
+    syncCanvasBackingStore(canvasEl, gpuCtx, width, height, dpr);
+    paintCodeGraph(gpuCtx, req);
   }
 
   function measure() {
@@ -489,6 +506,17 @@
     schedulePaint();
   }
 
+  function onWebglContextLost(event: Event) {
+    event.preventDefault();
+    renderer?.handleContextLost();
+    schedulePaint();
+  }
+
+  function onWebglContextRestored() {
+    renderer?.handleContextRestored();
+    schedulePaint();
+  }
+
   onMount(() => {
     measure();
     // Updating responsive classes inside an observer delivery can resize the
@@ -496,12 +524,17 @@
     if (hostEl) stopResize = observeResize(hostEl, () => measure());
     const detachDpr = watchDevicePixelRatio(() => schedulePaint());
     const canvas = canvasEl;
+    const glCanvas = glCanvasEl;
     canvas?.addEventListener("contextlost", onContextLost);
     canvas?.addEventListener("contextrestored", onContextRestored);
+    glCanvas?.addEventListener("webglcontextlost", onWebglContextLost);
+    glCanvas?.addEventListener("webglcontextrestored", onWebglContextRestored);
     return () => {
       detachDpr();
       canvas?.removeEventListener("contextlost", onContextLost);
       canvas?.removeEventListener("contextrestored", onContextRestored);
+      glCanvas?.removeEventListener("webglcontextlost", onWebglContextLost);
+      glCanvas?.removeEventListener("webglcontextrestored", onWebglContextRestored);
     };
   });
 
@@ -511,6 +544,8 @@
     cancelTween();
     stopResize?.();
     stopResize = null;
+    renderer?.destroy();
+    renderer = null;
     gpuCtx = null;
   });
 
@@ -706,6 +741,11 @@
   {/if}
 
   <div class="map-stage flex-1 min-h-0 relative" bind:this={hostEl}>
+    <canvas bind:this={glCanvasEl}
+      class="absolute inset-0 w-full h-full pointer-events-none"
+      style={`width:${width}px;height:${height}px`}
+      aria-hidden="true"
+    ></canvas>
     <canvas bind:this={canvasEl}
       class="absolute inset-0 w-full h-full cursor-grab active:cursor-grabbing"
       style={`width:${width}px;height:${height}px;touch-action:none`}

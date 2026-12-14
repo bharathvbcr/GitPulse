@@ -13,10 +13,10 @@ import {
   DEFAULT_CODE_GRAPH_THEME,
   getCodeGraphColor,
   hitTestCodeGraph,
-  paintCodeGraph,
   type CodeGraphGlobeFrame,
   type CodeGraphTheme,
 } from "../codeGraphRenderer";
+import { createCodeGraphRenderer } from "../webglCodeGraphRenderer";
 import {
   buildCodeGraphModel,
   CODE_GRAPH_LAYOUT_HEIGHT,
@@ -200,7 +200,9 @@ export function createMapView(options: MapViewOptions): MapViewHandle {
   const groupChips = h("div", { class: "cm-chips", attrs: { "aria-label": "Communities" } });
   const groupPager = h("div", { class: "cm-pager" });
   const groupRow = h("div", { class: "cm-group-row" }, groupChips, groupPager);
+  const glCanvas = h("canvas", { class: "cm-canvas cm-canvas-gl", attrs: { "aria-hidden": "true" } });
   const canvas = h("canvas", { class: "cm-canvas", attrs: { tabindex: "0", role: "application" } });
+  const renderer = createCodeGraphRenderer({ glCanvas, overlayCanvas: canvas });
   const results = h("div", { class: "cm-panel cm-results", attrs: { role: "region" } });
   const neighbors = h("aside", { class: "cm-panel cm-neighbors", attrs: { "aria-label": "Node connections" } });
   const empty = h("div", { class: "cm-empty" });
@@ -211,7 +213,7 @@ export function createMapView(options: MapViewOptions): MapViewHandle {
   const zoom = h("div", { class: "cm-zoom", attrs: { role: "group", "aria-label": "Graph view controls" } }, zoomOutBtn, zoomReadout, zoomInBtn, fitBtn);
   const help = h("div", { class: "cm-help" });
   const live = h("div", { class: "cm-live", attrs: { role: "status", "aria-live": "polite" } });
-  const stage = h("div", { class: "cm-stage" }, canvas, results, neighbors, empty, zoom, help, live);
+  const stage = h("div", { class: "cm-stage" }, glCanvas, canvas, results, neighbors, empty, zoom, help, live);
   const inspector = h("div", { class: "cm-inspector", attrs: { "data-testid": "code-graph-selection" } });
   const element = h(
     "section",
@@ -286,22 +288,14 @@ export function createMapView(options: MapViewOptions): MapViewHandle {
   }
 
   function paint(): void {
-    const ctx = canvas.getContext("2d");
-    if (!ctx || destroyed) return;
+    if (destroyed) return;
     const dpr = window.devicePixelRatio || 1;
-    const wantW = Math.max(1, Math.round(width * dpr));
-    const wantH = Math.max(1, Math.round(height * dpr));
-    if (canvas.width !== wantW || canvas.height !== wantH) {
-      canvas.width = wantW;
-      canvas.height = wantH;
-    }
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     const trace = selectedId || hoveredId ? traceGraph(index, selectedId || hoveredId || "", direction, depth, visibleIds) : null;
-    paintCodeGraph(ctx, {
+    renderer.paint({
       model, widthCss: width, heightCss: height, panX, panY, scale, selectedId, hoveredId, visibleIds,
       traceIds: trace?.ids, traceEdges: trace?.edges, showLabels, light, colorFor,
       theme: currentTheme(), activeCommunity, globe: globeFrame(),
-    });
+    }, dpr);
   }
 
   function measure(): void {
@@ -311,6 +305,8 @@ export function createMapView(options: MapViewOptions): MapViewHandle {
     if (nextW === width && nextH === height) return;
     width = nextW;
     height = nextH;
+    glCanvas.style.width = `${width}px`;
+    glCanvas.style.height = `${height}px`;
     canvas.style.width = `${width}px`;
     canvas.style.height = `${height}px`;
     schedulePaint();
@@ -564,6 +560,15 @@ export function createMapView(options: MapViewOptions): MapViewHandle {
   });
   canvas.addEventListener("contextlost", (e) => { e.preventDefault(); });
   canvas.addEventListener("contextrestored", () => schedulePaint());
+  glCanvas.addEventListener("webglcontextlost", (e) => {
+    e.preventDefault();
+    renderer.handleContextLost();
+    schedulePaint();
+  });
+  glCanvas.addEventListener("webglcontextrestored", () => {
+    renderer.handleContextRestored();
+    schedulePaint();
+  });
 
   // Escape closes the filters popover from anywhere inside it; a click outside does too.
   const onDocumentPointerDown = (e: PointerEvent): void => {
@@ -914,6 +919,7 @@ export function createMapView(options: MapViewOptions): MapViewHandle {
       if (paintFrame) cancelAnimationFrame(paintFrame);
       if (hoverFrame) cancelAnimationFrame(hoverFrame);
       resizeObserver?.disconnect();
+      renderer.destroy();
       for (const cleanup of cleanups) cleanup();
       element.remove();
     },
