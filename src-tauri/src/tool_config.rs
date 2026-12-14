@@ -720,6 +720,41 @@ fn is_default_shared_checkout_guard(mode: &SharedCheckoutGuardMode) -> bool {
     *mode == SharedCheckoutGuardMode::default()
 }
 
+/// What `collision-guard` does when a file is dirty in another worktree and
+/// the DevMap symbol index is stale so symbol-level overlap cannot be verified.
+/// Stored as its own top-level key, `stale_index_collision_policy`, so an older
+/// build keeps it in `unknown`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StaleIndexCollisionPolicy {
+    /// Emit an explicit stale-index warning notice without prompting.
+    #[default]
+    Warn,
+    /// Require user confirmation (`PermissionDecision::Ask`) when the symbol
+    /// index is stale on a contended file.
+    Ask,
+}
+
+fn lenient_stale_index_collision_policy<'de, D>(
+    deserializer: D,
+) -> Result<StaleIndexCollisionPolicy, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(raw).unwrap_or_else(|error| {
+        log::warn!(
+            target: "tool_config",
+            "ignoring unreadable stale_index_collision_policy, keeping warn: {error}"
+        );
+        StaleIndexCollisionPolicy::default()
+    }))
+}
+
+fn is_default_stale_index_collision_policy(policy: &StaleIndexCollisionPolicy) -> bool {
+    *policy == StaleIndexCollisionPolicy::default()
+}
+
 /// Reads `host_load_profile`; a value this build does not know (a newer tier,
 /// or not a string) is `auto` and costs no other setting.
 fn lenient_profile<'de, D>(deserializer: D) -> Result<crate::sysload::ProfileChoice, D::Error>
@@ -2126,6 +2161,14 @@ pub struct ToolConfig {
         skip_serializing_if = "is_default_shared_checkout_guard"
     )]
     pub shared_checkout_guard: SharedCheckoutGuardMode,
+    /// What `collision-guard` does when a contended file's DevMap symbol index
+    /// is stale (`warn` or `ask`; default `warn`).
+    #[serde(
+        default,
+        deserialize_with = "lenient_stale_index_collision_policy",
+        skip_serializing_if = "is_default_stale_index_collision_policy"
+    )]
+    pub stale_index_collision_policy: StaleIndexCollisionPolicy,
     #[serde(default)]
     pub desktop_chrome: DesktopChromeSettings,
     #[serde(default)]
@@ -2242,6 +2285,7 @@ impl Default for ToolConfig {
             manvi_steward: ManviStewardSettings::default(),
             idle_memory_mode: IdleMemoryMode::default(),
             shared_checkout_guard: SharedCheckoutGuardMode::default(),
+            stale_index_collision_policy: StaleIndexCollisionPolicy::default(),
             desktop_chrome: DesktopChromeSettings::default(),
             notifications: NotificationPreferences::default(),
             mcp: McpFamilySettings::default(),
@@ -4160,6 +4204,29 @@ pub fn shared_checkout_guard_in(dir: &Path) -> SharedCheckoutGuardMode {
 pub fn set_shared_checkout_guard(mode: SharedCheckoutGuardMode) -> Result<(), String> {
     update(|cfg| {
         cfg.shared_checkout_guard = mode;
+        Ok(())
+    })
+}
+
+/// What `collision-guard` does when a contended file's DevMap symbol index is
+/// stale (`warn` by default).
+pub fn stale_index_collision_policy() -> StaleIndexCollisionPolicy {
+    load()
+        .map(|cfg| cfg.stale_index_collision_policy)
+        .unwrap_or_default()
+}
+
+/// [`stale_index_collision_policy`] read from `tools.json` in `dir`.
+pub fn stale_index_collision_policy_in(dir: &Path) -> StaleIndexCollisionPolicy {
+    read_disk(&dir.join("tools.json"))
+        .map(|cfg| cfg.stale_index_collision_policy)
+        .unwrap_or_default()
+}
+
+/// Persists `stale_index_collision_policy` (`warn` or `ask`) to `tools.json`.
+pub fn set_stale_index_collision_policy(policy: StaleIndexCollisionPolicy) -> Result<(), String> {
+    update(|cfg| {
+        cfg.stale_index_collision_policy = policy;
         Ok(())
     })
 }

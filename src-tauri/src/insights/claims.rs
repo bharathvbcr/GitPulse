@@ -388,14 +388,19 @@ pub fn record_observed_with(
         ts_ms: now_ms,
         cwd: Some(cwd.to_string()),
     };
-    append_claims_with(
+    let res = append_claims_with(
         &store_path(&common),
         std::slice::from_ref(&claim),
         DEFAULT_CAP,
         DEFAULT_TTL_MS,
         now_ms,
         repair,
-    )
+    );
+    if res.is_ok() {
+        let wt = worktree.to_string_lossy();
+        crate::insights::collision_memo::invalidate_for_claim(&wt, &wt);
+    }
+    res
 }
 
 /// Declared claims for the paths a run said it would edit, in one locked
@@ -431,6 +436,9 @@ pub fn declare(
         now_ms,
         true,
     )?;
+    if !worktree.is_empty() {
+        crate::insights::collision_memo::invalidate_for_claim(worktree, worktree);
+    }
     Ok(paths.len())
 }
 

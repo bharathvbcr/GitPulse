@@ -442,21 +442,37 @@ impl HookInput {
         };
         let tool_input = value.get("tool_input");
         let (tool_call, tool_args) = antigravity_tool_call(value);
+        let cwd = first_non_empty([string_at(Some(value), "cwd"), first_workspace_root(value)]);
+        let resolve_if_rel = |raw: String| -> String {
+            if raw.is_empty() {
+                return raw;
+            }
+            if !Path::new(&raw).is_absolute() && !cwd.is_empty() {
+                Path::new(&cwd).join(&raw).to_string_lossy().into_owned()
+            } else {
+                raw
+            }
+        };
+        let apply_patch_path = extract_apply_patch_path(tool_input, &cwd);
         // `file_path` is the documented field for Write and Edit and is always
         // absolute. `notebook_path` is NotebookEdit's, checked against that
         // tool's own published input schema rather than the hook reference's
-        // `tool_input` table, which does not list it. Antigravity's `toolCall.args`
-        // uses `Path` (`write_file`, `edit_file`) or `TargetFile` (`multi_edit`).
-        // Should any name move we derive no path and report a non-check, which
-        // is the safe direction.
+        // `tool_input` table, which does not list it. Cursor's file-edit tools
+        // may supply `path` or `target_file`, and Codex's `apply_patch` carries
+        // `*** Update/Add/Delete File: <path>` inside `patch` or `input`.
+        // Antigravity's `toolCall.args` uses `Path` (`write_file`, `edit_file`)
+        // or `TargetFile` (`multi_edit`). Should any name move we derive no
+        // path and report a non-check, which is the safe direction.
         let file_path = first_non_empty([
             string_at(tool_input, "file_path"),
             string_at(tool_input, "notebook_path"),
+            resolve_if_rel(string_at(tool_input, "path")),
+            resolve_if_rel(string_at(tool_input, "target_file")),
+            apply_patch_path,
             string_at(tool_args, "Path"),
             string_at(tool_args, "TargetFile"),
             string_at(tool_args, "file_path"),
         ]);
-        let cwd = first_non_empty([string_at(Some(value), "cwd"), first_workspace_root(value)]);
         let hook_event_name = first_non_empty([
             string_at(Some(value), "hook_event_name"),
             string_at(Some(value), "hookEventName"),
@@ -1212,6 +1228,18 @@ pub fn collision_decision(facts: &CollisionFacts) -> HookOutput {
 }
 
 pub fn collision_decision_with_claims(facts: &CollisionFacts, claims: &ClaimNotices) -> HookOutput {
+    collision_decision_with_policies(
+        facts,
+        claims,
+        crate::tool_config::StaleIndexCollisionPolicy::default(),
+    )
+}
+
+pub fn collision_decision_with_policies(
+    facts: &CollisionFacts,
+    claims: &ClaimNotices,
+    stale_policy: crate::tool_config::StaleIndexCollisionPolicy,
+) -> HookOutput {
     if !facts.ok {
         return HookOutput::notice(format!(
             "GitPulse collision check did NOT run for this edit: {}. \
@@ -1250,12 +1278,16 @@ pub fn collision_decision_with_claims(facts: &CollisionFacts, claims: &ClaimNoti
         reason.push_str(&format!("\n(Scan was incomplete: {}.)", facts.partial));
     }
 
-    // Same file, but the symbols do not overlap (or the index could not say):
+    let is_disjoint = facts
+        .entity
+        .as_ref()
+        .is_some_and(|e| e.kind == crate::insights::EntityCollisionKind::DisjointSymbols);
+    let is_stale = facts.entity.as_ref().is_some_and(|e| e.index_stale());
+
+    // Same file, and the symbols are verified disjoint on a fresh index:
     // an Ask would turn an edit that cannot conflict into a refusal, because a
     // headless agent's Ask is a deny. The agent is told instead.
-    if facts.entity.as_ref().is_some_and(|e| {
-        e.kind == crate::insights::EntityCollisionKind::DisjointSymbols || e.index_stale()
-    }) {
+    if is_disjoint && !is_stale {
         let summary = format!(
             "GitPulse: {} is also changed in another worktree, but this edit is not known to conflict.",
             or_unknown(&facts.target)
@@ -1269,6 +1301,43 @@ pub fn collision_decision_with_claims(facts: &CollisionFacts, claims: &ClaimNoti
             }),
             system_message: Some(summary),
         };
+    }
+
+    // Same file, but the DevMap symbol index is stale so symbol overlap cannot
+    // be verified: obey `stale_index_collision_policy` (`warn` emits an
+    // explicit stale-index disclosure without prompting; `ask` requires user
+    // confirmation).
+    if is_stale {
+        match stale_policy {
+            crate::tool_config::StaleIndexCollisionPolicy::Warn => {
+                let summary = format!(
+                    "GitPulse: {} is also changed in another worktree; symbol index is stale so overlap is unverified.",
+                    or_unknown(&facts.target)
+                );
+                return HookOutput {
+                    hook_specific_output: Some(HookSpecificOutput {
+                        hook_event_name: PRE_TOOL_USE.to_string(),
+                        permission_decision: None,
+                        permission_decision_reason: None,
+                        additional_context: Some(reason),
+                    }),
+                    system_message: Some(summary),
+                };
+            }
+            crate::tool_config::StaleIndexCollisionPolicy::Ask => {
+                reason.push_str(
+                    "\n(Symbol index is stale; stale_index_collision_policy=ask requires confirmation.)",
+                );
+                return HookOutput {
+                    hook_specific_output: Some(decision(
+                        PRE_TOOL_USE,
+                        PermissionDecision::Ask,
+                        reason,
+                    )),
+                    system_message: None,
+                };
+            }
+        }
     }
 
     HookOutput {
@@ -1353,9 +1422,23 @@ fn shared_checkout_guard_decision(
     claims: &ClaimNotices,
     mode: crate::tool_config::SharedCheckoutGuardMode,
 ) -> (HookOutput, Option<HookOutput>) {
+    shared_checkout_guard_decision_with_stale_policy(
+        facts,
+        claims,
+        mode,
+        crate::tool_config::StaleIndexCollisionPolicy::default(),
+    )
+}
+
+fn shared_checkout_guard_decision_with_stale_policy(
+    facts: &CollisionFacts,
+    claims: &ClaimNotices,
+    mode: crate::tool_config::SharedCheckoutGuardMode,
+    stale_policy: crate::tool_config::StaleIndexCollisionPolicy,
+) -> (HookOutput, Option<HookOutput>) {
     use crate::tool_config::SharedCheckoutGuardMode;
 
-    let base = collision_decision_with_claims(facts, claims);
+    let base = collision_decision_with_policies(facts, claims, stale_policy);
     if !facts.ok || !claims.store_error.is_empty() {
         return (base, None);
     }
@@ -2255,8 +2338,13 @@ fn collision_guard_evaluated(
     // claims are in that repository's store.
     let claims_root = if other == Some(false) { &root } else { &here };
     let notices = claim_notices(claims_root, &risk, &target, &input.session_id);
-    let (guard_waivable, guard_enforced) =
-        shared_checkout_guard_decision(&facts, &notices, shared_mode);
+    let stale_policy = crate::tool_config::stale_index_collision_policy();
+    let (guard_waivable, guard_enforced) = shared_checkout_guard_decision_with_stale_policy(
+        &facts,
+        &notices,
+        shared_mode,
+        stale_policy,
+    );
     let output = merge_outputs(scoped, guard_waivable);
     let pending = PendingClaim {
         repair: notices.unreadable_lines,
@@ -2404,17 +2492,50 @@ fn write_op(tool_name: &str, file: &Path) -> &'static str {
         | "replace_file_content"
         | "multi_edit"
         | "multi_replace_file_content"
-        | "notebook_edit" => "modify",
+        | "notebook_edit"
+        | "StrReplace"
+        | "Delete" => "modify",
         t if FILE_WRITE_TOOLS.contains(&t) => "modify",
         _ => "write",
     }
 }
 
-/// The tools collision-guard judges. `plugins/gitpulse/hooks/hooks.json`
+/// The tools collision-guard judges. `plugins/waylode/hooks/hooks.json`
 /// matches exactly these on `PreToolUse`; a tool in one list and not the other
 /// is either a write nobody checks or a check nobody asks for, so a contract
 /// test keeps the two equal.
-pub const FILE_WRITE_TOOLS: [&str; 4] = ["Edit", "MultiEdit", "NotebookEdit", "Write"];
+pub const FILE_WRITE_TOOLS: [&str; 5] =
+    ["Edit", "MultiEdit", "NotebookEdit", "Write", "apply_patch"];
+
+/// Extracts the first target file path from a Codex `apply_patch` payload
+/// (`*** Update File: <path>`, `*** Add File: <path>`, `*** Delete File: <path>`).
+fn extract_apply_patch_path(tool_input: Option<&Value>, cwd: &str) -> String {
+    let raw = first_non_empty([
+        string_at(tool_input, "patch"),
+        string_at(tool_input, "input"),
+    ]);
+    if raw.is_empty() {
+        return String::new();
+    }
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        for prefix in ["*** Update File: ", "*** Add File: ", "*** Delete File: "] {
+            if let Some(rest) = trimmed.strip_prefix(prefix) {
+                let candidate = rest.trim();
+                if !candidate.is_empty() {
+                    if !Path::new(candidate).is_absolute() && !cwd.is_empty() {
+                        return Path::new(cwd)
+                            .join(candidate)
+                            .to_string_lossy()
+                            .into_owned();
+                    }
+                    return candidate.to_string();
+                }
+            }
+        }
+    }
+    String::new()
+}
 
 /// The scope half of collision-guard, over a verdict the harness returned.
 ///

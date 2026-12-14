@@ -216,6 +216,20 @@ impl<T: Clone> Memo<T> {
             *slot.held.lock().unwrap_or_else(PoisonError::into_inner) = None;
         }
     }
+
+    fn forget_prefix(&self, prefix: &str) {
+        let matching: Vec<Arc<Slot<T>>> = {
+            let slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+            slots
+                .iter()
+                .filter(|(k, _)| k.starts_with(prefix))
+                .map(|(_, (_, slot))| Arc::clone(slot))
+                .collect()
+        };
+        for slot in matching {
+            *slot.held.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        }
+    }
 }
 
 pub(crate) struct CollisionMemo {
@@ -322,6 +336,15 @@ impl CollisionMemo {
         self.lists.forget(key);
     }
 
+    /// Invalidates cached status and symbol verdicts for `worktree_path` in
+    /// `repo_path` so a sibling claim or edit becomes visible immediately
+    /// instead of waiting out [`TTL`].
+    pub(crate) fn invalidate_worktree(&self, repo_path: &str, worktree_path: &str) {
+        let key = memo_key(repo_path);
+        worktree::forget_status_for_worktree(std::path::Path::new(worktree_path));
+        self.verdicts.forget_prefix(&format!("{key}\0"));
+    }
+
     fn assemble(
         &self,
         key: &str,
@@ -404,6 +427,14 @@ pub(super) fn shared() -> &'static CollisionMemo {
 /// memory between calls, so for it this would be the unmemoized scan.
 pub fn collision_for_path_memoized(repo_path: &str, path: &str) -> MemoizedCollision {
     shared().risk_for_path(repo_path, path, &live_sessions::observe())
+}
+
+/// Invalidates the shared [`CollisionMemo`] status cell and symbol verdicts for
+/// `worktree_path` after a local claim write so subsequent collision-guard
+/// checks see the newly claimed/edited file immediately instead of waiting out
+/// the 5-second [`TTL`].
+pub fn invalidate_for_claim(repo_path: &str, worktree_path: &str) {
+    shared().invalidate_worktree(repo_path, worktree_path);
 }
 
 #[cfg(test)]

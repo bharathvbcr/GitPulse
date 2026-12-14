@@ -3504,3 +3504,48 @@ The first figures (10.5 us CPU per answered ack, 3.8 us one-way, p50 9.7 us) cam
 Reading it: the answered arm is steady except for set 0, the first after the null sets (15.5 and 25.6 us per block); the other four sets are 11.9 to 13.4 us. The one-way blocks are bimodal in time, not in arm order: the ten values sorted are 4.44 to 5.27 us for sets 0 to 2 and 6.15 to 7.08 us for sets 3 and 4, and the one-way null gap (3.0% to 3.4%) is larger than the answered one, so read one-way as "4.4 to 7.1 us, about half the answered cost", not a point value; its wall time is 1 to 2 us because the call returns before the host has finished. Per-block summaries (n = 10 each) are in the data file.
 
 What it supports (inferred products, not measured at those rates): 12.8 us answered at about 60 acks/s is 0.077% of a core. The 2026-10-28 flood (58 to 60 MiB/s) implies about 540 acks/s by the coalescer's bound: 0.69% of a core at the median, **1.45x under the 1% that would justify a wire change, and 1.1% at the slowest set (20.5 us), over it**; that flood rate comes from a Chrome benchmark (60.4 to 58.5 MiB/s), not WKWebView. The conclusion for frame-paced output is unchanged: the wire stays answered. For the flood the margin is thinner than the first run suggested (1.45x, not 1.7x) and one set crossed the line, so that case is undecided, not passed. **Not measured:** the Tauri invoke, the tokio await and the `control_async` pool hop; a WKWebView delivery rate; repeated process runs (the 5 sets share one process and one session, so this is n = 1 process run); a quiet host.
+
+## 2026-12-14: collision accuracy benchmark, Layer 2 calibration, pair-cap prioritization, and cross-vendor guard parity
+
+Reproducible labeled conflict corpus (`src-tauri/benches/corpus/collision_corpus.json`) and harness (`src-tauri/benches/collision_accuracy.rs`), run for 3 repeated passes (`COLLISION_BENCH_RUNS=3 cargo bench --manifest-path src-tauri/Cargo.toml --no-default-features --bench collision_accuracy`) before and after calibration:
+
+### Group A: `entity_collision` vs baselines (`n = 20` Rust & TypeScript cases)
+
+| Detector | TP | FP | FN | TN | Precision | Recall | Miss Rate |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| File-path overlap baseline | 12 | 8 | 0 | 0 | 0.600 | 1.000 | 0.0% |
+| `git merge-tree` baseline | 11 | 0 | 1 | 8 | 1.000 | 0.917 | 8.3% |
+| Waylode `entity_collision` (before & after) | 12 | 0 | 0 | 8 | 1.000 | 1.000 | 0.0% |
+
+False-positive reduction vs plain file-path overlap: **100.0%** (`8 -> 0` false positives on disjoint same-file edits) with **0.0%** miss rate.
+
+### Group B: Layer 2 `caller_callee_1hop` calibration (`n = 22` cross-file cases)
+
+Before calibration, Layer 2 emitted `caller_callee_1hop` whenever a callee symbol's file was modified, causing body-only / comment / formatting edits to trigger false positives. Calibration diffs each modified file against `HEAD` and emits `caller_callee_1hop` only when the callee's signature/export header changed or the symbol/file was deleted.
+
+| Detector | TP | FP | FN | TN | Precision | Recall |
+|---|---:|---:|---:|---:|---:|---:|
+| File-path overlap baseline | 0 | 0 | 6 | 16 | 1.000 | 0.000 |
+| `git merge-tree` baseline | 0 | 0 | 6 | 16 | 1.000 | 0.000 |
+| Waylode `caller_callee_1hop` (**before**) | 6 | 16 | 0 | 0 | 0.273 | 1.000 |
+| Waylode `caller_callee_1hop` (**after**) | 6 | 0 | 0 | 16 | 1.000 | 1.000 |
+
+### Group C: Pair-cap prioritization & `CollisionMemo` blind window
+
+| Scenario | Before | After |
+|---|---|---|
+| 35 worktrees (595 pairs, radar cap = 32, merge cap = 64), conflicting pair at lanes 33 & 34 with dirty/claimed overlap | `radar_caught=false`, `merge_caught=true`, `pairs_checked=32/595`, `truncated=true` | `radar_caught=true`, `merge_caught=true`, `pairs_checked=32/595`, `pairs_unmeasured=563`, `truncated=true` |
+| `CollisionMemo` 5 s negative TTL after local claim write (`claims::record_observed` + lane registration) | `caught=false` | `caught=true` (status cell + verdict cache invalidated on claim write) |
+
+### Group D: Mixed-vendor pre-edit collision guard (`n = 8`, 2 cases each for Claude Code, Codex, Cursor, Antigravity)
+
+| Metric | Before | After |
+|---|---|---|
+| Overall pre-edit recall | 2/8 (25.0%) | 6/8 (75.0%) |
+| Claude Code (`Edit`, `Write`, `MultiEdit`, `NotebookEdit`) | 2/2 | 2/2 |
+| Codex (`apply_patch`) | 0/2 | 2/2 |
+| Cursor (`preToolUse`: `Edit`, `Write`, `StrReplace`, `MultiEdit`, `Delete`) | 0/2 | 2/2 |
+| Antigravity (intentionally no `PreToolUse` due to Antigravity IDE 2.32.1 fail-closed quirk) | 0/2 | 0/2 |
+| Hook latency across registered calls (`hooks::BUDGET` = 5 s) | median 49.4 ms, max 52.1 ms | median 29.4 ms, max 55.0 ms |
+
+**Limits / not measured:** The corpus consists of synthetic Rust and TypeScript fixtures rather than live multi-repository developer traces; Antigravity remains without a `PreToolUse` hook until upstream fixes its fail-closed hook handling; and `stale_index_collision_policy` defaults to `warn` (explicit stale-index disclosure without prompting) with opt-in `ask`.

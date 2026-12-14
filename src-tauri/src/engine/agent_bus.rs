@@ -823,6 +823,15 @@ pub struct ParallelAgentRadarReport {
     pub claim_conflicts: Vec<ClaimConflict>,
     pub semantic_conflicts: Vec<SemanticLaneConflict>,
     pub odb_merge_conflicts: Vec<OdbPairConflict>,
+    /// Total differing-HEAD worktree pairs considered for Layer 3 ODB merge checks.
+    #[serde(default)]
+    pub odb_pairs_total: usize,
+    /// Number of Layer 3 ODB pairs actually merged within the pair cap and budget.
+    #[serde(default)]
+    pub odb_pairs_checked: usize,
+    /// Exact number of Layer 3 ODB pairs not measured due to `MAX_ODB_RADAR_PAIRS` or budget.
+    #[serde(default)]
+    pub odb_pairs_unmeasured: usize,
     /// Any layer was capped: a conflict list, the ODB pair budget, or a
     /// worktree's changed-file list.
     pub truncated: bool,
@@ -839,7 +848,8 @@ struct OverlayScan {
     unscanned: usize,
     truncated: bool,
     errors: Vec<RadarScanError>,
-    overlays: Vec<(String, Option<String>, RoaringBitmap)>,
+    overlays: Vec<(String, Option<String>, RoaringBitmap, RoaringBitmap)>,
+    dirty_paths_by_worktree: HashMap<String, HashSet<String>>,
 }
 
 #[cfg(test)]
@@ -878,9 +888,19 @@ fn scan_worktree_overlays_within(
             Ok(found) => {
                 out.scanned += 1;
                 out.truncated |= found.truncated;
+                if !found.dirty_paths.is_empty() {
+                    out.dirty_paths_by_worktree
+                        .entry(wt.path.clone())
+                        .or_default()
+                        .extend(found.dirty_paths);
+                }
                 if !found.dirty_nodes.is_empty() {
-                    out.overlays
-                        .push((wt.path.clone(), wt.branch.clone(), found.dirty_nodes));
+                    out.overlays.push((
+                        wt.path.clone(),
+                        wt.branch.clone(),
+                        found.dirty_nodes,
+                        found.signature_changed_nodes,
+                    ));
                 }
             }
             Err(err) => {
@@ -1897,6 +1917,11 @@ pub fn register_or_update_lane_with_owner(
         write_durable_atomic_0600(&claims_path, &bytes).map_err(|e| {
             CommandError::from(format!("cannot write {}: {e}", claims_path.display()))
         })?;
+
+        if !record.claimed_files.is_empty() {
+            let wt_str = record.worktree_path.as_deref().unwrap_or(repo_path);
+            crate::insights::invalidate_for_claim(repo_path, wt_str);
+        }
 
         Ok((record, conflicts))
     })
@@ -6951,14 +6976,14 @@ fn compute_claim_conflicts(lanes: &[AgentLaneClaim]) -> Vec<ClaimConflict> {
 }
 
 fn compute_semantic_conflicts(
-    overlays: &[(String, Option<String>, RoaringBitmap)],
+    overlays: &[(String, Option<String>, RoaringBitmap, RoaringBitmap)],
     csr: &devmap_store::CsrGraphReader,
 ) -> Vec<SemanticLaneConflict> {
     let mut conflicts = Vec::new();
     for i in 0..overlays.len() {
         for j in (i + 1)..overlays.len() {
-            let (wt_a, br_a, bits_a) = &overlays[i];
-            let (wt_b, br_b, bits_b) = &overlays[j];
+            let (wt_a, br_a, bits_a, sig_a) = &overlays[i];
+            let (wt_b, br_b, bits_b, sig_b) = &overlays[j];
             if bits_a.is_empty() || bits_b.is_empty() {
                 continue;
             }
@@ -6973,14 +6998,16 @@ fn compute_semantic_conflicts(
                     direct_overlap += 1;
                 }
                 for &target in csr.outgoing_edges(u) {
-                    if target != u && bits_b.contains(target) {
+                    // Calibrated Layer 2: only emit high-severity caller_callee_1hop when
+                    // the callee (`target`) has a signature, export, or removal change.
+                    if target != u && bits_b.contains(target) && sig_b.contains(target) {
                         linked_1hop += 1;
                     }
                 }
             }
             for &v in &vec_b {
                 for &target in csr.outgoing_edges(v) {
-                    if target != v && bits_a.contains(target) {
+                    if target != v && bits_a.contains(target) && sig_a.contains(target) {
                         linked_1hop += 1;
                     }
                 }
@@ -7114,30 +7141,63 @@ fn merge_file_claims_into_radar_holders(
     holders
 }
 
-/// Runs Layer 3 ODB merge conflict checks via `insights::merge_conflicts::merge_conflicts_from_lanes`.
+struct RadarOdbScan {
+    conflicts: Vec<OdbPairConflict>,
+    pairs_total: usize,
+    pairs_checked: usize,
+    pairs_unmeasured: usize,
+    truncated: bool,
+    errors: Vec<RadarScanError>,
+}
+
+/// Runs Layer 3 ODB merge conflict checks via `insights::merge_conflicts::merge_conflicts_from_lanes_with_overlaps`.
 fn radar_odb_conflicts(
     anchor_path: &Path,
     non_bare: &[&WorktreeInfo],
     active_paths: &HashSet<String>,
+    overlap_paths_by_worktree: &HashMap<String, HashSet<String>>,
     max_pairs: usize,
     odb_budget: Duration,
-) -> (Vec<OdbPairConflict>, bool, Vec<RadarScanError>) {
+) -> RadarOdbScan {
     let mut errors = Vec::new();
     if non_bare.len() <= 1 {
-        return (Vec::new(), false, errors);
+        return RadarOdbScan {
+            conflicts: Vec::new(),
+            pairs_total: 0,
+            pairs_checked: 0,
+            pairs_unmeasured: 0,
+            truncated: false,
+            errors,
+        };
     }
     if odb_budget.is_zero() {
+        let mut total_diff_head = 0usize;
+        for (i, a) in non_bare.iter().enumerate() {
+            for b in &non_bare[i + 1..] {
+                if a.head != b.head {
+                    total_diff_head += 1;
+                }
+            }
+        }
         errors.push(RadarScanError {
             worktree: anchor_path.to_string_lossy().into_owned(),
             error: "ODB merge layer skipped: 25s radar budget exhausted".to_string(),
         });
-        return (Vec::new(), true, errors);
+        return RadarOdbScan {
+            conflicts: Vec::new(),
+            pairs_total: total_diff_head,
+            pairs_checked: 0,
+            pairs_unmeasured: total_diff_head,
+            truncated: true,
+            errors,
+        };
     }
 
-    let mc = crate::insights::merge_conflicts::merge_conflicts_from_lanes(
+    let mc = crate::insights::merge_conflicts::merge_conflicts_from_lanes_with_overlaps(
         anchor_path,
         non_bare,
         Some(active_paths),
+        (!overlap_paths_by_worktree.is_empty()).then_some(overlap_paths_by_worktree),
         max_pairs,
         odb_budget,
     );
@@ -7185,7 +7245,14 @@ fn radar_odb_conflicts(
             error: format!("ODB merge layer skipped: {}", mc.error),
         });
     }
-    (conflicts, mc.truncated, errors)
+    RadarOdbScan {
+        conflicts,
+        pairs_total: mc.pairs_total as usize,
+        pairs_checked: mc.pairs_checked as usize,
+        pairs_unmeasured: mc.pairs_unmeasured as usize,
+        truncated: mc.truncated,
+        errors,
+    }
 }
 
 /// Runs the 3-layer parallel agent collision radar across all worktrees and registered
@@ -7236,6 +7303,7 @@ pub fn scan_parallel_agent_radar(
         truncated: overlays_truncated,
         errors: overlay_errors,
         overlays,
+        mut dirty_paths_by_worktree,
     } = scan_worktree_overlays_within(&non_bare, Some(overlay_deadline), |wt| {
         compute_worktree_dirty_nodes_readonly(&wt.path, Some(&anchor_path))
     });
@@ -7251,22 +7319,30 @@ pub fn scan_parallel_agent_radar(
         truncated = true;
     }
 
-    let mut active_paths: HashSet<String> = overlays.iter().map(|(wt, _, _)| wt.clone()).collect();
-    for lane in &lanes {
+    let mut active_paths: HashSet<String> =
+        overlays.iter().map(|(wt, _, _, _)| wt.clone()).collect();
+    for lane in &layer1_holders {
         if let Some(ref wt) = lane.worktree_path {
             active_paths.insert(wt.clone());
+            if !lane.claimed_files.is_empty() {
+                dirty_paths_by_worktree
+                    .entry(wt.clone())
+                    .or_default()
+                    .extend(lane.claimed_files.iter().cloned());
+            }
         }
     }
     let odb_budget = RADAR_ODB_BUDGET.min(radar_deadline.saturating_duration_since(Instant::now()));
-    let (odb_merge_conflicts, odb_truncated, odb_errors) = radar_odb_conflicts(
+    let odb = radar_odb_conflicts(
         &anchor_path,
         &non_bare,
         &active_paths,
+        &dirty_paths_by_worktree,
         MAX_ODB_RADAR_PAIRS,
         odb_budget,
     );
-    truncated |= odb_truncated;
-    scan_errors.extend(odb_errors);
+    truncated |= odb.truncated;
+    scan_errors.extend(odb.errors);
 
     Ok(ParallelAgentRadarReport {
         worktrees_scanned,
@@ -7276,7 +7352,10 @@ pub fn scan_parallel_agent_radar(
         csr_generation,
         claim_conflicts,
         semantic_conflicts,
-        odb_merge_conflicts,
+        odb_merge_conflicts: odb.conflicts,
+        odb_pairs_total: odb.pairs_total,
+        odb_pairs_checked: odb.pairs_checked,
+        odb_pairs_unmeasured: odb.pairs_unmeasured,
         truncated,
         scan_errors,
     })
@@ -7937,8 +8016,8 @@ mod tests {
             listed.iter().filter(|w| w.name == "scan-seam").collect();
         let tally = scan_worktree_overlays(&scan_seam, |_| {
             Ok(DirtyNodeScan {
-                dirty_nodes: RoaringBitmap::new(),
                 truncated: true,
+                ..DirtyNodeScan::default()
             })
         });
         assert_eq!(tally.scanned, 1);

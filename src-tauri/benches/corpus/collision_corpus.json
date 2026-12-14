@@ -1,0 +1,548 @@
+{
+  "version": 1,
+  "description": "Committed labeled conflict corpus covering Waylode collision radar and edit-hook accuracy across four scenario groups.",
+  "entity_collision_cases": [
+    {
+      "id": "ec-01-shared-rust-fn-body",
+      "language": "rust",
+      "file": "src/calc.rs",
+      "expected_conflict": true,
+      "category": "shared_symbol",
+      "base": "pub fn add(a: i32, b: i32) -> i32 {\n    let sum = a + b;\n    sum\n}\n\npub fn sub(a: i32, b: i32) -> i32 {\n    a - b\n}\n",
+      "edit_a": "pub fn add(a: i32, b: i32) -> i32 {\n    let sum = a.wrapping_add(b);\n    sum\n}\n\npub fn sub(a: i32, b: i32) -> i32 {\n    a - b\n}\n",
+      "edit_b": "pub fn add(a: i32, b: i32) -> i32 {\n    let sum = a.saturating_add(b);\n    sum\n}\n\npub fn sub(a: i32, b: i32) -> i32 {\n    a - b\n}\n",
+      "symbols": [
+        { "name": "add", "kind": "Function", "span_start": 0, "span_end": 62, "is_exported": true },
+        { "name": "sub", "kind": "Function", "span_start": 64, "span_end": 112, "is_exported": true }
+      ]
+    },
+    {
+      "id": "ec-02-shared-rust-fn-different-lines",
+      "language": "rust",
+      "file": "src/auth.rs",
+      "expected_conflict": true,
+      "category": "shared_symbol",
+      "base": "pub fn verify(token: &str) -> bool {\n    let trimmed = token.trim();\n    let non_empty = !trimmed.is_empty();\n    let ok = non_empty && trimmed.len() > 4;\n    let valid = ok && trimmed.is_ascii();\n    let final_ok = valid;\n    final_ok\n}\n",
+      "edit_a": "pub fn verify(token: &str) -> bool {\n    let trimmed = token.trim_start();\n    let non_empty = !trimmed.is_empty();\n    let ok = non_empty && trimmed.len() > 4;\n    let valid = ok && trimmed.is_ascii();\n    let final_ok = valid;\n    final_ok\n}\n",
+      "edit_b": "pub fn verify(token: &str) -> bool {\n    let trimmed = token.trim();\n    let non_empty = !trimmed.is_empty();\n    let ok = non_empty && trimmed.len() > 4;\n    let valid = ok && trimmed.is_ascii();\n    let final_ok = valid && !trimmed.contains(' ');\n    final_ok\n}\n",
+      "symbols": [
+        { "name": "verify", "kind": "Function", "span_start": 0, "span_end": 236, "is_exported": true }
+      ]
+    },
+    {
+      "id": "ec-03-shared-ts-fn",
+      "language": "typescript",
+      "file": "src/format.ts",
+      "expected_conflict": true,
+      "category": "shared_symbol",
+      "base": "export function formatPrice(cents: number): string {\n  return `$${(cents / 100).toFixed(2)}`;\n}\n\nexport function parsePrice(raw: string): number {\n  return Number(raw);\n}\n",
+      "edit_a": "export function formatPrice(cents: number): string {\n  return `USD ${(cents / 100).toFixed(2)}`;\n}\n\nexport function parsePrice(raw: string): number {\n  return Number(raw);\n}\n",
+      "edit_b": "export function formatPrice(cents: number): string {\n  return `$${(cents / 100).toFixed(0)}`;\n}\n\nexport function parsePrice(raw: string): number {\n  return Number(raw);\n}\n",
+      "symbols": [
+        { "name": "formatPrice", "kind": "Function", "span_start": 0, "span_end": 94, "is_exported": true },
+        { "name": "parsePrice", "kind": "Function", "span_start": 96, "span_end": 170, "is_exported": true }
+      ]
+    },
+    {
+      "id": "ec-04-shared-go-fn",
+      "language": "go",
+      "file": "pkg/retry.go",
+      "expected_conflict": true,
+      "category": "shared_symbol",
+      "base": "package pkg\n\nfunc Backoff(attempt int) int {\n\treturn attempt * 100\n}\n\nfunc MaxRetries() int {\n\treturn 3\n}\n",
+      "edit_a": "package pkg\n\nfunc Backoff(attempt int) int {\n\treturn attempt * 200\n}\n\nfunc MaxRetries() int {\n\treturn 3\n}\n",
+      "edit_b": "package pkg\n\nfunc Backoff(attempt int) int {\n\treturn attempt * 250\n}\n\nfunc MaxRetries() int {\n\treturn 3\n}\n",
+      "symbols": [
+        { "name": "Backoff", "kind": "Function", "span_start": 13, "span_end": 68, "is_exported": true },
+        { "name": "MaxRetries", "kind": "Function", "span_start": 70, "span_end": 105, "is_exported": true }
+      ]
+    },
+    {
+      "id": "ec-05-shared-py-fn",
+      "language": "python",
+      "file": "app/score.py",
+      "expected_conflict": true,
+      "category": "shared_symbol",
+      "base": "def compute_score(x):\n    return x * 2\n\n\ndef normalize(x):\n    return x / 100.0\n",
+      "edit_a": "def compute_score(x):\n    return x * 3\n\n\ndef normalize(x):\n    return x / 100.0\n",
+      "edit_b": "def compute_score(x):\n    return x * 4\n\n\ndef normalize(x):\n    return x / 100.0\n",
+      "symbols": [
+        { "name": "compute_score", "kind": "Function", "span_start": 0, "span_end": 39, "is_exported": true },
+        { "name": "normalize", "kind": "Function", "span_start": 41, "span_end": 80, "is_exported": true }
+      ]
+    },
+    {
+      "id": "ec-06-shared-struct",
+      "language": "rust",
+      "file": "src/config.rs",
+      "expected_conflict": true,
+      "category": "shared_symbol",
+      "base": "pub struct Config {\n    pub timeout_ms: u64,\n    pub retries: u32,\n}\n\npub fn default_timeout() -> u64 {\n    1000\n}\n",
+      "edit_a": "pub struct Config {\n    pub timeout_ms: u64,\n    pub retries: u32,\n    pub verbose: bool,\n}\n\npub fn default_timeout() -> u64 {\n    1000\n}\n",
+      "edit_b": "pub struct Config {\n    pub timeout_ms: u64,\n    pub retries: u32,\n    pub strict: bool,\n}\n\npub fn default_timeout() -> u64 {\n    1000\n}\n",
+      "symbols": [
+        { "name": "Config", "kind": "Struct", "span_start": 0, "span_end": 68, "is_exported": true },
+        { "name": "default_timeout", "kind": "Function", "span_start": 70, "span_end": 114, "is_exported": true }
+      ]
+    },
+    {
+      "id": "ec-07-shared-second-fn",
+      "language": "rust",
+      "file": "src/math.rs",
+      "expected_conflict": true,
+      "category": "shared_symbol",
+      "base": "pub fn first() -> i32 {\n    1\n}\n\npub fn second() -> i32 {\n    2\n}\n",
+      "edit_a": "pub fn first() -> i32 {\n    1\n}\n\npub fn second() -> i32 {\n    20\n}\n",
+      "edit_b": "pub fn first() -> i32 {\n    1\n}\n\npub fn second() -> i32 {\n    200\n}\n",
+      "symbols": [
+        { "name": "first", "kind": "Function", "span_start": 0, "span_end": 31, "is_exported": true },
+        { "name": "second", "kind": "Function", "span_start": 33, "span_end": 66, "is_exported": true }
+      ]
+    },
+    {
+      "id": "ec-08-shared-signature-and-body",
+      "language": "rust",
+      "file": "src/parse.rs",
+      "expected_conflict": true,
+      "category": "shared_symbol",
+      "base": "pub fn parse_id(raw: &str) -> u64 {\n    raw.parse().unwrap_or(0)\n}\n",
+      "edit_a": "pub fn parse_id(raw: &str) -> Option<u64> {\n    raw.parse().ok()\n}\n",
+      "edit_b": "pub fn parse_id(raw: &str) -> u64 {\n    raw.trim().parse().unwrap_or(0)\n}\n",
+      "symbols": [
+        { "name": "parse_id", "kind": "Function", "span_start": 0, "span_end": 67, "is_exported": true }
+      ]
+    },
+    {
+      "id": "ec-09-contended-imports",
+      "language": "rust",
+      "file": "src/imports.rs",
+      "expected_conflict": true,
+      "category": "contended_line",
+      "base": "use std::fmt;\nuse std::io;\n\npub fn run() {\n    let _ = 1;\n}\n",
+      "edit_a": "use std::collections::HashMap;\nuse std::fmt;\nuse std::io;\n\npub fn run() {\n    let _ = 1;\n}\n",
+      "edit_b": "use std::collections::BTreeMap;\nuse std::fmt;\nuse std::io;\n\npub fn run() {\n    let _ = 1;\n}\n",
+      "symbols": [
+        { "name": "run", "kind": "Function", "span_start": 28, "span_end": 59, "is_exported": true }
+      ]
+    },
+    {
+      "id": "ec-10-contended-adjacent-fns",
+      "language": "rust",
+      "file": "src/adjacent.rs",
+      "expected_conflict": true,
+      "category": "contended_line",
+      "base": "pub fn alpha() -> i32 { 1 }\npub fn beta() -> i32 { 2 }\n",
+      "edit_a": "pub fn alpha() -> i32 { 10 }\npub fn beta() -> i32 { 2 }\n",
+      "edit_b": "pub fn alpha() -> i32 { 1 }\npub fn beta() -> i32 { 20 }\n",
+      "symbols": [
+        { "name": "alpha", "kind": "Function", "span_start": 0, "span_end": 27, "is_exported": true },
+        { "name": "beta", "kind": "Function", "span_start": 28, "span_end": 54, "is_exported": true }
+      ]
+    },
+    {
+      "id": "ec-11-contended-top-consts",
+      "language": "rust",
+      "file": "src/consts.rs",
+      "expected_conflict": true,
+      "category": "contended_line",
+      "base": "const A: u32 = 1;\nconst B: u32 = 2;\n\npub fn get_a() -> u32 { A }\n",
+      "edit_a": "const A: u32 = 10;\nconst B: u32 = 2;\n\npub fn get_a() -> u32 { A }\n",
+      "edit_b": "const A: u32 = 1;\nconst B: u32 = 20;\n\npub fn get_a() -> u32 { A }\n",
+      "symbols": [
+        { "name": "get_a", "kind": "Function", "span_start": 37, "span_end": 64, "is_exported": true }
+      ]
+    },
+    {
+      "id": "ec-12-contended-header-comment",
+      "language": "rust",
+      "file": "src/header.rs",
+      "expected_conflict": true,
+      "category": "contended_line",
+      "base": "// v1\n\npub fn init() {}\n",
+      "edit_a": "// v2-alpha\n\npub fn init() {}\n",
+      "edit_b": "// v2-beta\n\npub fn init() {}\n",
+      "symbols": [
+        { "name": "init", "kind": "Function", "span_start": 7, "span_end": 23, "is_exported": true }
+      ]
+    },
+    {
+      "id": "ec-13-disjoint-rust-fns",
+      "language": "rust",
+      "file": "src/disjoint_rs.rs",
+      "expected_conflict": false,
+      "category": "disjoint_symbols",
+      "base": "pub fn top_fn() -> i32 {\n    let x = 1;\n    x\n}\n\n// separator 1\n// separator 2\n// separator 3\n\npub fn bottom_fn() -> i32 {\n    let y = 2;\n    y\n}\n",
+      "edit_a": "pub fn top_fn() -> i32 {\n    let x = 10;\n    x\n}\n\n// separator 1\n// separator 2\n// separator 3\n\npub fn bottom_fn() -> i32 {\n    let y = 2;\n    y\n}\n",
+      "edit_b": "pub fn top_fn() -> i32 {\n    let x = 1;\n    x\n}\n\n// separator 1\n// separator 2\n// separator 3\n\npub fn bottom_fn() -> i32 {\n    let y = 20;\n    y\n}\n",
+      "symbols": [
+        { "name": "top_fn", "kind": "Function", "span_start": 0, "span_end": 47, "is_exported": true },
+        { "name": "bottom_fn", "kind": "Function", "span_start": 95, "span_end": 145, "is_exported": true }
+      ]
+    },
+    {
+      "id": "ec-14-disjoint-ts-fns",
+      "language": "typescript",
+      "file": "src/disjoint_ts.ts",
+      "expected_conflict": false,
+      "category": "disjoint_symbols",
+      "base": "export function encode(s: string): string {\n  return s.trim();\n}\n\n// spacer 1\n// spacer 2\n// spacer 3\n\nexport function decode(s: string): string {\n  return s.toLowerCase();\n}\n",
+      "edit_a": "export function encode(s: string): string {\n  return s.trim().toUpperCase();\n}\n\n// spacer 1\n// spacer 2\n// spacer 3\n\nexport function decode(s: string): string {\n  return s.toLowerCase();\n}\n",
+      "edit_b": "export function encode(s: string): string {\n  return s.trim();\n}\n\n// spacer 1\n// spacer 2\n// spacer 3\n\nexport function decode(s: string): string {\n  return s.toLowerCase().trim();\n}\n",
+      "symbols": [
+        { "name": "encode", "kind": "Function", "span_start": 0, "span_end": 64, "is_exported": true },
+        { "name": "decode", "kind": "Function", "span_start": 103, "span_end": 174, "is_exported": true }
+      ]
+    },
+    {
+      "id": "ec-15-disjoint-go-fns",
+      "language": "go",
+      "file": "pkg/disjoint_go.go",
+      "expected_conflict": false,
+      "category": "disjoint_symbols",
+      "base": "package pkg\n\nfunc First() int {\n\treturn 1\n}\n\n// spacer 1\n// spacer 2\n// spacer 3\n\nfunc Second() int {\n\treturn 2\n}\n",
+      "edit_a": "package pkg\n\nfunc First() int {\n\treturn 11\n}\n\n// spacer 1\n// spacer 2\n// spacer 3\n\nfunc Second() int {\n\treturn 2\n}\n",
+      "edit_b": "package pkg\n\nfunc First() int {\n\treturn 1\n}\n\n// spacer 1\n// spacer 2\n// spacer 3\n\nfunc Second() int {\n\treturn 22\n}\n",
+      "symbols": [
+        { "name": "First", "kind": "Function", "span_start": 13, "span_end": 43, "is_exported": true },
+        { "name": "Second", "kind": "Function", "span_start": 82, "span_end": 113, "is_exported": true }
+      ]
+    },
+    {
+      "id": "ec-16-disjoint-py-fns",
+      "language": "python",
+      "file": "app/disjoint_py.py",
+      "expected_conflict": false,
+      "category": "disjoint_symbols",
+      "base": "def load_a():\n    return 1\n\n# spacer 1\n# spacer 2\n# spacer 3\n\ndef load_b():\n    return 2\n",
+      "edit_a": "def load_a():\n    return 10\n\n# spacer 1\n# spacer 2\n# spacer 3\n\ndef load_b():\n    return 2\n",
+      "edit_b": "def load_a():\n    return 1\n\n# spacer 1\n# spacer 2\n# spacer 3\n\ndef load_b():\n    return 20\n",
+      "symbols": [
+        { "name": "load_a", "kind": "Function", "span_start": 0, "span_end": 26, "is_exported": true },
+        { "name": "load_b", "kind": "Function", "span_start": 62, "span_end": 88, "is_exported": true }
+      ]
+    },
+    {
+      "id": "ec-17-disjoint-three-fns",
+      "language": "rust",
+      "file": "src/three.rs",
+      "expected_conflict": false,
+      "category": "disjoint_symbols",
+      "base": "pub fn one() -> i32 {\n    1\n}\n\npub fn two() -> i32 {\n    2\n}\n\npub fn three() -> i32 {\n    3\n}\n",
+      "edit_a": "pub fn one() -> i32 {\n    10\n}\n\npub fn two() -> i32 {\n    2\n}\n\npub fn three() -> i32 {\n    3\n}\n",
+      "edit_b": "pub fn one() -> i32 {\n    1\n}\n\npub fn two() -> i32 {\n    2\n}\n\npub fn three() -> i32 {\n    30\n}\n",
+      "symbols": [
+        { "name": "one", "kind": "Function", "span_start": 0, "span_end": 29, "is_exported": true },
+        { "name": "two", "kind": "Function", "span_start": 31, "span_end": 60, "is_exported": true },
+        { "name": "three", "kind": "Function", "span_start": 62, "span_end": 93, "is_exported": true }
+      ]
+    },
+    {
+      "id": "ec-18-disjoint-struct-and-fn",
+      "language": "rust",
+      "file": "src/model.rs",
+      "expected_conflict": false,
+      "category": "disjoint_symbols",
+      "base": "pub struct User {\n    pub name: String,\n}\n\n// divider 1\n// divider 2\n// divider 3\n\npub fn greet(u: &User) -> &str {\n    &u.name\n}\n",
+      "edit_a": "pub struct User {\n    pub name: String,\n    pub email: String,\n}\n\n// divider 1\n// divider 2\n// divider 3\n\npub fn greet(u: &User) -> &str {\n    &u.name\n}\n",
+      "edit_b": "pub struct User {\n    pub name: String,\n}\n\n// divider 1\n// divider 2\n// divider 3\n\npub fn greet(u: &User) -> &str {\n    u.name.as_str()\n}\n",
+      "symbols": [
+        { "name": "User", "kind": "Struct", "span_start": 0, "span_end": 41, "is_exported": true },
+        { "name": "greet", "kind": "Function", "span_start": 82, "span_end": 128, "is_exported": true }
+      ]
+    },
+    {
+      "id": "ec-19-disjoint-methods",
+      "language": "rust",
+      "file": "src/service.rs",
+      "expected_conflict": false,
+      "category": "disjoint_symbols",
+      "base": "pub fn start_service() -> bool {\n    true\n}\n\n// gap 1\n// gap 2\n// gap 3\n\npub fn stop_service() -> bool {\n    false\n}\n",
+      "edit_a": "pub fn start_service() -> bool {\n    let ready = true;\n    ready\n}\n\n// gap 1\n// gap 2\n// gap 3\n\npub fn stop_service() -> bool {\n    false\n}\n",
+      "edit_b": "pub fn start_service() -> bool {\n    true\n}\n\n// gap 1\n// gap 2\n// gap 3\n\npub fn stop_service() -> bool {\n    let stopped = true;\n    stopped\n}\n",
+      "symbols": [
+        { "name": "start_service", "kind": "Function", "span_start": 0, "span_end": 43, "is_exported": true },
+        { "name": "stop_service", "kind": "Function", "span_start": 72, "span_end": 115, "is_exported": true }
+      ]
+    },
+    {
+      "id": "ec-20-disjoint-helpers",
+      "language": "rust",
+      "file": "src/helpers.rs",
+      "expected_conflict": false,
+      "category": "disjoint_symbols",
+      "base": "pub fn helper_a() -> usize {\n    10\n}\n\n// pad 1\n// pad 2\n// pad 3\n\npub fn helper_b() -> usize {\n    20\n}\n",
+      "edit_a": "pub fn helper_a() -> usize {\n    100\n}\n\n// pad 1\n// pad 2\n// pad 3\n\npub fn helper_b() -> usize {\n    20\n}\n",
+      "edit_b": "pub fn helper_a() -> usize {\n    10\n}\n\n// pad 1\n// pad 2\n// pad 3\n\npub fn helper_b() -> usize {\n    200\n}\n",
+      "symbols": [
+        { "name": "helper_a", "kind": "Function", "span_start": 0, "span_end": 37, "is_exported": true },
+        { "name": "helper_b", "kind": "Function", "span_start": 66, "span_end": 103, "is_exported": true }
+      ]
+    }
+  ],
+  "semantic_1hop_cases": [
+    {
+      "id": "sem-01-param-added",
+      "expected_conflict": true,
+      "category": "signature_param_added",
+      "caller_base": "pub fn run_job() {\n    let _ = compute(1);\n}\n",
+      "caller_edit": "pub fn run_job() {\n    let _ = compute(2);\n}\n",
+      "callee_base": "pub fn compute(a: i32) -> i32 {\n    a + 1\n}\n\npub fn unrelated() -> i32 {\n    0\n}\n",
+      "callee_edit": "pub fn compute(a: i32, b: i32) -> i32 {\n    a + b\n}\n\npub fn unrelated() -> i32 {\n    0\n}\n"
+    },
+    {
+      "id": "sem-02-return-type-changed",
+      "expected_conflict": true,
+      "category": "signature_return_changed",
+      "caller_base": "pub fn run_job() {\n    let _ = compute(1);\n}\n",
+      "caller_edit": "pub fn run_job() {\n    let _ = compute(3);\n}\n",
+      "callee_base": "pub fn compute(a: i32) -> i32 {\n    a + 1\n}\n\npub fn unrelated() -> i32 {\n    0\n}\n",
+      "callee_edit": "pub fn compute(a: i32) -> Option<i32> {\n    Some(a + 1)\n}\n\npub fn unrelated() -> i32 {\n    0\n}\n"
+    },
+    {
+      "id": "sem-03-visibility-narrowed",
+      "expected_conflict": true,
+      "category": "export_visibility_changed",
+      "caller_base": "pub fn run_job() {\n    let _ = compute(1);\n}\n",
+      "caller_edit": "pub fn run_job() {\n    let _ = compute(4);\n}\n",
+      "callee_base": "pub fn compute(a: i32) -> i32 {\n    a + 1\n}\n\npub fn unrelated() -> i32 {\n    0\n}\n",
+      "callee_edit": "fn compute(a: i32) -> i32 {\n    a + 1\n}\n\npub fn unrelated() -> i32 {\n    0\n}\n"
+    },
+    {
+      "id": "sem-04-callee-renamed",
+      "expected_conflict": true,
+      "category": "symbol_renamed",
+      "caller_base": "pub fn run_job() {\n    let _ = compute(1);\n}\n",
+      "caller_edit": "pub fn run_job() {\n    let _ = compute(5);\n}\n",
+      "callee_base": "pub fn compute(a: i32) -> i32 {\n    a + 1\n}\n\npub fn unrelated() -> i32 {\n    0\n}\n",
+      "callee_edit": "pub fn compute_v2(a: i32) -> i32 {\n    a + 1\n}\n\npub fn unrelated() -> i32 {\n    0\n}\n"
+    },
+    {
+      "id": "sem-05-param-type-changed",
+      "expected_conflict": true,
+      "category": "signature_param_type_changed",
+      "caller_base": "pub fn run_job() {\n    let _ = compute(1);\n}\n",
+      "caller_edit": "pub fn run_job() {\n    let _ = compute(6);\n}\n",
+      "callee_base": "pub fn compute(a: i32) -> i32 {\n    a + 1\n}\n\npub fn unrelated() -> i32 {\n    0\n}\n",
+      "callee_edit": "pub fn compute(a: u64) -> i32 {\n    (a + 1) as i32\n}\n\npub fn unrelated() -> i32 {\n    0\n}\n"
+    },
+    {
+      "id": "sem-06-callee-deleted",
+      "expected_conflict": true,
+      "category": "symbol_deleted",
+      "caller_base": "pub fn run_job() {\n    let _ = compute(1);\n}\n",
+      "caller_edit": "pub fn run_job() {\n    let _ = compute(7);\n}\n",
+      "callee_base": "pub fn compute(a: i32) -> i32 {\n    a + 1\n}\n\npub fn unrelated() -> i32 {\n    0\n}\n",
+      "callee_edit": "pub fn unrelated() -> i32 {\n    0\n}\n"
+    },
+    {
+      "id": "sem-07-body-only-const-tweak",
+      "expected_conflict": false,
+      "category": "body_only",
+      "caller_base": "pub fn run_job() {\n    let _ = compute(1);\n}\n",
+      "caller_edit": "pub fn run_job() {\n    let _ = compute(10);\n}\n",
+      "callee_base": "pub fn compute(a: i32) -> i32 {\n    let offset = 1;\n    a + offset\n}\n\npub fn unrelated() -> i32 {\n    0\n}\n",
+      "callee_edit": "pub fn compute(a: i32) -> i32 {\n    let offset = 2;\n    a + offset\n}\n\npub fn unrelated() -> i32 {\n    0\n}\n"
+    },
+    {
+      "id": "sem-08-body-only-comment",
+      "expected_conflict": false,
+      "category": "body_only",
+      "caller_base": "pub fn run_job() {\n    let _ = compute(1);\n}\n",
+      "caller_edit": "pub fn run_job() {\n    let _ = compute(11);\n}\n",
+      "callee_base": "pub fn compute(a: i32) -> i32 {\n    a + 1\n}\n\npub fn unrelated() -> i32 {\n    0\n}\n",
+      "callee_edit": "pub fn compute(a: i32) -> i32 {\n    // increment by one\n    a + 1\n}\n\npub fn unrelated() -> i32 {\n    0\n}\n"
+    },
+    {
+      "id": "sem-09-body-only-local-rename",
+      "expected_conflict": false,
+      "category": "body_only",
+      "caller_base": "pub fn run_job() {\n    let _ = compute(1);\n}\n",
+      "caller_edit": "pub fn run_job() {\n    let _ = compute(12);\n}\n",
+      "callee_base": "pub fn compute(a: i32) -> i32 {\n    let tmp = a + 1;\n    tmp\n}\n\npub fn unrelated() -> i32 {\n    0\n}\n",
+      "callee_edit": "pub fn compute(a: i32) -> i32 {\n    let result = a + 1;\n    result\n}\n\npub fn unrelated() -> i32 {\n    0\n}\n"
+    },
+    {
+      "id": "sem-10-body-only-saturating",
+      "expected_conflict": false,
+      "category": "body_only",
+      "caller_base": "pub fn run_job() {\n    let _ = compute(1);\n}\n",
+      "caller_edit": "pub fn run_job() {\n    let _ = compute(13);\n}\n",
+      "callee_base": "pub fn compute(a: i32) -> i32 {\n    a + 1\n}\n\npub fn unrelated() -> i32 {\n    0\n}\n",
+      "callee_edit": "pub fn compute(a: i32) -> i32 {\n    a.saturating_add(1)\n}\n\npub fn unrelated() -> i32 {\n    0\n}\n"
+    },
+    {
+      "id": "sem-11-body-only-guard-clause",
+      "expected_conflict": false,
+      "category": "body_only",
+      "caller_base": "pub fn run_job() {\n    let _ = compute(1);\n}\n",
+      "caller_edit": "pub fn run_job() {\n    let _ = compute(14);\n}\n",
+      "callee_base": "pub fn compute(a: i32) -> i32 {\n    a + 1\n}\n\npub fn unrelated() -> i32 {\n    0\n}\n",
+      "callee_edit": "pub fn compute(a: i32) -> i32 {\n    if a < 0 {\n        return 0;\n    }\n    a + 1\n}\n\npub fn unrelated() -> i32 {\n    0\n}\n"
+    },
+    {
+      "id": "sem-12-body-only-debug-assert",
+      "expected_conflict": false,
+      "category": "body_only",
+      "caller_base": "pub fn run_job() {\n    let _ = compute(1);\n}\n",
+      "caller_edit": "pub fn run_job() {\n    let _ = compute(15);\n}\n",
+      "callee_base": "pub fn compute(a: i32) -> i32 {\n    a + 1\n}\n\npub fn unrelated() -> i32 {\n    0\n}\n",
+      "callee_edit": "pub fn compute(a: i32) -> i32 {\n    debug_assert!(a >= 0);\n    a + 1\n}\n\npub fn unrelated() -> i32 {\n    0\n}\n"
+    },
+    {
+      "id": "sem-13-body-only-wrapping",
+      "expected_conflict": false,
+      "category": "body_only",
+      "caller_base": "pub fn run_job() {\n    let _ = compute(1);\n}\n",
+      "caller_edit": "pub fn run_job() {\n    let _ = compute(16);\n}\n",
+      "callee_base": "pub fn compute(a: i32) -> i32 {\n    a + 1\n}\n\npub fn unrelated() -> i32 {\n    0\n}\n",
+      "callee_edit": "pub fn compute(a: i32) -> i32 {\n    a.wrapping_add(1)\n}\n\npub fn unrelated() -> i32 {\n    0\n}\n"
+    },
+    {
+      "id": "sem-14-body-only-multiline-expr",
+      "expected_conflict": false,
+      "category": "body_only",
+      "caller_base": "pub fn run_job() {\n    let _ = compute(1);\n}\n",
+      "caller_edit": "pub fn run_job() {\n    let _ = compute(17);\n}\n",
+      "callee_base": "pub fn compute(a: i32) -> i32 {\n    a + 1\n}\n\npub fn unrelated() -> i32 {\n    0\n}\n",
+      "callee_edit": "pub fn compute(a: i32) -> i32 {\n    let base = a;\n    base + 1\n}\n\npub fn unrelated() -> i32 {\n    0\n}\n"
+    },
+    {
+      "id": "sem-15-unrelated-sibling-body",
+      "expected_conflict": false,
+      "category": "unrelated_sibling",
+      "caller_base": "pub fn run_job() {\n    let _ = compute(1);\n}\n",
+      "caller_edit": "pub fn run_job() {\n    let _ = compute(18);\n}\n",
+      "callee_base": "pub fn compute(a: i32) -> i32 {\n    a + 1\n}\n\npub fn unrelated() -> i32 {\n    0\n}\n",
+      "callee_edit": "pub fn compute(a: i32) -> i32 {\n    a + 1\n}\n\npub fn unrelated() -> i32 {\n    42\n}\n"
+    },
+    {
+      "id": "sem-16-unrelated-sibling-signature",
+      "expected_conflict": false,
+      "category": "unrelated_sibling",
+      "caller_base": "pub fn run_job() {\n    let _ = compute(1);\n}\n",
+      "caller_edit": "pub fn run_job() {\n    let _ = compute(19);\n}\n",
+      "callee_base": "pub fn compute(a: i32) -> i32 {\n    a + 1\n}\n\npub fn unrelated() -> i32 {\n    0\n}\n",
+      "callee_edit": "pub fn compute(a: i32) -> i32 {\n    a + 1\n}\n\npub fn unrelated(flag: bool) -> i32 {\n    if flag { 1 } else { 0 }\n}\n"
+    },
+    {
+      "id": "sem-17-body-only-clamp",
+      "expected_conflict": false,
+      "category": "body_only",
+      "caller_base": "pub fn run_job() {\n    let _ = compute(1);\n}\n",
+      "caller_edit": "pub fn run_job() {\n    let _ = compute(20);\n}\n",
+      "callee_base": "pub fn compute(a: i32) -> i32 {\n    a + 1\n}\n\npub fn unrelated() -> i32 {\n    0\n}\n",
+      "callee_edit": "pub fn compute(a: i32) -> i32 {\n    (a + 1).clamp(0, 100)\n}\n\npub fn unrelated() -> i32 {\n    0\n}\n"
+    },
+    {
+      "id": "sem-18-body-only-match",
+      "expected_conflict": false,
+      "category": "body_only",
+      "caller_base": "pub fn run_job() {\n    let _ = compute(1);\n}\n",
+      "caller_edit": "pub fn run_job() {\n    let _ = compute(21);\n}\n",
+      "callee_base": "pub fn compute(a: i32) -> i32 {\n    a + 1\n}\n\npub fn unrelated() -> i32 {\n    0\n}\n",
+      "callee_edit": "pub fn compute(a: i32) -> i32 {\n    match a {\n        0 => 1,\n        n => n + 1,\n    }\n}\n\npub fn unrelated() -> i32 {\n    0\n}\n"
+    },
+    {
+      "id": "sem-19-body-only-const-local",
+      "expected_conflict": false,
+      "category": "body_only",
+      "caller_base": "pub fn run_job() {\n    let _ = compute(1);\n}\n",
+      "caller_edit": "pub fn run_job() {\n    let _ = compute(22);\n}\n",
+      "callee_base": "pub fn compute(a: i32) -> i32 {\n    a + 1\n}\n\npub fn unrelated() -> i32 {\n    0\n}\n",
+      "callee_edit": "pub fn compute(a: i32) -> i32 {\n    const STEP: i32 = 1;\n    a + STEP\n}\n\npub fn unrelated() -> i32 {\n    0\n}\n"
+    },
+    {
+      "id": "sem-20-body-only-inline-note",
+      "expected_conflict": false,
+      "category": "body_only",
+      "caller_base": "pub fn run_job() {\n    let _ = compute(1);\n}\n",
+      "caller_edit": "pub fn run_job() {\n    let _ = compute(23);\n}\n",
+      "callee_base": "pub fn compute(a: i32) -> i32 {\n    a + 1\n}\n\npub fn unrelated() -> i32 {\n    0\n}\n",
+      "callee_edit": "pub fn compute(a: i32) -> i32 {\n    // fast path\n    let out = a + 1;\n    out\n}\n\npub fn unrelated() -> i32 {\n    0\n}\n"
+    },
+    {
+      "id": "sem-21-unrelated-sibling-added-fn",
+      "expected_conflict": false,
+      "category": "unrelated_sibling",
+      "caller_base": "pub fn run_job() {\n    let _ = compute(1);\n}\n",
+      "caller_edit": "pub fn run_job() {\n    let _ = compute(24);\n}\n",
+      "callee_base": "pub fn compute(a: i32) -> i32 {\n    a + 1\n}\n\npub fn unrelated() -> i32 {\n    0\n}\n",
+      "callee_edit": "pub fn compute(a: i32) -> i32 {\n    a + 1\n}\n\npub fn unrelated() -> i32 {\n    0\n}\n\npub fn extra_helper() -> i32 {\n    99\n}\n"
+    },
+    {
+      "id": "sem-22-body-only-checked-add",
+      "expected_conflict": false,
+      "category": "body_only",
+      "caller_base": "pub fn run_job() {\n    let _ = compute(1);\n}\n",
+      "caller_edit": "pub fn run_job() {\n    let _ = compute(25);\n}\n",
+      "callee_base": "pub fn compute(a: i32) -> i32 {\n    a + 1\n}\n\npub fn unrelated() -> i32 {\n    0\n}\n",
+      "callee_edit": "pub fn compute(a: i32) -> i32 {\n    a.checked_add(1).unwrap_or(i32::MAX)\n}\n\npub fn unrelated() -> i32 {\n    0\n}\n"
+    }
+  ],
+  "mixed_vendor_cases": [
+    {
+      "id": "mv-01-claude-edit",
+      "vendor": "claude",
+      "manifest": "plugins/waylode/hooks/hooks.json",
+      "event": "PreToolUse",
+      "tool_name": "Edit",
+      "payload_style": "claude"
+    },
+    {
+      "id": "mv-02-claude-write",
+      "vendor": "claude",
+      "manifest": "plugins/waylode/hooks/hooks.json",
+      "event": "PreToolUse",
+      "tool_name": "Write",
+      "payload_style": "claude"
+    },
+    {
+      "id": "mv-03-codex-apply-patch",
+      "vendor": "codex",
+      "manifest": "plugins/waylode/hooks/hooks.json",
+      "event": "PreToolUse",
+      "tool_name": "apply_patch",
+      "payload_style": "codex_apply_patch"
+    },
+    {
+      "id": "mv-04-codex-apply-patch-add",
+      "vendor": "codex",
+      "manifest": "plugins/waylode/hooks/hooks.json",
+      "event": "PreToolUse",
+      "tool_name": "apply_patch",
+      "payload_style": "codex_apply_patch"
+    },
+    {
+      "id": "mv-05-cursor-edit",
+      "vendor": "cursor",
+      "manifest": "plugins/waylode/hooks/cursor-hooks.json",
+      "event": "preToolUse",
+      "tool_name": "Edit",
+      "payload_style": "cursor"
+    },
+    {
+      "id": "mv-06-cursor-str-replace",
+      "vendor": "cursor",
+      "manifest": "plugins/waylode/hooks/cursor-hooks.json",
+      "event": "preToolUse",
+      "tool_name": "StrReplace",
+      "payload_style": "cursor_path"
+    },
+    {
+      "id": "mv-07-antigravity-edit",
+      "vendor": "antigravity",
+      "manifest": "plugins/waylode/hooks.json",
+      "event": "PreToolUse",
+      "tool_name": "edit_file",
+      "payload_style": "antigravity"
+    },
+    {
+      "id": "mv-08-antigravity-write",
+      "vendor": "antigravity",
+      "manifest": "plugins/waylode/hooks.json",
+      "event": "PreToolUse",
+      "tool_name": "write_file",
+      "payload_style": "antigravity"
+    }
+  ]
+}

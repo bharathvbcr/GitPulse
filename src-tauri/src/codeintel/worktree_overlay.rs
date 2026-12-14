@@ -1931,9 +1931,181 @@ pub fn load_worktree_overlay(repo_path: &str) -> Result<Option<WorktreeOverlay>,
 #[derive(Debug, Default)]
 pub(crate) struct DirtyNodeScan {
     pub dirty_nodes: devmap_query::RoaringBitmap,
+    /// Subset of `dirty_nodes` whose symbol declaration signature, visibility/export
+    /// contract, or existence changed (as opposed to internal body-only edits).
+    pub signature_changed_nodes: devmap_query::RoaringBitmap,
+    /// Repo-relative paths that were dirty in this worktree (used for pair-cap prioritization).
+    pub dirty_paths: BTreeSet<String>,
     /// The worktree's changed-file list was capped at [`MAX_OVERLAY_DIRTY_FILES`], so
     /// `dirty_nodes` covers only the files that fit.
     pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DiffHunk {
+    old_start: usize,
+    old_count: usize,
+    new_start: usize,
+    new_count: usize,
+}
+
+fn parse_unified_zero_hunks(diff_text: &str) -> Vec<DiffHunk> {
+    let mut hunks = Vec::new();
+    for line in diff_text.lines() {
+        let Some(rest) = line.strip_prefix("@@ -") else {
+            continue;
+        };
+        let Some(header) = rest.split(" @@").next() else {
+            continue;
+        };
+        let mut parts = header.split_whitespace();
+        let Some(old_part) = parts.next() else {
+            continue;
+        };
+        let Some(new_part) = parts.next().and_then(|s| s.strip_prefix('+')) else {
+            continue;
+        };
+        let parse_range = |spec: &str| -> Option<(usize, usize)> {
+            if let Some((start, count)) = spec.split_once(',') {
+                Some((start.parse().ok()?, count.parse().ok()?))
+            } else {
+                Some((spec.parse().ok()?, 1))
+            }
+        };
+        if let (Some((old_start, old_count)), Some((new_start, new_count))) =
+            (parse_range(old_part), parse_range(new_part))
+        {
+            hunks.push(DiffHunk {
+                old_start,
+                old_count,
+                new_start,
+                new_count,
+            });
+        }
+    }
+    hunks
+}
+
+fn byte_offset_to_line_1based(text: &str, offset: usize) -> usize {
+    let clamped = offset.min(text.len());
+    text.as_bytes()[..clamped]
+        .iter()
+        .filter(|&&b| b == b'\n')
+        .count()
+        + 1
+}
+
+/// Finds the 1-based inclusive line range of a symbol's signature/declaration header
+/// inside `base_text`, plus whether the symbol is a body-bearing declaration (e.g. function/method).
+fn symbol_signature_header_lines(
+    base_text: &str,
+    sym: &devmap_store::StoredSymbol,
+) -> (usize, usize, bool) {
+    let start_byte = sym.span_start.min(base_text.len());
+    let end_byte = sym.span_end.min(base_text.len()).max(start_byte);
+    let sym_start_line = byte_offset_to_line_1based(base_text, start_byte);
+    let sym_end_line =
+        byte_offset_to_line_1based(base_text, end_byte.saturating_sub(1).max(start_byte));
+
+    let kind_lower = sym.kind.to_ascii_lowercase();
+    let is_callable = matches!(
+        kind_lower.as_str(),
+        "function" | "method" | "fn" | "constructor" | "closure"
+    );
+    if !is_callable {
+        // Structs, traits, interfaces, enums, types, constants: any change in the
+        // declaration can break callers/consumers.
+        return (sym_start_line, sym_end_line, false);
+    }
+
+    let slice = &base_text[start_byte..end_byte];
+    // For brace-delimited languages, the signature ends at the first `{` at paren/angle depth 0.
+    // For Python (`def ...:`), it ends at the first `:` at paren depth 0.
+    let is_python = sym.path.ends_with(".py");
+    let mut paren_depth = 0usize;
+    for (rel_idx, ch) in slice.char_indices() {
+        match ch {
+            '(' => paren_depth += 1,
+            ')' => paren_depth = paren_depth.saturating_sub(1),
+            '{' if !is_python && paren_depth == 0 => {
+                let sig_end_line = byte_offset_to_line_1based(base_text, start_byte + rel_idx);
+                return (sym_start_line, sig_end_line, true);
+            }
+            ':' if is_python && paren_depth == 0 => {
+                let sig_end_line = byte_offset_to_line_1based(base_text, start_byte + rel_idx);
+                return (sym_start_line, sig_end_line, true);
+            }
+            _ => {}
+        }
+    }
+    (sym_start_line, sym_end_line, false)
+}
+
+fn hunk_touches_symbol(hunk: DiffHunk, sym_start: usize, sym_end: usize) -> bool {
+    if hunk.old_count > 0 {
+        let hunk_end = hunk.old_start + hunk.old_count - 1;
+        hunk.old_start <= sym_end && hunk_end >= sym_start
+    } else {
+        // Pure insertion right after `old_start`: touches the symbol if inserted inside it.
+        hunk.old_start >= sym_start && hunk.old_start < sym_end
+    }
+}
+
+fn normalized_signature_prefix(line: &str, is_python: bool) -> &str {
+    if is_python {
+        line.split(':').next().unwrap_or(line).trim()
+    } else {
+        line.split('{').next().unwrap_or(line).trim()
+    }
+}
+
+fn symbol_signature_changed(
+    base_text: &str,
+    new_text: &str,
+    sym: &devmap_store::StoredSymbol,
+    hunks: &[DiffHunk],
+) -> bool {
+    let (sig_start, sig_end, is_callable) = symbol_signature_header_lines(base_text, sym);
+    let mut touches_sig = false;
+    let mut matching_hunk: Option<DiffHunk> = None;
+    for &hunk in hunks {
+        let hit = if hunk.old_count > 0 {
+            let hunk_end = hunk.old_start + hunk.old_count - 1;
+            hunk.old_start <= sig_end && hunk_end >= sig_start
+        } else {
+            // Insertion between multi-line signature lines (strictly before sig_end).
+            hunk.old_start >= sig_start && hunk.old_start < sig_end
+        };
+        if hit {
+            touches_sig = true;
+            matching_hunk = Some(hunk);
+            break;
+        }
+    }
+    if !touches_sig {
+        return false;
+    }
+
+    // Special case: single-line function (`pub fn f() { 1 }` -> `pub fn f() { 2 }`)
+    // where the hunk modified the single line containing both signature and body.
+    if is_callable && sig_start == sig_end {
+        if let Some(hunk) = matching_hunk {
+            if hunk.old_count == 1 && hunk.new_count == 1 {
+                let base_line = base_text.lines().nth(sig_start.saturating_sub(1));
+                let new_line = new_text.lines().nth(hunk.new_start.saturating_sub(1));
+                if let (Some(b), Some(n)) = (base_line, new_line) {
+                    let is_python = sym.path.ends_with(".py");
+                    if normalized_signature_prefix(b, is_python)
+                        == normalized_signature_prefix(n, is_python)
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+
+    true
 }
 
 /// Computes live [`RoaringBitmap`] CSR `dirty_nodes` for `repo_path` purely in memory
@@ -1982,6 +2154,8 @@ pub(crate) fn compute_worktree_dirty_nodes_readonly(
     };
 
     let mut dirty = devmap_query::RoaringBitmap::new();
+    let mut sig_changed = devmap_query::RoaringBitmap::new();
+    let mut dirty_paths = BTreeSet::new();
     if let Some((ref base_store, _, ref stacked)) = stacked_open {
         if stacked.delta_present() {
             let mut ov = stacked.overlay().clone();
@@ -2006,28 +2180,112 @@ pub(crate) fn compute_worktree_dirty_nodes_readonly(
         });
 
     let (deltas, truncated) = collect_worktree_deltas(&repo, base_head_sha.as_deref())?;
+    let diff_base = base_head_sha
+        .as_deref()
+        .filter(|sha| !sha.is_empty() && *sha != "fixture")
+        .unwrap_or("HEAD");
+
     for (rel_path, _kind) in deltas {
-        let indexed_symbols: Vec<String> = store
+        dirty_paths.insert(rel_path.clone());
+        let symbols = store
             .latest_symbols_for_file(&rel_path)
             .ok()
             .flatten()
-            .map(|page| {
-                let mut names = Vec::with_capacity(page.rows.len() * 2);
-                for r in page.rows {
-                    if r.qualified_name != r.name {
-                        names.push(r.qualified_name);
-                    }
-                    names.push(r.name);
-                }
-                names
-            })
+            .map(|page| page.rows)
             .unwrap_or_default();
-        for nid in csr_lookup.matching_nodes(&rel_path, &indexed_symbols) {
-            dirty.insert(nid);
+        if symbols.is_empty() {
+            continue;
+        }
+
+        // Read working-tree text (bounded) and base text + unified-0 diff to separate
+        // touched symbols from untouched siblings and signature changes from body-only edits.
+        let disk_path = repo.join(&rel_path);
+        let new_text = fs::metadata(&disk_path)
+            .ok()
+            .filter(|m| m.is_file() && m.len() <= MAX_OVERLAY_FILE_BYTES)
+            .and_then(|_| fs::read_to_string(&disk_path).ok());
+
+        let base_spec = format!("{diff_base}:{rel_path}");
+        let base_text = git_captured(&repo, &["show", &base_spec])
+            .ok()
+            .filter(|run| run.success)
+            .and_then(|run| String::from_utf8(run.stdout).ok());
+
+        let hunks_opt = git_captured(&repo, &["diff", "-U0", diff_base, "--", &rel_path])
+            .ok()
+            .filter(|run| run.success)
+            .map(|run| parse_unified_zero_hunks(&String::from_utf8_lossy(&run.stdout)));
+
+        match (
+            base_text.as_deref(),
+            new_text.as_deref(),
+            hunks_opt.as_deref(),
+        ) {
+            (Some(base_src), Some(new_src), Some(hunks)) if !hunks.is_empty() => {
+                for sym in &symbols {
+                    let start_byte = sym.span_start.min(base_src.len());
+                    let end_byte = sym.span_end.min(base_src.len()).max(start_byte);
+                    let sym_start_line = byte_offset_to_line_1based(base_src, start_byte);
+                    let sym_end_line = byte_offset_to_line_1based(
+                        base_src,
+                        end_byte.saturating_sub(1).max(start_byte),
+                    );
+                    if !hunks
+                        .iter()
+                        .any(|&h| hunk_touches_symbol(h, sym_start_line, sym_end_line))
+                    {
+                        continue;
+                    }
+                    let mut names = Vec::with_capacity(2);
+                    if sym.qualified_name != sym.name {
+                        names.push(sym.qualified_name.clone());
+                    }
+                    names.push(sym.name.clone());
+                    let nodes = csr_lookup.matching_nodes(&rel_path, &names);
+                    let is_sig = symbol_signature_changed(base_src, new_src, sym, hunks);
+                    for nid in nodes {
+                        dirty.insert(nid);
+                        if is_sig {
+                            sig_changed.insert(nid);
+                        }
+                    }
+                }
+            }
+            (Some(_), None, _) => {
+                // File deleted: every indexed symbol in it was removed (contract break).
+                let mut names = Vec::with_capacity(symbols.len() * 2);
+                for r in &symbols {
+                    if r.qualified_name != r.name {
+                        names.push(r.qualified_name.clone());
+                    }
+                    names.push(r.name.clone());
+                }
+                for nid in csr_lookup.matching_nodes(&rel_path, &names) {
+                    dirty.insert(nid);
+                    sig_changed.insert(nid);
+                }
+            }
+            _ => {
+                // Fallback when base text or diff is unavailable (e.g., synthetic fixture without
+                // matching git object): mark all symbols dirty and conservatively signature-changed.
+                let mut names = Vec::with_capacity(symbols.len() * 2);
+                for r in &symbols {
+                    if r.qualified_name != r.name {
+                        names.push(r.qualified_name.clone());
+                    }
+                    names.push(r.name.clone());
+                }
+                for nid in csr_lookup.matching_nodes(&rel_path, &names) {
+                    dirty.insert(nid);
+                    sig_changed.insert(nid);
+                }
+            }
         }
     }
     Ok(DirtyNodeScan {
         dirty_nodes: dirty,
+        signature_changed_nodes: sig_changed,
+        dirty_paths,
         truncated,
     })
 }

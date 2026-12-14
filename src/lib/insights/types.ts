@@ -416,6 +416,7 @@ export interface MergeConflicts {
   worktrees: number;
   pairs_total: number;
   pairs_checked: number;
+  pairs_unmeasured: number;
   same_head_pairs: number;
   clean: number;
   conflict: number;

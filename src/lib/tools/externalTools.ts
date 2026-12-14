@@ -87,6 +87,8 @@ export interface InstallOutcome {
 
 export type SharedCheckoutGuardMode = "off" | "ask" | "enforce";
 
+export type StaleIndexCollisionPolicy = "warn" | "ask";
+
 export interface ToolConfigView {
   config: {
     version: number;
@@ -98,6 +100,7 @@ export interface ToolConfigView {
       dismissed: boolean;
     };
     shared_checkout_guard?: SharedCheckoutGuardMode;
+    stale_index_collision_policy?: StaleIndexCollisionPolicy;
   };
   path: string;
   stale: Array<{ field: string; path: string; reason: string; detail: string }>;

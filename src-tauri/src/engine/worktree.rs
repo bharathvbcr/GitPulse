@@ -1207,6 +1207,12 @@ pub(crate) fn status_read_age(dir: &Path) -> Option<Duration> {
     status_cell::read_age(dir)
 }
 
+/// Drops any cached status read for `dir` across admission classes so a fresh
+/// claim write is visible immediately on the next collision scan.
+pub(crate) fn forget_status_for_worktree(dir: &Path) {
+    status_cell::forget_dir(dir);
+}
+
 /// Cells kept at once, across every worktree of every repository.
 #[cfg(test)]
 pub(crate) const STATUS_CELL_CAP: usize = status_cell::MAX_CELLS;
@@ -1393,6 +1399,14 @@ mod status_cell {
             .unwrap_or_else(PoisonError::into_inner)
             .cells
             .remove(key);
+    }
+
+    pub(super) fn forget_dir(dir: &Path) {
+        let canonical = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        let mut table = table().lock().unwrap_or_else(PoisonError::into_inner);
+        table
+            .cells
+            .retain(|k, _| k.dir != canonical && k.dir != dir);
     }
 
     pub(super) fn age(dir: &Path) -> Option<Duration> {

@@ -28,7 +28,7 @@ pub use app_facets::{
     APP_TTL as APP_FACETS_TTL,
 };
 pub use collision_memo::{
-    collision_for_path_memoized, MemoizedCollision, TTL as COLLISION_MEMO_TTL,
+    collision_for_path_memoized, invalidate_for_claim, MemoizedCollision, TTL as COLLISION_MEMO_TTL,
 };
 pub use entity_collision::{
     classify_incoming, classify_overlapping_path, parse_old_side_ranges, EntityCollisionKind,

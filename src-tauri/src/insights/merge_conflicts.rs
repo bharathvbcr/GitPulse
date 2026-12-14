@@ -69,6 +69,10 @@ pub struct MergeConflicts {
     pub pairs_total: u32,
     /// How many of those were merged (and are in `items`).
     pub pairs_checked: u32,
+    /// Exact count of differing-HEAD pairs that were not merged because of the
+    /// pair cap or budget (`pairs_total - pairs_checked`).
+    #[serde(default)]
+    pub pairs_unmeasured: u32,
     /// Pairs of checkouts on the very same commit, which need no merge.
     pub same_head_pairs: u32,
     pub clean: u32,
@@ -88,6 +92,7 @@ impl MergeConflicts {
             worktrees: 0,
             pairs_total: 0,
             pairs_checked: 0,
+            pairs_unmeasured: 0,
             same_head_pairs: 0,
             clean: 0,
             conflict: 0,
@@ -137,6 +142,21 @@ pub fn merge_conflicts_from_lanes(
     max_pairs: usize,
     budget: Duration,
 ) -> MergeConflicts {
+    merge_conflicts_from_lanes_with_overlaps(repo, lanes, active_paths, None, max_pairs, budget)
+}
+
+/// Computes pairwise committed merge conflicts across `lanes` inside `repo`,
+/// prioritizing pairs whose worktrees share uncommitted dirty-file or claim
+/// overlap (`overlap_paths_by_worktree`) ahead of `max_pairs` truncation, then
+/// `(default_base, lane_i)` pairs and active/diff-tree overlapping pairs.
+pub fn merge_conflicts_from_lanes_with_overlaps(
+    repo: &Path,
+    lanes: &[&WorktreeInfo],
+    active_paths: Option<&HashSet<String>>,
+    overlap_paths_by_worktree: Option<&HashMap<String, HashSet<String>>>,
+    max_pairs: usize,
+    budget: Duration,
+) -> MergeConflicts {
     let started = Instant::now();
     let overall = started.checked_add(budget).unwrap_or(started);
     // Told once for the call: a merge in a partial clone would make git fetch
@@ -172,6 +192,7 @@ pub fn merge_conflicts_from_lanes(
             repo,
             &valid_lanes,
             active_paths,
+            overlap_paths_by_worktree,
             max_pairs,
             overall,
             &mut pairs,
@@ -211,6 +232,7 @@ pub fn merge_conflicts_from_lanes(
         }
     }
     out.pairs_checked = out.items.len() as u32;
+    out.pairs_unmeasured = out.pairs_total.saturating_sub(out.pairs_checked);
     let capped = out.pairs_checked < out.pairs_total;
     out.truncated = capped || cut_listing;
     if capped {
@@ -287,6 +309,7 @@ fn prioritize_pairs(
     repo: &Path,
     lanes: &[&WorktreeInfo],
     active_paths: Option<&HashSet<String>>,
+    overlap_paths_by_worktree: Option<&HashMap<String, HashSet<String>>>,
     max_pairs: usize,
     overall: Instant,
     pairs: &mut [(usize, usize)],
@@ -306,6 +329,10 @@ fn prioritize_pairs(
                 || active_paths.is_some_and(|set| set.contains(&w.path))
         })
         .collect();
+    let dirty_or_claim_paths: Vec<Option<&HashSet<String>>> = lanes
+        .iter()
+        .map(|w| overlap_paths_by_worktree.and_then(|map| map.get(&w.path)))
+        .collect();
 
     let changed_by_head = if pairs.len() > max_pairs {
         let base_oid = base
@@ -321,6 +348,13 @@ fn prioritize_pairs(
         lanes.iter().map(|w| changed_by_head.get(&w.head)).collect();
 
     pairs.sort_by_key(|&(i, j)| {
+        let dirty_claim_overlap = match (dirty_or_claim_paths[i], dirty_or_claim_paths[j]) {
+            (Some(a), Some(b)) => {
+                let (small, large) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+                small.iter().filter(|p| large.contains(*p)).count()
+            }
+            _ => 0,
+        };
         let involves_default = is_default[i] || is_default[j];
         let active_count = u8::from(is_active[i]) + u8::from(is_active[j]);
         let overlap = match (lane_paths[i], lane_paths[j]) {
@@ -331,8 +365,10 @@ fn prioritize_pairs(
             _ => 0,
         };
         (
+            u8::from(dirty_claim_overlap == 0),
             u8::from(!involves_default),
             2u8.saturating_sub(active_count),
+            usize::MAX - dirty_claim_overlap,
             usize::MAX - overlap,
             i,
             j,
