@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   MANVI_GO_INSTALL_LATEST,
+  PINNED_DEVCOUNCIL_REV,
   PUBLIC_DEVCOUNCIL_GIT,
   buildDevcouncilInstallCommand,
   buildManviInstallCommand,
@@ -49,23 +50,26 @@ describe("buildDevcouncilInstallCommand", () => {
     expect(got.note).toContain("Gusset");
   });
 
-  it("falls back to cargo --git when there is no checkout", () => {
+  it("falls back to cargo --git with pinned --rev when there is no checkout", () => {
     const got = buildDevcouncilInstallCommand({
       preset: "devmap",
       sourceCheckout: null,
     });
     expect(got.command).toBe(
-      `cargo install --git ${PUBLIC_DEVCOUNCIL_GIT} --locked --force devmap-cli`,
+      `cargo install --git ${PUBLIC_DEVCOUNCIL_GIT} --rev ${PINNED_DEVCOUNCIL_REV} --locked --force devmap-cli`,
     );
   });
 
-  it("wraps a remote bulk install so Console can run it as one argv", () => {
+  it("wraps a remote bulk install with pinned --rev so Console can run it as one argv", () => {
     const got = buildDevcouncilInstallCommand({
       preset: "analysis",
       sourceCheckout: null,
     });
     expect(got.command.startsWith("bash -c ")).toBe(true);
-    expect(got.command).toContain("dc-store");
+    expect(got.command).toContain(`--rev ${PINNED_DEVCOUNCIL_REV} --locked --force devmap-cli`);
+    expect(got.command).toContain(`--rev ${PINNED_DEVCOUNCIL_REV} --locked --force --bin dcstore dc-store`);
+    expect(got.command).toContain(`--rev ${PINNED_DEVCOUNCIL_REV} --locked --force --bin dcverify dc-verify`);
+    expect(got.command).toContain(`--rev ${PINNED_DEVCOUNCIL_REV} --locked --force --bin dcgrep dc-grep`);
     expect(got.command).not.toContain("uv");
   });
 

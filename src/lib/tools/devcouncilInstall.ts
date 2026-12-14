@@ -171,10 +171,12 @@ function unsafePath(path: string): boolean {
   return /[\0\n\r]/.test(path);
 }
 
-const REMOTE_DEVMAP = `cargo install --git ${PUBLIC_DEVCOUNCIL_GIT} --locked --force devmap-cli`;
-const REMOTE_DCSTORE = `cargo install --git ${PUBLIC_DEVCOUNCIL_GIT} --locked --force --bin dcstore dc-store`;
-const REMOTE_DCVERIFY = `cargo install --git ${PUBLIC_DEVCOUNCIL_GIT} --locked --force --bin dcverify dc-verify`;
-const REMOTE_DCGREP = `cargo install --git ${PUBLIC_DEVCOUNCIL_GIT} --locked --force --bin dcgrep dc-grep`;
+export const PINNED_DEVCOUNCIL_REV = "4292ef7fbb25dab2c3f3cb41c8ca216035bef95b";
+
+const REMOTE_DEVMAP = `cargo install --git ${PUBLIC_DEVCOUNCIL_GIT} --rev ${PINNED_DEVCOUNCIL_REV} --locked --force devmap-cli`;
+const REMOTE_DCSTORE = `cargo install --git ${PUBLIC_DEVCOUNCIL_GIT} --rev ${PINNED_DEVCOUNCIL_REV} --locked --force --bin dcstore dc-store`;
+const REMOTE_DCVERIFY = `cargo install --git ${PUBLIC_DEVCOUNCIL_GIT} --rev ${PINNED_DEVCOUNCIL_REV} --locked --force --bin dcverify dc-verify`;
+const REMOTE_DCGREP = `cargo install --git ${PUBLIC_DEVCOUNCIL_GIT} --rev ${PINNED_DEVCOUNCIL_REV} --locked --force --bin dcgrep dc-grep`;
 
 function remoteChain(preset: Exclude<DevcouncilPreset, "all">): string {
   if (preset === "devmap") return REMOTE_DEVMAP;

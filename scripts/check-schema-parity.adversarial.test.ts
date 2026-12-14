@@ -6,7 +6,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { SCHEMAS, devmapReading, judge, rustConstant, schemasAt, summarize } from "./check-schema-parity.mjs";
+import { SCHEMAS, VENDORED_KEYS, devmapReading, judge, rustConstant, schemasAt, summarize } from "./check-schema-parity.mjs";
 import { readCliSchema } from "./check-vendor-schema.mjs";
 import { findSibling } from "./vendor-crates.mjs";
 import { wallClockBudget } from "../src/lib/testing/wallClock";
@@ -14,7 +14,7 @@ import { wallClockBudget } from "../src/lib/testing/wallClock";
 /** The DevCouncil checkout the parity script itself would read. */
 const DEVCOUNCIL = process.env.WAYLODE_DEVCOUNCIL_ROOT ?? process.env.GITPULSE_DEVCOUNCIL_ROOT ?? findSibling("DevCouncil");
 const C = "EXTRACTION_SCHEMA_VERSION";
-const owner = { store: 27, dcStore: 9, workbench: 13, extract: 94, lease: 2 };
+const owner = { store: 27, dcStore: 9, workbench: 13, extract: 94, lease: 2, dcVerify: 2 };
 
 describe("rustConstant, extraction constant lookalikes", () => {
   it("reads CRLF files, &'static str and a leading-zero string", () => {
@@ -64,12 +64,13 @@ describe("rustConstant, extraction constant lookalikes", () => {
 
 describe("rustConstant against the real trees", () => {
   const roots = [
-    { name: "DevCouncil", root: path.join(DEVCOUNCIL, "rust") },
-    { name: "vendored", root: path.join(import.meta.dirname, "..", "src-tauri", "vendored") },
+    { name: "DevCouncil", root: path.join(DEVCOUNCIL, "rust"), keys: Object.keys(SCHEMAS) as (keyof typeof SCHEMAS)[] },
+    { name: "vendored", root: path.join(import.meta.dirname, "..", "src-tauri", "vendored"), keys: VENDORED_KEYS },
   ];
-  for (const { name, root } of roots) {
-    it.skipIf(!existsSync(root))(`${name}: all four constants are whole numbers`, () => {
-      for (const { constant, file } of Object.values(SCHEMAS) as { constant: string; file: string }[]) {
+  for (const { name, root, keys } of roots) {
+    it.skipIf(!existsSync(root))(`${name}: all schema constants are whole numbers`, () => {
+      for (const key of keys) {
+        const { constant, file } = SCHEMAS[key];
         const value = rustConstant(readFileSync(path.join(root, file), "utf8"), constant);
         expect(value, `${constant} in ${file}`).toBeGreaterThan(0);
       }

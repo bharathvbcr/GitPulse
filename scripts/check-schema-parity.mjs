@@ -74,6 +74,7 @@ export const SCHEMAS = Object.freeze({
   workbench: { label: "workbench", constant: "WORKBENCH_SCHEMA", file: "dc-store/src/workbench/mod.rs" },
   extract: { label: "devmap-extract", constant: "EXTRACTION_SCHEMA_VERSION", file: "devmap-extract/src/cache.rs" },
   lease: { label: "stack lease", constant: "STACK_FORMAT_VERSION", file: "devmap-query/src/stacked.rs" },
+  dcVerify: { label: "dc-verify", constant: "SCHEMA_VERSION", file: "dc-verify/src/wire_gen.rs" },
 });
 
 /** @typedef {keyof typeof SCHEMAS} SchemaKey */
@@ -87,6 +88,8 @@ export const SCHEMAS = Object.freeze({
 const OWNER_PREFIX = "rust";
 const VENDORED_PREFIX = path.join("src-tauri", "vendored");
 const ALL_KEYS = /** @type {SchemaKey[]} */ (Object.keys(SCHEMAS));
+/** The subset of DevCouncil schemas Waylode vendors and embeds in waylode-mcp. */
+export const VENDORED_KEYS = /** @type {SchemaKey[]} */ (["store", "dcStore", "workbench", "extract", "lease"]);
 
 /**
  * Rust source with its comments blanked: line comments (including doc
@@ -205,17 +208,18 @@ export function rustConstant(text, constant) {
 }
 
 /**
- * Every schema constant, read through `read(relativeFile)`. A file that is
- * missing or a constant that is not found throws: an unreadable owner must
- * stop the check rather than leave a key undefined.
+ * Every schema constant in `keys`, read through `read(relativeFile)`. A file
+ * that is missing or a constant that is not found throws: an unreadable owner
+ * must stop the check rather than leave a key undefined.
  *
  * @param {(file: string) => string} read
+ * @param {SchemaKey[]} [keys]
  * @returns {Required<Schemas>}
  */
-export function readSchemas(read) {
+export function readSchemas(read, keys = ALL_KEYS) {
   /** @type {Schemas} */
   const out = {};
-  for (const key of ALL_KEYS) {
+  for (const key of keys) {
     const { constant, file } = SCHEMAS[key];
     const value = rustConstant(read(file), constant);
     if (value === null) throw new Error(`${constant} not found in ${file}`);
@@ -227,9 +231,10 @@ export function readSchemas(read) {
 /**
  * @param {string} root a checkout whose crates live under `prefix`
  * @param {string} prefix
+ * @param {SchemaKey[]} [keys]
  */
-function schemasInTree(root, prefix) {
-  return readSchemas((file) => readFileSync(path.join(root, prefix, file), "utf8"));
+function schemasInTree(root, prefix, keys = ALL_KEYS) {
+  return readSchemas((file) => readFileSync(path.join(root, prefix, file), "utf8"), keys);
 }
 
 /**
@@ -529,11 +534,13 @@ export function protocolManifestReading(devcouncil) {
   const workbench = toInt(doc?.dc_store?.workbench_schema);
   const extract = toInt(doc?.devmap_formats?.extraction_schema_version);
   const lease = toInt(doc?.devmap_formats?.stack_lease_format);
+  const dcVerify = toInt(doc?.dc_verify?.schema_version);
   if (store !== undefined) schemas.store = store;
   if (dcStore !== undefined) schemas.dcStore = dcStore;
   if (workbench !== undefined) schemas.workbench = workbench;
   if (extract !== undefined) schemas.extract = extract;
   if (lease !== undefined) schemas.lease = lease;
+  if (dcVerify !== undefined) schemas.dcVerify = dcVerify;
   return { reader, keys: ALL_KEYS, schemas };
 }
 
@@ -551,9 +558,9 @@ export function protocolManifestReading(devcouncil) {
  * @returns {Promise<Reading>}
  */
 export async function serverReading(reader, bin, absent, timeoutMs, opts = {}) {
-  if (bin === null || !existsSync(bin)) return { reader, keys: ALL_KEYS, absent };
+  if (bin === null || !existsSync(bin)) return { reader, keys: VENDORED_KEYS, absent };
   const probe = await probeServer(bin, timeoutMs, opts);
-  if (probe.error !== null && probe.storeSchema === null) return { reader, keys: ALL_KEYS, error: `${bin}: ${probe.error}` };
+  if (probe.error !== null && probe.storeSchema === null) return { reader, keys: VENDORED_KEYS, error: `${bin}: ${probe.error}` };
   /** @type {Schemas} */
   const schemas = {};
   if (probe.storeSchema !== null) schemas.store = probe.storeSchema;
@@ -564,8 +571,8 @@ export async function serverReading(reader, bin, absent, timeoutMs, opts = {}) {
   // A binary built before the manifest named `stackLeaseFormatVersion` is
   // unverifiable for the lease format, never assumed to match.
   return schemas.lease === undefined
-    ? { reader, keys: ALL_KEYS, schemas, note: "the MCP server manifest does not name its stack lease format" }
-    : { reader, keys: ALL_KEYS, schemas };
+    ? { reader, keys: VENDORED_KEYS, schemas, note: "the MCP server manifest does not name its stack lease format" }
+    : { reader, keys: VENDORED_KEYS, schemas };
 }
 
 /** @param {string | null} a @param {string | null} b */
@@ -632,6 +639,28 @@ function dcstoreReading() {
   }
 }
 
+/**
+ * `dcverify health` reports its wire `schema_version` in JSON.
+ *
+ * @returns {Reading}
+ */
+function dcverifyReading() {
+  const reader = "dcverify (PATH)";
+  const bin = resolveOnPath("dcverify");
+  if (bin === null) return { reader, keys: ["dcVerify"], absent: "not on PATH" };
+  const out = spawnSync(bin, ["health"], { encoding: "utf8", timeout: 15_000 });
+  if (out.error || out.status !== 0) return { reader, keys: ["dcVerify"], error: `${bin} health failed: ${(out.stderr || out.error?.message || "").toString().trim()}` };
+  try {
+    const parsed = JSON.parse(String(out.stdout).trim().split("\n").pop() ?? "");
+    const dcVerify = parsed?.schema_version;
+    return typeof dcVerify === "number"
+      ? { reader, keys: ["dcVerify"], schemas: { dcVerify } }
+      : { reader, keys: ["dcVerify"], error: `${bin} health names no schema_version` };
+  } catch {
+    return { reader, keys: ["dcVerify"], error: `${bin} health is not JSON` };
+  }
+}
+
 /** @param {string} devcouncil */
 function headOf(devcouncil) {
   const out = spawnSync("git", ["rev-parse", "HEAD"], { cwd: devcouncil, encoding: "utf8", timeout: 15_000 });
@@ -665,13 +694,14 @@ export async function collect({ app, timeoutMs, env = process.env }) {
   /** @type {Reading[]} */
   const readings = [];
   try {
-    readings.push({ reader: "Waylode vendored crates", keys: ALL_KEYS, schemas: schemasInTree(REPO_ROOT, VENDORED_PREFIX) });
+    readings.push({ reader: "Waylode vendored crates", keys: VENDORED_KEYS, schemas: schemasInTree(REPO_ROOT, VENDORED_PREFIX, VENDORED_KEYS) });
   } catch (err) {
-    readings.push({ reader: "Waylode vendored crates", keys: ALL_KEYS, error: err instanceof Error ? err.message : String(err) });
+    readings.push({ reader: "Waylode vendored crates", keys: VENDORED_KEYS, error: err instanceof Error ? err.message : String(err) });
   }
   readings.push(protocolManifestReading(devcouncil));
   readings.push(devmapReading());
   readings.push(dcstoreReading());
+  readings.push(dcverifyReading());
   const waylodeOnPath = resolveOnPath(SERVER_BIN);
   readings.push(await serverReading(`${SERVER_BIN} (PATH)`, waylodeOnPath, "not on PATH", timeoutMs));
   const legacyOnPath = resolveOnPath(LEGACY_SERVER_BIN);

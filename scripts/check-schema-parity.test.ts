@@ -28,8 +28,8 @@ import {
   upstreamToolNames,
 } from "./check-schema-parity.mjs";
 
-const owner = { store: 27, dcStore: 9, workbench: 13, extract: 94, lease: 2 };
-const ALL = ["store", "dcStore", "workbench", "extract", "lease"] as const;
+const owner = { store: 27, dcStore: 9, workbench: 13, extract: 94, lease: 2, dcVerify: 2 };
+const ALL = ["store", "dcStore", "workbench", "extract", "lease", "dcVerify"] as const;
 
 const tempDirs: string[] = [];
 afterAll(() => {
@@ -81,14 +81,15 @@ function fakeDevmap(versionLine: string): string {
   return bin;
 }
 
-/** Writes DevCouncil's three schema files at these numbers under `rust/`. */
-function writeOwner(root: string, schemas: { store: number; dcStore: number; workbench: number; extract: number; lease?: number }) {
+/** Writes DevCouncil's schema files at these numbers under `rust/`. */
+function writeOwner(root: string, schemas: { store: number; dcStore: number; workbench: number; extract: number; lease?: number; dcVerify?: number }) {
   const files: Record<string, string> = {
     [SCHEMAS.store.file]: `pub const CURRENT_SCHEMA_VERSION: i32 = ${schemas.store};\npub const MIN_READER_SCHEMA_VERSION: i32 = 25;\n`,
     [SCHEMAS.dcStore.file]: `pub const SCHEMA_VERSION: u32 = ${schemas.dcStore};\n`,
     [SCHEMAS.workbench.file]: `pub const WORKBENCH_SCHEMA: i64 = ${schemas.workbench};\n`,
     [SCHEMAS.extract.file]: `pub const EXTRACTION_SCHEMA_VERSION: &str = "${schemas.extract}";\n`,
     [SCHEMAS.lease.file]: `pub const STACK_FORMAT_VERSION: u32 = ${schemas.lease ?? owner.lease};\n`,
+    [SCHEMAS.dcVerify.file]: `pub const SCHEMA_VERSION: u32 = ${schemas.dcVerify ?? owner.dcVerify};\n`,
   };
   for (const [file, text] of Object.entries(files)) {
     const full = path.join(root, "rust", file);
@@ -352,9 +353,38 @@ describe("pins", () => {
     git(root, "add", "-A");
     git(root, "commit", "-q", "-m", "early");
     const early = git(root, "rev-parse", "HEAD");
-    expect(schemasAt(root, early)).toEqual({ store: 23, dcStore: 9, extract: 94, lease: 2 });
+    expect(schemasAt(root, early)).toEqual({ store: 23, dcStore: 9, extract: 94, lease: 2, dcVerify: 2 });
     const row = judge(owner, { reader: "Jarvis pin", keys: [...ALL], schemas: schemasAt(root, early) });
     expect(row.verdict).toBe("stale");
+  }, PIN_TEST_TIMEOUT_MS);
+
+  it("flags Manvi pin as stale when dc-verify schema version lags behind DevCouncil HEAD", () => {
+    const root = mkdtempSync(path.join(tmpdir(), "gitpulse-schema-dcverify-"));
+    tempDirs.push(root);
+    git(root, "init", "-q");
+    writeOwner(root, { ...owner, dcVerify: 1 });
+    git(root, "add", "-A");
+    git(root, "commit", "-q", "-m", "dc-verify v1");
+    const v1Rev = git(root, "rev-parse", "HEAD");
+    writeOwner(root, { ...owner, dcVerify: 2 });
+    git(root, "add", "-A");
+    git(root, "commit", "-q", "-m", "dc-verify v2");
+    const v2Rev = git(root, "rev-parse", "HEAD");
+
+    const manvi = mkdtempSync(path.join(tmpdir(), "gitpulse-manvi-pin-"));
+    tempDirs.push(manvi);
+    mkdirSync(path.join(manvi, "scripts"), { recursive: true });
+    writeFileSync(path.join(manvi, "scripts", "module-pins.txt"), `DevCouncil\thttps://x/DevCouncil.git\t${v1Rev}\n`);
+
+    const stale = judge(owner, pinReading("Manvi pin (scripts/module-pins.txt)", root, v2Rev, manvi, path.join("scripts", "module-pins.txt"), manviPin));
+    expect(stale.verdict).toBe("stale");
+    expect(stale.detail).toContain("dc-verify 1, DevCouncil writes 2");
+    expect(summarize([stale]).ok).toBe(false);
+
+    writeFileSync(path.join(manvi, "scripts", "module-pins.txt"), `DevCouncil\thttps://x/DevCouncil.git\t${v2Rev}\n`);
+    const ok = judge(owner, pinReading("Manvi pin (scripts/module-pins.txt)", root, v2Rev, manvi, path.join("scripts", "module-pins.txt"), manviPin));
+    expect(ok.verdict).toBe("match");
+    expect(ok.detail).toContain("dc-verify 2");
   }, PIN_TEST_TIMEOUT_MS);
 
   it("reports a consumer that is not checked out here as absent", () => {
@@ -529,6 +559,7 @@ describe("protocolManifestReading and legacy server mismatch detection", () => {
           extraction_schema_version: String(owner.extract),
           stack_lease_format: owner.lease,
         },
+        dc_verify: { schema_version: owner.dcVerify },
       }),
     );
     expect(judge(owner, protocolManifestReading(root)).verdict).toBe("match");
@@ -543,6 +574,7 @@ describe("protocolManifestReading and legacy server mismatch detection", () => {
           extraction_schema_version: "91",
           stack_lease_format: owner.lease,
         },
+        dc_verify: { schema_version: owner.dcVerify },
       }),
     );
     const stale = judge(owner, protocolManifestReading(root));
