@@ -1446,3 +1446,80 @@ fn restore_turn_checkpoint_works_for_linked_worktree_without_detaching_head() {
         "refs/heads/other"
     );
 }
+
+#[test]
+fn parse_commit_tree_and_parent_reads_headers_and_stops_at_body() {
+    let raw = concat!(
+        "tree 1111111111111111111111111111111111111111\n",
+        "parent 2222222222222222222222222222222222222222\n",
+        "parent 3333333333333333333333333333333333333333\n",
+        "author Test <test@example.com> 1700000000 +0000\n",
+        "\n",
+        "tree ffffffffffffffffffffffffffffffffffffffff\n",
+        "parent eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\n",
+    );
+    let (tree, parent) = parse_commit_tree_and_parent("deadbeef", raw).unwrap();
+    assert_eq!(tree, "1111111111111111111111111111111111111111");
+    assert_eq!(
+        parent.as_deref(),
+        Some("2222222222222222222222222222222222222222")
+    );
+
+    let root_commit = "tree 4444444444444444444444444444444444444444\n\ninitial\n";
+    let (root_tree, root_parent) = parse_commit_tree_and_parent("root", root_commit).unwrap();
+    assert_eq!(root_tree, "4444444444444444444444444444444444444444");
+    assert_eq!(root_parent, None);
+
+    let missing_tree = "parent 2222222222222222222222222222222222222222\n\nbody\n";
+    let err = parse_commit_tree_and_parent("badoid", missing_tree).unwrap_err();
+    assert!(err.contains("badoid"), "{err}");
+}
+
+#[test]
+fn list_turn_checkpoints_since_filters_by_watermark_and_preserves_numstat_baseline() {
+    let dir = init();
+    let mut rig = rig(0);
+
+    // Checkpoint 0: touches tracked.txt and adds f0.txt
+    std::fs::write(dir.path().join("tracked.txt"), "v0\nline1\nline2\n").unwrap();
+    std::fs::write(dir.path().join("f0.txt"), "a\nb\nc\n").unwrap();
+    rig.cfg.now_ms = 50_000_000;
+    assert_eq!(take(&dir, &rig.cfg).outcome, CaptureOutcome::Captured);
+
+    // Checkpoint 1: only adds f1.txt (so diff vs cp0 is 1 file, whereas diff vs HEAD would be 3 files)
+    std::fs::write(dir.path().join("f1.txt"), "only-one-line\n").unwrap();
+    rig.cfg.now_ms = 50_001_000;
+    assert_eq!(take(&dir, &rig.cfg).outcome, CaptureOutcome::Captured);
+
+    // Checkpoint 2: only adds f2.txt (1 file vs cp1)
+    std::fs::write(dir.path().join("f2.txt"), "two\nlines\n").unwrap();
+    rig.cfg.now_ms = 50_002_000;
+    assert_eq!(take(&dir, &rig.cfg).outcome, CaptureOutcome::Captured);
+
+    let full = list_turn_checkpoints(&path_of(&dir), 10).unwrap();
+    assert_eq!(full.entries.len(), 3);
+
+    // Listing since cp0 must return [cp2, cp1] with exact same numstat as full list.
+    let since_0 = list_turn_checkpoints_since(&path_of(&dir), 10, 50_000_000).unwrap();
+    assert_eq!(since_0.total, 3);
+    assert!(!since_0.truncated);
+    assert_eq!(since_0.entries.len(), 2);
+    assert_eq!(since_0.entries[0], full.entries[0]);
+    assert_eq!(
+        since_0.entries[1], full.entries[1],
+        "oldest new checkpoint must diff against immediately preceding tip (cp0), not HEAD"
+    );
+    assert_eq!(since_0.entries[1].files, 1);
+
+    // Limit smaller than new_count marks truncated while preserving baseline.
+    let since_0_cut = list_turn_checkpoints_since(&path_of(&dir), 1, 50_000_000).unwrap();
+    assert_eq!(since_0_cut.entries.len(), 1);
+    assert!(since_0_cut.truncated);
+    assert_eq!(since_0_cut.entries[0], full.entries[0]);
+
+    // Listing at or past the newest watermark returns no entries.
+    let since_latest = list_turn_checkpoints_since(&path_of(&dir), 10, 50_002_000).unwrap();
+    assert_eq!(since_latest.total, 3);
+    assert!(!since_latest.truncated);
+    assert!(since_latest.entries.is_empty());
+}

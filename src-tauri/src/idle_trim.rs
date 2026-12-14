@@ -3,7 +3,8 @@
 //! Releases cold in-process caches (`engine::ref_cache`, `docs::vault_cache`),
 //! performs bounded `PRAGMA shrink_memory; PRAGMA wal_checkpoint(TRUNCATE);`
 //! (falling back to `PASSIVE` when active readers block)
-//! on existing idle SQLite connections (`workbench`, `churn_store`, `ledger`)
+//! on existing idle SQLite connections (`workbench`, `churn_store`, `ledger`,
+//! `transcript_fts`)
 //! without opening any new connections, and asks the OS allocator to release
 //! unused heap pages back to the system.
 
@@ -82,6 +83,7 @@ fn trim_idle_sqlite_stores<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> usiz
 
     trimmed += crate::engine::churn_store::trim_idle();
     trimmed += crate::ledger::trim_idle();
+    trimmed += crate::ledger::transcript_fts::trim_idle();
     trimmed
 }
 

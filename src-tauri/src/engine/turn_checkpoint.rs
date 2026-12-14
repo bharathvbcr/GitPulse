@@ -620,9 +620,8 @@ fn list_tips(repo: &Path, prefix: &str) -> Result<Vec<Tip>, String> {
     Ok(tips)
 }
 
-/// The tree and first parent of a commit.
-fn commit_tree_and_parent(repo: &Path, oid: &str) -> Result<(String, Option<String>), String> {
-    let text = run_ok(repo, &["cat-file", "commit", oid])?;
+/// Parses the tree OID and first parent OID from raw `git cat-file commit` text.
+fn parse_commit_tree_and_parent(oid: &str, text: &str) -> Result<(String, Option<String>), String> {
     let mut tree = None;
     let mut parent = None;
     for line in text.lines() {
@@ -637,6 +636,12 @@ fn commit_tree_and_parent(repo: &Path, oid: &str) -> Result<(String, Option<Stri
     }
     let tree = tree.ok_or_else(|| format!("commit {oid} has no tree"))?;
     Ok((tree, parent))
+}
+
+/// The tree and first parent of a commit.
+fn commit_tree_and_parent(repo: &Path, oid: &str) -> Result<(String, Option<String>), String> {
+    let text = run_ok(repo, &["cat-file", "commit", oid])?;
+    parse_commit_tree_and_parent(oid, &text)
 }
 
 // ── sanitizing ────────────────────────────────────────────────────────────────
@@ -1333,20 +1338,52 @@ fn numstat(repo: &Path, base: &str, to: &str) -> Result<(usize, u64, u64, bool),
 
 /// Lists up to `limit` of this worktree's checkpoints, newest first.
 pub fn list_turn_checkpoints(repo_path: &str, limit: usize) -> Result<TurnCheckpointList, String> {
+    list_turn_checkpoints_since_for_key(repo_path, limit, |_| None)
+}
+
+/// Lists up to `limit` of this worktree's checkpoints with `stamp_ms > after_stamp_ms`,
+/// newest first, preserving the immediately preceding tip as the `numstat` baseline
+/// for the oldest returned checkpoint so diff stats match [`list_turn_checkpoints`].
+pub fn list_turn_checkpoints_since(
+    repo_path: &str,
+    limit: usize,
+    after_stamp_ms: u64,
+) -> Result<TurnCheckpointList, String> {
+    list_turn_checkpoints_since_for_key(repo_path, limit, |_| Some(after_stamp_ms))
+}
+
+/// Shared implementation for [`list_turn_checkpoints`] and
+/// [`list_turn_checkpoints_since`]. Resolves the worktree key once and passes
+/// it to `watermark_for_key` so callers storing per-worktree watermarks avoid a
+/// second `resolve_line` pass and skip `cat-file` / `numstat` for already-seen tips.
+pub(crate) fn list_turn_checkpoints_since_for_key(
+    repo_path: &str,
+    limit: usize,
+    watermark_for_key: impl FnOnce(&str) -> Option<u64>,
+) -> Result<TurnCheckpointList, String> {
     let repo = validate_repo_git_safe(repo_path).map_err(|e| e.message().to_string())?;
     let line = resolve_line(&repo)?;
     let prefix = format!("{TURN_REF_PREFIX}{}/", line.key);
     let tips = list_tips(&repo, &prefix)?;
     let total = tips.len();
     let limit = limit.clamp(1, MAX_LIST_LIMIT);
-    // Newest first; one more than `limit` so the last listed has a baseline.
-    let window: Vec<&Tip> = tips.iter().rev().take(limit + 1).collect();
-    let mut entries = Vec::new();
-    for (position, tip) in window.iter().take(limit).enumerate() {
+    let first_new = match watermark_for_key(&line.key) {
+        Some(after_ms) => tips.partition_point(|tip| tip.stamp_ms <= after_ms),
+        None => 0,
+    };
+    let new_count = total.saturating_sub(first_new);
+    let take_count = new_count.min(limit);
+    // Newest first; include one preceding tip (even if <= watermark) so the
+    // oldest returned checkpoint keeps the same `numstat` baseline as a full list.
+    let start = total.saturating_sub(take_count);
+    let baseline_start = start.saturating_sub(1);
+    let window: Vec<&Tip> = tips[baseline_start..].iter().rev().collect();
+    let mut entries = Vec::with_capacity(take_count);
+    for (position, tip) in window.iter().take(take_count).enumerate() {
         let contents = run_ok(&repo, &["cat-file", "commit", &tip.oid])?;
         let body = contents.split_once("\n\n").map_or("", |(_, body)| body);
         let parsed = parse_message(body);
-        let (tree, parent) = commit_tree_and_parent(&repo, &tip.oid)?;
+        let (tree, parent) = parse_commit_tree_and_parent(&tip.oid, &contents)?;
         let base = match window.get(position + 1) {
             Some(previous) => previous.oid.clone(),
             None => match &parent {
@@ -1377,7 +1414,7 @@ pub fn list_turn_checkpoints(repo_path: &str, limit: usize) -> Result<TurnCheckp
     }
     Ok(TurnCheckpointList {
         key: line.key,
-        truncated: entries.len() < total,
+        truncated: entries.len() < new_count,
         entries,
         total,
     })
