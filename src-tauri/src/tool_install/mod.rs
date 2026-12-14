@@ -2270,57 +2270,50 @@ fn install_from_checkout(tool: ExternalTool) -> InstallOutcome {
     }
 }
 
-pub fn preflight(tool: ExternalTool) -> PreflightReport {
+fn build_preflight_report(
+    tool: ExternalTool,
+    prebuilt_available: bool,
+    cargo: Option<(String, Option<String>)>,
+    cc: Option<String>,
+    go: Option<(String, Option<String>)>,
+    curl: Option<String>,
+) -> PreflightReport {
     let mut requirements = Vec::new();
-    match tool {
+    let source_rung_ready = match tool {
         ExternalTool::Devmap => {
-            let cargo = process::find_external_tool("cargo");
-            let ver = cargo.as_ref().and_then(|p| {
-                let mut cmd = Command::new(p);
-                cmd.arg("--version");
-                process::run_bounded_capped(cmd, "cargo", Duration::from_secs(5), None, 8 * 1024)
-                    .ok()
-                    .and_then(|run| run.require_complete("cargo").ok())
-                    .filter(|run| run.success)
-                    .map(|r| String::from_utf8_lossy(&r.stdout).trim().to_string())
-            });
+            let (cargo_path, cargo_ver) = match cargo {
+                Some((p, v)) => (Some(p), v),
+                None => (None, None),
+            };
+            let cargo_ok = cargo_path.is_some();
             requirements.push(PreflightRequirement {
                 name: "cargo".into(),
-                found: cargo.is_some(),
-                path: cargo.clone(),
-                version: ver,
-                satisfies: cargo.is_some(),
-                note: cargo
-                    .is_none()
-                    .then(|| "needed for cargo install / --git".into()),
+                found: cargo_ok,
+                path: cargo_path,
+                version: cargo_ver,
+                satisfies: cargo_ok,
+                note: (!cargo_ok).then(|| "needed for cargo install / --git".into()),
             });
-            let cc = process::find_external_tool("cc")
-                .or_else(|| process::find_external_tool("clang"))
-                .or_else(|| process::find_external_tool("gcc"));
+            let cc_ok = cc.is_some();
             requirements.push(PreflightRequirement {
                 name: "c_compiler".into(),
-                found: cc.is_some(),
-                path: cc.clone(),
+                found: cc_ok,
+                path: cc,
                 version: None,
-                satisfies: cc.is_some(),
-                note: cc.is_none().then(|| {
+                satisfies: cc_ok,
+                note: (!cc_ok).then(|| {
                     "devmap-extract compiles tree-sitter grammars; missing cc fails mid-build"
                         .into()
                 }),
             });
+            cargo_ok && cc_ok
         }
         ExternalTool::Manvi => {
-            let go = process::find_external_tool("go");
-            let ver = go.as_ref().and_then(|p| {
-                let mut cmd = Command::new(p);
-                cmd.arg("version");
-                process::run_bounded_capped(cmd, "go", Duration::from_secs(5), None, 8 * 1024)
-                    .ok()
-                    .and_then(|run| run.require_complete("go").ok())
-                    .filter(|run| run.success)
-                    .map(|r| String::from_utf8_lossy(&r.stdout).trim().to_string())
-            });
-            let satisfies = ver
+            let (go_path, go_ver) = match go {
+                Some((p, v)) => (Some(p), v),
+                None => (None, None),
+            };
+            let satisfies = go_ver
                 .as_deref()
                 .map(|v| {
                     // go 1.27+ preferred (module directive); accept 1.22+ as soft.
@@ -2329,43 +2322,109 @@ pub fn preflight(tool: ExternalTool) -> PreflightReport {
                 .unwrap_or(false);
             requirements.push(PreflightRequirement {
                 name: "go".into(),
-                found: go.is_some(),
-                path: go,
-                version: ver,
+                found: go_path.is_some(),
+                path: go_path,
+                version: go_ver,
                 satisfies,
                 note: (!satisfies)
                     .then(|| "Manvi go.mod directs go 1.27.4; install a matching toolchain".into()),
             });
+            satisfies
         }
-    }
-    let curl = process::find_external_tool("curl");
+    };
+
+    let curl_found = curl.is_some();
+    let curl_note = if !prebuilt_available {
+        Some("no prebuilt release is available for this platform; source toolchain required".into())
+    } else if !curl_found {
+        Some("needed only for the prebuilt-release rung".into())
+    } else {
+        None
+    };
     requirements.push(PreflightRequirement {
         name: "curl".into(),
-        found: curl.is_some(),
-        path: curl.clone(),
+        found: curl_found,
+        path: curl,
         version: None,
-        satisfies: curl.is_some(),
-        note: curl
-            .is_none()
-            .then(|| "needed only for the prebuilt-release rung".into()),
+        satisfies: curl_found,
+        note: curl_note,
     });
 
-    let estimate = match tool {
-        ExternalTool::Devmap => {
+    let estimate = match (tool, prebuilt_available) {
+        (ExternalTool::Devmap, true) => {
             // Phase 0 measured on this machine: cargo install --git 83s;
             // cold release (fresh CARGO_TARGET_DIR) 77s.
             "prebuilt: seconds; cargo --git ~83s measured / cold release ~77s; checkout similar (grammars + LTO)".into()
         }
-        ExternalTool::Manvi => {
+        (ExternalTool::Devmap, false) => {
+            "cargo --git ~83s measured / cold release ~77s; checkout similar (grammars + LTO)"
+                .into()
+        }
+        (ExternalTool::Manvi, true) => {
             "prebuilt: seconds; go install @latest / checkout: under a minute typically".into()
         }
+        (ExternalTool::Manvi, false) => {
+            "go install @latest / checkout: under a minute typically".into()
+        }
     };
+
+    let prebuilt_rung_ready = prebuilt_available && curl_found;
     PreflightReport {
         tool,
-        ok: requirements.iter().any(|r| r.satisfies),
+        ok: prebuilt_rung_ready || source_rung_ready,
         requirements,
         estimate,
     }
+}
+
+pub fn preflight(tool: ExternalTool) -> PreflightReport {
+    let prebuilt_available = matches!(
+        release::release_urls(tool),
+        release::ReleaseAvailability::Available { .. }
+    );
+    let (cargo, cc, go) = match tool {
+        ExternalTool::Devmap => {
+            let cargo = process::find_external_tool("cargo").map(|p| {
+                let ver = {
+                    let mut cmd = Command::new(&p);
+                    cmd.arg("--version");
+                    process::run_bounded_capped(
+                        cmd,
+                        "cargo",
+                        Duration::from_secs(5),
+                        None,
+                        8 * 1024,
+                    )
+                    .ok()
+                    .and_then(|run| run.require_complete("cargo").ok())
+                    .filter(|run| run.success)
+                    .map(|r| String::from_utf8_lossy(&r.stdout).trim().to_string())
+                };
+                (p, ver)
+            });
+            let cc = process::find_external_tool("cc")
+                .or_else(|| process::find_external_tool("clang"))
+                .or_else(|| process::find_external_tool("gcc"));
+            (cargo, cc, None)
+        }
+        ExternalTool::Manvi => {
+            let go = process::find_external_tool("go").map(|p| {
+                let ver = {
+                    let mut cmd = Command::new(&p);
+                    cmd.arg("version");
+                    process::run_bounded_capped(cmd, "go", Duration::from_secs(5), None, 8 * 1024)
+                        .ok()
+                        .and_then(|run| run.require_complete("go").ok())
+                        .filter(|run| run.success)
+                        .map(|r| String::from_utf8_lossy(&r.stdout).trim().to_string())
+                };
+                (p, ver)
+            });
+            (None, None, go)
+        }
+    };
+    let curl = process::find_external_tool("curl");
+    build_preflight_report(tool, prebuilt_available, cargo, cc, go, curl)
 }
 
 pub fn verify_connected(tool: ExternalTool) -> VerifyReport {
@@ -2954,6 +3013,122 @@ mod tests {
     }
 
     #[test]
+    fn preflight_requires_a_complete_install_rung_not_curl_alone() {
+        // Only curl exists, no prebuilt release available -> ok must be false.
+        let devmap_curl_only = build_preflight_report(
+            ExternalTool::Devmap,
+            false,
+            None,
+            None,
+            None,
+            Some("/usr/bin/curl".into()),
+        );
+        assert!(!devmap_curl_only.ok);
+        assert!(
+            !devmap_curl_only.estimate.contains("prebuilt"),
+            "{}",
+            devmap_curl_only.estimate
+        );
+        let curl_req = devmap_curl_only
+            .requirements
+            .iter()
+            .find(|r| r.name == "curl")
+            .expect("curl requirement");
+        assert!(
+            curl_req
+                .note
+                .as_deref()
+                .unwrap_or("")
+                .contains("no prebuilt"),
+            "{:?}",
+            curl_req.note
+        );
+
+        let manvi_curl_only = build_preflight_report(
+            ExternalTool::Manvi,
+            false,
+            None,
+            None,
+            None,
+            Some("/usr/bin/curl".into()),
+        );
+        assert!(!manvi_curl_only.ok);
+        assert!(
+            !manvi_curl_only.estimate.contains("prebuilt"),
+            "{}",
+            manvi_curl_only.estimate
+        );
+
+        // Devmap source rung requires BOTH cargo and c_compiler.
+        let devmap_cargo_only = build_preflight_report(
+            ExternalTool::Devmap,
+            false,
+            Some(("/usr/bin/cargo".into(), Some("cargo 1.85.0".into()))),
+            None,
+            None,
+            Some("/usr/bin/curl".into()),
+        );
+        assert!(!devmap_cargo_only.ok);
+
+        let devmap_cc_only = build_preflight_report(
+            ExternalTool::Devmap,
+            false,
+            None,
+            Some("/usr/bin/cc".into()),
+            None,
+            Some("/usr/bin/curl".into()),
+        );
+        assert!(!devmap_cc_only.ok);
+
+        let devmap_source_ready = build_preflight_report(
+            ExternalTool::Devmap,
+            false,
+            Some(("/usr/bin/cargo".into(), Some("cargo 1.85.0".into()))),
+            Some("/usr/bin/cc".into()),
+            None,
+            None,
+        );
+        assert!(devmap_source_ready.ok);
+
+        // Manvi source rung requires a satisfied go toolchain.
+        let manvi_go_ready = build_preflight_report(
+            ExternalTool::Manvi,
+            false,
+            None,
+            None,
+            Some((
+                "/usr/bin/go".into(),
+                Some("go version go1.27.4 darwin/arm64".into()),
+            )),
+            None,
+        );
+        assert!(manvi_go_ready.ok);
+
+        // When a prebuilt release IS available + curl exists -> ok is true even without toolchains.
+        let devmap_prebuilt_ready = build_preflight_report(
+            ExternalTool::Devmap,
+            true,
+            None,
+            None,
+            None,
+            Some("/usr/bin/curl".into()),
+        );
+        assert!(devmap_prebuilt_ready.ok);
+        assert!(devmap_prebuilt_ready.estimate.contains("prebuilt: seconds"));
+        let prebuilt_curl = devmap_prebuilt_ready
+            .requirements
+            .iter()
+            .find(|r| r.name == "curl")
+            .expect("curl requirement");
+        assert!(prebuilt_curl.note.is_none());
+
+        // Prebuilt available without curl and without toolchains -> ok is false.
+        let devmap_prebuilt_no_curl =
+            build_preflight_report(ExternalTool::Devmap, true, None, None, None, None);
+        assert!(!devmap_prebuilt_no_curl.ok);
+    }
+
+    #[test]
     fn explicit_missing_devmap_env_is_refused() {
         let serial = crate::harness::sidecar::test_serial();
         let _env = crate::test_support::env::bind_env(&serial)
@@ -3161,7 +3336,7 @@ mod tests {
     /// Poison-tolerant for the reason `sidecar::test_serial` is — a panicking
     /// test must not wedge the ones after it, and what is behind this lock is
     /// the emptiness of `()`.
-    fn network_serial() -> std::sync::MutexGuard<'static, ()> {
+    pub(super) fn network_serial() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         LOCK.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
