@@ -1,0 +1,227 @@
+# Downstream compatibility verification against a candidate Manvi release binary
+# or commit SHA.
+#
+# Dispatched by Manvi's release.yml (`consumer-gate` job) before publishing a
+# release and by Manvi's nightly verify.yml (`consumer-compat` job). Every
+# downloaded candidate binary is verified against its SHA-256 digest before it
+# is executed.
+name: Manvi Compatibility
+run-name: "Manvi Compatibility (${{ inputs.correlation_id || inputs.manvi_sha || 'manual' }})"
+
+on:
+  workflow_dispatch:
+    inputs:
+      manvi_sha:
+        description: "40-char Manvi commit SHA (for serve.ops.schema.json parity and source fallback)"
+        required: false
+        type: string
+        default: ""
+      manvi_binary_url:
+        description: "Optional HTTPS URL to a candidate manvi Linux amd64 binary"
+        required: false
+        type: string
+        default: ""
+      manvi_binary_sha256:
+        description: "64-char hex SHA-256 of the candidate binary (required when downloading a binary)"
+        required: false
+        type: string
+        default: ""
+      manvi_repo:
+        description: "Manvi GitHub repository (owner/repo)"
+        required: false
+        type: string
+        default: "bharathvbcr/Manvi"
+      manvi_run_id:
+        description: "Manvi workflow run ID holding the candidate artifact"
+        required: false
+        type: string
+        default: ""
+      manvi_artifact_name:
+        description: "Manvi artifact name holding the candidate binary"
+        required: false
+        type: string
+        default: ""
+      correlation_id:
+        description: "Unique correlation token from the upstream dispatcher"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  manvi-compat:
+    name: Waylode x Manvi Compatibility
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: package.json
+
+      - name: Install Frontend Dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Install System Dependencies (Linux)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev pkg-config xvfb xauth dbus-x11
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: '1.100.0'
+
+      - name: Key the Rust cache to this runner image
+        shell: bash
+        run: echo "RUST_CACHE_PREFIX=${ImageOS:-unknown}-${ImageVersion:-unknown}-gp3" >> "$GITHUB_ENV"
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: "src-tauri -> target"
+          prefix-key: ${{ env.RUST_CACHE_PREFIX }}
+
+      - name: Check out Manvi source for schema parity and build fallback
+        shell: bash
+        env:
+          MANVI_REPO: ${{ inputs.manvi_repo }}
+          MANVI_SHA: ${{ inputs.manvi_sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$MANVI_REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+            echo "invalid manvi_repo: $MANVI_REPO" >&2
+            exit 1
+          fi
+          if [[ -n "$MANVI_SHA" && ! "$MANVI_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "invalid manvi_sha (must be 40-char hex): $MANVI_SHA" >&2
+            exit 1
+          fi
+          src="$RUNNER_TEMP/manvi-src/Manvi"
+          rm -rf "$src"
+          git clone --quiet --filter=blob:none "https://github.com/${MANVI_REPO}.git" "$src"
+          if [[ -n "$MANVI_SHA" ]]; then
+            git -C "$src" checkout --quiet "$MANVI_SHA"
+          fi
+          echo "GITPULSE_MANVI_ROOT=$src" >> "$GITHUB_ENV"
+          git -C "$src" log -1 --format='Manvi checkout at %H (%cs): %s'
+
+      - name: Setup Go (when building Manvi from commit SHA)
+        if: ${{ !cancelled() && inputs.manvi_binary_url == '' && inputs.manvi_artifact_name == '' }}
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: ${{ runner.temp }}/manvi-src/Manvi/manvi/go.mod
+          cache: false
+
+      - name: Acquire and SHA-256 verify candidate manvi binary
+        shell: bash
+        env:
+          MANVI_BINARY_URL: ${{ inputs.manvi_binary_url }}
+          MANVI_BINARY_SHA256: ${{ inputs.manvi_binary_sha256 }}
+          MANVI_REPO: ${{ inputs.manvi_repo }}
+          MANVI_RUN_ID: ${{ inputs.manvi_run_id }}
+          MANVI_ARTIFACT_NAME: ${{ inputs.manvi_artifact_name }}
+          GH_TOKEN: ${{ secrets.MANVI_ARTIFACT_TOKEN || github.token }}
+        run: |
+          set -euo pipefail
+          bin_dir="$RUNNER_TEMP/manvi-candidate/bin"
+          mkdir -p "$bin_dir"
+          candidate="$bin_dir/manvi"
+
+          if [[ -n "$MANVI_BINARY_SHA256" && ! "$MANVI_BINARY_SHA256" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            echo "invalid manvi_binary_sha256 (must be 64-char hex)" >&2
+            exit 1
+          fi
+
+          if [[ -n "$MANVI_BINARY_URL" ]]; then
+            if [[ -z "$MANVI_BINARY_SHA256" ]]; then
+              echo "manvi_binary_sha256 is required when manvi_binary_url is provided" >&2
+              exit 1
+            fi
+            if [[ ! "$MANVI_BINARY_URL" =~ ^https:// ]]; then
+              echo "manvi_binary_url must use https://" >&2
+              exit 1
+            fi
+            curl -fsSL -o "$candidate" "$MANVI_BINARY_URL"
+            echo "${MANVI_BINARY_SHA256,,}  $candidate" | sha256sum -c -
+          elif [[ -n "$MANVI_ARTIFACT_NAME" ]]; then
+            if [[ -z "$MANVI_RUN_ID" || ! "$MANVI_RUN_ID" =~ ^[0-9]+$ ]]; then
+              echo "manvi_run_id (numeric) is required when manvi_artifact_name is provided" >&2
+              exit 1
+            fi
+            if [[ -z "$MANVI_BINARY_SHA256" ]]; then
+              echo "manvi_binary_sha256 is required when manvi_artifact_name is provided" >&2
+              exit 1
+            fi
+            art_dir="$RUNNER_TEMP/manvi-artifact"
+            rm -rf "$art_dir"
+            mkdir -p "$art_dir"
+            gh run download "$MANVI_RUN_ID" --repo "$MANVI_REPO" --name "$MANVI_ARTIFACT_NAME" --dir "$art_dir"
+            found="$(find "$art_dir" -maxdepth 2 -type f -name "$MANVI_ARTIFACT_NAME" | head -n 1)"
+            if [[ -z "$found" ]]; then
+              found="$(find "$art_dir" -maxdepth 2 -type f -name 'manvi-*' ! -name '*.sbom.cdx.json' | head -n 1)"
+            fi
+            if [[ -z "$found" || ! -f "$found" ]]; then
+              echo "candidate binary not found inside artifact $MANVI_ARTIFACT_NAME" >&2
+              exit 1
+            fi
+            cp "$found" "$candidate"
+            echo "${MANVI_BINARY_SHA256,,}  $candidate" | sha256sum -c -
+          else
+            src="$GITPULSE_MANVI_ROOT"
+            bash "$src/scripts/fetch-modules.sh"
+            CGO_ENABLED=0 go -C "$src/manvi" build -trimpath -o "$candidate" ./cmd/manvi
+            if [[ -n "$MANVI_BINARY_SHA256" ]]; then
+              echo "${MANVI_BINARY_SHA256,,}  $candidate" | sha256sum -c -
+            fi
+          fi
+
+          chmod +x "$candidate"
+          echo "WAYLODE_MANVI_BIN=$candidate" >> "$GITHUB_ENV"
+          echo "WAYLODE_TEST_REAL_MANVI=$candidate" >> "$GITHUB_ENV"
+          echo "$bin_dir" >> "$GITHUB_PATH"
+
+      - name: Verify serve.ops.schema.json contract parity
+        shell: bash
+        run: bun test scripts/serve-ops-contract.test.ts
+
+      - name: Verify real manvi serve, use --json, and version --json calls
+        shell: bash
+        env:
+          MANVI_BINARY_SHA256: ${{ inputs.manvi_binary_sha256 }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$MANVI_BINARY_SHA256" ]]; then
+            node scripts/verify-manvi-compat.mjs "$WAYLODE_MANVI_BIN" --sha256 "$MANVI_BINARY_SHA256"
+          else
+            node scripts/verify-manvi-compat.mjs "$WAYLODE_MANVI_BIN"
+          fi
+
+      - name: Build Frontend Assets (required by tauri::generate_context!)
+        run: bun run build
+
+      - name: Run Waylode Rust harness sidecar and policy tests against candidate manvi
+        shell: bash
+        run: |
+          set -euo pipefail
+          xvfb-run -a dbus-run-session -- cargo test --manifest-path src-tauri/Cargo.toml --locked --lib -- harness:: --test-threads=1
+
+      - name: Run real-manvi credential descriptor probe test
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$(xvfb-run -a dbus-run-session -- cargo test --manifest-path src-tauri/Cargo.toml --locked --lib -- --ignored --exact harness::sidecar::tests::a_real_manvi_accepts_the_probe_and_reads_the_key_from_the_descriptor --test-threads=1)"
+          echo "$out"
+          echo "$out" | grep -q "test result: ok. 1 passed"
