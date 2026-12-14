@@ -219,6 +219,12 @@ pub struct TerminalSpawned {
     pub id: String,
     pub shell: String,
     pub cwd: String,
+    /// What the secrets vault did for this launch.
+    #[serde(default)]
+    pub vault: crate::vault::wire::VaultLaunch,
+    /// Number of environment entries injected from the vault (`0` unless `vault == Injected`).
+    #[serde(default)]
+    pub vault_injected_count: u32,
     /// The isolation the process runs under, judged where it was started and
     /// from the spec as launched; `None` for a session started without any.
     /// Kept on the session entry, so a later attach hands back the same one.
@@ -4922,6 +4928,9 @@ pub(crate) fn spawn_at_with_isolation(
         .map_or(crate::isolation::policy::IsolationPosture::Native, |spec| {
             spec.posture
         });
+    let vault_allowed =
+        orchestrated.is_none() && matches!(identity.placement, session_identity::Placement::Local);
+    let is_orchestrated = orchestrated.is_some();
     state.orchestration.register_session(
         &session_id,
         &token,
@@ -4937,6 +4946,28 @@ pub(crate) fn spawn_at_with_isolation(
     state
         .orchestration
         .set_session_isolation_posture(&session_id, posture);
+
+    let mut env = env;
+    let (vault_launch, secret_env) = match env.as_mut() {
+        Some(map) if vault_allowed => {
+            crate::vault::inject_into_launch(map, &repo.to_string_lossy(), &session_id)
+        }
+        _ if is_orchestrated => (crate::vault::wire::VaultLaunch::AgentRefused, Vec::new()),
+        _ => (crate::vault::wire::VaultLaunch::NotUsed, Vec::new()),
+    };
+    let vault_injected_count = if vault_launch == crate::vault::wire::VaultLaunch::Injected {
+        crate::vault::injected_count(&secret_env)
+    } else {
+        0
+    };
+    if vault_launch == crate::vault::wire::VaultLaunch::Injected {
+        if let Err(error) = validate_pty_options(program.as_deref(), args.as_deref(), env.as_ref())
+        {
+            crate::vault::end_session(&session_id);
+            state.orchestration.remove_aborted(&session_id);
+            return Err(error.into());
+        }
+    }
 
     let request = SpawnRequest {
         session_id: session_id.clone(),
@@ -4974,11 +5005,14 @@ pub(crate) fn spawn_at_with_isolation(
     let started = match started_res {
         Ok(started) => started,
         Err(error) => {
+            crate::vault::end_session(&session_id);
             state.orchestration.remove_aborted(&session_id);
             return Err(error);
         }
     };
-    let spawned = started.spawned;
+    let mut spawned = started.spawned;
+    spawned.vault = vault_launch;
+    spawned.vault_injected_count = vault_injected_count;
     // The ledger entry resolves the repository's address and task binding
     // (git) and appends (a lock another writer may hold), and none of it can
     // change what the caller is told: spawn used to wait on all of it, and a
@@ -5596,6 +5630,8 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             id: session_id.clone(),
             shell: resolved.clone(),
             cwd: start.to_string_lossy().into_owned(),
+            vault: crate::vault::wire::VaultLaunch::NotUsed,
+            vault_injected_count: 0,
             isolation: effective_isolation.clone(),
         },
         repo: repo.clone(),
@@ -6295,6 +6331,8 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             // Where the process started, the same value the session entry
             // holds.
             cwd: start.to_string_lossy().into_owned(),
+            vault: crate::vault::wire::VaultLaunch::NotUsed,
+            vault_injected_count: 0,
             isolation: effective_isolation,
         },
         #[cfg(unix)]

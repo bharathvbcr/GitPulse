@@ -111,6 +111,7 @@ pub mod tool_install;
 #[cfg(any(test, not(feature = "gui")))]
 pub mod trust_cli;
 pub mod updates;
+pub mod vault;
 pub mod watcher;
 pub(crate) mod win_private;
 pub mod workbench;
@@ -431,6 +432,7 @@ pub fn run() {
             // Installed before anything can mutate, so the first guarded action
             // of the session is announced like every one after it.
             crate::ledger::set_app_handle(app.handle().clone());
+            vault::start();
             workbench::notifications::install(app.handle());
             // Tasks other processes file (an agent over MCP) reach the board
             // without waiting for the window to lose and regain focus.
@@ -503,6 +505,7 @@ pub fn run() {
                         if let Err(error) = terminals.connect_host() {
                             log::error!(target: "terminal", "the terminal host could not be reached at startup; its runs are left alone: {error}");
                         }
+                        vault::sweep_leftovers(None);
                         if terminals.backend() == "host" {
                             terminals.reconcile_session_ledger();
                             // Always, whether it completed or not: the ledger

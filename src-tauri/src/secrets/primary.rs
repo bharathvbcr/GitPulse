@@ -158,9 +158,11 @@ fn report_from_worktree(
         tally,
         untracked,
         nested_repos,
+        unprotected_env_files,
         duration_ms,
     } = scan;
     let nested_unread = !nested_repos.is_empty();
+    let unprotected_env_count = unprotected_env_files.len() as u64;
     let mut findings: Vec<SecretFinding> = tally
         .hits
         .iter()
@@ -181,10 +183,21 @@ fn report_from_worktree(
             secret_group: 0,
         })
         .collect();
-    // Tracked rows first: already in history, so the most actionable.
+    for env_path in unprotected_env_files {
+        findings.push(SecretFinding {
+            rule_id: "unprotected_local_env".to_string(),
+            rule_name: "Unprotected local .env file (migrate to Secrets Vault)".to_string(),
+            path: env_path,
+            line: None,
+            confidence: "high".to_string(),
+            location: SecretLocation::Ignored,
+            secret_group: 0,
+        });
+    }
+    // Tracked rows first, then untracked, then gitignored local env files.
     findings.sort_by(|a, b| {
-        (a.location != SecretLocation::Tracked)
-            .cmp(&(b.location != SecretLocation::Tracked))
+        rank(a.location)
+            .cmp(&rank(b.location))
             .then_with(|| a.path.cmp(&b.path))
             .then_with(|| a.line.cmp(&b.line))
             .then_with(|| a.rule_id.cmp(&b.rule_id))
@@ -199,6 +212,7 @@ fn report_from_worktree(
             bytes: skip.bytes,
         })
         .collect();
+    let total_hits = tally.hits_total.saturating_add(unprotected_env_count);
     SecretsReport {
         ok: true,
         engine: ENGINE.to_string(),
@@ -218,7 +232,7 @@ fn report_from_worktree(
             ScanCompleteness::Partial
         },
         findings,
-        findings_total: u32::try_from(tally.hits_total).unwrap_or(u32::MAX),
+        findings_total: u32::try_from(total_hits).unwrap_or(u32::MAX),
         findings_unreadable: 0,
         // The tally counts every hit and keeps only the first
         // `MAX_REPORTED_HITS` rows.

@@ -774,7 +774,8 @@ fn redact_value_at_depth(value: &str, depth: usize) -> String {
         }
     }
     let arrays = redact_embedded_cli_arrays_at_depth(value, depth);
-    redact_userinfo_tokens(redact_vendor_tokens(redact_contextual(arrays)))
+    let redacted = redact_userinfo_tokens(redact_vendor_tokens(redact_contextual(arrays)));
+    crate::vault::mask::scrub_active(&redacted)
 }
 
 /// Redacts every credential-shaped token or contextual secret in `text`.

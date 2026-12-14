@@ -612,7 +612,8 @@ fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
 /// `gpst_<64-hex>` capability token with `[REDACTED]`.
 pub(crate) fn scrub_screen_text(raw: &str) -> String {
     let scrubbed = crate::ledger::redact::text(raw);
-    scrub_session_tokens(&scrubbed)
+    let token_scrubbed = scrub_session_tokens(&scrubbed);
+    crate::vault::mask::scrub_active(&token_scrubbed)
 }
 
 const MIN_SCRUB_SESSION_TOKEN_HEX: usize = 16;

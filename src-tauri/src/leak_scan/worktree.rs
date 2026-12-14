@@ -67,6 +67,10 @@ pub struct WorktreeScan {
     /// Nested repositories and submodules, repo-relative and ending in `/`.
     /// Their contents belong to another repository's index and are not read.
     pub nested_repos: Vec<String>,
+    /// Gitignored `.env` / `.env.*` files found at the repository root or
+    /// workspace package roots, reported as unprotected local env files for
+    /// migration into the encrypted secrets vault.
+    pub unprotected_env_files: Vec<String>,
     pub duration_ms: u64,
 }
 
@@ -191,13 +195,160 @@ pub fn scan_worktree(repo: &Path, limits: WorktreeLimits) -> Result<WorktreeScan
     }
     nested_repos.sort();
     nested_repos.dedup();
+    let unprotected_env_files = find_unprotected_env_files(repo, &listed, &nested_repos);
     note_scan_completed();
     Ok(WorktreeScan {
         tally,
         untracked,
         nested_repos,
+        unprotected_env_files,
         duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
     })
+}
+
+/// Workspace manifest filenames whose parent directory is treated as a
+/// workspace package root when checking for gitignored `.env` files.
+const WORKSPACE_MANIFESTS: &[&str] = &[
+    "package.json",
+    "Cargo.toml",
+    "pyproject.toml",
+    "go.mod",
+    "composer.json",
+    "Gemfile",
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+    "deno.json",
+    "deno.jsonc",
+];
+
+/// Template / example dotenv filenames that hold placeholders rather than live
+/// local secrets and should not be flagged as unprotected local env files.
+const TEMPLATE_ENV_NAMES: &[&str] = &[
+    ".env.example",
+    ".env.sample",
+    ".env.template",
+    ".env.dist",
+    ".env.defaults",
+    ".env.schema",
+    ".env.spec",
+    ".env.types",
+];
+
+pub(crate) fn is_local_env_filename(name: &str) -> bool {
+    if name != ".env" && !name.starts_with(".env.") {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    !TEMPLATE_ENV_NAMES.iter().any(|tpl| *tpl == lower)
+}
+
+fn find_unprotected_env_files(
+    repo: &Path,
+    listed: &[Listed],
+    nested_repos: &[String],
+) -> Vec<String> {
+    let listed_paths: HashSet<&str> = listed.iter().map(|l| l.path.as_str()).collect();
+    let mut roots: HashSet<String> = HashSet::new();
+    roots.insert(String::new());
+
+    for entry in listed {
+        let p = Path::new(&entry.path);
+        let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !WORKSPACE_MANIFESTS.contains(&fname) {
+            continue;
+        }
+        let Some(parent) = p.parent() else {
+            continue;
+        };
+        let parent_str = parent.to_string_lossy().replace('\\', "/");
+        if parent_str.is_empty() {
+            continue;
+        }
+        if parent_str.split('/').any(|seg| {
+            matches!(
+                seg,
+                "node_modules" | "target" | ".git" | "vendor" | "dist" | "build"
+            )
+        }) {
+            continue;
+        }
+        let with_slash = format!("{parent_str}/");
+        if nested_repos.iter().any(|nr| with_slash.starts_with(nr)) {
+            continue;
+        }
+        roots.insert(parent_str);
+    }
+
+    let mut candidates: Vec<String> = Vec::new();
+    for root in roots {
+        let dir = if root.is_empty() {
+            repo.to_path_buf()
+        } else {
+            repo.join(&root)
+        };
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if !is_local_env_filename(&name) {
+                continue;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            if !meta.is_file() || meta.file_type().is_symlink() {
+                continue;
+            }
+            let rel = if root.is_empty() {
+                name
+            } else {
+                format!("{root}/{name}")
+            };
+            if !listed_paths.contains(rel.as_str()) {
+                candidates.push(rel);
+            }
+        }
+    }
+
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    candidates.sort();
+    candidates.dedup();
+
+    // Confirm candidates are genuinely gitignored in a single batched git call.
+    // (`git check-ignore -z` only works with `--stdin`, whereas `git ls-files`
+    // supports `-z` directly with pathspec arguments and exits 0 when none match.)
+    let mut args = vec![
+        "ls-files",
+        "-z",
+        "--others",
+        "--ignored",
+        "--exclude-standard",
+        "--",
+    ];
+    for c in &candidates {
+        args.push(c.as_str());
+    }
+    match git(repo, &args) {
+        Ok(raw) => {
+            let mut ignored: Vec<String> = raw
+                .split(|b| *b == 0)
+                .filter(|s| !s.is_empty())
+                .map(|s| String::from_utf8_lossy(s).into_owned())
+                .collect();
+            ignored.sort();
+            ignored.dedup();
+            ignored
+        }
+        Err(_) => Vec::new(),
+    }
 }
 
 struct Read1 {

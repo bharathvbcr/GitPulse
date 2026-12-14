@@ -460,3 +460,40 @@ fn the_unavailable_reason_is_fixed_wording_never_kingfisher_output() {
         assert!(!wire.contains(&secret[..12]), "{label}: {wire}");
     }
 }
+
+#[test]
+fn primary_scan_reports_gitignored_env_files_as_unprotected_local_env() {
+    let dir = TempDir::new().unwrap();
+    git_in(dir.path(), &["init", "-q", "-b", "main"]);
+    git_in(dir.path(), &["config", "user.name", "Test"]);
+    git_in(dir.path(), &["config", "user.email", "test@example.com"]);
+    write(dir.path(), ".gitignore", ".env\n.env.*\n");
+    let secret = "super-secret-env-value-999999";
+    write(dir.path(), ".env", &format!("API_KEY={secret}\n"));
+    write(dir.path(), "packages/api/package.json", "{}\n");
+    write(
+        dir.path(),
+        "packages/api/.env.local",
+        &format!("DB={secret}\n"),
+    );
+    git_in(
+        dir.path(),
+        &["add", ".gitignore", "packages/api/package.json"],
+    );
+    git_in(dir.path(), &["commit", "-q", "-m", "init"]);
+
+    let report = scan_primary(dir.path(), WorktreeLimits::DEFAULT, false);
+    assert!(report.ok, "{report:?}");
+    let env_findings: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.rule_id == "unprotected_local_env")
+        .collect();
+    assert_eq!(env_findings.len(), 2, "{report:?}");
+    assert_eq!(env_findings[0].path, ".env");
+    assert_eq!(env_findings[0].location, SecretLocation::Ignored);
+    assert_eq!(env_findings[1].path, "packages/api/.env.local");
+    assert_eq!(env_findings[1].location, SecretLocation::Ignored);
+    let wire = serde_json::to_string(&report).unwrap();
+    assert!(!wire.contains(secret), "secret value leaked into report");
+}

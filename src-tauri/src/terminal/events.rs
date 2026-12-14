@@ -131,6 +131,7 @@ impl<R: tauri::Runtime> SessionEvents for AppEvents<R> {
                 "cwd": ended.cwd,
             }),
         );
+        crate::vault::end_session(&ended.payload.id);
         if self.session_ledger.record_exit(
             &ended.payload.id,
             session_ledger::ExitFacts {

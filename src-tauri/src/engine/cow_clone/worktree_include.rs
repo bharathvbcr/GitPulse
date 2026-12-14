@@ -223,6 +223,26 @@ fn copy_planned(
     }
 }
 
+pub(crate) fn is_ignored_in_worktree(worktree: &Path, relative: &str) -> Result<bool, String> {
+    if !safe_relative(relative) || owned_by_cache_copy(relative) {
+        return Ok(false);
+    }
+    let tracked = crate::engine::git_cli::git_captured_with_stdin(
+        worktree,
+        &["ls-files", "--error-unmatch", "--", relative],
+        &[],
+    );
+    if matches!(tracked, Ok(run) if run.status_code == 0) {
+        return Ok(false);
+    }
+    let ignored = ignored_among(worktree, &[relative.to_string()])?;
+    Ok(ignored.contains(relative))
+}
+
+pub(crate) fn make_safe_parents(root: &Path, relative: &str) -> Result<(), String> {
+    make_parents(root, relative)
+}
+
 /// Creates the directories between `root` and `relative`'s file, refusing any
 /// that already exists as something other than a real directory.
 fn make_parents(root: &Path, relative: &str) -> Result<(), String> {

@@ -1,5 +1,6 @@
 import type { EffectiveIsolation } from "../isolation/types";
 import type { PolicyVerdict } from "../stores/harnessStore";
+import type { VaultLaunch } from "../vault/types";
 
 /**
  * Wire shape of `crate::terminal::TerminalRunResult`.
@@ -201,6 +202,10 @@ export interface TerminalSpawned {
   id: string;
   shell: string;
   cwd: string;
+  /** What the secrets vault did for this launch. */
+  vault?: VaultLaunch;
+  /** Number of environment entries injected from the vault (`0` unless `vault === "injected"`). */
+  vault_injected_count?: number;
   /** The isolation the session runs under; absent for a session started without any. */
   isolation?: EffectiveIsolation;
 }

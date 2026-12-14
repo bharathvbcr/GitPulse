@@ -251,3 +251,40 @@ fn a_listing_keeps_an_untracked_path_distinct_from_a_tracked_one() {
         .collect();
     assert_eq!(paths, vec![("a.txt", true), ("b.txt", false)]);
 }
+
+#[test]
+fn detects_gitignored_env_files_at_repo_and_workspace_package_roots() {
+    let dir = repo();
+    write(dir.path(), ".gitignore", ".env\n.env.*\n!.env.example\n");
+    write(dir.path(), ".env", "API_KEY=plain-secret-value\n");
+    write(dir.path(), ".env.local", "DB_PASS=local-secret\n");
+    write(dir.path(), ".env.example", "API_KEY=replace-me\n");
+    write(dir.path(), "apps/web/package.json", "{}\n");
+    write(dir.path(), "apps/web/.env", "WEB_SECRET=secret-123\n");
+    write(
+        dir.path(),
+        "crates/core/Cargo.toml",
+        "[package]\nname=\"core\"\n",
+    );
+    write(dir.path(), "crates/core/.env.production", "CORE_KEY=abc\n");
+    // Non-workspace subdirectory should not be walked for gitignored .env.
+    write(dir.path(), "docs/readme.md", "hi\n");
+    write(dir.path(), "docs/.env", "IGNORED=1\n");
+
+    let scan = scan_worktree(dir.path(), limits()).expect("scan runs");
+    assert_eq!(
+        scan.unprotected_env_files,
+        vec![
+            ".env".to_string(),
+            ".env.local".to_string(),
+            "apps/web/.env".to_string(),
+            "crates/core/.env.production".to_string(),
+        ]
+    );
+    // Template files are never flagged, and raw secret bytes are never read into tally.
+    assert!(!scan
+        .unprotected_env_files
+        .iter()
+        .any(|p| p.contains(".env.example")));
+    assert_eq!(scan.tally.hits_total, 0);
+}

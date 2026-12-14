@@ -132,6 +132,8 @@ impl TabSpawner for Recorder {
             id: "term-1-0".into(),
             shell: tab.program.clone(),
             cwd: tab.repo_path.clone(),
+            vault: crate::vault::wire::VaultLaunch::NotUsed,
+            vault_injected_count: 0,
             isolation: None,
         })
     }
@@ -4315,6 +4317,8 @@ impl TabSpawner for RunningTabs {
             id: "term-1-0".into(),
             shell: tab.program.clone(),
             cwd: tab.repo_path.clone(),
+            vault: crate::vault::wire::VaultLaunch::NotUsed,
+            vault_injected_count: 0,
             isolation: None,
         })
     }

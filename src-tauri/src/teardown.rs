@@ -45,8 +45,10 @@ pub(crate) fn steps(terminals: &TerminalSessions, deadline: Duration, sweep: imp
     // take over, not hand its request to one that is leaving.
     #[cfg(all(target_os = "macos", feature = "gui"))]
     crate::desktop::launch::shutdown();
+    crate::vault::lock();
     // Before anything that can stall, so a hung terminal shutdown cannot lose it.
     crate::logging::performance::flush();
+    let sessions_outlive_the_app = terminals.leaves_sessions_running();
     // Anything the pressure relief stopped or slowed is continued and put back
     // before the terminals are closed: a hangup sent to a stopped process
     // stays pending until it is continued, and a terminal that "closed" would
@@ -54,6 +56,7 @@ pub(crate) fn steps(terminals: &TerminalSessions, deadline: Duration, sweep: imp
     crate::desktop::awake::shutdown();
     crate::sysload::relief::shutdown();
     close_terminals_within(terminals, deadline);
+    crate::vault::end_private_dirs(sessions_outlive_the_app);
     // Restore any agent child processes placed into OS background throttle and
     // remove `<config>/steward/active.json` before stopping Manvi workers.
     crate::harness::steward::shutdown();

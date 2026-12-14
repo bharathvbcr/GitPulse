@@ -1601,7 +1601,8 @@ fn mask_leading_key_body(text: &str) -> std::borrow::Cow<'_, str> {
 /// there when the secret is.
 fn redacted(bytes: &[u8], max: usize) -> (Vec<u8>, bool) {
     let lossy = String::from_utf8_lossy(bytes);
-    let text = crate::ledger::redact::text(&mask_leading_key_body(&lossy));
+    let ledger_redacted = crate::ledger::redact::text(&mask_leading_key_body(&lossy));
+    let text = crate::vault::mask::scrub_active(&ledger_redacted);
     if text.len() <= max {
         return (text.into_bytes(), false);
     }

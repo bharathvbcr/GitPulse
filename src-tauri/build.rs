@@ -7,6 +7,7 @@ fn main() {
     emit_build_id();
     embed_test_manifest();
     compile_apple_intelligence();
+    compile_vault_enclave();
     build_tauri();
 }
 
@@ -267,6 +268,74 @@ fn compile_apple_intelligence() {
     println!("cargo:rustc-link-arg=-Wl,-weak_framework,FoundationModels");
     println!("cargo:rustc-link-arg=-Wl,-rpath,/usr/lib/swift");
     println!("cargo:rustc-cfg=apple_intelligence");
+}
+
+/// Compiles the Swift Secure Enclave bridge (`swift/VaultEnclave.swift`) on macOS.
+fn compile_vault_enclave() {
+    println!("cargo:rustc-check-cfg=cfg(vault_enclave)");
+    println!("cargo:rerun-if-changed=swift/VaultEnclave.swift");
+    println!("cargo:rerun-if-env-changed=GITPULSE_DISABLE_VAULT_PRESENCE");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
+        return;
+    }
+    if std::env::var("GITPULSE_DISABLE_VAULT_PRESENCE").as_deref() == Ok("1") {
+        println!(
+            "cargo:warning=vault enclave bridge disabled by GITPULSE_DISABLE_VAULT_PRESENCE=1"
+        );
+        return;
+    }
+    let (Some(sdk), Some(swiftc)) = (
+        xcrun(&["--sdk", "macosx", "--show-sdk-path"]),
+        xcrun(&["--find", "swiftc"]),
+    ) else {
+        println!("cargo:warning=vault enclave bridge skipped: no macOS SDK or swiftc from xcrun");
+        return;
+    };
+    let arch = match std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+        Ok("aarch64") => "arm64",
+        Ok("x86_64") => "x86_64",
+        other => {
+            println!("cargo:warning=vault enclave bridge skipped: unsupported arch {other:?}");
+            return;
+        }
+    };
+    let deployment = "26.0";
+    let out = std::path::PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
+    let library = out.join("libgitpulse_vault_enclave.a");
+    #[allow(clippy::disallowed_methods)]
+    let status = std::process::Command::new(&swiftc)
+        .args(["-sdk", &sdk])
+        .args(["-target", &format!("{arch}-apple-macosx{deployment}")])
+        .args(["-module-name", "GitPulseVaultEnclave"])
+        .args(["-parse-as-library", "-emit-library", "-static", "-O"])
+        .arg("-o")
+        .arg(&library)
+        .arg("swift/VaultEnclave.swift")
+        .status();
+    match status {
+        Ok(status) if status.success() => {}
+        Ok(status) => {
+            println!("cargo:warning=vault enclave bridge skipped: swiftc exited {status}");
+            return;
+        }
+        Err(error) => {
+            println!("cargo:warning=vault enclave bridge skipped: swiftc failed: {error}");
+            return;
+        }
+    }
+    println!("cargo:rustc-link-search=native={}", out.display());
+    println!("cargo:rustc-link-search=native={sdk}/usr/lib/swift");
+    println!("cargo:rustc-link-lib=static=gitpulse_vault_enclave");
+    for framework in [
+        "CryptoKit",
+        "CryptoTokenKit",
+        "LocalAuthentication",
+        "Security",
+    ] {
+        println!("cargo:rustc-link-lib=framework={framework}");
+    }
+    println!("cargo:rustc-link-arg=-Wl,-rpath,/usr/lib/swift");
+    println!("cargo:rustc-cfg=vault_enclave");
 }
 
 /// Runs a build-host tool and returns its trimmed stdout, or None when it
