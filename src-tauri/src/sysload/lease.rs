@@ -846,6 +846,93 @@ pub fn ensure_links(config_dir: &Path, hook: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The opt-in `git` shim symlink name placed under `<config>/lease-bin/git`.
+pub const GIT_SHIM_PROGRAM: &str = "git";
+
+/// Environment updates for injecting the opt-in `git` shim into a managed
+/// terminal or agent session. When `enabled` is `false` or `<config>/lease-bin/git`
+/// does not resolve to a verified wrapper, returns removals so a stale parent
+/// environment never leaves the shim half-enabled.
+pub fn git_shim_launch_env(
+    config_dir: Option<&Path>,
+    existing_path: Option<&std::ffi::OsStr>,
+    enabled: bool,
+) -> Vec<(&'static str, Option<std::ffi::OsString>)> {
+    let bin = config_dir.map(bin_dir);
+    let usable = enabled
+        && bin
+            .as_deref()
+            .is_some_and(|bin| link_problem(&bin.join(GIT_SHIM_PROGRAM), None).is_none());
+    match (usable, bin) {
+        (true, Some(bin)) => vec![
+            ("PATH", Some(path_with_bin_first(&bin, existing_path))),
+            (
+                crate::hooks::lease_env::BIN_ENV,
+                Some(bin.clone().into_os_string()),
+            ),
+            (
+                crate::hooks::lease_env::LEGACY_BIN_ENV,
+                Some(bin.into_os_string()),
+            ),
+            (
+                crate::hooks::lease_env::GIT_SHIM_ENABLED_ENV,
+                Some(std::ffi::OsString::from("1")),
+            ),
+        ],
+        _ => vec![(crate::hooks::lease_env::GIT_SHIM_ENABLED_ENV, None)],
+    }
+}
+
+/// Installs or removes the opt-in `<config>/lease-bin/git` symlink pointing at
+/// `hook`. When `enabled` is `false`, any existing `git` symlink in `lease-bin`
+/// is removed so ordinary `git` resolution is untouched.
+#[cfg(unix)]
+pub fn ensure_git_shim_link(config_dir: &Path, hook: &Path, enabled: bool) -> Result<(), String> {
+    let bin = bin_dir(config_dir);
+    let link = bin.join(GIT_SHIM_PROGRAM);
+    if !enabled {
+        match std::fs::remove_file(&link) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(format!("cannot remove {}: {e}", link.display())),
+        }
+    }
+    std::fs::create_dir_all(config_dir)
+        .map_err(|e| format!("cannot create {}: {e}", config_dir.display()))?;
+    crate::hooks::advisory_once::private_dir(&bin)
+        .map_err(|why| format!("cannot use {}: {why}", bin.display()))?;
+    let check = if hook.is_file() {
+        check_hook(hook)
+    } else {
+        HookCheck::NotAWrapper(format!(
+            "{} does not exist, so there is nothing for the git shim link to point at",
+            hook.display()
+        ))
+    };
+    match check {
+        HookCheck::Serves => {}
+        HookCheck::NotAWrapper(why) => return Err(why),
+        HookCheck::Unverified(why) => {
+            return Err(format!(
+                "{} could not be verified as a build-lease wrapper, so no git shim link was made: {why}",
+                hook.display()
+            ));
+        }
+    }
+    if std::fs::read_link(&link).is_ok_and(|target| target == hook) {
+        return Ok(());
+    }
+    let tmp = bin.join(format!(".{GIT_SHIM_PROGRAM}.{}.tmp", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    std::os::unix::fs::symlink(hook, &tmp)
+        .map_err(|e| format!("cannot link {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, &link).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("cannot replace {}: {e}", link.display())
+    })?;
+    Ok(())
+}
+
 #[cfg(unix)]
 pub use unix::{Dir, Grant, Own, Ticket};
 

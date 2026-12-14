@@ -863,6 +863,10 @@ pub struct HostLoadLeases {
     /// default) and reads back as `false`.
     #[serde(default = "default_incremental_off")]
     pub incremental_off: bool,
+    /// Opt-in transparent `git` shim via `lease-bin/git` for managed terminals
+    /// and agent sessions. Off by default (`false`) so users explicitly opt in.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub git_shim_enabled: bool,
 }
 
 fn default_incremental_off() -> bool {
@@ -889,6 +893,7 @@ impl Default for HostLoadLeases {
             wait_max_s: default_lease_wait_max(),
             wait_hard_s: default_lease_wait_hard(),
             incremental_off: default_incremental_off(),
+            git_shim_enabled: false,
         }
     }
 }
@@ -951,6 +956,7 @@ impl HostLoadLeases {
         field(object, "wait_max_s", &mut leases.wait_max_s);
         field(object, "wait_hard_s", &mut leases.wait_hard_s);
         field(object, "incremental_off", &mut leases.incremental_off);
+        field(object, "git_shim_enabled", &mut leases.git_shim_enabled);
         // Validated one field at a time: a value out of range falls back to
         // its own default and leaves the others as stored. (A block reset as
         // a whole would turn leasing back on for `{"mode":"off","slots":12}`.)
@@ -998,6 +1004,9 @@ impl HostLoadLeases {
         }
         if self.incremental_off != default.incremental_off {
             object.insert("incremental_off".into(), self.incremental_off.into());
+        }
+        if self.git_shim_enabled != default.git_shim_enabled {
+            object.insert("git_shim_enabled".into(), self.git_shim_enabled.into());
         }
         serde_json::Value::Object(object)
     }
@@ -4171,6 +4180,22 @@ pub fn set_shared_checkout_guard(mode: SharedCheckoutGuardMode) -> Result<(), St
 /// once, after it has found a build.
 pub fn host_load_leases() -> HostLoadLeases {
     load().map(|cfg| cfg.host_load_leases).unwrap_or_default()
+}
+
+/// Whether the opt-in transparent `git` shim (`lease-bin/git`) is enabled.
+/// An unreadable config is `false` (off by default).
+pub fn git_shim_enabled() -> bool {
+    load()
+        .map(|cfg| cfg.host_load_leases.git_shim_enabled)
+        .unwrap_or(false)
+}
+
+/// Persists the opt-in `git` shim toggle.
+pub fn set_git_shim_enabled(enabled: bool) -> Result<(), String> {
+    update(|cfg| {
+        cfg.host_load_leases.git_shim_enabled = enabled;
+        Ok(())
+    })
 }
 
 /// What GitPulse does about an idle session, or the defaults (advise).

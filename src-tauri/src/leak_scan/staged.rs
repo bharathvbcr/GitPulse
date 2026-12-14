@@ -76,6 +76,32 @@ fn diff_args<'a>(extra: &[&'a str], pathspec: &'a [String]) -> Vec<&'a str> {
     args
 }
 
+/// Scan a commit message or annotated tag message line by line under `label`
+/// (e.g. `"commit message"` or `"tag:v1.0"`).
+pub fn scan_message(label: &str, message: &str, tally: &mut Tally) {
+    if message.is_empty() {
+        return;
+    }
+    for (idx, line) in message.split('\n').enumerate() {
+        let line_no = u32::try_from(idx + 1).unwrap_or(u32::MAX);
+        tally.scan_line(label, line_no, line.as_bytes());
+    }
+}
+
+/// Scan what the next commit would add — staged changes (limited to `pathspec`
+/// when non-empty) plus the commit message when supplied.
+pub fn scan_staged_with_message(
+    repo: &Path,
+    pathspec: &[String],
+    message: Option<&str>,
+) -> Result<StagedScan, ScanFailure> {
+    let mut scan = scan_staged(repo, pathspec)?;
+    if let Some(msg) = message {
+        scan_message("commit message", msg, &mut scan.tally);
+    }
+    Ok(scan)
+}
+
 /// Scan what the next commit would add, limited to `pathspec` when it is not
 /// empty. Pass the exact pathspec strings the commit itself is given, so the
 /// scan and the commit cannot select different files.
@@ -285,6 +311,18 @@ const NAMED_IN_MESSAGE: usize = 5;
 /// The commit gate. `Ok` means the staged changes were scanned and are clean,
 /// or a person overrode the gate.
 pub fn guard_commit(repo: &Path, pathspec: &[String], policy: Policy) -> Result<(), CommandError> {
+    guard_commit_with_message(repo, pathspec, None, policy)
+}
+
+/// The commit gate, scanning both staged changes and the commit message when
+/// provided. `Ok` means both were scanned and are clean, or a person overrode
+/// the gate.
+pub fn guard_commit_with_message(
+    repo: &Path,
+    pathspec: &[String],
+    message: Option<&str>,
+    policy: Policy,
+) -> Result<(), CommandError> {
     if policy == Policy::HumanOverride {
         log::warn!(
             target: "leak_scan",
@@ -292,7 +330,7 @@ pub fn guard_commit(repo: &Path, pathspec: &[String], policy: Policy) -> Result<
         );
         return Ok(());
     }
-    match scan_staged(repo, pathspec) {
+    match scan_staged_with_message(repo, pathspec, message) {
         Ok(scan) if scan.tally.is_clean() => {
             log::info!(
                 target: "leak_scan",
@@ -306,6 +344,36 @@ pub fn guard_commit(repo: &Path, pathspec: &[String], policy: Policy) -> Result<
         }
         Ok(scan) => Err(refusal(Gate::Commit, Some(&scan.tally), None)),
         Err(failure) => Err(refusal(Gate::Commit, None, Some(&failure))),
+    }
+}
+
+/// The annotated tag gate. Scans `message` for secrets before creating an
+/// annotated tag. `Ok` means the message is clean or a person overrode the
+/// gate.
+pub fn guard_tag_message(
+    tag_name: &str,
+    message: &str,
+    policy: Policy,
+) -> Result<(), CommandError> {
+    if policy == Policy::HumanOverride {
+        log::warn!(
+            target: "leak_scan",
+            "tag creation proceeds past the secret scan on a person's explicit override"
+        );
+        return Ok(());
+    }
+    let mut tally = Tally::default();
+    let label = if tag_name.is_empty() {
+        "tag message".to_string()
+    } else {
+        format!("tag:{tag_name}")
+    };
+    scan_message(&label, message, &mut tally);
+    note_scan_completed();
+    if tally.is_clean() {
+        Ok(())
+    } else {
+        Err(refusal(Gate::Tag, Some(&tally), None))
     }
 }
 
@@ -324,6 +392,8 @@ pub enum Gate {
     /// A push of the commits the remote does not have
     /// ([`super::range::guard_push`]).
     Push,
+    /// An annotated tag creation ([`guard_tag_message`]).
+    Tag,
 }
 
 impl Gate {
@@ -342,6 +412,13 @@ impl Gate {
                 unread: "The commits this push would send could not be scanned",
                 remedy: "Each of these is in a commit the push would send, and a later commit that deletes it does not take it out of history: rewrite the commits that added it (an interactive rebase, for example) before pushing.",
                 inputs: "input the push would send",
+            },
+            Self::Tag => GateWording {
+                name: "tag",
+                stopped: "Tag creation blocked by the secret scan. Nothing was tagged.",
+                unread: "The tag message could not be scanned",
+                remedy: "A credential in an annotated tag message is pushed with the tag object: remove it from the tag message.",
+                inputs: "tag message",
             },
         }
     }

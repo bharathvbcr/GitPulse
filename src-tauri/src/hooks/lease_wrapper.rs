@@ -770,7 +770,7 @@ pub fn resolve_program(
 }
 
 /// Replaces this process with `program`. Returns only if that failed.
-fn exec(
+pub(super) fn exec(
     program: &Path,
     argv0: &str,
     args: &[OsString],
@@ -996,6 +996,9 @@ fn label_of(program: &str, args: &[OsString]) -> String {
 /// binary goes on to be a hook). `Some(code)` is an exit status: the build
 /// itself never comes back here, it replaces this process.
 pub fn maybe_run() -> Option<i32> {
+    if let Some(code) = super::git_shim::maybe_run() {
+        return Some(code);
+    }
     let argv: Vec<OsString> = std::env::args_os().collect();
     let (program, args) = invocation(&argv)?;
     Some(run(&program, &args))
@@ -1189,7 +1192,7 @@ fn run(program: &str, args: &[OsString]) -> i32 {
     finish(error, &real)
 }
 
-fn finish(error: std::io::Error, real: &Path) -> i32 {
+pub(super) fn finish(error: std::io::Error, real: &Path) -> i32 {
     say_stderr(&format!(
         "waylode-hook lease: could not run {}: {error}",
         real.display()

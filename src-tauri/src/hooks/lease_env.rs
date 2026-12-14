@@ -17,3 +17,15 @@ pub const SHIM_HELD_ENV: &str = "CARGO_SLOT_HELD";
 /// links, which their PATH starts with.
 pub const BIN_ENV: &str = "WAYLODE_LEASE_BIN";
 pub const LEGACY_BIN_ENV: &str = "GITPULSE_LEASE_BIN";
+
+/// Opt-in flag enabling the transparent `git` secret-scanning shim in
+/// `lease-bin` (`1` / `true`).
+pub const GIT_SHIM_ENABLED_ENV: &str = "WAYLODE_GIT_SHIM_ENABLED";
+
+/// Anti-recursion guard set by the `git` shim before invoking `leak_scan` or
+/// execing the real `git` binary, so nested `git` calls never recurse.
+pub const GIT_SHIM_HELD_ENV: &str = "WAYLODE_GIT_SHIM_HELD";
+
+/// Single-use human-only override token issued by the desktop app to bypass
+/// a `git` shim refusal for one explicit human-approved operation.
+pub const GIT_SHIM_OVERRIDE_ENV: &str = "WAYLODE_GIT_SHIM_OVERRIDE";

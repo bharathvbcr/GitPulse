@@ -688,3 +688,96 @@ fn a_merge_conflict_note_with_no_change_pairs_and_scans_clean() {
     assert!(scan.tally.is_clean(), "{:?}", scan.tally);
     assert_eq!(scan.commits_scanned, 2, "the topic commit and the merge");
 }
+
+#[test]
+fn a_secret_in_a_commit_message_blocks_commit_and_push_gates() {
+    let pair = Pair::new();
+    let token = github_pat();
+    write(pair.work.path(), "clean.txt", "nothing secret here\n");
+    git_in(pair.work.path(), &["add", "clean.txt"]);
+
+    // Commit gate refuses a secret in the commit message even when staged files are clean.
+    let commit_err = crate::leak_scan::staged::guard_commit_with_message(
+        pair.work.path(),
+        &[],
+        Some(&format!("fix auth using {token}")),
+        ENFORCE,
+    )
+    .expect_err("commit gate must refuse a secret in the commit message");
+    assert_eq!(commit_err.kind(), IpcErrorKind::SecretScanBlocked);
+    assert!(
+        commit_err.message().contains("commit message:1"),
+        "{}",
+        commit_err.message()
+    );
+
+    // If committed anyway (e.g. outside the app), the push gate still catches the message.
+    let remote_before = pair.remote_main();
+    let bad = pair.commit("clean.txt", "still clean\n", &format!("chore: {token}"));
+    let push_err = GitWriter::push(&pair.path(), None, None, false)
+        .expect_err("push gate must refuse a secret in a pushed commit message");
+    assert_eq!(push_err.kind(), IpcErrorKind::SecretScanBlocked);
+    assert!(
+        push_err
+            .message()
+            .contains(&format!("{}:commit-message:1", short(&bad))),
+        "{}",
+        push_err.message()
+    );
+    assert_eq!(pair.remote_main(), remote_before);
+}
+
+#[test]
+fn a_secret_in_an_annotated_tag_message_blocks_tag_and_push_gates() {
+    let pair = Pair::new();
+    let token = github_pat();
+
+    // Tag creation gate refuses a secret in an annotated tag message.
+    let tag_err = crate::leak_scan::staged::guard_tag_message(
+        "v1.0.0",
+        &format!("release with token {token}"),
+        ENFORCE,
+    )
+    .expect_err("tag gate must refuse a secret in the tag message");
+    assert_eq!(tag_err.kind(), IpcErrorKind::SecretScanBlocked);
+    assert!(
+        tag_err.message().contains("tag:v1.0.0:1"),
+        "{}",
+        tag_err.message()
+    );
+
+    // Clean tag message passes.
+    crate::leak_scan::staged::guard_tag_message("v1.0.0", "release v1.0.0", ENFORCE)
+        .expect("clean tag message passes");
+
+    // If an annotated tag with a secret exists locally, pushing that tag is blocked.
+    git_in(
+        pair.work.path(),
+        &["tag", "-a", "v-leaked", "-m", &format!("key={token}")],
+    );
+    let push_err = guard_push_within(
+        pair.work.path(),
+        Some("origin"),
+        PushRefs::Tag("v-leaked"),
+        ENFORCE,
+        RangeLimits::DEFAULT,
+    )
+    .expect_err("push gate must refuse a secret in an annotated tag message");
+    assert_eq!(push_err.kind(), IpcErrorKind::SecretScanBlocked);
+    assert!(
+        push_err.message().contains("tag:v-leaked:1"),
+        "{}",
+        push_err.message()
+    );
+
+    // Lightweight tag without a message passes cleanly.
+    git_in(pair.work.path(), &["tag", "v-light"]);
+    guard_push_within(
+        pair.work.path(),
+        Some("origin"),
+        PushRefs::Tag("v-light"),
+        ENFORCE,
+        RangeLimits::DEFAULT,
+    )
+    .expect("lightweight tag pushes cleanly");
+}

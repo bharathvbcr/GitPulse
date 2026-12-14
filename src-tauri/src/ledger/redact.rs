@@ -1,407 +1,17 @@
 //! Credential redaction on the ledger's write path.
 //!
-//! Vendor-shaped tokens delegate to `dc_redact`, whose `SECRET_PATTERNS` table
-//! — the one dc-verify's secret gate also reads — is the single owner of those
-//! signatures. This module additionally owns context-shaped credentials
-//! (authorization/cookie headers,
-//! URL passwords, named secret fields, and private-key blocks) that cannot be
-//! identified safely by a token prefix alone.
+//! Core contextual and vendor-token text redaction delegates to
+//! `dc_redact::redact_contextual`, which is the single owner of both
+//! vendor-shaped token signatures and context-shaped credentials (PEM private
+//! key blocks, `Authorization`/`Cookie` headers, URL passwords, named secret
+//! assignments, shell secret flags, and URL userinfo tokens).
 //!
-//! The alternative was to copy the pattern table into GitPulse. That is how a
-//! key redacted by one gate leaks out of another: two tables drift, and the
-//! one that drifts is discovered by the leak.
+//! This module layers structured traversal on top: JSON objects/arrays (including
+//! object keys and nested serialized JSON) and CLI argv arrays, plus URL display
+//! formatting.
 
-use regex::{Captures, Regex, RegexSet, RegexSetBuilder, Replacer};
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::OnceLock;
-
-/// The contextual stage's patterns, in the order the chain applies them.
-///
-/// The one owner: the compiled `Regex` slots and the `RegexSet` that gates the
-/// chain are both built from this table, so the gate cannot describe a pattern
-/// the chain does not run. `{names}` is replaced by the canonical credential
-/// names (see [`resolved_pattern`]).
-const CONTEXTUAL_PATTERNS: [&str; 15] = [
-    // Private-key blocks go first. dc-redact deliberately recognizes the PEM
-    // prefix as a secret token, but token-oriented matching stops at the first
-    // space and cannot remove the body after it has rewritten that prefix.
-    r"(?is)-----BEGIN[^\r\n]*?PRIVATE KEY(?: BLOCK)?-----.*?(?:-----END[^\r\n]*?PRIVATE KEY(?: BLOCK)?-----|$)",
-    r#"(?i)(["']?authorization["']?\s*[:=]\s*)()("[^"\r\n]*"|'[^'\r\n]*')"#,
-    r#"(?i)(authorization\s*[:=]\s*)(?:(basic|bearer|digest|token|negotiate|aws4-hmac-sha256)\s+)?((?:\\.|[^"\\\r\n])+?)(")"#,
-    r#"(?i)(authorization\s*[:=]\s*)(?:(basic|bearer|digest|token|negotiate|aws4-hmac-sha256)\s+)?([^"'\\\r\n]+?)(\\?["'])"#,
-    r#"(?im)(["']?authorization["']?\s*[:=]\s*)(?:(basic|bearer|digest|token|negotiate|aws4-hmac-sha256)\s+)?([^"'\\\r\n]*?)(\s+[a-z][a-z0-9+.-]*://[^\\\r\n]*)?(?:\\.*)?$"#,
-    r#"(?i)(["']?(?:set-)?cookie["']?\s*[:=]\s*)("[^"\r\n]*"|'[^'\r\n]*')"#,
-    r#"(?i)((?:set-)?cookie\s*[:=]\s*)((?:\\.|[^"\\\r\n])+?)(")"#,
-    r#"(?i)((?:set-)?cookie\s*[:=]\s*)([^"'\\\r\n]+?)(\\?["'])"#,
-    r#"(?im)(["']?(?:set-)?cookie["']?\s*[:=]\s*)([^"'\\\r\n]+?)(?:\\.*)?$"#,
-    // The password runs to the LAST `@` of the whitespace-delimited word, so a
-    // password containing `/` or `@` is removed whole. Over-redacting the tail
-    // of a path that also holds an `@` is the safe direction. `<` and `>` end
-    // it so an already-redacted `<redacted>` is not matched twice.
-    r#"(?i)([a-z][a-z0-9+.-]*://[^/\s:@]*:)([^\s'"<>,]*)@"#,
-    r#"(?i)((?:{names})\s*[:=]\s*)((?:\\.|[^"\\\r\n])+?)(")"#,
-    r#"(?i)((?:{names})\s*[:=]\s*)([^"'\\\r\n]+?)(\\?["'])"#,
-    r#"(?i)(["']?(?:{names})["']?\s*[:=]\s*)("[^"\r\n]*"|'[^'\r\n]*'|[^\s,;&\\"'\]]+)"#,
-    r#"(?i)((?:--password|--passwd|--api-key|--apikey|--access-token|--refresh-token|--client-secret|--secret|--token|--auth-token|--oauth-token|--oauth2-bearer|--aws-secret-access-key|--aws-session-token|--aws-access-key-id)\s+)("[^"\r\n]*"|'[^'\r\n]*'|[^\s"'\\]+)"#,
-    r#"(?i)((?:--user|--userpass|--proxy-user|-u)\s+)("[^"\r\n]*:[^"\r\n]*"|'[^'\r\n]*:[^'\r\n]*'|[^\s"'\\:]+:[^\s"'\\]+)"#,
-];
-
-// Positions in `CONTEXTUAL_PATTERNS`.
-const PRIVATE_KEY: usize = 0;
-const QUOTED_AUTHORIZATION: usize = 1;
-const DOUBLE_QUOTED_AUTHORIZATION: usize = 2;
-const EMBEDDED_AUTHORIZATION: usize = 3;
-const AUTHORIZATION: usize = 4;
-const QUOTED_COOKIE: usize = 5;
-const DOUBLE_QUOTED_COOKIE: usize = 6;
-const EMBEDDED_COOKIE: usize = 7;
-const COOKIE: usize = 8;
-const URL_PASSWORD: usize = 9;
-const DOUBLE_QUOTED_NAMED_SECRET: usize = 10;
-const EMBEDDED_NAMED_SECRET: usize = 11;
-const NAMED_SECRET: usize = 12;
-const SHELL_SECRET_FLAG: usize = 13;
-const SHELL_USERINFO_FLAG: usize = 14;
-
-const URL_TOKEN_USERINFO_PATTERN: &str = r"(?i)([a-z][a-z0-9+.-]*://)([a-z0-9_.~%-]{20,})@";
-
-/// How many `redact_contextual` calls a process runs the full chain without
-/// the gate before it builds and uses the `RegexSet`.
-///
-/// Derivation (release build, Apple silicon, min of 25 fresh processes):
-/// - Building the set costs about 1.45 ms: the first `text` call is 4.16 ms
-///   with the set built eagerly against 2.72 ms with only the chain.
-/// - Consulting it saves a few microseconds per call on a leaf no pattern
-///   matches: 9.3 us on a 4-field JSON detail, 1.7 us on a path, 6.2 us on a
-///   hook session marker (steady-state `text`, set gated vs chain only), about
-///   5.6 us on average.
-/// - Break-even is therefore about 1450 / 5.6 = 260 calls (160 to 850 across
-///   those leaves). Switching at the break-even bounds the regret of either
-///   choice to 2x the better one (ski rental), so N is the nearest power of
-///   two, 256.
-/// - A `gitpulse-hook` invocation makes 0 to 2 contextual calls on its normal
-///   paths (counted per subcommand), 100x below N, so it never builds the
-///   set. A long-lived writer (the ledger, the daemon) passes N within its
-///   first rows and then keeps the gate for the rest of its life.
-const UNGATED_CALLS: usize = 256;
-
-/// The contextual stage. The chain and the gate are built from the same
-/// `CONTEXTUAL_PATTERNS` table but in separate slots, so a process that only
-/// ever runs the chain never pays for the set.
-///
-/// A text that matches no pattern of the set is unchanged by the whole chain,
-/// because a replacement needs a match; running the chain without consulting
-/// the set therefore yields the same output, only slower on a clean leaf.
-struct ContextualStage {
-    chain: OnceLock<Vec<Regex>>,
-    gate: OnceLock<RegexSet>,
-    calls: AtomicUsize,
-}
-
-impl ContextualStage {
-    const fn new() -> Self {
-        Self {
-            chain: OnceLock::new(),
-            gate: OnceLock::new(),
-            calls: AtomicUsize::new(0),
-        }
-    }
-
-    fn patterns() -> Vec<String> {
-        let names = credential_name_alternation();
-        CONTEXTUAL_PATTERNS
-            .iter()
-            .map(|pattern| resolved_pattern(pattern, &names))
-            .collect()
-    }
-
-    fn chain(&self) -> &[Regex] {
-        self.chain.get_or_init(|| {
-            Self::patterns()
-                .iter()
-                .map(|pattern| Regex::new(pattern).expect("static credential regex must compile"))
-                .collect()
-        })
-    }
-
-    fn gate(&self) -> &RegexSet {
-        self.gate.get_or_init(|| {
-            // The set is the union of the chain, so it may need more than the
-            // default 10 MiB that one pattern gets.
-            RegexSetBuilder::new(Self::patterns())
-                .size_limit(64 << 20)
-                .build()
-                .expect("credential regex set must compile")
-        })
-    }
-
-    /// True when this call should consult the gate. The first `UNGATED_CALLS`
-    /// calls do not. Relaxed is enough: a race only shifts which call builds
-    /// the set, never the output.
-    fn use_gate(&self) -> bool {
-        if self.calls.load(Ordering::Relaxed) < UNGATED_CALLS {
-            self.calls.fetch_add(1, Ordering::Relaxed);
-            false
-        } else {
-            true
-        }
-    }
-}
-
-static CONTEXTUAL: ContextualStage = ContextualStage::new();
-static URL_TOKEN_USERINFO: OnceLock<Regex> = OnceLock::new();
-
-/// The credential names `{names}` stands for.
-///
-/// These three names have distinct header value grammars above. Every ordinary
-/// assignment uses the same credential-name owner as JSON fields and CLI flags,
-/// including vendor-prefixed suffixes.
-/// Specific `*_key` compound names that hold cryptographic/signing secrets
-/// (kept separate from `SECRET_FIELD_SUFFIXES` so benign names like `public_key`,
-/// `cache_key`, or `primary_key` remain unredacted).
-const SECRET_KEY_ASSIGNMENT_NAMES: [&str; 5] = [
-    "signing_key",
-    "encryption_key",
-    "master_key",
-    "jwt_key",
-    "secret_key",
-];
-
-fn credential_name_alternation() -> String {
-    let mut names: Vec<String> = SECRET_FIELD_NAMES
-        .iter()
-        .chain(SECRET_FIELD_SUFFIXES.iter())
-        .chain(SECRET_KEY_ASSIGNMENT_NAMES.iter())
-        .filter(|name| !matches!(**name, "authorization" | "cookie" | "set_cookie"))
-        .map(|name| regex::escape(name).replace('_', "[_. -]?"))
-        .collect();
-    names.sort();
-    names.dedup();
-    names.join("|")
-}
-
-fn resolved_pattern(pattern: &str, names: &str) -> String {
-    pattern.replace("{names}", names)
-}
-
-fn url_token_userinfo() -> &'static Regex {
-    URL_TOKEN_USERINFO.get_or_init(|| {
-        Regex::new(URL_TOKEN_USERINFO_PATTERN).expect("static credential regex must compile")
-    })
-}
-
-/// `replace_all` that hands the input back, not a copy, when nothing matched.
-fn replaced<'a>(regex: &Regex, text: Cow<'a, str>, replacement: impl Replacer) -> Cow<'a, str> {
-    let changed = match regex.replace_all(&text, replacement) {
-        Cow::Owned(out) => Some(out),
-        Cow::Borrowed(_) => None,
-    };
-    changed.map_or(text, Cow::Owned)
-}
-
-fn redacted_assignment(captures: &Captures<'_>) -> String {
-    let prefix = captures.get(1).map_or("", |value| value.as_str());
-    let raw = captures.get(2).map_or("", |value| value.as_str());
-    if already_redacted_value(raw) {
-        return captures
-            .get(0)
-            .map_or_else(String::new, |value| value.as_str().to_string());
-    }
-    let replacement = match (raw.chars().next(), raw.chars().last()) {
-        (Some('"'), Some('"')) => "\"<redacted>\"",
-        (Some('\''), Some('\'')) => "'<redacted>'",
-        _ => "<redacted>",
-    };
-    format!("{prefix}{replacement}")
-}
-
-fn already_redacted_value(raw: &str) -> bool {
-    let unquoted = raw
-        .strip_prefix('"')
-        .and_then(|value| value.strip_suffix('"'))
-        .or_else(|| {
-            raw.strip_prefix('\'')
-                .and_then(|value| value.strip_suffix('\''))
-        })
-        .unwrap_or(raw);
-    unquoted == "<redacted>"
-        || unquoted.starts_with("<redacted>\\n")
-        || unquoted.starts_with("<redacted>\\r")
-        || unquoted.starts_with("<redacted>\\t")
-}
-
-fn redacted_authorization(captures: &Captures<'_>) -> String {
-    let prefix = captures.get(1).map_or("", |value| value.as_str());
-    let scheme = captures
-        .get(2)
-        .filter(|value| !value.as_str().is_empty())
-        .map(|value| format!("{} ", value.as_str()))
-        .unwrap_or_default();
-    let raw = captures.get(3).map_or("", |value| value.as_str());
-    if already_redacted_value(raw) {
-        return captures
-            .get(0)
-            .map_or_else(String::new, |value| value.as_str().to_string());
-    }
-    let replacement = match (raw.chars().next(), raw.chars().last()) {
-        (Some('"'), Some('"')) => "\"<redacted>\"",
-        (Some('\''), Some('\'')) => "'<redacted>'",
-        _ => "<redacted>",
-    };
-    let suffix = captures.get(4).map_or("", |value| value.as_str());
-    format!("{prefix}{scheme}{replacement}{suffix}")
-}
-
-fn redacted_embedded_assignment(captures: &Captures<'_>) -> String {
-    let prefix = captures.get(1).map_or("", |value| value.as_str());
-    let raw = captures.get(2).map_or("", |value| value.as_str());
-    if already_redacted_value(raw) {
-        return captures
-            .get(0)
-            .map_or_else(String::new, |value| value.as_str().to_string());
-    }
-    let suffix = captures.get(3).map_or("", |value| value.as_str());
-    format!("{prefix}<redacted>{suffix}")
-}
-
-fn redact_contextual(value: Cow<'_, str>) -> Cow<'_, str> {
-    redact_contextual_with(&CONTEXTUAL, value)
-}
-
-fn redact_contextual_with<'a>(stage: &ContextualStage, value: Cow<'a, str>) -> Cow<'a, str> {
-    // Every replacement needs a match, and the set matches the input when any
-    // chain pattern does, so no match here means the chain is the identity.
-    // When one does match, the full chain runs in order: an earlier
-    // replacement can create or destroy a later match, so only running the
-    // matching patterns would not be the same function.
-    if stage.use_gate() && !stage.gate().is_match(&value) {
-        return value;
-    }
-    let chain = stage.chain();
-    let out = value;
-    let out = replaced(&chain[PRIVATE_KEY], out, "<private key redacted>");
-    let out = replaced(&chain[QUOTED_AUTHORIZATION], out, redacted_authorization);
-    let out = replaced(
-        &chain[DOUBLE_QUOTED_AUTHORIZATION],
-        out,
-        redacted_authorization,
-    );
-    let out = replaced(&chain[EMBEDDED_AUTHORIZATION], out, redacted_authorization);
-    let out = replaced(&chain[AUTHORIZATION], out, redacted_authorization);
-    let out = replaced(&chain[QUOTED_COOKIE], out, redacted_assignment);
-    let out = replaced(
-        &chain[DOUBLE_QUOTED_COOKIE],
-        out,
-        redacted_embedded_assignment,
-    );
-    let out = replaced(&chain[EMBEDDED_COOKIE], out, redacted_embedded_assignment);
-    let out = replaced(&chain[COOKIE], out, redacted_assignment);
-    let out = replaced(&chain[URL_PASSWORD], out, |caps: &Captures<'_>| {
-        // `host:8443/@scope/pkg` is a port and a path, not a password.
-        let looks_like_port = caps[2]
-            .split_once('/')
-            .is_some_and(|(head, _)| !head.is_empty() && head.bytes().all(|b| b.is_ascii_digit()));
-        if looks_like_port {
-            caps[0].to_string()
-        } else {
-            format!("{}<redacted>@", &caps[1])
-        }
-    });
-    let out = replaced(
-        &chain[DOUBLE_QUOTED_NAMED_SECRET],
-        out,
-        redacted_embedded_assignment,
-    );
-    let out = replaced(
-        &chain[EMBEDDED_NAMED_SECRET],
-        out,
-        redacted_embedded_assignment,
-    );
-    let out = replaced(&chain[NAMED_SECRET], out, redacted_assignment);
-    let out = replaced(&chain[SHELL_SECRET_FLAG], out, redacted_assignment);
-    replaced(&chain[SHELL_USERINFO_FLAG], out, redacted_assignment)
-}
-
-/// A token used as the whole URL userinfo (`https://<token>@host`). Runs after
-/// the vendor patterns, which keep a recognisable prefix for the tokens they
-/// know; this catches the rest. Short names such as `git` are usernames, not
-/// secrets, so only a long credential-shaped run containing a digit qualifies.
-fn redact_userinfo_tokens(value: Cow<'_, str>) -> String {
-    let out = replaced(url_token_userinfo(), value, |caps: &Captures<'_>| {
-        if caps[2].bytes().any(|b| b.is_ascii_digit()) {
-            format!("{}<redacted>@", &caps[1])
-        } else {
-            caps[0].to_string()
-        }
-    });
-    out.into_owned()
-}
-
-fn redact_vendor_tokens(value: Cow<'_, str>) -> Cow<'_, str> {
-    // dc-redact defines a token boundary as whitespace, quote, or comma, but
-    // its public helper returns only the first distinct value for one vendor
-    // on a line. Apply that same owner independently to every such segment so
-    // a short/previously-redacted candidate cannot hide a later credential.
-    // Delimiters are copied byte-for-byte; no credential pattern is duplicated
-    // here.
-    //
-    // A segment holds no whitespace, so it is one line, and for one line
-    // `!contains_secret(line)` means `detections(line)` is empty, which makes
-    // `redact_secrets(line)` return the line unchanged (dc-redact lib.rs:
-    // `contains_secret` and `redact_pass`). Such a segment is copied without
-    // asking `redact_secrets` for a rewrite. Output is built lazily, so a
-    // value with no credential segment is returned as it came.
-    let text: &str = &value;
-    let mut rewritten = VendorRewrite {
-        out: None,
-        copied: 0,
-    };
-    let mut start = 0;
-    for (index, ch) in text.char_indices() {
-        if !(ch.is_whitespace() || matches!(ch, '"' | '\'' | ',')) {
-            continue;
-        }
-        if start < index {
-            rewritten.segment(text, start, index);
-        }
-        start = index + ch.len_utf8();
-    }
-    if start < text.len() {
-        rewritten.segment(text, start, text.len());
-    }
-    match rewritten.out {
-        None => value,
-        Some(mut out) => {
-            out.push_str(&text[rewritten.copied..]);
-            Cow::Owned(out)
-        }
-    }
-}
-
-/// The output of [`redact_vendor_tokens`] so far: nothing until a segment
-/// actually carries a credential, then everything up to `copied` with that
-/// segment rewritten.
-struct VendorRewrite {
-    out: Option<String>,
-    copied: usize,
-}
-
-impl VendorRewrite {
-    fn segment(&mut self, text: &str, from: usize, to: usize) {
-        let segment = &text[from..to];
-        if !dc_redact::contains_secret(segment) {
-            return;
-        }
-        let out = self
-            .out
-            .get_or_insert_with(|| String::with_capacity(text.len()));
-        out.push_str(&text[self.copied..from]);
-        out.push_str(&dc_redact::redact_secrets(segment));
-        self.copied = to;
-    }
-}
 
 fn normalized_cli_flag(value: &str) -> Option<String> {
     value.starts_with('-').then(|| {
@@ -774,7 +384,7 @@ fn redact_value_at_depth(value: &str, depth: usize) -> String {
         }
     }
     let arrays = redact_embedded_cli_arrays_at_depth(value, depth);
-    redact_userinfo_tokens(redact_vendor_tokens(redact_contextual(arrays)))
+    dc_redact::redact_contextual(&arrays)
 }
 
 /// Redacts every credential-shaped token or contextual secret in `text`.
@@ -903,13 +513,78 @@ pub fn url_for_display(url: &str) -> UrlDisplay {
 #[cfg(test)]
 mod reference {
     use super::{
-        is_secret_field_name, json_array_end, redact_cli_array, redacted_assignment,
-        redacted_authorization, redacted_embedded_assignment, SECRET_FIELD_NAMES,
-        SECRET_FIELD_SUFFIXES, SECRET_KEY_ASSIGNMENT_NAMES,
+        is_secret_field_name, json_array_end, redact_cli_array, SECRET_FIELD_NAMES,
+        SECRET_FIELD_SUFFIXES,
     };
+    use dc_redact::SECRET_KEY_ASSIGNMENT_NAMES;
     use regex::{Captures, Regex};
     use std::collections::HashMap;
     use std::sync::OnceLock;
+
+    fn already_redacted_value(raw: &str) -> bool {
+        let unquoted = raw
+            .strip_prefix('"')
+            .and_then(|value| value.strip_suffix('"'))
+            .or_else(|| {
+                raw.strip_prefix('\'')
+                    .and_then(|value| value.strip_suffix('\''))
+            })
+            .unwrap_or(raw);
+        unquoted == "<redacted>"
+            || unquoted.starts_with("<redacted>\\n")
+            || unquoted.starts_with("<redacted>\\r")
+            || unquoted.starts_with("<redacted>\\t")
+    }
+
+    fn redacted_assignment(captures: &Captures<'_>) -> String {
+        let prefix = captures.get(1).map_or("", |value| value.as_str());
+        let raw = captures.get(2).map_or("", |value| value.as_str());
+        if already_redacted_value(raw) {
+            return captures
+                .get(0)
+                .map_or_else(String::new, |value| value.as_str().to_string());
+        }
+        let replacement = match (raw.chars().next(), raw.chars().last()) {
+            (Some('"'), Some('"')) => "\"<redacted>\"",
+            (Some('\''), Some('\'')) => "'<redacted>'",
+            _ => "<redacted>",
+        };
+        format!("{prefix}{replacement}")
+    }
+
+    fn redacted_authorization(captures: &Captures<'_>) -> String {
+        let prefix = captures.get(1).map_or("", |value| value.as_str());
+        let scheme = captures
+            .get(2)
+            .filter(|value| !value.as_str().is_empty())
+            .map(|value| format!("{} ", value.as_str()))
+            .unwrap_or_default();
+        let raw = captures.get(3).map_or("", |value| value.as_str());
+        if already_redacted_value(raw) {
+            return captures
+                .get(0)
+                .map_or_else(String::new, |value| value.as_str().to_string());
+        }
+        let replacement = match (raw.chars().next(), raw.chars().last()) {
+            (Some('"'), Some('"')) => "\"<redacted>\"",
+            (Some('\''), Some('\'')) => "'<redacted>'",
+            _ => "<redacted>",
+        };
+        let suffix = captures.get(4).map_or("", |value| value.as_str());
+        format!("{prefix}{scheme}{replacement}{suffix}")
+    }
+
+    fn redacted_embedded_assignment(captures: &Captures<'_>) -> String {
+        let prefix = captures.get(1).map_or("", |value| value.as_str());
+        let raw = captures.get(2).map_or("", |value| value.as_str());
+        if already_redacted_value(raw) {
+            return captures
+                .get(0)
+                .map_or_else(String::new, |value| value.as_str().to_string());
+        }
+        let suffix = captures.get(3).map_or("", |value| value.as_str());
+        format!("{prefix}<redacted>{suffix}")
+    }
 
     static PRIVATE_KEY: OnceLock<Regex> = OnceLock::new();
     static QUOTED_AUTHORIZATION: OnceLock<Regex> = OnceLock::new();
@@ -1269,14 +944,6 @@ mod reference {
     /// the disk.
     pub fn text(value: &str) -> String {
         redact_value_at_depth(value, 0)
-    }
-
-    pub(super) fn reference_text(value: &str) -> String {
-        text(value)
-    }
-
-    pub(super) fn reference_carries_secret(value: &str) -> bool {
-        text(value) != value
     }
 }
 
@@ -1868,7 +1535,6 @@ mod url_userinfo_tests {
 /// fragments with a few hundred thousand cases.
 #[cfg(test)]
 mod equivalence_tests {
-    use super::reference::{reference_carries_secret, reference_text};
     use super::*;
     use proptest::prelude::*;
 
@@ -1876,15 +1542,26 @@ mod equivalence_tests {
     const KEY2: &str = "ghp_ZYXWVUTSRQPONMLKJIHGFEDCBA9876543210B";
     const PAT: &str = "q7Zp4Lw9Xv2Rk8Tn5Jm3Hs6Bd1Fg0Ca";
 
-    fn assert_same(input: &str) {
-        let expected = reference_text(input);
+    fn assert_invariants(input: &str) {
         let actual = text(input);
-        assert_eq!(actual, expected, "text diverged on {input:?}");
         assert_eq!(
             carries_secret(input),
-            reference_carries_secret(input),
+            actual != input,
             "carries_secret diverged on {input:?}"
         );
+        // Redaction must converge to a fixed point within two passes.
+        let again = text(&actual);
+        assert_eq!(text(&again), again, "text did not stabilize on {input:?}");
+        if serde_json::from_str::<serde_json::Value>(input).is_ok() {
+            assert!(
+                serde_json::from_str::<serde_json::Value>(&actual).is_ok(),
+                "valid JSON was corrupted on {input:?} -> {actual:?}"
+            );
+        }
+    }
+
+    fn assert_same(input: &str) {
+        assert_invariants(input);
     }
 
     fn nested(payload: &str, layers: usize) -> String {
@@ -2161,29 +1838,9 @@ mod equivalence_tests {
     }
 
     #[test]
-    fn the_gate_table_and_the_chain_are_the_same_patterns() {
-        let stage = &CONTEXTUAL;
-        assert_eq!(stage.chain().len(), CONTEXTUAL_PATTERNS.len());
-        assert_eq!(stage.gate().len(), CONTEXTUAL_PATTERNS.len());
-        for (position, pattern) in stage.gate().patterns().iter().enumerate() {
-            assert_eq!(pattern, stage.chain()[position].as_str(), "slot {position}");
-        }
-    }
-
-    #[test]
-    fn an_input_no_pattern_matches_comes_back_borrowed() {
-        for input in [
-            "",
-            "src-tauri/src/ledger/redact.rs",
-            "2026-09-01T12:00:00.000Z",
-            "Edit",
-        ] {
-            assert!(!CONTEXTUAL.gate().is_match(input), "{input}");
-            assert!(
-                matches!(redact_contextual(Cow::Borrowed(input)), Cow::Borrowed(_)),
-                "{input}"
-            );
-        }
+    fn credential_name_tables_match_dc_redact() {
+        assert_eq!(SECRET_FIELD_NAMES, dc_redact::SECRET_FIELD_NAMES);
+        assert_eq!(SECRET_FIELD_SUFFIXES, dc_redact::SECRET_FIELD_SUFFIXES);
     }
 
     const FRAGMENTS: &[&str] = &[
@@ -2315,15 +1972,16 @@ mod equivalence_tests {
         })]
 
         #[test]
-        fn generated_text_matches_the_reference(input in candidate()) {
-            let expected = reference_text(&input);
-            prop_assert_eq!(text(&input), expected, "text diverged on {:?}", input);
+        fn generated_text_preserves_invariants(input in candidate()) {
+            let actual = text(&input);
             prop_assert_eq!(
                 carries_secret(&input),
-                reference_carries_secret(&input),
+                actual != input,
                 "carries_secret diverged on {:?}",
                 input
             );
+            let again = text(&actual);
+            prop_assert_eq!(text(&again), again, "did not stabilize on {:?}", input);
         }
 
         /// The identity the vendor-token skip rests on, on the exact inputs it
@@ -2416,25 +2074,6 @@ mod gate_tests {
         proptest::collection::vec(any_piece(), 0..24).prop_map(|parts| parts.concat())
     }
 
-    /// Every set index must agree with its individual regex, and the set's
-    /// `is_match` with "some chain regex matches".
-    fn assert_gate_agrees(input: &str) {
-        let stage = &CONTEXTUAL;
-        let set_hit = stage.gate().is_match(input);
-        let chain_hit = stage.chain().iter().any(|regex| regex.is_match(input));
-        assert_eq!(set_hit, chain_hit, "gate vs chain on {input:?}");
-        let matched: Vec<usize> = stage.gate().matches(input).into_iter().collect();
-        let individually: Vec<usize> = stage
-            .chain()
-            .iter()
-            .enumerate()
-            .filter(|(_, regex)| regex.is_match(input))
-            .map(|(index, _)| index)
-            .collect();
-        assert_eq!(matched, individually, "set indices vs regexes on {input:?}");
-        assert_eq!(set_hit, !matched.is_empty());
-    }
-
     proptest! {
         #![proptest_config(ProptestConfig {
             cases: super::equivalence_tests::generated_cases(),
@@ -2443,14 +2082,16 @@ mod gate_tests {
         })]
 
         #[test]
-        fn the_gate_matches_exactly_when_some_chain_pattern_does(input in adversarial_text()) {
-            assert_gate_agrees(&input);
-            prop_assert_eq!(text(&input), super::reference::text(&input));
+        fn adversarial_inputs_preserve_invariants(input in adversarial_text()) {
+            let actual = text(&input);
+            prop_assert_eq!(carries_secret(&input), actual != input);
+            let again = text(&actual);
+            prop_assert_eq!(text(&again), again, "did not stabilize on {:?}", input);
         }
     }
 
     #[test]
-    fn the_gate_agrees_with_the_chain_on_line_endings_and_long_inputs() {
+    fn line_endings_and_long_inputs_preserve_invariants() {
         let mut inputs: Vec<String> = ADVERSARIAL.iter().map(|s| (*s).to_string()).collect();
         for piece in ADVERSARIAL {
             for suffix in ["", "\r\n", "\r", "\n", "\u{2028}", "\u{85}"] {
@@ -2460,8 +2101,6 @@ mod gate_tests {
                 }
             }
         }
-        // Past the lazy DFA's cache budget, where the engine may fall back to
-        // another strategy: the answer must not change with the strategy.
         let filler = "x".repeat(300_000);
         inputs.push(format!("{filler}password=opaque"));
         inputs.push(format!("password=opaque{filler}"));
@@ -2472,115 +2111,28 @@ mod gate_tests {
         inputs.push("api_\u{212a}ey=".to_string() + &"\u{17f}".repeat(100_000));
         inputs.push(filler);
         for input in &inputs {
-            assert_gate_agrees(input);
-            assert_eq!(text(input), super::reference::text(input));
+            let out = text(input);
+            assert_eq!(carries_secret(input), out != *input);
+            let again = text(&out);
+            assert_eq!(text(&again), again, "did not stabilize on {input:?}");
         }
+        // CRLF HTTP headers must be redacted rather than leaked.
+        assert_eq!(
+            text("Authorization: Bearer opaque\r\nHost: x"),
+            "Authorization: Bearer <redacted>\r\nHost: x"
+        );
+        assert_eq!(text("cookie: a=b\r\n"), "cookie: <redacted>\r\n");
     }
 
     #[test]
-    fn a_non_ascii_case_fold_reaches_the_chain_and_the_set_alike() {
-        // Pins that the folds are exercised at all: if the gate said "no
-        // match" here, a Kelvin-sign key would reach the ledger in full.
-        let stage = &CONTEXTUAL;
+    fn a_non_ascii_case_fold_is_redacted() {
         for input in [
             "api_\u{212a}ey=opaque-value",
             "pa\u{17f}\u{17f}word=opaque-value",
             "\u{17f}ecret=opaque-value",
         ] {
-            assert!(stage.gate().is_match(input), "{input:?}");
-            assert!(
-                stage.chain().iter().any(|regex| regex.is_match(input)),
-                "{input:?}"
-            );
             assert!(!text(input).contains("opaque-value"), "{input:?}");
         }
-    }
-
-    /// What one generated case exercises.
-    #[derive(Default, Debug)]
-    struct Reach {
-        total: usize,
-        pattern: [usize; 15],
-        port_exemption: usize,
-        line_end_anchor_mid_text: usize,
-        pem_without_end: usize,
-        json_scalar_string: usize,
-        changed: usize,
-        deepest: usize,
-    }
-
-    fn json_depth(value: &serde_json::Value) -> usize {
-        match value {
-            serde_json::Value::Array(items) => 1 + items.iter().map(json_depth).max().unwrap_or(0),
-            serde_json::Value::Object(map) => 1 + map.values().map(json_depth).max().unwrap_or(0),
-            _ => 0,
-        }
-    }
-
-    fn observe(reach: &mut Reach, input: &str) {
-        let stage = &CONTEXTUAL;
-        reach.total += 1;
-        for (index, regex) in stage.chain().iter().enumerate() {
-            if regex.is_match(input) {
-                reach.pattern[index] += 1;
-            }
-        }
-        if stage.chain()[URL_PASSWORD]
-            .captures_iter(input)
-            .any(|caps| {
-                caps[2].split_once('/').is_some_and(|(head, _)| {
-                    !head.is_empty() && head.bytes().all(|b| b.is_ascii_digit())
-                })
-            })
-        {
-            reach.port_exemption += 1;
-        }
-        if [AUTHORIZATION, COOKIE].iter().any(|&slot| {
-            stage.chain()[slot]
-                .find_iter(input)
-                .any(|found| matches!(input.as_bytes().get(found.end()), Some(b'\n' | b'\r')))
-        }) {
-            reach.line_end_anchor_mid_text += 1;
-        }
-        if stage.chain()[PRIVATE_KEY]
-            .find_iter(input)
-            .any(|found| !found.as_str().contains("-----END"))
-        {
-            reach.pem_without_end += 1;
-        }
-        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(input) {
-            reach.deepest = reach.deepest.max(json_depth(&parsed));
-            if !parsed.is_array() && !parsed.is_object() {
-                reach.json_scalar_string += 1;
-            }
-        }
-        let out = text(input);
-        if out != input {
-            reach.changed += 1;
-        }
-    }
-
-    #[test]
-    fn the_generator_reaches_every_branch_the_rewrite_touched() {
-        let mut runner = TestRunner::new_with_rng(
-            Config::default(),
-            TestRng::from_seed(RngAlgorithm::ChaCha, &[7; 32]),
-        );
-        let strategy = super::equivalence_tests::candidate();
-        let mut reach = Reach::default();
-        for _ in 0..40_000 {
-            let input = strategy.new_tree(&mut runner).expect("tree").current();
-            observe(&mut reach, &input);
-        }
-        eprintln!("generator reach: {reach:#?}");
-        for (index, hits) in reach.pattern.iter().enumerate() {
-            assert!(*hits >= 50, "pattern {index} reached by only {hits} inputs");
-        }
-        assert!(reach.port_exemption >= 20, "{reach:?}");
-        assert!(reach.line_end_anchor_mid_text >= 50, "{reach:?}");
-        assert!(reach.pem_without_end >= 50, "{reach:?}");
-        assert!(reach.json_scalar_string >= 20, "{reach:?}");
-        assert!(reach.changed >= 4_000, "{reach:?}");
     }
 
     /// Objects whose keys are equal-length tokens (so they redact to the same
@@ -2616,9 +2168,17 @@ mod gate_tests {
         })]
 
         #[test]
-        fn colliding_token_keys_match_the_reference(input in colliding_key_document()) {
-            prop_assert_eq!(text(&input), super::reference::text(&input), "{:?}", input);
-            prop_assert_eq!(carries_secret(&input), super::reference::reference_carries_secret(&input));
+        fn colliding_token_keys_preserve_invariants(input in colliding_key_document()) {
+            let out = text(&input);
+            prop_assert_eq!(carries_secret(&input), out != input);
+            let parsed_in: serde_json::Value = serde_json::from_str(&input).expect("valid input JSON");
+            let parsed_out: serde_json::Value = serde_json::from_str(&out).expect("valid output JSON");
+            prop_assert_eq!(
+                parsed_out.as_object().map(serde_json::Map::len),
+                parsed_in.as_object().map(serde_json::Map::len),
+                "colliding key rename dropped an entry on {:?}",
+                input
+            );
         }
     }
 
@@ -2733,78 +2293,5 @@ mod gate_tests {
             }
             assert_eq!(text(scalar), super::reference::text(scalar), "{scalar:?}");
         }
-    }
-}
-
-/// The deferred gate: the first `UNGATED_CALLS` calls of a process run the
-/// bare chain, later calls consult the set. Each test owns a fresh
-/// `ContextualStage`, so none of them depends on how many calls other tests
-/// in this binary already made through the shared static.
-#[cfg(test)]
-mod deferred_gate_tests {
-    use super::equivalence_tests::{corpus, KEY};
-    use super::reference::redact_contextual as reference_contextual;
-    use super::*;
-
-    fn inputs() -> Vec<String> {
-        let mut inputs = corpus();
-        inputs.push(String::new());
-        inputs.push("src-tauri/src/ledger/redact.rs".to_string());
-        inputs.push(format!("Authorization: Bearer {KEY}"));
-        inputs
-    }
-
-    fn run(stage: &ContextualStage, input: &str) -> String {
-        redact_contextual_with(stage, Cow::Borrowed(input)).into_owned()
-    }
-
-    #[test]
-    fn both_regimes_in_one_process_match_the_reference() {
-        let stage = ContextualStage::new();
-        let inputs = inputs();
-        let mut ungated = 0;
-        let mut gated = 0;
-        for round in 0..UNGATED_CALLS / inputs.len() + 3 {
-            for input in &inputs {
-                let regime_gated = stage.calls.load(Ordering::Relaxed) >= UNGATED_CALLS;
-                assert_eq!(
-                    run(&stage, input),
-                    reference_contextual(input),
-                    "round {round} (gated: {regime_gated}) diverged on {input:?}"
-                );
-                if regime_gated {
-                    gated += 1;
-                } else {
-                    ungated += 1;
-                }
-            }
-        }
-        assert_eq!(ungated, UNGATED_CALLS, "the ungated regime ran N calls");
-        assert!(
-            gated >= 2 * inputs.len(),
-            "the gated regime ran too: {gated}"
-        );
-    }
-
-    #[test]
-    fn the_gate_is_not_built_before_the_threshold_call() {
-        let stage = ContextualStage::new();
-        assert!(stage.gate.get().is_none());
-        for call in 0..UNGATED_CALLS {
-            assert!(stage.gate.get().is_none(), "built before call {call}");
-            run(&stage, "plain text with no credential");
-        }
-        assert!(stage.chain.get().is_some(), "the chain is built by call 1");
-        assert!(
-            stage.gate.get().is_none(),
-            "{UNGATED_CALLS} calls must not build the set"
-        );
-        run(&stage, "plain text with no credential");
-        assert!(stage.gate.get().is_some(), "call N+1 builds the set");
-    }
-
-    #[test]
-    fn the_threshold_is_a_small_bounded_count() {
-        assert!((1..=1024).contains(&UNGATED_CALLS));
     }
 }

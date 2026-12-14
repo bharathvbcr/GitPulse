@@ -226,6 +226,11 @@ fn install_lease_links() {
     if let Err(error) = sysload::lease::ensure_links(&config, &hook) {
         log::warn!(target: "leases", "build lease links not installed: {error}");
     }
+    if let Err(error) =
+        sysload::lease::ensure_git_shim_link(&config, &hook, tool_config::git_shim_enabled())
+    {
+        log::warn!(target: "leases", "git shim link not updated: {error}");
+    }
 }
 
 #[cfg(feature = "gui")]

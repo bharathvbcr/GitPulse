@@ -2418,7 +2418,7 @@ fn build_pty_command(
     // `env` overrides are applied, so a Waylode or waylode-ptyd started
     // inside an existing agent shell never leaks a parent token or triggers a
     // nested-session error.
-    const SCRUB_ENV_KEYS: [&str; 20] = [
+    const SCRUB_ENV_KEYS: [&str; 23] = [
         crate::agent_env::CLAUDE_CODE,
         crate::agent_env::CLAUDE_CODE_ENTRYPOINT,
         orchestrate::SESSION_TOKEN_ENV,
@@ -2435,6 +2435,9 @@ fn build_pty_command(
         crate::hooks::lease_env::LEGACY_BIN_ENV,
         crate::hooks::lease_env::HELD_ENV,
         crate::hooks::lease_env::LEGACY_HELD_ENV,
+        crate::hooks::lease_env::GIT_SHIM_ENABLED_ENV,
+        crate::hooks::lease_env::GIT_SHIM_HELD_ENV,
+        crate::hooks::lease_env::GIT_SHIM_OVERRIDE_ENV,
         crate::sysload::RUN_ID_ENV,
         crate::sysload::LEGACY_RUN_ID_ENV,
         crate::hooks::AGENT_KIND_ENV,
@@ -5484,6 +5487,23 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
         let config = crate::tool_config::default_config_dir();
         for (name, value) in
             crate::sysload::lease::launch_env(config.as_deref(), existing.as_deref(), enabled)
+        {
+            match value {
+                Some(value) => cmd.env(name, value),
+                None => cmd.env_remove(name),
+            }
+        }
+    }
+    // Opt-in transparent `git` shim for both managed terminals and agent
+    // sessions. Off by default (`git_shim_enabled == false`); when enabled,
+    // prepends `lease-bin` (deduplicated) and exports `WAYLODE_GIT_SHIM_ENABLED=1`
+    // while keeping `WAYLODE_GIT_SHIM_HELD` / `WAYLODE_GIT_SHIM_OVERRIDE` stripped.
+    #[cfg(unix)]
+    if crate::tool_config::git_shim_enabled() {
+        let existing = cmd.get_env("PATH").map(std::ffi::OsStr::to_os_string);
+        let config = crate::tool_config::default_config_dir();
+        for (name, value) in
+            crate::sysload::lease::git_shim_launch_env(config.as_deref(), existing.as_deref(), true)
         {
             match value {
                 Some(value) => cmd.env(name, value),
