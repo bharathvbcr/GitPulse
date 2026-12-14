@@ -245,7 +245,8 @@ file; Overview embeds branch stack hierarchy. **Fleet** compares repositories ac
 
 The [feature reference](docs/FEATURES.md) describes each surface and its limits.
 The [changelog](CHANGELOG.md) records release changes; [open qualification](https://github.com/bharathvbcr/GitPulse/blob/90362c2eaee356294574da6427a637c048fbcf18/docs/QUALIFICATION.md)
-tracks remaining platform, provider, and performance checks.
+tracks remaining platform, provider, and performance checks, and [performance receipts](docs/PERFORMANCE.md)
+track the self-hosted Apple Silicon macOS soak & Electron baseline lab ([`self-hosted-macos-arm64.json`](src-tauri/benches/baselines/self-hosted-macos-arm64.json), [`macos-latest.json`](src-tauri/benches/baselines/macos-latest.json), [`ubuntu-latest.json`](src-tauri/benches/baselines/ubuntu-latest.json)).
 
 ![DevMap dependency map as a globe, with main.rs selected and its connections traced](docs/assets/devmap-globe.webp)
 

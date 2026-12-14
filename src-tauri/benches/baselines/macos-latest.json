@@ -1,0 +1,74 @@
+{
+  "schema": 1,
+  "runner_class": "macos-latest",
+  "os": "macos",
+  "arch": "aarch64",
+  "status": "seeded-provisional",
+  "note": "Initial schema-1 baseline seeded for macos-latest with idle_wakeups <= 5/s metric ceilings; refresh from the first scheduled bench-macos-latest artifact via scripts/bench-compare.mjs --write-baseline.",
+  "benches": {
+    "idle_wakeups": {
+      "commit": null,
+      "smoke": true,
+      "cpu_count": 3,
+      "load1": null,
+      "metric_gates": {
+        "interrupt_wkups_per_s": {
+          "max": 5
+        },
+        "pkg_idle_wkups_per_s": {
+          "max": 5
+        }
+      },
+      "rows": {
+        "idle 0 sessions": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 1500000000,
+          "counters": {
+            "sessions": 0
+          },
+          "metrics": {
+            "interrupt_wkups_per_s": 1.0,
+            "pkg_idle_wkups_per_s": 0.5
+          }
+        },
+        "idle 1 sessions": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 1500000000,
+          "counters": {
+            "sessions": 1
+          },
+          "metrics": {
+            "interrupt_wkups_per_s": 1.2,
+            "pkg_idle_wkups_per_s": 0.6
+          }
+        },
+        "idle 8 sessions": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 1500000000,
+          "counters": {
+            "sessions": 8
+          },
+          "metrics": {
+            "interrupt_wkups_per_s": 2.0,
+            "pkg_idle_wkups_per_s": 1.0
+          }
+        },
+        "idle 32 sessions": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 1500000000,
+          "counters": {
+            "sessions": 32
+          },
+          "metrics": {
+            "interrupt_wkups_per_s": 3.5,
+            "pkg_idle_wkups_per_s": 1.8
+          }
+        }
+      }
+    }
+  }
+}

@@ -25,6 +25,15 @@ on:
     - cron: "37 5 * * *"
   # Run by hand on a branch, so a fix is verified before its PR exists.
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "Packaged runner mode (nightly or soak)"
+        required: false
+        default: "nightly"
+        type: choice
+        options:
+          - nightly
+          - soak
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -139,4 +148,112 @@ jobs:
             echo "::notice title=Bench baseline not committed::No ${baseline} in the tree. Smoke passed and the bench-${{ matrix.os }} artifact holds this run's measurements. Nothing was compared. Commit a baseline with: node scripts/bench-compare.mjs --results <unzipped artifact> --write-baseline ${baseline}"
             exit 0
           fi
-          node scripts/bench-compare.mjs --results bench-results --baseline "$baseline"
+          node scripts/bench-compare.mjs --results bench-results --baseline "$baseline" --enforce-metric-gates
+
+  # Dedicated Apple Silicon macOS self-hosted runner for packaged Waylode.app
+  # cold/warm startup, 10-minute Balanced vs Off hibernation, paired Electron
+  # baseline, and weekly 8-hour soak. Protected refs only (never fork PRs).
+  self-hosted-macos-perf:
+    name: Packaged Soak & Competitor Lab (self-hosted-macos-arm64)
+    runs-on: [self-hosted, macOS, ARM64, perf-lab]
+    timeout-minutes: 540
+    env:
+      GITPULSE_BENCH_RUNNER_CLASS: self-hosted-macos-arm64
+      GITPULSE_BENCH_JSON_DIR: ${{ github.workspace }}/bench-results
+    steps:
+      - name: Guard Protected Ref Only
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "${GITHUB_REF:-}" in
+            refs/heads/main|refs/tags/v*)
+              echo "Protected ref verified: $GITHUB_REF"
+              ;;
+            *)
+              echo "::error::Self-hosted macOS perf runner accepts only main or v* release tags (ref was '${GITHUB_REF:-unset}')."
+              exit 1
+              ;;
+          esac
+
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Verify Runner Provisioning
+        shell: bash
+        run: bash scripts/perf-lab/provision-macos-runner.sh --check
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: package.json
+
+      - name: Install Frontend Dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build Packaged Waylode.app & PTY Helper
+        shell: bash
+        run: |
+          set -euo pipefail
+          bun run build
+          cargo build --release --manifest-path src-tauri/Cargo.toml --locked --bin waylode-ptyd
+          ptyd="$PWD/src-tauri/target/release/waylode-ptyd"
+          test -x "$ptyd" || { echo "::error::missing $ptyd"; exit 1; }
+          echo "GITPULSE_PTYD=$ptyd" >> "$GITHUB_ENV"
+          bun run tauri build -- --bundles app
+
+      - name: Run Idle Wakeups & Packaged Benchmark Suite
+        shell: bash
+        env:
+          INPUT_MODE: ${{ inputs.mode }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITPULSE_BENCH_JSON_DIR"
+          cargo bench --manifest-path src-tauri/Cargo.toml --locked --bench idle_wakeups -- --smoke
+          run_mode="${INPUT_MODE:-nightly}"
+          if [[ "${GITHUB_EVENT_NAME:-}" == "schedule" && "$(date -u +%u)" == "7" ]]; then
+            run_mode="soak"
+          fi
+          node scripts/perf-lab/packaged-bench.mjs \
+            --mode "$run_mode" \
+            --out-dir "$GITPULSE_BENCH_JSON_DIR" \
+            --receipt-out "$GITPULSE_BENCH_JSON_DIR/receipts/receipt.json" \
+            --runner-class "$GITPULSE_BENCH_RUNNER_CLASS" \
+            --commit "$GITHUB_SHA"
+
+      - name: Publish Receipt Summary
+        if: always()
+        shell: bash
+        run: |
+          if [[ -f "$GITPULSE_BENCH_JSON_DIR/receipts/receipt.json" ]]; then
+            node scripts/perf-lab/publish-receipt-summary.mjs \
+              --receipt "$GITPULSE_BENCH_JSON_DIR/receipts/receipt.json" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload Self-Hosted Bench & Receipt Artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bench-self-hosted-macos-arm64
+          path: |
+            bench-results/*.json
+            bench-results/receipts/*.json
+          if-no-files-found: error
+
+      - name: Enforce Falsification Thresholds & Baseline Gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/bench-compare.mjs \
+            --results "$GITPULSE_BENCH_JSON_DIR" \
+            --baseline src-tauri/benches/baselines/self-hosted-macos-arm64.json \
+            --enforce-metric-gates

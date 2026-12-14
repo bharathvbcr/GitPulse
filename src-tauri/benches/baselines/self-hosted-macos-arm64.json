@@ -1,0 +1,168 @@
+{
+  "schema": 1,
+  "runner_class": "self-hosted-macos-arm64",
+  "os": "macos",
+  "arch": "aarch64",
+  "status": "seeded-provisional",
+  "note": "Initial schema-1 baseline with enforced falsification thresholds for the dedicated Apple Silicon macOS runner; overwrite with live receipts after three consecutive green quiet-host nightly runs via scripts/bench-compare.mjs --write-baseline.",
+  "benches": {
+    "idle_wakeups": {
+      "commit": null,
+      "smoke": true,
+      "cpu_count": 10,
+      "load1": null,
+      "metric_gates": {
+        "interrupt_wkups_per_s": {
+          "max": 5
+        },
+        "pkg_idle_wkups_per_s": {
+          "max": 5
+        }
+      },
+      "rows": {
+        "idle 0 sessions": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 1500000000,
+          "counters": {
+            "sessions": 0
+          },
+          "metrics": {
+            "interrupt_wkups_per_s": 1.0,
+            "pkg_idle_wkups_per_s": 0.4
+          }
+        },
+        "idle 1 sessions": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 1500000000,
+          "counters": {
+            "sessions": 1
+          },
+          "metrics": {
+            "interrupt_wkups_per_s": 1.2,
+            "pkg_idle_wkups_per_s": 0.5
+          }
+        },
+        "idle 8 sessions": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 1500000000,
+          "counters": {
+            "sessions": 8
+          },
+          "metrics": {
+            "interrupt_wkups_per_s": 1.8,
+            "pkg_idle_wkups_per_s": 0.8
+          }
+        },
+        "idle 32 sessions": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 1500000000,
+          "counters": {
+            "sessions": 32
+          },
+          "metrics": {
+            "interrupt_wkups_per_s": 3.0,
+            "pkg_idle_wkups_per_s": 1.5
+          }
+        }
+      }
+    },
+    "packaged_macos": {
+      "commit": null,
+      "smoke": false,
+      "cpu_count": 10,
+      "load1": null,
+      "metric_gates": {
+        "warm_startup_p50_s": {
+          "max": 2
+        },
+        "cold_startup_p50_s": {
+          "max": 4
+        },
+        "rss_beats_electron_ci95": {
+          "min": 1
+        },
+        "hibernation_phys_footprint_drop_pct": {
+          "min": 30
+        },
+        "dirty_webcontent_plus_gpu_mib": {
+          "max": 150
+        },
+        "hidden_cpu_pct": {
+          "max": 0.5
+        },
+        "wakeups_per_s": {
+          "max": 5
+        },
+        "host_load_per_core": {
+          "max": 0.3
+        },
+        "soak_crashes": {
+          "max": 0
+        }
+      },
+      "rows": {
+        "startup_cold": {
+          "n": 10,
+          "time_gated": false,
+          "min_ns": 2000000000,
+          "counters": {
+            "launches": 10,
+            "repos": 10,
+            "terminal_tabs": 4
+          },
+          "metrics": {
+            "cold_startup_p50_s": 2.5,
+            "host_load_per_core": 0.15
+          }
+        },
+        "startup_warm": {
+          "n": 10,
+          "time_gated": false,
+          "min_ns": 900000000,
+          "counters": {
+            "launches": 10,
+            "repos": 10,
+            "terminal_tabs": 4
+          },
+          "metrics": {
+            "warm_startup_p50_s": 1.0,
+            "host_load_per_core": 0.15
+          }
+        },
+        "electron_paired_rss": {
+          "n": 10,
+          "time_gated": false,
+          "min_ns": 900000000,
+          "counters": {
+            "paired_trials": 10,
+            "repos": 10,
+            "terminal_tabs": 4
+          },
+          "metrics": {
+            "rss_beats_electron_ci95": 1
+          }
+        },
+        "hibernation_balanced_vs_off": {
+          "n": 1,
+          "time_gated": false,
+          "min_ns": 600000000000,
+          "counters": {
+            "hibernate_window_s": 600,
+            "repos": 10,
+            "terminal_tabs": 4
+          },
+          "metrics": {
+            "hibernation_phys_footprint_drop_pct": 40,
+            "dirty_webcontent_plus_gpu_mib": 90,
+            "hidden_cpu_pct": 0.2,
+            "wakeups_per_s": 1.5
+          }
+        }
+      }
+    }
+  }
+}

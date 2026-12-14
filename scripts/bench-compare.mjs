@@ -37,6 +37,31 @@ export const DEFAULT_RATIO = 1.5;
 export const DEFAULT_FLOOR_US = 50;
 export const SCHEMA = 1;
 
+/**
+ * Default falsification metric ceilings/floors enforced for `idle_wakeups`
+ * and `packaged_macos` benches when `--enforce-metric-gates` is passed or
+ * when a baseline declares `metric_gates`.
+ *
+ * @type {Record<string, Record<string, { max?: number, min?: number }>>}
+ */
+export const DEFAULT_METRIC_GATES = {
+  idle_wakeups: {
+    interrupt_wkups_per_s: { max: 5.0 },
+    pkg_idle_wkups_per_s: { max: 5.0 },
+  },
+  packaged_macos: {
+    warm_startup_p50_s: { max: 2.0 },
+    cold_startup_p50_s: { max: 4.0 },
+    rss_beats_electron_ci95: { min: 1 },
+    hibernation_phys_footprint_drop_pct: { min: 30.0 },
+    dirty_webcontent_plus_gpu_mib: { max: 150.0 },
+    hidden_cpu_pct: { max: 0.5 },
+    wakeups_per_s: { max: 5.0 },
+    host_load_per_core: { max: 0.3 },
+    soak_crashes: { max: 0 },
+  },
+};
+
 /** @param {unknown} error */
 const messageOf = (error) => (error instanceof Error ? error.message : String(error));
 
@@ -106,20 +131,30 @@ export function buildBaseline(results) {
     const rows = {};
     for (const [name, row] of Object.entries(report.rows)) {
       const r = /** @type {any} */ (row);
-      rows[name] = {
+      /** @type {Record<string, any>} */
+      const entry = {
         n: r.n,
         time_gated: r.time_gated !== false,
         min_ns: r.min_ns,
         counters: r.counters ?? {},
       };
+      if (r.metrics && typeof r.metrics === "object" && Object.keys(r.metrics).length > 0) {
+        entry.metrics = r.metrics;
+      }
+      rows[name] = entry;
     }
-    benches[report.bench] = {
+    /** @type {Record<string, any>} */
+    const benchEntry = {
       commit: report.commit ?? null,
       smoke: Boolean(report.smoke),
       cpu_count: report.cpu_count,
       load1: report.host?.start?.load?.value?.[0] ?? null,
       rows,
     };
+    if (DEFAULT_METRIC_GATES[report.bench]) {
+      benchEntry.metric_gates = DEFAULT_METRIC_GATES[report.bench];
+    }
+    benches[report.bench] = benchEntry;
   }
   return {
     schema: SCHEMA,
@@ -131,7 +166,7 @@ export function buildBaseline(results) {
 }
 
 /**
- * @typedef {{ ratio?: number, floorUs?: number, strictNew?: boolean }} Options
+ * @typedef {{ ratio?: number, floorUs?: number, strictNew?: boolean, enforceMetricGates?: boolean }} Options
  * @typedef {{ code: 0 | 1 | 2, failures: string[], notes: string[] }} Verdict
  */
 
@@ -198,6 +233,33 @@ export function compare(baseline, results, options = {}) {
           );
         }
       }
+      const benchGates = /** @type {Record<string, { max?: number, min?: number }> | undefined} */ (
+        /** @type {any} */ (base).metric_gates ?? (options.enforceMetricGates ? DEFAULT_METRIC_GATES[bench] : undefined)
+      );
+      const rowGates = /** @type {Record<string, { max?: number, min?: number }> | undefined} */ (b.metric_gates);
+      if (benchGates || rowGates) {
+        const merged = { ...(benchGates ?? {}), ...(rowGates ?? {}) };
+        for (const [metricKey, gate] of Object.entries(merged)) {
+          const isRowSpecific = Boolean(rowGates && Object.prototype.hasOwnProperty.call(rowGates, metricKey));
+          const val = row.metrics?.[metricKey];
+          if (val === undefined) {
+            if (isRowSpecific) {
+              failures.push(`${where}: gated metric ${metricKey} is missing from this run`);
+            }
+            continue;
+          }
+          if (typeof val !== "number" || !Number.isFinite(val)) {
+            failures.push(`${where}: gated metric ${metricKey} is not a finite number (${val})`);
+            continue;
+          }
+          if (gate.max !== undefined && val > gate.max) {
+            failures.push(`${where}: metric ${metricKey} ${val} exceeds ceiling ${gate.max}`);
+          }
+          if (gate.min !== undefined && val < gate.min) {
+            failures.push(`${where}: metric ${metricKey} ${val} below floor ${gate.min}`);
+          }
+        }
+      }
     }
     for (const name of Object.keys(run.rows)) {
       if (!(/** @type {any} */ (base).rows[name])) {
@@ -227,8 +289,8 @@ function fmt(ns) {
 
 /** @param {string[]} argv */
 export function parseArgs(argv) {
-  /** @type {{ results?: string, baseline?: string, writeBaseline?: string, ratio?: number, floorUs?: number, strictNew: boolean }} */
-  const out = { strictNew: false };
+  /** @type {{ results?: string, baseline?: string, writeBaseline?: string, ratio?: number, floorUs?: number, strictNew: boolean, enforceMetricGates: boolean }} */
+  const out = { strictNew: false, enforceMetricGates: false };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     const value = () => {
@@ -242,6 +304,7 @@ export function parseArgs(argv) {
     else if (arg === "--ratio") out.ratio = Number(value());
     else if (arg === "--floor-us") out.floorUs = Number(value());
     else if (arg === "--strict-new") out.strictNew = true;
+    else if (arg === "--enforce-metric-gates") out.enforceMetricGates = true;
     else throw new Error(`unknown argument ${arg}`);
   }
   if (!out.results) throw new Error("--results <dir> is required");
@@ -299,7 +362,12 @@ export function main(argv) {
     console.error(`bench-compare: ${baselinePath}: ${messageOf(error)}`);
     return 2;
   }
-  const verdict = compare(baseline, results, { ratio: args.ratio, floorUs: args.floorUs, strictNew: args.strictNew });
+  const verdict = compare(baseline, results, {
+    ratio: args.ratio,
+    floorUs: args.floorUs,
+    strictNew: args.strictNew,
+    enforceMetricGates: args.enforceMetricGates,
+  });
   for (const note of verdict.notes) console.log(`note: ${note}`);
   for (const failure of verdict.failures) console.error(`FAIL: ${failure}`);
   if (verdict.code === 0) {

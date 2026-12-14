@@ -1,0 +1,129 @@
+name: Performance Release Gate
+
+# Blocks release promotion on v* tags when any Waylode falsification threshold
+# or idle-wakeup ceiling is breached on the dedicated Apple Silicon macOS
+# self-hosted runner. Emits a signed JSON performance receipt covering App,
+# WebContent, GPU, Networking, waylode-ptyd, and the paired Electron baseline.
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to verify (e.g. v0.2.0-beta.3)"
+        required: true
+        type: string
+
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+  GITPULSE_BENCH_RUNNER_CLASS: self-hosted-macos-arm64
+  GITPULSE_BENCH_JSON_DIR: ${{ github.workspace }}/bench-results
+
+jobs:
+  perf-release-gate:
+    name: Packaged Performance Gate (${{ inputs.tag || github.ref_name }})
+    runs-on: [self-hosted, macOS, ARM64, perf-lab]
+    timeout-minutes: 180
+    steps:
+      - name: Guard Release Tag Ref Only
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "${RELEASE_TAG:-}" in
+            v*)
+              echo "Release tag verified: $RELEASE_TAG"
+              ;;
+            *)
+              echo "::error::Performance Release Gate requires a v* release tag (got '${RELEASE_TAG:-unset}')."
+              exit 1
+              ;;
+          esac
+
+      - name: Checkout Release Tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Verify Runner Provisioning
+        shell: bash
+        run: bash scripts/perf-lab/provision-macos-runner.sh --check
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: package.json
+
+      - name: Install Frontend Dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build Packaged Waylode.app & PTY Helper
+        shell: bash
+        run: |
+          set -euo pipefail
+          bun run build
+          cargo build --release --manifest-path src-tauri/Cargo.toml --locked --bin waylode-ptyd
+          ptyd="$PWD/src-tauri/target/release/waylode-ptyd"
+          test -x "$ptyd" || { echo "::error::missing $ptyd"; exit 1; }
+          echo "GITPULSE_PTYD=$ptyd" >> "$GITHUB_ENV"
+          bun run tauri build -- --bundles app
+
+      - name: Run Release-Candidate Packaged & Idle-Wakeup Benchmarks
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITPULSE_BENCH_JSON_DIR"
+          cargo bench --manifest-path src-tauri/Cargo.toml --locked --bench idle_wakeups -- --smoke
+          node scripts/perf-lab/packaged-bench.mjs \
+            --mode release-gate \
+            --out-dir "$GITPULSE_BENCH_JSON_DIR" \
+            --receipt-out "$GITPULSE_BENCH_JSON_DIR/receipts/receipt.json" \
+            --runner-class "$GITPULSE_BENCH_RUNNER_CLASS" \
+            --commit "$(git rev-parse HEAD)" \
+            --tag "$RELEASE_TAG"
+
+      - name: Publish Release Performance Receipt Summary
+        if: always()
+        shell: bash
+        run: |
+          if [[ -f "$GITPULSE_BENCH_JSON_DIR/receipts/receipt.json" ]]; then
+            cp "$GITPULSE_BENCH_JSON_DIR/receipts/receipt.json" "$GITPULSE_BENCH_JSON_DIR/receipts/waylode-perf-receipt-${RELEASE_TAG}.json"
+            node scripts/perf-lab/publish-receipt-summary.mjs \
+              --receipt "$GITPULSE_BENCH_JSON_DIR/receipts/receipt.json" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload Signed Performance Receipt
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: perf-receipt-${{ inputs.tag || github.ref_name }}
+          path: |
+            bench-results/*.json
+            bench-results/receipts/*.json
+          if-no-files-found: error
+
+      - name: Block Release on Falsification Threshold Breach
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/bench-compare.mjs \
+            --results "$GITPULSE_BENCH_JSON_DIR" \
+            --baseline src-tauri/benches/baselines/self-hosted-macos-arm64.json \
+            --enforce-metric-gates

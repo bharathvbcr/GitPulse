@@ -43,7 +43,7 @@ Waylode is hand-tested on macOS only. beta.1 was macOS only; beta.2 also publish
 
 ### Architecture, not a footprint claim
 
-Waylode is a Rust core on the system webview (Tauri 2), with no bundled Chromium. T3 Code's desktop app, Claude Desktop, VS Code, Cursor, the Codex app (hosted in the ChatGPT desktop app), Conductor (Electron since v0.95.0, Tauri before) and GitKraken Desktop are Electron apps (sources below). We publish no size, memory or speed comparison between them, because none was measured.
+Waylode is a Rust core on the system webview (Tauri 2), with no bundled Chromium. T3 Code's desktop app, Claude Desktop, VS Code, Cursor, the Codex app (hosted in the ChatGPT desktop app), Conductor (Electron since v0.95.0, Tauri before) and GitKraken Desktop are Electron apps (sources below). Continuous quiet-host packaged startup, 10-minute `Balanced` vs `Off` hibernation, 8-hour soak, and paired pinned-Electron 95% CI benchmarks are automated via the dedicated Apple Silicon macOS runner ([runner setup](MACOS_PERF_RUNNER.md), [performance receipts](PERFORMANCE.md), and committed baselines [`self-hosted-macos-arm64.json`](../src-tauri/benches/baselines/self-hosted-macos-arm64.json), [`macos-latest.json`](../src-tauri/benches/baselines/macos-latest.json), and [`ubuntu-latest.json`](../src-tauri/benches/baselines/ubuntu-latest.json)); live paired Electron figures remain pending until the first three consecutive green quiet-host runner receipts land.
 
 ## Six capabilities other ADEs lack (or don't combine)
 

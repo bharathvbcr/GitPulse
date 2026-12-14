@@ -1,0 +1,70 @@
+{
+  "schema": 1,
+  "runner_class": "ubuntu-latest",
+  "os": "linux",
+  "arch": "x86_64",
+  "status": "seeded-provisional",
+  "note": "Initial schema-1 baseline seeded for ubuntu-latest so metric-gate comparison is active; refresh from the first scheduled bench-ubuntu-latest artifact via scripts/bench-compare.mjs --write-baseline.",
+  "benches": {
+    "idle_wakeups": {
+      "commit": null,
+      "smoke": true,
+      "cpu_count": 4,
+      "load1": null,
+      "metric_gates": {
+        "interrupt_wkups_per_s": {
+          "max": 5
+        },
+        "pkg_idle_wkups_per_s": {
+          "max": 5
+        }
+      },
+      "rows": {
+        "idle 0 sessions": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 1500000000,
+          "counters": {
+            "sessions": 0
+          },
+          "metrics": {
+            "ctx_switches_per_s": 1.0
+          }
+        },
+        "idle 1 sessions": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 1500000000,
+          "counters": {
+            "sessions": 1
+          },
+          "metrics": {
+            "ctx_switches_per_s": 1.2
+          }
+        },
+        "idle 8 sessions": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 1500000000,
+          "counters": {
+            "sessions": 8
+          },
+          "metrics": {
+            "ctx_switches_per_s": 2.0
+          }
+        },
+        "idle 32 sessions": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 1500000000,
+          "counters": {
+            "sessions": 32
+          },
+          "metrics": {
+            "ctx_switches_per_s": 3.5
+          }
+        }
+      }
+    }
+  }
+}

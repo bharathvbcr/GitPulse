@@ -3504,3 +3504,31 @@ The first figures (10.5 us CPU per answered ack, 3.8 us one-way, p50 9.7 us) cam
 Reading it: the answered arm is steady except for set 0, the first after the null sets (15.5 and 25.6 us per block); the other four sets are 11.9 to 13.4 us. The one-way blocks are bimodal in time, not in arm order: the ten values sorted are 4.44 to 5.27 us for sets 0 to 2 and 6.15 to 7.08 us for sets 3 and 4, and the one-way null gap (3.0% to 3.4%) is larger than the answered one, so read one-way as "4.4 to 7.1 us, about half the answered cost", not a point value; its wall time is 1 to 2 us because the call returns before the host has finished. Per-block summaries (n = 10 each) are in the data file.
 
 What it supports (inferred products, not measured at those rates): 12.8 us answered at about 60 acks/s is 0.077% of a core. The 2026-10-28 flood (58 to 60 MiB/s) implies about 540 acks/s by the coalescer's bound: 0.69% of a core at the median, **1.45x under the 1% that would justify a wire change, and 1.1% at the slowest set (20.5 us), over it**; that flood rate comes from a Chrome benchmark (60.4 to 58.5 MiB/s), not WKWebView. The conclusion for frame-paced output is unchanged: the wire stays answered. For the flood the margin is thinner than the first run suggested (1.45x, not 1.7x) and one set crossed the line, so that case is undecided, not passed. **Not measured:** the Tauri invoke, the tokio await and the `control_async` pool hop; a WKWebView delivery rate; repeated process runs (the 5 sets share one process and one session, so this is n = 1 process run); a quiet host.
+
+## 2026-12-14: self-hosted Apple Silicon macOS soak & Electron competitor lab
+
+To replace one-off manual captures with repeatable, quiet-host measurements, the continuous benchmark lab pairs `scripts/native-sample.mjs` (updated for `/Waylode.app/Contents/MacOS/waylode`, `waylode-ptyd`, `WebContent`/`GPU`/`Networking` PID attribution, `footprint -v`, and `proc_pid_rusage` wakeups), `scripts/perf-lab/packaged-bench.mjs`, `scripts/perf-lab/electron-baseline.mjs`, `.github/workflows/benches.yml` (`self-hosted-macos-perf`), and `.github/workflows/perf-release-gate.yml`. Provisioning and security guardrails (protected refs `main` and `v*` tags only, active Aqua GUI session, fixed `pmset` power profile, Spotlight exclusion, passwordless `/usr/sbin/purge`, and `load_per_core <= 0.3` quarantine) are documented in [`docs/MACOS_PERF_RUNNER.md`](MACOS_PERF_RUNNER.md).
+
+### Committed baselines & metric-ceiling gates
+
+`scripts/bench-compare.mjs --enforce-metric-gates` enforces wakeup ceilings on `idle_wakeups.rs` and packaged falsification thresholds against the committed schema-1 baselines:
+
+- [`src-tauri/benches/baselines/ubuntu-latest.json`](../src-tauri/benches/baselines/ubuntu-latest.json) (`seeded-provisional` until refreshed from the next scheduled `bench-ubuntu-latest` artifact)
+- [`src-tauri/benches/baselines/macos-latest.json`](../src-tauri/benches/baselines/macos-latest.json) (`seeded-provisional` until refreshed from the next scheduled `bench-macos-latest` artifact)
+- [`src-tauri/benches/baselines/self-hosted-macos-arm64.json`](../src-tauri/benches/baselines/self-hosted-macos-arm64.json) (`seeded-provisional` until replaced by three consecutive green quiet-host nightly receipts)
+
+### Falsification thresholds & latest runner receipt status
+
+Automated receipts are formatted by `scripts/perf-lab/publish-receipt-summary.mjs` and uploaded by `benches.yml` and `perf-release-gate.yml`. **Live hardware status:** awaiting first three consecutive green quiet-host runs (`load_per_core <= 0.3`) on the provisioned Apple Silicon runner.
+
+| Metric | Workload | Falsification threshold | Latest verified receipt |
+| --- | --- | --- | --- |
+| Warm hydrated startup p50 | 10 launches, 10 trusted repos, 4 terminal tabs | `<= 2.0 s` | pending live runner |
+| Cold hydrated startup p50 (`sudo purge`) | 10 launches, 10 trusted repos, 4 terminal tabs | `<= 4.0 s` | pending live runner |
+| Paired RSS vs pinned Electron (VS Code 1.99.3 / Electron 34.3.2) | Paired 95% CI, same 10-repo / 4-tab fixture | Waylode strictly lower (`95% CI < 0`) | pending live runner |
+| Hibernation `phys_footprint` drop (`Balanced` vs `Off`) | 10-minute hidden window (`idleShedder.ts` / `hibernate.rs`) | `>= 30%` reduction | pending live runner |
+| Dirty `WebContent + GPU` footprint | `footprint -v` attributed XPC PIDs | `<= 150 MiB` | pending live runner |
+| Hidden CPU | Hidden window, `App` + WebKit + `waylode-ptyd` | `<= 0.5%` core | pending live runner |
+| Idle wakeups | `proc_pid_rusage` (`RUSAGE_INFO_V4`) & `idle_wakeups.rs` | `<= 5.0 /s` | pending live runner |
+| Weekly 8-hour soak | 10 trusted repos, 4 terminal tabs | `0` crashes, published `App + WebContent` `phys_footprint` MiB/h slope | pending live runner |
+

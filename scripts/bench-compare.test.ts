@@ -151,6 +151,118 @@ describe("compare: the regression gate", () => {
     const verdict = compare(baselineOf(base), runOf(loaded));
     expect(verdict.notes.join("\n")).toMatch(/host load 40\.0 on 8 cpus/);
   });
+
+  it("enforces wakeup ceilings on idle_wakeups rows even when time_gated is false", () => {
+    const clean = report("idle_wakeups", {
+      "idle 0 sessions": {
+        time_gated: false,
+        min_ns: 5_000_000_000,
+        counters: { sessions: 0 },
+        metrics: { interrupt_wkups_per_s: 1.2, pkg_idle_wkups_per_s: 0.4 },
+      } as Partial<Row>,
+    });
+    const baseIdle = baselineOf(clean);
+    expect(compare(baseIdle, runOf(clean), { enforceMetricGates: true }).code).toBe(0);
+
+    const regressed = report("idle_wakeups", {
+      "idle 0 sessions": {
+        time_gated: false,
+        min_ns: 5_000_000_000,
+        counters: { sessions: 0 },
+        metrics: { interrupt_wkups_per_s: 7.5, pkg_idle_wkups_per_s: 0.4 },
+      } as Partial<Row>,
+    });
+    const verdict = compare(baseIdle, runOf(regressed), { enforceMetricGates: true });
+    expect(verdict.code).toBe(1);
+    expect(verdict.failures.join("\n")).toMatch(/interrupt_wkups_per_s 7\.5 exceeds ceiling 5/);
+  });
+
+  it("enforces packaged_macos falsification thresholds and fails synthetic regressions", () => {
+    const clean = report(
+      "packaged_macos",
+      {
+        startup_warm: {
+          time_gated: false,
+          min_ns: 900_000_000,
+          counters: { launches: 10 },
+          metrics: { warm_startup_p50_s: 0.9, host_load_per_core: 0.12 },
+        } as Partial<Row>,
+        startup_cold: {
+          time_gated: false,
+          min_ns: 2_100_000_000,
+          counters: { launches: 10 },
+          metrics: { cold_startup_p50_s: 2.1, host_load_per_core: 0.12 },
+        } as Partial<Row>,
+        electron_paired_rss: {
+          time_gated: false,
+          min_ns: 900_000_000,
+          counters: { paired_trials: 10 },
+          metrics: { rss_beats_electron_ci95: 1 },
+        } as Partial<Row>,
+        hibernation_balanced_vs_off: {
+          time_gated: false,
+          min_ns: 600_000_000_000,
+          counters: { hibernate_window_s: 600 },
+          metrics: {
+            hibernation_phys_footprint_drop_pct: 45,
+            dirty_webcontent_plus_gpu_mib: 85,
+            hidden_cpu_pct: 0.15,
+            wakeups_per_s: 1.5,
+          },
+        } as Partial<Row>,
+      },
+      { runner_class: "self-hosted-macos-arm64" },
+    );
+    const basePkg = baselineOf(clean);
+    expect(compare(basePkg, runOf(clean), { enforceMetricGates: true }).code).toBe(0);
+
+    // Inject synthetic regressions across every falsification threshold.
+    const bad = report(
+      "packaged_macos",
+      {
+        startup_warm: {
+          time_gated: false,
+          min_ns: 900_000_000,
+          counters: { launches: 10 },
+          metrics: { warm_startup_p50_s: 2.4, host_load_per_core: 0.12 },
+        } as Partial<Row>,
+        startup_cold: {
+          time_gated: false,
+          min_ns: 2_100_000_000,
+          counters: { launches: 10 },
+          metrics: { cold_startup_p50_s: 4.5, host_load_per_core: 0.12 },
+        } as Partial<Row>,
+        electron_paired_rss: {
+          time_gated: false,
+          min_ns: 900_000_000,
+          counters: { paired_trials: 10 },
+          metrics: { rss_beats_electron_ci95: 0 },
+        } as Partial<Row>,
+        hibernation_balanced_vs_off: {
+          time_gated: false,
+          min_ns: 600_000_000_000,
+          counters: { hibernate_window_s: 600 },
+          metrics: {
+            hibernation_phys_footprint_drop_pct: 18,
+            dirty_webcontent_plus_gpu_mib: 185,
+            hidden_cpu_pct: 0.9,
+            wakeups_per_s: 8.2,
+          },
+        } as Partial<Row>,
+      },
+      { runner_class: "self-hosted-macos-arm64" },
+    );
+    const verdict = compare(basePkg, runOf(bad), { enforceMetricGates: true });
+    expect(verdict.code).toBe(1);
+    const joined = verdict.failures.join("\n");
+    expect(joined).toMatch(/warm_startup_p50_s 2\.4 exceeds ceiling 2/);
+    expect(joined).toMatch(/cold_startup_p50_s 4\.5 exceeds ceiling 4/);
+    expect(joined).toMatch(/rss_beats_electron_ci95 0 below floor 1/);
+    expect(joined).toMatch(/hibernation_phys_footprint_drop_pct 18 below floor 30/);
+    expect(joined).toMatch(/dirty_webcontent_plus_gpu_mib 185 exceeds ceiling 150/);
+    expect(joined).toMatch(/hidden_cpu_pct 0\.9 exceeds ceiling 0\.5/);
+    expect(joined).toMatch(/wakeups_per_s 8\.2 exceeds ceiling 5/);
+  });
 });
 
 describe("report validation and baseline building", () => {
