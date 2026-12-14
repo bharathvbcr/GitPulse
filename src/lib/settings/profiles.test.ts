@@ -17,10 +17,10 @@ describe("profiles export/import and presets", () => {
     interfaceStore.reset();
     interfaceStore.setSidebarSide("right");
 
-    const doc = exportProfileDocument(get(interfaceStore), "Workstation", ["view:mavi"]);
+    const doc = exportProfileDocument(get(interfaceStore), "Workstation", ["view:insights"]);
     expect(doc.schema).toBe(PROFILE_SCHEMA_ID);
     expect(doc.settings.sidebarSide).toBe("right");
-    expect(doc.settings.disabledFeatures).toEqual(["view:mavi"]);
+    expect(doc.settings.disabledFeatures).toEqual(["view:insights"]);
 
     const dirtyDoc = {
       ...doc,
@@ -36,20 +36,23 @@ describe("profiles export/import and presets", () => {
     expect(validated.patch.sidebarSide).toBe("right");
     expect(validated.patch.zenMode).toBe(true);
     expect(validated.patch.uiFontScale).toBeUndefined();
-    expect(validated.disabledFeatures).toEqual(["view:mavi"]);
+    expect(validated.disabledFeatures).toEqual(["view:insights"]);
     expect(validated.skippedFields).toEqual(expect.arrayContaining(["uiFontScale", "evilSecretKey"]));
     expect((validated.patch as Record<string, unknown>).evilSecretKey).toBeUndefined();
   });
 
-  it("filters imported disabled ids through the catalog so one bad id cannot fail the whole save", () => {
+  it("filters imported disabled ids through the catalog so Tier 1 and bad ids are rejected", () => {
     const imported = validateProfileImport({
       schema: PROFILE_SCHEMA_ID,
       name: "Hostile",
       settings: {
         disabledFeatures: [
-          "view:mavi",
-          "view:mavi", // duplicate: Rust refuses a list that names an id twice
+          "view:insights",
+          "view:insights", // duplicate: Rust refuses a list that names an id twice
           "view:work", // pinned: never disableable
+          "view:mavi", // Tier 1 core capability: never disableable
+          "surface:agents", // Tier 1 core capability: never disableable
+          "hide:terminal", // Tier 1 core capability: never disableable
           "manvi", // agy's old id: not in the grammar
           "hide:host_load", // wrong separator
           "BG:ci-watch",
@@ -60,16 +63,18 @@ describe("profiles export/import and presets", () => {
       },
     });
     expect(imported.ok).toBe(true);
-    expect(imported.disabledFeatures).toEqual(["view:mavi", "surface:fleet"]);
+    expect(imported.disabledFeatures).toEqual(["view:insights", "surface:fleet"]);
     for (const id of imported.disabledFeatures ?? []) expect(id).toMatch(RUST_SHAPE);
     expect(imported.skippedFields.some((field) => field.includes("manvi"))).toBe(true);
     expect(imported.skippedFields.some((field) => field.includes("view:work"))).toBe(true);
+    expect(imported.skippedFields.some((field) => field.includes("view:mavi"))).toBe(true);
+    expect(imported.skippedFields.some((field) => field.includes("surface:agents"))).toBe(true);
   });
 
   it("refuses a disabled list that is not a list, and leaves it unset when the profile has none", () => {
     const notAList = validateProfileImport({
       schema: PROFILE_SCHEMA_ID,
-      settings: { disabledFeatures: "view:mavi" },
+      settings: { disabledFeatures: "view:insights" },
     });
     expect(notAList.disabledFeatures).toBeNull();
     expect(notAList.skippedFields).toContain("disabledFeatures");
@@ -174,28 +179,35 @@ describe("an imported profile cannot reach the keymap or the stylesheet unchecke
 });
 
 describe("hidden is cosmetic and disabled is the one off switch", () => {
-  it("no built-in preset writes the cosmetic hide lists, so none disables through two stores", () => {
+  it("built-in presets only hide Tier 1 capabilities cosmetically and never duplicate a disabled Tier 2 module", () => {
     for (const preset of WORKSPACE_PRESETS) {
-      for (const key of ["hiddenSurfaces", "hiddenSections", "hiddenViews"] as const) {
-        expect(preset.prefsPatch[key] ?? [], preset.id + " " + key).toEqual([]);
+      const off = new Set(preset.disabledFeatures);
+      for (const view of preset.prefsPatch.hiddenViews ?? []) {
+        expect(isPinned(`view:${view}`), `${preset.id} hiddenViews:${view} must be Tier 1`).toBe(true);
+        expect(off.has(`view:${view}`), `${preset.id} duplicates view:${view}`).toBe(false);
       }
+      for (const surface of preset.prefsPatch.hiddenSurfaces ?? []) {
+        expect(isPinned(`surface:${surface}`), `${preset.id} hiddenSurfaces:${surface} must be Tier 1`).toBe(true);
+        expect(off.has(`surface:${surface}`), `${preset.id} duplicates surface:${surface}`).toBe(false);
+      }
+      expect(preset.prefsPatch.hiddenSections ?? [], preset.id + " hiddenSections").toEqual([]);
     }
   });
 
-  it("an import that turns a surface, view or section off drops the matching cosmetic hide", () => {
+  it("an import that turns a Tier 2 surface, view or section off drops the matching cosmetic hide", () => {
     const res = validateProfileImport({
       schema: PROFILE_SCHEMA_ID,
       settings: {
-        disabledFeatures: ["surface:fleet", "view:mavi", "section:code:map"],
-        hiddenSurfaces: ["fleet", "tasks"],
-        hiddenViews: ["mavi", "insights"],
+        disabledFeatures: ["surface:fleet", "view:insights", "section:code:map"],
+        hiddenSurfaces: ["fleet", "agents"],
+        hiddenViews: ["insights", "mavi"],
         hiddenSections: ["code:map", "insights:storage"],
       },
     });
-    expect(res.patch.hiddenSurfaces).toEqual(["tasks"]);
-    expect(res.patch.hiddenViews).toEqual(["insights"]);
+    expect(res.patch.hiddenSurfaces).toEqual(["agents"]);
+    expect(res.patch.hiddenViews).toEqual(["mavi"]);
     expect(res.patch.hiddenSections).toEqual(["insights:storage"]);
-    expect(res.disabledFeatures).toEqual(["surface:fleet", "view:mavi", "section:code:map"]);
+    expect(res.disabledFeatures).toEqual(["surface:fleet", "view:insights", "section:code:map"]);
   });
 });
 

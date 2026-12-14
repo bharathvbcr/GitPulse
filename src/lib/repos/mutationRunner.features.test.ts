@@ -8,11 +8,8 @@ describe("the refetch after a mutation reads the screen through the feature clam
     expect(diffPaneShown("history", onDiff, [])).toBe(true);
   });
 
-  it("does not see it when History is turned off, though the session still says History", () => {
-    expect(diffPaneShown("history", onDiff, ["view:history"])).toBe(false);
-  });
-
-  it("does not see it when only the Diff section is turned off", () => {
-    expect(diffPaneShown("history", onDiff, ["section:history:diff"])).toBe(false);
+  it("still sees History → Diff even when legacy disabledFeatures lists view:history or section:history:diff (Tier 1 core)", () => {
+    expect(diffPaneShown("history", onDiff, ["view:history"])).toBe(true);
+    expect(diffPaneShown("history", onDiff, ["section:history:diff"])).toBe(true);
   });
 });

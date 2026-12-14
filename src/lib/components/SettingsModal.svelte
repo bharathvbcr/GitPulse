@@ -5,7 +5,6 @@
   import { interfaceStore, type StatusBarWidgetId } from "../stores/interfaceStore";
   import LazyMount from "./LazyMount.svelte";
   import { REGISTERED_VIEWS } from "../views/viewRegistry";
-  import type { GlobalSurfaceName } from "../features/catalog";
   import {
     backdropFade,
     backdropFadeOut,
@@ -15,14 +14,15 @@
   import { trapFocus } from "../ui/focusTrap";
   import { scrollEdgeFade } from "../ui/scrollEdgeFade";
   import Checkbox from "./Checkbox.svelte";
+  import Toggle from "./Toggle.svelte";
   import { LAYERS } from "../ui/layers";
   import {
     Settings,
     ShieldCheck,
     Palette,
     PanelsTopLeft,
+    LayoutGrid,
     Eye,
-    ToggleRight,
     GitBranch,
     FileCode,
     FlaskConical,
@@ -798,8 +798,7 @@
   const SECTION_ICONS: Record<SettingsSectionId, typeof Settings> = {
     appearance: Palette,
     layout: PanelsTopLeft,
-    views: Eye,
-    features: ToggleRight,
+    workspace: LayoutGrid,
     mods: Puzzle,
     terminal: SquareTerminal,
     profiles: Sliders,
@@ -826,12 +825,6 @@
     { id: "manvi", label: "Manvi badge" },
     { id: "palette", label: "Palette button" },
     { id: "shortcuts", label: "Shortcuts button" },
-  ];
-
-  const SURFACE_VISIBILITY_OPTIONS: readonly { id: GlobalSurfaceName; label: string }[] = [
-    { id: "fleet", label: "Fleet" },
-    { id: "agents", label: "Agents" },
-    { id: "tasks", label: "Tasks" },
   ];
 
   function moveViewOrder(index: number, delta: -1 | 1) {
@@ -1375,119 +1368,153 @@
                     </div>
                   </section>
                 </div>
-              {:else if entry.id === "views"}
-                <div class="flex flex-col gap-4">
-                <div class="gp-card p-4 flex flex-col gap-4" data-setting="view-visibility" hidden={!shown("view-visibility")}>
-                  <p class="text-textMuted text-micro leading-relaxed">
-                    Unchecking a view removes it from the header only. It stays reachable from
-                    the command palette ({shortcutTextLabel("⌘K", $hostPlatform.os)}) and the View menu, the view you are currently in
-                    always shows, and Work reappears on its own while conflicts are
-                    unresolved — its Overview leads with the conflict editor until they are.
-                  </p>
+              {:else if entry.id === "workspace"}
+                <div class="flex flex-col gap-5">
+                  <div class="gp-card p-5 flex flex-col gap-4" data-setting="workspace-core" hidden={!shown("workspace-core")}>
+                    <div>
+                      <h3 class="text-sm font-semibold text-textPrimary">Core capabilities — header visibility</h3>
+                      <p class="text-textMuted text-micro mt-1 leading-relaxed">
+                        Hide tabs from the header bar to reduce clutter. Command palette, View menu, shortcuts and terminal dock doors always stay open.
+                      </p>
+                    </div>
 
-                  <!-- One flat list: the header is four tabs, so grouping
-                       them under "header tabs" / "header menu" headings would
-                       be describing a distinction that no longer exists. -->
-                  <div class="grid grid-cols-2 gap-x-6 gap-y-1">
-                    {#each VIEW_NAV as item (item.id)}
-                      {@const isShown = !hiddenViews.includes(item.id)}
-                      <Checkbox
-                        label={item.label}
-                        ariaLabel="Show {item.label} in the header"
-                        checked={isShown}
-                        onchange={(picked) => interfaceStore.setViewHidden(item.id, !picked)}
-                      />
-                    {/each}
-                  </div>
-
-                  <div class="flex items-center justify-between gap-3">
-                    <span class="text-textMuted text-micro">
-                      {hiddenViews.length === 0
-                        ? "Every view is listed in the header."
-                        : `${hiddenViews.length} view${hiddenViews.length === 1 ? "" : "s"} hidden from the header.`}
-                    </span>
-                    <button
-                      type="button"
-                      onclick={() => interfaceStore.showAllViews()}
-                      disabled={hiddenViews.length === 0}
-                      class="gp-btn shrink-0" data-size="sm"
-                    >
-                      Show all
-                    </button>
-                  </div>
-                </div>
-                <div class="gp-card p-4 flex flex-col gap-4" data-setting="view-sections" hidden={!shown("view-sections")}>
-                  <div>
-                    <h3 class="gp-label mb-1">Header view order</h3>
                     <div class="flex flex-col gap-1">
-                      {#each $interfaceStore.viewOrder as tab, idx (tab)}
-                        {@const label = VIEW_NAV.find((v) => v.id === tab)?.label ?? tab}
-                        <div class="flex items-center justify-between py-1 px-2 rounded-lg bg-background/40 border border-edge">
-                          <span class="text-xs text-textPrimary">{label}</span>
-                          <div class="flex items-center gap-1">
-                            <button type="button" class="gp-icon-btn" disabled={idx === 0} onclick={() => moveViewOrder(idx, -1)} aria-label="Move {label} earlier">
-                              <ArrowUp size={12} />
-                            </button>
-                            <button type="button" class="gp-icon-btn" disabled={idx === $interfaceStore.viewOrder.length - 1} onclick={() => moveViewOrder(idx, 1)} aria-label="Move {label} later">
-                              <ArrowDown size={12} />
-                            </button>
+                      <div class="py-2 px-2.5 rounded-lg bg-surfaceHover/30 flex items-center justify-between gap-4" data-core-capability="work">
+                        <div class="flex items-center gap-2.5 min-w-0">
+                          <span class="text-meta font-medium text-textPrimary">Work</span>
+                          <span class="text-micro text-textMuted">Always visible during conflicts</span>
+                        </div>
+                        <div class="flex items-center gap-2.5 shrink-0">
+                          <span class="text-micro text-textMuted">Show in header</span>
+                          <Toggle
+                            ariaLabel="Show Work in header (always visible during conflicts)"
+                            checked={true}
+                            disabled={true}
+                          />
+                        </div>
+                      </div>
+
+                      <div class="py-2 px-2.5 rounded-lg hover:bg-surfaceHover/30 transition-colors flex items-center justify-between gap-4" data-core-capability="history">
+                        <span class="text-meta font-medium text-textPrimary">History &amp; Diff</span>
+                        <div class="flex items-center gap-2.5 shrink-0">
+                          <span class="text-micro text-textMuted">Show in header</span>
+                          <Toggle
+                            ariaLabel="Show History & Diff in header"
+                            checked={!hiddenViews.includes("history")}
+                            onchange={(picked) => interfaceStore.setViewHidden("history", !picked)}
+                          />
+                        </div>
+                      </div>
+
+                      <div class="py-2 px-2.5 rounded-lg hover:bg-surfaceHover/30 transition-colors flex items-center justify-between gap-4" data-core-capability="code">
+                        <span class="text-meta font-medium text-textPrimary">Code Explorer</span>
+                        <div class="flex items-center gap-2.5 shrink-0">
+                          <span class="text-micro text-textMuted">Show in header</span>
+                          <Toggle
+                            ariaLabel="Show Code Explorer in header"
+                            checked={!hiddenViews.includes("code")}
+                            onchange={(picked) => interfaceStore.setViewHidden("code", !picked)}
+                          />
+                        </div>
+                      </div>
+
+                      <div class="py-2 px-2.5 rounded-lg hover:bg-surfaceHover/30 transition-colors flex items-center justify-between gap-4" data-core-capability="mavi">
+                        <span class="text-meta font-medium text-textPrimary">Mavi</span>
+                        <div class="flex items-center gap-2.5 shrink-0">
+                          <span class="text-micro text-textMuted">Show in header</span>
+                          <Toggle
+                            ariaLabel="Show Mavi in header"
+                            checked={!hiddenViews.includes("mavi")}
+                            onchange={(picked) => interfaceStore.setViewHidden("mavi", !picked)}
+                          />
+                        </div>
+                      </div>
+
+                      <div class="py-2 px-2.5 rounded-lg hover:bg-surfaceHover/30 transition-colors flex items-center justify-between gap-4" data-core-capability="agents">
+                        <span class="text-meta font-medium text-textPrimary">Agents</span>
+                        <div class="flex items-center gap-2.5 shrink-0">
+                          <span class="text-micro text-textMuted">Show in header</span>
+                          <Toggle
+                            ariaLabel="Show Agents in header"
+                            checked={!$interfaceStore.hiddenSurfaces.includes("agents")}
+                            onchange={(picked) => interfaceStore.setSurfaceHidden("agents", !picked)}
+                          />
+                        </div>
+                      </div>
+                    </div>
+
+                    <details class="pt-2">
+                      <summary class="cursor-pointer text-micro font-medium text-textMuted hover:text-textPrimary select-none">
+                        Header order &amp; section visibility
+                      </summary>
+                      <div class="mt-3 flex flex-col gap-4">
+                        <div class="flex items-center justify-between gap-3">
+                          <span class="text-textMuted text-micro">
+                            {hiddenViews.length === 0
+                              ? "Every core tab is listed in the header."
+                              : `${hiddenViews.length} tab${hiddenViews.length === 1 ? "" : "s"} hidden from the header.`}
+                          </span>
+                          <button
+                            type="button"
+                            onclick={() => {
+                              interfaceStore.showAllViews();
+                              interfaceStore.setSurfaceHidden("agents", false);
+                            }}
+                            disabled={hiddenViews.length === 0 && !$interfaceStore.hiddenSurfaces.includes("agents")}
+                            class="gp-btn shrink-0"
+                            data-size="sm"
+                          >
+                            Show all
+                          </button>
+                        </div>
+
+                        <div>
+                          <h4 class="gp-label mb-1">Header view order</h4>
+                          <div class="flex flex-col gap-1">
+                            {#each $interfaceStore.viewOrder as tab, idx (tab)}
+                              {@const label = VIEW_NAV.find((v) => v.id === tab)?.label ?? tab}
+                              <div class="flex items-center justify-between py-1 px-2 rounded-lg bg-background/40 border border-edge">
+                                <span class="text-xs text-textPrimary">{label}</span>
+                                <div class="flex items-center gap-1">
+                                  <button type="button" class="gp-icon-btn" disabled={idx === 0} onclick={() => moveViewOrder(idx, -1)} aria-label="Move {label} earlier">
+                                    <ArrowUp size={12} />
+                                  </button>
+                                  <button type="button" class="gp-icon-btn" disabled={idx === $interfaceStore.viewOrder.length - 1} onclick={() => moveViewOrder(idx, 1)} aria-label="Move {label} later">
+                                    <ArrowDown size={12} />
+                                  </button>
+                                </div>
+                              </div>
+                            {/each}
                           </div>
                         </div>
-                      {/each}
-                    </div>
+
+                        <div>
+                          <div class="flex items-center justify-between mb-1">
+                            <h4 class="gp-label">Hidden view sections</h4>
+                            {#if $interfaceStore.hiddenSections.length > 0}
+                              <button type="button" class="gp-btn" data-size="sm" onclick={() => interfaceStore.showAllSections()}>Show all sections</button>
+                            {/if}
+                          </div>
+                          <div class="grid grid-cols-2 gap-x-6 gap-y-1">
+                            {#each Object.values(REGISTERED_VIEWS) as view (view.id)}
+                              {#each view.sections ?? [] as section (section.id)}
+                                {@const key = `${view.id}:${section.id}`}
+                                <Checkbox
+                                  label="{view.label} → {section.label}"
+                                  ariaLabel="Show {view.label} {section.label}"
+                                  checked={!$interfaceStore.hiddenSections.includes(key)}
+                                  onchange={(picked) => interfaceStore.setSectionHidden(view.id, section.id, !picked)}
+                                />
+                              {/each}
+                            {/each}
+                          </div>
+                        </div>
+                      </div>
+                    </details>
                   </div>
-                  <div>
-                    <h3 class="gp-label mb-1">Global surfaces in header</h3>
-                    <div class="grid grid-cols-3 gap-2">
-                      {#each SURFACE_VISIBILITY_OPTIONS as surf (surf.id)}
-                        <Checkbox
-                          label={surf.label}
-                          ariaLabel="Show {surf.label} in header"
-                          checked={!$interfaceStore.hiddenSurfaces.includes(surf.id)}
-                          onchange={(picked) => interfaceStore.setSurfaceHidden(surf.id, !picked)}
-                        />
-                      {/each}
-                    </div>
-                  </div>
-                  <div>
-                    <div class="flex items-center justify-between mb-1">
-                      <h3 class="gp-label">Hidden view sections</h3>
-                      {#if $interfaceStore.hiddenSections.length > 0}
-                        <button type="button" class="gp-btn" data-size="sm" onclick={() => interfaceStore.showAllSections()}>Show all sections</button>
-                      {/if}
-                    </div>
-                    <div class="grid grid-cols-2 gap-x-6 gap-y-1">
-                      {#each Object.values(REGISTERED_VIEWS) as view (view.id)}
-                        {#each view.sections ?? [] as section (section.id)}
-                          {@const key = `${view.id}:${section.id}`}
-                          <Checkbox
-                            label="{view.label} → {section.label}"
-                            ariaLabel="Show {view.label} {section.label}"
-                            checked={!$interfaceStore.hiddenSections.includes(key)}
-                            onchange={(picked) => interfaceStore.setSectionHidden(view.id, section.id, !picked)}
-                          />
-                        {/each}
-                      {/each}
-                    </div>
-                  </div>
-                </div>
-                </div>
-              {:else if entry.id === "features"}
-                <div class="flex flex-col gap-4">
-                  <div class="gp-card p-4 flex flex-col gap-4" data-setting="features-views" hidden={!shown("features-views")}>
-                    <FeatureSettings group="views" />
-                  </div>
-                  <div class="gp-card p-4 flex flex-col gap-4" data-setting="features-sections" hidden={!shown("features-sections")}>
-                    <FeatureSettings group="sections" />
-                  </div>
-                  <div class="gp-card p-4 flex flex-col gap-4" data-setting="features-surfaces" hidden={!shown("features-surfaces")}>
-                    <FeatureSettings group="surfaces" />
-                  </div>
-                  <div class="gp-card p-4 flex flex-col gap-4" data-setting="features-hide" hidden={!shown("features-hide")}>
-                    <FeatureSettings group="hide" />
-                  </div>
-                  <div class="gp-card p-4 flex flex-col gap-4" data-setting="features-background" hidden={!shown("features-background")}>
-                    <FeatureSettings group="background" />
+
+                  <div class="gp-card p-5 flex flex-col gap-4" data-setting="workspace-modules" hidden={!shown("workspace-modules")}>
+                    <FeatureSettings />
                   </div>
                 </div>
               {:else if entry.id === "mods"}

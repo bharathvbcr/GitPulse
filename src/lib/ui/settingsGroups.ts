@@ -70,14 +70,8 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   },
   { section: "layout", label: "Workspace frame & widgets", settings: ["workspace-chrome"] },
 
-  { section: "views", label: "Views in the header", settings: ["view-visibility"] },
-  { section: "views", label: "Order, sections & surfaces", settings: ["view-sections"] },
-
-  { section: "features", label: "Views", settings: ["features-views"] },
-  { section: "features", label: "Sections", settings: ["features-sections"] },
-  { section: "features", label: "Surfaces", settings: ["features-surfaces"] },
-  { section: "features", label: "Interface elements", settings: ["features-hide"] },
-  { section: "features", label: "Background work", settings: ["features-background"] },
+  { section: "workspace", label: "Core capabilities", settings: ["workspace-core"] },
+  { section: "workspace", label: "Optional modules", settings: ["workspace-modules"] },
 
   { section: "mods", label: "Installed mods & Safe Mode", settings: ["mods-manager"] },
   { section: "terminal", label: "Dock & new tab", settings: ["terminal-dock"] },

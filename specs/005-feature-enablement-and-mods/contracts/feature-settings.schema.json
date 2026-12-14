@@ -20,8 +20,8 @@
   "examples": [
     {
       "disabled": [
-        "view:mavi",
-        "section:insights:coverage",
+        "view:insights",
+        "section:code:map",
         "surface:fleet",
         "hide:host-load",
         "bg:ci-watch"
@@ -30,8 +30,14 @@
   ],
   "$defs": {
     "pinned": {
+      "description": "Tier 1 Core Capabilities that can never be disabled in features.disabled; header visibility is controlled cosmetically.",
       "enum": [
         "view:work",
+        "view:history",
+        "section:history:diff",
+        "view:mavi",
+        "surface:agents",
+        "hide:terminal",
         "section:work:overview",
         "section:code:explorer",
         "section:history:graph",
@@ -47,14 +53,12 @@
     "surface": {
       "enum": [
         "surface:fleet",
-        "surface:tasks",
-        "surface:agents"
+        "surface:tasks"
       ]
     },
     "hide": {
       "description": "Only hides something that is drawn. No protection, policy or background work is switched off.",
       "enum": [
-        "hide:terminal",
         "hide:manvi",
         "hide:host-load"
       ]

@@ -28,7 +28,7 @@ export interface NamedFeature {
 export type BackgroundFeature = NamedFeature;
 
 export type GlobalSurfaceName = "fleet" | "tasks" | "agents";
-export type HideName = "terminal" | "manvi" | "host-load";
+export type HideName = "manvi" | "host-load";
 
 export const BACKGROUND_FEATURES: readonly BackgroundFeature[] = [
   {
@@ -45,7 +45,7 @@ export const BACKGROUND_FEATURES: readonly BackgroundFeature[] = [
 ];
 
 /**
- * Whole surfaces beside the repository views. Off closes every door to the
+ * Optional surfaces beside the repository views. Off closes every door to the
  * plane (header tab, palette, menu, shortcut), like a view.
  */
 export const SURFACE_FEATURES: readonly NamedFeature[] = [
@@ -59,11 +59,6 @@ export const SURFACE_FEATURES: readonly NamedFeature[] = [
     label: "Tasks",
     summary: "The global and workspace task boards.",
   },
-  {
-    id: "surface:agents",
-    label: "Agents",
-    summary: "The plane of live agent sessions, their worktrees and what needs you.",
-  },
 ];
 
 /**
@@ -72,12 +67,6 @@ export const SURFACE_FEATURES: readonly NamedFeature[] = [
  * each label starts with "Hide" and each summary says what keeps running.
  */
 export const HIDE_FEATURES: readonly NamedFeature[] = [
-  {
-    id: "hide:terminal",
-    label: "Hide the terminal dock toggle",
-    summary:
-      "Removes the dock toggle's palette command, menu item and shortcut. A dock that is already open stays, and terminal sessions and agent hooks keep running.",
-  },
   {
     id: "hide:manvi",
     label: "Hide the Manvi badge",
@@ -126,11 +115,35 @@ const PINNED_SECTIONS: readonly PinnedFeature[] = REGISTERED_VIEWS.flatMap((view
       ];
 });
 
-/** Never disableable: a user must not be able to disable their way out. */
+/**
+ * Tier 1 Core Capabilities — never disableable. Users can hide their header
+ * tabs cosmetically, while command palette, native menu, keyboard shortcuts,
+ * and terminal dock doors always stay open.
+ */
 export const PINNED_FEATURES: readonly PinnedFeature[] = [
   {
     id: viewFeatureId("work"),
     reason: "The conflict editor lives in Work, and its door must stay open.",
+  },
+  {
+    id: viewFeatureId("history"),
+    reason: "Core Git commit history and diff inspection always stay reachable.",
+  },
+  {
+    id: sectionFeatureId("history", "diff"),
+    reason: "Core Git diff inspection always stays reachable.",
+  },
+  {
+    id: viewFeatureId("mavi"),
+    reason: "Core agent conversation controls always stay reachable.",
+  },
+  {
+    id: surfaceFeatureId("agents"),
+    reason: "The live Agents surface always stays reachable.",
+  },
+  {
+    id: "hide:terminal",
+    reason: "Terminal dock doors always stay open.",
   },
   ...PINNED_SECTIONS,
 ];
@@ -140,6 +153,7 @@ export const PINNED_SURFACES: readonly string[] = [
   "Settings",
   "The command palette",
   "The status-bar alert strip",
+  "The terminal dock",
 ];
 
 const PINNED_IDS: ReadonlySet<string> = new Set(PINNED_FEATURES.map((entry) => entry.id));
@@ -153,20 +167,21 @@ export function pinnedReason(id: string): string | null {
 }
 
 const VIEW_AND_SECTION_ENTRIES: readonly FeatureEntry[] = REGISTERED_VIEWS.flatMap((view) => {
-  const landing = defaultSectionFor(view.id);
   const entries: FeatureEntry[] = [];
-  if (view.id !== "work") {
+  const viewId = viewFeatureId(view.id);
+  if (!isPinned(viewId)) {
     entries.push({
-      id: viewFeatureId(view.id),
+      id: viewId,
       kind: "view",
       label: view.label,
       summary: view.summary,
     });
   }
   for (const section of view.sections ?? []) {
-    if (section.id === landing) continue;
+    const sectionId = sectionFeatureId(view.id, section.id);
+    if (isPinned(sectionId)) continue;
     entries.push({
-      id: sectionFeatureId(view.id, section.id),
+      id: sectionId,
       kind: "section",
       label: `${view.label} → ${section.label}`,
       summary: section.summary,

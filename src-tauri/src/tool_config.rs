@@ -1481,23 +1481,29 @@ where
 /// Mirrored by the frontend's background catalog (a parity test pins both).
 pub const KNOWN_BACKGROUND_FEATURES: &[&str] = &["bg:ci-watch", "bg:devmap-live-refresh"];
 
-/// Whole surfaces the person can turn off (`surface:<name>`): the planes
-/// beside the repository views. Mirrored by the frontend's catalog (a parity
-/// test pins both).
-pub const KNOWN_SURFACE_FEATURES: &[&str] = &["surface:fleet", "surface:tasks", "surface:agents"];
+/// Whole surfaces the person can turn off (`surface:<name>`): the optional
+/// planes beside the repository views. Mirrored by the frontend's catalog (a
+/// parity test pins both).
+pub const KNOWN_SURFACE_FEATURES: &[&str] = &["surface:fleet", "surface:tasks"];
 
 /// Interface elements the person can hide (`hide:<name>`). These only change
 /// what is drawn: no protection, policy or background work is switched off by
 /// them. Mirrored by the frontend's catalog (a parity test pins both).
-pub const KNOWN_HIDE_FEATURES: &[&str] = &["hide:terminal", "hide:manvi", "hide:host-load"];
+pub const KNOWN_HIDE_FEATURES: &[&str] = &["hide:manvi", "hide:host-load"];
 
-/// Ids that can never be turned off: Work and each view's landing section, so
-/// an enabled view always has a pane. A hand-edited file may still list them:
-/// they are left out of what is reported as off, because no door honours them,
-/// and the next save from Settings → Features drops them. Mirrored by the frontend's `PINNED_FEATURES`
-/// (a parity test pins both).
+/// Tier 1 Core Capabilities that can never be turned off: Work, History & Diff,
+/// Mavi, Agents, terminal dock doors, and each view's landing section. A legacy
+/// hand-edited file may still list them: it stays readable, they are left out
+/// of what is reported as off, `feature_enabled` always returns true, and
+/// `set_features` strips them before writing. Mirrored by the frontend's
+/// `PINNED_FEATURES` (a parity test pins both).
 pub const PINNED_FEATURES: &[&str] = &[
     "view:work",
+    "view:history",
+    "section:history:diff",
+    "view:mavi",
+    "surface:agents",
+    "hide:terminal",
     "section:work:overview",
     "section:code:explorer",
     "section:history:graph",
@@ -4060,26 +4066,36 @@ pub fn features_view() -> FeaturesView {
     }
 }
 
-/// Whether the feature `id` is enabled. Fails open: an unreadable block or
+/// Whether the feature `id` is enabled. Tier 1 Core Capabilities
+/// (`PINNED_FEATURES`) are always enabled. Fails open: an unreadable block or
 /// file enables everything, because turning a feature off is an opt-in that an
 /// unreadable setting must not impose.
 pub fn feature_enabled(id: &str) -> bool {
+    if PINNED_FEATURES.contains(&id) {
+        return true;
+    }
     load().map_or(true, |cfg| {
         cfg.features.unreadable || !cfg.features.disabled.iter().any(|off| off == id)
     })
 }
 
 /// Replaces the disabled list. Refused while the block is unreadable and when
-/// an id fails the shape or bounds. Ids this build does not know are kept.
+/// an id fails the shape or bounds. Tier 1 Core Capabilities (`PINNED_FEATURES`)
+/// are stripped so they can never be added to `features.disabled`; unknown
+/// well-formed ids this build does not know are kept.
 pub fn set_features(disabled: Vec<String>) -> Result<(), String> {
     validate_feature_ids(&disabled)?;
+    let sanitized: Vec<String> = disabled
+        .into_iter()
+        .filter(|id| !PINNED_FEATURES.contains(&id.as_str()))
+        .collect();
     update(|cfg| {
         if cfg.features.unreadable {
             return Err(
                 "the features block in tools.json could not be read; fix or remove it first".into(),
             );
         }
-        cfg.features.disabled = disabled;
+        cfg.features.disabled = sanitized;
         Ok(())
     })
 }
@@ -4898,7 +4914,7 @@ mod tests {
         with_temp_config(|path| {
             write_raw(
                 path,
-                r#"{"version":1,"features":{"disabled":["view:mavi","bg:ci-watch"]}}"#,
+                r#"{"version":1,"features":{"disabled":["view:insights","bg:ci-watch"]}}"#,
             );
             assert!(!feature_enabled("bg:ci-watch"));
             assert!(feature_enabled("bg:devmap-live-refresh"));
@@ -4920,19 +4936,37 @@ mod tests {
     }
 
     #[test]
-    fn features_pinned_ids_are_kept_but_never_reported_as_off() {
+    fn features_pinned_ids_are_never_disabled_and_stripped_on_save() {
         with_temp_config(|path| {
+            // Legacy tools.json with Tier 1 Core Capabilities remains readable
+            // and degrades cleanly without losing valid Tier 2 entries.
             write_raw(
                 path,
-                r#"{"version":1,"features":{"disabled":["view:work","view:mavi","section:insights:pulse"]}}"#,
+                r#"{"version":1,"features":{"disabled":["view:work","view:history","section:history:diff","view:mavi","surface:agents","hide:terminal","section:insights:pulse","view:insights"]}}"#,
             );
-            assert_eq!(features_view().disabled, ["view:mavi"]);
-            set_features(vec!["view:work".into(), "bg:ci-watch".into()]).unwrap();
+            let view = features_view();
+            assert!(!view.unreadable);
+            assert_eq!(view.disabled, ["view:insights"]);
+            for core in PINNED_FEATURES {
+                assert!(feature_enabled(core), "{core} must always stay enabled");
+            }
+            assert!(!feature_enabled("view:insights"));
+
+            set_features(vec![
+                "view:work".into(),
+                "view:history".into(),
+                "section:history:diff".into(),
+                "view:mavi".into(),
+                "surface:agents".into(),
+                "hide:terminal".into(),
+                "bg:ci-watch".into(),
+            ])
+            .unwrap();
             assert_eq!(features_view().disabled, ["bg:ci-watch"]);
             assert_eq!(
                 features_of(path),
-                serde_json::json!({"disabled": ["view:work", "bg:ci-watch"]}),
-                "the file keeps what was written"
+                serde_json::json!({"disabled": ["bg:ci-watch"]}),
+                "Tier 1 Core Capabilities are stripped before writing to tools.json"
             );
         });
     }

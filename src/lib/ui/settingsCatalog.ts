@@ -472,40 +472,18 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     keywords: "manvi policy checks harness local model chips status badges title bar status bar footer header hide show toolbar agents",
   },
   {
-    id: "view-visibility",
-    section: "views",
-    label: "Views in the header",
-    keywords: "tabs nav navigation hide show work history files health insights fleet",
+    id: "workspace-core",
+    section: "workspace",
+    label: "Core capabilities — header visibility",
+    keywords:
+      "views tabs nav navigation header visibility hide show work history diff code explorer mavi agents reorder order sections surfaces",
   },
   {
-    id: "features-views",
-    section: "features",
-    label: "Turn views off",
-    keywords: "disable enable turn off mavi code history insights feature enablement doors palette menu shortcut",
-  },
-  {
-    id: "features-sections",
-    section: "features",
-    label: "Turn sections off",
-    keywords: "disable enable turn off remote tasks map diff coverage health storage section lens chord",
-  },
-  {
-    id: "features-surfaces",
-    section: "features",
-    label: "Turn surfaces off",
-    keywords: "disable enable turn off fleet tasks agents plane surface header palette menu shortcut",
-  },
-  {
-    id: "features-hide",
-    section: "features",
-    label: "Hide interface elements",
-    keywords: "hide terminal dock manvi badge host load gauge status bar interface element",
-  },
-  {
-    id: "features-background",
-    section: "features",
-    label: "Turn background work off",
-    keywords: "disable stop ci watch verification sweep code map live refresh devmap polling gh github actions background worker",
+    id: "workspace-modules",
+    section: "workspace",
+    label: "Optional modules — full on or off",
+    keywords:
+      "features modules disable enable turn off insights code map fleet tasks ci watch devmap live refresh polling gh github actions background worker remote coverage health storage hide manvi badge host load gauge",
   },
   {
     id: "graph-width",
@@ -746,12 +724,6 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     keywords: "sidebar left right zen mode focus distraction free status bar widgets language cadence host load manvi palette shortcuts",
   },
   {
-    id: "view-sections",
-    section: "views",
-    label: "View order, sections & global surfaces",
-    keywords: "reorder header tabs hide sections fleet agents tasks work remote code map insights pulse coverage health storage",
-  },
-  {
     id: "mods-manager",
     section: "mods",
     label: "Installed mods & Safe Mode",
@@ -839,7 +811,7 @@ export const SECTION_RESET_FIELDS: Partial<
     "zenMode",
     "statusBarWidgets",
   ],
-  views: ["hiddenViews", "hiddenSections", "hiddenSurfaces", "viewOrder"],
+  workspace: ["hiddenViews", "hiddenSections", "hiddenSurfaces", "viewOrder"],
   terminal: [
     "terminalDockPosition",
     "terminalFontSize",
@@ -864,7 +836,7 @@ export function isSectionModified(
   prefs: InterfacePrefs,
 ): boolean {
   switch (section) {
-    case "views":
+    case "workspace":
       return (
         prefs.hiddenViews.length > 0 ||
         prefs.hiddenSections.length > 0 ||

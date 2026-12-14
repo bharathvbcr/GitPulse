@@ -2,7 +2,7 @@
   import { onMount } from "svelte";
   import { sectionShortcutRows, viewShortcutRows } from "../views/viewShortcuts";
   import { featureStore } from "../features/featureStore";
-  import { elementHidden, featureReason, surfaceDisabled } from "../features/clamp";
+  import { featureReason, surfaceDisabled } from "../features/clamp";
   import { resolveKeymap, type KeybindingActionId } from "../keyboard/keymap";
   import {
     findKeybindingConflicts,
@@ -118,9 +118,7 @@
         ...(surfaceDisabled("agents", $featureStore.disabled)
           ? []
           : [{ keys: ["⌘", "⇧", "A"], description: "Open the Agents plane" }]),
-        ...(elementHidden("terminal", $featureStore.disabled)
-          ? []
-          : [{ keys: ["Ctrl", "`"], description: "Toggle the dock" }]),
+        { keys: ["Ctrl", "`"], description: "Toggle the dock" },
         { keys: ["⌥", "⇧", "Z"], description: "Toggle Zen mode" },
         { keys: ["⌘", "F"], description: "Search commits (switches to History). In Code it searches the open file; in History → Diff, the diff." },
         { keys: ["?"], description: "Show keyboard shortcuts cheat sheet" },

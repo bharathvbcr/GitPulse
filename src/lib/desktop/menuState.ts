@@ -2,7 +2,7 @@ import type { OpenRepoTab, RepoState } from "../stores/repoStore";
 import type { InterfacePrefs } from "../stores/interfaceStore";
 import type { ThemePreference } from "../stores/themeStore";
 import { REGISTERED_VIEWS, resolveSection } from "../views/viewRegistry";
-import { sectionDisabled, surfaceDisabled, viewDisabled, elementHidden } from "../features/clamp";
+import { sectionDisabled, surfaceDisabled, viewDisabled } from "../features/clamp";
 import { chordToTauriAccelerator, resolveKeymap } from "../keyboard/keymap";
 import type { HostOS } from "../platform";
 import { actionLabel, blocksOtherMutations, headline } from "../repos/operation";
@@ -575,7 +575,7 @@ export function buildMenuState(
   // strip draws them (a folded worktree stack is one), never open tabs.
   REPO_TAB_JUMP_IDS.forEach((id, index) => allow(id, jumpTargetIndex(index + 1, jumpStops) !== null));
   for (const id of ["copy-repo-path", "reveal-repo", "focus-filter"]) allow(id, hasRepo);
-  allow("terminal-dock", hasRepo && !elementHidden("terminal", disabledFeatures));
+  allow("terminal-dock", hasRepo);
   allow("copy-branch", loaded && !!repo.currentBranch);
   allow("copy-commit", loaded);
   allow("open-remote", idle);

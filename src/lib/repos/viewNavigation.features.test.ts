@@ -36,16 +36,16 @@ function setup(disabled: string[]) {
 }
 
 describe("view navigation refuses closed doors", () => {
-  it("refuses a disabled view once, leaving state alone", () => {
-    const { nav, applied, refuse, flush } = setup(["view:history"]);
-    nav.setActiveTab("history");
+  it("refuses a disabled Tier 2 view once, leaving state alone", () => {
+    const { nav, applied, refuse, flush } = setup(["view:insights"]);
+    nav.setActiveTab("insights");
     expect(applied).toEqual([]);
     expect(flush).not.toHaveBeenCalled();
     expect(refuse).toHaveBeenCalledTimes(1);
-    expect(refuse).toHaveBeenCalledWith("History");
+    expect(refuse).toHaveBeenCalledWith("Insights");
   });
 
-  it("refuses a disabled section, naming it", () => {
+  it("refuses a disabled Tier 2 section, naming it", () => {
     const { nav, applied, refuse } = setup(["section:insights:coverage"]);
     nav.setActiveTab("insights", "coverage");
     nav.setViewSection("insights", "coverage");
@@ -54,39 +54,17 @@ describe("view navigation refuses closed doors", () => {
     expect(refuse).toHaveBeenCalledWith("Insights → Coverage");
   });
 
-  it("refuses the links that jump into History", () => {
-    const { nav, applied, refuse } = setup(["view:history"]);
+  it("never refuses Tier 1 History & Diff doors even when listed in legacy disabledFeatures", async () => {
+    const { nav, applied, refuse, invoke } = setup(["view:history", "section:history:diff"]);
+    nav.setActiveTab("history");
     nav.inspectCommitInHistory("abc");
-    void nav.previewUncommitted("/tmp/r");
-    expect(applied).toEqual([]);
-    expect(refuse).toHaveBeenCalledTimes(2);
-  });
-
-  it("refuses the diff links that would jump into History, before reading anything", async () => {
-    const { nav, applied, refuse, invoke } = setup(["view:history"]);
+    await nav.selectFileDiff("a.ts");
     await nav.selectCommitFileDiff("abc", "a.ts");
     await nav.selectRangeDiff("a", "b");
     await nav.selectCompareFileDiff("a", "b", "a.ts");
-    expect(invoke).not.toHaveBeenCalled();
-    expect(applied).toEqual([]);
-    expect(refuse).toHaveBeenCalledTimes(3);
-    expect(refuse).toHaveBeenCalledWith("History");
-  });
-
-  it("refuses them when only History → Diff is off, naming the section", async () => {
-    const { nav, refuse, invoke } = setup(["section:history:diff"]);
-    await nav.selectCommitFileDiff("abc", "a.ts");
-    expect(invoke).not.toHaveBeenCalled();
-    expect(refuse).toHaveBeenCalledWith("History → Diff");
-  });
-
-  it("refuses a file diff (the sidebar's file list) with the notice when History → Diff is off", async () => {
-    const { nav, refuse, invoke, applied } = setup(["section:history:diff"]);
-    await nav.selectFileDiff("a.ts");
-    // Every caller shows the diff in History, so reading it would show nothing.
-    expect(invoke).not.toHaveBeenCalled();
-    expect(applied).toEqual([]);
-    expect(refuse).toHaveBeenCalledWith("History → Diff");
+    expect(refuse).not.toHaveBeenCalled();
+    expect(invoke).toHaveBeenCalled();
+    expect(applied.length).toBeGreaterThan(0);
   });
 
   it("still switches to History for a file diff when it is on", async () => {
@@ -96,7 +74,7 @@ describe("view navigation refuses closed doors", () => {
   });
 
   it("still opens what is on", () => {
-    const { nav, applied, refuse } = setup(["view:mavi", "section:insights:coverage"]);
+    const { nav, applied, refuse } = setup(["view:code", "section:insights:coverage"]);
     nav.setActiveTab("insights", "health");
     expect(refuse).not.toHaveBeenCalled();
     expect(applied).toHaveLength(1);

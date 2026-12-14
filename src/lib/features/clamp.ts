@@ -16,10 +16,10 @@ import {
 } from "../views/viewRegistry";
 
 /** The reason every door gives for a feature that is off. */
-export const DISABLED_REASON = "Turned off in Settings → Features";
+export const DISABLED_REASON = "Turned off in Settings → Workspace & Modules";
 
 /** The reason a door gives for an element hidden by a `hide:*` feature. */
-export const HIDDEN_REASON = "Hidden in Settings → Features";
+export const HIDDEN_REASON = "Hidden in Settings → Workspace & Modules";
 
 /** Palette items that open a global surface, by the surface they open. */
 const SURFACE_ITEMS: Readonly<Record<string, GlobalSurfaceName>> = {
@@ -167,7 +167,6 @@ export function featureReasonForItem(
   if (disabled.length === 0) return undefined;
   const surface = SURFACE_ITEMS[itemId];
   if (surface !== undefined) return surfaceDisabled(surface, disabled) ? DISABLED_REASON : undefined;
-  if (itemId === "terminal-dock") return elementHidden("terminal", disabled) ? HIDDEN_REASON : undefined;
   const [head, next] = itemId.split(":");
   const view = REGISTERED_VIEWS.find((entry) => entry.id === head);
   if (!view) return undefined;

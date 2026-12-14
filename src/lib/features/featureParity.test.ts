@@ -85,8 +85,20 @@ describe("the one feature id grammar", () => {
         ),
         "utf8",
       ),
-    ) as { properties: { disabled: { items: { pattern: string } } } };
+    ) as {
+      properties: { disabled: { items: { pattern: string } } };
+      $defs: {
+        pinned: { enum: string[] };
+        background: { enum: string[] };
+        surface: { enum: string[] };
+        hide: { enum: string[] };
+      };
+    };
     expect(schema.properties.disabled.items.pattern).toBe(ID_SHAPE.source);
+    expect([...schema.$defs.pinned.enum].sort()).toEqual(PINNED_FEATURES.map((entry) => entry.id).sort());
+    expect([...schema.$defs.background.enum].sort()).toEqual(BACKGROUND_FEATURES.map((entry) => entry.id).sort());
+    expect([...schema.$defs.surface.enum].sort()).toEqual(SURFACE_FEATURES.map((entry) => entry.id).sort());
+    expect([...schema.$defs.hide.enum].sort()).toEqual(HIDE_FEATURES.map((entry) => entry.id).sort());
   });
 
   it("needs a letter after bg:, surface: and hide:", () => {

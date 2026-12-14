@@ -1,63 +1,36 @@
 <script lang="ts">
   import Checkbox from "./Checkbox.svelte";
   import { featureStore } from "../features/featureStore";
-  import {
-    FEATURE_CATALOG,
-    PINNED_FEATURES,
-    PINNED_SURFACES,
-    type FeatureKind,
-  } from "../features/catalog";
+  import { FEATURE_CATALOG, type FeatureEntry } from "../features/catalog";
   import { isFeatureDisabled } from "../features/clamp";
 
   /**
-   * One group of Settings → Features. Turning a feature off closes every door
-   * to it (header, palette, menu, shortcuts), unlike Settings → Views, which
-   * only removes the header tab.
+   * Tier 2 Optional Modules card inside Settings → Workspace & Modules.
+   * Turning a module off closes every door to it (header, palette, menu,
+   * shortcuts) and stops its Rust background workers.
    */
-  type Group = "views" | "sections" | "surfaces" | "hide" | "background";
-  let { group }: { group: Group } = $props();
+  const PRIMARY_MODULES: readonly { readonly id: string; readonly label: string }[] = [
+    { id: "view:insights", label: "Insights" },
+    { id: "section:code:map", label: "Code Map" },
+    { id: "surface:fleet", label: "Fleet" },
+    { id: "surface:tasks", label: "Tasks" },
+    { id: "bg:ci-watch", label: "CI watch" },
+    { id: "bg:devmap-live-refresh", label: "Code map live refresh" },
+  ];
 
-  const KIND: Record<Group, FeatureKind> = {
-    views: "view",
-    sections: "section",
-    surfaces: "surface",
-    hide: "hide",
-    background: "background",
-  };
-  const COPY: Record<Group, { title: string; blurb: string }> = {
-    views: {
-      title: "Views",
-      blurb:
-        "A view that is turned off is gone from the header, the command palette, the View menu and the shortcut list. Work cannot be turned off: the conflict editor lives there.",
-    },
-    sections: {
-      title: "Sections",
-      blurb:
-        "A section that is turned off leaves its view's section bar and loses its keyboard shortcut. Each view's first section is its landing page and stays on.",
-    },
-    surfaces: {
-      title: "Surfaces",
-      blurb:
-        "A surface that is turned off is gone from the header, the command palette, the menu and the shortcut list.",
-    },
-    hide: {
-      title: "Hide interface elements",
-      blurb:
-        "These only hide something that is drawn. Nothing underneath is turned off: sessions, policy checks and sampling keep running.",
-    },
-    background: {
-      title: "Background work",
-      blurb:
-        "Work Waylode does on its own, with no window open. Turning one off stops it in the app itself, so it holds for agents too.",
-    },
-  };
+  const PRIMARY_IDS: ReadonlySet<string> = new Set(PRIMARY_MODULES.map((entry) => entry.id));
 
-  const entries = $derived(FEATURE_CATALOG.filter((entry) => entry.kind === KIND[group]));
-  const pinned = $derived(
-    PINNED_FEATURES.filter((entry) =>
-      group === "views" ? entry.id.startsWith("view:") : group === "sections" ? entry.id.startsWith("section:") : false,
-    ),
+  const catalogById = new Map<string, FeatureEntry>(
+    FEATURE_CATALOG.map((entry) => [entry.id, entry]),
   );
+
+  const primaryEntries = PRIMARY_MODULES.flatMap((spec) => {
+    const entry = catalogById.get(spec.id);
+    return entry ? [{ ...entry, label: spec.label }] : [];
+  });
+
+  const secondaryEntries = FEATURE_CATALOG.filter((entry) => !PRIMARY_IDS.has(entry.id));
+
   const features = $derived($featureStore);
   let saving = $state(false);
 
@@ -72,8 +45,12 @@
   }
 </script>
 
-<h3 class="gp-label">{COPY[group].title}</h3>
-<p class="text-textMuted text-micro leading-relaxed">{COPY[group].blurb}</p>
+<div>
+  <h3 class="text-sm font-semibold text-textPrimary">Optional modules — full on or off</h3>
+  <p class="text-textMuted text-micro mt-1 leading-relaxed">
+    Turning a module off removes every door and stops its background work.
+  </p>
+</div>
 
 {#if features.unreadable}
   <p class="text-micro text-warning" role="alert">
@@ -95,22 +72,12 @@
   </button>
 {/if}
 
-<div class="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-1">
-  {#each pinned as entry (entry.id)}
-    <div data-feature-id={entry.id} data-locked="true">
-      <Checkbox
-        label={entry.id.startsWith("view:") ? "Work" : entry.id.replace("section:", "").replace(":", " → ")}
-        description={`Always on. ${entry.reason}`}
-        checked={true}
-        disabled={true}
-      />
-    </div>
-  {/each}
-  {#each entries as entry (entry.id)}
+<div class="grid grid-cols-1 sm:grid-cols-2 gap-x-8 gap-y-1.5">
+  {#each primaryEntries as entry (entry.id)}
     <div data-feature-id={entry.id}>
       <Checkbox
         label={entry.label}
-        description={entry.summary}
+        ariaLabel="Enable {entry.label}"
         checked={!isFeatureDisabled(entry.id, features.disabled)}
         disabled={!features.loaded || features.unreadable || saving}
         onchange={(picked) => void toggle(entry.id, picked)}
@@ -119,8 +86,23 @@
   {/each}
 </div>
 
-{#if group === "views"}
-  <p class="text-textMuted text-micro">
-    {PINNED_SURFACES.join(", ")} can never be turned off.
-  </p>
+{#if secondaryEntries.length > 0}
+  <details class="pt-2">
+    <summary class="cursor-pointer text-micro font-medium text-textMuted hover:text-textPrimary select-none">
+      More sections &amp; status-bar elements
+    </summary>
+    <div class="mt-3 grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-1">
+      {#each secondaryEntries as entry (entry.id)}
+        <div data-feature-id={entry.id}>
+          <Checkbox
+            label={entry.label}
+            description={entry.summary}
+            checked={!isFeatureDisabled(entry.id, features.disabled)}
+            disabled={!features.loaded || features.unreadable || saving}
+            onchange={(picked) => void toggle(entry.id, picked)}
+          />
+        </div>
+      {/each}
+    </div>
+  </details>
 {/if}

@@ -90,8 +90,8 @@ describe("tooltips", () => {
       "Repository hygiene\nHygiene defaults\nGlobal build cleaner",
     );
     // A label the pill shortens still shows the setting's full name on hover.
-    const [hide] = visibleGroups("features", (id) => id === "features-hide");
-    expect(groupTooltip(hide)).toBe("Hide interface elements");
+    const [modules] = visibleGroups("workspace", (id) => id === "workspace-modules");
+    expect(groupTooltip(modules)).toBe("Optional modules — full on or off");
     for (const group of visibleGroups("agents", () => true)) {
       const text = groupTooltip(group);
       expect(text.split("\n").length, group.label).toBe(group.settings.length === 1 ? 1 : group.settings.length + 1);

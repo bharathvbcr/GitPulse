@@ -20,12 +20,12 @@ export interface WorkspacePresetSpec {
   readonly summary: string;
   readonly prefsPatch: Partial<InterfacePrefs>;
   /**
-   * What the preset turns off, as Settings → Features ids (spec 005). Applied
+   * Optional Tier 2 modules turned off by this preset (spec 005). Applied
    * through the feature store, which Rust owns, never through interface
-   * preferences. Presets only turn off views, sections, surfaces and
-   * background work, never a protection or a `hide:*` element. A preset
-   * disables through this list alone: it never also writes the cosmetic
-   * `hiddenViews` / `hiddenSections` / `hiddenSurfaces` for the same thing.
+   * preferences. Tier 1 Core Capabilities (`view:mavi`, `surface:agents`,
+   * `view:history`, etc.) cannot be disabled here — presets hide them
+   * cosmetically from the header via `prefsPatch.hiddenViews` /
+   * `prefsPatch.hiddenSurfaces` instead.
    */
   readonly disabledFeatures: readonly string[];
 }
@@ -50,10 +50,11 @@ export const WORKSPACE_PRESETS: readonly WorkspacePresetSpec[] = [
   {
     id: "pure-git",
     name: "Pure Git",
-    summary: "Worktrees, commits, diffs, and Insights pulse without agent planes or AI policy chrome.",
-    disabledFeatures: ["view:mavi", "surface:agents"],
+    summary: "Worktrees, commits, diffs, and Insights pulse with agent tabs hidden from the header.",
+    disabledFeatures: [],
     prefsPatch: {
-      hiddenViews: [],
+      hiddenViews: ["mavi"],
+      hiddenSurfaces: ["agents"],
       statusBarMode: "full",
       showHarnessBadges: false,
       activeProfileId: "pure-git",
@@ -62,17 +63,16 @@ export const WORKSPACE_PRESETS: readonly WorkspacePresetSpec[] = [
   {
     id: "minimal",
     name: "Minimal",
-    summary: "Distraction-free Explorer and History graph with minimal status bar and background fetch paused.",
+    summary: "Distraction-free Explorer and History graph with optional modules and background fetch paused.",
     disabledFeatures: [
-      "view:mavi",
       "view:insights",
       "surface:fleet",
-      "surface:agents",
       "bg:ci-watch",
       "bg:devmap-live-refresh",
     ],
     prefsPatch: {
-      hiddenViews: [],
+      hiddenViews: ["mavi"],
+      hiddenSurfaces: ["agents"],
       statusBarMode: "minimal",
       showHarnessBadges: false,
       activeProfileId: "minimal",

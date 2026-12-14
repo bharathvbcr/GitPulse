@@ -9,8 +9,6 @@ import { SETTINGS_CATALOG, matchSettings } from "../ui/settingsCatalog";
 import { SETTINGS_GROUPS } from "../ui/settingsGroups";
 import { ACCENTS } from "../ui/accents";
 import { TAB_WIDTHS } from "../ui/codeDisplay";
-import { VIEW_TABS } from "../repos/persist";
-import { viewNavItemFor } from "../views/viewNav";
 import { resetHostPlatformForTests } from "../stores/platformStore";
 import { MANVI_FOCUS_LIST } from "../ui/manviFocus";
 
@@ -242,27 +240,45 @@ describe("SettingsModal layout options", () => {
   });
 });
 
-describe("SettingsModal view visibility", () => {
+describe("SettingsModal Workspace & Modules panel", () => {
   const body = open();
 
-  it("offers a checkbox for every registered view", () => {
-    const views = panel(body, "views");
-    for (const tab of VIEW_TABS) {
-      const label = viewNavItemFor(tab)?.label;
-      expect(label, `no nav item for ${tab}`).toBeTruthy();
-      expect(views, `no checkbox for ${tab}`).toContain(
-        `aria-label="Show ${label} in the header"`,
-      );
+  it("presents one unified Workspace & Modules panel separating Core capabilities from Optional modules", () => {
+    const workspace = panel(body, "workspace");
+    expect(workspace).toContain("Core capabilities — header visibility");
+    expect(workspace).toContain("Optional modules — full on or off");
+
+    // Tier 1 Core capability header visibility switches
+    expect(workspace).toContain('aria-label="Show Work in header (always visible during conflicts)"');
+    expect(workspace).toContain('aria-label="Show History &amp; Diff in header"');
+    expect(workspace).toContain('aria-label="Show Code Explorer in header"');
+    expect(workspace).toContain('aria-label="Show Mavi in header"');
+    expect(workspace).toContain('aria-label="Show Agents in header"');
+
+    // Tier 2 Optional module checkboxes
+    for (const id of [
+      "view:insights",
+      "section:code:map",
+      "surface:fleet",
+      "surface:tasks",
+      "bg:ci-watch",
+      "bg:devmap-live-refresh",
+    ]) {
+      expect(workspace, `missing optional module ${id}`).toContain(`data-feature-id="${id}"`);
     }
-    // Nothing is hidden by default, so every box renders checked.
-    expect(views).not.toContain('type="checkbox" checked={false}');
+
+    // Tier 1 IDs must never appear as disableable optional modules
+    for (const id of ["view:work", "view:history", "section:history:diff", "view:mavi", "surface:agents", "hide:terminal"]) {
+      expect(workspace, `Tier 1 id ${id} must not be disableable`).not.toContain(`data-feature-id="${id}"`);
+    }
   });
 
-  it("states that hiding a view is cosmetic, not a loss of access", () => {
-    const views = panel(body, "views");
-    expect(views).toContain("command palette");
-    expect(views).toContain("View menu");
-    expect(views).toContain("Work reappears");
+  it("states that hiding a core capability is cosmetic while disabling an optional module closes every door", () => {
+    const workspace = panel(body, "workspace");
+    expect(workspace).toContain("Command palette");
+    expect(workspace).toContain("View menu");
+    expect(workspace).toContain("Always visible during conflicts");
+    expect(workspace).toContain("Turning a module off removes every door and stops its background work.");
   });
 });
 

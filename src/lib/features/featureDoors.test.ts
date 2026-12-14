@@ -8,11 +8,9 @@ vi.mock("./featureStore", async (importOriginal) => ({
 import { FEATURE_CATALOG, PINNED_FEATURES, isPinned } from "./catalog";
 import {
   DISABLED_REASON,
-  HIDDEN_REASON,
   applyFeatureClamp,
   clampSession,
   clampView,
-  elementHidden,
   enabledSectionIds,
   featureReason,
   featureReasonForItem,
@@ -63,11 +61,11 @@ function menuEnabled(disabled: string[], tab: ViewTab = "work"): string[] {
 }
 
 describe("every catalog id closes every door (SC-001)", () => {
-  it("covers the registry: each non-work view and each non-landing section", () => {
+  it("covers the registry: each non-pinned view and each non-pinned section", () => {
     const expected = Object.values(VIEW_REGISTRY).flatMap((view) => [
-      ...(view.id === "work" ? [] : [`view:${view.id}`]),
+      ...(isPinned(`view:${view.id}`) ? [] : [`view:${view.id}`]),
       ...sectionsFor(view.id)
-        .filter((section) => section.id !== defaultSectionFor(view.id))
+        .filter((section) => !isPinned(`section:${view.id}:${section.id}`))
         .map((section) => `section:${view.id}:${section.id}`),
     ]);
     expect(OPTIONAL.map((entry) => entry.id)).toEqual(expected);
@@ -125,15 +123,30 @@ describe("every catalog id closes every door (SC-001)", () => {
   });
 });
 
-describe("pinned ids are never disableable", () => {
+describe("pinned ids (Tier 1 Core Capabilities) are never disableable", () => {
   it.each(PINNED_FEATURES.map((entry) => [entry.id]))("%s", (id) => {
     expect(isPinned(id)).toBe(true);
     expect(reconcileDisabled([id])).toEqual([]);
-    const { view, section } = viewAndSection(id);
-    expect(viewDisabled(view, [id])).toBe(false);
-    expect(clampView(view, section, [id])).toEqual({ tab: view, section: section ?? clampView(view, null, []).section });
-    expect(menuEnabled([id])).toContain(section === null ? `tab-${view}` : id);
     expect(withFeatureState([], id, false)).toEqual([]);
+    expect(featureReason(id, [id])).toBeUndefined();
+    if (id.startsWith("view:") || id.startsWith("section:")) {
+      const { view, section } = viewAndSection(id);
+      expect(viewDisabled(view, [id])).toBe(false);
+      expect(clampView(view, section, [id])).toEqual({
+        tab: view,
+        section: section ?? clampView(view, null, []).section,
+      });
+      expect(menuEnabled([id])).toContain(section === null ? `tab-${view}` : id);
+    } else if (id === "surface:agents") {
+      expect(surfaceDisabled("agents", [id])).toBe(false);
+      expect(featureReasonForItem("agents", [id])).toBeUndefined();
+      expect(menuEnabled([id])).toContain("agents");
+      expect(runRegisteredAction("surface.agents", [id])).toBe(true);
+    } else if (id === "hide:terminal") {
+      expect(featureReasonForItem("terminal-dock", [id])).toBeUndefined();
+      expect(menuEnabled([id])).toContain("terminal-dock");
+      expect(runRegisteredAction("dock.toggle", [id])).toBe(true);
+    }
   });
 });
 
@@ -171,33 +184,50 @@ describe("clamp keeps the persisted value", () => {
 });
 
 describe("tray and Go fallbacks", () => {
-  it("falls back to Work → Overview when History is off", () => {
+  it("keeps History doors open even when a legacy disabled list names view:history", () => {
     const state = buildMenuState(
       repoState("work"), prefs, "system", {}, false, undefined, undefined, 0, 0, undefined, ["view:history"],
     );
-    expect(state.enabled).not.toContain("section:history:graph");
+    expect(state.enabled).toContain("tab-history");
+    expect(state.enabled).toContain("section:history:graph");
+    expect(state.enabled).toContain("section:history:diff");
+  });
+
+  it("removes Insights doors when view:insights is turned off", () => {
+    const state = buildMenuState(
+      repoState("work"), prefs, "system", {}, false, undefined, undefined, 0, 0, undefined, ["view:insights"],
+    );
+    expect(state.enabled).not.toContain("section:insights:pulse");
     const clean = buildMenuState(repoState("work"), prefs, "system", {}, false);
-    expect(clean.enabled).toContain("section:history:graph");
+    expect(clean.enabled).toContain("section:insights:pulse");
   });
 });
 
 describe("reconcileDisabled", () => {
-  it("drops unknown, pinned, duplicate and non-string entries", () => {
+  it("drops unknown, pinned (Tier 1), duplicate and non-string entries", () => {
     expect(
-      reconcileDisabled(["view:mavi", "view:mavi", "view:work", "view:nope", 3, "bg:ci-watch"]),
-    ).toEqual(["view:mavi", "bg:ci-watch"]);
-    expect(reconcileDisabled("view:mavi")).toEqual([]);
+      reconcileDisabled([
+        "view:insights",
+        "view:insights",
+        "view:work",
+        "view:history",
+        "section:history:diff",
+        "view:mavi",
+        "surface:agents",
+        "hide:terminal",
+        "view:nope",
+        3,
+        "bg:ci-watch",
+      ]),
+    ).toEqual(["view:insights", "bg:ci-watch"]);
+    expect(reconcileDisabled("view:insights")).toEqual([]);
   });
 });
 
 describe("hand-added palette doors follow their view", () => {
   it.each([
-    ["history:head-moves", "view:history"],
-    ["history:suspects", "view:history"],
     ["code:search", "view:code"],
     ["code:blame", "view:code"],
-    ["mavi:new", "view:mavi"],
-    ["mavi:ask-file", "view:mavi"],
   ])("%s is off with %s", (itemId, feature) => {
     live.disabled = [feature];
     const items = buildCommands(repoState("work"), () => {});
@@ -205,16 +235,22 @@ describe("hand-added palette doors follow their view", () => {
     expect(items.find((entry) => entry.id === itemId)?.disabledReason).toBe(DISABLED_REASON);
   });
 
-  it("leaves Work's conflict door open even if the list names it", () => {
-    live.disabled = ["view:work"];
+  it.each([
+    ["work:conflicts", "view:work"],
+    ["history:head-moves", "view:history"],
+    ["history:suspects", "view:history"],
+    ["mavi:new", "view:mavi"],
+    ["mavi:ask-file", "view:mavi"],
+  ])("leaves Tier 1 door %s open even if the list names %s", (itemId, feature) => {
+    live.disabled = [feature];
     const items = buildCommands(repoState("work"), () => {});
     live.disabled = [];
-    expect(items.find((entry) => entry.id === "work:conflicts")?.disabledReason).not.toBe(DISABLED_REASON);
+    expect(items.find((entry) => entry.id === itemId)?.disabledReason).not.toBe(DISABLED_REASON);
   });
 });
 
-describe("surface ids close the door to their plane", () => {
-  it.each([["fleet"], ["agents"], ["tasks"]])("surface:%s", (name) => {
+describe("optional surface ids close the door to their plane", () => {
+  it.each([["fleet"], ["tasks"]])("surface:%s", (name) => {
     const id = `surface:${name}`;
     expect(surfaceDisabled(name as "fleet", [id])).toBe(true);
     expect(surfaceDisabled(name as "fleet", [])).toBe(false);
@@ -242,17 +278,15 @@ describe("surface ids close the door to their plane", () => {
   });
 });
 
-describe("hide ids only hide, and say so", () => {
-  it("hide:terminal removes the dock toggle's doors with a hidden reason, not a turned-off one", () => {
+describe("hide ids only hide, and terminal dock stays always open", () => {
+  it("hide:terminal never closes any terminal dock door", () => {
     const disabled = ["hide:terminal"];
-    expect(elementHidden("terminal", disabled)).toBe(true);
-    expect(featureReason("hide:terminal", disabled)).toBe(HIDDEN_REASON);
-    expect(featureReasonForItem("terminal-dock", disabled)).toBe(HIDDEN_REASON);
-    expect(menuEnabled(disabled)).not.toContain("terminal-dock");
-    expect(menuEnabled([])).toContain("terminal-dock");
-    expect(runRegisteredAction("dock.toggle", disabled)).toBe(false);
+    expect(featureReason("hide:terminal", disabled)).toBeUndefined();
+    expect(featureReasonForItem("terminal-dock", disabled)).toBeUndefined();
+    expect(menuEnabled(disabled)).toContain("terminal-dock");
+    expect(runRegisteredAction("dock.toggle", disabled)).toBe(true);
     const binding = resolveKeymap({}, "macos").find((entry) => entry.id === "dock.toggle");
-    expect(featureReason(binding?.feature ?? "", disabled)).toBe(HIDDEN_REASON);
+    expect(binding?.feature).toBeUndefined();
   });
 
   it("hide:manvi and hide:host-load take no door away from any view, section or surface", () => {

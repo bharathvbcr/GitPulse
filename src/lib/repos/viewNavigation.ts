@@ -41,11 +41,11 @@ export interface ViewNavigationDeps {
 /** One notice, with a way to the switch that closed the door. */
 function noticeDoorClosed(destination: string): void {
   toastStore.action(
-    `${destination} is turned off in Settings → Features.`,
-    "Open Features settings",
+    `${destination} is turned off in Settings → Workspace & Modules.`,
+    "Open Workspace & Modules",
     () => {
       window.dispatchEvent(
-        new CustomEvent("waylode:open-settings", { detail: { section: "features" } }),
+        new CustomEvent("waylode:open-settings", { detail: { section: "workspace" } }),
       );
     },
   );

@@ -11,8 +11,7 @@ import { KEEP_AWAKE_SUMMARY, PRIVACY_PERMISSIONS_SUMMARY } from "./platformCopy"
 export const SETTINGS_SECTION_IDS = [
   "appearance",
   "layout",
-  "views",
-  "features",
+  "workspace",
   "mods",
   "terminal",
   "profiles",
@@ -49,14 +48,10 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
     summary: "Which parts of the window frame stay on screen.",
   },
   {
-    id: "views",
-    label: "Views",
-    summary: "Which views the header lists. Hidden ones stay in the command palette.",
-  },
-  {
-    id: "features",
-    label: "Features",
-    summary: "Turn views, sections and background work off. Unlike Views, this closes every door.",
+    id: "workspace",
+    label: "Workspace & Modules",
+    summary:
+      "Core capabilities always stay reachable from menus, shortcuts and the command palette. Optional modules can be turned off completely.",
   },
   {
     id: "mods",
