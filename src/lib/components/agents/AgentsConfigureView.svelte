@@ -41,7 +41,7 @@
 
   const macos = isMacOS();
   let activeTab = $state<ConfigureSubTab>("defaults");
-  let lastAppliedSeq = $state(0);
+  let lastAppliedSeq = 0;
 
   $effect(() => {
     if (focusSeq > lastAppliedSeq) {

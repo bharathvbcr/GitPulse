@@ -204,7 +204,7 @@
     <div class="gp-card p-6 text-center text-meta text-textMuted">
       Open or select a repository to inspect and edit its agent rules files
       (<span class="font-mono">CLAUDE.md</span>, <span class="font-mono">AGENTS.md</span>,
-      <span class="font-mono">.cursor/rules/*.mdc</span>, <span class="font-mono">.cursorrules</span>,
+      <span class="font-mono">.cursor/rules/&ast;.mdc</span>, <span class="font-mono">.cursorrules</span>,
       <span class="font-mono">.github/copilot-instructions.md</span>).
     </div>
   {:else}
@@ -255,7 +255,7 @@
               <button
                 type="button"
                 class="gp-icon-btn"
-                title="New Cursor rule (.cursor/rules/*.mdc)"
+                title="New Cursor rule (.cursor/rules/&ast;.mdc)"
                 aria-label="New Cursor rule"
                 disabled={readOnly}
                 onclick={() => (creatingCursorRule = !creatingCursorRule)}
@@ -278,7 +278,7 @@
           {#if creatingCursorRule && !readOnly}
             <div class="rounded-lg border border-border p-2 flex flex-col gap-1.5 bg-background/60">
               <label class="text-micro text-textMuted" for="new-cursor-rule-input">
-                New <span class="font-mono">.cursor/rules/*.mdc</span> name
+                New <span class="font-mono">.cursor/rules/&ast;.mdc</span> name
               </label>
               <input
                 id="new-cursor-rule-input"
