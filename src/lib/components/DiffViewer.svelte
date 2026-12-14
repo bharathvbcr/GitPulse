@@ -9,7 +9,7 @@
   import { shortcutTextLabel } from "../ui/platformCopy";
   import {
     composeLineSpans,
-    highlightDiffBatch,
+    runDiffHighlightBatch,
     shiftMatches,
     type DiffBufferFile,
     type DiffBufferLine,
@@ -812,28 +812,39 @@
       const filePath = section.path || fallbackPath;
       if (!filePath) continue;
 
-      const bufLines: DiffBufferLine<number>[] = [];
+      let hunkIdx = 0;
+      let hunkLines: DiffBufferLine<number>[] = [];
+      const flushHunk = () => {
+        if (hunkLines.length > 0) {
+          batchFiles.push({ id: `${s}:h${hunkIdx}:${filePath}`, filePath, lines: hunkLines });
+          hunkLines = [];
+        }
+        hunkIdx += 1;
+      };
       for (let i = section.index; i < section.end && i < currentLines.length; i += 1) {
         const line = currentLines[i];
+        if (line.type === "hdr") {
+          flushHunk();
+          continue;
+        }
         if (line.type !== "add" && line.type !== "del" && line.type !== "ctx") continue;
-        bufLines.push({
+        hunkLines.push({
           key: i,
           kind: line.type,
           text: renderedText(line),
         });
       }
-      if (bufLines.length > 0) {
-        batchFiles.push({ id: `${s}:${filePath}`, filePath, lines: bufLines });
-      }
+      flushHunk();
     }
 
     if (batchFiles.length === 0) return;
 
     const guard = createAsyncGuard();
     batchHighlightGuard = guard;
-    void highlightDiffBatch(batchFiles).then((tokens) => {
-      if (!guard.isLive()) return;
-      batchTokensByLine = tokens;
+    void runDiffHighlightBatch(batchFiles, guard, ({ tokens, ok }) => {
+      if (ok) {
+        batchTokensByLine = tokens;
+      }
     });
 
     return () => {

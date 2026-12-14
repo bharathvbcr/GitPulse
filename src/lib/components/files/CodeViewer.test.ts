@@ -2,9 +2,17 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { compile } from "svelte/compiler";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { render } from "svelte/server";
 import CodeViewer from "./CodeViewer.svelte";
+import { highlightDocument } from "../../diff/highlight";
+
+vi.mock("../../syntax/client", () => ({
+  syntaxHighlight: vi.fn(),
+  syntaxHighlightBatch: vi.fn(),
+}));
+
+import { syntaxHighlight } from "../../syntax/client";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(join(here, "CodeViewer.svelte"), "utf8");
@@ -158,7 +166,7 @@ describe("CodeViewer", () => {
     expect(source).toContain("if (!usesTreeSitter(target) || isEditing || linesTruncated) return;");
   });
 
-  it("renders non-tree-sitter languages via raw filePath without gating on the 18-language allowlist", () => {
+  it("renders non-tree-sitter languages via raw filePath without gating on the 18-language allowlist", async () => {
     expect(source).toContain("const target = filePath || lang;");
     expect(source).toContain("void highlightDocument(target, text)");
     for (const [filePath, content, token] of [
@@ -170,11 +178,26 @@ describe("CodeViewer", () => {
       ["public/index.php", "<?php echo 1;\n", "echo"],
       ["src/Program.cs", "public class Program {}\n", "class"],
     ] as const) {
+      vi.mocked(syntaxHighlight).mockReset();
+      const idx = content.indexOf(token);
+      vi.mocked(syntaxHighlight).mockResolvedValueOnce([
+        { start: idx, end: idx + token.length, kind: "keyword" },
+      ]);
+      const docTokens = await highlightDocument(filePath, content);
+      expect(syntaxHighlight, filePath).toHaveBeenCalledWith(filePath, content);
+      expect(docTokens?.[0].some((t) => t.text === token && t.type === "keyword"), filePath).toBe(true);
+
       const { body } = render(CodeViewer, {
         props: { filePath, content, readOnly: true },
       });
       expect(body, filePath).toContain(token);
     }
+
+    // Verify rendered Go lines emit syntax token classes (not plain text).
+    const { body: goBody } = render(CodeViewer, {
+      props: { filePath: "main.go", content: "package main\nfunc main() {}\n", readOnly: true },
+    });
+    expect(goBody).toContain("text-syntax-keyword");
   });
 
   it("scrolls long lines and chrome instead of letting them overlap", () => {

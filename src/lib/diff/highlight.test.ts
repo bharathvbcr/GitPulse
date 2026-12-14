@@ -16,6 +16,7 @@ import {
   normalizeRanges,
   prepareDiffHighlightBatch,
   resolveLineTokens,
+  runDiffHighlightBatch,
   segmentRanges,
   shiftMatches,
   tokenTypeFromKind,
@@ -494,7 +495,7 @@ describe("batch diff highlighting", () => {
     ]);
     expect(onErr.size).toBe(0);
 
-    // Stale response cancellation with createAsyncGuard
+    // Exercise the production stale-response guard in runDiffHighlightBatch.
     let resolveFirst!: (val: { id: string; spans: TreeSitterSpan[] }[]) => void;
     const firstPromise = new Promise<{ id: string; spans: TreeSitterSpan[] }>((r) => {
       resolveFirst = r as never;
@@ -503,17 +504,18 @@ describe("batch diff highlighting", () => {
 
     const guard1 = createAsyncGuard();
     let applied: Map<number, unknown> | null = null;
-    const pending = highlightDiffBatch([
-      { id: "0:a.go", filePath: "a.go", lines: [{ key: 0, kind: "add", text: "package main" }] },
-    ]).then((res) => {
-      if (!guard1.isLive()) return;
-      applied = res;
-    });
+    const pending = runDiffHighlightBatch(
+      [{ id: "0:a.go", filePath: "a.go", lines: [{ key: 0, kind: "add", text: "package main" }] }],
+      guard1,
+      ({ tokens }) => {
+        applied = tokens;
+      },
+    );
 
-    // Cancel before the first IPC resolves
+    // Cancel before the first IPC resolves — production helper must drop stale result.
     guard1.cancel();
     resolveFirst([{ id: "0:a.go:new", spans: [{ start: 0, end: 7, kind: "keyword" }] }]);
-    await pending;
+    expect(await pending).toBeNull();
     expect(applied).toBeNull();
 
     // Verify applyDiffHighlightBatch lets new-side tokens win on shared ctx lines

@@ -1583,7 +1583,7 @@ fn resolve_spec(language: &str) -> Option<LangSpec> {
             supports_backtick_string: false,
             supports_hash_directive: false,
         },
-        "csharp" | "cs" | "vb" => LangSpec {
+        "csharp" | "cs" => LangSpec {
             canonical: "csharp",
             family: LangFamily::CSharp,
             keywords: CSHARP_KEYWORDS,
@@ -1592,6 +1592,121 @@ fn resolve_spec(language: &str) -> Option<LangSpec> {
             line_comment: Some("//"),
             alt_line_comment: None,
             block_comment: Some(("/*", "*/")),
+            supports_backtick_string: false,
+            supports_hash_directive: true,
+        },
+        "vb" => LangSpec {
+            canonical: "vb",
+            family: LangFamily::CSharp,
+            keywords: &[
+                "addhandler",
+                "addressof",
+                "alias",
+                "and",
+                "andalso",
+                "as",
+                "async",
+                "await",
+                "byref",
+                "byval",
+                "call",
+                "case",
+                "catch",
+                "class",
+                "const",
+                "continue",
+                "dim",
+                "do",
+                "each",
+                "else",
+                "elseif",
+                "end",
+                "enum",
+                "exit",
+                "false",
+                "finally",
+                "for",
+                "friend",
+                "function",
+                "get",
+                "goto",
+                "handles",
+                "if",
+                "implements",
+                "imports",
+                "in",
+                "inherits",
+                "interface",
+                "is",
+                "isnot",
+                "let",
+                "loop",
+                "me",
+                "mod",
+                "module",
+                "mustinherit",
+                "mustoverride",
+                "mybase",
+                "myclass",
+                "namespace",
+                "new",
+                "next",
+                "not",
+                "nothing",
+                "of",
+                "on",
+                "operator",
+                "option",
+                "optional",
+                "or",
+                "orelse",
+                "overloads",
+                "overridable",
+                "overrides",
+                "paramarray",
+                "partial",
+                "private",
+                "property",
+                "protected",
+                "public",
+                "raiseevent",
+                "readonly",
+                "redim",
+                "rem",
+                "return",
+                "select",
+                "set",
+                "shadows",
+                "shared",
+                "static",
+                "step",
+                "structure",
+                "sub",
+                "synclock",
+                "then",
+                "throw",
+                "to",
+                "true",
+                "try",
+                "typeof",
+                "using",
+                "wend",
+                "when",
+                "while",
+                "with",
+                "withevents",
+                "writeonly",
+                "xor",
+                "yield",
+            ],
+            types: &[
+                "boolean", "byte", "char", "date", "decimal", "double", "integer", "long",
+                "object", "sbyte", "short", "single", "string", "uinteger", "ulong", "ushort",
+            ],
+            case_insensitive_keywords: true,
+            line_comment: Some("'"),
+            alt_line_comment: None,
+            block_comment: None,
             supports_backtick_string: false,
             supports_hash_directive: true,
         },
@@ -1607,11 +1722,29 @@ fn resolve_spec(language: &str) -> Option<LangSpec> {
             supports_backtick_string: false,
             supports_hash_directive: true,
         },
-        "ruby" | "rb" | "rake" | "gemspec" | "crystal" | "cr" | "perl" | "pl" | "pm" | "r"
-        | "julia" | "jl" | "tcl" | "awk" => LangSpec {
+        "ruby" | "rb" | "rake" | "gemspec" | "crystal" | "cr" | "r" | "julia" | "jl" | "tcl"
+        | "awk" => LangSpec {
             canonical: "ruby",
             family: LangFamily::Ruby,
             keywords: RUBY_KEYWORDS,
+            types: &[],
+            case_insensitive_keywords: false,
+            line_comment: Some("#"),
+            alt_line_comment: None,
+            block_comment: None,
+            supports_backtick_string: true,
+            supports_hash_directive: false,
+        },
+        "perl" | "pl" | "pm" => LangSpec {
+            canonical: "perl",
+            family: LangFamily::Ruby,
+            keywords: &[
+                "and", "cmp", "continue", "default", "do", "else", "elsif", "eq", "eval", "for",
+                "foreach", "ge", "given", "goto", "gt", "if", "last", "le", "local", "lt", "my",
+                "ne", "next", "no", "not", "or", "our", "package", "print", "redo", "require",
+                "return", "say", "state", "sub", "undef", "unless", "until", "use", "when",
+                "while", "xor",
+            ],
             types: &[],
             case_insensitive_keywords: false,
             line_comment: Some("#"),
@@ -1874,11 +2007,18 @@ pub(crate) fn supports_lexer(language: &str) -> bool {
 
 /// Highlights `code` using only the pure-Rust 29-family fallback lexer.
 ///
-/// Returns `None` when `language` is not covered by the fallback lexer so the
-/// caller can fall through to `syntect`.
-pub(crate) fn highlight_with_lexer(language: &str, code: &str) -> Option<Vec<SyntaxHighlightSpan>> {
-    let spec = resolve_spec(language)?;
-    Some(lex_document(spec, code))
+/// Returns `Ok(None)` when `language` is not covered by the fallback lexer so
+/// the caller can fall through to `syntect`. Returns `Err(...)` when the
+/// document exceeds [`MAX_EMITTED_SPANS`] so truncated spans never appear
+/// complete.
+pub(crate) fn highlight_with_lexer(
+    language: &str,
+    code: &str,
+) -> Result<Option<Vec<SyntaxHighlightSpan>>, String> {
+    let Some(spec) = resolve_spec(language) else {
+        return Ok(None);
+    };
+    lex_document(spec, code).map(Some)
 }
 
 /// Whether MarkDev tree-sitter, the pure-Rust fallback lexer, or `syntect` supports `language`.
@@ -1930,9 +2070,12 @@ fn push_span(
     start_byte: usize,
     end_byte: usize,
     kind: &'static str,
-) {
-    if end_byte <= start_byte || spans.len() >= MAX_EMITTED_SPANS {
-        return;
+) -> Result<(), String> {
+    if end_byte <= start_byte {
+        return Ok(());
+    }
+    if spans.len() >= MAX_EMITTED_SPANS {
+        return Err("highlighted spans exceed maximum span limit".into());
     }
     let start = idx.advance_to(code, start_byte);
     let end = idx.advance_to(code, end_byte);
@@ -1943,6 +2086,7 @@ fn push_span(
             kind: kind.to_string(),
         });
     }
+    Ok(())
 }
 
 fn is_ident_start(b: u8) -> bool {
@@ -1982,7 +2126,7 @@ fn is_pascal_type(word: &str) -> bool {
     has_lower && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-fn lex_diff(code: &str) -> Vec<SyntaxHighlightSpan> {
+fn lex_diff(code: &str) -> Result<Vec<SyntaxHighlightSpan>, String> {
     let mut spans = Vec::new();
     let mut idx = Utf16Index::new();
     let mut offset = 0usize;
@@ -2004,15 +2148,15 @@ fn lex_diff(code: &str) -> Vec<SyntaxHighlightSpan> {
                 None
             };
             if let Some(k) = kind {
-                push_span(&mut spans, &mut idx, code, offset, offset + len, k);
+                push_span(&mut spans, &mut idx, code, offset, offset + len, k)?;
             }
         }
         offset += len + 1;
     }
-    spans
+    Ok(spans)
 }
 
-fn lex_markdown(code: &str) -> Vec<SyntaxHighlightSpan> {
+fn lex_markdown(code: &str) -> Result<Vec<SyntaxHighlightSpan>, String> {
     let mut spans = Vec::new();
     let mut idx = Utf16Index::new();
     let mut offset = 0usize;
@@ -2029,16 +2173,19 @@ fn lex_markdown(code: &str) -> Vec<SyntaxHighlightSpan> {
                 offset,
                 offset + len,
                 "attribute",
-            );
+            )?;
         } else if in_fence {
-            push_span(&mut spans, &mut idx, code, offset, offset + len, "string");
+            push_span(&mut spans, &mut idx, code, offset, offset + len, "string")?;
         } else if trimmed.starts_with('#') {
-            push_span(&mut spans, &mut idx, code, offset, offset + len, "keyword");
+            push_span(&mut spans, &mut idx, code, offset, offset + len, "keyword")?;
         } else if trimmed.starts_with('>') {
-            push_span(&mut spans, &mut idx, code, offset, offset + len, "comment");
+            push_span(&mut spans, &mut idx, code, offset, offset + len, "comment")?;
         } else {
-            // Inline code spans `...` and links [text](url)
+            // Inline code spans `...` and links [text](url).
+            // Cache the next `](` and `)` positions per line so unmatched `[`
+            // characters never trigger quadratic suffix rescans.
             let bytes = line.as_bytes();
+            let mut next_link_delim = line.find("](");
             let mut i = 0;
             while i < len {
                 if bytes[i] == b'`' {
@@ -2057,22 +2204,33 @@ fn lex_markdown(code: &str) -> Vec<SyntaxHighlightSpan> {
                         offset + start,
                         offset + i,
                         "string",
-                    );
+                    )?;
                 } else if bytes[i] == b'[' {
-                    if let Some(close_br) = line[i + 1..].find("](") {
-                        let url_start = i + 1 + close_br + 2;
-                        if let Some(close_paren) = line[url_start..].find(')') {
-                            let end = url_start + close_paren + 1;
-                            push_span(
-                                &mut spans,
-                                &mut idx,
-                                code,
-                                offset + i,
-                                offset + end,
-                                "function",
-                            );
-                            i = end;
-                            continue;
+                    if let Some(delim) = next_link_delim {
+                        let delim = if delim <= i {
+                            let next = line[i + 1..].find("](").map(|rel| i + 1 + rel);
+                            next_link_delim = next;
+                            next
+                        } else {
+                            Some(delim)
+                        };
+                        if let Some(close_br) = delim {
+                            let url_start = close_br + 2;
+                            if let Some(close_paren) = line[url_start..].find(')') {
+                                let end = url_start + close_paren + 1;
+                                push_span(
+                                    &mut spans,
+                                    &mut idx,
+                                    code,
+                                    offset + i,
+                                    offset + end,
+                                    "function",
+                                )?;
+                                i = end;
+                                continue;
+                            }
+                            // No closing `)` after `](` anywhere on the rest of the line.
+                            next_link_delim = None;
                         }
                     }
                     i += 1;
@@ -2083,10 +2241,10 @@ fn lex_markdown(code: &str) -> Vec<SyntaxHighlightSpan> {
         }
         offset += len + 1;
     }
-    spans
+    Ok(spans)
 }
 
-fn lex_document(spec: LangSpec, code: &str) -> Vec<SyntaxHighlightSpan> {
+fn lex_document(spec: LangSpec, code: &str) -> Result<Vec<SyntaxHighlightSpan>, String> {
     if spec.family == LangFamily::Diff {
         return lex_diff(code);
     }
@@ -2101,7 +2259,7 @@ fn lex_document(spec: LangSpec, code: &str) -> Vec<SyntaxHighlightSpan> {
     let mut i = 0usize;
     let mut line_start = true;
 
-    while i < len && spans.len() < MAX_EMITTED_SPANS {
+    while i < len {
         let b = bytes[i];
         if b == b'\n' {
             line_start = true;
@@ -2118,7 +2276,7 @@ fn lex_document(spec: LangSpec, code: &str) -> Vec<SyntaxHighlightSpan> {
             if code[i..].starts_with(prefix) {
                 let start = i;
                 let end = code[i..].find('\n').map(|n| i + n).unwrap_or(len);
-                push_span(&mut spans, &mut idx, code, start, end, "comment");
+                push_span(&mut spans, &mut idx, code, start, end, "comment")?;
                 i = end;
                 line_start = false;
                 continue;
@@ -2128,7 +2286,7 @@ fn lex_document(spec: LangSpec, code: &str) -> Vec<SyntaxHighlightSpan> {
             if code[i..].starts_with(prefix) {
                 let start = i;
                 let end = code[i..].find('\n').map(|n| i + n).unwrap_or(len);
-                push_span(&mut spans, &mut idx, code, start, end, "comment");
+                push_span(&mut spans, &mut idx, code, start, end, "comment")?;
                 i = end;
                 line_start = false;
                 continue;
@@ -2144,7 +2302,7 @@ fn lex_document(spec: LangSpec, code: &str) -> Vec<SyntaxHighlightSpan> {
                 .find("-->")
                 .map(|n| i + 4 + n + 3)
                 .unwrap_or(len);
-            push_span(&mut spans, &mut idx, code, start, end, "comment");
+            push_span(&mut spans, &mut idx, code, start, end, "comment")?;
             i = end;
             line_start = false;
             continue;
@@ -2158,7 +2316,7 @@ fn lex_document(spec: LangSpec, code: &str) -> Vec<SyntaxHighlightSpan> {
                     .find(close)
                     .map(|n| i + open.len() + n + close.len())
                     .unwrap_or(len);
-                push_span(&mut spans, &mut idx, code, start, end, "comment");
+                push_span(&mut spans, &mut idx, code, start, end, "comment")?;
                 i = end;
                 line_start = false;
                 continue;
@@ -2175,7 +2333,7 @@ fn lex_document(spec: LangSpec, code: &str) -> Vec<SyntaxHighlightSpan> {
                 .find(delim)
                 .map(|n| i + 3 + n + 3)
                 .unwrap_or(len);
-            push_span(&mut spans, &mut idx, code, start, end, "string");
+            push_span(&mut spans, &mut idx, code, start, end, "string")?;
             i = end;
             line_start = false;
             continue;
@@ -2191,7 +2349,7 @@ fn lex_document(spec: LangSpec, code: &str) -> Vec<SyntaxHighlightSpan> {
             while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
             }
-            push_span(&mut spans, &mut idx, code, start, i, "attribute");
+            push_span(&mut spans, &mut idx, code, start, i, "attribute")?;
             line_start = false;
             continue;
         }
@@ -2203,14 +2361,14 @@ fn lex_document(spec: LangSpec, code: &str) -> Vec<SyntaxHighlightSpan> {
                 let line_slice = &code[i..i + close];
                 if let Some(br) = line_slice.rfind(']') {
                     let end = i + br + 1;
-                    push_span(&mut spans, &mut idx, code, start, end, "type");
+                    push_span(&mut spans, &mut idx, code, start, end, "type")?;
                     i = end;
                     line_start = false;
                     continue;
                 }
             } else if let Some(br) = code[i..].rfind(']') {
                 let end = i + br + 1;
-                push_span(&mut spans, &mut idx, code, start, end, "type");
+                push_span(&mut spans, &mut idx, code, start, end, "type")?;
                 i = end;
                 line_start = false;
                 continue;
@@ -2227,7 +2385,7 @@ fn lex_document(spec: LangSpec, code: &str) -> Vec<SyntaxHighlightSpan> {
             if i == start + 1 && i < len {
                 i += 1;
             }
-            push_span(&mut spans, &mut idx, code, start, i, "keyword");
+            push_span(&mut spans, &mut idx, code, start, i, "keyword")?;
             line_start = false;
             continue;
         }
@@ -2255,7 +2413,7 @@ fn lex_document(spec: LangSpec, code: &str) -> Vec<SyntaxHighlightSpan> {
                     i += 1;
                 }
             }
-            push_span(&mut spans, &mut idx, code, start, i, "attribute");
+            push_span(&mut spans, &mut idx, code, start, i, "attribute")?;
             line_start = false;
             continue;
         }
@@ -2270,7 +2428,7 @@ fn lex_document(spec: LangSpec, code: &str) -> Vec<SyntaxHighlightSpan> {
             {
                 i += 1;
             }
-            push_span(&mut spans, &mut idx, code, start, i, "attribute");
+            push_span(&mut spans, &mut idx, code, start, i, "attribute")?;
             line_start = false;
             continue;
         }
@@ -2292,7 +2450,7 @@ fn lex_document(spec: LangSpec, code: &str) -> Vec<SyntaxHighlightSpan> {
             {
                 i += 1;
             }
-            push_span(&mut spans, &mut idx, code, start, i, "keyword");
+            push_span(&mut spans, &mut idx, code, start, i, "keyword")?;
             line_start = false;
             continue;
         }
@@ -2309,7 +2467,7 @@ fn lex_document(spec: LangSpec, code: &str) -> Vec<SyntaxHighlightSpan> {
                     while i < len && is_ident_continue(bytes[i]) {
                         i += 1;
                     }
-                    push_span(&mut spans, &mut idx, code, start, i, "attribute");
+                    push_span(&mut spans, &mut idx, code, start, i, "attribute")?;
                     line_start = false;
                     continue;
                 }
@@ -2346,7 +2504,7 @@ fn lex_document(spec: LangSpec, code: &str) -> Vec<SyntaxHighlightSpan> {
                     kind = "attribute";
                 }
             }
-            push_span(&mut spans, &mut idx, code, start, i, kind);
+            push_span(&mut spans, &mut idx, code, start, i, kind)?;
             line_start = false;
             continue;
         }
@@ -2369,7 +2527,7 @@ fn lex_document(spec: LangSpec, code: &str) -> Vec<SyntaxHighlightSpan> {
                     i += 1;
                 }
             }
-            push_span(&mut spans, &mut idx, code, start, i, "number");
+            push_span(&mut spans, &mut idx, code, start, i, "number")?;
             line_start = false;
             continue;
         }
@@ -2412,8 +2570,10 @@ fn lex_document(spec: LangSpec, code: &str) -> Vec<SyntaxHighlightSpan> {
                 Some("function")
             } else if is_pascal_type(word) {
                 Some("type")
-            } else if matches!(spec.family, LangFamily::Shell | LangFamily::Php)
-                && word.starts_with('$')
+            } else if matches!(
+                spec.family,
+                LangFamily::Shell | LangFamily::Php | LangFamily::Ruby
+            ) && word.starts_with('$')
             {
                 Some("variable")
             } else {
@@ -2421,7 +2581,7 @@ fn lex_document(spec: LangSpec, code: &str) -> Vec<SyntaxHighlightSpan> {
             };
 
             if let Some(k_name) = kind {
-                push_span(&mut spans, &mut idx, code, start, i, k_name);
+                push_span(&mut spans, &mut idx, code, start, i, k_name)?;
             }
             line_start = false;
             continue;
@@ -2432,7 +2592,7 @@ fn lex_document(spec: LangSpec, code: &str) -> Vec<SyntaxHighlightSpan> {
             b,
             b'{' | b'}' | b'(' | b')' | b'[' | b']' | b';' | b',' | b'.'
         ) {
-            push_span(&mut spans, &mut idx, code, i, i + 1, "punctuation");
+            push_span(&mut spans, &mut idx, code, i, i + 1, "punctuation")?;
             i += 1;
             line_start = false;
             continue;
@@ -2479,7 +2639,7 @@ fn lex_document(spec: LangSpec, code: &str) -> Vec<SyntaxHighlightSpan> {
             {
                 i += 1;
             }
-            push_span(&mut spans, &mut idx, code, start, i, "operator");
+            push_span(&mut spans, &mut idx, code, start, i, "operator")?;
             line_start = false;
             continue;
         }
@@ -2490,7 +2650,7 @@ fn lex_document(spec: LangSpec, code: &str) -> Vec<SyntaxHighlightSpan> {
         line_start = false;
     }
 
-    spans
+    Ok(spans)
 }
 
 #[cfg(test)]
@@ -2593,8 +2753,9 @@ mod tests {
         ];
 
         for (lang, code, expected_kind) in samples {
-            let spans = highlight_with_fallback(lang, code)
-                .unwrap_or_else(|e| panic!("highlight failed for {lang}: {e}"));
+            let spans = highlight_with_lexer(lang, code)
+                .unwrap_or_else(|e| panic!("tier-2 lexer failed for {lang}: {e}"))
+                .unwrap_or_else(|| panic!("tier-2 lexer did not recognize {lang}"));
             assert!(!spans.is_empty(), "expected non-empty spans for {lang}");
             assert!(
                 spans.iter().any(|s| s.kind == *expected_kind),
@@ -2608,6 +2769,32 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn highlights_perl_variables_and_vb_comments_and_bounds_spans() {
+        let perl = highlight_with_lexer("perl", "my $count = 42;\nprint $count;\n")
+            .expect("perl ok")
+            .expect("perl recognized");
+        assert!(perl.iter().any(|s| s.kind == "keyword"));
+        assert!(perl.iter().any(|s| s.kind == "variable"));
+
+        let vb = highlight_with_lexer("vb", "' VB comment\nDim x As Integer = 1\n")
+            .expect("vb ok")
+            .expect("vb recognized");
+        assert_eq!(vb[0].kind, "comment");
+        assert!(vb.iter().any(|s| s.kind == "keyword"));
+
+        // Unmatched `[` characters in Markdown must finish linearly without stalling.
+        let brackets = "[".repeat(10_000);
+        let md = highlight_with_lexer("markdown", &brackets)
+            .expect("markdown ok")
+            .expect("markdown recognized");
+        assert!(md.is_empty());
+
+        // Exceeding MAX_EMITTED_SPANS must return an explicit error rather than partial spans.
+        let dense = ";".repeat(MAX_EMITTED_SPANS + 1);
+        assert!(highlight_with_lexer("go", &dense).is_err());
     }
 
     #[test]

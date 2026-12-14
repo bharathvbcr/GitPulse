@@ -29,6 +29,7 @@ import {
   type TreeSitterSpan,
 } from "../syntax/client";
 import type { DiffChunkKind, DiffSegment } from "./wordDiff";
+import type { AsyncGuard } from "../async/guard";
 
 export type { SyntaxHighlightBatchItem, SyntaxHighlightBatchResult, TreeSitterSpan };
 
@@ -296,22 +297,26 @@ export function lineTokensFromSpans(code: string, spans: readonly TreeSitterSpan
   }
 
   const perLine: TreeSitterSpan[][] = lines.map(() => []);
-  for (const span of spans) {
+  const orderedSpans = [...spans].sort((a, b) => a.start - b.start || a.end - b.end);
+  let cursorLine = 0;
+  let cursorLineStart = 0;
+
+  for (const span of orderedSpans) {
     if (span.end <= span.start) continue;
-    let lineIndex = 0;
-    let lineStart = 0;
-    for (; lineIndex < lines.length; lineIndex += 1) {
-      const lineEnd = lineEnds[lineIndex];
+    while (cursorLine < lines.length) {
+      const lineEnd = lineEnds[cursorLine];
       if (span.start < lineEnd || (span.start === lineEnd && span.start === span.end)) {
-        // Span starts on this line (or at EOF on the last empty segment).
         break;
       }
-      lineStart = lineEnd + (lineIndex < lines.length - 1 ? 1 : 0);
+      cursorLineStart = lineEnd + (cursorLine < lines.length - 1 ? 1 : 0);
+      cursorLine += 1;
     }
-    if (lineIndex >= lines.length) continue;
+    if (cursorLine >= lines.length) break;
 
+    let lineIndex = cursorLine;
+    let lineStart = cursorLineStart;
     let start = span.start;
-    let kind = span.kind;
+    const kind = span.kind;
     while (lineIndex < lines.length && start < span.end) {
       const lineEnd = lineEnds[lineIndex];
       const localStart = Math.max(0, start - lineStart);
@@ -323,7 +328,6 @@ export function lineTokensFromSpans(code: string, spans: readonly TreeSitterSpan
       lineIndex += 1;
       lineStart = lineEnd + 1;
       start = lineStart;
-      kind = span.kind;
     }
   }
 
@@ -515,10 +519,10 @@ export function prepareDiffHighlightBatch<Key>(
     if (texts.length === 0 || items.length >= MAX_HIGHLIGHT_BATCH_ITEMS) return;
     const code = texts.join("\n");
     if (code.length === 0 || exceedsUtf8Bytes(code, MAX_HIGHLIGHT_DOCUMENT_BYTES)) return;
-    const byteLen = utf8ByteLength(code);
+    const id = `${fileId}:${side}`;
+    const byteLen = utf8ByteLength(code) + utf8ByteLength(id) + utf8ByteLength(filePath);
     if (totalBytes + byteLen > MAX_HIGHLIGHT_BATCH_BYTES) return;
     totalBytes += byteLen;
-    const id = `${fileId}:${side}`;
     items.push({ id, filePath, code });
     lineMaps.set(id, { code, side, keys: [...keys] });
   };
@@ -595,6 +599,30 @@ export function applyDiffHighlightBatch<Key>(
   return tokensByKey;
 }
 
+export interface DiffHighlightBatchOutcome<Key> {
+  tokens: Map<Key, SyntaxToken[]>;
+  ok: boolean;
+}
+
+/**
+ * Highlights a batch of diff hunk buffers in one `cmd_syntax_highlight_batch`
+ * IPC call, reporting whether the IPC succeeded so callers can retry on
+ * transient failures while keeping the synchronous `tokenizeLine` fallback.
+ */
+export async function highlightDiffBatchWithStatus<Key>(
+  files: readonly DiffBufferFile<Key>[],
+): Promise<DiffHighlightBatchOutcome<Key>> {
+  const prepared = prepareDiffHighlightBatch(files);
+  if (prepared.items.length === 0) return { tokens: new Map(), ok: true };
+  try {
+    const results = await syntaxHighlightBatch(prepared.items);
+    return { tokens: applyDiffHighlightBatch(prepared, results), ok: true };
+  } catch (err) {
+    console.warn("[syntax] cmd_syntax_highlight_batch failed; keeping sync fallback", err);
+    return { tokens: new Map(), ok: false };
+  }
+}
+
 /**
  * Highlights a batch of diff files in one `cmd_syntax_highlight_batch` IPC call.
  *
@@ -604,14 +632,23 @@ export function applyDiffHighlightBatch<Key>(
 export async function highlightDiffBatch<Key>(
   files: readonly DiffBufferFile<Key>[],
 ): Promise<Map<Key, SyntaxToken[]>> {
-  const prepared = prepareDiffHighlightBatch(files);
-  if (prepared.items.length === 0) return new Map();
-  try {
-    const results = await syntaxHighlightBatch(prepared.items);
-    return applyDiffHighlightBatch(prepared, results);
-  } catch {
-    return new Map();
-  }
+  const { tokens } = await highlightDiffBatchWithStatus(files);
+  return tokens;
+}
+
+/**
+ * Executes a batch diff highlight request under an {@link AsyncGuard},
+ * invoking `onApply` only if the guard is still live when the IPC settles.
+ */
+export async function runDiffHighlightBatch<Key>(
+  files: readonly DiffBufferFile<Key>[],
+  guard: AsyncGuard,
+  onApply: (outcome: DiffHighlightBatchOutcome<Key>) => void,
+): Promise<DiffHighlightBatchOutcome<Key> | null> {
+  const outcome = await highlightDiffBatchWithStatus(files);
+  if (!guard.isLive()) return null;
+  onApply(outcome);
+  return outcome;
 }
 
 /**

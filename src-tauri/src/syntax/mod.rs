@@ -11,6 +11,7 @@
 
 pub mod highlight_fallback;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
 use markdev_highlight::{
@@ -22,10 +23,16 @@ use serde::{Deserialize, Serialize};
 use syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxReference, SyntaxSet};
 use syntect::util::LinesWithEndings;
 
-/// Maximum total UTF-8 code bytes accepted in a single batch request (4 MiB).
+/// Maximum total UTF-8 bytes (code + id + filePath) accepted in a single batch request (4 MiB).
 pub const MAX_BATCH_TOTAL_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum number of items accepted in a single batch request.
 pub const MAX_BATCH_ITEMS: usize = 256;
+/// Maximum byte length of a single batch item's `id`.
+pub const MAX_BATCH_ID_BYTES: usize = 512;
+/// Maximum byte length of a single batch item's `file_path`.
+pub const MAX_BATCH_PATH_BYTES: usize = 4 * 1024;
+/// Maximum aggregate spans returned across an entire batch response.
+pub const MAX_BATCH_TOTAL_SPANS: usize = 500_000;
 
 /// Lines longer than this are skipped by the regex-based `syntect` fallback to
 /// keep worst-case line parsing bounded on minified files.
@@ -112,22 +119,34 @@ pub fn highlight(language: &str, code: &str) -> Result<Vec<SyntaxHighlightSpan>,
     }
 
     // Tier 1: MarkDev Tree-sitter fast path.
+    // Input-validation errors (size cap, interior NUL, language length) were
+    // already checked above; recoverable Tree-sitter failures fall through to
+    // Tier 2 so valid code still receives deterministic highlighting.
     if supports_checked(key.as_str()).unwrap_or(false) {
-        let spans = highlight_checked(key.as_str(), code).map_err(describe_error)?;
-        if !spans.is_empty() {
-            return Ok(spans
-                .into_iter()
-                .map(|span| SyntaxHighlightSpan {
-                    start: span.start,
-                    end: span.end,
-                    kind: kind_name(span.kind).to_string(),
-                })
-                .collect());
+        match highlight_checked(key.as_str(), code) {
+            Ok(spans) if !spans.is_empty() => {
+                return Ok(spans
+                    .into_iter()
+                    .map(|span| SyntaxHighlightSpan {
+                        start: span.start,
+                        end: span.end,
+                        kind: kind_name(span.kind).to_string(),
+                    })
+                    .collect());
+            }
+            Ok(_) => {}
+            Err(err) => {
+                log::warn!(
+                    target: "syntax",
+                    "tree-sitter highlight failed for '{key}': {}; falling back to tier-2 lexer",
+                    describe_error(err)
+                );
+            }
         }
     }
 
     // Tier 2: Deterministic 29-family pure-Rust lexer (no regex backtracking).
-    if let Some(spans) = highlight_fallback::highlight_with_lexer(key.as_str(), code) {
+    if let Some(spans) = highlight_fallback::highlight_with_lexer(key.as_str(), code)? {
         return Ok(spans);
     }
 
@@ -135,12 +154,58 @@ pub fn highlight(language: &str, code: &str) -> Result<Vec<SyntaxHighlightSpan>,
     highlight_with_syntect(key.as_str(), code)
 }
 
-/// Highlights a batch of buffers in parallel, enforcing per-item and total byte caps.
+fn highlight_batch_item(
+    item: SyntaxHighlightBatchItem,
+    total_spans: &AtomicUsize,
+) -> SyntaxHighlightBatchResult {
+    if total_spans.load(Ordering::Relaxed) >= MAX_BATCH_TOTAL_SPANS {
+        return SyntaxHighlightBatchResult {
+            id: item.id,
+            spans: Vec::new(),
+        };
+    }
+    let spans = match highlight(&item.file_path, &item.code) {
+        Ok(spans) => {
+            if spans.is_empty() {
+                spans
+            } else {
+                let count = spans.len();
+                let prev = total_spans.fetch_add(count, Ordering::Relaxed);
+                if prev.saturating_add(count) > MAX_BATCH_TOTAL_SPANS {
+                    log::warn!(
+                        target: "syntax",
+                        "batch highlight item '{}' exceeded aggregate span budget ({}); falling back to sync tokenizer",
+                        item.id,
+                        MAX_BATCH_TOTAL_SPANS
+                    );
+                    Vec::new()
+                } else {
+                    spans
+                }
+            }
+        }
+        Err(err) => {
+            log::warn!(
+                target: "syntax",
+                "batch highlight item '{}' ({}) failed: {err}",
+                item.id,
+                item.file_path
+            );
+            Vec::new()
+        }
+    };
+    SyntaxHighlightBatchResult { id: item.id, spans }
+}
+
+/// Highlights a batch of buffers in parallel, enforcing per-item, metadata,
+/// total byte, and aggregate span caps.
 ///
-/// Rejects batches exceeding [`MAX_BATCH_ITEMS`] or [`MAX_BATCH_TOTAL_BYTES`].
-/// Individual items that exceed [`MAX_HIGHLIGHT_CODE_BYTES`] or fail to parse
-/// yield an empty span list so the frontend keeps its synchronous fallback for
-/// that item without breaking the rest of the batch.
+/// Rejects batches exceeding [`MAX_BATCH_ITEMS`], [`MAX_BATCH_ID_BYTES`],
+/// [`MAX_BATCH_PATH_BYTES`], or [`MAX_BATCH_TOTAL_BYTES`]. Individual items
+/// that exceed [`MAX_HIGHLIGHT_CODE_BYTES`], exceed [`MAX_BATCH_TOTAL_SPANS`],
+/// or fail to parse log a warning and yield an empty span list so the frontend
+/// keeps its synchronous fallback for that item without breaking the rest of
+/// the batch.
 pub fn highlight_batch(
     items: Vec<SyntaxHighlightBatchItem>,
 ) -> Result<Vec<SyntaxHighlightBatchResult>, String> {
@@ -149,26 +214,32 @@ pub fn highlight_batch(
     }
     let mut total_bytes: usize = 0;
     for item in &items {
-        total_bytes = total_bytes.saturating_add(item.code.len());
+        if item.id.len() > MAX_BATCH_ID_BYTES {
+            return Err("batch item id exceeds maximum length".into());
+        }
+        if item.file_path.len() > MAX_BATCH_PATH_BYTES {
+            return Err("batch item file path exceeds maximum length".into());
+        }
+        let item_bytes = item
+            .id
+            .len()
+            .saturating_add(item.file_path.len())
+            .saturating_add(item.code.len());
+        total_bytes = total_bytes.saturating_add(item_bytes);
         if total_bytes > MAX_BATCH_TOTAL_BYTES {
             return Err("batch exceeds total highlight size limit".into());
         }
     }
+    let total_spans = AtomicUsize::new(0);
     if items.len() <= 1 {
         return Ok(items
             .into_iter()
-            .map(|item| {
-                let spans = highlight(&item.file_path, &item.code).unwrap_or_default();
-                SyntaxHighlightBatchResult { id: item.id, spans }
-            })
+            .map(|item| highlight_batch_item(item, &total_spans))
             .collect());
     }
     Ok(items
         .into_par_iter()
-        .map(|item| {
-            let spans = highlight(&item.file_path, &item.code).unwrap_or_default();
-            SyntaxHighlightBatchResult { id: item.id, spans }
-        })
+        .map(|item| highlight_batch_item(item, &total_spans))
         .collect())
 }
 
@@ -805,5 +876,40 @@ mod tests {
             .collect();
         let err = highlight_batch(too_large).expect_err("batch over 4 MiB must fail");
         assert!(err.contains("size limit"), "{err}");
+
+        // Oversized metadata (id or filePath) is refused.
+        let bad_id = vec![SyntaxHighlightBatchItem {
+            id: "x".repeat(MAX_BATCH_ID_BYTES + 1),
+            file_path: "a.go".into(),
+            code: String::new(),
+        }];
+        assert!(highlight_batch(bad_id).is_err());
+
+        let bad_path = vec![SyntaxHighlightBatchItem {
+            id: "ok".into(),
+            file_path: "a/".repeat(MAX_BATCH_PATH_BYTES),
+            code: String::new(),
+        }];
+        assert!(highlight_batch(bad_path).is_err());
+
+        // Aggregate span budget caps token-dense batches cleanly.
+        let dense_chunk = ";".repeat(200_000);
+        let dense_batch = (0..4)
+            .map(|idx| SyntaxHighlightBatchItem {
+                id: format!("dense:{idx}"),
+                file_path: "dense.go".into(),
+                code: dense_chunk.clone(),
+            })
+            .collect();
+        let dense_results = highlight_batch(dense_batch).expect("dense batch should succeed");
+        let total_spans: usize = dense_results.iter().map(|r| r.spans.len()).sum();
+        assert!(
+            total_spans <= MAX_BATCH_TOTAL_SPANS,
+            "aggregate spans {total_spans} exceeded cap {MAX_BATCH_TOTAL_SPANS}"
+        );
+        assert!(
+            dense_results.iter().any(|r| r.spans.is_empty()),
+            "expected at least one item to fall back once aggregate span budget is reached"
+        );
     }
 }

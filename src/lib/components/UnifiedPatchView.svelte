@@ -3,8 +3,8 @@
   import { ChevronDown, ChevronRight, FileDiff, Filter, MessageSquarePlus, Trash2 } from "@lucide/svelte";
   import { createAsyncGuard } from "../async/guard";
   import {
-    highlightDiffBatch,
     resolveLineTokens,
+    runDiffHighlightBatch,
     type DiffBufferFile,
     type DiffBufferLine,
   } from "../diff/highlight";
@@ -153,24 +153,28 @@
         continue;
       }
 
-      const bufLines: DiffBufferLine<string>[] = [];
       let lineCount = 0;
+      let fileQueued = false;
       for (let hunkIdx = 0; hunkIdx < file.hunks.length && lineCount < MAX_RENDERED_LINES_PER_FILE; hunkIdx += 1) {
         const hunk = file.hunks[hunkIdx];
+        const hunkLines: DiffBufferLine<string>[] = [];
         for (let lineIdx = 0; lineIdx < hunk.lines.length && lineCount < MAX_RENDERED_LINES_PER_FILE; lineIdx += 1) {
           const line = hunk.lines[lineIdx];
           lineCount += 1;
           if (line.kind === "meta") continue;
-          bufLines.push({
+          hunkLines.push({
             key: `${key}:${hunkIdx}:${lineIdx}`,
             kind: line.kind,
             text: line.text,
           });
         }
+        if (hunkLines.length > 0) {
+          batchFiles.push({ id: `${key}:h${hunkIdx}`, filePath: file.path, lines: hunkLines });
+          fileQueued = true;
+        }
       }
 
-      if (bufLines.length > 0) {
-        batchFiles.push({ id: key, filePath: file.path, lines: bufLines });
+      if (fileQueued) {
         pendingKeys.push(key);
       }
     }
@@ -181,8 +185,8 @@
     const guard = createAsyncGuard();
     highlightGuard = guard;
 
-    void highlightDiffBatch(batchFiles).then((tokens) => {
-      if (!guard.isLive()) return;
+    void runDiffHighlightBatch(batchFiles, guard, ({ tokens, ok }) => {
+      if (!ok) return;
       for (const k of pendingKeys) {
         highlightedFileKeys.add(k);
       }
