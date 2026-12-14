@@ -341,6 +341,13 @@
   import { createRafWriteQueue, ECHO_WINDOW_MS, LEADING_WRITE_MAX_BYTES, SLOW_LANE_GRACE_MS } from "../terminal/rafWriteQueue";
   import { scrollbackSnapshots } from "../terminal/scrollbackSnapshot";
   import { createSyncFrameWriter } from "../terminal/syncFrames";
+  import {
+    charRangeLength,
+    enterCopyModeState,
+    stepCopyMode,
+    type CopyModeRange,
+    type CopyModeState,
+  } from "../terminal/copyMode";
   import { applyHelperTextareaHardening, createEraseGuard, describeTerminalControl, webkit229ChordEvent, type TerminalInputEvent } from "../terminal/eraseGuard";
   import { terminalSessions } from "../terminal/sessionRegistry";
   import { copyText, createCopyFlash, readClipboardText } from "../desktop/clipboard";
@@ -1700,6 +1707,14 @@
     // Returning false is what stops the write; anything the panel declines
     // falls through to the shell untouched.
     created.attachCustomKeyEventHandler((event) => {
+      if (copyModeState?.active) {
+        if (event.type === "keydown") {
+          handleCopyModeKey(event);
+        }
+        event.preventDefault();
+        event.stopPropagation();
+        return false;
+      }
       if (event.type !== "keydown") return true;
       if (handleViewChord(event)) return false;
       return !onChord(event);
@@ -2477,6 +2492,107 @@
       return false;
     }
     return copyAndFlash(cmd, "Copied command", "Couldn't copy shell command.");
+  }
+
+  let copyModeState = $state<CopyModeState | null>(null);
+
+  function readCopyModeBufferLine(row: number): string {
+    const buf = term?.buffer.active;
+    if (!buf) return "";
+    return buf.getLine(row)?.translateToString(true) ?? "";
+  }
+
+  function applyCopyModeRange(range: CopyModeRange | null) {
+    if (!term) return;
+    if (!range || range.kind === "none") {
+      term.clearSelection();
+      hasActiveSelection = false;
+      return;
+    }
+    if (range.kind === "line") {
+      term.selectLines(range.startRow, range.endRow);
+    } else {
+      const length = charRangeLength(range, term.cols);
+      term.select(range.startCol, range.startRow, length);
+    }
+    hasActiveSelection = term.hasSelection();
+  }
+
+  function extractCopyModeText(range: CopyModeRange): string {
+    if (!term) return "";
+    applyCopyModeRange(range);
+    const selected = term.getSelection();
+    if (selected) return selected;
+    const lines: string[] = [];
+    for (let r = range.startRow; r <= range.endRow; r += 1) {
+      const text = readCopyModeBufferLine(r);
+      if (range.kind === "char") {
+        const start = r === range.startRow ? range.startCol : 0;
+        const end = r === range.endRow ? range.endCol + 1 : text.length;
+        lines.push(text.slice(start, end));
+      } else {
+        lines.push(text);
+      }
+    }
+    return lines.join("\n");
+  }
+
+  function handleCopyModeKey(event: KeyboardEvent) {
+    const current = copyModeState;
+    if (!current?.active || !term) return;
+    const step = stepCopyMode(current, event, readCopyModeBufferLine);
+    if (step.effect.kind === "exit") {
+      exitCopyMode();
+      return;
+    }
+    if (step.effect.kind === "yank") {
+      const text = extractCopyModeText(step.effect.range);
+      exitCopyMode();
+      if (text) {
+        void copyAndFlash(text, "Yanked selection", "Couldn't copy selection.");
+      }
+      return;
+    }
+    copyModeState = step.state;
+    if (step.effect.kind === "update") {
+      term.scrollToLine(step.effect.scrollToLine);
+      applyCopyModeRange(step.effect.range);
+    }
+  }
+
+  export function enterCopyMode(): boolean {
+    if (!term) return false;
+    const buf = term.buffer.active;
+    const totalLines = Math.max(1, buf.length);
+    const viewportRows = Math.max(1, term.rows);
+    const viewportY = Math.max(0, buf.viewportY);
+    const row = Math.min(totalLines - 1, buf.baseY + buf.cursorY);
+    const col = Math.max(0, Math.min(Math.max(0, term.cols - 1), buf.cursorX));
+    copyModeState = enterCopyModeState({
+      row,
+      col,
+      cols: term.cols,
+      totalLines,
+      viewportRows,
+      viewportY,
+    });
+    term.clearSelection();
+    hasActiveSelection = false;
+    term.focus();
+    return true;
+  }
+
+  export function exitCopyMode(): void {
+    copyModeState = null;
+    if (term) {
+      term.clearSelection();
+      hasActiveSelection = false;
+      term.focus();
+    }
+  }
+
+  export function isCopyModeActive(): boolean {
+    return Boolean(copyModeState?.active);
   }
 
   export function selectLastCommandOutput(): boolean {
@@ -3924,6 +4040,30 @@
       style="z-index: {LAYERS.SCROLL_CUE}"
       class="absolute top-1 inset-x-3 flex flex-col items-end gap-1 pointer-events-none *:pointer-events-auto"
     >
+      {#if copyModeState?.active}
+        <div
+          role="status"
+          data-testid="terminal-copy-mode-banner"
+          class="gp-card flex flex-wrap items-center gap-2 text-micro text-accent border-accent/35 px-2.5 py-1 bg-surface shadow-lg w-fit max-w-full"
+        >
+          <span class="gp-label text-accent">Copy mode</span>
+          <span class="text-textMuted tabular-nums">
+            Line {copyModeState.row + 1}/{copyModeState.totalLines} · Col {copyModeState.col + 1}
+            {#if copyModeState.selectionKind !== "none"}
+              · {copyModeState.selectionKind === "line" ? "LINE" : "CHAR"}
+            {/if}
+          </span>
+          <span class="text-textMuted">hjkl/arrows move · v/V select · y yank · q/Esc exit</span>
+          <button
+            type="button"
+            class="gp-icon-btn"
+            aria-label="Exit copy mode"
+            onclick={exitCopyMode}
+          >
+            <X size={12} />
+          </button>
+        </div>
+      {/if}
       {#if warning}
         <!-- Compact like the find bar: capped at 28rem or the grid's width, whichever is less, and anchored
              to the corner. An unbreakable word (a URL) breaks anywhere rather than setting the card's

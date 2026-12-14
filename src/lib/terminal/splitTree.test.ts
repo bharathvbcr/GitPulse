@@ -17,6 +17,7 @@ import {
   SPLIT_RATIO_MIN,
   splitPane,
   swapPanes,
+  terminalSplitChord,
   visiblePaneIds,
   minimumSplitHeight,
   MIN_PANE_HEIGHT_PX,
@@ -1067,5 +1068,53 @@ describe("insertChildSplitPane and removePaneAndReequalize", () => {
     }
     expect(leafPaneIds(tree)).toHaveLength(MAX_SPLIT_PANES);
     expect(insertChildSplitPane(tree, "parent", "overflow", 1200, 800)).toBeNull();
+  });
+
+  it("recognizes swap, flip, equalize, broadcast, and copy-mode chords on macOS, Linux, and Windows", () => {
+    const macCases: Array<[string, string, string]> = [
+      ["ß", "KeyS", "swap-pane"],
+      ["ƒ", "KeyF", "flip-orientation"],
+      ["≠", "Equal", "equalize-splits"],
+      ["∫", "KeyB", "toggle-broadcast"],
+      ["ç", "KeyC", "enter-copy-mode"],
+    ];
+    for (const [key, code, expected] of macCases) {
+      expect(
+        terminalSplitChord(
+          { key, code, ctrlKey: false, metaKey: true, altKey: true, shiftKey: false },
+          "macos",
+        ),
+      ).toBe(expected);
+      expect(
+        terminalSplitChord(
+          { key, code, ctrlKey: false, metaKey: true, altKey: true, shiftKey: false, repeat: true },
+          "macos",
+        ),
+      ).toBe("ignore");
+    }
+
+    const pcCases: Array<[string, string, string]> = [
+      ["s", "KeyS", "swap-pane"],
+      ["f", "KeyF", "flip-orientation"],
+      ["=", "Equal", "equalize-splits"],
+      ["b", "KeyB", "toggle-broadcast"],
+      ["c", "KeyC", "enter-copy-mode"],
+    ];
+    for (const os of ["linux", "windows"] as const) {
+      for (const [key, code, expected] of pcCases) {
+        expect(
+          terminalSplitChord(
+            { key, code, ctrlKey: true, metaKey: false, altKey: true, shiftKey: false },
+            os,
+          ),
+        ).toBe(expected);
+        expect(
+          terminalSplitChord(
+            { key, code, ctrlKey: true, metaKey: false, altKey: true, shiftKey: false, repeat: true },
+            os,
+          ),
+        ).toBe("ignore");
+      }
+    }
   });
 });

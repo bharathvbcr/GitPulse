@@ -3809,6 +3809,65 @@ pub fn session_listening_ports(
     }
 }
 
+/// Loads the persisted split-group workspace JSON snapshot for `repo_key` from `waylode-ptyd`.
+pub fn load_layout_state(
+    state: &TerminalSessions,
+    repo_key: &str,
+) -> Result<Option<String>, String> {
+    #[cfg(unix)]
+    {
+        state.host.load_layout_state(repo_key)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (state, repo_key);
+        Ok(None)
+    }
+}
+
+/// Persists (or clears when empty) the split-group workspace JSON snapshot for `repo_key` in `waylode-ptyd`.
+pub fn save_layout_state(
+    state: &TerminalSessions,
+    repo_key: &str,
+    snapshot: &str,
+) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        state.host.save_layout_state(repo_key, snapshot)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (state, repo_key, snapshot);
+        Ok(())
+    }
+}
+
+/// Loads the persisted named split recipes JSON array from `waylode-ptyd`.
+pub fn load_split_recipes(state: &TerminalSessions) -> Result<Option<String>, String> {
+    #[cfg(unix)]
+    {
+        state.host.load_split_recipes()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = state;
+        Ok(None)
+    }
+}
+
+/// Persists the named split recipes JSON array in `waylode-ptyd`.
+pub fn save_split_recipes(state: &TerminalSessions, recipes: &str) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        state.host.save_split_recipes(recipes)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (state, recipes);
+        Ok(())
+    }
+}
+
 pub(in crate::terminal) fn engine_session_listening_ports(
     engine: &Engine,
     session_id: &str,

@@ -956,3 +956,17 @@ describe("TerminalSession cross-repo, external, and directory links", () => {
     ).toBe("/etc/passwd is a protected system path.");
   });
 });
+
+describe("TerminalSession modal keyboard copy-mode", () => {
+  it("hooks copyModeState into attachCustomKeyEventHandler without leaking keystrokes to PTY", () => {
+    expect(source).toContain('from "../terminal/copyMode"');
+    expect(source).toContain("export function enterCopyMode()");
+    expect(source).toContain("export function exitCopyMode()");
+    expect(source).toContain("export function isCopyModeActive()");
+    expect(source).toContain("if (copyModeState?.active) {");
+    expect(source).toContain('data-testid="terminal-copy-mode-banner"');
+    expect(source).toContain("term.selectLines(");
+    expect(source).toContain("term.select(");
+    expect(source).toContain("term.scrollToLine(");
+  });
+});

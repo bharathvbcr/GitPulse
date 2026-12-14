@@ -18,7 +18,8 @@ use super::types::{CheckStatus, ProbeCheck, RunnerProbe};
 use super::wire::{
     PROBE_CLAUDE_AUTH_EXIT, PROBE_CLAUDE_PLUGINS, PROBE_CLAUDE_PLUGIN_EXIT,
     PROBE_LOGIN_PATH_HELPERS, PROBE_WAYLODE_HOOK_PATH, PROBE_WAYLODE_HOOK_VERSION,
-    PROBE_WAYLODE_MCP_PATH, PROBE_WAYLODE_MCP_VERSION, RUNNER_DIR,
+    PROBE_WAYLODE_MCP_PATH, PROBE_WAYLODE_MCP_VERSION, PROBE_WAYLODE_PTYD_PATH,
+    PROBE_WAYLODE_PTYD_VERSION, RUNNER_DIR,
 };
 use std::collections::BTreeMap;
 
@@ -225,32 +226,72 @@ pub fn evaluate(facts: &Facts, at: String) -> Evaluated {
     };
     checks.push(git_check);
 
+    // Native `waylode-ptyd` removes the hard `tmux` requirement: when `waylode-ptyd`
+    // is present on the runner's login PATH, `tmux` becomes optional (fallback only).
+    let has_waylode_ptyd = facts
+        .get(PROBE_WAYLODE_PTYD_PATH)
+        .is_some_and(|p| p.starts_with('/') && is_remote_text(p));
+    checks.push(match facts.get(PROBE_WAYLODE_PTYD_PATH) {
+        None => not_reported("waylode_ptyd", false, "waylode-ptyd"),
+        Some("") => check(
+            "waylode_ptyd",
+            false,
+            CheckStatus::NotRun,
+            "waylode-ptyd was not found on the runner's login PATH; falling back to tmux.",
+        ),
+        Some(path) if path.starts_with('/') && is_remote_text(path) => {
+            let detail = match facts
+                .get(PROBE_WAYLODE_PTYD_VERSION)
+                .filter(|v| !v.is_empty())
+            {
+                Some(version) => clip(version),
+                None => clip(path),
+            };
+            check("waylode_ptyd", false, CheckStatus::Pass, detail)
+        }
+        Some(bad) => check(
+            "waylode_ptyd",
+            false,
+            CheckStatus::Fail,
+            format!("waylode-ptyd path '{}' is not usable.", clip(bad)),
+        ),
+    });
+
+    let tmux_required = !has_waylode_ptyd;
     checks.push(match (facts.get("tmux_path"), facts.get("tmux_version")) {
-        (None, _) => not_reported("tmux", true, "tmux"),
+        (None, _) => not_reported("tmux", tmux_required, "tmux"),
         (Some(""), _) => check(
             "tmux",
-            true,
-            CheckStatus::Fail,
-            "tmux was not found on the runner's login PATH.",
+            tmux_required,
+            if tmux_required {
+                CheckStatus::Fail
+            } else {
+                CheckStatus::NotRun
+            },
+            if tmux_required {
+                "tmux was not found on the runner's login PATH."
+            } else {
+                "tmux was not found; runner will attach natively with waylode-ptyd."
+            },
         ),
-        (Some(_), None) => not_reported("tmux", true, "tmux's version"),
+        (Some(_), None) => not_reported("tmux", tmux_required, "tmux's version"),
         (Some(_), Some(version)) => match version_of(version) {
             None => check(
                 "tmux",
-                true,
+                tmux_required,
                 CheckStatus::NotRun,
                 format!("tmux's version could not be read from '{}'.", clip(version)),
             ),
             Some(found) if found < MIN_TMUX => check(
                 "tmux",
-                true,
+                tmux_required,
                 CheckStatus::Fail,
                 format!(
                     "tmux {}.{} is older than {}.{}.",
                     found.0, found.1, MIN_TMUX.0, MIN_TMUX.1
                 ),
             ),
-            Some(_) => check("tmux", true, CheckStatus::Pass, clip(version)),
+            Some(_) => check("tmux", tmux_required, CheckStatus::Pass, clip(version)),
         },
     });
 
@@ -633,11 +674,18 @@ fn tools_from(facts: &Facts) -> Result<Tools, String> {
         Some(value) if is_remote_text(value) => value.to_string(),
         other => return Err(format!("login_path is '{}'", clip(other.unwrap_or("")))),
     };
+    let waylode_ptyd = optional(PROBE_WAYLODE_PTYD_PATH)?;
+    let tmux = if waylode_ptyd.is_some() {
+        optional("tmux_path")?.unwrap_or_default()
+    } else {
+        path("tmux_path")?
+    };
     let tools = Tools {
         git: path("git_path")?,
         git_receive_pack: path("git_receive_pack")?,
         git_upload_pack: path("git_upload_pack")?,
-        tmux: path("tmux_path")?,
+        tmux,
+        waylode_ptyd,
         claude: optional("claude_path")?,
         codex: optional("codex_path")?,
         login_path,
@@ -1234,5 +1282,42 @@ mod tests {
             "the whole script is read before it runs"
         );
         assert!(SCRIPT.contains("exec </dev/null"));
+    }
+
+    #[test]
+    fn a_waylode_ptyd_only_host_is_ready_without_tmux() {
+        let mut pairs = without(&without(&good(), "tmux_path"), "tmux_version");
+        pairs.push(("tmux_path", ""));
+        pairs.push(("waylode_ptyd_path", "/usr/local/bin/waylode-ptyd"));
+        pairs.push(("waylode_ptyd_version", "waylode-ptyd 0.2.0 protocol 7"));
+
+        let e = eval(&pairs);
+        assert!(e.probe.ready, "{:?}", e.probe.checks);
+        assert_eq!(status(&e, "waylode_ptyd"), CheckStatus::Pass);
+        assert_eq!(status(&e, "tmux"), CheckStatus::NotRun);
+        let tools = e.tools.expect("waylode-ptyd-only runner records tools");
+        assert_eq!(
+            tools.waylode_ptyd.as_deref(),
+            Some("/usr/local/bin/waylode-ptyd")
+        );
+        assert!(tools.tmux.is_empty());
+    }
+
+    #[test]
+    fn a_host_with_both_waylode_ptyd_and_tmux_records_both_tools() {
+        let mut pairs = good();
+        pairs.push(("waylode_ptyd_path", "/usr/local/bin/waylode-ptyd"));
+        pairs.push(("waylode_ptyd_version", "waylode-ptyd 0.2.0 protocol 7"));
+
+        let e = eval(&pairs);
+        assert!(e.probe.ready, "{:?}", e.probe.checks);
+        assert_eq!(status(&e, "waylode_ptyd"), CheckStatus::Pass);
+        assert_eq!(status(&e, "tmux"), CheckStatus::Pass);
+        let tools = e.tools.expect("runner records both tools");
+        assert_eq!(
+            tools.waylode_ptyd.as_deref(),
+            Some("/usr/local/bin/waylode-ptyd")
+        );
+        assert_eq!(tools.tmux, "/usr/bin/tmux");
     }
 }

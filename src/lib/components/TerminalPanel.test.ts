@@ -919,3 +919,34 @@ describe("gate posture on the tab strip (spec 004 T-05)", () => {
     expect(source).toContain("const { [id]: _isolation, ...isolations } = tabIsolation;");
   });
 });
+
+describe("multiplexer parity: safe broadcast, chords, and host layout persistence", () => {
+  it("routes split-pane broadcast input through planBroadcastTargets and dispatchBroadcastInput", () => {
+    expect(source).toContain("planBroadcastTargets");
+    expect(source).toContain("dispatchBroadcastInput");
+    expect(source).toContain("summarizeBroadcastExclusions");
+    expect(source).toContain('data-testid="terminal-broadcast-blocked-badge"');
+    expect(source).toContain('data-testid="terminal-broadcast-exclusions"');
+    // Maps live pane state so blocked, ended, readOnly, file, and browser panes are excluded.
+    expect(source).toContain("...(readOnly ? { readOnly: true } : {})");
+    expect(source).toContain('liveStatus?.state === "blocked"');
+  });
+
+  it("dispatches swap, flip, equalize, broadcast toggle, and copy-mode chords", () => {
+    for (const kind of [
+      'splitAction === "swap-pane"',
+      'splitAction === "flip-orientation"',
+      'splitAction === "equalize-splits"',
+      'splitAction === "toggle-broadcast"',
+      'splitAction === "enter-copy-mode"',
+    ]) {
+      expect(source).toContain(kind);
+    }
+  });
+
+  it("hydrates and persists split layout and recipes through waylode-ptyd host commands", () => {
+    expect(source).toContain('"cmd_terminal_layout_load"');
+    expect(source).toContain('"cmd_terminal_layout_save"');
+    expect(source).toContain("splitRecipesStore.hydrateFromHost()");
+  });
+});

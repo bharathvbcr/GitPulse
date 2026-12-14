@@ -90,6 +90,18 @@
     splitRecipesStore,
     type SavedSplitRecipe,
   } from "../terminal/splitRecipes";
+  import {
+    createBroadcastState,
+    disableBroadcast,
+    dispatchBroadcastInput,
+    enableBroadcast,
+    planBroadcastTargets,
+    summarizeBroadcastExclusions,
+    toggleBroadcast,
+    type BroadcastPaneDescriptor,
+    type BroadcastPaneState,
+    type BroadcastState,
+  } from "../terminal/broadcastInput";
   import { tokenizeCommand } from "../terminal/tokenize";
   import type { TerminalRunResult } from "../terminal/runResult";
   import { isImeComposition } from "../keyboard/imeGuard";
@@ -630,7 +642,8 @@
   const activeIsNonTerminal = $derived(activeLauncher === "browser" || activeLauncher === "file");
   let splitGroups = $state<SplitGroup[]>([]);
   let zoomedPaneId = $state<string | null>(null);
-  let broadcastInput = $state(false);
+  let broadcastState = $state<BroadcastState>(createBroadcastState());
+  const broadcastInput = $derived(broadcastState.enabled);
   let recipesMenuOpen = $state(false);
   let recipeNameDraft = $state("");
   let recipesAnchorEl = $state<HTMLButtonElement | undefined>(undefined);
@@ -873,32 +886,81 @@
   const splitIds = $derived(splitRoot ? visibleIds : null);
   const splitLayout = $derived(computeSplitLayout(splitRoot, activeId, zoomedPaneId));
   const allSplitLeafIds = $derived(splitRoot ? leafPaneIds(splitRoot) : []);
-  /** The panes broadcast could reach: terminal panes of the split, not file or browser panes. */
-  const broadcastEligible = $derived(
+  /** Live pane descriptors for the safe broadcast controller: maps blocked, ended, read-only, and non-terminal states. */
+  const broadcastDescriptors = $derived<BroadcastPaneDescriptor[]>(
     splitRoot
-      ? allSplitLeafIds.filter((id) => {
+      ? allSplitLeafIds.map((id) => {
           const tab = tabState.tabs.find((candidate) => candidate.id === id);
-          return tab && tab.launcher !== "file" && tab.launcher !== "browser";
+          const kind =
+            tab?.launcher === "file"
+              ? "file"
+              : tab?.launcher === "browser"
+                ? "browser"
+                : "terminal";
+          const status = tabStatuses[id];
+          const liveStatus = effectiveAgentStatuses[id];
+          let state: BroadcastPaneState = "idle";
+          if (status === "exited" || status === "error" || status === "closing") {
+            state = "ended";
+          } else if (liveStatus?.state === "blocked") {
+            state = "blocked";
+          } else if (status === "starting") {
+            state = "starting";
+          } else if (liveStatus?.state === "done") {
+            state = "done";
+          } else if (liveStatus?.state === "working") {
+            state = "working";
+          }
+          const readOnly = Boolean((tab as { readOnly?: boolean } | undefined)?.readOnly);
+          return {
+            id,
+            kind,
+            state,
+            label: tab?.title || tab?.launchName || tab?.launcher,
+            ...(readOnly ? { readOnly: true } : {}),
+          };
         })
       : [],
   );
-  const broadcastTargets = $derived(broadcastInput ? broadcastEligible : []);
+  /** The panes broadcast could safely reach: live non-blocked, non-readOnly terminal panes of the split. */
+  const broadcastEligiblePlan = $derived(
+    planBroadcastTargets(enableBroadcast(createBroadcastState()), broadcastDescriptors),
+  );
+  const broadcastEligible = $derived(broadcastEligiblePlan.targets);
+  const broadcastPlan = $derived(planBroadcastTargets(broadcastState, broadcastDescriptors));
+  const broadcastTargets = $derived(broadcastInput ? broadcastPlan.targets : []);
+  const broadcastBlockedCount = $derived(broadcastPlan.blockedCount);
+  const broadcastExclusionSummary = $derived(summarizeBroadcastExclusions(broadcastPlan.excluded));
 
-  // Broadcast turns off once fewer than two panes could receive it. The effect
-  // never reads `broadcastInput` (it writes it, so a tracked read would make it
-  // invalidate itself); the toggle refuses to turn it on below two panes instead.
+  function setBroadcastEnabled(enabled: boolean) {
+    broadcastState = enabled && splitRoot && broadcastEligible.length >= 2
+      ? enableBroadcast(broadcastState)
+      : disableBroadcast(broadcastState);
+  }
+
+  function toggleBroadcastMode() {
+    if (!splitRoot || (!broadcastState.enabled && broadcastEligible.length < 2)) {
+      broadcastState = disableBroadcast(broadcastState);
+      return;
+    }
+    broadcastState = toggleBroadcast(broadcastState);
+  }
+
+  // Broadcast turns off once fewer than two safe panes could receive it. The effect
+  // never reads `broadcastState` (it writes it, so a tracked read would make it
+  // invalidate itself); the toggle refuses to turn it on below two safe panes instead.
   $effect(() => {
     if (!splitRoot || broadcastEligible.length < 2) {
-      broadcastInput = false;
+      broadcastState = untrack(() => disableBroadcast(broadcastState));
     }
   });
 
   function handlePanePtyInput(sourceTabId: string, data: string, binary: boolean) {
     if (!broadcastInput || !splitRoot) return;
-    for (const targetId of broadcastTargets) {
-      if (targetId === sourceTabId) continue;
-      sessions[targetId]?.sendRawInput(data, binary);
-    }
+    dispatchBroadcastInput(broadcastState, broadcastDescriptors, data, (targetId, payload) => {
+      if (targetId === sourceTabId) return;
+      sessions[targetId]?.sendRawInput(payload, binary);
+    });
   }
 
   let recipeBranchSeq = 0;
@@ -1341,16 +1403,57 @@
     return () => clearTimeout(timer);
   });
 
+  let hostLayoutLoadedKey = $state<string | null>(null);
+  let hostLayoutSnapshot = $state<string | null>(null);
+  let hostRecipesHydrated = false;
+
+  $effect(() => {
+    const key = splitStorageKey(repoPath);
+    if (!key || !isTauri()) {
+      hostLayoutLoadedKey = key;
+      hostLayoutSnapshot = null;
+      return;
+    }
+    let cancelled = false;
+    if (!hostRecipesHydrated) {
+      hostRecipesHydrated = true;
+      void splitRecipesStore.hydrateFromHost();
+    }
+    void invoke<string | null>("cmd_terminal_layout_load", { repoKey: key })
+      .then((snapshot) => {
+        if (cancelled) return;
+        hostLayoutSnapshot = snapshot;
+        hostLayoutLoadedKey = key;
+      })
+      .catch(() => {
+        if (cancelled) return;
+        hostLayoutSnapshot = null;
+        hostLayoutLoadedKey = key;
+      });
+    return () => {
+      cancelled = true;
+    };
+  });
+
   $effect(() => {
     const key = splitStorageKey(repoPath);
     const readyToHydrate = !isTauri() || $detachedAdoptionSettled || adoptionTimedOut;
+    const hostReady = !isTauri() || hostLayoutLoadedKey === key;
     const ids = new Set(tabState.tabs.map((tab) => tab.id));
-    if (!key || !readyToHydrate || stripRestorePending || hydratedSplitForRepo === key || ids.size === 0) return;
+    if (!key || !readyToHydrate || !hostReady || stripRestorePending || hydratedSplitForRepo === key || ids.size === 0) return;
     hydratedSplitForRepo = key;
     untrack(() => {
       if (splitGroups.length > 0) return;
       try {
-        const stored = globalThis.localStorage?.getItem(key);
+        const localStored = globalThis.localStorage?.getItem(key) ?? null;
+        const stored = hostLayoutSnapshot ?? localStored;
+        // First protocol-7 connect migration: persist existing localStorage layout to waylode-ptyd.
+        if (isTauri() && hostLayoutSnapshot === null && localStored) {
+          void invoke<void>("cmd_terminal_layout_save", {
+            repoKey: key,
+            snapshot: localStored,
+          }).catch(() => {});
+        }
         const parsed = parsePersistedSplitWorkspace(stored);
         if (!parsed || parsed.groups.length === 0) return;
         const paneIdMap = new Map<string, string>();
@@ -1490,6 +1593,14 @@
     lastPersistedSplitKey = key;
     lastPersistedSplitJson = serialized;
     lastPersistedStructuralJson = structuralJson;
+    if (isTauri()) {
+      void invoke<void>("cmd_terminal_layout_save", {
+        repoKey: key,
+        snapshot: serialized ?? "",
+      }).catch(() => {
+        /* Host persistence is best-effort when host is unavailable */
+      });
+    }
     try {
       if (serialized) globalThis.localStorage?.setItem(key, serialized);
       else globalThis.localStorage?.removeItem(key);
@@ -4261,7 +4372,17 @@
       else if (splitAction === "split-down") void splitActive("col");
       else if (splitAction === "zoom-pane") toggleZoomPane();
       else if (splitAction === "unsplit") closeSplit();
-      else if (splitAction === "focus-next-pane" || splitAction === "focus-prev-pane") {
+      else if (splitAction === "swap-pane") {
+        if (activeGroup) swapPaneInGroup(activeGroup.id, activeId);
+      } else if (splitAction === "flip-orientation") {
+        if (activeGroup) flipGroupOrientation(activeGroup.id, activeId);
+      } else if (splitAction === "equalize-splits") {
+        if (activeGroup) equalizeGroupSplits(activeGroup.id);
+      } else if (splitAction === "toggle-broadcast") {
+        toggleBroadcastMode();
+      } else if (splitAction === "enter-copy-mode") {
+        if (activeId) sessions[activeId]?.enterCopyMode();
+      } else if (splitAction === "focus-next-pane" || splitAction === "focus-prev-pane") {
         if (splitRoot) {
           if (zoomedPaneId) zoomedPaneId = null;
           const nextPane = cycleVisibleSplitPane(
@@ -6243,10 +6364,15 @@
             : splitRoot
               ? "Broadcast typed keystrokes to all panes in the active split group"
               : "Open a split group (2+ panes) to broadcast input"}
-          onclick={() => (broadcastInput = !broadcastInput && broadcastEligible.length >= 2)}
+          onclick={toggleBroadcastMode}
         >
           <Radio size={12} class={broadcastInput ? "animate-pulse" : ""} />
           <span>{broadcastInput ? "Broadcast ON" : "Broadcast"}</span>
+          {#if broadcastInput && broadcastBlockedCount > 0}
+            <span class="gp-chip text-micro tabular-nums" data-tone="warn" data-testid="terminal-broadcast-toggle-blocked">
+              {broadcastBlockedCount} skipped
+            </span>
+          {/if}
         </button>
         <button
           bind:this={recipesAnchorEl}
@@ -7426,20 +7552,37 @@
       <div class="absolute inset-x-0 top-0 flex flex-col gap-2 px-3 pt-2 pointer-events-none *:pointer-events-auto *:shadow-lg *:max-h-[60vh] *:overflow-y-auto">
       {#if broadcastInput && splitRoot && mode === "shell"}
         <div
-          class="gp-notice text-micro flex items-center justify-between gap-2"
+          class="gp-notice text-micro flex flex-wrap items-center justify-between gap-2"
           data-tone="danger"
           role="status"
           data-testid="terminal-broadcast-banner"
         >
-          <span class="flex items-center gap-1.5 font-semibold">
+          <span class="flex flex-wrap items-center gap-1.5 font-semibold">
             <AlertTriangle size={12} class="shrink-0" />
-            <span>BROADCAST INPUT ACTIVE — keystrokes go to {broadcastTargets.length} panes in this split group</span>
+            <span>BROADCAST INPUT ACTIVE — keystrokes go to {broadcastTargets.length} safe panes in this split group</span>
+            {#if broadcastBlockedCount > 0}
+              <span
+                class="gp-chip text-micro tabular-nums"
+                data-tone="warn"
+                data-testid="terminal-broadcast-blocked-badge"
+              >
+                {broadcastBlockedCount} blocked skipped
+              </span>
+            {/if}
+            {#if broadcastExclusionSummary.length > 0}
+              <span
+                class="text-micro font-normal text-textMuted"
+                data-testid="terminal-broadcast-exclusions"
+              >
+                Excluded: {broadcastExclusionSummary.join(", ")}
+              </span>
+            {/if}
           </span>
           <button
             type="button"
             class="gp-btn text-danger border-danger/65"
             data-size="sm"
-            onclick={() => (broadcastInput = false)}
+            onclick={() => setBroadcastEnabled(false)}
           >
             Turn off
           </button>

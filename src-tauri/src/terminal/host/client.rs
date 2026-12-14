@@ -1134,6 +1134,44 @@ impl HostClient {
         )
     }
 
+    /// Loads the persisted split-group layout snapshot JSON for `repo_key` from `waylode-ptyd`.
+    pub fn load_layout_state(&self, repo_key: &str) -> Result<Option<String>, String> {
+        self.call(
+            Request::LoadLayoutState {
+                repo_key: repo_key.to_owned(),
+            },
+            CALL_DEADLINE,
+        )
+    }
+
+    /// Persists (or clears when empty) the split-group layout snapshot JSON for `repo_key` in `waylode-ptyd`.
+    pub fn save_layout_state(&self, repo_key: &str, snapshot: &str) -> Result<(), String> {
+        let _: () = self.call(
+            Request::SaveLayoutState {
+                repo_key: repo_key.to_owned(),
+                snapshot: snapshot.to_owned(),
+            },
+            CALL_DEADLINE,
+        )?;
+        Ok(())
+    }
+
+    /// Loads the persisted named split recipes JSON array from `waylode-ptyd`.
+    pub fn load_split_recipes(&self) -> Result<Option<String>, String> {
+        self.call(Request::LoadSplitRecipes, CALL_DEADLINE)
+    }
+
+    /// Persists the named split recipes JSON array in `waylode-ptyd`.
+    pub fn save_split_recipes(&self, recipes: &str) -> Result<(), String> {
+        let _: () = self.call(
+            Request::SaveSplitRecipes {
+                recipes: recipes.to_owned(),
+            },
+            CALL_DEADLINE,
+        )?;
+        Ok(())
+    }
+
     /// Reads `session`'s authoritative OSC 7 / 133 / 7501 + loopback telemetry
     /// from `gitpulse-ptyd`'s `SessionWatcher`.
     pub fn telemetry(

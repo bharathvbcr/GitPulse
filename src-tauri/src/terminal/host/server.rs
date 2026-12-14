@@ -11,6 +11,7 @@
 //! with a reason; when the first one's connection ends — it quit, crashed, or
 //! stopped reading for [`WRITE_DEADLINE`] — the next is welcome.
 
+use super::layout_store::LayoutStore;
 use super::proto::{
     self, Envelope, Hello, HostFrame, Request, Retired, WireEnded, WireNotice, PROTOCOL,
 };
@@ -380,6 +381,8 @@ struct Host {
     /// host that cannot keep transcripts still holds terminals, and says so
     /// when asked rather than answering as if it had looked.
     transcripts: Result<Arc<Transcripts>, String>,
+    /// Atomic host-side persistence for active split-group layouts and saved split recipes.
+    layouts: Result<Arc<LayoutStore>, String>,
     /// Test-only master holds (`Request::Hold`), released by `Release` or
     /// when the connection that took them ends.
     holds: Mutex<HashMap<String, engine::MasterHold>>,
@@ -522,6 +525,36 @@ impl Host {
                 json(())
             }
             Request::OrchestrationSnapshot => json(engine::hosted_session_snapshot(&self.engine)),
+            Request::LoadLayoutState { repo_key } => {
+                let layouts = self
+                    .layouts
+                    .as_ref()
+                    .map_err(|why| format!("this host could not open its layout store: {why}"))?;
+                json(layouts.load_workspace(&repo_key)?)
+            }
+            Request::SaveLayoutState { repo_key, snapshot } => {
+                let layouts = self
+                    .layouts
+                    .as_ref()
+                    .map_err(|why| format!("this host could not open its layout store: {why}"))?;
+                layouts.save_workspace(&repo_key, &snapshot)?;
+                json(())
+            }
+            Request::LoadSplitRecipes => {
+                let layouts = self
+                    .layouts
+                    .as_ref()
+                    .map_err(|why| format!("this host could not open its layout store: {why}"))?;
+                json(layouts.load_recipes()?)
+            }
+            Request::SaveSplitRecipes { recipes } => {
+                let layouts = self
+                    .layouts
+                    .as_ref()
+                    .map_err(|why| format!("this host could not open its layout store: {why}"))?;
+                layouts.save_recipes(&recipes)?;
+                json(())
+            }
             Request::Wakeups { session } => json(engine::reader_wakeups(&self.engine, &session)),
             Request::Size { session } => json(engine::pty_size(&self.engine, &session)?),
             Request::Hold { session } => {
@@ -697,6 +730,10 @@ fn operation_label(request: &Request) -> &'static str {
         Request::Telemetry { .. } => "host_telemetry",
         Request::SetAgentMeta { .. } => "host_agent_meta",
         Request::OrchestrationSnapshot => "host_orchestration_snapshot",
+        Request::LoadLayoutState { .. } => "host_layout_load",
+        Request::SaveLayoutState { .. } => "host_layout_save",
+        Request::LoadSplitRecipes => "host_recipes_load",
+        Request::SaveSplitRecipes { .. } => "host_recipes_save",
         Request::List => "host_list",
         _ => "host_control",
     }
@@ -901,6 +938,11 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
         log::error!(target: "terminal_host", "session output will not be saved: {error}");
         eprintln!("waylode-ptyd: session output will not be saved: {error}");
     }
+    let layouts = LayoutStore::open(config.dir.join(super::LAYOUT_DIR)).map(Arc::new);
+    if let Err(error) = &layouts {
+        log::error!(target: "terminal_host", "terminal layout state will not be saved: {error}");
+        eprintln!("waylode-ptyd: terminal layout state will not be saved: {error}");
+    }
     let recovered = receipts.recover(&std::collections::HashSet::new());
     if recovered > 0 {
         log::warn!(target: "terminal_host", "{recovered} session(s) outlived by an earlier host were recorded as ended with it");
@@ -925,6 +967,7 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
         link: Arc::default(),
         receipts,
         transcripts,
+        layouts,
         holds: Mutex::default(),
         retire: AtomicBool::new(false),
         wake,
@@ -1496,5 +1539,105 @@ mod tests {
         payload.error = Some("PTY reader failed: x".into());
         mark_signalled(&mut payload, true);
         assert_eq!(payload.error.as_deref(), Some("PTY reader failed: x"));
+    }
+
+    /// Protocol 7 persists active split-group layout and named recipes inside
+    /// the host directory so they survive client disconnects and reconnects.
+    #[test]
+    fn protocol_7_persists_layout_and_recipes_across_reconnect() {
+        use crate::terminal::host::proto::{write_frame, Envelope, Request};
+        use std::time::Duration;
+
+        let host = start_host(Duration::from_secs(120), None);
+        let repo_key = "repo:/tmp/waylode-layout-test".to_string();
+        let layout_json = r#"{"groups":[{"id":"g1","name":"Main"}]}"#.to_string();
+        let recipes_json =
+            r#"[{"id":"r1","name":"Dev","layout":{"kind":"leaf","pane":0}}]"#.to_string();
+
+        // First client saves both layout and recipes.
+        {
+            let mut stream = std::os::unix::net::UnixStream::connect(&host.socket).unwrap();
+            send_hello(&mut stream);
+            let hello = read_reply(&mut stream).expect("hello reply");
+            assert!(hello.get("ok").is_some(), "hello failed: {hello:?}");
+
+            write_frame(
+                &mut stream,
+                &Envelope {
+                    id: 2,
+                    request: Request::SaveLayoutState {
+                        repo_key: repo_key.clone(),
+                        snapshot: layout_json.clone(),
+                    },
+                },
+                &[],
+            )
+            .unwrap();
+            let save_layout = read_reply(&mut stream).expect("save layout reply");
+            assert!(
+                save_layout.get("ok").is_some(),
+                "save layout failed: {save_layout:?}"
+            );
+
+            write_frame(
+                &mut stream,
+                &Envelope {
+                    id: 3,
+                    request: Request::SaveSplitRecipes {
+                        recipes: recipes_json.clone(),
+                    },
+                },
+                &[],
+            )
+            .unwrap();
+            let save_recipes = read_reply(&mut stream).expect("save recipes reply");
+            assert!(
+                save_recipes.get("ok").is_some(),
+                "save recipes failed: {save_recipes:?}"
+            );
+        }
+
+        // Second client reconnects and loads them back from the host store.
+        {
+            let mut stream = std::os::unix::net::UnixStream::connect(&host.socket).unwrap();
+            send_hello(&mut stream);
+            let hello = read_reply(&mut stream).expect("reconnect hello reply");
+            assert!(
+                hello.get("ok").is_some(),
+                "reconnect hello failed: {hello:?}"
+            );
+
+            write_frame(
+                &mut stream,
+                &Envelope {
+                    id: 4,
+                    request: Request::LoadLayoutState {
+                        repo_key: repo_key.clone(),
+                    },
+                },
+                &[],
+            )
+            .unwrap();
+            let load_layout = read_reply(&mut stream).expect("load layout reply");
+            assert_eq!(
+                load_layout.get("ok").and_then(|v| v.as_str()),
+                Some(layout_json.as_str())
+            );
+
+            write_frame(
+                &mut stream,
+                &Envelope {
+                    id: 5,
+                    request: Request::LoadSplitRecipes,
+                },
+                &[],
+            )
+            .unwrap();
+            let load_recipes = read_reply(&mut stream).expect("load recipes reply");
+            assert_eq!(
+                load_recipes.get("ok").and_then(|v| v.as_str()),
+                Some(recipes_json.as_str())
+            );
+        }
     }
 }

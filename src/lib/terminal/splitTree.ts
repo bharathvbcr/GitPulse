@@ -2060,6 +2060,11 @@ export type SplitChord =
   | "split-down"
   | "zoom-pane"
   | "unsplit"
+  | "swap-pane"
+  | "flip-orientation"
+  | "equalize-splits"
+  | "toggle-broadcast"
+  | "enter-copy-mode"
   | "focus-left"
   | "focus-right"
   | "focus-up"
@@ -2079,6 +2084,12 @@ function altSplitKey(event: { key: string; code?: string }): SplitChord | null {
   if (event.key === "]" || event.code === "BracketRight") return "focus-next-pane";
   if (event.key === "[" || event.code === "BracketLeft") return "focus-prev-pane";
   if (event.key === "0" || event.code === "Digit0") return "unsplit";
+  const lower = event.key.toLowerCase();
+  if (lower === "s" || event.code === "KeyS") return "swap-pane";
+  if (lower === "f" || event.code === "KeyF") return "flip-orientation";
+  if (event.key === "=" || event.code === "Equal") return "equalize-splits";
+  if (lower === "b" || event.code === "KeyB") return "toggle-broadcast";
+  if (lower === "c" || event.code === "KeyC") return "enter-copy-mode";
   const digitMatch =
     /^[1-8]$/.exec(event.key)?.[0] ??
     /^Digit([1-8])$/.exec(event.code ?? "")?.[1];
@@ -2086,6 +2097,17 @@ function altSplitKey(event: { key: string; code?: string }): SplitChord | null {
     return `focus-pane-${digitMatch}` as SplitSlotChord;
   }
   return null;
+}
+
+function isNonRepeatableAltChord(hit: SplitChord | null): boolean {
+  return (
+    hit === "unsplit" ||
+    hit === "swap-pane" ||
+    hit === "flip-orientation" ||
+    hit === "equalize-splits" ||
+    hit === "toggle-broadcast" ||
+    hit === "enter-copy-mode"
+  );
 }
 
 function altShiftSplitKey(event: { key: string; code?: string }): SplitChord | null {
@@ -2099,14 +2121,18 @@ function altShiftSplitKey(event: { key: string; code?: string }): SplitChord | n
 }
 
 /**
- * Spatial split, pane-zoom, non-destructive split-pane focus cycling, pair switching, and slot jump chords:
+ * Spatial split, pane-zoom, pane layout mutation, broadcast, copy-mode,
+ * non-destructive split-pane focus cycling, pair switching, and slot jump chords:
  * - macOS: `⌘D` (split right), `⌘⇧D` (split down), `⌘⇧Enter` (zoom pane),
  *   `⌘⌥←/→/↑/↓` (focus neighbor), `⌘⌥]` / `⌘⌥[` (next/prev split pane),
  *   `⌘⌥⇧]` / `⌘⌥⇧[` (next/prev terminal pair),
- *   `⌘⌥1–8` (jump to split pane slot), `⌘⌥0` (close split view)
+ *   `⌘⌥1–8` (jump to split pane slot), `⌘⌥0` (close split view),
+ *   `⌘⌥S` (swap pane), `⌘⌥F` (flip orientation), `⌘⌥=` (equalize splits),
+ *   `⌘⌥B` (toggle broadcast), `⌘⌥C` (enter copy-mode)
  * - Linux/Windows: `Ctrl+Shift+D`, `Ctrl+Shift+Alt+D`, `Ctrl+Shift+Enter`,
  *   `Ctrl+Alt+Arrow`, `Ctrl+Alt+]` / `Ctrl+Alt+[`, `Ctrl+Alt+Shift+]` / `[`,
- *   `Ctrl+Alt+1–8`, `Ctrl+Alt+0`
+ *   `Ctrl+Alt+1–8`, `Ctrl+Alt+0`, `Ctrl+Alt+S`, `Ctrl+Alt+F`, `Ctrl+Alt+=`,
+ *   `Ctrl+Alt+B`, `Ctrl+Alt+C`
  */
 export function terminalSplitChord(
   event: {
@@ -2137,7 +2163,7 @@ export function terminalSplitChord(
     if (event.metaKey && event.altKey && !event.ctrlKey) {
       if (event.shiftKey) return altShiftSplitKey(event);
       const hit = altSplitKey(event);
-      if (hit === "unsplit" && event.repeat) return "ignore";
+      if (isNonRepeatableAltChord(hit) && event.repeat) return "ignore";
       return hit;
     }
     return null;
@@ -2154,7 +2180,7 @@ export function terminalSplitChord(
     if (event.altKey) {
       if (event.shiftKey) return altShiftSplitKey(event);
       const hit = altSplitKey(event);
-      if (hit === "unsplit" && event.repeat) return "ignore";
+      if (isNonRepeatableAltChord(hit) && event.repeat) return "ignore";
       return hit;
     }
   }

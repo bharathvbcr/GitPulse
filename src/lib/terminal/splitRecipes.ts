@@ -1,4 +1,6 @@
 import { writable } from "svelte/store";
+import { invoke } from "../ipc/invoke";
+import { isTauri } from "../platform";
 import {
   clampSplitRatio,
   leaf,
@@ -199,14 +201,26 @@ function writeRecipes(recipes: readonly SavedSplitRecipe[]): void {
   }
 }
 
+function persistRecipesToHost(recipes: readonly SavedSplitRecipe[]): void {
+  if (!isTauri()) return;
+  void invoke<void>("cmd_terminal_recipes_save", {
+    recipes: JSON.stringify(recipes),
+  }).catch(() => {
+    /* Host persistence is best-effort when host is unavailable */
+  });
+}
+
 function createSplitRecipesStore() {
   let list = readRecipes();
   const { subscribe, set } = writable<SavedSplitRecipe[]>(list);
 
-  function publish(next: SavedSplitRecipe[]) {
+  function publish(next: SavedSplitRecipe[], syncHost = true) {
     list = next.slice(0, MAX_SAVED_SPLIT_RECIPES);
     writeRecipes(list);
     set(list);
+    if (syncHost) {
+      persistRecipesToHost(list);
+    }
   }
 
   return {
@@ -226,6 +240,40 @@ function createSplitRecipesStore() {
     },
     clear(): void {
       publish([]);
+    },
+    /**
+     * Loads saved split recipes from `waylode-ptyd` (protocol 7+).
+     * If the host has recipes, they become authoritative (surviving cleared `localStorage`).
+     * If the host has no recipes yet and `localStorage` holds existing entries, migrates
+     * them to the host on first connect.
+     */
+    async hydrateFromHost(
+      loader: () => Promise<string | null> = () =>
+        isTauri()
+          ? invoke<string | null>("cmd_terminal_recipes_load")
+          : Promise.resolve(null),
+      saver: (recipesJson: string) => Promise<void> = (recipesJson) =>
+        isTauri()
+          ? invoke<void>("cmd_terminal_recipes_save", { recipes: recipesJson })
+          : Promise.resolve(),
+    ): Promise<SavedSplitRecipe[]> {
+      try {
+        const hostRaw = await loader();
+        if (hostRaw !== null && hostRaw.trim().length > 0) {
+          const parsed = sanitizeSavedSplitRecipes(JSON.parse(hostRaw));
+          publish(parsed, false);
+          return parsed;
+        }
+        // First protocol-7 connect migration: seed host from existing localStorage entries.
+        const local = list.length > 0 ? list : readRecipes();
+        if (local.length > 0) {
+          publish(local, false);
+          await saver(JSON.stringify(local)).catch(() => {});
+        }
+        return local;
+      } catch {
+        return list;
+      }
     },
   };
 }

@@ -109,7 +109,10 @@ pub struct Tools {
     pub git: String,
     pub git_receive_pack: String,
     pub git_upload_pack: String,
+    #[serde(default)]
     pub tmux: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waylode_ptyd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -417,15 +420,17 @@ fn validate(file: &RunnersFile) -> Result<(), Unusable> {
         }
         validate_ssh(&runner.ssh)?;
         if let Some(tools) = &runner.tools {
-            for path in [
-                &tools.git,
-                &tools.git_receive_pack,
-                &tools.git_upload_pack,
-                &tools.tmux,
-            ]
-            .into_iter()
-            .chain(tools.claude.iter())
-            .chain(tools.codex.iter())
+            if tools.waylode_ptyd.is_none() && tools.tmux.is_empty() {
+                return Err(unusable(
+                    "a runner record must include either waylode_ptyd or tmux",
+                ));
+            }
+            for path in [&tools.git, &tools.git_receive_pack, &tools.git_upload_pack]
+                .into_iter()
+                .chain((!tools.tmux.is_empty()).then_some(&tools.tmux))
+                .chain(tools.waylode_ptyd.iter())
+                .chain(tools.claude.iter())
+                .chain(tools.codex.iter())
             {
                 if !path.starts_with('/') || !is_remote_text(path) {
                     return Err(unusable(
@@ -569,6 +574,7 @@ mod tests {
             git_receive_pack: "/usr/lib/git-core/git-receive-pack".into(),
             git_upload_pack: "/usr/lib/git-core/git-upload-pack".into(),
             tmux: "/usr/bin/tmux".into(),
+            waylode_ptyd: None,
             claude: Some("/home/a/.local/bin/claude".into()),
             codex: None,
             login_path: "/usr/local/bin:/usr/bin".into(),

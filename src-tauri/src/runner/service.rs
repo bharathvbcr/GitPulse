@@ -2136,9 +2136,16 @@ impl RunnerService {
         current: Option<&approval::Current>,
     ) -> Result<TabSpec, RunnerRefusal> {
         let env = self.env_for(runner);
-        let remote = match tab {
-            TabKind::First => ssh::attach_command(&tools.tmux, &session.id)?,
-            TabKind::Later => ssh::reattach_command(&tools.tmux, &session.id)?,
+        let remote = if let Some(ptyd) = tools.waylode_ptyd.as_deref() {
+            match tab {
+                TabKind::First => ssh::ptyd_attach_command(ptyd, &session.id)?,
+                TabKind::Later => ssh::ptyd_reattach_command(ptyd, &session.id)?,
+            }
+        } else {
+            match tab {
+                TabKind::First => ssh::attach_command(&tools.tmux, &session.id)?,
+                TabKind::Later => ssh::reattach_command(&tools.tmux, &session.id)?,
+            }
         };
         let mut args: Vec<String> = Vec::new();
         // `env -u` for every GITPULSE_* name the terminal sets and every one the

@@ -86,4 +86,22 @@ describe("terminal guide shortcuts", () => {
     expect(win.find((r) => r.description === "Jump directly to split pane 1–8")?.keys).toEqual(["Ctrl", "Alt", "1–8"]);
     expect(win.find((r) => r.description === "Close split view and keep active session")?.keys).toEqual(["Ctrl", "Alt", "0"]);
   });
+
+  it("documents swap, flip, equalize, broadcast toggle, and copy-mode chords on macOS, Linux, and Windows", () => {
+    const mac = terminalGuideShortcuts("macos");
+    expect(mac.find((r) => r.description === "Swap active pane with adjacent split pane")?.keys).toEqual(["⌘", "⌥", "S"]);
+    expect(mac.find((r) => r.description === "Flip split orientation (side-by-side / stacked)")?.keys).toEqual(["⌘", "⌥", "F"]);
+    expect(mac.find((r) => r.description === "Equalize split pane sizes")?.keys).toEqual(["⌘", "⌥", "="]);
+    expect(mac.find((r) => r.description === "Toggle safe broadcast input across split panes")?.keys).toEqual(["⌘", "⌥", "B"]);
+    expect(mac.find((r) => r.description === "Enter keyboard copy-mode for scrollback selection")?.keys).toEqual(["⌘", "⌥", "C"]);
+
+    for (const os of ["linux", "windows"] as const) {
+      const rows = terminalGuideShortcuts(os);
+      expect(rows.find((r) => r.description === "Swap active pane with adjacent split pane")?.keys).toEqual(["Ctrl", "Alt", "S"]);
+      expect(rows.find((r) => r.description === "Flip split orientation (side-by-side / stacked)")?.keys).toEqual(["Ctrl", "Alt", "F"]);
+      expect(rows.find((r) => r.description === "Equalize split pane sizes")?.keys).toEqual(["Ctrl", "Alt", "="]);
+      expect(rows.find((r) => r.description === "Toggle safe broadcast input across split panes")?.keys).toEqual(["Ctrl", "Alt", "B"]);
+      expect(rows.find((r) => r.description === "Enter keyboard copy-mode for scrollback selection")?.keys).toEqual(["Ctrl", "Alt", "C"]);
+    }
+  });
 });

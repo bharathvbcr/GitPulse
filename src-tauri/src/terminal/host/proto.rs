@@ -25,7 +25,9 @@ use std::io::{self, Read, Write};
 /// so its sessions cannot say "waiting on you": it is another protocol's host.
 /// 6 added `SpawnRequest.isolation` (`Option<IsolationSpawnSpec>`) for runtime
 /// isolation postures (`Native` / `Contained` / `Container`).
-pub const PROTOCOL: u32 = 6;
+/// 7 added host-side split-group layout and named recipe persistence
+/// (`LoadLayoutState`, `SaveLayoutState`, `LoadSplitRecipes`, `SaveSplitRecipes`).
+pub const PROTOCOL: u32 = 7;
 
 /// Longest JSON header accepted. A spawn request (argv and environment are
 /// bounded at 128 KiB each by `validate_pty_options`) is the largest a caller
@@ -157,6 +159,21 @@ pub enum Request {
     /// Returns orchestration lineage, session token hashes (RAM-only), telemetry,
     /// and `AgentSessionMeta` for live sessions held by `gitpulse-ptyd`.
     OrchestrationSnapshot,
+    /// Loads the persisted split-group layout snapshot JSON for `repo_key`, or `None`.
+    LoadLayoutState {
+        repo_key: String,
+    },
+    /// Persists (or clears when empty) the split-group layout snapshot JSON for `repo_key`.
+    SaveLayoutState {
+        repo_key: String,
+        snapshot: String,
+    },
+    /// Loads the persisted named split recipes JSON array, or `None`.
+    LoadSplitRecipes,
+    /// Persists the named split recipes JSON array atomically in the host directory.
+    SaveSplitRecipes {
+        recipes: String,
+    },
 }
 
 /// A request with the id its reply will carry.
@@ -520,7 +537,7 @@ mod tests {
     /// named for the protocol.
     #[test]
     fn the_transcript_request_has_a_pinned_shape_and_lives_on_protocol_three() {
-        assert_eq!(PROTOCOL, 6);
+        assert_eq!(PROTOCOL, 7);
         assert_ne!(
             crate::terminal::host::socket_name(PROTOCOL),
             crate::terminal::host::socket_name(3)

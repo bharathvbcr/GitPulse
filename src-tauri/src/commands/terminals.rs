@@ -196,6 +196,54 @@ pub async fn cmd_terminal_listening_ports(
     .await
 }
 
+/// Loads the persisted split-group layout JSON snapshot for `repo_key` from `waylode-ptyd`.
+#[tauri::command(async)]
+pub async fn cmd_terminal_layout_load(
+    state: State<'_, crate::terminal::TerminalSessions>,
+    repo_key: String,
+) -> Result<Option<String>, String> {
+    crate::terminal::control_async(&state, "terminal_layout_load", move |state| {
+        crate::terminal::load_layout_state(state, &repo_key)
+    })
+    .await
+}
+
+/// Persists (or clears when empty) the split-group layout JSON snapshot for `repo_key` in `waylode-ptyd`.
+#[tauri::command(async)]
+pub async fn cmd_terminal_layout_save(
+    state: State<'_, crate::terminal::TerminalSessions>,
+    repo_key: String,
+    snapshot: String,
+) -> Result<(), String> {
+    crate::terminal::control_async(&state, "terminal_layout_save", move |state| {
+        crate::terminal::save_layout_state(state, &repo_key, &snapshot)
+    })
+    .await
+}
+
+/// Loads the persisted named split recipes JSON array from `waylode-ptyd`.
+#[tauri::command(async)]
+pub async fn cmd_terminal_recipes_load(
+    state: State<'_, crate::terminal::TerminalSessions>,
+) -> Result<Option<String>, String> {
+    crate::terminal::control_async(&state, "terminal_recipes_load", |state| {
+        crate::terminal::load_split_recipes(state)
+    })
+    .await
+}
+
+/// Persists the named split recipes JSON array in `waylode-ptyd`.
+#[tauri::command(async)]
+pub async fn cmd_terminal_recipes_save(
+    state: State<'_, crate::terminal::TerminalSessions>,
+    recipes: String,
+) -> Result<(), String> {
+    crate::terminal::control_async(&state, "terminal_recipes_save", move |state| {
+        crate::terminal::save_split_recipes(state, &recipes)
+    })
+    .await
+}
+
 /// The newest `max_bytes` of a session's saved output (default and ceiling:
 /// `MAX_TRANSCRIPT_TAIL_BYTES`), for a session still running or one that has
 /// ended, including one that ended before the app or the terminal host

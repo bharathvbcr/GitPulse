@@ -83,4 +83,60 @@ describe("splitRecipes", () => {
     splitRecipesStore.remove("r1");
     expect(splitRecipesStore.getAll()).toHaveLength(0);
   });
+
+  it("restores recipes from protocol-7 host even when localStorage is cleared", async () => {
+    const hostRecipes = [
+      {
+        id: "host-r1",
+        name: "Host Layout",
+        tree: { kind: "branch", direction: "row", ratio: 0.5, a: { kind: "leaf", slot: 0 }, b: { kind: "leaf", slot: 1 } },
+        panes: [
+          { slot: 0, label: "Claude", launcher: "claude" },
+          { slot: 1, label: "Tests", launcher: "shell" },
+        ],
+        createdAt: 2000,
+      },
+    ];
+    splitRecipesStore.clear();
+    expect(splitRecipesStore.getAll()).toEqual([]);
+
+    const savedToHost: string[] = [];
+    const hydrated = await splitRecipesStore.hydrateFromHost(
+      async () => JSON.stringify(hostRecipes),
+      async (json) => {
+        savedToHost.push(json);
+      },
+    );
+
+    expect(hydrated).toHaveLength(1);
+    expect(hydrated[0].id).toBe("host-r1");
+    expect(splitRecipesStore.getAll()[0].name).toBe("Host Layout");
+    expect(savedToHost).toEqual([]);
+  });
+
+  it("migrates existing localStorage recipes to protocol-7 host on first connect when host is empty", async () => {
+    const localRecipe = {
+      id: "local-r1",
+      name: "Migrated Pair",
+      tree: { kind: "branch" as const, direction: "col" as const, ratio: 0.5, a: { kind: "leaf" as const, slot: 0 }, b: { kind: "leaf" as const, slot: 1 } },
+      panes: [
+        { slot: 0, label: "Shell", launcher: "shell" as const },
+        { slot: 1, label: "Agent", launcher: "claude" as const },
+      ],
+      createdAt: 3000,
+    };
+    splitRecipesStore.save(localRecipe);
+
+    const migrated: string[] = [];
+    const hydrated = await splitRecipesStore.hydrateFromHost(
+      async () => null,
+      async (json) => {
+        migrated.push(json);
+      },
+    );
+
+    expect(hydrated).toHaveLength(1);
+    expect(migrated).toHaveLength(1);
+    expect(JSON.parse(migrated[0])[0].id).toBe("local-r1");
+  });
 });

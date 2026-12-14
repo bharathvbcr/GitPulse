@@ -362,6 +362,38 @@ pub fn reattach_command(tmux: &str, sid: &str) -> Result<String, RunnerRefusal> 
     ))
 }
 
+/// The remote command of a session's first tab when the runner has native
+/// `waylode-ptyd` installed: attaches to the named session or creates it,
+/// running `start.sh` without requiring `tmux`. Every argument is shell-quoted.
+pub fn ptyd_attach_command(ptyd: &str, sid: &str) -> Result<String, RunnerRefusal> {
+    check_session_id(sid)?;
+    Ok(format!(
+        "{} {} {} {} {} {} {} {}",
+        sh_quote(ptyd)?,
+        sh_quote("attach")?,
+        sh_quote("--session")?,
+        sh_quote(&wire::tmux_session(sid))?,
+        sh_quote("--create")?,
+        sh_quote("--")?,
+        sh_quote("/bin/sh")?,
+        sh_quote(&format!("{}/start.sh", wire::session_dir(sid)))?
+    ))
+}
+
+/// The remote command of every later tab when the runner has native
+/// `waylode-ptyd` installed: attaches to an existing session only and never
+/// creates a new run. Every argument is shell-quoted.
+pub fn ptyd_reattach_command(ptyd: &str, sid: &str) -> Result<String, RunnerRefusal> {
+    check_session_id(sid)?;
+    Ok(format!(
+        "{} {} {} {}",
+        sh_quote(ptyd)?,
+        sh_quote("attach")?,
+        sh_quote("--session")?,
+        sh_quote(&wire::tmux_session(sid))?
+    ))
+}
+
 /// What one ssh call came back with.
 #[derive(Debug)]
 pub struct Run {
@@ -1178,5 +1210,22 @@ mod target_hash_tests {
         assert!(resolved_target_hash(b"user fake\nport 22\n").is_err());
         assert!(resolved_target_hash(b"").is_err());
         assert!(resolved_target_hash(b"hostname \nport 22\n").is_err());
+    }
+
+    #[test]
+    fn ptyd_attach_and_reattach_quote_every_argument_and_check_session_id() {
+        let sid = "0123456789abcdef";
+        let attach = ptyd_attach_command("/opt/waylode bin/waylode-ptyd", sid).unwrap();
+        assert_eq!(
+            attach,
+            "'/opt/waylode bin/waylode-ptyd' 'attach' '--session' 'wl-0123456789abcdef' '--create' '--' '/bin/sh' '.waylode-runner/sessions/0123456789abcdef/start.sh'"
+        );
+        let reattach = ptyd_reattach_command("/opt/waylode bin/waylode-ptyd", sid).unwrap();
+        assert_eq!(
+            reattach,
+            "'/opt/waylode bin/waylode-ptyd' 'attach' '--session' 'wl-0123456789abcdef'"
+        );
+        assert!(ptyd_attach_command("/usr/local/bin/waylode-ptyd", "bad;id").is_err());
+        assert!(ptyd_reattach_command("/usr/local/bin/waylode-ptyd", "bad;id").is_err());
     }
 }
