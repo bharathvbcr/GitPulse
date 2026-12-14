@@ -557,7 +557,7 @@ fn rebase_planned_commands_mirror_the_writer_sequence_on_a_branch() {
         },
         RebaseStep {
             commit_id: c_b.clone(),
-            action: crate::engine::git_writer::RebaseActionKind::Squash,
+            action: crate::engine::git_writer::RebaseActionKind::Squash(None),
         },
     ];
     let planned = rebase_planned_commands(path, &base, &steps).unwrap();

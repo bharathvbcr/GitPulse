@@ -33,7 +33,7 @@
     type OperationAction,
     type OperationState,
   } from "../repos/operation";
-  import { AlertTriangle, GitMerge, HelpCircle, Loader2 } from "@lucide/svelte";
+  import { AlertTriangle, ChevronDown, ChevronRight, GitMerge, HelpCircle, Info, Loader2 } from "@lucide/svelte";
 
   async function defaultRunBisect(verdict: BisectVerdict): Promise<{ ok: boolean; output?: string; error?: string }> {
     const repoPath = get(repoStore).currentPath;
@@ -73,9 +73,18 @@
   let bisectMessage = $state<string | null>(null);
   let armed = $state<OperationAction | null>(null);
   let failure = $state<string | null>(null);
+  let stepsExpanded = $state(true);
 
   const operation = $derived(operationState.operation);
   const actions = $derived(operation ? orderedActions(operation) : []);
+  const remainingSteps = $derived(operation?.remaining_steps ?? []);
+  const remainingRangeLabel = $derived(
+    remainingSteps.length > 0
+      ? remainingSteps.length === 1
+        ? `${remainingSteps[0].step_number}`
+        : `${remainingSteps[0].step_number}–${remainingSteps[remainingSteps.length - 1].step_number}`
+      : null,
+  );
 
   // Disarm whenever the underlying operation changes shape: an armed "Abort
   // rebase" that survives into a different operation would fire at something
@@ -171,14 +180,80 @@
         <p class="text-xs font-semibold text-textPrimary">
           {headline(operation)}
         </p>
-        <p class="mt-0.5 text-meta leading-relaxed text-textMuted">
-          {nextStep(operation)}
-        </p>
+        <div class="mt-0.5 flex flex-wrap items-center justify-between gap-2">
+          <p class="text-meta leading-relaxed text-textMuted">
+            {nextStep(operation)}
+          </p>
+          {#if operation.waylode_managed}
+            <div
+              class="inline-flex items-center gap-1.5 rounded-lg border border-edge bg-warn/10 px-2 py-0.5 text-micro text-warn"
+              data-testid="waylode-rebase-notice"
+            >
+              <Info size={12} class="shrink-0" />
+              <span>Waylode-managed rebase — continue or abort from this banner rather than an external terminal.</span>
+            </div>
+          {/if}
+        </div>
 
         {#if operation.incoming_ref}
           <p class="mt-1 truncate text-meta text-textMuted">
             Applying <span class="font-mono text-textPrimary">{operation.incoming_ref}</span>
           </p>
+        {/if}
+
+        {#if operation.waylode_managed && (remainingSteps.length > 0 || operation.last_output)}
+          <div class="mt-2.5 grid grid-cols-1 gap-2 lg:grid-cols-2">
+            {#if remainingSteps.length > 0}
+              <div class="overflow-hidden rounded-lg border border-edge bg-background/60">
+                <button
+                  type="button"
+                  onclick={() => (stepsExpanded = !stepsExpanded)}
+                  aria-expanded={stepsExpanded}
+                  data-testid="toggle-remaining-steps"
+                  class="flex w-full items-center justify-between px-2.5 py-1.5 text-meta text-textMuted hover:bg-surfaceHover hover:text-textPrimary"
+                >
+                  <span class="flex items-center gap-1.5 font-medium">
+                    {#if stepsExpanded}
+                      <ChevronDown size={13} />
+                    {:else}
+                      <ChevronRight size={13} />
+                    {/if}
+                    <span>Remaining queued steps ({remainingSteps.length})</span>
+                  </span>
+                  {#if remainingRangeLabel}
+                    <span class="font-mono text-micro text-textMuted">{remainingRangeLabel}</span>
+                  {/if}
+                </button>
+                {#if stepsExpanded}
+                  <div class="flex flex-col gap-1 bg-background/90 px-2.5 py-1.5" data-testid="remaining-steps-list">
+                    {#each remainingSteps as step (step.step_number)}
+                      <div class="flex items-center gap-2 font-mono text-micro">
+                        <span class="w-12 shrink-0 text-textMuted">step {step.step_number}</span>
+                        <span class={step.action_label === "exec" ? "text-warn" : step.action_label === "pick" ? "text-accent" : "text-textPrimary"}>
+                          {step.action_label}
+                        </span>
+                        {#if step.detail}
+                          <span class="min-w-0 truncate text-textMuted">{step.detail}</span>
+                        {/if}
+                      </div>
+                    {/each}
+                  </div>
+                {/if}
+              </div>
+            {/if}
+
+            {#if operation.last_output}
+              <div class="flex flex-col justify-between rounded-lg border border-edge bg-background/90 p-2.5" data-testid="rebase-last-output">
+                <div class="mb-1 flex items-center justify-between text-micro text-textMuted">
+                  <span>{operation.pause_reason === "ExecFailed" ? "Last exec output" : "Last git output"}</span>
+                  {#if operation.last_exit_code !== undefined && operation.last_exit_code !== null}
+                    <span class="font-mono text-danger">exit {operation.last_exit_code}</span>
+                  {/if}
+                </div>
+                <pre class="max-h-28 overflow-auto rounded border border-edge bg-danger/10 px-2 py-1.5 font-mono text-micro text-danger whitespace-pre-wrap break-words">{operation.last_output}</pre>
+              </div>
+            {/if}
+          </div>
         {/if}
 
         {#if operation.warnings && operation.warnings.length > 0}

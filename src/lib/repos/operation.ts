@@ -30,6 +30,16 @@ export type OperationKind =
 /** Mirrors the Rust `OperationAction` under `rename_all = "lowercase"`. */
 export type OperationAction = "abort" | "continue" | "skip";
 
+/** Mirrors the Rust `RebasePauseReason` enum. */
+export type RebasePauseReason = "Conflict" | "Edit" | "ExecFailed";
+
+/** Mirrors the Rust `RebaseQueuedStep` struct. */
+export interface RebaseQueuedStep {
+  step_number: number;
+  action_label: string;
+  detail: string;
+}
+
 /** Wire shape of `cmd_repo_operation`; snake_case like every other command. */
 export interface RepoOperation {
   kind: OperationKind;
@@ -41,6 +51,12 @@ export interface RepoOperation {
   conflicted_total: number;
   available: OperationAction[];
   warnings?: string[];
+  pause_reason?: RebasePauseReason;
+  waylode_managed?: boolean;
+  remaining_steps?: RebaseQueuedStep[];
+  last_output?: string;
+  last_exit_code?: number;
+  stale_state?: boolean;
 }
 
 /**
@@ -142,10 +158,19 @@ export function nextStep(op: RepoOperation): string {
   if (op.kind === "Bisect") {
     return "Mark commits good or bad in a terminal, or end the bisect to return to where you started.";
   }
+  if (op.stale_state) {
+    return "External Git commands changed HEAD or cherry-pick state unexpectedly. Abort rebase to clean up the saved state.";
+  }
   const n = op.conflicted_total;
   if (n > 0) {
     const files = n === 1 ? "1 file" : `${n} files`;
     return `Resolve ${files} in ${describeDestination("work", "overview")}, stage the result, then continue.`;
+  }
+  if (op.pause_reason === "Edit") {
+    return `Amend or commit changes in ${describeDestination("work", "overview")}, then click Continue rebase to replay the remaining steps.`;
+  }
+  if (op.pause_reason === "ExecFailed") {
+    return "The exec check failed. Fix any issues and click Continue rebase to retry, or skip/abort.";
   }
   if (op.available.includes("continue")) {
     return "All conflicts are resolved — continue to finish the operation.";
@@ -297,10 +322,33 @@ export function operationStatesEqual(a: OperationState, b: OperationState): bool
     left.head_ref === right.head_ref &&
     left.incoming_ref === right.incoming_ref &&
     left.conflicted_total === right.conflicted_total &&
+    left.pause_reason === right.pause_reason &&
+    left.waylode_managed === right.waylode_managed &&
+    left.last_output === right.last_output &&
+    left.last_exit_code === right.last_exit_code &&
+    left.stale_state === right.stale_state &&
+    queuedStepsEqual(left.remaining_steps ?? [], right.remaining_steps ?? []) &&
     stringListsEqual(left.conflicted_paths, right.conflicted_paths) &&
     stringListsEqual(left.available, right.available) &&
     stringListsEqual(left.warnings ?? [], right.warnings ?? [])
   );
+}
+
+function queuedStepsEqual(
+  a: readonly RebaseQueuedStep[],
+  b: readonly RebaseQueuedStep[],
+): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (
+      a[i].step_number !== b[i].step_number ||
+      a[i].action_label !== b[i].action_label ||
+      a[i].detail !== b[i].detail
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function stringListsEqual(a: readonly string[], b: readonly string[]): boolean {

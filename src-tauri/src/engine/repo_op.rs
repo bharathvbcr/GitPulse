@@ -30,7 +30,8 @@
 
 use crate::engine::git_cli::{git_text, validate_repo};
 use crate::engine::git_reader::symbolic_ref_target;
-use crate::engine::git_writer::repo_mutation_lock;
+use crate::engine::git_writer::{repo_mutation_lock, RebaseActionKind};
+use crate::engine::rebase_sequencer::{self, RebasePauseReason, RebaseQueuedStep, STATE_FILE_NAME};
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -144,6 +145,26 @@ pub struct RepoOperation {
     /// never allowed to read as an honest empty one.
     #[serde(default)]
     pub warnings: Vec<String>,
+    /// Why a Waylode-managed rebase is paused (`Conflict`, `Edit`, `ExecFailed`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_reason: Option<RebasePauseReason>,
+    /// True when this operation is managed by Waylode's stateful rebase
+    /// sequencer (`waylode-rebase-state.json`) rather than Git's `rebase-merge`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waylode_managed: Option<bool>,
+    /// Upcoming steps queued after the current paused step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_steps: Option<Vec<RebaseQueuedStep>>,
+    /// Bounded output captured from the last failed git or exec step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_output: Option<String>,
+    /// Exit code of the last failed git or exec step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_exit_code: Option<i32>,
+    /// True when external Git activity moved HEAD or cleared CHERRY_PICK_HEAD
+    /// unexpectedly while `waylode-rebase-state.json` was present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale_state: Option<bool>,
 }
 
 impl RepoOperation {
@@ -166,6 +187,7 @@ impl RepoOperation {
 /// the repository parked in a state the UI then claims is clean. Rebase is
 /// therefore probed first, exactly as git's own `wt_status_get_state` does.
 const PROBE_ORDER: &[&str] = &[
+    STATE_FILE_NAME,
     "rebase-merge",
     "rebase-apply",
     "MERGE_HEAD",
@@ -184,13 +206,14 @@ const PROBE_ORDER: &[&str] = &[
 // reads a different control file the moment the list is reordered — silently,
 // with no test failing. `probe_indices_match_probe_order` pins each constant
 // to its string, so a reorder fails the build instead of mis-reading state.
-const IDX_REBASE_MERGE: usize = 0;
-const IDX_REBASE_APPLY: usize = 1;
-const IDX_MERGE_HEAD: usize = 2;
-const IDX_SQUASH_MSG: usize = 3;
-const IDX_CHERRY_PICK_HEAD: usize = 4;
-const IDX_REVERT_HEAD: usize = 5;
-const IDX_SEQUENCER: usize = 6;
+const IDX_WAYLODE_REBASE: usize = 0;
+const IDX_REBASE_MERGE: usize = 1;
+const IDX_REBASE_APPLY: usize = 2;
+const IDX_MERGE_HEAD: usize = 3;
+const IDX_SQUASH_MSG: usize = 4;
+const IDX_CHERRY_PICK_HEAD: usize = 5;
+const IDX_REVERT_HEAD: usize = 6;
+const IDX_SEQUENCER: usize = 7;
 
 /// Reports the operation `repo`'s worktree is parked in, or `None` when it is
 /// idle.
@@ -203,6 +226,10 @@ pub fn detect(repo: &Path) -> Result<Option<RepoOperation>, CommandError> {
     let Some((kind, marker)) = classify(repo, &paths, &mut warnings)? else {
         return Ok(None);
     };
+
+    if marker == paths[IDX_WAYLODE_REBASE].as_path() {
+        return Ok(Some(detect_waylode_rebase(repo, marker, warnings)));
+    }
 
     let (current_step, total_steps) = progress(kind, &paths, marker, &mut warnings);
     let head_ref = head_ref_for(repo, kind, &paths, &mut warnings);
@@ -220,7 +247,102 @@ pub fn detect(repo: &Path) -> Result<Option<RepoOperation>, CommandError> {
         conflicted_total,
         available,
         warnings,
+        pause_reason: None,
+        waylode_managed: None,
+        remaining_steps: None,
+        last_output: None,
+        last_exit_code: None,
+        stale_state: None,
     }))
+}
+
+fn detect_waylode_rebase(repo: &Path, marker: &Path, mut warnings: Vec<String>) -> RepoOperation {
+    let (conflicted_paths, conflicted_total) = conflicted_files(repo, &mut warnings);
+    match rebase_sequencer::read_state_at(marker) {
+        Ok(Some(state)) => {
+            let current_step = Some(state.current_index + 1);
+            let total_steps = Some(state.steps.len());
+            let head_ref = state.original_branch.clone();
+            let incoming_ref =
+                state
+                    .steps
+                    .get(state.current_index)
+                    .and_then(|step| match &step.action {
+                        RebaseActionKind::Exec(cmd) => Some(format!("exec \"{cmd}\"")),
+                        _ => describe_oid(repo, &step.commit_id),
+                    });
+            let remaining_steps = state.remaining_queued_steps();
+            let stale_reason = rebase_sequencer::stale_state_reason(repo, &state);
+            let (available, stale_state) = if let Some(reason) = stale_reason {
+                warnings.push(reason);
+                (vec![OperationAction::Abort], Some(true))
+            } else {
+                let actions = match state.pause_reason {
+                    RebasePauseReason::Conflict => {
+                        let mut a = vec![OperationAction::Abort, OperationAction::Skip];
+                        if conflicted_total == 0 {
+                            a.push(OperationAction::Continue);
+                        }
+                        a
+                    }
+                    RebasePauseReason::Edit => {
+                        let mut a = vec![OperationAction::Abort];
+                        if conflicted_total == 0 {
+                            a.push(OperationAction::Continue);
+                        }
+                        a
+                    }
+                    RebasePauseReason::ExecFailed => vec![
+                        OperationAction::Abort,
+                        OperationAction::Skip,
+                        OperationAction::Continue,
+                    ],
+                };
+                (actions, None)
+            };
+
+            RepoOperation {
+                kind: OperationKind::Rebase,
+                current_step,
+                total_steps,
+                head_ref,
+                incoming_ref,
+                conflicted_paths,
+                conflicted_total,
+                available,
+                warnings,
+                pause_reason: Some(state.pause_reason),
+                waylode_managed: Some(true),
+                remaining_steps: Some(remaining_steps),
+                last_output: state.last_output,
+                last_exit_code: state.last_exit_code,
+                stale_state,
+            }
+        }
+        Ok(None) | Err(_) => {
+            warnings.push(
+                "Waylode rebase state file is unreadable or corrupt; abort rebase to clean it up."
+                    .into(),
+            );
+            RepoOperation {
+                kind: OperationKind::Rebase,
+                current_step: None,
+                total_steps: None,
+                head_ref: None,
+                incoming_ref: None,
+                conflicted_paths,
+                conflicted_total,
+                available: vec![OperationAction::Abort],
+                warnings,
+                pause_reason: None,
+                waylode_managed: Some(true),
+                remaining_steps: None,
+                last_output: None,
+                last_exit_code: None,
+                stale_state: Some(true),
+            }
+        }
+    }
 }
 
 /// Which operation `repo`'s worktree is parked in, and nothing else about it.
@@ -272,6 +394,7 @@ fn classify<'a>(
             continue;
         }
         let kind = match *probe {
+            STATE_FILE_NAME => OperationKind::Rebase,
             "rebase-merge" => OperationKind::Rebase,
             // `rebase-apply/` is shared by the apply-backend rebase and by
             // `git am`. git tells them apart by which marker the directory
@@ -833,6 +956,16 @@ where
     // Judged inside the lock, from the same rendering that runs below. A
     // refusal returns before anything is executed.
     let verdict = judge(&argv)?;
+
+    if operation.waylode_managed == Some(true) {
+        let output = match action {
+            OperationAction::Continue => rebase_sequencer::continue_rebase(&repo)?,
+            OperationAction::Skip => rebase_sequencer::skip_rebase_step(&repo)?,
+            OperationAction::Abort => rebase_sequencer::abort_rebase(&repo)?,
+        };
+        return Ok((verdict, output));
+    }
+
     if action == OperationAction::Continue {
         // An external editor can `git add` a file that still contains markers:
         // stage zero alone does not establish a finished resolution. Ask Git
@@ -865,6 +998,7 @@ mod tests {
         // addresses it by these constants. If the list is reordered without
         // updating them, detection reads the wrong control file for refs and
         // progress — a silent wrong answer. This makes that a test failure.
+        assert_eq!(PROBE_ORDER[IDX_WAYLODE_REBASE], STATE_FILE_NAME);
         assert_eq!(PROBE_ORDER[IDX_REBASE_MERGE], "rebase-merge");
         assert_eq!(PROBE_ORDER[IDX_REBASE_APPLY], "rebase-apply");
         assert_eq!(PROBE_ORDER[IDX_MERGE_HEAD], "MERGE_HEAD");

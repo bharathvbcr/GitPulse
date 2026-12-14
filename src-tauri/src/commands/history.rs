@@ -3,6 +3,19 @@
 use super::*;
 use crate::ipc_error::CommandError;
 
+/// Lists all linear commits in `onto_commit..HEAD` oldest-first so the
+/// interactive rebase modal can seed the full range without a 12-commit cap.
+#[tauri::command(async)]
+pub async fn cmd_list_rebase_commits(
+    repo_path: String,
+    onto_commit: String,
+) -> Result<Vec<crate::engine::rebase_sequencer::RebaseCommitEntry>, IpcError> {
+    off_thread(move || {
+        crate::engine::rebase_sequencer::list_rebase_commits(&repo_path, &onto_commit)
+    })
+    .await
+}
+
 #[tauri::command(async)]
 pub async fn cmd_rebase_interactive(
     repo_path: String,
@@ -260,25 +273,19 @@ pub(super) fn rebase_planned_commands(
     }
     // Mirror of the writer's own input validations, so a sequence it would
     // refuse never reaches the gate or the subprocess layer.
-    if let Some(first) = steps.first() {
-        if matches!(
-            first.action,
-            crate::engine::git_writer::RebaseActionKind::Squash
-                | crate::engine::git_writer::RebaseActionKind::Fixup
-        ) {
-            return Err(format!(
-                "Cannot '{}' commit {} without a previous commit to combine into",
-                match first.action {
-                    crate::engine::git_writer::RebaseActionKind::Squash => "squash",
-                    _ => "fixup",
-                },
-                first.commit_id
-            )
-            .into());
-        }
-    }
+    crate::engine::git_writer::validate_rebase_plan(steps)?;
     for step in steps {
-        validate_oid_or_revision(&step.commit_id)?;
+        match &step.action {
+            crate::engine::git_writer::RebaseActionKind::Exec(cmd) => {
+                if cmd.trim().is_empty() {
+                    return Err("Rebase exec step command must not be empty".into());
+                }
+                if cmd.contains('\0') {
+                    return Err("Rebase exec step command must not contain NUL bytes".into());
+                }
+            }
+            _ => validate_oid_or_revision(&step.commit_id)?,
+        }
     }
 
     let original_head = git_text(&repo, &["rev-parse", "HEAD"])?.trim().to_string();
@@ -296,14 +303,15 @@ pub(super) fn rebase_planned_commands(
     for step in steps {
         match &step.action {
             crate::engine::git_writer::RebaseActionKind::Pick
-            | crate::engine::git_writer::RebaseActionKind::Reword(_) => {
+            | crate::engine::git_writer::RebaseActionKind::Reword(_)
+            | crate::engine::git_writer::RebaseActionKind::Edit => {
                 planned.push(vec![
                     "git".into(),
                     "cherry-pick".into(),
                     step.commit_id.clone(),
                 ]);
             }
-            crate::engine::git_writer::RebaseActionKind::Squash
+            crate::engine::git_writer::RebaseActionKind::Squash(_)
             | crate::engine::git_writer::RebaseActionKind::Fixup => {
                 planned.push(vec![
                     "git".into(),
@@ -312,12 +320,17 @@ pub(super) fn rebase_planned_commands(
                     step.commit_id.clone(),
                 ]);
             }
-            crate::engine::git_writer::RebaseActionKind::Drop => {}
+            crate::engine::git_writer::RebaseActionKind::Drop
+            | crate::engine::git_writer::RebaseActionKind::Exec(_) => {}
         }
         match &step.action {
-            // Squash folds into the picked commit keeping its message;
-            // Fixup keeps it too, discarding the folded commit's own.
-            crate::engine::git_writer::RebaseActionKind::Squash
+            crate::engine::git_writer::RebaseActionKind::Squash(Some(custom_msg))
+                if !custom_msg.trim().is_empty() =>
+            {
+                planned.push(commit_amend_argv(custom_msg, true));
+            }
+            // Squash with default combined message or Fixup amends the kept commit.
+            crate::engine::git_writer::RebaseActionKind::Squash(_)
             | crate::engine::git_writer::RebaseActionKind::Fixup => {
                 planned.push(commit_amend_argv("", true));
             }

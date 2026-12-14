@@ -2,7 +2,7 @@
   import { untrack } from "svelte";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { guardedDismiss } from "./modalGuard";
-  import { graphStore } from "../stores/graphStore";
+  import { invoke } from "../ipc/invoke";
   import { fade, scale } from "svelte/transition";
   import {
     backdropFade,
@@ -10,13 +10,13 @@
     cardScale,
     cardScaleOut,
   } from "../ui/transitions";
-  import { rebasePlanProblem, moveRebaseItem, seedRebasePlan, shouldReseed, type RebaseStep } from "../rebase/planner";
+  import { rebasePlanProblem, buildRebaseSteps, moveRebaseItem, seedRebasePlanFromRange, type PlannerItem, type RebaseCommitEntry } from "../rebase/planner";
   import { trapFocus } from "../ui/focusTrap";
   import { LAYERS } from "../ui/layers";
   import { scrollEdgeFade } from "../ui/scrollEdgeFade";
   import { reportPanelError } from "../diagnostics/report";
   import { describeFailure } from "../ui/copy/describeFailure";
-  import { GitMerge, Check, AlertCircle, ArrowUp, ArrowDown } from "@lucide/svelte";
+  import { GitMerge, Check, AlertCircle, ArrowUp, ArrowDown, Plus, Terminal, X, Loader2 } from "@lucide/svelte";
 
   let {
     isOpen = false,
@@ -26,14 +26,9 @@
     onClose?: () => void;
   } = $props();
 
-  interface EditableRebaseItem {
-    id: string;
-    action: "Pick" | "Squash" | "Fixup" | "Drop" | "Reword";
-    summary: string;
-  }
-
-  let items = $state<EditableRebaseItem[]>([]);
+  let items = $state<PlannerItem[]>([]);
   let ontoBranch = $state("main");
+  let isLoadingRange = $state(false);
   let isExecuting = $state(false);
   let errorMsg = $state<string | null>(null);
 
@@ -44,54 +39,103 @@
   const planProblem = $derived(rebasePlanProblem(items));
 
   let wasOpen = false;
-  let planDirty = $state(false);
-  let seededSignature = "";
-  const planSignature = (commits: typeof $graphStore.commits) =>
-    commits
-      .slice(0, 12)
-      .map((c) => c.id)
-      .join(",");
+  let loadNonce = 0;
+  let execCounter = 0;
+  let loadedOnto = "";
 
   const repoGeneration = $derived($repoStore.generation);
   const defaultBranch = $derived($repoStore.defaultBranch);
+
+  async function loadCommitsForOnto(repoPath: string, onto: string) {
+    const trimmed = onto.trim();
+    const requestId = ++loadNonce;
+    if (!trimmed) {
+      items = [];
+      loadedOnto = "";
+      isLoadingRange = false;
+      return;
+    }
+    isLoadingRange = true;
+    errorMsg = null;
+    try {
+      const commits = await invoke<RebaseCommitEntry[]>("cmd_list_rebase_commits", {
+        repoPath,
+        ontoCommit: trimmed,
+      });
+      if (requestId !== loadNonce) return;
+      items = seedRebasePlanFromRange(commits);
+      loadedOnto = trimmed;
+    } catch (err: unknown) {
+      if (requestId !== loadNonce) return;
+      items = [];
+      const failure = describeFailure({ verb: "load", object: `commits since ${trimmed}` }, err);
+      errorMsg = failure.detail ? `${failure.headline} ${failure.detail}` : failure.headline;
+    } finally {
+      if (requestId === loadNonce) {
+        isLoadingRange = false;
+      }
+    }
+  }
+
   $effect(() => {
-    const current = planSignature($graphStore.commits);
-    // Rebuild the plan only when it cannot destroy user work: on opening, or
-    // while pristine and the underlying history actually moved.
-    if ((!wasOpen || planCurrent) && shouldReseed({ isOpen, wasOpen, dirty: planDirty, currentSignature: current, seededSignature })) {
+    const repoPath = $currentRepoPath;
+    if (isOpen && !wasOpen) {
       untrack(() => {
-        planRepoPath = $currentRepoPath;
+        planRepoPath = repoPath;
         planGeneration = repoGeneration;
         errorMsg = null;
-        ontoBranch = defaultBranch || "main";
-        items = seedRebasePlan($graphStore.commits);
-        seededSignature = current;
-        planDirty = false;
+        const initialOnto = defaultBranch || "main";
+        ontoBranch = initialOnto;
+        loadedOnto = "";
+        if (repoPath) {
+          void loadCommitsForOnto(repoPath, initialOnto);
+        } else {
+          items = [];
+        }
       });
+    } else if (isOpen && wasOpen && planCurrent && repoPath) {
+      const trimmed = ontoBranch.trim();
+      if (trimmed !== loadedOnto) {
+        untrack(() => {
+          void loadCommitsForOnto(repoPath, trimmed);
+        });
+      }
     }
     wasOpen = isOpen;
   });
+
+  function addExecStep() {
+    if (isExecuting) return;
+    execCounter += 1;
+    items = [
+      ...items,
+      {
+        id: `exec-${execCounter}`,
+        action: "Exec",
+        summary: "",
+      },
+    ];
+  }
+
+  function removeExecStep(index: number) {
+    if (isExecuting) return;
+    const target = items[index];
+    if (!target || target.action !== "Exec") return;
+    items = items.filter((_, i) => i !== index);
+  }
 
   async function executeRebase() {
     // Capture the repo once: a tab switch while the rebase runs must not
     // redirect the completion effects ($repoStore.currentPath re-read after
     // the awaits would target whatever tab is now active).
     const repoPath = $repoStore.currentPath;
-    if (!repoPath || items.length === 0 || isExecuting || !planCurrent || planProblem !== null) return;
+    if (!repoPath || items.length === 0 || isExecuting || isLoadingRange || !planCurrent || planProblem !== null) return;
     isExecuting = true;
     errorMsg = null;
 
     try {
-      const steps = items.map((it) => {
-        const action: RebaseStep["action"] =
-          it.action === "Reword" ? { Reword: it.summary } : it.action;
-        return {
-          commit_id: it.id,
-          action,
-        };
-      });
-
-      const result = await repoStore.rebaseInteractive(ontoBranch, steps);
+      const steps = buildRebaseSteps(items);
+      const result = await repoStore.rebaseInteractive(ontoBranch.trim(), steps);
       if (!result.ok) {
         const failure = describeFailure({ verb: "complete", object: "the rebase" }, result.error ?? "");
         errorMsg = result.error ? `${failure.headline} ${failure.detail ?? result.error}` : failure.headline;
@@ -118,7 +162,6 @@
     const target = index + delta;
     if (target < 0 || target >= items.length) return;
     items = moveRebaseItem(items, index, delta);
-    planDirty = true;
     const moved = items[target];
     if (moved && listEl) {
       queueMicrotask(() => {
@@ -147,14 +190,29 @@
       use:trapFocus
       in:scale={cardScale()}
       out:scale={cardScaleOut()}
-      class="w-full max-w-xl gp-card shadow-float rounded-2xl overflow-hidden flex flex-col font-sans text-xs gp-gpu"
+      class="w-full max-w-2xl gp-card shadow-float rounded-2xl overflow-hidden flex flex-col font-sans text-xs gp-gpu"
     >
-      <div class="p-4 flex items-center justify-between">
+      <div class="p-4 flex items-center justify-between gap-3">
         <h2 id="rebase-modal-title" class="flex items-center gap-2 text-sm font-semibold text-textPrimary">
           <GitMerge size={16} class="text-accent" />
           <span>Interactive rebase</span>
+          {#if items.length > 0}
+            <span class="font-mono text-meta text-textMuted">({items.length})</span>
+          {/if}
         </h2>
         <div class="flex items-center gap-2">
+          <button
+            type="button"
+            onclick={addExecStep}
+            disabled={isExecuting || isLoadingRange}
+            class="gp-btn"
+            data-size="sm"
+            data-variant="secondary"
+            data-testid="add-exec-step"
+          >
+            <Plus size={12} />
+            <span>Add exec step</span>
+          </button>
           <label for="rebase-onto" class="gp-label font-mono">Onto</label>
           <input
             id="rebase-onto"
@@ -183,6 +241,16 @@
       {/if}
 
       <div bind:this={listEl}>
+      {#if isLoadingRange}
+        <div class="px-4 py-8 flex items-center justify-center gap-2 text-textMuted">
+          <Loader2 size={14} class="animate-spin" />
+          <span>Loading commits since {ontoBranch.trim() || "onto"}…</span>
+        </div>
+      {:else if items.length === 0 && !errorMsg}
+        <div class="px-4 py-8 text-center text-textMuted">
+          No linear commits found in <span class="font-mono text-textPrimary">{ontoBranch.trim() || "onto"}..HEAD</span>.
+        </div>
+      {:else}
       <div class="p-4 space-y-2 max-h-80 overflow-y-auto scroll-py-8" data-dialog-body use:scrollEdgeFade>
         {#each items as commit}
           {@const idx = items.indexOf(commit)}
@@ -193,7 +261,7 @@
           <div
             class="flex items-center gap-2 p-2.5 bg-background rounded-xl text-xs"
             role="group"
-            aria-label="Rebase commit {commit.id.substring(0, 8)}"
+            aria-label={commit.action === "Exec" ? `Exec step ${idx + 1}` : `Rebase commit ${commit.id.substring(0, 8)}`}
             data-rebase-id={commit.id}
             tabindex="-1"
             onkeydown={(e) => {
@@ -209,7 +277,7 @@
                 type="button"
                 class="gp-icon-btn"
                 data-size="sm"
-                aria-label="Move commit {commit.id.substring(0, 8)} up"
+                aria-label="Move step {idx + 1} up"
                 title="Move up (Alt+↑)"
                 disabled={isExecuting || idx <= 0}
                 onclick={() => reorderCommit(idx, -1)}
@@ -220,7 +288,7 @@
                 type="button"
                 class="gp-icon-btn"
                 data-size="sm"
-                aria-label="Move commit {commit.id.substring(0, 8)} down"
+                aria-label="Move step {idx + 1} down"
                 title="Move down (Alt+↓)"
                 disabled={isExecuting || idx >= items.length - 1}
                 onclick={() => reorderCommit(idx, 1)}
@@ -228,29 +296,55 @@
                 <ArrowDown size={11} />
               </button>
             </div>
-            <span class="font-mono text-accent w-20 truncate" title={commit.id}>{commit.id.substring(0, 8)}</span>
-            <select
-              bind:value={commit.action}
-              onchange={() => (planDirty = true)}
-              aria-label="Action for {commit.id.substring(0, 8)}"
-              class="gp-select"
-            >
-              <option value="Pick">pick</option>
-              <option value="Squash">squash</option>
-              <option value="Fixup">fixup</option>
-              <option value="Reword">reword</option>
-              <option value="Drop">drop</option>
-            </select>
-            <input
-              type="text"
-              bind:value={commit.summary}
-              oninput={() => (planDirty = true)}
-              aria-label="Summary for {commit.id.substring(0, 8)}"
-              class="gp-field min-w-0 flex-1"
-            />
+            {#if commit.action === "Exec"}
+              <span class="inline-flex items-center gap-1 font-mono text-warn w-20 shrink-0">
+                <Terminal size={12} />
+                <span>exec</span>
+              </span>
+              <input
+                type="text"
+                bind:value={commit.summary}
+                placeholder="Shell command, e.g. cargo test"
+                aria-label="Shell command for exec step {idx + 1}"
+                class="gp-field min-w-0 flex-1 font-mono"
+              />
+              <button
+                type="button"
+                class="gp-icon-btn shrink-0"
+                data-size="sm"
+                aria-label="Remove exec step {idx + 1}"
+                title="Remove exec step"
+                disabled={isExecuting}
+                onclick={() => removeExecStep(idx)}
+              >
+                <X size={12} />
+              </button>
+            {:else}
+              <span class="font-mono text-accent w-20 truncate shrink-0" title={commit.id}>{commit.id.substring(0, 8)}</span>
+              <select
+                bind:value={commit.action}
+                aria-label="Action for {commit.id.substring(0, 8)}"
+                class="gp-select"
+              >
+                <option value="Pick">pick</option>
+                <option value="Edit">edit</option>
+                <option value="Squash">squash</option>
+                <option value="Fixup">fixup</option>
+                <option value="Reword">reword</option>
+                <option value="Drop">drop</option>
+              </select>
+              <input
+                type="text"
+                bind:value={commit.summary}
+                placeholder={commit.action === "Squash" ? "Custom squash message (optional)" : "Commit summary"}
+                aria-label="Summary for {commit.id.substring(0, 8)}"
+                class="gp-field min-w-0 flex-1"
+              />
+            {/if}
           </div>
         {/each}
       </div>
+      {/if}
       </div>
 
       <div class="p-4 bg-surfaceHover/30 flex justify-end gap-2">
@@ -258,7 +352,7 @@
         <button
           type="button"
           onclick={executeRebase}
-          disabled={isExecuting || items.length === 0 || !planCurrent || planProblem !== null}
+          disabled={isExecuting || isLoadingRange || items.length === 0 || !planCurrent || planProblem !== null}
           class="gp-btn"
           data-variant="primary"
         >

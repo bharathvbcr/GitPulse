@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { moveRebaseItem, rebasePlanProblem, seedRebasePlan, shouldReseed, shouldSeed, type PlannerAction } from "./planner";
+import { buildRebaseSteps, moveRebaseItem, rebasePlanProblem, seedRebasePlan, seedRebasePlanFromRange, shouldReseed, shouldSeed, type PlannerAction } from "./planner";
 import planCases from "./planCases.json";
 import type { VisualCommitRow } from "../canvas/GraphRenderer";
 
@@ -46,6 +46,63 @@ describe("rebasePlanProblem", () => {
     expect(rebasePlanProblem(plan("Drop", "Pick", "Fixup"))).toBeNull();
     expect(rebasePlanProblem(plan("Pick", "Drop", "Drop"))).toBeNull();
     expect(rebasePlanProblem([])).toBeNull();
+  });
+
+  it("treats Edit as a kept commit and validates Exec commands", () => {
+    expect(
+      rebasePlanProblem([
+        { id: "c1", action: "Edit" },
+        { id: "c2", action: "Squash" },
+      ]),
+    ).toBeNull();
+    expect(
+      rebasePlanProblem([
+        { id: "exec-1", action: "Exec", summary: "" },
+        { id: "c1", action: "Pick" },
+      ]),
+    ).toMatch(/Exec step command/);
+    expect(
+      rebasePlanProblem([
+        { id: "exec-1", action: "Exec", summary: "cargo test" },
+        { id: "c1", action: "Squash" },
+      ]),
+    ).toMatch(/squash/);
+    expect(
+      rebasePlanProblem([
+        { id: "c1", action: "Pick" },
+        { id: "exec-1", action: "Exec", summary: "cargo test" },
+      ]),
+    ).toBeNull();
+  });
+});
+
+describe("seedRebasePlanFromRange & buildRebaseSteps", () => {
+  it("loads 30 commits oldest-first without a 12-commit cap", () => {
+    const commits = Array.from({ length: 30 }, (_, i) => ({
+      id: `commit-${i + 1}`,
+      summary: `Commit ${i + 1}`,
+    }));
+    const seeded = seedRebasePlanFromRange(commits);
+    expect(seeded).toHaveLength(30);
+    expect(seeded[0]?.id).toBe("commit-1");
+    expect(seeded[29]?.id).toBe("commit-30");
+  });
+
+  it("serializes Edit, Exec, Reword, and Squash (custom vs default message)", () => {
+    const steps = buildRebaseSteps([
+      { id: "c1", action: "Edit", summary: "one", originalSummary: "one" },
+      { id: "c2", action: "Squash", summary: "two", originalSummary: "two" },
+      { id: "c3", action: "Squash", summary: "custom combined", originalSummary: "three" },
+      { id: "exec-1", action: "Exec", summary: "  cargo test  " },
+      { id: "c4", action: "Reword", summary: "renamed", originalSummary: "four" },
+    ]);
+    expect(steps).toEqual([
+      { commit_id: "c1", action: "Edit" },
+      { commit_id: "c2", action: { Squash: null } },
+      { commit_id: "c3", action: { Squash: "custom combined" } },
+      { commit_id: "", action: { Exec: "cargo test" } },
+      { commit_id: "c4", action: { Reword: "renamed" } },
+    ]);
   });
 });
 

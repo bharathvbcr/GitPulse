@@ -25,6 +25,7 @@ pub mod object_quarantine;
 pub mod portless;
 pub mod process;
 pub mod provenance;
+pub mod rebase_sequencer;
 pub mod ref_cache;
 pub mod remotes;
 pub mod repo_op;

@@ -134,6 +134,79 @@ describe("OperationBanner", () => {
     expect(body).not.toContain("<script>alert(1)</script>");
     expect(body).toContain("&lt;script>alert(1)&lt;/script>");
   });
+
+  it("renders Waylode-managed rebase notice, remaining queued steps, and last command output", () => {
+    const { body } = render(OperationBanner, {
+      props: {
+        operationState: state({
+          operation: op({
+            kind: "Rebase",
+            current_step: 14,
+            total_steps: 18,
+            head_ref: "feature/auth",
+            conflicted_total: 2,
+            available: ["abort", "skip"],
+            waylode_managed: true,
+            pause_reason: "Conflict",
+            remaining_steps: [
+              { step_number: 15, action_label: "pick", detail: "abcd1234" },
+              { step_number: 16, action_label: "squash", detail: "with custom message" },
+              { step_number: 17, action_label: "exec", detail: "\"cargo test\"" },
+              { step_number: 18, action_label: "pick", detail: "ef567890" },
+            ],
+            last_output: "CONFLICT (content): Merge conflict in src/auth/token.ts",
+            last_exit_code: 1,
+          }),
+        }),
+      },
+    });
+    expect(body).toContain("Rebase in progress — step 14 of 18, rebasing feature/auth");
+    expect(body).toContain("Waylode-managed rebase — continue or abort from this banner rather than an external terminal.");
+    expect(body).toContain("Remaining queued steps (4)");
+    expect(body).toContain("15–18");
+    expect(body).toContain("cargo test");
+    expect(body).toContain("CONFLICT (content): Merge conflict in src/auth/token.ts");
+    expect(body).toContain("exit 1");
+  });
+
+  it("renders Edit and ExecFailed pause guidance cleanly", () => {
+    const editBody = render(OperationBanner, {
+      props: {
+        operationState: state({
+          operation: op({
+            kind: "Rebase",
+            current_step: 3,
+            total_steps: 5,
+            waylode_managed: true,
+            pause_reason: "Edit",
+            available: ["abort", "continue"],
+          }),
+        }),
+      },
+    }).body;
+    expect(editBody).toContain("Amend or commit changes");
+    expect(editBody).toContain("Continue rebase");
+
+    const execBody = render(OperationBanner, {
+      props: {
+        operationState: state({
+          operation: op({
+            kind: "Rebase",
+            current_step: 4,
+            total_steps: 5,
+            waylode_managed: true,
+            pause_reason: "ExecFailed",
+            last_output: "error[E0425]: cannot find value",
+            last_exit_code: 101,
+            available: ["abort", "skip", "continue"],
+          }),
+        }),
+      },
+    }).body;
+    expect(execBody).toContain("Last exec output");
+    expect(execBody).toContain("exit 101");
+    expect(execBody).toContain("cannot find value");
+  });
 });
 
 describe("armedLabel", () => {

@@ -264,7 +264,7 @@ pub(crate) fn repo_mutation_lock(canon: &Path) -> Arc<RepoMutationLock> {
 /// A replay is a sequence of merges; an unbounded list from a "select all"
 /// click would park the repository in a sequencer thousands of steps deep with
 /// no realistic way back out.
-const MAX_REPLAY_COMMITS: usize = 200;
+pub(crate) const MAX_REPLAY_COMMITS: usize = 200;
 
 /// Validate selection bounds before planning policy checks or Git commands.
 const MAX_INDEX_PATHS: usize = 20_000;
@@ -965,16 +965,18 @@ impl GitIdentity {
 /// The UI matches it to offer setting one; nothing else produces it.
 pub const IDENTITY_MISSING: &str = "Git does not know who you are";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RebaseActionKind {
     Pick,
-    Squash,
+    Squash(Option<String>),
     Fixup,
     Drop,
     Reword(String),
+    Edit,
+    Exec(String),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RebaseStep {
     pub commit_id: String,
     pub action: RebaseActionKind,
@@ -1495,7 +1497,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         repo.join(".githooks/pre-commit").is_file()
     }
 
-    fn refuse_fixture_identity(repo: &Path, amend: bool) -> Result<(), CommandError> {
+    pub(crate) fn refuse_fixture_identity(repo: &Path, amend: bool) -> Result<(), CommandError> {
         if !Self::guards_fixture_identity(repo) {
             return Ok(());
         }
@@ -1847,7 +1849,11 @@ Unset the local override with `git config --local --unset-all user.name` and \
         Self::commit_inner(&repo, message, amend)
     }
 
-    fn commit_inner(repo: &Path, message: &str, amend: bool) -> Result<String, CommandError> {
+    pub(crate) fn commit_inner(
+        repo: &Path,
+        message: &str,
+        amend: bool,
+    ) -> Result<String, CommandError> {
         Self::refuse_fixture_identity(repo, amend)?;
         let mut args = vec!["commit"];
         if amend && message.is_empty() {
@@ -2719,161 +2725,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         let _guard = _repo_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        validate_oid_or_revision(onto_commit)?;
-        if steps.is_empty() {
-            return Err("Rebase sequence is empty".into());
-        }
-        Self::refuse_fixture_identity(&repo, false)?;
-        validate_rebase_plan(steps)?;
-        for step in steps {
-            validate_oid_or_revision(&step.commit_id)?;
-        }
-
-        let dirty = git_text(&repo, &["status", "--porcelain"])?;
-        if !dirty.trim().is_empty() {
-            return Err(
-                "Working tree has uncommitted changes; commit or stash before rebasing".into(),
-            );
-        }
-
-        let original_head = git_text(&repo, &["rev-parse", "HEAD"])?.trim().to_string();
-        // The replay builds the branch from the steps alone, so a plan that
-        // leaves a commit of onto..HEAD out would delete it from the branch,
-        // and one that names a foreign or repeated commit would transplant or
-        // duplicate it. Refuse before any state is touched.
-        require_plan_covers_range(&repo, onto_commit, &original_head, steps)?;
-        // A refused read is an error: taking it for "detached" would skip the
-        // final `branch -f` and report success with HEAD left detached.
-        let original_branch = crate::engine::git_reader::head_branch(&repo)?;
-
-        // Recovery must never swallow its own failure: the checkout outcome is
-        // captured so a locked index or full disk cannot hide that HEAD was
-        // left detached mid-rebase.
-        let restore = |repo: &std::path::Path| -> Result<(), CommandError> {
-            if let Some(ref branch) = original_branch {
-                git_text(repo, &["checkout", "-f", branch]).map(|_| ())
-            } else {
-                git_text(repo, &["checkout", "-f", &original_head]).map(|_| ())
-            }
-        };
-
-        git_text(&repo, &["checkout", "--detach", onto_commit])?;
-
-        let result = (|| -> Result<(), CommandError> {
-            for step in steps {
-                match &step.action {
-                    RebaseActionKind::Pick => {
-                        git_text(&repo, &["cherry-pick", &step.commit_id]).map_err(|e| {
-                            e.wrap(|e| {
-                                format!("Rebase step failed (pick {}): {}", step.commit_id, e)
-                            })
-                        })?;
-                    }
-                    RebaseActionKind::Squash => {
-                        git_text(&repo, &["cherry-pick", "-n", &step.commit_id]).map_err(|e| {
-                            e.wrap(|e| {
-                                format!("Rebase step failed (squash {}): {}", step.commit_id, e)
-                            })
-                        })?;
-                        Self::commit_inner(&repo, "", true)?;
-                    }
-                    RebaseActionKind::Fixup => {
-                        git_text(&repo, &["cherry-pick", "-n", &step.commit_id]).map_err(|e| {
-                            e.wrap(|e| {
-                                format!("Rebase step failed (fixup {}): {}", step.commit_id, e)
-                            })
-                        })?;
-                        git_text(&repo, &["commit", "--amend", "--no-edit"])?;
-                    }
-                    RebaseActionKind::Drop => {}
-                    RebaseActionKind::Reword(new_msg) => {
-                        git_text(&repo, &["cherry-pick", &step.commit_id]).map_err(|e| {
-                            e.wrap(|e| {
-                                format!("Rebase step failed (reword {}): {}", step.commit_id, e)
-                            })
-                        })?;
-                        // Amending with only the new subject would destroy the
-                        // commit body; rewrite the subject line in place.
-                        let original =
-                            git_text(&repo, &["log", "-1", "--format=%B", &step.commit_id])?;
-                        let message = reworded_message(&original, new_msg);
-                        Self::commit_inner(&repo, &message, true)?;
-                    }
-                }
-            }
-            Ok(())
-        })();
-
-        if let Err(e) = result {
-            // git_text yields stdout on success; normalize to () so the
-            // composer only ever sees recovery outcomes.
-            let abort_result = git_text(&repo, &["cherry-pick", "--abort"]).map(|_| ());
-            if let Err(abort_err) = &abort_result {
-                log::warn!(
-                    target: "engine",
-                    "rebase recovery: cherry-pick --abort failed in {}: {}",
-                    repo.display(),
-                    abort_err.message()
-                );
-            }
-            let restore_result = restore(&repo);
-            if let Err(restore_err) = &restore_result {
-                log::warn!(
-                    target: "engine",
-                    "rebase recovery: checkout -f restore failed in {}: {}",
-                    repo.display(),
-                    restore_err.message()
-                );
-            }
-            return Err(e.wrap(|e| {
-                combine_step_failure_with_recovery(
-                    e,
-                    Some(&abort_result),
-                    &restore_result,
-                    original_branch.as_deref(),
-                    &original_head,
-                )
-            }));
-        }
-
-        if let Some(ref branch) = original_branch {
-            if let Err(e) = git_text(&repo, &["branch", "-f", branch, "HEAD"]) {
-                let restore_result = restore(&repo);
-                if let Err(restore_err) = &restore_result {
-                    log::warn!(
-                        target: "engine",
-                        "rebase recovery: checkout -f restore after failed 'branch -f' in {}: {}",
-                        repo.display(),
-                        restore_err.message()
-                    );
-                }
-                // No cherry-pick was mid-flight here, so abort_result is None.
-                return Err(e.wrap(|e| {
-                    combine_step_failure_with_recovery(
-                        e,
-                        None,
-                        &restore_result,
-                        original_branch.as_deref(),
-                        &original_head,
-                    )
-                }));
-            }
-            // The rebase is durably applied once `branch -f` succeeded; only
-            // the working-tree checkout remains. Retry once, and if it still
-            // fails never claim total failure — name the true end-state so
-            // the user knows the branch DID move.
-            if let Err(checkout_err) = git_text(&repo, &["checkout", branch]) {
-                if git_text(&repo, &["checkout", branch]).is_err() {
-                    return Err(checkout_err.wrap(|checkout_err| {
-                        format!(
-                            "rebase was applied to '{branch}', but working-tree checkout failed: \
-                         {checkout_err}"
-                        )
-                    }));
-                }
-            }
-        }
-        Ok(())
+        crate::engine::rebase_sequencer::start_rebase_sequence(&repo, onto_commit, steps)
     }
 
     /// A fetch nobody clicked: from the opt-in timer. Runs as background
@@ -4379,7 +4231,7 @@ fn partial_clone_message(clone_err: &str, leftover: &Path, removal: std::io::Res
 /// rather than truncated. A merge commit in the range is refused too: the replay
 /// is cherry-pick based and cannot carry one, and refusing here leaves the
 /// branch and the working tree untouched.
-fn require_plan_covers_range(
+pub(crate) fn require_plan_covers_range(
     repo: &std::path::Path,
     onto: &str,
     head: &str,
@@ -4412,16 +4264,20 @@ fn require_plan_covers_range(
         )
         .into());
     }
-    if steps.len() != range.len() {
+    let commit_steps: Vec<&RebaseStep> = steps
+        .iter()
+        .filter(|s| !matches!(s.action, RebaseActionKind::Exec(_)))
+        .collect();
+    if commit_steps.len() != range.len() {
         return Err(format!(
             "Rebase plan covers {} commit(s) but {onto}..HEAD holds {}; refusing a plan that would drop or add commits",
-            steps.len(),
+            commit_steps.len(),
             range.len()
         )
         .into());
     }
     let mut planned = std::collections::HashSet::new();
-    for step in steps {
+    for step in commit_steps {
         let oid = git_text(
             repo,
             &[
@@ -4461,18 +4317,25 @@ fn require_plan_covers_range(
 /// git does ("cannot 'squash' without a previous commit"). A dropped step is
 /// not a commit to fold into: with only drops ahead of it the fold would amend
 /// the onto commit itself and `branch -f` would then move the branch onto that
-/// rewritten copy of the base. Pick and reword keep a commit; drop does not.
-fn validate_rebase_plan(steps: &[RebaseStep]) -> Result<(), CommandError> {
+/// rewritten copy of the base. Pick, reword, and edit keep a commit; drop and
+/// exec do not.
+pub(crate) fn validate_rebase_plan(steps: &[RebaseStep]) -> Result<(), CommandError> {
     let mut has_kept_commit = false;
     for step in steps {
-        let folds_into_previous = match step.action {
-            RebaseActionKind::Squash => Some("squash"),
+        let folds_into_previous = match &step.action {
+            RebaseActionKind::Squash(_) => Some("squash"),
             RebaseActionKind::Fixup => Some("fixup"),
-            RebaseActionKind::Pick | RebaseActionKind::Reword(_) => {
+            RebaseActionKind::Pick | RebaseActionKind::Reword(_) | RebaseActionKind::Edit => {
                 has_kept_commit = true;
                 None
             }
             RebaseActionKind::Drop => None,
+            RebaseActionKind::Exec(cmd) => {
+                if cmd.trim().is_empty() {
+                    return Err("Rebase exec step command must not be empty".into());
+                }
+                None
+            }
         };
         if let Some(verb) = folds_into_previous {
             if !has_kept_commit {
@@ -4496,6 +4359,7 @@ fn validate_rebase_plan(steps: &[RebaseStep]) -> Result<(), CommandError> {
 /// HEAD failed), an explicit clause names the failure and the true end-state,
 /// so a locked index or full disk can never hide behind the primary error.
 /// Pure: no git, fully unit-testable.
+#[cfg(test)]
 fn combine_step_failure_with_recovery(
     step_error: &str,
     abort_result: Option<&Result<(), CommandError>>, // None when no cherry-pick was in progress
@@ -8286,7 +8150,7 @@ mod tests {
             },
             RebaseStep {
                 commit_id: _c_b.clone(),
-                action: RebaseActionKind::Squash,
+                action: RebaseActionKind::Squash(None),
             },
         ];
         GitWriter::execute_rebase_sequence(dir.path().to_str().unwrap(), &base, &steps)
@@ -8294,8 +8158,8 @@ mod tests {
 
         let msg = head_message(&dir);
         assert_eq!(
-            msg, "add feature A\n\nbody of A",
-            "squash must fold into the picked commit without replacing its message"
+            msg, "add feature A\n\nbody of A\n\nadd feature B",
+            "squash with no custom message combines previous and squashed commit messages"
         );
     }
 
@@ -9064,7 +8928,7 @@ mod tests {
         let (dir, base, commits) = feature_ahead_of_main(20);
         let mut steps = picks(&commits);
         steps[5].action = RebaseActionKind::Drop;
-        steps[7].action = RebaseActionKind::Squash;
+        steps[7].action = RebaseActionKind::Squash(None);
 
         GitWriter::execute_rebase_sequence(dir.path().to_str().unwrap(), &base, &steps)
             .expect("a plan naming all 20 commits is applied");
@@ -9207,7 +9071,7 @@ mod tests {
             &base,
             &[RebaseStep {
                 commit_id: c_a.clone(),
-                action: RebaseActionKind::Squash,
+                action: RebaseActionKind::Squash(None),
             }],
         )
         .expect_err("first-step squash must be refused");
@@ -9264,7 +9128,7 @@ mod tests {
             steps.push(RebaseStep {
                 commit_id: last,
                 action: if action_name == "squash" {
-                    RebaseActionKind::Squash
+                    RebaseActionKind::Squash(None)
                 } else {
                     RebaseActionKind::Fixup
                 },
@@ -9302,12 +9166,12 @@ mod tests {
             },
             RebaseStep {
                 commit_id: c_c,
-                action: RebaseActionKind::Squash,
+                action: RebaseActionKind::Squash(None),
             },
         ];
         GitWriter::execute_rebase_sequence(dir.path().to_str().unwrap(), &base, &steps)
             .expect("pick, drop, squash folds into the pick");
-        assert_eq!(head_message(&dir), "kept A");
+        assert_eq!(head_message(&dir), "kept A\n\nfolded C");
         let count = git_text(
             dir.path(),
             &["rev-list", "--count", &format!("{base}..HEAD")],
