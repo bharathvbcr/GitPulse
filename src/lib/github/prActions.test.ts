@@ -23,6 +23,7 @@ const pr: PullRequestDetail = {
   head_oid: "c".repeat(40),
   body: "",
   body_truncated: false,
+  body_total_bytes: 0,
   additions: 1,
   deletions: 0,
   changed_files: 1,
@@ -30,6 +31,12 @@ const pr: PullRequestDetail = {
   merge_state: "CLEAN",
   review_decision: "",
   ci_status: "success",
+  labels: [],
+  reviews: [],
+  comments: [],
+  files: [],
+  checks: [],
+  check_summary: { passed: 1, failed: 0, pending: 0, skipped: 0, total: 1 },
 };
 
 describe("describePrAction", () => {

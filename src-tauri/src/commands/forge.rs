@@ -198,6 +198,31 @@ pub async fn cmd_github_pr_diff(
     off_thread(move || crate::github::fetch_pull_request_diff(&repo_path, number)).await
 }
 
+/// Fetches a UTF-8 byte-range chunk of a pull request's description on demand
+/// (`gh pr view <number> --json body`). Read-only and bounded to 64 KiB per page.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_body_page(
+    repo_path: String,
+    number: u64,
+    offset: usize,
+    limit: Option<usize>,
+) -> Result<crate::github::PullRequestBodyPage, IpcError> {
+    off_thread(move || {
+        crate::github::fetch_pull_request_body_page(&repo_path, number, offset, limit)
+    })
+    .await
+}
+
+/// Fetches bounded failed job logs for one GitHub Actions workflow run on demand
+/// (`gh run view <run_id> --log-failed`). Read-only and tail-capped at 256 KiB.
+#[tauri::command(async)]
+pub async fn cmd_github_check_log(
+    repo_path: String,
+    run_id: u64,
+) -> Result<crate::github::actions::CheckRunLog, IpcError> {
+    off_thread(move || crate::github::actions::fetch_check_run_log(&repo_path, run_id)).await
+}
+
 /// Creates, reviews or merges a pull request through gh. Each is published
 /// on GitHub, so the frontend confirms first. The argv is built once, judged,
 /// and that same argv is what runs.

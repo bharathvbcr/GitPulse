@@ -83,5 +83,13 @@ describe("PullRequestDetail & UnifiedPatchView inline review comments", () => {
     expect(prSource).toContain('data-testid="pr-send-review-comments"');
     expect(prSource).toContain('data-testid="pr-send-review-comments-mavi"');
     expect(prSource).toContain("Send {prComments.length} review comment");
+    expect(prSource).toContain('data-testid="pr-checks-panel"');
+    expect(prSource).toContain('data-testid="pr-check-view-log"');
+    expect(prSource).toContain('data-testid="pr-conversation-panel"');
+    expect(prSource).toContain('data-testid="pr-files-diffstat"');
+    expect(prSource).toContain('data-testid="pr-body-load-more"');
+    expect(prSource).toContain('"cmd_github_pr_body_page"');
+    expect(prSource).toContain('"cmd_github_check_log"');
+    expect(prSource).not.toContain("open it on GitHub for the rest");
   });
 });

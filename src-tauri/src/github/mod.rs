@@ -36,6 +36,17 @@ impl GitHubRepoRef {
     }
 }
 
+/// Aggregated pass/fail/pending/skipped counts for a pull request's status
+/// check rollup, surfaced on PR list cards and detail headers.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CheckRunSummary {
+    pub passed: u32,
+    pub failed: u32,
+    pub pending: u32,
+    pub skipped: u32,
+    pub total: u32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PullRequestInfo {
     pub number: u64,
@@ -64,6 +75,18 @@ pub struct PullRequestInfo {
     /// Login of the head repository's owner; empty when gh did not say.
     #[serde(default)]
     pub head_owner: String,
+    #[serde(default)]
+    pub additions: u64,
+    #[serde(default)]
+    pub deletions: u64,
+    #[serde(default)]
+    pub changed_files: u64,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    #[serde(default)]
+    pub check_summary: CheckRunSummary,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -745,6 +768,16 @@ struct GhPullRequest {
     review_decision: Option<String>,
     #[serde(default)]
     reviews: Option<Vec<GhReview>>,
+    #[serde(default)]
+    additions: u64,
+    #[serde(default)]
+    deletions: u64,
+    #[serde(rename = "changedFiles", default)]
+    changed_files: u64,
+    #[serde(default)]
+    author: Option<GhAuthor>,
+    #[serde(default)]
+    labels: Vec<GhLabel>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -755,10 +788,34 @@ struct GhOwner {
 
 #[derive(Debug, Deserialize)]
 struct GhReview {
+    #[serde(default)]
+    author: Option<GhAuthor>,
     #[serde(rename = "submittedAt", default)]
     submitted_at: Option<String>,
     #[serde(default)]
     state: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhComment {
+    #[serde(default)]
+    author: Option<GhAuthor>,
+    #[serde(default)]
+    body: String,
+    #[serde(rename = "createdAt", default)]
+    created_at: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhPrFile {
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    additions: u64,
+    #[serde(default)]
+    deletions: u64,
 }
 
 /// Earliest submitted review timestamp, or empty when there is none.
@@ -809,6 +866,132 @@ fn check_state_is_pending(state: &str) -> bool {
         state,
         "PENDING" | "IN_PROGRESS" | "QUEUED" | "EXPECTED" | "WAITING"
     )
+}
+
+/// States that represent skipped or neutral checks (neither passed nor failed).
+fn check_state_is_skipped(state: &str) -> bool {
+    matches!(state, "SKIPPED" | "NEUTRAL")
+}
+
+/// Extracts a GitHub Actions workflow run ID from a check's `detailsUrl`,
+/// e.g. `https://github.com/owner/repo/actions/runs/123456789/job/987654321`.
+pub fn extract_actions_run_id(details_url: &str) -> Option<u64> {
+    let marker = "/actions/runs/";
+    let idx = details_url.find(marker)?;
+    let rest = details_url.get(idx + marker.len()..)?;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse::<u64>().ok().filter(|id| *id > 0)
+}
+
+/// Parses individual check runs and status contexts from `statusCheckRollup`.
+pub fn parse_check_runs(value: &Option<serde_json::Value>) -> Vec<PullRequestCheck> {
+    let Some(v) = value else {
+        return Vec::new();
+    };
+    let items: &[serde_json::Value] = match v {
+        serde_json::Value::Array(items) => items.as_slice(),
+        other => std::slice::from_ref(other),
+    };
+    items
+        .iter()
+        .map(|check| {
+            let raw_name = check
+                .get("name")
+                .or_else(|| check.get("context"))
+                .and_then(|s| s.as_str())
+                .unwrap_or("Check");
+            let raw_workflow = check
+                .get("workflowName")
+                .and_then(|s| s.as_str())
+                .unwrap_or("");
+            let details_url = check
+                .get("detailsUrl")
+                .or_else(|| check.get("targetUrl"))
+                .and_then(|s| s.as_str())
+                .unwrap_or("")
+                .to_string();
+            let raw_state = check.get("state").and_then(|s| s.as_str()).unwrap_or("");
+            let raw_status = check.get("status").and_then(|s| s.as_str()).unwrap_or("");
+            let raw_conclusion = check
+                .get("conclusion")
+                .and_then(|s| s.as_str())
+                .unwrap_or("");
+            let (status, conclusion) = if !raw_status.is_empty() || !raw_conclusion.is_empty() {
+                (
+                    raw_status.to_ascii_uppercase(),
+                    raw_conclusion.to_ascii_uppercase(),
+                )
+            } else if !raw_state.is_empty() {
+                let upper = raw_state.to_ascii_uppercase();
+                if check_state_is_pending(&upper) {
+                    (upper, String::new())
+                } else {
+                    ("COMPLETED".to_string(), upper)
+                }
+            } else {
+                (String::new(), String::new())
+            };
+            let started_at = check
+                .get("startedAt")
+                .or_else(|| check.get("createdAt"))
+                .and_then(|s| s.as_str())
+                .unwrap_or("")
+                .to_string();
+            let completed_at = check
+                .get("completedAt")
+                .and_then(|s| s.as_str())
+                .unwrap_or("")
+                .to_string();
+            let run_id = extract_actions_run_id(&details_url);
+            PullRequestCheck {
+                name: sanitize_gh_title(raw_name),
+                workflow: sanitize_gh_title(raw_workflow),
+                status,
+                conclusion,
+                details_url,
+                started_at,
+                completed_at,
+                run_id,
+            }
+        })
+        .collect()
+}
+
+/// Counts passed, failed, pending, and skipped entries in `statusCheckRollup`.
+pub fn summarize_check_counts(value: &Option<serde_json::Value>) -> CheckRunSummary {
+    let Some(v) = value else {
+        return CheckRunSummary::default();
+    };
+    let items: &[serde_json::Value] = match v {
+        serde_json::Value::Array(items) => items.as_slice(),
+        other => std::slice::from_ref(other),
+    };
+    let mut summary = CheckRunSummary::default();
+    for check in items {
+        summary.total = summary.total.saturating_add(1);
+        let state = check
+            .get("state")
+            .or_else(|| check.get("conclusion"))
+            .or_else(|| check.get("status"))
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        if state.is_empty() {
+            // Unknown / opaque check counts toward total but not passed/failed/pending/skipped.
+        } else if check_state_is_failure(&state) {
+            summary.failed = summary.failed.saturating_add(1);
+        } else if check_state_is_pending(&state) {
+            summary.pending = summary.pending.saturating_add(1);
+        } else if check_state_is_skipped(&state) {
+            summary.skipped = summary.skipped.saturating_add(1);
+        } else {
+            summary.passed = summary.passed.saturating_add(1);
+        }
+    }
+    summary
 }
 
 fn summarize_checks(value: &Option<serde_json::Value>) -> String {
@@ -1146,7 +1329,7 @@ fn list_pull_requests(
             // Every name here is verified against `gh pr list --json` with no
             // arguments, which prints the valid set. A field gh does not know
             // fails the WHOLE listing, not just that column.
-            "number,title,state,headRefName,baseRefName,url,isDraft,statusCheckRollup,createdAt,updatedAt,reviewDecision,reviews,isCrossRepository,headRepositoryOwner",
+            "number,title,state,headRefName,baseRefName,url,isDraft,statusCheckRollup,createdAt,updatedAt,reviewDecision,reviews,isCrossRepository,headRepositoryOwner,additions,deletions,changedFiles,author,labels",
         ],
         Duration::from_secs(45),
         None,
@@ -1233,6 +1416,19 @@ fn parse_pr_list(
                 .head_repository_owner
                 .map(|o| o.login)
                 .unwrap_or_default(),
+            additions: pr.additions,
+            deletions: pr.deletions,
+            changed_files: pr.changed_files,
+            author: pr
+                .author
+                .map(|a| sanitize_gh_title(&a.login))
+                .unwrap_or_default(),
+            labels: pr
+                .labels
+                .into_iter()
+                .map(|l| sanitize_gh_title(&l.name))
+                .collect(),
+            check_summary: summarize_check_counts(&pr.status_check_rollup),
         })
         .collect();
     Ok((prs, truncated))
@@ -2795,6 +2991,55 @@ pub fn execute_outbox_update_issue(
     }
 }
 
+/// One individual CI check run or commit status context on a pull request.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestCheck {
+    pub name: String,
+    pub workflow: String,
+    pub status: String,
+    pub conclusion: String,
+    pub details_url: String,
+    pub started_at: String,
+    pub completed_at: String,
+    pub run_id: Option<u64>,
+}
+
+/// One submitted review on a pull request.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestReview {
+    pub author: String,
+    pub state: String,
+    pub body: String,
+    pub submitted_at: String,
+}
+
+/// One issue-style conversation comment on a pull request.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestComment {
+    pub author: String,
+    pub body: String,
+    pub created_at: String,
+}
+
+/// Per-file diffstat entry returned by `gh pr view --json files`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestFileStat {
+    pub path: String,
+    pub additions: u64,
+    pub deletions: u64,
+}
+
+/// One UTF-8 chunk of a pull request's description returned by `cmd_github_pr_body_page`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestBodyPage {
+    pub number: u64,
+    pub chunk: String,
+    pub offset: usize,
+    pub next_offset: usize,
+    pub total_bytes: usize,
+    pub has_more: bool,
+}
+
 /// One pull request in detail, from `gh pr view`: what a reader needs before
 /// reviewing or merging it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2814,6 +3059,8 @@ pub struct PullRequestDetail {
     pub body: String,
     /// True when `body` was cut at [`PR_BODY_DISPLAY_BYTES`].
     pub body_truncated: bool,
+    /// Total byte length of the sanitized PR description.
+    pub body_total_bytes: usize,
     pub additions: u64,
     pub deletions: u64,
     pub changed_files: u64,
@@ -2823,10 +3070,18 @@ pub struct PullRequestDetail {
     pub merge_state: String,
     pub review_decision: String,
     pub ci_status: String,
+    pub labels: Vec<String>,
+    pub reviews: Vec<PullRequestReview>,
+    pub comments: Vec<PullRequestComment>,
+    pub files: Vec<PullRequestFileStat>,
+    pub checks: Vec<PullRequestCheck>,
+    pub check_summary: CheckRunSummary,
 }
 
-/// How much of a pull request's description the detail view carries.
+/// How much of a pull request's description the detail view carries initially.
 pub const PR_BODY_DISPLAY_BYTES: usize = 16 * 1024;
+/// Upper bound per chunk for on-demand pull request body pagination.
+pub const MAX_PR_BODY_PAGE_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Deserialize)]
 struct GhPullRequestDetail {
@@ -2859,6 +3114,14 @@ struct GhPullRequestDetail {
     review_decision: Option<String>,
     #[serde(rename = "statusCheckRollup")]
     status_check_rollup: Option<Value>,
+    #[serde(default)]
+    labels: Vec<GhLabel>,
+    #[serde(default)]
+    reviews: Vec<GhReview>,
+    #[serde(default)]
+    comments: Vec<GhComment>,
+    #[serde(default)]
+    files: Vec<GhPrFile>,
 }
 
 /// The `gh pr view` arguments for one pull request. Every field name is from
@@ -2870,7 +3133,7 @@ fn pr_view_leading_args(number: &str) -> Vec<&str> {
         "view",
         number,
         "--json",
-        "number,title,state,url,isDraft,author,headRefName,baseRefName,headRefOid,body,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup",
+        "number,title,state,url,isDraft,author,headRefName,baseRefName,headRefOid,body,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,labels,reviews,comments,files",
     ]
 }
 
@@ -2878,7 +3141,8 @@ fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
     let pr: GhPullRequestDetail = serde_json::from_slice(stdout)
         .map_err(|e| format!("could not parse gh pull-request detail: {e}"))?;
     let clean_body = sanitize_gh_body(&pr.body);
-    let body_truncated = clean_body.len() > PR_BODY_DISPLAY_BYTES;
+    let body_total_bytes = clean_body.len();
+    let body_truncated = body_total_bytes > PR_BODY_DISPLAY_BYTES;
     let body = if body_truncated {
         let mut cut = PR_BODY_DISPLAY_BYTES;
         while !clean_body.is_char_boundary(cut) {
@@ -2888,18 +3152,63 @@ fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
     } else {
         clean_body
     };
+    let check_summary = summarize_check_counts(&pr.status_check_rollup);
+    let checks = parse_check_runs(&pr.status_check_rollup);
+    let reviews = pr
+        .reviews
+        .into_iter()
+        .filter(|r| {
+            !r.state
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case("PENDING"))
+        })
+        .map(|r| PullRequestReview {
+            author: r
+                .author
+                .map(|a| sanitize_gh_title(&a.login))
+                .unwrap_or_default(),
+            state: r.state.unwrap_or_default().to_ascii_uppercase(),
+            body: sanitize_gh_body(r.body.as_deref().unwrap_or("")),
+            submitted_at: r.submitted_at.unwrap_or_default(),
+        })
+        .collect();
+    let comments = pr
+        .comments
+        .into_iter()
+        .map(|c| PullRequestComment {
+            author: c
+                .author
+                .map(|a| sanitize_gh_title(&a.login))
+                .unwrap_or_default(),
+            body: sanitize_gh_body(&c.body),
+            created_at: c.created_at,
+        })
+        .collect();
+    let files = pr
+        .files
+        .into_iter()
+        .map(|f| PullRequestFileStat {
+            path: sanitize_gh_title(&f.path),
+            additions: f.additions,
+            deletions: f.deletions,
+        })
+        .collect();
     Ok(PullRequestDetail {
         number: pr.number,
         title: sanitize_gh_title(&pr.title),
         state: pr.state,
         url: pr.url,
         is_draft: pr.is_draft,
-        author: pr.author.map(|a| a.login).unwrap_or_default(),
+        author: pr
+            .author
+            .map(|a| sanitize_gh_title(&a.login))
+            .unwrap_or_default(),
         head_ref: pr.head_ref_name,
         base_ref: pr.base_ref_name,
         head_oid: pr.head_ref_oid,
         body,
         body_truncated,
+        body_total_bytes,
         additions: pr.additions,
         deletions: pr.deletions,
         changed_files: pr.changed_files,
@@ -2907,7 +3216,100 @@ fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
         merge_state: pr.merge_state_status,
         review_decision: pr.review_decision.unwrap_or_default(),
         ci_status: summarize_checks(&pr.status_check_rollup),
+        labels: pr
+            .labels
+            .into_iter()
+            .map(|l| sanitize_gh_title(&l.name))
+            .collect(),
+        reviews,
+        comments,
+        files,
+        checks,
+        check_summary,
     })
+}
+
+/// Slices a sanitized PR body cleanly on UTF-8 character boundaries for on-demand
+/// pagination, capping each page at [`MAX_PR_BODY_PAGE_BYTES`].
+pub fn slice_pr_body_page(
+    number: u64,
+    raw_body: &str,
+    offset: usize,
+    limit: usize,
+) -> PullRequestBodyPage {
+    let clean = sanitize_gh_body(raw_body);
+    let total_bytes = clean.len();
+    let clamped_limit = limit.clamp(1, MAX_PR_BODY_PAGE_BYTES);
+    let mut start = offset.min(total_bytes);
+    while start < total_bytes && !clean.is_char_boundary(start) {
+        start += 1;
+    }
+    if start >= total_bytes {
+        return PullRequestBodyPage {
+            number,
+            chunk: String::new(),
+            offset: start,
+            next_offset: total_bytes,
+            total_bytes,
+            has_more: false,
+        };
+    }
+    let mut end = start.saturating_add(clamped_limit).min(total_bytes);
+    while end > start && !clean.is_char_boundary(end) {
+        end -= 1;
+    }
+    if end == start {
+        // Guarantee forward progress even if limit is smaller than a single multi-byte char.
+        end = clean[start..]
+            .chars()
+            .next()
+            .map(|ch| start + ch.len_utf8())
+            .unwrap_or(total_bytes);
+    }
+    PullRequestBodyPage {
+        number,
+        chunk: clean[start..end].to_string(),
+        offset: start,
+        next_offset: end,
+        total_bytes,
+        has_more: end < total_bytes,
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct GhPrBodyOnly {
+    #[serde(default)]
+    body: String,
+}
+
+/// Fetches a UTF-8 byte-range chunk of a pull request's description via
+/// `gh pr view <number> --json body`. Read-only and bounded to 64 KiB per call.
+pub fn fetch_pull_request_body_page(
+    repo_path: &str,
+    number: u64,
+    offset: usize,
+    limit: Option<usize>,
+) -> Result<PullRequestBodyPage, CommandError> {
+    if number == 0 {
+        return Err("Invalid pull request number".into());
+    }
+    let repo = validate_repo(repo_path)?;
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    let remote = discover_github_remote(repo_path)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    let num_str = number.to_string();
+    let stdout = run_gh(
+        &remote,
+        &["pr", "view", &num_str, "--json", "body"],
+        Duration::from_secs(45),
+        Some(&repo),
+    )?;
+    let parsed: GhPrBodyOnly = serde_json::from_slice(&stdout)
+        .map_err(|e| CommandError::from(format!("could not parse gh pull-request body: {e}")))?;
+    let page_limit = limit.unwrap_or(PR_BODY_DISPLAY_BYTES);
+    Ok(slice_pr_body_page(number, &parsed.body, offset, page_limit))
 }
 
 /// Reads one pull request with `gh pr view`. Read-only, like the listings.
@@ -3394,12 +3796,16 @@ mod tests {
     fn earliest_review_picks_the_first_submitted_one() {
         let reviews = Some(vec![
             GhReview {
+                author: None,
                 submitted_at: Some("2026-03-02T10:00:00Z".into()),
                 state: Some("APPROVED".into()),
+                body: None,
             },
             GhReview {
+                author: None,
                 submitted_at: Some("2026-03-01T09:00:00Z".into()),
                 state: Some("COMMENTED".into()),
+                body: None,
             },
         ]);
         assert_eq!(earliest_review(&reviews), "2026-03-01T09:00:00Z");
@@ -3411,12 +3817,16 @@ mod tests {
         // pull request as reviewed when nobody has looked at it.
         let reviews = Some(vec![
             GhReview {
+                author: None,
                 submitted_at: Some("2026-01-01T00:00:00Z".into()),
                 state: Some("pending".into()),
+                body: None,
             },
             GhReview {
+                author: None,
                 submitted_at: Some("2026-03-05T00:00:00Z".into()),
                 state: Some("APPROVED".into()),
+                body: None,
             },
         ]);
         assert_eq!(earliest_review(&reviews), "2026-03-05T00:00:00Z");
@@ -3428,8 +3838,10 @@ mod tests {
         assert_eq!(earliest_review(&Some(vec![])), "");
         // An entry with no timestamp must not become an empty-string "review".
         let missing = Some(vec![GhReview {
+            author: None,
             submitted_at: None,
             state: Some("APPROVED".into()),
+            body: None,
         }]);
         assert_eq!(earliest_review(&missing), "");
     }
@@ -4343,7 +4755,153 @@ mod tests {
             PR_BODY_DISPLAY_BYTES - 1,
             "cut before the 2-byte é"
         );
+        assert_eq!(detail.body_total_bytes, body.len());
+        assert_eq!(detail.check_summary.passed, 1);
+        assert_eq!(detail.check_summary.total, 1);
+        assert_eq!(detail.checks.len(), 1);
         assert!(parse_pr_view(b"not json").is_err());
+    }
+
+    #[test]
+    fn parse_check_runs_and_summary_handle_actions_and_status_contexts() {
+        let rollup = Some(serde_json::json!([
+            {
+                "__typename": "CheckRun",
+                "name": "test-rust",
+                "workflowName": "CI",
+                "status": "COMPLETED",
+                "conclusion": "FAILURE",
+                "detailsUrl": "https://github.com/acme/gitpulse/actions/runs/987654321/job/111222",
+                "startedAt": "2026-09-01T10:00:00Z",
+                "completedAt": "2026-09-01T10:02:30Z"
+            },
+            {
+                "__typename": "CheckRun",
+                "name": "lint",
+                "workflowName": "CI",
+                "status": "COMPLETED",
+                "conclusion": "SUCCESS",
+                "detailsUrl": "https://github.com/acme/gitpulse/actions/runs/987654321/job/333444",
+                "startedAt": "2026-09-01T10:00:00Z",
+                "completedAt": "2026-09-01T10:01:00Z"
+            },
+            {
+                "__typename": "CheckRun",
+                "name": "optional-check",
+                "workflowName": "CI",
+                "status": "COMPLETED",
+                "conclusion": "SKIPPED",
+                "detailsUrl": ""
+            },
+            {
+                "__typename": "StatusContext",
+                "context": "netlify/deploy-preview",
+                "state": "PENDING",
+                "targetUrl": "https://app.netlify.com/sites/acme/deploys/1",
+                "startedAt": "2026-09-01T10:00:10Z"
+            }
+        ]));
+
+        let summary = summarize_check_counts(&rollup);
+        assert_eq!(
+            summary,
+            CheckRunSummary {
+                passed: 1,
+                failed: 1,
+                pending: 1,
+                skipped: 1,
+                total: 4,
+            }
+        );
+
+        let checks = parse_check_runs(&rollup);
+        assert_eq!(checks.len(), 4);
+        assert_eq!(checks[0].name, "test-rust");
+        assert_eq!(checks[0].workflow, "CI");
+        assert_eq!(checks[0].conclusion, "FAILURE");
+        assert_eq!(checks[0].run_id, Some(987654321));
+        assert_eq!(checks[3].name, "netlify/deploy-preview");
+        assert_eq!(checks[3].status, "PENDING");
+        assert_eq!(checks[3].run_id, None);
+        assert_eq!(
+            checks[3].details_url,
+            "https://app.netlify.com/sites/acme/deploys/1"
+        );
+    }
+
+    #[test]
+    fn parse_pr_view_populates_labels_reviews_comments_and_files_with_sanitization() {
+        let json = serde_json::json!({
+            "number": 12,
+            "title": "Add\u{202E} checks",
+            "state": "OPEN",
+            "url": "https://github.com/acme/gitpulse/pull/12",
+            "isDraft": false,
+            "author": {"login": "ada"},
+            "headRefName": "feat/checks",
+            "baseRefName": "main",
+            "headRefOid": "a".repeat(40),
+            "body": "Hello\u{202E} world",
+            "additions": 40,
+            "deletions": 10,
+            "changedFiles": 2,
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "reviewDecision": "APPROVED",
+            "statusCheckRollup": [],
+            "labels": [{"name": "bug\u{202E}"}],
+            "reviews": [
+                {"author": {"login": "grace"}, "state": "APPROVED", "body": "LGTM\u{202E}", "submittedAt": "2026-09-01T12:00:00Z"},
+                {"author": {"login": "draft-reviewer"}, "state": "PENDING", "body": "draft", "submittedAt": ""}
+            ],
+            "comments": [
+                {"author": {"login": "linus"}, "body": "Nice\u{0007} work", "createdAt": "2026-09-01T11:00:00Z"}
+            ],
+            "files": [
+                {"path": "src/main.rs", "additions": 30, "deletions": 5},
+                {"path": "README.md", "additions": 10, "deletions": 5}
+            ]
+        });
+        let detail = parse_pr_view(json.to_string().as_bytes()).unwrap();
+        assert_eq!(detail.title, "Add checks");
+        assert_eq!(detail.body, "Hello world");
+        assert_eq!(detail.labels, vec!["bug"]);
+        assert_eq!(detail.reviews.len(), 1);
+        assert_eq!(detail.reviews[0].author, "grace");
+        assert_eq!(detail.reviews[0].state, "APPROVED");
+        assert_eq!(detail.reviews[0].body, "LGTM");
+        assert_eq!(detail.comments.len(), 1);
+        assert_eq!(detail.comments[0].author, "linus");
+        assert_eq!(detail.comments[0].body, "Nice work");
+        assert_eq!(detail.files.len(), 2);
+        assert_eq!(detail.files[0].path, "src/main.rs");
+        assert_eq!(detail.files[0].additions, 30);
+    }
+
+    #[test]
+    fn slice_pr_body_page_paginates_utf8_boundaries_and_caps_limit() {
+        let body = format!(
+            "{}é{}",
+            "a".repeat(PR_BODY_DISPLAY_BYTES - 1),
+            "b".repeat(100)
+        );
+        let p1 = slice_pr_body_page(5, &body, 0, PR_BODY_DISPLAY_BYTES);
+        assert_eq!(p1.offset, 0);
+        assert_eq!(p1.chunk.len(), PR_BODY_DISPLAY_BYTES - 1);
+        assert!(p1.has_more);
+        assert_eq!(p1.total_bytes, body.len());
+
+        let p2 = slice_pr_body_page(5, &body, p1.next_offset, PR_BODY_DISPLAY_BYTES);
+        assert_eq!(p2.offset, p1.next_offset);
+        assert!(p2.chunk.starts_with('é'));
+        assert!(!p2.has_more);
+        assert_eq!(format!("{}{}", p1.chunk, p2.chunk), body);
+
+        // Requesting more than MAX_PR_BODY_PAGE_BYTES is clamped to 64 KiB.
+        let huge = "z".repeat(MAX_PR_BODY_PAGE_BYTES + 1024);
+        let capped = slice_pr_body_page(5, &huge, 0, MAX_PR_BODY_PAGE_BYTES * 4);
+        assert_eq!(capped.chunk.len(), MAX_PR_BODY_PAGE_BYTES);
+        assert!(capped.has_more);
     }
 
     /// The matcher must trust exactly github.com, *.github.com and *.ghe.com.

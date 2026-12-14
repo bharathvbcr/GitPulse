@@ -117,7 +117,13 @@ impl From<ForgePullRequest> for PullRequestInfo {
             review_decision: String::new(),
             first_review_at: String::new(),
             is_cross_repository: false,
-            head_owner: pr.author,
+            head_owner: pr.author.clone(),
+            additions: 0,
+            deletions: 0,
+            changed_files: 0,
+            author: pr.author,
+            labels: Vec::new(),
+            check_summary: crate::github::CheckRunSummary::default(),
         }
     }
 }

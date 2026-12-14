@@ -216,7 +216,7 @@ pub fn parse_gitlab_mrs(bytes: &[u8]) -> Result<Vec<ForgePullRequest>, CommandEr
             base_ref: mr.target_branch,
             url: mr.web_url,
             is_draft: mr.draft || mr.work_in_progress,
-            ci_status: mr.detailed_merge_status,
+            ci_status: normalize_gitlab_ci_status(&mr.detailed_merge_status),
             created_at: mr.created_at,
             updated_at: mr.updated_at,
             author: mr.author.map(|u| u.username).unwrap_or_default(),
@@ -286,6 +286,26 @@ fn normalize_gitlab_mr_state(state: &str) -> String {
     }
 }
 
+/// Normalizes GitLab `detailed_merge_status` values into Waylode's standard
+/// `ci_status` vocabulary (`failure`, `pending`, `success`, `unknown`, `none`)
+/// so frontend facets like `Failing` classify GitLab MRs accurately.
+pub fn normalize_gitlab_ci_status(detailed_merge_status: &str) -> String {
+    let trimmed = detailed_merge_status.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return "none".to_string();
+    }
+    match trimmed.as_str() {
+        "ci_must_pass" | "broken_status" | "ci_failed" | "failed" | "failure" => {
+            "failure".to_string()
+        }
+        "ci_still_running" | "checking" | "unchecked" | "preparing" | "pending" | "running" => {
+            "pending".to_string()
+        }
+        "mergeable" | "success" | "passed" => "success".to_string(),
+        _ => "unknown".to_string(),
+    }
+}
+
 fn map_gitlab_pipeline_status(status: &str) -> (&'static str, &'static str) {
     match status.to_ascii_lowercase().as_str() {
         "success" => ("completed", "success"),
@@ -351,6 +371,7 @@ mod tests {
         assert_eq!(mrs[0].state, "OPEN");
         assert!(mrs[0].is_draft);
         assert_eq!(mrs[0].author, "ada");
+        assert_eq!(mrs[0].ci_status, "pending");
 
         let pipes_json = br#"[{
             "id": 99,
@@ -381,5 +402,18 @@ mod tests {
         let note = parse_gitlab_note(br#"{"id": 555, "body": "LGTM"}"#).unwrap();
         assert_eq!(note.id, "555");
         assert_eq!(note.body, "LGTM");
+    }
+
+    #[test]
+    fn normalizes_gitlab_detailed_merge_status_to_ci_vocabulary() {
+        assert_eq!(normalize_gitlab_ci_status("ci_must_pass"), "failure");
+        assert_eq!(normalize_gitlab_ci_status("broken_status"), "failure");
+        assert_eq!(normalize_gitlab_ci_status("ci_still_running"), "pending");
+        assert_eq!(normalize_gitlab_ci_status("checking"), "pending");
+        assert_eq!(normalize_gitlab_ci_status("mergeable"), "success");
+        assert_eq!(normalize_gitlab_ci_status("draft_status"), "unknown");
+        assert_eq!(normalize_gitlab_ci_status("not_approved"), "unknown");
+        assert_eq!(normalize_gitlab_ci_status(""), "none");
+        assert_eq!(normalize_gitlab_ci_status("   "), "none");
     }
 }

@@ -242,6 +242,87 @@ pub fn cancel_workflow_run(
     run_gh_in(repo_path, &args)
 }
 
+/// Upper bound on failed check-run log payloads returned to the WebView (256 KiB).
+pub const MAX_CHECK_LOG_BYTES: usize = 256 * 1024;
+
+/// Bounded failure log output for one GitHub Actions workflow run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckRunLog {
+    pub run_id: u64,
+    pub log: String,
+    pub truncated: bool,
+    pub total_bytes: usize,
+}
+
+/// The exact argv [`fetch_check_run_log`] runs (`gh run view <run_id> --log-failed`).
+pub fn view_failed_log_argv(remote: &GitHubRepoRef, run_id: u64) -> Result<Vec<String>, String> {
+    validate_run_id(run_id)?;
+    let mut args = vec![
+        "gh".to_string(),
+        "run".to_string(),
+        "view".to_string(),
+        run_id.to_string(),
+        "--log-failed".to_string(),
+    ];
+    args.extend(super::gh_repo_flags(remote));
+    Ok(args)
+}
+
+/// Sanitizes and tail-truncates raw `gh run view --log-failed` output at
+/// [`MAX_CHECK_LOG_BYTES`] on a UTF-8 line boundary.
+pub fn truncate_check_log(run_id: u64, raw: &str) -> CheckRunLog {
+    let clean = super::sanitize_gh_body(raw);
+    let total_bytes = clean.len();
+    if total_bytes <= MAX_CHECK_LOG_BYTES {
+        return CheckRunLog {
+            run_id,
+            log: clean,
+            truncated: false,
+            total_bytes,
+        };
+    }
+    let mut start = total_bytes.saturating_sub(MAX_CHECK_LOG_BYTES);
+    while start < total_bytes && !clean.is_char_boundary(start) {
+        start += 1;
+    }
+    let line_start = clean[start..]
+        .find('\n')
+        .map(|rel| start + rel + 1)
+        .filter(|pos| *pos < total_bytes)
+        .unwrap_or(start);
+    CheckRunLog {
+        run_id,
+        log: clean[line_start..].to_string(),
+        truncated: true,
+        total_bytes,
+    }
+}
+
+/// Fetches failed job logs for one GitHub Actions workflow run on demand via
+/// `gh run view <run_id> --log-failed` through [`capture_command`] (`LockedSpawn`).
+pub fn fetch_check_run_log(repo_path: &str, run_id: u64) -> Result<CheckRunLog, CommandError> {
+    validate_run_id(run_id)?;
+    let repo = validate_repo(repo_path)?;
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    let remote = discover_github_remote(repo_path)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    let args = view_failed_log_argv(&remote, run_id)?;
+    let refs: Vec<&str> = args.iter().skip(1).map(String::as_str).collect();
+    let output = capture_command("gh", &refs, Some(&repo), GH_CALL_TIMEOUT, &[])?;
+    if !output.success {
+        let err = crate::engine::process::byte_tail(&output.stderr, MAX_GH_ERROR_BYTES);
+        return Err(if err.is_empty() {
+            format!("gh exited {}", output.status_code).into()
+        } else {
+            err.trim().to_string().into()
+        });
+    }
+    let raw = output.stdout_text();
+    Ok(truncate_check_log(run_id, &raw))
+}
+
 /// Run ids are positive database ids; zero would be a fabricated target.
 fn validate_run_id(run_id: u64) -> Result<(), String> {
     if run_id == 0 {
@@ -443,5 +524,45 @@ mod tests {
         ] {
             assert_eq!(argv.first().map(String::as_str), Some("gh"));
         }
+    }
+
+    #[test]
+    fn view_failed_log_argv_pins_repo_and_rejects_zero() {
+        assert_eq!(
+            view_failed_log_argv(&remote("github.com"), 98765).unwrap(),
+            vec![
+                "gh",
+                "run",
+                "view",
+                "98765",
+                "--log-failed",
+                "--repo",
+                "acme/gitpulse"
+            ]
+        );
+        assert_eq!(
+            view_failed_log_argv(&remote("github.com"), 0).unwrap_err(),
+            "Invalid workflow run id"
+        );
+    }
+
+    #[test]
+    fn truncate_check_log_keeps_utf8_line_tail_within_cap() {
+        let short = truncate_check_log(1, "line1\nline2\u{202E}\n");
+        assert!(!short.truncated);
+        assert_eq!(short.log, "line1\nline2\n");
+
+        let line = "érror: assertion failed in test_case\n";
+        let repeats = (MAX_CHECK_LOG_BYTES / line.len()) + 20;
+        let big = line.repeat(repeats);
+        let cut = truncate_check_log(42, &big);
+        assert!(cut.truncated);
+        assert_eq!(cut.run_id, 42);
+        assert_eq!(cut.total_bytes, big.len());
+        assert!(cut.log.len() <= MAX_CHECK_LOG_BYTES);
+        assert!(
+            cut.log.starts_with("érror:"),
+            "tail should start cleanly on a line boundary"
+        );
     }
 }

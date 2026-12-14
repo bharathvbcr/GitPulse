@@ -182,6 +182,15 @@ export interface GitHubContextBase {
   warnings?: string[];
 }
 
+/** Mirrors `CheckRunSummary` in src-tauri/src/github/mod.rs. */
+export interface CheckRunSummary {
+  passed: number;
+  failed: number;
+  pending: number;
+  skipped: number;
+  total: number;
+}
+
 /** Mirrors `PullRequestInfo` in src-tauri/src/github/mod.rs field for field. */
 export interface PullRequestInfo {
   number: number;
@@ -202,6 +211,64 @@ export interface PullRequestInfo {
   is_cross_repository?: boolean;
   /** Login of the head repository's owner; empty when gh did not report it. */
   head_owner?: string;
+  additions?: number;
+  deletions?: number;
+  changed_files?: number;
+  author?: string;
+  labels?: string[];
+  check_summary?: CheckRunSummary;
+}
+
+/** Mirrors `PullRequestCheck` in src-tauri/src/github/mod.rs. */
+export interface PullRequestCheck {
+  name: string;
+  workflow: string;
+  status: string;
+  conclusion: string;
+  details_url: string;
+  started_at: string;
+  completed_at: string;
+  run_id: number | null;
+}
+
+/** Mirrors `PullRequestReview` in src-tauri/src/github/mod.rs. */
+export interface PullRequestReview {
+  author: string;
+  state: string;
+  body: string;
+  submitted_at: string;
+}
+
+/** Mirrors `PullRequestComment` in src-tauri/src/github/mod.rs. */
+export interface PullRequestComment {
+  author: string;
+  body: string;
+  created_at: string;
+}
+
+/** Mirrors `PullRequestFileStat` in src-tauri/src/github/mod.rs. */
+export interface PullRequestFileStat {
+  path: string;
+  additions: number;
+  deletions: number;
+}
+
+/** Mirrors `PullRequestBodyPage` in src-tauri/src/github/mod.rs (`cmd_github_pr_body_page`). */
+export interface PullRequestBodyPage {
+  number: number;
+  chunk: string;
+  offset: number;
+  next_offset: number;
+  total_bytes: number;
+  has_more: boolean;
+}
+
+/** Mirrors `CheckRunLog` in src-tauri/src/github/actions.rs (`cmd_github_check_log`). */
+export interface CheckRunLog {
+  run_id: number;
+  log: string;
+  truncated: boolean;
+  total_bytes: number;
 }
 
 /** Mirrors `PullRequestDetail` in src-tauri/src/github/mod.rs (`gh pr view`). */
@@ -218,6 +285,7 @@ export interface PullRequestDetail {
   head_oid: string;
   body: string;
   body_truncated: boolean;
+  body_total_bytes: number;
   additions: number;
   deletions: number;
   changed_files: number;
@@ -225,6 +293,12 @@ export interface PullRequestDetail {
   merge_state: string;
   review_decision: string;
   ci_status: string;
+  labels: string[];
+  reviews: PullRequestReview[];
+  comments: PullRequestComment[];
+  files: PullRequestFileStat[];
+  checks: PullRequestCheck[];
+  check_summary: CheckRunSummary;
 }
 
 /** Mirrors `PullRequestDiff` in src-tauri/src/github/mod.rs (`gh pr diff`). */

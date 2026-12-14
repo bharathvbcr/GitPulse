@@ -6,7 +6,7 @@
     openHours,
     summarizeVelocity,
   } from "../github/prVelocity";
-  import type { WorkflowsReport, GitHubContext } from "../github/types";
+  import type { WorkflowsReport, GitHubContext, PullRequestInfo } from "../github/types";
   import { notePullRequests } from "../github/pullRequestReads";
 
 
@@ -716,6 +716,28 @@
     return run.conclusion || run.status || "unknown";
   }
 
+  function reviewDecisionTone(decision: string): "ok" | "danger" | "warn" | "neutral" {
+    const d = decision.toUpperCase();
+    if (d === "APPROVED") return "ok";
+    if (d === "CHANGES_REQUESTED") return "danger";
+    if (d === "REVIEW_REQUIRED") return "warn";
+    return "neutral";
+  }
+
+  function reviewDecisionLabel(decision: string): string {
+    return decision.toLowerCase().replaceAll("_", " ");
+  }
+
+  function formatPrCheckCounts(pr: PullRequestInfo): string | null {
+    const s = pr.check_summary;
+    if (!s || s.total <= 0) return null;
+    const parts = [`${s.passed}/${s.total} checks passed`];
+    if (s.failed > 0) parts.push(`${s.failed} failed`);
+    if (s.pending > 0) parts.push(`${s.pending} pending`);
+    if (s.skipped > 0) parts.push(`${s.skipped} skipped`);
+    return parts.join(", ");
+  }
+
   /**
    * Opens advisory/GitHub URLs through the canonical OS opener. The shared
    * opener throws on failure (no window.open fallback: it could navigate the
@@ -1252,7 +1274,7 @@
                 <input
                   class="gp-field w-full pl-7!"
                   type="search"
-                  placeholder="Filter by number, title or branch"
+                  placeholder="Filter by number, title, author, label or branch"
                   aria-label="Filter pull requests"
                   bind:value={prQuery}
                 />
@@ -1287,19 +1309,43 @@
                         {#if pr.is_draft}
                           <span class="gp-chip" data-tone="neutral">draft</span>
                         {/if}
+                        {#if pr.review_decision}
+                          <span class="gp-chip" data-tone={reviewDecisionTone(pr.review_decision)}>
+                            {reviewDecisionLabel(pr.review_decision)}
+                          </span>
+                        {/if}
+                        {#each pr.labels ?? [] as label (label)}
+                          <span class="gp-chip" data-tone="neutral">{label}</span>
+                        {/each}
                       </div>
-                      <div class="mt-1 text-meta text-textMuted font-mono">
-                        {pr.head_ref} → {pr.base_ref}
-                        <span class="{ciClass(pr.ci_status)} ml-2">CI {pr.ci_status}</span>
-                        <span class="ml-2" title="Open for {formatAge(openHours(pr, velocityNow))}">
+                      <div class="mt-1 text-meta text-textMuted font-mono flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                        {#if pr.author}
+                          <span>by {pr.author}</span>
+                        {/if}
+                        <span>{pr.head_ref} → {pr.base_ref}</span>
+                        {#if (pr.changed_files ?? 0) > 0 || (pr.additions ?? 0) > 0 || (pr.deletions ?? 0) > 0}
+                          <span>
+                            <span class="text-ok">+{pr.additions ?? 0}</span>
+                            <span class="text-danger ml-0.5">−{pr.deletions ?? 0}</span>
+                            {#if (pr.changed_files ?? 0) > 0}
+                              <span class="ml-1">{pr.changed_files} {pr.changed_files === 1 ? "file" : "files"}</span>
+                            {/if}
+                          </span>
+                        {/if}
+                        {#if formatPrCheckCounts(pr)}
+                          <span class={ciClass(pr.ci_status)}>{formatPrCheckCounts(pr)}</span>
+                        {:else}
+                          <span class={ciClass(pr.ci_status)}>CI {pr.ci_status}</span>
+                        {/if}
+                        <span title="Open for {formatAge(openHours(pr, velocityNow))}">
                           open {formatAge(openHours(pr, velocityNow))}
                         </span>
                         {#if hoursToFirstReview(pr) !== null}
-                          <span class="ml-2 text-ok" title="First review came {formatAge(hoursToFirstReview(pr))} after opening">
+                          <span class="text-ok" title="First review came {formatAge(hoursToFirstReview(pr))} after opening">
                             reviewed +{formatAge(hoursToFirstReview(pr))}
                           </span>
                         {:else if !pr.is_draft}
-                          <span class="ml-2 text-warn" title="No review submitted yet">awaiting review</span>
+                          <span class="text-warn" title="No review submitted yet">awaiting review</span>
                         {/if}
                       </div>
                     </div>
