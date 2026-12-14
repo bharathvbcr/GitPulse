@@ -4,7 +4,7 @@ Card: *Terminal sessions survive a Waylode app exit or crash: move PTY
 ownership into a separate PTY host process* (`ft-1c36bec1d71ba700f65fbfbb12015e71`,
 lane L6 of the 2026-10-12 terminal crash-resilience audit, wave 11 of the
 audit-2026-10-13 plan). Originally written against `main` at `8026dd7e` and
-updated for `waylode-ptyd` / protocol 5 (`5fcea3dbc`).
+updated for `waylode-ptyd` / protocol 6.
 
 ## The problem
 
@@ -51,14 +51,16 @@ itself dying. Only moving the masters out of the app can.
 ## Protocol
 
 A unix-domain `SOCK_STREAM` socket, one frame at a time in each direction (currently
-`PROTOCOL = 5` in `src-tauri/src/terminal/host/proto.rs`):
+`PROTOCOL = 6` in `src-tauri/src/terminal/host/proto.rs`):
 
 * **Protocol versions:** `3` added `Transcript` ([Saved transcripts](#saved-transcripts));
   `4` added child-orchestration lineage (`Telemetry`, `SetAgentMeta`,
-  `OrchestrationSnapshot`, `TranscriptTail::total_bytes`); **`5`** added the
+  `OrchestrationSnapshot`, `TranscriptTail::total_bytes`); `5` added the
   `screen` notice channel (agent permission dialogs read off rendered terminal
   output via `note_prompt_notice`, alongside hooked `permission_prompt` reports)
-  and the prompt fields on `Telemetry`. `ListeningPorts` also scopes agent CLI
+  and the prompt fields on `Telemetry`; **`6`** added `SpawnRequest.isolation`
+  (`Option<IsolationSpawnSpec>`) for runtime isolation postures (`Native` /
+  `Contained` / `Container`). `ListeningPorts` also scopes agent CLI
   exclusions at `SHELL_PROCESS_NAMES` (`src-tauri/src/terminal/port_probe.rs`)
   so dev servers started through an agent's shell remain visible. A protocol-4
   host left running across an update (`compat_v4.rs`) cannot report `screen`
@@ -433,8 +435,8 @@ default-on via `unwrap_or(true)`) therefore hosts that child outside the app,
 in Manvi's socket mode (`manvi serve --listen`, `SERVE_HOST_PLANE.md` in
 Manvi). `KeepTerminalsSetting.svelte` toggles `keep_terminals_running` and also
 renders the read-only Unix terminal host (`waylode-ptyd`) status and any
-`trouble` message. Code: `harness/hosted.rs` (paths, record, capability, the
-account Settings reads) and `harness/sidecar.rs` (the connection, which speaks
+`trouble` message. Code: `src-tauri/src/harness/hosted.rs` (paths, record, capability, the
+account Settings reads) and `src-tauri/src/harness/sidecar.rs` (the connection, which speaks
 to the socket exactly as to a pipe).
 
 * **When.** Only for the app's own profile worker, and with `keep_terminals_running`

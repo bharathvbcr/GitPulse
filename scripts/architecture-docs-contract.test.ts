@@ -165,6 +165,89 @@ describe("architecture documentation contract", () => {
     expect(missing).toEqual([]);
   });
 
+  it("keeps backticked repository paths across README, docs, and wiki pointing at real paths", () => {
+    const root = new URL("../", import.meta.url);
+    const tracked = execFileSync("git", ["ls-files", "-z", "--", "*.md"], {
+      cwd: root,
+      encoding: "utf8",
+      timeout: 5_000,
+    })
+      .split("\0")
+      .filter(
+        (name) =>
+          name &&
+          (name === "README.md" || name.startsWith("docs/") || name.startsWith("wiki/")) &&
+          !name.startsWith("docs/archive/"),
+      );
+
+    // Paths that are intentionally absent from a fresh checkout: gitignored build outputs,
+    // ignored local drafts, illustrative hypothetical paths, external-repo citations, or
+    // paths explicitly named as deleted/planned in historical notes.
+    const KNOWN_NON_REPO_PATHS = new Set([
+      "src-tauri/target",
+      "src-tauri/target/release/bundle/macos/",
+      "src-tauri/target/release/bundle/macos/Waylode.app",
+      "src-tauri/.vendor-lock/previous",
+      "docs/PROMO.md",
+      "docs/evidence/",
+      "apps/mobile/osv-scanner.toml",
+      "crates/git-status-parity/",
+      "crates/x/lcov.info",
+      "packages/shared/lib.rs",
+      "packages/app/main.rs",
+      "apps/desktop/package.json",
+      "docs/user/source-control.md",
+      "docs/user/subagents.md",
+      "docs/user/workflows.md",
+      "src/sync/worktree.ts",
+    ]);
+
+    const repoPathRe =
+      /`((?:src-tauri|src|crates|plugins|scripts|apps|contracts|docs|wiki|specs|packages|protocols|harness|tests|\.github|\.agents)\/[^`\s<>|"'{}()[\]]+)`/g;
+
+    const missing: string[] = [];
+    let checked = 0;
+
+    for (const doc of tracked) {
+      const lines = readFileSync(new URL(doc, root), "utf8").split("\n");
+      let inFence = false;
+      lines.forEach((line, index) => {
+        if (/^\s*```/.test(line)) {
+          inFence = !inFence;
+          return;
+        }
+        if (inFence) return;
+        for (const match of line.matchAll(repoPathRe)) {
+          const rawPath = match[1];
+          if (
+            rawPath.includes("*") ||
+            rawPath.includes("<") ||
+            rawPath.includes("...") ||
+            rawPath.includes("…") ||
+            rawPath.includes("NNNN")
+          ) {
+            continue;
+          }
+          const clean = rawPath
+            .replace(/[.,:;]+$/, "")
+            .replace(/:L?\d+(?:-L?\d+)?$/, "")
+            .replace(/#.*$/, "")
+            .replace(/::.*$/, "");
+          if (!clean || KNOWN_NON_REPO_PATHS.has(clean)) continue;
+          checked++;
+          const existsAtRoot = existsSync(new URL(clean, root));
+          const existsInTauri = existsSync(new URL(`src-tauri/${clean}`, root));
+          if (!existsAtRoot && !existsInTauri) {
+            missing.push(`${doc}:${index + 1}: ${rawPath}`);
+          }
+        }
+      });
+    }
+
+    expect(checked).toBeGreaterThan(100);
+    expect(missing).toEqual([]);
+  });
+
   it("keeps MODULE_INTEGRATION handler count aligned with registered IPC handlers", () => {
     const moduleIntegration = readFileSync(
       new URL("../docs/MODULE_INTEGRATION.md", import.meta.url),

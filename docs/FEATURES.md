@@ -176,7 +176,7 @@ Jump straight to the six capabilities that, combined, distinguish Waylode from t
 - Tabs, **nested splits** (rows and columns, up to 8 panes) and split groups, tab and session search, Find
   and text size.
 - Sessions grouped by repository in the session list.
-- **Sessions that survive reload and app quit** (`waylode-ptyd`, protocol 5 on `main`, 4 in beta.1), with transcript recovery, hooked/screen permission prompt detection (`needs_input`), and resume, on Unix.
+- **Sessions that survive reload and app quit** (`waylode-ptyd`, protocol 6 on `main`, 4 in beta.1), with transcript recovery, hooked/screen permission prompt detection (`needs_input`), and resume, on Unix.
 - **Agent child spawn flags & shell-scoped port probe**: `waylode_terminal_spawn` (macOS only) accepts `model`, `mode` (`inspect`/`ask`/`edit`/`auto_review`/`preapproved`), and repo-relative `settings` (claude or agy only) for agent children; dev servers launched through an agent's shell remain visible in port probing while agent CLI listeners stay excluded.
 - WebGL rendering, synchronized output and Unicode 11. Command blocks (OSC 133).
 - **Browser pane** for localhost dev servers, which agents can open (macOS).

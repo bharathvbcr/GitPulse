@@ -394,6 +394,175 @@ describe("the MCP server's documented surface matches its code", () => {
       );
     }
   });
+
+  /** Canonical MCP tool names from the schema snapshot. */
+  function canonicalMcpTools(): string[] {
+    const raw = JSON.parse(read("src-tauri/src/mcp/tool_input_schemas.snapshot.json")) as
+      | Record<string, unknown>
+      | { tools: Record<string, unknown> };
+    const table =
+      "tools" in raw && raw.tools && typeof raw.tools === "object"
+        ? (raw.tools as Record<string, unknown>)
+        : (raw as Record<string, unknown>);
+    const names = Object.keys(table).sort();
+    expect(names.length, "tool_input_schemas.snapshot.json must list canonical MCP tools").toBeGreaterThan(50);
+    return names;
+  }
+
+  /** All tracked human-facing Markdown docs (README, docs/, wiki/), excluding docs/archive/. */
+  function maintainedHumanDocs(): string[] {
+    const root = fileURLToPath(new URL("..", import.meta.url));
+    return execFileSync("git", ["ls-files", "-z", "--", "*.md"], {
+      cwd: root,
+      encoding: "utf8",
+      timeout: 5_000,
+    })
+      .split("\0")
+      .filter(
+        (doc) =>
+          doc &&
+          (doc === "README.md" || doc.startsWith("docs/") || doc.startsWith("wiki/")) &&
+          !doc.startsWith("docs/archive/"),
+      );
+  }
+
+  it("states the real canonical MCP tool count across maintained docs", () => {
+    const tools = canonicalMcpTools();
+    const total = tools.length;
+    const waylodeCount = tools.filter((name) => name.startsWith("waylode_")).length;
+    const devmapCount = tools.filter((name) => name.startsWith("devmap_")).length;
+
+    const mcpCountDocs = [
+      "README.md",
+      "docs/FEATURES.md",
+      "docs/AGENTS_GUIDE.md",
+      "docs/WHY_WAYLODE.md",
+      "wiki/MCP and Agents.md",
+    ] as const;
+
+    for (const doc of mcpCountDocs) {
+      const text = read(doc);
+      // Every maintained overview doc must state the canonical total and breakdown.
+      const totalRe = new RegExp(String.raw`\b${total}\s+tools\b`);
+      expect(text, `${doc} must state "${total} tools"`).toMatch(totalRe);
+
+      // Catch stale "<N> tools (<W> waylode_* + <D> devmap_*)" breakdowns.
+      for (const match of text.matchAll(
+        /\b(\d+)\s+tools\b[^.\n]{0,60}?(\d+)\s+`?waylode_\*`?[^.\n]{0,40}?(\d+)\s+`?devmap_\*`?/g,
+      )) {
+        expect(Number(match[1]), `${doc} states stale total in "${match[0]}"`).toBe(total);
+        expect(Number(match[2]), `${doc} states stale waylode_* count in "${match[0]}"`).toBe(waylodeCount);
+        expect(Number(match[3]), `${doc} states stale devmap_* count in "${match[0]}"`).toBe(devmapCount);
+      }
+
+      // Catch stale "waylode-mcp ... <N> tools" claims on the current branch.
+      for (const match of text.matchAll(/`waylode-mcp`[,\s(]+(\d+)\s+tools\b/g)) {
+        expect(Number(match[1]), `${doc} states stale waylode-mcp count in "${match[0]}"`).toBe(total);
+      }
+    }
+  });
+
+  it("documents every canonical MCP tool in maintained human-facing docs", () => {
+    const tools = canonicalMcpTools();
+    const corpus = maintainedHumanDocs()
+      .map((doc) => read(doc))
+      .join("\n");
+    const missing = tools.filter((name) => !corpus.includes(name));
+    expect(missing, "every canonical MCP tool must be documented in README.md, docs/, or wiki/").toEqual([]);
+  });
+
+  it("states the real waylode-ptyd protocol version across maintained docs", () => {
+    const protoRel = existsSync(fileURLToPath(docUrl("crates/waylode-ptyd-proto/src/lib.rs")))
+      ? "crates/waylode-ptyd-proto/src/lib.rs"
+      : "src-tauri/src/terminal/host/proto.rs";
+    const protoMatch = /pub const PROTOCOL:\s*u32\s*=\s*(\d+)/.exec(read(protoRel));
+    expect(protoMatch, `PROTOCOL constant must be findable in ${protoRel}`).toBeTruthy();
+    const protocol = Number(protoMatch![1]);
+
+    const protocolDocs = [
+      "README.md",
+      "docs/WHY_WAYLODE.md",
+      "docs/TERMINAL_HOST.md",
+      "docs/FEATURES.md",
+      "docs/TERMINAL.md",
+      "wiki/Architecture.md",
+      "docs/RELEASE_NOTES_v0.2.0.md",
+    ] as const;
+
+    for (const doc of protocolDocs) {
+      const text = read(doc);
+      const currentRe = new RegExp(String.raw`(?:protocol\s+${protocol}\b|PROTOCOL\s*=\s*${protocol}\b)`);
+      expect(text, `${doc} must reference waylode-ptyd protocol ${protocol}`).toMatch(currentRe);
+
+      // Fail if any live `waylode-ptyd` protocol reference names a stale version.
+      for (const match of text.matchAll(
+        /`waylode-ptyd`[^.\n]{0,45}?\bprotocol\s+(\d+)\b(?!\s+(?:in|at)\s+beta)/gi,
+      )) {
+        expect(
+          Number(match[1]),
+          `${doc} cites stale waylode-ptyd protocol in "${match[0]}" (code has ${protocol})`,
+        ).toBe(protocol);
+      }
+      for (const match of text.matchAll(/`PROTOCOL\s*=\s*(\d+)`/g)) {
+        expect(
+          Number(match[1]),
+          `${doc} cites stale PROTOCOL constant in "${match[0]}" (code has ${protocol})`,
+        ).toBe(protocol);
+      }
+    }
+  });
+
+  it("documents every workspace binary crate under crates/", () => {
+    const cratesRoot = fileURLToPath(docUrl("crates"));
+    const corpus = maintainedHumanDocs()
+      .map((doc) => read(doc))
+      .join("\n");
+    const binNames: string[] = [];
+    for (const entry of readdirSync(cratesRoot, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const manifestRel = `crates/${entry.name}/Cargo.toml`;
+      if (!existsSync(fileURLToPath(docUrl(manifestRel)))) continue;
+      const manifest = read(manifestRel);
+      const explicitBins = [...manifest.matchAll(/\[\[bin\]\][\s\S]*?name\s*=\s*"([^"]+)"/g)].map(
+        (m) => m[1],
+      );
+      if (explicitBins.length > 0) {
+        binNames.push(...explicitBins);
+      } else if (existsSync(fileURLToPath(docUrl(`crates/${entry.name}/src/main.rs`)))) {
+        const pkg = /^name\s*=\s*"([^"]+)"/m.exec(manifest)?.[1];
+        if (pkg) binNames.push(pkg);
+      }
+    }
+    expect(binNames.length, "workspace must define binary crates under crates/").toBeGreaterThan(0);
+    const missing = binNames.filter((name) => !corpus.includes(name));
+    expect(missing, "every workspace binary crate must be documented in maintained docs").toEqual([]);
+  });
+
+  it("documents every waylode-worktree and waylode-hook CLI subcommand", () => {
+    const worktreeMain = read("crates/waylode-worktree/src/main.rs");
+    const worktreeSubcommands = [
+      ...worktreeMain.matchAll(/^\s{8}"([a-z0-9-]+)"\s*=>\s*\{/gm),
+    ].map((m) => m[1]);
+    expect(worktreeSubcommands.length).toBeGreaterThanOrEqual(20);
+    const worktreeDoc = read("docs/ZERO_COPY_AGENTIC_WORKTREES.md");
+    const missingWorktree = worktreeSubcommands.filter((sub) => !worktreeDoc.includes(`\`${sub}\``));
+    expect(
+      missingWorktree,
+      "every waylode-worktree subcommand must be documented in docs/ZERO_COPY_AGENTIC_WORKTREES.md",
+    ).toEqual([]);
+
+    const hooksMod = read("src-tauri/src/hooks/mod.rs");
+    const subList = /pub const SUBCOMMANDS:\s*\[&str;\s*\d+\]\s*=\s*\[([^\]]*)\]/.exec(hooksMod)?.[1];
+    expect(subList, "SUBCOMMANDS must be findable in src-tauri/src/hooks/mod.rs").toBeDefined();
+    const hookSubcommands = [...subList!.matchAll(/"([a-z0-9-]+)"/g)].map((m) => m[1]);
+    expect(hookSubcommands.length).toBeGreaterThanOrEqual(10);
+    const mcpWiki = read("wiki/MCP and Agents.md");
+    const missingHooks = hookSubcommands.filter((sub) => !mcpWiki.includes(`\`${sub}\``));
+    expect(
+      missingHooks,
+      "every waylode-hook subcommand must be documented in wiki/MCP and Agents.md",
+    ).toEqual([]);
+  });
 });
 
 describe("the contract-test table in CONTRIBUTING stays honest", () => {

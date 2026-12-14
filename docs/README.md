@@ -38,12 +38,13 @@ local-first desktop workspace with 11 specialized sections across 5 views. This 
 | [Native menus and status icon](MACOS_MENUS.md) | Desktop menus, contextual actions, macOS status popover |
 | [Customization and workspace modes](CUSTOMIZATION.md) | Workspace modes (Minimal, Pure Git, Full Agentic), themes, Mods, keybindings, portable profiles |
 | [Waylode Labs](LABS.md) | Hosted cloud & team features: DevMap on cloud, Space Radar, Cloud A2A, device sync, Enterprise governance |
+| [Mobile companion](../apps/mobile/README.md) | Cross-platform iOS + Android companion app (`apps/mobile`), hardware approval keys, Noise IK E2EE relay, and Rust UniFFI bridge |
 | [macOS appearance](MACOS_APPEARANCE.md) | Glass surfaces, theme presets, saved themes, window wallpapers, accessibility fallbacks |
 
 ## Integrations, privacy, and trust
 
 - [Security and repository trust](SECURITY.md): execution authority, local state,
-  network boundaries, remote E2EE tunnel guarantees, MCP access, and vulnerability reporting.
+  network boundaries, remote E2EE tunnel guarantees, `waylode-gate-proxy` (`crates/waylode-gate-proxy`) fail-closed remote verdict relay, MCP access, and vulnerability reporting.
 - [Privacy notice](../PRIVACY.md) · [Telemetry notice](../TELEMETRY.md): telemetry posture
   (no analytics dependency added; full network audit pending), network egress inventory, on-device storage, and user controls.
 - [Legal & licensing checklist](LEGAL_CHECKLIST.md) · [Notices](../NOTICE) · [Trademarks](../TRADEMARKS.md):

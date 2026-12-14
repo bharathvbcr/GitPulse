@@ -216,7 +216,7 @@ Claims 1 to 5 and 7 hold as worded. Claim 6 does not, so it has its own subsecti
 | Competitor: VS Code "✅ multi-root" | The Agents window does not support multi-root sessions yet | "multi-root (not in the Agents window)" |
 
 **Applied on 2026-11-28** in the `main` checkout's working copy, not committed: `README.md`, `wiki/Home.md`,
-`docs/WHY_WAYLODE.md`, `docs/launch/LAUNCH_PLAN.md`, and `docs/launch/SHOW_HN_AND_ESSAY.md`, which also gained FAQ
+`docs/WHY_WAYLODE.md`, and the archived launch drafts (LAUNCH_PLAN.md and SHOW_HN_AND_ESSAY.md), which also gained FAQ
 entries 8–9 on Agent Mail and code-graph MCP servers. `MIGRATING_FROM_CONDUCTOR.md` had no "not found" claims.
 The list below is kept so the a2a-enhance branch's copies can be brought in line when they merge.
 
@@ -226,9 +226,9 @@ The list below is kept so the a2a-enhance branch's copies can be brought in line
 `LAUNCH_PLAN.md`. So search for the phrase rather than trusting the line numbers:
 - `README.md`, lines 45–49
 - `docs/WHY_WAYLODE.md`, lines 38 and 52–56, line 109, and the Claude Code column
-- `docs/launch/LAUNCH_PLAN.md`, lines 77 and 134
+- archived LAUNCH_PLAN.md, lines 77 and 134
 - `wiki/Home.md`, lines 27–31
-- `docs/launch/SHOW_HN_AND_ESSAY.md` and `docs/launch/MIGRATING_FROM_CONDUCTOR.md`, wherever they repeat "not found" or "Claude-only"
+- archived SHOW_HN_AND_ESSAY.md and `docs/launch/MIGRATING_FROM_CONDUCTOR.md`, wherever they repeat "not found" or "Claude-only"
 
 Replace "the 18 products we checked" with "the products listed in the Whale field guide (checked 2026-11-28)".
 

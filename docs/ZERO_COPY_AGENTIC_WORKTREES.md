@@ -255,6 +255,11 @@ CARGO_INCREMENTAL=0 RUSTC_WRAPPER=waylode-rustc cargo check --workspace
 | `prune` | Reap orphan processes inside worktree roots and remove clean, 6-point-integrated worktrees | `--repo`, `--branch`, `--dry-run`, `--force`, `--no-reap` |
 | `build` | Invoke `cargo` inside a worktree with `RUSTC_WRAPPER=waylode-rustc` wired to `<git-common-dir>/gitpulse/build-cache` | `--repo`, `--worktree`, `--rustc-wrapper`, `-- <cargo args...>` |
 | `cache-stats` | Measure `<git-common-dir>/gitpulse/build-cache` hits/misses/bytes and optionally evict oldest blobs down to a byte budget | `--repo`, `--prune`, `--max-bytes` |
+| `campaign` | Manage multi-lane coordination campaigns (`init`, `join`, `lease`, `post`, `propose`, `land`, `status`, `audit`) across sibling worktrees | `--repo`, `--action`, `--lane`, `--role`, `--mode`, `--files`, `--dirs`, `--kind`, `--body`, `--base-oid`, `--new-oid`, `--proposal-id`, `--verified` |
+| `land-batch` | Atomically batch-merge multiple branches into a target via `ObjectQuarantine` `git merge-tree --stdin` and CAS `update-ref` | `--repo`, `--branches <b1,b2>`, `--target`, `--no-squash`, `--message`, `--verify-in-scratch` |
+| `proposals` | List or sweep conflict/merge proposals stored under `refs/gitpulse/proposals/` | `--repo`, `--action <list\|sweep>`, `--branch`, `--ttl-secs`, `--max-per-branch` |
+| `checkpoint-restore` | Restore a worktree's tracked/untracked state from an opt-in turn checkpoint ref (`refs/gitpulse/turns/...`) | `--repo`, `--worktree`, `--checkpoint-ref`, `--force` |
+| `ref-inventory` | Inventory Waylode-managed internal refs (`refs/gitpulse/ops/`, `turns/`, `proposals/`, etc.) for diagnostics and hygiene | `--repo` |
 
 ### MCP Tools (`waylode-mcp`)
 

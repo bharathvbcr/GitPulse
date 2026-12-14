@@ -201,10 +201,13 @@ describe("the kickoff outcome list", () => {
 describe("cloud and SSH text", () => {
   const cloud = read("docs/CLOUD_SESSIONS.md");
 
-  it("keeps 'no Linux build is published' and never offers a Linux download", () => {
+  it("distinguishes published beta.2 desktop Linux installers from the unpublished headless Linux source build", () => {
     expect(cloud).toMatch(/no Linux build is published/);
+    expect(cloud).toMatch(/`?\.deb`? and `?\.AppImage`? desktop installers, not a headless bundle/);
+    expect(read("README.md")).toMatch(/`?\.AppImage`? and `?\.deb`?/);
+    expect(read("README.md")).toMatch(/headless Linux bundle is built from source and unpublished/);
     for (const file of [...PUBLIC_DOCS, "AGENTS.md", "scripts/cloud/setup.sh"]) {
-      expect(read(file), file).not.toMatch(/Linux (build )?(is )?(supported|download)/i);
+      expect(read(file), file).not.toMatch(/headless Linux (build )?(is )?(published|download)/i);
     }
   });
 

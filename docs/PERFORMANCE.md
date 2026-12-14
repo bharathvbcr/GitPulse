@@ -1858,7 +1858,7 @@ The leaf row (1 rewrite, min of 7) is unchanged within noise: 131.5 ms before,
 
 The rows above ran with a gate of `|_| Ok(())`, which says nothing about the
 per-file policy cost. `docs_rename_benchmark` now runs the rename through a
-counting gate (`counting_gate_rename`, `docs/rename_tests.rs`) that makes the
+counting gate (`counting_gate_rename`, `src-tauri/src/docs/rename_tests.rs`) that makes the
 calls `commands::knowledge::docs_rename_guarded` makes (the move, the source
 delete, the destination write, then every other rewritten note through the
 fan-out `harness::guard_files` uses, `judge_in_order`) and counts and times

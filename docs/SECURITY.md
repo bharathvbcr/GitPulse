@@ -881,7 +881,7 @@ flowchart TD
   The key does not travel in Manvi's environment. Waylode writes one JSON
   object (`{"ANTHROPIC_API_KEY": ...}`, at most 16 KiB) into a pipe, closes the
   write end, and gives `manvi serve` the read end as descriptor 3, named by the
-  non-secret `MANVI_CREDENTIAL_FD` (credential fd v1, `harness/sidecar.rs`
+  non-secret `MANVI_CREDENTIAL_FD` (credential fd v1, `src-tauri/src/harness/sidecar.rs`
   `attach_claude_key`, `procguard::pipe_holding` / `inherit_fd_at`). Both ends
   are close-on-exec, made so under the inheritance lock every spawn takes, so no
   other child Waylode starts inherits it; the parent's copy is closed once the

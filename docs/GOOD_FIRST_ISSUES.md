@@ -99,7 +99,7 @@ ok: false}]` shows the session and the unknown Codex state; a snapshot without
 ### E6 · Move future performance evidence into the repository 🟡
 **Labels:** `documentation`, `performance`
 
-`docs/PERFORMANCE.md`, `docs/AGENTIC_WORKSPACES_PLAN.md` and
+`docs/PERFORMANCE.md`, the archived [agentic workspace plan](https://github.com/bharathvbcr/GitPulse/blob/90362c2eaee356294574da6427a637c048fbcf18/docs/AGENTIC_WORKSPACES_PLAN.md) and
 `docs/NATIVE_NOTIFICATIONS_ADAPTER.md` quote results from run logs that were never
 committed; their file names are now kept only as a record, under a note at the top
 of each. Add a tracked `docs/evidence/` convention (a short README and one worked
