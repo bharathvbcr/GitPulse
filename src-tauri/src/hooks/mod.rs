@@ -8197,6 +8197,7 @@ mod tests {
         assert!(rendered.contains("git diff-tree failed"), "{rendered}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn collision_guard_warns_on_committed_sibling_and_clears_after_merge_to_base() {
         let farm = farm_bound(false, false, 2);
