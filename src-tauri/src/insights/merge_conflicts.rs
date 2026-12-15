@@ -18,6 +18,10 @@ use crate::engine::git_reader::default_base;
 use crate::engine::object_quarantine::{refuse_partial_clone, MergeCandidate, ObjectQuarantine};
 use crate::engine::validate_repo_git_safe;
 use crate::engine::worktree::{self, WorktreeInfo};
+#[cfg(feature = "research-semantic-collision")]
+use crate::insights::semantic_oracle::{
+    is_enabled as semantic_oracle_enabled, BlastConeOutcome, SemanticOracleSession, SemanticVerdict,
+};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -52,6 +56,13 @@ pub struct PairVerdict {
     /// has been deleted), `conflict` (with `paths` and `paths_total`) or
     /// `unknown` (with `reason`).
     pub verdict: MergeCandidate,
+    /// Optional hybrid blast-cone + quarantined compiler verification outcome
+    /// for disjoint-file `MergeCandidate::Clean` pairs. Compiled only under
+    /// `research-semantic-collision` and populated only when
+    /// `WAYLODE_RESEARCH_SEMANTIC_ORACLE=1`.
+    #[cfg(feature = "research-semantic-collision")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic: Option<SemanticVerdict>,
 }
 
 /// What `gitpulse_merge_conflicts` returns.
@@ -167,7 +178,35 @@ pub fn merge_conflicts_from_lanes(
     }
     out.pairs_total = pairs.len() as u32;
 
+    #[cfg(feature = "research-semantic-collision")]
+    let mut oracle_state: Option<(SemanticOracleSession, HashMap<String, HashSet<String>>)> =
+        if semantic_oracle_enabled() && !pairs.is_empty() && max_pairs > 0 {
+            let base = default_base(repo).base;
+            let base_oid = base.as_ref().map(|(_, oid)| oid.clone()).or_else(|| {
+                valid_lanes
+                    .iter()
+                    .find(|w| w.is_main)
+                    .map(|w| w.head.clone())
+            });
+            let changed = collect_diff_tree_paths(repo, &valid_lanes, base_oid.as_deref(), overall);
+            let session = SemanticOracleSession::new(repo, base_oid);
+            Some((session, changed))
+        } else {
+            None
+        };
+
     if !pairs.is_empty() && max_pairs > 0 && Instant::now() < overall {
+        #[cfg(feature = "research-semantic-collision")]
+        prioritize_pairs(
+            repo,
+            &valid_lanes,
+            active_paths,
+            max_pairs,
+            overall,
+            &mut pairs,
+            oracle_state.as_mut(),
+        );
+        #[cfg(not(feature = "research-semantic-collision"))]
         prioritize_pairs(
             repo,
             &valid_lanes,
@@ -190,6 +229,21 @@ pub fn merge_conflicts_from_lanes(
                         .unwrap_or(overall)
                         .min(overall);
                     let verdict = stream.merge_candidate_until(&a.head, &b.head, pair_deadline);
+                    #[cfg(feature = "research-semantic-collision")]
+                    let semantic = match (&verdict, oracle_state.as_mut()) {
+                        (MergeCandidate::Clean { tree }, Some((session, changed))) => {
+                            match (changed.get(&a.head), changed.get(&b.head)) {
+                                (Some(a_files), Some(b_files)) => {
+                                    session.evaluate_clean_pair(&stream, tree, a_files, b_files)
+                                }
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    };
+                    #[cfg(feature = "research-semantic-collision")]
+                    record_verdict_with_semantic(&mut out, a, b, verdict, semantic);
+                    #[cfg(not(feature = "research-semantic-collision"))]
                     record_verdict(&mut out, a, b, verdict);
                 }
             }
@@ -269,6 +323,33 @@ fn record_verdict(
     b: &WorktreeInfo,
     verdict: MergeCandidate,
 ) {
+    #[cfg(feature = "research-semantic-collision")]
+    record_verdict_with_semantic(out, a, b, verdict, None);
+    #[cfg(not(feature = "research-semantic-collision"))]
+    {
+        match &verdict {
+            MergeCandidate::Clean { .. } => out.clean += 1,
+            MergeCandidate::Conflict { .. } => out.conflict += 1,
+            MergeCandidate::Unknown { .. } => out.unknown += 1,
+        }
+        out.items.push(PairVerdict {
+            a_path: a.path.clone(),
+            b_path: b.path.clone(),
+            a_head: a.head.clone(),
+            b_head: b.head.clone(),
+            verdict,
+        });
+    }
+}
+
+#[cfg(feature = "research-semantic-collision")]
+fn record_verdict_with_semantic(
+    out: &mut MergeConflicts,
+    a: &WorktreeInfo,
+    b: &WorktreeInfo,
+    verdict: MergeCandidate,
+    semantic: Option<SemanticVerdict>,
+) {
     match &verdict {
         MergeCandidate::Clean { .. } => out.clean += 1,
         MergeCandidate::Conflict { .. } => out.conflict += 1,
@@ -280,6 +361,7 @@ fn record_verdict(
         a_head: a.head.clone(),
         b_head: b.head.clone(),
         verdict,
+        semantic,
     });
 }
 
@@ -290,6 +372,10 @@ fn prioritize_pairs(
     max_pairs: usize,
     overall: Instant,
     pairs: &mut [(usize, usize)],
+    #[cfg(feature = "research-semantic-collision")] oracle_state: Option<&mut (
+        SemanticOracleSession,
+        HashMap<String, HashSet<String>>,
+    )>,
 ) {
     let base = default_base(repo).base;
     let is_default: Vec<bool> = lanes
@@ -307,6 +393,42 @@ fn prioritize_pairs(
         })
         .collect();
 
+    #[cfg(feature = "research-semantic-collision")]
+    let mut blast_boost: HashMap<(usize, usize), usize> = HashMap::new();
+
+    #[cfg(feature = "research-semantic-collision")]
+    let owned_changed: HashMap<String, HashSet<String>>;
+    #[cfg(feature = "research-semantic-collision")]
+    let changed_by_head: &HashMap<String, HashSet<String>> = if let Some((session, changed)) =
+        oracle_state
+    {
+        if pairs.len() > max_pairs {
+            for &(i, j) in pairs.iter() {
+                if let (Some(a), Some(b)) =
+                    (changed.get(&lanes[i].head), changed.get(&lanes[j].head))
+                {
+                    if !a.is_empty() && !b.is_empty() && a.is_disjoint(b) {
+                        if let BlastConeOutcome::Overlap(files) = session.blast_cone_overlap(a, b) {
+                            blast_boost.insert((i, j), files.len());
+                        }
+                    }
+                }
+            }
+        }
+        changed
+    } else if pairs.len() > max_pairs {
+        let base_oid = base
+            .as_ref()
+            .map(|(_, oid)| oid.as_str())
+            .or_else(|| lanes.iter().find(|w| w.is_main).map(|w| w.head.as_str()));
+        owned_changed = collect_diff_tree_paths(repo, lanes, base_oid, overall);
+        &owned_changed
+    } else {
+        owned_changed = HashMap::new();
+        &owned_changed
+    };
+
+    #[cfg(not(feature = "research-semantic-collision"))]
     let changed_by_head = if pairs.len() > max_pairs {
         let base_oid = base
             .as_ref()
@@ -330,10 +452,15 @@ fn prioritize_pairs(
             }
             _ => 0,
         };
+        #[cfg(feature = "research-semantic-collision")]
+        let blast_overlap = blast_boost.get(&(i, j)).copied().unwrap_or(0);
+        #[cfg(not(feature = "research-semantic-collision"))]
+        let blast_overlap = 0usize;
         (
             u8::from(!involves_default),
             2u8.saturating_sub(active_count),
             usize::MAX - overlap,
+            usize::MAX - blast_overlap,
             i,
             j,
         )

@@ -20,6 +20,10 @@ mod merge_adv_tests;
 pub mod merge_conflicts;
 #[cfg(test)]
 mod merge_conflicts_bench_tests;
+#[cfg(feature = "research-semantic-collision")]
+pub mod semantic_oracle;
+#[cfg(all(test, feature = "research-semantic-collision"))]
+mod semantic_oracle_tests;
 pub mod spend;
 
 pub use crate::engine::worktree::ScanDeadline;

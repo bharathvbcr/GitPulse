@@ -27,6 +27,9 @@ gui = [
     "dep:rfd",
     "dep:wry",
 ]
+# Opt-in research gate for the hybrid DevMap blast-cone pre-filter and
+# quarantined build verification oracle (off by default).
+research-semantic-collision = []
 
 [lib]
 name = "waylode_lib"
