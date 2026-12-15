@@ -1178,12 +1178,23 @@ export function ensureHostLoadSettings(): Promise<HostLoadSettings> {
   return loadingSettings;
 }
 
-/** Saves `change` on top of the latest settings read or saved anywhere. */
-export function updateHostLoadSettings(change: Partial<HostLoadSettings>): Promise<HostLoadSettings> {
-  let latest: HostLoadSettings = DEFAULT_HOST_LOAD_SETTINGS;
+/**
+ * Saves `change` on top of the latest settings read or saved anywhere.
+ *
+ * When settings have not been loaded yet (`settingsStore` is `null`), this
+ * awaits {@link ensureHostLoadSettings} first and propagates any load failure
+ * so partial edits can never overwrite persisted `tools.json` with defaults.
+ */
+export async function updateHostLoadSettings(
+  change: Partial<HostLoadSettings>,
+): Promise<HostLoadSettings> {
+  let latest: HostLoadSettings | null = null;
   settingsStore.subscribe((value) => {
-    if (value) latest = value;
+    latest = value;
   })();
+  if (latest === null) {
+    latest = await ensureHostLoadSettings();
+  }
   return saveHostLoadSettings({ ...latest, ...change });
 }
 

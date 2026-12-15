@@ -14,7 +14,14 @@
   import { trapFocus } from "../ui/focusTrap";
   import { LAYERS } from "../ui/layers";
   import { reportPanelError } from "../diagnostics/report";
-  import { Download, FolderOpen, Check } from "@lucide/svelte";
+  import {
+    INERT_NOTICE,
+    isFullyTrusted,
+    whyNotAutomatic,
+    type TrustPreview,
+  } from "../repos/repositoryTrust";
+  import { announceTrustGranted } from "../repos/trustExtension";
+  import { Download, FolderOpen, Check, ShieldAlert, ShieldCheck } from "@lucide/svelte";
 
   let {
     isOpen = false,
@@ -33,6 +40,8 @@
   let depthText = $state("");
   let recurseSubmodules = $state(false);
   let progress = $state<{ phase: string; percent: number | null } | null>(null);
+  let pendingTrust = $state<{ clonedPath: string; preview: TrustPreview } | null>(null);
+  let trusting = $state(false);
 
   const MAX_CLONE_DEPTH = 1_000_000;
   /** Empty is a full clone; anything else must be a whole number in range. */
@@ -86,6 +95,16 @@
         },
         progressId,
       });
+      let preview: TrustPreview | null = null;
+      try {
+        preview = await invoke<TrustPreview>("cmd_repository_trust", { repoPath: clonedPath });
+      } catch {
+        preview = null;
+      }
+      if (preview && !isFullyTrusted(preview)) {
+        pendingTrust = { clonedPath, preview };
+        return;
+      }
       await repoStore.openRepo(clonedPath);
       onClose?.();
     } catch (err: unknown) {
@@ -97,9 +116,42 @@
     }
   }
 
+  async function handleTrustAndOpen() {
+    if (!pendingTrust || trusting) return;
+    trusting = true;
+    errorMsg = null;
+    const { clonedPath, preview } = pendingTrust;
+    try {
+      await invoke("cmd_grant_repository_trust", {
+        repoPath: preview.path,
+        expectedIdentity: preview.identity,
+      });
+      announceTrustGranted(preview.path);
+      pendingTrust = null;
+      await repoStore.openRepo(clonedPath);
+      onClose?.();
+    } catch (err: unknown) {
+      errorMsg = reportPanelError("clone", err);
+    } finally {
+      trusting = false;
+    }
+  }
+
+  async function handleOpenWithoutTrust() {
+    if (!pendingTrust || trusting) return;
+    const { clonedPath } = pendingTrust;
+    pendingTrust = null;
+    await repoStore.openRepo(clonedPath);
+    onClose?.();
+  }
+
   /** Mid-clone dismissal hides progress and completes invisibly later. */
   function requestClose() {
-    guardedDismiss(isCloning, onClose);
+    if (trusting) return;
+    guardedDismiss(isCloning, () => {
+      pendingTrust = null;
+      onClose?.();
+    });
   }
 </script>
 
@@ -124,8 +176,13 @@
     >
       <div class="p-4 gp-section-edge flex items-center justify-between">
         <h2 id="clone-modal-title" class="flex items-center gap-2 text-sm font-semibold text-textPrimary">
-          <Download size={16} class="text-accent" />
-          <span>Clone Git repository</span>
+          {#if pendingTrust}
+            <ShieldAlert size={16} class="text-accent" />
+            <span>Trust cloned repository?</span>
+          {:else}
+            <Download size={16} class="text-accent" />
+            <span>Clone Git repository</span>
+          {/if}
         </h2>
       </div>
 
@@ -136,6 +193,23 @@
           </div>
         {/if}
 
+        {#if pendingTrust}
+          {@const preview = pendingTrust.preview}
+          {@const reason = whyNotAutomatic(preview).trim()}
+          <div class="space-y-2.5" data-testid="clone-trust-prompt">
+            <p class="font-mono text-micro text-textPrimary bg-background/65 rounded-lg px-2.5 py-2 break-all">
+              {preview.path}
+            </p>
+            {#if reason}
+              <p class="text-meta text-warn leading-relaxed">{reason}</p>
+            {:else if preview.scope === "inert"}
+              <p class="text-meta text-textSecondary leading-relaxed">{INERT_NOTICE}</p>
+            {/if}
+            <p class="text-meta text-textMuted leading-relaxed">
+              Repository cloned. Granting trust allows terminals, scripts, hooks, and agent tools to run inside this checkout with your account's permissions. Waylode never grants trust automatically.
+            </p>
+          </div>
+        {:else}
         <div>
           <label for="clone-url" class="block text-textMuted text-meta mb-1.5">Repository URL</label>
           <input
@@ -199,18 +273,41 @@
             </div>
           </div>
         {/if}
+        {/if}
       </div>
 
       <div class="p-4 gp-section-edge bg-surfaceHover/30 flex justify-end gap-2">
-        <button onclick={requestClose} disabled={isCloning} class="gp-btn disabled:opacity-40 disabled:cursor-not-allowed">Cancel</button>
-        <button
-          onclick={handleClone}
-          disabled={!url.trim() || !targetDir.trim() || isCloning || depth === "invalid"}
-          class="gp-btn-primary"
-        >
-          <Check size={14} />
-          <span>{isCloning ? "Cloning…" : "Clone repository"}</span>
-        </button>
+        {#if pendingTrust}
+          <button
+            type="button"
+            onclick={() => void handleOpenWithoutTrust()}
+            disabled={trusting}
+            class="gp-btn disabled:opacity-35 disabled:cursor-not-allowed"
+            data-testid="clone-skip-trust-btn"
+          >
+            Open without trusting
+          </button>
+          <button
+            type="button"
+            onclick={() => void handleTrustAndOpen()}
+            disabled={trusting}
+            class="gp-btn-primary"
+            data-testid="clone-confirm-trust-btn"
+          >
+            <ShieldCheck size={14} />
+            <span>{trusting ? "Trusting…" : "Trust & Open"}</span>
+          </button>
+        {:else}
+          <button onclick={requestClose} disabled={isCloning} class="gp-btn disabled:opacity-40 disabled:cursor-not-allowed">Cancel</button>
+          <button
+            onclick={handleClone}
+            disabled={!url.trim() || !targetDir.trim() || isCloning || depth === "invalid"}
+            class="gp-btn-primary"
+          >
+            <Check size={14} />
+            <span>{isCloning ? "Cloning…" : "Clone repository"}</span>
+          </button>
+        {/if}
       </div>
     </div>
   </div>

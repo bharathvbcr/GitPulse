@@ -2,7 +2,7 @@ import {
   SETTINGS_SECTIONS,
   type SettingsSectionId,
 } from "./settingsSections";
-import type { InterfacePrefs } from "../stores/interfaceStore";
+import { DEFAULT_INTERFACE_PREFS, type InterfacePrefs } from "../stores/interfaceStore";
 
 /**
  * A host capability a setting cannot work without.
@@ -98,6 +98,7 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
   { id: "custom-launchers", section: "agents", label: "Custom CLI launchers", keywords: "custom cli launchers tools.json byo acp opencode gemini goose cursor agent harness" },
   { id: "workspace-importer", section: "agents", label: "Import from Cursor, VS Code, or GitKraken", keywords: "import workspace cursor vscode code-workspace gitkraken mcp claude codex migrate" },
   { id: "diagnostics-bundle", section: "agents", label: "Redacted diagnostics support bundle", keywords: "diagnostics bundle support export dc-redact redacted logs troubleshooting" },
+  { id: "doctor-diagnostics", section: "agents", label: "Environment doctor diagnostics", keywords: "doctor binaries stale mcp duplicates sandbox diagnostics fix health" },
   { id: "crash-reports", section: "agents", label: "Offer to report crashes", keywords: "crash report quit unexpectedly panic privacy diagnostics github issue send" },
   { id: "hygiene-defaults", section: "hygiene", label: "Hygiene defaults", keywords: "repository hygiene default retention days inherit override per repository shared cache review weekly all repositories scope storage preview" },
   { id: "global-cleaner", section: "hygiene", label: "Global build cleaner", keywords: "repository hygiene storage disk cache clean cleanup schedule scheduled retention exclusions roots cargo go build artifacts reclaim worktree worktrees stale prune clone clones budget target idle disk space per-project vetoes" },
@@ -859,42 +860,32 @@ export const SECTION_RESET_FIELDS: Partial<
   updates: ["checkForUpdates", "includeBetaUpdates"],
 };
 
+function prefValuesEqual(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (Array.isArray(a) && Array.isArray(b)) {
+    return a.length === b.length && a.every((item, index) => prefValuesEqual(item, b[index]));
+  }
+  if (a && b && typeof a === "object" && typeof b === "object" && !Array.isArray(a) && !Array.isArray(b)) {
+    const aRec = a as Record<string, unknown>;
+    const bRec = b as Record<string, unknown>;
+    const aKeys = Object.keys(aRec);
+    const bKeys = Object.keys(bRec);
+    return aKeys.length === bKeys.length && aKeys.every((key) => Object.prototype.hasOwnProperty.call(bRec, key) && prefValuesEqual(aRec[key], bRec[key]));
+  }
+  return false;
+}
+
+/**
+ * Returns true when any preference listed in `SECTION_RESET_FIELDS[section]`
+ * differs from canonical `DEFAULT_INTERFACE_PREFS`.
+ */
 export function isSectionModified(
   section: SettingsSectionId,
   prefs: InterfacePrefs,
 ): boolean {
-  switch (section) {
-    case "views":
-      return (
-        prefs.hiddenViews.length > 0 ||
-        prefs.hiddenSections.length > 0 ||
-        prefs.hiddenSurfaces.length > 0 ||
-        prefs.viewOrder.join(",") !== "work,mavi,code,history,insights"
-      );
-    case "layout":
-      return (
-        prefs.sidebarSide !== "left" ||
-        prefs.zenMode ||
-        prefs.statusBarMode !== "full" ||
-        !prefs.statusBarWidgets.language ||
-        !prefs.statusBarWidgets.cadence ||
-        !prefs.statusBarWidgets.host_load ||
-        !prefs.statusBarWidgets.manvi
-      );
-    case "terminal":
-      return prefs.terminalDockPosition !== "bottom" || !prefs.terminalGpu;
-    case "appearance":
-      return (
-        prefs.accent !== "blue" ||
-        prefs.customAccent !== "" ||
-        prefs.uiFontScale !== 1 ||
-        prefs.density !== "comfortable" ||
-        prefs.backdrop !== "none" ||
-        prefs.customTheme !== null
-      );
-    default:
-      return false;
-  }
+  const fields = SECTION_RESET_FIELDS[section];
+  if (!fields || fields.length === 0) return false;
+  return fields.some((key) => !prefValuesEqual(prefs[key], DEFAULT_INTERFACE_PREFS[key]));
 }
 
 /**

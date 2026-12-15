@@ -372,6 +372,35 @@ pub async fn cmd_catch_up(repo_path: String) -> Result<crate::ingest::CatchUp, I
     .await
 }
 
+// --- environment doctor -----------------------------------------------
+
+/// Runs read-only `waylode doctor` environment diagnostics (companion binaries,
+/// stale MCP processes, duplicate MCP registrations, and OS sandbox support).
+///
+/// Shares [`crate::doctor::build_doctor_report`] with the `waylode doctor` CLI
+/// so desktop and CLI always report identical findings.
+#[tauri::command(async)]
+pub async fn cmd_doctor_report() -> Result<crate::doctor::DoctorReport, IpcError> {
+    off_thread(|| Ok(crate::doctor::build_doctor_report(false))).await
+}
+
+/// Applies safe `waylode doctor --fix` remediations after explicit user
+/// confirmation (terminating stale MCP processes and setting
+/// `WAYLODE_MCP_NO_DEVMAP=1` where `devmap` is co-installed).
+///
+/// Refuses loudly when `confirmed` is `false` so remediation can never run
+/// silently.
+#[tauri::command(async)]
+pub async fn cmd_doctor_fix(confirmed: bool) -> Result<crate::doctor::DoctorReport, IpcError> {
+    if !confirmed {
+        return Err(CommandError::from(
+            "doctor remediation requires explicit user confirmation (confirmed: true)",
+        )
+        .into());
+    }
+    off_thread(|| Ok(crate::doctor::build_doctor_report(true))).await
+}
+
 #[cfg(test)]
 mod catch_up_binding_tests {
     use super::*;

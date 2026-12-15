@@ -755,6 +755,9 @@ const DEFAULTS: InterfacePrefs = {
   savedProfiles: [],
 };
 
+/** Canonical default interface preferences used by reset and dirty-section detection. */
+export const DEFAULT_INTERFACE_PREFS: Readonly<InterfacePrefs> = DEFAULTS;
+
 const KNOWN_PREF_KEYS = new Set<string>(Object.keys(DEFAULTS));
 /** Retired or migrated keys that must never be resurrected in storage. */
 const RETIRED_PREF_KEYS = new Set<string>([

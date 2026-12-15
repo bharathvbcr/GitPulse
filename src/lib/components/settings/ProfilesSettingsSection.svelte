@@ -1,6 +1,6 @@
 <script lang="ts">
-  import { Download, Upload, Check } from "@lucide/svelte";
-  import { interfaceStore } from "../../stores/interfaceStore";
+  import { Download, Upload, Check, Trash2 } from "@lucide/svelte";
+  import { interfaceStore, type SavedInterfaceProfile } from "../../stores/interfaceStore";
   import { featureStore } from "../../features/featureStore";
   import {
     WORKSPACE_PRESETS,
@@ -40,6 +40,37 @@
     }
     interfaceStore.applySettingsPatch(preset.prefsPatch);
     statusMsg = `Applied "${preset.name}" preset.`;
+  }
+
+  async function applySavedProfile(profile: SavedInterfaceProfile) {
+    statusMsg = null;
+    errorMsg = null;
+    const res = validateProfileImport({
+      schema: profile.schema,
+      name: profile.name,
+      exportedAt: profile.createdAt,
+      settings: profile.payload,
+    });
+    if (!res.ok) {
+      errorMsg = `"${profile.name}" could not be applied: ${res.errors.join("; ")}`;
+      return;
+    }
+    if (res.disabledFeatures !== null && !(await featureStore.save(res.disabledFeatures))) {
+      errorMsg = `"${profile.name}" was not applied: ${featureFailure()}`;
+      return;
+    }
+    interfaceStore.applySettingsPatch({
+      ...res.patch,
+      activeProfileId: profile.id,
+    });
+    statusMsg = `Applied saved profile "${profile.name}".`;
+  }
+
+  function deleteSavedProfile(profile: SavedInterfaceProfile) {
+    statusMsg = null;
+    errorMsg = null;
+    interfaceStore.deleteProfile(profile.id);
+    statusMsg = `Deleted saved profile "${profile.name}".`;
   }
 
   function exportProfile() {
@@ -125,6 +156,58 @@
           <p class="text-micro text-textMuted mt-1 leading-snug">{preset.summary}</p>
         </button>
       {/each}
+    </div>
+
+    <div class="pt-2 flex flex-col gap-2" data-testid="saved-profiles-section">
+      <div class="flex items-center justify-between gap-2">
+        <h4 class="gp-label">Saved Profiles</h4>
+        <span class="text-micro text-textMuted">{$interfaceStore.savedProfiles.length} saved</span>
+      </div>
+      {#if $interfaceStore.savedProfiles.length === 0}
+        <p class="text-micro text-textMuted" data-testid="saved-profiles-empty">
+          No saved profiles yet. Import a UI profile below to store it here.
+        </p>
+      {:else}
+        <ul class="flex flex-col gap-1.5" data-testid="saved-profiles-list">
+          {#each $interfaceStore.savedProfiles as profile (profile.id)}
+            {@const active = $interfaceStore.activeProfileId === profile.id}
+            <li
+              class="rounded-xl bg-background/65 px-3 py-2 flex items-center justify-between gap-2"
+              data-testid="saved-profile-row"
+              data-profile-id={profile.id}
+            >
+              <div class="min-w-0 flex items-center gap-1.5">
+                <span class="text-xs font-medium text-textPrimary truncate">{profile.name}</span>
+                {#if active}
+                  <span class="gp-chip text-micro shrink-0" data-tone="ok" data-kind="label">Active</span>
+                {/if}
+              </div>
+              <div class="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-size="sm"
+                  onclick={() => void applySavedProfile(profile)}
+                  data-testid={`apply-saved-profile-${profile.id}`}
+                >
+                  Apply
+                </button>
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-size="sm"
+                  aria-label={`Delete ${profile.name}`}
+                  onclick={() => deleteSavedProfile(profile)}
+                  data-testid={`delete-saved-profile-${profile.id}`}
+                >
+                  <Trash2 size={11} />
+                  <span>Delete</span>
+                </button>
+              </div>
+            </li>
+          {/each}
+        </ul>
+      {/if}
     </div>
     {@render feedback()}
   </section>

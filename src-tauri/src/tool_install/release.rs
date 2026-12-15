@@ -251,10 +251,13 @@ fn refuse_downgrade(installed: Option<&str>, pinned: &str) -> Result<(), String>
     }
 }
 
-/// Probe whether a release asset exists (HEAD / lightweight GET). Soft: a
-/// network failure is "unavailable", not an install error yet.
-pub fn probe_release(tool: ExternalTool) -> ReleaseAvailability {
-    let urls = release_urls(tool);
+/// Probe whether a release asset in `table` exists using `head_ok`.
+fn probe_release_in(
+    table: &[PinnedRelease],
+    tool: ExternalTool,
+    head_ok: impl FnOnce(&str) -> Result<bool, CommandError>,
+) -> ReleaseAvailability {
+    let urls = release_urls_in(table, tool);
     let ReleaseAvailability::Available {
         asset_url,
         version,
@@ -264,7 +267,7 @@ pub fn probe_release(tool: ExternalTool) -> ReleaseAvailability {
     else {
         return urls;
     };
-    match http_head_ok(&asset_url) {
+    match head_ok(&asset_url) {
         Ok(true) => ReleaseAvailability::Available {
             asset_url,
             version,
@@ -284,6 +287,12 @@ pub fn probe_release(tool: ExternalTool) -> ReleaseAvailability {
             ),
         },
     }
+}
+
+/// Probe whether a release asset exists (HEAD / lightweight GET). Soft: a
+/// network failure is "unavailable", not an install error yet.
+pub fn probe_release(tool: ExternalTool) -> ReleaseAvailability {
+    probe_release_in(PINNED_RELEASES, tool, http_head_ok)
 }
 
 /// Every network round trip this module has made, counted so a test can assert
@@ -919,6 +928,43 @@ mod tests {
         assert!(matches!(
             release_urls_in(&table, ExternalTool::Manvi),
             ReleaseAvailability::Unavailable { .. }
+        ));
+    }
+
+    #[test]
+    fn probe_release_in_returns_available_for_pinned_target_and_unavailable_when_absent() {
+        if platform_supported(ExternalTool::Devmap).is_err() {
+            return;
+        }
+        let digest = "0123456789abcdef".repeat(4);
+        let table = [PinnedRelease {
+            tool: "devmap",
+            version: "v0.3.0",
+            target: platform_target(),
+            asset_name: "devmap-cli-v0.3.0.tar.xz",
+            format: AssetFormat::TarXz,
+            sha256: Box::leak(digest.clone().into_boxed_str()),
+        }];
+        let available = probe_release_in(&table, ExternalTool::Devmap, |_| Ok(true));
+        assert_eq!(
+            available,
+            ReleaseAvailability::Available {
+                asset_url: format!(
+                    "{}/releases/download/v0.3.0/devmap-cli-v0.3.0.tar.xz",
+                    PUBLIC_DEVMAP_REPO
+                ),
+                version: "v0.3.0".to_string(),
+                sha256: digest,
+                asset_name: "devmap-cli-v0.3.0.tar.xz".to_string(),
+            }
+        );
+        assert!(matches!(
+            probe_release_in(&table, ExternalTool::Devmap, |_| Ok(false)),
+            ReleaseAvailability::Unavailable { reason } if reason.contains("not published")
+        ));
+        assert!(matches!(
+            probe_release_in(&[], ExternalTool::Devmap, |_| Ok(true)),
+            ReleaseAvailability::Unavailable { reason } if reason.contains("pinned")
         ));
     }
 

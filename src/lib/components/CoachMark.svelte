@@ -14,12 +14,14 @@
     title,
     description,
     shortcut,
+    suppressed = false,
     class: extraClass = "",
   }: {
     id: string;
     title: string;
     description: string;
     shortcut?: string;
+    suppressed?: boolean;
     class?: string;
   } = $props();
 
@@ -37,7 +39,7 @@
   }
 </script>
 
-{#if !isSeen}
+{#if !isSeen && !suppressed}
   <div
     class="gp-pop gp-card fixed rounded-2xl p-3 border border-accent/35 bg-surface shadow-float max-w-xs select-none {extraClass}"
     style="z-index: {LAYERS.TOUR}"

@@ -13,12 +13,15 @@
   import { loadProductTour } from "../lazyLoaders";
 
   /** Everything ProductTour takes, passed through as it is. */
-  let props: ComponentProps<typeof ProductTour> = $props();
+  let {
+    suppressed = false,
+    ...tourProps
+  }: ComponentProps<typeof ProductTour> & { suppressed?: boolean } = $props();
   // The store the tour reads: the app's, unless a host (the harness) hands one.
   // Justified: read once on purpose; a tour does not change stores while it is
   // mounted, and `$tour` needs a plain store binding, not a reactive one.
   // svelte-ignore state_referenced_locally
-  const tour = props.tour ?? productTour;
+  const tour = tourProps.tour ?? productTour;
   // The saved progress decides whether the tour opens at launch (first run, or
   // left mid-way). ProductTour used to read it on its own mount, but it now
   // mounts only once the tour is open, so the gate reads it, at launch. It is
@@ -36,6 +39,6 @@
   });
 </script>
 
-{#if $tour.open}
-  <LazyView load={loadProductTour} name="the product tour" {props} />
+{#if $tour.open && !suppressed}
+  <LazyView load={loadProductTour} name="the product tour" props={tourProps} />
 {/if}

@@ -37,6 +37,7 @@ pub mod desktop;
 pub mod devmap;
 pub mod diff;
 pub mod docs;
+pub mod doctor;
 pub mod engine;
 pub mod env_compat;
 pub mod firebase;
@@ -1127,6 +1128,8 @@ pub fn run() {
             mcp::inspector::cmd_mcp_inspector_recent,
             workspace::importers::cmd_workspace_import_preview,
             desktop::diagnostics::cmd_export_diagnostics_bundle,
+            cmd_doctor_report,
+            cmd_doctor_fix,
             cmd_isolation_probe_backends,
             cmd_isolation_audit_devcontainer,
             cmd_isolation_get_policy,

@@ -430,6 +430,8 @@ export const CONTRACTS = Object.freeze([
   { label: "capability-grants", rustPath: rust("grants", "capability.rs"), tsPath: ts("harness", "policySimulator.ts"), structs: ["CapabilityGrant"] },
   { label: "custom-launchers", rustPath: rust("tool_config.rs"), tsPath: ts("settings", "platformOps.ts"), structs: ["CustomLauncherProfile"] },
   { label: "diagnostics-bundle", rustPath: rust("desktop", "diagnostics.rs"), tsPath: ts("settings", "platformOps.ts"), structs: ["DiagnosticsBundleReceipt"] },
+  { label: "doctor", rustPath: rust("doctor.rs"), tsPath: ts("settings", "doctor.ts"), structs: ["BinaryCheck", "StaleProcessCheck", "McpDuplicateCheck", "DoctorReport"] },
+  { label: "doctor-sandbox", rustPath: rust("procguard", "sandbox.rs"), tsPath: ts("settings", "doctor.ts"), structs: ["SandboxSupport"] },
   { label: "forge", rustPath: rust("github", "forge", "mod.rs"), tsPath: ts("forge", "client.ts"), structs: ["ForgeNoteReceipt", "ForgeRepoRef"] },
   { label: "tracker-import", rustPath: rust("github", "forge", "trackers.rs"), tsPath: ts("forge", "client.ts"), structs: ["WorkbenchImportedTask"] },
   { label: "transcript-fts", rustPath: rust("ledger", "transcript_fts.rs"), tsPath: ts("insights", "searchInspector.ts"), structs: ["TranscriptFtsHit"] },

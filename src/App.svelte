@@ -101,8 +101,8 @@
     refreshToolConfig,
     refreshToolsStatus,
   } from "./lib/tools/onboardingStore";
+  import { activeOnboardingSurface } from "./lib/tools/onboardingCoordinator";
 
-  const showFirstRunCard = onboardingStore.showFirstRunCard;
   const setupWizard = onboardingStore.wizard;
   import WorkspaceView from "./lib/components/WorkspaceView.svelte";
   import LazyView from "./lib/components/LazyView.svelte";
@@ -2012,16 +2012,17 @@
       </svelte:boundary>
       {/if}
 
-    <!-- First-run coach mark onboarding tip -->
+    <!-- First-run coach mark onboarding tip (arbitrated by onboardingCoordinator) -->
     <CoachMark
       id="coach-palette"
       title="Command palette"
       description="Press ⌘K anytime to search files, switch branches, run git commands, or jump to commits."
       shortcut="⌘K"
+      suppressed={$activeOnboardingSurface !== "coach-mark"}
       class="bottom-10 right-6"
     />
 
-    {#if $showFirstRunCard}
+    {#if $activeOnboardingSurface === "first-run-card"}
       <div
         style:z-index={LAYERS.TOUR} class="gp-pop gp-card fixed bottom-10 left-6 max-w-sm rounded-2xl border border-accent/35 bg-surface p-3 shadow-float"
         role="status"
@@ -2061,7 +2062,9 @@
 
   <!-- The gate reads the saved tour at launch and loads the tour's own chunk
        (lazyLoaders' loadProductTour) only once it is open. -->
-  <ProductTour onOpenRepository={() => repoStore.pickAndOpenRepo()}
+  <ProductTour
+    suppressed={$activeOnboardingSurface !== "product-tour"}
+    onOpenRepository={() => repoStore.pickAndOpenRepo()}
     onSettings={() => (isSettingsModalOpen = true)} onTools={() => openSetupWizard("devmap", "explain")}
     onTasks={() => interfaceStore.setTasksOpen(true)}
     onView={(view) => { interfaceStore.setGlobalSurface("repository"); repoStore.setActiveTab(view); }}
@@ -2078,7 +2081,7 @@
     {fleetOpen}
     agentsOpen={$interfaceStore.globalSurface === "agents"}
     terminalOpen={terminalDockOpen} />
-  {#if setupWizardMounted}
+  {#if setupWizardMounted && $activeOnboardingSurface === "setup-wizard"}
     <LazyMount load={loadSetupWizard} name="The setup wizard" />
   {/if}
 

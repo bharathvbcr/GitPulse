@@ -48,6 +48,7 @@
     buildManviInstallCommand,
   } from "../../tools/devcouncilInstall";
   import AgentConnectPanel from "../AgentConnectPanel.svelte";
+  import DoctorDiagnosticsCard from "../settings/DoctorDiagnosticsCard.svelte";
   import { enqueueConsoleLaunch } from "../../terminal/consoleLaunches";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import { copyText } from "../../desktop/clipboard";
@@ -108,9 +109,17 @@
     Boolean($status?.devmap?.installed && $status?.manvi?.installed && analysisComplete),
   );
   const bestRung = $derived(bestInstallRung($ladder));
+  const prebuiltRung = $derived(
+    $ladder?.rungs.find((r) => r.rung === "prebuilt_release") ?? null,
+  );
+  const prebuiltAvailable = $derived(Boolean(prebuiltRung?.available));
+  const prebuiltUnavailableReason = $derived(
+    !prebuiltAvailable ? (prebuiltRung?.block ?? null) : null,
+  );
   const anyMissingInstallReady = $derived(
-    (!analysisComplete && ($status?.devmap?.install_ready ?? true)) ||
-      (!$status?.manvi?.installed && ($status?.manvi?.install_ready ?? true)),
+    prebuiltAvailable ||
+      (!analysisComplete && ($status?.devmap?.install_ready ?? false)) ||
+      (!$status?.manvi?.installed && ($status?.manvi?.install_ready ?? false)),
   );
   const stepIndex = $derived(steps.findIndex((s) => s.id === $wizard.step));
   const otherTool = $derived<ExternalTool>($wizard.tool === "devmap" ? "manvi" : "devmap");
@@ -332,8 +341,14 @@
             <div class="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <div class="text-meta font-semibold text-textPrimary">Quick install — DevCouncil &amp; Manvi</div>
-                <p class="text-micro text-textMuted">
-                  Install the DevCouncil Analysis suite (DevMap, dcstore, dcverify, dcgrep) and Manvi in one click.
+                <p class="text-micro text-textMuted" data-testid="setup-express-summary">
+                  {#if prebuiltAvailable}
+                    Download SHA-256 verified prebuilt archives for DevCouncil and Manvi in one click.
+                  {:else if anyMissingInstallReady}
+                    Build and install the DevCouncil Analysis suite (DevMap, dcstore, dcverify, dcgrep) and Manvi using your local toolchain.
+                  {:else}
+                    Prebuilt archives are unavailable for this platform and no local Rust/Go toolchain was detected.
+                  {/if}
                 </p>
               </div>
               <div class="flex items-center gap-1.5">
@@ -381,19 +396,33 @@
                   class="gp-btn gp-btn-primary text-meta inline-flex items-center gap-1.5"
                   disabled={!anyMissingInstallReady}
                   onclick={() => void runInstallStack({ devcouncilPreset: "analysis" })}
+                  data-testid="setup-express-cta"
                 >
                   <Download size={12} />
-                  {!$status?.devmap?.installed && !$status?.manvi?.installed
-                    ? "Install DevCouncil & Manvi"
-                    : "Install missing components"}
+                  {#if prebuiltAvailable}
+                    {!$status?.devmap?.installed && !$status?.manvi?.installed
+                      ? "Install DevCouncil & Manvi"
+                      : "Install missing components"}
+                  {:else if anyMissingInstallReady}
+                    {!$status?.devmap?.installed && !$status?.manvi?.installed
+                      ? "Build & install DevCouncil & Manvi"
+                      : "Build & install missing components"}
+                  {:else}
+                    Prebuilt install unavailable
+                  {/if}
                 </button>
                 <button type="button" class="gp-btn text-meta" onclick={() => setWizardStep("preflight")}>
                   Check prerequisites
                 </button>
               </div>
-              {#if $status && !anyMissingInstallReady}
-                <p class="text-warn text-micro">
-                  Install Rust/Cargo or Go first in Check prerequisites, or copy a shell command in the Install step.
+              {#if prebuiltUnavailableReason}
+                <p class="text-micro text-textMuted" data-testid="setup-prebuilt-unavailable">
+                  {prebuiltUnavailableReason}
+                </p>
+              {/if}
+              {#if !anyMissingInstallReady}
+                <p class="text-warn text-micro" data-testid="setup-install-guidance">
+                  Install Rust/Cargo or Go in Check prerequisites, or copy a shell command in the Install step.
                 </p>
               {/if}
             {/if}
@@ -799,6 +828,10 @@
                 </div>
               </div>
             {/if}
+
+            <div class="rounded-xl bg-background/65 p-3">
+              <DoctorDiagnosticsCard compact />
+            </div>
 
             <div class="rounded-xl border border-edge bg-background/50 p-3 space-y-2">
               <div class="gp-label">
