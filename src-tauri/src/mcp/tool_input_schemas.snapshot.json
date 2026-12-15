@@ -2783,6 +2783,66 @@
     ],
     "type": "object"
   },
+  "waylode_review_comments_list": {
+    "additionalProperties": false,
+    "properties": {
+      "file_path": {
+        "description": "Optional repo-relative file path to filter comments (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "include_resolved": {
+        "description": "Include resolved comments alongside unresolved ones (default false)",
+        "type": "boolean"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "scope_key": {
+        "description": "Optional diff/PR review scope key to filter comments (at most 2048 bytes, UTF-8)",
+        "maxLength": 2048,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
+    ],
+    "type": "object"
+  },
+  "waylode_review_comments_resolve": {
+    "additionalProperties": false,
+    "properties": {
+      "comment_ids": {
+        "description": "List of review comment IDs to mark resolved or reopened (each item at most 256 bytes, UTF-8)",
+        "items": {
+          "maxLength": 256,
+          "type": "string"
+        },
+        "maxItems": 512,
+        "type": "array"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "resolved": {
+        "description": "Target resolved state (default true; pass false to reopen)",
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "repo_path",
+      "comment_ids"
+    ],
+    "type": "object"
+  },
   "waylode_session_teardown": {
     "additionalProperties": false,
     "properties": {

@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { stepUnviewedFile, viewedFilesStore } from "./viewedFiles";
+import { hashDiffContent, stepUnviewedFile, viewedFilesStore } from "./viewedFiles";
 import { buildFileRail } from "./fileRail";
 
 function createMemoryStorage() {
@@ -50,6 +50,29 @@ describe("viewedFilesStore", () => {
 
     viewedFilesStore.setViewed(scopeA, "src/a.ts", false);
     expect([...viewedFilesStore.getSet(scopeA)]).toEqual(["src/b.ts"]);
+  });
+
+  it("invalidates viewed status automatically when a file's diff content hash changes", () => {
+    const scope = "/repo/a\u0000\u0000\u00000";
+    const hashA1 = hashDiffContent("+ const a = 1;");
+    const hashA2 = hashDiffContent("+ const a = 2;");
+    const hashB1 = hashDiffContent("+ const b = 1;");
+    expect(hashA1).not.toBe(hashA2);
+
+    viewedFilesStore.setViewed(scope, "src/a.ts", true, hashA1);
+    viewedFilesStore.setViewed(scope, "src/b.ts", true, hashB1);
+    expect(viewedFilesStore.isViewed(scope, "src/a.ts", hashA1)).toBe(true);
+    expect(viewedFilesStore.isViewed(scope, "src/a.ts", hashA2)).toBe(false);
+
+    viewedFilesStore.reconcileHashes(
+      scope,
+      new Map([
+        ["src/a.ts", hashA2],
+        ["src/b.ts", hashB1],
+      ]),
+    );
+    expect(viewedFilesStore.getSet(scope).has("src/a.ts")).toBe(false);
+    expect(viewedFilesStore.getSet(scope).has("src/b.ts")).toBe(true);
   });
 });
 

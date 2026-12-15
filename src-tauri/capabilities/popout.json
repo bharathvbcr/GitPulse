@@ -424,6 +424,16 @@
     "allow-cmd-transcript-fts-search",
     "allow-cmd-mcp-inspector-recent",
     "allow-cmd-workspace-import-preview",
-    "allow-cmd-export-diagnostics-bundle"
+    "allow-cmd-export-diagnostics-bundle",
+    "allow-cmd-review-comments-list",
+    "allow-cmd-review-comments-add",
+    "allow-cmd-review-comments-update",
+    "allow-cmd-review-comments-set-resolved",
+    "allow-cmd-review-comments-delete",
+    "allow-cmd-review-comments-clear-scope",
+    "allow-cmd-viewed-files-list",
+    "allow-cmd-viewed-files-set",
+    "allow-cmd-viewed-files-clear-scope",
+    "allow-cmd-review-dispatch-to-main"
   ]
 }

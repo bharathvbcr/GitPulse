@@ -756,6 +756,35 @@ tool_args! {
 }
 
 tool_args! {
+    struct ReviewCommentsListArgs {
+        repo_path: String = repo_spec(),
+        scope_key: Option<String> = Spec::bytes(
+            "Optional diff/PR review scope key to filter comments",
+            1,
+            2048,
+        ),
+        file_path: Option<String> = path_spec("Optional repo-relative file path to filter comments"),
+        include_resolved: Option<bool> = Spec::flag(
+            "Include resolved comments alongside unresolved ones (default false)",
+        ),
+    }
+}
+
+tool_args! {
+    struct ReviewCommentsResolveArgs {
+        repo_path: String = repo_spec(),
+        comment_ids: Vec<String> = Spec::bytes_array(
+            "List of review comment IDs to mark resolved or reopened",
+            512,
+            256,
+        ),
+        resolved: Option<bool> = Spec::flag(
+            "Target resolved state (default true; pass false to reopen)",
+        ),
+    }
+}
+
+tool_args! {
     struct TaskViewArgs {
         repo_path: String = repo_spec(),
         task_id: Option<String> = path_spec("Optional task id to filter evidence, gaps, and runs"),
@@ -3227,6 +3256,59 @@ fn build_tools() -> Vec<Value> {
             ),
         ),
         tool(
+            "waylode_review_comments_list",
+            "List local review comments",
+            "Read anchored local diff review comments stored in Waylode's SQLite review store for a trusted repository scope, without the 8 KiB terminal prompt truncation limit. Returns unresolved comments by default (pass include_resolved: true to include resolved items), ordered deterministically by file path and line range.",
+            ReviewCommentsListArgs::properties(),
+            &ReviewCommentsListArgs::required(),
+            ok_error_output(
+                json!({
+                    "repo_path": { "type": "string" },
+                    "total": { "type": "integer", "minimum": 0 },
+                    "unresolved_count": { "type": "integer", "minimum": 0 },
+                    "comments": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": { "type": "string" },
+                                "repo_path": { "type": "string" },
+                                "scope_key": { "type": "string" },
+                                "file_path": { "type": "string" },
+                                "start_line": { "type": "integer" },
+                                "end_line": { "type": "integer" },
+                                "side": { "type": "string" },
+                                "snippet": { "type": "string" },
+                                "note": { "type": "string" },
+                                "resolved": { "type": "boolean" },
+                                "created_at": { "type": "integer" },
+                                "updated_at": { "type": "integer" }
+                            },
+                            "required": ["id", "repo_path", "scope_key", "file_path", "start_line", "end_line", "side", "snippet", "note", "resolved", "created_at", "updated_at"]
+                        }
+                    }
+                }),
+                &["repo_path", "total", "unresolved_count", "comments"],
+            ),
+        ),
+        mutating_tool(
+            "waylode_review_comments_resolve",
+            "Resolve local review comments",
+            "Mark one or more local diff review comments resolved (or reopened with resolved: false) in Waylode's SQLite review store after addressing them. Requires the repository to be trusted in Waylode; open desktop windows refresh live.",
+            ReviewCommentsResolveArgs::properties(),
+            &ReviewCommentsResolveArgs::required(),
+            ok_error_output(
+                json!({
+                    "repo_path": { "type": "string" },
+                    "resolved": { "type": "boolean" },
+                    "updated_ids": { "type": "array", "items": { "type": "string" } },
+                    "missing_ids": { "type": "array", "items": { "type": "string" } }
+                }),
+                &["repo_path", "resolved", "updated_ids", "missing_ids"],
+            ),
+            true,
+        ),
+        tool(
             "waylode_task_view",
             "Task view",
             "Read reconciled task state across BOTH the per-repo dc-store (.devcouncil/state.sqlite leases, evidence, gaps, verification runs) AND the profile Waylode board (workbench.sqlite tasks and recent managed runs under `board`). Never acquires a lease. An evidence row's `data_json` and a gap's `evidence_json` over 16 KiB are cut without changing what kind of JSON they hold: the row's `data_json_truncated` (`{kept, total, bytes}`) says so, and is null when whole.",
@@ -5200,7 +5282,7 @@ fn discover_result(modern: bool) -> Value {
             json!({
                 "supportedVersions": [PROTOCOL_VERSION],
                 "capabilities": capabilities(),
-                "instructions": "Waylode control plane (86 canonical tools by default: 74 waylode_* + 12 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_codeintel_*, waylode_provenance, waylode_landed, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
+                "instructions": "Waylode control plane (88 canonical tools by default: 76 waylode_* + 12 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_review_comments_list, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_codeintel_*, waylode_provenance, waylode_landed, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: local reviews (waylode_review_comments_resolve), task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
             }),
         ),
         DISCOVER_TTL_MS,
@@ -5790,6 +5872,49 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         }
         "waylode_ledger_events" => ledger_events(parse(name, arguments)?),
         "waylode_turn_checkpoints" => Ok(turn_checkpoints(parse(name, arguments)?)),
+        "waylode_review_comments_list" => {
+            let a: ReviewCommentsListArgs = parse(name, arguments)?;
+            let canonical = crate::local_review::canonicalize_trusted_repo(&a.repo_path, false)
+                .map_err(CommandError::into_message)?;
+            let store = crate::local_review::LocalReviewStore::open_default()
+                .map_err(CommandError::into_message)?;
+            let comments = store
+                .list_comments(
+                    &canonical,
+                    a.scope_key.as_deref(),
+                    a.file_path.as_deref(),
+                    a.include_resolved.unwrap_or(false),
+                )
+                .map_err(CommandError::into_message)?;
+            let unresolved_count = comments.iter().filter(|c| !c.resolved).count();
+            Ok(json!({
+                "ok": true,
+                "error": "",
+                "repo_path": canonical,
+                "total": comments.len(),
+                "unresolved_count": unresolved_count,
+                "comments": comments,
+            }))
+        }
+        "waylode_review_comments_resolve" => {
+            let a: ReviewCommentsResolveArgs = parse(name, arguments)?;
+            let canonical = crate::local_review::canonicalize_trusted_repo(&a.repo_path, true)
+                .map_err(CommandError::into_message)?;
+            let resolved = a.resolved.unwrap_or(true);
+            let mut store = crate::local_review::LocalReviewStore::open_default()
+                .map_err(CommandError::into_message)?;
+            let result = store
+                .resolve_comments_by_ids(&canonical, &a.comment_ids, resolved)
+                .map_err(CommandError::into_message)?;
+            Ok(json!({
+                "ok": true,
+                "error": "",
+                "repo_path": result.repo_path,
+                "resolved": result.resolved,
+                "updated_ids": result.updated_ids,
+                "missing_ids": result.missing_ids,
+            }))
+        }
         "waylode_task_view" => task_view(parse(name, arguments)?),
         "waylode_add_task" => {
             let a: AddTaskArgs = parse(name, arguments)?;
@@ -9664,6 +9789,7 @@ mod tests {
                             | "waylode_agent_inbox"
                             | "waylode_agent_wait"
                             | "waylode_claim_transfer"
+                            | "waylode_review_comments_resolve"
                             | "waylode_awake_session"
                     ),
                     "unexpected mutating tool {name}"
@@ -11779,6 +11905,60 @@ mod tests {
                 "the worktree coordination lifecycle",
                 &tool["outputSchema"],
                 handle_tool_call(name, &arguments),
+                &mut validated,
+            );
+        }
+
+        // Seed one local review comment on the trusted fixture repo so both
+        // `waylode_review_comments_list` and `waylode_review_comments_resolve`
+        // return non-empty arrays and are validated + budget-probed end to end.
+        {
+            let review_repo =
+                crate::local_review::canonicalize_trusted_repo(&wt_repo, true).expect("wt_repo");
+            let mut review_store =
+                crate::local_review::LocalReviewStore::open_default().expect("review store");
+            let seeded = review_store
+                .add_comment(
+                    &review_repo,
+                    crate::local_review::AddLocalReviewCommentInput {
+                        id: None,
+                        repo_path: review_repo.clone(),
+                        scope_key: "working".to_string(),
+                        file_path: "src/main.rs".to_string(),
+                        start_line: 1,
+                        end_line: Some(2),
+                        side: Some("add".to_string()),
+                        snippet: Some("+fn main() {}".to_string()),
+                        note: "Check error handling on startup".to_string(),
+                    },
+                )
+                .expect("seed review comment");
+            let list_tool = catalog()
+                .iter()
+                .find(|tool| tool["name"] == "waylode_review_comments_list")
+                .unwrap();
+            check(
+                "waylode_review_comments_list",
+                "the local review lifecycle",
+                &list_tool["outputSchema"],
+                handle_tool_call(
+                    "waylode_review_comments_list",
+                    &json!({ "repo_path": review_repo, "scope_key": "working" }),
+                ),
+                &mut validated,
+            );
+            let resolve_tool = catalog()
+                .iter()
+                .find(|tool| tool["name"] == "waylode_review_comments_resolve")
+                .unwrap();
+            check(
+                "waylode_review_comments_resolve",
+                "the local review lifecycle",
+                &resolve_tool["outputSchema"],
+                handle_tool_call(
+                    "waylode_review_comments_resolve",
+                    &json!({ "repo_path": review_repo, "comment_ids": [seeded.id] }),
+                ),
                 &mut validated,
             );
         }
@@ -14426,6 +14606,10 @@ mod tests {
                 "waylode_worktree_commit",
                 json!({ "repo_path": repo, "message": "probe" }),
             ),
+            (
+                "waylode_review_comments_resolve",
+                json!({ "repo_path": repo, "comment_ids": ["probe"] }),
+            ),
         ];
         // Every tool that is not read-only must be probed here on the inert
         // fixture (or by `task_writes_are_refused_for_an_untrusted_repository`
@@ -15618,6 +15802,8 @@ mod tests {
             ("waylode_change_context", ChangeContextArgs),
             ("waylode_ledger_events", LedgerEventsArgs),
             ("waylode_turn_checkpoints", TurnCheckpointsArgs),
+            ("waylode_review_comments_list", ReviewCommentsListArgs),
+            ("waylode_review_comments_resolve", ReviewCommentsResolveArgs),
             ("waylode_task_view", TaskViewArgs),
             ("waylode_add_task", AddTaskArgs),
             ("waylode_import_tasks", ImportTasksArgs),
@@ -15772,6 +15958,8 @@ mod tests {
                 ("waylode_change_context", ChangeContextArgs),
                 ("waylode_ledger_events", LedgerEventsArgs),
                 ("waylode_turn_checkpoints", TurnCheckpointsArgs),
+                ("waylode_review_comments_list", ReviewCommentsListArgs),
+                ("waylode_review_comments_resolve", ReviewCommentsResolveArgs),
                 ("waylode_task_view", TaskViewArgs),
                 ("waylode_add_task", AddTaskArgs),
                 ("waylode_import_tasks", ImportTasksArgs),

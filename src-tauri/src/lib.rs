@@ -60,6 +60,7 @@ pub mod leak_scan;
 pub mod ledger;
 pub mod limits;
 pub mod listeners;
+pub mod local_review;
 #[cfg(unix)]
 pub mod local_socket;
 pub mod logging;
@@ -710,6 +711,16 @@ pub fn run() {
             cmd_get_commit_graph,
             cmd_cancel_read,
             cmd_get_file_diff,
+            cmd_review_comments_list,
+            cmd_review_comments_add,
+            cmd_review_comments_update,
+            cmd_review_comments_set_resolved,
+            cmd_review_comments_delete,
+            cmd_review_comments_clear_scope,
+            cmd_viewed_files_list,
+            cmd_viewed_files_set,
+            cmd_viewed_files_clear_scope,
+            cmd_review_dispatch_to_main,
             cmd_get_commit_diff,
             cmd_get_commit_file_diff,
             cmd_get_range_diff,

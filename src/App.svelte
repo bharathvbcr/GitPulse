@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { RepoChange, RepoChangedPayload, RepoGonePayload } from "./lib/repos/events";
+  import type { ReviewDispatchRequestPayload } from "./lib/diff/reviewComments";
   import { readRepoChange, routeRepoChange } from "./lib/repos/changeScope";
   import type { LedgerAppended } from "./lib/ledger/types";
   import { onDestroy, onMount, tick, untrack } from "svelte";
@@ -1461,6 +1462,25 @@
       (err) => diagnostics.warn("boot:awake-open-settings", err),
     );
 
+    const reviewDispatchListenReady = !isPopoutMode
+      ? listen<ReviewDispatchRequestPayload>("review-dispatch-request", (event) => {
+          const payload = event.payload;
+          if (!payload?.text?.trim()) return;
+          if (payload.target === "mavi") {
+            void import("./lib/mavi/navigate").then(({ composeMaviThread }) => {
+              composeMaviThread(payload.text ?? "");
+            });
+            return;
+          }
+          void import("./lib/terminal/sendFromPage").then(({ sendToAgentFromPage }) => {
+            void sendToAgentFromPage(payload.text ?? "", payload.checkout ?? payload.repoPath);
+          });
+        }).then(
+          (unlisten) => track(unlisten),
+          (err) => diagnostics.warn("boot:review-dispatch-request", err),
+        )
+      : Promise.resolve();
+
     // Signal main-window readiness only after every boot/event listener is
     // attached so Rust's emit_to("main", ...) replay never drops an event.
     if (isTauri()) {
@@ -1473,6 +1493,7 @@
         repoGoneListenReady,
         ledgerListenReady,
         awakeOpenSettingsListenReady,
+        reviewDispatchListenReady,
         tick(),
       ])
         .then(() => {

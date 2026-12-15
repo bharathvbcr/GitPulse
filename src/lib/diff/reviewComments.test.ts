@@ -84,4 +84,70 @@ describe("reviewCommentsStore and agent dispatch", () => {
     expect(resMavi.sent).toBe(true);
     expect(sendToMavi).toHaveBeenCalledWith(expect.stringContaining("src/app.ts:7"));
   });
+
+  it("excludes resolved comments by default, sorts deterministically, and appends omission footer past 8 KiB", () => {
+    const scope = "diff:/tmp/repo\u0000\u0000";
+    reviewCommentsStore.clearScope(scope);
+
+    const zComment = reviewCommentsStore.add({
+      scopeKey: scope,
+      filePath: "src/z.ts",
+      startLine: 10,
+      note: "Last file alphabetically.",
+    })!;
+    const aComment = reviewCommentsStore.add({
+      scopeKey: scope,
+      filePath: "src/a.ts",
+      startLine: 5,
+      note: "First file alphabetically.",
+    })!;
+    const resolvedComment = reviewCommentsStore.add({
+      scopeKey: scope,
+      filePath: "src/m.ts",
+      startLine: 1,
+      note: "Already fixed.",
+    })!;
+    reviewCommentsStore.setResolved(scope, resolvedComment.id, true);
+
+    const formatted = formatReviewCommentsForAgent(reviewCommentsStore.forScope(scope));
+    expect(formatted).toContain("Please address these 2 review comments:");
+    expect(formatted).not.toContain("Already fixed.");
+    expect(formatted.indexOf("src/a.ts:5")).toBeLessThan(formatted.indexOf("src/z.ts:10"));
+    expect(zComment.resolved).toBe(false);
+    expect(aComment.resolved).toBe(false);
+
+    const withResolved = formatReviewCommentsForAgent(reviewCommentsStore.forScope(scope), {
+      includeResolved: true,
+    });
+    expect(withResolved).toContain("Already fixed.");
+
+    // Build > 8 KiB of comments to verify explicit omission footer + UTF-8 byte bound.
+    const largeScope = "diff:/tmp/repo\u0000large\u0000";
+    reviewCommentsStore.clearScope(largeScope);
+    for (let i = 1; i <= 30; i += 1) {
+      reviewCommentsStore.add({
+        scopeKey: largeScope,
+        filePath: `src/file-${String(i).padStart(2, "0")}.ts`,
+        startLine: i * 10,
+        snippet: `+ const payload_${i} = "${"x".repeat(180)}";`,
+        note: `Detailed review feedback item #${i}: ${"please refactor this carefully ".repeat(6)}`,
+      });
+    }
+
+    const capped = formatReviewCommentsForAgent(reviewCommentsStore.forScope(largeScope));
+    const byteLength = new TextEncoder().encode(capped).length;
+    expect(byteLength).toBeLessThanOrEqual(8192);
+    expect(capped).toMatch(/\.\.\. \(\d+ more review comments? omitted to fit the 8192-byte limit/);
+    expect(capped).toContain("waylode_review_comments_list");
+
+    const fullCopy = formatReviewCommentsForAgent(reviewCommentsStore.forScope(largeScope), {
+      maxBytes: Infinity,
+    });
+    expect(new TextEncoder().encode(fullCopy).length).toBeGreaterThan(8192);
+    expect(fullCopy).toContain("src/file-30.ts:300");
+    expect(fullCopy).not.toContain("omitted to fit");
+
+    reviewCommentsStore.clearScope(scope);
+    reviewCommentsStore.clearScope(largeScope);
+  });
 });

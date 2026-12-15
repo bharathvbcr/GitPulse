@@ -182,12 +182,18 @@
   const reviewScopeKey = $derived(`pr:${repoPath}:${number}:${detail?.head_oid ?? ""}`);
   const prComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
 
+  $effect(() => {
+    if (repoPath && reviewScopeKey) {
+      void reviewCommentsStore.syncScope(repoPath, reviewScopeKey);
+    }
+  });
+
   function addPrComment(input: Omit<AddReviewCommentInput, "scopeKey">) {
-    reviewCommentsStore.add({ ...input, scopeKey: reviewScopeKey });
+    reviewCommentsStore.add({ ...input, repoPath, scopeKey: reviewScopeKey });
   }
 
   function removePrComment(id: string) {
-    reviewCommentsStore.remove(reviewScopeKey, id);
+    reviewCommentsStore.remove(reviewScopeKey, id, repoPath);
   }
 
   async function sendPrCommentsToAgent(target: "terminal" | "mavi") {

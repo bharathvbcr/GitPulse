@@ -190,6 +190,7 @@ pub(crate) fn install(app: &tauri::AppHandle) {
                 host: host.clone(),
                 app: app.clone(),
                 watcher: Watcher::default(),
+                review_watcher: Watcher::default(),
                 retention: super::retention::Retention::new(),
             },
             &BEACON,
@@ -276,6 +277,7 @@ struct Live {
     host: WorkbenchState,
     app: tauri::AppHandle,
     watcher: Watcher,
+    review_watcher: Watcher,
     retention: super::retention::Retention,
 }
 
@@ -298,6 +300,19 @@ impl Env for Live {
         })
     }
     fn poll(&mut self) -> Result<bool, String> {
+        if let Ok(review_path) = crate::local_review::default_db_path() {
+            if let Ok(true) = self.review_watcher.poll(&review_path) {
+                let _ = self.app.emit(
+                    "review-comments-changed",
+                    serde_json::json!({
+                        "repoPath": null,
+                        "scopeKey": null,
+                        "kind": "all",
+                        "source": "external",
+                    }),
+                );
+            }
+        }
         let path = match self.host.0.path.clone() {
             Some(path) => Ok(path),
             None => super::intake::default_profile_path().map_err(|e| e.message),
