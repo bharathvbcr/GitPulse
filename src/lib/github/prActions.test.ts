@@ -75,6 +75,50 @@ describe("describePrAction", () => {
     expect(review.message).toContain("Please add tests");
     expect(review.destructive).toBe(false);
   });
+
+  it("describes batched pending-review submission, destructive discard, and thread actions", () => {
+    const submit = describePrAction(
+      {
+        kind: "submit_pending_review",
+        number: 7,
+        pull_request_review_id: "PRR_1",
+        verdict: "request_changes",
+        body: "See inline comments",
+      },
+      "acme/gitpulse",
+      { pr, pendingCommentCount: 3 },
+    );
+    expect(submit.title).toBe("Submit Pending Review");
+    expect(submit.message).toContain("Request changes on #7 Add search?");
+    expect(submit.message).toContain("Includes 3 pending inline comments.");
+    expect(submit.message).toContain("See inline comments");
+    expect(submit.message).toContain("published on GitHub (acme/gitpulse)");
+    expect(submit.destructive).toBe(false);
+
+    const discard = describePrAction(
+      { kind: "delete_pending_review", number: 7, pull_request_review_id: "PRR_1" },
+      "acme/gitpulse",
+      { pr },
+    );
+    expect(discard.destructive).toBe(true);
+    expect(discard.message).toContain("Discard your unsubmitted GitHub Pending Review on #7 Add search?");
+
+    const reply = describePrAction(
+      { kind: "reply_review_thread", number: 7, pull_request_review_thread_id: "PRRT_1", body: "Done!" },
+      "acme/gitpulse",
+      { pr },
+    );
+    expect(reply.message).toContain("Done!");
+    expect(reply.message).toContain("published on GitHub (acme/gitpulse)");
+
+    const resolve = describePrAction(
+      { kind: "resolve_review_thread", number: 7, thread_id: "PRRT_1", resolve: true },
+      "acme/gitpulse",
+      { pr },
+    );
+    expect(resolve.title).toBe("Resolve Review Thread");
+    expect(resolve.message).toContain("Resolve this review thread");
+  });
 });
 
 const opened: PrWorktreeOpened = {

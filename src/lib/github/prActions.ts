@@ -86,6 +86,28 @@ export async function checkoutPullRequestInPlace(
 export { withVerdict };
 
 /**
+ * Runs a pull-request GraphQL draft mutation through the backend command gate
+ * without popping a publish-confirmation modal (used for creating a pending
+ * review draft or attaching a pending inline comment). Still records the gate
+ * verdict in `harnessStore`.
+ */
+export async function runGuardedPrAction(
+  repoPath: string,
+  action: PrAction,
+): Promise<Guarded<string>> {
+  const label = action.kind === "create" ? `pr create ${action.base}` : `pr ${action.kind} #${action.number}`;
+  try {
+    const result = await invoke<Guarded<string>>("cmd_github_pr_action", { repoPath, action });
+    harnessStore.recordVerdict(result.policy, repoPath);
+    harnessStore.recordAction({ repoPath, kind: `pr-${action.kind}`, label, ok: true });
+    return result;
+  } catch (error) {
+    harnessStore.recordAction({ repoPath, kind: `pr-${action.kind}`, label, ok: false });
+    throw error;
+  }
+}
+
+/**
  * Confirms, sends and journals one pull-request action — the only way the
  * panel sends one. Resolves `null` when the person cancels; a refusal or a
  * gh failure rejects with gh's own message.
@@ -94,7 +116,7 @@ export async function confirmAndRunPrAction(
   repoPath: string,
   action: PrAction,
   slug: string,
-  context: { pr?: PullRequestDetail | null; headBranch?: string | null },
+  context: { pr?: PullRequestDetail | null; headBranch?: string | null; pendingCommentCount?: number },
 ): Promise<Guarded<string> | null> {
   const confirmation = describePrAction(action, slug, context);
   const confirmed = await askConfirm(confirmation);
@@ -147,7 +169,7 @@ const METHOD_LABEL = {
 export function describePrAction(
   action: PrAction,
   slug: string,
-  context: { pr?: PullRequestDetail | null; headBranch?: string | null },
+  context: { pr?: PullRequestDetail | null; headBranch?: string | null; pendingCommentCount?: number },
 ): PrActionConfirmation {
   const published = `This is published on GitHub (${slug}) under your account.`;
   switch (action.kind) {
@@ -176,6 +198,87 @@ export function describePrAction(
         destructive: false,
       };
     }
+    case "start_pending_review": {
+      const subject = context.pr ? `#${action.number} ${context.pr.title}` : `#${action.number}`;
+      return {
+        title: "Start Pending Review",
+        message: [
+          `Start a GitHub Pending Review on ${subject} at ${shortHash(action.commit_oid)}?`,
+          "Pending review comments remain private until you submit the review.",
+          published,
+        ].join("\n\n"),
+        confirmLabel: "Start Pending Review",
+        destructive: false,
+      };
+    }
+    case "add_pending_review_thread": {
+      const range = action.start_line && action.start_line < action.line
+        ? `${action.start_line}-${action.line}`
+        : `${action.line}`;
+      return {
+        title: "Add Pending Review Comment",
+        message: [
+          `Attach a pending inline comment to #${action.number} at ${action.path}:${range}?`,
+          action.body.trim(),
+          published,
+        ].join("\n\n"),
+        confirmLabel: "Add Comment",
+        destructive: false,
+      };
+    }
+    case "submit_pending_review": {
+      const subject = context.pr ? `#${action.number} ${context.pr.title}` : `#${action.number}`;
+      const count = context.pendingCommentCount ?? 0;
+      const inlineNote =
+        count > 0
+          ? `Includes ${count} pending inline comment${count === 1 ? "" : "s"}.`
+          : "Submits your active GitHub Pending Review.";
+      return {
+        title: action.verdict === "approve" ? "Approve Pull Request" : "Submit Pending Review",
+        message: [
+          `${VERDICT_LABEL[action.verdict]} ${subject}?`,
+          inlineNote,
+          action.body.trim() ? `Review text:\n${action.body.trim()}` : "No summary text.",
+          published,
+        ].join("\n\n"),
+        confirmLabel: action.verdict === "approve" ? "Approve & Submit" : "Submit Review",
+        destructive: false,
+      };
+    }
+    case "delete_pending_review": {
+      const subject = context.pr ? `#${action.number} ${context.pr.title}` : `#${action.number}`;
+      return {
+        title: "Discard Pending Review",
+        message: [
+          `Discard your unsubmitted GitHub Pending Review on ${subject}?`,
+          "All pending inline comments attached to this review on GitHub will be deleted.",
+          published,
+        ].join("\n\n"),
+        confirmLabel: "Discard Pending Review",
+        destructive: true,
+      };
+    }
+    case "reply_review_thread":
+      return {
+        title: "Reply to Review Thread",
+        message: [
+          `Post a reply on pull request #${action.number}?`,
+          action.body.trim(),
+          published,
+        ].join("\n\n"),
+        confirmLabel: "Post Reply",
+        destructive: false,
+      };
+    case "resolve_review_thread":
+      return {
+        title: action.resolve ? "Resolve Review Thread" : "Reopen Review Thread",
+        message: [
+          `${action.resolve ? "Resolve" : "Reopen"} this review thread on pull request #${action.number}?`,
+          published,
+        ].join("\n\n"),
+        confirmLabel: action.resolve ? "Resolve Thread" : "Reopen Thread",
+        destructive: false,
+      };
     case "merge": {
       const pr = context.pr;
       const lines = [

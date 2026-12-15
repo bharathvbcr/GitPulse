@@ -9,6 +9,8 @@ pub mod avatars;
 pub mod ci_watch_playbook;
 pub mod forge;
 pub mod outcome;
+pub mod pr_diff;
+pub mod pr_review_session;
 pub mod pr_worktree;
 /// Used by the crash report's commands, which only the app registers.
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
@@ -3040,6 +3042,100 @@ pub enum PrAction {
         delete_branch: bool,
         head_oid: String,
     },
+    /// Creates a server-side GitHub Pending Review (`addPullRequestReview` without `event`).
+    StartPendingReview {
+        number: u64,
+        pull_request_id: String,
+        commit_oid: String,
+        body: String,
+    },
+    /// Attaches an inline comment thread to an active GitHub Pending Review (`addPullRequestReviewThread`).
+    AddPendingReviewThread {
+        number: u64,
+        pull_request_review_id: String,
+        path: String,
+        line: u32,
+        start_line: Option<u32>,
+        /// `"LEFT"` | `"RIGHT"`
+        side: String,
+        body: String,
+    },
+    /// Finalizes a GitHub Pending Review with a verdict and summary (`submitPullRequestReview`).
+    SubmitPendingReview {
+        number: u64,
+        pull_request_review_id: String,
+        verdict: PrReviewVerdict,
+        body: String,
+    },
+    /// Discards an unsubmitted GitHub Pending Review (`deletePullRequestReview`).
+    DeletePendingReview {
+        number: u64,
+        pull_request_review_id: String,
+    },
+    /// Replies to an existing PR conversation thread (`addPullRequestReviewThreadReply`).
+    ReplyReviewThread {
+        number: u64,
+        pull_request_review_thread_id: String,
+        body: String,
+    },
+    /// Resolves or unresolves a PR review thread (`resolveReviewThread` / `unresolveReviewThread`).
+    ResolveReviewThread {
+        number: u64,
+        thread_id: String,
+        resolve: bool,
+    },
+}
+
+fn validate_graphql_node_id(label: &str, id: &str) -> Result<(), CommandError> {
+    if id.is_empty()
+        || id.len() > 256
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'='))
+    {
+        return Err(format!("{label} is not a valid GitHub GraphQL node id").into());
+    }
+    Ok(())
+}
+
+fn validate_commit_oid(label: &str, oid: &str) -> Result<(), CommandError> {
+    if !matches!(oid.len(), 40 | 64) || !oid.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!("{label} needs a valid commit OID").into());
+    }
+    Ok(())
+}
+
+fn validate_diff_side(side: &str) -> Result<&'static str, CommandError> {
+    match side {
+        "LEFT" | "old" => Ok("LEFT"),
+        "RIGHT" | "new" | "ctx" => Ok("RIGHT"),
+        _ => Err(format!("Invalid review diff side: {side}").into()),
+    }
+}
+
+fn graphql_mutation_argv(
+    remote: &GitHubRepoRef,
+    query: &str,
+    string_vars: &[(&str, &str)],
+    int_vars: &[(&str, u32)],
+) -> Vec<String> {
+    let mut args = vec![
+        "gh".to_string(),
+        "api".to_string(),
+        "graphql".to_string(),
+        "-f".to_string(),
+        format!("query={query}"),
+    ];
+    for (k, v) in string_vars {
+        args.push("-f".to_string());
+        args.push(format!("{k}={v}"));
+    }
+    for (k, v) in int_vars {
+        args.push("-F".to_string());
+        args.push(format!("{k}={v}"));
+    }
+    args.extend(api_host_flags(remote));
+    args
 }
 
 /// The exact argv a [`PrAction`] runs, program name included — the single
@@ -3143,6 +3239,178 @@ pub fn pr_action_argv(
                 args.push("--delete-branch".into());
             }
         }
+        PrAction::StartPendingReview {
+            number,
+            pull_request_id,
+            commit_oid,
+            body,
+        } => {
+            if *number == 0 {
+                return Err("Invalid pull request number".into());
+            }
+            validate_graphql_node_id("Pull request id", pull_request_id)?;
+            validate_commit_oid("Pending review", commit_oid)?;
+            validate_gh_body("Review", body)?;
+            const QUERY: &str = "mutation($pullRequestId: ID!, $commitOID: GitObjectID!, $body: String) { addPullRequestReview(input: { pullRequestId: $pullRequestId, commitOID: $commitOID, body: $body }) { pullRequestReview { id state updatedAt body } } }";
+            return Ok(graphql_mutation_argv(
+                remote,
+                QUERY,
+                &[
+                    ("pullRequestId", pull_request_id.as_str()),
+                    ("commitOID", commit_oid.as_str()),
+                    ("body", body.as_str()),
+                ],
+                &[],
+            ));
+        }
+        PrAction::AddPendingReviewThread {
+            number,
+            pull_request_review_id,
+            path,
+            line,
+            start_line,
+            side,
+            body,
+        } => {
+            if *number == 0 {
+                return Err("Invalid pull request number".into());
+            }
+            validate_graphql_node_id("Pending review id", pull_request_review_id)?;
+            if path.is_empty()
+                || path.contains('\0')
+                || path.starts_with('/')
+                || path.split('/').any(|s| s == "..")
+            {
+                return Err("Invalid pull request file path".into());
+            }
+            if *line == 0 {
+                return Err("Inline comment needs a positive line number".into());
+            }
+            let diff_side = validate_diff_side(side)?;
+            validate_gh_body("Review comment", body)?;
+            if body.trim().is_empty() {
+                return Err("Inline review comment cannot be empty".into());
+            }
+            if let Some(start) = start_line.filter(|s| *s > 0 && *s < *line) {
+                const MULTI_QUERY: &str = "mutation($pullRequestReviewId: ID!, $path: String!, $line: Int!, $startLine: Int!, $side: DiffSide!, $startSide: DiffSide!, $body: String!) { addPullRequestReviewThread(input: { pullRequestReviewId: $pullRequestReviewId, path: $path, line: $line, startLine: $startLine, side: $side, startSide: $startSide, body: $body }) { thread { id comments(first: 1) { nodes { id } } } } }";
+                return Ok(graphql_mutation_argv(
+                    remote,
+                    MULTI_QUERY,
+                    &[
+                        ("pullRequestReviewId", pull_request_review_id.as_str()),
+                        ("path", path.as_str()),
+                        ("side", diff_side),
+                        ("startSide", diff_side),
+                        ("body", body.as_str()),
+                    ],
+                    &[("line", *line), ("startLine", start)],
+                ));
+            }
+            const SINGLE_QUERY: &str = "mutation($pullRequestReviewId: ID!, $path: String!, $line: Int!, $side: DiffSide!, $body: String!) { addPullRequestReviewThread(input: { pullRequestReviewId: $pullRequestReviewId, path: $path, line: $line, side: $side, body: $body }) { thread { id comments(first: 1) { nodes { id } } } } }";
+            return Ok(graphql_mutation_argv(
+                remote,
+                SINGLE_QUERY,
+                &[
+                    ("pullRequestReviewId", pull_request_review_id.as_str()),
+                    ("path", path.as_str()),
+                    ("side", diff_side),
+                    ("body", body.as_str()),
+                ],
+                &[("line", *line)],
+            ));
+        }
+        PrAction::SubmitPendingReview {
+            number,
+            pull_request_review_id,
+            verdict,
+            body,
+        } => {
+            if *number == 0 {
+                return Err("Invalid pull request number".into());
+            }
+            validate_graphql_node_id("Pending review id", pull_request_review_id)?;
+            validate_gh_body("Review", body)?;
+            let event = match verdict {
+                PrReviewVerdict::Approve => "APPROVE",
+                PrReviewVerdict::RequestChanges => "REQUEST_CHANGES",
+                PrReviewVerdict::Comment => "COMMENT",
+            };
+            const QUERY: &str = "mutation($pullRequestReviewId: ID!, $event: PullRequestReviewEvent!, $body: String) { submitPullRequestReview(input: { pullRequestReviewId: $pullRequestReviewId, event: $event, body: $body }) { pullRequestReview { id state submittedAt } } }";
+            return Ok(graphql_mutation_argv(
+                remote,
+                QUERY,
+                &[
+                    ("pullRequestReviewId", pull_request_review_id.as_str()),
+                    ("event", event),
+                    ("body", body.as_str()),
+                ],
+                &[],
+            ));
+        }
+        PrAction::DeletePendingReview {
+            number,
+            pull_request_review_id,
+        } => {
+            if *number == 0 {
+                return Err("Invalid pull request number".into());
+            }
+            validate_graphql_node_id("Pending review id", pull_request_review_id)?;
+            const QUERY: &str = "mutation($pullRequestReviewId: ID!) { deletePullRequestReview(input: { pullRequestReviewId: $pullRequestReviewId }) { pullRequestReview { id } } }";
+            return Ok(graphql_mutation_argv(
+                remote,
+                QUERY,
+                &[("pullRequestReviewId", pull_request_review_id.as_str())],
+                &[],
+            ));
+        }
+        PrAction::ReplyReviewThread {
+            number,
+            pull_request_review_thread_id,
+            body,
+        } => {
+            if *number == 0 {
+                return Err("Invalid pull request number".into());
+            }
+            validate_graphql_node_id("Review thread id", pull_request_review_thread_id)?;
+            validate_gh_body("Thread reply", body)?;
+            if body.trim().is_empty() {
+                return Err("Thread reply cannot be empty".into());
+            }
+            const QUERY: &str = "mutation($pullRequestReviewThreadId: ID!, $body: String!) { addPullRequestReviewThreadReply(input: { pullRequestReviewThreadId: $pullRequestReviewThreadId, body: $body }) { comment { id url } } }";
+            return Ok(graphql_mutation_argv(
+                remote,
+                QUERY,
+                &[
+                    (
+                        "pullRequestReviewThreadId",
+                        pull_request_review_thread_id.as_str(),
+                    ),
+                    ("body", body.as_str()),
+                ],
+                &[],
+            ));
+        }
+        PrAction::ResolveReviewThread {
+            number,
+            thread_id,
+            resolve,
+        } => {
+            if *number == 0 {
+                return Err("Invalid pull request number".into());
+            }
+            validate_graphql_node_id("Review thread id", thread_id)?;
+            let query = if *resolve {
+                "mutation($threadId: ID!) { resolveReviewThread(input: { threadId: $threadId }) { thread { id isResolved } } }"
+            } else {
+                "mutation($threadId: ID!) { unresolveReviewThread(input: { threadId: $threadId }) { thread { id isResolved } } }"
+            };
+            return Ok(graphql_mutation_argv(
+                remote,
+                query,
+                &[("threadId", thread_id.as_str())],
+                &[],
+            ));
+        }
     }
     args.extend(gh_repo_flags(remote));
     Ok(args)
@@ -3152,9 +3420,12 @@ pub fn pr_action_argv(
 /// never a rebuild of it.
 pub fn run_pr_action(repo_path: &str, argv: &[String]) -> Result<String, CommandError> {
     let repo = validate_repo(repo_path)?;
-    if argv.first().map(String::as_str) != Some("gh")
-        || argv.get(1).map(String::as_str) != Some("pr")
-    {
+    let is_pr_cmd = argv.first().map(String::as_str) == Some("gh")
+        && argv.get(1).map(String::as_str) == Some("pr");
+    let is_graphql_cmd = argv.first().map(String::as_str) == Some("gh")
+        && argv.get(1).map(String::as_str) == Some("api")
+        && argv.get(2).map(String::as_str) == Some("graphql");
+    if !is_pr_cmd && !is_graphql_cmd {
         return Err("Not a pull-request command".into());
     }
     if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
@@ -4289,6 +4560,146 @@ mod tests {
             "Issue title must not be empty"
         );
         assert!(run_pr_action("/nonexistent", &["gh".into(), "issue".into()]).is_err());
+    }
+
+    #[test]
+    fn pr_action_argv_builds_and_validates_graphql_pending_review_mutations() {
+        let oid = "a".repeat(40);
+        let start = pr_action_argv(
+            &acme(),
+            &PrAction::StartPendingReview {
+                number: 7,
+                pull_request_id: "PR_kwDO123".into(),
+                commit_oid: oid.clone(),
+                body: "Starting review".into(),
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(&start[..3], &["gh", "api", "graphql"]);
+        assert!(start.iter().any(|a| a.contains("addPullRequestReview")));
+        assert!(start.iter().any(|a| a == "pullRequestId=PR_kwDO123"));
+
+        let add_thread = pr_action_argv(
+            &acme(),
+            &PrAction::AddPendingReviewThread {
+                number: 7,
+                pull_request_review_id: "PRR_1".into(),
+                path: "src/auth.ts".into(),
+                line: 12,
+                start_line: Some(10),
+                side: "new".into(),
+                body: "Check bounds".into(),
+            },
+            None,
+        )
+        .unwrap();
+        assert!(add_thread
+            .iter()
+            .any(|a| a.contains("addPullRequestReviewThread")));
+        assert!(add_thread.iter().any(|a| a == "line=12"));
+        assert!(add_thread.iter().any(|a| a == "startLine=10"));
+        assert!(add_thread.iter().any(|a| a == "side=RIGHT"));
+
+        let submit = pr_action_argv(
+            &acme(),
+            &PrAction::SubmitPendingReview {
+                number: 7,
+                pull_request_review_id: "PRR_1".into(),
+                verdict: PrReviewVerdict::RequestChanges,
+                body: "Please address inline notes".into(),
+            },
+            None,
+        )
+        .unwrap();
+        assert!(submit.iter().any(|a| a.contains("submitPullRequestReview")));
+        assert!(submit.iter().any(|a| a == "event=REQUEST_CHANGES"));
+
+        let del = pr_action_argv(
+            &acme(),
+            &PrAction::DeletePendingReview {
+                number: 7,
+                pull_request_review_id: "PRR_1".into(),
+            },
+            None,
+        )
+        .unwrap();
+        assert!(del.iter().any(|a| a.contains("deletePullRequestReview")));
+
+        let reply = pr_action_argv(
+            &acme(),
+            &PrAction::ReplyReviewThread {
+                number: 7,
+                pull_request_review_thread_id: "PRRT_9".into(),
+                body: "Fixed in latest push".into(),
+            },
+            None,
+        )
+        .unwrap();
+        assert!(reply
+            .iter()
+            .any(|a| a.contains("addPullRequestReviewThreadReply")));
+
+        let resolve = pr_action_argv(
+            &acme(),
+            &PrAction::ResolveReviewThread {
+                number: 7,
+                thread_id: "PRRT_9".into(),
+                resolve: true,
+            },
+            None,
+        )
+        .unwrap();
+        assert!(resolve.iter().any(|a| a.contains("resolveReviewThread")));
+
+        let unresolve = pr_action_argv(
+            &acme(),
+            &PrAction::ResolveReviewThread {
+                number: 7,
+                thread_id: "PRRT_9".into(),
+                resolve: false,
+            },
+            None,
+        )
+        .unwrap();
+        assert!(unresolve
+            .iter()
+            .any(|a| a.contains("unresolveReviewThread")));
+
+        // Rejects malformed node ids, path traversal, and empty replies.
+        assert!(pr_action_argv(
+            &acme(),
+            &PrAction::DeletePendingReview {
+                number: 7,
+                pull_request_review_id: "bad id!".into(),
+            },
+            None,
+        )
+        .is_err());
+        assert!(pr_action_argv(
+            &acme(),
+            &PrAction::AddPendingReviewThread {
+                number: 7,
+                pull_request_review_id: "PRR_1".into(),
+                path: "../secret".into(),
+                line: 1,
+                start_line: None,
+                side: "RIGHT".into(),
+                body: "nope".into(),
+            },
+            None,
+        )
+        .is_err());
+        assert!(pr_action_argv(
+            &acme(),
+            &PrAction::ReplyReviewThread {
+                number: 7,
+                pull_request_review_thread_id: "PRRT_9".into(),
+                body: "   ".into(),
+            },
+            None,
+        )
+        .is_err());
     }
 
     /// The action enum's wire shape is what the frontend sends.

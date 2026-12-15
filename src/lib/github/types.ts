@@ -238,11 +238,204 @@ export interface PullRequestDiff {
 export type PrReviewVerdict = "approve" | "request_changes" | "comment";
 export type PrMergeMethod = "merge" | "squash" | "rebase";
 
+/** Mirrors `PrDraftComment` in src-tauri/src/github/pr_review_session.rs. */
+export interface PrDraftComment {
+  id: string;
+  file_path: string;
+  start_line: number;
+  end_line: number;
+  side: string;
+  snippet: string;
+  body: string;
+  head_oid: string;
+  remote_thread_id: string | null;
+  remote_comment_id: string | null;
+  sync_status: string;
+  sync_error: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+/** Mirrors `PrReviewThreadComment` in src-tauri/src/github/pr_review_session.rs. */
+export interface PrReviewThreadComment {
+  id: string;
+  author: string;
+  body: string;
+  created_at: string;
+  updated_at: string;
+  url: string;
+  is_pending: boolean;
+  is_minimized: boolean;
+}
+
+/** Mirrors `PrReviewThread` in src-tauri/src/github/pr_review_session.rs. */
+export interface PrReviewThread {
+  id: string;
+  path: string;
+  line: number | null;
+  original_line: number | null;
+  start_line: number | null;
+  diff_side: string;
+  is_resolved: boolean;
+  is_outdated: boolean;
+  comments: PrReviewThreadComment[];
+}
+
+/** Mirrors `PrSubmittedReview` in src-tauri/src/github/pr_review_session.rs. */
+export interface PrSubmittedReview {
+  id: string;
+  author: string;
+  state: string;
+  body: string;
+  submitted_at: string;
+  commit_oid: string;
+}
+
+/** Mirrors `PrReviewSessionSnapshot` in src-tauri/src/github/pr_review_session.rs. */
+export interface PrReviewSessionSnapshot {
+  repo_slug: string;
+  pr_number: number;
+  pr_node_id: string;
+  head_oid: string;
+  base_oid: string;
+  viewer_login: string;
+  pending_review_id: string | null;
+  pending_review_updated_at: string | null;
+  draft_verdict: PrReviewVerdict;
+  draft_body: string;
+  sync_state: string;
+  conflict_reason: string | null;
+  remote_error: string | null;
+  draft_comments: PrDraftComment[];
+  threads: PrReviewThread[];
+  reviews: PrSubmittedReview[];
+  viewed_files: string[];
+}
+
+/** Mirrors `PrReviewSessionMutation` in src-tauri/src/github/pr_review_session.rs. */
+export type PrReviewSessionMutation =
+  | { kind: "save_draft_summary"; verdict: PrReviewVerdict; body: string }
+  | {
+      kind: "upsert_draft_comment";
+      id: string;
+      file_path: string;
+      start_line: number;
+      end_line: number;
+      side: string;
+      snippet: string;
+      body: string;
+      head_oid: string;
+    }
+  | { kind: "delete_draft_comment"; id: string }
+  | { kind: "set_file_viewed"; file_path: string; viewed: boolean; head_oid: string }
+  | {
+      kind: "record_pending_review";
+      pending_review_id: string | null;
+      pending_review_updated_at: string | null;
+      head_oid: string;
+    }
+  | {
+      kind: "mark_comment_synced";
+      id: string;
+      remote_thread_id: string | null;
+      remote_comment_id: string | null;
+      sync_status: string;
+      sync_error: string | null;
+    }
+  | {
+      kind: "acknowledge_conflict";
+      new_head_oid: string;
+      pending_review_id: string | null;
+      pending_review_updated_at: string | null;
+    }
+  | { kind: "clear_submitted_review" };
+
+/** Mirrors `PrChangedFile` in src-tauri/src/github/pr_diff.rs. */
+export interface PrChangedFile {
+  path: string;
+  old_path: string | null;
+  status: string;
+  additions: number;
+  deletions: number;
+  binary: boolean;
+  patch_available: boolean;
+}
+
+/** Mirrors `PrFileList` in src-tauri/src/github/pr_diff.rs. */
+export interface PrFileList {
+  number: number;
+  files: PrChangedFile[];
+  total_additions: number;
+  total_deletions: number;
+  source: string;
+}
+
+/** Mirrors `PrFilePatch` in src-tauri/src/github/pr_diff.rs. */
+export interface PrFilePatch {
+  path: string;
+  patch: string;
+  additions: number;
+  deletions: number;
+  binary: boolean;
+  source: string;
+}
+
+/** Mirrors `PrFileContextSlice` in src-tauri/src/github/pr_diff.rs. */
+export interface PrFileContextSlice {
+  path: string;
+  start_line: number;
+  end_line: number;
+  lines: string[];
+  total_lines: number;
+  source: string;
+}
+
 /** Mirrors the `PrAction` enum `cmd_github_pr_action` takes. */
 export type PrAction =
   | { kind: "create"; title: string; body: string; base: string; draft: boolean }
   | { kind: "review"; number: number; verdict: PrReviewVerdict; body: string }
-  | { kind: "merge"; number: number; method: PrMergeMethod; delete_branch: boolean; head_oid: string };
+  | { kind: "merge"; number: number; method: PrMergeMethod; delete_branch: boolean; head_oid: string }
+  | {
+      kind: "start_pending_review";
+      number: number;
+      pull_request_id: string;
+      commit_oid: string;
+      body: string;
+    }
+  | {
+      kind: "add_pending_review_thread";
+      number: number;
+      pull_request_review_id: string;
+      path: string;
+      line: number;
+      start_line: number | null;
+      side: string;
+      body: string;
+    }
+  | {
+      kind: "submit_pending_review";
+      number: number;
+      pull_request_review_id: string;
+      verdict: PrReviewVerdict;
+      body: string;
+    }
+  | {
+      kind: "delete_pending_review";
+      number: number;
+      pull_request_review_id: string;
+    }
+  | {
+      kind: "reply_review_thread";
+      number: number;
+      pull_request_review_thread_id: string;
+      body: string;
+    }
+  | {
+      kind: "resolve_review_thread";
+      number: number;
+      thread_id: string;
+      resolve: boolean;
+    };
 
 /**
  * The full context payload. Declared inside GitHubPanel until `check:types`

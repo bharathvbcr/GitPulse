@@ -190,12 +190,98 @@ pub async fn cmd_github_pr_view(
     off_thread(move || crate::github::view_pull_request(&repo_path, number)).await
 }
 
+/// Loads and reconciles the pull request review session from `workbench.sqlite`
+/// and GitHub GraphQL (threads, submitted reviews, and any Pending Review).
 #[tauri::command(async)]
-pub async fn cmd_github_pr_diff(
+pub async fn cmd_github_pr_session_load(
     repo_path: String,
     number: u64,
-) -> Result<crate::github::PullRequestDiff, IpcError> {
-    off_thread(move || crate::github::fetch_pull_request_diff(&repo_path, number)).await
+    workbench: State<'_, crate::workbench::WorkbenchState>,
+) -> Result<crate::github::pr_review_session::PrReviewSessionSnapshot, IpcError> {
+    let workbench = workbench.inner().clone();
+    off_thread(move || {
+        crate::github::pr_review_session::load_pr_review_session(&repo_path, number, &workbench)
+    })
+    .await
+}
+
+/// Persists a local PR review session mutation (draft summary, inline comment,
+/// file viewed flag, sync status, or conflict acknowledgement) to `workbench.sqlite`.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_session_mutate(
+    repo_path: String,
+    number: u64,
+    mutation: crate::github::pr_review_session::PrReviewSessionMutation,
+    workbench: State<'_, crate::workbench::WorkbenchState>,
+) -> Result<crate::github::pr_review_session::PrReviewSessionSnapshot, IpcError> {
+    let workbench = workbench.inner().clone();
+    off_thread(move || {
+        crate::github::pr_review_session::mutate_pr_review_session(
+            &repo_path, number, mutation, &workbench,
+        )
+    })
+    .await
+}
+
+/// Lists all changed files in a pull request without the 512 KiB monolithic diff cap.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_files(
+    repo_path: String,
+    number: u64,
+    base_oid: String,
+    head_oid: String,
+) -> Result<crate::github::pr_diff::PrFileList, IpcError> {
+    off_thread(move || {
+        crate::github::pr_diff::list_pull_request_files(&repo_path, number, &base_oid, &head_oid)
+    })
+    .await
+}
+
+/// Fetches the on-demand unified diff patch for a single pull request file.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_file_patch(
+    repo_path: String,
+    number: u64,
+    file_path: String,
+    old_path: Option<String>,
+    base_oid: String,
+    head_oid: String,
+) -> Result<crate::github::pr_diff::PrFilePatch, IpcError> {
+    off_thread(move || {
+        crate::github::pr_diff::fetch_pull_request_file_patch(
+            &repo_path,
+            number,
+            &file_path,
+            old_path.as_deref(),
+            &base_oid,
+            &head_oid,
+        )
+    })
+    .await
+}
+
+/// Fetches an on-demand slice of context lines around a hunk from local git objects
+/// when available, falling back to `gh api` blob reads.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_file_context(
+    repo_path: String,
+    number: u64,
+    file_path: String,
+    commit_oid: String,
+    start_line: u32,
+    end_line: u32,
+) -> Result<crate::github::pr_diff::PrFileContextSlice, IpcError> {
+    off_thread(move || {
+        crate::github::pr_diff::fetch_pull_request_file_context(
+            &repo_path,
+            number,
+            &file_path,
+            &commit_oid,
+            start_line,
+            end_line,
+        )
+    })
+    .await
 }
 
 /// Creates, reviews or merges a pull request through gh. Each is published

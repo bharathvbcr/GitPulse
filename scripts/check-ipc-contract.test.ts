@@ -414,8 +414,12 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // cmd_workspace_import_preview. 416 + 49 = 465.
     // 473 with the crash dialog's eight commands: pending, resolve, preflight,
     // post, comment, bundle, and the two safe-mode ones.
+    // 477 after replacing cmd_github_pr_diff with the five SQLite PR review
+    // session and per-file diff/context commands (cmd_github_pr_session_load,
+    // cmd_github_pr_session_mutate, cmd_github_pr_files, cmd_github_pr_file_patch,
+    // cmd_github_pr_file_context).
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(473);
+    expect(found.size).toBe(477);
     for (const isoCmd of [
       "cmd_isolation_probe_backends",
       "cmd_isolation_audit_devcontainer",
