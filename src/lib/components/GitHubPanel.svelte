@@ -46,9 +46,11 @@
     Search,
     X,
     ChevronDown,
+    MessageSquare,
   } from "@lucide/svelte";
   import { openExternal as openExternalUrl } from "../desktop/openExternal";
   import PullRequestDetail from "./github/PullRequestDetail.svelte";
+  import PullRequestHoverPopover from "./github/PullRequestHoverPopover.svelte";
   import PullRequestCreate from "./github/PullRequestCreate.svelte";
   import FreshnessBadge from "./FreshnessBadge.svelte";
   import FirebasePanel from "./FirebasePanel.svelte";
@@ -61,10 +63,12 @@
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { harnessStore, verdictLabel, type Guarded } from "../stores/harnessStore";
   import type {
+    PullRequestInfo,
     WorkflowInfo,
     WorkflowRunInfo,
     CiLocalReport,
   } from "../github/types";
+  import { summarizePrChecks } from "../github/prChecks";
   import {
     canCancelRun,
     canRerunRun,
@@ -603,14 +607,95 @@
     if (!open) return;
     untrack(() => {
       if (expandedPr !== null && !open.some((p) => p.number === expandedPr)) expandedPr = null;
+      if (hoveredPrNumber !== null && !open.some((p) => p.number === hoveredPrNumber)) {
+        dismissPrPopover();
+      }
     });
   });
+
+  // Zero-call hover/focus preview popover state for PR list rows.
+  const POPOVER_OPEN_DELAY_MS = 160;
+  const POPOVER_CLOSE_DELAY_MS = 180;
+  let hoveredPrNumber = $state<number | null>(null);
+  let hoveredPrAnchor = $state<HTMLElement | null>(null);
+  let popoverOpenTimer: ReturnType<typeof setTimeout> | undefined;
+  let popoverCloseTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const hoveredPr = $derived<PullRequestInfo | null>(
+    hoveredPrNumber === null
+      ? null
+      : (ctx?.pull_requests.find((p) => p.number === hoveredPrNumber) ?? null),
+  );
+
+  function clearPopoverTimers() {
+    if (popoverOpenTimer !== undefined) {
+      clearTimeout(popoverOpenTimer);
+      popoverOpenTimer = undefined;
+    }
+    if (popoverCloseTimer !== undefined) {
+      clearTimeout(popoverCloseTimer);
+      popoverCloseTimer = undefined;
+    }
+  }
+
+  function dismissPrPopover() {
+    clearPopoverTimers();
+    hoveredPrNumber = null;
+    hoveredPrAnchor = null;
+  }
+
+  function scheduleOpenPrPopover(prNumber: number, anchor: HTMLElement, delayMs: number) {
+    if (expandedPr === prNumber) return;
+    clearPopoverTimers();
+    if (hoveredPrNumber === prNumber && hoveredPrAnchor === anchor) return;
+    const effectiveDelay = hoveredPrNumber !== null ? 40 : delayMs;
+    popoverOpenTimer = setTimeout(() => {
+      popoverOpenTimer = undefined;
+      if (expandedPr === prNumber || !anchor.isConnected) return;
+      hoveredPrNumber = prNumber;
+      hoveredPrAnchor = anchor;
+    }, effectiveDelay);
+  }
+
+  function scheduleClosePrPopover() {
+    if (popoverOpenTimer !== undefined) {
+      clearTimeout(popoverOpenTimer);
+      popoverOpenTimer = undefined;
+    }
+    if (popoverCloseTimer !== undefined) clearTimeout(popoverCloseTimer);
+    popoverCloseTimer = setTimeout(() => {
+      popoverCloseTimer = undefined;
+      hoveredPrNumber = null;
+      hoveredPrAnchor = null;
+    }, POPOVER_CLOSE_DELAY_MS);
+  }
+
+  function onPrRowFocusOut(event: FocusEvent, cardEl: HTMLElement) {
+    const next = event.relatedTarget;
+    if (next instanceof Node) {
+      if (cardEl.contains(next)) return;
+      const popoverEl = document.querySelector(`[data-pr-hover-popover="${hoveredPrNumber}"]`);
+      if (popoverEl?.contains(next)) return;
+    }
+    scheduleClosePrPopover();
+  }
+
+  function onPrPopoverFocusOut(event: FocusEvent) {
+    const next = event.relatedTarget;
+    if (next instanceof Node) {
+      if (hoveredPrAnchor?.contains(next)) return;
+      const popoverEl = document.querySelector(`[data-pr-hover-popover="${hoveredPrNumber}"]`);
+      if (popoverEl?.contains(next)) return;
+    }
+    scheduleClosePrPopover();
+  }
 
   $effect(() => {
     return () => {
       inflight?.cancel();
       workflowsInflight?.cancel();
       ciInflight?.cancel();
+      clearPopoverTimers();
     };
   });
 
@@ -1252,7 +1337,7 @@
                 <input
                   class="gp-field w-full pl-7!"
                   type="search"
-                  placeholder="Filter by number, title or branch"
+                  placeholder="Filter by number, title, author or branch"
                   aria-label="Filter pull requests"
                   bind:value={prQuery}
                 />
@@ -1277,7 +1362,20 @@
             {:else}
               <div class="space-y-2">
                 {#each visiblePrs as pr (pr.number)}
-                  <div class="gp-card p-3.5 transition-colors hover:border-accent/35">
+                  {@const checkSummary = summarizePrChecks(pr.checks, pr.ci_status)}
+                  {@const hasDiffStats =
+                    pr.additions !== undefined ||
+                    pr.deletions !== undefined ||
+                    pr.changed_files !== undefined}
+                  <div
+                    class="gp-card p-3.5 transition-colors hover:border-accent/35"
+                    data-pr-card={pr.number}
+                    role="group"
+                    onmouseenter={(e) => scheduleOpenPrPopover(pr.number, e.currentTarget, POPOVER_OPEN_DELAY_MS)}
+                    onmouseleave={scheduleClosePrPopover}
+                    onfocusin={(e) => scheduleOpenPrPopover(pr.number, e.currentTarget, 100)}
+                    onfocusout={(e) => onPrRowFocusOut(e, e.currentTarget)}
+                  >
                   <div class="flex items-start justify-between gap-3">
                     <div class="min-w-0">
                       <div class="flex items-center gap-2 text-textPrimary font-medium flex-wrap">
@@ -1288,25 +1386,49 @@
                           <span class="gp-chip" data-tone="neutral">draft</span>
                         {/if}
                       </div>
-                      <div class="mt-1 text-meta text-textMuted font-mono">
-                        {pr.head_ref} → {pr.base_ref}
-                        <span class="{ciClass(pr.ci_status)} ml-2">CI {pr.ci_status}</span>
-                        <span class="ml-2" title="Open for {formatAge(openHours(pr, velocityNow))}">
+                      <div class="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-meta text-textMuted font-mono">
+                        {#if pr.author}
+                          <span data-pr-author>by {pr.author}</span>
+                        {/if}
+                        <span>{pr.head_ref} → {pr.base_ref}</span>
+                        {#if hasDiffStats}
+                          <span data-pr-diff-stats>
+                            <span class="text-ok">+{pr.additions ?? 0}</span>
+                            <span class="text-danger ml-0.5">−{pr.deletions ?? 0}</span>
+                            {#if pr.changed_files !== undefined}
+                              <span class="ml-1">{pr.changed_files} {pr.changed_files === 1 ? "file" : "files"}</span>
+                            {/if}
+                          </span>
+                        {/if}
+                        {#if pr.comment_count !== undefined && pr.comment_count > 0}
+                          <span class="inline-flex items-center gap-0.5" data-pr-comments title="{pr.comment_count} {pr.comment_count === 1 ? 'comment' : 'comments'}">
+                            <MessageSquare size={11} class="shrink-0" />
+                            {pr.comment_count}
+                          </span>
+                        {/if}
+                        <span class="gp-chip" data-tone={checkSummary.tone} data-pr-checks-badge>
+                          {checkSummary.label}
+                        </span>
+                        <span title="Open for {formatAge(openHours(pr, velocityNow))}">
                           open {formatAge(openHours(pr, velocityNow))}
                         </span>
                         {#if hoursToFirstReview(pr) !== null}
-                          <span class="ml-2 text-ok" title="First review came {formatAge(hoursToFirstReview(pr))} after opening">
+                          <span class="text-ok" title="First review came {formatAge(hoursToFirstReview(pr))} after opening">
                             reviewed +{formatAge(hoursToFirstReview(pr))}
                           </span>
                         {:else if !pr.is_draft}
-                          <span class="ml-2 text-warn" title="No review submitted yet">awaiting review</span>
+                          <span class="text-warn" title="No review submitted yet">awaiting review</span>
                         {/if}
                       </div>
                     </div>
                     <div class="flex items-center gap-1 shrink-0">
                       <button
                         type="button"
-                        onclick={() => (expandedPr = expandedPr === pr.number ? null : pr.number)}
+                        onclick={() => {
+                          const next = expandedPr === pr.number ? null : pr.number;
+                          expandedPr = next;
+                          if (next === pr.number) dismissPrPopover();
+                        }}
                         class="gp-icon-btn hover:text-accent"
                         aria-expanded={expandedPr === pr.number}
                         title={expandedPr === pr.number ? "Hide details" : "Details, review and merge"}
@@ -1364,6 +1486,16 @@
             {#if ctx.prs_truncated}
               <div class="mt-2 text-warn text-meta">Showing {ctx.pull_requests.length} pull requests; more open PRs exist. This is not complete coverage.</div>
             {/if}
+            <PullRequestHoverPopover
+              pr={hoveredPr}
+              anchor={hoveredPrAnchor}
+              onOpenUrl={(url) => void openExternal(url)}
+              onPointerEnter={clearPopoverTimers}
+              onPointerLeave={scheduleClosePrPopover}
+              onFocusIn={clearPopoverTimers}
+              onFocusOut={onPrPopoverFocusOut}
+              onDismiss={dismissPrPopover}
+            />
           {/if}
         </section>
 

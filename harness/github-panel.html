@@ -61,10 +61,29 @@
         return current === "main" ? [row("main")] : [row(current), row("main")];
       };
       const iso = (minutesAgo) => new Date(Date.now() - minutesAgo * 60_000).toISOString();
+      const checkItem = (name, status, conclusion = status.toUpperCase(), details_url = `https://github.com/acme/app/actions/runs/1/job/${name}`) => ({
+        name, status, conclusion, details_url,
+      });
+      const pr2Checks = [
+        checkItem("vitest-unit", "success"),
+        checkItem("cargo-clippy", "failure", "FAILURE"),
+        checkItem("webkit-harness", "pending", "IN_PROGRESS"),
+        checkItem("rust-tests", "failure", "TIMED_OUT"),
+        checkItem("svelte-check", "success"),
+        checkItem("design-lint", "success"),
+        checkItem("ipc-contract", "success"),
+        checkItem("type-contract", "success"),
+        checkItem("vite-build", "success"),
+        checkItem("headless-check", "success"),
+        checkItem("codecov/patch", "success"),
+      ];
       const pr = (number, extra = {}) => ({
         number, title: `PR ${number}`, state: "OPEN", head_ref: `topic-${number}`, base_ref: "main",
         url: `https://github.com/acme/app/pull/${number}`, is_draft: false, ci_status: "success",
-        created_at: iso(600 + number), updated_at: iso(60), review_decision: "APPROVED", first_review_at: iso(300), ...extra,
+        created_at: iso(600 + number), updated_at: iso(60), review_decision: "APPROVED", first_review_at: iso(300),
+        author: "ada", additions: 48, deletions: 12, changed_files: 4, comment_count: 2,
+        checks: [checkItem("ci-build", "success"), checkItem("vitest", "success")],
+        ...extra,
       });
       const withOutcome = (r) => ({ ...r, outcome: outcomeFor(r.status, r.conclusion) });
       const run = (id, extra = {}) => withOutcome({
@@ -94,9 +113,9 @@
         [A]: {
           available: true, cli_present: true, host: "github.com", owner: "acme", repo: "app", html_url: "https://github.com/acme/app",
           pull_requests: [
-            pr(1, { review_decision: "", first_review_at: "" }),
-            pr(2, { ci_status: "failure" }),
-            pr(3, { is_draft: true }),
+            pr(1, { review_decision: "", first_review_at: "", author: "grace" }),
+            pr(2, { ci_status: "failure", additions: 142, deletions: 27, changed_files: 6, comment_count: 3, checks: pr2Checks }),
+            pr(3, { is_draft: true, author: "linus" }),
             pr(4),
             pr(5, { ci_status: "failure" }),
           ],
@@ -195,11 +214,16 @@
           }
           return structuredClone(contexts[a.repoPath]);
         },
-        cmd_github_pr_view: (a) => ({
-          number: a.number, title: `PR ${a.number}`, state: "OPEN", url: `https://github.com/acme/app/pull/${a.number}`, is_draft: false,
-          author: "ada", head_ref: `topic-${a.number}`, base_ref: "main", head_oid: "c".repeat(40), body: "Adds repository search.", body_truncated: false,
-          additions: 12, deletions: 3, changed_files: 2, mergeable: "MERGEABLE", merge_state: "CLEAN", review_decision: "APPROVED", ci_status: "success",
-        }),
+        cmd_github_pr_view: (a) => {
+          const listed = contexts[A].pull_requests.find((p) => p.number === a.number);
+          return {
+            number: a.number, title: `PR ${a.number}`, state: "OPEN", url: `https://github.com/acme/app/pull/${a.number}`, is_draft: false,
+            author: listed?.author ?? "ada", head_ref: `topic-${a.number}`, base_ref: "main", head_oid: "c".repeat(40), body: "Adds repository search.", body_truncated: false,
+            additions: listed?.additions ?? 12, deletions: listed?.deletions ?? 3, changed_files: listed?.changed_files ?? 2,
+            mergeable: "MERGEABLE", merge_state: "CLEAN", review_decision: "APPROVED",
+            ci_status: listed?.ci_status ?? "success", checks: listed?.checks ?? [],
+          };
+        },
         // A merge takes the pull request out of the next listing, as on GitHub.
         cmd_github_pr_action: (a) => {
           if (a.action.kind === "merge") contexts[A].pull_requests = contexts[A].pull_requests.filter((p) => p.number !== a.action.number);
@@ -663,8 +687,43 @@
           check("and a Rescan that answers clears the could-not-check notice", () =>
             !buttons().find((b) => b.textContent.trim() === "Rescan") && runTitles()[0] === "run 1");
 
-          // ---- a merge's confirmation outlives the row it came from -------------------------
+          // ---- structured PR checks, zero-IPC hover popover, and expanded detail checks -----
+          const pr2Card = $(`[data-pr-card="2"]`, stage);
+          check("PR row renders author, diff stats, comments, and check count badge", () =>
+            Boolean(pr2Card) &&
+            pr2Card.textContent.includes("by ada") &&
+            pr2Card.textContent.includes("+142") &&
+            pr2Card.textContent.includes("6 files") &&
+            pr2Card.textContent.includes("2/11 failed"));
+          const viewsBeforeHover = count("cmd_github_pr_view");
+          pr2Card.dispatchEvent(new MouseEvent("mouseenter", { bubbles: false }));
+          await until(() => !!$(`[data-pr-hover-popover="2"]`));
+          const popover = $(`[data-pr-hover-popover="2"]`);
+          const popoverItems = $$("[data-pr-popover-checks] li", popover);
+          check("hovering a PR card opens the preview popover with zero cmd_github_pr_view calls", () =>
+            count("cmd_github_pr_view") === viewsBeforeHover &&
+            popoverItems.length === 8 &&
+            popoverItems[0].textContent.includes("cargo-clippy") &&
+            popoverItems[1].textContent.includes("rust-tests") &&
+            popoverItems[2].textContent.includes("webkit-harness") &&
+            popover.textContent.includes("+3 passing checks"));
+          window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+          await until(() => !$(`[data-pr-hover-popover="2"]`));
+          check("Escape dismisses the PR hover popover", () => !$(`[data-pr-hover-popover="2"]`));
+
           const detailOf = (n) => $(`[data-pr-detail="${n}"]`, stage);
+          buttonLabelled("Show details for pull request #2").click();
+          await until(() => !!detailOf(2) && !!$("[data-pr-detail-checks]", detailOf(2)));
+          const detailCheckItems = $$("[data-pr-detail-checks] li", detailOf(2));
+          check("expanding a PR lists all individual checks ordered by failure, pending, then success", () =>
+            detailCheckItems.length === 11 &&
+            detailCheckItems[0].textContent.includes("cargo-clippy") &&
+            detailCheckItems[1].textContent.includes("rust-tests") &&
+            detailCheckItems[2].textContent.includes("webkit-harness"));
+          buttonLabelled("Hide details for pull request #2").click();
+          await until(() => !detailOf(2));
+
+          // ---- a merge's confirmation outlives the row it came from -------------------------
           buttonLabelled("Show details for pull request #4").click();
           await until(() => detailOf(4)?.textContent.includes("by ada"));
           button("Merge…", detailOf(4)).click();

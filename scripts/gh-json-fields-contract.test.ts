@@ -47,6 +47,7 @@ const LISTINGS = [
     source: "github/actions.rs",
     struct: "GhWorkflow",
   },
+  { subcommand: "pr", fn: "list_pull_requests", source: "github/mod.rs", struct: "GhPullRequest" },
   { subcommand: "pr", fn: "pr_view_leading_args", source: "github/mod.rs", struct: "GhPullRequestDetail" },
   { subcommand: "pr", fn: "pr_worktree_view_argv", source: "github/pr_worktree.rs", struct: "GhPrWorktreeView" },
 ] as const;

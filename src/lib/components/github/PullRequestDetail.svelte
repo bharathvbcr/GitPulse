@@ -11,7 +11,16 @@
    * looked makes gh refuse instead of merging what was never shown.
    */
   import { invoke } from "../../ipc/invoke";
+  import { openExternal as openExternalUrl } from "../../desktop/openExternal";
+  import { CheckCircle2, ExternalLink, HelpCircle, LoaderCircle, XCircle } from "@lucide/svelte";
   import { describeFailure } from "../../ui/copy/describeFailure";
+  import {
+    checkToneClass,
+    formatCheckConclusion,
+    safeCheckUrl,
+    sortPrChecks,
+    summarizePrChecks,
+  } from "../../github/prChecks";
   import Skeleton from "../Skeleton.svelte";
   import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
   import { verdictLabel } from "../../stores/harnessStore";
@@ -110,6 +119,18 @@
   });
 
   const open = $derived(detail?.state === "OPEN");
+  const sortedChecks = $derived(detail ? sortPrChecks(detail.checks) : []);
+  const checkSummary = $derived(detail ? summarizePrChecks(detail.checks, detail.ci_status) : null);
+
+  async function openCheckLog(url: string) {
+    const safeUrl = safeCheckUrl(url);
+    if (!safeUrl) return;
+    try {
+      await openExternalUrl(safeUrl);
+    } catch (error) {
+      actionError = failure("open", "the check log", error);
+    }
+  }
 
   async function run(action: Parameters<typeof confirmAndRunPrAction>[1], done: string) {
     if (busy) return;
@@ -274,11 +295,56 @@
       <span>by {detail.author || "unknown"}</span>
       <span>{detail.head_ref} → {detail.base_ref} @ {shortHash(detail.head_oid)}</span>
       <span><span class="text-ok">+{detail.additions}</span> <span class="text-danger">−{detail.deletions}</span> in {detail.changed_files} files</span>
-      <span>CI {detail.ci_status}</span>
+      {#if checkSummary}
+        <span class="gp-chip" data-tone={checkSummary.tone} data-pr-detail-checks-badge>{checkSummary.label}</span>
+      {/if}
       <span>{detail.mergeable.toLowerCase()} · {detail.merge_state.toLowerCase()}</span>
       {#if detail.review_decision}<span>{detail.review_decision.toLowerCase().replace("_", " ")}</span>{/if}
       {#if !open}<span class="gp-chip" data-tone="neutral">{detail.state.toLowerCase()}</span>{/if}
     </div>
+    {#if sortedChecks.length > 0}
+      <div class="space-y-1.5 rounded-lg border border-edge bg-surface/50 p-2.5" data-pr-detail-checks>
+        <div class="flex items-center justify-between gap-2 text-micro text-textMuted">
+          <span class="font-medium">Checks ({sortedChecks.length})</span>
+          {#if checkSummary}
+            <span class="font-mono {checkToneClass(detail.ci_status)}">{checkSummary.label}</span>
+          {/if}
+        </div>
+        <ul class="max-h-52 overflow-auto space-y-1">
+          {#each sortedChecks as check, index (`${check.name}-${index}`)}
+            {@const safeUrl = safeCheckUrl(check.details_url)}
+            <li class="flex items-center justify-between gap-2 rounded-md bg-background/70 px-2 py-1 text-micro">
+              <div class="flex items-center gap-1.5 min-w-0">
+                {#if check.status === "failure"}
+                  <XCircle size={12} class="text-danger shrink-0" />
+                {:else if check.status === "pending"}
+                  <LoaderCircle size={12} class="text-warn shrink-0" />
+                {:else if check.status === "success"}
+                  <CheckCircle2 size={12} class="text-ok shrink-0" />
+                {:else}
+                  <HelpCircle size={12} class="text-textMuted shrink-0" />
+                {/if}
+                <span class="truncate text-textPrimary">{check.name || "Unnamed check"}</span>
+              </div>
+              <div class="flex items-center gap-1.5 shrink-0">
+                <span class="font-mono {checkToneClass(check.status)}">{formatCheckConclusion(check)}</span>
+                {#if safeUrl}
+                  <button
+                    type="button"
+                    class="gp-icon-btn hover:text-accent"
+                    onclick={() => void openCheckLog(safeUrl)}
+                    title="Open check log on GitHub"
+                    aria-label="Open log for {check.name || 'check'}"
+                  >
+                    <ExternalLink size={12} />
+                  </button>
+                {/if}
+              </div>
+            </li>
+          {/each}
+        </ul>
+      </div>
+    {/if}
     <div class="gp-segmented my-2 inline-flex p-0.5!" class:gp-liquid-tabs={macos} role="tablist" aria-label="Pull request view">
       <button
         type="button"
