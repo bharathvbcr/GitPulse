@@ -23,7 +23,7 @@ use crate::engine::git_writer::{
 use crate::engine::process::read_cancel::ReadScope;
 use crate::engine::{
     BranchInfo, BranchStatsReport, FileStatus, GitReader, GitWriter, OperationAction, RemoteChange,
-    RemoteList, RepoOperation, ResetMode, StashAction, SubmoduleChange, SubmoduleList,
+    RemoteList, RepoOperation, ResetMode, SignMode, StashAction, SubmoduleChange, SubmoduleList,
     WorktreeInfo,
 };
 use crate::github::avatars::{load_author_avatars, AuthorAvatarQuery, AuthorAvatarReport};
@@ -59,6 +59,7 @@ mod intel;
 mod isolation;
 mod knowledge;
 mod ledger_adopt;
+mod lfs;
 mod mods;
 mod payload;
 mod policy;
@@ -66,6 +67,7 @@ mod refs;
 mod remote;
 mod repo;
 mod runners;
+mod signing;
 mod staging;
 mod terminals;
 mod worktrees;
@@ -84,12 +86,14 @@ pub use intel::*;
 pub use isolation::*;
 pub use knowledge::*;
 pub use ledger_adopt::*;
+pub use lfs::*;
 pub use mods::*;
 pub use policy::*;
 pub use refs::*;
 pub use remote::*;
 pub use repo::*;
 pub use runners::*;
+pub use signing::*;
 pub use staging::*;
 pub use terminals::*;
 pub use worktrees::*;

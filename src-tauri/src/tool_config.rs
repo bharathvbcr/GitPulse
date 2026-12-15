@@ -1502,6 +1502,7 @@ pub const PINNED_FEATURES: &[&str] = &[
     "section:code:explorer",
     "section:history:graph",
     "section:insights:pulse",
+    "section:controls:lfs",
 ];
 
 /// Most ids one `features.disabled` list may hold, and the longest id.

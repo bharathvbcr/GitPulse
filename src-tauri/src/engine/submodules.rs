@@ -17,8 +17,9 @@
 //! spot. A submodule recorded in the index but missing from `.gitmodules` is
 //! still reported — that mismatch is itself a defect the user needs to see.
 
-use crate::engine::git_cli::{git_text, validate_repo};
-use crate::engine::git_writer::repo_mutation_lock;
+use crate::engine::git_cli::{git_text, resolve_git_common_dir, validate_repo};
+use crate::engine::git_writer::{repo_mutation_lock, validate_clone_url, validate_ref_name};
+use crate::engine::task_runner::{run_git_streaming, RepoTaskProgressEvent};
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -227,11 +228,20 @@ fn list_in(repo: &Path) -> Result<SubmoduleList, CommandError> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum SubmoduleChange {
-    /// Clone and check out submodules that are not yet initialized.
+    /// Add a new submodule from `url` at relative `path`, optionally tracking `branch`.
+    Add {
+        url: String,
+        path: String,
+        branch: Option<String>,
+    },
+    /// Clone and check out submodules that are not yet initialized, or update
+    /// them to the latest upstream commit when `remote` is true.
     /// `path: None` covers every submodule.
     Update {
         path: Option<String>,
         recursive: bool,
+        #[serde(default)]
+        remote: bool,
     },
     /// Rewrite each submodule's recorded URL from `.gitmodules` — the fix
     /// after an upstream moves.
@@ -241,13 +251,33 @@ pub enum SubmoduleChange {
     },
     /// Remove a submodule's working tree and its config entry.
     Deinit { path: String, force: bool },
+    /// Fully remove a submodule: deinit, `git rm`, and delete its cached `.git/modules` dir.
+    Remove { path: String, force: bool },
 }
 
 impl SubmoduleChange {
     pub fn argv(&self) -> Vec<&str> {
         match self {
-            SubmoduleChange::Update { path, recursive } => {
+            SubmoduleChange::Add { url, path, branch } => {
+                let mut argv = vec!["git", "submodule", "add"];
+                if let Some(b) = branch.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    argv.push("-b");
+                    argv.push(b);
+                }
+                argv.push("--");
+                argv.push(url);
+                argv.push(path);
+                argv
+            }
+            SubmoduleChange::Update {
+                path,
+                recursive,
+                remote,
+            } => {
                 let mut argv = vec!["git", "submodule", "update", "--init"];
+                if *remote {
+                    argv.push("--remote");
+                }
                 if *recursive {
                     argv.push("--recursive");
                 }
@@ -279,21 +309,70 @@ impl SubmoduleChange {
                 argv.push(path);
                 argv
             }
+            SubmoduleChange::Remove { path, force } => {
+                // Primary step argv; `remove_argvs` lists both git steps.
+                let mut argv = vec!["git", "submodule", "deinit"];
+                if *force {
+                    argv.push("--force");
+                }
+                argv.push("--");
+                argv.push(path);
+                argv
+            }
         }
     }
 
-    /// True when the change clones from the network.
-    fn is_network(&self) -> bool {
-        matches!(self, SubmoduleChange::Update { .. })
+    /// Both git commands executed by [`SubmoduleChange::Remove`], in order.
+    pub fn remove_argvs<'a>(path: &'a str, force: bool) -> [Vec<&'a str>; 2] {
+        let mut deinit = vec!["git", "submodule", "deinit"];
+        if force {
+            deinit.push("--force");
+        }
+        deinit.push("--");
+        deinit.push(path);
+
+        let mut rm = vec!["git", "rm"];
+        if force {
+            rm.push("-f");
+        }
+        rm.push("--");
+        rm.push(path);
+
+        [deinit, rm]
+    }
+
+    /// True when the change clones or fetches from the network.
+    pub fn is_network(&self) -> bool {
+        matches!(
+            self,
+            SubmoduleChange::Add { .. } | SubmoduleChange::Update { .. }
+        )
+    }
+
+    fn task_kind(&self) -> &'static str {
+        match self {
+            SubmoduleChange::Add { .. } => "submodule_add",
+            SubmoduleChange::Update { remote: true, .. } => "submodule_update_remote",
+            SubmoduleChange::Update { remote: false, .. } => "submodule_update",
+            SubmoduleChange::Sync { .. } => "submodule_sync",
+            SubmoduleChange::Deinit { .. } => "submodule_deinit",
+            SubmoduleChange::Remove { .. } => "submodule_remove",
+        }
     }
 
     fn target_path(&self) -> Option<&str> {
         match self {
+            SubmoduleChange::Add { path, .. }
+            | SubmoduleChange::Deinit { path, .. }
+            | SubmoduleChange::Remove { path, .. } => Some(path.as_str()),
             SubmoduleChange::Update { path, .. } | SubmoduleChange::Sync { path, .. } => {
                 path.as_deref()
             }
-            SubmoduleChange::Deinit { path, .. } => Some(path.as_str()),
         }
+    }
+
+    fn requires_existing_submodule(&self) -> bool {
+        !matches!(self, SubmoduleChange::Add { .. })
     }
 }
 
@@ -322,7 +401,7 @@ fn is_rooted(path: &str) -> bool {
     bytes.first().is_some_and(u8::is_ascii_alphabetic) && bytes.get(1) == Some(&b':')
 }
 
-fn validate_submodule_path(path: &str) -> Result<(), CommandError> {
+pub(crate) fn validate_submodule_path(path: &str) -> Result<(), CommandError> {
     if path.is_empty() || path.contains('\0') || path.chars().any(char::is_control) {
         return Err("Invalid submodule path".into());
     }
@@ -343,45 +422,126 @@ fn validate_submodule_path(path: &str) -> Result<(), CommandError> {
     Ok(())
 }
 
+/// Removes `.git/modules/<name>` if it exists and is strictly contained under
+/// `<git_common_dir>/modules`.
+fn remove_cached_module_dir(repo: &Path, name: &str) -> Result<(), CommandError> {
+    if validate_submodule_path(name).is_err() {
+        return Ok(());
+    }
+    let common_dir = resolve_git_common_dir(repo)?;
+    let modules_root = common_dir.join("modules");
+    if !modules_root.exists() {
+        return Ok(());
+    }
+    let candidate = modules_root.join(name);
+    if !candidate.exists() {
+        return Ok(());
+    }
+    let canonical_root = std::fs::canonicalize(&modules_root)
+        .map_err(|e| format!("Could not resolve .git/modules: {e}"))?;
+    let canonical_target = std::fs::canonicalize(&candidate)
+        .map_err(|e| format!("Could not resolve cached submodule directory: {e}"))?;
+    if !canonical_target.starts_with(&canonical_root) || canonical_target == canonical_root {
+        return Err("Refusing to remove module directory outside .git/modules".into());
+    }
+    std::fs::remove_dir_all(&canonical_target)
+        .map_err(|e| format!("Could not clean up cached submodule metadata: {e}").into())
+}
+
 /// Applies a submodule change, judging the rendered argv under the repo lock.
 pub fn apply_with<J, V>(
     repo_path: &str,
     change: &SubmoduleChange,
-    judge: J,
+    mut judge: J,
 ) -> Result<(V, String), CommandError>
 where
-    J: FnOnce(&[&str]) -> Result<V, CommandError>,
+    J: FnMut(&[&str]) -> Result<V, CommandError>,
+{
+    let mut noop = |_: &RepoTaskProgressEvent| {};
+    let (verdicts, output) = apply_streaming_with(repo_path, change, None, &mut judge, &mut noop)?;
+    let verdict = verdicts
+        .into_iter()
+        .next()
+        .ok_or_else(|| CommandError::from("No policy verdict recorded for submodule change"))?;
+    Ok((verdict, output))
+}
+
+/// Applies a submodule change with optional streamed progress and cooperative
+/// cancellation for network actions (`Add`, `Update`). Returns every policy
+/// verdict produced (two for `Remove`, one for all other variants).
+pub fn apply_streaming_with<J, V>(
+    repo_path: &str,
+    change: &SubmoduleChange,
+    operation_id: Option<&str>,
+    mut judge: J,
+    on_progress: &mut dyn FnMut(&RepoTaskProgressEvent),
+) -> Result<(Vec<V>, String), CommandError>
+where
+    J: FnMut(&[&str]) -> Result<V, CommandError>,
 {
     let repo = validate_repo(repo_path)?;
     if let Some(path) = change.target_path() {
         validate_submodule_path(path)?;
     }
+    if let SubmoduleChange::Add { url, branch, .. } = change {
+        validate_clone_url(url)?;
+        if let Some(b) = branch.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            validate_ref_name(b)?;
+        }
+    }
+
     let lock = repo_mutation_lock(&repo);
     let _guard = lock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-    // A named path must actually be a submodule. Without this, a typo becomes
-    // git's "pathspec did not match" — which reads as a missing file rather
-    // than a missing submodule.
+    // A named path must actually be a submodule for existing-submodule ops.
+    let mut matched_name: Option<String> = None;
     if let Some(path) = change.target_path() {
-        let known = list_in(&repo)?;
-        if !known.submodules.iter().any(|s| s.path == path) {
-            return Err(format!("No submodule at '{path}'").into());
+        if change.requires_existing_submodule() {
+            let known = list_in(&repo)?;
+            let Some(found) = known.submodules.iter().find(|s| s.path == path) else {
+                return Err(format!("No submodule at '{path}'").into());
+            };
+            matched_name = Some(found.name.clone());
         }
     }
 
     if change.is_network() {
         crate::engine::git_cli::require_git_for_clone(true)?;
     }
+
+    if let SubmoduleChange::Remove { path, force } = change {
+        let [deinit_argv, rm_argv] = SubmoduleChange::remove_argvs(path, *force);
+        let v1 = judge(&deinit_argv)?;
+        let v2 = judge(&rm_argv)?;
+        let out1 = git_text(repo.as_path(), &deinit_argv[1..])?;
+        let out2 = git_text(repo.as_path(), &rm_argv[1..])?;
+        let module_name = matched_name.as_deref().unwrap_or(path.as_str());
+        remove_cached_module_dir(repo.as_path(), module_name)?;
+        let combined = [out1.trim(), out2.trim()]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Ok((vec![v1, v2], combined));
+    }
+
     let argv = change.argv();
     let verdict = judge(&argv)?;
     let output = if change.is_network() {
-        crate::engine::git_cli::git_text_network(repo.as_path(), &argv[1..])?
+        run_git_streaming(
+            repo.as_path(),
+            &argv[1..],
+            change.task_kind(),
+            operation_id,
+            None,
+            on_progress,
+        )?
     } else {
         git_text(repo.as_path(), &argv[1..])?
     };
-    Ok((verdict, output))
+    Ok((vec![verdict], output))
 }
 
 #[cfg(test)]
@@ -512,6 +672,7 @@ mod tests {
         let change = SubmoduleChange::Update {
             path: Some("vendor/lib".into()),
             recursive: true,
+            remote: false,
         };
         assert_eq!(
             change.argv(),
@@ -526,11 +687,60 @@ mod tests {
             ]
         );
 
+        let remote_change = SubmoduleChange::Update {
+            path: Some("vendor/lib".into()),
+            recursive: false,
+            remote: true,
+        };
+        assert_eq!(
+            remote_change.argv(),
+            vec![
+                "git",
+                "submodule",
+                "update",
+                "--init",
+                "--remote",
+                "--",
+                "vendor/lib"
+            ]
+        );
+
         let all = SubmoduleChange::Update {
             path: None,
             recursive: false,
+            remote: false,
         };
         assert_eq!(all.argv(), vec!["git", "submodule", "update", "--init"]);
+    }
+
+    #[test]
+    fn add_and_remove_build_exact_argvs() {
+        let add = SubmoduleChange::Add {
+            url: "https://example.test/lib.git".into(),
+            path: "vendor/lib".into(),
+            branch: Some("main".into()),
+        };
+        assert_eq!(
+            add.argv(),
+            vec![
+                "git",
+                "submodule",
+                "add",
+                "-b",
+                "main",
+                "--",
+                "https://example.test/lib.git",
+                "vendor/lib",
+            ]
+        );
+        assert!(add.is_network());
+
+        let [deinit, rm] = SubmoduleChange::remove_argvs("vendor/lib", true);
+        assert_eq!(
+            deinit,
+            vec!["git", "submodule", "deinit", "--force", "--", "vendor/lib"]
+        );
+        assert_eq!(rm, vec!["git", "rm", "-f", "--", "vendor/lib"]);
     }
 
     #[test]
@@ -573,7 +783,14 @@ mod tests {
     fn only_update_is_treated_as_network_work() {
         assert!(SubmoduleChange::Update {
             path: None,
-            recursive: false
+            recursive: false,
+            remote: false,
+        }
+        .is_network());
+        assert!(SubmoduleChange::Add {
+            url: "https://example.test/lib.git".into(),
+            path: "vendor/lib".into(),
+            branch: None,
         }
         .is_network());
         assert!(!SubmoduleChange::Sync {
@@ -582,6 +799,11 @@ mod tests {
         }
         .is_network());
         assert!(!SubmoduleChange::Deinit {
+            path: "x".into(),
+            force: false
+        }
+        .is_network());
+        assert!(!SubmoduleChange::Remove {
             path: "x".into(),
             force: false
         }

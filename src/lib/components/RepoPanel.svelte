@@ -654,6 +654,19 @@
           </span>
         </div>
         <div class="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            data-variant="ghost"
+            onclick={() => {
+              repoStore.setViewSection("controls", "submodules");
+              repoStore.setActiveTab("controls");
+            }}
+            title="Open Repository Controls to add, update from remote, or remove submodules"
+          >
+            <span>Manage</span>
+          </button>
           {#if syncable.length > 0}
             <button
               type="button"

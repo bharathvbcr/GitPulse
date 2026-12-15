@@ -344,6 +344,9 @@ export const CONTRACTS = Object.freeze([
   { label: "stash", rustPath: rust("engine", "stash.rs"), tsPath: ts("repos", "stash.ts"), structs: ["StashEntry", "StashList"] },
   { label: "remotes", rustPath: rust("engine", "remotes.rs"), tsPath: ts("repos", "remotes.ts"), structs: ["RemoteInfo", "RemoteList"] },
   { label: "submodules", rustPath: rust("engine", "submodules.rs"), tsPath: ts("repos", "submodules.ts"), structs: ["SubmoduleInfo", "SubmoduleList"] },
+  { label: "lfs", rustPath: rust("engine", "lfs.rs"), tsPath: ts("repos", "lfs.ts"), structs: ["LfsVersionInfo", "LfsTrackedPattern", "LfsFileEntry", "LfsLockInfo", "LfsStatusReport", "LfsLockList"] },
+  { label: "task-runner", rustPath: rust("engine", "task_runner.rs"), tsPath: ts("repos", "lfs.ts"), structs: ["RepoTaskProgressEvent"] },
+  { label: "signing", rustPath: rust("engine", "signing.rs"), tsPath: ts("repos", "signing.ts"), structs: ["GitSigningConfig", "GitSigningConfigUpdate", "SigningKeyInfo", "SigningKeyInventory", "SigningReadinessReport"] },
   // Events are a second wire surface: emitted payloads, not command returns.
   { label: "repo-events", rustPath: rust("watcher", "mod.rs"), tsPath: ts("repos", "events.ts"), structs: ["RepoChangedPayload", "RepoChange"] },
   { label: "native-menu-state", rustPath: rust("desktop", "state.rs"), tsPath: ts("desktop", "menuState.ts"), structs: ["MenuState", "MenuLabel", "MenuRepository", "StatusCard", "MenuAgentRequest"] },

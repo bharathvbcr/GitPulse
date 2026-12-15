@@ -387,6 +387,19 @@
       {/if}
     {/snippet}
     {#snippet actions()}
+      <button
+        type="button"
+        onclick={() => {
+          repoStore.setViewSection("controls", "lfs");
+          repoStore.setActiveTab("controls");
+        }}
+        class="gp-btn"
+        data-size="sm"
+        title="Open Git LFS controls to pull, fetch, prune, or lock large assets"
+      >
+        <Boxes size={13} />
+        Manage LFS
+      </button>
       {#if report}
         <button
           type="button"

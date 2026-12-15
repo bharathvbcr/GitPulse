@@ -863,13 +863,22 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       ),
     // `allowSecrets` is the person's "Commit anyway" after the secret scan
     // refused this commit (`secret_scan_blocked`); nothing else passes it.
-    commit: async (message: string, amend: boolean = false, allowSecrets: boolean = false) =>
+    commit: async (
+      message: string,
+      amend: boolean = false,
+      allowSecrets: boolean = false,
+      signMode?: "default" | "sign" | "no_sign",
+    ) =>
       runMutating("commit", message.split("\n")[0].slice(0, 80), (path) =>
-        invokeFn("cmd_commit", { repoPath: path, message, amend, allowSecrets }),
+        invokeFn("cmd_commit", { repoPath: path, message, amend, allowSecrets, signMode }),
       ),
-    quickCommit: async (message: string, allowSecrets: boolean = false) =>
+    quickCommit: async (
+      message: string,
+      allowSecrets: boolean = false,
+      signMode?: "default" | "sign" | "no_sign",
+    ) =>
       runMutating("commit", message.split("\n")[0].slice(0, 80), (path) =>
-        invokeFn("cmd_quick_commit", { repoPath: path, message, allowSecrets }),
+        invokeFn("cmd_quick_commit", { repoPath: path, message, allowSecrets, signMode }),
       ),
     checkoutBranch: async (branchName: string) =>
       runMutating("checkout", branchName, (path) =>

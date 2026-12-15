@@ -19,6 +19,7 @@ export const AGENT_FOCUS_HIDDEN_VIEWS: readonly ViewTab[] = [
   "code",
   "history",
   "insights",
+  "controls",
 ] as const;
 
 export interface FocusPresetSnapshot {

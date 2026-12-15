@@ -16,6 +16,7 @@ pub mod gix_status;
 pub mod handoff;
 pub mod land_proposals;
 pub mod land_queue;
+pub mod lfs;
 pub mod merge_tree;
 #[cfg(test)]
 mod merge_tree_adversarial_tests;
@@ -28,9 +29,11 @@ pub mod provenance;
 pub mod ref_cache;
 pub mod remotes;
 pub mod repo_op;
+pub mod signing;
 pub mod sqlite_wal;
 pub mod stash;
 pub mod submodules;
+pub mod task_runner;
 pub mod text_shape;
 pub mod tuning_apply;
 pub mod turn_checkpoint;
@@ -70,7 +73,7 @@ pub use git_reader::{
 };
 pub use git_writer::{
     GitWriter, OpRefEntry, OpSnapshotList, OpSnapshotSummary, OpUndoExpectation, OpUndoOutcome,
-    OpUndoPlan, RebaseActionKind, RebaseStep, ResetMode,
+    OpUndoPlan, RebaseActionKind, RebaseStep, ResetMode, SignMode,
 };
 pub use provenance::{ProvenanceFreshness, SessionEpisodeNote, VerificationNote};
 pub use remotes::{RemoteChange, RemoteInfo, RemoteList};

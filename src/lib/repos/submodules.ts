@@ -28,9 +28,11 @@ export interface SubmoduleInfo {
 
 /** Mirrors the Rust `SubmoduleChange`, an internally tagged enum. */
 export type SubmoduleChange =
-  | { kind: "update"; path: string | null; recursive: boolean }
+  | { kind: "add"; url: string; path: string; branch: string | null }
+  | { kind: "update"; path: string | null; recursive: boolean; remote?: boolean }
   | { kind: "sync"; path: string | null; recursive: boolean }
-  | { kind: "deinit"; path: string; force: boolean };
+  | { kind: "deinit"; path: string; force: boolean }
+  | { kind: "remove"; path: string; force: boolean };
 
 /** Wire shape of `cmd_list_submodules`. A bare array could not say when the cap cut embeds. */
 export interface SubmoduleList {
@@ -161,7 +163,7 @@ export function blockedInitializeReason(sub: SubmoduleInfo): string | null {
 
 /** True for changes that discard a checked-out submodule's contents. */
 export function isDestructiveSubmoduleChange(change: SubmoduleChange): boolean {
-  return change.kind === "deinit";
+  return change.kind === "deinit" || change.kind === "remove";
 }
 
 /**
@@ -184,7 +186,14 @@ export function canSync(sub: SubmoduleInfo): boolean {
 
 export function submoduleChangeConsequence(change: SubmoduleChange): string {
   switch (change.kind) {
+    case "add":
+      return `Clones '${change.url}' into '${change.path}' and registers it in .gitmodules.`;
     case "update":
+      if (change.remote) {
+        return change.path
+          ? "Fetches and updates this submodule to the latest commit on its tracked remote branch."
+          : "Fetches and updates every submodule to the latest commits on their tracked remote branches.";
+      }
       return change.path
         ? "Clones and checks out this submodule at the commit this repository records."
         : "Clones and checks out every submodule at the commits this repository records.";
@@ -192,6 +201,8 @@ export function submoduleChangeConsequence(change: SubmoduleChange): string {
       return "Rewrites each submodule's configured URL from .gitmodules — the fix after an upstream moves.";
     case "deinit":
       return `Removes the working copy at '${change.path}'. Uncommitted changes inside it are lost; the recorded commit in this repository is untouched.`;
+    case "remove":
+      return `Deinitializes '${change.path}', removes it from .gitmodules and the index, and deletes its cached .git/modules metadata. Uncommitted changes inside it are lost.`;
   }
 }
 

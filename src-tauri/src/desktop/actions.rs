@@ -44,6 +44,7 @@ pub const TAB_HISTORY: &str = "tab-history";
 pub const TAB_CODE: &str = "tab-code";
 pub const TAB_INSIGHTS: &str = "tab-insights";
 pub const TAB_MAVI: &str = "tab-mavi";
+pub const TAB_CONTROLS: &str = "tab-controls";
 /// Fleet is workspace-scoped, not a repository view, so it is deliberately
 /// NOT a `tab-*` id: those are parsed back into a `ViewTab` and stored on the
 /// active repository's session, which is exactly what Fleet must not be.
@@ -133,6 +134,14 @@ pub const SECTION_MENUS: &[SectionMenu] = &[
             ("section:insights:storage", "Storage"),
         ],
     },
+    SectionMenu {
+        title: "Controls",
+        entries: &[
+            ("section:controls:lfs", "Git LFS"),
+            ("section:controls:submodules", "Submodules"),
+            ("section:controls:signing", "Commit Signing"),
+        ],
+    },
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -180,6 +189,7 @@ pub enum NativeAction {
     TabCode,
     TabInsights,
     TabMavi,
+    TabControls,
     Fleet,
     Agents,
     TerminalDock,
@@ -264,6 +274,7 @@ impl NativeAction {
             TAB_CODE => Self::TabCode,
             TAB_INSIGHTS => Self::TabInsights,
             TAB_MAVI => Self::TabMavi,
+            TAB_CONTROLS => Self::TabControls,
             FLEET => Self::Fleet,
             AGENTS => Self::Agents,
             TERMINAL_DOCK => Self::TerminalDock,
@@ -339,6 +350,7 @@ impl NativeAction {
             Self::TabCode => TAB_CODE,
             Self::TabInsights => TAB_INSIGHTS,
             Self::TabMavi => TAB_MAVI,
+            Self::TabControls => TAB_CONTROLS,
             Self::Fleet => FLEET,
             Self::Agents => AGENTS,
             Self::TerminalDock => TERMINAL_DOCK,

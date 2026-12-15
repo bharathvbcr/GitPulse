@@ -42,7 +42,7 @@ describe("visibleViewNav", () => {
 
   it("drops the hidden ones, keeping registry order for the rest", () => {
     const shown = shownTabs(["code", "insights"], "history");
-    expect(shown).toEqual(["work", "mavi", "history"]);
+    expect(shown).toEqual(["work", "mavi", "history", "controls"]);
   });
 
   it("keeps showing the active view even when it is hidden", () => {
@@ -124,6 +124,7 @@ describe("sanitizeViewOrder & orderedViewNav", () => {
       "work",
       "mavi",
       "history",
+      "controls",
     ]);
     expect(orderedViewNav(["insights", "code"]).map((v) => v.id)).toEqual([
       "insights",
@@ -131,6 +132,7 @@ describe("sanitizeViewOrder & orderedViewNav", () => {
       "work",
       "mavi",
       "history",
+      "controls",
     ]);
   });
 });

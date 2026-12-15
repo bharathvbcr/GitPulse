@@ -234,18 +234,37 @@ pub async fn cmd_list_submodules(repo_path: String) -> Result<SubmoduleList, Ipc
     off_thread(move || crate::engine::submodules::list(&repo_path)).await
 }
 
-/// Initializes, syncs, or deinitializes submodules.
+/// Adds, initializes, updates, syncs, deinitializes, or removes submodules.
 #[tauri::command(async)]
 pub async fn cmd_submodule_change(
+    app: AppHandle,
     repo_path: String,
     change: SubmoduleChange,
+    operation_id: Option<String>,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
-        let (policy, output) =
-            crate::engine::submodules::apply_with(&repo_path, &change, |argv| {
-                guard(&repo_path, argv).map_err(CommandError::from)
-            })?;
-        Ok(Guarded { policy, output })
+        use crate::engine::task_runner::{RepoTaskProgressEvent, REPO_TASK_PROGRESS_EVENT};
+        use tauri::Emitter;
+        let fold = VerdictFold::default();
+        let mut on_progress = |event: &RepoTaskProgressEvent| {
+            if let Err(err) = app.emit(REPO_TASK_PROGRESS_EVENT, event.clone()) {
+                log::debug!("repo-task-progress event not delivered: {err}");
+            }
+        };
+        let (verdicts, output) = crate::engine::submodules::apply_streaming_with(
+            &repo_path,
+            &change,
+            operation_id.as_deref(),
+            |argv| guard(&repo_path, argv).map_err(CommandError::from),
+            &mut on_progress,
+        )?;
+        for verdict in verdicts {
+            fold.record(verdict);
+        }
+        Ok(Guarded {
+            policy: fold.finish().unwrap_or_else(no_git_verdict),
+            output,
+        })
     })
     .await
 }

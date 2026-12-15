@@ -10,11 +10,14 @@ import {
   GitGraph,
   HardDrive,
   HeartPulse,
+  KeyRound,
   LayoutDashboard,
   MessagesSquare,
   ListChecks,
   Network,
+  Package,
   Search,
+  SlidersHorizontal,
   TestTube,
 } from "@lucide/svelte";
 import type { ViewTab } from "../repos/persist";
@@ -37,6 +40,7 @@ export const VIEW_ICONS: Readonly<Record<ViewTab, ViewIcon>> = {
   code: CodeXml,
   history: GitCommitHorizontal,
   insights: ChartNoAxesCombined,
+  controls: SlidersHorizontal,
 };
 
 export const SECTION_ICONS: Readonly<Record<ViewTab, Readonly<Record<string, ViewIcon>>>> = {
@@ -59,6 +63,11 @@ export const SECTION_ICONS: Readonly<Record<ViewTab, Readonly<Record<string, Vie
     coverage: TestTube,
     health: HeartPulse,
     storage: HardDrive,
+  },
+  controls: {
+    lfs: HardDrive,
+    submodules: Package,
+    signing: KeyRound,
   },
 };
 

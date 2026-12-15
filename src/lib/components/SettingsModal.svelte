@@ -2132,6 +2132,29 @@
                 />
               {:else if entry.id === "hygiene"}
                 <div class="flex flex-col gap-4">
+                  {#if $repoStore.currentPath && filter.all}
+                    <section class="gp-card p-4 flex flex-wrap items-center justify-between gap-3">
+                      <div class="min-w-0">
+                        <h3 class="gp-label">Commit signing &amp; repository controls</h3>
+                        <p class="text-micro text-textMuted mt-0.5">
+                          Configure GPG or SSH commit signing keys, manage Git LFS tracking and locks, or administer submodules.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        class="gp-btn shrink-0"
+                        data-size="sm"
+                        onclick={() => {
+                          repoStore.setViewSection("controls", "signing");
+                          repoStore.setActiveTab("controls");
+                          onClose?.();
+                        }}
+                      >
+                        <ShieldCheck size={12} />
+                        <span>Open Commit Signing</span>
+                      </button>
+                    </section>
+                  {/if}
                   <div class="gp-card p-4" data-setting="hygiene-defaults" hidden={!shown("hygiene-defaults")}>
                     {#if isOpen && activeSection === "hygiene"}<HygieneDefaultsPanel />{/if}
                   </div>

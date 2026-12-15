@@ -120,6 +120,7 @@ fn a_person_can_commit_past_the_refusal() {
         "test: fixture",
         false,
         Policy::HumanOverride,
+        crate::engine::SignMode::Default,
     )
     .expect("the override commits");
     assert_eq!(
@@ -142,8 +143,13 @@ fn quick_commit_scans_what_add_all_staged() {
     let err = GitWriter::quick_commit(&path_of(&dir), "chore: everything").expect_err("blocked");
     assert_eq!(err.kind(), IpcErrorKind::SecretScanBlocked);
     assert_eq!(head(&dir), before);
-    GitWriter::quick_commit_with_policy(&path_of(&dir), "chore: everything", Policy::HumanOverride)
-        .expect("override commits");
+    GitWriter::quick_commit_with_policy(
+        &path_of(&dir),
+        "chore: everything",
+        Policy::HumanOverride,
+        crate::engine::SignMode::Default,
+    )
+    .expect("override commits");
 }
 
 #[test]
@@ -297,7 +303,14 @@ fn removing_a_committed_token_is_not_blocked() {
         &format!("token={}\nkeep\n", github_pat()),
     );
     git_in(dir.path(), &["add", "old.cfg"]);
-    GitWriter::commit_with_policy(&path_of(&dir), "old", false, Policy::HumanOverride).unwrap();
+    GitWriter::commit_with_policy(
+        &path_of(&dir),
+        "old",
+        false,
+        Policy::HumanOverride,
+        crate::engine::SignMode::Default,
+    )
+    .unwrap();
     write(dir.path(), "old.cfg", "keep\n");
     git_in(dir.path(), &["add", "old.cfg"]);
     GitWriter::commit(&path_of(&dir), "remove the token", false)

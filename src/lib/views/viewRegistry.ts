@@ -228,6 +228,36 @@ export const VIEW_REGISTRY: Readonly<Record<ViewTab, ViewRegistration>> = {
       },
     ],
   },
+  controls: {
+    id: "controls",
+    label: "Controls",
+    summary:
+      "Centralized repository operations: Git LFS transfers and locks, submodule lifecycle management, and GPG or SSH commit signing.",
+    paletteCommand: "Open Repository Controls — Git LFS, Submodules, and Commit Signing",
+    sections: [
+      {
+        id: "lfs",
+        label: "Git LFS",
+        summary:
+          "Pull, fetch, and prune large LFS assets with live progress, track patterns in .gitattributes, and manage file locks.",
+        paletteCommand: "Open Repository Controls — Git LFS",
+      },
+      {
+        id: "submodules",
+        label: "Submodules",
+        summary:
+          "Add, initialize, update from remote, sync, deinit, or remove embedded submodules with streamed clone progress.",
+        paletteCommand: "Open Repository Controls — Submodules",
+      },
+      {
+        id: "signing",
+        label: "Commit Signing",
+        summary:
+          "Configure GPG or SSH commit signing at local or global scope, pick discovered local keys, and run a readiness check.",
+        paletteCommand: "Open Repository Controls — Commit Signing",
+      },
+    ],
+  },
 };
 
 /**

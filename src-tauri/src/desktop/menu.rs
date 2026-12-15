@@ -57,6 +57,7 @@ const VIEW_TAB_BINDINGS_MACOS: &[(&str, &str, &str)] = &[
     (actions::TAB_HISTORY, "History", "CmdOrCtrl+Alt+2"),
     (actions::TAB_INSIGHTS, "Insights", "CmdOrCtrl+Alt+3"),
     (actions::TAB_MAVI, "Mavi", "CmdOrCtrl+Alt+4"),
+    (actions::TAB_CONTROLS, "Controls", "CmdOrCtrl+Alt+5"),
 ];
 
 /// View-menu digit shortcuts on Windows and Linux: Ctrl+Shift+1–4. Not
@@ -69,6 +70,7 @@ const VIEW_TAB_BINDINGS_OTHER: &[(&str, &str, &str)] = &[
     (actions::TAB_HISTORY, "History", "Ctrl+Shift+2"),
     (actions::TAB_INSIGHTS, "Insights", "Ctrl+Shift+3"),
     (actions::TAB_MAVI, "Mavi", "Ctrl+Shift+4"),
+    (actions::TAB_CONTROLS, "Controls", "Ctrl+Shift+5"),
 ];
 
 /// Nine digits are available; consolidation frees them as views merge, and

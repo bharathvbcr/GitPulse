@@ -119,26 +119,22 @@ pub async fn cmd_commit(
     message: String,
     amend: bool,
     allow_secrets: Option<bool>,
+    sign_mode: Option<SignMode>,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
+        let sign_mode = sign_mode.unwrap_or_default();
         // Mirror GitWriter::commit_inner's branching exactly so the judged
         // line is the line that would run: an amend with an empty message is
-        // `commit --amend --no-edit`, never a fictional `-m ''`.
-        let argv: Vec<&str> = if amend && message.is_empty() {
-            vec!["git", "commit", "--amend", "--no-edit"]
-        } else {
-            let mut argv = vec!["git", "commit", "-m", message.as_str()];
-            if amend {
-                argv.push("--amend");
-            }
-            argv
-        };
+        // `commit [--gpg-sign|--no-gpg-sign] --amend --no-edit`, never a fictional `-m ''`.
+        let owned = commit_amend_argv(&message, amend, sign_mode);
+        let argv: Vec<&str> = owned.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &argv)?;
         let output = GitWriter::commit_with_policy(
             &repo_path,
             &message,
             amend,
             secret_policy(allow_secrets),
+            sign_mode,
         )?;
         // After the commit landed, and unable to fail it: a local caller
         // record of the type the user actually committed, when that setting
@@ -160,13 +156,15 @@ pub async fn cmd_quick_commit(
     repo_path: String,
     message: String,
     allow_secrets: Option<bool>,
+    sign_mode: Option<SignMode>,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
+        let sign_mode = sign_mode.unwrap_or_default();
         let add_argv: Vec<&str> = std::iter::once("git")
             .chain(GitWriter::QUICK_COMMIT_ADD_ARGV.iter().copied())
             .collect();
         let add_policy = guard(&repo_path, &add_argv)?;
-        let commit_owned = commit_amend_argv(&message, false);
+        let commit_owned = commit_amend_argv(&message, false, sign_mode);
         let commit_argv: Vec<&str> = commit_owned.iter().map(String::as_str).collect();
         let commit_policy = guard(&repo_path, &commit_argv)?;
         let policy = strictest_verdict(add_policy, commit_policy);
@@ -174,6 +172,7 @@ pub async fn cmd_quick_commit(
             &repo_path,
             &message,
             secret_policy(allow_secrets),
+            sign_mode,
         )?;
         crate::lappi::record_commit_outcome(&repo_path, &message);
         Ok(Guarded { policy, output })
@@ -225,8 +224,11 @@ pub(super) fn discard_file_op(repo_path: &str, file_path: &str) -> &'static str 
 /// for `(message, amend)`. Kept in lockstep with that private fn by test
 /// (`commit_amend_argv_mirrors_commit_inner`); if the writer ever changes flag
 /// shape or order, both must move together.
-pub(super) fn commit_amend_argv(message: &str, amend: bool) -> Vec<String> {
+pub(super) fn commit_amend_argv(message: &str, amend: bool, sign_mode: SignMode) -> Vec<String> {
     let mut args = vec!["git".to_string(), "commit".to_string()];
+    if let Some(flag) = sign_mode.flag() {
+        args.push(flag.into());
+    }
     if amend && message.is_empty() {
         args.push("--amend".into());
         args.push("--no-edit".into());

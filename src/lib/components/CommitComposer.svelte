@@ -10,7 +10,8 @@
     type AiGeneration,
     type PolicyVerdict,
   } from "../stores/harnessStore";
-  import { Send, Sparkles, AlertTriangle, ShieldCheck, ShieldAlert, Loader } from "@lucide/svelte";
+  import { Send, Sparkles, AlertTriangle, ShieldCheck, ShieldAlert, Loader, KeyRound } from "@lucide/svelte";
+  import { nextSignMode, signModeLabel, signModeTooltip, type SignMode } from "../repos/signing";
   import AgentCommitMenu from "./AgentCommitMenu.svelte";
   import { AGENT_COMMIT_CLEAN } from "../commit/agentCommit";
   import Checkbox from "./Checkbox.svelte";
@@ -66,6 +67,7 @@
   let commitMessage = $derived($commitDraft);
   let isAmending = $derived($repoStore.isAmending);
   let includeUnstaged = $state(false);
+  let signMode = $state<SignMode>("default");
   let isGenerating = $state(false);
   let generation = $state<AiGeneration | null>(null);
   let aiError = $state<string | null>(null);
@@ -247,8 +249,8 @@
     try {
       await finishCommit(
         useQuick
-          ? await repoStore.quickCommit(message, allowSecrets)
-          : await repoStore.commit(message, isAmending, allowSecrets),
+          ? await repoStore.quickCommit(message, allowSecrets, signMode)
+          : await repoStore.commit(message, isAmending, allowSecrets, signMode),
         epoch,
       );
     } finally {
@@ -563,6 +565,18 @@
           onchange={(next) => (includeUnstaged = next)}
         />
       </span>
+      <button
+        type="button"
+        class="gp-btn shrink-0 whitespace-nowrap"
+        data-size="sm"
+        data-variant={signMode === "sign" ? "primary" : "ghost"}
+        title={signModeTooltip(signMode)}
+        aria-label={signModeTooltip(signMode)}
+        onclick={() => (signMode = nextSignMode(signMode))}
+      >
+        <KeyRound size={11} />
+        <span>{signModeLabel(signMode)}</span>
+      </button>
     </div>
     <div
       role="group"

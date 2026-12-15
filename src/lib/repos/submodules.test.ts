@@ -122,10 +122,12 @@ describe("initializableSubmodules", () => {
 
 describe("change consequences", () => {
   const changes: SubmoduleChange[] = [
-    { kind: "update", path: null, recursive: true },
-    { kind: "update", path: "vendor/lib", recursive: false },
+    { kind: "add", url: "https://example.test/lib.git", path: "vendor/lib", branch: "main" },
+    { kind: "update", path: null, recursive: true, remote: false },
+    { kind: "update", path: "vendor/lib", recursive: false, remote: true },
     { kind: "sync", path: null, recursive: false },
     { kind: "deinit", path: "vendor/lib", force: true },
+    { kind: "remove", path: "vendor/lib", force: false },
   ];
 
   it("describes every change", () => {
@@ -134,13 +136,17 @@ describe("change consequences", () => {
     }
   });
 
-  it("treats deinit as destructive and says what is lost", () => {
+  it("treats deinit and remove as destructive and says what is lost", () => {
     expect(isDestructiveSubmoduleChange({ kind: "deinit", path: "x", force: false })).toBe(true);
+    expect(isDestructiveSubmoduleChange({ kind: "remove", path: "x", force: false })).toBe(true);
+    expect(isDestructiveSubmoduleChange({ kind: "add", url: "https://example.test/x.git", path: "x", branch: null })).toBe(false);
     expect(isDestructiveSubmoduleChange({ kind: "update", path: null, recursive: false })).toBe(false);
     expect(isDestructiveSubmoduleChange({ kind: "sync", path: null, recursive: false })).toBe(false);
-    const text = submoduleChangeConsequence({ kind: "deinit", path: "vendor/lib", force: true });
-    expect(text).toContain("Uncommitted changes inside it are lost");
-    expect(text).toContain("vendor/lib");
+    const deinitText = submoduleChangeConsequence({ kind: "deinit", path: "vendor/lib", force: true });
+    expect(deinitText).toContain("Uncommitted changes inside it are lost");
+    expect(deinitText).toContain("vendor/lib");
+    const removeText = submoduleChangeConsequence({ kind: "remove", path: "vendor/lib", force: false });
+    expect(removeText).toContain("vendor/lib");
   });
 
   it("distinguishes updating one submodule from updating all of them", () => {

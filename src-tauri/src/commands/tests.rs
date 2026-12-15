@@ -442,17 +442,29 @@ fn conflict_save_surfaces_the_file_verdict_not_only_the_last_command() {
 #[test]
 fn commit_amend_argv_mirrors_commit_inner() {
     assert_eq!(
-        commit_amend_argv("feat: thing", false),
+        commit_amend_argv("feat: thing", false, SignMode::Default),
         vec!["git", "commit", "-m", "feat: thing"]
     );
     assert_eq!(
-        commit_amend_argv("feat: thing", true),
+        commit_amend_argv("feat: thing", true, SignMode::Default),
         vec!["git", "commit", "-m", "feat: thing", "--amend"]
     );
     // The Squash/Fixup path amends with no message at all.
     assert_eq!(
-        commit_amend_argv("", true),
+        commit_amend_argv("", true, SignMode::Default),
         vec!["git", "commit", "--amend", "--no-edit"]
+    );
+    assert_eq!(
+        commit_amend_argv("feat: signed", false, SignMode::Sign),
+        vec!["git", "commit", "-S", "-m", "feat: signed"]
+    );
+    assert_eq!(
+        commit_amend_argv("feat: unsigned", false, SignMode::NoSign),
+        vec!["git", "commit", "--no-gpg-sign", "-m", "feat: unsigned"]
+    );
+    assert_eq!(
+        commit_amend_argv("", true, SignMode::Sign),
+        vec!["git", "commit", "-S", "--amend", "--no-edit"]
     );
 }
 
@@ -464,8 +476,12 @@ fn quick_commit_gates_add_all_then_commit_minus_m() {
         .collect();
     assert_eq!(add_argv, vec!["git", "add", "--all"]);
     assert_eq!(
-        commit_amend_argv("feat: all", false),
+        commit_amend_argv("feat: all", false, SignMode::Default),
         vec!["git", "commit", "-m", "feat: all"]
+    );
+    assert_eq!(
+        commit_amend_argv("feat: all", false, SignMode::Sign),
+        vec!["git", "commit", "-S", "-m", "feat: all"]
     );
 }
 

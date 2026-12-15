@@ -73,6 +73,7 @@ describe("viewRegistry", () => {
       "code",
       "history",
       "insights",
+      "controls",
     ] satisfies ViewTab[]);
   });
 });

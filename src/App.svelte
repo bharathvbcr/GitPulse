@@ -155,6 +155,7 @@
   const loadHistoryView = () => import("./lib/components/HistoryView.svelte");
   const loadMaviView = () => import("./lib/components/mavi/MaviView.svelte");
   const loadInsightsView = () => import("./lib/components/InsightsView.svelte");
+  const loadRepoControlsView = () => import("./lib/components/RepoControlsView.svelte");
   const loadPopoutShell = () => import("./lib/components/PopoutShell.svelte");
 
   // Overlays. None of these is on screen at startup and most sessions open
@@ -1985,6 +1986,8 @@
                     loadStorage: loadStoragePanel,
                   }}
                 />
+              {:else if $repoStore.activeTab === "controls"}
+                <LazyView load={loadRepoControlsView} name="Controls" />
               {/if}
             </div>
             <!-- The terminal sits under the view rather than replacing it, so

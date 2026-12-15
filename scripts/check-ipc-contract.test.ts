@@ -414,8 +414,32 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // cmd_workspace_import_preview. 416 + 49 = 465.
     // 473 with the crash dialog's eight commands: pending, resolve, preflight,
     // post, comment, bundle, and the two safe-mode ones.
+    // 488 with the Repository Controls hub's fifteen commands: eleven LFS and
+    // streaming task commands (version, status, locks, track, untrack, pull,
+    // fetch, prune, lock, unlock, cancel_repo_task) and four commit signing
+    // commands (git_signing_config, set_git_signing_config, list_signing_keys,
+    // test_signing_readiness).
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(473);
+    expect(found.size).toBe(488);
+    for (const controlsCmd of [
+      "cmd_lfs_version",
+      "cmd_lfs_status",
+      "cmd_lfs_locks",
+      "cmd_lfs_track",
+      "cmd_lfs_untrack",
+      "cmd_lfs_pull",
+      "cmd_lfs_fetch",
+      "cmd_lfs_prune",
+      "cmd_lfs_lock",
+      "cmd_lfs_unlock",
+      "cmd_cancel_repo_task",
+      "cmd_git_signing_config",
+      "cmd_set_git_signing_config",
+      "cmd_list_signing_keys",
+      "cmd_test_signing_readiness",
+    ]) {
+      expect(found.has(controlsCmd)).toBe(true);
+    }
     for (const isoCmd of [
       "cmd_isolation_probe_backends",
       "cmd_isolation_audit_devcontainer",
