@@ -12,6 +12,7 @@ const invoke = vi.hoisted(() => vi.fn());
 vi.mock("../ipc/invoke", () => ({ invoke: (...args: unknown[]) => invoke(...args) }));
 
 const pr: PullRequestDetail = {
+  id: "PR_kwDO7",
   number: 7,
   title: "Add search",
   state: "OPEN",
@@ -21,6 +22,8 @@ const pr: PullRequestDetail = {
   head_ref: "feat/search",
   base_ref: "main",
   head_oid: "c".repeat(40),
+  base_oid: "b".repeat(40),
+  commits: [],
   body: "",
   body_truncated: false,
   additions: 1,

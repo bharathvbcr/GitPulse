@@ -84,4 +84,18 @@ describe("PullRequestDetail & UnifiedPatchView inline review comments", () => {
     expect(prSource).toContain('data-testid="pr-send-review-comments-mavi"');
     expect(prSource).toContain("Send {prComments.length} review comment");
   });
+
+  it("exposes Commits tab, commit-range selector, and on-demand GraphQL viewed sync", () => {
+    const prSource = readFileSync(new URL("./PullRequestDetail.svelte", import.meta.url), "utf8");
+    expect(prSource).toContain('data-testid="pr-tab-commits"');
+    expect(prSource).toContain('data-testid="pr-commit-range-bar"');
+    expect(prSource).toContain('data-testid="pr-diff-scope-select"');
+    expect(prSource).toContain('data-testid="pr-range-base-select"');
+    expect(prSource).toContain('data-testid="pr-range-head-select"');
+    expect(prSource).toContain('"cmd_github_pr_compare_diff"');
+    expect(prSource).toContain('"cmd_github_pr_viewed_state"');
+    expect(prSource).toContain('"cmd_github_pr_set_file_viewed"');
+    // Must not poll GraphQL in the background.
+    expect(prSource).not.toContain("setInterval");
+  });
 });

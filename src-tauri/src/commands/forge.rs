@@ -198,6 +198,52 @@ pub async fn cmd_github_pr_diff(
     off_thread(move || crate::github::fetch_pull_request_diff(&repo_path, number)).await
 }
 
+/// Fetches a single-commit or `base...head` unified diff for a pull request
+/// via `gh api`, bounded by `MAX_PR_DIFF_BYTES`. Read-only and ungated.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_compare_diff(
+    repo_path: String,
+    number: u64,
+    base: Option<String>,
+    head: String,
+) -> Result<crate::github::PullRequestDiff, IpcError> {
+    off_thread(move || {
+        crate::github::fetch_pull_request_compare_diff(&repo_path, number, base.as_deref(), &head)
+    })
+    .await
+}
+
+/// Queries GitHub GraphQL for `viewerViewedState` on files in a pull request.
+/// Read-only and ungated; called on demand when opening or refreshing Files.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_viewed_state(
+    repo_path: String,
+    number: u64,
+) -> Result<crate::github::PullRequestViewedState, IpcError> {
+    off_thread(move || crate::github::fetch_pull_request_viewed_state(&repo_path, number)).await
+}
+
+/// Marks or unmarks a pull request file as viewed on GitHub via GraphQL.
+/// Outward GitHub mutation: judged by the workspace policy gate before running.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_set_file_viewed(
+    repo_path: String,
+    pr_id: String,
+    path: String,
+    viewed: bool,
+) -> Result<Guarded<crate::github::PullRequestFileViewed>, IpcError> {
+    off_thread(move || {
+        let remote = discover_github_remote(&repo_path)?
+            .ok_or_else(|| "No GitHub remote configured".to_string())?;
+        let argv = crate::github::pr_set_file_viewed_argv(&remote, &pr_id, &path, viewed)?;
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let policy = guard(&repo_path, &refs)?;
+        let output = crate::github::run_pr_set_file_viewed(&repo_path, &argv, &path, viewed)?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
 /// Creates, reviews or merges a pull request through gh. Each is published
 /// on GitHub, so the frontend confirms first. The argv is built once, judged,
 /// and that same argv is what runs.

@@ -204,8 +204,18 @@ export interface PullRequestInfo {
   head_owner?: string;
 }
 
+/** Mirrors `PullRequestCommit` in src-tauri/src/github/mod.rs (`gh pr view --json commits`). */
+export interface PullRequestCommit {
+  oid: string;
+  message_headline: string;
+  author: string;
+  committed_date: string;
+}
+
 /** Mirrors `PullRequestDetail` in src-tauri/src/github/mod.rs (`gh pr view`). */
 export interface PullRequestDetail {
+  /** GraphQL node ID (`PR_...`), used by viewed-file mutations. */
+  id: string;
   number: number;
   title: string;
   state: string;
@@ -216,6 +226,10 @@ export interface PullRequestDetail {
   base_ref: string;
   /** The head a merge is pinned to with `--match-head-commit`. */
   head_oid: string;
+  /** Base commit OID, used as the starting anchor for commit-range diffs. */
+  base_oid: string;
+  /** Commits belonging to the pull request, in chronological order. */
+  commits: PullRequestCommit[];
   body: string;
   body_truncated: boolean;
   additions: number;
@@ -233,6 +247,22 @@ export interface PullRequestDiff {
   patch: string;
   truncated: boolean;
   total_bytes: number;
+}
+
+/** GitHub GraphQL `FileViewedState` enum values. */
+export type FileViewedState = "VIEWED" | "UNVIEWED" | "DISMISSED";
+
+/** Mirrors `PullRequestFileViewed` in src-tauri/src/github/mod.rs. */
+export interface PullRequestFileViewed {
+  path: string;
+  state: string;
+}
+
+/** Mirrors `PullRequestViewedState` in src-tauri/src/github/mod.rs. */
+export interface PullRequestViewedState {
+  pr_id: string;
+  files: PullRequestFileViewed[];
+  truncated: boolean;
 }
 
 export type PrReviewVerdict = "approve" | "request_changes" | "comment";

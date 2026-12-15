@@ -14,7 +14,7 @@
   import { describeFailure } from "../../ui/copy/describeFailure";
   import Skeleton from "../Skeleton.svelte";
   import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
-  import { verdictLabel } from "../../stores/harnessStore";
+  import { harnessStore, verdictLabel, type Guarded } from "../../stores/harnessStore";
   import {
     checkoutPullRequestInPlace,
     confirmAndRunPrAction,
@@ -22,7 +22,16 @@
     openPullRequestWorktree,
     withVerdict,
   } from "../../github/prActions";
-  import type { PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff } from "../../github/types";
+  import type {
+    FileViewedState,
+    PrMergeMethod,
+    PrReviewVerdict,
+    PullRequestDetail,
+    PullRequestDiff,
+    PullRequestFileViewed,
+    PullRequestViewedState,
+  } from "../../github/types";
+  import { createDebouncedViewedSync, type ViewedSyncStatus } from "../../github/prViewedSync";
   import { shortHash } from "../../format";
   import UnifiedPatchView from "../UnifiedPatchView.svelte";
   import {
@@ -171,7 +180,7 @@
       `Merged #${number}.`,
     );
   }
-  let activeTab = $state<"overview" | "files">("overview");
+  let activeTab = $state<"overview" | "commits" | "files">("overview");
   let diff = $state<PullRequestDiff | null>(null);
   let diffLoading = $state(false);
   let diffError = $state<string | null>(null);
@@ -179,8 +188,59 @@
   let loadedDiffKey = "";
   let sendingComments = $state(false);
 
+  // Commit-range diff scoping ("all" = full PR diff, "commit" = single commit, "range" = base...head).
+  let diffScopeMode = $state<"all" | "commit" | "range">("all");
+  let selectedCommitOid = $state("");
+  let rangeBaseOid = $state("");
+  let rangeHeadOid = $state("");
+
+  // GitHub GraphQL viewed-state sync (fetched only when Files tab opens or user refreshes).
+  let viewedStates = $state<Record<string, FileViewedState>>({});
+  let viewedPendingPaths = $state<Set<string>>(new Set());
+  let viewedSyncStatus = $state<ViewedSyncStatus>("idle");
+  let viewedSyncError = $state<string | null>(null);
+  let resolvedPrId = $state("");
+  let viewedGuard: AsyncGuard | null = null;
+  let loadedViewedKey = "";
+
+  const viewedSync = createDebouncedViewedSync({
+    debounceMs: 250,
+    mutate: async ({ path, viewed }) => {
+      const prId = detail?.id || resolvedPrId;
+      if (!prId) {
+        throw new Error("Pull request node ID unavailable; refresh viewed state to sync with GitHub.");
+      }
+      const res = await invoke<Guarded<PullRequestFileViewed>>("cmd_github_pr_set_file_viewed", {
+        repoPath,
+        prId,
+        path,
+        viewed,
+      });
+      harnessStore.recordVerdict(res.policy, repoPath);
+      return res.output;
+    },
+    onChange: (snap) => {
+      viewedStates = snap.states;
+      viewedPendingPaths = snap.pendingPaths;
+      viewedSyncStatus = snap.status;
+      viewedSyncError = snap.error;
+    },
+  });
+
   const reviewScopeKey = $derived(`pr:${repoPath}:${number}:${detail?.head_oid ?? ""}`);
   const prComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
+
+  const currentScopeValue = $derived(
+    diffScopeMode === "commit" && selectedCommitOid
+      ? `commit:${selectedCommitOid}`
+      : diffScopeMode === "range"
+        ? "range"
+        : "all",
+  );
+
+  function diffKeyForCurrentScope(): string {
+    return `${repoPath}:${number}:${detail?.head_oid ?? ""}:${diffScopeMode}:${selectedCommitOid}:${rangeBaseOid}:${rangeHeadOid}`;
+  }
 
   function addPrComment(input: Omit<AddReviewCommentInput, "scopeKey">) {
     reviewCommentsStore.add({ ...input, scopeKey: reviewScopeKey });
@@ -215,7 +275,7 @@
   }
 
   async function loadDiff(force = false) {
-    const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
+    const key = diffKeyForCurrentScope();
     if (!force && loadedDiffKey === key && diff !== null) return;
     diffGuard?.cancel();
     const guard = createAsyncGuard();
@@ -223,10 +283,31 @@
     diffLoading = true;
     diffError = null;
     try {
-      const next = await invoke<PullRequestDiff>("cmd_github_pr_diff", { repoPath, number });
+      let next: PullRequestDiff;
+      if (diffScopeMode === "commit" && selectedCommitOid) {
+        next = await invoke<PullRequestDiff>("cmd_github_pr_compare_diff", {
+          repoPath,
+          number,
+          base: null,
+          head: selectedCommitOid,
+        });
+      } else if (diffScopeMode === "range" && rangeBaseOid && rangeHeadOid) {
+        if (rangeBaseOid === rangeHeadOid) {
+          next = { number, patch: "", truncated: false, total_bytes: 0 };
+        } else {
+          next = await invoke<PullRequestDiff>("cmd_github_pr_compare_diff", {
+            repoPath,
+            number,
+            base: rangeBaseOid,
+            head: rangeHeadOid,
+          });
+        }
+      } else {
+        next = await invoke<PullRequestDiff>("cmd_github_pr_diff", { repoPath, number });
+      }
       if (guard.isLive()) {
         diff = next;
-        loadedDiffKey = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
+        loadedDiffKey = key;
       }
     } catch (error) {
       if (guard.isLive()) diffError = failure("load", `#${number} files`, error);
@@ -235,26 +316,106 @@
     }
   }
 
-  function selectTab(tab: "overview" | "files") {
+  async function loadViewedState(force = false) {
+    const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
+    if (!force && loadedViewedKey === key && viewedSyncStatus === "synced") return;
+    viewedGuard?.cancel();
+    const guard = createAsyncGuard();
+    viewedGuard = guard;
+    viewedSync.setLoading();
+    try {
+      const next = await invoke<PullRequestViewedState>("cmd_github_pr_viewed_state", {
+        repoPath,
+        number,
+      });
+      if (guard.isLive()) {
+        if (next.pr_id) resolvedPrId = next.pr_id;
+        viewedSync.hydrate(next.files);
+        loadedViewedKey = key;
+      }
+    } catch (error) {
+      if (guard.isLive()) {
+        viewedSync.setLoadError(error);
+      }
+    }
+  }
+
+  function selectTab(tab: "overview" | "commits" | "files") {
     activeTab = tab;
-    if (tab === "files") void loadDiff();
+    if (tab === "files") {
+      void loadDiff();
+      void loadViewedState();
+    }
+  }
+
+  function inspectCommit(oid: string) {
+    diffScopeMode = "commit";
+    selectedCommitOid = oid;
+    activeTab = "files";
+    void loadDiff(true);
+    void loadViewedState();
+  }
+
+  function handleScopeSelect(value: string) {
+    if (value === "all") {
+      diffScopeMode = "all";
+      selectedCommitOid = "";
+      void loadDiff(true);
+    } else if (value === "range") {
+      diffScopeMode = "range";
+      const commits = detail?.commits ?? [];
+      if (!rangeBaseOid) {
+        rangeBaseOid = detail?.base_oid || commits[0]?.oid || "";
+      }
+      if (!rangeHeadOid) {
+        rangeHeadOid = commits[commits.length - 1]?.oid || detail?.head_oid || "";
+      }
+      void loadDiff(true);
+    } else if (value.startsWith("commit:")) {
+      diffScopeMode = "commit";
+      selectedCommitOid = value.slice("commit:".length);
+      void loadDiff(true);
+    }
+  }
+
+  function handleRangeChange(base: string, head: string) {
+    diffScopeMode = "range";
+    rangeBaseOid = base;
+    rangeHeadOid = head;
+    void loadDiff(true);
+  }
+
+  function resetToAllChanges() {
+    diffScopeMode = "all";
+    selectedCommitOid = "";
+    void loadDiff(true);
   }
 
   $effect(() => {
     void `${repoPath}:${number}`;
     diffGuard?.cancel();
+    viewedGuard?.cancel();
+    viewedSync.reset();
     activeTab = "overview";
     diff = null;
     diffLoading = false;
     diffError = null;
     loadedDiffKey = "";
+    loadedViewedKey = "";
+    resolvedPrId = "";
+    diffScopeMode = "all";
+    selectedCommitOid = "";
+    rangeBaseOid = "";
+    rangeHeadOid = "";
     return () => {
       diffGuard?.cancel();
+      viewedGuard?.cancel();
+      viewedSync.dispose();
     };
   });
 
   $effect(() => {
-    const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
+    const key = diffKeyForCurrentScope();
     if (activeTab === "files" && detail && loadedDiffKey !== "" && loadedDiffKey !== key && !diffLoading && !diffError) {
       void loadDiff();
     }
@@ -302,8 +463,28 @@
         type="button"
         role="tab"
         class="gp-seg-btn px-2! text-micro"
+        aria-selected={activeTab === "commits"}
+        data-active={activeTab === "commits" ? "true" : "false"}
+        data-testid="pr-tab-commits"
+        onclick={() => selectTab("commits")}
+      >
+        {#if macos && activeTab === "commits"}
+          <span
+            class="gp-liquid-selection gp-gpu"
+            aria-hidden="true"
+            in:receiveSelection={{ key: "pr-detail-view" }}
+            out:sendSelection={{ key: "pr-detail-view" }}
+          ></span>
+        {/if}
+        <span>Commits ({detail.commits.length})</span>
+      </button>
+      <button
+        type="button"
+        role="tab"
+        class="gp-seg-btn px-2! text-micro"
         aria-selected={activeTab === "files"}
         data-active={activeTab === "files" ? "true" : "false"}
+        data-testid="pr-tab-files"
         onclick={() => selectTab("files")}
       >
         {#if macos && activeTab === "files"}
@@ -317,7 +498,104 @@
         <span>Files ({detail.changed_files})</span>
       </button>
     </div>
-    {#if activeTab === "files"}
+    {#if activeTab === "commits"}
+      {#if detail.commits.length === 0}
+        <div class="text-textMuted italic">No commits reported for this pull request.</div>
+      {:else}
+        <div class="space-y-1" data-testid="pr-commits-list">
+          {#each detail.commits as commit (commit.oid)}
+            <div class="flex items-center justify-between gap-2 rounded-lg border border-border bg-background/80 px-2.5 py-1.5">
+              <div class="min-w-0 flex-1">
+                <div class="flex items-center gap-2">
+                  <span class="font-mono text-micro text-accent shrink-0">{shortHash(commit.oid)}</span>
+                  <span class="truncate text-text">{commit.message_headline || "(no subject)"}</span>
+                </div>
+                <div class="flex flex-wrap gap-x-2 text-micro text-textMuted font-mono">
+                  {#if commit.author}<span>{commit.author}</span>{/if}
+                  {#if commit.committed_date}<span>{commit.committed_date.slice(0, 10)}</span>{/if}
+                </div>
+              </div>
+              <button
+                type="button"
+                class="gp-btn shrink-0"
+                data-size="sm"
+                data-testid="pr-commit-inspect-btn"
+                onclick={() => inspectCommit(commit.oid)}
+              >
+                View diff
+              </button>
+            </div>
+          {/each}
+        </div>
+      {/if}
+    {:else if activeTab === "files"}
+      {#if detail.commits.length > 0}
+        <div class="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-background/80 px-2.5 py-1.5 text-micro" data-testid="pr-commit-range-bar">
+          <label class="flex items-center gap-1.5 text-textMuted">
+            <span>Scope</span>
+            <select
+              class="gp-select text-micro"
+              aria-label="Diff scope for #{number}"
+              data-testid="pr-diff-scope-select"
+              value={currentScopeValue}
+              onchange={(e) => handleScopeSelect(e.currentTarget.value)}
+            >
+              <option value="all">All changes ({detail.commits.length} {detail.commits.length === 1 ? "commit" : "commits"})</option>
+              <option value="range">Commit range (base..head)</option>
+              {#each detail.commits as commit (commit.oid)}
+                <option value={`commit:${commit.oid}`}>
+                  {shortHash(commit.oid)} — {commit.message_headline || "(no subject)"}
+                </option>
+              {/each}
+            </select>
+          </label>
+          {#if diffScopeMode === "range"}
+            <label class="flex items-center gap-1 text-textMuted">
+              <span>Base</span>
+              <select
+                class="gp-select text-micro font-mono"
+                aria-label="Base commit for range diff"
+                data-testid="pr-range-base-select"
+                value={rangeBaseOid}
+                onchange={(e) => handleRangeChange(e.currentTarget.value, rangeHeadOid)}
+              >
+                {#if detail.base_oid}
+                  <option value={detail.base_oid}>base ({shortHash(detail.base_oid)})</option>
+                {/if}
+                {#each detail.commits as commit (commit.oid)}
+                  <option value={commit.oid}>{shortHash(commit.oid)}</option>
+                {/each}
+              </select>
+            </label>
+            <span class="text-textMuted font-mono">..</span>
+            <label class="flex items-center gap-1 text-textMuted">
+              <span>Head</span>
+              <select
+                class="gp-select text-micro font-mono"
+                aria-label="Head commit for range diff"
+                data-testid="pr-range-head-select"
+                value={rangeHeadOid}
+                onchange={(e) => handleRangeChange(rangeBaseOid, e.currentTarget.value)}
+              >
+                {#each detail.commits as commit (commit.oid)}
+                  <option value={commit.oid}>{shortHash(commit.oid)}</option>
+                {/each}
+              </select>
+            </label>
+          {/if}
+          {#if diffScopeMode !== "all"}
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              data-testid="pr-diff-reset-scope"
+              onclick={resetToAllChanges}
+            >
+              All changes
+            </button>
+          {/if}
+        </div>
+      {/if}
       {#if diffLoading && !diff}
         <Skeleton variant="text" count={4} />
       {:else if diffError}
@@ -367,10 +645,18 @@
           patch={diff.patch}
           truncated={diff.truncated}
           totalBytes={diff.total_bytes}
-          emptyMessage="No textual file changes in this pull request."
+          emptyMessage={diffScopeMode === "all"
+            ? "No textual file changes in this pull request."
+            : "No textual file changes in the selected commit scope."}
           comments={prComments}
           onAddComment={addPrComment}
           onRemoveComment={removePrComment}
+          {viewedStates}
+          {viewedSyncStatus}
+          {viewedSyncError}
+          {viewedPendingPaths}
+          onToggleViewed={(path, viewed) => viewedSync.toggle(path, viewed)}
+          onRefreshViewed={() => void loadViewedState(true)}
         />
       {/if}
     {:else}

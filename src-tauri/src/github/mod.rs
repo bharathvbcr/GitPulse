@@ -1723,9 +1723,14 @@ fn capture_gh_api(
     capture_gh_args(&args, timeout)
 }
 
-/// Argv of a read-only `gh api graphql` call for this remote. Variables go in
-/// as `-f` (raw strings), never `-F`, which reads `@file` and guesses types.
-pub(crate) fn gh_graphql_args(remote: &GitHubRepoRef, query: &str) -> Vec<String> {
+/// Argv of a `gh api graphql` call for this remote with optional extra `-f`
+/// string variables. Variables always go in as `-f` (raw strings), never `-F`,
+/// which reads `@file` and guesses types.
+pub(crate) fn gh_graphql_args_with_vars(
+    remote: &GitHubRepoRef,
+    query: &str,
+    extra_vars: &[(&str, &str)],
+) -> Vec<String> {
     let mut args: Vec<String> = vec!["api".to_string(), "graphql".to_string()];
     for (key, value) in [
         ("owner", remote.owner.as_str()),
@@ -1735,8 +1740,18 @@ pub(crate) fn gh_graphql_args(remote: &GitHubRepoRef, query: &str) -> Vec<String
         args.push("-f".to_string());
         args.push(format!("{key}={value}"));
     }
+    for (key, value) in extra_vars {
+        args.push("-f".to_string());
+        args.push(format!("{key}={value}"));
+    }
     args.extend(api_host_flags(remote));
     args
+}
+
+/// Argv of a read-only `gh api graphql` call for this remote. Variables go in
+/// as `-f` (raw strings), never `-F`, which reads `@file` and guesses types.
+pub(crate) fn gh_graphql_args(remote: &GitHubRepoRef, query: &str) -> Vec<String> {
+    gh_graphql_args_with_vars(remote, query, &[])
 }
 
 /// Runs one read-only `gh api graphql` call pinned to this remote's host.
@@ -1746,6 +1761,23 @@ fn capture_gh_graphql(
     timeout: Duration,
 ) -> Result<CapturedOutput, CommandError> {
     capture_gh_args(&gh_graphql_args(remote, query), timeout)
+}
+
+/// Runs one `gh api graphql` call with optional extra `-f` string variables,
+/// pinned to this remote's host.
+fn capture_gh_graphql_with_vars(
+    remote: &GitHubRepoRef,
+    query: &str,
+    extra_vars: &[(&str, &str)],
+    timeout: Duration,
+) -> Result<CapturedOutput, CommandError> {
+    if extra_vars.is_empty() {
+        return capture_gh_graphql(remote, query, timeout);
+    }
+    capture_gh_args(
+        &gh_graphql_args_with_vars(remote, query, extra_vars),
+        timeout,
+    )
 }
 
 fn capture_gh_args(args: &[String], timeout: Duration) -> Result<CapturedOutput, CommandError> {
@@ -2795,10 +2827,21 @@ pub fn execute_outbox_update_issue(
     }
 }
 
+/// One commit belonging to a pull request (`gh pr view --json commits`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestCommit {
+    pub oid: String,
+    pub message_headline: String,
+    pub author: String,
+    pub committed_date: String,
+}
+
 /// One pull request in detail, from `gh pr view`: what a reader needs before
 /// reviewing or merging it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PullRequestDetail {
+    /// GraphQL node ID (`PR_...`), passed to `markFileAsViewed` / `unmarkFileAsViewed`.
+    pub id: String,
     pub number: u64,
     pub title: String,
     pub state: String,
@@ -2811,6 +2854,10 @@ pub struct PullRequestDetail {
     /// `--match-head-commit`, so a push after the reader looked refuses the
     /// merge instead of merging commits nobody reviewed here.
     pub head_oid: String,
+    /// Base commit OID, used as the starting anchor for commit-range diffs.
+    pub base_oid: String,
+    /// Commits belonging to the pull request, in chronological order.
+    pub commits: Vec<PullRequestCommit>,
     pub body: String,
     /// True when `body` was cut at [`PR_BODY_DISPLAY_BYTES`].
     pub body_truncated: bool,
@@ -2829,7 +2876,31 @@ pub struct PullRequestDetail {
 pub const PR_BODY_DISPLAY_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Deserialize)]
+struct GhPrCommitAuthor {
+    #[serde(default)]
+    login: String,
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GhPrCommit {
+    #[serde(default)]
+    oid: String,
+    #[serde(rename = "messageHeadline", default)]
+    message_headline: String,
+    #[serde(default)]
+    authors: Vec<GhPrCommitAuthor>,
+    #[serde(rename = "committedDate", default)]
+    committed_date: String,
+    #[serde(rename = "authoredDate", default)]
+    authored_date: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct GhPullRequestDetail {
+    #[serde(default)]
+    id: String,
     number: u64,
     title: String,
     state: String,
@@ -2843,6 +2914,10 @@ struct GhPullRequestDetail {
     base_ref_name: String,
     #[serde(rename = "headRefOid", default)]
     head_ref_oid: String,
+    #[serde(rename = "baseRefOid", default)]
+    base_ref_oid: String,
+    #[serde(default)]
+    commits: Vec<GhPrCommit>,
     #[serde(default)]
     body: String,
     #[serde(default)]
@@ -2870,7 +2945,7 @@ fn pr_view_leading_args(number: &str) -> Vec<&str> {
         "view",
         number,
         "--json",
-        "number,title,state,url,isDraft,author,headRefName,baseRefName,headRefOid,body,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup",
+        "id,number,title,state,url,isDraft,author,headRefName,baseRefName,headRefOid,baseRefOid,commits,body,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup",
     ]
 }
 
@@ -2888,7 +2963,39 @@ fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
     } else {
         clean_body
     };
+    let commits = pr
+        .commits
+        .into_iter()
+        .filter(|c| !c.oid.trim().is_empty())
+        .map(|c| {
+            let author = c
+                .authors
+                .into_iter()
+                .find_map(|a| {
+                    if !a.login.trim().is_empty() {
+                        Some(a.login)
+                    } else if !a.name.trim().is_empty() {
+                        Some(a.name)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_default();
+            let committed_date = if !c.committed_date.trim().is_empty() {
+                c.committed_date
+            } else {
+                c.authored_date
+            };
+            PullRequestCommit {
+                oid: c.oid,
+                message_headline: sanitize_gh_title(&c.message_headline),
+                author,
+                committed_date,
+            }
+        })
+        .collect();
     Ok(PullRequestDetail {
+        id: pr.id,
         number: pr.number,
         title: sanitize_gh_title(&pr.title),
         state: pr.state,
@@ -2898,6 +3005,8 @@ fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
         head_ref: pr.head_ref_name,
         base_ref: pr.base_ref_name,
         head_oid: pr.head_ref_oid,
+        base_oid: pr.base_ref_oid,
+        commits,
         body,
         body_truncated,
         additions: pr.additions,
@@ -2995,6 +3104,352 @@ pub fn fetch_pull_request_diff(
     )?;
     let patch = String::from_utf8_lossy(&stdout);
     Ok(parse_pr_diff(number, &patch))
+}
+
+/// Validates a commit SHA before interpolating it into a `gh api` REST path.
+fn validate_commit_oid<'a>(label: &str, oid: &'a str) -> Result<&'a str, CommandError> {
+    let trimmed = oid.trim();
+    if !(7..=64).contains(&trimmed.len()) || !trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!("{label} must be a valid commit SHA").into());
+    }
+    Ok(trimmed)
+}
+
+/// Pure argv builder for a single-commit or `base...head` unified diff via `gh api`,
+/// pinned to the remote's host with [`api_host_flags`].
+pub fn pr_compare_diff_args(
+    remote: &GitHubRepoRef,
+    base: Option<&str>,
+    head: &str,
+) -> Result<Vec<String>, CommandError> {
+    let head_oid = validate_commit_oid("Head commit", head)?;
+    let endpoint = match base.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(base_raw) => {
+            let base_oid = validate_commit_oid("Base commit", base_raw)?;
+            format!(
+                "repos/{}/{}/compare/{base_oid}...{head_oid}",
+                remote.owner, remote.name
+            )
+        }
+        None => format!("repos/{}/{}/commits/{head_oid}", remote.owner, remote.name),
+    };
+    let mut args = vec![
+        "api".to_string(),
+        endpoint,
+        "-H".to_string(),
+        "Accept: application/vnd.github.v3.diff".to_string(),
+    ];
+    args.extend(api_host_flags(remote));
+    Ok(args)
+}
+
+/// Fetches a single-commit or `base...head` unified diff for a pull request via
+/// `gh api`, bounded by [`MAX_PR_DIFF_BYTES`]. Read-only.
+pub fn fetch_pull_request_compare_diff(
+    repo_path: &str,
+    number: u64,
+    base: Option<&str>,
+    head: &str,
+) -> Result<PullRequestDiff, CommandError> {
+    if number == 0 {
+        return Err("Invalid pull request number".into());
+    }
+    let _repo = validate_repo(repo_path)?;
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    let remote = discover_github_remote(repo_path)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    let args = pr_compare_diff_args(&remote, base, head)?;
+    let out = capture_gh_args(&args, Duration::from_secs(45))?;
+    if !out.success {
+        return Err(CommandError::from(gh_api_error_message(&out)));
+    }
+    let patch = out.stdout_text();
+    Ok(parse_pr_diff(number, &patch))
+}
+
+/// Maximum pages of `pullRequest.files(first: 100)` fetched per viewed-state read
+/// (30 × 100 = 3,000 files, matching GitHub's own PR file limit).
+pub const MAX_PR_VIEWED_STATE_PAGES: usize = 30;
+
+/// GitHub's `viewerViewedState` for one file in a pull request.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestFileViewed {
+    pub path: String,
+    /// `"VIEWED"`, `"UNVIEWED"`, or `"DISMISSED"`.
+    pub state: String,
+}
+
+/// Viewed-file state snapshot for one pull request from GitHub GraphQL.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestViewedState {
+    pub pr_id: String,
+    pub files: Vec<PullRequestFileViewed>,
+    pub truncated: bool,
+}
+
+/// Extracts a concise error message from a GitHub GraphQL JSON payload when
+/// `errors` is present and non-empty.
+fn extract_graphql_error(value: &Value) -> Option<String> {
+    let errors = value.get("errors")?.as_array()?;
+    let mut parts = Vec::new();
+    for entry in errors {
+        let msg = entry
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let kind = entry
+            .get("type")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match (kind, msg) {
+            (Some(k), Some(m)) => parts.push(format!("{k}: {m}")),
+            (None, Some(m)) => parts.push(m.to_string()),
+            _ => {}
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(bounded_error(parts.join("; ")))
+    }
+}
+
+fn pr_viewed_state_query(number: u64) -> String {
+    format!(
+        "query($owner: String!, $name: String!, $cursor: String) {{ \
+           repository(owner: $owner, name: $name) {{ \
+             pullRequest(number: {number}) {{ \
+               id \
+               files(first: 100, after: $cursor) {{ \
+                 nodes {{ path viewerViewedState }} \
+                 pageInfo {{ hasNextPage endCursor }} \
+               }} \
+             }} \
+           }} \
+         }}"
+    )
+}
+
+fn parse_pr_viewed_state_page(
+    stdout: &str,
+) -> Result<(String, Vec<PullRequestFileViewed>, Option<String>), String> {
+    let value: Value = serde_json::from_str(stdout.trim())
+        .map_err(|e| format!("could not parse GitHub GraphQL viewed-state response: {e}"))?;
+    if let Some(err) = extract_graphql_error(&value) {
+        return Err(err);
+    }
+    let pr = value
+        .pointer("/data/repository/pullRequest")
+        .filter(|v| v.is_object())
+        .ok_or_else(|| "Pull request not found in GitHub GraphQL response".to_string())?;
+    let pr_id = pr
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let files_obj = pr.get("files");
+    let mut files = Vec::new();
+    if let Some(nodes) = files_obj
+        .and_then(|f| f.get("nodes"))
+        .and_then(Value::as_array)
+    {
+        for node in nodes {
+            let Some(path) = node
+                .get("path")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let state = node
+                .get("viewerViewedState")
+                .and_then(Value::as_str)
+                .unwrap_or("UNVIEWED")
+                .to_string();
+            files.push(PullRequestFileViewed {
+                path: path.to_string(),
+                state,
+            });
+        }
+    }
+    let page_info = files_obj.and_then(|f| f.get("pageInfo"));
+    let has_next = page_info
+        .and_then(|p| p.get("hasNextPage"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let next_cursor = if has_next {
+        page_info
+            .and_then(|p| p.get("endCursor"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    } else {
+        None
+    };
+    Ok((pr_id, files, next_cursor))
+}
+
+/// Queries GitHub GraphQL for `viewerViewedState` across all files in a pull
+/// request, paginating up to [`MAX_PR_VIEWED_STATE_PAGES`]. Read-only.
+pub fn fetch_pull_request_viewed_state(
+    repo_path: &str,
+    number: u64,
+) -> Result<PullRequestViewedState, CommandError> {
+    if number == 0 {
+        return Err("Invalid pull request number".into());
+    }
+    let _repo = validate_repo(repo_path)?;
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    let remote = discover_github_remote(repo_path)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    let query = pr_viewed_state_query(number);
+    let mut pr_id = String::new();
+    let mut all_files = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut truncated = false;
+
+    for page in 0..MAX_PR_VIEWED_STATE_PAGES {
+        let extra: Vec<(&str, &str)> = match cursor.as_deref() {
+            Some(c) => vec![("cursor", c)],
+            None => Vec::new(),
+        };
+        let out = capture_gh_graphql_with_vars(&remote, &query, &extra, Duration::from_secs(30))?;
+        let stdout = out.stdout_text();
+        if !out.success {
+            if let Ok(val) = serde_json::from_str::<Value>(stdout.trim()) {
+                if let Some(err) = extract_graphql_error(&val) {
+                    return Err(CommandError::from(err));
+                }
+            }
+            return Err(CommandError::from(gh_api_error_message(&out)));
+        }
+        let (page_pr_id, page_files, next_cursor) =
+            parse_pr_viewed_state_page(&stdout).map_err(CommandError::from)?;
+        if pr_id.is_empty() && !page_pr_id.is_empty() {
+            pr_id = page_pr_id;
+        }
+        all_files.extend(page_files);
+        match next_cursor {
+            Some(next) if page + 1 < MAX_PR_VIEWED_STATE_PAGES => cursor = Some(next),
+            Some(_) => {
+                truncated = true;
+                break;
+            }
+            None => break,
+        }
+    }
+
+    Ok(PullRequestViewedState {
+        pr_id,
+        files: all_files,
+        truncated,
+    })
+}
+
+/// Builds the exact argv (including leading `"gh"`) for `markFileAsViewed` or
+/// `unmarkFileAsViewed`, pinned with [`api_host_flags`], so the workspace
+/// policy gate judges the exact command that executes.
+pub fn pr_set_file_viewed_argv(
+    remote: &GitHubRepoRef,
+    pr_id: &str,
+    path: &str,
+    viewed: bool,
+) -> Result<Vec<String>, CommandError> {
+    let pr_id = pr_id.trim();
+    if pr_id.is_empty() || pr_id.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("Invalid pull request node ID".into());
+    }
+    if path.trim().is_empty() || path.contains('\0') || path.contains('\r') || path.contains('\n') {
+        return Err("Invalid file path".into());
+    }
+    let mutation = if viewed {
+        "mutation($prId: ID!, $path: String!) { \
+           markFileAsViewed(input: { pullRequestId: $prId, path: $path }) { \
+             pullRequest { id } \
+           } \
+         }"
+    } else {
+        "mutation($prId: ID!, $path: String!) { \
+           unmarkFileAsViewed(input: { pullRequestId: $prId, path: $path }) { \
+             pullRequest { id } \
+           } \
+         }"
+    };
+    let mut args = vec![
+        "gh".to_string(),
+        "api".to_string(),
+        "graphql".to_string(),
+        "-f".to_string(),
+        format!("prId={pr_id}"),
+        "-f".to_string(),
+        format!("path={path}"),
+        "-f".to_string(),
+        format!("query={mutation}"),
+    ];
+    args.extend(api_host_flags(remote));
+    Ok(args)
+}
+
+fn parse_pr_set_file_viewed_response(
+    stdout: &str,
+    path: &str,
+    viewed: bool,
+) -> Result<PullRequestFileViewed, String> {
+    let value: Value = serde_json::from_str(stdout.trim())
+        .map_err(|e| format!("could not parse GitHub GraphQL mutation response: {e}"))?;
+    if let Some(err) = extract_graphql_error(&value) {
+        return Err(err);
+    }
+    let key = if viewed {
+        "markFileAsViewed"
+    } else {
+        "unmarkFileAsViewed"
+    };
+    let present = value
+        .pointer(&format!("/data/{key}"))
+        .is_some_and(|v| !v.is_null());
+    if !present {
+        return Err(format!(
+            "GitHub GraphQL mutation `{key}` returned no result"
+        ));
+    }
+    Ok(PullRequestFileViewed {
+        path: path.to_string(),
+        state: if viewed { "VIEWED" } else { "UNVIEWED" }.to_string(),
+    })
+}
+
+/// Executes a policy-approved `pr_set_file_viewed_argv` GraphQL mutation.
+pub fn run_pr_set_file_viewed(
+    repo_path: &str,
+    argv: &[String],
+    path: &str,
+    viewed: bool,
+) -> Result<PullRequestFileViewed, CommandError> {
+    let _repo = validate_repo(repo_path)?;
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    let gh_args = argv
+        .strip_prefix(&["gh".to_string()])
+        .ok_or_else(|| CommandError::plain("Invalid GraphQL mutation command"))?;
+    let out = capture_gh_args(gh_args, Duration::from_secs(30))?;
+    let stdout = out.stdout_text();
+    if !out.success {
+        if let Ok(val) = serde_json::from_str::<Value>(stdout.trim()) {
+            if let Some(err) = extract_graphql_error(&val) {
+                return Err(CommandError::from(err));
+            }
+        }
+        return Err(CommandError::from(gh_api_error_message(&out)));
+    }
+    parse_pr_set_file_viewed_response(&stdout, path, viewed).map_err(CommandError::from)
 }
 
 /// What a review says.
@@ -6430,5 +6885,172 @@ mod non_ascii_tail_tests {
         assert_eq!(capped.total_bytes, huge.len());
         assert!(capped.patch.len() <= MAX_PR_DIFF_BYTES);
         assert!(capped.patch.ends_with('é'));
+    }
+
+    #[test]
+    fn parse_pr_view_reads_id_base_oid_and_commits() {
+        let json = serde_json::json!({
+            "id": "PR_kwDOTest123",
+            "number": 12,
+            "title": "Add sync",
+            "state": "OPEN",
+            "url": "https://github.com/acme/gitpulse/pull/12",
+            "isDraft": false,
+            "author": {"login": "ada"},
+            "headRefName": "feat/sync",
+            "baseRefName": "main",
+            "headRefOid": "b".repeat(40),
+            "baseRefOid": "a".repeat(40),
+            "commits": [
+                {
+                    "oid": "1".repeat(40),
+                    "messageHeadline": "First commit",
+                    "authors": [{"login": "ada", "name": "Ada Lovelace"}],
+                    "committedDate": "2026-06-01T10:00:00Z"
+                },
+                {
+                    "oid": "2".repeat(40),
+                    "messageHeadline": "Second commit",
+                    "authors": [{"login": "", "name": "Grace Hopper"}],
+                    "authoredDate": "2026-06-01T11:00:00Z"
+                }
+            ],
+            "body": "desc",
+            "additions": 10,
+            "deletions": 2,
+            "changedFiles": 3,
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "reviewDecision": "APPROVED",
+            "statusCheckRollup": []
+        });
+        let detail = parse_pr_view(json.to_string().as_bytes()).unwrap();
+        assert_eq!(detail.id, "PR_kwDOTest123");
+        assert_eq!(detail.base_oid, "a".repeat(40));
+        assert_eq!(detail.commits.len(), 2);
+        assert_eq!(detail.commits[0].oid, "1".repeat(40));
+        assert_eq!(detail.commits[0].message_headline, "First commit");
+        assert_eq!(detail.commits[0].author, "ada");
+        assert_eq!(detail.commits[0].committed_date, "2026-06-01T10:00:00Z");
+        assert_eq!(detail.commits[1].author, "Grace Hopper");
+        assert_eq!(detail.commits[1].committed_date, "2026-06-01T11:00:00Z");
+    }
+
+    #[test]
+    fn pr_compare_diff_args_builds_single_commit_and_range_endpoints_with_host_pin() {
+        let gh_com = GitHubRepoRef {
+            host: "github.com".into(),
+            owner: "acme".into(),
+            name: "repo".into(),
+        };
+        let ghe = GitHubRepoRef {
+            host: "git.corp.example".into(),
+            owner: "acme".into(),
+            name: "repo".into(),
+        };
+        let head = "a".repeat(40);
+        let base = "b".repeat(40);
+
+        let single = pr_compare_diff_args(&gh_com, None, &head).unwrap();
+        assert_eq!(
+            single,
+            vec![
+                "api",
+                &format!("repos/acme/repo/commits/{head}"),
+                "-H",
+                "Accept: application/vnd.github.v3.diff",
+            ]
+        );
+
+        let range = pr_compare_diff_args(&ghe, Some(&base), &head).unwrap();
+        assert_eq!(
+            range,
+            vec![
+                "api",
+                &format!("repos/acme/repo/compare/{base}...{head}"),
+                "-H",
+                "Accept: application/vnd.github.v3.diff",
+                "--hostname",
+                "git.corp.example",
+            ]
+        );
+
+        assert!(pr_compare_diff_args(&gh_com, None, "../etc/passwd").is_err());
+        assert!(pr_compare_diff_args(&gh_com, Some("not-hex"), &head).is_err());
+    }
+
+    #[test]
+    fn parse_pr_viewed_state_page_reads_states_pagination_and_errors() {
+        let ok_page = serde_json::json!({
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "id": "PR_kwDO123",
+                        "files": {
+                            "nodes": [
+                                {"path": "src/a.ts", "viewerViewedState": "VIEWED"},
+                                {"path": "src/b.ts", "viewerViewedState": "DISMISSED"},
+                                {"path": "src/c.ts", "viewerViewedState": "UNVIEWED"}
+                            ],
+                            "pageInfo": {
+                                "hasNextPage": true,
+                                "endCursor": "cursor-1"
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let (pr_id, files, next) = parse_pr_viewed_state_page(&ok_page.to_string()).unwrap();
+        assert_eq!(pr_id, "PR_kwDO123");
+        assert_eq!(files.len(), 3);
+        assert_eq!(files[0].state, "VIEWED");
+        assert_eq!(files[1].state, "DISMISSED");
+        assert_eq!(files[2].state, "UNVIEWED");
+        assert_eq!(next.as_deref(), Some("cursor-1"));
+
+        let err_page = serde_json::json!({
+            "errors": [{"type": "RATE_LIMITED", "message": "API rate limit exceeded"}]
+        });
+        let err = parse_pr_viewed_state_page(&err_page.to_string()).unwrap_err();
+        assert!(err.contains("RATE_LIMITED"));
+        assert!(err.contains("rate limit"));
+    }
+
+    #[test]
+    fn pr_set_file_viewed_argv_and_response_parser_handle_mark_unmark_and_ghe() {
+        let ghe = GitHubRepoRef {
+            host: "git.corp.example".into(),
+            owner: "acme".into(),
+            name: "repo".into(),
+        };
+        let mark = pr_set_file_viewed_argv(&ghe, "PR_kwDO1", "src/a.ts", true).unwrap();
+        assert_eq!(mark[0], "gh");
+        assert_eq!(mark[1], "api");
+        assert_eq!(mark[2], "graphql");
+        assert!(mark.iter().any(|a| a == "prId=PR_kwDO1"));
+        assert!(mark.iter().any(|a| a == "path=src/a.ts"));
+        assert!(mark.iter().any(|a| a.contains("markFileAsViewed")));
+        assert!(mark.ends_with(&["--hostname".to_string(), "git.corp.example".to_string()]));
+
+        let unmark = pr_set_file_viewed_argv(&ghe, "PR_kwDO1", "src/a.ts", false).unwrap();
+        assert!(unmark.iter().any(|a| a.contains("unmarkFileAsViewed")));
+
+        assert!(pr_set_file_viewed_argv(&ghe, "", "src/a.ts", true).is_err());
+        assert!(pr_set_file_viewed_argv(&ghe, "PR_1", "", true).is_err());
+
+        let ok = serde_json::json!({
+            "data": { "markFileAsViewed": { "pullRequest": { "id": "PR_kwDO1" } } }
+        });
+        let parsed = parse_pr_set_file_viewed_response(&ok.to_string(), "src/a.ts", true).unwrap();
+        assert_eq!(parsed.state, "VIEWED");
+        assert_eq!(parsed.path, "src/a.ts");
+
+        let denied = serde_json::json!({
+            "errors": [{"type": "FORBIDDEN", "message": "Resource not accessible by integration"}]
+        });
+        let err =
+            parse_pr_set_file_viewed_response(&denied.to_string(), "src/a.ts", true).unwrap_err();
+        assert!(err.contains("FORBIDDEN"));
     }
 }

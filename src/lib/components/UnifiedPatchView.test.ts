@@ -24,4 +24,79 @@ describe("UnifiedPatchView", () => {
     expect(body).toContain("Show 400 more");
     expect(body).not.toContain("const line401");
   });
+
+  it("renders GitHub viewed checkboxes, VIEWED/DISMISSED badges, counter, sync status, and auto-collapses viewed files", () => {
+    const patch = [
+      "diff --git a/src/already-viewed.ts b/src/already-viewed.ts",
+      "--- a/src/already-viewed.ts",
+      "+++ b/src/already-viewed.ts",
+      "@@ -1,1 +1,2 @@",
+      " const a = 1;",
+      "+const hiddenBecauseViewed = 2;",
+      "diff --git a/src/dismissed.ts b/src/dismissed.ts",
+      "--- a/src/dismissed.ts",
+      "+++ b/src/dismissed.ts",
+      "@@ -1,1 +1,2 @@",
+      " const b = 1;",
+      "+const visibleBecauseDismissed = 2;",
+      "diff --git a/src/unviewed.ts b/src/unviewed.ts",
+      "--- a/src/unviewed.ts",
+      "+++ b/src/unviewed.ts",
+      "@@ -1,1 +1,2 @@",
+      " const c = 1;",
+      "+const visibleBecauseUnviewed = 2;",
+    ].join("\n");
+
+    const { body } = render(UnifiedPatchView, {
+      props: {
+        patch,
+        viewedStates: {
+          "src/already-viewed.ts": "VIEWED",
+          "src/dismissed.ts": "DISMISSED",
+          "src/unviewed.ts": "UNVIEWED",
+        },
+        viewedSyncStatus: "synced",
+        onToggleViewed: () => {},
+        onRefreshViewed: () => {},
+      },
+    });
+
+    expect(body).toContain('data-testid="unified-viewed-counter"');
+    expect(body).toContain("1 / 3 viewed");
+    expect(body).toContain('data-testid="unified-viewed-sync-status"');
+    expect(body).toContain("Synced");
+    expect(body).toContain('data-testid="unified-file-viewed-badge"');
+    expect(body).toContain('data-testid="unified-file-dismissed-badge"');
+    expect(body).toContain('data-testid="unified-file-viewed-checkbox"');
+    // Viewed file is collapsed automatically, while dismissed and unviewed files stay open.
+    expect(body).not.toContain("hiddenBecauseViewed");
+    expect(body).toContain("visibleBecauseDismissed");
+    expect(body).toContain("visibleBecauseUnviewed");
+  });
+
+  it("renders inline viewed sync error without blocking diff content", () => {
+    const patch = [
+      "diff --git a/src/app.ts b/src/app.ts",
+      "--- a/src/app.ts",
+      "+++ b/src/app.ts",
+      "@@ -1,1 +1,2 @@",
+      " const x = 1;",
+      "+const stillReadable = true;",
+    ].join("\n");
+
+    const { body } = render(UnifiedPatchView, {
+      props: {
+        patch,
+        viewedStates: {},
+        viewedSyncStatus: "error",
+        viewedSyncError: "GitHub API rate limit reached.",
+        onToggleViewed: () => {},
+        onRefreshViewed: () => {},
+      },
+    });
+
+    expect(body).toContain('data-testid="unified-viewed-error"');
+    expect(body).toContain("GitHub API rate limit reached.");
+    expect(body).toContain("stillReadable");
+  });
 });

@@ -1,7 +1,10 @@
 <script lang="ts">
-  import { ChevronDown, ChevronRight, FileDiff, Filter, MessageSquarePlus, Trash2 } from "@lucide/svelte";
+  import { ChevronDown, ChevronRight, FileDiff, Filter, MessageSquarePlus, RefreshCw, Trash2 } from "@lucide/svelte";
   import { splitUnifiedPatch, type UnifiedFileStatus } from "../diff/unifiedPatch";
   import type { AddReviewCommentInput, ReviewComment, ReviewCommentSide } from "../diff/reviewComments";
+  import type { FileViewedState } from "../github/types";
+  import type { ViewedSyncStatus } from "../github/prViewedSync";
+  import Checkbox from "./Checkbox.svelte";
 
   interface Props {
     patch: string;
@@ -13,6 +16,18 @@
     comments?: readonly ReviewComment[];
     onAddComment?: (input: Omit<AddReviewCommentInput, "scopeKey">) => void;
     onRemoveComment?: (id: string) => void;
+    /** Optional per-path GitHub viewed states (`VIEWED`, `UNVIEWED`, `DISMISSED`). */
+    viewedStates?: Readonly<Record<string, FileViewedState>>;
+    /** Sync status for GitHub viewed-state reads and mutations. */
+    viewedSyncStatus?: ViewedSyncStatus;
+    /** Actionable error notice when loading or mutating viewed state fails. */
+    viewedSyncError?: string | null;
+    /** File paths with an in-flight or debounced viewed-state mutation. */
+    viewedPendingPaths?: ReadonlySet<string>;
+    /** Called when the reviewer toggles a file's Viewed checkbox. */
+    onToggleViewed?: (path: string, viewed: boolean) => void;
+    /** Optional explicit refresh handler for GitHub viewed states. */
+    onRefreshViewed?: () => void;
   }
 
   let {
@@ -25,6 +40,12 @@
     comments = [],
     onAddComment,
     onRemoveComment,
+    viewedStates,
+    viewedSyncStatus = "idle",
+    viewedSyncError = null,
+    viewedPendingPaths,
+    onToggleViewed,
+    onRefreshViewed,
   }: Props = $props();
 
   let draftAnchor = $state<{
@@ -87,6 +108,50 @@
 
   let expandedMap = $state<Record<string, boolean>>({});
   let lineLimits = $state<Record<string, number>>({});
+  let manuallyToggled = new Set<string>();
+
+  const hasViewedSync = $derived(viewedStates !== undefined);
+  const viewedCount = $derived.by(() => {
+    if (!viewedStates) return 0;
+    let count = 0;
+    for (const file of files) {
+      if (viewedStates[file.path] === "VIEWED") count += 1;
+    }
+    return count;
+  });
+
+  function viewedStateFor(path: string): FileViewedState {
+    return viewedStates?.[path] ?? "UNVIEWED";
+  }
+
+  function syncStatusLabel(status: ViewedSyncStatus): string {
+    switch (status) {
+      case "loading":
+        return "Loading viewed…";
+      case "syncing":
+        return "Syncing…";
+      case "synced":
+        return "Synced";
+      case "error":
+        return "Sync error";
+      default:
+        return "";
+    }
+  }
+
+  function syncStatusTone(status: ViewedSyncStatus): string {
+    switch (status) {
+      case "synced":
+        return "ok";
+      case "error":
+        return "warn";
+      case "loading":
+      case "syncing":
+        return "accent";
+      default:
+        return "neutral";
+    }
+  }
 
   const MAX_LINES_PER_FILE = 400;
   const LINE_CHUNK_SIZE = 400;
@@ -99,31 +164,60 @@
   }
 
   $effect(() => {
+    void patch;
     const initial: Record<string, boolean> = {};
     const expandAll = files.length <= defaultExpandLimit;
     for (let i = 0; i < files.length; i += 1) {
-      initial[`${i}:${files[i].path}`] = expandAll || i < 2;
+      const path = files[i].path;
+      const isViewed = viewedStates?.[path] === "VIEWED";
+      initial[`${i}:${path}`] = isViewed ? false : expandAll || i < 2;
     }
     expandedMap = initial;
     lineLimits = {};
     fileFilter = "";
+    manuallyToggled = new Set();
   });
 
-  function isExpanded(key: string): boolean {
+  $effect(() => {
+    if (!viewedStates) return;
+    let changed = false;
+    const next = { ...expandedMap };
+    for (let i = 0; i < files.length; i += 1) {
+      const key = `${i}:${files[i].path}`;
+      if (viewedStates[files[i].path] === "VIEWED" && !manuallyToggled.has(key) && next[key] !== false) {
+        next[key] = false;
+        changed = true;
+      }
+    }
+    if (changed) expandedMap = next;
+  });
+
+  function isExpanded(key: string, filePath?: string): boolean {
     if (key in expandedMap) return expandedMap[key];
+    if (filePath && viewedStates?.[filePath] === "VIEWED") return false;
     const sep = key.indexOf(":");
     const index = sep > 0 ? Number(key.slice(0, sep)) : -1;
     return files.length <= defaultExpandLimit || (index >= 0 && index < 2);
   }
 
-  function toggleFile(key: string) {
-    expandedMap = { ...expandedMap, [key]: !isExpanded(key) };
+  function toggleFile(key: string, filePath?: string) {
+    manuallyToggled.add(key);
+    expandedMap = { ...expandedMap, [key]: !isExpanded(key, filePath) };
+  }
+
+  function handleToggleViewed(key: string, filePath: string, next: boolean) {
+    onToggleViewed?.(filePath, next);
+    // Match GitHub web: marking a file viewed collapses it; unmarking expands it.
+    manuallyToggled.delete(key);
+    expandedMap = { ...expandedMap, [key]: !next };
   }
 
   function setAllExpanded(open: boolean) {
     const next: Record<string, boolean> = {};
     for (let i = 0; i < files.length; i += 1) {
-      next[`${i}:${files[i].path}`] = open;
+      const key = `${i}:${files[i].path}`;
+      next[key] = open;
+      manuallyToggled.add(key);
     }
     expandedMap = next;
   }
@@ -160,6 +254,17 @@
     </div>
   {/if}
 
+  {#if viewedSyncError}
+    <div class="gp-notice flex items-center justify-between gap-2 text-micro" data-tone="warn" role="alert" data-testid="unified-viewed-error">
+      <span class="min-w-0 flex-1">{viewedSyncError}</span>
+      {#if onRefreshViewed}
+        <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={onRefreshViewed}>
+          Retry sync
+        </button>
+      {/if}
+    </div>
+  {/if}
+
   {#if files.length === 0}
     <div class="flex items-center gap-2 rounded border border-border px-3 py-3 text-textMuted">
       <FileDiff size={14} />
@@ -167,22 +272,48 @@
     </div>
   {:else}
     <div class="flex flex-wrap items-center justify-between gap-2 text-micro font-mono text-textMuted">
-      <span>
-        {files.length} {files.length === 1 ? "file" : "files"} ·
-        <span class="text-ok">+{totals.additions}</span>
-        <span class="mx-0.5">/</span>
-        <span class="text-danger">−{totals.deletions}</span>
+      <span class="flex flex-wrap items-center gap-2">
+        <span>
+          {files.length} {files.length === 1 ? "file" : "files"} ·
+          <span class="text-ok">+{totals.additions}</span>
+          <span class="mx-0.5">/</span>
+          <span class="text-danger">−{totals.deletions}</span>
+        </span>
+        {#if hasViewedSync}
+          <span class="gp-chip" data-tone={viewedCount === files.length ? "ok" : "neutral"} data-testid="unified-viewed-counter">
+            {viewedCount} / {files.length} viewed
+          </span>
+          {#if syncStatusLabel(viewedSyncStatus)}
+            <span class="gp-chip" data-tone={syncStatusTone(viewedSyncStatus)} data-testid="unified-viewed-sync-status">
+              {syncStatusLabel(viewedSyncStatus)}
+            </span>
+          {/if}
+        {/if}
       </span>
-      {#if files.length > 1}
-        <span class="flex items-center gap-1">
+      <span class="flex items-center gap-1">
+        {#if onRefreshViewed}
+          <button
+            type="button"
+            class="gp-btn inline-flex items-center gap-1"
+            data-size="sm"
+            disabled={viewedSyncStatus === "loading"}
+            title="Refresh viewed state from GitHub"
+            data-testid="unified-viewed-refresh"
+            onclick={onRefreshViewed}
+          >
+            <RefreshCw size={11} />
+            <span>Sync</span>
+          </button>
+        {/if}
+        {#if files.length > 1}
           <button type="button" class="gp-btn" data-size="sm" onclick={() => setAllExpanded(true)}>
             Expand all
           </button>
           <button type="button" class="gp-btn" data-size="sm" onclick={() => setAllExpanded(false)}>
             Collapse all
           </button>
-        </span>
-      {/if}
+        {/if}
+      </span>
     </div>
 
     {#if files.length > 4}
@@ -200,15 +331,17 @@
 
     <div class="space-y-1.5">
       {#each indexedFiles as { file, key } (key)}
-        {@const open = isExpanded(key)}
+        {@const open = isExpanded(key, file.path)}
+        {@const fileViewedState = viewedStateFor(file.path)}
+        {@const filePending = viewedPendingPaths?.has(file.path) ?? false}
         <div class="rounded border border-border bg-background overflow-hidden">
-          <button
-            type="button"
-            class="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 text-left hover:bg-background/80 transition-colors"
-            aria-expanded={open}
-            onclick={() => toggleFile(key)}
-          >
-            <span class="flex items-center gap-1.5 min-w-0 font-mono text-micro text-text">
+          <div class="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 hover:bg-background/80 transition-colors">
+            <button
+              type="button"
+              class="flex-1 min-w-0 flex items-center gap-1.5 text-left font-mono text-micro text-text"
+              aria-expanded={open}
+              onclick={() => toggleFile(key, file.path)}
+            >
               {#if open}
                 <ChevronDown size={13} class="shrink-0 text-textMuted" />
               {:else}
@@ -221,7 +354,7 @@
                   {file.path}
                 {/if}
               </span>
-            </span>
+            </button>
             <span class="flex items-center gap-2 shrink-0 font-mono text-micro">
               {#if fileCommentCount(file.path) > 0}
                 <span class="gp-chip" data-tone="accent" data-testid="unified-file-comment-count">
@@ -235,8 +368,26 @@
                 <span class="text-ok">+{file.additions}</span>
                 <span class="text-danger">−{file.deletions}</span>
               {/if}
+              {#if hasViewedSync}
+                {#if fileViewedState === "VIEWED"}
+                  <span class="gp-chip" data-tone="ok" data-testid="unified-file-viewed-badge">VIEWED</span>
+                {:else if fileViewedState === "DISMISSED"}
+                  <span class="gp-chip" data-tone="warn" data-testid="unified-file-dismissed-badge">DISMISSED</span>
+                {/if}
+                {#if onToggleViewed}
+                  <label class="inline-flex items-center gap-1 text-micro text-textMuted cursor-pointer select-none" class:opacity-60={filePending}>
+                    <Checkbox
+                      ariaLabel={`Mark ${file.path} as viewed`}
+                      checked={fileViewedState === "VIEWED"}
+                      testId="unified-file-viewed-checkbox"
+                      onchange={(next) => handleToggleViewed(key, file.path, next)}
+                    />
+                    <span>Viewed</span>
+                  </label>
+                {/if}
+              {/if}
             </span>
-          </button>
+          </div>
 
           {#if open}
             {#if file.binary}
