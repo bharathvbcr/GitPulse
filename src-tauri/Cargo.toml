@@ -443,6 +443,11 @@ harness = false
 test = false
 
 [[bench]]
+name = "graph_placement"
+harness = false
+test = false
+
+[[bench]]
 name = "leak_scan"
 harness = false
 test = false

@@ -100,6 +100,36 @@ jobs:
           test -x "$ptyd" || { echo "::error::missing $ptyd"; exit 1; }
           echo "GITPULSE_PTYD=$ptyd" >> "$GITHUB_ENV"
 
+      # Tier 3 nightly stress fixture: treeless clone of a large public monorepo
+      # pinned to a fixed commit SHA and cached across nightly runs. Restricted
+      # to this scheduled/manual workflow so network outages never affect PRs.
+      - name: Restore cached Tier 3 monorepo clone
+        id: monorepo-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/bench-monorepo
+          key: bench-monorepo-git-${{ env.MONOREPO_SHA }}
+        env:
+          MONOREPO_SHA: 05c02592c3e26602247359436270c1759482a21e
+
+      - name: Fetch pinned Tier 3 monorepo (treeless, on cache miss)
+        if: steps.monorepo-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          dest="${{ runner.temp }}/bench-monorepo"
+          rm -rf "$dest"
+          git init --bare "$dest"
+          git -C "$dest" remote add origin https://github.com/git/git.git
+          if git -C "$dest" fetch --filter=blob:none --depth=50000 origin "$MONOREPO_SHA"; then
+            git -C "$dest" update-ref HEAD FETCH_HEAD
+          else
+            echo "::warning::Could not fetch Tier 3 monorepo; continuing without Tier 3"
+            rm -rf "$dest"
+          fi
+        env:
+          MONOREPO_SHA: 05c02592c3e26602247359436270c1759482a21e
+
       # Every bench runs even if one fails (the loop collects the failures), so
       # a bench that never ran cannot read like one that passed: the compare
       # step below refuses a baselined bench with no report.
@@ -108,6 +138,9 @@ jobs:
         run: |
           set -uo pipefail
           mkdir -p "$GITPULSE_BENCH_JSON_DIR"
+          if [[ -d "${{ runner.temp }}/bench-monorepo" ]]; then
+            export GITPULSE_BENCH_MONOREPO_DIR="${{ runner.temp }}/bench-monorepo"
+          fi
           failed=0
           for bench in $BENCHES; do
             echo "::group::cargo bench --bench $bench"
@@ -116,7 +149,7 @@ jobs:
           done
           exit "$failed"
         env:
-          BENCHES: graph_diff watcher repo_read command_timings mcp_protocol terminal_pty idle_wakeups live_index worktree_teardown alerts_worker_throughput notify_stdin_bench leak_scan
+          BENCHES: graph_diff graph_placement graph_window watcher repo_read command_timings mcp_protocol terminal_pty idle_wakeups live_index worktree_teardown alerts_worker_throughput notify_stdin_bench leak_scan
 
       - name: Upload bench reports
         if: always()

@@ -40,12 +40,64 @@
 
 mod common;
 
+use std::path::Path;
+
 use common::{interleave, Case, Report, Sample};
 use waylode_lib::analyzer::CommitFilter;
 use waylode_lib::commands::{assemble_commit_graph, CommitGraphPayload, GraphNotes};
 use waylode_lib::graph::RawCommitNode;
+use waylode_lib::procguard::LockedSpawn;
 
 const SIZES: [(&str, usize); 3] = [("5k", 5_000), ("30k", 30_000), ("100k", 100_000)];
+const MONOREPO_MAX_COMMITS: usize = 30_000;
+
+fn load_monorepo_commits(repo_dir: &Path, max_commits: usize) -> Option<Vec<RawCommitNode>> {
+    let limit = max_commits.to_string();
+    let output = std::process::Command::new("git")
+        .args([
+            "-C",
+            repo_dir.to_str()?,
+            "log",
+            "--topo-order",
+            "--parents",
+            "-n",
+            &limit,
+            "--format=%H%x1f%P%x1f%at%x1f%s",
+        ])
+        .output_locked()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut commits = Vec::new();
+    for line in stdout.lines() {
+        let mut fields = line.split('\x1f');
+        let Some(id) = fields.next().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let parent_ids = fields
+            .next()
+            .unwrap_or_default()
+            .split_whitespace()
+            .map(ToString::to_string)
+            .collect();
+        let timestamp = fields
+            .next()
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        let summary = fields.next().unwrap_or_default().to_string();
+        commits.push(RawCommitNode {
+            id: id.to_string(),
+            parent_ids,
+            timestamp,
+            author_name: "Bench".to_string(),
+            author_email: "bench@example.com".to_string(),
+            summary,
+        });
+    }
+    (!commits.is_empty()).then_some(commits)
+}
 
 fn node(n: usize, parents: Vec<String>) -> RawCommitNode {
     RawCommitNode {
@@ -106,10 +158,23 @@ fn main() {
     let mut report = Report::new("graph_window");
     let opts = &report.opts;
 
-    let fixtures: Vec<(&str, Vec<RawCommitNode>)> = SIZES
+    let mut fixtures: Vec<(String, Vec<RawCommitNode>)> = SIZES
         .iter()
-        .map(|(label, count)| (*label, history(*count)))
+        .map(|(label, count)| ((*label).to_string(), history(*count)))
         .collect();
+    if let Some(monorepo_dir) = std::env::var_os("GITPULSE_BENCH_MONOREPO_DIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+    {
+        if let Some(monorepo_commits) = load_monorepo_commits(&monorepo_dir, MONOREPO_MAX_COMMITS) {
+            report.note(format!(
+                "tier3 monorepo fixture loaded {} commits from {}",
+                monorepo_commits.len(),
+                monorepo_dir.display()
+            ));
+            fixtures.push(("monorepo".to_string(), monorepo_commits));
+        }
+    }
     let payloads: Vec<CommitGraphPayload> = fixtures.iter().map(|(_, c)| assemble(c)).collect();
     let encoded: Vec<Vec<u8>> = payloads
         .iter()

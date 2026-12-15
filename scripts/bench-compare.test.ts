@@ -8,9 +8,12 @@ import { promisify } from "node:util";
 import { afterAll, describe, expect, it } from "vitest";
 import {
   DEFAULT_FLOOR_US,
+  DEFAULT_QUALITY_BASELINE,
   DEFAULT_RATIO,
   buildBaseline,
+  buildQualityBaseline,
   compare,
+  compareQuality,
   loadResults,
   validateReport,
 } from "./bench-compare.mjs";
@@ -252,5 +255,135 @@ describe("committed baselines", () => {
         expect(row.counters, `${bench}/${name}`).toBeTypeOf("object");
       }
     }
+  });
+});
+
+describe("compareQuality: hardware-independent quality ratchet", () => {
+  const qualityRow = (overrides: Record<string, number> = {}, min_ns = 10_000_000) => ({
+    min_ns,
+    counters: {
+      rows: 2000,
+      connections: 2500,
+      crossings: 42,
+      total_lanes: 8,
+      max_width: 8,
+      mean_width_milli: 3250,
+      edge_length: 4100,
+      edge_bends: 120,
+      stability_churn: 3,
+      peak_live_bytes: 524_288,
+      total_alloc_bytes: 1_048_576,
+      alloc_count: 256,
+      ...overrides,
+    },
+  });
+
+  const base = report("graph_placement", { "tier1 gitpulse_real": qualityRow() });
+  const qBase = buildQualityBaseline(runOf(base));
+
+  it("ignores wall-clock regressions and runner class differences", () => {
+    const slowOtherRunner = report(
+      "graph_placement",
+      { "tier1 gitpulse_real": qualityRow({}, 500_000_000) },
+      { runner_class: "ubuntu-latest", os: "linux", arch: "x86_64" },
+    );
+    const verdict = compareQuality(qBase, runOf(slowOtherRunner));
+    expect(verdict.code).toBe(0);
+    expect(verdict.failures).toEqual([]);
+  });
+
+  it("fails when any lower_is_better quality or allocation counter regresses", () => {
+    for (const [key, worse] of [
+      ["crossings", 43],
+      ["max_width", 9],
+      ["mean_width_milli", 3251],
+      ["edge_bends", 121],
+      ["stability_churn", 4],
+      ["peak_live_bytes", 524_289],
+      ["total_alloc_bytes", 1_048_577],
+    ] as const) {
+      const regressed = report("graph_placement", { "tier1 gitpulse_real": qualityRow({ [key]: worse }) });
+      const verdict = compareQuality(qBase, runOf(regressed));
+      expect(verdict.code, `expected regression on ${key}`).toBe(1);
+      expect(verdict.failures.join("\n")).toMatch(new RegExp(`quality counter ${key} regressed`));
+    }
+  });
+
+  it("passes when lower_is_better counters improve and emits a ratchet note", () => {
+    const improved = report("graph_placement", {
+      "tier1 gitpulse_real": qualityRow({ crossings: 30, peak_live_bytes: 400_000 }),
+    });
+    const verdict = compareQuality(qBase, runOf(improved));
+    expect(verdict.code).toBe(0);
+    expect(verdict.notes.join("\n")).toMatch(/crossings improved 42 -> 30.*--write-quality-baseline/);
+    expect(verdict.notes.join("\n")).toMatch(/peak_live_bytes improved 524288 -> 400000/);
+  });
+
+  it("fails when a structural work counter changes even if quality improves", () => {
+    const droppedRows = report("graph_placement", {
+      "tier1 gitpulse_real": qualityRow({ rows: 1999, crossings: 0 }),
+    });
+    const verdict = compareQuality(qBase, runOf(droppedRows));
+    expect(verdict.code).toBe(1);
+    expect(verdict.failures.join("\n")).toMatch(/work counter rows changed 2000 -> 1999/);
+  });
+
+  it("CLI round-trips --write-quality-baseline and --quality-baseline", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "bench-quality-"));
+    tempDirs.push(dir);
+    const results = path.join(dir, "results");
+    await mkdir(results);
+    await writeFile(path.join(results, "graph_placement.json"), JSON.stringify(base));
+    const qFile = path.join(dir, "quality-baseline.json");
+
+    const writeOut = await execFileAsync(process.execPath, [
+      scriptPath,
+      "--results",
+      results,
+      "--write-quality-baseline",
+      qFile,
+    ]);
+    expect(writeOut.stdout).toMatch(/wrote quality baseline/);
+
+    const passOut = await execFileAsync(process.execPath, [
+      scriptPath,
+      "--results",
+      results,
+      "--quality-baseline",
+      qFile,
+    ]);
+    expect(passOut.stdout).toMatch(/passed quality ratchet/);
+
+    // Now regress crossings and verify exit code 1.
+    const regressed = report("graph_placement", { "tier1 gitpulse_real": qualityRow({ crossings: 99 }) });
+    await writeFile(path.join(results, "graph_placement.json"), JSON.stringify(regressed));
+    let failedCode = 0;
+    let failedStderr = "";
+    try {
+      await execFileAsync(process.execPath, [
+        scriptPath,
+        "--results",
+        results,
+        "--quality-baseline",
+        qFile,
+      ]);
+    } catch (error) {
+      const e = error as { code: number; stderr: string };
+      failedCode = e.code;
+      failedStderr = e.stderr;
+    }
+    expect(failedCode).toBe(1);
+    expect(failedStderr).toMatch(/quality counter crossings regressed 42 -> 99/);
+  });
+
+  it("committed quality baseline is well-formed and hardware-independent", () => {
+    const committedPath = fileURLToPath(new URL(`../${DEFAULT_QUALITY_BASELINE}`, import.meta.url));
+    expect(existsSync(committedPath), `${DEFAULT_QUALITY_BASELINE} should be committed`).toBe(true);
+    const committed = JSON.parse(readFileSync(committedPath, "utf8"));
+    expect(committed.schema).toBe(1);
+    expect(committed.mode).toBe("quality");
+    expect(committed.runner_class).toBeUndefined();
+    expect(committed.benches.graph_placement).toBeDefined();
+    expect(Object.keys(committed.benches.graph_placement.rows).length).toBeGreaterThan(0);
   });
 });

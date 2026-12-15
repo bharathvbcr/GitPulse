@@ -1,0 +1,126 @@
+{
+  "schema": 1,
+  "mode": "quality",
+  "lower_is_better": [
+    "alloc_count",
+    "crossings",
+    "edge_bends",
+    "edge_length",
+    "max_width",
+    "mean_edge_length_milli",
+    "mean_width_milli",
+    "peak_live_bytes",
+    "stability_churn",
+    "total_alloc_bytes",
+    "total_lanes"
+  ],
+  "benches": {
+    "graph_placement": {
+      "commit": "0cbecaf59962430e44ab7f47fb831b8d2c5a460f",
+      "rows": {
+        "tier1 gitpulse_real": {
+          "counters": {
+            "alloc_count": 21170,
+            "connections": 2472,
+            "crossings": 1931,
+            "dangling": 15,
+            "edge_bends": 775,
+            "edge_length": 43454,
+            "max_width": 46,
+            "mean_edge_length_milli": 17686,
+            "mean_width_milli": 16087,
+            "merges": 468,
+            "peak_live_bytes": 1145431,
+            "roots": 0,
+            "rows": 2000,
+            "stability_churn": 43,
+            "total_alloc_bytes": 1203851,
+            "total_lanes": 46
+          }
+        },
+        "tier1 gitpulse_real incremental": {
+          "counters": {
+            "alloc_count": 21170,
+            "connections": 2472,
+            "crossings": 1931,
+            "edge_bends": 775,
+            "max_width": 46,
+            "mean_width_milli": 16087,
+            "peak_live_bytes": 1145431,
+            "rows": 2000,
+            "stability_churn": 43,
+            "total_alloc_bytes": 1203851
+          }
+        },
+        "tier1 tangled_oss": {
+          "counters": {
+            "alloc_count": 15809,
+            "connections": 1785,
+            "crossings": 636,
+            "dangling": 10,
+            "edge_bends": 507,
+            "edge_length": 18765,
+            "max_width": 26,
+            "mean_edge_length_milli": 10572,
+            "mean_width_milli": 8321,
+            "merges": 285,
+            "peak_live_bytes": 783033,
+            "roots": 0,
+            "rows": 1500,
+            "stability_churn": 57,
+            "total_alloc_bytes": 823205,
+            "total_lanes": 26
+          }
+        },
+        "tier1 tangled_oss incremental": {
+          "counters": {
+            "alloc_count": 15809,
+            "connections": 1785,
+            "crossings": 636,
+            "edge_bends": 507,
+            "max_width": 26,
+            "mean_width_milli": 8321,
+            "peak_live_bytes": 783033,
+            "rows": 1500,
+            "stability_churn": 57,
+            "total_alloc_bytes": 823205
+          }
+        },
+        "tier2 synthetic_100k": {
+          "counters": {
+            "alloc_count": 1058102,
+            "connections": 130295,
+            "crossings": 306914,
+            "dangling": 99,
+            "edge_bends": 43008,
+            "edge_length": 2357901,
+            "max_width": 26,
+            "mean_edge_length_milli": 18110,
+            "mean_width_milli": 20021,
+            "merges": 29901,
+            "peak_live_bytes": 63165880,
+            "roots": 102,
+            "rows": 100000,
+            "stability_churn": 40,
+            "total_alloc_bytes": 67060188,
+            "total_lanes": 26
+          }
+        },
+        "tier2 synthetic_100k incremental": {
+          "counters": {
+            "alloc_count": 1058102,
+            "connections": 130295,
+            "crossings": 306914,
+            "edge_bends": 43008,
+            "max_width": 26,
+            "mean_width_milli": 20021,
+            "peak_live_bytes": 63165880,
+            "rows": 100000,
+            "stability_churn": 40,
+            "total_alloc_bytes": 67060188
+          }
+        }
+      }
+    }
+  }
+}

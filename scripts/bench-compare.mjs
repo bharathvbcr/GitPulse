@@ -23,6 +23,15 @@
  *   node scripts/bench-compare.mjs --results <dir> --baseline <file>
  *        [--ratio 1.5] [--floor-us 50] [--strict-new]
  *   node scripts/bench-compare.mjs --results <dir> --write-baseline <file>
+ *   node scripts/bench-compare.mjs --results <dir> --quality-baseline [<file>]
+ *        [--strict-new]
+ *   node scripts/bench-compare.mjs --results <dir> --write-quality-baseline [<file>]
+ *
+ * Quality ratchet mode (`--quality-baseline` / `--write-quality-baseline`) is
+ * hardware-independent: it ignores `runner_class` and wall-clock `min_ns`,
+ * enforces directional `lower_is_better` rules on deterministic placement
+ * quality and allocation counters, and enforces exact equality on structural
+ * work counters (`rows`, `connections`, `merges`, etc.).
  *
  * Exit codes: 0 no regression · 1 a regression · 2 the comparison could not run
  * (no baseline for this class, a class mismatch, a missing or malformed report).
@@ -36,6 +45,27 @@ import { fileURLToPath } from "node:url";
 export const DEFAULT_RATIO = 1.5;
 export const DEFAULT_FLOOR_US = 50;
 export const SCHEMA = 1;
+export const DEFAULT_QUALITY_BASELINE = "src-tauri/benches/quality-baseline.json";
+
+/**
+ * Deterministic placement-quality and heap-allocation counters compared with a
+ * directional `lower_is_better` ratchet in `--quality-baseline` mode.
+ * Any counter NOT in this set is treated as a structural work counter (exact
+ * equality required so a change cannot drop rows or skip work to game quality).
+ */
+export const LOWER_IS_BETTER_COUNTERS = new Set([
+  "crossings",
+  "total_lanes",
+  "max_width",
+  "mean_width_milli",
+  "edge_length",
+  "mean_edge_length_milli",
+  "edge_bends",
+  "stability_churn",
+  "peak_live_bytes",
+  "total_alloc_bytes",
+  "alloc_count",
+]);
 
 /** @param {unknown} error */
 const messageOf = (error) => (error instanceof Error ? error.message : String(error));
@@ -217,6 +247,138 @@ export function compare(baseline, results, options = {}) {
   return { code: failures.length > 0 ? 1 : 0, failures, notes };
 }
 
+/**
+ * Collapse a run into a hardware-independent quality baseline: only
+ * deterministic counters per row, with directional `lower_is_better` rules
+ * recorded for quality and allocation metrics. Never stores `runner_class` or
+ * wall-clock `min_ns`.
+ * @param {Record<string, any>} results
+ */
+export function buildQualityBaseline(results) {
+  const reports = Object.values(results);
+  /** @type {Record<string, any>} */
+  const benches = {};
+  for (const report of reports) {
+    /** @type {Record<string, any>} */
+    const rows = {};
+    for (const [name, row] of Object.entries(report.rows)) {
+      const r = /** @type {any} */ (row);
+      rows[name] = {
+        counters: r.counters ?? {},
+      };
+    }
+    benches[report.bench] = {
+      commit: report.commit ?? null,
+      rows,
+    };
+  }
+  return {
+    schema: SCHEMA,
+    mode: "quality",
+    lower_is_better: [...LOWER_IS_BETTER_COUNTERS].sort(),
+    benches,
+  };
+}
+
+/**
+ * Hardware-independent quality ratchet comparison.
+ *
+ * Ignores `runner_class` and wall-clock `min_ns` so shared CI runner noise can
+ * never cause flaky pull-request failures.
+ *
+ * - Counters in `lower_is_better`: regressing (`now > was`) fails; improving
+ *   (`now < was`) passes and emits a note prompting a baseline ratchet.
+ * - All other counters (structural work invariants like `rows`, `connections`,
+ *   `merges`, `roots`, `dangling`): must match exactly.
+ * - Missing baselined bench or row fails.
+ *
+ * @param {any} baseline
+ * @param {Record<string, any>} results
+ * @param {{ strictNew?: boolean }} [options]
+ * @returns {Verdict}
+ */
+export function compareQuality(baseline, results, options = {}) {
+  /** @type {string[]} */
+  const failures = [];
+  /** @type {string[]} */
+  const notes = [];
+  if (
+    !baseline ||
+    baseline.schema !== SCHEMA ||
+    baseline.mode !== "quality" ||
+    typeof baseline.benches !== "object"
+  ) {
+    return {
+      code: 2,
+      failures: ["the quality baseline is not a schema-1 quality baseline file"],
+      notes,
+    };
+  }
+  const lowerIsBetter = new Set(
+    Array.isArray(baseline.lower_is_better)
+      ? baseline.lower_is_better
+      : [...LOWER_IS_BETTER_COUNTERS],
+  );
+  for (const [bench, base] of Object.entries(baseline.benches)) {
+    const run = results[bench];
+    if (!run) {
+      failures.push(`${bench}: baselined but produced no report in this run`);
+      continue;
+    }
+    for (const [name, baseRow] of Object.entries(/** @type {any} */ (base).rows)) {
+      const row = run.rows[name];
+      const where = `${bench} / ${name}`;
+      if (!row) {
+        failures.push(`${where}: baselined row is missing from this run`);
+        continue;
+      }
+      const b = /** @type {any} */ (baseRow);
+      const counters = new Set([
+        ...Object.keys(b.counters ?? {}),
+        ...Object.keys(row.counters ?? {}),
+      ]);
+      for (const key of [...counters].sort()) {
+        const was = b.counters?.[key];
+        const now = row.counters?.[key];
+        if (was === undefined || now === undefined) {
+          failures.push(
+            `${where}: counter ${key} changed ${was ?? "(absent)"} -> ${now ?? "(absent)"}`,
+          );
+          continue;
+        }
+        if (lowerIsBetter.has(key)) {
+          if (now > was) {
+            failures.push(
+              `${where}: quality counter ${key} regressed ${was} -> ${now} (+${now - was}, lower is better)`,
+            );
+          } else if (now < was) {
+            notes.push(
+              `${where}: quality counter ${key} improved ${was} -> ${now} (-${was - now}); ratchet with --write-quality-baseline`,
+            );
+          }
+        } else if (was !== now) {
+          failures.push(`${where}: work counter ${key} changed ${was} -> ${now}`);
+        }
+      }
+    }
+    for (const name of Object.keys(run.rows)) {
+      if (!(/** @type {any} */ (base).rows[name])) {
+        const line = `${bench} / ${name}: no quality baseline for this row`;
+        if (options.strictNew) failures.push(line);
+        else notes.push(line);
+      }
+    }
+  }
+  for (const bench of Object.keys(results)) {
+    if (!baseline.benches[bench]) {
+      const line = `${bench}: ran but has no quality baseline`;
+      if (options.strictNew) failures.push(line);
+      else notes.push(line);
+    }
+  }
+  return { code: failures.length > 0 ? 1 : 0, failures, notes };
+}
+
 /** @param {number} ns */
 function fmt(ns) {
   if (ns >= 1e9) return `${(ns / 1e9).toFixed(2)}s`;
@@ -227,7 +389,7 @@ function fmt(ns) {
 
 /** @param {string[]} argv */
 export function parseArgs(argv) {
-  /** @type {{ results?: string, baseline?: string, writeBaseline?: string, ratio?: number, floorUs?: number, strictNew: boolean }} */
+  /** @type {{ results?: string, baseline?: string, writeBaseline?: string, qualityBaseline?: string, writeQualityBaseline?: string, ratio?: number, floorUs?: number, strictNew: boolean }} */
   const out = { strictNew: false };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -236,17 +398,30 @@ export function parseArgs(argv) {
       if (next === undefined) throw new Error(`${arg} needs a value`);
       return next;
     };
+    const optionalPath = (fallback) => {
+      const peek = argv[i + 1];
+      if (peek !== undefined && !peek.startsWith("--")) {
+        i += 1;
+        return peek;
+      }
+      return fallback;
+    };
     if (arg === "--results") out.results = value();
     else if (arg === "--baseline") out.baseline = value();
     else if (arg === "--write-baseline") out.writeBaseline = value();
+    else if (arg === "--quality-baseline") out.qualityBaseline = optionalPath(DEFAULT_QUALITY_BASELINE);
+    else if (arg === "--write-quality-baseline") out.writeQualityBaseline = optionalPath(DEFAULT_QUALITY_BASELINE);
     else if (arg === "--ratio") out.ratio = Number(value());
     else if (arg === "--floor-us") out.floorUs = Number(value());
     else if (arg === "--strict-new") out.strictNew = true;
     else throw new Error(`unknown argument ${arg}`);
   }
   if (!out.results) throw new Error("--results <dir> is required");
-  if (Boolean(out.baseline) === Boolean(out.writeBaseline)) {
-    throw new Error("exactly one of --baseline <file> or --write-baseline <file> is required");
+  const modes = [out.baseline, out.writeBaseline, out.qualityBaseline, out.writeQualityBaseline].filter(Boolean);
+  if (modes.length !== 1) {
+    throw new Error(
+      "exactly one of --baseline <file>, --write-baseline <file>, --quality-baseline [<file>], or --write-quality-baseline [<file>] is required",
+    );
   }
   for (const key of /** @type {const} */ (["ratio", "floorUs"])) {
     if (out[key] !== undefined && !(out[key] > 0)) throw new Error(`--${key === "ratio" ? "ratio" : "floor-us"} must be positive`);
@@ -282,6 +457,44 @@ export function main(argv) {
       console.error(`bench-compare: ${messageOf(error)}`);
       return 2;
     }
+  }
+  if (args.writeQualityBaseline) {
+    try {
+      const baseline = buildQualityBaseline(results);
+      mkdirSync(path.dirname(args.writeQualityBaseline), { recursive: true });
+      writeFileSync(args.writeQualityBaseline, `${JSON.stringify(baseline, null, 2)}\n`);
+      const rows = Object.values(baseline.benches).reduce((n, b) => n + Object.keys(b.rows).length, 0);
+      console.log(`bench-compare: wrote quality baseline ${args.writeQualityBaseline} (${Object.keys(baseline.benches).length} benches, ${rows} rows, hardware-independent)`);
+      return 0;
+    } catch (error) {
+      console.error(`bench-compare: ${messageOf(error)}`);
+      return 2;
+    }
+  }
+  if (args.qualityBaseline) {
+    const qualityPath = args.qualityBaseline;
+    if (!existsSync(qualityPath)) {
+      console.error(
+        `bench-compare: NO QUALITY BASELINE (${qualityPath} does not exist). ` +
+          `Seed it from this run: node scripts/bench-compare.mjs --results <dir> --write-quality-baseline ${qualityPath}`,
+      );
+      return 2;
+    }
+    let baseline;
+    try {
+      baseline = JSON.parse(readFileSync(qualityPath, "utf8"));
+    } catch (error) {
+      console.error(`bench-compare: ${qualityPath}: ${messageOf(error)}`);
+      return 2;
+    }
+    const verdict = compareQuality(baseline, results, { strictNew: args.strictNew });
+    for (const note of verdict.notes) console.log(`note: ${note}`);
+    for (const failure of verdict.failures) console.error(`FAIL: ${failure}`);
+    if (verdict.code === 0) {
+      const rows = Object.values(results).reduce((n, r) => n + Object.keys(r.rows).length, 0);
+      console.log(`OK: ${Object.keys(results).length} benches, ${rows} rows passed quality ratchet (${qualityPath})`);
+    }
+    return verdict.code;
   }
   const baselinePath = /** @type {string} */ (args.baseline);
   if (!existsSync(baselinePath)) {
