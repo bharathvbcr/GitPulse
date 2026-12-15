@@ -40,6 +40,72 @@ pub async fn cmd_check_app_update(
     .unwrap_or_else(|err| crate::updates::UpdateCheck::failed_on(channel, err))
 }
 
+/// Returns the active updater channel (`stable` or `labs`), config path, and
+/// enterprise policy lock status.
+#[tauri::command(async)]
+pub async fn cmd_updater_channel_status(
+) -> Result<crate::desktop::updater::UpdaterChannelStatus, IpcError> {
+    off_thread(|| {
+        crate::desktop::updater::channel_status().map_err(|e| CommandError::from(e.to_string()))
+    })
+    .await
+}
+
+/// Persists the selected release channel (`stable` or `labs`) atomically
+/// (`0600`, `O_NOFOLLOW`), honoring enterprise `policy.json` locks.
+#[tauri::command(async)]
+pub async fn cmd_updater_set_channel(
+    channel: String,
+) -> Result<crate::desktop::updater::UpdaterChannelStatus, IpcError> {
+    off_thread(move || {
+        let parsed = crate::desktop::updater::ReleaseChannel::parse(&channel)
+            .map_err(|e| CommandError::from(e.to_string()))?;
+        crate::desktop::updater::save_channel(parsed)
+            .map_err(|e| CommandError::from(e.to_string()))?;
+        crate::desktop::updater::channel_status().map_err(|e| CommandError::from(e.to_string()))
+    })
+    .await
+}
+
+/// Checks the signed channel manifest (`stable.json` or `labs.json`) over
+/// HTTPS with full Minisign/Ed25519, `waylode.meta`, anti-downgrade, halt,
+/// enterprise policy, and staged rollout verification.
+#[tauri::command(async)]
+pub async fn cmd_updater_check(
+    manual: Option<bool>,
+) -> crate::desktop::updater::UpdaterCheckResponse {
+    crate::desktop::updater::check_for_signed_update(
+        manual.unwrap_or(false),
+        &crate::desktop::updater::CoreChannelEligibility,
+    )
+    .await
+}
+
+/// Downloads, cryptographically verifies, stages, and applies the latest
+/// verified update for the active channel, deferring restart while builds,
+/// agents, or git mutations are busy.
+#[tauri::command(async)]
+pub async fn cmd_updater_install(
+    workload: Option<crate::desktop::updater::BusyWorkloadSnapshot>,
+) -> crate::desktop::updater::UpdaterInstallResponse {
+    crate::desktop::updater::install_signed_update(
+        workload.unwrap_or_default(),
+        &crate::desktop::updater::CoreChannelEligibility,
+    )
+    .await
+}
+
+/// Returns pending-update, skip-list, and automatic rollback recovery status
+/// from `~/.config/waylode/updater-state.json`.
+#[tauri::command(async)]
+pub async fn cmd_updater_rollback_status(
+) -> Result<crate::desktop::updater::UpdaterRollbackStatus, IpcError> {
+    off_thread(|| {
+        crate::desktop::updater::rollback_status().map_err(|e| CommandError::from(e.to_string()))
+    })
+    .await
+}
+
 /// MCP 2.0 / Agent Plugins 1.0 installer facts: binary path, plugin manifests, tool catalog.
 /// Off the main thread: it stats, canonicalizes and reads files, and a plain
 /// `#[tauri::command]` runs on the GUI thread.

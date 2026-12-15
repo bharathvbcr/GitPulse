@@ -1033,6 +1033,7 @@ pub fn main_ready<R: Runtime>(app: &AppHandle<R>) -> WakePayload {
         .unwrap_or_default();
     crate::sysload::sampler::set_app_hibernated(false);
     crate::workbench::external_changes::note_main_window_on_screen(on_screen);
+    super::updater::on_main_ready();
 
     if !drained.is_empty() {
         let replay_app = app.clone();

@@ -110,6 +110,60 @@ export function isPrerelease(version) {
   return parseReleaseVersion(version)?.beta != null;
 }
 
+/** The canonical release channels: `stable` and `labs`. */
+export const CHANNELS = Object.freeze(["stable", "labs"]);
+
+/** Channels a release of each kind is eligible for (and so writes), most conservative first. */
+export const CHANNELS_WRITTEN = Object.freeze({
+  stable: Object.freeze(["stable", "labs"]),
+  labs: Object.freeze(["labs"]),
+});
+
+/**
+ * The canonical channel a release version belongs to (`"stable"` or `"labs"`),
+ * or null when it is not a valid release version.
+ *
+ * @param {string} version
+ * @returns {"stable" | "labs" | null}
+ */
+export function channelOf(version) {
+  const parsed = parseReleaseVersion(version);
+  if (!parsed) return null;
+  return parsed.beta !== null ? "labs" : "stable";
+}
+
+/**
+ * SemVer precedence of two release versions: negative when `a` is older.
+ *
+ * @param {string} a
+ * @param {string} b
+ */
+export function compareReleaseVersions(a, b) {
+  const rank = (/** @type {string} */ v) => {
+    const p = parseReleaseVersion(v);
+    if (!p) throw new Error(`not a release version: ${JSON.stringify(v)}`);
+    const pre = p.beta === null ? [1, 0] : [0, p.beta];
+    return [p.major, p.minor, p.patch, ...pre];
+  };
+  const left = rank(a);
+  const right = rank(b);
+  for (let i = 0; i < left.length; i += 1) {
+    if (left[i] !== right[i]) return left[i] < right[i] ? -1 : 1;
+  }
+  return 0;
+}
+
+/**
+ * The git tag a release version is published under (`vX.Y.Z[-beta.N]`),
+ * or null when it is not a release version.
+ *
+ * @param {string} version
+ * @returns {string | null}
+ */
+export function tagForVersion(version) {
+  return parseReleaseVersion(version) ? `v${version}` : null;
+}
+
 /**
  * The MSI installer version a beta must carry in tauri.conf.json's
  * `bundle.windows.wix.version`, or null for a stable release, which needs none.

@@ -38,6 +38,7 @@ pub mod devmap;
 pub mod diff;
 pub mod docs;
 pub mod engine;
+pub mod enterprise_policy;
 pub mod env_compat;
 pub mod firebase;
 mod fs_entry;
@@ -586,6 +587,22 @@ pub fn run() {
             }
             crate::tool_install::set_app_handle(app.handle().clone());
             crate::devmap::set_build_progress_handle(app.handle().clone());
+            if let Ok(state_path) = desktop::updater::default_state_path() {
+                match desktop::updater::begin_launch_and_supervise(&state_path) {
+                    Ok(desktop::updater::LaunchSupervisionOutcome::RolledBack(notice)) => {
+                        log::warn!(
+                            target: "updater",
+                            "rolled back failed update {} to {}",
+                            notice.failed_version,
+                            notice.restored_version
+                        );
+                    }
+                    Err(error) => {
+                        log::warn!(target: "updater", "launch supervision skipped: {error}");
+                    }
+                    Ok(_) => {}
+                }
+            }
             if let Err(error) = storage::hygiene::global::start_scheduler() {
                 log::error!("Cleaner scheduler failed to start: {error}", error = error.message());
             }
@@ -1075,6 +1092,11 @@ pub fn run() {
             cmd_onboarding_clone_source,
             cmd_tool_capability_refresh,
             cmd_check_app_update,
+            cmd_updater_channel_status,
+            cmd_updater_set_channel,
+            cmd_updater_check,
+            cmd_updater_install,
+            cmd_updater_rollback_status,
             cmd_mods_list,
             cmd_mods_install,
             cmd_mods_set_enabled,

@@ -7,18 +7,25 @@ import {
   AUTO_CHECK_INTERVAL_MS,
   RELEASES_URL,
   checkForAppUpdate,
+  checkNativeUpdater,
   UPDATE_RECHECK_MS,
   createRecheckGate,
   describeInstallGuidance,
   describeUpdateCheck,
   formatChecksumsCommand,
+  getUpdaterChannelStatus,
+  getUpdaterRollbackStatus,
+  installNativeUpdate,
   isBetaVersion,
   isDismissed,
+  lastRollbackStatus,
   lastUpdateCheck,
   maybeNotifyUpdate,
   resetUpdateCheckStateForTests,
+  setUpdaterChannel,
   shouldAutoCheck,
   updateCheckInFlight,
+  updaterProgress,
   type UpdateCheck,
 } from "./updateCheck";
 
@@ -305,7 +312,7 @@ describe("checkForAppUpdate", () => {
 
     resolvers[0]!(result({ channel: "stable", latestVersion: "1.2.3" }));
     resolvers[1]!(result({ channel: "stable", latestVersion: "1.2.4" }));
-    resolvers[2]!(result({ channel: "beta", latestVersion: "1.3.0-beta.1" }));
+    resolvers[2]!(result({ channel: "labs", latestVersion: "1.3.0-beta.1" }));
 
     const [r1, rManual, rBeta] = await Promise.all([p1, pManual, pBeta]);
     expect(r1.latestVersion).toBe("1.2.3");
@@ -326,12 +333,12 @@ describe("checkForAppUpdate", () => {
       () => new Promise<UpdateCheck>((resolve) => { resolveFastBeta = resolve; }),
     );
 
-    const betaRes = result({ channel: "beta", latestVersion: "1.3.0-beta.2" });
+    const betaRes = result({ channel: "labs", latestVersion: "1.3.0-beta.2" });
     resolveFastBeta(betaRes);
     await fastBeta;
     expect(get(lastUpdateCheck)).toEqual(betaRes);
 
-    // Slow stable check finishes later: must NOT overwrite beta lastUpdateCheck.
+    // Slow stable check finishes later: must NOT overwrite labs lastUpdateCheck.
     resolveSlowStable(result({ channel: "stable", latestVersion: "1.2.3" }));
     await slowStable;
     expect(get(lastUpdateCheck)).toEqual(betaRes);
@@ -345,10 +352,10 @@ describe("checkForAppUpdate", () => {
     const newer = checkForAppUpdate(
       () => new Promise<UpdateCheck>((resolve) => { resolveNewer = resolve; }),
     );
-    const newerRes = result({ channel: "beta", latestVersion: "1.3.0-beta.4" });
+    const newerRes = result({ channel: "labs", latestVersion: "1.3.0-beta.4" });
     resolveNewer(newerRes);
     await newer;
-    resolveOlder(result({ channel: "beta", latestVersion: "1.3.0-beta.3" }));
+    resolveOlder(result({ channel: "labs", latestVersion: "1.3.0-beta.3" }));
     await older;
     expect(get(lastUpdateCheck)).toEqual(newerRes);
   });
@@ -369,6 +376,98 @@ describe("checkForAppUpdate", () => {
     expect(out.checked).toBe(false);
     expect(out.error).toBe("plain string");
     expect(out.releaseUrl).toBe(RELEASES_URL);
+  });
+});
+
+describe("native Rust updater IPC", () => {
+  it("invokes channel status, set channel, check, install (with restart deferral), and rollback status", async () => {
+    const invokeSpy = vi.spyOn(invokeModule, "invoke").mockImplementation(async (cmd) => {
+      if (cmd === "cmd_updater_channel_status") {
+        return {
+          current_version: "0.2.0-beta.2",
+          channel: "stable",
+          config_path: "/home/u/.config/waylode/channel.json",
+          ptyd_preserves_terminals: true,
+          policy_locked: false,
+          updates_disabled: false,
+        };
+      }
+      if (cmd === "cmd_updater_set_channel") {
+        return {
+          current_version: "0.2.0-beta.2",
+          channel: "labs",
+          config_path: "/home/u/.config/waylode/channel.json",
+          ptyd_preserves_terminals: true,
+          policy_locked: false,
+          updates_disabled: false,
+        };
+      }
+      if (cmd === "cmd_updater_check") {
+        return {
+          current_version: "0.2.0-beta.2",
+          channel: "labs",
+          checked: true,
+          update_available: true,
+          latest_version: "0.3.0",
+          notes: "Release notes",
+          notes_url: "https://github.com/bharathvbcr/GitPulse/releases/tag/v0.3.0",
+          critical: false,
+          halted: false,
+          rollout_deferred: false,
+          install_method: "macos_app",
+          in_app_supported: true,
+          error: null,
+        };
+      }
+      if (cmd === "cmd_updater_install") {
+        return {
+          installed: true,
+          status: "staged_deferred",
+          target_version: "0.3.0",
+          used_delta: true,
+          ready_to_restart: false,
+          defer_reasons: ["2 active background process(es)"],
+          terminals_preserved_by_ptyd: true,
+          error: null,
+        };
+      }
+      if (cmd === "cmd_updater_rollback_status") {
+        return {
+          last_healthy_version: "0.2.0-beta.2",
+          has_pending_update: false,
+          pending_version: null,
+          skipped_versions: ["0.2.9"],
+          last_rollback: {
+            failed_version: "0.2.9",
+            restored_version: "0.2.0-beta.2",
+            failed_launches: 2,
+            rolled_back_at_epoch_secs: 1700000000,
+            reason: "failed before main_ready",
+          },
+        };
+      }
+      throw new Error(`unexpected command ${cmd}`);
+    });
+
+    const status = await getUpdaterChannelStatus();
+    expect(status.channel).toBe("stable");
+
+    const switched = await setUpdaterChannel("labs");
+    expect(switched.channel).toBe("labs");
+    expect(invokeSpy).toHaveBeenCalledWith("cmd_updater_set_channel", { channel: "labs" });
+
+    const check = await checkNativeUpdater("labs");
+    expect(check.update_available).toBe(true);
+    expect(get(updaterProgress).phase).toBe("available");
+
+    const installed = await installNativeUpdate({ channel: "labs" });
+    expect(installed.used_delta).toBe(true);
+    expect(get(updaterProgress).phase).toBe("staged_deferred");
+    expect(get(updaterProgress).deferReasons).toEqual(["2 active background process(es)"]);
+
+    const rollback = await getUpdaterRollbackStatus();
+    expect(rollback.skipped_versions).toEqual(["0.2.9"]);
+    expect(get(lastRollbackStatus)?.last_rollback?.failed_version).toBe("0.2.9");
   });
 });
 

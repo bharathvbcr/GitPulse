@@ -20,6 +20,84 @@ export const REPOSITORY_URL = "https://github.com/bharathvbcr/GitPulse";
 /** Generic GitHub Releases page offered even when a check fails. */
 export const RELEASES_URL = `${REPOSITORY_URL}/releases`;
 
+/** Canonical release channel schema shared across Rust, CI, and UI. */
+export type ReleaseChannel = "stable" | "labs";
+
+/** Mirrors `crate::desktop::updater::UpdaterChannelStatus`. */
+export interface UpdaterChannelStatus {
+  current_version: string;
+  channel: ReleaseChannel;
+  config_path: string;
+  ptyd_preserves_terminals: boolean;
+  policy_locked: boolean;
+  updates_disabled: boolean;
+}
+
+/** Mirrors `crate::desktop::updater::UpdaterCheckResponse`. */
+export interface UpdaterCheckResponse {
+  current_version: string;
+  channel: ReleaseChannel;
+  checked: boolean;
+  update_available: boolean;
+  latest_version?: string;
+  notes?: string;
+  notes_url?: string;
+  critical: boolean;
+  halted: boolean;
+  rollout_deferred: boolean;
+  install_method: string;
+  in_app_supported: boolean;
+  error?: string;
+}
+
+/** Mirrors `crate::desktop::updater::UpdaterInstallResponse`. */
+export interface UpdaterInstallResponse {
+  installed: boolean;
+  status: string;
+  target_version?: string;
+  used_delta: boolean;
+  ready_to_restart: boolean;
+  defer_reasons: string[];
+  terminals_preserved_by_ptyd: boolean;
+  error?: string;
+}
+
+/** Mirrors `crate::desktop::updater::RollbackNotice`. */
+export interface RollbackNotice {
+  failed_version: string;
+  restored_version: string;
+  failed_launches: number;
+  rolled_back_at_epoch_secs: number;
+  reason: string;
+}
+
+/** Mirrors `crate::desktop::updater::UpdaterRollbackStatus`. */
+export interface UpdaterRollbackStatus {
+  last_healthy_version?: string;
+  has_pending_update: boolean;
+  pending_version?: string;
+  skipped_versions: string[];
+  last_rollback?: RollbackNotice;
+}
+
+export type UpdaterProgressPhase =
+  | "idle"
+  | "checking"
+  | "available"
+  | "downloading"
+  | "staged_deferred"
+  | "ready_to_restart"
+  | "error";
+
+export interface UpdaterProgressState {
+  phase: UpdaterProgressPhase;
+  targetVersion: string | null;
+  usedDelta: boolean;
+  deferReasons: string[];
+  terminalsPreservedByPtyd: boolean;
+  error: string | null;
+}
+
 /** Mirrors `crate::updates::UpdateCheck` (serde `camelCase`). */
 export interface UpdateCheck {
   currentVersion: string;
@@ -177,8 +255,9 @@ export function formatChecksumsCommand(result: UpdateCheck, os: string): string 
 
 /**
  * Install-method-aware upgrade instructions for an available release.
- * Never claims an in-app auto-installer exists; always points to the matching
- * manual upgrade path and checksum verification.
+ * macOS `.app`, Linux `.AppImage`, and Windows installers support verified
+ * in-app updates via the native Rust updater; `.deb` and `.rpm` installations
+ * remain manual package-manager upgrades.
  */
 export function describeInstallGuidance(result: UpdateCheck): InstallGuidance | null {
   if (!result.checked || !result.updateAvailable) return null;
@@ -195,19 +274,19 @@ export function describeInstallGuidance(result: UpdateCheck): InstallGuidance | 
       };
     case "macos_app":
       return {
-        title: "Upgrade macOS app bundle",
+        title: "Automatic signed macOS update available",
         steps: asset
-          ? `Download ${asset} from GitHub Releases, verify its SHA-256 checksum, quit Waylode, and replace /Applications/Waylode.app.`
-          : "Download the universal .dmg from GitHub Releases, quit Waylode, and replace /Applications/Waylode.app.",
+          ? `Install in-app to download, verify (Minisign + SHA-256), and atomically swap /Applications/Waylode.app with automatic rollback, or download ${asset} manually from GitHub Releases.`
+          : "Install in-app to download, verify (Minisign + SHA-256), and atomically swap /Applications/Waylode.app with automatic rollback.",
         warning:
           "Unsigned / ad-hoc builds may require re-approving Gatekeeper or refreshing login LaunchAgents (`launchctl bootout` / re-toggling Launch at login in Settings) after replacing the bundle.",
       };
     case "linux_appimage":
       return {
-        title: "Upgrade Linux AppImage",
+        title: "Automatic signed Linux AppImage update available",
         steps: asset
-          ? `Download ${asset}, verify its SHA-256 checksum, run chmod +x "${asset}", and replace your existing AppImage.`
-          : "Download the matching .AppImage from GitHub Releases, verify its SHA-256 checksum, mark it executable, and replace your existing AppImage.",
+          ? `Install in-app to verify and atomically replace your AppImage (preserving a .prev backup for rollback), or download ${asset} and run chmod +x "${asset}".`
+          : "Install in-app to verify and atomically replace your AppImage (preserving a .prev backup for rollback), or download the matching .AppImage from GitHub Releases.",
       };
     case "linux_deb":
       return {
@@ -226,14 +305,14 @@ export function describeInstallGuidance(result: UpdateCheck): InstallGuidance | 
       return {
         title: "RPM packages are stable-only",
         steps:
-          "Beta releases omit .rpm bundles because RPM forbids hyphens in version numbers. Use the Linux AppImage from GitHub Releases to test this beta, or stay on stable for .rpm upgrades.",
+          "Labs pre-releases omit .rpm bundles because RPM forbids hyphens in version numbers. Use the Linux AppImage from GitHub Releases to test this build, or stay on stable for .rpm upgrades.",
       };
     case "windows_installer":
       return {
-        title: "Upgrade on Windows",
+        title: "Automatic signed Windows update available",
         steps: asset
-          ? `Download ${asset} (or the matching .msi) from GitHub Releases, verify its SHA-256 checksum, and run the installer to upgrade in place.`
-          : "Download the Windows installer from GitHub Releases, verify its SHA-256 checksum, and run it to upgrade in place.",
+          ? `Install in-app to verify and run the signed Windows upgrade handoff (caching the previous installer for rollback), or download ${asset} to upgrade in place.`
+          : "Install in-app to verify and run the signed Windows upgrade handoff, or download the Windows installer from GitHub Releases to upgrade in place.",
       };
     case "dev_build":
       return {
@@ -252,12 +331,116 @@ export function describeInstallGuidance(result: UpdateCheck): InstallGuidance | 
 }
 
 /**
- * The registered backend command. A module-level literal, not an inline
- * argument: `scripts/check-ipc-contract.mjs` resolves the name statically to
- * prove this seam is registered, and a name it cannot resolve fails the
- * contract check rather than passing unverified.
+ * Registered backend commands. Module-level literals so `scripts/check-ipc-contract.mjs`
+ * statically verifies every IPC seam.
  */
 const APP_UPDATE_COMMAND = "cmd_check_app_update";
+const UPDATER_CHANNEL_STATUS_COMMAND = "cmd_updater_channel_status";
+const UPDATER_SET_CHANNEL_COMMAND = "cmd_updater_set_channel";
+const UPDATER_CHECK_COMMAND = "cmd_updater_check";
+const UPDATER_INSTALL_COMMAND = "cmd_updater_install";
+const UPDATER_ROLLBACK_STATUS_COMMAND = "cmd_updater_rollback_status";
+
+export const updaterProgress = writable<UpdaterProgressState>({
+  phase: "idle",
+  targetVersion: null,
+  usedDelta: false,
+  deferReasons: [],
+  terminalsPreservedByPtyd: true,
+  error: null,
+});
+
+export const lastRollbackStatus = writable<UpdaterRollbackStatus | null>(null);
+
+export async function getUpdaterChannelStatus(): Promise<UpdaterChannelStatus> {
+  return invoke<UpdaterChannelStatus>(UPDATER_CHANNEL_STATUS_COMMAND);
+}
+
+export async function setUpdaterChannel(channel: ReleaseChannel): Promise<UpdaterChannelStatus> {
+  return invoke<UpdaterChannelStatus>(UPDATER_SET_CHANNEL_COMMAND, { channel });
+}
+
+export async function checkNativeUpdater(channel?: ReleaseChannel): Promise<UpdaterCheckResponse> {
+  updaterProgress.set({
+    phase: "checking",
+    targetVersion: null,
+    usedDelta: false,
+    deferReasons: [],
+    terminalsPreservedByPtyd: true,
+    error: null,
+  });
+  try {
+    const res = await invoke<UpdaterCheckResponse>(UPDATER_CHECK_COMMAND, {
+      channel: channel ?? null,
+    });
+    updaterProgress.set({
+      phase: res.error ? "error" : res.update_available ? "available" : "idle",
+      targetVersion: res.latest_version ?? null,
+      usedDelta: false,
+      deferReasons: [],
+      terminalsPreservedByPtyd: true,
+      error: res.error ?? null,
+    });
+    return res;
+  } catch (error) {
+    const msg = describeError(error, "updates");
+    updaterProgress.set({
+      phase: "error",
+      targetVersion: null,
+      usedDelta: false,
+      deferReasons: [],
+      terminalsPreservedByPtyd: true,
+      error: msg,
+    });
+    throw error;
+  }
+}
+
+export async function installNativeUpdate(
+  options: { channel?: ReleaseChannel; force?: boolean } = {},
+): Promise<UpdaterInstallResponse> {
+  updaterProgress.update((prev) => ({
+    ...prev,
+    phase: "downloading",
+    error: null,
+  }));
+  try {
+    const res = await invoke<UpdaterInstallResponse>(UPDATER_INSTALL_COMMAND, {
+      channel: options.channel ?? null,
+      force: options.force === true,
+    });
+    const phase: UpdaterProgressPhase = res.error
+      ? "error"
+      : res.ready_to_restart
+        ? "ready_to_restart"
+        : res.defer_reasons.length > 0
+          ? "staged_deferred"
+          : "idle";
+    updaterProgress.set({
+      phase,
+      targetVersion: res.target_version ?? null,
+      usedDelta: res.used_delta,
+      deferReasons: res.defer_reasons,
+      terminalsPreservedByPtyd: res.terminals_preserved_by_ptyd,
+      error: res.error ?? null,
+    });
+    return res;
+  } catch (error) {
+    const msg = describeError(error, "updates");
+    updaterProgress.update((prev) => ({
+      ...prev,
+      phase: "error",
+      error: msg,
+    }));
+    throw error;
+  }
+}
+
+export async function getUpdaterRollbackStatus(): Promise<UpdaterRollbackStatus> {
+  const status = await invoke<UpdaterRollbackStatus>(UPDATER_ROLLBACK_STATUS_COMMAND);
+  lastRollbackStatus.set(status);
+  return status;
+}
 
 /** The command's arguments: which releases the check may announce. */
 export interface UpdateCheckArgs {
@@ -308,6 +491,15 @@ export function resetUpdateCheckStateForTests(): void {
   lastCommittedSeq = 0;
   updateCheckInFlight.set(false);
   lastUpdateCheck.set(null);
+  updaterProgress.set({
+    phase: "idle",
+    targetVersion: null,
+    usedDelta: false,
+    deferReasons: [],
+    terminalsPreservedByPtyd: true,
+    error: null,
+  });
+  lastRollbackStatus.set(null);
 }
 
 export function checkForAppUpdate(
@@ -327,7 +519,7 @@ export function checkForAppUpdate(
     return performUpdateCheck(invokeFn, includeBetas, manual);
   }
 
-  const key = `${includeBetas ? "beta" : "stable"}:${manual ? "manual" : "auto"}`;
+  const key = `${includeBetas ? "labs" : "stable"}:${manual ? "manual" : "auto"}`;
   const existing = inFlightChecks.get(key);
   if (existing) return existing;
 
@@ -346,9 +538,9 @@ async function performUpdateCheck(
   manual: boolean,
 ): Promise<UpdateCheck> {
   const seq = ++checkSequence;
-  const expectedChannel = includeBetas ? "beta" : "stable";
+  const expectedChannel: ReleaseChannel = includeBetas ? "labs" : "stable";
   const commitResult = (outcome: UpdateCheck) => {
-    const activeChannel = get(interfaceStore).includeBetaUpdates === true ? "beta" : "stable";
+    const activeChannel: ReleaseChannel = get(interfaceStore).includeBetaUpdates === true ? "labs" : "stable";
     if (seq > lastCommittedSeq && activeChannel === expectedChannel) {
       lastCommittedSeq = seq;
       lastUpdateCheck.set(outcome);

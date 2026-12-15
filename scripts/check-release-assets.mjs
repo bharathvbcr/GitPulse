@@ -16,7 +16,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { gunzipSync } from "node:zlib";
 import { SOURCE_MAP_SCANNED_EXTENSIONS, hasSourceMapComment, isSourceMapDocument, isSourceMapPath } from "./build-evidence.mjs";
-import { isPrerelease, parseTag } from "./check-release-version.mjs";
+import { channelOf, isPrerelease, parseTag } from "./check-release-version.mjs";
 import { formatUsage, wantsHelp } from "./usage.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -148,6 +148,96 @@ export function supplementNames(version) {
  */
 export function expectedAssetNames(version) {
   return [...expectedInstallerNames(version), ...Object.values(supplementNames(version))].sort();
+}
+
+/**
+ * The installers the updater applies and signs: the macOS app archive,
+ * NSIS installers, AppImages, and (for stable releases) MSIs.
+ *
+ * @param {string} version
+ * @returns {string[]}
+ */
+export function signedInstallerNames(version) {
+  const stable = channelOf(version) === "stable";
+  return expectedInstallerNames(version)
+    .filter((name) => /\.(?:app\.tar\.gz|AppImage|exe)$/.test(name) || (stable && name.endsWith(".msi")))
+    .sort();
+}
+
+/**
+ * The signed update metadata filename for `version`.
+ *
+ * @param {string} version
+ * @returns {string}
+ */
+export function updateMetaName(version) {
+  return `Waylode_${version}_update-meta.json`;
+}
+
+/**
+ * Every asset signed by `scripts/sign-updater-assets.mjs`.
+ *
+ * @param {string} version
+ * @returns {string[]}
+ */
+export function signedAssetNames(version) {
+  return [...signedInstallerNames(version), updateMetaName(version)].sort();
+}
+
+/**
+ * Detached `.sig` files produced for `version`.
+ *
+ * @param {string} version
+ * @returns {string[]}
+ */
+export function expectedSignatureNames(version) {
+  return signedAssetNames(version).map((name) => `${name}.sig`).sort();
+}
+
+/**
+ * Every build-produced installer staged prior to signing.
+ *
+ * @param {string} version
+ * @returns {string[]}
+ */
+export function expectedStagedNames(version) {
+  return expectedInstallerNames(version);
+}
+
+/**
+ * Detached `.asc` GPG signature names for Linux installers.
+ *
+ * @param {string} version
+ * @returns {string[]}
+ */
+export function expectedGpgSignatureNames(version) {
+  return expectedInstallerNames(version)
+    .filter((name) => /\.(?:deb|rpm|AppImage)$/.test(name))
+    .map((name) => `${name}.asc`)
+    .sort();
+}
+
+/**
+ * Platform key to installer asset name, per version, in `{os}-{arch}-{installer}` form.
+ *
+ * @param {string} version
+ * @returns {Record<string, string>}
+ */
+export function platformAssets(version) {
+  /** @type {Record<string, string>} */
+  const keys = {
+    "darwin-aarch64-app": `Waylode_${version}_universal.app.tar.gz`,
+    "darwin-x86_64-app": `Waylode_${version}_universal.app.tar.gz`,
+    "windows-x86_64-nsis": `Waylode_${version}_x64-setup.exe`,
+    "windows-aarch64-nsis": `Waylode_${version}_arm64-setup.exe`,
+    "linux-x86_64-appimage": `Waylode_${version}_amd64.AppImage`,
+    "linux-aarch64-appimage": `Waylode_${version}_aarch64.AppImage`,
+  };
+  if (channelOf(version) === "stable") {
+    keys["windows-x86_64-msi"] = `Waylode_${version}_x64_en-US.msi`;
+    keys["windows-aarch64-msi"] = `Waylode_${version}_arm64_en-US.msi`;
+  }
+  return keys;
 }
 
 /** @param {unknown} error */
