@@ -1,0 +1,9 @@
+{"dt_ms":0,"data":"\u001b[?1049h\u001b[2J\u001b[1;1H\u001b[1;36m╭─ Agent Session (Stage 1 Replay Fixture) ─────────────────────────╮\u001b[0m\r\n"}
+{"dt_ms":16,"data":"\u001b[32m⠋\u001b[0m Analyzing repository diff (src-tauri/src/terminal/host/proto.rs)\r\n"}
+{"dt_ms":33,"data":"\u001b[2;1H\u001b[32m⠙\u001b[0m Reading 142 lines across 3 files...\r\n"}
+{"dt_ms":16,"data":"\u001b[3;1H\u001b[33m  tool: view_file\u001b[0m src-tauri/src/terminal/host/transcripts.rs:1-52\r\n"}
+{"dt_ms":24,"data":"\u001b[4;1H\u001b[32m+ pub const PROTOCOL: u32 = 6;\u001b[0m\r\n"}
+{"dt_ms":16,"data":"\u001b[5;1H\u001b[31m- const LEGACY_DSR_ONLY: bool = true;\u001b[0m\r\n"}
+{"dt_ms":16,"data":"\u001b[6;1H\u001b[32m+ const PAINT_HOOK_ENABLED: bool = true;\u001b[0m\r\n"}
+{"dt_ms":40,"data":"\u001b[7;1H\u001b[90mrunning 12 tests ... ok (41ms)\u001b[0m\r\n"}
+{"dt_ms":20,"data":"\u001b[8;1H\u001b[1;32m✓ Ready for review.\u001b[0m\u001b[?1049l\r\n"}
