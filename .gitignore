@@ -425,6 +425,7 @@ blob-report/
 
 /src-tauri/crates/waylode-protocol/target/
 /crates/waylode-worktree/target/
+/experiments/gpui-terminal/target/
 
 # DevCouncil local state
 .devcouncil/*

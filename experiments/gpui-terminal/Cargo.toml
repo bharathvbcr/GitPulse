@@ -1,0 +1,29 @@
+# Standalone Stage 1 Cargo workspace for the GPUI terminal spike.
+#
+# This workspace is intentionally excluded from `src-tauri/Cargo.toml` and owns
+# its own `Cargo.lock` so GPUI experiments, optional `[patch.crates-io]`
+# overrides, and toolchain bumps never collide with the shipping Tauri build or
+# the four headless binaries (`wayloded`, `waylode-mcp`, `waylode-hook`,
+# `waylode-ptyd`).
+#
+# Guarded by `scripts/gpui-isolation-contract.test.ts` and the Stage 1 exit
+# gate in `docs/GPUI_TRADEOFF_LEDGER.md`.
+[workspace]
+members = ["."]
+resolver = "2"
+
+[package]
+name = "gpui-terminal"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "Isolated Stage 1 GPUI terminal spike workspace linking waylode-vt and speaking the waylode-ptyd Unix socket protocol"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+# Reuse the standalone terminal state core by local path without pulling in
+# `src-tauri` or any Tauri/wry/GTK/WebKit crates.
+waylode-vt = { path = "../../src-tauri/crates/waylode-vt" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
