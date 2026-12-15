@@ -14,6 +14,7 @@ pub mod integrate;
 pub mod live;
 pub mod repo_map;
 pub mod serve;
+pub mod sidecar;
 pub mod viz;
 
 pub use cli::{
@@ -40,6 +41,10 @@ pub use live::{
 pub use repo_map::{
     load_repo_map, parse_repo_map, repo_map_path, CapMeta, LivenessMeta, PreferredDeadLists,
     RepoMapDocument, RepoMapLoad, RepoMapSubsystem,
+};
+pub use sidecar::{
+    diagnostics as sidecar_diagnostics, graph_health as sidecar_graph_health, SidecarResult,
+    SIDECAR_DEADLINE,
 };
 pub use viz::{
     code_graph_path, load_code_graph_viz, load_map_preview, GraphVizKind, GraphVizLoad,

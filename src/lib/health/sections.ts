@@ -125,6 +125,12 @@ export const HEALTH_SECTIONS: readonly HealthSectionSpec[] = Object.freeze([
     summary: "Symbols the code map found no reference to.",
   },
   {
+    id: "structural-health",
+    label: "Structural health",
+    heading: "Structural health",
+    summary: "God nodes, circular imports, hotspots, and dead clusters from the devmap sidecar.",
+  },
+  {
     id: "terminal-incidents",
     label: "Terminal incidents",
     heading: "Terminal incidents",

@@ -131,10 +131,22 @@
     runPassed,
   } from "../terminal/runResult";
   import { reportPanelError } from "../diagnostics/report";
-  import { getCodeintelStatus, getDeadSymbols } from "../codeintel/client";
-  import type { CodeintelDeadSymbol, CodeintelStatus } from "../codeintel/types";
+  import {
+    cancelCodeintelQuery,
+    getCodeintelStatus,
+    getDeadSymbols,
+    getDevmapDiagnostics,
+    newCodeintelCancelToken,
+  } from "../codeintel/client";
+  import type {
+    CodeintelDeadSymbol,
+    CodeintelStatus,
+    DiagnosticsReport,
+    SidecarResult,
+  } from "../codeintel/types";
   import Skeleton from "./Skeleton.svelte";
   import MissingToolNotice from "./MissingToolNotice.svelte";
+  import StructuralHealthPanels from "./StructuralHealthPanels.svelte";
 
   /** Headlines of the two failures whose reason is the scanner's or the model's own text. */
   const SCAN_FAILED = describeFailure({ verb: "scan", object: "this repository" }, "").headline;
@@ -184,6 +196,16 @@
    * is no graph). A read that could not run must not show the install prompt.
    */
   let codegraphReadError = $state<string | null>(null);
+  let structuralDiagnostics = $state<SidecarResult<DiagnosticsReport> | null>(null);
+  let structuralLoading = $state(false);
+  let diagnosticsCancelToken: string | null = null;
+  function cancelDiagnosticsInflight() {
+    if (diagnosticsCancelToken) {
+      const token = diagnosticsCancelToken;
+      diagnosticsCancelToken = null;
+      void cancelCodeintelQuery(token);
+    }
+  }
   let loading = $state(false);
   /**
    * The failure holding automatic audits off for this repository, when one is.
@@ -421,6 +443,7 @@
       "packages",
       "code-graph",
       "dead-code",
+      "structural-health",
     ]) {
       ids.add(id);
     }
@@ -598,15 +621,19 @@
     if (!repoPath) return;
     stopPending();
     inflight?.cancel();
+    cancelDiagnosticsInflight();
     const guard = createAsyncGuard();
     inflight = guard;
+    const cancelToken = newCodeintelCancelToken();
+    diagnosticsCancelToken = cancelToken;
     loading = true;
+    structuralLoading = true;
     held = null;
     errorMsg = null;
     actionError = null;
     // Automatic local scans stay local. GitHub alerts use the GitHub CLI
     // and the network; they run through scanDependabot, not this path.
-    const [deps, dead, graph] = await Promise.allSettled([
+    const [deps, dead, graph, diag] = await Promise.allSettled([
       reuse
         ? Promise.resolve(reuse.deps)
         : inflightAudits.run(repoPath, () =>
@@ -614,7 +641,11 @@
           ),
       getDeadSymbols(repoPath),
       getCodeintelStatus(repoPath),
+      getDevmapDiagnostics(repoPath, { cancelToken }),
     ]);
+    if (diagnosticsCancelToken === cancelToken) {
+      diagnosticsCancelToken = null;
+    }
     if (!guard.isLive()) {
       // The panel was left, or the repository changed, while this audit ran.
       // What is on screen now is not this scan's to write, but the audit is a
@@ -674,6 +705,15 @@
               db_path: "",
               reason: codegraphReadError,
             };
+      structuralDiagnostics =
+        diag.status === "fulfilled"
+          ? diag.value
+          : {
+              available: false,
+              command: "diagnostics",
+              reason: formatError(diag.reason),
+              payload: null,
+            };
       if (deps.status === "fulfilled") {
         healthCache.set(repoPath, {
           deps: deps.value,
@@ -696,8 +736,17 @@
       deadSymbolsReason = formatError(err);
       codegraphReadError = formatError(err);
       codegraph = { available: false, db_path: "", reason: codegraphReadError };
+      structuralDiagnostics = {
+        available: false,
+        command: "diagnostics",
+        reason: formatError(err),
+        payload: null,
+      };
     } finally {
-      if (guard.isLive()) loading = false;
+      if (guard.isLive()) {
+        loading = false;
+        structuralLoading = false;
+      }
     }
   }
 
@@ -998,6 +1047,7 @@
   $effect(() => {
     return () => {
       inflight?.cancel();
+      cancelDiagnosticsInflight();
       dependabotInflight?.cancel();
       fixInflight?.cancel();
       stepsInflight?.cancel();
@@ -1028,6 +1078,7 @@
     if (!path) {
       stopPending();
       inflight?.cancel();
+      cancelDiagnosticsInflight();
       dependabotInflight?.cancel();
       fixInflight?.cancel();
       stepsInflight?.cancel();
@@ -1038,6 +1089,8 @@
         secretsReport = null;
         report = null;
         reportPath = null;
+        structuralDiagnostics = null;
+        structuralLoading = false;
         dependabot = null;
         dependabotCheckedAt = null;
         dependabotRequestFailed = false;
@@ -1059,10 +1112,13 @@
     // The audit of the repository just left must not land on this one. It is
     // not lost: it caches itself when it finishes (see `scan`).
     inflight?.cancel();
+    cancelDiagnosticsInflight();
     dependabotInflight?.cancel();
     cancelHealthAgentLaunch();
     untrack(() => {
       agentNotice = null;
+      structuralDiagnostics = null;
+      structuralLoading = false;
       expandedLists = { ...COLLAPSED_LISTS };
     });
     // Hydrate last-known data synchronously so a revisit renders instantly
@@ -2035,6 +2091,16 @@
             <div class="min-w-0 flex-1">No dead-code result for this repository yet.</div>
           </div>
         {/if}
+      </HealthSection>
+
+      <HealthSection id="structural-health">
+        <StructuralHealthPanels
+          repoPath={$currentRepoPath}
+          diagnostics={structuralDiagnostics}
+          graphStatus={codegraph}
+          loading={structuralLoading}
+          onRetry={() => void scan()}
+        />
       </HealthSection>
 
       <TerminalIncidentsSection />

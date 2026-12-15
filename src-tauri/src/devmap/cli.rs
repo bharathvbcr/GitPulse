@@ -683,7 +683,17 @@ fn limit_build_threads(cmd: &mut Command) {
 /// [`process::with_unmetered_spawn_rate`]) and bound by [`ReadBudget`] instead.
 /// A verb not named here (a build, `seed`, an `integrate` action) stays on the
 /// git budget.
-const READ_VERBS: [&str; 3] = ["status", "preview", "doctor"];
+const READ_VERBS: &[&str] = &[
+    "status",
+    "preview",
+    "doctor",
+    "diagnostics",
+    "architecture",
+    "bloat",
+    "dead",
+    "clones",
+    "intel",
+];
 
 /// `devmap` reads in flight at once, across every repository of this process
 /// (the bound is per process, not per user: the git budget's shared record does

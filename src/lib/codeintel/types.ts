@@ -63,12 +63,145 @@ export interface CodeintelEdge {
   confidence: number;
 }
 
+export interface DeadEvidence {
+  sites: number;
+  first_path?: string | null;
+  first_line?: number | null;
+  first_byte?: number | null;
+}
+
 export interface CodeintelDeadSymbol {
   symbol_name: string;
   file_path: string;
   confidence: number;
   is_exempt: boolean;
   exemption_reason?: string | null;
+}
+
+export interface DiagnosticsDeadSymbol extends CodeintelDeadSymbol {
+  evidence?: DeadEvidence | null;
+}
+
+export interface DeadClusterReport {
+  cluster_id: number;
+  members: string[];
+  size: number;
+  confidence: number;
+  reason: string;
+}
+
+export interface ExcludedLanguage {
+  language: string;
+  not_examined: number;
+  exempt: number;
+  by_reason: Record<string, number>;
+}
+
+export interface ExcludedPopulation {
+  not_examined: number;
+  exempt: number;
+  languages: ExcludedLanguage[];
+}
+
+export type CloneKind = "exact" | "structural" | "near" | string;
+
+export interface CloneMember {
+  symbol_name: string;
+  file_path: string;
+  span_start?: number;
+  span_end?: number;
+  block_kind?: string | null;
+}
+
+export interface CloneGroup {
+  kind: CloneKind;
+  signature?: number | string | null;
+  min_nodes?: number;
+  similarity?: number | null;
+  is_block?: boolean;
+  members: CloneMember[];
+  members_omitted?: number;
+}
+
+export interface CloneReport {
+  groups: CloneGroup[];
+  total: number;
+  shown: number;
+  truncated: boolean;
+  signed_symbols: number;
+  unsigned_symbols: number;
+  walk_incomplete?: string | null;
+}
+
+export interface GodNode {
+  id: string;
+  path: string;
+  name: string;
+  degree: number;
+  fan_in: number;
+  fan_out: number;
+  body_nodes?: number | null;
+  byte_span?: number | null;
+}
+
+export interface CircularImport {
+  nodes: string[];
+  length: number;
+}
+
+export interface Hotspot {
+  path: string;
+  churn: number;
+  fan_in: number;
+  call_fan_in?: number;
+  symbol_count?: number | null;
+  total_body_nodes?: number | null;
+  total_symbol_bytes?: number | null;
+  score: number;
+}
+
+export interface GraphHealthReport {
+  god_nodes: GodNode[];
+  god_nodes_computed: boolean;
+  god_nodes_total: number;
+  god_nodes_truncated: boolean;
+  circular_imports: CircularImport[];
+  circular_imports_computed: boolean;
+  circular_imports_total: number;
+  circular_imports_truncated: boolean;
+  hotspots: Hotspot[];
+  hotspots_computed: boolean;
+  hotspots_unavailable_reason: string | null;
+  hotspots_total: number;
+  hotspots_truncated: boolean;
+  hotspots_churn_truncated: boolean;
+  incomplete_reason: string | null;
+}
+
+export interface DiagnosticsReport {
+  schema_version: number | null;
+  generation_id: number | null;
+  scoped_paths: string[];
+  dead_symbols: DiagnosticsDeadSymbol[];
+  dead_symbols_total: number;
+  dead_symbols_truncated: boolean;
+  dead_symbols_incomplete: string | null;
+  dead_clusters: DeadClusterReport[];
+  dead_clusters_computed: boolean;
+  dead_clusters_truncated: number;
+  dead_clusters_incomplete: string | null;
+  excluded: ExcludedPopulation | null;
+  clones: CloneReport | null;
+  graph_health: GraphHealthReport;
+}
+
+export interface SidecarResult<T = unknown> {
+  available: boolean;
+  reason?: string | null;
+  binary?: string | null;
+  lookup?: string | null;
+  cancelled: boolean;
+  payload: T | null;
 }
 
 export interface CodeintelRungHistogram {
@@ -1256,4 +1389,387 @@ export function parseSuspectsPayload(
         : [],
     },
   };
+}
+
+/* ── DevMap sidecar diagnostics & graph health parsers ─────────────────── */
+
+function nonNegInt(value: unknown, fallback = 0): number {
+  return typeof value === "number" && Number.isFinite(value)
+    ? Math.max(0, Math.trunc(value))
+    : fallback;
+}
+
+function finiteNum(value: unknown, fallback = 0): number {
+  return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+}
+
+function optionalNonEmptyString(value: unknown): string | null {
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
+}
+
+export function parseDeadEvidence(raw: unknown): DeadEvidence | null {
+  if (!isRecord(raw)) return null;
+  return {
+    sites: nonNegInt(raw.sites, 0),
+    first_path: optionalNonEmptyString(raw.first_path),
+    first_line:
+      typeof raw.first_line === "number" && Number.isFinite(raw.first_line)
+        ? Math.max(1, Math.trunc(raw.first_line))
+        : null,
+    first_byte:
+      typeof raw.first_byte === "number" && Number.isFinite(raw.first_byte)
+        ? Math.max(0, Math.trunc(raw.first_byte))
+        : null,
+  };
+}
+
+function parseDeadSymbolRow(raw: unknown): DiagnosticsDeadSymbol | null {
+  if (!isRecord(raw)) return null;
+  const symbol_name = typeof raw.symbol_name === "string" ? raw.symbol_name : "";
+  const file_path = typeof raw.file_path === "string" ? raw.file_path : "";
+  if (!symbol_name && !file_path) return null;
+  return {
+    symbol_name,
+    file_path,
+    confidence: finiteNum(raw.confidence, 0),
+    is_exempt: raw.is_exempt === true,
+    exemption_reason: optionalNonEmptyString(raw.exemption_reason),
+    evidence: parseDeadEvidence(raw.evidence),
+  };
+}
+
+export function parseDeadClusters(raw: unknown): DeadClusterReport[] {
+  if (!Array.isArray(raw)) return [];
+  const clusters: DeadClusterReport[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const entry = raw[i];
+    if (!isRecord(entry)) continue;
+    const members = Array.isArray(entry.members)
+      ? entry.members.filter((m): m is string => typeof m === "string" && m.length > 0)
+      : [];
+    clusters.push({
+      cluster_id: nonNegInt(entry.cluster_id, i + 1),
+      members,
+      size: nonNegInt(entry.size, members.length),
+      confidence: finiteNum(entry.confidence, 0),
+      reason: typeof entry.reason === "string" ? entry.reason : "",
+    });
+  }
+  return clusters;
+}
+
+export function parseExcludedPopulation(raw: unknown): ExcludedPopulation | null {
+  if (!isRecord(raw)) return null;
+  const languages: ExcludedLanguage[] = [];
+  if (Array.isArray(raw.languages)) {
+    for (const entry of raw.languages) {
+      if (!isRecord(entry)) continue;
+      const by_reason: Record<string, number> = {};
+      if (isRecord(entry.by_reason)) {
+        for (const [key, val] of Object.entries(entry.by_reason)) {
+          if (typeof val === "number" && Number.isFinite(val)) {
+            by_reason[key] = Math.max(0, Math.trunc(val));
+          }
+        }
+      }
+      languages.push({
+        language: typeof entry.language === "string" ? entry.language : "",
+        not_examined: nonNegInt(entry.not_examined, 0),
+        exempt: nonNegInt(entry.exempt, 0),
+        by_reason,
+      });
+    }
+  }
+  return {
+    not_examined: nonNegInt(raw.not_examined, 0),
+    exempt: nonNegInt(raw.exempt, 0),
+    languages,
+  };
+}
+
+export function parseCloneReport(raw: unknown): CloneReport | null {
+  if (!isRecord(raw)) return null;
+  const groupsEnv = isRecord(raw.groups) ? raw.groups : raw;
+  const rawItems = Array.isArray(groupsEnv.items)
+    ? groupsEnv.items
+    : Array.isArray(raw.groups)
+      ? raw.groups
+      : [];
+  const groups: CloneGroup[] = [];
+  for (const entry of rawItems) {
+    if (!isRecord(entry)) continue;
+    const rawMembers = Array.isArray(entry.members) ? entry.members : [];
+    const members: CloneMember[] = [];
+    for (const member of rawMembers) {
+      if (typeof member === "string") {
+        members.push({ symbol_name: member, file_path: "" });
+      } else if (isRecord(member)) {
+        members.push({
+          symbol_name: typeof member.symbol_name === "string" ? member.symbol_name : "",
+          file_path: typeof member.file_path === "string" ? member.file_path : "",
+          ...(typeof member.span_start === "number" ? { span_start: member.span_start } : {}),
+          ...(typeof member.span_end === "number" ? { span_end: member.span_end } : {}),
+          block_kind: optionalNonEmptyString(member.block_kind),
+        });
+      }
+    }
+    groups.push({
+      kind: typeof entry.kind === "string" ? entry.kind : "exact",
+      signature:
+        typeof entry.signature === "number" || typeof entry.signature === "string"
+          ? entry.signature
+          : null,
+      ...(typeof entry.min_nodes === "number" ? { min_nodes: nonNegInt(entry.min_nodes) } : {}),
+      similarity:
+        typeof entry.similarity === "number" && Number.isFinite(entry.similarity)
+          ? entry.similarity
+          : null,
+      is_block: entry.is_block === true,
+      members,
+      members_omitted: nonNegInt(entry.members_omitted, 0),
+    });
+  }
+  return {
+    groups,
+    total: nonNegInt(groupsEnv.total, groups.length),
+    shown: nonNegInt(groupsEnv.shown, groups.length),
+    truncated: groupsEnv.truncated === true,
+    signed_symbols: nonNegInt(raw.signed_symbols, 0),
+    unsigned_symbols: nonNegInt(raw.unsigned_symbols, 0),
+    walk_incomplete: optionalNonEmptyString(groupsEnv.walk_incomplete),
+  };
+}
+
+function parseGodNode(raw: unknown): GodNode | null {
+  if (!isRecord(raw)) return null;
+  const id = typeof raw.id === "string" ? raw.id : typeof raw.path === "string" ? raw.path : "";
+  if (!id) return null;
+  const path = typeof raw.path === "string" ? raw.path : id;
+  const name = typeof raw.name === "string" && raw.name.length > 0 ? raw.name : path;
+  return {
+    id,
+    path,
+    name,
+    degree: nonNegInt(raw.degree, 0),
+    fan_in: nonNegInt(raw.fan_in, 0),
+    fan_out: nonNegInt(raw.fan_out, 0),
+    body_nodes:
+      typeof raw.body_nodes === "number" && Number.isFinite(raw.body_nodes)
+        ? Math.max(0, Math.trunc(raw.body_nodes))
+        : null,
+    byte_span:
+      typeof raw.byte_span === "number" && Number.isFinite(raw.byte_span)
+        ? Math.max(0, Math.trunc(raw.byte_span))
+        : null,
+  };
+}
+
+function parseCircularImport(raw: unknown): CircularImport | null {
+  if (!isRecord(raw)) return null;
+  const nodes = Array.isArray(raw.nodes)
+    ? raw.nodes.filter((n): n is string => typeof n === "string" && n.length > 0)
+    : [];
+  if (nodes.length === 0) return null;
+  return {
+    nodes,
+    length: nonNegInt(raw.length, nodes.length),
+  };
+}
+
+function parseHotspot(raw: unknown): Hotspot | null {
+  if (!isRecord(raw)) return null;
+  const path = typeof raw.path === "string" ? raw.path : "";
+  if (!path) return null;
+  return {
+    path,
+    churn: nonNegInt(raw.churn, 0),
+    fan_in: nonNegInt(raw.fan_in, 0),
+    call_fan_in: nonNegInt(raw.call_fan_in, 0),
+    symbol_count:
+      typeof raw.symbol_count === "number" && Number.isFinite(raw.symbol_count)
+        ? Math.max(0, Math.trunc(raw.symbol_count))
+        : null,
+    total_body_nodes:
+      typeof raw.total_body_nodes === "number" && Number.isFinite(raw.total_body_nodes)
+        ? Math.max(0, Math.trunc(raw.total_body_nodes))
+        : null,
+    total_symbol_bytes:
+      typeof raw.total_symbol_bytes === "number" && Number.isFinite(raw.total_symbol_bytes)
+        ? Math.max(0, Math.trunc(raw.total_symbol_bytes))
+        : null,
+    score: finiteNum(raw.score, 0),
+  };
+}
+
+/**
+ * Defensively parses graph health (`god_nodes`, `circular_imports`, `hotspots`,
+ * and provenance flags) across `devmap intel --json`, `devmap diagnostics --json`,
+ * and `code_graph.json` viz payload versions.
+ */
+export function parseGraphHealthPayload(raw: unknown): GraphHealthReport {
+  const root = isRecord(raw) ? raw : {};
+  const src = isRecord(root.graph_intel) ? root.graph_intel : root;
+  const meta = isRecord(src.meta) ? src.meta : isRecord(root.meta) ? root.meta : {};
+
+  const unwrapSection = <T>(
+    field: string,
+    parseItem: (item: unknown) => T | null,
+  ): { items: T[]; total: number; truncated: boolean; computed: boolean } => {
+    const val = src[field];
+    if (Array.isArray(val)) {
+      const items = val.map(parseItem).filter((item): item is T => item !== null);
+      const total = nonNegInt(src[`${field}_total`] ?? meta[`${field}_total`], items.length);
+      const truncated =
+        src[`${field}_truncated`] === true ||
+        meta[`${field}_truncated`] === true ||
+        total > items.length;
+      const computedRaw = src[`${field}_computed`] ?? meta[`${field}_computed`];
+      const computed = typeof computedRaw === "boolean" ? computedRaw : true;
+      return { items, total, truncated, computed };
+    }
+    if (isRecord(val)) {
+      const rawList = Array.isArray(val.items) ? val.items : [];
+      const items = rawList.map(parseItem).filter((item): item is T => item !== null);
+      const total = nonNegInt(val.total, items.length);
+      const truncated = val.truncated === true || total > items.length;
+      const resolution = val.resolution;
+      const unavailable = isRecord(resolution) && ("Unavailable" in resolution || "unavailable" in resolution);
+      return { items, total, truncated, computed: !unavailable };
+    }
+    return { items: [], total: 0, truncated: false, computed: false };
+  };
+
+  const god = unwrapSection("god_nodes", parseGodNode);
+  const cycles = unwrapSection("circular_imports", parseCircularImport);
+  const hot = unwrapSection("hotspots", parseHotspot);
+
+  const hotspotsComputedRaw = src.hotspots_computed ?? meta.hotspots_computed;
+  const hotspots_computed =
+    typeof hotspotsComputedRaw === "boolean" ? hotspotsComputedRaw : hot.computed;
+  const hotspots_unavailable_reason = optionalNonEmptyString(
+    src.hotspots_unavailable_reason ?? meta.hotspots_unavailable_reason,
+  );
+  const hotspots_churn_truncated =
+    src.hotspots_churn_truncated === true || meta.hotspots_churn_truncated === true;
+  const incomplete_reason = optionalNonEmptyString(
+    src.incomplete_reason ?? meta.incomplete_reason,
+  );
+
+  return {
+    god_nodes: god.items,
+    god_nodes_computed: god.computed,
+    god_nodes_total: god.total,
+    god_nodes_truncated: god.truncated,
+    circular_imports: cycles.items,
+    circular_imports_computed: cycles.computed,
+    circular_imports_total: cycles.total,
+    circular_imports_truncated: cycles.truncated,
+    hotspots: hot.items,
+    hotspots_computed,
+    hotspots_unavailable_reason,
+    hotspots_total: hot.total,
+    hotspots_truncated: hot.truncated,
+    hotspots_churn_truncated,
+    incomplete_reason,
+  };
+}
+
+export function parseDiagnosticsPayload(raw: unknown): DiagnosticsReport {
+  const root = isRecord(raw) ? raw : {};
+  const dead = isRecord(root.dead) ? root.dead : root;
+  const deadItems = Array.isArray(dead.items)
+    ? dead.items.map(parseDeadSymbolRow).filter((r): r is DiagnosticsDeadSymbol => r !== null)
+    : [];
+  const deadClustersRaw = dead.dead_clusters ?? root.dead_clusters;
+  const dead_clusters_computed = Array.isArray(deadClustersRaw);
+  const dead_clusters = parseDeadClusters(deadClustersRaw);
+  const dead_clusters_truncated = nonNegInt(
+    dead.dead_clusters_truncated ?? root.dead_clusters_truncated,
+    0,
+  );
+  const dead_clusters_incomplete = optionalNonEmptyString(
+    dead.dead_clusters_incomplete ?? root.dead_clusters_incomplete,
+  );
+
+  return {
+    schema_version:
+      typeof root.schema_version === "number" && Number.isFinite(root.schema_version)
+        ? Math.trunc(root.schema_version)
+        : null,
+    generation_id:
+      typeof root.generation_id === "number" && Number.isFinite(root.generation_id)
+        ? Math.trunc(root.generation_id)
+        : null,
+    scoped_paths: Array.isArray(root.scoped_paths)
+      ? root.scoped_paths.filter((p): p is string => typeof p === "string")
+      : [],
+    dead_symbols: deadItems,
+    dead_symbols_total: nonNegInt(dead.total, deadItems.length),
+    dead_symbols_truncated: dead.truncated === true,
+    dead_symbols_incomplete: optionalNonEmptyString(dead.walk_incomplete),
+    dead_clusters,
+    dead_clusters_computed,
+    dead_clusters_truncated,
+    dead_clusters_incomplete,
+    excluded: parseExcludedPopulation(dead.excluded ?? root.excluded),
+    clones: parseCloneReport(root.clones),
+    graph_health: parseGraphHealthPayload(root),
+  };
+}
+
+function parseSidecarEnvelope<T>(
+  raw: unknown,
+  command: string,
+  parsePayload: (payload: unknown) => T,
+): SidecarResult<T> {
+  if (!isRecord(raw) || typeof raw.available !== "boolean") {
+    throw new Error(`${command} returned a corrupt sidecar envelope`);
+  }
+  const available = raw.available;
+  const reason = boundReason(optionalString(raw.reason));
+  const binary = optionalString(raw.binary) ?? null;
+  const lookup = optionalString(raw.lookup) ?? null;
+  const cancelled = raw.cancelled === true;
+  if (!available) {
+    return {
+      available: false,
+      reason: reason ?? `${command} unavailable`,
+      binary,
+      lookup,
+      cancelled,
+      payload: null,
+    };
+  }
+  if (!isRecord(raw.payload)) {
+    return {
+      available: false,
+      reason: `${command} returned no structured payload`,
+      binary,
+      lookup,
+      cancelled: false,
+      payload: null,
+    };
+  }
+  return {
+    available: true,
+    reason,
+    binary,
+    lookup,
+    cancelled: false,
+    payload: parsePayload(raw.payload),
+  };
+}
+
+export function parseSidecarDiagnostics(
+  raw: unknown,
+  command = "cmd_devmap_diagnostics",
+): SidecarResult<DiagnosticsReport> {
+  return parseSidecarEnvelope(raw, command, parseDiagnosticsPayload);
+}
+
+export function parseSidecarGraphHealth(
+  raw: unknown,
+  command = "cmd_devmap_graph_health",
+): SidecarResult<GraphHealthReport> {
+  return parseSidecarEnvelope(raw, command, parseGraphHealthPayload);
 }

@@ -50,7 +50,7 @@ It surfaces Waylode-owned facts and selected **DevCouncil** modules (in-process 
 | Tool | When |
 | --- | --- |
 | `waylode_codeintel_search`, `waylode_codeintel_impact`, `waylode_codeintel_dependencies`, `waylode_codeintel_trace`, `waylode_codeintel_dead_symbols`, `waylode_codeintel_suspects`, `waylode_codeintel_blast` | In-process DevMap symbol search, callers/impact, dependencies, shortest call trace, dead symbols, regression suspects, and change-set blast radius |
-| `devmap_status`, `devmap_search`, `devmap_dependencies`, `devmap_impact`, `devmap_trace`, `devmap_neighbors`, `devmap_dead_symbols`, `devmap_clones`, `devmap_preview`, `devmap_explore`, `devmap_affected_tests`, `devmap_ask_evidence` | Embedded DevMap parity (12 tools: suppressed when `WAYLODE_MCP_NO_DEVMAP=1` is set alongside standalone `devmap mcp`) |
+| `devmap_status`, `devmap_search`, `devmap_dependencies`, `devmap_impact`, `devmap_trace`, `devmap_neighbors`, `devmap_dead_symbols`, `devmap_clones`, `devmap_preview`, `devmap_explore`, `devmap_affected_tests`, `devmap_ask_evidence`, `devmap_diagnostics`, `devmap_architecture`, `devmap_bloat` | Embedded DevMap parity (15 tools: suppressed when `WAYLODE_MCP_NO_DEVMAP=1` is set alongside standalone `devmap mcp`) |
 
 ### Worktrees, stacks, commits, landing, and checkpoints (see `waylode:worktrees`, `waylode:collisions`, `waylode:commit-and-merge`)
 

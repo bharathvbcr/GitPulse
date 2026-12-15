@@ -636,9 +636,9 @@ describe("RepoMapPanel navigator tree", () => {
     expect(show).toContain("focusNodeId = subsystemNodeId(sub.area);");
     expect(show).toContain('setView("subsystems");');
     expect(template).toContain("onclick={() => showOnMap(selected)}");
-    expect(template).toContain('focusNodeId={mapView === "subsystems" ? focusNodeId : null}');
-    // The request does not outlive the subsystems view.
-    expect(source).toContain('if (view !== "subsystems") focusNodeId = null;');
+    expect(template).toContain('focusNodeId={CODE_GRAPH_VIEWS.has(mapView) ? focusNodeId : null}');
+    // Leaving graph views clears it so a later visit opens clean.
+    expect(source).toContain('if (!CODE_GRAPH_VIEWS.has(view)) focusNodeId = null;');
   });
 
   it("leaves no uppercase labels, palette colours or hairline region separators in the template", () => {

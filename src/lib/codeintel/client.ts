@@ -5,6 +5,8 @@ import {
   parseCodeintelFileSymbols,
   parseInitReport,
   parseIntegrationPlan,
+  parseSidecarDiagnostics,
+  parseSidecarGraphHealth,
   parseSuiteReport,
   parseSuspectsPayload,
   type CodeintelSuspectsPayload,
@@ -17,7 +19,10 @@ import {
   type CodeintelRung,
   type CodeintelStatus,
   type CodeintelSymbolHit,
+  type DiagnosticsReport,
+  type GraphHealthReport,
   type InitReport,
+  type SidecarResult,
   type SuiteReport,
   type DevmapBuildOutcome,
   type DevmapCliStatus,
@@ -209,6 +214,46 @@ export async function getCodeGraphViz(
 
 export async function getMapPreviewViz(repoPath: string): Promise<GraphVizLoad> {
   return invoke<GraphVizLoad>("cmd_devmap_map_preview", { repoPath });
+}
+
+export async function getDevmapDiagnostics(
+  repoPath: string,
+  options?: {
+    budget?: number;
+    paths?: string[];
+    noChurn?: boolean;
+    cancelToken?: string;
+  },
+): Promise<SidecarResult<DiagnosticsReport>> {
+  return parseSidecarDiagnostics(
+    await invoke("cmd_devmap_diagnostics", {
+      repoPath,
+      ...(options?.budget !== undefined ? { budget: options.budget } : {}),
+      ...(options?.paths && options.paths.length > 0 ? { paths: options.paths } : {}),
+      ...(options?.noChurn !== undefined ? { noChurn: options.noChurn } : {}),
+      ...(options?.cancelToken ? { cancelToken: options.cancelToken } : {}),
+    }),
+    "cmd_devmap_diagnostics",
+  );
+}
+
+export async function getDevmapGraphHealth(
+  repoPath: string,
+  options?: {
+    budget?: number;
+    path?: string;
+    cancelToken?: string;
+  },
+): Promise<SidecarResult<GraphHealthReport>> {
+  return parseSidecarGraphHealth(
+    await invoke("cmd_devmap_graph_health", {
+      repoPath,
+      ...(options?.budget !== undefined ? { budget: options.budget } : {}),
+      ...(options?.path ? { path: options.path } : {}),
+      ...(options?.cancelToken ? { cancelToken: options.cancelToken } : {}),
+    }),
+    "cmd_devmap_graph_health",
+  );
 }
 
 export async function previewDevmapEdits(

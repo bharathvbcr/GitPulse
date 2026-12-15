@@ -570,13 +570,17 @@
   // requested node is brought forward over that fit, not the other way round.
   $effect(() => {
     const wanted = focusNodeId;
-    const present = wanted ? index.nodes.has(wanted) : false;
+    const resolvedId = wanted
+      ? index.nodes.has(wanted)
+        ? wanted
+        : (model.nodes.find((n) => n.path === wanted)?.id ?? null)
+      : null;
     untrack(() => {
       if (!wanted) { appliedFocusId = null; return; }
-      if (!present || appliedFocusId === wanted) return;
-      appliedFocusId = wanted;
-      if (!visibleIds.has(wanted)) clearFilters();
-      focusNode(wanted);
+      if (!resolvedId || appliedFocusId === resolvedId) return;
+      appliedFocusId = resolvedId;
+      if (!visibleIds.has(resolvedId)) clearFilters();
+      focusNode(resolvedId);
     });
   });
 

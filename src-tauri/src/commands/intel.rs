@@ -268,6 +268,56 @@ pub async fn cmd_devmap_map_preview(
     off_thread(move || Ok(crate::devmap::load_map_preview(&repo_path))).await
 }
 
+/// Unified structural diagnostics from the installed `devmap` sidecar binary.
+///
+/// Enforces repository trust approval, wall-clock timeout, and cancellation
+/// via `cancel_token` (`cmd_codeintel_cancel`). Returns `available: false`
+/// with a reason whenever `devmap` is missing, untrusted, or incompatible.
+#[tauri::command(async)]
+pub async fn cmd_devmap_diagnostics(
+    repo_path: String,
+    budget: Option<u32>,
+    paths: Option<Vec<String>>,
+    no_churn: Option<bool>,
+    cancel_token: Option<String>,
+) -> Result<crate::devmap::SidecarResult, IpcError> {
+    off_thread(move || {
+        let cancel = crate::codeintel::begin_cancellable_query(cancel_token.as_deref());
+        let scoped = paths.unwrap_or_default();
+        let result = crate::devmap::sidecar_diagnostics(
+            &repo_path,
+            budget,
+            &scoped,
+            no_churn.unwrap_or(false),
+            || cancel.is_cancelled(),
+        );
+        crate::codeintel::finish_cancellable_query(cancel_token.as_deref());
+        Ok(result)
+    })
+    .await
+}
+
+/// Graph health intelligence (`god_nodes`, `circular_imports`, `hotspots`,
+/// and provenance metadata) from the installed `devmap` sidecar binary.
+#[tauri::command(async)]
+pub async fn cmd_devmap_graph_health(
+    repo_path: String,
+    budget: Option<u32>,
+    path: Option<String>,
+    cancel_token: Option<String>,
+) -> Result<crate::devmap::SidecarResult, IpcError> {
+    off_thread(move || {
+        let cancel = crate::codeintel::begin_cancellable_query(cancel_token.as_deref());
+        let result =
+            crate::devmap::sidecar_graph_health(&repo_path, budget, path.as_deref(), || {
+                cancel.is_cancelled()
+            });
+        crate::codeintel::finish_cancellable_query(cancel_token.as_deref());
+        Ok(result)
+    })
+    .await
+}
+
 // --- multi-repo workspace registry (devmap workspace.json) ------------
 
 /// List repositories in the workspace registry.

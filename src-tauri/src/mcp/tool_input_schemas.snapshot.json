@@ -16,8 +16,8 @@
       },
       "min_confidence": {
         "description": "Minimum edge confidence in [0,1] (default 0.0)",
-        "maximum": 1.0,
-        "minimum": 0.0,
+        "maximum": 1,
+        "minimum": 0,
         "type": "number"
       },
       "repo_path": {
@@ -44,6 +44,45 @@
     ],
     "type": "object"
   },
+  "devmap_architecture": {
+    "additionalProperties": false,
+    "properties": {
+      "budget": {
+        "description": "Maximum tokens of results",
+        "maximum": 200000,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "depth": {
+        "description": "Maximum directory hierarchy depth to include (0 = top-level areas).",
+        "maximum": 64,
+        "minimum": 0,
+        "type": "integer"
+      },
+      "layer": {
+        "description": "Restrict to one architectural layer (e.g. `ui`, `cli`, `api`, `service`, `core`, `data`, `infra`, `tests`). (at most 128 characters)",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "subsystem": {
+        "description": "Restrict to one subsystem id or directory prefix. (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
+    ],
+    "type": "object"
+  },
   "devmap_ask_evidence": {
     "additionalProperties": false,
     "properties": {
@@ -64,8 +103,8 @@
       },
       "min_confidence": {
         "description": "Minimum edge confidence in [0,1] (default 0.0)",
-        "maximum": 1.0,
-        "minimum": 0.0,
+        "maximum": 1,
+        "minimum": 0,
         "type": "number"
       },
       "paths": {
@@ -96,6 +135,45 @@
     ],
     "type": "object"
   },
+  "devmap_bloat": {
+    "additionalProperties": false,
+    "properties": {
+      "budget": {
+        "description": "Maximum tokens of results",
+        "maximum": 200000,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "min_bytes": {
+        "description": "Override the minimum byte-span threshold for oversized symbols.",
+        "maximum": 10000000,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "min_nodes": {
+        "description": "Override the minimum AST body_nodes threshold for oversized symbols.",
+        "maximum": 100000,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "path": {
+        "description": "Repository-relative file or directory to narrow the report. (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
+    ],
+    "type": "object"
+  },
   "devmap_clones": {
     "additionalProperties": false,
     "properties": {
@@ -104,6 +182,52 @@
         "maximum": 200000,
         "minimum": 1,
         "type": "integer"
+      },
+      "cross_file_only": {
+        "description": "Return only clone groups whose members span at least two distinct files.",
+        "type": "boolean"
+      },
+      "granularity": {
+        "description": "Report whole-symbol groups (`symbols`), sub-function blocks (`blocks`), or both (`all`).",
+        "enum": [
+          "symbols",
+          "blocks",
+          "all"
+        ],
+        "maxLength": 32,
+        "type": "string"
+      },
+      "include_tests": {
+        "description": "Include test files and test fixtures (excluded by default).",
+        "type": "boolean"
+      },
+      "kind": {
+        "description": "Restrict to one clone kind (`exact`, `structural`, or `near`). Omit for all.",
+        "enum": [
+          "exact",
+          "structural",
+          "near"
+        ],
+        "maxLength": 32,
+        "type": "string"
+      },
+      "min_nodes": {
+        "description": "Ignore groups whose members are smaller than this AST node count.",
+        "maximum": 100000,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "min_similarity": {
+        "description": "Minimum AST shingle Jaccard similarity in (0.0, 1.0] for near clone groups.",
+        "maximum": 1,
+        "minimum": 0.01,
+        "type": "number"
+      },
+      "path": {
+        "description": "Repository-relative file or directory to scope clone groups. (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
       },
       "repo_path": {
         "description": "Absolute path to a git repository (at most 4096 characters)",
@@ -125,6 +249,57 @@
         "maximum": 200000,
         "minimum": 1,
         "type": "integer"
+      },
+      "kind": {
+        "description": "One symbol kind; same as a single entry of kinds (at most 64 characters)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
+      "kinds": {
+        "description": "Restrict to these symbol kinds (`function`, `struct`), ignoring case; an unknown kind is refused and the known ones listed (each item at most 64 characters)",
+        "items": {
+          "maxLength": 64,
+          "type": "string"
+        },
+        "maxItems": 16,
+        "type": "array"
+      },
+      "language": {
+        "description": "One language; same as a single entry of languages (at most 64 characters)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
+      "languages": {
+        "description": "Restrict to files in these languages, as the index labels them (`rust`, `typescript`); a language no indexed file has is refused (each item at most 64 characters)",
+        "items": {
+          "maxLength": 64,
+          "type": "string"
+        },
+        "maxItems": 16,
+        "type": "array"
+      },
+      "min_confidence": {
+        "description": "Minimum edge confidence in [0,1] (default 0.0)",
+        "maximum": 1,
+        "minimum": 0,
+        "type": "number"
+      },
+      "path": {
+        "description": "One path prefix; same as a single entry of paths (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "paths": {
+        "description": "Restrict to files under these repository-relative path prefixes (`src/`); a prefix that matches no indexed file is refused (each item at most 4096 characters)",
+        "items": {
+          "maxLength": 4096,
+          "type": "string"
+        },
+        "maxItems": 32,
+        "type": "array"
       },
       "repo_path": {
         "description": "Absolute path to a git repository (at most 4096 characters)",
@@ -149,8 +324,8 @@
       },
       "min_confidence": {
         "description": "Minimum edge confidence in [0,1] (default 0.0)",
-        "maximum": 1.0,
-        "minimum": 0.0,
+        "maximum": 1,
+        "minimum": 0,
         "type": "number"
       },
       "min_rung": {
@@ -175,6 +350,63 @@
     "required": [
       "repo_path",
       "target"
+    ],
+    "type": "object"
+  },
+  "devmap_diagnostics": {
+    "additionalProperties": false,
+    "properties": {
+      "budget": {
+        "description": "Maximum tokens of results",
+        "maximum": 200000,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "check": {
+        "description": "Optional check to run (`dead_symbols`, `clones`, or `graph_health`). Omit for unified structural diagnostics.",
+        "enum": [
+          "dead_symbols",
+          "clones",
+          "graph_health"
+        ],
+        "maxLength": 32,
+        "type": "string"
+      },
+      "kind": {
+        "description": "Clone-only filter: restrict to one clone kind. Rejected unless check is `clones`.",
+        "enum": [
+          "exact",
+          "structural",
+          "near"
+        ],
+        "maxLength": 32,
+        "type": "string"
+      },
+      "min_nodes": {
+        "description": "Clone-only filter: ignore groups smaller than this AST node count.",
+        "maximum": 100000,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "no_churn": {
+        "description": "Skip git-log churn computation (hotspots_computed will be false).",
+        "type": "boolean"
+      },
+      "path": {
+        "description": "Repository-relative file or directory to narrow the report. (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
     ],
     "type": "object"
   },
@@ -231,8 +463,8 @@
       },
       "min_confidence": {
         "description": "Minimum edge confidence in [0,1] (default 0.0)",
-        "maximum": 1.0,
-        "minimum": 0.0,
+        "maximum": 1,
+        "minimum": 0,
         "type": "number"
       },
       "path": {
@@ -286,8 +518,8 @@
       },
       "min_confidence": {
         "description": "Minimum edge confidence in [0,1] (default 0.0)",
-        "maximum": 1.0,
-        "minimum": 0.0,
+        "maximum": 1,
+        "minimum": 0,
         "type": "number"
       },
       "min_rung": {
@@ -332,8 +564,8 @@
       },
       "min_confidence": {
         "description": "Minimum edge confidence in [0,1] (default 0.0)",
-        "maximum": 1.0,
-        "minimum": 0.0,
+        "maximum": 1,
+        "minimum": 0,
         "type": "number"
       },
       "repo_path": {
@@ -505,8 +737,8 @@
       },
       "min_confidence": {
         "description": "Minimum edge confidence in [0,1] (default 0.0)",
-        "maximum": 1.0,
-        "minimum": 0.0,
+        "maximum": 1,
+        "minimum": 0,
         "type": "number"
       },
       "min_rung": {
@@ -707,7 +939,7 @@
       },
       "title": {
         "description": "Task title: one line (at most 300 characters)",
-        "maxLength": 1200,
+        "maxLength": 300,
         "minLength": 1,
         "type": "string"
       }
@@ -1088,7 +1320,7 @@
         "type": "string"
       },
       "split": {
-        "description": "Optional scope 'mine': only peers registered from the other panes of the caller's own terminal split group in the Waylode app",
+        "description": "Optional scope 'mine': only peers registered from the other panes of the caller's own terminal split group in the Waylode app (the caller is identified by WAYLODE_TERMINAL_SESSION, else by its agent process). The answer gains a split object: state in_split, not_in_split or unknown, the group, and every pane with the live peers registered from it (a pane with none runs no reachable agent). unknown (the app is not running, never published, or cannot vouch for the pane) sets ok false. Split membership is the app's claim, no more private than 'all'",
         "enum": [
           "mine"
         ],
@@ -1396,7 +1628,7 @@
         "type": "string"
       },
       "to_peer": {
-        "description": "Target peer selector (peer_id, provider_session_id, terminal_session_id, run_id, role, branch, bare provider when unambiguous, or 'all' to broadcast to all live peers except from_peer). A single selector that matches both a live and a dormant or exited peer picks the live one (live, then dormant, then resumable). 'provider:<name>' (a prefix, so peer ids containing a colon are unaffected) fans out to every live peer of that provider except the sender, at most 32 and live peers only; no live peer, or more than 32, is refused. Provide either to_peer or to_peers (at most 128 bytes, UTF-8)",
+        "description": "Target peer selector (peer_id, provider_session_id, terminal_session_id, run_id, role, branch, bare provider when unambiguous, or 'all' to broadcast to all live peers except from_peer). A single selector that matches both a live and a dormant or exited peer picks the live one (live, then dormant, then resumable). 'provider:<name>' (a prefix, so peer ids containing a colon are unaffected) fans out to every live peer of that provider except the sender, at most 32 and live peers only; no live peer, or more than 32, is refused. 'split:mine' fans out to every live peer registered from another pane of the caller's own terminal split group in the Waylode app, never the caller's own pane, at most 32; split_unknown, not_in_split and no_live_split_peers are refused, never a silent empty send. Provide either to_peer or to_peers (at most 128 bytes, UTF-8)",
         "maxLength": 128,
         "minLength": 1,
         "type": "string"
@@ -2016,7 +2248,7 @@
       },
       "summary": {
         "description": "What you changed and how you verified it, in a few lines; appended to the task's logs (at most 4000 characters)",
-        "maxLength": 16000,
+        "maxLength": 4000,
         "minLength": 1,
         "type": "string"
       },
@@ -2048,7 +2280,7 @@
       },
       "reason": {
         "description": "Why the task is being deleted, in a line or two; recorded in its history (at most 1000 characters)",
-        "maxLength": 4000,
+        "maxLength": 1000,
         "minLength": 1,
         "type": "string"
       },
@@ -2569,7 +2801,7 @@
       },
       "cursor": {
         "description": "Where to continue. Oldest first (the default): return events with an id greater than this; 0 (the default) starts at the beginning of history. With order \"desc\": return events with an id less than this; omit it to start at the newest event.",
-        "maximum": 9223372036854775807,
+        "maximum": 9223372036854776000,
         "minimum": 0,
         "type": "integer"
       },
@@ -2709,7 +2941,7 @@
       },
       "reason": {
         "description": "Why these are one task, in a line or two; recorded on the target and on every source (at most 1000 characters)",
-        "maxLength": 4000,
+        "maxLength": 1000,
         "minLength": 1,
         "type": "string"
       },
@@ -2966,26 +3198,31 @@
     "additionalProperties": false,
     "properties": {
       "caller_session_id": {
+        "description": "Optional caller session id override; defaults to WAYLODE_TERMINAL_SESSION from the environment (at most 64 bytes, UTF-8)",
         "maxLength": 64,
         "minLength": 1,
         "type": "string"
       },
       "caller_token": {
+        "description": "Optional caller session capability token override; defaults to WAYLODE_SESSION_TOKEN from the environment (at most 128 bytes, UTF-8)",
         "maxLength": 128,
         "minLength": 1,
         "type": "string"
       },
       "pool_id": {
+        "description": "Pool identifier previously passed to waylode_terminal_spawn (at most 64 bytes, UTF-8)",
         "maxLength": 64,
         "minLength": 1,
         "type": "string"
       },
       "pool_token": {
+        "description": "Secret pool capability token returned when the pool was created (at most 128 bytes, UTF-8)",
         "maxLength": 128,
         "minLength": 16,
         "type": "string"
       },
       "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
         "maxLength": 4096,
         "minLength": 1,
         "type": "string"
@@ -3122,13 +3359,13 @@
     "additionalProperties": false,
     "properties": {
       "caller_session_id": {
-        "description": "Optional parent session id override; defaults to GITPULSE_TERMINAL_SESSION or standalone caller when omitted (at most 64 bytes, UTF-8)",
+        "description": "Optional parent session id override; defaults to WAYLODE_TERMINAL_SESSION or standalone caller when omitted (at most 64 bytes, UTF-8)",
         "maxLength": 64,
         "minLength": 1,
         "type": "string"
       },
       "caller_token": {
-        "description": "Optional parent session capability token override; defaults to GITPULSE_SESSION_TOKEN or standalone caller when omitted (at most 128 bytes, UTF-8)",
+        "description": "Optional parent session capability token override; defaults to WAYLODE_SESSION_TOKEN or standalone caller when omitted (at most 128 bytes, UTF-8)",
         "maxLength": 128,
         "minLength": 1,
         "type": "string"
@@ -3138,6 +3375,7 @@
         "type": "boolean"
       },
       "label": {
+        "description": "Optional label filter ('key=value' or 'key') matching child session labels (at most 192 bytes, UTF-8)",
         "maxLength": 192,
         "minLength": 1,
         "type": "string"
@@ -3260,6 +3498,7 @@
     "additionalProperties": false,
     "properties": {
       "allow_raw_multiline": {
+        "description": "Allow raw multi-line writes without bracketed-paste wrapping (?2004h) (default false)",
         "type": "boolean"
       },
       "append_newline": {
@@ -3267,33 +3506,35 @@
         "type": "boolean"
       },
       "caller_session_id": {
-        "description": "Optional parent session id override; defaults to WAYLODE_TERMINAL_SESSION from the environment",
+        "description": "Optional parent session id override; defaults to WAYLODE_TERMINAL_SESSION from the environment (at most 64 bytes, UTF-8)",
         "maxLength": 64,
         "minLength": 1,
         "type": "string"
       },
       "caller_token": {
-        "description": "Optional parent session capability token override; defaults to WAYLODE_SESSION_TOKEN from the environment",
+        "description": "Optional parent session capability token override; defaults to WAYLODE_SESSION_TOKEN from the environment (at most 128 bytes, UTF-8)",
         "maxLength": 128,
         "minLength": 1,
         "type": "string"
       },
       "child_session_id": {
-        "description": "Child terminal session id or alias previously spawned by this parent session",
+        "description": "Child terminal session id or alias previously spawned by this parent session (at most 64 bytes, UTF-8)",
         "maxLength": 64,
         "minLength": 1,
         "type": "string"
       },
       "if_idle": {
+        "description": "Refuse with child_not_idle if the child session is currently active or printing output (default false)",
         "type": "boolean"
       },
       "input": {
-        "description": "Plain-text command or prompt to write to the child PTY (or Ctrl-C / Ctrl-D; ANSI escapes are refused and shell commands pass through the command gate) (at most 16384 bytes, UTF-8)",
+        "description": "Plain-text command or prompt to write to the child PTY (bracketed-paste framed automatically when ?2004h is active; omit when sending key) (at most 16384 bytes, UTF-8)",
         "maxLength": 16384,
         "minLength": 1,
         "type": "string"
       },
       "key": {
+        "description": "Send a named keystroke instead of input text",
         "enum": [
           "ctrl+c",
           "ctrl+d",
@@ -3316,6 +3557,7 @@
         "type": "string"
       },
       "submit": {
+        "description": "Submit input with Enter/CR after writing (defaults to true for input, false for key)",
         "type": "boolean"
       }
     },
@@ -3329,13 +3571,13 @@
     "additionalProperties": false,
     "properties": {
       "caller_session_id": {
-        "description": "Optional parent session id override; defaults to WAYLODE_TERMINAL_SESSION (or GITPULSE_TERMINAL_SESSION) from the environment",
+        "description": "Optional parent session id override; defaults to WAYLODE_TERMINAL_SESSION (or GITPULSE_TERMINAL_SESSION) from the environment (at most 64 bytes, UTF-8)",
         "maxLength": 64,
         "minLength": 1,
         "type": "string"
       },
       "caller_token": {
-        "description": "Optional parent session capability token override; defaults to WAYLODE_SESSION_TOKEN (or GITPULSE_SESSION_TOKEN) from the environment",
+        "description": "Optional parent session capability token override; defaults to WAYLODE_SESSION_TOKEN (or GITPULSE_SESSION_TOKEN) from the environment (at most 128 bytes, UTF-8)",
         "maxLength": 128,
         "minLength": 1,
         "type": "string"
@@ -3359,9 +3601,11 @@
         "type": "string"
       },
       "isolate_worktree": {
+        "description": "Provision an isolated git worktree lane for this child so parallel agents do not collide in the same checkout (default false)",
         "type": "boolean"
       },
       "labels": {
+        "description": "Optional key=value metadata labels attached to the child session (e.g. ['role=reviewer', 'wave=1']) (each item at most 192 bytes, UTF-8)",
         "items": {
           "maxLength": 192,
           "type": "string"
@@ -3401,14 +3645,17 @@
         "type": "string"
       },
       "name": {
+        "description": "Optional parent-scoped alias for this child (1..=64 chars of [A-Za-z0-9_-], usable in wait/read/send/close/exec) (at most 64 bytes, UTF-8)",
         "maxLength": 64,
         "minLength": 1,
         "type": "string"
       },
       "outlive_parent": {
+        "description": "Keep this child alive when the spawning parent exits so a future session can adopt it with pool_id",
         "type": "boolean"
       },
       "pool_id": {
+        "description": "Optional pool identifier; returns a one-time pool_token on creation for cross-session adoption via waylode_terminal_adopt_pool (at most 64 bytes, UTF-8)",
         "maxLength": 64,
         "minLength": 1,
         "type": "string"
@@ -3426,11 +3673,13 @@
         "type": "string"
       },
       "resume_conversation_id": {
+        "description": "Optional native conversation UUID to resume an existing agent session ('claude' or 'agy') (at most 64 bytes, UTF-8)",
         "maxLength": 64,
         "minLength": 1,
         "type": "string"
       },
       "resume_row_id": {
+        "description": "Optional Waylode session ledger row id whose native conversation UUID should be resumed (at most 64 bytes, UTF-8)",
         "maxLength": 64,
         "minLength": 1,
         "type": "string"
@@ -3458,6 +3707,7 @@
         "type": "string"
       },
       "worktree_branch": {
+        "description": "Optional branch name for isolate_worktree (implies isolate_worktree: true) (at most 120 bytes, UTF-8)",
         "maxLength": 120,
         "minLength": 1,
         "type": "string"
@@ -3472,24 +3722,25 @@
     "additionalProperties": false,
     "properties": {
       "caller_session_id": {
-        "description": "Optional parent session id override; defaults to WAYLODE_TERMINAL_SESSION from the environment",
+        "description": "Optional parent session id override; defaults to GITPULSE_TERMINAL_SESSION from the environment (at most 64 bytes, UTF-8)",
         "maxLength": 64,
         "minLength": 1,
         "type": "string"
       },
       "caller_token": {
-        "description": "Optional parent session capability token override; defaults to WAYLODE_SESSION_TOKEN from the environment",
+        "description": "Optional parent session capability token override; defaults to GITPULSE_SESSION_TOKEN from the environment (at most 128 bytes, UTF-8)",
         "maxLength": 128,
         "minLength": 1,
         "type": "string"
       },
       "child_session_id": {
-        "description": "Child terminal session id or alias previously spawned by this parent session",
+        "description": "Child terminal session id or alias previously spawned by this parent session (at most 64 bytes, UTF-8)",
         "maxLength": 64,
         "minLength": 1,
         "type": "string"
       },
       "child_session_ids": {
+        "description": "Multiple child terminal session ids or aliases for fan-in wait (mutually exclusive with child_session_id) (each item at most 64 bytes, UTF-8)",
         "items": {
           "maxLength": 64,
           "type": "string"
@@ -3498,6 +3749,7 @@
         "type": "array"
       },
       "mode": {
+        "description": "Wait mode: 'any' (default, returns on first match), 'all' (waits for every target), or 'ready' (waits until boot readiness)",
         "enum": [
           "any",
           "all",
@@ -3513,6 +3765,7 @@
         "type": "string"
       },
       "quiesce_ms": {
+        "description": "Milliseconds of output quiet required alongside boot readiness when wait_for_ready is true (default 1500, max 30000)",
         "maximum": 30000,
         "minimum": 0,
         "type": "integer"
@@ -3530,7 +3783,7 @@
         "type": "integer"
       },
       "timeout_ms": {
-        "description": "Maximum milliseconds to wait before returning timed_out=true (default 10000, max 25000)",
+        "description": "Maximum milliseconds to wait before returning timed_out=true (default 10000, max 60000)",
         "maximum": 60000,
         "minimum": 1,
         "type": "integer"
@@ -3540,6 +3793,7 @@
         "type": "boolean"
       },
       "wait_for_ready": {
+        "description": "Wait until the spawned agent reaches interactive boot readiness (bracketed-paste mode / hook / output quiescence)",
         "type": "boolean"
       }
     },

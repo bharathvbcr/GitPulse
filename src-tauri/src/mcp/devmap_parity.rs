@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use crate::codeintel::{NameQueryOptions, WalkBounds, MCP_DEFAULT_WALK_DEPTH};
 
 use super::validate::{tool_args, Spec, ToolArgs, Unit};
-use super::{budget_spec, parse, path_spec, repo_spec, tool, BudgetArgs, RepoArgs, MAX_ARG_CHARS};
+use super::{budget_spec, parse, path_spec, repo_spec, tool, RepoArgs, MAX_ARG_CHARS};
 
 /// The `devmap_*` tools Waylode serves: a subset of
 /// `devmap_serve::mcp::TOOL_NAMES` (upstream publishes more), listed in the
@@ -42,6 +42,9 @@ pub const TOOL_NAMES: &[&str] = &[
     "devmap_explore",
     "devmap_affected_tests",
     "devmap_ask_evidence",
+    "devmap_diagnostics",
+    "devmap_architecture",
+    "devmap_bloat",
 ];
 
 fn depth_spec() -> Spec {
@@ -233,6 +236,88 @@ tool_args! {
     }
 }
 
+tool_args! {
+    pub(super) struct DeadSymbolsArgs {
+        repo_path: String = repo_spec(),
+        budget: Option<u32> = budget_spec(),
+        paths: Option<Vec<String>> = paths_spec(),
+        path: Option<String> = path_spec("One path prefix; same as a single entry of paths"),
+        languages: Option<Vec<String>> = languages_spec(),
+        language: Option<String> = Spec::chars("One language; same as a single entry of languages", 1, 64),
+        kinds: Option<Vec<String>> = kinds_spec(),
+        kind: Option<String> = Spec::chars("One symbol kind; same as a single entry of kinds", 1, 64),
+        min_confidence: Option<f32> = confidence_spec(),
+    }
+}
+
+tool_args! {
+    pub(super) struct ClonesArgs {
+        repo_path: String = repo_spec(),
+        budget: Option<u32> = budget_spec(),
+        kind: Option<String> = Spec::Enum {
+            desc: "Restrict to one clone kind (`exact`, `structural`, or `near`). Omit for all.",
+            values: &["exact", "structural", "near"],
+        },
+        min_nodes: Option<u32> = Spec::int("Ignore groups whose members are smaller than this AST node count.", 1, 100_000),
+        path: Option<String> = path_spec("Repository-relative file or directory to scope clone groups."),
+        include_tests: Option<bool> = Spec::Bool {
+            desc: "Include test files and test fixtures (excluded by default).",
+        },
+        cross_file_only: Option<bool> = Spec::Bool {
+            desc: "Return only clone groups whose members span at least two distinct files.",
+        },
+        min_similarity: Option<f32> = Spec::Num {
+            desc: "Minimum AST shingle Jaccard similarity in (0.0, 1.0] for near clone groups.",
+            min: 0.01,
+            max: 1.0,
+        },
+        granularity: Option<String> = Spec::Enum {
+            desc: "Report whole-symbol groups (`symbols`), sub-function blocks (`blocks`), or both (`all`).",
+            values: &["symbols", "blocks", "all"],
+        },
+    }
+}
+
+tool_args! {
+    pub(super) struct DiagnosticsArgs {
+        repo_path: String = repo_spec(),
+        check: Option<String> = Spec::Enum {
+            desc: "Optional check to run (`dead_symbols`, `clones`, or `graph_health`). Omit for unified structural diagnostics.",
+            values: &["dead_symbols", "clones", "graph_health"],
+        },
+        budget: Option<u32> = budget_spec(),
+        kind: Option<String> = Spec::Enum {
+            desc: "Clone-only filter: restrict to one clone kind. Rejected unless check is `clones`.",
+            values: &["exact", "structural", "near"],
+        },
+        min_nodes: Option<u32> = Spec::int("Clone-only filter: ignore groups smaller than this AST node count.", 1, 100_000),
+        path: Option<String> = path_spec("Repository-relative file or directory to narrow the report."),
+        no_churn: Option<bool> = Spec::Bool {
+            desc: "Skip git-log churn computation (hotspots_computed will be false).",
+        },
+    }
+}
+
+tool_args! {
+    pub(super) struct ArchitectureArgs {
+        repo_path: String = repo_spec(),
+        subsystem: Option<String> = path_spec("Restrict to one subsystem id or directory prefix."),
+        layer: Option<String> = Spec::chars("Restrict to one architectural layer (e.g. `ui`, `cli`, `api`, `service`, `core`, `data`, `infra`, `tests`).", 1, 128),
+        depth: Option<u32> = Spec::int("Maximum directory hierarchy depth to include (0 = top-level areas).", 0, 64),
+        budget: Option<u32> = budget_spec(),
+    }
+}
+
+tool_args! {
+    pub(super) struct BloatArgs {
+        repo_path: String = repo_spec(),
+        budget: Option<u32> = budget_spec(),
+        min_nodes: Option<u32> = Spec::int("Override the minimum AST body_nodes threshold for oversized symbols.", 1, 100_000),
+        min_bytes: Option<u32> = Spec::int("Override the minimum byte-span threshold for oversized symbols.", 1, 10_000_000),
+        path: Option<String> = path_spec("Repository-relative file or directory to narrow the report."),
+    }
+}
+
 /// The `CodeintelResponse<T>` envelope an agent reads before treating an empty
 /// list as "nothing exists": freshness, availability, and what was withheld.
 /// `item` describes one element of `items`.
@@ -337,36 +422,90 @@ fn search_output_schema() -> Value {
     }))
 }
 
-fn dead_symbols_output_schema() -> Value {
-    envelope_schema(json!({
+fn sidecar_output_schema(extra_props: Value) -> Value {
+    let mut props = match extra_props {
+        Value::Object(map) => map,
+        _ => serde_json::Map::new(),
+    };
+    props.insert("available".into(), json!({ "type": "boolean" }));
+    props.insert("reason".into(), json!({ "type": ["string", "null"] }));
+    json!({
         "type": "object",
-        "properties": {
-            "symbol_name": { "type": "string" },
-            "file_path": { "type": "string" },
-            "confidence": { "type": "number" },
-            "is_exempt": { "type": "boolean" },
-            "exemption_reason": { "type": ["string", "null"] }
-        },
-        "required": ["symbol_name", "file_path", "confidence", "is_exempt"]
+        "properties": Value::Object(props),
+        "required": ["available"],
+        "additionalProperties": true
+    })
+}
+
+fn dead_symbols_output_schema() -> Value {
+    sidecar_output_schema(json!({
+        "items": { "type": "array" },
+        "dead_clusters": { "type": ["array", "null"] },
+        "dead_clusters_truncated": { "type": "integer", "minimum": 0 },
+        "dead_clusters_incomplete": { "type": ["string", "null"] },
+        "excluded": { "type": ["object", "null"] },
+        "source_freshness": { "type": "object" },
+        "total": { "type": "integer", "minimum": 0 },
+        "shown": { "type": "integer", "minimum": 0 },
+        "truncated": { "type": "boolean" }
     }))
 }
 
 fn clones_output_schema() -> Value {
-    composite_schema(
-        json!({
-            "groups": envelope_schema(json!({
-                "type": "object",
-                "properties": {
-                    "size": { "type": "integer" },
-                    "members": { "type": "array", "items": { "type": "string" } }
-                },
-                "required": ["size", "members"]
-            })),
-            "signed_symbols": { "type": "integer", "minimum": 0 },
-            "unsigned_symbols": { "type": "integer", "minimum": 0 }
-        }),
-        &["groups", "signed_symbols", "unsigned_symbols"],
-    )
+    sidecar_output_schema(json!({
+        "groups": { "type": "object" },
+        "signed_symbols": { "type": "integer", "minimum": 0 },
+        "unsigned_symbols": { "type": "integer", "minimum": 0 }
+    }))
+}
+
+fn diagnostics_output_schema() -> Value {
+    sidecar_output_schema(json!({
+        "check": { "type": "string" },
+        "schema_version": { "type": "integer" },
+        "generation_id": { "type": ["integer", "null"] },
+        "source_freshness": { "type": "object" },
+        "dead": { "type": "object" },
+        "unwired": { "type": "object" },
+        "clones": { "type": "object" },
+        "graph_intel": { "type": "object" },
+        "items": { "type": "array" },
+        "dead_clusters": { "type": ["array", "null"] },
+        "excluded": { "type": ["object", "null"] },
+        "groups": { "type": "object" },
+        "god_nodes": { "type": ["array", "object"] },
+        "circular_imports": { "type": ["array", "object"] },
+        "hotspots": { "type": ["array", "object"] },
+        "hotspots_computed": { "type": "boolean" },
+        "hotspots_unavailable_reason": { "type": ["string", "null"] },
+        "hotspots_churn_truncated": { "type": "boolean" }
+    }))
+}
+
+fn architecture_output_schema() -> Value {
+    sidecar_output_schema(json!({
+        "generation_id": { "type": ["integer", "null"] },
+        "layers": { "type": "array" },
+        "subsystems": { "type": "array" },
+        "edges": { "type": "array" },
+        "shown": { "type": "integer", "minimum": 0 },
+        "hidden": { "type": "integer", "minimum": 0 },
+        "total": { "type": "integer", "minimum": 0 },
+        "truncated": { "type": "boolean" },
+        "source_freshness": { "type": "object" }
+    }))
+}
+
+fn bloat_output_schema() -> Value {
+    sidecar_output_schema(json!({
+        "oversized_symbols": { "type": "object" },
+        "god_files": { "type": "object" },
+        "total_symbols": { "type": "integer", "minimum": 0 },
+        "measured_symbols": { "type": "integer", "minimum": 0 },
+        "unmeasured_symbols": { "type": "integer", "minimum": 0 },
+        "total_files": { "type": "integer", "minimum": 0 },
+        "unmeasured_files": { "type": "integer", "minimum": 0 }
+    }))
 }
 
 fn preview_output_schema() -> Value {
@@ -565,17 +704,17 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "devmap_dead_symbols",
             "DevMap dead symbols",
-            "Unreferenced symbols. Unavailable is reported; an empty list never means the check did not run.",
-            BudgetArgs::properties(),
-            &BudgetArgs::required(),
+            "Unreferenced symbols, dead clusters, exclusions, and evidence proxied to the installed `devmap` sidecar binary in an approved repository. Returns `available: false` with a reason when `devmap` is missing or the repository is untrusted.",
+            DeadSymbolsArgs::properties(),
+            &DeadSymbolsArgs::required(),
             dead_symbols_output_schema(),
         ),
         tool(
             "devmap_clones",
             "DevMap clones",
-            "Duplicate and structurally similar code groups.",
-            BudgetArgs::properties(),
-            &BudgetArgs::required(),
+            "Duplicate, structurally similar, and near-duplicate code groups proxied to the installed `devmap` sidecar binary in an approved repository. Returns `available: false` with a reason when `devmap` is missing or the repository is untrusted.",
+            ClonesArgs::properties(),
+            &ClonesArgs::required(),
             clones_output_schema(),
         ),
         tool(
@@ -609,6 +748,30 @@ pub fn tool_definitions() -> Vec<Value> {
             AskEvidenceArgs::properties(),
             &AskEvidenceArgs::required(),
             ask_evidence_output_schema(),
+        ),
+        tool(
+            "devmap_diagnostics",
+            "DevMap diagnostics",
+            "Unified structural health diagnostics (dead symbols, dead clusters, clones, and graph health panels) proxied to the installed `devmap` sidecar binary in an approved repository.",
+            DiagnosticsArgs::properties(),
+            &DiagnosticsArgs::required(),
+            diagnostics_output_schema(),
+        ),
+        tool(
+            "devmap_architecture",
+            "DevMap architecture",
+            "Architectural layers, subsystem boundaries, entry points, and cross-subsystem dependency edges proxied to the installed `devmap` sidecar binary in an approved repository.",
+            ArchitectureArgs::properties(),
+            &ArchitectureArgs::required(),
+            architecture_output_schema(),
+        ),
+        tool(
+            "devmap_bloat",
+            "DevMap bloat",
+            "Oversized symbols and god files measured from persisted symbol spans and AST body_nodes, proxied to the installed `devmap` sidecar binary in an approved repository.",
+            BloatArgs::properties(),
+            &BloatArgs::required(),
+            bloat_output_schema(),
         ),
     ]
 }
@@ -696,15 +859,12 @@ pub fn handle(name: &str, arguments: &Value) -> Result<Value, CommandError> {
             )))
         }
         "devmap_dead_symbols" => {
-            let a: BudgetArgs = parse(name, arguments)?;
-            Ok(json!(crate::codeintel::dead_symbols(
-                &a.repo_path,
-                a.budget
-            )))
+            let a: DeadSymbolsArgs = parse(name, arguments)?;
+            Ok(proxy_devmap_dead_symbols(a))
         }
         "devmap_clones" => {
-            let a: BudgetArgs = parse(name, arguments)?;
-            Ok(json!(crate::codeintel::clones(&a.repo_path, a.budget)))
+            let a: ClonesArgs = parse(name, arguments)?;
+            Ok(proxy_devmap_clones(a))
         }
         "devmap_preview" => {
             let a: PreviewArgs = parse(name, arguments)?;
@@ -758,8 +918,210 @@ pub fn handle(name: &str, arguments: &Value) -> Result<Value, CommandError> {
                 true,
             )))
         }
+        "devmap_diagnostics" => {
+            let a: DiagnosticsArgs = parse(name, arguments)?;
+            proxy_devmap_diagnostics(a)
+        }
+        "devmap_architecture" => {
+            let a: ArchitectureArgs = parse(name, arguments)?;
+            Ok(proxy_devmap_architecture(a))
+        }
+        "devmap_bloat" => {
+            let a: BloatArgs = parse(name, arguments)?;
+            Ok(proxy_devmap_bloat(a))
+        }
         _ => Err(format!("Unknown tool: {name}").into()),
     }
+}
+
+fn proxy_devmap_dead_symbols(a: DeadSymbolsArgs) -> Value {
+    let mut args = Vec::new();
+    if let Some(b) = a.budget {
+        args.push("--budget".into());
+        args.push(b.to_string());
+    }
+    for p in a.paths.into_iter().flatten().chain(a.path) {
+        args.push("--path".into());
+        args.push(p);
+    }
+    for l in a.languages.into_iter().flatten().chain(a.language) {
+        args.push("--language".into());
+        args.push(l);
+    }
+    for k in a.kinds.into_iter().flatten().chain(a.kind) {
+        args.push("--kind".into());
+        args.push(k);
+    }
+    if let Some(c) = a.min_confidence {
+        args.push("--min-confidence".into());
+        args.push(c.to_string());
+    }
+    crate::devmap::sidecar::invoke_mcp("devmap_dead_symbols", "dead", &a.repo_path, &args, &[])
+}
+
+fn proxy_devmap_clones(a: ClonesArgs) -> Value {
+    let mut args = Vec::new();
+    if let Some(b) = a.budget {
+        args.push("--budget".into());
+        args.push(b.to_string());
+    }
+    if let Some(kind) = a.kind {
+        args.push("--kind".into());
+        args.push(kind);
+    }
+    if let Some(min_nodes) = a.min_nodes {
+        args.push("--min-nodes".into());
+        args.push(min_nodes.to_string());
+    }
+    if let Some(path) = a.path {
+        args.push("--path".into());
+        args.push(path);
+    }
+    if a.include_tests == Some(true) {
+        args.push("--include-tests".into());
+    }
+    if a.cross_file_only == Some(true) {
+        args.push("--cross-file-only".into());
+    }
+    if let Some(sim) = a.min_similarity {
+        args.push("--min-similarity".into());
+        args.push(sim.to_string());
+    }
+    if let Some(gran) = a.granularity {
+        args.push("--granularity".into());
+        args.push(gran);
+    }
+    crate::devmap::sidecar::invoke_mcp("devmap_clones", "clones", &a.repo_path, &args, &[])
+}
+
+fn proxy_devmap_diagnostics(a: DiagnosticsArgs) -> Result<Value, CommandError> {
+    let is_clones = a.check.as_deref() == Some("clones");
+    if !is_clones && (a.kind.is_some() || a.min_nodes.is_some()) {
+        return Err(CommandError::plain(
+            "devmap_diagnostics: `kind` and `min_nodes` are accepted only when `check` is `clones`",
+        ));
+    }
+    let mut args = Vec::new();
+    if let Some(b) = a.budget {
+        args.push("--budget".into());
+        args.push(b.to_string());
+    }
+    match a.check.as_deref() {
+        Some("dead_symbols") => {
+            if let Some(path) = a.path {
+                args.push("--path".into());
+                args.push(path);
+            }
+            Ok(crate::devmap::sidecar::invoke_mcp(
+                "devmap_diagnostics",
+                "dead",
+                &a.repo_path,
+                &args,
+                &[("check", json!("dead_symbols"))],
+            ))
+        }
+        Some("clones") => {
+            if let Some(kind) = a.kind {
+                args.push("--kind".into());
+                args.push(kind);
+            }
+            if let Some(min_nodes) = a.min_nodes {
+                args.push("--min-nodes".into());
+                args.push(min_nodes.to_string());
+            }
+            if let Some(path) = a.path {
+                args.push("--path".into());
+                args.push(path);
+            }
+            Ok(crate::devmap::sidecar::invoke_mcp(
+                "devmap_diagnostics",
+                "clones",
+                &a.repo_path,
+                &args,
+                &[("check", json!("clones"))],
+            ))
+        }
+        Some("graph_health") => {
+            if let Some(path) = a.path {
+                args.push("--path".into());
+                args.push(path);
+            }
+            Ok(crate::devmap::sidecar::invoke_mcp(
+                "devmap_diagnostics",
+                "intel",
+                &a.repo_path,
+                &args,
+                &[("check", json!("graph_health"))],
+            ))
+        }
+        None => {
+            if let Some(path) = a.path {
+                args.push("--path".into());
+                args.push(path);
+            }
+            if a.no_churn == Some(true) {
+                args.push("--no-churn".into());
+            }
+            Ok(crate::devmap::sidecar::invoke_mcp(
+                "devmap_diagnostics",
+                "diagnostics",
+                &a.repo_path,
+                &args,
+                &[],
+            ))
+        }
+        Some(other) => Err(CommandError::plain(format!(
+            "devmap_diagnostics: unsupported check `{other}`"
+        ))),
+    }
+}
+
+fn proxy_devmap_architecture(a: ArchitectureArgs) -> Value {
+    let mut args = Vec::new();
+    if let Some(sub) = a.subsystem {
+        args.push("--subsystem".into());
+        args.push(sub);
+    }
+    if let Some(layer) = a.layer {
+        args.push("--layer".into());
+        args.push(layer);
+    }
+    if let Some(depth) = a.depth {
+        args.push("--depth".into());
+        args.push(depth.to_string());
+    }
+    if let Some(b) = a.budget {
+        args.push("--budget".into());
+        args.push(b.to_string());
+    }
+    crate::devmap::sidecar::invoke_mcp(
+        "devmap_architecture",
+        "architecture",
+        &a.repo_path,
+        &args,
+        &[],
+    )
+}
+
+fn proxy_devmap_bloat(a: BloatArgs) -> Value {
+    let mut args = Vec::new();
+    if let Some(b) = a.budget {
+        args.push("--budget".into());
+        args.push(b.to_string());
+    }
+    if let Some(min_nodes) = a.min_nodes {
+        args.push("--min-nodes".into());
+        args.push(min_nodes.to_string());
+    }
+    if let Some(min_bytes) = a.min_bytes {
+        args.push("--min-bytes".into());
+        args.push(min_bytes.to_string());
+    }
+    if let Some(path) = a.path {
+        args.push("--path".into());
+        args.push(path);
+    }
+    crate::devmap::sidecar::invoke_mcp("devmap_bloat", "bloat", &a.repo_path, &args, &[])
 }
 
 fn preview_unavailable(file: &str, reason: impl Into<String>) -> Value {
@@ -907,7 +1269,7 @@ mod tests {
     use super::*;
 
     // Checks only that `tool_definitions()` advertises exactly this module's
-    // `TOOL_NAMES`, in order, and that there are 12. It cannot see upstream's
+    // `TOOL_NAMES`, in order, and that there are 15. It cannot see upstream's
     // list; that comparison is in `scripts/check-schema-parity.mjs`.
     #[test]
     fn advertised_names_match_upstream_tool_names() {
@@ -917,7 +1279,46 @@ mod tests {
             .map(|t| t["name"].as_str().unwrap())
             .collect();
         assert_eq!(advertised, TOOL_NAMES);
-        assert_eq!(TOOL_NAMES.len(), 12);
+        assert_eq!(TOOL_NAMES.len(), 15);
+    }
+
+    #[test]
+    fn sidecar_diagnostics_tools_refuse_untrusted_repo_with_available_false() {
+        let dir = crate::codeintel::tests::repo_with_one_generation();
+        let root = dir.path().to_string_lossy().into_owned();
+        for (tool_name, args) in [
+            ("devmap_diagnostics", json!({ "repo_path": root })),
+            (
+                "devmap_diagnostics",
+                json!({ "repo_path": root, "check": "graph_health" }),
+            ),
+            ("devmap_architecture", json!({ "repo_path": root })),
+            ("devmap_bloat", json!({ "repo_path": root })),
+            ("devmap_dead_symbols", json!({ "repo_path": root })),
+            ("devmap_clones", json!({ "repo_path": root })),
+        ] {
+            let out = handle(tool_name, &args).expect("sidecar proxy answers envelope");
+            assert_eq!(
+                out["available"], false,
+                "{tool_name} must report available=false for untrusted repo: {out}"
+            );
+            assert!(
+                out["reason"].as_str().is_some_and(|r| !r.is_empty()),
+                "{tool_name} must include a non-empty reason: {out}"
+            );
+        }
+    }
+
+    #[test]
+    fn diagnostics_rejects_clone_only_params_for_non_clone_check() {
+        let dir = crate::codeintel::tests::repo_with_one_generation();
+        let root = dir.path().to_string_lossy().into_owned();
+        let err = handle(
+            "devmap_diagnostics",
+            &json!({ "repo_path": root, "check": "dead_symbols", "kind": "exact" }),
+        )
+        .expect_err("clone-only kind must be rejected for dead_symbols check");
+        assert!(err.message().contains("clones"), "{}", err.message());
     }
 
     /// A two-hop chain behind one indexed generation: `probe_caller` calls

@@ -125,6 +125,8 @@
     "allow-cmd-devmap-integration-apply",
     "allow-cmd-devmap-integration-preview",
     "allow-cmd-devmap-integration-survey",
+    "allow-cmd-devmap-diagnostics",
+    "allow-cmd-devmap-graph-health",
     "allow-cmd-devmap-map-preview",
     "allow-cmd-devmap-maybe-refresh",
     "allow-cmd-devmap-preview-many",

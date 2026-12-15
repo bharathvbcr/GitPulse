@@ -81,11 +81,15 @@
   import { copyDevmapLogs } from "../codeintel/diagnostics";
   import {
     buildDevmap,
+    cancelCodeintelQuery,
     getCodeGraphViz,
     getDevmapCliStatus,
+    getDevmapDiagnostics,
+    getDevmapGraphHealth,
     getDevmapRepoMap,
     getMapPreviewViz,
     getWorkspaceLinkCandidates,
+    newCodeintelCancelToken,
     refreshDevmap,
   } from "../codeintel/client";
   import { linkCandidatesHonesty } from "../codeintel/linkCandidates";
@@ -113,11 +117,14 @@
   import type {
     DevmapCliStatus,
     DevmapStatusPayload,
+    DiagnosticsReport,
+    GraphHealthReport,
     GraphVizLoad,
     RepoMapCapMeta,
     RepoMapDocument,
     RepoMapLoad,
     RepoMapSubsystem,
+    SidecarResult,
     WorkspaceLinksResult,
   } from "../codeintel/types";
   import { buildFailureReason } from "../codeintel/types";
@@ -148,6 +155,7 @@
   import PageBody from "./PageBody.svelte";
   import ScrollCue from "./ScrollCue.svelte";
   import Skeleton from "./Skeleton.svelte";
+  import StructuralHealthPanels from "./StructuralHealthPanels.svelte";
   import { openSetupWizard } from "../tools/onboardingStore";
   import {
     classifyMapFailure,
@@ -289,6 +297,19 @@
   let linkResult = $state<WorkspaceLinksResult | null>(null);
   let linksLoading = $state(false);
   let linksError = $state<string | null>(null);
+
+  let structuralDiagnostics = $state<SidecarResult<DiagnosticsReport> | null>(null);
+  let structuralGraphHealth = $state<SidecarResult<GraphHealthReport> | null>(null);
+  let structuralLoading = $state(false);
+  let healthCancelTokens: string[] = [];
+  function cancelHealthQueries() {
+    if (healthCancelTokens.length === 0) return;
+    const tokens = healthCancelTokens;
+    healthCancelTokens = [];
+    for (const token of tokens) {
+      void cancelCodeintelQuery(token);
+    }
+  }
 
   const map = $derived(load?.available ? load.map ?? null : null);
   const statusPayload = $derived(
@@ -472,11 +493,13 @@
   const docsRequests = trackedRequests("docs");
   const searchRequests = trackedRequests("search");
   const linkRequests = trackedRequests("links");
+  const healthRequests = trackedRequests("health");
   const buildRequests = trackedRequests("build");
   const copyRequests = trackedRequests("copy-logs");
 
   function cancelRequests() {
-    for (const requests of [mapRequests, graphRequests, docsRequests, searchRequests, linkRequests, buildRequests, copyRequests]) requests.next();
+    cancelHealthQueries();
+    for (const requests of [mapRequests, graphRequests, docsRequests, searchRequests, linkRequests, healthRequests, buildRequests, copyRequests]) requests.next();
   }
   onDestroy(cancelRequests);
   onDestroy(() => {
@@ -763,6 +786,9 @@
       docsHits = memo?.docsHits ?? [];
       brokenLinks = [];
       linkResult = null;
+      structuralDiagnostics = null;
+      structuralGraphHealth = null;
+      structuralLoading = false;
       errorMsg = null;
       docsError = null;
       brokenError = null;
@@ -807,12 +833,14 @@
       docsRequests.next();
       searchRequests.next();
       linkRequests.next();
-      graphLoading = brokenLoading = docsSearching = linksLoading = false;
+      healthRequests.next();
+      cancelHealthQueries();
+      graphLoading = brokenLoading = docsSearching = linksLoading = structuralLoading = false;
       // The previous view's payload must not stay painted (and interactive)
       // under the new tab while the new one loads.
       graphLoad = null;
-      // A "Show on map" request belongs to the visit it started.
-      if (view !== "subsystems") focusNodeId = null;
+      // A "Show on map" or structural-node focus request belongs to the graph visit it started.
+      if (!CODE_GRAPH_VIEWS.has(view)) focusNodeId = null;
       if (actionNoteKind === "ok") clearNote();
       if (path) reloadView(path, view);
     });
@@ -837,9 +865,46 @@
     });
   });
 
+  async function reloadHealth(path: string) {
+    cancelHealthQueries();
+    const request = healthRequests.next();
+    const live = () => healthRequests.isCurrent(request) && currentRepo === path;
+    const diagToken = newCodeintelCancelToken();
+    const healthToken = newCodeintelCancelToken();
+    healthCancelTokens = [diagToken, healthToken];
+    structuralLoading = true;
+    const [diag, health] = await Promise.allSettled([
+      getDevmapDiagnostics(path, { cancelToken: diagToken }),
+      getDevmapGraphHealth(path, { cancelToken: healthToken }),
+    ]);
+    if (!live()) return;
+    healthCancelTokens = [];
+    structuralDiagnostics =
+      diag.status === "fulfilled"
+        ? diag.value
+        : {
+            available: false,
+            command: "diagnostics",
+            reason: formatError(diag.reason),
+            payload: null,
+          };
+    structuralGraphHealth =
+      health.status === "fulfilled"
+        ? health.value
+        : {
+            available: false,
+            command: "intel",
+            reason: formatError(health.reason),
+            payload: null,
+          };
+    structuralLoading = false;
+  }
+
   function reloadView(path: string, view: MapView) {
     if (CODE_GRAPH_VIEWS.has(view)) {
       void reloadGraph(path);
+    } else if (view === "navigator") {
+      void reloadHealth(path);
     } else if (view === "docs") {
       void reloadDocs(path);
     } else if (view === "links") {
@@ -899,6 +964,14 @@
   function showOnMap(sub: RepoMapSubsystem) {
     focusNodeId = subsystemNodeId(sub.area);
     setView("subsystems");
+  }
+
+  /** Focus a structural health finding (god node, cycle file, hotspot, or dead cluster) on the graph canvas. */
+  function focusStructuralNode(nodeId: string, path?: string) {
+    const target = nodeId || path || "";
+    if (!target) return;
+    focusNodeId = target;
+    setView(nodeId.includes("::") ? "symbols" : "files");
   }
 
   function openFile(path: string) {
@@ -1168,7 +1241,7 @@
   >
   {#if CODE_GRAPH_VIEWS.has(mapView)}
     <div class="flex-1 min-h-0 flex flex-col">
-      <CodeGraphCanvas scopeKey={JSON.stringify([currentRepo, mapView])} load={graphLoad} loading={graphLoading} onOpenNode={openGraphNode} focusNodeId={mapView === "subsystems" ? focusNodeId : null} about={MAP_VIEWS.find((v) => v.id === mapView)?.title} />
+      <CodeGraphCanvas scopeKey={JSON.stringify([currentRepo, mapView])} load={graphLoad} loading={graphLoading} onOpenNode={openGraphNode} focusNodeId={CODE_GRAPH_VIEWS.has(mapView) ? focusNodeId : null} about={MAP_VIEWS.find((v) => v.id === mapView)?.title} />
     </div>
   {:else if mapView === "docs"}
     <PageBody testId="docs-panel">
@@ -1713,6 +1786,18 @@
             {/if}
           </section>
         {/if}
+
+        <section class="space-y-3" aria-labelledby="map-structural-health">
+          <h2 id="map-structural-health" class="text-sm font-medium text-textPrimary">Structural health</h2>
+          <StructuralHealthPanels
+            repoPath={currentRepo}
+            diagnostics={structuralDiagnostics}
+            graphHealth={structuralGraphHealth}
+            loading={structuralLoading}
+            onFocusNode={focusStructuralNode}
+            onRetry={() => currentRepo && void reloadHealth(currentRepo)}
+          />
+        </section>
 
         {#if doc.liveness_meta.entry_roots.truncated || doc.liveness_meta.subsystems.role_files_truncated}
           <p class="text-micro text-textMuted">

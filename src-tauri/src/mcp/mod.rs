@@ -10677,9 +10677,24 @@ mod tests {
         ("devmap_trace", "the one-generation fixture has no path"),
         (
             "devmap_dead_symbols",
-            "the one-generation fixture reports none",
+            "proxies to devmap sidecar (unavailable without devmap binary)",
         ),
-        ("devmap_clones", "the one-generation fixture has no clones"),
+        (
+            "devmap_clones",
+            "proxies to devmap sidecar (unavailable without devmap binary)",
+        ),
+        (
+            "devmap_diagnostics",
+            "proxies to devmap sidecar (unavailable without devmap binary)",
+        ),
+        (
+            "devmap_architecture",
+            "proxies to devmap sidecar (unavailable without devmap binary)",
+        ),
+        (
+            "devmap_bloat",
+            "proxies to devmap sidecar (unavailable without devmap binary)",
+        ),
         (
             "devmap_ask_evidence",
             "the one-generation fixture stores '{}' extraction_json so files is empty",
@@ -15689,12 +15704,15 @@ mod tests {
             ("devmap_impact", dm::ImpactArgs),
             ("devmap_trace", dm::TraceArgs),
             ("devmap_neighbors", dm::NeighborsArgs),
-            ("devmap_dead_symbols", BudgetArgs),
-            ("devmap_clones", BudgetArgs),
+            ("devmap_dead_symbols", dm::DeadSymbolsArgs),
+            ("devmap_clones", dm::ClonesArgs),
             ("devmap_preview", dm::PreviewArgs),
             ("devmap_explore", dm::ExploreArgs),
             ("devmap_affected_tests", dm::AffectedTestsArgs),
             ("devmap_ask_evidence", dm::AskEvidenceArgs),
+            ("devmap_diagnostics", dm::DiagnosticsArgs),
+            ("devmap_architecture", dm::ArchitectureArgs),
+            ("devmap_bloat", dm::BloatArgs),
         ]
     }
 
@@ -15843,12 +15861,15 @@ mod tests {
                 ("devmap_impact", dm::ImpactArgs),
                 ("devmap_trace", dm::TraceArgs),
                 ("devmap_neighbors", dm::NeighborsArgs),
-                ("devmap_dead_symbols", BudgetArgs),
-                ("devmap_clones", BudgetArgs),
+                ("devmap_dead_symbols", dm::DeadSymbolsArgs),
+                ("devmap_clones", dm::ClonesArgs),
                 ("devmap_preview", dm::PreviewArgs),
                 ("devmap_explore", dm::ExploreArgs),
                 ("devmap_affected_tests", dm::AffectedTestsArgs),
                 ("devmap_ask_evidence", dm::AskEvidenceArgs),
+                ("devmap_diagnostics", dm::DiagnosticsArgs),
+                ("devmap_architecture", dm::ArchitectureArgs),
+                ("devmap_bloat", dm::BloatArgs),
             ]
         }
 
