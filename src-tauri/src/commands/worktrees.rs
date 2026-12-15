@@ -483,6 +483,10 @@ pub struct WorktreeMergeBatchLane {
     pub commit_message: Option<String>,
     pub hot_files: Option<Vec<String>>,
     pub verify_in_scratch: Option<bool>,
+    /// Audited override reason required when `verify_in_scratch` is explicitly
+    /// set to `false` (1..=512 chars after trimming).
+    #[serde(default)]
+    pub unverified_override_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -498,10 +502,14 @@ pub struct WorktreeMergeBatchOutcome {
     pub checkout_advanced: bool,
     pub checkout_note: Option<String>,
     pub green_ref_note: Option<String>,
-    /// Set when the landing ran no verification and would be refused once
-    /// landing fails closed (phase A: recorded, nothing refused yet).
+    /// Legacy Phase A field; always `None` now that unverified landings fail
+    /// closed unless an audited `unverified_override_reason` is supplied.
     #[serde(default)]
     pub would_refuse: Option<String>,
+    /// Populated when this lane landed using an explicit audited
+    /// `unverified_override_reason`.
+    #[serde(default)]
+    pub unverified_override_reason: Option<String>,
     pub worktree_removed: bool,
     pub removal_error: Option<String>,
     pub branch_deleted: bool,
@@ -543,7 +551,15 @@ fn land_error_parts(
             Vec::new(),
             Some(crate::engine::merge_tree::HeldReason::CommitHooks),
         ),
-        LandError::Rejected { message } => ("rejected", message, Vec::new(), None),
+        LandError::Rejected { message } => {
+            let code = if message.starts_with(crate::engine::land_queue::UNVERIFIED_REFUSED_PREFIX)
+            {
+                "unverified_refused"
+            } else {
+                "rejected"
+            };
+            (code, message, Vec::new(), None)
+        }
         LandError::CasExhausted { message } => ("cas_exhausted", message, Vec::new(), None),
         LandError::Canceled => (
             "canceled",
@@ -577,6 +593,7 @@ fn failed_batch_outcome(
         checkout_note: None,
         green_ref_note: None,
         would_refuse: None,
+        unverified_override_reason: None,
         worktree_removed: false,
         removal_error: None,
         branch_deleted: false,
@@ -747,7 +764,8 @@ pub(crate) fn worktree_merge_batch_guarded(
         req.squash = squash;
         req.commit_message = lane.commit_message.clone();
         req.hot_files = lane.hot_files.clone().unwrap_or_default();
-        req.verify_in_scratch = lane.verify_in_scratch.unwrap_or(false);
+        req.verify_in_scratch = lane.verify_in_scratch.unwrap_or(true);
+        req.unverified_override_reason = lane.unverified_override_reason.clone();
         queued_indices.push(idx);
         requests.push(req);
     }
@@ -863,6 +881,7 @@ pub(crate) fn worktree_merge_batch_guarded(
                         checkout_note: landed.checkout_note,
                         green_ref_note: landed.green_ref_note,
                         would_refuse: landed.would_refuse,
+                        unverified_override_reason: landed.unverified_override_reason,
                         worktree_removed,
                         removal_error,
                         branch_deleted,
@@ -1983,7 +2002,8 @@ mod tests {
                     squash: Some(true),
                     commit_message: None,
                     hot_files: None,
-                    verify_in_scratch: None,
+                    verify_in_scratch: Some(false),
+                    unverified_override_reason: Some("test fixture without CI manifest".into()),
                 },
                 WorktreeMergeBatchLane {
                     worktree_path: None,
@@ -1992,7 +2012,8 @@ mod tests {
                     squash: Some(true),
                     commit_message: None,
                     hot_files: None,
-                    verify_in_scratch: None,
+                    verify_in_scratch: Some(false),
+                    unverified_override_reason: Some("test fixture without CI manifest".into()),
                 },
                 WorktreeMergeBatchLane {
                     worktree_path: None,
@@ -2001,7 +2022,8 @@ mod tests {
                     squash: Some(true),
                     commit_message: None,
                     hot_files: None,
-                    verify_in_scratch: None,
+                    verify_in_scratch: Some(false),
+                    unverified_override_reason: Some("test fixture without CI manifest".into()),
                 },
             ],
             false,
@@ -2075,7 +2097,8 @@ mod tests {
             squash: Some(true),
             commit_message: None,
             hot_files: None,
-            verify_in_scratch: None,
+            verify_in_scratch: Some(false),
+            unverified_override_reason: Some("test fixture without CI manifest".into()),
         };
 
         // First land succeeds without removing the branch.
@@ -2129,5 +2152,86 @@ mod tests {
             .is_ok(),
             "branch lane/reverted must still exist"
         );
+    }
+
+    #[test]
+    fn worktree_merge_batch_guarded_defaults_verify_in_scratch_true_and_refuses_unverified_without_reason(
+    ) {
+        let dir = tempfile::tempdir().expect("temp repo");
+        let repo = dir.path();
+        crate::test_support::git_in(repo, &["init", "-b", "main", "."]);
+        crate::test_support::git_in(repo, &["config", "user.name", "Tester"]);
+        crate::test_support::git_in(repo, &["config", "user.email", "test@example.com"]);
+        std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+        crate::test_support::git_in(repo, &["add", "base.txt"]);
+        crate::test_support::git_in(repo, &["commit", "-m", "init"]);
+        let base_oid = crate::engine::git_cli::git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        crate::test_support::git_in(
+            repo,
+            &["checkout", "-q", "-b", "lane/unverified", &base_oid],
+        );
+        std::fs::write(repo.join("feat.txt"), "unverified feature\n").unwrap();
+        crate::test_support::git_in(repo, &["add", "feat.txt"]);
+        crate::test_support::git_in(repo, &["commit", "-q", "-m", "add feat"]);
+        let source_oid = crate::engine::git_cli::git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        crate::test_support::git_in(repo, &["checkout", "-q", "main"]);
+        crate::test_support::trust_repo(repo);
+
+        let workbench = crate::workbench::WorkbenchState::default();
+
+        // 1. Omitted verify_in_scratch defaults to true -> fails closed on repo with no CI manifest.
+        let default_res = worktree_merge_batch_guarded(
+            &workbench,
+            repo.to_str().unwrap(),
+            Some("main"),
+            &[WorktreeMergeBatchLane {
+                worktree_path: None,
+                branch: "lane/unverified".to_string(),
+                source_oid: Some(source_oid.clone()),
+                squash: Some(true),
+                commit_message: None,
+                hot_files: None,
+                verify_in_scratch: None,
+                unverified_override_reason: None,
+            }],
+            false,
+            &|r, argv| crate::harness::guard_command(r, argv),
+        )
+        .expect("default verify_in_scratch returns isolated outcome");
+        assert!(!default_res.outcomes[0].ok, "{:?}", default_res.outcomes[0]);
+        assert_eq!(default_res.before_oid, default_res.after_oid);
+
+        // 2. Explicit verify_in_scratch=false without unverified_override_reason -> unverified_refused.
+        let refused_res = worktree_merge_batch_guarded(
+            &workbench,
+            repo.to_str().unwrap(),
+            Some("main"),
+            &[WorktreeMergeBatchLane {
+                worktree_path: None,
+                branch: "lane/unverified".to_string(),
+                source_oid: Some(source_oid),
+                squash: Some(true),
+                commit_message: None,
+                hot_files: None,
+                verify_in_scratch: Some(false),
+                unverified_override_reason: None,
+            }],
+            false,
+            &|r, argv| crate::harness::guard_command(r, argv),
+        )
+        .expect("refused unverified returns isolated outcome");
+        assert!(!refused_res.outcomes[0].ok, "{:?}", refused_res.outcomes[0]);
+        assert_eq!(
+            refused_res.outcomes[0].error_code.as_deref(),
+            Some("unverified_refused")
+        );
+        assert_eq!(refused_res.before_oid, refused_res.after_oid);
     }
 }

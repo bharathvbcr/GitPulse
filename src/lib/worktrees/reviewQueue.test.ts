@@ -62,6 +62,7 @@ describe("worktree reviewQueue and batch land helpers", () => {
         commit_message: null,
         hot_files: null,
         verify_in_scratch: true,
+        unverified_override_reason: null,
       },
       {
         worktree_path: "/repo/.gitpulse/worktrees/e",
@@ -71,7 +72,27 @@ describe("worktree reviewQueue and batch land helpers", () => {
         commit_message: null,
         hot_files: null,
         verify_in_scratch: true,
+        unverified_override_reason: null,
       },
     ]);
+  });
+
+  it("defaults verify_in_scratch to true when options.verifyInScratch is omitted and forwards override reasons only when unverified", () => {
+    const defaultLanes = buildBatchMergeLanes(
+      list,
+      new Set(["/repo/.gitpulse/worktrees/b"]),
+    );
+    expect(defaultLanes).toHaveLength(1);
+    expect(defaultLanes[0].verify_in_scratch).toBe(true);
+    expect(defaultLanes[0].unverified_override_reason).toBeNull();
+
+    const overrideLanes = buildBatchMergeLanes(
+      list,
+      new Set(["/repo/.gitpulse/worktrees/b"]),
+      { verifyInScratch: false, unverifiedOverrideReason: "  urgent hotfix without CI  " },
+    );
+    expect(overrideLanes).toHaveLength(1);
+    expect(overrideLanes[0].verify_in_scratch).toBe(false);
+    expect(overrideLanes[0].unverified_override_reason).toBe("urgent hotfix without CI");
   });
 });

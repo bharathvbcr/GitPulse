@@ -171,10 +171,15 @@
   let batchSelected = $state<Set<string>>(new Set());
   let batchRemoveWorktrees = $state(true);
   let batchVerifyInScratch = $state(true);
+  let batchUnverifiedOverrideReason = $state("");
   let batchBusy = $state(false);
   let batchConfirm = $state(false);
   let batchResult = $state<WorktreeMergeBatchResult | null>(null);
   let inflight: AsyncGuard | null = null;
+
+  const batchNeedsOverrideReason = $derived(
+    !batchVerifyInScratch && batchUnverifiedOverrideReason.trim().length === 0,
+  );
 
   const dirtyQueue = $derived(dirtyReviewQueue(worktrees));
   const dirtyQueueIndex = $derived(
@@ -869,7 +874,7 @@
   }
 
   async function runBatchLand() {
-    if (batchBusy || batchSelected.size === 0) return;
+    if (batchBusy || batchSelected.size === 0 || batchNeedsOverrideReason) return;
     if (!batchConfirm) {
       batchConfirm = true;
       return;
@@ -882,7 +887,10 @@
     error = null;
     batchResult = null;
     try {
-      const lanes = buildBatchMergeLanes(worktrees, batchSelected, { verifyInScratch: batchVerifyInScratch });
+      const lanes = buildBatchMergeLanes(worktrees, batchSelected, {
+        verifyInScratch: batchVerifyInScratch,
+        unverifiedOverrideReason: batchVerifyInScratch ? null : batchUnverifiedOverrideReason.trim(),
+      });
       if (lanes.length === 0) return;
       for (const lane of lanes) {
         if (!lane.worktree_path) continue;
@@ -1158,7 +1166,7 @@
             class="gp-btn px-2! text-micro flex items-center gap-1"
             data-size="sm"
             data-variant={batchConfirm ? "danger" : "primary"}
-            disabled={batchBusy || batchSelected.size === 0}
+            disabled={batchBusy || batchSelected.size === 0 || batchNeedsOverrideReason}
             data-testid="worktrees-land-queue-btn"
             onclick={() => void runBatchLand()}
           >
@@ -1176,7 +1184,10 @@
           <Checkbox
             label="Verify in scratch"
             checked={batchVerifyInScratch}
-            onchange={(next) => (batchVerifyInScratch = next)}
+            onchange={(next) => {
+              batchVerifyInScratch = next;
+              if (next) batchUnverifiedOverrideReason = "";
+            }}
           />
           <Checkbox
             label="Remove worktrees after land"
@@ -1184,6 +1195,23 @@
             onchange={(next) => (batchRemoveWorktrees = next)}
           />
         </div>
+        {#if !batchVerifyInScratch}
+          <div class="pt-1 space-y-1">
+            <label class="block text-micro text-warn" for="worktrees-land-override-reason">
+              Audited override reason (required to land without scratch verification):
+            </label>
+            <input
+              id="worktrees-land-override-reason"
+              type="text"
+              maxlength="512"
+              required
+              bind:value={batchUnverifiedOverrideReason}
+              placeholder="Explain why verification is being bypassed…"
+              data-testid="worktrees-land-override-reason"
+              class="w-full px-2 py-1 rounded-lg bg-surface text-micro text-textPrimary border border-warn/50 focus:outline-none focus:border-warn"
+            />
+          </div>
+        {/if}
         {#if batchConfirm}
           <p class="text-warn" role="status">
             Click Confirm Land once more to batch-merge {batchSelected.size} selected branch{batchSelected.size === 1 ? "" : "es"}.
@@ -1193,10 +1221,24 @@
       {#if batchResult}
         <div class="space-y-0.5 mt-1 pt-1" data-testid="worktrees-land-queue-result">
           {#each batchResult.outcomes as out (out.branch)}
-            <div class="flex items-center justify-between gap-1 font-mono">
+            <div class="flex items-center justify-between gap-1 font-mono" title={out.error ?? out.unverified_override_reason ?? ""}>
               <span class="truncate">{out.branch}</span>
-              <span class={out.ok ? "text-ok" : "text-danger"}>
-                {out.ok ? (out.already_landed ? "already landed" : "landed") : out.error_code ?? "held"}
+              <span
+                class={out.ok
+                  ? out.unverified_override_reason
+                    ? "text-warn"
+                    : "text-ok"
+                  : "text-danger"}
+              >
+                {out.ok
+                  ? out.already_landed
+                    ? "already landed"
+                    : out.unverified_override_reason
+                      ? "landed (override)"
+                      : "landed"
+                  : out.error_code === "unverified_refused"
+                    ? "unverified refused"
+                    : out.error_code ?? "held"}
               </span>
             </div>
           {/each}

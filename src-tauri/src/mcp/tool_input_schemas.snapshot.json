@@ -3907,8 +3907,14 @@
               "description": "Squash lane commits into a single commit on target_branch (default false)",
               "type": "boolean"
             },
+            "unverified_override_reason": {
+              "description": "Audited override reason required when verify_in_scratch is explicitly set to false; recorded in the ledger as land.unverified_override (at most 512 characters)",
+              "maxLength": 512,
+              "minLength": 1,
+              "type": "string"
+            },
             "verify_in_scratch": {
-              "description": "Check the candidate out in a pooled scratch worktree and run the repository's CI steps against it before advancing target_branch. A failing check, or one with no steps to run, refuses the landing; a passing one records it as verified and advances refs/gitpulse/green. The check can take as long as the repository's gate (default false)",
+              "description": "Check the candidate out in a pooled scratch worktree and run the repository's CI steps against it before advancing target_branch. A failing check, or one with no steps to run, refuses the landing; a passing one records it as verified and advances refs/gitpulse/green. The check can take as long as the repository's gate (default true)",
               "type": "boolean"
             },
             "worktree_path": {

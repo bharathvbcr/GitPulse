@@ -2256,7 +2256,12 @@ tool_args! {
             512,
         ),
         verify_in_scratch: Option<bool> = Spec::flag(
-            "Check the candidate out in a pooled scratch worktree and run the repository's CI steps against it before advancing target_branch. A failing check, or one with no steps to run, refuses the landing; a passing one records it as verified and advances refs/gitpulse/green. The check can take as long as the repository's gate (default false)",
+            "Check the candidate out in a pooled scratch worktree and run the repository's CI steps against it before advancing target_branch. A failing check, or one with no steps to run, refuses the landing; a passing one records it as verified and advances refs/gitpulse/green. The check can take as long as the repository's gate (default true)",
+        ),
+        unverified_override_reason: Option<String> = Spec::chars(
+            "Audited override reason required when verify_in_scratch is explicitly set to false; recorded in the ledger as land.unverified_override",
+            1,
+            512,
         ),
     }
 }
@@ -8002,7 +8007,8 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
         req.squash = squash;
         req.commit_message = lane.commit_message.clone();
         req.hot_files = lane.hot_files.clone().unwrap_or_default();
-        req.verify_in_scratch = lane.verify_in_scratch.unwrap_or(false);
+        req.verify_in_scratch = lane.verify_in_scratch.unwrap_or(true);
+        req.unverified_override_reason = lane.unverified_override_reason.clone();
         queued_indices.push(idx);
         requests.push(req);
     }
@@ -8143,6 +8149,7 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                         "landed_oid": landed.landed_oid,
                         "already_landed": landed.already_landed,
                         "reverted_by": Value::Null,
+                        "unverified_override_reason": landed.unverified_override_reason,
                         "worktree_removed": worktree_removed,
                         "branch_deleted": branch_deleted,
                         "backup_ref": backup_ref,
@@ -8179,6 +8186,11 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                         }
                         crate::engine::land_queue::LandError::InvalidArgument { .. } => {
                             "invalid_argument"
+                        }
+                        crate::engine::land_queue::LandError::Rejected { .. }
+                            if err.is_unverified_refused() =>
+                        {
+                            "unverified_refused"
                         }
                         crate::engine::land_queue::LandError::Rejected { .. } => "rejected",
                         crate::engine::land_queue::LandError::Canceled => "canceled",
@@ -11621,7 +11633,9 @@ mod tests {
                 "lanes": [{
                     "branch": "feat/schema-batch",
                     "worktree_path": wt_batch_path,
-                    "squash": true
+                    "squash": true,
+                    "verify_in_scratch": false,
+                    "unverified_override_reason": "schema smoke test fixture"
                 }],
                 "remove_worktrees": true
             }),
@@ -18403,6 +18417,83 @@ mod deferral_retry_tests {
         )
         .expect("decide held");
         assert_eq!(held["decision"]["allowed"], false, "{held}");
+    }
+
+    #[test]
+    fn worktree_merge_batch_defaults_verify_in_scratch_true_and_refuses_unverified_without_reason()
+    {
+        let repo = crate::test_support::git_repo();
+        let repo_path = repo.path().to_str().unwrap();
+        std::fs::write(repo.path().join("base.txt"), "base\n").unwrap();
+        crate::test_support::git_in(repo.path(), &["add", "base.txt"]);
+        crate::test_support::git_in(repo.path(), &["commit", "-q", "-m", "init"]);
+        crate::test_support::trust_repo(repo.path());
+        let base_oid = crate::engine::git_cli::git_text(repo.path(), &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        crate::test_support::git_in(
+            repo.path(),
+            &["checkout", "-q", "-b", "feat/mcp-unverified", &base_oid],
+        );
+        std::fs::write(repo.path().join("mcp-unverified.txt"), "unverified\n").unwrap();
+        crate::test_support::git_in(repo.path(), &["add", "mcp-unverified.txt"]);
+        crate::test_support::git_in(repo.path(), &["commit", "-q", "-m", "feat: unverified"]);
+        crate::test_support::git_in(repo.path(), &["checkout", "-q", "main"]);
+
+        // 1. Omitted verify_in_scratch defaults to true -> fails closed on repo without CI manifest.
+        let default_out = handle_tool_call(
+            "waylode_worktree_merge_batch",
+            &json!({
+                "repo_path": repo_path,
+                "target_branch": "main",
+                "lanes": [{
+                    "branch": "feat/mcp-unverified",
+                    "squash": true
+                }],
+                "remove_worktrees": false
+            }),
+        )
+        .expect("mcp batch call returns structured outcome");
+        assert_eq!(default_out["ok"], false, "{default_out}");
+        assert_eq!(
+            default_out["outcomes"][0]["status"], "failed",
+            "{default_out}"
+        );
+        assert_eq!(
+            crate::engine::git_cli::git_text(repo.path(), &["rev-parse", "refs/heads/main"])
+                .unwrap()
+                .trim(),
+            base_oid
+        );
+
+        // 2. verify_in_scratch=false without unverified_override_reason -> status=unverified_refused.
+        let refused_out = handle_tool_call(
+            "waylode_worktree_merge_batch",
+            &json!({
+                "repo_path": repo_path,
+                "target_branch": "main",
+                "lanes": [{
+                    "branch": "feat/mcp-unverified",
+                    "squash": true,
+                    "verify_in_scratch": false
+                }],
+                "remove_worktrees": false
+            }),
+        )
+        .expect("mcp batch call returns unverified_refused outcome");
+        assert_eq!(refused_out["ok"], false, "{refused_out}");
+        assert_eq!(
+            refused_out["outcomes"][0]["status"], "unverified_refused",
+            "{refused_out}"
+        );
+        assert_eq!(
+            crate::engine::git_cli::git_text(repo.path(), &["rev-parse", "refs/heads/main"])
+                .unwrap()
+                .trim(),
+            base_oid
+        );
     }
 }
 

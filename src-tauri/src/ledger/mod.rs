@@ -6584,6 +6584,83 @@ pub fn record_land_would_refuse(
     })
 }
 
+/// Appends the ledger row when the land queue refuses an unverified landing
+/// before CAS because `verify_in_scratch` was disabled without a valid
+/// `unverified_override_reason` (or verification did not pass).
+#[allow(clippy::too_many_arguments)]
+pub fn record_land_refused_unverified(
+    repo_path: &str,
+    target_branch: &str,
+    branch: &str,
+    source_oid: &str,
+    code: &str,
+    reason: &str,
+    now_ms: u64,
+) -> Option<i64> {
+    let (anchor, worktree, task_id, stamp) = op_log_context(repo_path, None, now_ms);
+    let detail = serde_json::json!({
+        "source": "land_queue",
+        "code": code,
+        "reason": reason,
+        "target_branch": target_branch,
+        "branch": branch,
+        "source_oid": source_oid,
+    });
+    record(Draft {
+        repo_path: anchor,
+        worktree_path: worktree,
+        actor_kind: Some(ActorKind::System),
+        actor_id: Some("land-queue".to_string()),
+        task_id,
+        action: "land.refused_unverified".to_string(),
+        object: Some(branch.to_string()),
+        outcome: Some(Outcome::Blocked),
+        detail_json: serde_json::to_string(&detail).ok(),
+        event_stamp: Some(stamp),
+        ..Default::default()
+    })
+}
+
+/// Appends the audited ledger row when a landing bypasses scratch verification
+/// using an explicit non-empty `unverified_override_reason`.
+#[allow(clippy::too_many_arguments)]
+pub fn record_land_unverified_override(
+    repo_path: &str,
+    target_branch: &str,
+    branch: &str,
+    source_oid: &str,
+    landed_oid: &str,
+    override_reason: &str,
+    actor: &str,
+    now_ms: u64,
+) -> Option<i64> {
+    let (anchor, worktree, task_id, stamp) = op_log_context(repo_path, None, now_ms);
+    let detail = serde_json::json!({
+        "source": "land_queue",
+        "unverified_override": true,
+        "override_reason": override_reason,
+        "actor": actor,
+        "target_branch": target_branch,
+        "branch": branch,
+        "source_oid": source_oid,
+        "landed_oid": landed_oid,
+    });
+    record(Draft {
+        repo_path: anchor,
+        worktree_path: worktree,
+        actor_kind: Some(ActorKind::System),
+        actor_id: Some(actor.to_string()),
+        task_id,
+        action: "land.unverified_override".to_string(),
+        object: Some(branch.to_string()),
+        outcome: Some(Outcome::Ok),
+        after_ref: Some(landed_oid.to_string()),
+        detail_json: serde_json::to_string(&detail).ok(),
+        event_stamp: Some(stamp),
+        ..Default::default()
+    })
+}
+
 /// Appends the command's ledger row when taking the pre-op snapshot failed or
 /// could not reach the app recorder, recording `"unsnapshotted"` so the loss
 /// is never silent. `request_id` is the mailbox request's id, shared by the

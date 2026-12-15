@@ -385,6 +385,7 @@ export interface WorktreeMergeBatchLane {
   commit_message: string | null;
   hot_files: string[] | null;
   verify_in_scratch: boolean | null;
+  unverified_override_reason?: string | null;
 }
 
 export interface WorktreeMergeBatchOutcome {
@@ -399,8 +400,10 @@ export interface WorktreeMergeBatchOutcome {
   checkout_advanced: boolean;
   checkout_note: string | null;
   green_ref_note: string | null;
-  /** Set when the landing ran no verification and would be refused once landing fails closed. */
+  /** Legacy Phase A field; always null under fail-closed verification. */
   would_refuse?: string | null;
+  /** Populated when this lane landed with an explicit audited override reason. */
+  unverified_override_reason?: string | null;
   worktree_removed: boolean;
   removal_error: string | null;
   branch_deleted: boolean;
@@ -461,7 +464,7 @@ function batchOutcomeFailure(outcome: WorktreeMergeBatchOutcome): unknown {
       actual: outcome.source_oid,
     });
   }
-  if (outcome.error_code === "refused") {
+  if (outcome.error_code === "refused" || outcome.error_code === "unverified_refused") {
     return new MergeTeardownFailure({ code: "refused", message });
   }
   return new Error(message);

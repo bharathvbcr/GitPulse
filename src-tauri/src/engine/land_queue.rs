@@ -18,7 +18,7 @@
 //!   `<common>/gitpulse/land_tickets.sqlite` (SQLite WAL, `BEGIN IMMEDIATE`)
 //!   with release-before-upgrade deadlock freedom and PID/TTL expiry.
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{ChildStderr, ChildStdin, ChildStdout};
@@ -27,6 +27,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
 
 use crate::engine::git_cli::{
     git_captured, git_spawn_quarantined_streaming, resolve_git_common_dir, without_lazy_fetch,
@@ -62,10 +63,22 @@ const CAS_BACKOFF_MAX_MS: u64 = 100;
 const TICKET_BRANCH_WIDE_KEY: &str = "\x00branch_wide";
 const MAX_STREAM_RECORD_BYTES: usize = 16 * 1024 * 1024;
 const MAX_STREAM_STDERR_BYTES: usize = 64 * 1024;
+const MAX_OVERRIDE_REASON_CHARS: usize = 512;
+const DEFAULT_QUEUE_LEASE_TTL: Duration = Duration::from_secs(60);
+const DEFAULT_QUEUE_REQUEST_TTL: Duration = Duration::from_secs(300);
+const QUEUE_POLL_MIN_MS: u64 = 5;
+const QUEUE_POLL_MAX_MS: u64 = 25;
+
+/// Canonical message prefix on [`LandError::Rejected`] when a landing is
+/// refused because verification did not run and no valid override reason was
+/// supplied. IPC and MCP map this prefix to the `"unverified_refused"` code.
+pub(crate) const UNVERIFIED_REFUSED_PREFIX: &str = "unverified_refused: ";
 
 static INVOCATION_SEQ: AtomicU64 = AtomicU64::new(1);
 static HOLDER_SEQ: AtomicU64 = AtomicU64::new(1);
 static PACK_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+static QUEUE_REQ_SEQ: AtomicU64 = AtomicU64::new(1);
+static LEASE_HOLDER_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Configuration knobs for [`LandQueueRegistry`].
 #[derive(Debug, Clone)]
@@ -108,13 +121,17 @@ pub struct LandRequest {
     pub hot_files: Vec<String>,
     /// When `true`, acquire a branch-wide FIFO ticket (`\x00branch_wide`).
     pub branch_wide_ticket: bool,
-    /// When `true`, check the landed candidate out in pooled scratch before CAS
-    /// and run the scratch verifier against it (`run_ci_local_verifier` by
-    /// default), failing closed: a candidate the verifier rejects, or a repo
-    /// with no CI steps to run, does not land. A passing candidate advances
-    /// `refs/gitpulse/green/<target_branch>`; the result's `green_ref_note`
-    /// names any cold-scratch fallback.
+    /// When `true` (the default), check the landed candidate out in pooled
+    /// scratch before CAS and run the scratch verifier against it
+    /// (`run_ci_local_verifier` by default), failing closed: a candidate the
+    /// verifier rejects, or a repo with no CI steps to run, does not land. A
+    /// passing candidate advances `refs/gitpulse/green/<target_branch>`; the
+    /// result's `green_ref_note` names any cold-scratch fallback.
     pub verify_in_scratch: bool,
+    /// Optional audited override reason required when `verify_in_scratch` is
+    /// explicitly set to `false`. Must be non-empty after trimming (1..=512
+    /// chars); otherwise the landing fails closed before CAS.
+    pub unverified_override_reason: Option<String>,
     /// Optional cooperative cancellation token checked while queued/waiting.
     pub cancel: Option<Arc<AtomicBool>>,
 }
@@ -136,14 +153,15 @@ impl LandRequest {
             allow_solo_hook_fallback: true,
             hot_files: Vec::new(),
             branch_wide_ticket: false,
-            verify_in_scratch: false,
+            verify_in_scratch: true,
+            unverified_override_reason: None,
             cancel: None,
         }
     }
 }
 
 /// Per-submission telemetry describing how a landing was processed.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LandTelemetry {
     pub quarantine_runs: usize,
     pub cas_attempts: usize,
@@ -154,7 +172,7 @@ pub struct LandTelemetry {
 }
 
 /// Successful outcome of a [`LandRequest`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LandOutcome {
     pub branch: String,
     pub target_branch: String,
@@ -166,15 +184,19 @@ pub struct LandOutcome {
     pub checkout_advanced: bool,
     pub checkout_note: Option<String>,
     pub green_ref_note: Option<String>,
-    /// Set when this landing would be refused once landing fails closed: no
-    /// verification command ran for it (`<code>: <reason>`). Phase A records
-    /// it and refuses nothing.
+    /// Legacy Phase A field; always `None` now that unverified landings fail
+    /// closed unless an audited `unverified_override_reason` is supplied.
+    #[serde(default)]
     pub would_refuse: Option<String>,
+    /// Populated when this landing bypassed scratch verification via an
+    /// explicit audited `unverified_override_reason`.
+    #[serde(default)]
+    pub unverified_override_reason: Option<String>,
     pub telemetry: LandTelemetry,
 }
 
 /// Failure outcome of a [`LandRequest`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LandError {
     Conflict {
         message: String,
@@ -205,6 +227,14 @@ pub enum LandError {
     Failed {
         message: String,
     },
+}
+
+impl LandError {
+    /// Returns `true` when this error is a fail-closed refusal caused by
+    /// missing verification without a valid `unverified_override_reason`.
+    pub(crate) fn is_unverified_refused(&self) -> bool {
+        matches!(self, Self::Rejected { message } if message.starts_with(UNVERIFIED_REFUSED_PREFIX))
+    }
 }
 
 impl std::fmt::Display for LandError {
@@ -311,9 +341,8 @@ enum EntryState {
 }
 
 struct QueueEntry {
-    id: u64,
+    request_id: String,
     req: LandRequest,
-    enqueued: Instant,
     state: Mutex<EntryState>,
     outcome: Mutex<Option<Result<LandOutcome, LandError>>>,
     done_cv: Condvar,
@@ -346,7 +375,9 @@ impl QueueEntry {
 
 struct Lane {
     key: LaneKey,
-    queue: Mutex<VecDeque<Arc<QueueEntry>>>,
+    db_path: PathBuf,
+    repo_key: String,
+    local_entries: Mutex<HashMap<String, Arc<QueueEntry>>>,
     cv: Condvar,
     max_size: Mutex<usize>,
 }
@@ -355,7 +386,6 @@ struct RegistryInner {
     lanes: HashMap<LaneKey, Arc<Lane>>,
     key_states: HashMap<LaneKey, KeyState>,
     closed: bool,
-    next_entry_id: u64,
 }
 
 /// Process-wide or test-scoped coordinator of per-`(repo_common_dir, target_branch)`
@@ -408,12 +438,12 @@ impl LandQueueRegistry {
                 lanes: HashMap::new(),
                 key_states: HashMap::new(),
                 closed: false,
-                next_entry_id: 1,
             }),
         }
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn with_batch_gate(config: LandQueueConfig, gate: BatchUpdateGate) -> Self {
         Self {
             config,
@@ -424,7 +454,6 @@ impl LandQueueRegistry {
                 lanes: HashMap::new(),
                 key_states: HashMap::new(),
                 closed: false,
-                next_entry_id: 1,
             }),
         }
     }
@@ -440,7 +469,6 @@ impl LandQueueRegistry {
                 lanes: HashMap::new(),
                 key_states: HashMap::new(),
                 closed: false,
-                next_entry_id: 1,
             }),
         }
     }
@@ -460,7 +488,6 @@ impl LandQueueRegistry {
                 lanes: HashMap::new(),
                 key_states: HashMap::new(),
                 closed: false,
-                next_entry_id: 1,
             }),
         }
     }
@@ -514,7 +541,7 @@ impl LandQueueRegistry {
         };
         for lane in lanes {
             let _q = lane
-                .queue
+                .local_entries
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             lane.cv.notify_all();
@@ -526,104 +553,210 @@ impl LandQueueRegistry {
     }
 
     fn run_lane(registry: RegistryRef, lane: Arc<Lane>) {
+        let mut poll_ms = QUEUE_POLL_MIN_MS;
         loop {
-            let Some(batch) = registry.collect_batch(&lane) else {
-                return;
+            // Deliver any outcomes that another process/registry wrote to SQLite
+            // for our local waiters before checking for new work.
+            let _ = sync_completed_local_entries(&lane);
+
+            let has_local_waiters = {
+                let locals = lane
+                    .local_entries
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                !locals.is_empty()
             };
-            let started = Instant::now();
-            registry.execute_batch(&lane.key, batch);
-            let took = started.elapsed();
 
-            let mut max_size = lane
-                .max_size
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *max_size = adapt_batch_size(
-                *max_size,
-                took,
-                registry.config.target_latency,
-                registry.config.hard_cap,
+            let conn = match open_tickets_db(&lane.db_path) {
+                Ok(c) => c,
+                Err(err) => {
+                    fail_all_local_entries(&lane, err);
+                    retire_lane_if_empty(&registry, &lane);
+                    return;
+                }
+            };
+
+            let holder_id = format!(
+                "l-{}-{}",
+                std::process::id(),
+                LEASE_HOLDER_SEQ.fetch_add(1, Ordering::Relaxed)
             );
-        }
-    }
+            let now_ms = now_epoch_ms();
+            let lease_expires_ms =
+                now_ms.saturating_add(DEFAULT_QUEUE_LEASE_TTL.as_millis() as i64);
 
-    fn collect_batch(&self, lane: &Arc<Lane>) -> Option<Vec<Arc<QueueEntry>>> {
-        let max_size = *lane
-            .max_size
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut q = lane
-            .queue
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let lease_state = match try_acquire_queue_lease(
+                &conn,
+                &lane.repo_key,
+                &lane.key.target_branch,
+                &holder_id,
+                now_ms,
+                lease_expires_ms,
+            ) {
+                Ok(st) => st,
+                Err(err) => {
+                    fail_all_local_entries(&lane, err);
+                    retire_lane_if_empty(&registry, &lane);
+                    return;
+                }
+            };
 
-        loop {
-            if q.is_empty() {
-                // Retire lane inside the same lock hierarchy check when idle.
-                drop(q);
-                let mut inner = self
-                    .inner
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let q2 = lane
-                    .queue
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if q2.is_empty() {
-                    let adapted = *lane
+            match lease_state {
+                LeaseAttempt::Idle => {
+                    if !has_local_waiters {
+                        if retire_lane_if_empty(&registry, &lane) {
+                            return;
+                        }
+                        continue;
+                    }
+                    // Local waiters exist (possibly already claimed by another leader).
+                    std::thread::sleep(Duration::from_millis(poll_ms));
+                    poll_ms = (poll_ms + 5).min(QUEUE_POLL_MAX_MS);
+                }
+                LeaseAttempt::WaitForOtherLeader => {
+                    std::thread::sleep(Duration::from_millis(poll_ms));
+                    poll_ms = (poll_ms + 5).min(QUEUE_POLL_MAX_MS);
+                }
+                LeaseAttempt::Acquired {
+                    earliest_enqueued_ms,
+                } => {
+                    poll_ms = QUEUE_POLL_MIN_MS;
+                    let mut lease_guard = QueueLeaseGuard {
+                        db_path: lane.db_path.clone(),
+                        repo_key: lane.repo_key.clone(),
+                        target_branch: lane.key.target_branch.clone(),
+                        holder_id: holder_id.clone(),
+                        released: false,
+                    };
+
+                    let max_size = *lane
                         .max_size
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    inner.lanes.remove(&lane.key);
-                    inner.key_states.insert(
-                        lane.key.clone(),
-                        KeyState {
-                            max_size: adapted,
-                            idle_since: Instant::now(),
-                        },
+
+                    // Wait out the batch coalescing window from earliest_enqueued_ms
+                    // so concurrent callers across processes land in one batch.
+                    wait_for_batch_window(
+                        &conn,
+                        &lane.repo_key,
+                        &lane.key.target_branch,
+                        earliest_enqueued_ms,
+                        registry.config.window,
+                        max_size,
+                        || registry.is_closed(),
                     );
-                    return None;
-                }
-                q = q2;
-                continue;
-            }
 
-            if self.is_closed() || q.len() >= max_size {
-                break;
-            }
-            let first_deadline = q[0].enqueued + self.config.window;
-            let now = Instant::now();
-            if now >= first_deadline {
-                break;
-            }
-            let remaining = first_deadline.saturating_duration_since(now);
-            let (guard, _) = lane
-                .cv
-                .wait_timeout(q, remaining)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            q = guard;
-        }
+                    let claimed = match claim_queued_requests(
+                        &conn,
+                        &lane.repo_key,
+                        &lane.key.target_branch,
+                        &holder_id,
+                        max_size,
+                    ) {
+                        Ok(rows) => rows,
+                        Err(err) => {
+                            lease_guard.release();
+                            fail_all_local_entries(&lane, err);
+                            continue;
+                        }
+                    };
 
-        let drain_n = q.len().min(max_size);
-        let mut batch = Vec::with_capacity(drain_n);
-        for _ in 0..drain_n {
-            if let Some(entry) = q.pop_front() {
-                let mut st = entry
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if *st == EntryState::Queued {
-                    *st = EntryState::Executing;
-                    batch.push(Arc::clone(&entry));
+                    if claimed.is_empty() {
+                        lease_guard.release();
+                        continue;
+                    }
+
+                    let batch = build_claimed_entries(&lane, claimed);
+                    let started = Instant::now();
+                    let delivered = registry.execute_batch(&lane.key, batch);
+                    let took = started.elapsed();
+
+                    let _ = complete_claimed_requests_and_release_lease(
+                        &conn,
+                        &lane.repo_key,
+                        &lane.key.target_branch,
+                        &holder_id,
+                        &delivered,
+                    );
+                    lease_guard.released = true;
+
+                    // Immediately wake any local waiters whose requests were in this batch.
+                    {
+                        let mut locals = lane
+                            .local_entries
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        for (request_id, res) in delivered {
+                            if let Some(local) = locals.remove(&request_id) {
+                                local.deliver(res);
+                            }
+                        }
+                    }
+
+                    let mut max_size_guard = lane
+                        .max_size
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    *max_size_guard = adapt_batch_size(
+                        *max_size_guard,
+                        took,
+                        registry.config.target_latency,
+                        registry.config.hard_cap,
+                    );
                 }
             }
         }
-        Some(batch)
     }
 
-    fn execute_batch(&self, key: &LaneKey, batch: Vec<Arc<QueueEntry>>) {
+    fn execute_batch(
+        &self,
+        key: &LaneKey,
+        batch: Vec<Arc<QueueEntry>>,
+    ) -> Vec<(String, Result<LandOutcome, LandError>)> {
         if batch.is_empty() {
-            return;
+            return Vec::new();
+        }
+        // Isolate verified lanes, valid override lanes, and invalid unverified
+        // lanes into separate sub-batches so an override or unverified lane
+        // never weakens verification for standard verified lanes.
+        let mut verified_group: Vec<Arc<QueueEntry>> = Vec::new();
+        let mut override_group: Vec<Arc<QueueEntry>> = Vec::new();
+        let mut unverified_no_override_group: Vec<Arc<QueueEntry>> = Vec::new();
+
+        for entry in batch {
+            if entry.req.verify_in_scratch {
+                verified_group.push(entry);
+            } else if normalize_override_reason(entry.req.unverified_override_reason.as_deref())
+                .is_some()
+            {
+                override_group.push(entry);
+            } else {
+                unverified_no_override_group.push(entry);
+            }
+        }
+
+        let mut all_outcomes = Vec::with_capacity(
+            verified_group.len() + override_group.len() + unverified_no_override_group.len(),
+        );
+        if !verified_group.is_empty() {
+            all_outcomes.extend(self.execute_batch_group(key, verified_group));
+        }
+        if !override_group.is_empty() {
+            all_outcomes.extend(self.execute_batch_group(key, override_group));
+        }
+        if !unverified_no_override_group.is_empty() {
+            all_outcomes.extend(self.execute_batch_group(key, unverified_no_override_group));
+        }
+        all_outcomes
+    }
+
+    fn execute_batch_group(
+        &self,
+        key: &LaneKey,
+        batch: Vec<Arc<QueueEntry>>,
+    ) -> Vec<(String, Result<LandOutcome, LandError>)> {
+        if batch.is_empty() {
+            return Vec::new();
         }
         let batch_size = batch.len();
         let repo = batch[0].req.repo.clone();
@@ -811,6 +944,35 @@ impl LandQueueRegistry {
                 }
             }
 
+            // Enforce the fail-closed verification gate BEFORE CAS (`publish_attempt`).
+            let member_reqs: Vec<&LandRequest> =
+                attempt.members.iter().map(|&idx| &batch[idx].req).collect();
+            if let Err(err) = enforce_verification_gate(
+                &repo,
+                &key.target_branch,
+                &tip,
+                &attempt.cur_tip,
+                &member_reqs,
+                verified_tip.is_some(),
+            ) {
+                drop(ticket_guard);
+                let next = split_dependents_on_failure(
+                    &remaining,
+                    &attempt.members,
+                    &attempt.steps,
+                    &finalized_set,
+                    &batch,
+                    &tip,
+                    err,
+                    quarantine_runs,
+                    cas_attempts,
+                    batch_size,
+                    &mut final_outcomes,
+                );
+                remaining = next;
+                continue;
+            }
+
             cas_attempts += 1;
             let publish = self.publish_attempt(
                 &repo,
@@ -854,12 +1016,17 @@ impl LandQueueRegistry {
                             } else {
                                 green_ref_note.clone()
                             };
-                            flag_unverified(
-                                &repo,
-                                ok,
-                                verified_tip.is_some(),
-                                attempt.cur_tip != tip,
-                            );
+                            if !ok.already_landed
+                                && attempt.cur_tip != tip
+                                && verified_tip.is_none()
+                            {
+                                if let Some(reason) = normalize_override_reason(
+                                    batch[orig_idx].req.unverified_override_reason.as_deref(),
+                                ) {
+                                    ok.unverified_override_reason = Some(reason.clone());
+                                    record_unverified_override_audit(&repo, ok, &reason);
+                                }
+                            }
                         }
                         final_outcomes[orig_idx] = Some(res);
                     }
@@ -953,6 +1120,7 @@ impl LandQueueRegistry {
             }
         }
 
+        let mut delivered = Vec::with_capacity(batch.len());
         for (idx, entry) in batch.into_iter().enumerate() {
             let res = final_outcomes[idx].take().unwrap_or(Err(LandError::Failed {
                 message: "land batch terminated without an outcome".into(),
@@ -971,8 +1139,10 @@ impl LandQueueRegistry {
                 }
                 _ => {}
             }
+            delivered.push((entry.request_id.clone(), res.clone()));
             entry.deliver(res);
         }
+        delivered
     }
 
     fn execute_solo_fallback(
@@ -989,9 +1159,8 @@ impl LandQueueRegistry {
             let tip = read_target_tip(&req.repo, &key.target_branch)?;
             *quarantine_runs += 1;
             let solo_entries = [Arc::new(QueueEntry {
-                id: 0,
+                request_id: String::new(),
                 req: req.clone(),
-                enqueued: Instant::now(),
                 state: Mutex::new(EntryState::Executing),
                 outcome: Mutex::new(None),
                 done_cv: Condvar::new(),
@@ -1055,6 +1224,18 @@ impl LandQueueRegistry {
                 scratch_note = scratch_report_note(report);
             }
 
+            if let Err(err) = enforce_verification_gate(
+                &req.repo,
+                &key.target_branch,
+                &tip,
+                &attempt.cur_tip,
+                &[req],
+                verified_tip.is_some(),
+            ) {
+                drop(ticket_guard);
+                return Err(err);
+            }
+
             *cas_attempts += 1;
             let publish = self.publish_attempt(
                 &req.repo,
@@ -1090,12 +1271,14 @@ impl LandQueueRegistry {
                         ok.checkout_advanced = checkout_advanced;
                         ok.checkout_note = checkout_note;
                         ok.green_ref_note = join_notes(green_ref_note, scratch_note);
-                        flag_unverified(
-                            &req.repo,
-                            ok,
-                            verified_tip.is_some(),
-                            attempt.cur_tip != tip,
-                        );
+                        if !ok.already_landed && attempt.cur_tip != tip && verified_tip.is_none() {
+                            if let Some(reason) =
+                                normalize_override_reason(req.unverified_override_reason.as_deref())
+                            {
+                                ok.unverified_override_reason = Some(reason.clone());
+                                record_unverified_override_audit(&req.repo, ok, &reason);
+                            }
+                        }
                     }
                     return res;
                 }
@@ -1508,6 +1691,7 @@ impl StepResult {
                 checkout_note: None,
                 green_ref_note: None,
                 would_refuse: None,
+                unverified_override_reason: None,
                 telemetry,
             }),
             Self::AlreadyLanded {
@@ -1525,6 +1709,7 @@ impl StepResult {
                 checkout_note: None,
                 green_ref_note: None,
                 would_refuse: None,
+                unverified_override_reason: None,
                 telemetry,
             }),
             Self::Conflict {
@@ -1642,57 +1827,103 @@ fn scratch_report_note(report: ScratchReport) -> Option<String> {
         .map(crate::engine::merge_tree::ScratchFallback::note)
 }
 
-/// Why a landing would be refused once landing fails closed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct WouldRefuse {
-    code: &'static str,
-    reason: &'static str,
-}
-
-/// `None` only for a landing a verification command passed (the scratch
-/// verifier, when `verify_in_scratch` was requested). A landing that asked for
-/// verification and was not verified never gets here: verify_in_scratch fails
-/// closed, so the only unverified landing is one that did not ask.
-fn would_refuse_reason(verified: bool) -> Option<WouldRefuse> {
-    if verified {
+/// Validates and trims an explicit `unverified_override_reason`.
+/// Returns `Some(trimmed)` when non-empty and within `1..=512` chars; `None`
+/// otherwise.
+pub(crate) fn normalize_override_reason(reason: Option<&str>) -> Option<String> {
+    let trimmed = reason?.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > MAX_OVERRIDE_REASON_CHARS {
         return None;
     }
-    Some(WouldRefuse {
-        code: "not_verified",
-        reason: "no verification ran: verify_in_scratch was not requested",
-    })
+    Some(trimmed.to_string())
 }
 
-/// A landing that asked for no verification, really moved the target and so
-/// ran none says so in its result, in the log and in the ledger; it is still
-/// allowed. A landing that asked for `verify_in_scratch` is refused unless the
-/// scratch verifier passed it, and one it passed (`verified`) is not flagged.
-fn flag_unverified(repo: &Path, landed: &mut LandOutcome, verified: bool, moved: bool) {
-    // Nothing to verify when nothing landed: an already-landed lane, or a
-    // candidate that is the target's own tip.
-    if landed.already_landed || !moved {
-        return;
+/// Fail-closed pre-CAS verification gate enforced before every `publish_attempt`.
+///
+/// - No-op landings (`cur_tip == tip`) do not advance the target ref and pass.
+/// - Verified candidates (`verified == true`) pass.
+/// - Unverified candidates pass ONLY when every member explicitly set
+///   `verify_in_scratch: false` AND supplied a valid non-empty
+///   `unverified_override_reason`.
+/// - Otherwise, records a `land.refused_unverified` ledger row and returns
+///   `Err(LandError::Rejected)` so `refs/heads/<target>` is never advanced.
+fn enforce_verification_gate(
+    repo: &Path,
+    target_branch: &str,
+    tip: &str,
+    cur_tip: &str,
+    members: &[&LandRequest],
+    verified: bool,
+) -> Result<(), LandError> {
+    if cur_tip == tip || verified {
+        return Ok(());
     }
-    let Some(why) = would_refuse_reason(verified) else {
-        return;
-    };
-    landed.would_refuse = Some(format!("{}: {}", why.code, why.reason));
+
+    let mut refused = false;
+    for req in members {
+        let valid_override = !req.verify_in_scratch
+            && normalize_override_reason(req.unverified_override_reason.as_deref()).is_some();
+        if !valid_override {
+            refused = true;
+            let (code, reason) = if req.verify_in_scratch {
+                (
+                    "not_verified",
+                    "scratch verification did not pass before CAS",
+                )
+            } else {
+                (
+                    "missing_override_reason",
+                    "verify_in_scratch is false without a valid non-empty unverified_override_reason",
+                )
+            };
+            log::warn!(
+                target: "land_queue",
+                "refusing unverified land of {} into {} ({}: {})",
+                req.branch,
+                target_branch,
+                code,
+                reason
+            );
+            crate::ledger::record_land_refused_unverified(
+                &repo.to_string_lossy(),
+                target_branch,
+                &req.branch,
+                &req.source_oid,
+                code,
+                reason,
+                crate::ledger::ids::now_millis(),
+            );
+        }
+    }
+
+    if refused {
+        return Err(LandError::Rejected {
+            message: format!(
+                "{UNVERIFIED_REFUSED_PREFIX}refused unverified landing into {target_branch}: enable verify_in_scratch or supply a non-empty unverified_override_reason (1..={MAX_OVERRIDE_REASON_CHARS} chars)"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Records the audited `land.unverified_override` ledger event after an
+/// explicitly overridden unverified landing advances the target branch.
+fn record_unverified_override_audit(repo: &Path, landed: &LandOutcome, override_reason: &str) {
     log::warn!(
         target: "land_queue",
-        "landed {} on {} without verification; it would be refused under fail-closed landing ({}: {})",
+        "landed {} on {} with audited unverified override: {}",
         landed.branch,
         landed.target_branch,
-        why.code,
-        why.reason
+        override_reason
     );
-    crate::ledger::record_land_would_refuse(
+    crate::ledger::record_land_unverified_override(
         &repo.to_string_lossy(),
         &landed.target_branch,
         &landed.branch,
         &landed.source_oid,
         &landed.landed_oid,
-        why.code,
-        why.reason,
+        override_reason,
+        "land-queue",
         crate::ledger::ids::now_millis(),
     );
 }
@@ -2498,6 +2729,34 @@ CREATE INDEX IF NOT EXISTS idx_land_tickets_branch
   ON land_tickets(repo_key, target_branch, priority DESC, seq ASC);
 CREATE INDEX IF NOT EXISTS idx_land_tickets_holder
   ON land_tickets(holder_id);
+
+CREATE TABLE IF NOT EXISTS land_queue_requests (
+  seq            INTEGER PRIMARY KEY AUTOINCREMENT,
+  request_id     TEXT NOT NULL UNIQUE,
+  repo_key       TEXT NOT NULL,
+  target_branch  TEXT NOT NULL,
+  payload_json   TEXT NOT NULL,
+  status         TEXT NOT NULL,
+  lease_holder   TEXT,
+  pid            INTEGER NOT NULL,
+  enqueued_at_ms INTEGER NOT NULL,
+  expires_at_ms  INTEGER NOT NULL,
+  outcome_json   TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_land_queue_requests_lane
+  ON land_queue_requests(repo_key, target_branch, status, enqueued_at_ms ASC, seq ASC);
+CREATE INDEX IF NOT EXISTS idx_land_queue_requests_pid
+  ON land_queue_requests(pid);
+
+CREATE TABLE IF NOT EXISTS land_queue_leases (
+  repo_key       TEXT NOT NULL,
+  target_branch  TEXT NOT NULL,
+  holder_id      TEXT NOT NULL,
+  pid            INTEGER NOT NULL,
+  acquired_at_ms INTEGER NOT NULL,
+  expires_at_ms  INTEGER NOT NULL,
+  PRIMARY KEY (repo_key, target_branch)
+);
 "#;
 
 /// Cross-process SQLite WAL (`<common>/gitpulse/land_tickets.sqlite`) ticket store
@@ -2873,7 +3132,7 @@ fn acquire_single_ticket(
     Ok(Some(guard))
 }
 
-const TICKETS_SCHEMA_VERSION: i64 = 1;
+const TICKETS_SCHEMA_VERSION: i64 = 2;
 
 fn validate_tickets_db_paths(db_path: &Path) -> Result<(), LandError> {
     if let Some(parent) = db_path.parent() {
@@ -3093,6 +3352,619 @@ fn now_epoch_ms() -> i64 {
         .unwrap_or(0)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct StoredLandRequest {
+    repo: PathBuf,
+    branch: String,
+    target_branch: String,
+    source_oid: String,
+    squash: bool,
+    commit_message: Option<String>,
+    allow_solo_hook_fallback: bool,
+    hot_files: Vec<String>,
+    branch_wide_ticket: bool,
+    verify_in_scratch: bool,
+    unverified_override_reason: Option<String>,
+}
+
+impl From<&LandRequest> for StoredLandRequest {
+    fn from(req: &LandRequest) -> Self {
+        Self {
+            repo: req.repo.clone(),
+            branch: req.branch.clone(),
+            target_branch: req.target_branch.clone(),
+            source_oid: req.source_oid.clone(),
+            squash: req.squash,
+            commit_message: req.commit_message.clone(),
+            allow_solo_hook_fallback: req.allow_solo_hook_fallback,
+            hot_files: req.hot_files.clone(),
+            branch_wide_ticket: req.branch_wide_ticket,
+            verify_in_scratch: req.verify_in_scratch,
+            unverified_override_reason: req.unverified_override_reason.clone(),
+        }
+    }
+}
+
+impl StoredLandRequest {
+    fn into_land_request(self, cancel: Option<Arc<AtomicBool>>) -> LandRequest {
+        LandRequest {
+            repo: self.repo,
+            branch: self.branch,
+            target_branch: self.target_branch,
+            source_oid: self.source_oid,
+            squash: self.squash,
+            commit_message: self.commit_message,
+            allow_solo_hook_fallback: self.allow_solo_hook_fallback,
+            hot_files: self.hot_files,
+            branch_wide_ticket: self.branch_wide_ticket,
+            verify_in_scratch: self.verify_in_scratch,
+            unverified_override_reason: self.unverified_override_reason,
+            cancel,
+        }
+    }
+}
+
+enum LeaseAttempt {
+    Idle,
+    WaitForOtherLeader,
+    Acquired { earliest_enqueued_ms: i64 },
+}
+
+struct QueueLeaseGuard {
+    db_path: PathBuf,
+    repo_key: String,
+    target_branch: String,
+    holder_id: String,
+    released: bool,
+}
+
+impl QueueLeaseGuard {
+    fn release(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        if let Ok(conn) = open_tickets_db(&self.db_path) {
+            if let Ok(tx) = begin_immediate(&conn) {
+                let _ = tx.execute(
+                    "DELETE FROM land_queue_leases WHERE repo_key = ?1 AND target_branch = ?2 AND holder_id = ?3",
+                    params![self.repo_key, self.target_branch, self.holder_id],
+                );
+                let _ = tx.commit();
+            }
+        }
+    }
+}
+
+impl Drop for QueueLeaseGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+fn prune_stale_queue_state(tx: &rusqlite::Transaction<'_>, now_ms: i64) -> Result<(), LandError> {
+    // 1. Prune expired leases.
+    tx.execute(
+        "DELETE FROM land_queue_leases WHERE expires_at_ms <= ?1",
+        params![now_ms],
+    )
+    .map_err(|e| LandError::Failed {
+        message: format!("land_queue_leases TTL prune failed: {e}"),
+    })?;
+
+    // 2. Prune leases owned by dead PIDs.
+    let my_pid = i64::from(std::process::id());
+    let mut lease_stmt = tx
+        .prepare("SELECT DISTINCT pid FROM land_queue_leases WHERE pid != ?1")
+        .map_err(|e| LandError::Failed {
+            message: format!("land_queue_leases PID query prepare failed: {e}"),
+        })?;
+    let lease_pids: Vec<i64> = lease_stmt
+        .query_map(params![my_pid], |row| row.get(0))
+        .map_err(|e| LandError::Failed {
+            message: format!("land_queue_leases PID query failed: {e}"),
+        })?
+        .filter_map(Result::ok)
+        .collect();
+    drop(lease_stmt);
+    for pid in lease_pids {
+        if !is_pid_alive(pid) {
+            tx.execute("DELETE FROM land_queue_leases WHERE pid = ?1", params![pid])
+                .map_err(|e| LandError::Failed {
+                    message: format!("land_queue_leases dead PID cleanup failed: {e}"),
+                })?;
+        }
+    }
+
+    // 3. Re-queue any claimed requests whose leader lease disappeared (crashed leader).
+    tx.execute(
+        "UPDATE land_queue_requests
+         SET status = 'queued', lease_holder = NULL
+         WHERE status = 'claimed'
+           AND (lease_holder IS NULL
+                OR lease_holder NOT IN (SELECT holder_id FROM land_queue_leases))",
+        [],
+    )
+    .map_err(|e| LandError::Failed {
+        message: format!("land_queue_requests orphan reclaim failed: {e}"),
+    })?;
+
+    // 4. Prune expired requests and queued requests owned by dead PIDs.
+    tx.execute(
+        "DELETE FROM land_queue_requests WHERE expires_at_ms <= ?1",
+        params![now_ms],
+    )
+    .map_err(|e| LandError::Failed {
+        message: format!("land_queue_requests TTL prune failed: {e}"),
+    })?;
+
+    let mut req_stmt = tx
+        .prepare(
+            "SELECT DISTINCT pid FROM land_queue_requests WHERE status = 'queued' AND pid != ?1",
+        )
+        .map_err(|e| LandError::Failed {
+            message: format!("land_queue_requests PID query prepare failed: {e}"),
+        })?;
+    let req_pids: Vec<i64> = req_stmt
+        .query_map(params![my_pid], |row| row.get(0))
+        .map_err(|e| LandError::Failed {
+            message: format!("land_queue_requests PID query failed: {e}"),
+        })?
+        .filter_map(Result::ok)
+        .collect();
+    drop(req_stmt);
+    for pid in req_pids {
+        if !is_pid_alive(pid) {
+            tx.execute(
+                "DELETE FROM land_queue_requests WHERE status = 'queued' AND pid = ?1",
+                params![pid],
+            )
+            .map_err(|e| LandError::Failed {
+                message: format!("land_queue_requests dead PID cleanup failed: {e}"),
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn enqueue_sqlite_request(
+    db_path: &Path,
+    repo_key: &str,
+    target_branch: &str,
+    request_id: &str,
+    req: &LandRequest,
+) -> Result<(), LandError> {
+    let conn = open_tickets_db(db_path)?;
+    let payload_json =
+        serde_json::to_string(&StoredLandRequest::from(req)).map_err(|e| LandError::Failed {
+            message: format!("failed serializing land request: {e}"),
+        })?;
+    let now_ms = now_epoch_ms();
+    let expires_ms = now_ms.saturating_add(DEFAULT_QUEUE_REQUEST_TTL.as_millis() as i64);
+    let pid = i64::from(std::process::id());
+    let tx = begin_immediate(&conn)?;
+    prune_stale_queue_state(&tx, now_ms)?;
+    tx.execute(
+        "INSERT INTO land_queue_requests (
+           request_id, repo_key, target_branch, payload_json, status, lease_holder, pid, enqueued_at_ms, expires_at_ms, outcome_json
+         ) VALUES (?1, ?2, ?3, ?4, 'queued', NULL, ?5, ?6, ?7, NULL)",
+        params![
+            request_id,
+            repo_key,
+            target_branch,
+            payload_json,
+            pid,
+            now_ms,
+            expires_ms
+        ],
+    )
+    .map_err(|e| LandError::Failed {
+        message: format!("land_queue_requests insert failed: {e}"),
+    })?;
+    tx.commit().map_err(|e| LandError::Failed {
+        message: format!("land_queue_requests enqueue commit failed: {e}"),
+    })
+}
+
+fn delete_sqlite_request_if_queued(db_path: &Path, request_id: &str) {
+    if let Ok(conn) = open_tickets_db(db_path) {
+        if let Ok(tx) = begin_immediate(&conn) {
+            let _ = tx.execute(
+                "DELETE FROM land_queue_requests WHERE request_id = ?1 AND status = 'queued'",
+                params![request_id],
+            );
+            let _ = tx.commit();
+        }
+    }
+}
+
+fn try_cancel_sqlite_request(
+    db_path: &Path,
+    request_id: &str,
+) -> Result<Option<Result<LandOutcome, LandError>>, LandError> {
+    let conn = open_tickets_db(db_path)?;
+    let tx = begin_immediate(&conn)?;
+    let row: Option<(String, Option<String>)> = tx
+        .query_row(
+            "SELECT status, outcome_json FROM land_queue_requests WHERE request_id = ?1",
+            params![request_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .ok();
+    let result = match row {
+        Some((status, Some(json))) if status == "done" => {
+            let _ = tx.execute(
+                "DELETE FROM land_queue_requests WHERE request_id = ?1",
+                params![request_id],
+            );
+            let parsed: Result<LandOutcome, LandError> =
+                serde_json::from_str(&json).unwrap_or(Err(LandError::Canceled));
+            Some(parsed)
+        }
+        Some((status, _)) if status == "queued" => {
+            let _ = tx.execute(
+                "UPDATE land_queue_requests SET status = 'canceled' WHERE request_id = ?1 AND status = 'queued'",
+                params![request_id],
+            );
+            None
+        }
+        _ => None,
+    };
+    tx.commit().map_err(|e| LandError::Failed {
+        message: format!("land_queue_requests cancel commit failed: {e}"),
+    })?;
+    Ok(result)
+}
+
+fn try_acquire_queue_lease(
+    conn: &Connection,
+    repo_key: &str,
+    target_branch: &str,
+    holder_id: &str,
+    now_ms: i64,
+    expires_ms: i64,
+) -> Result<LeaseAttempt, LandError> {
+    let tx = begin_immediate(conn)?;
+    prune_stale_queue_state(&tx, now_ms)?;
+    let earliest: Option<i64> = tx
+        .query_row(
+            "SELECT MIN(enqueued_at_ms) FROM land_queue_requests
+             WHERE repo_key = ?1 AND target_branch = ?2 AND status = 'queued'",
+            params![repo_key, target_branch],
+            |row| row.get(0),
+        )
+        .map_err(|e| LandError::Failed {
+            message: format!("land_queue_requests queued check failed: {e}"),
+        })?;
+    let Some(earliest_enqueued_ms) = earliest else {
+        tx.commit().map_err(|e| LandError::Failed {
+            message: format!("land_queue_leases idle commit failed: {e}"),
+        })?;
+        return Ok(LeaseAttempt::Idle);
+    };
+
+    let pid = i64::from(std::process::id());
+    tx.execute(
+        "INSERT OR IGNORE INTO land_queue_leases (
+           repo_key, target_branch, holder_id, pid, acquired_at_ms, expires_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![repo_key, target_branch, holder_id, pid, now_ms, expires_ms],
+    )
+    .map_err(|e| LandError::Failed {
+        message: format!("land_queue_leases insert failed: {e}"),
+    })?;
+
+    let owner: Option<String> = tx
+        .query_row(
+            "SELECT holder_id FROM land_queue_leases WHERE repo_key = ?1 AND target_branch = ?2",
+            params![repo_key, target_branch],
+            |row| row.get(0),
+        )
+        .ok();
+    tx.commit().map_err(|e| LandError::Failed {
+        message: format!("land_queue_leases acquire commit failed: {e}"),
+    })?;
+
+    if owner.as_deref() == Some(holder_id) {
+        Ok(LeaseAttempt::Acquired {
+            earliest_enqueued_ms,
+        })
+    } else {
+        Ok(LeaseAttempt::WaitForOtherLeader)
+    }
+}
+
+fn wait_for_batch_window(
+    conn: &Connection,
+    repo_key: &str,
+    target_branch: &str,
+    earliest_enqueued_ms: i64,
+    window: Duration,
+    max_size: usize,
+    is_closed: impl Fn() -> bool,
+) {
+    let window_ms = window.as_millis() as i64;
+    let deadline_ms = earliest_enqueued_ms.saturating_add(window_ms);
+    loop {
+        if is_closed() {
+            break;
+        }
+        let queued_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM land_queue_requests
+                 WHERE repo_key = ?1 AND target_branch = ?2 AND status = 'queued'",
+                params![repo_key, target_branch],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        if queued_count as usize >= max_size {
+            break;
+        }
+        let now_ms = now_epoch_ms();
+        if now_ms >= deadline_ms {
+            break;
+        }
+        let remaining_ms = (deadline_ms - now_ms).min(2) as u64;
+        std::thread::sleep(Duration::from_millis(remaining_ms.max(1)));
+    }
+}
+
+fn claim_queued_requests(
+    conn: &Connection,
+    repo_key: &str,
+    target_branch: &str,
+    holder_id: &str,
+    max_size: usize,
+) -> Result<Vec<(String, StoredLandRequest)>, LandError> {
+    let now_ms = now_epoch_ms();
+    let expires_ms = now_ms.saturating_add(DEFAULT_QUEUE_REQUEST_TTL.as_millis() as i64);
+    let lease_expires_ms = now_ms.saturating_add(DEFAULT_QUEUE_LEASE_TTL.as_millis() as i64);
+    let tx = begin_immediate(conn)?;
+    prune_stale_queue_state(&tx, now_ms)?;
+    tx.execute(
+        "UPDATE land_queue_leases SET expires_at_ms = ?1
+         WHERE repo_key = ?2 AND target_branch = ?3 AND holder_id = ?4",
+        params![lease_expires_ms, repo_key, target_branch, holder_id],
+    )
+    .map_err(|e| LandError::Failed {
+        message: format!("land_queue_leases renew failed: {e}"),
+    })?;
+
+    let mut stmt = tx
+        .prepare(
+            "SELECT request_id, payload_json FROM land_queue_requests
+             WHERE repo_key = ?1 AND target_branch = ?2 AND status = 'queued'
+             ORDER BY enqueued_at_ms ASC, seq ASC
+             LIMIT ?3",
+        )
+        .map_err(|e| LandError::Failed {
+            message: format!("land_queue_requests claim query prepare failed: {e}"),
+        })?;
+    let rows: Vec<(String, String)> = stmt
+        .query_map(params![repo_key, target_branch, max_size as i64], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .map_err(|e| LandError::Failed {
+            message: format!("land_queue_requests claim query failed: {e}"),
+        })?
+        .filter_map(Result::ok)
+        .collect();
+    drop(stmt);
+
+    let mut claimed = Vec::with_capacity(rows.len());
+    for (request_id, payload_json) in rows {
+        tx.execute(
+            "UPDATE land_queue_requests
+             SET status = 'claimed', lease_holder = ?1, expires_at_ms = ?2
+             WHERE request_id = ?3 AND status = 'queued'",
+            params![holder_id, expires_ms, request_id],
+        )
+        .map_err(|e| LandError::Failed {
+            message: format!("land_queue_requests claim update failed: {e}"),
+        })?;
+        match serde_json::from_str::<StoredLandRequest>(&payload_json) {
+            Ok(stored) => claimed.push((request_id, stored)),
+            Err(e) => {
+                let err_json =
+                    serde_json::to_string(&Err::<LandOutcome, LandError>(LandError::Failed {
+                        message: format!("corrupt queued land request payload: {e}"),
+                    }))
+                    .unwrap_or_default();
+                let _ = tx.execute(
+                    "UPDATE land_queue_requests SET status = 'done', outcome_json = ?1 WHERE request_id = ?2",
+                    params![err_json, request_id],
+                );
+            }
+        }
+    }
+    tx.commit().map_err(|e| LandError::Failed {
+        message: format!("land_queue_requests claim commit failed: {e}"),
+    })?;
+    Ok(claimed)
+}
+
+fn build_claimed_entries(
+    lane: &Arc<Lane>,
+    claimed: Vec<(String, StoredLandRequest)>,
+) -> Vec<Arc<QueueEntry>> {
+    let locals = lane
+        .local_entries
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut batch = Vec::with_capacity(claimed.len());
+    for (request_id, stored) in claimed {
+        if let Some(local) = locals.get(&request_id) {
+            let mut st = local
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *st == EntryState::Queued {
+                *st = EntryState::Executing;
+            }
+            batch.push(Arc::clone(local));
+        } else {
+            batch.push(Arc::new(QueueEntry {
+                request_id,
+                req: stored.into_land_request(None),
+                state: Mutex::new(EntryState::Executing),
+                outcome: Mutex::new(None),
+                done_cv: Condvar::new(),
+            }));
+        }
+    }
+    batch
+}
+
+fn complete_claimed_requests_and_release_lease(
+    conn: &Connection,
+    repo_key: &str,
+    target_branch: &str,
+    holder_id: &str,
+    delivered: &[(String, Result<LandOutcome, LandError>)],
+) -> Result<(), LandError> {
+    let now_ms = now_epoch_ms();
+    let done_expires_ms = now_ms.saturating_add(DEFAULT_QUEUE_REQUEST_TTL.as_millis() as i64);
+    let tx = begin_immediate(conn)?;
+    for (request_id, res) in delivered {
+        let outcome_json = serde_json::to_string(res).map_err(|e| LandError::Failed {
+            message: format!("failed serializing land outcome: {e}"),
+        })?;
+        tx.execute(
+            "UPDATE land_queue_requests
+             SET status = 'done', outcome_json = ?1, lease_holder = NULL, expires_at_ms = ?2
+             WHERE request_id = ?3",
+            params![outcome_json, done_expires_ms, request_id],
+        )
+        .map_err(|e| LandError::Failed {
+            message: format!("land_queue_requests complete update failed: {e}"),
+        })?;
+    }
+    tx.execute(
+        "DELETE FROM land_queue_leases
+         WHERE repo_key = ?1 AND target_branch = ?2 AND holder_id = ?3",
+        params![repo_key, target_branch, holder_id],
+    )
+    .map_err(|e| LandError::Failed {
+        message: format!("land_queue_leases release failed: {e}"),
+    })?;
+    tx.commit().map_err(|e| LandError::Failed {
+        message: format!("land_queue_requests complete commit failed: {e}"),
+    })
+}
+
+fn sync_completed_local_entries(lane: &Arc<Lane>) -> Result<(), LandError> {
+    let request_ids: Vec<String> = {
+        let locals = lane
+            .local_entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if locals.is_empty() {
+            return Ok(());
+        }
+        locals.keys().cloned().collect()
+    };
+
+    let conn = open_tickets_db(&lane.db_path)?;
+    let mut completed: Vec<(String, Result<LandOutcome, LandError>)> = Vec::new();
+    let mut canceled: Vec<String> = Vec::new();
+
+    for req_id in &request_ids {
+        let row: Option<(String, Option<String>)> = conn
+            .query_row(
+                "SELECT status, outcome_json FROM land_queue_requests WHERE request_id = ?1",
+                params![req_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .ok();
+        match row {
+            Some((status, Some(json))) if status == "done" => {
+                let parsed: Result<LandOutcome, LandError> = serde_json::from_str(&json)
+                    .unwrap_or_else(|e| {
+                        Err(LandError::Failed {
+                            message: format!("corrupt land outcome payload: {e}"),
+                        })
+                    });
+                completed.push((req_id.clone(), parsed));
+            }
+            Some((status, _)) if status == "canceled" => {
+                canceled.push(req_id.clone());
+            }
+            _ => {}
+        }
+    }
+
+    if !completed.is_empty() || !canceled.is_empty() {
+        if let Ok(tx) = begin_immediate(&conn) {
+            for (req_id, _) in &completed {
+                let _ = tx.execute(
+                    "DELETE FROM land_queue_requests WHERE request_id = ?1",
+                    params![req_id],
+                );
+            }
+            for req_id in &canceled {
+                let _ = tx.execute(
+                    "DELETE FROM land_queue_requests WHERE request_id = ?1",
+                    params![req_id],
+                );
+            }
+            let _ = tx.commit();
+        }
+        let mut locals = lane
+            .local_entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (req_id, res) in completed {
+            if let Some(entry) = locals.remove(&req_id) {
+                entry.deliver(res);
+            }
+        }
+        for req_id in canceled {
+            if let Some(entry) = locals.remove(&req_id) {
+                entry.deliver(Err(LandError::Canceled));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn fail_all_local_entries(lane: &Arc<Lane>, err: LandError) {
+    let mut locals = lane
+        .local_entries
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for (_, entry) in locals.drain() {
+        entry.deliver(Err(err.clone()));
+    }
+}
+
+fn retire_lane_if_empty(registry: &LandQueueRegistry, lane: &Arc<Lane>) -> bool {
+    let mut inner = registry
+        .inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let locals = lane
+        .local_entries
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if locals.is_empty() {
+        let adapted = *lane
+            .max_size
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.lanes.remove(&lane.key);
+        inner.key_states.insert(
+            lane.key.clone(),
+            KeyState {
+                max_size: adapted,
+                idle_since: Instant::now(),
+            },
+        );
+        true
+    } else {
+        false
+    }
+}
+
 fn submit_inner(registry: RegistryRef, req: LandRequest) -> Result<LandOutcome, LandError> {
     submit_inner_with_spawner(registry, req, |name, body| {
         crate::supervisor::spawn_one_of_many(name, "land-queue", body).map(|_| ())
@@ -3112,12 +3984,32 @@ fn submit_inner_with_spawner(
         return Err(LandError::Canceled);
     }
     let key = lane_key(&req.repo, &req.target_branch);
+    let store = LandTicketStore::for_repo(&req.repo)?;
+    let repo_key = key.repo_common_dir.to_string_lossy().into_owned();
+    let request_id = format!(
+        "q-{}-{}-{}",
+        std::process::id(),
+        QUEUE_REQ_SEQ.fetch_add(1, Ordering::Relaxed),
+        now_epoch_ms()
+    );
+
+    // Register request in SQLite BEFORE spawning/waking local worker so any
+    // process or registry can coalesce it immediately.
+    enqueue_sqlite_request(
+        &store.db_path,
+        &repo_key,
+        &key.target_branch,
+        &request_id,
+        &req,
+    )?;
+
     let (lane, entry) = {
         let mut inner = registry
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if inner.closed {
+            delete_sqlite_request_if_queued(&store.db_path, &request_id);
             return Err(LandError::Canceled);
         }
         let now = Instant::now();
@@ -3126,12 +4018,9 @@ fn submit_inner_with_spawner(
             .key_states
             .retain(|_, ks| now.saturating_duration_since(ks.idle_since) < ttl);
 
-        let entry_id = inner.next_entry_id;
-        inner.next_entry_id += 1;
         let entry = Arc::new(QueueEntry {
-            id: entry_id,
+            request_id: request_id.clone(),
             req,
-            enqueued: now,
             state: Mutex::new(EntryState::Queued),
             outcome: Mutex::new(None),
             done_cv: Condvar::new(),
@@ -3148,7 +4037,9 @@ fn submit_inner_with_spawner(
                 .clamp(1, registry.config.hard_cap);
             let created = Arc::new(Lane {
                 key: key.clone(),
-                queue: Mutex::new(VecDeque::new()),
+                db_path: store.db_path.clone(),
+                repo_key: repo_key.clone(),
+                local_entries: Mutex::new(HashMap::new()),
                 cv: Condvar::new(),
                 max_size: Mutex::new(initial_size),
             });
@@ -3157,11 +4048,11 @@ fn submit_inner_with_spawner(
         };
 
         {
-            let mut q = lane
-                .queue
+            let mut locals = lane
+                .local_entries
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            q.push_back(Arc::clone(&entry));
+            locals.insert(request_id.clone(), Arc::clone(&entry));
             lane.cv.notify_all();
         }
 
@@ -3176,11 +4067,12 @@ fn submit_inner_with_spawner(
                 if let Some(ks) = prev_key_state {
                     inner.key_states.insert(key.clone(), ks);
                 }
-                let mut q = lane
-                    .queue
+                let mut locals = lane
+                    .local_entries
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                q.retain(|item| item.id != entry.id);
+                locals.remove(&request_id);
+                delete_sqlite_request_if_queued(&store.db_path, &request_id);
                 return Err(LandError::Failed {
                     message: format!("failed to spawn land queue worker: {e}"),
                 });
@@ -3190,11 +4082,11 @@ fn submit_inner_with_spawner(
     };
 
     // Wait for delivery or cooperative cancellation.
-    // Lock hierarchy: `self.inner` -> `lane.queue` -> `entry.state` -> `entry.outcome`.
+    // Lock hierarchy: `self.inner` -> `lane.local_entries` -> `entry.state` -> `entry.outcome`.
     loop {
         if entry.is_canceled() {
-            let mut q = lane
-                .queue
+            let mut locals = lane
+                .local_entries
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut st = entry
@@ -3203,8 +4095,15 @@ fn submit_inner_with_spawner(
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             match *st {
                 EntryState::Queued => {
-                    q.retain(|item| item.id != entry.id);
+                    locals.remove(&entry.request_id);
                     *st = EntryState::Done;
+                    drop(st);
+                    drop(locals);
+                    if let Ok(Some(done_res)) =
+                        try_cancel_sqlite_request(&lane.db_path, &entry.request_id)
+                    {
+                        return done_res;
+                    }
                     return Err(LandError::Canceled);
                 }
                 EntryState::Executing => {
@@ -3213,7 +4112,7 @@ fn submit_inner_with_spawner(
                 }
                 EntryState::Done => {
                     drop(st);
-                    drop(q);
+                    drop(locals);
                     return entry
                         .outcome
                         .lock()
@@ -3234,7 +4133,7 @@ fn submit_inner_with_spawner(
         let wait_slice = if entry.req.cancel.is_some() {
             Duration::from_millis(5)
         } else {
-            Duration::from_millis(250)
+            Duration::from_millis(50)
         };
         let _ = entry.done_cv.wait_timeout(out_guard, wait_slice);
     }
@@ -3425,20 +4324,231 @@ mod tests {
         assert!(would_refuse_events(repo).is_empty());
     }
 
+    fn ledger_events_with_action(repo: &Path, action: &str) -> Vec<String> {
+        let events = crate::ledger::query_readonly_page(
+            &repo.to_string_lossy(),
+            &crate::ledger::EventQuery {
+                descending: true,
+                limit: 50,
+                ..Default::default()
+            },
+            64 * 1024,
+        )
+        .expect("query ledger")
+        .map_or_else(Vec::new, |page| page.events);
+        events
+            .iter()
+            .filter(|row| row.action == action)
+            .map(|row| row.detail_json.clone().unwrap_or_default())
+            .collect()
+    }
+
+    fn passing_verifier() -> ScratchVerifier {
+        Arc::new(|_, _| Ok(()))
+    }
+
+    fn test_override_request(
+        repo: impl Into<PathBuf>,
+        branch: impl Into<String>,
+        target_branch: impl Into<String>,
+        source_oid: impl Into<String>,
+    ) -> LandRequest {
+        let mut req = LandRequest::new(repo, branch, target_branch, source_oid);
+        req.verify_in_scratch = false;
+        req.unverified_override_reason = Some("test fixture without CI manifest".to_string());
+        req
+    }
+
     #[test]
-    fn a_landing_that_asked_for_no_verification_would_also_be_refused() {
+    fn land_request_new_defaults_verify_in_scratch_to_true() {
+        let req = LandRequest::new("/tmp/repo", "feat/x", "main", "0".repeat(40));
+        assert!(req.verify_in_scratch);
+        assert_eq!(req.unverified_override_reason, None);
+    }
+
+    #[test]
+    fn unverified_without_override_reason_fails_closed_and_records_refused_ledger_row() {
         let dir = init_repo();
         let repo = dir.path();
         let base = git(repo, &["rev-parse", "refs/heads/main"]);
-        let oid = make_branch_commit(repo, "lane-n", "n.txt", "n\n", &base);
+        let oid = make_branch_commit(repo, "lane-unverified", "n.txt", "n\n", &base);
 
         let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
+        let mut req = LandRequest::new(repo.to_path_buf(), "lane-unverified", "main", oid);
+        req.verify_in_scratch = false;
+        req.unverified_override_reason = None;
+
+        let err = registry
+            .submit(req)
+            .expect_err("unverified request without override reason must fail closed");
+        assert!(
+            matches!(err, LandError::Rejected { .. }) && err.is_unverified_refused(),
+            "expected LandError::Rejected(unverified_refused), got {err:?}"
+        );
+        assert_eq!(
+            git(repo, &["rev-parse", "refs/heads/main"]),
+            base,
+            "refs/heads/main must not advance when refused"
+        );
+        let refused_rows = ledger_events_with_action(repo, "land.refused_unverified");
+        assert_eq!(
+            refused_rows.len(),
+            1,
+            "expected 1 land.refused_unverified row"
+        );
+        assert!(
+            refused_rows[0].contains("lane-unverified"),
+            "{}",
+            refused_rows[0]
+        );
+    }
+
+    #[test]
+    fn unverified_with_override_reason_lands_and_records_audited_override_ledger_row() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let oid = make_branch_commit(repo, "lane-override", "ov.txt", "override\n", &base);
+
+        let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
+        let mut req = LandRequest::new(repo.to_path_buf(), "lane-override", "main", oid.clone());
+        req.verify_in_scratch = false;
+        req.unverified_override_reason = Some("  emergency hotfix with no CI manifest  ".into());
+
         let outcome = registry
-            .submit(LandRequest::new(repo.to_path_buf(), "lane-n", "main", oid))
-            .expect("lands");
-        let reason = outcome.would_refuse.expect("no verification ran");
-        assert!(reason.starts_with("not_verified:"), "{reason}");
-        assert_eq!(would_refuse_events(repo).len(), 1);
+            .submit(req)
+            .expect("explicit audited override should land");
+        assert_ne!(git(repo, &["rev-parse", "refs/heads/main"]), base);
+        assert_eq!(
+            outcome.unverified_override_reason.as_deref(),
+            Some("emergency hotfix with no CI manifest")
+        );
+        let override_rows = ledger_events_with_action(repo, "land.unverified_override");
+        assert_eq!(
+            override_rows.len(),
+            1,
+            "expected 1 land.unverified_override row"
+        );
+        let detail = &override_rows[0];
+        assert!(
+            detail.contains("emergency hotfix with no CI manifest"),
+            "{detail}"
+        );
+        assert!(detail.contains("land-queue"), "{detail}");
+        assert!(detail.contains("lane-override"), "{detail}");
+        assert!(detail.contains(&oid), "{detail}");
+        assert!(detail.contains(&outcome.landed_oid), "{detail}");
+    }
+
+    #[test]
+    fn override_lane_is_isolated_from_verified_lane_in_same_batch() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let oid_verified = make_branch_commit(repo, "lane-verified", "v.txt", "v\n", &base);
+        let oid_override = make_branch_commit(repo, "lane-ov", "ov.txt", "ov\n", &base);
+
+        // Verifier rejects every verified candidate; the override lane must NOT
+        // weaken verification for the standard lane, while the override lane itself lands.
+        let rejecting: ScratchVerifier =
+            Arc::new(|_, _| Err("ci:local rejected verified lane".into()));
+        let registry = Arc::new(LandQueueRegistry::with_verifier(
+            LandQueueConfig {
+                window: Duration::from_millis(80),
+                ..LandQueueConfig::default()
+            },
+            rejecting,
+        ));
+
+        let req_v = LandRequest::new(repo, "lane-verified", "main", oid_verified);
+        let req_o = test_override_request(repo, "lane-ov", "main", oid_override);
+        let outcomes = registry.submit_batch(vec![req_v, req_o]);
+        assert!(
+            matches!(outcomes[0], Err(LandError::Failed { .. })),
+            "verified lane must still fail closed: {:?}",
+            outcomes[0]
+        );
+        let ok_o = outcomes[1]
+            .as_ref()
+            .expect("isolated override lane should land");
+        assert!(ok_o.unverified_override_reason.is_some());
+        assert_eq!(git(repo, &["show", "main:ov.txt"]), "ov");
+    }
+
+    #[test]
+    fn two_registries_coalesce_concurrent_requests_through_sqlite_in_one_cas() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let oid1 = make_branch_commit(repo, "xproc-1", "x1.txt", "one\n", &base);
+        let oid2 = make_branch_commit(repo, "xproc-2", "x2.txt", "two\n", &base);
+
+        let cfg = LandQueueConfig {
+            window: Duration::from_millis(120),
+            ..LandQueueConfig::default()
+        };
+        let reg1 = Arc::new(LandQueueRegistry::with_verifier(
+            cfg.clone(),
+            passing_verifier(),
+        ));
+        let reg2 = Arc::new(LandQueueRegistry::with_verifier(cfg, passing_verifier()));
+
+        let r1 = repo.to_path_buf();
+        let r2 = repo.to_path_buf();
+        let barrier = Arc::new(Barrier::new(2));
+        let b1 = Arc::clone(&barrier);
+        let b2 = Arc::clone(&barrier);
+
+        let h1 = std::thread::spawn(move || {
+            b1.wait();
+            reg1.submit(LandRequest::new(r1, "xproc-1", "main", oid1))
+        });
+        let h2 = std::thread::spawn(move || {
+            b2.wait();
+            reg2.submit(LandRequest::new(r2, "xproc-2", "main", oid2))
+        });
+
+        let out1 = h1.join().unwrap().expect("reg1 request lands");
+        let out2 = h2.join().unwrap().expect("reg2 request lands");
+        assert_eq!(out1.telemetry.cas_attempts, 1, "{out1:?}");
+        assert_eq!(out2.telemetry.cas_attempts, 1, "{out2:?}");
+        assert_eq!(out1.telemetry.batch_members, 2, "{out1:?}");
+        assert_eq!(out2.telemetry.batch_members, 2, "{out2:?}");
+        assert_eq!(out1.batch_tip, out2.batch_tip);
+        assert_eq!(git(repo, &["show", "main:x1.txt"]), "one");
+        assert_eq!(git(repo, &["show", "main:x2.txt"]), "two");
+    }
+
+    #[test]
+    fn crashed_leader_lease_is_pruned_so_waiting_registry_promotes_and_completes() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let oid = make_branch_commit(repo, "recover-lane", "rec.txt", "recovered\n", &base);
+
+        // Seed a stale/dead-PID lease in land_tickets.sqlite before submitting.
+        let store = LandTicketStore::for_repo(repo).unwrap();
+        let key = lane_key(repo, "main");
+        let repo_key = key.repo_common_dir.to_string_lossy().into_owned();
+        let conn = open_tickets_db(&store.db_path).unwrap();
+        conn.execute(
+            "INSERT INTO land_queue_leases (
+               repo_key, target_branch, holder_id, pid, acquired_at_ms, expires_at_ms
+             ) VALUES (?1, 'main', 'dead-leader', 99999999, 1, 1)",
+            params![repo_key],
+        )
+        .unwrap();
+        drop(conn);
+
+        let registry = Arc::new(LandQueueRegistry::with_verifier(
+            LandQueueConfig::default(),
+            passing_verifier(),
+        ));
+        let outcome = registry
+            .submit(LandRequest::new(repo, "recover-lane", "main", oid))
+            .expect("waiting registry must prune stale lease, promote to leader, and land");
+        assert!(!outcome.already_landed);
+        assert_eq!(git(repo, &["show", "main:rec.txt"]), "recovered");
     }
 
     /// A landing that moved nothing (the branch is the target's tip) has
@@ -3468,12 +4578,6 @@ mod tests {
         assert!(would_refuse_events(repo).is_empty());
     }
 
-    #[test]
-    fn a_verified_landing_would_not_be_refused() {
-        assert_eq!(would_refuse_reason(true), None);
-        assert!(would_refuse_reason(false).is_some_and(|r| r.code == "not_verified"));
-    }
-
     /// Required Test 1:
     /// 5-lane concurrent batch where lane #3 conflicts: lanes #1,#2,#4,#5 land in
     /// 1 quarantine + 1 CAS, lane #3 returns Conflict, no premature CompleteEarly
@@ -3498,10 +4602,13 @@ mod tests {
 
         // Use a generous window so all 5 concurrent threads coalesce reliably
         // even under loaded CI scheduling.
-        let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig {
-            window: Duration::from_millis(250),
-            ..LandQueueConfig::default()
-        }));
+        let registry = Arc::new(LandQueueRegistry::with_verifier(
+            LandQueueConfig {
+                window: Duration::from_millis(250),
+                ..LandQueueConfig::default()
+            },
+            passing_verifier(),
+        ));
 
         // Submit sequentially within <250ms in deterministic order 1..=5 from 5 threads
         // coordinated so lane-1 enters the queue first, followed by 2, 3, 4, 5.
@@ -3600,7 +4707,10 @@ mod tests {
         let base = git(repo, &["rev-parse", "refs/heads/main"]);
         let source_oid = make_branch_commit(repo, "lane-r", "feature.txt", "feature\n", &base);
 
-        let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
+        let registry = Arc::new(LandQueueRegistry::with_verifier(
+            LandQueueConfig::default(),
+            passing_verifier(),
+        ));
         let mut req = LandRequest::new(repo, "lane-r", "main", &source_oid);
         req.squash = true;
         let first = registry.submit(req.clone()).unwrap();
@@ -3786,12 +4896,13 @@ mod tests {
             }
         });
 
-        let registry = Arc::new(LandQueueRegistry::with_batch_gate(
+        let registry = Arc::new(LandQueueRegistry::with_batch_gate_and_verifier(
             LandQueueConfig {
                 window: Duration::from_millis(120),
                 ..LandQueueConfig::default()
             },
             gate,
+            passing_verifier(),
         ));
 
         let reg1 = Arc::clone(&registry);
@@ -3833,12 +4944,13 @@ mod tests {
                 BatchUpdateDecision::Allow
             }
         });
-        let registry = Arc::new(LandQueueRegistry::with_batch_gate(
+        let registry = Arc::new(LandQueueRegistry::with_batch_gate_and_verifier(
             LandQueueConfig {
                 window: Duration::from_millis(120),
                 ..LandQueueConfig::default()
             },
             gate,
+            passing_verifier(),
         ));
 
         let reg1 = Arc::clone(&registry);
@@ -3889,12 +5001,13 @@ mod tests {
             }
         });
 
-        let registry = Arc::new(LandQueueRegistry::with_batch_gate(
+        let registry = Arc::new(LandQueueRegistry::with_batch_gate_and_verifier(
             LandQueueConfig {
                 window: Duration::from_millis(120),
                 ..LandQueueConfig::default()
             },
             gate,
+            passing_verifier(),
         ));
 
         let reg1 = Arc::clone(&registry);
@@ -4042,10 +5155,13 @@ mod tests {
             })
             .collect();
 
-        let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig {
-            window: Duration::from_millis(80),
-            ..LandQueueConfig::default()
-        }));
+        let registry = Arc::new(LandQueueRegistry::with_verifier(
+            LandQueueConfig {
+                window: Duration::from_millis(80),
+                ..LandQueueConfig::default()
+            },
+            passing_verifier(),
+        ));
 
         let cancel_flags: Vec<Arc<AtomicBool>> =
             (0..6).map(|_| Arc::new(AtomicBool::new(false))).collect();
@@ -4109,9 +5225,9 @@ mod tests {
 
         let registry = global_land_queue();
         let outcomes = registry.submit_batch_static(vec![
-            LandRequest::new(repo, "batch-a", "main", oid_a),
-            LandRequest::new(repo, "batch-conflict", "main", oid_conflict),
-            LandRequest::new(repo, "batch-b", "main", oid_b),
+            test_override_request(repo, "batch-a", "main", oid_a),
+            test_override_request(repo, "batch-conflict", "main", oid_conflict),
+            test_override_request(repo, "batch-b", "main", oid_b),
         ]);
         assert_eq!(outcomes.len(), 3);
         assert!(
@@ -4140,7 +5256,10 @@ mod tests {
         let base = git(repo, &["rev-parse", "refs/heads/main"]);
         let oid = make_branch_commit(repo, "spawn-fail", "sf.txt", "ok\n", &base);
 
-        let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
+        let registry = Arc::new(LandQueueRegistry::with_verifier(
+            LandQueueConfig::default(),
+            passing_verifier(),
+        ));
         let err = submit_inner_with_spawner(
             RegistryRef::Arc(Arc::clone(&registry)),
             LandRequest::new(repo, "spawn-fail", "main", &oid),
@@ -4215,10 +5334,13 @@ mod tests {
             )
             .unwrap();
 
-        let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig {
-            window: Duration::from_millis(80),
-            ..LandQueueConfig::default()
-        }));
+        let registry = Arc::new(LandQueueRegistry::with_verifier(
+            LandQueueConfig {
+                window: Duration::from_millis(80),
+                ..LandQueueConfig::default()
+            },
+            passing_verifier(),
+        ));
 
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let mut req_canceled = LandRequest::new(repo, "c-hot", "main", oid_canceled);
@@ -4260,7 +5382,10 @@ mod tests {
         let oid_ours = make_branch_commit(repo, "ours-lane", "shared.txt", "ours\n", &base);
         let oid_theirs = make_branch_commit(repo, "theirs-lane", "shared.txt", "theirs\n", &base);
 
-        let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
+        let registry = Arc::new(LandQueueRegistry::with_verifier(
+            LandQueueConfig::default(),
+            passing_verifier(),
+        ));
         registry
             .submit(LandRequest::new(repo, "ours-lane", "main", oid_ours))
             .expect("first lane lands cleanly");
