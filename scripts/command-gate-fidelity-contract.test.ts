@@ -80,6 +80,8 @@ const DERIVED_ARGV = Object.freeze({
   cmd_deadbranch_clean: "clean_mutation_argv in engine::deadbranch builds each git branch -d/-D and git push --delete; clean_branches_with_gate authorizes every line before the first delete",
   cmd_deadbranch_restore: "restore_backup_with_gate authorizes each git branch <name> <sha> from the backup file before the first restore",
   cmd_undo_op_snapshot: "GitWriter::undo_op_snapshot_with_gate authorizes the CAS git update-ref --stdin (and working-tree reset if HEAD moved) argv before writing any ref",
+  cmd_undo_latest_op_snapshot: "GitWriter::undo_latest_op_snapshot_with_gate resolves the latest undoable snapshot under the mutation lock and delegates to undo_op_snapshot_locked, authorizing the CAS update-ref and optional reset argv before writing",
+  cmd_redo_op_snapshot: "GitWriter::redo_op_snapshot_with_gate resolves the latest redoable inverse snapshot under the mutation lock and delegates to undo_op_snapshot_locked, authorizing the CAS update-ref and optional reset argv before writing",
   cmd_write_file_content: "writes through the sandbox, gated by path not command",
   cmd_create_file: "creates through the sandbox, gated by path not command",
   cmd_discard_changes: "gated by path not command; covered by file-gate-fidelity-contract",

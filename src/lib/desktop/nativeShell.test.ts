@@ -63,6 +63,8 @@ function buildHandlers() {
     focusAgent: vi.fn(),
     clearRecents: vi.fn(),
     checkUpdates: vi.fn(),
+    editUndo: vi.fn(),
+    editRedo: vi.fn(),
     stageAll: vi.fn(),
     unstageAll: vi.fn(),
     createBranch: vi.fn(),

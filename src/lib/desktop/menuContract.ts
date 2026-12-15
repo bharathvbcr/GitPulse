@@ -89,7 +89,7 @@ export const FOCUS_AGENT_PREFIX = "focus-agent:";
  * because those lists are matched by exact id and a path is not a constant.
  */
 export const MENU_ACTION_IDS: readonly string[] = [
-  "clear-recents", "check-updates", "stage-all", "unstage-all", "create-branch",
+  "clear-recents", "check-updates", "edit-undo", "edit-redo", "stage-all", "unstage-all", "create-branch",
   "rename-branch", "operation-continue", "operation-abort", "operation-skip",
   "copy-repo-path", "copy-branch", "copy-commit", "reveal-repo", "open-remote",
   "open", "clone", "settings", "shortcuts", "diagnostics", "documentation",

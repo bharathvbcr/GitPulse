@@ -1,6 +1,7 @@
 //! Branch, tag and release commands, plus the cleanup planners that act on refs.
 
 use super::*;
+use crate::engine::{SnapshotMode, SnapshotOrigin};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReleasePublishResult {
@@ -23,7 +24,14 @@ pub async fn cmd_checkout_branch(
         let argv = GitWriter::checkout_branch_argv(&repo_path, &branch_name)?;
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;
-        let output = GitWriter::checkout_branch_judged(&repo_path, &branch_name, &argv)?;
+        let output = GitWriter::checkout_branch_judged_with_snapshot(
+            &repo_path,
+            &branch_name,
+            &argv,
+            SnapshotMode::Record {
+                origin: SnapshotOrigin::Ui,
+            },
+        )?;
         Ok(Guarded { policy, output })
     })
     .await
@@ -40,7 +48,13 @@ pub async fn cmd_checkout_detached(
         let argv = GitWriter::checkout_detached_argv(&revision)?;
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;
-        let output = GitWriter::checkout_detached(&repo_path, &revision)?;
+        let output = GitWriter::checkout_detached_with_snapshot(
+            &repo_path,
+            &revision,
+            SnapshotMode::Record {
+                origin: SnapshotOrigin::Ui,
+            },
+        )?;
         Ok(Guarded { policy, output })
     })
     .await
@@ -55,7 +69,14 @@ pub async fn cmd_create_branch(
     off_thread(move || {
         let argv = GitWriter::create_branch_argv(&branch_name, start_point.as_deref())?;
         let policy = guard(&repo_path, &GitWriter::argv_refs(&argv))?;
-        GitWriter::create_branch(&repo_path, &branch_name, start_point.as_deref())?;
+        GitWriter::create_branch_with_snapshot(
+            &repo_path,
+            &branch_name,
+            start_point.as_deref(),
+            SnapshotMode::Record {
+                origin: SnapshotOrigin::Ui,
+            },
+        )?;
         Ok(Guarded { policy, output: () })
     })
     .await
@@ -73,7 +94,14 @@ pub async fn cmd_delete_branch(
         // Tip is journalled inside delete_branch as ledger before_ref; callers
         // that still hold the name (sidebar toast / cleanup candidate) restore
         // with create_branch and do not need the SHA on this wire.
-        let _tip = GitWriter::delete_branch(&repo_path, &branch_name, force)?;
+        let _tip = GitWriter::delete_branch_with_snapshot(
+            &repo_path,
+            &branch_name,
+            force,
+            SnapshotMode::Record {
+                origin: SnapshotOrigin::Ui,
+            },
+        )?;
         Ok(Guarded { policy, output: () })
     })
     .await
@@ -88,7 +116,14 @@ pub async fn cmd_rename_branch(
     off_thread(move || {
         let argv = GitWriter::rename_branch_argv(&old_name, &new_name)?;
         let policy = guard(&repo_path, &GitWriter::argv_refs(&argv))?;
-        GitWriter::rename_branch(&repo_path, &old_name, &new_name)?;
+        GitWriter::rename_branch_with_snapshot(
+            &repo_path,
+            &old_name,
+            &new_name,
+            SnapshotMode::Record {
+                origin: SnapshotOrigin::Ui,
+            },
+        )?;
         Ok(Guarded { policy, output: () })
     })
     .await
@@ -198,11 +233,14 @@ pub async fn cmd_create_tag(
     off_thread(move || {
         let argv = GitWriter::create_tag_argv(&tag_name, commit_id.as_deref(), message.as_deref())?;
         let policy = guard(&repo_path, &GitWriter::argv_refs(&argv))?;
-        GitWriter::create_tag(
+        GitWriter::create_tag_with_snapshot(
             &repo_path,
             &tag_name,
             commit_id.as_deref(),
             message.as_deref(),
+            SnapshotMode::Record {
+                origin: SnapshotOrigin::Ui,
+            },
         )?;
         Ok(Guarded { policy, output: () })
     })
@@ -214,7 +252,13 @@ pub async fn cmd_delete_tag(repo_path: String, tag_name: String) -> Result<Guard
     off_thread(move || {
         let argv = GitWriter::delete_tag_argv(&tag_name)?;
         let policy = guard(&repo_path, &GitWriter::argv_refs(&argv))?;
-        GitWriter::delete_tag(&repo_path, &tag_name)?;
+        GitWriter::delete_tag_with_snapshot(
+            &repo_path,
+            &tag_name,
+            SnapshotMode::Record {
+                origin: SnapshotOrigin::Ui,
+            },
+        )?;
         Ok(Guarded { policy, output: () })
     })
     .await
@@ -306,6 +350,52 @@ pub async fn cmd_undo_op_snapshot(
             fold.record(guard(&repo_path, argv)?);
             Ok(())
         })?;
+        Ok(Guarded {
+            policy: fold.finish().unwrap_or_else(no_git_verdict),
+            output: outcome,
+        })
+    })
+    .await
+}
+
+#[tauri::command(async)]
+pub async fn cmd_undo_latest_op_snapshot(
+    repo_path: String,
+    confirm_dirty: Option<bool>,
+) -> Result<Guarded<crate::engine::OpUndoOutcome>, IpcError> {
+    off_thread(move || {
+        let fold = VerdictFold::default();
+        let outcome = GitWriter::undo_latest_op_snapshot_with_gate(
+            &repo_path,
+            confirm_dirty.unwrap_or(false),
+            &mut |argv| {
+                fold.record(guard(&repo_path, argv)?);
+                Ok(())
+            },
+        )?;
+        Ok(Guarded {
+            policy: fold.finish().unwrap_or_else(no_git_verdict),
+            output: outcome,
+        })
+    })
+    .await
+}
+
+#[tauri::command(async)]
+pub async fn cmd_redo_op_snapshot(
+    repo_path: String,
+    confirm_dirty: Option<bool>,
+) -> Result<Guarded<crate::engine::OpUndoOutcome>, IpcError> {
+    off_thread(move || {
+        let fold = VerdictFold::default();
+        let outcome = GitWriter::redo_op_snapshot_with_gate(
+            &repo_path,
+            confirm_dirty.unwrap_or(false),
+            &mut |argv| {
+                fold.record(guard(&repo_path, argv)?);
+                Ok(())
+            },
+        )?;
         Ok(Guarded {
             policy: fold.finish().unwrap_or_else(no_git_verdict),
             output: outcome,

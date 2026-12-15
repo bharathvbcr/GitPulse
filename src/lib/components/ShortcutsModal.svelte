@@ -134,6 +134,8 @@
       title: "Git Operations & Views",
       icon: GitBranch,
       shortcuts: [
+        { keys: ["⌘", "Z"], description: "Undo last Git operation" },
+        { keys: ["⌘", "⇧", "Z"], description: "Redo undone Git operation" },
         { keys: ["⌘", "R"], description: "Refresh repository status" },
         { keys: ["⌘", "⇧", "K"], description: "Fetch remotes" },
         { keys: ["⌘", "⇧", "P"], description: "Pull from remote" },

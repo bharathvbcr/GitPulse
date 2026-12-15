@@ -21,7 +21,8 @@
    */
   import { onMount, untrack } from "svelte";
   import { fade } from "svelte/transition";
-  import { Bot, FileDiff, Focus, RefreshCw } from "@lucide/svelte";
+  import { Bot, FileDiff, Focus, Redo2, RefreshCw, Undo2 } from "@lucide/svelte";
+  import { formatSnapshotActionLabel, undoStore } from "../ops/undoStore";
   import { repoStore } from "../stores/repoStore";
   import { interfaceStore } from "../stores/interfaceStore";
   import { focusModeStore } from "../stores/focusModeStore";
@@ -122,6 +123,32 @@
   });
 
   const dirty = $derived($repoStore.statuses.length);
+  const undoTarget = $derived($undoStore.nextUndo);
+  const redoTarget = $derived($undoStore.nextRedo);
+  const undoTitle = $derived(
+    undoTarget
+      ? `Undo ${formatSnapshotActionLabel(undoTarget)} (${shortcutTextLabel("⌘Z", $hostPlatform.os)})`
+      : `Nothing to undo (${shortcutTextLabel("⌘Z", $hostPlatform.os)})`,
+  );
+  const redoTitle = $derived(
+    redoTarget
+      ? `Redo ${formatSnapshotActionLabel(redoTarget)} (${shortcutTextLabel("⌘⇧Z", $hostPlatform.os)})`
+      : `Nothing to redo (${shortcutTextLabel("⌘⇧Z", $hostPlatform.os)})`,
+  );
+
+  $effect(() => {
+    const path = repoPath;
+    const branch = $repoStore.currentBranch;
+    const stashes = $repoStore.stashEntries.length;
+    const loading = $repoStore.isLoading;
+    void branch;
+    void stashes;
+    if (!loading && onRepository) {
+      untrack(() => {
+        void undoStore.refresh(path || null);
+      });
+    }
+  });
 
   function openAgents() {
     setAgentsRepositoryScope(repoPath || null);
@@ -292,6 +319,30 @@
         <span class="hidden @min-[1100px]:inline" aria-hidden="true">uncommitted</span>
       </button>
     {/if}
+
+    <button
+      type="button"
+      class="gp-icon-btn shrink-0 disabled:opacity-40"
+      data-testid="viewbar-undo"
+      title={undoTitle}
+      aria-label={undoTitle}
+      disabled={!undoTarget || $undoStore.busy}
+      onclick={() => void undoStore.undoLatest()}
+    >
+      <Undo2 size={14} aria-hidden="true" />
+    </button>
+
+    <button
+      type="button"
+      class="gp-icon-btn shrink-0 disabled:opacity-40"
+      data-testid="viewbar-redo"
+      title={redoTitle}
+      aria-label={redoTitle}
+      disabled={!redoTarget || $undoStore.busy}
+      onclick={() => void undoStore.redoLatest()}
+    >
+      <Redo2 size={14} aria-hidden="true" />
+    </button>
 
     <button
       type="button"

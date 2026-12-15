@@ -14,10 +14,8 @@
     OpRefEntry,
     OpSnapshotList,
     OpSnapshotSummary,
-    OpUndoOutcome,
-    OpUndoPlan,
   } from "../ops/model";
-  import type { Guarded } from "../stores/harnessStore";
+  import { undoStore } from "../ops/undoStore";
   import { untrack } from "svelte";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { graphStore } from "../stores/graphStore";
@@ -37,15 +35,23 @@
   import { suspectsQuery, suspectMarks } from "../codeintel/suspectsQuery";
 
   type ReflogMode = "reflog" | "ops";
+  type SourceFilter = "all" | "ui" | "agent" | "undo";
   const MODE_OPTIONS: readonly { value: ReflogMode; label: string; title: string }[] = [
     { value: "reflog", label: "HEAD moves", title: "Git reflog entries for HEAD" },
-    { value: "ops", label: "Agent ops", title: "Pre-write snapshots recorded under refs/gitpulse/ops" },
+    { value: "ops", label: "Undo history", title: "Unified pre-write snapshots recorded under refs/gitpulse/ops" },
+  ];
+  const SOURCE_OPTIONS: readonly { value: SourceFilter; label: string; title: string }[] = [
+    { value: "all", label: "All", title: "Show all snapshots" },
+    { value: "ui", label: "UI", title: "Operations triggered from the UI" },
+    { value: "agent", label: "Agent", title: "Operations triggered by an agent" },
+    { value: "undo", label: "Undo", title: "Inverse snapshots created by Undo" },
   ];
 
   const REFLOG_ENTRY_LIMIT = 200;
   const OP_LIST_LIMIT = 50;
 
   let mode: ReflogMode = $state("reflog");
+  let sourceFilter: SourceFilter = $state("all");
   let entries: ReflogEntry[] = $state([]);
   let loading = $state(false);
   let errorMsg = $state<string | null>(null);
@@ -70,15 +76,21 @@
   let shown = $derived(filterReflogEntries(entries, $filterStore.searchQuery));
   let shownOps = $derived.by(() => {
     const q = $filterStore.searchQuery.trim().toLowerCase();
-    if (!q) return opEntries;
-    return opEntries.filter(
-      (snap) =>
+    return opEntries.filter((snap) => {
+      if (sourceFilter === "undo" && snap.kind !== "undo") return false;
+      if (sourceFilter === "ui" && (snap.origin !== "ui" || snap.kind === "undo")) return false;
+      if (sourceFilter === "agent" && (snap.origin !== "agent" || snap.kind === "undo")) return false;
+      if (!q) return true;
+      return (
         snap.command.toLowerCase().includes(q) ||
         snap.op_ref.toLowerCase().includes(q) ||
+        snap.origin.toLowerCase().includes(q) ||
+        snap.kind.toLowerCase().includes(q) ||
         `#${snap.seq}`.includes(q) ||
         (snap.head_ref?.toLowerCase().includes(q) ?? false) ||
-        snap.refs.some((r) => r.refname.toLowerCase().includes(q)),
-    );
+        snap.refs.some((r) => r.refname.toLowerCase().includes(q))
+      );
+    });
   });
   let selectedCommitId = $derived($graphStore.selectedCommit?.id ?? null);
   // Commits the Suspects list ranked, marked here too: a HEAD move that is
@@ -119,7 +131,7 @@
     } catch (err) {
       if (!guard.isLive()) return;
       const reported = reportPanelError("reflog", err);
-      opErrorMsg = `${describeFailure({ verb: "load", object: "agent operations" }, err).headline} ${reported}`;
+      opErrorMsg = `${describeFailure({ verb: "load", object: "undo history" }, err).headline} ${reported}`;
       opEntries = [];
       opTotal = 0;
     } finally {
@@ -166,21 +178,9 @@
     undoing = true;
     undoError = null;
     undoSuccess = null;
-    const plan: OpUndoPlan = {
-      seq: snap.seq,
-      expected_refs: snap.refs.map((r) => ({
-        refname: r.refname,
-        expected_oid: r.current_oid,
-      })),
-      confirm_dirty: confirmDirty,
-    };
     try {
-      const result = await invoke<Guarded<OpUndoOutcome>>("cmd_undo_op_snapshot", {
-        repoPath: repo,
-        plan,
-      });
-      if ($repoStore.currentPath !== repo) return;
-      const outcome = result.output;
+      const outcome = await undoStore.undoSnapshotWithConfirm(repo, snap, confirmDirty);
+      if (!outcome || $repoStore.currentPath !== repo) return;
       undoSuccess = `Restored ${plural(outcome.restored_refs, "reference", "references")} from snapshot #${outcome.seq}.`;
       reviewingOp = null;
       confirmDirty = false;
@@ -319,12 +319,23 @@
       value={mode}
       onselect={selectMode}
     />
+    {#if mode === "ops"}
+      <SettingSegment
+        ariaLabel="Undo history filter"
+        size="sm"
+        options={SOURCE_OPTIONS}
+        value={sourceFilter}
+        onselect={(next) => {
+          sourceFilter = next;
+        }}
+      />
+    {/if}
     <span class="min-w-0 flex-1 truncate text-textMuted" role="status">
       {#if mode === "ops"}
-        {#if $filterStore.searchQuery.trim() && opEntries.length > 0}
+        {#if ($filterStore.searchQuery.trim() || sourceFilter !== "all") && opEntries.length > 0}
           {shownOps.length} of {plural(opEntries.length, "snapshot", "snapshots")} match
         {:else}
-          Agent ops · {plural(opEntries.length, "snapshot", "snapshots")}{#if opTotal > opEntries.length} (of {opTotal}){/if}
+          Undo history · {plural(opEntries.length, "snapshot", "snapshots")}{#if opTotal > opEntries.length} (of {opTotal}){/if}
         {/if}
       {:else if $filterStore.searchQuery.trim() && entries.length > 0}
         {shown.length} of {plural(entries.length, "loaded entry", "loaded entries")} match
@@ -487,21 +498,22 @@
       {:else if opEntries.length === 0}
         <EmptyState
           icon={RotateCcw}
-          title="No agent op snapshots"
-          hint="Gated agent Git writes will record restorable ref snapshots under refs/gitpulse/ops."
+          title="No undo history yet"
+          hint="UI and agent Git writes will record restorable ref snapshots under refs/gitpulse/ops."
         />
       {:else if shownOps.length === 0}
         <EmptyState
           icon={RotateCcw}
-          title="No agent ops match"
+          title="No snapshots match"
           hint="The filter narrows the snapshots already loaded. Clear it to see them all."
         />
       {:else}
         <div class="flex-1 min-h-0 overflow-auto">
-          <table class="w-full text-left" aria-label="Agent operation snapshots">
+          <table class="w-full text-left" aria-label="Undo history snapshots">
             <thead class="sticky top-0 bg-surface text-textMuted" style="z-index: {LAYERS.STICKY}">
               <tr>
                 <th class="gp-label px-3 py-2">Snapshot</th>
+                <th class="gp-label px-3 py-2">Source</th>
                 <th class="gp-label px-3 py-2">Command</th>
                 <th class="gp-label px-3 py-2">Refs</th>
                 <th class="gp-label px-3 py-2">When</th>
@@ -520,6 +532,15 @@
                     #{snap.seq}
                     {#if snap.stash_oid}
                       <span class="gp-chip ml-1 font-sans" title={`Worktree snapshot ${snap.stash_oid}`}>worktree stash</span>
+                    {/if}
+                  </td>
+                  <td class="px-3 py-1.5 whitespace-nowrap">
+                    {#if snap.kind === "undo"}
+                      <span class="gp-chip font-sans" data-tone="warn">Undo</span>
+                    {:else if snap.origin === "ui"}
+                      <span class="gp-chip font-sans" data-tone="accent">UI</span>
+                    {:else}
+                      <span class="gp-chip font-sans" data-tone="neutral">Agent</span>
                     {/if}
                   </td>
                   <td class="px-3 py-1.5 font-mono text-textPrimary truncate max-w-md">{snap.command}</td>

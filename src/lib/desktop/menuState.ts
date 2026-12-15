@@ -146,7 +146,7 @@ export interface MenuState {
 
 const GLOBAL_ACTIONS = ["open", "clone", "settings", "shortcuts", "diagnostics", "documentation",
   "release-notes", "report-issue", "setup-tools", "safe-mode", "walkthrough", "permissions", "toggle-theme",
-  "theme-system", "theme-light", "theme-dark", "fleet", "agents", "palette"];
+  "theme-system", "theme-light", "theme-dark", "fleet", "agents", "palette", "edit-undo", "edit-redo"];
 
 /** Menu titles must not turn path control characters into accelerators or extra rows. */
 export function menuText(value: string, max = 240): string {

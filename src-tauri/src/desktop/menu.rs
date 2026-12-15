@@ -94,6 +94,12 @@ fn default_accelerator(id: &str) -> Option<&'static str> {
     if id == actions::TAB_WORK {
         return Some(WORK_ACCEL);
     }
+    if id == actions::EDIT_UNDO {
+        return Some("CmdOrCtrl+Z");
+    }
+    if id == actions::EDIT_REDO {
+        return Some("CmdOrCtrl+Shift+Z");
+    }
     view_tab_bindings()
         .iter()
         .find(|(tab, _, _)| *tab == id)
@@ -325,13 +331,25 @@ pub fn build_native_menu<R: Runtime>(
     }
     let file_menu = Submenu::with_items(app, "File", true, &file_refs)?;
 
+    let edit_undo = item(
+        app,
+        actions::EDIT_UNDO,
+        "Undo",
+        default_accelerator(actions::EDIT_UNDO),
+    )?;
+    let edit_redo = item(
+        app,
+        actions::EDIT_REDO,
+        "Redo",
+        default_accelerator(actions::EDIT_REDO),
+    )?;
     let edit_menu = Submenu::with_items(
         app,
         "Edit",
         true,
         &[
-            &PredefinedMenuItem::undo(app, None)?,
-            &PredefinedMenuItem::redo(app, None)?,
+            &edit_undo,
+            &edit_redo,
             &PredefinedMenuItem::separator(app)?,
             &PredefinedMenuItem::cut(app, None)?,
             &PredefinedMenuItem::copy(app, None)?,

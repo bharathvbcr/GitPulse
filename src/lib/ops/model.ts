@@ -215,6 +215,9 @@ export interface OpSnapshotSummary {
   snapshot_oid: string;
   created_at: number;
   command: string;
+  origin: string;
+  kind: string;
+  target_seq: number | null;
   head_ref: string | null;
   head_oid: string | null;
   stash_oid: string | null;
@@ -244,6 +247,7 @@ export interface OpUndoOutcome {
   restored_refs: number;
   head_before: string | null;
   head_after: string | null;
+  inverse_seq: number | null;
 }
 
 export interface NonStandardRefSample {

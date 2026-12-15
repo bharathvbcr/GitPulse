@@ -167,6 +167,8 @@ impl Default for MenuState {
                 actions::AGENTS,
                 actions::PALETTE,
                 actions::CHECK_UPDATES,
+                actions::EDIT_UNDO,
+                actions::EDIT_REDO,
             ]
             .into_iter()
             .map(String::from)

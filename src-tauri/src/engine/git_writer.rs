@@ -1834,6 +1834,19 @@ Unset the local override with `git config --local --unset-all user.name` and \
         amend: bool,
         secrets: SecretPolicy,
     ) -> Result<String, CommandError> {
+        Self::commit_with_policy_snapshot(repo_path, message, amend, secrets, SnapshotMode::Skip)
+    }
+
+    /// [`Self::commit_with_policy`] with explicit [`SnapshotMode`]. Captures the
+    /// pre-op snapshot inside `repo_mutation_lock` after secret scanning and
+    /// identity checks pass, before running `git commit`.
+    pub fn commit_with_policy_snapshot(
+        repo_path: &str,
+        message: &str,
+        amend: bool,
+        secrets: SecretPolicy,
+        snapshot: SnapshotMode,
+    ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
         if message.trim().is_empty() && !(amend && message.is_empty()) {
             return Err("Commit message must not be empty".into());
@@ -1844,6 +1857,13 @@ Unset the local override with `git config --local --unset-all user.name` and \
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard_staged_secrets(&repo, &[], secrets)?;
+        Self::refuse_fixture_identity(&repo, amend)?;
+        let cmd = if amend {
+            "git commit --amend"
+        } else {
+            "git commit"
+        };
+        Self::maybe_record_pre_op_snapshot_locked(&repo, repo_path, cmd, snapshot)?;
         Self::commit_inner(&repo, message, amend)
     }
 
@@ -1887,6 +1907,18 @@ Unset the local override with `git config --local --unset-all user.name` and \
         message: &str,
         secrets: SecretPolicy,
     ) -> Result<String, CommandError> {
+        Self::quick_commit_with_policy_snapshot(repo_path, message, secrets, SnapshotMode::Skip)
+    }
+
+    /// [`Self::quick_commit_with_policy`] with explicit [`SnapshotMode`].
+    /// Captures a single pre-op snapshot for the compound add + commit mutation
+    /// inside `repo_mutation_lock` (internal `commit_inner` never snapshots).
+    pub fn quick_commit_with_policy_snapshot(
+        repo_path: &str,
+        message: &str,
+        secrets: SecretPolicy,
+        snapshot: SnapshotMode,
+    ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
         if message.trim().is_empty() {
             return Err("Commit message must not be empty".into());
@@ -1895,19 +1927,22 @@ Unset the local override with `git config --local --unset-all user.name` and \
         let _guard = _repo_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Self::quick_commit_inner(&repo, message, secrets)
+        Self::quick_commit_inner(&repo, repo_path, message, secrets, snapshot)
     }
 
     fn quick_commit_inner(
         repo: &Path,
+        repo_path: &str,
         message: &str,
         secrets: SecretPolicy,
+        snapshot: SnapshotMode,
     ) -> Result<String, CommandError> {
         Self::require_commit_identity(repo)?;
         let unmerged = git_text(repo, &["ls-files", "--unmerged"])?;
         if !unmerged.trim().is_empty() {
             return Err("Resolve merge conflicts before committing.".into());
         }
+        Self::maybe_record_pre_op_snapshot_locked(repo, repo_path, "git commit --all", snapshot)?;
         git_text(repo, Self::QUICK_COMMIT_ADD_ARGV)?;
         guard_staged_secrets(repo, &[], secrets)?;
         Self::commit_inner(repo, message, false)
@@ -2065,7 +2100,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         repo_path: &str,
         branch_name: &str,
     ) -> Result<CheckoutOutcome, CommandError> {
-        Self::checkout_branch_locked(repo_path, branch_name, None)
+        Self::checkout_branch_locked(repo_path, branch_name, None, SnapshotMode::Skip)
     }
 
     /// [`Self::checkout_branch`] for a caller whose policy gate approved
@@ -2077,13 +2112,24 @@ Unset the local override with `git config --local --unset-all user.name` and \
         branch_name: &str,
         judged: &[String],
     ) -> Result<CheckoutOutcome, CommandError> {
-        Self::checkout_branch_locked(repo_path, branch_name, Some(judged))
+        Self::checkout_branch_locked(repo_path, branch_name, Some(judged), SnapshotMode::Skip)
+    }
+
+    /// [`Self::checkout_branch_judged`] with explicit [`SnapshotMode`].
+    pub fn checkout_branch_judged_with_snapshot(
+        repo_path: &str,
+        branch_name: &str,
+        judged: &[String],
+        snapshot: SnapshotMode,
+    ) -> Result<CheckoutOutcome, CommandError> {
+        Self::checkout_branch_locked(repo_path, branch_name, Some(judged), snapshot)
     }
 
     fn checkout_branch_locked(
         repo_path: &str,
         branch_name: &str,
         judged: Option<&[String]>,
+        snapshot: SnapshotMode,
     ) -> Result<CheckoutOutcome, CommandError> {
         let repo = validate_repo(repo_path)?;
         let _repo_lock = repo_mutation_lock(&repo);
@@ -2102,6 +2148,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
                 .into());
             }
         }
+        Self::maybe_record_pre_op_snapshot_locked(&repo, repo_path, &argv.join(" "), snapshot)?;
         let args: Vec<&str> = argv[1..].iter().map(String::as_str).collect();
         git_text(&repo, &args)?;
         Self::checkout_outcome(&repo)
@@ -2121,12 +2168,22 @@ Unset the local override with `git config --local --unset-all user.name` and \
         repo_path: &str,
         revision: &str,
     ) -> Result<CheckoutOutcome, CommandError> {
+        Self::checkout_detached_with_snapshot(repo_path, revision, SnapshotMode::Skip)
+    }
+
+    /// [`Self::checkout_detached`] with explicit [`SnapshotMode`].
+    pub fn checkout_detached_with_snapshot(
+        repo_path: &str,
+        revision: &str,
+        snapshot: SnapshotMode,
+    ) -> Result<CheckoutOutcome, CommandError> {
         let argv = Self::checkout_detached_argv(revision)?;
         let repo = validate_repo(repo_path)?;
         let _repo_lock = repo_mutation_lock(&repo);
         let _guard = _repo_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::maybe_record_pre_op_snapshot_locked(&repo, repo_path, &argv.join(" "), snapshot)?;
         let args: Vec<&str> = argv[1..].iter().map(String::as_str).collect();
         git_text(&repo, &args)?;
         Self::checkout_outcome(&repo)
@@ -2555,12 +2612,23 @@ Unset the local override with `git config --local --unset-all user.name` and \
         branch_name: &str,
         start_point: Option<&str>,
     ) -> Result<(), CommandError> {
+        Self::create_branch_with_snapshot(repo_path, branch_name, start_point, SnapshotMode::Skip)
+    }
+
+    /// [`Self::create_branch`] with explicit [`SnapshotMode`].
+    pub fn create_branch_with_snapshot(
+        repo_path: &str,
+        branch_name: &str,
+        start_point: Option<&str>,
+        snapshot: SnapshotMode,
+    ) -> Result<(), CommandError> {
         let repo = validate_repo(repo_path)?;
         let _repo_lock = repo_mutation_lock(&repo);
         let _guard = _repo_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let argv = Self::create_branch_argv(branch_name, start_point)?;
+        Self::maybe_record_pre_op_snapshot_locked(&repo, repo_path, &argv.join(" "), snapshot)?;
         git_text(&repo, &Self::argv_refs(&argv)[1..])?;
         let resolved_parent = match start_point {
             None | Some("HEAD") => match crate::engine::git_reader::head_branch(&repo)? {
@@ -2597,6 +2665,16 @@ Unset the local override with `git config --local --unset-all user.name` and \
         branch_name: &str,
         force: bool,
     ) -> Result<String, CommandError> {
+        Self::delete_branch_with_snapshot(repo_path, branch_name, force, SnapshotMode::Skip)
+    }
+
+    /// [`Self::delete_branch`] with explicit [`SnapshotMode`].
+    pub fn delete_branch_with_snapshot(
+        repo_path: &str,
+        branch_name: &str,
+        force: bool,
+        snapshot: SnapshotMode,
+    ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
         let _repo_lock = repo_mutation_lock(&repo);
         let _guard = _repo_lock
@@ -2631,6 +2709,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
             .trim()
             .to_string();
         validate_oid(&tip)?;
+        Self::maybe_record_pre_op_snapshot_locked(&repo, repo_path, &argv.join(" "), snapshot)?;
         git_text(&repo, &Self::argv_refs(&argv)[1..])?;
         if validate_short_ref_name(branch_name).is_ok() {
             Self::clear_stack_metadata(&repo, branch_name)?;
@@ -2663,6 +2742,16 @@ Unset the local override with `git config --local --unset-all user.name` and \
         old_name: &str,
         new_name: &str,
     ) -> Result<(), CommandError> {
+        Self::rename_branch_with_snapshot(repo_path, old_name, new_name, SnapshotMode::Skip)
+    }
+
+    /// [`Self::rename_branch`] with explicit [`SnapshotMode`].
+    pub fn rename_branch_with_snapshot(
+        repo_path: &str,
+        old_name: &str,
+        new_name: &str,
+        snapshot: SnapshotMode,
+    ) -> Result<(), CommandError> {
         let repo = validate_repo(repo_path)?;
         let _repo_lock = repo_mutation_lock(&repo);
         let _guard = _repo_lock
@@ -2670,6 +2759,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let argv = Self::rename_branch_argv(old_name, new_name)?;
         let all_meta = Self::read_stack_metadata(&repo)?;
+        Self::maybe_record_pre_op_snapshot_locked(&repo, repo_path, &argv.join(" "), snapshot)?;
         git_text(&repo, &Self::argv_refs(&argv)[1..])?;
         if old_name != new_name {
             // `git branch -m` renames the ref only; move `<old>`'s persisted
@@ -2714,6 +2804,23 @@ Unset the local override with `git config --local --unset-all user.name` and \
         onto_commit: &str,
         steps: &[RebaseStep],
     ) -> Result<(), CommandError> {
+        Self::execute_rebase_sequence_with_snapshot(
+            repo_path,
+            onto_commit,
+            steps,
+            SnapshotMode::Skip,
+        )
+    }
+
+    /// [`Self::execute_rebase_sequence`] with explicit [`SnapshotMode`].
+    /// Records a single pre-op snapshot for the entire rebase sequence; internal
+    /// cherry-pick and amend sub-steps never record additional snapshots.
+    pub fn execute_rebase_sequence_with_snapshot(
+        repo_path: &str,
+        onto_commit: &str,
+        steps: &[RebaseStep],
+        snapshot: SnapshotMode,
+    ) -> Result<(), CommandError> {
         let repo = validate_repo(repo_path)?;
         let _repo_lock = repo_mutation_lock(&repo);
         let _guard = _repo_lock
@@ -2745,6 +2852,13 @@ Unset the local override with `git config --local --unset-all user.name` and \
         // A refused read is an error: taking it for "detached" would skip the
         // final `branch -f` and report success with HEAD left detached.
         let original_branch = crate::engine::git_reader::head_branch(&repo)?;
+
+        Self::maybe_record_pre_op_snapshot_locked(
+            &repo,
+            repo_path,
+            &format!("git rebase --onto {onto_commit}"),
+            snapshot,
+        )?;
 
         // Recovery must never swallow its own failure: the checkout outcome is
         // captured so a locked index or full disk cannot hide that HEAD was
@@ -3420,6 +3534,17 @@ Unset the local override with `git config --local --unset-all user.name` and \
         mode: MergeMode,
         gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
     ) -> Result<String, CommandError> {
+        Self::merge_branch_with_snapshot(repo_path, branch_name, mode, gate, SnapshotMode::Skip)
+    }
+
+    /// [`Self::merge_branch`] with explicit [`SnapshotMode`].
+    pub fn merge_branch_with_snapshot(
+        repo_path: &str,
+        branch_name: &str,
+        mode: MergeMode,
+        gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+        snapshot: SnapshotMode,
+    ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
         validate_short_ref_name(branch_name)?;
         let _repo_lock = repo_mutation_lock(&repo);
@@ -3427,6 +3552,13 @@ Unset the local override with `git config --local --unset-all user.name` and \
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if mode == MergeMode::Squash {
+            Self::require_commit_identity(&repo)?;
+            Self::maybe_record_pre_op_snapshot_locked(
+                &repo,
+                repo_path,
+                &format!("git merge --squash {branch_name}"),
+                snapshot,
+            )?;
             return Self::squash_merge_locked(&repo, branch_name, gate)
                 .map(|committed| {
                     if committed {
@@ -3443,6 +3575,12 @@ Unset the local override with `git config --local --unset-all user.name` and \
         }
         let argv = Self::merge_argv(branch_name, mode);
         gate(&argv)?;
+        Self::maybe_record_pre_op_snapshot_locked(
+            &repo,
+            repo_path,
+            &format!("git {}", argv.join(" ")),
+            snapshot,
+        )?;
         git_text(&repo, &argv)
     }
 
@@ -3843,6 +3981,18 @@ Unset the local override with `git config --local --unset-all user.name` and \
         onto: &str,
         upstream: &str,
     ) -> Result<String, CommandError> {
+        Self::execute_restack_with_snapshot(repo_canon, branch, onto, upstream, SnapshotMode::Skip)
+    }
+
+    /// [`Self::execute_restack`] with explicit [`SnapshotMode`]. Caller MUST
+    /// already hold `repo_mutation_lock(repo_canon)`.
+    pub fn execute_restack_with_snapshot(
+        repo_canon: &Path,
+        branch: &str,
+        onto: &str,
+        upstream: &str,
+        snapshot: SnapshotMode,
+    ) -> Result<String, CommandError> {
         validate_short_ref_name(branch)?;
         validate_short_ref_name(onto)?;
         // Upstream is either the validated `onto` fallback or a git-emitted
@@ -3872,6 +4022,14 @@ Unset the local override with `git config --local --unset-all user.name` and \
         // A refused read is an error, never "detached": the restore below
         // would then be skipped and the repository left on the wrong branch.
         let original_head = crate::engine::git_reader::head_branch(repo_canon)?;
+
+        let repo_str = repo_canon.to_string_lossy();
+        Self::maybe_record_pre_op_snapshot_locked(
+            repo_canon,
+            &repo_str,
+            &format!("git rebase --onto {onto} {upstream} {branch}"),
+            snapshot,
+        )?;
 
         if let OdbRestackOutcome::Applied { message } =
             Self::execute_restack_odb(repo_canon, branch, onto, upstream)?
@@ -3985,6 +4143,17 @@ Unset the local override with `git config --local --unset-all user.name` and \
         commit_id: Option<&str>,
         message: Option<&str>,
     ) -> Result<(), CommandError> {
+        Self::create_tag_with_snapshot(repo_path, tag_name, commit_id, message, SnapshotMode::Skip)
+    }
+
+    /// [`Self::create_tag`] with explicit [`SnapshotMode`].
+    pub fn create_tag_with_snapshot(
+        repo_path: &str,
+        tag_name: &str,
+        commit_id: Option<&str>,
+        message: Option<&str>,
+        snapshot: SnapshotMode,
+    ) -> Result<(), CommandError> {
         let repo = validate_repo(repo_path)?;
         let _repo_lock = repo_mutation_lock(&repo);
         let _guard = _repo_lock
@@ -3995,17 +4164,28 @@ Unset the local override with `git config --local --unset-all user.name` and \
         if message.is_some() {
             Self::refuse_fixture_identity(&repo, false)?;
         }
+        Self::maybe_record_pre_op_snapshot_locked(&repo, repo_path, &argv.join(" "), snapshot)?;
         git_text(&repo, &Self::argv_refs(&argv)[1..])?;
         Ok(())
     }
 
     pub fn delete_tag(repo_path: &str, tag_name: &str) -> Result<(), CommandError> {
+        Self::delete_tag_with_snapshot(repo_path, tag_name, SnapshotMode::Skip)
+    }
+
+    /// [`Self::delete_tag`] with explicit [`SnapshotMode`].
+    pub fn delete_tag_with_snapshot(
+        repo_path: &str,
+        tag_name: &str,
+        snapshot: SnapshotMode,
+    ) -> Result<(), CommandError> {
         let repo = validate_repo(repo_path)?;
         let _repo_lock = repo_mutation_lock(&repo);
         let _guard = _repo_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let argv = Self::delete_tag_argv(tag_name)?;
+        Self::maybe_record_pre_op_snapshot_locked(&repo, repo_path, &argv.join(" "), snapshot)?;
         git_text(&repo, &Self::argv_refs(&argv)[1..])?;
         Ok(())
     }
@@ -4019,6 +4199,15 @@ Unset the local override with `git config --local --unset-all user.name` and \
     /// the discard completed). A clean failure after a successful restore is
     /// also an error: the tree is half-discarded, and the caller must know.
     pub fn discard_changes(repo_path: &str, file_path: &str) -> Result<(), CommandError> {
+        Self::discard_changes_with_snapshot(repo_path, file_path, SnapshotMode::Skip)
+    }
+
+    /// [`Self::discard_changes`] with explicit [`SnapshotMode`].
+    pub fn discard_changes_with_snapshot(
+        repo_path: &str,
+        file_path: &str,
+        snapshot: SnapshotMode,
+    ) -> Result<(), CommandError> {
         let repo = validate_repo(repo_path)?;
         let _repo_lock = repo_mutation_lock(&repo);
         let _guard = _repo_lock
@@ -4028,6 +4217,12 @@ Unset the local override with `git config --local --unset-all user.name` and \
         // Existence before the fact is what separates "untracked file that
         // clean will remove" from a pathspec that never matched anything.
         let existed_before = std::fs::symlink_metadata(&dest).is_ok();
+        Self::maybe_record_pre_op_snapshot_locked(
+            &repo,
+            repo_path,
+            &format!("git restore {file_path}"),
+            snapshot,
+        )?;
         // Same :(literal) convention as stage/unstage: glob metacharacters in
         // a user path (notably "*") must match exactly themselves, never
         // expand across the working tree.
@@ -4060,6 +4255,27 @@ Unset the local override with `git config --local --unset-all user.name` and \
         message: Option<&str>,
         options: StashSaveOptions,
     ) -> Result<String, CommandError> {
+        let argv = options.argv(message);
+        Self::stash_save_inner(repo_path, &options, &argv, SnapshotMode::Skip)
+    }
+
+    /// [`Self::stash_save_with`] with explicit [`SnapshotMode`].
+    pub fn stash_save_with_snapshot(
+        repo_path: &str,
+        message: Option<&str>,
+        options: StashSaveOptions,
+        snapshot: SnapshotMode,
+    ) -> Result<String, CommandError> {
+        let argv = options.argv(message);
+        Self::stash_save_inner(repo_path, &options, &argv, snapshot)
+    }
+
+    fn stash_save_inner(
+        repo_path: &str,
+        options: &StashSaveOptions,
+        argv: &[String],
+        snapshot: SnapshotMode,
+    ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
         let _repo_lock = repo_mutation_lock(&repo);
         let _guard = _repo_lock
@@ -4067,7 +4283,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         options.validate_paths(&repo)?;
         Self::refuse_if_parked(&repo, "stash")?;
-        let argv = options.argv(message);
+        Self::maybe_record_pre_op_snapshot_locked(&repo, repo_path, &argv.join(" "), snapshot)?;
         let args: Vec<&str> = argv.iter().skip(1).map(String::as_str).collect();
         git_text(&repo, &args)
     }
@@ -4149,7 +4365,23 @@ Unset the local override with `git config --local --unset-all user.name` and \
         commits: &[String],
         no_commit: bool,
     ) -> Result<String, CommandError> {
-        Self::replay(repo_path, "cherry-pick", commits, no_commit)
+        Self::replay(
+            repo_path,
+            "cherry-pick",
+            commits,
+            no_commit,
+            SnapshotMode::Skip,
+        )
+    }
+
+    /// [`Self::cherry_pick`] with explicit [`SnapshotMode`].
+    pub fn cherry_pick_with_snapshot(
+        repo_path: &str,
+        commits: &[String],
+        no_commit: bool,
+        snapshot: SnapshotMode,
+    ) -> Result<String, CommandError> {
+        Self::replay(repo_path, "cherry-pick", commits, no_commit, snapshot)
     }
 
     /// Records the inverse of `commits` as new commits. Same parked-on-conflict
@@ -4159,7 +4391,17 @@ Unset the local override with `git config --local --unset-all user.name` and \
         commits: &[String],
         no_commit: bool,
     ) -> Result<String, CommandError> {
-        Self::replay(repo_path, "revert", commits, no_commit)
+        Self::replay(repo_path, "revert", commits, no_commit, SnapshotMode::Skip)
+    }
+
+    /// [`Self::revert`] with explicit [`SnapshotMode`].
+    pub fn revert_with_snapshot(
+        repo_path: &str,
+        commits: &[String],
+        no_commit: bool,
+        snapshot: SnapshotMode,
+    ) -> Result<String, CommandError> {
+        Self::replay(repo_path, "revert", commits, no_commit, snapshot)
     }
 
     fn replay(
@@ -4167,6 +4409,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         subcommand: &str,
         commits: &[String],
         no_commit: bool,
+        snapshot: SnapshotMode,
     ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
         Self::validate_replay_commits(commits)?;
@@ -4181,6 +4424,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
             Self::refuse_fixture_identity(&repo, false)?;
         }
         let argv = Self::replay_argv(subcommand, commits, no_commit);
+        Self::maybe_record_pre_op_snapshot_locked(&repo, repo_path, &argv.join(" "), snapshot)?;
         git_text(&repo, &argv[1..])
     }
 
@@ -4196,6 +4440,16 @@ Unset the local override with `git config --local --unset-all user.name` and \
     /// fifth mode, and the write gate sees a rendered line it can rank by
     /// destructiveness.
     pub fn reset(repo_path: &str, mode: ResetMode, target: &str) -> Result<String, CommandError> {
+        Self::reset_with_snapshot(repo_path, mode, target, SnapshotMode::Skip)
+    }
+
+    /// [`Self::reset`] with explicit [`SnapshotMode`].
+    pub fn reset_with_snapshot(
+        repo_path: &str,
+        mode: ResetMode,
+        target: &str,
+        snapshot: SnapshotMode,
+    ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
         validate_oid_or_revision(target)?;
         let _repo_lock = repo_mutation_lock(&repo);
@@ -4206,6 +4460,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         // ending it; the user wants abort, and the banner offers it.
         Self::refuse_if_parked(&repo, "reset")?;
         let argv = Self::reset_argv(mode, target);
+        Self::maybe_record_pre_op_snapshot_locked(&repo, repo_path, &argv.join(" "), snapshot)?;
         git_text(&repo, &argv[1..])
     }
 
@@ -5280,13 +5535,64 @@ pub const OP_REF_PREFIX: &str = "refs/gitpulse/ops/";
 pub const MAX_OPS: usize = 50;
 /// Snapshot retention window in seconds before automatic expiry pruning (7 days).
 pub const OP_EXPIRY_SECS: u64 = 7 * 24 * 3600;
-const OP_SNAPSHOT_VERSION: u32 = 1;
+const OP_SNAPSHOT_VERSION: u32 = 2;
 /// Ids tried for one snapshot before a ref collision is reported as a failure.
 const OP_SEQ_ATTEMPTS: usize = 16;
 const OP_SNAPSHOT_PARENT_CAP: usize = 64;
 const OP_MAX_LIST_LIMIT: usize = 200;
 
-/// One recorded ref in an agent operation snapshot alongside its current live target.
+/// Origin of a recorded pre-operation snapshot (`"ui"` or `"agent"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotOrigin {
+    Ui,
+    Agent,
+}
+
+impl SnapshotOrigin {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ui => "ui",
+            Self::Agent => "agent",
+        }
+    }
+}
+
+/// Kind of snapshot stored under `refs/gitpulse/ops/<seq>` (`"op"` or `"undo"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotKind {
+    Op,
+    Undo,
+}
+
+impl SnapshotKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Op => "op",
+            Self::Undo => "undo",
+        }
+    }
+}
+
+/// Controls whether a `GitWriter` mutation records a pre-op snapshot inside
+/// `repo_mutation_lock` before mutating refs or the working tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotMode {
+    /// Capture a pre-op snapshot attributed to `origin` before mutating.
+    Record { origin: SnapshotOrigin },
+    /// Skip snapshot capture (for internal sub-operations of compound writes
+    /// or non-interactive callers).
+    Skip,
+}
+
+fn default_snapshot_origin() -> String {
+    SnapshotOrigin::Agent.as_str().to_string()
+}
+
+fn default_snapshot_kind() -> String {
+    SnapshotKind::Op.as_str().to_string()
+}
+
+/// One recorded ref in an operation snapshot alongside its current live target.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpRefEntry {
     pub refname: String,
@@ -5294,7 +5600,7 @@ pub struct OpRefEntry {
     pub current_oid: Option<String>,
 }
 
-/// Summary of one pre-op snapshot commit stored under `refs/gitpulse/ops/<seq>`.
+/// Summary of one pre-op or pre-undo snapshot commit stored under `refs/gitpulse/ops/<seq>`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpSnapshotSummary {
     pub seq: u64,
@@ -5302,13 +5608,16 @@ pub struct OpSnapshotSummary {
     pub snapshot_oid: String,
     pub created_at: i64,
     pub command: String,
+    pub origin: String,
+    pub kind: String,
+    pub target_seq: Option<u64>,
     pub head_ref: Option<String>,
     pub head_oid: Option<String>,
     pub stash_oid: Option<String>,
     pub refs: Vec<OpRefEntry>,
 }
 
-/// Bounded list of agent operation snapshots, newest first.
+/// Bounded list of operation snapshots, newest first.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpSnapshotList {
     pub entries: Vec<OpSnapshotSummary>,
@@ -5339,6 +5648,7 @@ pub struct OpUndoOutcome {
     pub restored_refs: usize,
     pub head_before: Option<String>,
     pub head_after: Option<String>,
+    pub inverse_seq: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -5353,6 +5663,12 @@ struct OpSnapshotPayload {
     seq: u64,
     created_at: i64,
     command: String,
+    #[serde(default = "default_snapshot_origin")]
+    origin: String,
+    #[serde(default = "default_snapshot_kind")]
+    kind: String,
+    #[serde(default)]
+    target_seq: Option<u64>,
     head_ref: Option<String>,
     head_oid: Option<String>,
     stash_oid: Option<String>,
@@ -6259,21 +6575,82 @@ impl GitWriter {
             return Err(OP_DEADLINE_PASSED.into());
         }
 
-        let head_ref = read_head_symbolic_ref(&repo)?;
-        let head_oid = read_head_oid(&repo)?;
-        let live_refs = read_heads_and_tags(&repo)?;
-        let stash_oid = crate::engine::stash::stash_create_in(&repo)?;
-        let tree_oid = resolve_snapshot_tree_oid(&repo, head_oid.as_deref())?;
-        let absent_oid = repo_absent_oid(&repo, head_oid.as_deref(), &live_refs)?;
+        Self::record_op_snapshot_locked(
+            &repo,
+            repo_path,
+            command,
+            SnapshotOrigin::Agent,
+            SnapshotKind::Op,
+            None,
+            session_id,
+            task_id,
+            now_ms,
+            max_ops,
+            expiry_secs,
+            ask,
+        )
+    }
 
-        let existing_tips = list_op_ref_tips(&repo)?;
+    /// Captures a pre-op snapshot under an already-held `repo_mutation_lock`
+    /// when `snapshot` is [`SnapshotMode::Record`]. No-op for [`SnapshotMode::Skip`].
+    fn maybe_record_pre_op_snapshot_locked(
+        repo: &Path,
+        repo_path: &str,
+        command: &str,
+        snapshot: SnapshotMode,
+    ) -> Result<(), CommandError> {
+        let SnapshotMode::Record { origin } = snapshot else {
+            return Ok(());
+        };
+        Self::record_op_snapshot_locked(
+            repo,
+            repo_path,
+            command,
+            origin,
+            SnapshotKind::Op,
+            None,
+            None,
+            None,
+            crate::ledger::ids::now_millis(),
+            MAX_OPS,
+            OP_EXPIRY_SECS,
+            &OpAsk::default(),
+        )?;
+        Ok(())
+    }
+
+    /// Core snapshot writer. Caller MUST hold `repo_mutation_lock(repo)`.
+    #[allow(clippy::too_many_arguments)]
+    fn record_op_snapshot_locked(
+        repo: &Path,
+        repo_path: &str,
+        command: &str,
+        origin: SnapshotOrigin,
+        kind: SnapshotKind,
+        target_seq: Option<u64>,
+        session_id: Option<&str>,
+        task_id: Option<&str>,
+        now_ms: u64,
+        max_ops: usize,
+        expiry_secs: u64,
+        ask: &OpAsk<'_>,
+    ) -> Result<OpSnapshotSummary, CommandError> {
+        let deadline_passed = || ask.deadline.is_some_and(|deadline| deadline.has_passed());
+        let head_ref = read_head_symbolic_ref(repo)?;
+        let head_oid = read_head_oid(repo)?;
+        let live_refs = read_heads_and_tags(repo)?;
+        let stash_oid = crate::engine::stash::stash_create_in(repo)?;
+        let tree_oid = resolve_snapshot_tree_oid(repo, head_oid.as_deref())?;
+        let absent_oid = repo_absent_oid(repo, head_oid.as_deref(), &live_refs)?;
+
+        let existing_tips = list_op_ref_tips(repo)?;
         let mut next_seq = existing_tips
             .last()
             .map(|(seq, _, _)| seq.saturating_add(1))
             .unwrap_or(1);
         #[cfg(test)]
         if let Some(oid) = head_oid.as_deref() {
-            plant_racing_op_refs(&repo, oid);
+            plant_racing_op_refs(repo, oid);
         }
         let created_at = i64::try_from(now_ms / 1000).unwrap_or(i64::MAX);
         let redacted_command = crate::ledger::redact::text(command);
@@ -6319,7 +6696,7 @@ impl GitWriter {
                 pin_args.push("-F".into());
                 pin_args.push("-".into());
                 let pin_arg_refs: Vec<&str> = pin_args.iter().map(String::as_str).collect();
-                let pin_run = git_captured_with_stdin(&repo, &pin_arg_refs, PIN_COMMIT_MESSAGE)?;
+                let pin_run = git_captured_with_stdin(repo, &pin_arg_refs, PIN_COMMIT_MESSAGE)?;
                 if !pin_run.success {
                     return Err(format!(
                         "Failed to write op snapshot gc-pin commit object: {}",
@@ -6335,6 +6712,9 @@ impl GitWriter {
             capped
         };
 
+        let origin_str = origin.as_str().to_string();
+        let kind_str = kind.as_str().to_string();
+
         let mut attempt = 0;
         let (op_ref, snapshot_oid) = loop {
             let op_ref = format!("{OP_REF_PREFIX}{next_seq}");
@@ -6343,6 +6723,9 @@ impl GitWriter {
                 seq: next_seq,
                 created_at,
                 command: redacted_command.clone(),
+                origin: origin_str.clone(),
+                kind: kind_str.clone(),
+                target_seq,
                 head_ref: head_ref.clone(),
                 head_oid: head_oid.clone(),
                 stash_oid: stash_oid.clone(),
@@ -6368,7 +6751,7 @@ impl GitWriter {
             args.push("-F".into());
             args.push("-".into());
             let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-            let commit_run = git_captured_with_stdin(&repo, &arg_refs, &payload_bytes)?;
+            let commit_run = git_captured_with_stdin(repo, &arg_refs, &payload_bytes)?;
             if !commit_run.success {
                 return Err(format!(
                     "Failed to write op snapshot commit object: {}",
@@ -6392,7 +6775,7 @@ impl GitWriter {
             // overwrites a ref that appeared after the tips were listed (another
             // process, or a ref the listing could not see). On that collision the
             // next id is tried, bounded, with the payload rebuilt for the new seq.
-            let ref_run = git_captured(&repo, &["update-ref", &op_ref, &snapshot_oid, absent_oid])?;
+            let ref_run = git_captured(repo, &["update-ref", &op_ref, &snapshot_oid, absent_oid])?;
             if ref_run.success {
                 break (op_ref, snapshot_oid);
             }
@@ -6401,7 +6784,7 @@ impl GitWriter {
                 return Err(format!("Failed to record snapshot ref {op_ref}: {stderr}").into());
             }
             log::warn!("op snapshot ref {op_ref} already exists; retrying with the next id");
-            let listed_next = list_op_ref_tips(&repo)?
+            let listed_next = list_op_ref_tips(repo)?
                 .last()
                 .map(|(seq, _, _)| seq.saturating_add(1))
                 .unwrap_or(1);
@@ -6414,7 +6797,7 @@ impl GitWriter {
         // does next: a failed prune is reported on the snapshot's own ledger
         // row, never as a failed snapshot.
         let prune_error =
-            match prune_op_snapshots_locked(&repo, created_at, max_ops, expiry_secs, keep) {
+            match prune_op_snapshots_locked(repo, created_at, max_ops, expiry_secs, keep) {
                 Ok(_) => None,
                 Err(err) => {
                     log::warn!(
@@ -6455,6 +6838,9 @@ impl GitWriter {
             snapshot_oid,
             created_at,
             command: redacted_command,
+            origin: origin_str,
+            kind: kind_str,
+            target_seq,
             head_ref,
             head_oid,
             stash_oid,
@@ -6515,6 +6901,9 @@ impl GitWriter {
                 snapshot_oid,
                 created_at: payload.created_at,
                 command: payload.command,
+                origin: payload.origin,
+                kind: payload.kind,
+                target_seq: payload.target_seq,
                 head_ref: payload.head_ref,
                 head_oid: payload.head_oid,
                 stash_oid: payload.stash_oid,
@@ -6564,7 +6953,9 @@ impl GitWriter {
     /// `git update-ref --stdin -z`. Refuses before touching any ref if a
     /// multi-step operation is parked, the working tree is dirty without
     /// `confirm_dirty`, or any expected ref moved since review (naming every
-    /// moved ref). Appends a `git.op.undo` ledger row with `before_ref`/`after_ref`.
+    /// moved ref). Records an inverse snapshot (`kind = "undo"` when undoing
+    /// an `"op"`, or `kind = "op"` when redoing an `"undo"`) before applying
+    /// the CAS restore so every Undo is redoable and every Redo is undoable.
     pub(crate) fn undo_op_snapshot_with_gate(
         repo_path: &str,
         plan: &OpUndoPlan,
@@ -6575,8 +6966,121 @@ impl GitWriter {
         let _guard = lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::undo_op_snapshot_locked(&repo, repo_path, plan, gate)
+    }
 
-        if let Some(parked) = crate::engine::repo_op::detect(&repo)? {
+    /// Undoes the latest active operation on the repository's undo stack by
+    /// resolving the target snapshot and its live CAS expectations under
+    /// `repo_mutation_lock`, then restoring it via [`Self::undo_op_snapshot_locked`].
+    pub fn undo_latest_op_snapshot_with_gate(
+        repo_path: &str,
+        confirm_dirty: bool,
+        gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    ) -> Result<OpUndoOutcome, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let lock = repo_mutation_lock(&repo);
+        let _guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (undo_stack, _) = Self::resolve_undo_redo_stacks_locked(&repo)?;
+        let target_seq = undo_stack
+            .last()
+            .copied()
+            .ok_or_else(|| CommandError::plain("Nothing to undo in this repository."))?;
+        let plan = Self::build_undo_plan_locked(&repo, target_seq, confirm_dirty)?;
+        Self::undo_op_snapshot_locked(&repo, repo_path, &plan, gate)
+    }
+
+    /// Redoes the latest undone operation on the repository's redo stack by
+    /// replaying the pre-undo snapshot through [`Self::undo_op_snapshot_locked`].
+    pub fn redo_op_snapshot_with_gate(
+        repo_path: &str,
+        confirm_dirty: bool,
+        gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    ) -> Result<OpUndoOutcome, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let lock = repo_mutation_lock(&repo);
+        let _guard = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (_, redo_stack) = Self::resolve_undo_redo_stacks_locked(&repo)?;
+        let target_seq = redo_stack
+            .last()
+            .copied()
+            .ok_or_else(|| CommandError::plain("Nothing to redo in this repository."))?;
+        let plan = Self::build_undo_plan_locked(&repo, target_seq, confirm_dirty)?;
+        Self::undo_op_snapshot_locked(&repo, repo_path, &plan, gate)
+    }
+
+    /// Replays snapshots under `refs/gitpulse/ops/*` in ascending sequence order
+    /// to derive `(undo_stack, redo_stack)` of snapshot sequence numbers.
+    fn resolve_undo_redo_stacks_locked(repo: &Path) -> Result<(Vec<u64>, Vec<u64>), CommandError> {
+        let tips = list_op_ref_tips(repo)?;
+        let mut undo_stack: Vec<u64> = Vec::new();
+        let mut redo_stack: Vec<u64> = Vec::new();
+        for (seq, op_ref, snapshot_oid) in tips {
+            let Ok(payload) = read_op_payload(repo, seq, &op_ref, &snapshot_oid) else {
+                continue;
+            };
+            if payload.kind == SnapshotKind::Undo.as_str() {
+                if let Some(target) = payload.target_seq {
+                    if let Some(pos) = undo_stack.iter().rposition(|&s| s == target) {
+                        undo_stack.truncate(pos);
+                    }
+                }
+                redo_stack.push(seq);
+            } else {
+                if let Some(target) = payload.target_seq {
+                    if let Some(pos) = redo_stack.iter().rposition(|&s| s == target) {
+                        redo_stack.truncate(pos);
+                    }
+                } else {
+                    redo_stack.clear();
+                }
+                undo_stack.push(seq);
+            }
+        }
+        Ok((undo_stack, redo_stack))
+    }
+
+    fn build_undo_plan_locked(
+        repo: &Path,
+        seq: u64,
+        confirm_dirty: bool,
+    ) -> Result<OpUndoPlan, CommandError> {
+        let op_ref = format!("{OP_REF_PREFIX}{seq}");
+        let tips = list_op_ref_tips(repo)?;
+        let (_, _, snapshot_oid) = tips
+            .into_iter()
+            .find(|(s, _, _)| *s == seq)
+            .ok_or_else(|| format!("Op snapshot {op_ref} does not exist"))?;
+        let payload = read_op_payload(repo, seq, &op_ref, &snapshot_oid)?;
+        let live_refs: HashMap<String, String> = read_heads_and_tags(repo)?
+            .into_iter()
+            .map(|r| (r.refname, r.oid))
+            .collect();
+        let expected_refs = payload
+            .refs
+            .into_iter()
+            .map(|r| OpUndoExpectation {
+                expected_oid: live_refs.get(&r.refname).cloned(),
+                refname: r.refname,
+            })
+            .collect();
+        Ok(OpUndoPlan {
+            seq,
+            expected_refs,
+            confirm_dirty,
+        })
+    }
+
+    fn undo_op_snapshot_locked(
+        repo: &Path,
+        repo_path: &str,
+        plan: &OpUndoPlan,
+        gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    ) -> Result<OpUndoOutcome, CommandError> {
+        if let Some(parked) = crate::engine::repo_op::detect(repo)? {
             return Err(format!(
                 "Cannot undo op snapshot while a {} is in progress. Finish or abort it first.",
                 parked.kind.label()
@@ -6585,17 +7089,17 @@ impl GitWriter {
         }
 
         let op_ref = format!("{OP_REF_PREFIX}{}", plan.seq);
-        let tips = list_op_ref_tips(&repo)?;
+        let tips = list_op_ref_tips(repo)?;
         let (_, _, snapshot_oid) = tips
             .into_iter()
             .find(|(s, _, _)| *s == plan.seq)
             .ok_or_else(|| format!("Op snapshot {op_ref} does not exist"))?;
-        let payload = read_op_payload(&repo, plan.seq, &op_ref, &snapshot_oid)?;
+        let payload = read_op_payload(repo, plan.seq, &op_ref, &snapshot_oid)?;
 
-        let head_before = read_head_oid(&repo)?;
-        let head_sym_before = read_head_symbolic_ref(&repo)?;
-        let live_rows = read_heads_and_tags(&repo)?;
-        let absent_oid = repo_absent_oid(&repo, head_before.as_deref(), &live_rows)?;
+        let head_before = read_head_oid(repo)?;
+        let head_sym_before = read_head_symbolic_ref(repo)?;
+        let live_rows = read_heads_and_tags(repo)?;
+        let absent_oid = repo_absent_oid(repo, head_before.as_deref(), &live_rows)?;
         let live_map: HashMap<String, String> =
             live_rows.into_iter().map(|r| (r.refname, r.oid)).collect();
 
@@ -6646,7 +7150,7 @@ impl GitWriter {
             .into());
         }
 
-        if !plan.confirm_dirty && working_tree_has_user_changes(&repo)? {
+        if !plan.confirm_dirty && working_tree_has_user_changes(repo)? {
             return Err(
                 "Working tree has uncommitted changes; confirm dirty-worktree overwrite before undoing this op."
                     .into(),
@@ -6658,7 +7162,7 @@ impl GitWriter {
         if let Some(ref stash_oid) = payload.stash_oid {
             validate_oid(stash_oid)?;
             let check = git_captured(
-                &repo,
+                repo,
                 &["cat-file", "-e", &format!("{stash_oid}^{{commit}}")],
             )?;
             if !check.success {
@@ -6692,6 +7196,41 @@ impl GitWriter {
 
         if !payload.refs.is_empty() || !created_refs.is_empty() {
             gate(&["git", "update-ref", "--stdin"])?;
+        }
+
+        // All safety checks and policy gates passed. Record the inverse snapshot
+        // before mutating any ref so this restore is itself reversible (Redo for
+        // an Undo, or Undo for a Redo).
+        let inverse_kind = if payload.kind == SnapshotKind::Undo.as_str() {
+            SnapshotKind::Op
+        } else {
+            SnapshotKind::Undo
+        };
+        let inverse_command = if inverse_kind == SnapshotKind::Undo {
+            format!("undo: {}", payload.command)
+        } else {
+            payload
+                .command
+                .strip_prefix("undo: ")
+                .unwrap_or(&payload.command)
+                .to_string()
+        };
+        let inverse_snap = Self::record_op_snapshot_locked(
+            repo,
+            repo_path,
+            &inverse_command,
+            SnapshotOrigin::Ui,
+            inverse_kind,
+            Some(plan.seq),
+            None,
+            None,
+            crate::ledger::ids::now_millis(),
+            MAX_OPS,
+            OP_EXPIRY_SECS,
+            &OpAsk::default(),
+        )?;
+
+        if !payload.refs.is_empty() || !created_refs.is_empty() {
             let mut batch = Vec::new();
             batch.extend_from_slice(b"start\0");
             for recorded in &payload.refs {
@@ -6716,7 +7255,7 @@ impl GitWriter {
             }
             batch.extend_from_slice(b"prepare\0commit\0");
 
-            let run = git_captured_with_stdin(&repo, &["update-ref", "--stdin", "-z"], &batch)?;
+            let run = git_captured_with_stdin(repo, &["update-ref", "--stdin", "-z"], &batch)?;
             if !run.success {
                 return Err(format!(
                     "Atomic CAS update-ref failed for snapshot {}: {}",
@@ -6731,33 +7270,33 @@ impl GitWriter {
         if let Some(sym) = &payload.head_ref {
             validate_agent_ref_name(sym)?;
             if head_sym_before.as_deref() != Some(sym.as_str()) {
-                git_text(&repo, &["symbolic-ref", "HEAD", sym])?;
+                git_text(repo, &["symbolic-ref", "HEAD", sym])?;
                 head_target_changed = true;
             }
         } else if let Some(detached_oid) = &payload.head_oid {
             validate_oid(detached_oid)?;
             if head_sym_before.is_some() || head_before.as_deref() != Some(detached_oid.as_str()) {
-                git_text(&repo, &["update-ref", "--no-deref", "HEAD", detached_oid])?;
+                git_text(repo, &["update-ref", "--no-deref", "HEAD", detached_oid])?;
                 head_target_changed = true;
             }
         }
 
-        let head_after = read_head_oid(&repo)?;
+        let head_after = read_head_oid(repo)?;
         if (head_before != head_after
             || head_target_changed
             || (plan.confirm_dirty && payload.stash_oid.is_some()))
             && head_after.is_some()
         {
-            git_text(&repo, &["read-tree", "--reset", "-u", "HEAD"])?;
+            git_text(repo, &["read-tree", "--reset", "-u", "HEAD"])?;
         }
 
         if let Some(ref stash_oid) = payload.stash_oid {
-            let apply = git_captured(&repo, &["stash", "apply", "--index", stash_oid])?;
+            let apply = git_captured(repo, &["stash", "apply", "--index", stash_oid])?;
             if !apply.success {
                 // Clear any half-applied conflict markers/unmerged entries without
                 // dropping `stash_oid` (which remains pinned under `op_ref`).
                 if head_after.is_some() {
-                    let _ = git_text(&repo, &["read-tree", "--reset", "-u", "HEAD"]);
+                    let _ = git_text(repo, &["read-tree", "--reset", "-u", "HEAD"]);
                 }
                 let stderr = String::from_utf8_lossy(&apply.stderr).trim().to_string();
                 let stdout = String::from_utf8_lossy(&apply.stdout).trim().to_string();
@@ -6788,6 +7327,7 @@ impl GitWriter {
             restored_refs,
             head_before,
             head_after,
+            inverse_seq: Some(inverse_snap.seq),
         })
     }
 

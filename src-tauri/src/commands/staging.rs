@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::engine::git_writer::SecretPolicy;
+use crate::engine::{SnapshotMode, SnapshotOrigin};
 use crate::ipc_error::CommandError;
 
 #[tauri::command(async)]
@@ -134,11 +135,14 @@ pub async fn cmd_commit(
             argv
         };
         let policy = guard(&repo_path, &argv)?;
-        let output = GitWriter::commit_with_policy(
+        let output = GitWriter::commit_with_policy_snapshot(
             &repo_path,
             &message,
             amend,
             secret_policy(allow_secrets),
+            SnapshotMode::Record {
+                origin: SnapshotOrigin::Ui,
+            },
         )?;
         // After the commit landed, and unable to fail it: a local caller
         // record of the type the user actually committed, when that setting
@@ -170,10 +174,13 @@ pub async fn cmd_quick_commit(
         let commit_argv: Vec<&str> = commit_owned.iter().map(String::as_str).collect();
         let commit_policy = guard(&repo_path, &commit_argv)?;
         let policy = strictest_verdict(add_policy, commit_policy);
-        let output = GitWriter::quick_commit_with_policy(
+        let output = GitWriter::quick_commit_with_policy_snapshot(
             &repo_path,
             &message,
             secret_policy(allow_secrets),
+            SnapshotMode::Record {
+                origin: SnapshotOrigin::Ui,
+            },
         )?;
         crate::lappi::record_commit_outcome(&repo_path, &message);
         Ok(Guarded { policy, output })
@@ -192,7 +199,13 @@ pub async fn cmd_discard_changes(
     off_thread(move || {
         let op = discard_file_op(&repo_path, &file_path);
         let policy = guard_file(&repo_path, &file_path, op)?;
-        GitWriter::discard_changes(&repo_path, &file_path)?;
+        GitWriter::discard_changes_with_snapshot(
+            &repo_path,
+            &file_path,
+            SnapshotMode::Record {
+                origin: SnapshotOrigin::Ui,
+            },
+        )?;
         Ok(Guarded { policy, output: () })
     })
     .await

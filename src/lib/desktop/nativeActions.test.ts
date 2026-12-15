@@ -11,6 +11,8 @@ function handlers(): NativeMenuHandlers & { calls: string[] } {
     focusAgent: (id) => calls.push(`focusAgent:${id}`),
     clearRecents: () => calls.push("clearRecents"),
     checkUpdates: () => calls.push("checkUpdates"),
+    editUndo: () => calls.push("editUndo"),
+    editRedo: () => calls.push("editRedo"),
     stageAll: () => calls.push("stageAll"),
     unstageAll: () => calls.push("unstageAll"),
     createBranch: () => calls.push("createBranch"),
@@ -221,6 +223,8 @@ describe("dispatchNativeMenu — every id reaches its own handler", () => {
   const ROUTES: Array<[string, string, string]> = [
     ["clear-recents", "clearRecents", "clearRecents"],
     ["check-updates", "checkUpdates", "checkUpdates"],
+    ["edit-undo", "editUndo", "editUndo"],
+    ["edit-redo", "editRedo", "editRedo"],
     ["stage-all", "stageAll", "stageAll"],
     ["unstage-all", "unstageAll", "unstageAll"],
     ["create-branch", "createBranch", "createBranch"],

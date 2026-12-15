@@ -241,6 +241,7 @@
   import "./lib/diff/conflictSession";
   import { flushPendingWrites } from "./lib/async/deferredWrite";
   import { isSettingsSectionId, type SettingsSectionId } from "./lib/ui/settingsSections";
+  import { undoStore } from "./lib/ops/undoStore";
 
   const isPopoutMode =
     typeof window !== "undefined" && /[?&]popout=(diff|terminal)\b/.test(window.location.search);
@@ -1012,10 +1013,23 @@
 
     const handleGlobalKeydown = (e: KeyboardEvent) => {
       if (shouldSkipWebviewShortcut(e, isTauri())) return;
-      const isInput =
-        e.target instanceof HTMLInputElement ||
-        e.target instanceof HTMLTextAreaElement ||
-        (e.target as HTMLElement | null)?.isContentEditable;
+      const isTextInputElement = (el: EventTarget | null): boolean =>
+        el instanceof HTMLInputElement ||
+        el instanceof HTMLTextAreaElement ||
+        (el instanceof HTMLElement &&
+          (el.isContentEditable || el.getAttribute("role") === "textbox"));
+      const isScopedUndoContext = (el: EventTarget | null): boolean => {
+        if (isTextInputElement(el)) return true;
+        if (el instanceof HTMLElement) {
+          if (el.closest(".xterm, [data-task-board], [data-conflict-editor]")) return true;
+        }
+        const surface = get(interfaceStore).globalSurface;
+        if (surface !== "repository") return true;
+        const repoState = get(repoStore);
+        if (repoState.activeTab === "work" && repoState.viewSections.work === "tasks") return true;
+        return false;
+      };
+      const isInput = isTextInputElement(e.target);
       const os = get(hostPlatform).os;
       const disabledFeatures = get(featureStore).disabled;
       const matched = resolveKeymap(get(interfaceStore).keymapOverrides, os).find((b) => {
@@ -1145,6 +1159,19 @@
             ) {
               e.preventDefault();
               focusPageSearch();
+              return;
+            }
+            break;
+          case "git.undo":
+          case "git.redo":
+            if (
+              !e.defaultPrevented &&
+              !isImeComposition(e) &&
+              $repoStore.currentPath &&
+              !isScopedUndoContext(e.target)
+            ) {
+              e.preventDefault();
+              void (matched.id === "git.undo" ? undoStore.undoLatest() : undoStore.redoLatest());
               return;
             }
             break;
@@ -1291,6 +1318,54 @@
         canDispatchMenuEvent(event, get(nativeMenuState), get(repoStore)),
       open: () => void repoStore.pickAndOpenRepo(),
       clone: openCloneDialog,
+      editUndo: () => {
+        const active = document.activeElement;
+        if (
+          active instanceof HTMLInputElement ||
+          active instanceof HTMLTextAreaElement ||
+          (active instanceof HTMLElement &&
+            (active.isContentEditable || active.getAttribute("role") === "textbox"))
+        ) {
+          document.execCommand("undo");
+          return;
+        }
+        if (active instanceof HTMLElement && active.closest(".xterm, [data-task-board], [data-conflict-editor]")) {
+          return;
+        }
+        const surface = get(interfaceStore).globalSurface;
+        const repoState = get(repoStore);
+        if (
+          surface === "repository" &&
+          repoState.currentPath &&
+          !(repoState.activeTab === "work" && repoState.viewSections.work === "tasks")
+        ) {
+          void undoStore.undoLatest();
+        }
+      },
+      editRedo: () => {
+        const active = document.activeElement;
+        if (
+          active instanceof HTMLInputElement ||
+          active instanceof HTMLTextAreaElement ||
+          (active instanceof HTMLElement &&
+            (active.isContentEditable || active.getAttribute("role") === "textbox"))
+        ) {
+          document.execCommand("redo");
+          return;
+        }
+        if (active instanceof HTMLElement && active.closest(".xterm, [data-task-board], [data-conflict-editor]")) {
+          return;
+        }
+        const surface = get(interfaceStore).globalSurface;
+        const repoState = get(repoStore);
+        if (
+          surface === "repository" &&
+          repoState.currentPath &&
+          !(repoState.activeTab === "work" && repoState.viewSections.work === "tasks")
+        ) {
+          void undoStore.redoLatest();
+        }
+      },
       settings: () => {
         isSettingsModalOpen = true;
       },

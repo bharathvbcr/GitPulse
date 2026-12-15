@@ -43,6 +43,8 @@ export interface NativeMenuHandlers {
   focusAgent: (id: string) => void;
   clearRecents: () => void;
   checkUpdates: () => void;
+  editUndo: () => void;
+  editRedo: () => void;
   stageAll: () => void;
   unstageAll: () => void;
   createBranch: () => void;
@@ -124,6 +126,12 @@ export function dispatchNativeMenu(
       return true;
     case "check-updates":
       handlers.checkUpdates();
+      return true;
+    case "edit-undo":
+      handlers.editUndo();
+      return true;
+    case "edit-redo":
+      handlers.editRedo();
       return true;
     case "stage-all":
       handlers.stageAll();

@@ -2,6 +2,8 @@
 
 pub const CLEAR_RECENTS: &str = "clear-recents";
 pub const CHECK_UPDATES: &str = "check-updates";
+pub const EDIT_UNDO: &str = "edit-undo";
+pub const EDIT_REDO: &str = "edit-redo";
 pub const STAGE_ALL: &str = "stage-all";
 pub const UNSTAGE_ALL: &str = "unstage-all";
 pub const CREATE_BRANCH: &str = "create-branch";
@@ -141,6 +143,8 @@ pub enum NativeAction {
     FocusAgent(String),
     ClearRecents,
     CheckUpdates,
+    EditUndo,
+    EditRedo,
     StageAll,
     UnstageAll,
     CreateBranch,
@@ -226,6 +230,8 @@ impl NativeAction {
         Some(match id {
             CLEAR_RECENTS => Self::ClearRecents,
             CHECK_UPDATES => Self::CheckUpdates,
+            EDIT_UNDO => Self::EditUndo,
+            EDIT_REDO => Self::EditRedo,
             STAGE_ALL => Self::StageAll,
             UNSTAGE_ALL => Self::UnstageAll,
             CREATE_BRANCH => Self::CreateBranch,
@@ -300,6 +306,8 @@ impl NativeAction {
             Self::FocusAgent(_) => FOCUS_AGENT,
             Self::ClearRecents => CLEAR_RECENTS,
             Self::CheckUpdates => CHECK_UPDATES,
+            Self::EditUndo => EDIT_UNDO,
+            Self::EditRedo => EDIT_REDO,
             Self::StageAll => STAGE_ALL,
             Self::UnstageAll => UNSTAGE_ALL,
             Self::CreateBranch => CREATE_BRANCH,

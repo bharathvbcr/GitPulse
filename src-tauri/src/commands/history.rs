@@ -1,6 +1,7 @@
 //! History-rewriting commands: rebase, merge, restack, stash, cherry-pick, revert, reset.
 
 use super::*;
+use crate::engine::{SnapshotMode, SnapshotOrigin};
 use crate::ipc_error::CommandError;
 
 #[tauri::command(async)]
@@ -25,7 +26,14 @@ pub async fn cmd_rebase_interactive(
             let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
             fold.record(guard(&repo_path, &refs)?);
         }
-        GitWriter::execute_rebase_sequence(&repo_path, &onto_commit, &steps)?;
+        GitWriter::execute_rebase_sequence_with_snapshot(
+            &repo_path,
+            &onto_commit,
+            &steps,
+            SnapshotMode::Record {
+                origin: SnapshotOrigin::Ui,
+            },
+        )?;
         Ok(Guarded {
             // Representative-verdict policy for multi-command actions: the
             // strictest pass travels with the result (Blocked can never be
@@ -53,7 +61,7 @@ pub async fn cmd_merge_branch(
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
         let fold = VerdictFold::default();
-        let output = GitWriter::merge_branch(
+        let output = GitWriter::merge_branch_with_snapshot(
             &repo_path,
             &branch_name,
             mode.unwrap_or_default(),
@@ -61,6 +69,9 @@ pub async fn cmd_merge_branch(
                 let argv: Vec<&str> = std::iter::once("git").chain(args.iter().copied()).collect();
                 fold.record(guard(&repo_path, &argv)?);
                 Ok(())
+            },
+            SnapshotMode::Record {
+                origin: SnapshotOrigin::Ui,
             },
         )?;
         Ok(Guarded {
@@ -102,7 +113,15 @@ pub async fn cmd_restack(
             branch.as_str(),
         ];
         let policy = guard(&repo_path, &planned)?;
-        let output = GitWriter::execute_restack(&repo, &branch, &onto, &upstream)?;
+        let output = GitWriter::execute_restack_with_snapshot(
+            &repo,
+            &branch,
+            &onto,
+            &upstream,
+            SnapshotMode::Record {
+                origin: SnapshotOrigin::Ui,
+            },
+        )?;
         Ok(Guarded { policy, output })
     })
     .await
@@ -119,7 +138,14 @@ pub async fn cmd_stash_save(
         let argv = options.argv(message.as_deref());
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;
-        let output = GitWriter::stash_save_with(&repo_path, message.as_deref(), options)?;
+        let output = GitWriter::stash_save_with_snapshot(
+            &repo_path,
+            message.as_deref(),
+            options,
+            SnapshotMode::Record {
+                origin: SnapshotOrigin::Ui,
+            },
+        )?;
         Ok(Guarded { policy, output })
     })
     .await
@@ -185,7 +211,14 @@ pub async fn cmd_cherry_pick(
         let no_commit = no_commit.unwrap_or(false);
         let argv = GitWriter::replay_argv("cherry-pick", &commits, no_commit);
         let policy = guard(&repo_path, &argv)?;
-        let output = GitWriter::cherry_pick(&repo_path, &commits, no_commit)?;
+        let output = GitWriter::cherry_pick_with_snapshot(
+            &repo_path,
+            &commits,
+            no_commit,
+            SnapshotMode::Record {
+                origin: SnapshotOrigin::Ui,
+            },
+        )?;
         Ok(Guarded { policy, output })
     })
     .await
@@ -202,7 +235,14 @@ pub async fn cmd_revert(
         let no_commit = no_commit.unwrap_or(false);
         let argv = GitWriter::replay_argv("revert", &commits, no_commit);
         let policy = guard(&repo_path, &argv)?;
-        let output = GitWriter::revert(&repo_path, &commits, no_commit)?;
+        let output = GitWriter::revert_with_snapshot(
+            &repo_path,
+            &commits,
+            no_commit,
+            SnapshotMode::Record {
+                origin: SnapshotOrigin::Ui,
+            },
+        )?;
         Ok(Guarded { policy, output })
     })
     .await
@@ -222,7 +262,14 @@ pub async fn cmd_reset(
     off_thread(move || {
         let argv = GitWriter::reset_argv(mode, &target);
         let policy = guard(&repo_path, &argv)?;
-        let output = GitWriter::reset(&repo_path, mode, &target)?;
+        let output = GitWriter::reset_with_snapshot(
+            &repo_path,
+            mode,
+            &target,
+            SnapshotMode::Record {
+                origin: SnapshotOrigin::Ui,
+            },
+        )?;
         Ok(Guarded { policy, output })
     })
     .await

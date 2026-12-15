@@ -16,7 +16,9 @@ export type KeybindingActionId =
   | "view.code"
   | "view.history"
   | "view.insights"
-  | "view.mavi";
+  | "view.mavi"
+  | "git.undo"
+  | "git.redo";
 
 export interface KeybindingSpec {
   readonly id: KeybindingActionId;
@@ -51,6 +53,8 @@ export const KEYBINDING_SPECS: readonly KeybindingSpec[] = [
   { id: "view.history", label: "Open History", category: "Views", defaultMac: "⌥⌘2", defaultOther: "Ctrl+Shift+2", feature: "view:history", nativeMenuId: "tab-history" },
   { id: "view.insights", label: "Open Insights", category: "Views", defaultMac: "⌥⌘3", defaultOther: "Ctrl+Shift+3", feature: "view:insights", nativeMenuId: "tab-insights" },
   { id: "view.mavi", label: "Open Mavi", category: "Views", defaultMac: "⌥⌘4", defaultOther: "Ctrl+Shift+4", feature: "view:mavi", nativeMenuId: "tab-mavi" },
+  { id: "git.undo", label: "Undo Git Operation", category: "Workspace", defaultMac: "⌘Z", defaultOther: "Ctrl+Z", allowInInput: false, nativeMenuId: "edit-undo" },
+  { id: "git.redo", label: "Redo Git Operation", category: "Workspace", defaultMac: "⌘⇧Z", defaultOther: "Ctrl+Shift+Z", allowInInput: false, nativeMenuId: "edit-redo" },
 ];
 
 export interface ParsedChord {
@@ -316,7 +320,7 @@ export function overrideProblem(
     return "this shortcut works while typing, so it needs Cmd or Ctrl";
   }
   const onlyPrimary = (meta !== ctrl) && !alt && !shift;
-  if (onlyPrimary && RESERVED_PRIMARY_LETTERS.has(key)) {
+  if (onlyPrimary && RESERVED_PRIMARY_LETTERS.has(key) && !(spec.id === "git.undo" && key === "z")) {
     return "reserved for quit, close window and text editing";
   }
   const canonical = canonicalChordKey(parsed);
