@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import {
-  CONTEXT_UNKNOWN, closeQuestion, contextReadOf, foregroundName, isProvablyIdle, parseTerminalContext, readSessionContext, startDirFrom,
+  CONTEXT_UNKNOWN, closeQuestion, contextReadOf, foregroundName, foregroundProgram, isProvablyIdle, parseTerminalContext, readSessionContext, startDirFrom,
   type ContextRead, type SessionVantage, type TerminalContext,
 } from "./sessionContext";
 import { terminalDeadline } from "./inputQueue";
@@ -221,5 +221,29 @@ describe("foregroundName (spec 004 T-04/T-41)", () => {
 
   it("refuses a malformed agent field", () => {
     expect(parseTerminalContext({ ...base, agent: 7 })).toBeNull();
+  });
+});
+
+describe("foregroundProgram", () => {
+  const base = { process: "2.1.332", busy: true, jobs: true, cwd: "/repo", repo_dir: "" };
+
+  it("prefers the classified agent name when present", () => {
+    expect(foregroundProgram(parseTerminalContext({ ...base, agent: "claude" }))).toBe("claude");
+  });
+
+  it("falls back to process name for non-agent programs and spoofed binaries while foregroundName stays null", () => {
+    const nvim = parseTerminalContext({ ...base, process: "nvim", agent: null });
+    expect(foregroundProgram(nvim)).toBe("nvim");
+    expect(foregroundName(nvim)).toBeNull();
+
+    const spoofed = parseTerminalContext({ ...base, process: "claude", agent: null });
+    expect(foregroundProgram(spoofed)).toBe("claude");
+    expect(foregroundName(spoofed)).toBeNull();
+  });
+
+  it("handles legacy payloads without agent and null contexts", () => {
+    expect(foregroundProgram(parseTerminalContext({ ...base, process: "tmux" }))).toBe("tmux");
+    expect(foregroundProgram(parseTerminalContext({ ...base, process: null, agent: null }))).toBeNull();
+    expect(foregroundProgram(null)).toBeNull();
   });
 });

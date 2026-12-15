@@ -637,7 +637,12 @@ describe("TerminalSession bypass prompt and status announcements", () => {
     expect(source).toContain('data-testid="terminal-osc52-ask"');
     expect(source).toContain('onclick={() => osc52Gate.answer("allow")}');
     expect(source).toContain('onclick={() => osc52Gate.answer("deny")}');
+    expect(source).toContain("async function readTerminalContext()");
     expect(source).toContain("return foregroundName(context);");
+    expect(source).toContain("program: foregroundProgram(context)");
+    expect(source).toContain("localLauncher: isLocalLauncher(foregroundName(context))");
+    expect(source).toContain("readForeground: readOsc52Foreground,");
+    expect(source).toContain("readForeground: readForegroundName,");
     expect(source).toContain("osc7Tracker.onPayload(payload);");
     expect(source).toContain('host.addEventListener("copy", onCopyCapture, true)');
     expect(source).toContain("normalizeSelectedText(term.getSelection())");

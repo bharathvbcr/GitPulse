@@ -103,6 +103,18 @@ export function foregroundName(context: TerminalContext | null): string | null {
   return context.agent !== undefined ? context.agent : context.process;
 }
 
+/**
+ * The foreground program's display name for UI prompts and feedback: the
+ * backend's classified `agent` when present, otherwise the foreground process
+ * name. Unlike `foregroundName`, this falls back to `context.process` when
+ * `context.agent` is `null` (non-agent programs like `nvim`, `tmux`, `ssh`),
+ * so callers must not pass it to `isLocalLauncher` as a trust signal.
+ */
+export function foregroundProgram(context: TerminalContext | null): string | null {
+  if (!context) return null;
+  return context.agent ?? context.process;
+}
+
 /** Validates the payload at the boundary. A malformed answer is no answer. */
 export function parseTerminalContext(raw: unknown): TerminalContext | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;

@@ -329,7 +329,7 @@
   import { createSessionLifecycle } from "../terminal/sessionLifecycle";
   import { settleKill, type KillOutcome } from "../terminal/killOrigin";
   import { CONTEXT_READ_MS, terminalDeadline } from "../terminal/inputQueue";
-  import { foregroundName, isProvablyIdle, parseTerminalContext, readSessionContext, type ContextRead } from "../terminal/sessionContext";
+  import { foregroundName, foregroundProgram, isProvablyIdle, parseTerminalContext, readSessionContext, type ContextRead, type TerminalContext } from "../terminal/sessionContext";
   import { isEditingElsewhere } from "../keyboard/terminalFocus";
   import { planInsert, planPaste } from "../terminal/pasteGuard";
   import { composerHold, submitComposedPrompt, type ComposerOutcome } from "../terminal/agentComposer";
@@ -349,8 +349,10 @@
     formatSelectionForAgent,
     formatTerminalMarkdownBlock,
     createOsc52Gate,
+    isLocalLauncher,
     normalizeSelectedText,
     parseOsc52,
+    type Osc52Foreground,
   } from "../terminal/copyActions";
   import { createOsc7Tracker, localHostnames } from "../terminal/localHostnames";
   import { createOsc7501Origin } from "../terminal/osc7501Origin";
@@ -642,11 +644,12 @@
   let peerInboxPending = $state(false);
   /** An OSC 52 clipboard write from a program that is not a local launcher awaits the person's answer. */
   let osc52Asking = $state(false);
+  let osc52Program = $state<string | null>(null);
   /**
-   * The program in this tab's foreground now, as the classifier reads it: the
-   * context's `agent`, else its process name. Bounded; `null` when unknown.
+   * Reads the live foreground context for this tab, bounded by `CONTEXT_READ_MS`.
+   * Returns `null` when unknown or if the tab restarted while the read ran.
    */
-  async function readForegroundName(): Promise<string | null> {
+  async function readTerminalContext(): Promise<TerminalContext | null> {
     const sessionId = activePtyId;
     if (!sessionId) return null;
     const context = parseTerminalContext(
@@ -654,15 +657,37 @@
     );
     // A restart while the read ran: the answer describes another process.
     if (activePtyId !== sessionId) return null;
+    return context;
+  }
+  /**
+   * The program in this tab's foreground now, as the classifier reads it: the
+   * context's `agent`, else its process name. Bounded; `null` when unknown.
+   */
+  async function readForegroundName(): Promise<string | null> {
+    const context = await readTerminalContext();
     return foregroundName(context);
   }
+  /**
+   * Structured foreground descriptor for OSC 52: keeps local-launcher trust
+   * tied to `foregroundName` while exposing the non-agent process name for
+   * prompts and feedback.
+   */
+  async function readOsc52Foreground(): Promise<Osc52Foreground> {
+    const context = await readTerminalContext();
+    return {
+      program: foregroundProgram(context),
+      localLauncher: isLocalLauncher(foregroundName(context)),
+    };
+  }
   const osc52Gate = createOsc52Gate({
-    readForeground: readForegroundName,
-    copy: (text) => {
-      void copyAndFlash(text, "Copied via OSC 52", "Couldn't copy terminal OSC 52 payload.");
+    readForeground: readOsc52Foreground,
+    copy: (text, program) => {
+      const message = program ? `Copied via OSC 52 (${program})` : "Copied via OSC 52";
+      void copyAndFlash(text, message, "Couldn't copy terminal OSC 52 payload.");
     },
-    onAskChange: (asking) => {
+    onAskChange: (asking, program = null) => {
       osc52Asking = asking;
+      osc52Program = asking ? program : null;
     },
     isLive: () => !disposed,
   });
@@ -3944,7 +3969,13 @@
           data-testid="terminal-osc52-ask"
           class="gp-card flex flex-wrap gap-2 items-center text-meta text-warn px-3 py-1 bg-surface shadow-lg w-fit max-w-[min(28rem,100%)]"
         >
-          <span class="min-w-0 [overflow-wrap:anywhere]">A program in this tab that is not a local agent wants to copy text to your clipboard.</span>
+          <span class="min-w-0 [overflow-wrap:anywhere]">
+            {#if osc52Program}
+              <span class="font-mono text-textPrimary">{osc52Program}</span> in this tab (not a local agent) wants to copy text to your clipboard.
+            {:else}
+              A program in this tab that is not a local agent wants to copy text to your clipboard.
+            {/if}
+          </span>
           <button type="button" class="gp-btn py-0.5! px-2! text-xs!" data-testid="terminal-osc52-allow" onclick={() => osc52Gate.answer("allow")}>Allow for this tab</button>
           <button type="button" class="gp-btn py-0.5! px-2! text-xs!" data-testid="terminal-osc52-deny" onclick={() => osc52Gate.answer("deny")}>Block for this tab</button>
         </div>

@@ -157,6 +157,25 @@ export function recordOsc52Answer(answer: Osc52Answer): Osc52TabState {
 }
 
 /**
+ * Structured foreground descriptor for an OSC 52 write, separating local
+ * launcher trust from the program name shown in prompts or feedback.
+ */
+export interface Osc52Foreground {
+  readonly program: string | null;
+  readonly localLauncher: boolean;
+}
+
+function resolveOsc52Foreground(
+  foreground: Osc52Foreground | string | null | undefined,
+): Osc52Foreground {
+  if (foreground !== null && foreground !== undefined && typeof foreground === "object") {
+    return { program: foreground.program ?? null, localLauncher: foreground.localLauncher };
+  }
+  const program = foreground ?? null;
+  return { program, localLauncher: isLocalLauncher(program) };
+}
+
+/**
  * Decides whether an OSC 52 clipboard write from a tab may reach the system
  * clipboard. Pure: the caller owns the per-tab state and stores the returned one.
  *
@@ -164,29 +183,35 @@ export function recordOsc52Answer(answer: Osc52Answer): Osc52TabState {
  * - Otherwise the first write asks, and keeps asking until the user answers.
  * - After an answer, that tab follows it. Nothing is shared between tabs.
  *
- * `foreground` is the foreground process name or path; an unknown or missing
- * one is treated as not a launcher.
+ * `foreground` may be a structured `Osc52Foreground` (separating launcher trust
+ * from display name) or a legacy foreground process name/path; an explicit
+ * `localLauncher` flag overrides both. An unknown or missing foreground is
+ * treated as not a launcher.
  */
 export function osc52WriteDecision(
   state: Osc52TabState,
-  foreground: string | null | undefined,
+  foreground: Osc52Foreground | string | null | undefined,
+  localLauncher?: boolean,
 ): { decision: Osc52Decision; state: Osc52TabState } {
-  if (isLocalLauncher(foreground)) return { decision: "allow", state };
+  const resolved = resolveOsc52Foreground(foreground);
+  if (localLauncher ?? resolved.localLauncher) return { decision: "allow", state };
   return { decision: state.answer ?? "ask", state };
 }
 
 /** What a tab's OSC 52 gate needs from the terminal around it. */
 export interface Osc52GateDeps {
   /**
-   * The foreground program when the write arrived: the context's `agent`,
-   * else its process name. Bounded by the caller. A rejection or `null` is
-   * an unknown foreground, which asks; it never allows.
+   * The foreground program when the write arrived: either a structured
+   * `Osc52Foreground` (separating launcher trust from display program name) or
+   * a legacy `string | null` where launcher trust is inferred via
+   * `isLocalLauncher`. Bounded by the caller. A rejection or `null` is an
+   * unknown foreground, which asks; it never allows.
    */
-  readForeground: () => Promise<string | null>;
+  readForeground: () => Promise<Osc52Foreground | string | null>;
   /** Puts text on the system clipboard (and shows the copied flash). */
-  copy: (text: string) => void;
-  /** The question opened (`true`) or was answered (`false`). */
-  onAskChange: (asking: boolean) => void;
+  copy: (text: string, program?: string | null) => void;
+  /** The question opened (`true`, with the foreground program name if known) or was answered (`false`). */
+  onAskChange: (asking: boolean, program?: string | null) => void;
   /** False once the tab is gone; a write that resolves after that is dropped. */
   isLive: () => boolean;
 }
@@ -225,6 +250,7 @@ export interface Osc52Gate {
 export function createOsc52Gate(deps: Osc52GateDeps): Osc52Gate {
   let state = newOsc52TabState();
   let held: string | null = null;
+  let heldProgram: string | null = null;
   /** The newest write waiting for the foreground read in flight. */
   let latest: string | null = null;
   let reading = false;
@@ -239,41 +265,47 @@ export function createOsc52Gate(deps: Osc52GateDeps): Osc52Gate {
       latest = text;
       if (reading) return;
       reading = true;
-      let foreground: string | null = null;
+      let rawForeground: Osc52Foreground | string | null = null;
       try {
-        foreground = await deps.readForeground();
+        rawForeground = await deps.readForeground();
       } catch {
-        foreground = null;
+        rawForeground = null;
       } finally {
         reading = false;
       }
       const newest = latest;
       latest = null;
       if (newest === null || !deps.isLive()) return;
-      const out = osc52WriteDecision(state, foreground);
+      const { program, localLauncher } = resolveOsc52Foreground(rawForeground);
+      const out = osc52WriteDecision(state, program, localLauncher);
       state = out.state;
       if (out.decision === "allow") {
-        deps.copy(newest);
+        deps.copy(newest, program);
         return;
       }
       if (out.decision === "deny") return;
       const opening = held === null;
+      const programChanged = !opening && heldProgram !== program;
       held = newest;
-      if (opening) deps.onAskChange(true);
+      heldProgram = program;
+      if (opening || programChanged) deps.onAskChange(true, program);
     },
     discardHeld(): void {
       latest = null;
       if (held === null) return;
       held = null;
-      deps.onAskChange(false);
+      heldProgram = null;
+      deps.onAskChange(false, null);
     },
     answer(answer: Osc52Answer): void {
       if (held === null) return;
       state = recordOsc52Answer(answer);
       const text = held;
+      const program = heldProgram;
       held = null;
-      deps.onAskChange(false);
-      if (answer === "allow" && deps.isLive()) deps.copy(text);
+      heldProgram = null;
+      deps.onAskChange(false, null);
+      if (answer === "allow" && deps.isLive()) deps.copy(text, program);
     },
   };
 }

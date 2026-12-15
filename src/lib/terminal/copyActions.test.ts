@@ -12,7 +12,9 @@ import {
   osc52WriteDecision,
   parseOsc52,
   recordOsc52Answer,
+  type Osc52Foreground,
 } from "./copyActions";
+import { foregroundName, foregroundProgram, parseTerminalContext } from "./sessionContext";
 
 describe("normalizeSelectedText", () => {
   it("strips trailing spaces/tabs per line and end of selection while keeping indentation", () => {
@@ -220,6 +222,26 @@ describe("osc52WriteDecision", () => {
     const denied = recordOsc52Answer("deny");
     expect(osc52WriteDecision(denied, "claude").decision).toBe("allow");
   });
+
+  it("respects structured Osc52Foreground and explicit localLauncher override for spoofed binaries", () => {
+    const fresh = newOsc52TabState();
+    const denied = recordOsc52Answer("deny");
+    const allowed = recordOsc52Answer("allow");
+
+    // Spoofed binary named "claude" with agent: null -> localLauncher: false must stay untrusted.
+    expect(osc52WriteDecision(fresh, { program: "claude", localLauncher: false }).decision).toBe("ask");
+    expect(osc52WriteDecision(denied, { program: "claude", localLauncher: false }).decision).toBe("deny");
+    expect(osc52WriteDecision(fresh, "claude", false).decision).toBe("ask");
+    expect(osc52WriteDecision(denied, "claude", false).decision).toBe("deny");
+
+    // Non-agent program follows tab memory.
+    expect(osc52WriteDecision(fresh, { program: "nvim", localLauncher: false }).decision).toBe("ask");
+    expect(osc52WriteDecision(allowed, { program: "nvim", localLauncher: false }).decision).toBe("allow");
+    expect(osc52WriteDecision(denied, { program: "nvim", localLauncher: false }).decision).toBe("deny");
+
+    // Trusted local launcher overrides deny.
+    expect(osc52WriteDecision(denied, { program: "claude", localLauncher: true }).decision).toBe("allow");
+  });
 });
 
 describe("isLocalLauncher", () => {
@@ -354,6 +376,93 @@ describe("createOsc52Gate", () => {
     g.answer("allow");
     expect(copied).toEqual([]);
     expect(asks).toEqual([]);
+  });
+
+  it("surfaces non-agent program names from Osc52Foreground and remembers Allow/Block per tab", async () => {
+    const base = { busy: true, jobs: true, cwd: "/repo", repo_dir: "" };
+    const ctx = parseTerminalContext({ ...base, process: "nvim", agent: null });
+    const fg: Osc52Foreground = {
+      program: foregroundProgram(ctx),
+      localLauncher: isLocalLauncher(foregroundName(ctx)),
+    };
+    const copied: Array<{ text: string; program?: string | null }> = [];
+    const asks: Array<{ asking: boolean; program?: string | null }> = [];
+    const g = createOsc52Gate({
+      readForeground: async () => fg,
+      copy: (text, program) => copied.push({ text, program }),
+      onAskChange: (asking, program) => asks.push({ asking, program }),
+      isLive: () => true,
+    });
+
+    await g.write("yanked from nvim");
+    expect(copied).toEqual([]);
+    expect(asks).toEqual([{ asking: true, program: "nvim" }]);
+
+    g.answer("allow");
+    expect(copied).toEqual([{ text: "yanked from nvim", program: "nvim" }]);
+    expect(asks).toEqual([
+      { asking: true, program: "nvim" },
+      { asking: false, program: null },
+    ]);
+
+    await g.write("second yank");
+    expect(copied).toEqual([
+      { text: "yanked from nvim", program: "nvim" },
+      { text: "second yank", program: "nvim" },
+    ]);
+  });
+
+  it("keeps a spoofed binary named claude untrusted when agent is null", async () => {
+    const base = { busy: true, jobs: true, cwd: "/repo", repo_dir: "" };
+    const ctx = parseTerminalContext({ ...base, process: "claude", agent: null });
+    const fg: Osc52Foreground = {
+      program: foregroundProgram(ctx),
+      localLauncher: isLocalLauncher(foregroundName(ctx)),
+    };
+    expect(fg).toEqual({ program: "claude", localLauncher: false });
+
+    const copied: Array<{ text: string; program?: string | null }> = [];
+    const asks: Array<{ asking: boolean; program?: string | null }> = [];
+    const g = createOsc52Gate({
+      readForeground: async () => fg,
+      copy: (text, program) => copied.push({ text, program }),
+      onAskChange: (asking, program) => asks.push({ asking, program }),
+      isLive: () => true,
+    });
+
+    await g.write("spoofed payload");
+    expect(copied).toEqual([]);
+    expect(g.asking).toBe(true);
+    expect(asks).toEqual([{ asking: true, program: "claude" }]);
+
+    g.answer("deny");
+    await g.write("second spoofed payload");
+    expect(copied).toEqual([]);
+    expect(g.asking).toBe(false);
+  });
+
+  it("updates the displayed program name when another untrusted program writes while a prompt is open", async () => {
+    const seq: Osc52Foreground[] = [
+      { program: "nvim", localLauncher: false },
+      { program: "tmux", localLauncher: false },
+    ];
+    const copied: Array<{ text: string; program?: string | null }> = [];
+    const asks: Array<{ asking: boolean; program?: string | null }> = [];
+    const g = createOsc52Gate({
+      readForeground: async () => (seq.length > 1 ? seq.shift()! : seq[0]),
+      copy: (text, program) => copied.push({ text, program }),
+      onAskChange: (asking, program) => asks.push({ asking, program }),
+      isLive: () => true,
+    });
+
+    await g.write("from nvim");
+    await g.write("from tmux");
+    expect(asks).toEqual([
+      { asking: true, program: "nvim" },
+      { asking: true, program: "tmux" },
+    ]);
+    g.answer("allow");
+    expect(copied).toEqual([{ text: "from tmux", program: "tmux" }]);
   });
 });
 
