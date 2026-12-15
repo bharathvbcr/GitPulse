@@ -36,6 +36,23 @@ impl GitHubRepoRef {
     }
 }
 
+/// One check run or commit status from GitHub's `statusCheckRollup`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CheckItem {
+    /// CheckRun `name` or StatusContext `context`, sanitized to a single line.
+    pub name: String,
+    /// Normalized bucket: `"failure"`, `"pending"`, `"success"`, or `"unknown"`.
+    pub bucket: String,
+    /// Uppercase GitHub conclusion/state/status (e.g. `"FAILURE"`, `"IN_PROGRESS"`, `"SUCCESS"`).
+    pub state: String,
+    /// Optional workflow name from CheckRun `workflowName`.
+    #[serde(default)]
+    pub workflow: String,
+    /// Validated `https://` log URL from `detailsUrl` or `targetUrl`, or empty when absent/unsafe.
+    #[serde(default)]
+    pub details_url: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PullRequestInfo {
     pub number: u64,
@@ -64,6 +81,24 @@ pub struct PullRequestInfo {
     /// Login of the head repository's owner; empty when gh did not say.
     #[serde(default)]
     pub head_owner: String,
+    /// Lines added in the pull request diff.
+    #[serde(default)]
+    pub additions: u64,
+    /// Lines deleted in the pull request diff.
+    #[serde(default)]
+    pub deletions: u64,
+    /// Number of files modified in the pull request.
+    #[serde(default)]
+    pub changed_files: u64,
+    /// Login of the pull request author; empty when gh did not report one.
+    #[serde(default)]
+    pub author: String,
+    /// Number of issue comments on the pull request.
+    #[serde(default)]
+    pub comment_count: u64,
+    /// Individual checks parsed from `statusCheckRollup`.
+    #[serde(default)]
+    pub checks: Vec<CheckItem>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -745,6 +780,16 @@ struct GhPullRequest {
     review_decision: Option<String>,
     #[serde(default)]
     reviews: Option<Vec<GhReview>>,
+    #[serde(default)]
+    additions: u64,
+    #[serde(default)]
+    deletions: u64,
+    #[serde(rename = "changedFiles", default)]
+    changed_files: u64,
+    #[serde(default)]
+    author: Option<GhAuthor>,
+    #[serde(default)]
+    comments: Option<Vec<serde_json::Value>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -811,39 +856,97 @@ fn check_state_is_pending(state: &str) -> bool {
     )
 }
 
+/// Extracts a trimmed, non-empty string field from a JSON check node.
+fn non_empty_str<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    value
+        .get(key)
+        .and_then(|s| s.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// Keeps only `https://` URLs free of whitespace or control characters so
+/// check log links cannot smuggle `javascript:` or non-HTTPS schemes.
+fn safe_https_check_url(url: &str) -> String {
+    if url.starts_with("https://") && !url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        url.to_string()
+    } else {
+        String::new()
+    }
+}
+
+/// Classifies an uppercase GitHub check state/conclusion/status into one of
+/// four normalized buckets.
+fn classify_check_bucket(state: &str) -> &'static str {
+    if state.is_empty() {
+        "unknown"
+    } else if check_state_is_failure(state) {
+        "failure"
+    } else if check_state_is_pending(state) {
+        "pending"
+    } else {
+        "success"
+    }
+}
+
+/// Parses GitHub's `statusCheckRollup` JSON (CheckRun and StatusContext nodes)
+/// into structured [`CheckItem`] entries.
+fn parse_checks(value: &Option<serde_json::Value>) -> Vec<CheckItem> {
+    let Some(v) = value else {
+        return Vec::new();
+    };
+    let checks: Vec<&serde_json::Value> = match v {
+        serde_json::Value::Array(items) => items.iter().collect(),
+        other => vec![other],
+    };
+    checks
+        .into_iter()
+        .map(|check| {
+            let raw_state = non_empty_str(check, "state")
+                .or_else(|| non_empty_str(check, "conclusion"))
+                .or_else(|| non_empty_str(check, "status"))
+                .unwrap_or("")
+                .to_ascii_uppercase();
+            let bucket = classify_check_bucket(&raw_state).to_string();
+            let raw_name = non_empty_str(check, "name")
+                .or_else(|| non_empty_str(check, "context"))
+                .unwrap_or("unnamed check");
+            let workflow = non_empty_str(check, "workflowName")
+                .map(sanitize_gh_title)
+                .unwrap_or_default();
+            let details_url = non_empty_str(check, "detailsUrl")
+                .or_else(|| non_empty_str(check, "targetUrl"))
+                .map(safe_https_check_url)
+                .unwrap_or_default();
+            CheckItem {
+                name: sanitize_gh_title(raw_name),
+                bucket,
+                state: raw_state,
+                workflow,
+                details_url,
+            }
+        })
+        .collect()
+}
+
 fn summarize_checks(value: &Option<serde_json::Value>) -> String {
     let Some(v) = value else {
         return "unknown".into();
     };
-    let checks = match v {
-        serde_json::Value::Array(items) => items.clone(),
-        other => vec![other.clone()],
-    };
-    if checks.is_empty() {
+    let items = parse_checks(&Some(v.clone()));
+    if items.is_empty() {
         return "none".into();
     }
     let mut pending = false;
     let mut failed = false;
     let mut unknown = false;
-    for check in &checks {
-        let state = check
-            .get("state")
-            .or_else(|| check.get("conclusion"))
-            .or_else(|| check.get("status"))
-            .and_then(|s| s.as_str())
-            .unwrap_or("")
-            .to_ascii_uppercase();
-        if state.is_empty() {
-            // An entry with no readable state is a check we could not run
-            // our logic on — it must never count as a pass.
-            unknown = true;
-        } else if check_state_is_failure(&state) {
-            failed = true;
-        } else if check_state_is_pending(&state) {
-            pending = true;
+    for check in &items {
+        match check.bucket.as_str() {
+            "failure" => failed = true,
+            "pending" => pending = true,
+            "unknown" => unknown = true,
+            _ => {}
         }
-        // SUCCESS / NEUTRAL / SKIPPED / COMPLETED fall through as passing:
-        // a rollup of only those genuinely has nothing red or in flight.
     }
     if failed {
         "failure".into()
@@ -1146,7 +1249,7 @@ fn list_pull_requests(
             // Every name here is verified against `gh pr list --json` with no
             // arguments, which prints the valid set. A field gh does not know
             // fails the WHOLE listing, not just that column.
-            "number,title,state,headRefName,baseRefName,url,isDraft,statusCheckRollup,createdAt,updatedAt,reviewDecision,reviews,isCrossRepository,headRepositoryOwner",
+            "number,title,state,headRefName,baseRefName,url,isDraft,statusCheckRollup,createdAt,updatedAt,reviewDecision,reviews,isCrossRepository,headRepositoryOwner,additions,deletions,changedFiles,author,comments",
         ],
         Duration::from_secs(45),
         None,
@@ -1233,6 +1336,12 @@ fn parse_pr_list(
                 .head_repository_owner
                 .map(|o| o.login)
                 .unwrap_or_default(),
+            additions: pr.additions,
+            deletions: pr.deletions,
+            changed_files: pr.changed_files,
+            author: pr.author.map(|a| a.login).unwrap_or_default(),
+            comment_count: pr.comments.map(|c| c.len() as u64).unwrap_or(0),
+            checks: parse_checks(&pr.status_check_rollup),
         })
         .collect();
     Ok((prs, truncated))
@@ -2823,6 +2932,9 @@ pub struct PullRequestDetail {
     pub merge_state: String,
     pub review_decision: String,
     pub ci_status: String,
+    /// Individual checks parsed from `statusCheckRollup`.
+    #[serde(default)]
+    pub checks: Vec<CheckItem>,
 }
 
 /// How much of a pull request's description the detail view carries.
@@ -2907,6 +3019,7 @@ fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
         merge_state: pr.merge_state_status,
         review_decision: pr.review_decision.unwrap_or_default(),
         ci_status: summarize_checks(&pr.status_check_rollup),
+        checks: parse_checks(&pr.status_check_rollup),
     })
 }
 
@@ -4343,7 +4456,156 @@ mod tests {
             PR_BODY_DISPLAY_BYTES - 1,
             "cut before the 2-byte é"
         );
+        assert_eq!(detail.checks.len(), 1);
+        assert_eq!(detail.checks[0].bucket, "success");
         assert!(parse_pr_view(b"not json").is_err());
+    }
+
+    #[test]
+    fn parse_checks_extracts_check_runs_status_contexts_and_filters_unsafe_urls() {
+        let rollup = Some(serde_json::json!([
+            {
+                "__typename": "CheckRun",
+                "name": "CI / rust-tests",
+                "workflowName": "CI",
+                "status": "COMPLETED",
+                "conclusion": "FAILURE",
+                "detailsUrl": "https://github.com/acme/gitpulse/actions/runs/1/job/2"
+            },
+            {
+                "__typename": "CheckRun",
+                "name": "CI / build",
+                "workflowName": "CI",
+                "status": "IN_PROGRESS",
+                "conclusion": "",
+                "detailsUrl": "http://insecure.example.com/logs"
+            },
+            {
+                "__typename": "StatusContext",
+                "context": "codecov/patch",
+                "state": "SUCCESS",
+                "targetUrl": "https://codecov.io/gh/acme/gitpulse/pull/1884"
+            },
+            {
+                "__typename": "StatusContext",
+                "context": "evil/check",
+                "state": "ERROR",
+                "targetUrl": "javascript:alert(1)"
+            }
+        ]));
+        let checks = parse_checks(&rollup);
+        assert_eq!(checks.len(), 4);
+
+        assert_eq!(checks[0].name, "CI / rust-tests");
+        assert_eq!(checks[0].bucket, "failure");
+        assert_eq!(checks[0].state, "FAILURE");
+        assert_eq!(checks[0].workflow, "CI");
+        assert_eq!(
+            checks[0].details_url,
+            "https://github.com/acme/gitpulse/actions/runs/1/job/2"
+        );
+
+        assert_eq!(checks[1].name, "CI / build");
+        assert_eq!(checks[1].bucket, "pending");
+        assert_eq!(checks[1].state, "IN_PROGRESS");
+        assert_eq!(checks[1].details_url, "", "http:// URL must be rejected");
+
+        assert_eq!(checks[2].name, "codecov/patch");
+        assert_eq!(checks[2].bucket, "success");
+        assert_eq!(checks[2].state, "SUCCESS");
+        assert_eq!(
+            checks[2].details_url,
+            "https://codecov.io/gh/acme/gitpulse/pull/1884"
+        );
+
+        assert_eq!(checks[3].name, "evil/check");
+        assert_eq!(checks[3].bucket, "failure");
+        assert_eq!(
+            checks[3].details_url, "",
+            "javascript: URL must be rejected"
+        );
+    }
+
+    #[test]
+    fn parse_pr_list_and_view_expose_enriched_fields_and_checks() {
+        let list_json = serde_json::json!([{
+            "number": 1884,
+            "title": "Enriched PR",
+            "state": "OPEN",
+            "headRefName": "feat/hover",
+            "baseRefName": "main",
+            "url": "https://github.com/bharathvbcr/GitPulse/pull/1884",
+            "isDraft": false,
+            "additions": 142,
+            "deletions": 27,
+            "changedFiles": 6,
+            "author": {"login": "octocat"},
+            "comments": [{"id": "c1"}, {"id": "c2"}],
+            "statusCheckRollup": [
+                {
+                    "name": "Clippy",
+                    "workflowName": "CI",
+                    "status": "COMPLETED",
+                    "conclusion": "FAILURE",
+                    "detailsUrl": "https://github.com/bharathvbcr/GitPulse/actions/runs/1"
+                },
+                {
+                    "context": "license/cla",
+                    "state": "SUCCESS",
+                    "targetUrl": "https://cla.example.com/1884"
+                }
+            ]
+        }]);
+        let (prs, truncated) = parse_pr_list(list_json.to_string().as_bytes(), 50).unwrap();
+        assert!(!truncated);
+        assert_eq!(prs.len(), 1);
+        let pr = &prs[0];
+        assert_eq!((pr.additions, pr.deletions, pr.changed_files), (142, 27, 6));
+        assert_eq!(pr.author, "octocat");
+        assert_eq!(pr.comment_count, 2);
+        assert_eq!(pr.ci_status, "failure");
+        assert_eq!(pr.checks.len(), 2);
+        assert_eq!(pr.checks[0].name, "Clippy");
+        assert_eq!(pr.checks[0].bucket, "failure");
+        assert_eq!(pr.checks[1].name, "license/cla");
+        assert_eq!(pr.checks[1].bucket, "success");
+
+        let view_json = serde_json::json!({
+            "number": 1884,
+            "title": "Enriched PR",
+            "state": "OPEN",
+            "url": "https://github.com/bharathvbcr/GitPulse/pull/1884",
+            "isDraft": false,
+            "author": {"login": "octocat"},
+            "headRefName": "feat/hover",
+            "baseRefName": "main",
+            "headRefOid": "a".repeat(40),
+            "body": "Summary body",
+            "additions": 142,
+            "deletions": 27,
+            "changedFiles": 6,
+            "mergeable": "CONFLICTING",
+            "mergeStateStatus": "DIRTY",
+            "reviewDecision": "REVIEW_REQUIRED",
+            "statusCheckRollup": [
+                {
+                    "name": "Clippy",
+                    "workflowName": "CI",
+                    "status": "COMPLETED",
+                    "conclusion": "FAILURE",
+                    "detailsUrl": "https://github.com/bharathvbcr/GitPulse/actions/runs/1"
+                }
+            ]
+        });
+        let detail = parse_pr_view(view_json.to_string().as_bytes()).unwrap();
+        assert_eq!(detail.ci_status, "failure");
+        assert_eq!(detail.checks.len(), 1);
+        assert_eq!(detail.checks[0].name, "Clippy");
+        assert_eq!(detail.checks[0].bucket, "failure");
+        assert_eq!(
+            detail.checks[0].details_url,
+            "https://github.com/bharathvbcr/GitPulse/actions/runs/1"
+        );
     }
 
     /// The matcher must trust exactly github.com, *.github.com and *.ghe.com.

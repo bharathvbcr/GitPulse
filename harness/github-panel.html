@@ -95,7 +95,30 @@
           available: true, cli_present: true, host: "github.com", owner: "acme", repo: "app", html_url: "https://github.com/acme/app",
           pull_requests: [
             pr(1, { review_decision: "", first_review_at: "" }),
-            pr(2, { ci_status: "failure" }),
+            pr(2, {
+              ci_status: "failure",
+              additions: 142,
+              deletions: 27,
+              changed_files: 6,
+              author: "octocat",
+              comment_count: 3,
+              checks: [
+                {
+                  name: "rust-tests",
+                  bucket: "failure",
+                  state: "FAILURE",
+                  workflow: "CI",
+                  details_url: "https://github.com/acme/app/actions/runs/1/job/2",
+                },
+                {
+                  name: "lint",
+                  bucket: "success",
+                  state: "SUCCESS",
+                  workflow: "CI",
+                  details_url: "https://github.com/acme/app/actions/runs/1/job/3",
+                },
+              ],
+            }),
             pr(3, { is_draft: true }),
             pr(4),
             pr(5, { ci_status: "failure" }),
@@ -197,8 +220,28 @@
         },
         cmd_github_pr_view: (a) => ({
           number: a.number, title: `PR ${a.number}`, state: "OPEN", url: `https://github.com/acme/app/pull/${a.number}`, is_draft: false,
-          author: "ada", head_ref: `topic-${a.number}`, base_ref: "main", head_oid: "c".repeat(40), body: "Adds repository search.", body_truncated: false,
-          additions: 12, deletions: 3, changed_files: 2, mergeable: "MERGEABLE", merge_state: "CLEAN", review_decision: "APPROVED", ci_status: "success",
+          author: a.number === 2 ? "octocat" : "ada", head_ref: `topic-${a.number}`, base_ref: "main", head_oid: "c".repeat(40),
+          body: a.number === 2 ? "Fixes flaky hover preview cache invalidation and adds per-check links." : "Adds repository search.",
+          body_truncated: false,
+          additions: a.number === 2 ? 142 : 12, deletions: a.number === 2 ? 27 : 3, changed_files: a.number === 2 ? 6 : 2,
+          mergeable: a.number === 2 ? "CONFLICTING" : "MERGEABLE", merge_state: a.number === 2 ? "DIRTY" : "CLEAN",
+          review_decision: "APPROVED", ci_status: a.number === 2 ? "failure" : "success",
+          checks: a.number === 2 ? [
+            {
+              name: "rust-tests",
+              bucket: "failure",
+              state: "FAILURE",
+              workflow: "CI",
+              details_url: "https://github.com/acme/app/actions/runs/1/job/2",
+            },
+            {
+              name: "lint",
+              bucket: "success",
+              state: "SUCCESS",
+              workflow: "CI",
+              details_url: "https://github.com/acme/app/actions/runs/1/job/3",
+            },
+          ] : [],
         }),
         // A merge takes the pull request out of the next listing, as on GitHub.
         cmd_github_pr_action: (a) => {
@@ -882,6 +925,65 @@
           await input($('input[aria-label="Release tag"]', releases()), "v3.0.2");
           check("a typed release message survives a tag edit, even one starting with Release", () =>
             $('input[aria-label="Release message"]', releases())?.value === "Release notes: login hotfix");
+
+          // ---- Enriched PR list, dwell hover preview, and shared cache -----------------------
+          const pr2Card = () => $('[data-pr-card="2"]');
+          const pr3Card = () => $('[data-pr-card="3"]');
+          check("enriched PR row shows author, diff stats, and failing check count inline", () => {
+            const cardText = words(pr2Card());
+            return cardText.includes("by octocat") && cardText.includes("+142") && cardText.includes("−27") && cardText.includes("1 failed");
+          });
+
+          const prViewsBeforeScan = count("cmd_github_pr_view");
+          pr2Card().dispatchEvent(new PointerEvent("pointerenter", { bubbles: false }));
+          await settle();
+          const immediatePopover = words($('[data-pr-hover-popover="2"]'));
+          check("hovering a PR opens the preview immediately with failing check names from PullRequestInfo", () =>
+            immediatePopover.includes("rust-tests") && immediatePopover.includes("Failing (1)"));
+          pr2Card().dispatchEvent(new PointerEvent("pointerleave", { bubbles: false }));
+          pr3Card().dispatchEvent(new PointerEvent("pointerenter", { bubbles: false }));
+          await new Promise((resolve) => setTimeout(resolve, 60));
+          pr3Card().dispatchEvent(new PointerEvent("pointerleave", { bubbles: false }));
+          await new Promise((resolve) => setTimeout(resolve, 420));
+          check("quick scan across PR rows cancels the 350ms dwell timer and issues zero cmd_github_pr_view calls", () =>
+            count("cmd_github_pr_view") === prViewsBeforeScan);
+
+          // Pause on PR #2 for >350ms to trigger a single-flight prefetch.
+          pr2Card().dispatchEvent(new PointerEvent("pointerenter", { bubbles: false }));
+          await until(() => {
+            const pop = $('[data-pr-hover-popover="2"]');
+            return !!pop && words(pop).includes("conflicting · dirty");
+          }, 3000);
+          const prViewsAfterDwell = count("cmd_github_pr_view");
+          check("pausing 350ms enriches the hover popover with merge state and description excerpt", () => {
+            const popText = words($('[data-pr-hover-popover="2"]'));
+            return prViewsAfterDwell === prViewsBeforeScan + 1 &&
+              popText.includes("conflicting · dirty") &&
+              popText.includes("Fixes flaky hover preview cache invalidation");
+          });
+
+          // Leave and re-hover PR #2: must serve from cache with zero extra IPC calls.
+          pr2Card().dispatchEvent(new PointerEvent("pointerleave", { bubbles: false }));
+          await settle();
+          pr2Card().dispatchEvent(new PointerEvent("pointerenter", { bubbles: false }));
+          await new Promise((resolve) => setTimeout(resolve, 420));
+          check("hovering the same PR again hits cache with zero extra cmd_github_pr_view calls", () =>
+            count("cmd_github_pr_view") === prViewsAfterDwell &&
+            words($('[data-pr-hover-popover="2"]')).includes("conflicting · dirty"));
+
+          // Expanding PR #2 immediately reads the shared cache with zero extra IPC calls
+          // and renders the categorized CheckList with validated https:// log links.
+          $('button[aria-label="Show details for pull request #2"]', pr2Card()).click();
+          await until(() => !!$('[data-pr-detail="2"]'), 3000);
+          await settle();
+          const detail2 = $('[data-pr-detail="2"]');
+          check("expanding a cached PR renders PullRequestDetail with categorized checks and zero extra cmd_github_pr_view calls", () =>
+            count("cmd_github_pr_view") === prViewsAfterDwell &&
+            words(detail2).includes("Failing (1)") &&
+            words(detail2).includes("rust-tests") &&
+            !!$('[data-check-log-link="https://github.com/acme/app/actions/runs/1/job/2"]', detail2));
+          $('button[aria-label="Hide details for pull request #2"]', pr2Card()).click();
+          await settle();
 
           check("no window.open anywhere", () => windowOpens.length === 0);
           check("every IPC call had a fixture", () => unexpected.length === 0);

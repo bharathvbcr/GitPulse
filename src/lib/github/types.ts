@@ -182,6 +182,15 @@ export interface GitHubContextBase {
   warnings?: string[];
 }
 
+/** Mirrors `CheckItem` in src-tauri/src/github/mod.rs (`statusCheckRollup`). */
+export interface CheckItem {
+  name: string;
+  bucket: string;
+  state: string;
+  workflow?: string;
+  details_url?: string;
+}
+
 /** Mirrors `PullRequestInfo` in src-tauri/src/github/mod.rs field for field. */
 export interface PullRequestInfo {
   number: number;
@@ -202,6 +211,18 @@ export interface PullRequestInfo {
   is_cross_repository?: boolean;
   /** Login of the head repository's owner; empty when gh did not report it. */
   head_owner?: string;
+  /** Lines added in the pull request diff. */
+  additions?: number;
+  /** Lines deleted in the pull request diff. */
+  deletions?: number;
+  /** Number of files modified in the pull request. */
+  changed_files?: number;
+  /** Login of the pull request author; empty when gh did not report one. */
+  author?: string;
+  /** Number of issue comments on the pull request. */
+  comment_count?: number;
+  /** Individual checks parsed from `statusCheckRollup`. */
+  checks?: CheckItem[];
 }
 
 /** Mirrors `PullRequestDetail` in src-tauri/src/github/mod.rs (`gh pr view`). */
@@ -225,6 +246,8 @@ export interface PullRequestDetail {
   merge_state: string;
   review_decision: string;
   ci_status: string;
+  /** Individual checks parsed from `statusCheckRollup`. */
+  checks?: CheckItem[];
 }
 
 /** Mirrors `PullRequestDiff` in src-tauri/src/github/mod.rs (`gh pr diff`). */

@@ -50,6 +50,11 @@
   import { openExternal as openExternalUrl } from "../desktop/openExternal";
   import PullRequestDetail from "./github/PullRequestDetail.svelte";
   import PullRequestCreate from "./github/PullRequestCreate.svelte";
+  import CheckList from "./github/CheckList.svelte";
+  import { LAYERS } from "../ui/layers";
+  import { excerptPrBody, summarizeCheckCounts } from "../github/checks";
+  import { createPrHoverPrefetcher } from "../github/prHoverPrefetch";
+  import type { PullRequestDetail as PullRequestDetailData, PullRequestInfo } from "../github/types";
   import FreshnessBadge from "./FreshnessBadge.svelte";
   import FirebasePanel from "./FirebasePanel.svelte";
   import OutgoingCommitReview from "./OutgoingCommitReview.svelte";
@@ -207,6 +212,70 @@
   /** The pull request whose detail (view, review, merge) is open, if any. */
   let expandedPr = $state<number | null>(null);
   let creatingPr = $state(false);
+  /** Hover/focus preview popover state for open PR rows. */
+  let hoveredPrNumber = $state<number | null>(null);
+  let hoveredPrDetail = $state<PullRequestDetailData | null>(null);
+  let hoveredPrLoading = $state(false);
+  const prHoverPrefetcher = createPrHoverPrefetcher((repoPath, number) =>
+    invoke<PullRequestDetailData>("cmd_github_pr_view", { repoPath, number }),
+  );
+
+  function dismissPrHoverPreview() {
+    prHoverPrefetcher.cancel();
+    hoveredPrNumber = null;
+    hoveredPrDetail = null;
+    hoveredPrLoading = false;
+  }
+
+  function startPrHoverPreview(pr: PullRequestInfo) {
+    if (expandedPr === pr.number) {
+      dismissPrHoverPreview();
+      return;
+    }
+    const repo = $repoStore.currentPath;
+    hoveredPrNumber = pr.number;
+    hoveredPrDetail = null;
+    hoveredPrLoading = false;
+    if (!repo) return;
+    prHoverPrefetcher.schedule(
+      { repoPath: repo, number: pr.number, updatedAt: pr.updated_at },
+      {
+        onResolved: (detail) => {
+          if (hoveredPrNumber === pr.number && $repoStore.currentPath === repo) {
+            hoveredPrDetail = detail;
+          }
+        },
+        onLoadingChange: (isLoading) => {
+          if (hoveredPrNumber === pr.number && $repoStore.currentPath === repo) {
+            hoveredPrLoading = isLoading;
+          }
+        },
+      },
+    );
+  }
+
+  function mergeToneClass(mergeable: string, mergeState: string): string {
+    const m = mergeable.toUpperCase();
+    const s = mergeState.toUpperCase();
+    if (m === "CONFLICTING" || s === "DIRTY" || s === "BLOCKED") return "text-danger";
+    if (m === "MERGEABLE" && (s === "CLEAN" || s === "HAS_HOOKS")) return "text-ok";
+    return "text-warn";
+  }
+
+  // Cancel any pending hover dwell timer or popover when switching repositories
+  // or while scrolling the panel.
+  $effect(() => {
+    void $currentRepoPath;
+    dismissPrHoverPreview();
+    return () => prHoverPrefetcher.cancel();
+  });
+
+  $effect(() => {
+    if (hoveredPrNumber === null) return;
+    const onScroll = () => dismissPrHoverPreview();
+    window.addEventListener("scroll", onScroll, { capture: true, passive: true });
+    return () => window.removeEventListener("scroll", onScroll, { capture: true });
+  });
   const currentBranch = $derived($repoStore.branches.find((b) => b.is_current)?.name ?? null);
   let actionError = $state<string | null>(null);
 
@@ -1277,7 +1346,26 @@
             {:else}
               <div class="space-y-2">
                 {#each visiblePrs as pr (pr.number)}
-                  <div class="gp-card p-3.5 transition-colors hover:border-accent/35">
+                  {@const checkCounts = summarizeCheckCounts(pr.checks)}
+                  {@const showPreview = hoveredPrNumber === pr.number && expandedPr !== pr.number}
+                  {@const hasDiffStats = (pr.additions ?? 0) > 0 || (pr.deletions ?? 0) > 0 || (pr.changed_files ?? 0) > 0}
+                  <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+                  <div
+                    role="group"
+                    aria-label={`Pull request #${pr.number}`}
+                    class="gp-card relative p-3.5 transition-colors hover:border-accent/35"
+                    data-pr-card={pr.number}
+                    onpointerenter={() => startPrHoverPreview(pr)}
+                    onpointerleave={dismissPrHoverPreview}
+                    onfocusin={() => startPrHoverPreview(pr)}
+                    onfocusout={(event) => {
+                      const next = event.relatedTarget as Node | null;
+                      if (!next || !event.currentTarget.contains(next)) dismissPrHoverPreview();
+                    }}
+                    onkeydown={(event) => {
+                      if (event.key === "Escape" && hoveredPrNumber === pr.number) dismissPrHoverPreview();
+                    }}
+                  >
                   <div class="flex items-start justify-between gap-3">
                     <div class="min-w-0">
                       <div class="flex items-center gap-2 text-textPrimary font-medium flex-wrap">
@@ -1288,25 +1376,46 @@
                           <span class="gp-chip" data-tone="neutral">draft</span>
                         {/if}
                       </div>
-                      <div class="mt-1 text-meta text-textMuted font-mono">
-                        {pr.head_ref} → {pr.base_ref}
-                        <span class="{ciClass(pr.ci_status)} ml-2">CI {pr.ci_status}</span>
-                        <span class="ml-2" title="Open for {formatAge(openHours(pr, velocityNow))}">
+                      <div class="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-meta text-textMuted font-mono">
+                        <span>{pr.head_ref} → {pr.base_ref}</span>
+                        {#if pr.author}
+                          <span>by {pr.author}</span>
+                        {/if}
+                        {#if hasDiffStats}
+                          <span title="{pr.changed_files ?? 0} changed files">
+                            <span class="text-ok">+{pr.additions ?? 0}</span>
+                            <span class="text-danger">−{pr.deletions ?? 0}</span>
+                            {#if (pr.changed_files ?? 0) > 0}
+                              <span>({pr.changed_files}f)</span>
+                            {/if}
+                          </span>
+                        {/if}
+                        {#if (pr.comment_count ?? 0) > 0}
+                          <span>{pr.comment_count} {pr.comment_count === 1 ? "comment" : "comments"}</span>
+                        {/if}
+                        <span class={ciClass(pr.ci_status)}>
+                          CI {pr.ci_status}{#if checkCounts.failure > 0}{" "}({checkCounts.failure} failed){:else if checkCounts.pending > 0}{" "}({checkCounts.pending} pending){/if}
+                        </span>
+                        <span title="Open for {formatAge(openHours(pr, velocityNow))}">
                           open {formatAge(openHours(pr, velocityNow))}
                         </span>
                         {#if hoursToFirstReview(pr) !== null}
-                          <span class="ml-2 text-ok" title="First review came {formatAge(hoursToFirstReview(pr))} after opening">
+                          <span class="text-ok" title="First review came {formatAge(hoursToFirstReview(pr))} after opening">
                             reviewed +{formatAge(hoursToFirstReview(pr))}
                           </span>
                         {:else if !pr.is_draft}
-                          <span class="ml-2 text-warn" title="No review submitted yet">awaiting review</span>
+                          <span class="text-warn" title="No review submitted yet">awaiting review</span>
                         {/if}
                       </div>
                     </div>
                     <div class="flex items-center gap-1 shrink-0">
                       <button
                         type="button"
-                        onclick={() => (expandedPr = expandedPr === pr.number ? null : pr.number)}
+                        onclick={() => {
+                          const next = expandedPr === pr.number ? null : pr.number;
+                          expandedPr = next;
+                          if (next === pr.number) dismissPrHoverPreview();
+                        }}
                         class="gp-icon-btn hover:text-accent"
                         aria-expanded={expandedPr === pr.number}
                         title={expandedPr === pr.number ? "Hide details" : "Details, review and merge"}
@@ -1345,11 +1454,55 @@
                       </button>
                     </div>
                   </div>
+                  {#if showPreview}
+                    {@const bodyExcerpt = excerptPrBody(hoveredPrDetail?.body)}
+                    <div
+                      role="region"
+                      aria-label={`Preview for pull request #${pr.number}`}
+                      data-pr-hover-popover={pr.number}
+                      style="z-index: {LAYERS.TOOLTIP}"
+                      class="mt-2 rounded-xl border border-accent/35 bg-surface p-3 shadow-lg space-y-2.5 text-meta"
+                    >
+                      <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 font-mono text-micro text-textMuted">
+                        <span class="flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
+                          <span>by {hoveredPrDetail?.author || pr.author || "unknown"}</span>
+                          {#if hasDiffStats || hoveredPrDetail}
+                            <span>
+                              <span class="text-ok">+{hoveredPrDetail?.additions ?? pr.additions ?? 0}</span>
+                              <span class="text-danger">−{hoveredPrDetail?.deletions ?? pr.deletions ?? 0}</span>
+                              in {hoveredPrDetail?.changed_files ?? pr.changed_files ?? 0} files
+                            </span>
+                          {/if}
+                          {#if (pr.comment_count ?? 0) > 0}
+                            <span>{pr.comment_count} {pr.comment_count === 1 ? "comment" : "comments"}</span>
+                          {/if}
+                        </span>
+                        {#if hoveredPrDetail}
+                          <span class={mergeToneClass(hoveredPrDetail.mergeable, hoveredPrDetail.merge_state)} data-pr-preview-merge>
+                            {hoveredPrDetail.mergeable.toLowerCase()} · {hoveredPrDetail.merge_state.toLowerCase()}
+                          </span>
+                        {:else if hoveredPrLoading}
+                          <span class="text-textMuted">Loading preview…</span>
+                        {/if}
+                      </div>
+
+                      {#if bodyExcerpt}
+                        <p class="text-meta text-textPrimary/90 font-sans leading-relaxed" data-pr-preview-body>
+                          {bodyExcerpt}
+                        </p>
+                      {/if}
+
+                      {#if (hoveredPrDetail?.checks?.length ?? pr.checks?.length ?? 0) > 0}
+                        <CheckList checks={hoveredPrDetail?.checks ?? pr.checks ?? []} compact />
+                      {/if}
+                    </div>
+                  {/if}
                   {#if expandedPr === pr.number && $repoStore.currentPath}
                     <PullRequestDetail
                       repoPath={$repoStore.currentPath}
                       number={pr.number}
                       slug="{ctx.owner}/{ctx.repo}"
+                      updatedAt={pr.updated_at}
                       locked={prActionsLocked}
                       onChanged={(message) => void reloadThenNotice(message)}
                       onCheckedOut={(message) => void checkedOutInPlace(message)}

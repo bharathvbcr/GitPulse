@@ -23,6 +23,8 @@
     withVerdict,
   } from "../../github/prActions";
   import type { PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff } from "../../github/types";
+  import { getCachedPrDetail, invalidatePrDetail, setCachedPrDetail } from "../../github/prDetailCache";
+  import CheckList from "./CheckList.svelte";
   import { shortHash } from "../../format";
   import UnifiedPatchView from "../UnifiedPatchView.svelte";
   import {
@@ -44,6 +46,7 @@
     repoPath,
     number,
     slug,
+    updatedAt = "",
     locked = false,
     onChanged,
     onCheckedOut,
@@ -53,6 +56,8 @@
     repoPath: string;
     number: number;
     slug: string;
+    /** `updated_at` from `PullRequestInfo`; keys the shared detail cache. */
+    updatedAt?: string;
     /** A list-row checkout or worktree open is already in flight. */
     locked?: boolean;
     /**
@@ -90,13 +95,21 @@
     return () => onBusyChange?.(false);
   });
 
-  async function load() {
+  async function load(force = false) {
     inflight?.cancel();
+    loadError = null;
+    if (!force && updatedAt) {
+      const cached = getCachedPrDetail(repoPath, number, updatedAt);
+      if (cached) {
+        detail = cached;
+        return;
+      }
+    }
     const guard = createAsyncGuard();
     inflight = guard;
-    loadError = null;
     try {
       const next = await invoke<PullRequestDetail>("cmd_github_pr_view", { repoPath, number });
+      if (updatedAt) setCachedPrDetail(repoPath, number, updatedAt, next);
       if (guard.isLive()) detail = next;
     } catch (error) {
       if (guard.isLive()) loadError = failure("load", `#${number}`, error);
@@ -104,7 +117,9 @@
   }
 
   $effect(() => {
+    void repoPath;
     void number;
+    void updatedAt;
     void load();
     return () => inflight?.cancel();
   });
@@ -119,10 +134,11 @@
       const result = await confirmAndRunPrAction(repoPath, action, slug, { pr: detail });
       if (!result) return;
       reviewBody = "";
+      invalidatePrDetail(repoPath, number);
       onChanged(`${result.output || done}${result.policy ? ` — ${verdictLabel(result.policy)}` : ""}`);
       // The list reload may drop this pull request and unmount the row; the
       // effect's teardown then cancels this read, so it is not wasted work.
-      await load();
+      await load(true);
     } catch (error) {
       actionError = action.kind === "merge"
         ? failure("merge", `#${number}`, error)
@@ -265,7 +281,7 @@
   {#if loadError}
     <div class="gp-notice" data-tone="danger" role="alert">
       <span class="min-w-0 flex-1">{loadError}</span>
-      <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void load()}>Try again</button>
+      <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void load(true)}>Try again</button>
     </div>
   {:else if !detail}
     <Skeleton variant="text" count={2} />
@@ -279,6 +295,11 @@
       {#if detail.review_decision}<span>{detail.review_decision.toLowerCase().replace("_", " ")}</span>{/if}
       {#if !open}<span class="gp-chip" data-tone="neutral">{detail.state.toLowerCase()}</span>{/if}
     </div>
+    {#if detail.checks && detail.checks.length > 0}
+      <div class="rounded-lg border border-edge bg-surface/60 p-2.5">
+        <CheckList checks={detail.checks} />
+      </div>
+    {/if}
     <div class="gp-segmented my-2 inline-flex p-0.5!" class:gp-liquid-tabs={macos} role="tablist" aria-label="Pull request view">
       <button
         type="button"
