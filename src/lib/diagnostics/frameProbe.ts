@@ -1,12 +1,12 @@
 /**
- * Frame pacing as the page sees it: the interval between successive
- * `requestAnimationFrame` callbacks while a probe runs.
+ * Renderer-neutral frame-pacing probe (`OSC 7700`).
  *
  * `responsiveness.ts` measures event-loop stalls at 500 ms resolution, which
- * says nothing about frames. The renderer A/Bs (ft-406d1f4a, ft-cc4be67b) need
- * the rAF frame-interval p95 and the fraction of dropped frames — intervals
- * longer than 1.5x the frame period — taken inside the real app, so this
- * probe is driven from a terminal: a program writes
+ * says nothing about frames. The renderer A/Bs (ft-406d1f4a, ft-cc4be67b, and
+ * Stage 1 GPUI vs xterm.js) need frame-interval p95 and the fraction of dropped
+ * frames — intervals longer than 1.5x the frame period — taken inside the real
+ * terminal pane, so this probe is driven over a renderer-neutral OSC wire
+ * protocol:
  *
  *   OSC 7700 ; frames-start [; period=<ms>] BEL   start recording
  *   OSC 7700 ; frames-stop BEL                    stop, and answer
@@ -17,12 +17,19 @@
  *   OSC 7700 ; frames ; n=<intervals> ; dropped=<n> ; fraction=<f> ;
  *     period=<ms> ; p50=<ms> ; p95=<ms> ; ms=<recorded> BEL
  *
+ * Any terminal renderer can implement this wire contract:
+ * - Browser/xterm.js panes drive `createFrameProbe()` from `requestAnimationFrame`.
+ * - Native panes (such as a standalone GPUI terminal pane) drive the same
+ *   `frames-start` / `frames-stop` commands from their native frame-present
+ *   timer and emit the identical reply format so `parseFrameReplies()` in
+ *   `scripts/tui-redraw-bench.mjs` works unchanged for both engines.
+ *
  * `period` is what "dropped" is measured against. WebKit may run rAF slower
  * than the display (60 Hz on a 120 Hz panel), so the caller measures it with
  * an idle probe first and passes it in; without one, the run's own median is
  * used, which a loaded run would inflate.
  *
- * What a program in the terminal can learn this way is the page's frame
+ * What a program in the terminal can learn this way is the pane's frame
  * timing, nothing else: no content, no other session's data, no input. A
  * probe stops itself after `MAX_PROBE_MS` and keeps at most one interval per
  * frame of that window.
@@ -30,6 +37,12 @@
 
 /** The private OSC the probe answers to. */
 export const FRAME_PROBE_OSC = 7700;
+/** Command payload that starts recording frame intervals. */
+export const FRAME_PROBE_START = "frames-start";
+/** Command payload that stops recording and requests the reply. */
+export const FRAME_PROBE_STOP = "frames-stop";
+/** Reply payload prefix emitted back to the PTY. */
+export const FRAME_PROBE_REPLY_PREFIX = "frames";
 /** A probe nobody stops ends here; its intervals are kept for the stop. */
 export const MAX_PROBE_MS = 120_000;
 /** Longer than this multiple of the period counts as a dropped frame. */
@@ -125,20 +138,10 @@ export function createFrameProbe(deps: {
 const round = (value: number, places: number) => Number(value.toFixed(places));
 
 /**
- * One OSC 7700 payload (what follows `7700;`), applied to `probe`. Returns
- * the reply to write to the PTY, or null when the payload asks for none.
- * Unknown payloads are ignored rather than echoed.
+ * Formats frame statistics into the renderer-neutral `OSC 7700` wire reply.
+ * Both xterm.js and native panes (e.g. GPUI) emit this exact format.
  */
-export function handleFrameProbeCommand(probe: FrameProbe, payload: string): string | null {
-  const [command, ...fields] = payload.split(";");
-  if (command === "frames-start") {
-    const given = fields.find((field) => field.startsWith("period="));
-    const period = given ? Number(given.slice("period=".length)) : undefined;
-    probe.start(period !== undefined && Number.isFinite(period) && period > 0 ? period : undefined);
-    return null;
-  }
-  if (command !== "frames-stop") return null;
-  const stats = probe.stop();
+export function formatFrameProbeReply(stats: FrameStats | null): string {
   const body = stats
     ? [
       `n=${stats.intervals}`,
@@ -150,5 +153,22 @@ export function handleFrameProbeCommand(probe: FrameProbe, payload: string): str
       `ms=${round(stats.recordedMs, 0)}`,
     ].join(";")
     : "n=0";
-  return `\u001b]${FRAME_PROBE_OSC};frames;${body}\u0007`;
+  return `\u001b]${FRAME_PROBE_OSC};${FRAME_PROBE_REPLY_PREFIX};${body}\u0007`;
+}
+
+/**
+ * One OSC 7700 payload (what follows `7700;`), applied to `probe`. Returns
+ * the reply to write to the PTY, or null when the payload asks for none.
+ * Unknown payloads are ignored rather than echoed.
+ */
+export function handleFrameProbeCommand(probe: FrameProbe, payload: string): string | null {
+  const [command, ...fields] = payload.split(";");
+  if (command === FRAME_PROBE_START) {
+    const given = fields.find((field) => field.startsWith("period="));
+    const period = given ? Number(given.slice("period=".length)) : undefined;
+    probe.start(period !== undefined && Number.isFinite(period) && period > 0 ? period : undefined);
+    return null;
+  }
+  if (command !== FRAME_PROBE_STOP) return null;
+  return formatFrameProbeReply(probe.stop());
 }

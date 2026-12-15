@@ -2385,22 +2385,42 @@ Channel → xterm → ack. The bench does not use the legacy events sink that
 * `--mode flood` writes 100 MiB and is timed to the DSR answered after the
   last byte.
 * `--mode idle` waits 60 s.
+* `--mode replay --transcript <file.log>` streams a captured `waylode-ptyd`
+  agent session transcript at `--rate-kib-s` (default 256 KiB/s; 0 for
+  unthrottled) with interleaved DSR and `OSC 7700` frame probes.
 
-Each run samples the test app's WebContent process with `ps -M`. `ps -M`
-reads per-thread CPU of a WebContent process from a normal user shell; this
-was checked on 2026-10-14. Each run appends one JSON line to the results
-file. `--summarize` applies the win rule and fails closed:
+Each run samples the target renderer process(es) named by `--target-pid <pid[,pid...]>`
+(keeping `--webcontent-pid` as a backward-compatible alias):
+
+* **CPU**: on macOS via `ps -M` (`ps -M` reads per-thread CPU of a WebContent
+  process from a normal user shell; checked on 2026-10-14); on Linux via
+  `/proc/<pid>/task/<pid>/stat` and per-thread `/proc/<pid>/task/<tid>/stat`.
+* **Memory (before, 1 Hz peak during run, and after)**: on macOS via
+  `ps -o rss=` and `footprint` (`parseFootprint()` in
+  `scripts/footprint-summary.mjs`); on Linux via `/proc/<pid>/status`
+  (`VmRSS` and `VmHWM`). Pass comma-separated PIDs to `--target-pid` so
+  xterm.js WebContent + GPU helper footprints are summed together when
+  comparing against a single-process standalone GPUI pane.
+
+Each run appends one JSON line to the results file. `--summarize` accepts
+`--baseline-arm` and `--candidate-arm` (defaulting to `dom` vs `webgl`; use
+`--baseline-arm webgl --candidate-arm gpui` for the Stage 1 GPUI gate), outputs
+`n`, `min`, `p25`, `median`, `p75`, `iqr`, and `max` spread statistics for
+every Stage 1 metric, optionally persists a structured report with
+`--write-report <path>` (e.g. under `docs/perf-data/`), and fails closed:
 
 * exit 0: ships;
 * exit 1: misses;
 * exit 2: undecided, with every missing piece named.
 
-**The frame probe.** `redraw` also records `dropped_frame_fraction` and
-`frame_p95_ms` from inside the page. The bench asks the session's terminal
-over a private OSC: `OSC 7700 ; frames-start [; period=<ms>]`, then
-`OSC 7700 ; frames-stop`. The terminal answers through the PTY as a terminal
-reply, as it does for a cursor-position report
-(`src/lib/diagnostics/frameProbe.ts`).
+**The frame probe.** `redraw` and `replay` also record `dropped_frame_fraction`
+and `frame_p95_ms` over a renderer-neutral private OSC:
+`OSC 7700 ; frames-start [; period=<ms>]`, then `OSC 7700 ; frames-stop`. The
+terminal answers through the PTY as a terminal reply, as it does for a
+cursor-position report (`src/lib/diagnostics/frameProbe.ts`). Both xterm.js
+(rAF) and a standalone GPUI terminal pane (native frame-present timer) emit the
+identical reply format so `parseFrameReplies()` works unchanged for both
+engines.
 
 * Before the CPU sample starts, 2 s of idle frames measure the page's own
   rAF period. WebKit can run rAF slower than the display (60 Hz on a 120 Hz

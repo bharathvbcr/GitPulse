@@ -488,17 +488,25 @@ ratio updates (`devicePixelRatio.ts`) to avoid resize event storms.
 
 ### Frame probe (OSC 7700)
 
-A program in a session can ask for the page's frame pacing:
+A program in a session can ask the terminal renderer for frame pacing over a
+renderer-neutral `OSC 7700` wire protocol:
 
 * `ESC ] 7700 ; frames-start [; period=<ms>] BEL` starts recording the
-  interval between animation frames.
+  interval between presented frames.
 * `ESC ] 7700 ; frames-stop BEL` stops it. The terminal answers through the
   PTY, as it answers a cursor-position report:
   `ESC ] 7700 ; frames ; n= ; dropped= ; fraction= ; period= ; p50= ; p95= ; ms= BEL`.
 
+Browser/xterm.js panes drive this probe from `requestAnimationFrame`
+(`src/lib/diagnostics/frameProbe.ts`); native panes (such as a standalone GPUI
+terminal pane) answer the same `frames-start` / `frames-stop` commands from
+their native frame-present timer using the identical reply format so
+`scripts/tui-redraw-bench.mjs` (`parseFrameReplies()`) works unchanged for both
+engines.
+
 A dropped frame is one longer than 1.5× `period`, or 1.5× the run's median
 when no period is given. `scripts/tui-redraw-bench.mjs` uses the probe. It
-reveals the page's frame timing only, stops itself after 120 s, and its
+reveals the pane's frame timing only, stops itself after 120 s, and its
 sequences draw nothing. The answer is classed as a terminal reply, so it
 never counts as the reader answering an agent.
 

@@ -1,6 +1,29 @@
 import { describe, expect, it } from "vitest";
 import { createFrameProbe, handleFrameProbeCommand } from "../src/lib/diagnostics/frameProbe";
-import { countDsrReplies, frame, MIN_RUNS, parseClock, parseFrameReplies, parseThreads, verdict } from "./tui-redraw-bench.mjs";
+import { parseFootprint } from "./footprint-summary.mjs";
+import {
+  ARMS,
+  countDsrReplies,
+  DSR_PROXY_CAVEAT,
+  formatReport,
+  frame,
+  MEMORY_CAVEAT,
+  MIN_RUNS,
+  MODES,
+  parseClock,
+  parseFrameReplies,
+  parseProcStat,
+  parseProcStatus,
+  parseProcTaskStats,
+  parsePsRssKib,
+  parseTargetPids,
+  parseThreads,
+  spreadStats,
+  stripTranscriptMarkers,
+  sumFootprints,
+  validateMeasureArgs,
+  verdict,
+} from "./tui-redraw-bench.mjs";
 
 // Shaped from a real `ps -M -p <pid>` of a WebContent process on 2026-10-14:
 // only the first row carries USER and COMMAND, and the thread rows end in a
@@ -126,5 +149,233 @@ describe("tui-redraw bench: the win rule", () => {
     expect(verdict(lost).decided).toBe(false);
     const blocked = runs(winning).sort((a, b) => a.arm.localeCompare(b.arm)).map((run, i) => ({ ...run, at: new Date(Date.UTC(2026, 9, 14, 0, 0, i)).toISOString() }));
     expect(verdict(blocked).reasons.join()).toContain("not interleaved");
+  });
+});
+
+describe("tui-redraw bench: GPUI arm, CLI validation, and multi-PID parsing", () => {
+  it("exposes gpui in ARMS and replay in MODES", () => {
+    expect(ARMS).toContain("gpui");
+    expect(MODES).toContain("replay");
+  });
+
+  it("parses single and comma-separated --target-pid lists and rejects invalid or duplicate PIDs", () => {
+    expect(parseTargetPids("18093")).toEqual([18093]);
+    expect(parseTargetPids("18093, 18094,18095")).toEqual([18093, 18094, 18095]);
+    expect(() => parseTargetPids("")).toThrow();
+    expect(() => parseTargetPids("1")).toThrow();
+    expect(() => parseTargetPids("18093,18093")).toThrow(/duplicate/);
+    expect(() => parseTargetPids("18093,abc")).toThrow(/invalid/);
+  });
+
+  it("allows omitting --transparency for --arm gpui and supports --target-pid on macOS and Linux", () => {
+    const gpuiLinux = validateMeasureArgs(
+      { mode: "redraw", arm: "gpui", targetPid: "4200", out: "/tmp/out.jsonl" },
+      "linux",
+    );
+    expect(gpuiLinux).toMatchObject({ arm: "gpui", transparency: null, pids: [4200] });
+
+    const webglMulti = validateMeasureArgs(
+      { mode: "redraw", arm: "webgl", transparency: "false", targetPid: "53227,53226", out: "/tmp/out.jsonl" },
+      "darwin",
+    );
+    expect(webglMulti).toMatchObject({ arm: "webgl", transparency: false, pids: [53227, 53226] });
+
+    const legacyAlias = validateMeasureArgs(
+      { mode: "idle", arm: "dom", transparency: "true", webcontentPid: "18093", out: "/tmp/out.jsonl" },
+      "darwin",
+    );
+    expect(legacyAlias.pids).toEqual([18093]);
+
+    const replay = validateMeasureArgs(
+      { mode: "replay", arm: "gpui", targetPid: "4200", transcript: "/tmp/session.log", out: "/tmp/out.jsonl" },
+      "linux",
+    );
+    expect(replay).toMatchObject({ mode: "replay", transcript: "/tmp/session.log" });
+
+    expect(() => validateMeasureArgs({ mode: "redraw", arm: "webgl", targetPid: "4200", out: "/tmp/out.jsonl" }, "darwin"))
+      .toThrow(/--transparency/);
+    expect(() => validateMeasureArgs({ mode: "replay", arm: "gpui", targetPid: "4200", out: "/tmp/out.jsonl" }, "linux"))
+      .toThrow(/--transcript/);
+    expect(() => validateMeasureArgs({ mode: "redraw", arm: "gpui", targetPid: "4200", out: "/tmp/out.jsonl" }, "win32"))
+      .toThrow(/macOS and Linux/);
+  });
+});
+
+describe("tui-redraw bench: macOS footprint and Linux /proc parsers", () => {
+  it("sums ps -o rss= output across multiple PIDs", () => {
+    expect(parsePsRssKib("  102400 \n  51200 \n")).toBe(153600);
+    expect(parsePsRssKib("\n   \n")).toBeNull();
+  });
+
+  it("sums macOS footprint phys_footprint and phys_footprint_peak across PIDs and fails closed on missing PIDs", () => {
+    const webContent = parseFootprint([
+      "phys_footprint: 200 MB",
+      "phys_footprint_peak: 300 MB",
+    ].join("\n"));
+    const gpuHelper = parseFootprint([
+      "phys_footprint: 100 MB",
+      "phys_footprint_peak: 150 MB",
+    ].join("\n"));
+    expect(sumFootprints([webContent, gpuHelper])).toEqual({
+      physFootprintMib: 300,
+      physFootprintPeakMib: 450,
+    });
+    expect(sumFootprints([webContent, null])).toEqual({
+      physFootprintMib: null,
+      physFootprintPeakMib: null,
+    });
+  });
+
+  it("parses Linux /proc/<pid>/stat including comm names with spaces and parentheses", () => {
+    // Fields after `(comm)`: state ppid pgrp session tty tpgid flags minflt cminflt majflt cmajflt utime stime
+    const mainStat = "1234 (WebKit (Web) Content) S 1 1234 1234 0 -1 4194304 100 0 0 0 250 50 0 0 20 0 2 0 1000";
+    const workerStat = "1235 (worker thread) S 1 1234 1234 0 -1 4194304 10 0 0 0 120 30 0 0 20 0 2 0 1000";
+    expect(parseProcStat(mainStat, 100)).toBeCloseTo(3.0);
+    expect(parseProcTaskStats([mainStat, workerStat], mainStat, 100)).toEqual({
+      main: 3.0,
+      total: 4.5,
+      threads: 2,
+    });
+    expect(parseProcStat("malformed")).toBeNaN();
+    expect(parseProcTaskStats([], null, 100)).toBeNull();
+  });
+
+  it("parses Linux /proc/<pid>/status VmRSS and VmHWM", () => {
+    const status = [
+      "Name:\twaylode-gpui",
+      "VmPeak:\t  512000 kB",
+      "VmHWM:\t  143360 kB",
+      "VmRSS:\t  122880 kB",
+    ].join("\n");
+    expect(parseProcStatus(status)).toEqual({ rssKib: 122880, hwmKib: 143360 });
+    expect(parseProcStatus("Name:\tempty\n")).toEqual({ rssKib: null, hwmKib: null });
+  });
+
+  it("strips waylode-ptyd transcript segment framing markers", () => {
+    const framed = Buffer.from("[gitpulse: transcript continues]\r\nhello world\r\n[gitpulse: transcript ends]\r\n", "utf8");
+    expect(stripTranscriptMarkers(framed).toString("utf8")).toBe("hello world");
+    const plain = Buffer.from("plain output\r\n", "utf8");
+    expect(stripTranscriptMarkers(plain).toString("utf8")).toBe("plain output\r\n");
+  });
+});
+
+describe("tui-redraw bench: spread statistics and Stage 1 pairwise verdicts", () => {
+  it("computes min, p25, median, p75, iqr, and max accurately", () => {
+    expect(spreadStats([7, 1, 5, 3, 2, 6, 4])).toEqual({
+      n: 7,
+      min: 1,
+      p25: 2.5,
+      median: 4,
+      p75: 5.5,
+      iqr: 3,
+      max: 7,
+    });
+    expect(spreadStats([10, 20, 30, 40])).toEqual({
+      n: 4,
+      min: 10,
+      p25: 17.5,
+      median: 25,
+      p75: 32.5,
+      iqr: 15,
+      max: 40,
+    });
+    expect(spreadStats([null, undefined, Number.NaN])).toEqual({
+      n: 0,
+      min: null,
+      p25: null,
+      median: null,
+      p75: null,
+      iqr: null,
+      max: null,
+    });
+  });
+
+  type Stage1Run = Omit<Run, "transparency"> & {
+    transparency?: boolean | null;
+    frame_p95_ms?: number;
+    rss_mib_peak?: number | null;
+    phys_footprint_mib_peak?: number | null;
+  };
+
+  function stage1Runs(overrides: Record<string, Partial<Stage1Run>> = {}, n = MIN_RUNS): Stage1Run[] {
+    const out: Stage1Run[] = [];
+    let clock = 0;
+    for (let i = 0; i < n; i += 1) {
+      for (const mode of ["redraw", "flood", "idle"]) {
+        for (const arm of i % 2 ? ["gpui", "webgl"] : ["webgl", "gpui"]) {
+          const isGpui = arm === "gpui";
+          out.push({
+            mode,
+            arm,
+            transparency: isGpui ? null : true,
+            wall_s: mode === "idle" ? 60 : 30,
+            dsr_n: mode === "idle" ? 0 : 100,
+            dsr_p95_ms: mode === "idle" ? null : (isGpui ? 8 + i * 0.5 : 18 + i * 0.5),
+            dsr_lost: 0,
+            main_thread_cpu_s: mode === "idle" ? (isGpui ? 0.3 : 0.6) : (isGpui ? 3 + i * 0.1 : 8 + i * 0.1),
+            mb_per_s: isGpui ? 95 + i : 60 + i,
+            dropped_frame_fraction: isGpui ? 0.002 : 0.02,
+            frame_p95_ms: isGpui ? 8.5 + i * 0.2 : 16.8 + i * 0.2,
+            rss_mib_peak: isGpui ? 90 + i : 240 + i,
+            phys_footprint_mib_peak: isGpui ? 75 + i : 280 + i,
+            at: new Date(Date.UTC(2026, 11, 14, 0, 0, clock++)).toISOString(),
+            ...overrides[`${mode}/${arm}`],
+          });
+        }
+      }
+    }
+    return out;
+  }
+
+  it("ships GPUI vs WebGL when all Stage 1 metrics beat baseline and reports spread + caveats", () => {
+    const result = verdict(stage1Runs(), { baselineArm: "webgl", candidateArm: "gpui" });
+    expect(result.decided).toBe(true);
+    expect(result.ships).toBe(true);
+    expect(result.reasons).toEqual([]);
+    expect(result.arms).toEqual({ baseline: "webgl", candidate: "gpui" });
+    expect(result.caveats).toEqual([MEMORY_CAVEAT, DSR_PROXY_CAVEAT]);
+    expect(result.spread.frame_p95_ms.gpui.n).toBe(MIN_RUNS);
+    expect(result.spread.frame_p95_ms.gpui.median).toBeCloseTo(9.1);
+    expect(result.spread.rss_mib_peak.gpui.iqr).toBeCloseTo(3);
+    expect(result.spread.phys_footprint_mib_peak.webgl.median).toBeCloseTo(283);
+
+    const report = formatReport(result, { source: "tmp/stage1.jsonl", generatedAt: "2026-12-14T00:00:00Z" });
+    expect(report).toContain("verdict: SHIPS");
+    expect(report).toContain("frame_p95_ms");
+    expect(report).toContain("phys_footprint_mib_peak");
+    expect(report).toContain("parse-and-echo proxy");
+    expect(report).toContain("splits memory across");
+  });
+
+  it("rejects GPUI when frame_p95_ms or memory footprint is worse than baseline", () => {
+    const worseFrame = verdict(stage1Runs({ "redraw/gpui": { frame_p95_ms: 25 } }), {
+      baselineArm: "webgl",
+      candidateArm: "gpui",
+    });
+    expect(worseFrame.decided).toBe(true);
+    expect(worseFrame.ships).toBe(false);
+    expect(worseFrame.reasons.join()).toContain("frame p95");
+
+    const worseMem = verdict(stage1Runs({ "redraw/gpui": { phys_footprint_mib_peak: 400 } }), {
+      baselineArm: "webgl",
+      candidateArm: "gpui",
+    });
+    expect(worseMem.decided).toBe(true);
+    expect(worseMem.ships).toBe(false);
+    expect(worseMem.reasons.join()).toContain("peak phys_footprint");
+  });
+
+  it("fails closed (decided: false) when memory or frame_p95_ms is missing in Stage 1", () => {
+    const noMemory = stage1Runs().map(({ rss_mib_peak: _r, phys_footprint_mib_peak: _p, ...rest }) => rest);
+    const memResult = verdict(noMemory, { baselineArm: "webgl", candidateArm: "gpui" });
+    expect(memResult.decided).toBe(false);
+    expect(memResult.ships).toBeNull();
+    expect(memResult.reasons.join()).toContain("rss_mib_peak");
+
+    const noFrameP95 = stage1Runs().map(({ frame_p95_ms: _f, ...rest }) => rest);
+    const frameResult = verdict(noFrameP95, { baselineArm: "webgl", candidateArm: "gpui" });
+    expect(frameResult.decided).toBe(false);
+    expect(frameResult.ships).toBeNull();
+    expect(frameResult.reasons.join()).toContain("frame_p95_ms");
   });
 });
