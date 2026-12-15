@@ -321,9 +321,9 @@ AppImage executable and run it. Then open Waylode and choose a repository. See
 
 Open **Help → Set Up Optional Tools** (or **Settings → Agents → Setup**) to run the guided setup wizard, or install from a terminal:
 
-- **DevMap only (Cargo, no local clone required):**
+- **DevMap only (Cargo, pinned to `src-tauri/vendored/VENDOR.json`, no local clone required):**
   ```sh
-  cargo install --git https://github.com/bharathvbcr/DevCouncil.git --locked --force devmap-cli
+  cargo install --git https://github.com/bharathvbcr/DevCouncil.git --rev 50c59247868fa3ffa0a9958ffefe97ce8e29e918 --locked --force devmap-cli
   ```
 - **DevCouncil analysis suite (`devmap`, `dcstore`, `dcverify`, `dcgrep`, `dcredact` — recommended with Manvi):**
   ```sh

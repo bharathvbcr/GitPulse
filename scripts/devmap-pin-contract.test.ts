@@ -75,6 +75,39 @@ export function coverageOrderProblems(coverage: string): string[] {
   return [];
 }
 
+/**
+ * Documentation must never instruct users to run unpinned `cargo install --git`
+ * against DevCouncil `main`, which can install a newer WORKBENCH_SCHEMA than
+ * Waylode's vendored `dc-store`. Every DevCouncil cargo install line must be
+ * `--locked` and pinned to the vendored commit (or an explicit semver tag).
+ */
+export function docDevCouncilPinProblems(doc: string, vendoredCommit: string, { requireAllFive = false } = {}): string[] {
+  const problems: string[] = [];
+  const cargoLines = doc
+    .split("\n")
+    .filter((l) => l.includes("cargo install --git https://github.com/bharathvbcr/DevCouncil.git"));
+  if (cargoLines.length === 0) {
+    problems.push("no DevCouncil cargo install --git commands found");
+    return problems;
+  }
+  for (const line of cargoLines) {
+    if (!line.includes(`--rev ${vendoredCommit}`) && !/--tag v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)\b/.test(line)) {
+      problems.push(`unpinned or mismatched DevCouncil cargo install (expected --rev ${vendoredCommit}): ${line.trim()}`);
+    }
+    if (!line.includes("--locked")) {
+      problems.push(`DevCouncil cargo install is not --locked: ${line.trim()}`);
+    }
+  }
+  if (requireAllFive) {
+    for (const required of ["devmap-cli", "--bin dcstore dc-store", "--bin dcverify dc-verify", "--bin dcgrep dc-grep", "--bin dcredact dc-redact-cli"]) {
+      if (!cargoLines.some((l) => l.includes(required))) {
+        problems.push(`README is missing pinned install command for ${required}`);
+      }
+    }
+  }
+  return problems;
+}
+
 describe("devmap pin contract", () => {
   const ci = read(".github/workflows/ci.yml");
   // The coverage workflow runs the same lib suite, so it installs the same CLI.
@@ -171,6 +204,42 @@ describe("devmap pin contract", () => {
       has(broken(/(\n {6}- name: Cache devmap\n)/, "\n      - name: Early\n        uses: actions/cache/save@x\n        with:\n          path: ~/.cache/gitpulse-ci/devmap\n          key: devmap-${{ runner.os }}-${{ runner.arch }}-${{ env.DEVMAP_REV }}\n$1"), "before check:vendor-schema has passed");
       // Another build's save does not stand in for devmap's.
       has(broken(/\n {6}- name: Keep the verified devmap build\n[\s\S]*?\n\n/, "\n\n      - name: Keep another build\n        uses: actions/cache/save@x\n        with:\n          path: ~/.cache/other\n          key: other-1\n\n"), "never saves its devmap build");
+    });
+  });
+
+  describe("README and docs DevCouncil install pin contract", () => {
+    const vendor = JSON.parse(read("src-tauri/vendored/VENDOR.json")) as {
+      crates: { name: string; origin: { repo: string; commit: string } }[];
+    };
+    const dcStoreCommit = vendor.crates.find((c) => c.origin.repo === "devcouncil" && c.name === "dc-store")?.origin.commit;
+
+    it("pins README.md and docs/INSTALLATION.md DevCouncil cargo installs to VENDOR.json and covers all 5 analysis binaries", () => {
+      expect(dcStoreCommit, "dc-store commit missing from VENDOR.json").toMatch(/^[0-9a-f]{40}$/);
+      expect(docDevCouncilPinProblems(read("README.md"), dcStoreCommit!, { requireAllFive: true })).toEqual([]);
+      expect(docDevCouncilPinProblems(read("docs/INSTALLATION.md"), dcStoreCommit!)).toEqual([]);
+    });
+
+    it("fails on unpinned main installs, wrong commits, missing --locked, or omitted dcredact", () => {
+      const commit = dcStoreCommit!;
+      const unpinned = "cargo install --git https://github.com/bharathvbcr/DevCouncil.git --locked --force devmap-cli";
+      expect(docDevCouncilPinProblems(unpinned, commit)).toEqual(
+        expect.arrayContaining([expect.stringContaining("unpinned or mismatched")]),
+      );
+
+      const unlocked = `cargo install --git https://github.com/bharathvbcr/DevCouncil.git --rev ${commit} --force devmap-cli`;
+      expect(docDevCouncilPinProblems(unlocked, commit)).toEqual(
+        expect.arrayContaining([expect.stringContaining("not --locked")]),
+      );
+
+      const missingRedact = [
+        `cargo install --git https://github.com/bharathvbcr/DevCouncil.git --rev ${commit} --locked --force devmap-cli`,
+        `cargo install --git https://github.com/bharathvbcr/DevCouncil.git --rev ${commit} --locked --force --bin dcstore dc-store`,
+        `cargo install --git https://github.com/bharathvbcr/DevCouncil.git --rev ${commit} --locked --force --bin dcverify dc-verify`,
+        `cargo install --git https://github.com/bharathvbcr/DevCouncil.git --rev ${commit} --locked --force --bin dcgrep dc-grep`,
+      ].join("\n");
+      expect(docDevCouncilPinProblems(missingRedact, commit, { requireAllFive: true })).toEqual(
+        expect.arrayContaining([expect.stringContaining("dcredact")]),
+      );
     });
   });
 });

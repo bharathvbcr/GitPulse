@@ -154,14 +154,16 @@ Install and wire up the complete Waylode, DevCouncil, Manvi, and MCP toolchain o
      ```
    - Skip rebuilding `waylode-mcp` / `waylode-hook` from source if I already linked them from the packaged app via Settings -> Agents -> Connect in `~/.local/bin`.
 
-3. Install all DevCouncil components (`devmap`, `dcstore`, `dcverify`, `dcgrep`, `devcouncil`):
-   - If a local `DevCouncil` checkout is present, run `bash scripts/install.sh`; otherwise install from GitHub:
+3. Install all DevCouncil analysis components (`devmap`, `dcstore`, `dcverify`, `dcgrep`, `dcredact`, `devcouncil`) pinned to Waylode's vendored compatibility contract (`src-tauri/vendored/VENDOR.json`, `WORKBENCH_SCHEMA = 17`):
+   - **Never install unpinned DevCouncil `main`**: `main` may carry a newer `WORKBENCH_SCHEMA` that locks out Waylode's vendored `dc-store` (`WORKBENCH_SCHEMA = 17`). Use a matching `release-compat.json` manifest or pin directly to the vendored commit (`50c59247868fa3ffa0a9958ffefe97ce8e29e918`):
      ```sh
-     cargo install --git https://github.com/bharathvbcr/DevCouncil.git --locked --force devmap-cli
-     cargo install --git https://github.com/bharathvbcr/DevCouncil.git --locked --force --bin dcstore dc-store
-     cargo install --git https://github.com/bharathvbcr/DevCouncil.git --locked --force --bin dcverify dc-verify
-     cargo install --git https://github.com/bharathvbcr/DevCouncil.git --locked --force --bin dcgrep dc-grep
+     cargo install --git https://github.com/bharathvbcr/DevCouncil.git --rev 50c59247868fa3ffa0a9958ffefe97ce8e29e918 --locked --force devmap-cli
+     cargo install --git https://github.com/bharathvbcr/DevCouncil.git --rev 50c59247868fa3ffa0a9958ffefe97ce8e29e918 --locked --force --bin dcstore dc-store
+     cargo install --git https://github.com/bharathvbcr/DevCouncil.git --rev 50c59247868fa3ffa0a9958ffefe97ce8e29e918 --locked --force --bin dcverify dc-verify
+     cargo install --git https://github.com/bharathvbcr/DevCouncil.git --rev 50c59247868fa3ffa0a9958ffefe97ce8e29e918 --locked --force --bin dcgrep dc-grep
+     cargo install --git https://github.com/bharathvbcr/DevCouncil.git --rev 50c59247868fa3ffa0a9958ffefe97ce8e29e918 --locked --force --bin dcredact dc-redact-cli
      ```
+   - Or, if a local `DevCouncil` checkout at that commit (or a matching `DEVCOUNCIL_RELEASE_MANIFEST=release-compat.json`) is present, run `sh DevCouncil/scripts/install.sh analysis`.
    - Then build the Go orchestrator from the side-by-side checkout. `go install …@latest` fails here because the module has a `replace` line:
      ```sh
      go -C DevCouncil/backend/go_orchestrator install ./cmd/devcouncil
