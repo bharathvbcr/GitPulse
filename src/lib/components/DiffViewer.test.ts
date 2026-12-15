@@ -188,4 +188,12 @@ describe("DiffViewer source contracts", () => {
     expect(source).toContain('event.key === "F12"');
     expect(source).toContain("pendingDiffGdPrefix");
   });
+
+  it("computes split rows lazily only in split mode and bounds wrap override to a safe ceiling", () => {
+    expect(source).toContain('viewMode === "split" ? buildSplitRows(lines) : EMPTY_SPLIT_MODEL');
+    expect(source).toContain('viewMode === "split" ? splitTones(splitModel) : new Uint8Array(0)');
+    expect(source).toContain("const WRAP_OVERRIDE_MAX_LINES = 12_000;");
+    expect(source).toContain("wrapOverrideAllowed = $derived(renderedRowCount <= WRAP_OVERRIDE_MAX_LINES)");
+    expect(source).toContain("buildReviewCommentIndex(reviewComments)");
+  });
 });

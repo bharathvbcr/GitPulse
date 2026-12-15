@@ -324,8 +324,10 @@
     nextChangeRow,
     splitRowForLine,
     splitTones,
+    type SplitModel,
     type SplitRow,
   } from "../diff/rowModel";
+  import { buildReviewCommentIndex } from "../diff/commentIndex";
   import {
     buildOutline,
     churnSummary,
@@ -419,6 +421,9 @@
    * this is being skimmed, and skimming works better unwrapped anyway.
    */
   const WRAP_MAX_LINES = 4_000;
+  /** Hard ceiling for "Enable wrap anyway" so VirtualList never drops virtualization on huge diffs. */
+  const WRAP_OVERRIDE_MAX_LINES = 12_000;
+  const EMPTY_SPLIT_MODEL: SplitModel = { rows: [], lineToRow: new Int32Array(0) };
   const OVERSCAN = 20;
   /** Beyond this, even the light parse stops being worth its memory. */
   const MAX_RENDER_LINES = 300_000;
@@ -756,11 +761,11 @@
   const singleSection = $derived(outline.files.length === 1 && !outline.headerless ? outline.files[0] : null);
   const activeViewedPath = $derived(singleSection?.path ?? currentFilePath);
 
-  const splitModel = $derived(buildSplitRows(lines));
+  const splitModel = $derived(viewMode === "split" ? buildSplitRows(lines) : EMPTY_SPLIT_MODEL);
   const splitRows = $derived(splitModel.rows);
 
-  const unifiedTones = $derived(lineTones(lines));
-  const splitToneList = $derived(splitTones(splitModel));
+  const unifiedTones = $derived(viewMode === "unified" ? lineTones(lines) : new Uint8Array(0));
+  const splitToneList = $derived(viewMode === "split" ? splitTones(splitModel) : new Uint8Array(0));
   const tones = $derived(viewMode === "split" ? splitToneList : unifiedTones);
   const renderedRowCount = $derived(viewMode === "split" ? splitRows.length : lines.length);
 
@@ -1117,13 +1122,8 @@
     `diff:${$currentRepoPath ?? ""}\u0000${currentCommitId ?? ""}\u0000${compareBase ?? ""}`,
   );
   const reviewComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
-  const reviewCommentsByFile = $derived.by(() => {
-    const counts = new Map<string, number>();
-    for (const c of reviewComments) {
-      counts.set(c.filePath, (counts.get(c.filePath) ?? 0) + 1);
-    }
-    return counts;
-  });
+  const reviewCommentIndex = $derived(buildReviewCommentIndex(reviewComments));
+  const reviewCommentsByFile = $derived(reviewCommentIndex.byFile);
   let commentComposer = $state<{
     filePath: string;
     startLine: number;
@@ -1200,16 +1200,10 @@
   }
 
   function lineCommentCount(index: number): number {
-    if (reviewComments.length === 0) return 0;
+    if (reviewCommentIndex.total === 0) return 0;
     const info = lineAnchorInfo(index);
     if (!info) return 0;
-    return reviewComments.filter(
-      (c) =>
-        c.filePath === info.filePath &&
-        c.side === info.side &&
-        info.lineNumber >= c.startLine &&
-        info.lineNumber <= c.endLine,
-    ).length;
+    return reviewCommentIndex.countForLine(info.filePath, info.side, info.lineNumber);
   }
 
   async function sendReviewComments(target: "terminal" | "mavi"): Promise<void> {
@@ -2178,8 +2172,9 @@
    */
   let forceWrapOverride = $state(false);
   const wrapAvailable = $derived(renderedRowCount <= WRAP_MAX_LINES);
-  /** Wrapping actually in effect — asked for, and either under limit or explicitly overridden. */
-  const wrapping = $derived(wordWrap && (wrapAvailable || forceWrapOverride));
+  const wrapOverrideAllowed = $derived(renderedRowCount <= WRAP_OVERRIDE_MAX_LINES);
+  /** Wrapping actually in effect — asked for, and either under limit or explicitly overridden within the safe ceiling. */
+  const wrapping = $derived(wordWrap && (wrapAvailable || (forceWrapOverride && wrapOverrideAllowed)));
 
   const activeImagePath = $derived(singleSection?.path ?? $repoStore.selectedFilePath);
   const isSingleImageCandidate = $derived(
@@ -2797,24 +2792,28 @@
       role="status"
     >
       <span>
-        {#if wrapping}
+        {#if !wrapOverrideAllowed}
+          Word wrap is disabled above {WRAP_OVERRIDE_MAX_LINES.toLocaleString()} rows ({renderedRowCount.toLocaleString()} rows) to prevent browser freezes; virtual scrolling stays active.
+        {:else if wrapping}
           Word wrap is forced on for {renderedRowCount.toLocaleString()} rows (above the {WRAP_MAX_LINES.toLocaleString()}-line windowing cap); scrolling renders all rows.
         {:else}
           Word wrap is paused above {WRAP_MAX_LINES.toLocaleString()} lines ({renderedRowCount.toLocaleString()} rows) to keep virtual scrolling fast.
         {/if}
       </span>
-      <button
-        type="button"
-        class="gp-btn shrink-0"
-        data-size="sm"
-        data-testid="diff-wrap-override-btn"
-        onclick={() => {
-          forceWrapOverride = !forceWrapOverride;
-          if (forceWrapOverride) wordWrap = true;
-        }}
-      >
-        {wrapping ? "Pause wrap" : "Enable wrap anyway"}
-      </button>
+      {#if wrapOverrideAllowed}
+        <button
+          type="button"
+          class="gp-btn shrink-0"
+          data-size="sm"
+          data-testid="diff-wrap-override-btn"
+          onclick={() => {
+            forceWrapOverride = !forceWrapOverride;
+            if (forceWrapOverride) wordWrap = true;
+          }}
+        >
+          {wrapping ? "Pause wrap" : "Enable wrap anyway"}
+        </button>
+      {/if}
     </div>
   {/if}
 

@@ -1723,6 +1723,23 @@ fn capture_gh_api(
     capture_gh_args(&args, timeout)
 }
 
+/// Runs one read-only `gh api` call with an explicit `Accept` media type.
+fn capture_gh_api_with_accept(
+    remote: &GitHubRepoRef,
+    endpoint: &str,
+    accept: &str,
+    timeout: Duration,
+) -> Result<CapturedOutput, CommandError> {
+    let mut args: Vec<String> = vec![
+        "api".to_string(),
+        endpoint.to_string(),
+        "-H".to_string(),
+        format!("Accept: {accept}"),
+    ];
+    args.extend(api_host_flags(remote));
+    capture_gh_args(&args, timeout)
+}
+
 /// Argv of a read-only `gh api graphql` call for this remote. Variables go in
 /// as `-f` (raw strings), never `-F`, which reads `@file` and guesses types.
 pub(crate) fn gh_graphql_args(remote: &GitHubRepoRef, query: &str) -> Vec<String> {
@@ -2995,6 +3012,308 @@ pub fn fetch_pull_request_diff(
     )?;
     let patch = String::from_utf8_lossy(&stdout);
     Ok(parse_pr_diff(number, &patch))
+}
+
+/// Maximum items per page supported by GitHub's `GET /pulls/{number}/files` REST endpoint.
+pub const PR_FILES_MAX_PER_PAGE: u32 = 100;
+/// Maximum page index served by GitHub's `GET /pulls/{number}/files` REST endpoint (3,000 files).
+pub const PR_FILES_MAX_PAGE: u32 = 30;
+/// Byte cap for a single on-demand pull request file patch returned to the WebView.
+pub const MAX_PR_FILE_PATCH_BYTES: usize = 2 * 1024 * 1024;
+
+/// One changed file from `GET /repos/{owner}/{repo}/pulls/{number}/files`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestFile {
+    pub filename: String,
+    pub previous_filename: Option<String>,
+    pub status: String,
+    pub additions: u64,
+    pub deletions: u64,
+    pub changes: u64,
+    pub patch: Option<String>,
+    pub patch_omitted: bool,
+}
+
+/// One page of pull request files returned by `cmd_github_pr_files`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestFilesPage {
+    pub number: u64,
+    pub page: u32,
+    pub per_page: u32,
+    pub files: Vec<PullRequestFile>,
+    pub has_more: bool,
+    pub capped_at_api_limit: bool,
+}
+
+/// On-demand unified patch for a single pull request file whose patch was omitted from the file listing.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestFilePatch {
+    pub number: u64,
+    pub filename: String,
+    pub patch: Option<String>,
+    pub truncated: bool,
+    pub total_bytes: usize,
+    pub unavailable_reason: Option<String>,
+}
+
+/// Pure REST endpoint builder for `GET /repos/{owner}/{name}/pulls/{number}/files`.
+pub fn pr_files_endpoint(remote: &GitHubRepoRef, number: u64, page: u32, per_page: u32) -> String {
+    let clamped_per_page = per_page.clamp(1, PR_FILES_MAX_PER_PAGE);
+    let clamped_page = page.max(1);
+    format!(
+        "repos/{}/{}/pulls/{number}/files?per_page={clamped_per_page}&page={clamped_page}",
+        remote.owner, remote.name
+    )
+}
+
+/// Parses one JSON page from `GET /repos/{owner}/{repo}/pulls/{number}/files`.
+pub fn parse_pr_files_page(
+    number: u64,
+    page: u32,
+    per_page: u32,
+    raw_json: &str,
+) -> Result<PullRequestFilesPage, String> {
+    let clamped_per_page = per_page.clamp(1, PR_FILES_MAX_PER_PAGE);
+    let clamped_page = page.max(1);
+    let parsed: Value = serde_json::from_str(raw_json.trim())
+        .map_err(|e| format!("could not parse PR files payload: {e}"))?;
+    let rows = parsed
+        .as_array()
+        .ok_or_else(|| "PR files payload must be a JSON array".to_string())?;
+
+    let mut files = Vec::with_capacity(rows.len());
+    for row in rows {
+        let Some(filename) = row.get("filename").and_then(Value::as_str) else {
+            continue;
+        };
+        let previous_filename = row
+            .get("previous_filename")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let status = row
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("modified")
+            .to_string();
+        let additions = row.get("additions").and_then(Value::as_u64).unwrap_or(0);
+        let deletions = row.get("deletions").and_then(Value::as_u64).unwrap_or(0);
+        let changes = row
+            .get("changes")
+            .and_then(Value::as_u64)
+            .unwrap_or(additions.saturating_add(deletions));
+        let patch = row
+            .get("patch")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let patch_omitted = patch.is_none() && (changes > 0 || status != "renamed");
+        files.push(PullRequestFile {
+            filename: filename.to_string(),
+            previous_filename,
+            status,
+            additions,
+            deletions,
+            changes,
+            patch,
+            patch_omitted,
+        });
+    }
+
+    let full_page = files.len() >= clamped_per_page as usize;
+    let capped_at_api_limit = clamped_page >= PR_FILES_MAX_PAGE && full_page;
+    let has_more = full_page && clamped_page < PR_FILES_MAX_PAGE;
+
+    Ok(PullRequestFilesPage {
+        number,
+        page: clamped_page,
+        per_page: clamped_per_page,
+        files,
+        has_more,
+        capped_at_api_limit,
+    })
+}
+
+fn unquote_git_diff_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        trimmed[1..trimmed.len() - 1]
+            .replace("\\\"", "\"")
+            .replace("\\\\", "\\")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn strip_git_diff_side_prefix(raw: &str, prefix: &str) -> String {
+    let unquoted = unquote_git_diff_path(raw);
+    unquoted
+        .strip_prefix(prefix)
+        .unwrap_or(&unquoted)
+        .to_string()
+}
+
+fn diff_git_header_matches(header_line: &str, target_filename: &str) -> bool {
+    let Some(rest) = header_line.strip_prefix("diff --git ") else {
+        return false;
+    };
+    let rest = rest.trim();
+    if let Some(after_quote) = rest.strip_prefix('"') {
+        if let Some(first_end) = after_quote.find("\" ") {
+            let a_part = &rest[..first_end + 2];
+            let b_part = rest[first_end + 3..].trim();
+            let old_p = strip_git_diff_side_prefix(a_part, "a/");
+            let new_p = strip_git_diff_side_prefix(b_part, "b/");
+            return new_p == target_filename || old_p == target_filename;
+        }
+    }
+    if let Some(b_pos) = rest.find(" b/") {
+        let old_p = strip_git_diff_side_prefix(&rest[..b_pos], "a/");
+        let new_p = strip_git_diff_side_prefix(&rest[b_pos + 1..], "b/");
+        return new_p == target_filename || old_p == target_filename;
+    }
+    let mut parts = rest.split_whitespace();
+    if let (Some(a), Some(b)) = (parts.next(), parts.next()) {
+        let old_p = strip_git_diff_side_prefix(a, "a/");
+        let new_p = strip_git_diff_side_prefix(b, "b/");
+        return new_p == target_filename || old_p == target_filename;
+    }
+    false
+}
+
+/// Extracts a single file's unified diff section from a multi-file PR diff, bounded on a UTF-8 line boundary.
+pub fn extract_file_patch_from_unified_diff(
+    number: u64,
+    filename: &str,
+    raw_diff: &str,
+) -> PullRequestFilePatch {
+    let mut capturing = false;
+    let mut section = String::new();
+    for line in raw_diff.split_inclusive('\n') {
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.starts_with("diff --git ") {
+            if capturing {
+                break;
+            }
+            if diff_git_header_matches(trimmed, filename) {
+                capturing = true;
+            }
+        }
+        if capturing {
+            section.push_str(line);
+        }
+    }
+
+    if section.is_empty() {
+        return PullRequestFilePatch {
+            number,
+            filename: filename.to_string(),
+            patch: None,
+            truncated: false,
+            total_bytes: 0,
+            unavailable_reason: Some(
+                "GitHub omitted this file's patch (binary file or exceeds GitHub's diff size limit). Open the PR on GitHub or check it out locally to inspect it."
+                    .to_string(),
+            ),
+        };
+    }
+
+    let total_bytes = section.len();
+    if total_bytes <= MAX_PR_FILE_PATCH_BYTES {
+        return PullRequestFilePatch {
+            number,
+            filename: filename.to_string(),
+            patch: Some(section),
+            truncated: false,
+            total_bytes,
+            unavailable_reason: None,
+        };
+    }
+
+    let mut end = MAX_PR_FILE_PATCH_BYTES;
+    while end > 0 && !section.is_char_boundary(end) {
+        end -= 1;
+    }
+    let line_cut = section[..end]
+        .rfind('\n')
+        .filter(|pos| *pos > 0)
+        .unwrap_or(end);
+    PullRequestFilePatch {
+        number,
+        filename: filename.to_string(),
+        patch: Some(section[..line_cut].to_string()),
+        truncated: true,
+        total_bytes,
+        unavailable_reason: None,
+    }
+}
+
+/// Fetches one page of pull request files via `gh api repos/{owner}/{name}/pulls/{number}/files`. Read-only.
+pub fn fetch_pull_request_files(
+    repo_path: &str,
+    number: u64,
+    page: u32,
+    per_page: u32,
+) -> Result<PullRequestFilesPage, CommandError> {
+    if number == 0 {
+        return Err("Invalid pull request number".into());
+    }
+    let clamped_per_page = per_page.clamp(1, PR_FILES_MAX_PER_PAGE);
+    if page > PR_FILES_MAX_PAGE {
+        return Ok(PullRequestFilesPage {
+            number,
+            page,
+            per_page: clamped_per_page,
+            files: Vec::new(),
+            has_more: false,
+            capped_at_api_limit: true,
+        });
+    }
+    let _repo = validate_repo(repo_path)?;
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    let remote = discover_github_remote(repo_path)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    let endpoint = pr_files_endpoint(&remote, number, page, clamped_per_page);
+    let out = capture_gh_api(&remote, &endpoint, Duration::from_secs(45))?;
+    if !out.success {
+        return Err(gh_api_error_message(&out).into());
+    }
+    parse_pr_files_page(number, page, clamped_per_page, &out.stdout_text())
+        .map_err(CommandError::from)
+}
+
+/// Fetches an omitted single-file patch on demand via `gh api` with `application/vnd.github.v3.diff`. Read-only.
+pub fn fetch_pull_request_file_patch(
+    repo_path: &str,
+    number: u64,
+    filename: &str,
+) -> Result<PullRequestFilePatch, CommandError> {
+    if number == 0 {
+        return Err("Invalid pull request number".into());
+    }
+    let trimmed = filename.trim();
+    if trimmed.is_empty() {
+        return Err("Invalid file path".into());
+    }
+    let _repo = validate_repo(repo_path)?;
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    let remote = discover_github_remote(repo_path)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    let endpoint = format!("repos/{}/{}/pulls/{number}", remote.owner, remote.name);
+    let out = capture_gh_api_with_accept(
+        &remote,
+        &endpoint,
+        "application/vnd.github.v3.diff",
+        Duration::from_secs(45),
+    )?;
+    if !out.success {
+        return Err(gh_api_error_message(&out).into());
+    }
+    let raw = out.stdout_text();
+    Ok(extract_file_patch_from_unified_diff(number, trimmed, &raw))
 }
 
 /// What a review says.
@@ -6430,5 +6749,93 @@ mod non_ascii_tail_tests {
         assert_eq!(capped.total_bytes, huge.len());
         assert!(capped.patch.len() <= MAX_PR_DIFF_BYTES);
         assert!(capped.patch.ends_with('é'));
+    }
+
+    #[test]
+    fn parse_pr_files_page_handles_pagination_omitted_patches_and_api_limit() {
+        let remote = GitHubRepoRef {
+            host: "github.com".to_string(),
+            owner: "acme".to_string(),
+            name: "repo".to_string(),
+        };
+        assert_eq!(
+            pr_files_endpoint(&remote, 1880, 2, 250),
+            "repos/acme/repo/pulls/1880/files?per_page=100&page=2"
+        );
+
+        let payload = r#"[
+            {
+                "filename": "src/a.ts",
+                "status": "modified",
+                "additions": 3,
+                "deletions": 1,
+                "changes": 4,
+                "patch": "@@ -1,2 +1,4 @@\n context\n+added"
+            },
+            {
+                "filename": "assets/huge.json",
+                "status": "modified",
+                "additions": 5000,
+                "deletions": 0,
+                "changes": 5000
+            },
+            {
+                "filename": "src/new_name.ts",
+                "previous_filename": "src/old_name.ts",
+                "status": "renamed",
+                "additions": 0,
+                "deletions": 0,
+                "changes": 0
+            }
+        ]"#;
+        let page = parse_pr_files_page(1880, 1, 3, payload).expect("parse page");
+        assert_eq!(page.number, 1880);
+        assert_eq!(page.page, 1);
+        assert_eq!(page.per_page, 3);
+        assert_eq!(page.files.len(), 3);
+        assert!(page.has_more);
+        assert!(!page.capped_at_api_limit);
+        assert!(!page.files[0].patch_omitted);
+        assert!(page.files[0].patch.is_some());
+        assert!(page.files[1].patch_omitted);
+        assert!(page.files[1].patch.is_none());
+        assert!(!page.files[2].patch_omitted);
+        assert_eq!(
+            page.files[2].previous_filename.as_deref(),
+            Some("src/old_name.ts")
+        );
+
+        let at_limit = parse_pr_files_page(1880, PR_FILES_MAX_PAGE, 3, payload).expect("limit");
+        assert!(!at_limit.has_more);
+        assert!(at_limit.capped_at_api_limit);
+    }
+
+    #[test]
+    fn extract_file_patch_from_unified_diff_isolates_requested_file() {
+        let diff = concat!(
+            "diff --git a/src/a.ts b/src/a.ts\n",
+            "--- a/src/a.ts\n",
+            "+++ b/src/a.ts\n",
+            "@@ -1,1 +1,2 @@\n",
+            " const a = 1;\n",
+            "+const b = 2;\n",
+            "diff --git a/src/b.ts b/src/b.ts\n",
+            "--- a/src/b.ts\n",
+            "+++ b/src/b.ts\n",
+            "@@ -1,1 +1,1 @@\n",
+            "-old\n",
+            "+new\n",
+        );
+
+        let hit = extract_file_patch_from_unified_diff(1880, "src/b.ts", diff);
+        assert!(hit.unavailable_reason.is_none());
+        assert!(!hit.truncated);
+        let text = hit.patch.expect("extracted patch");
+        assert!(text.contains("diff --git a/src/b.ts b/src/b.ts"));
+        assert!(!text.contains("src/a.ts"));
+
+        let missing = extract_file_patch_from_unified_diff(1880, "src/missing.ts", diff);
+        assert!(missing.patch.is_none());
+        assert!(missing.unavailable_reason.is_some());
     }
 }

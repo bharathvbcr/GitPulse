@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { render } from "svelte/server";
-import UnifiedPatchView from "../UnifiedPatchView.svelte";
+import DiffSurface from "../DiffSurface.svelte";
 import { dispatchReviewCommentsToAgent, reviewCommentsStore } from "../../diff/reviewComments";
 
 const SAMPLE_PATCH = [
@@ -16,12 +16,12 @@ const SAMPLE_PATCH = [
   "}",
 ].join("\n");
 
-describe("PullRequestDetail & UnifiedPatchView inline review comments", () => {
+describe("PullRequestDetail & DiffSurface inline review comments", () => {
   beforeEach(() => {
     reviewCommentsStore.clearScope("pr:/repo#42");
   });
 
-  it("renders per-line review comment action and anchored comment pill in UnifiedPatchView", () => {
+  it("renders per-line review comment action and anchored comment pill in DiffSurface", () => {
     reviewCommentsStore.add({
       scopeKey: "pr:/repo#42",
       filePath: "src/auth.ts",
@@ -32,7 +32,7 @@ describe("PullRequestDetail & UnifiedPatchView inline review comments", () => {
       note: "Use typed DomainError here",
     });
 
-    const { body } = render(UnifiedPatchView, {
+    const { body } = render(DiffSurface, {
       props: {
         patch: SAMPLE_PATCH,
         comments: reviewCommentsStore.forScope("pr:/repo#42"),
@@ -46,7 +46,7 @@ describe("PullRequestDetail & UnifiedPatchView inline review comments", () => {
     expect(body).toContain("Use typed DomainError here");
   });
 
-  it("dispatches anchored PR comments via send_to_agent / Mavi bridge and exposes PR actions", async () => {
+  it("dispatches anchored PR comments via send_to_agent / Mavi bridge and uses paginated PR file IPC", async () => {
     const c1 = reviewCommentsStore.add({
       scopeKey: "pr:/repo#42",
       filePath: "src/auth.ts",
@@ -83,5 +83,9 @@ describe("PullRequestDetail & UnifiedPatchView inline review comments", () => {
     expect(prSource).toContain('data-testid="pr-send-review-comments"');
     expect(prSource).toContain('data-testid="pr-send-review-comments-mavi"');
     expect(prSource).toContain("Send {prComments.length} review comment");
+    expect(prSource).toContain('"cmd_github_pr_files"');
+    expect(prSource).toContain('"cmd_github_pr_file_patch"');
+    expect(prSource).toContain("<DiffSurface");
+    expect(prSource).not.toContain("UnifiedPatchView");
   });
 });

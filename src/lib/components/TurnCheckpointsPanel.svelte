@@ -3,7 +3,7 @@
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { describeError } from "../ui/copy/describeFailure";
   import { shortHash } from "../format";
-  import UnifiedPatchView from "./UnifiedPatchView.svelte";
+  import DiffSurface from "./DiffSurface.svelte";
   import {
     diffTurnCheckpoint,
     filterTurnCheckpoints,
@@ -234,11 +234,11 @@
           </button>
         </div>
       {:else if diffData}
-        <UnifiedPatchView
+        <DiffSurface
           patch={diffData.patch}
           truncated={diffData.truncated}
           redacted={diffData.redacted}
-          defaultExpandLimit={4}
+          heightClass="h-[380px]"
           emptyMessage="No textual diff recorded for this turn."
         />
       {/if}
