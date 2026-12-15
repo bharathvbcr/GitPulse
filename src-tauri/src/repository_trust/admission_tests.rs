@@ -805,6 +805,50 @@ fn an_always_ask_overrides_a_trusted_folder_and_a_new_approval_ends_it() {
 }
 
 #[test]
+fn a_cloned_quarantine_overrides_a_trusted_folder_with_cloned_reason_and_clears_on_grant() {
+    let parent = tempfile::tempdir().unwrap();
+    let code = parent.path().join("code");
+    fs::create_dir_all(code.join("cloned-repo")).unwrap();
+    init(&code.join("cloned-repo"));
+    trust_folder(&code);
+    let repo = code.join("cloned-repo");
+    assert_eq!(scope_of(&repo), TrustScope::Folder);
+
+    record_cloned_quarantine(&text(&repo)).unwrap();
+    let preview = inspect(&text(&repo)).unwrap();
+    assert_eq!(preview.scope, TrustScope::None);
+    assert!(preview.always_ask);
+    assert_eq!(preview.always_ask_reason, Some(AlwaysAskReason::Cloned));
+    refused_with_required(require(&repo));
+
+    grant(&text(&repo), &preview.identity, true).unwrap();
+    let after = inspect(&text(&repo)).unwrap();
+    assert_eq!(after.scope, TrustScope::Repository);
+    assert!(!after.always_ask);
+    assert_eq!(after.always_ask_reason, None);
+}
+
+#[test]
+fn a_legacy_always_ask_record_without_reason_defaults_to_revoked() {
+    let store = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    init(repo.path());
+    let current = identity(&text(repo.path())).unwrap();
+    let record_file = always_ask::record_path_for_test(store.path(), &current.common_dir.path);
+    let legacy_json = serde_json::json!({
+        "kind": "always_ask",
+        "schema": 1,
+        "repository": current.common_dir,
+        "granted_at": 1_700_000_000u64
+    });
+    fs::write(&record_file, serde_json::to_vec(&legacy_json).unwrap()).unwrap();
+    assert_eq!(
+        always_ask::recorded_reason(store.path(), &current).unwrap(),
+        Some(AlwaysAskReason::Revoked)
+    );
+}
+
+#[test]
 fn removing_a_trusted_folder_returns_its_repositories_to_the_inert_test() {
     let parent = tempfile::tempdir().unwrap();
     let code = parent.path().join("code");

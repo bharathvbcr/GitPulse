@@ -18,6 +18,7 @@ import { announceTrustGranted } from "./trustExtension";
 // "folder" reaches what "repository" does, by way of a trusted folder the
 // repository's Git directory sits in.
 export type TrustScope = "none" | "inert" | "checkout" | "repository" | "folder";
+export type AlwaysAskReason = "revoked" | "cloned";
 
 export interface TrustPreview {
   path: string;
@@ -25,8 +26,10 @@ export interface TrustPreview {
   common_dir: string;
   identity: string;
   scope: TrustScope;
-  /** The person revoked this repository: neither "inert" nor a trusted folder admits it until it is trusted again. */
+  /** The repository requires an explicit approval: neither "inert" nor a trusted folder admits it until it is trusted again. */
   always_ask?: boolean;
+  /** Why "always ask" was recorded: either the person revoked trust or the repository was freshly cloned. */
+  always_ask_reason?: AlwaysAskReason;
   /** Why the repository is not "inert", naming the first thing in its Git setup that could run a program. */
   not_inert?: string;
   /** Working trees this repository has, counted from its own registry. */
@@ -112,6 +115,12 @@ export function revokeCopy(preview: TrustPreview): { message: string; alreadyAsk
   const tail = " Already-running terminals and agent tasks retain their permissions; stop them separately if needed.";
   const stops = "Git and Waylode's read tools stop working in it too, and only an explicit Trust ends that.";
   if (preview.scope === "none" && preview.always_ask) {
+    if (preview.always_ask_reason === "cloned") {
+      return {
+        alreadyAsking: true,
+        message: `${preview.path}\n\nThis freshly cloned repository is already set to ask every time until you trust it explicitly. Close this tab?`,
+      };
+    }
     return {
       alreadyAsking: true,
       message: `${preview.path}\n\nYou already revoked trust for this repository, so Waylode asks every time and nothing more is recorded. Close this tab?`,
@@ -173,6 +182,9 @@ export function plainReason(text: string): string {
 export function whyNotAutomatic(preview: TrustPreview): string {
   if (preview.scope !== "none") return "";
   if (preview.always_ask) {
+    if (preview.always_ask_reason === "cloned") {
+      return "This repository was freshly cloned, so Waylode asks for explicit trust before running hooks, tools, or agents — even inside a trusted folder.\n\n";
+    }
     return "You revoked trust for this repository earlier, so Waylode asks every time until you trust it again. A trusted folder or an inert Git setup does not admit it.\n\n";
   }
   const reason = preview.not_inert ? plainReason(preview.not_inert) : "";

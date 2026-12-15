@@ -21,9 +21,14 @@ interface TourState extends Progress { open: boolean; error: string | null }
 type TourStorage = Pick<Storage, "getItem" | "setItem">;
 
 function parseProgress(raw: string | null): Progress {
-  const initial: Progress = { version: 1, step: 0, status: "active" };
+  const initial: Progress = { version: 1, step: 0, status: "deferred" };
   if (!raw) return initial;
-  const value: unknown = JSON.parse(raw);
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    return initial;
+  }
   if (typeof value !== "object" || !value || !("version" in value) || value.version !== 1 ||
       !("step" in value) || typeof value.step !== "number" || !Number.isInteger(value.step) ||
       value.step < 0 || value.step >= TOUR_STEPS.length || !("status" in value) ||
@@ -32,7 +37,7 @@ function parseProgress(raw: string | null): Progress {
 }
 
 export function createProductTour(storage: () => TourStorage) {
-  let state: TourState = { version: 1, step: 0, status: "active", open: false, error: null };
+  let state: TourState = { version: 1, step: 0, status: "deferred", open: false, error: null };
   let initialized = false;
   const { subscribe, set } = writable(state);
   const publish = (patch: Partial<TourState>) => { state = { ...state, ...patch }; set(state); };

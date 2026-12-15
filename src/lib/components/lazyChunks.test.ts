@@ -51,6 +51,7 @@ const DEFERRED = [
   "mods/SlotHost",
   "RepoLogoBrowser",
   "onboarding/WorkspacePresetPicker",
+  "onboarding/WorkspaceSetupDialog",
   "onboarding/ProductTour",
   "MergeBranchDialog",
   "ViewGuideArt",

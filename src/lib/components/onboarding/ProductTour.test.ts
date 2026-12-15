@@ -45,4 +45,13 @@ describe("ProductTour scroll edge", () => {
     expect(source).toContain("runInstallStack");
     expect(source).toContain("Install DevCouncil &amp; Manvi");
   });
+
+  it("expands step 1 with clone and trusted folder actions and dismisses backend onboarding on tour close", () => {
+    expect(source).toContain("onCloneRepository");
+    expect(source).toContain("Clone repository");
+    expect(source).toContain("Trusted folders");
+    expect(source).toContain("dismissFirstRun");
+    expect(source).toContain("dismissTour()");
+    expect(source).toContain("finishTour()");
+  });
 });

@@ -411,6 +411,7 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
     { id: "theme_system", label: "Use system appearance", category: "Appearance", icon: Moon, action: () => themeStore.setPreference("system") },
     { id: "theme_light", label: "Use light appearance", category: "Appearance", icon: Moon, action: () => themeStore.setPreference("light") },
     { id: "theme_dark", label: "Use dark appearance", category: "Appearance", icon: Moon, action: () => themeStore.setPreference("dark") },
+    { id: "workspace_preset", label: "Choose workspace preset…", description: "Switch between Full Agentic, Pure Git, and Minimal workspace layouts", keywords: "workspace preset layout mode profile pure git agentic minimal", category: "Appearance", icon: LayoutGrid, closeBefore: true, action: () => dispatch("waylode:open-workspace-setup") },
     { id: "toggle_author_avatars", label: "Toggle author avatars", category: "Appearance", icon: CircleUserRound, action: () => interfaceStore.toggleGraphAvatars() },
     { id: "zoom_in", label: "Zoom in", keywords: "zoom in", category: "Appearance", icon: Plus, shortcut: "⌘+", action: () => interfaceStore.zoomIn() },
     { id: "zoom_out", label: "Zoom out", keywords: "zoom out", category: "Appearance", icon: Search, shortcut: "⌘−", action: () => interfaceStore.zoomOut() },

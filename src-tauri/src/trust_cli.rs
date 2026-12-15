@@ -292,11 +292,19 @@ fn grant(path: &str, scripted: bool, host: &mut Host<'_>) -> i32 {
         );
     }
     if preview.always_ask {
-        let _ = writeln!(
-            host.stderr,
-            "Revoked earlier: it asks until it is trusted again, even where nothing in its \
-             Git setup runs code."
-        );
+        if preview.always_ask_reason == Some(crate::repository_trust::AlwaysAskReason::Cloned) {
+            let _ = writeln!(
+                host.stderr,
+                "Freshly cloned: it asks for explicit trust until approved, even inside a \
+                 trusted folder or where nothing in its Git setup runs code."
+            );
+        } else {
+            let _ = writeln!(
+                host.stderr,
+                "Revoked earlier: it asks until it is trusted again, even where nothing in its \
+                 Git setup runs code."
+            );
+        }
     }
     let source = if scripted {
         let _ = writeln!(

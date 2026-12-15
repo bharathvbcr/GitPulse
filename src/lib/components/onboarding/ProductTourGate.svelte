@@ -12,8 +12,13 @@
   import LazyView from "../LazyView.svelte";
   import { loadProductTour } from "../lazyLoaders";
 
-  /** Everything ProductTour takes, passed through as it is. */
-  let props: ComponentProps<typeof ProductTour> = $props();
+  /** Everything ProductTour takes, passed through as it is, plus an optional open-state notifier. */
+  let {
+    onOpenChange,
+    ...props
+  }: ComponentProps<typeof ProductTour> & {
+    onOpenChange?: (open: boolean) => void;
+  } = $props();
   // The store the tour reads: the app's, unless a host (the harness) hands one.
   // Justified: read once on purpose; a tour does not change stores while it is
   // mounted, and `$tour` needs a plain store binding, not a reactive one.
@@ -25,6 +30,10 @@
   // idempotent, so ProductTour's own call stays harmless. Reading it here also
   // means Settings' replay resumes from the saved step rather than from step 0.
   onMount(() => tour.initialize());
+
+  $effect(() => {
+    onOpenChange?.($tour.open);
+  });
 
   // Help → Guided Walkthrough… and the Command Palette trigger this custom
   // window event so App.svelte never statically imports `productTour` or

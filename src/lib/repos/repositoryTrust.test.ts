@@ -215,6 +215,18 @@ describe("repository trust approval", () => {
       expect(message).not.toContain("Not allowed automatically");
     });
 
+    it("renders clone-specific quarantine copy when always_ask_reason is cloned", async () => {
+      const message = await messageFor({
+        ...main,
+        always_ask: true,
+        always_ask_reason: "cloned",
+        not_inert: "its Git config names a hook",
+      });
+      expect(message).toContain("freshly cloned");
+      expect(message).not.toContain("You revoked trust for this repository earlier");
+      expect(message).not.toContain("Not allowed automatically");
+    });
+
     it("names the first thing in the Git setup that could run a program", async () => {
       const message = await messageFor({ ...main, not_inert: "core.hooksPath is set" });
       expect(message).toContain("Not allowed automatically: core.hooksPath is set.");

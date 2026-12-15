@@ -110,7 +110,7 @@
   // The first-run walkthrough is mounted at startup (it decides for itself whether
   // to open) but its code is its own chunk; see lazyLoaders.ts for why the loader
   // lives there.
-  import { loadCrashReportDialog, loadInterruptedAgentsNotice, loadSlotHost, loadWorkspacePresetPicker, warmLazyChunks } from "./lib/components/lazyLoaders";
+  import { loadCrashReportDialog, loadInterruptedAgentsNotice, loadSlotHost, loadWorkspacePresetPicker, loadWorkspaceSetupDialog, warmLazyChunks } from "./lib/components/lazyLoaders";
   import { crashDeps } from "./lib/diagnostics/crashIpc";
   import TerminalDock from "./lib/components/TerminalDock.svelte";
   import Splash from "./lib/components/Splash.svelte";
@@ -181,6 +181,8 @@
     Download,
     Clock,
     Bug,
+    Compass,
+    ShieldCheck,
   } from "@lucide/svelte";
   import {
     GRAPH_FETCH_DEBOUNCE_MS,
@@ -260,6 +262,11 @@
     });
   };
   let isBranchCleanupOpen = $state(false);
+  let isWorkspaceSetupOpen = $state(false);
+  let productTourOpen = $state(false);
+  let onboardingModalOpen = $derived(
+    $setupWizard.open || productTourOpen || isWorkspaceSetupOpen,
+  );
 
   // One latch per overlay: false until the first open, true forever after.
   // Unmounting on close would cut the exit transition and re-fetch nothing
@@ -272,6 +279,7 @@
   let diagnosticsMounted = $state(false);
   let branchCleanupMounted = $state(false);
   let setupWizardMounted = $state(false);
+  let workspaceSetupMounted = $state(false);
   // The palette owns ⌘K itself, so App has to arm it before the first press
   // can reach it; see the global keydown handler.
   let paletteMounted = $state(false);
@@ -280,6 +288,7 @@
   function openCloneDialog() { isCloneModalOpen = true; }
   function openRebaseDialog() { isRebaseModalOpen = true; }
   function openBranchCleanupDialog() { isBranchCleanupOpen = true; }
+  function openWorkspaceSetupDialog() { isWorkspaceSetupOpen = true; }
 
   /** Arms the palette chunk and asks it to open once it is there. */
   function openCommandPalette() {
@@ -303,6 +312,7 @@
     if (isDiagnosticsOpen) diagnosticsMounted = true;
     if (isBranchCleanupOpen) branchCleanupMounted = true;
     if ($setupWizard.open) setupWizardMounted = true;
+    if (isWorkspaceSetupOpen) workspaceSetupMounted = true;
   });
   let dropActive = $state(false);
   const macos = isMacOS();
@@ -852,6 +862,8 @@
     const openToolsSetup = () => openSetupWizard("devmap", "explain");
     window.addEventListener("gitpulse:setup-tools", openToolsSetup);
     track(() => window.removeEventListener("gitpulse:setup-tools", openToolsSetup));
+    window.addEventListener("waylode:open-workspace-setup", openWorkspaceSetupDialog);
+    track(() => window.removeEventListener("waylode:open-workspace-setup", openWorkspaceSetupDialog));
     void refreshToolsStatus();
     void refreshToolConfig();
 
@@ -1884,30 +1896,50 @@
         class="pointer-events-none absolute -top-32 left-1/2 h-96 w-xl -translate-x-1/2 rounded-full opacity-25 blur-3xl"
         style="background: var(--brand-gradient);"
       ></div>
-      <div class="gp-welcome-card gp-glass gp-view max-w-md w-full flex flex-col items-center text-center space-y-6 relative">
-        <Logo size={68} variant="badge" animated />
+      <div class="gp-welcome-card gp-glass gp-view max-w-xl w-full flex flex-col items-center text-center space-y-6 relative">
+        <Logo size={60} variant="badge" animated />
 
         <div>
           <h1 class="text-lg font-semibold text-textPrimary">Welcome to Waylode</h1>
           <p class="text-xs text-textMuted mt-1">High-performance, native Git client built with Rust & Svelte</p>
         </div>
 
-        <div class="w-full flex gap-3">
+        <div class="w-full grid grid-cols-1 sm:grid-cols-2 gap-3">
           <button
+            type="button"
             onclick={() => repoStore.pickAndOpenRepo()}
-            class="gp-btn-primary flex-1 py-2.5! px-4! text-xs!"
+            class="gp-btn-primary py-2.5! px-4! text-xs! justify-center"
           >
             <FolderOpen size={15} />
             <span>Open repository</span>
           </button>
-          <button onclick={openCloneDialog} class="gp-btn flex-1 py-2.5! px-4!">
+          <button type="button" onclick={openCloneDialog} class="gp-btn py-2.5! px-4! justify-center">
             <Download size={15} />
             <span>Clone repository</span>
           </button>
         </div>
 
+        <div class="w-full flex flex-wrap items-center justify-center gap-2">
+          <button
+            type="button"
+            onclick={() => void openSettingsSection("permissions")}
+            class="gp-btn text-meta px-3 py-1.5"
+          >
+            <ShieldCheck size={14} />
+            <span>Trusted folders</span>
+          </button>
+        </div>
+
+        <div class="w-full border-t border-edge/60 pt-5">
+          <LazyMount
+            load={loadWorkspacePresetPicker}
+            name="the workspace preset picker"
+            props={{ onOpenDialog: openWorkspaceSetupDialog }}
+          />
+        </div>
+
         {#if $repoStore.recentRepos.length > 0}
-          <div class="w-full text-left pt-4">
+          <div class="w-full text-left border-t border-edge/60 pt-4">
             <div class="flex items-center gap-1.5 gp-label mb-2">
               <Clock size={12} />
               <span>Recent repositories</span>
@@ -1915,6 +1947,7 @@
             <div class="space-y-1.5">
               {#each $repoStore.recentRepos as repo}
                 <button
+                  type="button"
                   onclick={() => repoStore.openRepo(repo)}
                   class="w-full px-3.5 py-2 rounded-full bg-surface border border-edge hover:border-accent/65 shadow-xs hover:shadow-card flex items-center justify-between text-xs text-textPrimary transition-colors text-left"
                 >
@@ -1925,6 +1958,18 @@
             </div>
           </div>
         {/if}
+
+        <div class="pt-1 flex justify-center">
+          <button
+            type="button"
+            data-testid="welcome-open-walkthrough"
+            onclick={() => window.dispatchEvent(new CustomEvent("waylode:open-walkthrough"))}
+            class="inline-flex items-center gap-2 text-meta text-textMuted hover:text-textPrimary px-3 py-1.5 rounded-lg hover:bg-surfaceHover/60 transition-colors cursor-pointer"
+          >
+            <Compass size={14} />
+            <span>Take a guided walkthrough</span>
+          </button>
+        </div>
       </div>
     </div>
   {:else}
@@ -2021,7 +2066,7 @@
       class="bottom-10 right-6"
     />
 
-    {#if $showFirstRunCard}
+    {#if $showFirstRunCard && !onboardingModalOpen}
       <div
         style:z-index={LAYERS.TOUR} class="gp-pop gp-card fixed bottom-10 left-6 max-w-sm rounded-2xl border border-accent/35 bg-surface p-3 shadow-float"
         role="status"
@@ -2030,7 +2075,6 @@
         <p class="text-meta text-textMuted leading-relaxed mb-2">
           Install DevCouncil (DevMap + Analysis suite) and Manvi in one step, or connect Claude Code, Codex, and Cursor to Waylode's MCP server — core Git works without either.
         </p>
-        <LazyMount load={loadWorkspacePresetPicker} name="the workspace preset picker" />
         <div class="flex items-center gap-2 mt-2">
           <button
             type="button"
@@ -2062,6 +2106,8 @@
   <!-- The gate reads the saved tour at launch and loads the tour's own chunk
        (lazyLoaders' loadProductTour) only once it is open. -->
   <ProductTour onOpenRepository={() => repoStore.pickAndOpenRepo()}
+    onCloneRepository={openCloneDialog}
+    onOpenChange={(open) => (productTourOpen = open)}
     onSettings={() => (isSettingsModalOpen = true)} onTools={() => openSetupWizard("devmap", "explain")}
     onTasks={() => interfaceStore.setTasksOpen(true)}
     onView={(view) => { interfaceStore.setGlobalSurface("repository"); repoStore.setActiveTab(view); }}
@@ -2080,6 +2126,13 @@
     terminalOpen={terminalDockOpen} />
   {#if setupWizardMounted}
     <LazyMount load={loadSetupWizard} name="The setup wizard" />
+  {/if}
+  {#if workspaceSetupMounted}
+    <LazyMount
+      load={loadWorkspaceSetupDialog}
+      name="The workspace setup dialog"
+      props={{ isOpen: isWorkspaceSetupOpen, onClose: () => (isWorkspaceSetupOpen = false) }}
+    />
   {/if}
 
   {#if tasksMounted && !surfaceDisabled("tasks", $featureStore.disabled)}

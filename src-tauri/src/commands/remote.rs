@@ -35,7 +35,10 @@ pub async fn cmd_clone_repo(
                 }
             }
         };
-        GitWriter::clone_repo_with(&url, &target_dir, &options, &mut on_progress)
+        let cloned_path =
+            GitWriter::clone_repo_with(&url, &target_dir, &options, &mut on_progress)?;
+        crate::repository_trust::record_cloned_quarantine(&cloned_path)?;
+        Ok(cloned_path)
     })
     .await
 }

@@ -66,6 +66,7 @@ use std::time::UNIX_EPOCH;
 use crate::ledger::ids::fnv1a64;
 
 pub mod always_ask;
+pub use always_ask::AlwaysAskReason;
 pub mod folder;
 mod inert;
 pub(crate) use inert::{url_shape, UrlShape};
@@ -330,10 +331,14 @@ pub struct TrustPreview {
     /// has to be able to offer an upgrade, which means it has to be able to
     /// see that one is missing.
     pub scope: TrustScope,
-    /// Whether the person revoked this repository, so neither the inert test
-    /// nor a trusted folder admits it until they grant it again.
+    /// Whether this repository requires explicit approval (revoked or freshly
+    /// cloned), so neither the inert test nor a trusted folder admits it until
+    /// granted again.
     #[serde(default)]
     pub always_ask: bool,
+    /// Why `always_ask` is active (`"revoked"` or `"cloned"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub always_ask_reason: Option<AlwaysAskReason>,
     /// Why the inert test does not admit this repository, naming the first
     /// thing in its own Git setup that could run a program. `None` when it
     /// admits, or when the question was not asked (an approval already covers
@@ -855,6 +860,7 @@ fn read_grant(root: &Path, current: &Identity) -> Result<TrustScope, CommandErro
 struct Resolution {
     scope: TrustScope,
     always_ask: bool,
+    always_ask_reason: Option<AlwaysAskReason>,
     not_inert: Option<String>,
 }
 
@@ -880,6 +886,7 @@ fn resolve(current: &Identity) -> Result<Resolution, CommandError> {
     let done = |scope| Resolution {
         scope,
         always_ask: false,
+        always_ask_reason: None,
         not_inert: None,
     };
     if session.is_some_and(|grant| covers(&grant, current)) {
@@ -923,6 +930,7 @@ fn resolve_in_with(
     let done = |scope| Resolution {
         scope,
         always_ask: false,
+        always_ask_reason: None,
         not_inert: None,
     };
     let granted = match read_grant_with_fallback(root, legacy, current) {
@@ -943,6 +951,7 @@ fn resolve_in_with(
             return Ok(Resolution {
                 scope: TrustScope::None,
                 always_ask: true,
+                always_ask_reason: Some(AlwaysAskReason::Revoked),
                 not_inert: None,
             });
         }
@@ -950,10 +959,11 @@ fn resolve_in_with(
     if granted.runs_code() {
         return Ok(done(granted));
     }
-    if always_ask::recorded(root, current)? {
+    if let Some(reason) = always_ask::recorded_reason(root, current)? {
         return Ok(Resolution {
             scope: TrustScope::None,
             always_ask: true,
+            always_ask_reason: Some(reason),
             not_inert: None,
         });
     }
@@ -980,6 +990,7 @@ fn resolve_in_with(
         Err(reason) => Ok(Resolution {
             scope: TrustScope::None,
             always_ask: false,
+            always_ask_reason: None,
             not_inert: Some(display_reason(&reason.0)),
         }),
     }
@@ -1292,6 +1303,7 @@ pub fn inspect(repo_path: &str) -> Result<TrustPreview, CommandError> {
         identity: serde_json::to_string(&current).map_err(|e| e.to_string())?,
         scope: resolution.scope,
         always_ask: resolution.always_ask,
+        always_ask_reason: resolution.always_ask_reason,
         not_inert: resolution.not_inert,
         worktrees: worktree_count(&current),
     })
@@ -2536,7 +2548,7 @@ fn revoke_at(root: &Path, repo_path: &str) -> Result<(), CommandError> {
         fs::create_dir_all(root)
             .map_err(|e| format!("Cannot create repository trust storage: {e}"))?;
         with_store_lock(root, || {
-            always_ask::write_locked(root, &resolved.common_dir)
+            always_ask::write_locked(root, &resolved.common_dir, AlwaysAskReason::Revoked)
         })?;
     }
     sessions()
@@ -2553,6 +2565,28 @@ fn revoke_at(root: &Path, repo_path: &str) -> Result<(), CommandError> {
         target: "trust",
         "repository trust revoked (now always asks): repository={}",
         repository.as_deref().unwrap_or(&repo).display()
+    );
+    Ok(())
+}
+
+/// Quarantines a freshly cloned repository so Waylode requires explicit user
+/// trust before running hooks, tools, or agents — even inside a trusted parent
+/// folder.
+pub fn record_cloned_quarantine(repo_path: &str) -> Result<(), CommandError> {
+    let root = persistent_root()?;
+    record_cloned_quarantine_at(&root, repo_path)
+}
+
+fn record_cloned_quarantine_at(root: &Path, repo_path: &str) -> Result<(), CommandError> {
+    let resolved = identity(repo_path)?;
+    fs::create_dir_all(root).map_err(|e| format!("Cannot create repository trust storage: {e}"))?;
+    with_store_lock(root, || {
+        always_ask::write_locked(root, &resolved.common_dir, AlwaysAskReason::Cloned)
+    })?;
+    log::info!(
+        target: "trust",
+        "freshly cloned repository quarantined (requires explicit trust): repository={}",
+        resolved.common_dir.path.display()
     );
     Ok(())
 }

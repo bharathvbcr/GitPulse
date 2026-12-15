@@ -21,6 +21,7 @@
   import { productTour, TOUR_STEPS, type ProductTourStore } from "../../tools/productTour";
   import {
     cancelInstall,
+    dismissFirstRun,
     onboardingStore,
     refreshSuiteStatus,
     refreshToolsStatus,
@@ -63,6 +64,7 @@
   let {
     tour = productTour,
     onOpenRepository,
+    onCloneRepository,
     onSettings,
     onTools,
     onTasks,
@@ -85,6 +87,7 @@
   }: {
     tour?: ProductTourStore;
     onOpenRepository: () => void | Promise<unknown>;
+    onCloneRepository?: () => void;
     onSettings: () => void;
     onTools: () => void;
     onTasks: () => void;
@@ -115,6 +118,7 @@
   let viewsVisited = $state(false);
   let workspaceVisited = $state(false);
   let tasksVisited = $state(false);
+  let agentsSetupVisited = $state(false);
   let tipsVisited = $state(false);
   let permissionsSnapshot = $state<SystemPermissionsSnapshot | null>(null);
   let permissionsLoading = $state(false);
@@ -225,6 +229,7 @@
     if (step === "views" && repositoryPath && repositoryVisible) viewsVisited = true;
     if (fleetOpen || agentsOpen || terminalOpen) workspaceVisited = true;
     if (tasksOpen) tasksVisited = true;
+    if (step === "agents-setup") agentsSetupVisited = true;
     if (step === "permissions" && settingsOpen) settingsVisited = true;
 
     const returnedFromSettings = wasSettingsOpen && !settingsOpen;
@@ -338,8 +343,25 @@
     heading?.focus();
   }
 
+  function dismissTour() {
+    if (!tour.dismiss()) return false;
+    // Unify onboarding state: closing the tour (including after visiting
+    // agents-setup) dismisses the legacy bottom-left first-run setup card so
+    // it never pops up behind the walkthrough.
+    if (agentsSetupVisited || $tour.step >= 0) {
+      void dismissFirstRun().catch(() => {});
+    }
+    return true;
+  }
+
+  function finishTour() {
+    if (!tour.finish()) return false;
+    void dismissFirstRun().catch(() => {});
+    return true;
+  }
+
   async function openRepository(complete = false) {
-    if (busy || (complete && !tour.finish())) return;
+    if (busy || (complete && !finishTour())) return;
     busy = true;
     actionError = null;
     try {
@@ -352,7 +374,7 @@
   }
 
   async function leaveForTools() {
-    if (!tour.dismiss()) return;
+    if (!dismissTour()) return;
     await tick();
     onTools();
   }
@@ -394,7 +416,7 @@
     event.stopPropagation();
     if (event.key === "Escape" && !isImeComposition(event)) {
       event.preventDefault();
-      tour.dismiss();
+      dismissTour();
     }
   }
 </script>
@@ -440,7 +462,7 @@
           type="button"
           class="gp-icon-btn"
           aria-label="Close walkthrough and resume later"
-          onclick={() => tour.dismiss()}
+          onclick={() => dismissTour()}
         >
           <X size={16} />
         </button>
@@ -497,10 +519,24 @@
               : "Use the button below to choose a repository, or drop a folder onto the window."} If a repository could run its own code, review
             <strong>Trust and Open</strong> when asked.
           </p>
-          <button type="button" class="gp-btn" disabled={busy} onclick={() => openRepository()}>
-            <FolderOpen size={15} />
-            {busy ? "Opening…" : "Choose a repository"}
-          </button>
+          <div class="flex flex-wrap gap-2">
+            <button type="button" class="gp-btn gp-btn-primary" disabled={busy} onclick={() => openRepository()}>
+              <FolderOpen size={15} />
+              {busy ? "Opening…" : "Choose a repository"}
+            </button>
+            {#if onCloneRepository}
+              <button type="button" class="gp-btn" disabled={busy} onclick={onCloneRepository}>
+                <Download size={14} />
+                Clone repository
+              </button>
+            {/if}
+            {#if onPermissions}
+              <button type="button" class="gp-btn" disabled={busy} onclick={openPermissionsPanel}>
+                <ShieldCheck size={14} />
+                Trusted folders
+              </button>
+            {/if}
+          </div>
           {#if repositoryPath}
             <p role="status" class="tour-success">
               <Check size={15} /> Repository open. Continue when you’re ready.
@@ -883,11 +919,11 @@
       {/if}
 
       <footer class="flex items-center justify-between gap-3 pt-3 shrink-0">
-        <button type="button" class="gp-btn" onclick={() => tour.dismiss()}>Later</button>
+        <button type="button" class="gp-btn" onclick={() => dismissTour()}>Later</button>
         <div class="flex gap-2">
           <button type="button" class="gp-btn" disabled={$tour.step === 0} onclick={() => move(false)}>Back</button>
           {#if step === "ready"}
-            <button type="button" class="gp-btn-primary" onclick={() => tour.finish()}>Finish</button>
+            <button type="button" class="gp-btn-primary" onclick={() => finishTour()}>Finish</button>
           {:else}
             <button type="button" class="gp-btn-primary" onclick={() => move(true)}>
               {step === "welcome" ? "Start tour" : achieved ? "Continue" : "Skip step"} <ArrowRight size={14} />

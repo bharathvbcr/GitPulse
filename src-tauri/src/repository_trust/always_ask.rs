@@ -36,16 +36,32 @@ const SCHEMA: u32 = 1;
 /// the revoke, loudly, rather than leaving a repository open.
 const MAX_RECORDS: usize = 1024;
 
+/// Why "always ask" was recorded for a repository.
+///
+/// Existing `.always-ask` records on disk without a `reason` field default to
+/// [`AlwaysAskReason::Revoked`] for backward compatibility.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum AlwaysAskReason {
+    #[default]
+    Revoked,
+    Cloned,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct Record {
     kind: String,
     schema: u32,
     /// The repository's common Git directory.
     repository: DirectoryIdentity,
-    /// When the person revoked it, in Unix seconds. Optional: a record without
+    /// When the record was written, in Unix seconds. Optional: a record without
     /// it parses and asks exactly as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     granted_at: Option<u64>,
+    /// Why this repository requires explicit trust. Absent on older records,
+    /// which default to [`AlwaysAskReason::Revoked`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason: Option<AlwaysAskReason>,
 }
 
 fn record_path(root: &Path, repository: &Path) -> PathBuf {
@@ -61,16 +77,26 @@ pub(crate) fn record_path_for_test(root: &Path, repository: &Path) -> PathBuf {
     record_path(root, repository)
 }
 
-/// Whether the person revoked this repository and has not approved it since.
+/// Why this repository requires explicit approval, if an "always ask" record
+/// applies.
 ///
-/// A record that cannot be read answers yes. Not knowing whether someone said
-/// "ask me" is not a reason to stop asking.
-pub(super) fn recorded(root: &Path, current: &Identity) -> Result<bool, CommandError> {
+/// A record that cannot be read answers `Some(AlwaysAskReason::Revoked)`. Not
+/// knowing whether someone said "ask me" is not a reason to stop asking.
+pub(super) fn recorded_reason(
+    root: &Path,
+    current: &Identity,
+) -> Result<Option<AlwaysAskReason>, CommandError> {
     match stored::<Record>(&record_path(root, &current.common_dir.path)) {
-        Ok(None) => Ok(false),
-        Ok(Some(record)) => Ok(record.kind != KIND
-            || record.schema != SCHEMA
-            || record.repository.same_persisted_object(&current.common_dir)),
+        Ok(None) => Ok(None),
+        Ok(Some(record)) => {
+            if record.kind != KIND || record.schema != SCHEMA {
+                Ok(Some(AlwaysAskReason::Revoked))
+            } else if record.repository.same_persisted_object(&current.common_dir) {
+                Ok(Some(record.reason.unwrap_or(AlwaysAskReason::Revoked)))
+            } else {
+                Ok(None)
+            }
+        }
         Err(error) => {
             log::warn!(
                 target: "trust",
@@ -78,15 +104,22 @@ pub(super) fn recorded(root: &Path, current: &Identity) -> Result<bool, CommandE
                 current.common_dir.path.display(),
                 error.message()
             );
-            Ok(true)
+            Ok(Some(AlwaysAskReason::Revoked))
         }
     }
 }
 
-/// Records "always ask" for `repository`. Holds the store lock already.
+/// Whether this repository has an active "always ask" record.
+#[cfg(test)]
+pub(super) fn recorded(root: &Path, current: &Identity) -> Result<bool, CommandError> {
+    Ok(recorded_reason(root, current)?.is_some())
+}
+
+/// Records "always ask" for `repository` with `reason`. Holds the store lock already.
 pub(super) fn write_locked(
     root: &Path,
     repository: &DirectoryIdentity,
+    reason: AlwaysAskReason,
 ) -> Result<(), CommandError> {
     let path = record_path(root, &repository.path);
     let held = match fs::read_dir(root) {
@@ -100,7 +133,7 @@ pub(super) fn write_locked(
     // Replacing this repository's own record does not grow the set.
     if held >= MAX_RECORDS && !path.exists() {
         return Err(format!(
-            "Cannot revoke repository trust: {MAX_RECORDS} repositories are already set to always ask"
+            "Cannot record always-ask trust state: {MAX_RECORDS} repositories are already set to always ask"
         )
         .into());
     }
@@ -112,6 +145,7 @@ pub(super) fn write_locked(
             schema: SCHEMA,
             repository: repository.clone(),
             granted_at: Some(super::now_secs()),
+            reason: Some(reason),
         },
     )
 }
@@ -136,10 +170,12 @@ pub(super) fn clear_locked(root: &Path, repository: &Path) -> Result<(), Command
 /// One "always ask" in the store, as the listing shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AlwaysAskListing {
-    /// The repository (common Git directory) the person revoked.
+    /// The repository (common Git directory) the person revoked or cloned.
     pub repository: PathBuf,
     /// When it was recorded, in Unix seconds, when the record says.
     pub granted_at: Option<u64>,
+    /// Why it asks (defaults to `Revoked` when absent on older records).
+    pub reason: AlwaysAskReason,
     /// Whether the directory on disk is still the one the record names. One
     /// that is not constrains nothing.
     pub live: bool,
@@ -163,6 +199,7 @@ pub(super) fn list(root: &Path, entries: &[PathBuf]) -> (Vec<AlwaysAskListing>, 
                 found.push(AlwaysAskListing {
                     repository: record.repository.path,
                     granted_at: record.granted_at,
+                    reason: record.reason.unwrap_or(AlwaysAskReason::Revoked),
                     live,
                 });
             }

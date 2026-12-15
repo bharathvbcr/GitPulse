@@ -19,6 +19,7 @@
     HelpCircle,
     Bell,
     BellOff,
+    SlidersHorizontal,
   } from "@lucide/svelte";
   import { notificationRoutingStore } from "../notifications/routing";
   import { tabMarker, tabTooltip } from "../repos/operation";
@@ -165,6 +166,21 @@
 
   function openCommandPalette() {
     window.dispatchEvent(new CustomEvent("gitpulse:palette"));
+  }
+
+  const WORKSPACE_PRESET_LABELS: Record<string, string> = {
+    "full-agentic": "Full Agentic",
+    "pure-git": "Pure Git",
+    minimal: "Minimal",
+  };
+
+  let activeWorkspacePresetName = $derived(
+    ($interfaceStore.activeProfileId && WORKSPACE_PRESET_LABELS[$interfaceStore.activeProfileId]) ||
+      ($featureStore.disabled.length === 0 ? "Full Agentic" : "Custom"),
+  );
+
+  function openWorkspaceSetup() {
+    window.dispatchEvent(new CustomEvent("waylode:open-workspace-setup"));
   }
 </script>
 
@@ -356,6 +372,17 @@
          than as a box behind a link. Colour sits on the spans: the protected
          rule's colour outranks a utility on the button, and a mod's selectors
          never reach these children. -->
+    <button
+      type="button"
+      data-testid="statusbar-workspace-preset"
+      data-waylode-protected="true"
+      onclick={openWorkspaceSetup}
+      class="gp-chip group cursor-pointer gap-1.5 text-micro"
+      title="Choose workspace preset ({activeWorkspacePresetName})"
+    >
+      <SlidersHorizontal size={10} class="text-textMuted group-hover:text-textPrimary transition-colors shrink-0" />
+      <span class="hidden md:inline text-textMuted group-hover:text-textPrimary transition-colors">{activeWorkspacePresetName}</span>
+    </button>
     {#if detail === "full" && $interfaceStore.statusBarWidgets.palette}
     <button
       type="button"
