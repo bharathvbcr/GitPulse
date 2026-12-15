@@ -10,6 +10,7 @@
     type SpendOverrideLease,
     type SpendSummary,
   } from "../../insights/spendHud";
+  import { createAdaptiveTimer } from "../../runtime/adaptiveTimer";
   import { formatError } from "../../ui/formatError";
   import Checkbox from "../Checkbox.svelte";
 
@@ -71,10 +72,9 @@
 
   onMount(() => {
     if (active && repoPath) void load();
-    const timer = setInterval(() => {
+    return createAdaptiveTimer(() => {
       nowMs = Date.now();
     }, 1000);
-    return () => clearInterval(timer);
   });
 
   function parseOptionalCap(raw: string, label: string): { ok: true; value: number | null } | { ok: false; error: string } {

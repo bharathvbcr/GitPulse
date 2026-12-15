@@ -17,6 +17,7 @@
   import { maviStore } from "../mavi/store.svelte";
   import type { MaviSummary } from "../mavi/types";
   import { isTauri } from "../platform";
+  import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import { formatError } from "../ui/formatError";
 
   const loadDrawer = () => import("./LiveSpendHudDrawer.svelte");
@@ -67,7 +68,7 @@
       if (repoPath) void refreshSpend(repoPath);
     };
     window.addEventListener("waylode:spend-updated", onSpendUpdated);
-    const timer = setInterval(() => {
+    const stopTimer = createAdaptiveTimer(() => {
       const prev = nowMs;
       const next = Date.now();
       nowMs = next;
@@ -78,7 +79,7 @@
       }
     }, 1000);
     return () => {
-      clearInterval(timer);
+      stopTimer();
       window.removeEventListener("waylode:spend-updated", onSpendUpdated);
     };
   });
