@@ -53,6 +53,9 @@
   }
 
   export const CONTEXT_EXPAND_STEP = 20;
+  export const CONTEXT_EXPAND_MAX = 500;
+
+  export type ContextLineLookup = readonly string[] | ReadonlyMap<number, string>;
 
   export interface HunkExpansionMeta {
     key: string;
@@ -60,6 +63,31 @@
     canExpandAbove: number;
     canExpandBelow: boolean;
     canExpandBelowCount: number | null;
+    aboveEndLine: number;
+    belowStartLine: number;
+  }
+
+  function lookupContextLine(
+    source: ContextLineLookup | undefined,
+    lineNumber: number,
+  ): string | undefined {
+    if (!source || lineNumber < 1) return undefined;
+    if (Array.isArray(source)) {
+      return lineNumber <= source.length ? source[lineNumber - 1] : undefined;
+    }
+    return (source as ReadonlyMap<number, string>).get(lineNumber);
+  }
+
+  function knownTotalLinesFor(
+    source: ContextLineLookup | undefined,
+    totalLinesByPath: ReadonlyMap<string, number> | undefined,
+    filePath: string,
+  ): number | null {
+    if (Array.isArray(source)) return source.length;
+    if (totalLinesByPath && filePath && totalLinesByPath.has(filePath)) {
+      return totalLinesByPath.get(filePath) ?? null;
+    }
+    return null;
   }
 
   /**
@@ -69,9 +97,10 @@
   export function expandDiffLinesWithContext(
     baseLines: readonly AnnotatedDiffLine[],
     fallbackFilePath: string | null,
-    fileLinesByPath: ReadonlyMap<string, readonly string[]>,
+    fileLinesByPath: ReadonlyMap<string, ContextLineLookup>,
     expandedAbove: ReadonlyMap<string, number>,
     expandedBelow: ReadonlyMap<string, number>,
+    fileTotalLinesByPath?: ReadonlyMap<string, number>,
   ): {
     lines: AnnotatedDiffLine[];
     hunkMetaByHeaderLine: Map<AnnotatedDiffLine, HunkExpansionMeta>;
@@ -84,6 +113,7 @@
     let isDeletedFile = false;
     let hunkIdxInFile = 0;
     let prevHunkEndNew = 0;
+    let prevHunkMeta: HunkExpansionMeta | null = null;
 
     let i = 0;
     while (i < baseLines.length) {
@@ -92,6 +122,7 @@
         isDeletedFile = false;
         hunkIdxInFile = 0;
         prevHunkEndNew = 0;
+        prevHunkMeta = null;
         const sides = gitHeaderSides(line.content);
         if (sides) activePath = sides[1];
         if (hasExpansions) out.push(line);
@@ -122,6 +153,28 @@
           hunkEnd += 1;
         }
 
+        let nextHunkFirstNew = 0;
+        if (hasNextHunkInFile) {
+          const nextNums = parseHunkHeaderNumbers(baseLines[hunkEnd].content);
+          let scan = hunkEnd + 1;
+          let nextFirstBody: AnnotatedDiffLine | undefined;
+          while (scan < baseLines.length) {
+            const candidate = baseLines[scan];
+            if (
+              (candidate.type === "meta" && candidate.content.startsWith("diff --git ")) ||
+              (candidate.type === "hdr" && candidate.content.startsWith("@@"))
+            ) {
+              break;
+            }
+            if (candidate.type !== "meta") {
+              nextFirstBody = candidate;
+              break;
+            }
+            scan += 1;
+          }
+          nextHunkFirstNew = nextFirstBody?.newNo ?? nextNums.new_start;
+        }
+
         const body = baseLines.slice(i + 1, hunkEnd);
         const nums = parseHunkHeaderNumbers(line.content);
         const firstBody = body.find((b) => b.type !== "meta");
@@ -141,54 +194,63 @@
         const minNewAbove = Math.max(1, prevHunkEndNew + 1);
         const gapAbove = firstNew > 0 ? Math.max(0, firstNew - minNewAbove) : 0;
         const fileLines = activePath && !isDeletedFile ? fileLinesByPath.get(activePath) : undefined;
+        const knownTotal = knownTotalLinesFor(fileLines, fileTotalLinesByPath, activePath);
 
         const gapOld = firstOld > 0 ? firstOld - 1 : 0;
         const reqAbove = expandedAbove.get(key) ?? 0;
-        const actualAbove = fileLines ? Math.min(reqAbove, gapAbove, gapOld) : 0;
+        const maxAbove = Math.min(reqAbove, gapAbove, gapOld);
+
+        const aboveRows: AnnotatedDiffLine[] = [];
+        if (hasExpansions && fileLines && maxAbove > 0) {
+          for (let offset = 1; offset <= maxAbove; offset += 1) {
+            const newNo = firstNew - offset;
+            const oldNo = firstOld - offset;
+            const text = lookupContextLine(fileLines, newNo);
+            if (text === undefined) break;
+            aboveRows.push({
+              type: "ctx",
+              content: ` ${text}`,
+              oldNo: oldNo >= 1 ? oldNo : undefined,
+              newNo,
+            });
+          }
+          aboveRows.reverse();
+        }
+        const actualAbove = aboveRows.length;
         const remainingAbove = isDeletedFile || !activePath || firstOld <= 1 ? 0 : Math.max(0, gapAbove - actualAbove);
 
-        const reqBelow = !hasNextHunkInFile ? (expandedBelow.get(key) ?? 0) : 0;
-        const maxBelow = fileLines && lastNew > 0 ? Math.max(0, fileLines.length - lastNew) : 0;
-        const actualBelow = !hasNextHunkInFile && fileLines ? Math.min(reqBelow, maxBelow) : 0;
-        const canExpandBelowCount =
-          !hasNextHunkInFile && fileLines ? Math.max(0, maxBelow - actualBelow) : null;
+        const reqBelow = expandedBelow.get(key) ?? 0;
+        const gapBelow = hasNextHunkInFile
+          ? nextHunkFirstNew > 0 && lastNew > 0
+            ? Math.max(0, nextHunkFirstNew - 1 - lastNew)
+            : 0
+          : knownTotal !== null && lastNew > 0
+            ? Math.max(0, knownTotal - lastNew)
+            : null;
+        const maxBelow = gapBelow !== null ? Math.min(reqBelow, gapBelow) : reqBelow;
+
+        const belowRows: AnnotatedDiffLine[] = [];
+        if (hasExpansions && fileLines && maxBelow > 0) {
+          for (let offset = 1; offset <= maxBelow; offset += 1) {
+            const newNo = lastNew + offset;
+            const oldNo = lastOld + offset;
+            const text = lookupContextLine(fileLines, newNo);
+            if (text === undefined) break;
+            belowRows.push({
+              type: "ctx",
+              content: ` ${text}`,
+              oldNo: oldNo >= 1 ? oldNo : undefined,
+              newNo,
+            });
+          }
+        }
+        const actualBelow = belowRows.length;
+        const canExpandBelowCount = gapBelow !== null ? Math.max(0, gapBelow - actualBelow) : null;
         const canExpandBelow =
-          !hasNextHunkInFile &&
           !isDeletedFile &&
           activePath.length > 0 &&
           lastNew > 0 &&
           (canExpandBelowCount === null || canExpandBelowCount > 0);
-
-        const aboveRows: AnnotatedDiffLine[] = [];
-        if (hasExpansions && fileLines && actualAbove > 0) {
-          for (let offset = actualAbove; offset >= 1; offset -= 1) {
-            const newNo = firstNew - offset;
-            const oldNo = firstOld - offset;
-            if (newNo >= 1 && newNo - 1 < fileLines.length) {
-              aboveRows.push({
-                type: "ctx",
-                content: ` ${fileLines[newNo - 1]}`,
-                oldNo: oldNo >= 1 ? oldNo : undefined,
-                newNo,
-              });
-            }
-          }
-        }
-        const belowRows: AnnotatedDiffLine[] = [];
-        if (hasExpansions && fileLines && actualBelow > 0) {
-          for (let offset = 1; offset <= actualBelow; offset += 1) {
-            const newNo = lastNew + offset;
-            const oldNo = lastOld + offset;
-            if (newNo >= 1 && newNo - 1 < fileLines.length) {
-              belowRows.push({
-                type: "ctx",
-                content: ` ${fileLines[newNo - 1]}`,
-                oldNo: oldNo >= 1 ? oldNo : undefined,
-                newNo,
-              });
-            }
-          }
-        }
 
         const addedAbove = aboveRows.length;
         const addedBelow = belowRows.length;
@@ -206,13 +268,21 @@
           };
         }
 
-        hunkMetaByHeaderLine.set(emittedHeader, {
+        const meta: HunkExpansionMeta = {
           key,
           filePath: activePath,
           canExpandAbove: remainingAbove,
           canExpandBelow,
           canExpandBelowCount,
-        });
+          aboveEndLine: Math.max(0, firstNew - actualAbove - 1),
+          belowStartLine: lastNew + actualBelow + 1,
+        };
+        if (prevHunkMeta && actualAbove > 0 && prevHunkMeta.canExpandBelowCount !== null) {
+          prevHunkMeta.canExpandBelowCount = Math.max(0, prevHunkMeta.canExpandBelowCount - actualAbove);
+          prevHunkMeta.canExpandBelow = prevHunkMeta.canExpandBelowCount > 0;
+        }
+        hunkMetaByHeaderLine.set(emittedHeader, meta);
+        prevHunkMeta = meta;
 
         if (hasExpansions) {
           out.push(emittedHeader);
@@ -364,8 +434,13 @@
   import {
     extractIdentifierAt,
     pickIdentifierOnLine,
-    resolveSymbolDefinition,
+    resolveSymbolDefinitionWithStatus,
   } from "../codeintel/inlineNavigation";
+  import {
+    MAX_CONTEXT_EXPAND_LINES,
+    readDiffContextLines,
+    type DiffSourceProvider,
+  } from "../diff/sourceProvider";
   import { requestReveal } from "../files/revealRequests";
   import { hunkSymbolLabels, type HunkLineRange } from "../diff/symbolGroups";
   import { openSuspectsFor } from "../codeintel/openSuspects";
@@ -399,6 +474,13 @@
   import { isMacOS } from "../platform";
   import { reportFailure } from "../stores/mutationOutcome";
   import { observeResize } from "../dom/observeResize";
+
+  interface Props {
+    sourceProvider?: DiffSourceProvider | null;
+    embedded?: boolean;
+  }
+
+  let { sourceProvider = null, embedded = false }: Props = $props();
 
   // Fixed row geometry keeps the virtualized window math trivial and lets a
   // half-million-line agent diff render exactly like a twenty-line one.
@@ -583,11 +665,18 @@
    * shared `$currentRepoPath`) re-runs only when the repository, the file or
    * the commit actually changed — not on every poll.
    */
-  const currentFilePath = $derived($repoStore.selectedFilePath);
-  const currentCommitId = $derived($repoStore.selectedCommitId);
+  const effectiveRepoPath = $derived(
+    sourceProvider ? (sourceProvider.repoPath ?? $currentRepoPath) : $currentRepoPath,
+  );
+  const currentFilePath = $derived(sourceProvider ? null : $repoStore.selectedFilePath);
+  const currentCommitId = $derived(sourceProvider ? sourceProvider.headOid : $repoStore.selectedCommitId);
   /** The comparison's base while one is on screen; a primitive, so effects re-run only when it moves. */
   const compareBase = $derived(
-    $repoStore.selectionKind === "compare" ? $repoStore.selectedCompareBase : null,
+    sourceProvider
+      ? sourceProvider.baseOid
+      : $repoStore.selectionKind === "compare"
+        ? $repoStore.selectedCompareBase
+        : null,
   );
 
   /**
@@ -605,14 +694,14 @@
   );
 
   $effect(() => {
-    const repoPath = $currentRepoPath;
+    const repoPath = effectiveRepoPath;
     const filePath = currentFilePath;
     const rung = rungParam(minRung);
     // Re-ask when HEAD moves or the index publishes a new generation.
     void $currentHeadTip;
     void indexRevision;
     impactGuard?.cancel();
-    if (!repoPath || !filePath) {
+    if (embedded || !repoPath || !filePath) {
       impactEdges = 0;
       impactAvailable = true;
       impactReason = null;
@@ -653,16 +742,20 @@
 
   $effect(() => () => impactGuard?.cancel());
 
-  let allLines = $derived(parseCache.parse($repoStore.selectedDiff));
+  const effectiveDiffText = $derived(sourceProvider ? sourceProvider.patch : $repoStore.selectedDiff);
+  let allLines = $derived(parseCache.parse(effectiveDiffText));
   // Two independent cuts, one meaning. The backend caps what it reads at its
   // payload budget; this view caps what it renders. Either one makes the rows
   // on screen a prefix, and every consequence — the notice, the staging
   // lockout — follows from that fact rather than from which cut caused it.
-  let cutByBackend = $derived($repoStore.selectedDiffTruncated);
+  let cutByBackend = $derived(sourceProvider ? Boolean(sourceProvider.truncated) : $repoStore.selectedDiffTruncated);
   /** Falls back to the cause-neutral phrasing rather than inventing one. */
   let backendCutReason = $derived(
-    $repoStore.selectedDiffTruncationReason ?? "is incomplete",
+    sourceProvider
+      ? (sourceProvider.truncationReason ?? "is incomplete")
+      : ($repoStore.selectedDiffTruncationReason ?? "is incomplete"),
   );
+  let redactedSource = $derived(Boolean(sourceProvider?.redacted));
   let cutByRenderer = $derived(allLines.length > MAX_RENDER_LINES);
   let truncatedSource = $derived(cutByBackend || cutByRenderer);
   /**
@@ -673,7 +766,7 @@
    * the file's real change. The rows are fine to read; they are not a base to
    * stage from.
    */
-  let whitespaceView = $derived($repoStore.selectedIgnoreWhitespace);
+  let whitespaceView = $derived(sourceProvider ? false : $repoStore.selectedIgnoreWhitespace);
   /** Hunk and line staging is off. Stage File works from the path, not these rows, so it stays on. */
   let stagingBlocked = $derived(truncatedSource || whitespaceView);
   let stagingBlockedReason = $derived(
@@ -684,7 +777,8 @@
         : undefined,
   );
   let baseLines = $derived(cutByRenderer ? allLines.slice(0, MAX_RENDER_LINES) : allLines);
-  let fileContextCache = $state<Map<string, readonly string[]>>(new Map());
+  let fileContextCache = $state<Map<string, Map<number, string>>>(new Map());
+  let fileTotalLinesCache = $state<Map<string, number>>(new Map());
   let expandedAbove = $state<Map<string, number>>(new Map());
   let expandedBelow = $state<Map<string, number>>(new Map());
   let expandingHunkKey = $state<string | null>(null);
@@ -693,6 +787,7 @@
     void allLines;
     untrack(() => {
       if (fileContextCache.size > 0) fileContextCache = new Map();
+      if (fileTotalLinesCache.size > 0) fileTotalLinesCache = new Map();
       if (expandedAbove.size > 0) expandedAbove = new Map();
       if (expandedBelow.size > 0) expandedBelow = new Map();
       expandingHunkKey = null;
@@ -700,7 +795,14 @@
   });
 
   let expandedDiff = $derived(
-    expandDiffLinesWithContext(baseLines, currentFilePath, fileContextCache, expandedAbove, expandedBelow),
+    expandDiffLinesWithContext(
+      baseLines,
+      currentFilePath,
+      fileContextCache,
+      expandedAbove,
+      expandedBelow,
+      fileTotalLinesCache,
+    ),
   );
   let lines = $derived(expandedDiff.lines);
   // Only add/del/ctx rows are diff lines: hdr/meta/binary are chrome, so the
@@ -723,7 +825,7 @@
    * a body showing something else entirely.
    */
   const outline = $derived(buildOutline(lines));
-  const languagePath = $derived(outlineLanguagePath(outline, $repoStore.selectedFilePath));
+  const languagePath = $derived(outlineLanguagePath(outline, currentFilePath));
 
   /**
    * The language of the file THIS line came from, not the diff's one language.
@@ -733,7 +835,7 @@
    */
   const languageByPath = new Map<string, SupportedLanguage>();
   function languageForLine(index: number): SupportedLanguage {
-    const path = languagePathForLine(outline, index, $repoStore.selectedFilePath) ?? "";
+    const path = languagePathForLine(outline, index, currentFilePath) ?? "";
     let language = languageByPath.get(path);
     if (language === undefined) {
       language = detectLanguageFromPath(path);
@@ -742,15 +844,16 @@
     return language;
   }
   const title = $derived(
-    outlineTitle(
-      outline,
-      $repoStore.selectedFilePath ||
-        (compareBase && $repoStore.selectedCommitId
-          ? `compare ${compareLabel(compareBase, $repoStore.selectedCommitId)}`
-          : $repoStore.selectedCommitId
-            ? `commit ${$repoStore.selectedCommitId.slice(0, 8)}`
-            : "Diff"),
-    ),
+    sourceProvider?.title ??
+      outlineTitle(
+        outline,
+        currentFilePath ||
+          (compareBase && currentCommitId
+            ? `compare ${compareLabel(compareBase, currentCommitId)}`
+            : currentCommitId
+              ? `commit ${currentCommitId.slice(0, 8)}`
+              : "Diff"),
+      ),
   );
   const churn = $derived(churnSummary(outline.additions, outline.deletions));
   const singleSection = $derived(outline.files.length === 1 && !outline.headerless ? outline.files[0] : null);
@@ -853,7 +956,7 @@
   // on mount. Not an $effect: its getters and setters read and write this
   // pane's search state, which an effect would then depend on.
   onMount(() => {
-    if (!searchScope) return;
+    if (embedded || !searchScope) return;
     return registerPageSearch(searchScope, {
       kind: "find",
       label: "Find in this diff",
@@ -1004,7 +1107,7 @@
   let hunkSymbolsGuard: AsyncGuard | null = null;
 
   $effect(() => {
-    const repo = $currentRepoPath;
+    const repo = effectiveRepoPath;
     const section = singleSection;
     const commitId = currentCommitId;
     // A working-tree diff is labelled from HEAD, so a moved HEAD re-asks; a
@@ -1097,14 +1200,16 @@
 
   // --- selection and staging ----------------------------------------------
 
+  let isReadOnly = $derived(embedded || Boolean(sourceProvider?.isReadOnly));
   let isWorkingTreeFile = $derived(
-    $repoStore.selectedCommitId === null &&
+    !isReadOnly &&
+      $repoStore.selectedCommitId === null &&
       $repoStore.statuses.some((s) => s.path === $repoStore.selectedFilePath)
   );
-  let isStaged = $derived($repoStore.selectedIsStaged);
+  let isStaged = $derived(sourceProvider ? sourceProvider.isStaged : $repoStore.selectedIsStaged);
 
   const viewedScopeKey = $derived(
-    `${$currentRepoPath ?? ""}\u0000${currentCommitId ?? ""}\u0000${compareBase ?? ""}\u0000${isStaged ? "1" : "0"}`,
+    `${effectiveRepoPath ?? ""}\u0000${currentCommitId ?? ""}\u0000${compareBase ?? ""}\u0000${isStaged ? "1" : "0"}`,
   );
   const viewedFiles = $derived(new Set($viewedFilesStore[viewedScopeKey] ?? []));
   let collapseViewed = $state(false);
@@ -1114,9 +1219,12 @@
   }
 
   const reviewScopeKey = $derived(
-    `diff:${$currentRepoPath ?? ""}\u0000${currentCommitId ?? ""}\u0000${compareBase ?? ""}`,
+    `diff:${effectiveRepoPath ?? ""}\u0000${currentCommitId ?? ""}\u0000${compareBase ?? ""}`,
   );
-  const reviewComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
+  const commentsEnabled = $derived(!sourceProvider || Boolean(sourceProvider.onAddComment));
+  const reviewComments = $derived(
+    sourceProvider?.comments ?? ($reviewCommentsStore[reviewScopeKey] ?? []),
+  );
   const reviewCommentsByFile = $derived.by(() => {
     const counts = new Map<string, number>();
     for (const c of reviewComments) {
@@ -1185,18 +1293,46 @@
 
   function submitReviewComment(): void {
     if (!commentComposer || !commentDraftNote.trim()) return;
-    const input: AddReviewCommentInput = {
-      scopeKey: reviewScopeKey,
-      filePath: commentComposer.filePath,
-      startLine: commentComposer.startLine,
-      endLine: commentComposer.endLine,
-      side: commentComposer.side,
-      snippet: commentComposer.snippet,
-      note: commentDraftNote.trim(),
-    };
-    reviewCommentsStore.add(input);
+    if (sourceProvider?.onAddComment) {
+      sourceProvider.onAddComment({
+        filePath: commentComposer.filePath,
+        startLine: commentComposer.startLine,
+        endLine: commentComposer.endLine,
+        side: commentComposer.side,
+        snippet: commentComposer.snippet,
+        note: commentDraftNote.trim(),
+      });
+    } else {
+      const input: AddReviewCommentInput = {
+        scopeKey: reviewScopeKey,
+        filePath: commentComposer.filePath,
+        startLine: commentComposer.startLine,
+        endLine: commentComposer.endLine,
+        side: commentComposer.side,
+        snippet: commentComposer.snippet,
+        note: commentDraftNote.trim(),
+      };
+      reviewCommentsStore.add(input);
+    }
     commentComposer = null;
     commentDraftNote = "";
+  }
+
+  function removeReviewComment(id: string): void {
+    if (sourceProvider?.onRemoveComment) {
+      sourceProvider.onRemoveComment(id);
+    } else {
+      reviewCommentsStore.remove(reviewScopeKey, id);
+    }
+  }
+
+  function clearReviewComments(): void {
+    if (sourceProvider?.onClearComments) {
+      sourceProvider.onClearComments();
+    } else {
+      reviewCommentsStore.clearScope(reviewScopeKey);
+    }
+    commentsDrawerOpen = false;
   }
 
   function lineCommentCount(index: number): number {
@@ -1220,7 +1356,7 @@
         reviewComments,
         {
           target,
-          checkout: $currentRepoPath ?? undefined,
+          checkout: effectiveRepoPath ?? undefined,
           label: changeLabel,
         },
         {
@@ -1241,7 +1377,7 @@
   }
 
   async function openActiveInPreferredEditor(): Promise<void> {
-    const repo = $currentRepoPath;
+    const repo = effectiveRepoPath;
     const path = activeViewedPath ?? currentSection?.path ?? currentFilePath;
     if (!repo || !path) return;
     let line: number | undefined;
@@ -1278,35 +1414,86 @@
   }
 
   let canExpandContext = $derived(
-    Boolean($currentRepoPath && !truncatedSource && !(isWorkingTreeFile && isStaged)),
+    Boolean((sourceProvider || effectiveRepoPath) && !truncatedSource),
   );
 
-  async function expandHunkContext(meta: HunkExpansionMeta, direction: "above" | "below"): Promise<void> {
+  async function expandHunkContext(
+    meta: HunkExpansionMeta,
+    direction: "above" | "below",
+    mode: "step" | "all" = "step",
+  ): Promise<void> {
     if (!canExpandContext || !meta.filePath || expandingHunkKey === meta.key) return;
-    const repoPath = $currentRepoPath;
-    if (!repoPath) return;
+    const repoPath = effectiveRepoPath;
+    if (!sourceProvider && !repoPath) return;
+
+    let startLine = 1;
+    let endLine = 1;
+    let maxLines = MAX_CONTEXT_EXPAND_LINES;
+    if (direction === "above") {
+      if (meta.canExpandAbove <= 0 || meta.aboveEndLine < 1) return;
+      const count =
+        mode === "all"
+          ? Math.min(meta.canExpandAbove, MAX_CONTEXT_EXPAND_LINES)
+          : Math.min(CONTEXT_EXPAND_STEP, meta.canExpandAbove);
+      endLine = meta.aboveEndLine;
+      startLine = Math.max(1, endLine - count + 1);
+      maxLines = Math.min(MAX_CONTEXT_EXPAND_LINES, endLine - startLine + 1);
+    } else {
+      if (!meta.canExpandBelow) return;
+      const remaining = meta.canExpandBelowCount ?? MAX_CONTEXT_EXPAND_LINES;
+      const count =
+        mode === "all"
+          ? Math.min(remaining, MAX_CONTEXT_EXPAND_LINES)
+          : Math.min(CONTEXT_EXPAND_STEP, remaining);
+      if (count <= 0) return;
+      startLine = Math.max(1, meta.belowStartLine);
+      endLine = startLine + count - 1;
+      maxLines = Math.min(MAX_CONTEXT_EXPAND_LINES, count);
+    }
+
     expandingHunkKey = meta.key;
     try {
-      if (!fileContextCache.has(meta.filePath)) {
-        const raw = await invoke<string>("cmd_get_file_content", {
-          repoPath,
-          filePath: meta.filePath,
-          commitId: currentCommitId || null,
-        });
-        const split = raw.split(/\r?\n/);
-        if (split.length > 0 && split[split.length - 1] === "") split.pop();
-        const nextCache = new Map(fileContextCache);
-        nextCache.set(meta.filePath, split);
-        fileContextCache = nextCache;
+      const slice = sourceProvider
+        ? await sourceProvider.readContextLines({
+            filePath: meta.filePath,
+            startLine,
+            endLine,
+            maxLines,
+          })
+        : await readDiffContextLines({
+            repoPath: repoPath!,
+            filePath: meta.filePath,
+            commitId: currentCommitId || null,
+            isStaged,
+            allowRemoteFallback: false,
+            startLine,
+            endLine,
+            maxLines,
+          });
+
+      const nextCache = new Map(fileContextCache);
+      const existingFileMap = new Map(nextCache.get(meta.filePath) ?? []);
+      for (const line of slice.lines) {
+        existingFileMap.set(line.lineNumber, line.text);
       }
-      if (direction === "above") {
-        const next = new Map(expandedAbove);
-        next.set(meta.key, (next.get(meta.key) ?? 0) + CONTEXT_EXPAND_STEP);
-        expandedAbove = next;
-      } else {
-        const next = new Map(expandedBelow);
-        next.set(meta.key, (next.get(meta.key) ?? 0) + CONTEXT_EXPAND_STEP);
-        expandedBelow = next;
+      nextCache.set(meta.filePath, existingFileMap);
+      fileContextCache = nextCache;
+
+      const nextTotals = new Map(fileTotalLinesCache);
+      nextTotals.set(meta.filePath, slice.totalLines);
+      fileTotalLinesCache = nextTotals;
+
+      const added = slice.lines.length;
+      if (added > 0) {
+        if (direction === "above") {
+          const next = new Map(expandedAbove);
+          next.set(meta.key, (next.get(meta.key) ?? 0) + added);
+          expandedAbove = next;
+        } else {
+          const next = new Map(expandedBelow);
+          next.set(meta.key, (next.get(meta.key) ?? 0) + added);
+          expandedBelow = next;
+        }
       }
       selectedLines = new Set();
     } catch (err) {
@@ -1340,10 +1527,9 @@
     const repo = $currentRepoPath;
     const commitId = currentCommitId;
     void filesRetry;
-    // Nothing to fetch when there is no commit, when the graph store's
-    // details already cover this one, or when a comparison is on screen (its
-    // files are the comparison's, read below, not the target commit's own).
-    if (!repo || !commitId || compareBase !== null || details?.id === commitId) return;
+    // Nothing to fetch when embedded, when there is no commit, when the graph
+    // store's details already cover this one, or when a comparison is on screen.
+    if (embedded || !repo || !commitId || compareBase !== null || details?.id === commitId) return;
     if (fetchedFor === commitId) return;
     fetchedFor = commitId;
     filesGuard?.cancel();
@@ -1391,7 +1577,7 @@
     const base = compareBase;
     const target = currentCommitId;
     void filesRetry;
-    if (!repo || !key || !base || !target || compareFetchedFor === key) return;
+    if (embedded || !repo || !key || !base || !target || compareFetchedFor === key) return;
     compareFetchedFor = key;
     compareGuard?.cancel();
     const guard = createAsyncGuard();
@@ -1502,14 +1688,16 @@
     compareBase !== null && currentCommitId ? compareLabel(compareBase, currentCommitId) : null,
   );
 
-  const hasRail = $derived(rail.entries.length > 0 || historyRows.length > 0 || $repoStore.currentPath !== null);
+  const hasRail = $derived(!embedded && (rail.entries.length > 0 || historyRows.length > 0 || $repoStore.currentPath !== null));
 
   // A3: layered blast over the files in this change set (no min_rung).
   let changeSetPathsKey = $derived(
-    rail.entries
-      .map((e) => e.path)
-      .sort()
-      .join("\0"),
+    embedded
+      ? ""
+      : rail.entries
+          .map((e) => e.path)
+          .sort()
+          .join("\0"),
   );
 
   $effect(() => {
@@ -1518,6 +1706,12 @@
     // re-issue the layered walk.
     const repo = $currentRepoPath;
     void changeSetPathsKey;
+    if (embedded) {
+      changeSetBlastGuard?.cancel();
+      changeSetBlast = null;
+      changeSetBlastLoading = false;
+      return;
+    }
     untrack(() => {
       const paths = rail.entries.map((e) => e.path);
       changeSetBlastGuard?.cancel();
@@ -1580,13 +1774,38 @@
   let pendingDiffGdTimer: ReturnType<typeof setTimeout> | null = null;
 
   async function jumpToDiffSymbol(symbolName: string): Promise<void> {
-    const repo = $currentRepoPath;
+    const repo = effectiveRepoPath;
     if (!repo || !symbolName) return;
     const currentPath = activeViewedPath ?? currentSection?.path ?? currentFilePath ?? "";
-    const resolved = await resolveSymbolDefinition(repo, symbolName, currentPath);
-    if (!resolved) {
-      toastStore.info(`No DevMap definition found for "${symbolName}".`);
+    const outcome = await resolveSymbolDefinitionWithStatus(repo, symbolName, currentPath, {
+      headOid: currentCommitId,
+      isRemote: Boolean(sourceProvider?.isRemote),
+    });
+    if (outcome.status === "unavailable") {
+      toastStore.warning(`DevMap index unavailable: ${outcome.reason}`);
       return;
+    }
+    if (outcome.status === "not_found") {
+      if (outcome.stale) {
+        toastStore.warning(
+          `No DevMap definition found for "${symbolName}" (local index is stale${outcome.staleReason ? `: ${outcome.staleReason}` : ""}).`,
+        );
+      } else if (outcome.usedLocalIndexForRemote) {
+        toastStore.info(`No definition found for "${symbolName}" in the local DevMap index.`);
+      } else {
+        toastStore.info(`No DevMap definition found for "${symbolName}".`);
+      }
+      return;
+    }
+    const resolved = outcome.definition;
+    if (outcome.usedLocalIndexForRemote) {
+      toastStore.info(
+        `Jumped to "${resolved.symbolName}" using the local DevMap index${outcome.stale ? " (stale relative to PR head)" : ""}.`,
+      );
+    } else if (outcome.stale) {
+      toastStore.warning(
+        `Jumped to "${resolved.symbolName}" using a stale DevMap index${outcome.staleReason ? ` (${outcome.staleReason})` : ""}.`,
+      );
     }
     requestReveal(resolved.filePath, resolved.line, 1);
     repoStore.selectFilePath(resolved.filePath);
@@ -1675,6 +1894,10 @@
     if (typeof window === "undefined") return;
     const onKeymapAction = (rawEvent: Event) => {
       if (rawEvent.defaultPrevented || !isSurfaceShortcutVisible(rootEl)) return;
+      if (embedded) {
+        const active = document.activeElement;
+        if (!(active instanceof Node) || rootEl?.contains(active) !== true) return;
+      }
       const action = (rawEvent as CustomEvent<{ action?: string }>).detail?.action;
       if (action && runDiffKeyAction(action)) {
         rawEvent.preventDefault();
@@ -1699,12 +1922,14 @@
       tag === "TEXTAREA" ||
       tag === "SELECT";
     // Where the diff owns Enter and Escape: nothing focused (the reader just
-    // clicked the diff), or focus somewhere inside this pane. Anything else is
-    // another surface's key — a dialog's confirm button, a popover.
-    const nothingFocused = target === document.body;
+    // clicked the diff), or focus somewhere inside this pane. Embedded panes
+    // (e.g. inside PullRequestDetail) require explicit focus inside the pane so
+    // they never hijack global shortcuts while unfocused.
     const inPane = target instanceof Node && rootEl?.contains(target) === true;
+    const nothingFocused = !embedded && target === document.body;
     const onControl =
       target?.closest?.('button, a, input, textarea, select, [role="button"], [contenteditable="true"]') != null;
+    if (embedded && !inPane) return;
 
     // As a page's pane, ⌘F is the view bar field's (App routes it there).
     if (!searchScope && (event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === "f") {
@@ -1870,13 +2095,13 @@
     if (!event.altKey || event.ctrlKey || event.metaKey) return;
     // ⌥H: the rail's History tab, and back. By physical key: on macOS Option+H
     // types "˙", so `event.key` never reads "h".
-    if (event.code === "KeyH" && !event.shiftKey) {
+    if (event.code === "KeyH" && !event.shiftKey && !embedded) {
       if (typing) return;
       event.preventDefault();
       toggleHistory();
       return;
     }
-    if (event.code === "KeyT" && !event.shiftKey && $repoStore.currentPath !== null) {
+    if (event.code === "KeyT" && !event.shiftKey && !embedded && $repoStore.currentPath !== null) {
       if (typing) return;
       event.preventDefault();
       toggleTurns();
@@ -1888,7 +2113,7 @@
       stepChange(event.key === "PageDown" ? 1 : -1);
       return;
     }
-    if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+    if (embedded || (event.key !== "ArrowUp" && event.key !== "ArrowDown")) return;
     if (typing) return;
     const entry = event.key === "ArrowDown" ? nextFile : prevFile;
     if (!entry) return;
@@ -2088,7 +2313,7 @@
   }
 
   async function copyPatch(): Promise<void> {
-    const text = $repoStore.selectedDiff;
+    const text = effectiveDiffText;
     if (!text) return;
     if (!(await copyText(text))) {
       toastStore.error("Couldn't copy the patch to the clipboard");
@@ -2103,6 +2328,7 @@
   }
 
   let selectedGraphRow = $derived.by(() => {
+    if (sourceProvider) return null;
     const id = $repoStore.selectedCommitId;
     if (!id) return null;
     return (
@@ -2111,9 +2337,14 @@
     );
   });
   let emptyCopy = $derived(
-    emptyDiffCopy(
-      $repoStore.selectedCommitId !== null && compareBase === null && selectedGraphRow?.is_merge === true,
-    )
+    sourceProvider?.emptyMessage
+      ? { title: sourceProvider.emptyMessage, hint: "" }
+      : emptyDiffCopy(
+          !sourceProvider &&
+            $repoStore.selectedCommitId !== null &&
+            compareBase === null &&
+            selectedGraphRow?.is_merge === true,
+        ),
   );
 
   let lastBoundsBlock: (ReplacementBlock & { source: AnnotatedDiffLine[] }) | null = null;
@@ -2181,9 +2412,10 @@
   /** Wrapping actually in effect — asked for, and either under limit or explicitly overridden. */
   const wrapping = $derived(wordWrap && (wrapAvailable || forceWrapOverride));
 
-  const activeImagePath = $derived(singleSection?.path ?? $repoStore.selectedFilePath);
+  const activeImagePath = $derived(singleSection?.path ?? currentFilePath);
   const isSingleImageCandidate = $derived(
-    isImagePath(activeImagePath) &&
+    !embedded &&
+      isImagePath(activeImagePath) &&
       (singleSection?.binary === true || lines.length === 0 || outline.files.length <= 1),
   );
   const isTextSvgDiff = $derived(
@@ -2211,15 +2443,22 @@
    * gone anywhere.
    */
   const viewSelectionKey = $derived(
-    [
-      $repoStore.selectedFilePath,
-      $repoStore.selectedCommitId,
-      compareBase ?? "",
-      $repoStore.selectedIsStaged,
-      $repoStore.selectedIgnoreWhitespace,
-    ].join("\u0000"),
+    sourceProvider
+      ? [
+          sourceProvider.repoPath ?? "",
+          sourceProvider.headOid ?? "",
+          sourceProvider.baseOid ?? "",
+          sourceProvider.title ?? "",
+        ].join("\u0000")
+      : [
+          $repoStore.selectedFilePath,
+          $repoStore.selectedCommitId,
+          compareBase ?? "",
+          $repoStore.selectedIsStaged,
+          $repoStore.selectedIgnoreWhitespace,
+        ].join("\u0000"),
   );
-  const selectedDiffText = $derived($repoStore.selectedDiff);
+  const selectedDiffText = $derived(effectiveDiffText);
 
   $effect(() => {
     void viewSelectionKey;
@@ -2349,9 +2588,9 @@
     if (imageRequest) void loadImageBlobs(imageRequest);
   }
 
-  const pending = $derived($repoStore.selectedDiffPending);
+  const pending = $derived(sourceProvider ? false : $repoStore.selectedDiffPending);
   /** Why the selected diff could not be read; per selection, not the repository's `error`. */
-  const diffError = $derived($repoStore.selectedDiffError);
+  const diffError = $derived(sourceProvider ? null : $repoStore.selectedDiffError);
   const diffFailure = $derived(diffError ? describeFailure({ verb: "read", object: "this diff" }, diffError) : null);
   const showEmpty = $derived(!pending && !diffError && lines.length === 0);
 
@@ -2380,7 +2619,14 @@
      shortcuts must work in every body branch. -->
 <svelte:window onkeydown={onWindowKeydown} />
 
-<div bind:this={rootEl} class="flex h-full flex-1 flex-col overflow-hidden bg-background text-xs">
+<div
+  bind:this={rootEl}
+  tabindex="-1"
+  data-embedded={embedded ? "true" : undefined}
+  class="flex flex-1 flex-col overflow-hidden bg-background text-xs {embedded
+    ? 'min-h-[340px] max-h-[70vh] rounded-lg border border-edge focus:outline-none'
+    : 'h-full'}"
+>
   <!-- Identity: what is on screen, taken from the diff itself.
 
        `flex-wrap` is the narrow-pane behaviour, not the normal one. Every
@@ -2430,11 +2676,11 @@
         {isStaged ? "Staged" : "Unstaged"}
       </span>
     {/if}
-    {#if !impactAvailable}
+    {#if !embedded && !impactAvailable}
       <span class="gp-chip shrink-0" data-kind="label" data-tone="unknown" title={impactUnavailableTitle}>
         Impact unavailable
       </span>
-    {:else if impactEdges > 0}
+    {:else if !embedded && impactEdges > 0}
       <!-- Scope is stated on the chip because the panel below answers the same
            question for the whole change set. Two unlabelled impact numbers on
            one screen read as a contradiction rather than as two scopes.
@@ -2445,7 +2691,7 @@
         <span class="opacity-70">· this file</span>
       </span>
     {/if}
-    {#if impactAvailable}
+    {#if !embedded && impactAvailable}
       <RungFilterControl bind:minRung histogram={impactRungs} layeredImpactActive={false} />
     {/if}
 
@@ -2454,7 +2700,7 @@
            without leaving the diff. Disabled rather than wrapping at the
            edges: silently jumping back to the first file reads as a broken
            button, not as the end of a list. -->
-      {#if rail.entries.length > 1}
+      {#if !embedded && rail.entries.length > 1}
         <div class="flex items-center gap-1">
           <button
             type="button"
@@ -2496,7 +2742,7 @@
         </button>
       {/if}
 
-      {#if $repoStore.statuses.length > 0 && $repoStore.selectedCommitId === null}
+      {#if !embedded && $repoStore.statuses.length > 0 && $repoStore.selectedCommitId === null}
         <AgentCommitMenu align="right" />
       {/if}
     </div>
@@ -2525,7 +2771,7 @@
     <!-- The commit graph's way in from the toolbar. The rail's own History
          tab is only reachable while the rail is open, and ⌥H is invisible
          until someone tells you about it; this is on screen either way. -->
-    {#if historyRows.length > 0}
+    {#if !embedded && historyRows.length > 0}
       <button
         type="button"
         class="gp-btn {historyShowing ? PRESSED : 'text-textMuted'}"
@@ -2541,7 +2787,7 @@
       </button>
     {/if}
 
-    {#if $repoStore.currentPath !== null}
+    {#if !embedded && $repoStore.currentPath !== null}
       <button
         type="button"
         class="gp-btn {turnsShowing ? PRESSED : 'text-textMuted'}"
@@ -2558,7 +2804,7 @@
     {/if}
 
     {#if !showingImage}
-      {#if !searchScope}
+      {#if embedded || !searchScope}
       <FindField
         bind:open={searchOpen}
         bind:query={searchQuery}
@@ -2636,7 +2882,7 @@
           class="gp-btn text-textMuted"
           data-size="sm"
           onclick={copyPatch}
-          disabled={!$repoStore.selectedDiff}
+          disabled={!effectiveDiffText}
           title={cutByBackend
             ? `Copy the first part of this patch — this diff ${backendCutReason}`
             : "Copy the whole patch as unified diff text"}
@@ -2654,7 +2900,7 @@
         <button
           type="button"
           onclick={() => void openActiveInPreferredEditor()}
-          disabled={!$currentRepoPath || !(activeViewedPath ?? currentSection?.path ?? currentFilePath)}
+          disabled={!effectiveRepoPath || !(activeViewedPath ?? currentSection?.path ?? currentFilePath)}
           title="Open in preferred editor (O)"
           class="gp-btn text-textMuted"
           data-size="sm"
@@ -2678,19 +2924,21 @@
             <MessageSquare size={13} />
             <span>{reviewComments.length} comment{reviewComments.length === 1 ? "" : "s"}</span>
           </button>
-          <button
-            type="button"
-            onclick={() => void sendReviewComments("terminal")}
-            disabled={sendingReviewComments}
-            class="gp-btn"
-            data-variant="primary"
-            data-size="sm"
-            data-testid="diff-send-review-comments"
-            title="Format anchored review comments and send to the active agent"
-          >
-            <Send size={13} />
-            <span>Send {reviewComments.length} review comment{reviewComments.length === 1 ? "" : "s"} to agent</span>
-          </button>
+          {#if !embedded}
+            <button
+              type="button"
+              onclick={() => void sendReviewComments("terminal")}
+              disabled={sendingReviewComments}
+              class="gp-btn"
+              data-variant="primary"
+              data-size="sm"
+              data-testid="diff-send-review-comments"
+              title="Format anchored review comments and send to the active agent"
+            >
+              <Send size={13} />
+              <span>Send {reviewComments.length} review comment{reviewComments.length === 1 ? "" : "s"} to agent</span>
+            </button>
+          {/if}
         {/if}
 
         <button
@@ -2733,14 +2981,16 @@
           <span class="hidden md:inline">Wrap</span>
         </button>
 
-        <label class="flex cursor-pointer items-center gap-1.5 text-meta text-textMuted hover:text-textPrimary">
-          <Checkbox
-            checked={$repoStore.selectedIgnoreWhitespace}
-            onchange={(next) => repoStore.setIgnoreWhitespace(next)}
-            ariaLabel="Ignore whitespace-only changes"
-          />
-          <span class="hidden lg:inline">Ignore whitespace</span>
-        </label>
+        {#if !sourceProvider}
+          <label class="flex cursor-pointer items-center gap-1.5 text-meta text-textMuted hover:text-textPrimary">
+            <Checkbox
+              checked={$repoStore.selectedIgnoreWhitespace}
+              onchange={(next) => repoStore.setIgnoreWhitespace(next)}
+              ariaLabel="Ignore whitespace-only changes"
+            />
+            <span class="hidden lg:inline">Ignore whitespace</span>
+          </label>
+        {/if}
 
         {#if activeViewedPath && lines.length > 0}
           <label
@@ -2774,17 +3024,19 @@
             Split
           </button>
         </div>
-        <button
-          type="button"
-          class="gp-icon-btn text-textMuted"
-          data-size="sm"
-          data-testid="diff-popout-btn"
-          title="Pop out DiffViewer into a separate window"
-          aria-label="Pop out DiffViewer"
-          onclick={() => void openPopoutWindow("diff", $currentRepoPath)}
-        >
-          <PictureInPicture2 size={13} />
-        </button>
+        {#if !embedded}
+          <button
+            type="button"
+            class="gp-icon-btn text-textMuted"
+            data-size="sm"
+            data-testid="diff-popout-btn"
+            title="Pop out DiffViewer into a separate window"
+            aria-label="Pop out DiffViewer"
+            onclick={() => void openPopoutWindow("diff", $currentRepoPath)}
+          >
+            <PictureInPicture2 size={13} />
+          </button>
+        {/if}
       {/if}
     </div>
   </div>
@@ -2818,6 +3070,13 @@
     </div>
   {/if}
 
+  {#if redactedSource}
+    <div class="gp-notice flex shrink-0 items-center gap-2 font-sans" data-tone="warn" role="status">
+      <AlertTriangle size={13} class="shrink-0" style="color: var(--gp-notice-ink)" />
+      <span>Potential secrets/env values were redacted before rendering this diff.</span>
+    </div>
+  {/if}
+
   {#if truncatedSource}
     <div class="gp-notice flex shrink-0 items-center gap-2 font-sans" data-tone="warn" role="status">
       <AlertTriangle size={13} class="shrink-0" style="color: var(--gp-notice-ink)" />
@@ -2837,7 +3096,7 @@
     </div>
   {/if}
 
-  {#if rail.entries.length > 0}
+  {#if !embedded && rail.entries.length > 0}
     <div class="mx-3 mt-2 shrink-0">
       <!-- Named by its scope, because the header chip answers the same
            question for the open file alone. The count is the whole changed
@@ -3173,10 +3432,7 @@
             class="gp-btn"
             data-variant="ghost"
             data-size="sm"
-            onclick={() => {
-              reviewCommentsStore.clearScope(reviewScopeKey);
-              commentsDrawerOpen = false;
-            }}
+            onclick={clearReviewComments}
           >
             Clear all
           </button>
@@ -3195,7 +3451,7 @@
             class="gp-icon-btn text-textMuted hover:text-danger shrink-0"
             data-size="sm"
             aria-label={`Remove comment on ${comment.filePath}:${comment.startLine}`}
-            onclick={() => reviewCommentsStore.remove(reviewScopeKey, comment.id)}
+            onclick={() => removeReviewComment(comment.id)}
           >
             <Trash2 size={11} />
           </button>
@@ -3331,7 +3587,7 @@
             <span class="w-3.5 shrink-0"></span>
           {/if}
         {/if}
-        {#if line.type === "add" || line.type === "del" || line.type === "ctx"}
+        {#if commentsEnabled && (line.type === "add" || line.type === "del" || line.type === "ctx")}
           {@const rowComments = lineCommentCount(index)}
           <button
             type="button"
@@ -3406,6 +3662,21 @@
               data-variant="ghost"
             >
               ↓ +{hunkMeta.canExpandBelowCount !== null ? Math.min(CONTEXT_EXPAND_STEP, hunkMeta.canExpandBelowCount) : CONTEXT_EXPAND_STEP}
+            </button>
+          {/if}
+          {#if hunkMeta.canExpandAbove > 0 || hunkMeta.canExpandBelow}
+            <button
+              type="button"
+              onclick={() => void expandHunkContext(hunkMeta, hunkMeta.canExpandAbove > 0 ? "above" : "below", "all")}
+              disabled={expandingHunkKey === hunkMeta.key}
+              data-testid="diff-expand-all"
+              aria-label="Expand all context lines around hunk"
+              title={`Expand up to ${CONTEXT_EXPAND_MAX} hidden context lines`}
+              class="gp-btn shrink-0 px-1.5! font-sans text-micro"
+              data-size="sm"
+              data-variant="ghost"
+            >
+              Expand all
             </button>
           {/if}
         {/if}
@@ -3505,7 +3776,7 @@
           <span class="w-3.5 shrink-0"></span>
         {/if}
       {/if}
-      {#if line && (line.type === "add" || line.type === "del" || line.type === "ctx") && index >= 0}
+      {#if commentsEnabled && line && (line.type === "add" || line.type === "del" || line.type === "ctx") && index >= 0}
         {@const rowComments = lineCommentCount(index)}
         <button
           type="button"
@@ -3617,6 +3888,21 @@
               data-variant="ghost"
             >
               ↓ +{hunkMeta.canExpandBelowCount !== null ? Math.min(CONTEXT_EXPAND_STEP, hunkMeta.canExpandBelowCount) : CONTEXT_EXPAND_STEP}
+            </button>
+          {/if}
+          {#if hunkMeta.canExpandAbove > 0 || hunkMeta.canExpandBelow}
+            <button
+              type="button"
+              onclick={() => void expandHunkContext(hunkMeta, hunkMeta.canExpandAbove > 0 ? "above" : "below", "all")}
+              disabled={expandingHunkKey === hunkMeta.key}
+              data-testid="diff-expand-all"
+              aria-label="Expand all context lines around hunk"
+              title={`Expand up to ${CONTEXT_EXPAND_MAX} hidden context lines`}
+              class="gp-btn shrink-0 px-1.5! font-sans text-micro"
+              data-size="sm"
+              data-variant="ghost"
+            >
+              Expand all
             </button>
           {/if}
         {/if}

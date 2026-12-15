@@ -188,4 +188,61 @@ describe("DiffViewer source contracts", () => {
     expect(source).toContain('event.key === "F12"');
     expect(source).toContain("pendingDiffGdPrefix");
   });
+
+  it("expands sparse bounded context slices including intermediate downward gaps without overlap", () => {
+    const raw = [
+      "diff --git a/a.ts b/a.ts",
+      "--- a/a.ts",
+      "+++ b/a.ts",
+      "@@ -4,2 +4,2 @@ function demo()",
+      " line4",
+      "+line5",
+      "@@ -10,1 +10,1 @@",
+      " line10",
+    ].join("\n");
+    const base = parseUnifiedDiff(raw);
+    const sparse = new Map<string, ReadonlyMap<number, string>>([
+      [
+        "a.ts",
+        new Map([
+          [6, "line6"],
+          [7, "line7"],
+          [8, "line8"],
+          [9, "line9"],
+          [11, "line11"],
+        ]),
+      ],
+    ]);
+    const totals = new Map<string, number>([["a.ts", 15]]);
+
+    // Expand hunk 0 downward by 3 (lines 6..8) and hunk 1 upward by 2 (only line 9 remains before overlap)
+    const expanded = expandDiffLinesWithContext(
+      base,
+      "a.ts",
+      sparse,
+      new Map([["a.ts\u00001", 2]]),
+      new Map([
+        ["a.ts\u00000", 3],
+        ["a.ts\u00001", 1],
+      ]),
+      totals,
+    );
+    const newNos = expanded.lines.filter((l) => l.newNo !== undefined).map((l) => l.newNo);
+    expect(newNos).toEqual([4, 5, 6, 7, 8, 9, 10, 11]);
+    const h0 = expanded.lines.find((l) => l.type === "hdr" && l.content.startsWith("@@"));
+    const h1 = expanded.lines.filter((l) => l.type === "hdr" && l.content.startsWith("@@"))[1];
+    expect(expanded.hunkMetaByHeaderLine.get(h0!)?.canExpandBelow).toBe(false);
+    expect(expanded.hunkMetaByHeaderLine.get(h0!)?.canExpandBelowCount).toBe(0);
+    expect(expanded.hunkMetaByHeaderLine.get(h1!)?.canExpandAbove).toBe(0);
+    expect(expanded.hunkMetaByHeaderLine.get(h1!)?.canExpandBelow).toBe(true);
+    expect(expanded.hunkMetaByHeaderLine.get(h1!)?.canExpandBelowCount).toBe(4);
+  });
+
+  it("uses bounded context expansion via sourceProvider / readDiffContextLines and never calls cmd_get_file_content", () => {
+    expect(source).toContain("readDiffContextLines");
+    expect(source).toContain('data-testid="diff-expand-all"');
+    expect(source).not.toContain("cmd_get_file_content");
+    expect(source).toContain("sourceProvider?: DiffSourceProvider | null;");
+    expect(source).toContain("embedded?: boolean;");
+  });
 });

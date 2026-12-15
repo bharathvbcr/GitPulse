@@ -2014,6 +2014,24 @@ impl GitReader {
         }
     }
 
+    /// Reads the staged (stage-0 index) UTF-8 text of `file_path` in
+    /// `repo_path`. Used by bounded diff context expansion for staged diffs so
+    /// unstaged working-tree edits never leak into staged context lines.
+    pub fn get_index_file_content(
+        repo_path: &str,
+        file_path: &str,
+    ) -> Result<String, CommandError> {
+        let repo = validate_repo_git_safe(repo_path)?;
+        sandbox_join(&repo, file_path)?;
+        let bytes = read_index_blob(&repo, file_path)?;
+        let blob = build_file_blob(file_path, &bytes, None);
+        if let Some(text) = blob.text {
+            Ok(text)
+        } else {
+            Err("File is binary".into())
+        }
+    }
+
     /// The editor open: the blob carries `disk_base`, the version a save of
     /// the draft is judged against, so it names the very bytes the user saw
     /// and is computed eagerly here.

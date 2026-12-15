@@ -722,6 +722,7 @@ pub fn run() {
             cmd_verify_commit_signature,
             cmd_get_head_id,
             cmd_get_file_content,
+            cmd_diff_read_context_lines,
             cmd_get_file_blob,
             cmd_write_file_content,
             cmd_create_file,

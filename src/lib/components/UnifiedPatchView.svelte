@@ -1,4 +1,9 @@
 <script lang="ts">
+  /**
+   * @deprecated Prefer rendering diffs through `<DiffViewer sourceProvider={...} embedded={true} />`
+   * using `DiffSourceProvider` (`src/lib/diff/sourceProvider.ts`). Retained for legacy tests and
+   * backward compatibility while callers migrate off standalone patch rendering.
+   */
   import { ChevronDown, ChevronRight, FileDiff, Filter, MessageSquarePlus, Trash2 } from "@lucide/svelte";
   import { splitUnifiedPatch, type UnifiedFileStatus } from "../diff/unifiedPatch";
   import type { AddReviewCommentInput, ReviewComment, ReviewCommentSide } from "../diff/reviewComments";

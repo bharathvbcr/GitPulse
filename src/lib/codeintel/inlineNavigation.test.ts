@@ -4,6 +4,7 @@ import {
   loadFileSymbolIntelligence,
   pickIdentifierOnLine,
   resolveSymbolDefinition,
+  resolveSymbolDefinitionWithStatus,
 } from "./inlineNavigation";
 
 const mocks = vi.hoisted(() => ({
@@ -149,5 +150,111 @@ describe("inlineNavigation", () => {
     expect(intel.byStartLine.get(12)?.callerCount).toBe(4);
     expect(intel.byStartLine.get(12)?.calleeCount).toBe(2);
     expect(intel.byStartLine.get(12)?.calleesWalkIncomplete).toBe(true);
+  });
+
+  it("reports unavailable when DevMap search index is not available", async () => {
+    mocks.searchSymbols.mockResolvedValue({
+      available: false,
+      items: [],
+    });
+    const outcome = await resolveSymbolDefinitionWithStatus("/repo", "buildStackPlan", "src/App.svelte");
+    expect(outcome).toEqual({
+      status: "unavailable",
+      reason: "DevMap index is not built for this repository.",
+    });
+  });
+
+  it("reports stale when searchSymbols reports stale source_freshness", async () => {
+    mocks.searchSymbols.mockResolvedValue({
+      available: true,
+      source_freshness: { fresh: false, reason: "index behind HEAD" },
+      items: [
+        {
+          symbol_name: "buildStackPlan",
+          file_path: "src/lib/stack/tree.ts",
+          kind: "function",
+          span_start_line: 42,
+          span_end_line: 68,
+          source_span: "",
+          score: 100,
+        },
+      ],
+    });
+    const outcome = await resolveSymbolDefinitionWithStatus("/repo", "buildStackPlan", "src/App.svelte", {
+      headOid: "deadbeef",
+    });
+    expect(outcome.status).toBe("found");
+    if (outcome.status === "found") {
+      expect(outcome.definition.line).toBe(42);
+      expect(outcome.stale).toBe(true);
+      expect(outcome.staleReason).toContain("index behind HEAD");
+    }
+  });
+
+  it("reports stale when head_matches is false for headOid, and discloses local index for remote commits", async () => {
+    mocks.searchSymbols.mockResolvedValue({
+      available: true,
+      source_freshness: { fresh: true },
+      items: [
+        {
+          symbol_name: "renderDiff",
+          file_path: "src/diff.ts",
+          kind: "function",
+          span_start_line: 14,
+          span_end_line: 30,
+          source_span: "",
+          score: 100,
+        },
+      ],
+    });
+    mocks.symbolsForFile.mockResolvedValue({
+      available: true,
+      head_matches: false,
+      items: [
+        {
+          symbol_name: "renderDiff",
+          qualified_name: "renderDiff",
+          kind: "function",
+          span_start_line: 14,
+          span_end_line: 30,
+        },
+      ],
+    });
+
+    const staleOutcome = await resolveSymbolDefinitionWithStatus("/repo", "renderDiff", "src/diff.ts", {
+      headOid: "pr-head-sha",
+      isRemote: true,
+    });
+    expect(staleOutcome.status).toBe("found");
+    if (staleOutcome.status === "found") {
+      expect(staleOutcome.stale).toBe(true);
+      expect(staleOutcome.headMatches).toBe(false);
+      expect(staleOutcome.usedLocalIndexForRemote).toBe(true);
+    }
+
+    mocks.symbolsForFile.mockResolvedValue({
+      available: true,
+      head_matches: true,
+      items: [
+        {
+          symbol_name: "renderDiff",
+          qualified_name: "renderDiff",
+          kind: "function",
+          span_start_line: 14,
+          span_end_line: 30,
+        },
+      ],
+    });
+
+    const freshRemoteOutcome = await resolveSymbolDefinitionWithStatus("/repo", "renderDiff", "src/diff.ts", {
+      headOid: "pr-head-sha",
+      isRemote: true,
+    });
+    expect(freshRemoteOutcome.status).toBe("found");
+    if (freshRemoteOutcome.status === "found") {
+      expect(freshRemoteOutcome.stale).toBe(false);
+      expect(freshRemoteOutcome.headMatches).toBe(true);
+      expect(freshRemoteOutcome.usedLocalIndexForRemote).toBe(true);
+    }
   });
 });

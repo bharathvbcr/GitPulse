@@ -231,6 +231,35 @@ pub async fn cmd_get_file_content(
         .await
 }
 
+/// Bounded context-line reader for diff hunk expansion (working tree, staged
+/// index, local commit, or remote PR blob fallback), capped at 500 lines.
+#[tauri::command(async)]
+#[allow(clippy::too_many_arguments)]
+pub async fn cmd_diff_read_context_lines(
+    repo_path: String,
+    file_path: String,
+    commit_id: Option<String>,
+    is_staged: Option<bool>,
+    allow_remote_fallback: Option<bool>,
+    start_line: usize,
+    end_line: usize,
+    max_lines: Option<usize>,
+) -> Result<crate::diff::context_expand::ContextLinesSlice, IpcError> {
+    off_thread(move || {
+        crate::diff::context_expand::read_context_lines(
+            &repo_path,
+            &file_path,
+            commit_id.as_deref(),
+            is_staged.unwrap_or(false),
+            allow_remote_fallback.unwrap_or(false),
+            start_line,
+            end_line,
+            max_lines,
+        )
+    })
+    .await
+}
+
 #[tauri::command(async)]
 pub async fn cmd_get_file_blob(
     repo_path: String,

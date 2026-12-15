@@ -24,7 +24,8 @@
   } from "../../github/prActions";
   import type { PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff } from "../../github/types";
   import { shortHash } from "../../format";
-  import UnifiedPatchView from "../UnifiedPatchView.svelte";
+  import DiffViewer from "../DiffViewer.svelte";
+  import { createRemotePrDiffProvider } from "../../diff/sourceProvider";
   import {
     dispatchReviewCommentsToAgent,
     reviewCommentsStore,
@@ -181,6 +182,20 @@
 
   const reviewScopeKey = $derived(`pr:${repoPath}:${number}:${detail?.head_oid ?? ""}`);
   const prComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
+  const prDiffProvider = $derived(
+    detail && diff
+      ? createRemotePrDiffProvider({
+          repoPath,
+          number,
+          detail,
+          diff,
+          comments: prComments,
+          onAddComment: addPrComment,
+          onRemoveComment: removePrComment,
+          onClearComments: () => reviewCommentsStore.clearScope(reviewScopeKey),
+        })
+      : null,
+  );
 
   function addPrComment(input: Omit<AddReviewCommentInput, "scopeKey">) {
     reviewCommentsStore.add({ ...input, scopeKey: reviewScopeKey });
@@ -363,15 +378,14 @@
             </button>
           </div>
         {/if}
-        <UnifiedPatchView
-          patch={diff.patch}
-          truncated={diff.truncated}
-          totalBytes={diff.total_bytes}
-          emptyMessage="No textual file changes in this pull request."
-          comments={prComments}
-          onAddComment={addPrComment}
-          onRemoveComment={removePrComment}
-        />
+        {#if prDiffProvider}
+          <div
+            class="h-[60vh] min-h-[280px] max-h-[760px] flex flex-col overflow-hidden rounded-lg border border-edge bg-surface"
+            data-testid="pr-diff-viewer"
+          >
+            <DiffViewer sourceProvider={prDiffProvider} embedded={true} />
+          </div>
+        {/if}
       {/if}
     {:else}
       {#if detail.body.trim()}

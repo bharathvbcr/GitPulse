@@ -3,7 +3,8 @@
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { describeError } from "../ui/copy/describeFailure";
   import { shortHash } from "../format";
-  import UnifiedPatchView from "./UnifiedPatchView.svelte";
+  import DiffViewer from "./DiffViewer.svelte";
+  import { createTurnCheckpointDiffProvider } from "../diff/sourceProvider";
   import {
     diffTurnCheckpoint,
     filterTurnCheckpoints,
@@ -46,6 +47,15 @@
   }
 
   const previousTurnId = $derived(selected ? previousIdFor(selected.id) : null);
+  const checkpointDiffProvider = $derived(
+    repoPath && diffData
+      ? createTurnCheckpointDiffProvider({
+          repoPath,
+          diffData,
+          title: selected?.label || selected?.id,
+        })
+      : null,
+  );
 
   async function refresh() {
     if (!repoPath) {
@@ -233,14 +243,13 @@
             Try again
           </button>
         </div>
-      {:else if diffData}
-        <UnifiedPatchView
-          patch={diffData.patch}
-          truncated={diffData.truncated}
-          redacted={diffData.redacted}
-          defaultExpandLimit={4}
-          emptyMessage="No textual diff recorded for this turn."
-        />
+      {:else if checkpointDiffProvider}
+        <div
+          class="h-[52vh] min-h-[240px] flex flex-col overflow-hidden rounded-lg border border-border bg-surface"
+          data-testid="checkpoint-diff-viewer"
+        >
+          <DiffViewer sourceProvider={checkpointDiffProvider} embedded={true} />
+        </div>
       {/if}
     </div>
   {:else}

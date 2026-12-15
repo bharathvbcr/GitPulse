@@ -2997,6 +2997,99 @@ pub fn fetch_pull_request_diff(
     Ok(parse_pr_diff(number, &patch))
 }
 
+const MAX_REMOTE_FILE_BYTES: usize = 5 * 1024 * 1024;
+
+fn percent_encode_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.as_bytes() {
+        let keep = matches!(
+            byte,
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~'
+        );
+        if keep {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("%{:02X}", byte));
+        }
+    }
+    out
+}
+
+/// Pure endpoint builder for `gh api repos/{owner}/{name}/contents/{path}?ref={oid}`.
+pub fn remote_file_contents_endpoint(
+    remote: &GitHubRepoRef,
+    file_path: &str,
+    ref_oid: &str,
+) -> Result<String, CommandError> {
+    let trimmed_path = file_path.trim();
+    if trimmed_path.is_empty()
+        || trimmed_path.starts_with('/')
+        || trimmed_path.contains('\0')
+        || trimmed_path.contains('\\')
+    {
+        return Err("Invalid remote file path".into());
+    }
+    let mut encoded_segments = Vec::new();
+    for seg in trimmed_path.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err("Invalid remote file path segment".into());
+        }
+        encoded_segments.push(percent_encode_component(seg));
+    }
+    let trimmed_ref = ref_oid.trim();
+    crate::engine::git_writer::validate_oid_or_revision(trimmed_ref)?;
+    if trimmed_ref.contains(':')
+        || trimmed_ref.contains('?')
+        || trimmed_ref.contains('#')
+        || trimmed_ref.chars().any(|c| c.is_whitespace())
+    {
+        return Err("Invalid remote revision".into());
+    }
+    Ok(format!(
+        "repos/{}/{}/contents/{}?ref={}",
+        percent_encode_component(&remote.owner),
+        percent_encode_component(&remote.name),
+        encoded_segments.join("/"),
+        percent_encode_component(trimmed_ref),
+    ))
+}
+
+/// Fetches raw UTF-8 file text for `file_path` at `ref_oid` from GitHub's REST
+/// contents API via hostname-pinned `gh api`. Used as a read-only fallback for
+/// bounded diff context expansion on remote pull requests whose commits are not
+/// fetched locally.
+pub fn fetch_remote_file_content(
+    repo_path: &str,
+    file_path: &str,
+    ref_oid: &str,
+) -> Result<String, CommandError> {
+    validate_repo(repo_path)?;
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    let remote = discover_github_remote(repo_path)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    let endpoint = remote_file_contents_endpoint(&remote, file_path, ref_oid)?;
+    let mut args: Vec<String> = vec![
+        "api".to_string(),
+        "-H".to_string(),
+        "Accept: application/vnd.github.raw+json".to_string(),
+        endpoint,
+    ];
+    args.extend(api_host_flags(&remote));
+    let out = capture_gh_args(&args, Duration::from_secs(20))?;
+    if !out.success {
+        return Err(gh_api_error_message(&out).into());
+    }
+    if out.stdout.len() > MAX_REMOTE_FILE_BYTES {
+        return Err("Remote file exceeds the 5 MB context expansion limit".into());
+    }
+    if out.stdout.contains(&0) {
+        return Err("File is binary".into());
+    }
+    String::from_utf8(out.stdout).map_err(|_| CommandError::from("File is not valid UTF-8"))
+}
+
 /// What a review says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -6430,5 +6523,27 @@ mod non_ascii_tail_tests {
         assert_eq!(capped.total_bytes, huge.len());
         assert!(capped.patch.len() <= MAX_PR_DIFF_BYTES);
         assert!(capped.patch.ends_with('é'));
+    }
+
+    #[test]
+    fn remote_file_contents_endpoint_encodes_and_rejects_traversal() {
+        let remote = GitHubRepoRef {
+            host: "github.com".to_string(),
+            owner: "acme".to_string(),
+            name: "widget".to_string(),
+        };
+        let ep = remote_file_contents_endpoint(
+            &remote,
+            "src/lib/my file.ts",
+            "0123456789abcdef0123456789abcdef01234567",
+        )
+        .expect("valid remote path");
+        assert_eq!(
+            ep,
+            "repos/acme/widget/contents/src/lib/my%20file.ts?ref=0123456789abcdef0123456789abcdef01234567"
+        );
+        assert!(remote_file_contents_endpoint(&remote, "../secret.txt", "HEAD").is_err());
+        assert!(remote_file_contents_endpoint(&remote, "/etc/passwd", "HEAD").is_err());
+        assert!(remote_file_contents_endpoint(&remote, "src/a.rs", "main:foo").is_err());
     }
 }

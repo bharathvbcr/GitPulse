@@ -16,6 +16,34 @@ export interface ResolvedDefinition {
   kind: string;
 }
 
+export interface ResolveSymbolOptions {
+  /** Revision OID of the viewed diff/file to verify against DevMap `head_matches`. */
+  headOid?: string | null;
+  /** True when navigating from a remote diff (e.g., GitHub PR) backed by the local DevMap index. */
+  isRemote?: boolean;
+}
+
+export type SymbolDefinitionOutcome =
+  | {
+      status: "found";
+      definition: ResolvedDefinition;
+      stale: boolean;
+      staleReason: string | null;
+      headMatches: boolean | null;
+      usedLocalIndexForRemote: boolean;
+    }
+  | {
+      status: "not_found";
+      stale: boolean;
+      staleReason: string | null;
+      headMatches: boolean | null;
+      usedLocalIndexForRemote: boolean;
+    }
+  | {
+      status: "unavailable";
+      reason: string;
+    };
+
 export interface SymbolIntelligenceEntry {
   symbol: CodeintelFileSymbol;
   callerCount: number;
@@ -162,71 +190,171 @@ function rankDefinitionMatch(
 
 /**
  * Resolves Go-to-Definition for `symbolName` via DevMap `cmd_codeintel_search`,
+ * verifying `available`, `source_freshness`, and `head_matches` against
+ * `options.headOid` so callers can distinguish between not found, unavailable
+ * index, stale index, and remote-using-local-index jumps.
+ */
+export async function resolveSymbolDefinitionWithStatus(
+  repoPath: string,
+  symbolName: string,
+  currentFilePath = "",
+  options: ResolveSymbolOptions = {},
+): Promise<SymbolDefinitionOutcome> {
+  const query = symbolName.trim();
+  const usedLocalIndexForRemote = Boolean(options.isRemote);
+  if (!repoPath || !query) {
+    return {
+      status: "not_found",
+      stale: false,
+      staleReason: null,
+      headMatches: null,
+      usedLocalIndexForRemote,
+    };
+  }
+
+  let searchRes;
+  try {
+    searchRes = await searchSymbols(repoPath, query);
+  } catch (err) {
+    return {
+      status: "unavailable",
+      reason: err instanceof Error ? err.message : "DevMap search failed.",
+    };
+  }
+
+  if (!searchRes || !searchRes.available) {
+    return {
+      status: "unavailable",
+      reason: searchRes?.reason?.trim() || "DevMap index is not built for this repository.",
+    };
+  }
+
+  let stale = searchRes.source_freshness?.fresh === false;
+  let staleReason: string | null = stale
+    ? (searchRes.source_freshness?.reason?.trim() || "DevMap index is stale relative to the working tree.")
+    : null;
+  let headMatches: boolean | null = null;
+
+  const candidates: Array<ResolvedDefinition & { score: number }> = [];
+  for (const hit of searchRes.items) {
+    if (
+      hit.symbol_name === query ||
+      symbolTail(hit.symbol_name) === query ||
+      hit.symbol_name.toLowerCase() === query.toLowerCase()
+    ) {
+      candidates.push({
+        symbolName: hit.symbol_name,
+        filePath: hit.file_path,
+        line: Math.max(1, hit.span_start_line || 1),
+        kind: hit.kind,
+        score: rankDefinitionMatch(hit.symbol_name, hit.file_path, query, currentFilePath) + 10,
+      });
+    }
+  }
+
+  const targetHead = options.headOid?.trim() || null;
+
+  if (candidates.length === 0) {
+    if (targetHead && currentFilePath) {
+      try {
+        const fileSyms = await symbolsForFile(repoPath, currentFilePath, targetHead);
+        if (!fileSyms.available) {
+          return {
+            status: "unavailable",
+            reason: fileSyms.reason?.trim() || "DevMap index is not available for this file.",
+          };
+        }
+        headMatches = fileSyms.head_matches;
+        if (!fileSyms.head_matches) {
+          stale = true;
+          staleReason =
+            fileSyms.reason?.trim() ||
+            `Local DevMap index does not match revision ${targetHead.slice(0, 8)}.`;
+        }
+      } catch {
+        // Keep search-level freshness verdict when per-file head check fails.
+      }
+    }
+    return {
+      status: "not_found",
+      stale,
+      staleReason,
+      headMatches,
+      usedLocalIndexForRemote,
+    };
+  }
+
+  candidates.sort((a, b) => b.score - a.score);
+  const best = candidates[0];
+  let resolvedLine = best.line;
+  let resolvedKind = best.kind;
+
+  // Refine missing start lines or verify head_matches against the provider's headOid.
+  if (best.line <= 1 || targetHead) {
+    try {
+      const fileSyms = await symbolsForFile(repoPath, best.filePath, targetHead ?? "HEAD");
+      if (fileSyms && fileSyms.available) {
+        headMatches = fileSyms.head_matches;
+        if (targetHead && !fileSyms.head_matches) {
+          stale = true;
+          staleReason =
+            fileSyms.reason?.trim() ||
+            `Local DevMap index does not match revision ${targetHead.slice(0, 8)}.`;
+        }
+        if (best.line <= 1) {
+          const matched = fileSyms.items.find(
+            (item) =>
+              item.symbol_name === best.symbolName ||
+              item.qualified_name === best.symbolName ||
+              symbolTail(item.symbol_name) === symbolTail(best.symbolName),
+          );
+          if (matched && matched.span_start_line >= 1) {
+            resolvedLine = matched.span_start_line;
+            resolvedKind = matched.kind || best.kind;
+          }
+        }
+      } else if (fileSyms && !fileSyms.available && targetHead) {
+        headMatches = false;
+        stale = true;
+        staleReason = fileSyms.reason?.trim() || "DevMap index is unavailable for this revision.";
+      }
+    } catch {
+      // Fall back to line 1 / search-level freshness if file-symbol check fails.
+    }
+  }
+
+  return {
+    status: "found",
+    definition: {
+      symbolName: best.symbolName,
+      filePath: best.filePath,
+      line: resolvedLine,
+      kind: resolvedKind,
+    },
+    stale,
+    staleReason,
+    headMatches,
+    usedLocalIndexForRemote,
+  };
+}
+
+/**
+ * Resolves Go-to-Definition for `symbolName` via DevMap `cmd_codeintel_search`,
  * refining a hit that carries no start line through the file's symbol list.
  */
 export async function resolveSymbolDefinition(
   repoPath: string,
   symbolName: string,
   currentFilePath = "",
+  options?: ResolveSymbolOptions,
 ): Promise<ResolvedDefinition | null> {
-  const query = symbolName.trim();
-  if (!repoPath || !query) return null;
-
-  const searchRes = await searchSymbols(repoPath, query).catch(() => null);
-
-  const candidates: Array<ResolvedDefinition & { score: number }> = [];
-
-  if (searchRes?.available) {
-    for (const hit of searchRes.items) {
-      if (
-        hit.symbol_name === query ||
-        symbolTail(hit.symbol_name) === query ||
-        hit.symbol_name.toLowerCase() === query.toLowerCase()
-      ) {
-        candidates.push({
-          symbolName: hit.symbol_name,
-          filePath: hit.file_path,
-          line: Math.max(1, hit.span_start_line || 1),
-          kind: hit.kind,
-          score: rankDefinitionMatch(hit.symbol_name, hit.file_path, query, currentFilePath) + 10,
-        });
-      }
-    }
-  }
-
-  if (candidates.length === 0) return null;
-  candidates.sort((a, b) => b.score - a.score);
-  const best = candidates[0];
-
-  // A search hit with no start line takes its line from the file's symbols.
-  if (best.line <= 1) {
-    try {
-      const fileSyms = await symbolsForFile(repoPath, best.filePath, "HEAD");
-      const matched = fileSyms.items.find(
-        (item) =>
-          item.symbol_name === best.symbolName ||
-          item.qualified_name === best.symbolName ||
-          symbolTail(item.symbol_name) === symbolTail(best.symbolName),
-      );
-      if (matched && matched.span_start_line >= 1) {
-        return {
-          symbolName: best.symbolName,
-          filePath: best.filePath,
-          line: matched.span_start_line,
-          kind: matched.kind || best.kind,
-        };
-      }
-    } catch {
-      // Fall back to line 1 if file-symbol refinement fails.
-    }
-  }
-
-  return {
-    symbolName: best.symbolName,
-    filePath: best.filePath,
-    line: best.line,
-    kind: best.kind,
-  };
+  const outcome = await resolveSymbolDefinitionWithStatus(
+    repoPath,
+    symbolName,
+    currentFilePath,
+    options,
+  );
+  return outcome.status === "found" ? outcome.definition : null;
 }
 
 const MAX_OUTLINE_NEIGHBOR_TARGETS = 24;
