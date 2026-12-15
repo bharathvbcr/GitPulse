@@ -2,7 +2,8 @@
  * How long a surface keeps showing its last good answer when the host says it
  * is busy.
  *
- * The host refuses reads with the code "busy" once its admission queue is full
+ * The host refuses reads with the code "busy" (Manvi's serve ops: "E_BUSY",
+ * folded onto "busy" by `WorkbenchError`) once its admission queue is full
  * (`workbench.rs`: 8 in flight, 32 queued, 3 s wait). One task change fans out
  * a dozen reads, so under a sustained writer some of them are refused, and a
  * surface that blanked its chips and raised a banner on each refusal flickered
