@@ -133,4 +133,32 @@ describe("RepoPanel submodules", () => {
     expect(source).toContain('<LazyView load={loadCodeViewer} name="Stash preview"');
     expect(source).not.toContain('import CodeViewer from "./files/CodeViewer.svelte"');
   });
+
+  it("exposes add-submodule form, remote update, open tab, and armed remove submodule controls", () => {
+    expect(source).toContain("submitAddSubmodule");
+    expect(source).toContain("validateSubmoduleUrl");
+    expect(source).toContain("validateSubmodulePath");
+    expect(source).toContain("canUpdateRemote");
+    expect(source).toContain("canOpenSubmodule");
+    expect(source).toContain("canRemoveSubmodule");
+    expect(source).toContain("resolveSubmoduleRepoPath");
+    expect(source).toContain("repoStore.openRepo");
+    expect(source).toContain("remote: true");
+    expect(source).toContain("Update remote");
+    expect(source).toContain("Open tab");
+    expect(source).toContain("Remove submodule");
+    expect(source).toContain("Confirm remove");
+    expect(source).toContain("Add submodule");
+  });
+
+  it("clears add-submodule form state when resetting for another repository", () => {
+    const resetBody = source.slice(
+      source.indexOf("function resetForRepository"),
+      source.indexOf("async function previewStash"),
+    );
+    expect(resetBody).toContain('addSubmoduleUrl = "";');
+    expect(resetBody).toContain('addSubmodulePath = "";');
+    expect(resetBody).toContain('addSubmoduleBranch = "";');
+    expect(resetBody).toContain("addSubmoduleError = null;");
+  });
 });

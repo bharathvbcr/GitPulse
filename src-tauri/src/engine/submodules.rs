@@ -17,8 +17,8 @@
 //! spot. A submodule recorded in the index but missing from `.gitmodules` is
 //! still reported — that mismatch is itself a defect the user needs to see.
 
-use crate::engine::git_cli::{git_text, validate_repo};
-use crate::engine::git_writer::repo_mutation_lock;
+use crate::engine::git_cli::{git_text, resolve_git_dir, validate_repo};
+use crate::engine::git_writer::{repo_mutation_lock, validate_clone_url, validate_ref_name};
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -227,11 +227,21 @@ fn list_in(repo: &Path) -> Result<SubmoduleList, CommandError> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum SubmoduleChange {
-    /// Clone and check out submodules that are not yet initialized.
+    /// Add a new submodule from `url` at relative `path`, optionally tracking `branch`.
+    Add {
+        url: String,
+        path: String,
+        #[serde(default)]
+        branch: Option<String>,
+    },
+    /// Clone and check out submodules that are not yet initialized, or pull
+    /// remote updates when `remote` is true.
     /// `path: None` covers every submodule.
     Update {
         path: Option<String>,
         recursive: bool,
+        #[serde(default)]
+        remote: bool,
     },
     /// Rewrite each submodule's recorded URL from `.gitmodules` — the fix
     /// after an upstream moves.
@@ -241,13 +251,35 @@ pub enum SubmoduleChange {
     },
     /// Remove a submodule's working tree and its config entry.
     Deinit { path: String, force: bool },
+    /// Completely remove a submodule: non-forced `deinit` (when initialized),
+    /// `git rm -- <path>`, and `<git_dir>/modules/<name>` cleanup.
+    Remove { path: String },
 }
 
 impl SubmoduleChange {
     pub fn argv(&self) -> Vec<&str> {
         match self {
-            SubmoduleChange::Update { path, recursive } => {
-                let mut argv = vec!["git", "submodule", "update", "--init"];
+            SubmoduleChange::Add { url, path, branch } => {
+                let mut argv = vec!["git", "submodule", "add"];
+                if let Some(branch) = branch {
+                    argv.push("-b");
+                    argv.push(branch);
+                }
+                argv.push("--");
+                argv.push(url);
+                argv.push(path);
+                argv
+            }
+            SubmoduleChange::Update {
+                path,
+                recursive,
+                remote,
+            } => {
+                let mut argv = if *remote {
+                    vec!["git", "submodule", "update", "--remote"]
+                } else {
+                    vec!["git", "submodule", "update", "--init"]
+                };
                 if *recursive {
                     argv.push("--recursive");
                 }
@@ -279,12 +311,16 @@ impl SubmoduleChange {
                 argv.push(path);
                 argv
             }
+            SubmoduleChange::Remove { path } => vec!["git", "rm", "--", path],
         }
     }
 
-    /// True when the change clones from the network.
+    /// True when the change clones or fetches from the network.
     fn is_network(&self) -> bool {
-        matches!(self, SubmoduleChange::Update { .. })
+        matches!(
+            self,
+            SubmoduleChange::Add { .. } | SubmoduleChange::Update { .. }
+        )
     }
 
     fn target_path(&self) -> Option<&str> {
@@ -292,7 +328,9 @@ impl SubmoduleChange {
             SubmoduleChange::Update { path, .. } | SubmoduleChange::Sync { path, .. } => {
                 path.as_deref()
             }
-            SubmoduleChange::Deinit { path, .. } => Some(path.as_str()),
+            SubmoduleChange::Add { path, .. }
+            | SubmoduleChange::Deinit { path, .. }
+            | SubmoduleChange::Remove { path } => Some(path.as_str()),
         }
     }
 }
@@ -343,6 +381,35 @@ fn validate_submodule_path(path: &str) -> Result<(), CommandError> {
     Ok(())
 }
 
+/// Removes `<git_dir>/modules/<name>` after verifying canonical containment
+/// under `<git_dir>/modules` so a hostile or symlinked module name can never
+/// delete outside the repository's module cache.
+fn remove_cached_module_dir(repo: &Path, module_name: &str) -> Result<(), CommandError> {
+    validate_submodule_path(module_name)?;
+    let git_dir = resolve_git_dir(repo)?;
+    let modules_root = git_dir.join("modules");
+    if !modules_root.exists() {
+        return Ok(());
+    }
+    let target = modules_root.join(module_name);
+    if !target.exists() {
+        return Ok(());
+    }
+    let canon_root = std::fs::canonicalize(&modules_root)
+        .map_err(|e| format!("Could not resolve .git/modules: {e}"))?;
+    let canon_target = std::fs::canonicalize(&target)
+        .map_err(|e| format!("Could not resolve module cache for '{module_name}': {e}"))?;
+    if canon_target == canon_root || !canon_target.starts_with(&canon_root) {
+        return Err(format!(
+            "Refusing to remove module directory outside .git/modules: '{module_name}'"
+        )
+        .into());
+    }
+    std::fs::remove_dir_all(&canon_target)
+        .map_err(|e| format!("Could not remove cached module '{module_name}': {e}"))?;
+    Ok(())
+}
+
 /// Applies a submodule change, judging the rendered argv under the repo lock.
 pub fn apply_with<J, V>(
     repo_path: &str,
@@ -356,32 +423,79 @@ where
     if let Some(path) = change.target_path() {
         validate_submodule_path(path)?;
     }
+    if let SubmoduleChange::Add { url, branch, .. } = change {
+        validate_clone_url(url)?;
+        if let Some(branch) = branch {
+            validate_ref_name(branch)?;
+        }
+    }
+
     let lock = repo_mutation_lock(&repo);
     let _guard = lock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-    // A named path must actually be a submodule. Without this, a typo becomes
-    // git's "pathspec did not match" — which reads as a missing file rather
-    // than a missing submodule.
-    if let Some(path) = change.target_path() {
-        let known = list_in(&repo)?;
-        if !known.submodules.iter().any(|s| s.path == path) {
-            return Err(format!("No submodule at '{path}'").into());
+    match change {
+        SubmoduleChange::Add { path, .. } => {
+            let known = list_in(&repo)?;
+            if known.submodules.iter().any(|s| s.path == *path) {
+                return Err(format!("Submodule already exists at '{path}'").into());
+            }
+            crate::engine::git_cli::require_git_for_clone(true)?;
+            let argv = change.argv();
+            let verdict = judge(&argv)?;
+            let output = crate::engine::git_cli::git_text_network(repo.as_path(), &argv[1..])?;
+            Ok((verdict, output))
+        }
+        SubmoduleChange::Remove { path } => {
+            let known = list_in(&repo)?;
+            let entry = known
+                .submodules
+                .iter()
+                .find(|s| s.path == *path)
+                .ok_or_else(|| CommandError::from(format!("No submodule at '{path}'")))?
+                .clone();
+
+            let argv = change.argv();
+            let verdict = judge(&argv)?;
+
+            // Non-forced deinit fails on dirty working trees so uncommitted
+            // work inside the submodule is never silently discarded. Uninitialized
+            // entries (including orphans absent from `.gitmodules`) have no
+            // checkout to deinit and proceed directly to `git rm`.
+            if entry.state != SubmoduleState::Uninitialized {
+                git_text(repo.as_path(), &["submodule", "deinit", "--", path])?;
+            }
+            let output = git_text(repo.as_path(), &argv[1..])?;
+            remove_cached_module_dir(&repo, &entry.name)?;
+            Ok((verdict, output))
+        }
+        SubmoduleChange::Update { .. }
+        | SubmoduleChange::Sync { .. }
+        | SubmoduleChange::Deinit { .. } => {
+            // A named path must actually be a submodule. Without this, a typo becomes
+            // git's "pathspec did not match" — which reads as a missing file rather
+            // than a missing submodule.
+            if let Some(path) = change.target_path() {
+                let known = list_in(&repo)?;
+                if !known.submodules.iter().any(|s| s.path == path) {
+                    return Err(format!("No submodule at '{path}'").into());
+                }
+            }
+
+            if change.is_network() {
+                crate::engine::git_cli::require_git_for_clone(true)?;
+            }
+            let argv = change.argv();
+            let verdict = judge(&argv)?;
+            let output = if change.is_network() {
+                crate::engine::git_cli::git_text_network(repo.as_path(), &argv[1..])?
+            } else {
+                git_text(repo.as_path(), &argv[1..])?
+            };
+            Ok((verdict, output))
         }
     }
-
-    if change.is_network() {
-        crate::engine::git_cli::require_git_for_clone(true)?;
-    }
-    let argv = change.argv();
-    let verdict = judge(&argv)?;
-    let output = if change.is_network() {
-        crate::engine::git_cli::git_text_network(repo.as_path(), &argv[1..])?
-    } else {
-        git_text(repo.as_path(), &argv[1..])?
-    };
-    Ok((verdict, output))
 }
 
 #[cfg(test)]
@@ -512,6 +626,7 @@ mod tests {
         let change = SubmoduleChange::Update {
             path: Some("vendor/lib".into()),
             recursive: true,
+            remote: false,
         };
         assert_eq!(
             change.argv(),
@@ -529,8 +644,98 @@ mod tests {
         let all = SubmoduleChange::Update {
             path: None,
             recursive: false,
+            remote: false,
         };
         assert_eq!(all.argv(), vec!["git", "submodule", "update", "--init"]);
+    }
+
+    #[test]
+    fn add_remote_update_and_remove_build_expected_argv() {
+        let add = SubmoduleChange::Add {
+            url: "https://example.test/lib.git".into(),
+            path: "vendor/lib".into(),
+            branch: Some("main".into()),
+        };
+        assert_eq!(
+            add.argv(),
+            vec![
+                "git",
+                "submodule",
+                "add",
+                "-b",
+                "main",
+                "--",
+                "https://example.test/lib.git",
+                "vendor/lib"
+            ]
+        );
+
+        let add_no_branch = SubmoduleChange::Add {
+            url: "https://example.test/lib.git".into(),
+            path: "vendor/lib".into(),
+            branch: None,
+        };
+        assert_eq!(
+            add_no_branch.argv(),
+            vec![
+                "git",
+                "submodule",
+                "add",
+                "--",
+                "https://example.test/lib.git",
+                "vendor/lib"
+            ]
+        );
+
+        let remote_update = SubmoduleChange::Update {
+            path: Some("vendor/lib".into()),
+            recursive: true,
+            remote: true,
+        };
+        assert_eq!(
+            remote_update.argv(),
+            vec![
+                "git",
+                "submodule",
+                "update",
+                "--remote",
+                "--recursive",
+                "--",
+                "vendor/lib"
+            ]
+        );
+
+        let remove = SubmoduleChange::Remove {
+            path: "vendor/lib".into(),
+        };
+        assert_eq!(remove.argv(), vec!["git", "rm", "--", "vendor/lib"]);
+    }
+
+    #[test]
+    fn serde_defaults_remote_false_and_branch_none() {
+        let parsed: SubmoduleChange =
+            serde_json::from_str(r#"{"kind":"update","path":null,"recursive":true}"#).unwrap();
+        assert_eq!(
+            parsed,
+            SubmoduleChange::Update {
+                path: None,
+                recursive: true,
+                remote: false
+            }
+        );
+
+        let parsed_add: SubmoduleChange = serde_json::from_str(
+            r#"{"kind":"add","url":"https://example.test/l.git","path":"vendor/l"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parsed_add,
+            SubmoduleChange::Add {
+                url: "https://example.test/l.git".into(),
+                path: "vendor/l".into(),
+                branch: None,
+            }
+        );
     }
 
     #[test]
@@ -570,10 +775,23 @@ mod tests {
     }
 
     #[test]
-    fn only_update_is_treated_as_network_work() {
+    fn only_add_and_update_are_treated_as_network_work() {
+        assert!(SubmoduleChange::Add {
+            url: "https://example.test/lib.git".into(),
+            path: "vendor/lib".into(),
+            branch: None,
+        }
+        .is_network());
         assert!(SubmoduleChange::Update {
             path: None,
-            recursive: false
+            recursive: false,
+            remote: false,
+        }
+        .is_network());
+        assert!(SubmoduleChange::Update {
+            path: None,
+            recursive: true,
+            remote: true,
         }
         .is_network());
         assert!(!SubmoduleChange::Sync {
@@ -586,6 +804,374 @@ mod tests {
             force: false
         }
         .is_network());
+        assert!(!SubmoduleChange::Remove { path: "x".into() }.is_network());
+    }
+
+    #[test]
+    fn add_rejects_hostile_url_path_and_branch_before_git() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::test_support::git_in(dir.path(), &["init", "-q", "-b", "main"]);
+        let repo = dir.path().to_str().unwrap();
+
+        let bad_url = apply_with(
+            repo,
+            &SubmoduleChange::Add {
+                url: "ext::sh -c id".into(),
+                path: "vendor/lib".into(),
+                branch: None,
+            },
+            |_| Ok(()),
+        );
+        assert!(bad_url.is_err());
+
+        let bad_path = apply_with(
+            repo,
+            &SubmoduleChange::Add {
+                url: "https://example.test/lib.git".into(),
+                path: "../escape".into(),
+                branch: None,
+            },
+            |_| Ok(()),
+        );
+        assert!(bad_path.is_err());
+
+        let bad_branch = apply_with(
+            repo,
+            &SubmoduleChange::Add {
+                url: "https://example.test/lib.git".into(),
+                path: "vendor/lib".into(),
+                branch: Some("--exec=sh".into()),
+            },
+            |_| Ok(()),
+        );
+        assert!(bad_branch.is_err());
+    }
+
+    /// Minimal loopback dumb-HTTP server serving a bare repository so `apply_with`
+    /// exercises real `git submodule add` and `git submodule update --remote`
+    /// without weakening `protocol.file.allow`.
+    struct BareHttpServer {
+        url: String,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl BareHttpServer {
+        fn start(root: std::path::PathBuf) -> Self {
+            use std::io::{Read, Write};
+            use std::net::TcpListener;
+            use std::sync::{
+                atomic::{AtomicBool, Ordering},
+                Arc,
+            };
+
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+            let addr = listener.local_addr().unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_flag = Arc::clone(&stop);
+
+            let handle = std::thread::spawn(move || {
+                while !stop_flag.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let mut buf = [0u8; 4096];
+                            let Ok(n) = stream.read(&mut buf) else {
+                                continue;
+                            };
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            let path_part = req
+                                .lines()
+                                .next()
+                                .and_then(|line| line.split_whitespace().nth(1))
+                                .unwrap_or("/");
+                            let path_only = path_part.split('?').next().unwrap_or(path_part);
+                            let rel = path_only.trim_start_matches('/');
+                            if rel.contains("..") {
+                                let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                                continue;
+                            }
+                            let file_path = root.join(rel);
+                            match std::fs::read(&file_path) {
+                                Ok(bytes) => {
+                                    let header = format!(
+                                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                        bytes.len()
+                                    );
+                                    let _ = stream.write_all(header.as_bytes());
+                                    let _ = stream.write_all(&bytes);
+                                }
+                                Err(_) => {
+                                    let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                                }
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(2));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            Self {
+                url: format!("http://127.0.0.1:{}/", addr.port()),
+                stop,
+                handle: Some(handle),
+            }
+        }
+    }
+
+    impl Drop for BareHttpServer {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn commit_file(dir: &Path, name: &str, contents: &str, msg: &str) {
+        std::fs::write(dir.join(name), contents).unwrap();
+        crate::test_support::git_in(dir, &["add", name]);
+        crate::test_support::git_in(
+            dir,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.test",
+                "commit",
+                "-q",
+                "-m",
+                msg,
+            ],
+        );
+    }
+
+    #[test]
+    fn add_update_remote_and_remove_full_lifecycle_against_bare_fixture() {
+        let root = tempfile::tempdir().unwrap();
+        let bare = root.path().join("upstream.git");
+        let work = root.path().join("upstream-work");
+        let main = root.path().join("superproject");
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&main).unwrap();
+
+        crate::test_support::git_in(&bare, &["init", "--bare", "-q", "-b", "main"]);
+        crate::test_support::git_in(&work, &["init", "-q", "-b", "main"]);
+        commit_file(&work, "lib.txt", "v1\n", "v1");
+        crate::test_support::git_in(&work, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        crate::test_support::git_in(&work, &["push", "-q", "-u", "origin", "main"]);
+        crate::test_support::git_in(&bare, &["update-server-info"]);
+
+        crate::test_support::git_in(&main, &["init", "-q", "-b", "main"]);
+        commit_file(&main, "root.txt", "root\n", "init");
+
+        let server = BareHttpServer::start(bare.clone());
+        let repo = main.to_str().unwrap();
+
+        // 1. Add submodule
+        let t_add = std::time::Instant::now();
+        apply_with(
+            repo,
+            &SubmoduleChange::Add {
+                url: server.url.clone(),
+                path: "vendor/lib".into(),
+                branch: Some("main".into()),
+            },
+            |_| Ok(()),
+        )
+        .expect("submodule add succeeds");
+        let add_ms = t_add.elapsed().as_secs_f64() * 1000.0;
+
+        let listed = list(repo).unwrap();
+        assert_eq!(listed.submodules.len(), 1);
+        assert_eq!(listed.submodules[0].path, "vendor/lib");
+        assert_eq!(
+            std::fs::read_to_string(main.join("vendor/lib/lib.txt")).unwrap(),
+            "v1\n"
+        );
+
+        // Duplicate add at same path must be rejected before invoking git.
+        let dup = apply_with(
+            repo,
+            &SubmoduleChange::Add {
+                url: server.url.clone(),
+                path: "vendor/lib".into(),
+                branch: None,
+            },
+            |_| Ok(()),
+        )
+        .unwrap_err();
+        assert!(dup.message().contains("already exists"), "got: {dup:?}");
+
+        // Commit the added submodule so the superproject is clean.
+        crate::test_support::git_in(
+            &main,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.test",
+                "commit",
+                "-q",
+                "-m",
+                "add submodule",
+            ],
+        );
+
+        // 2. Push a new commit upstream and pull it with Update { remote: true }
+        commit_file(&work, "lib.txt", "v2\n", "v2");
+        crate::test_support::git_in(&work, &["push", "-q", "origin", "main"]);
+        crate::test_support::git_in(&bare, &["update-server-info"]);
+
+        let t_update = std::time::Instant::now();
+        apply_with(
+            repo,
+            &SubmoduleChange::Update {
+                path: Some("vendor/lib".into()),
+                recursive: true,
+                remote: true,
+            },
+            |_| Ok(()),
+        )
+        .expect("remote update succeeds");
+        let update_ms = t_update.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(
+            std::fs::read_to_string(main.join("vendor/lib/lib.txt")).unwrap(),
+            "v2\n"
+        );
+        // Commit the updated submodule pointer so the superproject is clean.
+        crate::test_support::git_in(&main, &["add", "vendor/lib"]);
+        crate::test_support::git_in(
+            &main,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.test",
+                "commit",
+                "-q",
+                "-m",
+                "bump submodule to v2",
+            ],
+        );
+
+        // 3. Dirty submodule must fail Remove during non-forced deinit, preserving uncommitted work
+        std::fs::write(main.join("vendor/lib/lib.txt"), "dirty-uncommitted\n").unwrap();
+        let dirty_err = apply_with(
+            repo,
+            &SubmoduleChange::Remove {
+                path: "vendor/lib".into(),
+            },
+            |_| Ok(()),
+        );
+        assert!(dirty_err.is_err(), "dirty submodule must block Remove");
+        assert_eq!(
+            std::fs::read_to_string(main.join("vendor/lib/lib.txt")).unwrap(),
+            "dirty-uncommitted\n",
+            "uncommitted work must not be discarded"
+        );
+
+        // Clean the submodule working tree, then Remove completely
+        crate::test_support::git_in(&main.join("vendor/lib"), &["checkout", "--", "lib.txt"]);
+        let t_remove = std::time::Instant::now();
+        apply_with(
+            repo,
+            &SubmoduleChange::Remove {
+                path: "vendor/lib".into(),
+            },
+            |_| Ok(()),
+        )
+        .expect("clean remove succeeds");
+        let remove_ms = t_remove.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "SUBMODULE_TIMING add_ms={add_ms:.2} update_remote_ms={update_ms:.2} remove_ms={remove_ms:.2}"
+        );
+
+        assert!(list(repo).unwrap().submodules.is_empty());
+        assert!(!main.join("vendor/lib").exists());
+        assert!(!main.join(".git/modules/vendor/lib").exists());
+    }
+
+    #[test]
+    fn remove_handles_orphaned_uninitialized_submodule_without_deinit() {
+        let root = tempfile::tempdir().unwrap();
+        let bare = root.path().join("upstream.git");
+        let work = root.path().join("upstream-work");
+        let main = root.path().join("superproject");
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&main).unwrap();
+
+        crate::test_support::git_in(&bare, &["init", "--bare", "-q", "-b", "main"]);
+        crate::test_support::git_in(&work, &["init", "-q", "-b", "main"]);
+        commit_file(&work, "lib.txt", "v1\n", "v1");
+        crate::test_support::git_in(&work, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        crate::test_support::git_in(&work, &["push", "-q", "-u", "origin", "main"]);
+        crate::test_support::git_in(&bare, &["update-server-info"]);
+
+        crate::test_support::git_in(&main, &["init", "-q", "-b", "main"]);
+        commit_file(&main, "root.txt", "root\n", "init");
+
+        let server = BareHttpServer::start(bare.clone());
+        let repo = main.to_str().unwrap();
+
+        apply_with(
+            repo,
+            &SubmoduleChange::Add {
+                url: server.url.clone(),
+                path: "vendor/ghost".into(),
+                branch: None,
+            },
+            |_| Ok(()),
+        )
+        .unwrap();
+        crate::test_support::git_in(
+            &main,
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.test",
+                "commit",
+                "-q",
+                "-m",
+                "add ghost",
+            ],
+        );
+
+        // Deinit and delete .gitmodules to create an uninitialized orphaned entry.
+        crate::test_support::git_in(&main, &["submodule", "deinit", "--", "vendor/ghost"]);
+        std::fs::remove_file(main.join(".gitmodules")).unwrap();
+
+        let listed = list(repo).unwrap();
+        assert_eq!(listed.submodules.len(), 1);
+        assert!(listed.submodules[0].orphaned);
+        assert_eq!(listed.submodules[0].state, SubmoduleState::Uninitialized);
+
+        apply_with(
+            repo,
+            &SubmoduleChange::Remove {
+                path: "vendor/ghost".into(),
+            },
+            |_| Ok(()),
+        )
+        .expect("orphaned uninitialized submodule should be removable");
+
+        assert!(list(repo).unwrap().submodules.is_empty());
+        assert!(!main.join(".git/modules/vendor/ghost").exists());
+    }
+
+    #[test]
+    fn cached_module_cleanup_refuses_escape_outside_git_modules() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::test_support::git_in(dir.path(), &["init", "-q", "-b", "main"]);
+        assert!(remove_cached_module_dir(dir.path(), "../objects").is_err());
+        assert!(remove_cached_module_dir(dir.path(), "/tmp").is_err());
     }
 
     /// A repository with no submodules lists none; a `.gitmodules` git cannot

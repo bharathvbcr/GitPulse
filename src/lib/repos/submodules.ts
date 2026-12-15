@@ -28,9 +28,11 @@ export interface SubmoduleInfo {
 
 /** Mirrors the Rust `SubmoduleChange`, an internally tagged enum. */
 export type SubmoduleChange =
-  | { kind: "update"; path: string | null; recursive: boolean }
+  | { kind: "add"; url: string; path: string; branch?: string | null }
+  | { kind: "update"; path: string | null; recursive: boolean; remote?: boolean }
   | { kind: "sync"; path: string | null; recursive: boolean }
-  | { kind: "deinit"; path: string; force: boolean };
+  | { kind: "deinit"; path: string; force: boolean }
+  | { kind: "remove"; path: string };
 
 /** Wire shape of `cmd_list_submodules`. A bare array could not say when the cap cut embeds. */
 export interface SubmoduleList {
@@ -159,9 +161,76 @@ export function blockedInitializeReason(sub: SubmoduleInfo): string | null {
   return null;
 }
 
-/** True for changes that discard a checked-out submodule's contents. */
+const ALLOWED_URL_SCHEMES: ReadonlySet<string> = new Set([
+  "http",
+  "https",
+  "ssh",
+  "git",
+  "ftp",
+  "ftps",
+  "file",
+]);
+
+/**
+ * Client-side URL validation mirroring the backend's `validate_clone_url` rules.
+ *
+ * Rejects empty strings, leading dashes, control characters, `<scheme>::`
+ * pseudo-transports, and unsupported `scheme://` helpers before a round trip.
+ */
+export function validateSubmoduleUrl(url: string): string | null {
+  const trimmed = url.trim();
+  if (!trimmed) return "Enter a URL for the submodule.";
+  if (trimmed.startsWith("-")) return "A submodule URL cannot start with '-'.";
+  for (const char of trimmed) {
+    const code = char.codePointAt(0) ?? 0;
+    if (code < 0x20 || code === 0x7f) {
+      return "A submodule URL cannot contain control characters.";
+    }
+  }
+  if (/^[a-zA-Z0-9+.-]*::/.test(trimmed)) {
+    return "That transport is not supported. Use http(s), ssh, git, file, or a local path.";
+  }
+  const schemeMatch = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\//.exec(trimmed);
+  if (schemeMatch && !ALLOWED_URL_SCHEMES.has(schemeMatch[1].toLowerCase())) {
+    return "That transport is not supported. Use http(s), ssh, git, file, or a local path.";
+  }
+  return null;
+}
+
+/**
+ * Client-side path validation mirroring the backend's `validate_submodule_path` rules.
+ *
+ * Ensures the target path stays relative inside the superproject across both
+ * POSIX and Windows spellings.
+ */
+export function validateSubmodulePath(path: string): string | null {
+  const trimmed = path.trim();
+  if (!trimmed) return "Enter a relative path for the submodule.";
+  for (const char of trimmed) {
+    const code = char.codePointAt(0) ?? 0;
+    if (code < 0x20 || code === 0x7f) {
+      return "A submodule path cannot contain control characters.";
+    }
+  }
+  if (trimmed.startsWith("-")) return "A submodule path cannot start with '-'.";
+  if (
+    trimmed.startsWith("/") ||
+    trimmed.startsWith("\\") ||
+    /^[a-zA-Z]:/.test(trimmed)
+  ) {
+    return "A submodule path must be relative to the repository.";
+  }
+  for (const segment of trimmed.split(/[/\\]/)) {
+    if (segment === "..") {
+      return "A submodule path cannot escape the repository with '..'.";
+    }
+  }
+  return null;
+}
+
+/** True for changes that discard a checked-out submodule's contents or remove its entry. */
 export function isDestructiveSubmoduleChange(change: SubmoduleChange): boolean {
-  return change.kind === "deinit";
+  return change.kind === "deinit" || change.kind === "remove";
 }
 
 /**
@@ -182,9 +251,51 @@ export function canSync(sub: SubmoduleInfo): boolean {
   return Boolean(sub.url) && !sub.orphaned;
 }
 
+/** True when the submodule is initialized and has a `.gitmodules` URL to fetch remote updates from. */
+export function canUpdateRemote(sub: SubmoduleInfo): boolean {
+  return sub.state !== "Uninitialized" && Boolean(sub.url) && !sub.orphaned;
+}
+
+/** True when the submodule has an initialized checkout that can be opened as a repository tab. */
+export function canOpenSubmodule(sub: SubmoduleInfo): boolean {
+  return sub.state !== "Uninitialized";
+}
+
+/** True when the submodule can be removed from the superproject. */
+export function canRemoveSubmodule(_sub: SubmoduleInfo): boolean {
+  return true;
+}
+
+/**
+ * Joins a superproject path with a validated relative submodule path so the
+ * submodule can be opened directly in a repository tab.
+ */
+export function resolveSubmoduleRepoPath(
+  repoPath: string,
+  submodulePath: string,
+): string | null {
+  const base = repoPath.trim().replace(/[/\\]+$/, "");
+  if (!base) return null;
+  if (validateSubmodulePath(submodulePath) !== null) return null;
+  const rel = submodulePath.trim().replace(/^[/\\]+/, "");
+  const usesWindowsSep = base.includes("\\") && !base.includes("/");
+  const sep = usesWindowsSep ? "\\" : "/";
+  const normalizedRel = usesWindowsSep
+    ? rel.replaceAll("/", "\\")
+    : rel.replaceAll("\\", "/");
+  return `${base}${sep}${normalizedRel}`;
+}
+
 export function submoduleChangeConsequence(change: SubmoduleChange): string {
   switch (change.kind) {
+    case "add":
+      return `Clones '${change.url}' into '${change.path}'${change.branch ? ` on branch '${change.branch}'` : ""} and stages it in .gitmodules.`;
     case "update":
+      if (change.remote) {
+        return change.path
+          ? "Fetches and checks out the latest remote commit for this submodule."
+          : "Fetches and checks out the latest remote commits for every submodule.";
+      }
       return change.path
         ? "Clones and checks out this submodule at the commit this repository records."
         : "Clones and checks out every submodule at the commits this repository records.";
@@ -192,6 +303,8 @@ export function submoduleChangeConsequence(change: SubmoduleChange): string {
       return "Rewrites each submodule's configured URL from .gitmodules — the fix after an upstream moves.";
     case "deinit":
       return `Removes the working copy at '${change.path}'. Uncommitted changes inside it are lost; the recorded commit in this repository is untouched.`;
+    case "remove":
+      return `Deinitializes '${change.path}', removes it from the repository and .gitmodules, and deletes its cached git directory. Uncommitted changes inside it will block removal.`;
   }
 }
 

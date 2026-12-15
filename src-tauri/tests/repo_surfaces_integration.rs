@@ -732,6 +732,7 @@ fn a_refused_submodule_transport_is_reported_rather_than_swallowed() {
         &SubmoduleChange::Update {
             path: None,
             recursive: false,
+            remote: false,
         },
         allow,
     )
@@ -767,6 +768,7 @@ fn naming_a_path_that_is_not_a_submodule_is_refused() {
         &SubmoduleChange::Update {
             path: Some("not/a/submodule".into()),
             recursive: false,
+            remote: false,
         },
         allow,
     )

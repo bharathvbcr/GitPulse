@@ -3,16 +3,22 @@ import {
   blockedInitializeReason,
   canDeinit,
   canInitialize,
+  canOpenSubmodule,
+  canRemoveSubmodule,
   canSync,
+  canUpdateRemote,
   describeSubmodules,
   initializableSubmodules,
   isDestructiveSubmoduleChange,
   needsAttention,
   parseSubmoduleList,
+  resolveSubmoduleRepoPath,
   sortSubmodules,
   submoduleChangeConsequence,
   submoduleStateExplanation,
   submoduleStateLabel,
+  validateSubmodulePath,
+  validateSubmoduleUrl,
   type SubmoduleChange,
   type SubmoduleInfo,
   type SubmoduleState,
@@ -252,5 +258,110 @@ describe("parseSubmoduleList", () => {
         truncated: false,
       }).failed,
     ).toBe(true);
+  });
+});
+
+describe("validateSubmoduleUrl and validateSubmodulePath", () => {
+  it("accepts standard git URLs and local paths", () => {
+    for (const url of [
+      "https://github.com/owner/repo.git",
+      "ssh://git@github.com/owner/repo.git",
+      "git@github.com:owner/repo.git",
+      "file:///tmp/repo.git",
+      "/tmp/local/repo.git",
+    ]) {
+      expect(validateSubmoduleUrl(url), url).toBeNull();
+    }
+  });
+
+  it("rejects empty, dash-prefixed, control-char, and pseudo-transport URLs", () => {
+    for (const url of [
+      "",
+      "   ",
+      "--upload-pack=sh",
+      "ext::sh -c id",
+      "https://example.test/repo\n.git",
+      "ftp2://example.test/repo.git",
+    ]) {
+      expect(validateSubmoduleUrl(url), url).not.toBeNull();
+    }
+  });
+
+  it("accepts relative submodule paths and rejects hostile paths", () => {
+    expect(validateSubmodulePath("vendor/lib")).toBeNull();
+    expect(validateSubmodulePath("vendor/my great lib")).toBeNull();
+    for (const path of [
+      "",
+      "   ",
+      "--exec=sh",
+      "../escape",
+      "vendor/../../etc",
+      "vendor\\..\\..\\etc",
+      "/absolute/path",
+      "\\absolute\\path",
+      "C:\\absolute\\path",
+      "C:relative",
+      "with\0nul",
+    ]) {
+      expect(validateSubmodulePath(path), path).not.toBeNull();
+    }
+  });
+});
+
+describe("lifecycle gates and open-tab path resolution", () => {
+  it("gates remote update to initialized, non-orphaned submodules with a URL", () => {
+    expect(canUpdateRemote(sub({ state: "UpToDate" }))).toBe(true);
+    expect(canUpdateRemote(sub({ state: "CommitDiffers" }))).toBe(true);
+    expect(canUpdateRemote(sub({ state: "Uninitialized" }))).toBe(false);
+    expect(canUpdateRemote(sub({ state: "UpToDate", orphaned: true }))).toBe(false);
+    expect(canUpdateRemote(sub({ state: "UpToDate", url: null }))).toBe(false);
+  });
+
+  it("gates open-tab to initialized submodules", () => {
+    expect(canOpenSubmodule(sub({ state: "UpToDate" }))).toBe(true);
+    expect(canOpenSubmodule(sub({ state: "CommitDiffers" }))).toBe(true);
+    expect(canOpenSubmodule(sub({ state: "Conflicted" }))).toBe(true);
+    expect(canOpenSubmodule(sub({ state: "Uninitialized" }))).toBe(false);
+  });
+
+  it("allows removing any listed submodule, including uninitialized and orphaned entries", () => {
+    expect(canRemoveSubmodule(sub({ state: "UpToDate" }))).toBe(true);
+    expect(canRemoveSubmodule(sub({ state: "Uninitialized" }))).toBe(true);
+    expect(canRemoveSubmodule(sub({ state: "Uninitialized", orphaned: true, url: null }))).toBe(true);
+  });
+
+  it("resolves submodule paths cleanly and refuses hostile paths", () => {
+    expect(resolveSubmoduleRepoPath("/work/repo", "vendor/lib")).toBe("/work/repo/vendor/lib");
+    expect(resolveSubmoduleRepoPath("/work/repo/", "vendor/lib")).toBe("/work/repo/vendor/lib");
+    expect(resolveSubmoduleRepoPath("C:\\work\\repo\\", "vendor/lib")).toBe("C:\\work\\repo\\vendor\\lib");
+    expect(resolveSubmoduleRepoPath("", "vendor/lib")).toBeNull();
+    expect(resolveSubmoduleRepoPath("/work/repo", "../escape")).toBeNull();
+    expect(resolveSubmoduleRepoPath("/work/repo", "/etc/passwd")).toBeNull();
+  });
+
+  it("treats remove as destructive and describes add, remote update, and remove consequences", () => {
+    expect(isDestructiveSubmoduleChange({ kind: "remove", path: "vendor/lib" })).toBe(true);
+    expect(
+      isDestructiveSubmoduleChange({ kind: "add", url: "https://example.test/lib.git", path: "vendor/lib" }),
+    ).toBe(false);
+    expect(
+      isDestructiveSubmoduleChange({ kind: "update", path: "vendor/lib", recursive: true, remote: true }),
+    ).toBe(false);
+
+    expect(
+      submoduleChangeConsequence({
+        kind: "add",
+        url: "https://example.test/lib.git",
+        path: "vendor/lib",
+        branch: "main",
+      }),
+    ).toContain("vendor/lib");
+    expect(
+      submoduleChangeConsequence({ kind: "update", path: "vendor/lib", recursive: true, remote: true }),
+    ).toContain("latest remote");
+    expect(
+      submoduleChangeConsequence({ kind: "update", path: null, recursive: true, remote: true }),
+    ).toContain("every submodule");
+    expect(submoduleChangeConsequence({ kind: "remove", path: "vendor/lib" })).toContain(".gitmodules");
   });
 });
