@@ -1,7 +1,8 @@
 <script lang="ts">
-  import { ChevronDown, ChevronRight, FileDiff, Filter, MessageSquarePlus, Trash2 } from "@lucide/svelte";
+  import { AlertCircle, AlertTriangle, ChevronDown, ChevronRight, FileDiff, Filter, Info, MessageSquarePlus, Trash2 } from "@lucide/svelte";
   import { splitUnifiedPatch, type UnifiedFileStatus } from "../diff/unifiedPatch";
   import type { AddReviewCommentInput, ReviewComment, ReviewCommentSide } from "../diff/reviewComments";
+  import type { CheckAnnotation } from "../github/types";
 
   interface Props {
     patch: string;
@@ -11,6 +12,7 @@
     emptyMessage?: string;
     defaultExpandLimit?: number;
     comments?: readonly ReviewComment[];
+    annotations?: readonly CheckAnnotation[];
     onAddComment?: (input: Omit<AddReviewCommentInput, "scopeKey">) => void;
     onRemoveComment?: (id: string) => void;
   }
@@ -23,6 +25,7 @@
     emptyMessage = "No textual changes in this diff.",
     defaultExpandLimit = 6,
     comments = [],
+    annotations = [],
     onAddComment,
     onRemoveComment,
   }: Props = $props();
@@ -58,6 +61,44 @@
 
   function fileCommentCount(filePath: string): number {
     return comments.filter((c) => c.filePath === filePath).length;
+  }
+
+  function normalizeAnnotationPath(p: string): string {
+    return p.trim().replace(/^\.?\//, "");
+  }
+
+  function annotationsForFile(filePath: string): CheckAnnotation[] {
+    const target = normalizeAnnotationPath(filePath);
+    return annotations.filter((a) => normalizeAnnotationPath(a.path) === target);
+  }
+
+  function annotationsForLine(filePath: string, lineNumber: number, side: ReviewCommentSide): CheckAnnotation[] {
+    if (side === "old" || lineNumber <= 0) return [];
+    const target = normalizeAnnotationPath(filePath);
+    return annotations.filter((a) => {
+      if (normalizeAnnotationPath(a.path) !== target) return false;
+      if (a.start_line <= 0) return false;
+      const end = a.end_line >= a.start_line ? a.end_line : a.start_line;
+      return lineNumber >= a.start_line && lineNumber <= end;
+    });
+  }
+
+  function fileLevelAnnotations(filePath: string): CheckAnnotation[] {
+    const target = normalizeAnnotationPath(filePath);
+    return annotations.filter((a) => normalizeAnnotationPath(a.path) === target && a.start_line <= 0);
+  }
+
+  function annotationTone(level: string): "danger" | "warn" | "neutral" {
+    const norm = level.toLowerCase();
+    if (norm === "failure" || norm === "error") return "danger";
+    if (norm === "warning") return "warn";
+    return "neutral";
+  }
+
+  function fileAnnotationTone(fileAnns: readonly CheckAnnotation[]): "danger" | "warn" | "neutral" {
+    if (fileAnns.some((a) => annotationTone(a.annotation_level) === "danger")) return "danger";
+    if (fileAnns.some((a) => annotationTone(a.annotation_level) === "warn")) return "warn";
+    return "neutral";
   }
 
   const files = $derived(splitUnifiedPatch(patch));
@@ -201,6 +242,7 @@
     <div class="space-y-1.5">
       {#each indexedFiles as { file, key } (key)}
         {@const open = isExpanded(key)}
+        {@const fileAnns = annotationsForFile(file.path)}
         <div class="rounded border border-border bg-background overflow-hidden">
           <button
             type="button"
@@ -223,6 +265,11 @@
               </span>
             </span>
             <span class="flex items-center gap-2 shrink-0 font-mono text-micro">
+              {#if fileAnns.length > 0}
+                <span class="gp-chip" data-tone={fileAnnotationTone(fileAnns)} data-testid="unified-file-annotation-count">
+                  {fileAnns.length} CI {fileAnns.length === 1 ? "annotation" : "annotations"}
+                </span>
+              {/if}
               {#if fileCommentCount(file.path) > 0}
                 <span class="gp-chip" data-tone="accent" data-testid="unified-file-comment-count">
                   {fileCommentCount(file.path)} note{fileCommentCount(file.path) === 1 ? "" : "s"}
@@ -256,6 +303,33 @@
               {@const canExpandMore = limit < MAX_RENDERED_LINES_PER_FILE}
               {@const nextStep = Math.min(LINE_CHUNK_SIZE, Math.max(0, MAX_RENDERED_LINES_PER_FILE - shownLines), remaining)}
               <div class="overflow-x-auto font-mono text-micro leading-[18px] pb-1">
+                {#each fileLevelAnnotations(file.path) as ann, annIdx (`file:${ann.check_run_id}:${annIdx}`)}
+                  {@const tone = annotationTone(ann.annotation_level)}
+                  <div
+                    class="mx-4 my-1 flex items-start gap-2 rounded border px-2.5 py-1.5 font-sans text-micro {tone === 'danger'
+                      ? 'border-danger/35 bg-danger/10 text-textPrimary'
+                      : tone === 'warn'
+                        ? 'border-warn/35 bg-warn/10 text-textPrimary'
+                        : 'border-edge bg-surface/80 text-textPrimary'}"
+                    data-testid="unified-ci-annotation"
+                    data-annotation-level={ann.annotation_level}
+                  >
+                    {#if tone === "danger"}
+                      <AlertCircle size={13} class="mt-0.5 shrink-0 text-danger" />
+                    {:else if tone === "warn"}
+                      <AlertTriangle size={13} class="mt-0.5 shrink-0 text-warn" />
+                    {:else}
+                      <Info size={13} class="mt-0.5 shrink-0 text-textMuted" />
+                    {/if}
+                    <div class="min-w-0 flex-1">
+                      <div class="flex flex-wrap items-center gap-1.5">
+                        <span class="gp-chip" data-tone={tone}>CI {ann.annotation_level}</span>
+                        {#if ann.title}<span class="font-medium">{ann.title}</span>{/if}
+                      </div>
+                      {#if ann.message}<p class="mt-0.5 whitespace-pre-wrap break-words text-textPrimary/90">{ann.message}</p>{/if}
+                    </div>
+                  </div>
+                {/each}
                 {#each file.hunks as hunk, hunkIdx (hunkIdx)}
                   {@const priorLines = file.hunks.slice(0, hunkIdx).reduce((acc, h) => acc + h.lines.length, 0)}
                   {#if priorLines < limit}
@@ -267,6 +341,7 @@
                       {@const lineNum = side === "old" ? (line.oldLine ?? 0) : (line.newLine ?? line.oldLine ?? 0)}
                       {@const rowKey = `${key}:${hunkIdx}:${lineIdx}`}
                       {@const lineComments = lineNum > 0 ? commentsForLine(file.path, lineNum, side) : []}
+                      {@const lineAnnotations = lineNum > 0 ? annotationsForLine(file.path, lineNum, side) : []}
                       <div
                         class="group flex items-stretch whitespace-pre {line.kind === 'add'
                           ? 'bg-ok/10 text-text'
@@ -302,6 +377,34 @@
                         <span class="w-5 shrink-0 text-center select-none">{line.kind === "add" ? "+" : line.kind === "del" ? "-" : line.kind === "meta" ? "\\" : " "}</span>
                         <span class="px-1.5 flex-1">{line.text}</span>
                       </div>
+                      {#each lineAnnotations as ann, annIdx (`${rowKey}:ann:${ann.check_run_id}:${annIdx}`)}
+                        {@const tone = annotationTone(ann.annotation_level)}
+                        <div
+                          class="mx-4 my-1 flex items-start gap-2 rounded border px-2.5 py-1.5 font-sans text-micro {tone === 'danger'
+                            ? 'border-danger/35 bg-danger/10 text-textPrimary'
+                            : tone === 'warn'
+                              ? 'border-warn/35 bg-warn/10 text-textPrimary'
+                              : 'border-edge bg-surface/80 text-textPrimary'}"
+                          data-testid="unified-ci-annotation"
+                          data-annotation-level={ann.annotation_level}
+                        >
+                          {#if tone === "danger"}
+                            <AlertCircle size={13} class="mt-0.5 shrink-0 text-danger" />
+                          {:else if tone === "warn"}
+                            <AlertTriangle size={13} class="mt-0.5 shrink-0 text-warn" />
+                          {:else}
+                            <Info size={13} class="mt-0.5 shrink-0 text-textMuted" />
+                          {/if}
+                          <div class="min-w-0 flex-1">
+                            <div class="flex flex-wrap items-center gap-1.5">
+                              <span class="gp-chip" data-tone={tone}>CI {ann.annotation_level}</span>
+                              <span class="font-mono text-textMuted">{ann.path}:{ann.start_line}{ann.end_line > ann.start_line ? `-${ann.end_line}` : ""}</span>
+                              {#if ann.title}<span class="font-medium">{ann.title}</span>{/if}
+                            </div>
+                            {#if ann.message}<p class="mt-0.5 whitespace-pre-wrap break-words text-textPrimary/90">{ann.message}</p>{/if}
+                          </div>
+                        </div>
+                      {/each}
                       {#each lineComments as c (c.id)}
                         <div class="mx-4 my-1 flex items-start justify-between gap-2 rounded border border-accent/35 bg-accent/10 px-2.5 py-1.5 font-sans text-micro text-textPrimary" data-testid="unified-inline-comment">
                           <div class="min-w-0 flex-1">

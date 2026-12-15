@@ -260,20 +260,96 @@ pub async fn cmd_github_trigger_workflow(
     .await
 }
 
-/// Re-runs a workflow run (`gh run rerun <id>`), gated like every action.
+/// Re-runs a workflow run (`gh run rerun <id> [--failed]`), gated like every action.
 #[tauri::command(async)]
 pub async fn cmd_github_rerun_run(
     repo_path: String,
     run_id: u64,
+    failed_only: bool,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
         let remote = discover_github_remote(&repo_path)?
             .ok_or_else(|| "No GitHub remote configured".to_string())?;
-        let argv_owned = crate::github::actions::rerun_run_argv(&remote, run_id)?;
+        let argv_owned = crate::github::actions::rerun_run_argv(&remote, run_id, failed_only)?;
         let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;
-        let output = crate::github::actions::rerun_workflow_run(&repo_path, &remote, run_id)?;
+        let output =
+            crate::github::actions::rerun_workflow_run(&repo_path, &remote, run_id, failed_only)?;
         Ok(Guarded { policy, output })
+    })
+    .await
+}
+
+/// On-demand check runs for a pull request head commit. Never polled in the background.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_checks(
+    repo_path: String,
+    number: u64,
+    head_sha: Option<String>,
+) -> Result<crate::github::actions::PrChecksReport, IpcError> {
+    off_thread(move || {
+        crate::github::actions::fetch_pr_checks(&repo_path, number, head_sha.as_deref())
+    })
+    .await
+}
+
+/// On-demand jobs and steps for one workflow run. Never polled in the background.
+#[tauri::command(async)]
+pub async fn cmd_github_run_jobs(
+    repo_path: String,
+    run_id: u64,
+) -> Result<crate::github::actions::RunJobsReport, IpcError> {
+    off_thread(move || crate::github::actions::fetch_run_jobs(&repo_path, run_id)).await
+}
+
+/// On-demand sanitized failing log snippet for a workflow run or single job.
+#[tauri::command(async)]
+pub async fn cmd_github_run_failed_log(
+    repo_path: String,
+    run_id: u64,
+    job_id: Option<u64>,
+) -> Result<crate::github::ci_watch_playbook::FramedCiLogSnippet, IpcError> {
+    off_thread(move || crate::github::actions::fetch_run_failed_log(&repo_path, run_id, job_id))
+        .await
+}
+
+/// On-demand check annotations for one or more check run IDs.
+#[tauri::command(async)]
+pub async fn cmd_github_check_annotations(
+    repo_path: String,
+    check_run_ids: Vec<u64>,
+) -> Result<crate::github::actions::CheckAnnotationsReport, IpcError> {
+    off_thread(move || crate::github::actions::fetch_check_annotations(&repo_path, &check_run_ids))
+        .await
+}
+
+/// Builds a reviewable `CiFixLaneLaunchSpec` preview on explicit user click
+/// using `CiPlaybookEngine::evaluate` and sanitized log framing.
+#[allow(clippy::too_many_arguments)]
+#[tauri::command(async)]
+pub async fn cmd_github_ci_autofix_preview(
+    repo_path: String,
+    run_id: u64,
+    workflow_name: String,
+    check_name: String,
+    branch: String,
+    head_sha: String,
+    run_url: String,
+    job_id: Option<u64>,
+    raw_log: Option<String>,
+) -> Result<crate::github::ci_watch_playbook::CiFixLaneLaunchSpec, IpcError> {
+    off_thread(move || {
+        crate::github::actions::preview_ci_autofix(
+            &repo_path,
+            run_id,
+            &workflow_name,
+            &check_name,
+            &branch,
+            &head_sha,
+            &run_url,
+            job_id,
+            raw_log.as_deref(),
+        )
     })
     .await
 }

@@ -145,16 +145,22 @@ fn a_valid_trigger_targets_the_repository_explicitly() {
 
 #[test]
 fn run_ids_are_numeric_so_they_cannot_carry_a_flag() {
-    let argv = rerun_run_argv(&remote(), 42).expect("valid run id");
+    let argv = rerun_run_argv(&remote(), 42, false).expect("valid run id");
     assert!(argv.contains(&"42".to_string()));
+    assert!(!argv.contains(&"--failed".to_string()));
     assert_eq!(argv[0], "gh");
+
+    let failed_argv = rerun_run_argv(&remote(), 42, true).expect("valid run id");
+    assert!(failed_argv.contains(&"--failed".to_string()));
+    assert_eq!(failed_argv[0], "gh");
 
     let cancel = cancel_run_argv(&remote(), 42).expect("valid run id");
     assert_eq!(cancel[0], "gh");
     assert!(cancel.contains(&"42".to_string()));
 
     // Zero is not a run id GitHub issues; it should be refused rather than sent.
-    assert!(rerun_run_argv(&remote(), 0).is_err());
+    assert!(rerun_run_argv(&remote(), 0, false).is_err());
+    assert!(rerun_run_argv(&remote(), 0, true).is_err());
     assert!(cancel_run_argv(&remote(), 0).is_err());
 }
 

@@ -22,9 +22,18 @@
     openPullRequestWorktree,
     withVerdict,
   } from "../../github/prActions";
-  import type { PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff } from "../../github/types";
+  import type {
+    CheckAnnotation,
+    CheckAnnotationsReport,
+    PrChecksReport,
+    PrMergeMethod,
+    PrReviewVerdict,
+    PullRequestDetail,
+    PullRequestDiff,
+  } from "../../github/types";
   import { shortHash } from "../../format";
   import UnifiedPatchView from "../UnifiedPatchView.svelte";
+  import CiInspectorSheet from "./CiInspectorSheet.svelte";
   import {
     dispatchReviewCommentsToAgent,
     reviewCommentsStore,
@@ -178,6 +187,64 @@
   let diffGuard: AsyncGuard | null = null;
   let loadedDiffKey = "";
   let sendingComments = $state(false);
+  let ciInspectorOpen = $state(false);
+  let prAnnotations = $state<CheckAnnotation[]>([]);
+  let annotationsLoaded = $state(false);
+  let annotationsVisible = $state(false);
+  let annotationsLoading = $state(false);
+  let annotationsError = $state<string | null>(null);
+  let annotationsGuard: AsyncGuard | null = null;
+
+  const ciFailing = $derived(
+    detail ? /fail|error|timed_out/i.test(detail.ci_status) : false,
+  );
+
+  async function loadPrAnnotations(force = false) {
+    if (!detail) return;
+    if (!force && annotationsLoaded) {
+      annotationsVisible = !annotationsVisible;
+      return;
+    }
+    annotationsGuard?.cancel();
+    const guard = createAsyncGuard();
+    annotationsGuard = guard;
+    annotationsLoading = true;
+    annotationsError = null;
+    try {
+      const checksReport = await invoke<PrChecksReport>("cmd_github_pr_checks", {
+        repoPath,
+        number,
+        headSha: detail.head_oid || null,
+      });
+      if (!guard.isLive()) return;
+      const checkIds = checksReport.checks
+        .filter((c) => c.annotations_count > 0 || c.outcome === "failed")
+        .map((c) => c.id);
+      if (checkIds.length === 0) {
+        prAnnotations = [];
+        annotationsLoaded = true;
+        annotationsVisible = true;
+        return;
+      }
+      const annReport = await invoke<CheckAnnotationsReport>("cmd_github_check_annotations", {
+        repoPath,
+        checkRunIds: checkIds,
+      });
+      if (!guard.isLive()) return;
+      prAnnotations = annReport.annotations;
+      annotationsLoaded = true;
+      annotationsVisible = true;
+      if (annReport.errors.length > 0 && annReport.annotations.length === 0) {
+        annotationsError = annReport.errors.join("; ");
+      }
+    } catch (error) {
+      if (guard.isLive()) {
+        annotationsError = failure("load", "CI annotations", error);
+      }
+    } finally {
+      if (guard.isLive()) annotationsLoading = false;
+    }
+  }
 
   const reviewScopeKey = $derived(`pr:${repoPath}:${number}:${detail?.head_oid ?? ""}`);
   const prComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
@@ -243,13 +310,21 @@
   $effect(() => {
     void `${repoPath}:${number}`;
     diffGuard?.cancel();
+    annotationsGuard?.cancel();
     activeTab = "overview";
     diff = null;
     diffLoading = false;
     diffError = null;
     loadedDiffKey = "";
+    ciInspectorOpen = false;
+    prAnnotations = [];
+    annotationsLoaded = false;
+    annotationsVisible = false;
+    annotationsLoading = false;
+    annotationsError = null;
     return () => {
       diffGuard?.cancel();
+      annotationsGuard?.cancel();
     };
   });
 
@@ -274,7 +349,16 @@
       <span>by {detail.author || "unknown"}</span>
       <span>{detail.head_ref} → {detail.base_ref} @ {shortHash(detail.head_oid)}</span>
       <span><span class="text-ok">+{detail.additions}</span> <span class="text-danger">−{detail.deletions}</span> in {detail.changed_files} files</span>
-      <span>CI {detail.ci_status}</span>
+      <button
+        type="button"
+        class="gp-chip cursor-pointer hover:border-accent/65 transition-colors"
+        data-tone={ciFailing ? "danger" : "neutral"}
+        data-testid="pr-ci-status-btn"
+        title="Inspect CI checks, jobs, annotations, and sanitized logs"
+        onclick={() => (ciInspectorOpen = true)}
+      >
+        CI {detail.ci_status}
+      </button>
       <span>{detail.mergeable.toLowerCase()} · {detail.merge_state.toLowerCase()}</span>
       {#if detail.review_decision}<span>{detail.review_decision.toLowerCase().replace("_", " ")}</span>{/if}
       {#if !open}<span class="gp-chip" data-tone="neutral">{detail.state.toLowerCase()}</span>{/if}
@@ -326,6 +410,38 @@
           <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadDiff(true)}>Try again</button>
         </div>
       {:else if diff}
+        <div class="flex flex-wrap items-center gap-2 text-micro" data-testid="pr-files-ci-bar">
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            data-testid="pr-load-ci-annotations-btn"
+            disabled={annotationsLoading}
+            onclick={() => void loadPrAnnotations()}
+          >
+            {#if annotationsLoading}
+              Loading CI annotations…
+            {:else if annotationsLoaded && annotationsVisible}
+              Hide CI annotations ({prAnnotations.length})
+            {:else if annotationsLoaded}
+              Show CI annotations ({prAnnotations.length})
+            {:else}
+              Load CI annotations
+            {/if}
+          </button>
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            data-testid="pr-open-ci-inspector-btn"
+            onclick={() => (ciInspectorOpen = true)}
+          >
+            Inspect CI
+          </button>
+          {#if annotationsError}
+            <span class="text-danger">{annotationsError}</span>
+          {/if}
+        </div>
         {#if prComments.length > 0}
           <div class="flex flex-wrap items-center gap-2 rounded-lg border border-accent/35 bg-accent/10 px-2.5 py-1.5 text-micro" data-testid="pr-review-comments-bar">
             <span class="gp-chip" data-tone="accent" data-testid="pr-review-comments-count">
@@ -369,6 +485,7 @@
           totalBytes={diff.total_bytes}
           emptyMessage="No textual file changes in this pull request."
           comments={prComments}
+          annotations={annotationsVisible ? prAnnotations : []}
           onAddComment={addPrComment}
           onRemoveComment={removePrComment}
         />
@@ -443,3 +560,19 @@
   {/if}
   {#if actionError}<div class="gp-notice" data-tone="danger" role="alert">{actionError}</div>{/if}
 </div>
+
+{#if ciInspectorOpen && detail}
+  <CiInspectorSheet
+    {repoPath}
+    target={{
+      kind: "pr",
+      prNumber: detail.number,
+      title: `#${detail.number} ${detail.title}`,
+      branch: detail.head_ref,
+      headSha: detail.head_oid,
+      url: detail.url,
+    }}
+    onClose={() => (ciInspectorOpen = false)}
+    onRerunTriggered={(message) => onChanged(message)}
+  />
+{/if}

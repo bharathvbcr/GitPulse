@@ -50,6 +50,7 @@
   import { openExternal as openExternalUrl } from "../desktop/openExternal";
   import PullRequestDetail from "./github/PullRequestDetail.svelte";
   import PullRequestCreate from "./github/PullRequestCreate.svelte";
+  import CiInspectorSheet from "./github/CiInspectorSheet.svelte";
   import FreshnessBadge from "./FreshnessBadge.svelte";
   import FirebasePanel from "./FirebasePanel.svelte";
   import OutgoingCommitReview from "./OutgoingCommitReview.svelte";
@@ -855,7 +856,9 @@
     }
   }
 
-  async function rerunRun(run: WorkflowRunInfo) {
+  let inspectedRun = $state<WorkflowRunInfo | null>(null);
+
+  async function rerunRun(run: WorkflowRunInfo, failedOnly = false) {
     const repo = $repoStore.currentPath;
     if (!repo || busyRunAction || triggering) return;
     busyRunAction = `rerun:${run.id}`;
@@ -865,9 +868,15 @@
       const result = await invoke<Guarded<string>>("cmd_github_rerun_run", {
         repoPath: repo,
         runId: run.id,
+        failedOnly,
       });
       fileVerdict(result, repo);
-      actionNotice = actionMessage(result, `Re-running “${run.title || run.name}”.`);
+      actionNotice = actionMessage(
+        result,
+        failedOnly
+          ? `Re-running failed jobs for “${run.title || run.name}”.`
+          : `Re-running “${run.title || run.name}”.`,
+      );
       await loadFor(repo);
     } catch (err: unknown) {
       actionError = failure("re-run", "the workflow run", err);
@@ -1630,10 +1639,26 @@
                       {#if relativeAge(run.created_at, clockTick)}
                         · {relativeAge(run.created_at, clockTick)}
                       {/if}
-                      <span class="{ciClass(runLabel(run))} ml-2">{runLabel(run)}</span>
+                      <button
+                        type="button"
+                        class="{ciClass(runLabel(run))} ml-2 hover:underline cursor-pointer"
+                        data-testid="github-run-inspect-status"
+                        title="Inspect jobs, annotations, and sanitized failing logs"
+                        onclick={() => (inspectedRun = run)}
+                      >{runLabel(run)}</button>
                     </div>
                   </div>
                   <div class="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      onclick={() => (inspectedRun = run)}
+                      class="gp-icon-btn hover:text-accent"
+                      data-testid="github-run-inspect-btn"
+                      title="Inspect CI logs & annotations"
+                      aria-label={`Inspect CI run ${run.title || run.name}`}
+                    >
+                      <Terminal size={13} />
+                    </button>
                     {#if canCancelRun(run)}
                       <button
                         type="button"
@@ -1787,6 +1812,23 @@
         initialTab: "forge",
         onClose: () => (forgeModalOpen = false),
       }}
+    />
+  {/if}
+  {#if inspectedRun && $repoStore.currentPath}
+    <CiInspectorSheet
+      repoPath={$repoStore.currentPath}
+      target={{
+        kind: "run",
+        runId: inspectedRun.id,
+        title: inspectedRun.title || inspectedRun.name,
+        workflowName: inspectedRun.name,
+        branch: inspectedRun.head_branch,
+        headSha: inspectedRun.head_sha,
+        url: inspectedRun.url,
+        outcome: inspectedRun.outcome,
+      }}
+      onClose={() => (inspectedRun = null)}
+      onRerunTriggered={(message) => void reloadThenNotice(message)}
     />
   {/if}
 </div>

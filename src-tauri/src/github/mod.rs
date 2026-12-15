@@ -1713,7 +1713,7 @@ pub(crate) fn api_host_flags(remote: &GitHubRepoRef) -> Vec<String> {
 }
 
 /// Runs one read-only `gh api` call pinned to this remote's host.
-fn capture_gh_api(
+pub(crate) fn capture_gh_api(
     remote: &GitHubRepoRef,
     endpoint: &str,
     timeout: Duration,
@@ -1927,7 +1927,7 @@ pub(crate) fn classify_github_unavailable(
 /// (missing permission, alerts disabled), while gh's stderr often only names
 /// the HTTP status. Both channels are tail-capped so a chatty failure cannot
 /// ship megabytes of stderr into a report.
-fn gh_api_error_message(output: &CapturedOutput) -> String {
+pub(crate) fn gh_api_error_message(output: &CapturedOutput) -> String {
     let parsed = serde_json::from_str::<Value>(output.stdout_text().trim());
     let http = http_status_from_gh_output(output)
         .or_else(|| parsed.as_ref().ok().and_then(json_http_status));

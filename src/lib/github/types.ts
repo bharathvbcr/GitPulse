@@ -99,6 +99,110 @@ export interface WorkflowsReport {
   error: string | null;
 }
 
+/** One check run on a pull request head commit (`cmd_github_pr_checks`). */
+export interface PrCheckRun {
+  id: number;
+  run_id: number | null;
+  name: string;
+  status: string;
+  conclusion: string;
+  outcome: RunOutcome;
+  html_url: string;
+  details_url: string;
+  started_at: string;
+  completed_at: string;
+  annotations_count: number;
+  summary: string;
+}
+
+/** Wire shape of `cmd_github_pr_checks`. */
+export interface PrChecksReport {
+  number: number;
+  head_sha: string;
+  checks: PrCheckRun[];
+  truncated: boolean;
+}
+
+/** One step inside a GitHub Actions workflow job. */
+export interface WorkflowJobStep {
+  number: number;
+  name: string;
+  status: string;
+  conclusion: string;
+  started_at: string;
+  completed_at: string;
+}
+
+/** One job belonging to a GitHub Actions workflow run (`cmd_github_run_jobs`). */
+export interface WorkflowJobInfo {
+  id: number;
+  run_id: number;
+  name: string;
+  status: string;
+  conclusion: string;
+  outcome: RunOutcome;
+  html_url: string;
+  started_at: string;
+  completed_at: string;
+  runner_name: string;
+  steps: WorkflowJobStep[];
+}
+
+/** Wire shape of `cmd_github_run_jobs`. */
+export interface RunJobsReport {
+  run_id: number;
+  jobs: WorkflowJobInfo[];
+  truncated: boolean;
+}
+
+/** One check annotation returned by GitHub's Check Runs Annotations API. */
+export interface CheckAnnotation {
+  check_run_id: number;
+  path: string;
+  start_line: number;
+  end_line: number;
+  start_column: number | null;
+  end_column: number | null;
+  /** GitHub annotation level: `failure`, `warning`, or `notice`. */
+  annotation_level: string;
+  title: string;
+  message: string;
+  raw_details: string;
+}
+
+/** Wire shape of `cmd_github_check_annotations`. */
+export interface CheckAnnotationsReport {
+  annotations: CheckAnnotation[];
+  truncated: boolean;
+  errors: string[];
+}
+
+/** Sanitized and framed CI log snippet (`cmd_github_run_failed_log`). */
+export interface FramedCiLogSnippet {
+  framed_text: string;
+  stripped_bidi_and_control: number;
+  redacted_secrets: number;
+  truncated: boolean;
+  kept_lines: number;
+}
+
+/** Structured fix-lane launch preview (`cmd_github_ci_autofix_preview`). */
+export interface CiFixLaneLaunchSpec {
+  playbook_id: string;
+  task_id: string;
+  task_title: string;
+  repo_path: string;
+  branch: string;
+  base_sha: string;
+  launcher: string;
+  prompt: string;
+  attempt_number: number;
+  remaining_retries: number;
+  labels: string[];
+  acceptance_criteria: string[];
+  snippet: FramedCiLogSnippet;
+}
+
 /** One executed (or skipped) step of a local CI run. */
 export interface CiStepResult {
   name: string;
