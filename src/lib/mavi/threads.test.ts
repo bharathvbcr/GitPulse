@@ -35,6 +35,27 @@ describe("thread records in storage", () => {
     expect(readThreadRecords(storage).map((r) => r.key)).toEqual(["new", "old"]);
   });
 
+  it("persists backend and launcherId and ignores invalid backend values", () => {
+    const storage = new MemoryStorage();
+    writeThreadRecords(storage, [
+      record("codex-thread", { backend: "codex", lastActivityAt: 10 }),
+      record("acp-thread", { backend: "acp", launcherId: "goose-acp", lastActivityAt: 20 }),
+    ]);
+    const loaded = readThreadRecords(storage);
+    expect(loaded[0]).toMatchObject({ key: "acp-thread", backend: "acp", launcherId: "goose-acp" });
+    expect(loaded[1]).toMatchObject({ key: "codex-thread", backend: "codex" });
+
+    storage.setItem(
+      THREADS_STORAGE_KEY,
+      JSON.stringify([
+        { key: "bad-backend", target: { kind: "local", root: "/r" }, backend: "invalid", launcherId: "   " },
+      ]),
+    );
+    const sanitized = readThreadRecords(storage);
+    expect(sanitized[0]?.backend).toBeUndefined();
+    expect(sanitized[0]?.launcherId).toBeUndefined();
+  });
+
   it("drops unusable records and fields rather than repairing them", () => {
     const storage = new MemoryStorage();
     storage.setItem(

@@ -6459,7 +6459,7 @@ pub fn action_for_git_command(command: &str) -> String {
     fallback.unwrap_or_else(|| "command.run".to_string())
 }
 
-fn op_log_context(
+pub(crate) fn op_log_context(
     repo_path: &str,
     explicit_task_id: Option<&str>,
     now_ms: u64,

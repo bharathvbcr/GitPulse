@@ -32,6 +32,7 @@ import {
 } from "./threads";
 import type {
   MaviAttachmentDraft,
+  MaviBackend,
   MaviEntry,
   MaviSummary,
   MaviSummaryEngine,
@@ -187,6 +188,8 @@ function newKey(): string {
 
 export interface NewThreadOptions {
   target: { kind: "local"; repoPath: string } | { kind: "ssh"; host: string; dir: string };
+  backend?: MaviBackend;
+  launcherId?: string;
   mode: MaviModeId;
   acknowledged?: boolean;
   model?: string;
@@ -574,10 +577,16 @@ class MaviStore {
   async create(options: NewThreadOptions): Promise<string> {
     // Bound before the first await: focus may move to another pane while the agent starts.
     const paneId = options.paneId ?? this.focusedPaneId;
+    const launcherId = options.launcherId?.trim() || undefined;
+    if (options.backend === "acp" && !launcherId) {
+      throw new Error("Select an ACP custom launcher profile first.");
+    }
     const request: StartRequest =
       options.target.kind === "local"
         ? { repoPath: options.target.repoPath, mode: options.mode }
         : { host: options.target.host, dir: options.target.dir, mode: options.mode };
+    if (options.backend) request.backend = options.backend;
+    if (launcherId) request.launcherId = launcherId;
     if (options.acknowledged) request.acknowledged = true;
     if (options.model) request.model = options.model;
     // The key exists before the agent does: the host names the agent's tabs by it.
@@ -586,11 +595,14 @@ class MaviStore {
     const summary = await maviClient.start(request);
     const target: MaviTarget = summary.target;
     const now = Date.now();
+    const backend: MaviBackend = options.backend ?? summary.backend ?? "claude";
     const record: ThreadRecord = {
       key: threadKey,
       sessionId: summary.id,
       title: titleFrom(options.firstMessage || fallbackTitleForAttachments(options.attachments)),
       target,
+      backend,
+      ...(launcherId ? { launcherId } : {}),
       mode: options.mode,
       model: options.model ?? null,
       conversationId: null,
@@ -624,10 +636,16 @@ class MaviStore {
   async resume(key: string, acknowledged = false): Promise<void> {
     const record = this.record(key);
     if (!record) return;
+    const launcherId = record.launcherId?.trim() || undefined;
+    if (record.backend === "acp" && !launcherId) {
+      throw new Error("Cannot resume ACP thread without its custom launcher profile.");
+    }
     const base: StartRequest =
       record.target.kind === "local"
         ? { repoPath: record.target.root, mode: record.mode as MaviModeId }
         : { host: record.target.host, dir: record.target.dir, mode: record.mode as MaviModeId };
+    if (record.backend) base.backend = record.backend;
+    if (launcherId) base.launcherId = launcherId;
     if (record.conversationId) base.resume = record.conversationId;
     if (record.model) base.model = record.model;
     if (acknowledged) base.acknowledged = true;

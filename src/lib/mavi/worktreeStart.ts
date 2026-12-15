@@ -5,9 +5,10 @@
  * checkout make "what this turn changed" a mix of both). Rather than only
  * refusing, the new-thread form offers a fresh worktree, named the way the
  * dock's isolated-agent preset names one: a sibling `<repo>.wt-<slug>` on a
- * new branch, here `mavi/<slug>`.
+ * new branch under the canonical attempt prefix, `gitpulse/mavi-<slug>`.
  */
 import { sanitizeWorktreeSlug } from "../terminal/tabs";
+import { ATTEMPT_BRANCH_PREFIX } from "../workbench/attemptBranch";
 
 export interface WorktreePlan {
   readonly path: string;
@@ -38,7 +39,7 @@ export function planWorktree(repo: string, slug: string): WorktreePlan | null {
   if (at <= 0) return null;
   return {
     path: `${trimmed.slice(0, at)}${sep}${trimmed.slice(at + 1)}.wt-${clean}`,
-    branch: `mavi/${clean}`,
+    branch: `${ATTEMPT_BRANCH_PREFIX}mavi-${clean}`,
     slug: clean,
   };
 }

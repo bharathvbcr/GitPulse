@@ -149,6 +149,8 @@ struct LineOutcome {
     dirty: bool,
     turn_ended: Option<(Option<Fingerprint>, u32)>,
     mode_reply: Option<(SummaryReply, Result<MaviSummary, String>)>,
+    usage: Option<(u32, super::guardrails::UsageSample)>,
+    edited_paths: Vec<String>,
 }
 
 struct Core {
@@ -234,6 +236,10 @@ pub(crate) struct Session {
     /// (`super::alerts`). Its own lock, taken before `core` and held while
     /// offering, so the hub hears status changes in the order they happened.
     alert: Mutex<super::alerts::Tracker>,
+    /// Optional isolated config directory override (used in unit tests).
+    config_dir: Mutex<Option<PathBuf>>,
+    /// Registered `dc_store` workbench run for local CI Watch tracking.
+    workbench_run: Mutex<Option<super::guardrails::WorkbenchRunHandle>>,
     emit: Emit,
 }
 
@@ -358,6 +364,8 @@ impl Session {
                 turn_ends: 0,
             }),
             alert: Mutex::new(super::alerts::Tracker::default()),
+            config_dir: Mutex::new(None),
+            workbench_run: Mutex::new(None),
             emit,
         });
         // Earlier turns of a resumed conversation go first in the ring, so a
@@ -499,6 +507,8 @@ impl Session {
                 turn_ends: 0,
             }),
             alert: Mutex::new(super::alerts::Tracker::default()),
+            config_dir: Mutex::new(None),
+            workbench_run: Mutex::new(None),
             emit,
         });
         let (tx, rx) = mpsc::channel::<Msg>();
@@ -736,6 +746,32 @@ impl Session {
         self.summary().phase != MaviPhase::Ended
     }
 
+    pub(crate) fn attach_workbench_run(&self, handle: super::guardrails::WorkbenchRunHandle) {
+        *self.workbench_run.lock().unwrap_or_else(|p| p.into_inner()) = Some(handle);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_config_dir(&self, dir: PathBuf) {
+        *self.config_dir.lock().unwrap_or_else(|p| p.into_inner()) = Some(dir);
+    }
+
+    fn config_dir(&self) -> Option<PathBuf> {
+        self.config_dir
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    fn edit_path_for_tool<'a>(tool: &str, input: &'a Value) -> Option<&'a str> {
+        if !matches!(tool, "Edit" | "Write" | "MultiEdit" | "NotebookEdit") {
+            return None;
+        }
+        input
+            .get("file_path")
+            .or_else(|| input.get("notebook_path"))
+            .and_then(Value::as_str)
+    }
+
     /// Entries after `after`, oldest first, plus the next sequence number.
     pub(crate) fn replay(&self, after: u64) -> (Vec<MaviEntry>, u64) {
         let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
@@ -899,6 +935,12 @@ impl Session {
             drop(core);
             std::thread::sleep(Duration::from_millis(50));
         }
+        let config_dir = self.config_dir();
+        if let Some(reason) =
+            super::guardrails::spend_refusal(&self.target, "", &self.id, config_dir.as_deref())
+        {
+            return Err(reason);
+        }
         let (baseline, baseline_note) = turn_baseline(take_fingerprint(&self.target));
         let turn = {
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
@@ -916,6 +958,14 @@ impl Session {
             core.last_activity_ms = now_ms();
             core.turns
         };
+        let _ = super::guardrails::capture_turn_checkpoint_if_enabled(
+            &self.target,
+            &self.id,
+            crate::engine::turn_checkpoint::TurnEvent::TurnStart,
+            Some(&format!("mavi-turn-{turn}")),
+            now_ms(),
+            config_dir.as_deref(),
+        );
         let mut note = json!({
             "text": text.trim_end(),
             "turn": turn,
@@ -955,6 +1005,34 @@ impl Session {
         decision: wire::Decision,
         message: Option<&str>,
     ) -> Result<(), String> {
+        let peeked = {
+            let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            core.pending
+                .peek(request_id)
+                .ok_or("That request is no longer waiting for an answer.")?
+        };
+        let mut collision_notice = None;
+        if decision == wire::Decision::Allow {
+            let edit_path =
+                Self::edit_path_for_tool(&peeked.0, &peeked.1).map(|path| self.relative(path));
+            let config_dir = self.config_dir();
+            if let Some(reason) = super::guardrails::spend_refusal(
+                &self.target,
+                edit_path.as_deref().unwrap_or(""),
+                &self.id,
+                config_dir.as_deref(),
+            ) {
+                return Err(reason);
+            }
+            if let Some(rel_path) = edit_path {
+                collision_notice = super::guardrails::check_collision_and_claim(
+                    &self.target,
+                    &self.id,
+                    &rel_path,
+                    now_ms(),
+                );
+            }
+        }
         let (line, tool, input) = {
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
             let (tool, input) = core
@@ -970,6 +1048,18 @@ impl Session {
             }
             (line, tool, input)
         };
+        if let Some(notice) = collision_notice {
+            self.note(
+                "mavi_collision",
+                json!({
+                    "path": notice.path,
+                    "worktrees_involved": notice.worktrees_involved,
+                    "overlapping_files": notice.overlapping_files,
+                    "other_claims": notice.other_claims,
+                    "message": notice.message,
+                }),
+            );
+        }
         let deliver = if self.has_backend_ctrl() {
             self.send_backend(super::codex::BackendControl::Answer {
                 request_id: request_id.to_owned(),
@@ -1199,6 +1289,44 @@ impl Session {
                     if let Some(mode_entry) = outcome.mode_entry {
                         batch.push(mode_entry);
                     }
+                    if let Some((turn, sample)) = outcome.usage {
+                        let _ = super::guardrails::record_usage(
+                            &self.target,
+                            &self.id,
+                            self.backend,
+                            self.model.as_deref(),
+                            turn,
+                            sample,
+                            now_ms(),
+                        );
+                    }
+                    for rel_path in outcome.edited_paths {
+                        if let Some(notice) = super::guardrails::check_collision_and_claim(
+                            &self.target,
+                            &self.id,
+                            &rel_path,
+                            now_ms(),
+                        ) {
+                            let entry = {
+                                let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+                                Self::push(
+                                    &mut core,
+                                    wire::synthetic(
+                                        "mavi_collision",
+                                        json!({
+                                            "path": notice.path,
+                                            "worktrees_involved": notice.worktrees_involved,
+                                            "overlapping_files": notice.overlapping_files,
+                                            "other_claims": notice.other_claims,
+                                            "message": notice.message,
+                                        }),
+                                    ),
+                                    true,
+                                )
+                            };
+                            batch.push(entry);
+                        }
+                    }
                     status_dirty |= outcome.dirty;
                     if let Some((baseline, turn)) = outcome.turn_ended {
                         self.flush(&mut batch, &mut status_dirty);
@@ -1310,7 +1438,7 @@ impl Session {
                     if let Some((baseline, turn)) = unfinished {
                         self.finish_turn(baseline, turn);
                     }
-                    let entry = {
+                    let (entry, touched, ok) = {
                         let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
                         core.phase = MaviPhase::Ended;
                         core.pending.clear();
@@ -1323,6 +1451,7 @@ impl Session {
                         core.exit = Some(exit.clone());
                         core.exit_ok = success || core.stopped;
                         let ok = core.exit_ok;
+                        let touched = core.touched.clone();
                         let tail: Vec<String> = core
                             .stderr_tail
                             .iter()
@@ -1331,15 +1460,25 @@ impl Session {
                             .rev()
                             .cloned()
                             .collect();
-                        Self::push(
+                        let entry = Self::push(
                             &mut core,
                             wire::synthetic(
                                 "mavi_exit",
                                 json!({"exit": exit, "ok": ok, "stderr": tail}),
                             ),
                             true,
-                        )
+                        );
+                        (entry, touched, ok)
                     };
+                    super::guardrails::release_claims(&self.target, &self.id, &touched, now_ms());
+                    if let Some(handle) = self
+                        .workbench_run
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .take()
+                    {
+                        handle.finish(ok, &exit);
+                    }
                     self.exited.store(true, std::sync::atomic::Ordering::SeqCst);
                     batch.push(entry);
                     status_dirty = true;
@@ -1419,6 +1558,8 @@ impl Session {
         let mut confirmed_mode: Option<String> = None;
         let mut pending_reply: Option<(SummaryReply, Result<(), String>)> = None;
         let mut mode_reply = None;
+        let mut usage: Option<(u32, super::guardrails::UsageSample)> = None;
+        let mut edited_paths: Vec<String> = Vec::new();
         match &prepared.signal {
             Signal::PermissionRequest { request_id } => {
                 // The input is recorded as the agent sent it, before the page
@@ -1461,13 +1602,23 @@ impl Session {
                 let baseline = core.baseline.take();
                 core.finishing = baseline.is_some();
                 turn_ended = Some((baseline, core.turns));
-                if let Some(cost) = prepared
+                let delta_cost = if let Some(cost) = prepared
                     .value
                     .as_ref()
                     .and_then(|v| v.get("total_cost_usd"))
                     .and_then(Value::as_f64)
                 {
+                    let delta = (cost - core.cost_usd).max(0.0);
                     core.cost_usd = cost;
+                    (delta > 0.0).then_some(delta)
+                } else {
+                    None
+                };
+                if let Some(value) = prepared.value.as_ref() {
+                    let sample = super::guardrails::extract_usage_sample(value, delta_cost);
+                    if !sample.is_empty() {
+                        usage = Some((core.turns, sample));
+                    }
                 }
                 dirty = true;
             }
@@ -1548,7 +1699,12 @@ impl Session {
             Signal::None => {}
         }
         if let Some(value) = &prepared.value {
-            dirty |= self.track(&mut core, value);
+            let (track_dirty, paths, track_usage) = self.track(&mut core, value);
+            dirty |= track_dirty;
+            edited_paths.extend(paths);
+            if usage.is_none() {
+                usage = track_usage;
+            }
         }
         let entry = Self::push(&mut core, prepared.text, prepared.keep);
         let mode_entry = confirmed_mode
@@ -1567,12 +1723,24 @@ impl Session {
             dirty,
             turn_ended,
             mode_reply,
+            usage,
+            edited_paths,
         }
     }
 
     /// Updates touched files and background tasks from one line.
-    fn track(&self, core: &mut Core, value: &Value) -> bool {
+    fn track(
+        &self,
+        core: &mut Core,
+        value: &Value,
+    ) -> (
+        bool,
+        Vec<String>,
+        Option<(u32, super::guardrails::UsageSample)>,
+    ) {
         let mut dirty = false;
+        let mut edited_paths: Vec<String> = Vec::new();
+        let mut usage: Option<(u32, super::guardrails::UsageSample)> = None;
         match value.get("type").and_then(Value::as_str) {
             Some("assistant") => {
                 let blocks = value.pointer("/message/content").and_then(Value::as_array);
@@ -1593,6 +1761,9 @@ impl Session {
                         .and_then(Value::as_str);
                     if let Some(path) = path {
                         let shown = self.relative(path);
+                        if !edited_paths.contains(&shown) {
+                            edited_paths.push(shown.clone());
+                        }
                         if !core.touched.contains(&shown) && core.touched.len() < MAX_TOUCHED {
                             core.touched.push(shown);
                             dirty = true;
@@ -1629,6 +1800,9 @@ impl Session {
                     .filter_map(Value::as_str)
                 {
                     let shown = self.relative(path);
+                    if !edited_paths.contains(&shown) {
+                        edited_paths.push(shown.clone());
+                    }
                     if !core.touched.contains(&shown) && core.touched.len() < MAX_TOUCHED {
                         core.touched.push(shown);
                         dirty = true;
@@ -1636,14 +1810,22 @@ impl Session {
                 }
             }
             Some("mavi_codex_usage") => {
-                if let Some(cost) = value.get("cost_usd").and_then(Value::as_f64) {
+                let delta_cost = if let Some(cost) = value.get("cost_usd").and_then(Value::as_f64) {
+                    let delta = (cost - core.cost_usd).max(0.0);
                     core.cost_usd = cost;
                     dirty = true;
+                    (delta > 0.0).then_some(delta)
+                } else {
+                    None
+                };
+                let sample = super::guardrails::extract_usage_sample(value, delta_cost);
+                if !sample.is_empty() {
+                    usage = Some((core.turns, sample));
                 }
             }
             _ => {}
         }
-        dirty
+        (dirty, edited_paths, usage)
     }
 
     /// A path relative to the local worktree root when it lies inside it.
@@ -1664,6 +1846,14 @@ impl Session {
             if let Some(files) = unbaselined_turn_files(no_repo, turn) {
                 self.note("mavi_turn_files", files);
             }
+            let _ = super::guardrails::capture_turn_checkpoint_if_enabled(
+                &self.target,
+                &self.id,
+                crate::engine::turn_checkpoint::TurnEvent::TurnEnd,
+                Some(&format!("mavi-turn-{turn}")),
+                now_ms(),
+                self.config_dir().as_deref(),
+            );
             return;
         };
         let target = self.target.clone();
@@ -1686,6 +1876,14 @@ impl Session {
                     );
                 }
             }
+            let _ = super::guardrails::capture_turn_checkpoint_if_enabled(
+                &target,
+                &me.id,
+                crate::engine::turn_checkpoint::TurnEvent::TurnEnd,
+                Some(&format!("mavi-turn-{turn}")),
+                now_ms(),
+                me.config_dir().as_deref(),
+            );
             me.core.lock().unwrap_or_else(|p| p.into_inner()).finishing = false;
         });
     }
@@ -3326,5 +3524,356 @@ done
             Duration::from_secs(5),
             || { session.summary().phase == MaviPhase::Ended }
         ));
+    }
+
+    #[cfg(unix)]
+    fn git_init_with_file(root: &std::path::Path, rel_path: &str, contents: &str) {
+        let run = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(root)
+                .status()
+                .expect("git command should run");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "test@example.com"]);
+        run(&["config", "user.name", "Test"]);
+        let full = root.join(rel_path);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&full, contents).unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-q", "-m", "init"]);
+        crate::test_support::trust_repo(root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_turn_writes_turn_checkpoints_only_when_enabled() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        git_init_with_file(&root, "app.rs", "fn main() {}\n");
+
+        let script = dir.path().join("fake-claude-cp.sh");
+        let app_rs = root.join("app.rs");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+printf '{{"type":"system","subtype":"init","session_id":"cp-conv-1"}}\n'
+while IFS= read -r line; do
+  sleep 0.05
+  printf '// turn\n' >> '{}'
+  printf '{{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.01}}\n'
+done
+"#,
+                app_rs.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cfg_dir = dir.path().join("cfg");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        // Disabled by default: no refs/gitpulse/turns/ written.
+        let (emit, _) = collector();
+        let session = Session::spawn(
+            "mavi-cp-disabled".into(),
+            MaviTarget::Local {
+                root: root.to_string_lossy().into_owned(),
+            },
+            "ask".into(),
+            None,
+            Command::new(&script),
+            emit,
+            super::super::history::History::default(),
+        )
+        .unwrap();
+        session.set_config_dir(cfg_dir.clone());
+        session.send("Turn with checkpoints disabled").unwrap();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || {
+                let core = session.core.lock().unwrap();
+                core.phase == MaviPhase::Idle && !core.finishing
+            }
+        ));
+        let refs_disabled = Command::new("git")
+            .args(["for-each-ref", "refs/gitpulse/turns/"])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&refs_disabled.stdout)
+                .trim()
+                .is_empty(),
+            "no turn checkpoint refs should be created when disabled"
+        );
+        session.stop();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || { session.summary().phase == MaviPhase::Ended }
+        ));
+
+        // Enabled: writes refs/gitpulse/turns/ on turn start and turn end.
+        std::fs::write(
+            cfg_dir.join("tools.json"),
+            r#"{"version":1,"turn_checkpoints":{"enabled":true}}"#,
+        )
+        .unwrap();
+        let (emit2, _) = collector();
+        let session2 = Session::spawn(
+            "mavi-cp-enabled".into(),
+            MaviTarget::Local {
+                root: root.to_string_lossy().into_owned(),
+            },
+            "ask".into(),
+            None,
+            Command::new(&script),
+            emit2,
+            super::super::history::History::default(),
+        )
+        .unwrap();
+        session2.set_config_dir(cfg_dir);
+        session2.send("Turn with checkpoints enabled").unwrap();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || {
+                let core = session2.core.lock().unwrap();
+                core.phase == MaviPhase::Idle && !core.finishing
+            }
+        ));
+        let refs_enabled = Command::new("git")
+            .args(["for-each-ref", "refs/gitpulse/turns/"])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        let ref_lines: Vec<String> = String::from_utf8_lossy(&refs_enabled.stdout)
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert!(
+            ref_lines.len() >= 2,
+            "expected turn_start and turn_end refs under refs/gitpulse/turns/, got: {ref_lines:?}"
+        );
+        session2.stop();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || { session2.summary().phase == MaviPhase::Ended }
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_turn_records_usage_and_enforces_spend_breaker() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        git_init_with_file(&root, "app.rs", "fn main() {}\n");
+
+        let cfg_dir = dir.path().join("cfg");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        crate::insights::spend::save_breaker_config_in_dir(
+            &cfg_dir,
+            &crate::insights::spend::SpendBreakerConfig {
+                enabled: true,
+                daily_cap_usd: None,
+                session_cap_usd: Some(0.05),
+            },
+        )
+        .unwrap();
+
+        let script = dir.path().join("fake-claude-spend.sh");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+printf '{"type":"system","subtype":"init","session_id":"spend-conv-1"}\n'
+while IFS= read -r line; do
+  printf '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.12,"usage":{"input_tokens":50000,"output_tokens":5000}}\n'
+done
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (emit, _) = collector();
+        let session = Session::spawn(
+            "mavi-spend-test".into(),
+            MaviTarget::Local {
+                root: root.to_string_lossy().into_owned(),
+            },
+            "ask".into(),
+            Some("claude-sonnet-4-5".into()),
+            Command::new(&script),
+            emit,
+            super::super::history::History::default(),
+        )
+        .unwrap();
+        session.set_config_dir(cfg_dir.clone());
+
+        // Turn 1 succeeds and records canonical session.usage ledger row.
+        session.send("First turn").unwrap();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || {
+                let core = session.core.lock().unwrap();
+                core.phase == MaviPhase::Idle && !core.finishing
+            }
+        ));
+
+        let root_str = root.to_string_lossy().into_owned();
+        let summary =
+            crate::insights::spend::spend_summary_in_dir(&root_str, Some(&cfg_dir), None, None)
+                .unwrap();
+        assert!(
+            summary
+                .sessions
+                .iter()
+                .any(|s| s.session_id == "mavi-spend-test"),
+            "expected session.usage ledger row for mavi-spend-test, got: {:?}",
+            summary.sessions
+        );
+
+        // Turn 2 must be refused because the session spend breaker tripped.
+        let err = session
+            .send("Second turn should be blocked")
+            .expect_err("spend breaker should refuse turn after exceeding session cap");
+        assert!(
+            err.contains("session_spend_cap_exceeded") || err.contains("spend"),
+            "expected spend breaker refusal, got: {err}"
+        );
+
+        session.stop();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || { session.summary().phase == MaviPhase::Ended }
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_edit_records_observed_claim_surfaces_collision_and_releases_on_exit() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        git_init_with_file(&root, "src/app.rs", "fn main() {}\n");
+
+        let root_str = root.to_string_lossy().into_owned();
+        // Create a linked worktree that also modifies src/app.rs and holds a claim.
+        let wt2 = dir.path().join("wt2");
+        assert!(Command::new("git")
+            .args([
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "other-wt",
+                wt2.to_str().unwrap(),
+            ])
+            .current_dir(&root)
+            .status()
+            .unwrap()
+            .success());
+        crate::test_support::trust_repo(&wt2);
+        std::fs::write(wt2.join("src/app.rs"), "fn main() { println!(\"wt2\"); }\n").unwrap();
+        crate::insights::claims::record_observed(
+            &wt2,
+            "other-session",
+            "src/app.rs",
+            &wt2.to_string_lossy(),
+            now_ms(),
+        )
+        .unwrap();
+
+        let script = dir.path().join("fake-claude-collision.sh");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+printf '{{"type":"system","subtype":"init","session_id":"col-conv-1"}}\n'
+while IFS= read -r line; do
+  printf '{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"tu-1","name":"Edit","input":{{"file_path":"{}/src/app.rs"}}}}]}}}}\n'
+  printf '{{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.01}}\n'
+done
+"#,
+                root.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (emit, seen) = collector();
+        let session = Session::spawn(
+            "mavi-collision-test".into(),
+            MaviTarget::Local {
+                root: root_str.clone(),
+            },
+            "ask".into(),
+            None,
+            Command::new(&script),
+            emit,
+            super::super::history::History::default(),
+        )
+        .unwrap();
+        session.send("Edit src/app.rs").unwrap();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || {
+                let core = session.core.lock().unwrap();
+                core.phase == MaviPhase::Idle && !core.finishing
+            }
+        ));
+
+        // Observed claim recorded for this session.
+        let claims = crate::insights::claims::read_for_worktree(&root, now_ms())
+            .unwrap()
+            .rows;
+        assert!(
+            claims
+                .iter()
+                .any(|c| c.session_id.as_deref() == Some("mavi-collision-test")
+                    && c.path == "src/app.rs"),
+            "expected observed claim for mavi-collision-test, got: {claims:?}"
+        );
+
+        // Collision warning emitted to the session timeline.
+        let saw_collision = crate::test_support::wait_until(Duration::from_secs(5), || {
+            seen.lock()
+                .unwrap()
+                .iter()
+                .filter(|(n, _)| *n == EVENT)
+                .flat_map(|(_, v)| v["entries"].as_array().cloned().unwrap_or_default())
+                .any(|e| {
+                    e["line"]
+                        .as_str()
+                        .is_some_and(|l| l.contains("mavi_collision") && l.contains("src/app.rs"))
+                })
+        });
+        assert!(
+            saw_collision,
+            "expected mavi_collision timeline notice for src/app.rs"
+        );
+
+        // On exit, this session's observed claim is released while other-session's remains.
+        session.stop();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || { session.summary().phase == MaviPhase::Ended }
+        ));
+        let after_claims = crate::insights::claims::read_for_worktree(&root, now_ms())
+            .unwrap()
+            .rows;
+        assert!(
+            !after_claims
+                .iter()
+                .any(|c| c.session_id.as_deref() == Some("mavi-collision-test")),
+            "expected mavi-collision-test claims to be released on exit, got: {after_claims:?}"
+        );
     }
 }

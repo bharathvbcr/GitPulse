@@ -875,4 +875,56 @@ describe("maviStore panes and shared context", () => {
     } as unknown as Parameters<typeof buildClientTranscript>[0];
     expect(buildClientTranscript(tl)).toBe("User: [shared context from “Other”] Carry on");
   });
+
+  it("forwards backend and launcherId on create and resume, and rejects ACP without a launcherId", async () => {
+    const store = await freshStore();
+
+    const codexKey = await store.create({
+      target: { kind: "local", repoPath: "/repo" },
+      mode: "ask",
+      backend: "codex",
+      model: "o3",
+      firstMessage: "Run codex",
+    });
+    expect(host.started.at(-1)).toMatchObject({
+      repoPath: "/repo",
+      mode: "ask",
+      backend: "codex",
+      model: "o3",
+    });
+    expect(store.record(codexKey)).toMatchObject({ backend: "codex" });
+
+    const acpKey = await store.create({
+      target: { kind: "local", repoPath: "/repo" },
+      mode: "ask",
+      backend: "acp",
+      launcherId: "goose-acp",
+      firstMessage: "Run acp",
+    });
+    expect(host.started.at(-1)).toMatchObject({
+      repoPath: "/repo",
+      mode: "ask",
+      backend: "acp",
+      launcherId: "goose-acp",
+    });
+    expect(store.record(acpKey)).toMatchObject({ backend: "acp", launcherId: "goose-acp" });
+
+    await expect(
+      store.create({
+        target: { kind: "local", repoPath: "/repo" },
+        mode: "ask",
+        backend: "acp",
+        firstMessage: "Missing launcher",
+      }),
+    ).rejects.toThrow(/ACP custom launcher profile/i);
+
+    // Resuming preserves backend and launcherId.
+    host.status!(summary("s2", { backend: "acp", phase: "ended", conversation_id: "0d235a3d-03cf-44a9-ad04-effb59321456" }));
+    await store.resume(acpKey);
+    expect(host.started.at(-1)).toMatchObject({
+      repoPath: "/repo",
+      backend: "acp",
+      launcherId: "goose-acp",
+    });
+  });
 });

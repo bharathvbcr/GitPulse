@@ -27,6 +27,7 @@
 
 pub(crate) mod alerts;
 pub mod codex;
+pub(crate) mod guardrails;
 pub mod history;
 pub mod session;
 pub mod ssh;
@@ -361,6 +362,7 @@ fn worktree_root(repo_path: &str) -> Result<PathBuf, String> {
 
 fn start(
     state: &MaviState,
+    workbench: Option<&crate::workbench::WorkbenchState>,
     request: StartRequest,
     emit: session::Emit,
 ) -> Result<MaviSummary, CommandError> {
@@ -594,6 +596,18 @@ fn start(
         }
     };
     let summary = session.summary();
+    if let Some(wb) = workbench {
+        if let Some(handle) = guardrails::register_local_run(
+            wb,
+            &session.target,
+            &session.id,
+            session.backend,
+            &summary.mode,
+            session.started_at_ms,
+        ) {
+            session.attach_workbench_run(handle);
+        }
+    }
     let mut sessions = state.sessions.lock().unwrap_or_else(|p| p.into_inner());
     sessions.insert(id, session);
     // Forget the oldest ended threads past the bound.
@@ -666,11 +680,13 @@ fn tauri_emit(app: tauri::AppHandle) -> session::Emit {
 pub async fn cmd_mavi_start(
     app: tauri::AppHandle,
     state: tauri::State<'_, MaviState>,
+    workbench: tauri::State<'_, crate::workbench::WorkbenchState>,
     request: StartRequest,
 ) -> Result<MaviSummary, IpcError> {
     let state = state.inner().clone();
+    let workbench = workbench.inner().clone();
     let emit = tauri_emit(app);
-    off_thread(move || start(&state, request, emit)).await
+    off_thread(move || start(&state, Some(&workbench), request, emit)).await
 }
 
 /// Sends one user turn; returns the sequence number of its timeline line.
@@ -1109,7 +1125,7 @@ mod tests {
                 let mut req = request(mode, acknowledged);
                 req.host = Some("devbox".into());
                 req.dir = Some("~/repo".into());
-                let err = start(&state, req, emit.clone()).expect_err(mode);
+                let err = start(&state, None, req, emit.clone()).expect_err(mode);
                 assert_eq!(
                     err.message(),
                     SSH_UNGATED_REFUSAL,

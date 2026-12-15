@@ -581,17 +581,27 @@ fn json_token_u64(v: &serde_json::Value) -> u64 {
     0
 }
 
-fn parse_usage_detail(detail_json: Option<&str>) -> Option<(TokenUsage, Option<String>)> {
+fn parse_usage_detail(
+    detail_json: Option<&str>,
+) -> Option<(TokenUsage, Option<String>, Option<f64>)> {
     let raw = detail_json?;
     let val: serde_json::Value = serde_json::from_str(raw).ok()?;
-    let u = val.get("usage")?;
-    let usage = TokenUsage {
-        input: u.get("input").map(json_token_u64).unwrap_or(0),
-        output: u.get("output").map(json_token_u64).unwrap_or(0),
-        cache_read: u.get("cache_read").map(json_token_u64).unwrap_or(0),
-        cache_creation: u.get("cache_creation").map(json_token_u64).unwrap_or(0),
-    };
-    if usage.input == 0 && usage.output == 0 && usage.cache_read == 0 && usage.cache_creation == 0 {
+    let usage = val
+        .get("usage")
+        .map(|u| TokenUsage {
+            input: u.get("input").map(json_token_u64).unwrap_or(0),
+            output: u.get("output").map(json_token_u64).unwrap_or(0),
+            cache_read: u.get("cache_read").map(json_token_u64).unwrap_or(0),
+            cache_creation: u.get("cache_creation").map(json_token_u64).unwrap_or(0),
+        })
+        .unwrap_or_default();
+    let explicit_cost_usd = val
+        .get("cost_usd")
+        .and_then(|v| v.as_f64())
+        .filter(|c| c.is_finite() && *c > 0.0);
+    let has_tokens =
+        usage.input > 0 || usage.output > 0 || usage.cache_read > 0 || usage.cache_creation > 0;
+    if !has_tokens && explicit_cost_usd.is_none() {
         return None;
     }
     let model = val
@@ -600,7 +610,7 @@ fn parse_usage_detail(detail_json: Option<&str>) -> Option<(TokenUsage, Option<S
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    Some((usage, model))
+    Some((usage, model, explicit_cost_usd))
 }
 
 /// Evaluates solo daily/session runaway circuit breakers (100% local & free in Primary).
@@ -721,12 +731,24 @@ pub fn spend_summary_in_dir(
             if !ev.ts_utc.starts_with(&period_ym) {
                 continue;
             }
-            let Some((usage, model_opt)) = parse_usage_detail(ev.detail_json.as_deref()) else {
+            let Some((usage, model_opt, explicit_cost_usd)) =
+                parse_usage_detail(ev.detail_json.as_deref())
+            else {
                 continue;
             };
             let agent_kind = sanitize_agent_kind(ev.actor_id.as_deref().unwrap_or(&ev.actor_kind));
             let pricing = resolve_model_pricing(&catalog, model_opt.as_deref(), &agent_kind);
-            let nano = compute_cost_nano_usd(usage, pricing);
+            let has_tokens = usage.input > 0
+                || usage.output > 0
+                || usage.cache_read > 0
+                || usage.cache_creation > 0;
+            let nano = if has_tokens {
+                compute_cost_nano_usd(usage, pricing)
+            } else {
+                explicit_cost_usd
+                    .map(|usd| (usd * 1_000_000_000.0).round().clamp(0.0, u64::MAX as f64) as u64)
+                    .unwrap_or(0)
+            };
 
             month_nano = month_nano.saturating_add(nano);
             if ev.ts_utc.starts_with(today_prefix) {
@@ -846,8 +868,14 @@ pub fn hook_refusal_in_dir(
     if !breakers.enabled {
         return None;
     }
-    let Ok(summary) = spend_summary_in_dir(&repo_root, config_dir, None, None) else {
-        return None;
+    let summary = match spend_summary_in_dir(&repo_root, config_dir, None, None) {
+        Ok(summary) => summary,
+        Err(err) => {
+            return Some(format!(
+                "spend_breaker_unavailable: Could not read AI spend state ({}) while spend circuit breakers are enabled. Fix the ledger or disable the breaker in Settings to resume.",
+                err.message()
+            ));
+        }
     };
     if summary.breaker_status.daily_tripped {
         let detail = summary
@@ -1168,5 +1196,39 @@ mod tests {
         ] {
             assert!(validate_breaker_config(&bad).is_err());
         }
+    }
+
+    #[test]
+    fn hook_refusal_fails_closed_when_spend_state_cannot_be_read() {
+        let cfg_dir = tempfile::tempdir().unwrap();
+        save_breaker_config_in_dir(
+            cfg_dir.path(),
+            &SpendBreakerConfig {
+                enabled: true,
+                daily_cap_usd: Some(5.0),
+                session_cap_usd: None,
+            },
+        )
+        .unwrap();
+
+        // An untrusted git repository causes spend_summary_in_dir to return Err.
+        let repo = tempfile::tempdir().unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(repo.path())
+            .status()
+            .unwrap()
+            .success());
+
+        let refusal = hook_refusal_in_dir(
+            &repo.path().to_string_lossy(),
+            "sess-fail-closed",
+            Some(cfg_dir.path()),
+        );
+        let msg = refusal.expect("enabled breaker must fail closed when spend state is unreadable");
+        assert!(
+            msg.contains("spend_breaker_unavailable"),
+            "expected fail-closed refusal reason, got: {msg}"
+        );
     }
 }

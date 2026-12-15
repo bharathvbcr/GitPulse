@@ -248,7 +248,24 @@ describe("buildAgentModelOptions & filterAgentModels", () => {
     const defaults = options.filter((o) => o.isAgentDefault);
     expect(defaults.map((d) => ({ agent: d.agent, label: d.label, model: d.model }))).toEqual([
       { agent: "claude", label: "Claude Code", model: null },
+      { agent: "codex", label: "Codex", model: null },
+      { agent: "acp", label: "ACP", model: null },
       { agent: "agy", label: "Antigravity", model: null },
+    ]);
+
+    const withAcp = buildAgentModelOptions({
+      acpProfiles: [
+        { id: "goose-acp", label: "Goose ACP" },
+        { id: "goose-acp", label: "Duplicate" },
+      ],
+    });
+    expect(withAcp.filter((o) => o.agent === "acp" && !o.isAgentDefault)).toEqual([
+      expect.objectContaining({
+        id: "acp:goose-acp",
+        agent: "acp",
+        launcherId: "goose-acp",
+        label: "Goose ACP",
+      }),
     ]);
 
     const claudeIds = options.filter((o) => o.agent === "claude" && !o.isAgentDefault).map((o) => o.model);

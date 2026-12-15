@@ -1129,3 +1129,41 @@ fn an_enabled_watcher_still_sweeps() {
         .sweep_if_enabled(true, &world.store, &fake)
         .is_some());
 }
+
+#[test]
+fn mavi_attempt_branch_is_watched_and_records_ci_signals() {
+    let mavi_branch = "gitpulse/mavi-fix-retry-ab12";
+    let mavi_ref = format!("refs/heads/{mavi_branch}");
+    let found = candidate_of(
+        &run_row(json!({
+            "id": "mavi-run-1",
+            "task_id": "mavi-task-1",
+            "head_ref": mavi_ref,
+        })),
+        1_000,
+    )
+    .expect("mavi attempt branch should be a CI watch candidate");
+    assert!(found.attempt);
+    assert_eq!(found.branch.as_deref(), Some(mavi_branch));
+
+    let ci_fail = ci_run(42, "completed", "failure", mavi_branch);
+    let candidates = [found];
+    let matched =
+        matching(&candidates, &ci_fail).expect("CI run on gitpulse/mavi- branch should match");
+    assert_eq!(matched.run_id, "mavi-run-1");
+
+    let world = world();
+    let _repo = world.attempt("mavi1", Some(mavi_branch));
+    let fake = Fake::new();
+    let mut watcher = Watcher::default();
+    fake.say(listing(vec![ci_run(42, "in_progress", "", mavi_branch)]));
+    sweep(&mut watcher, &world, &fake);
+    fake.say(listing(vec![ci_fail]));
+    let report = sweep(&mut watcher, &world, &fake);
+    assert_eq!(
+        report.recorded, 1,
+        "CI signal should be recorded for Mavi attempt branch"
+    );
+    assert_eq!(world.inbox().len(), 1);
+    assert_eq!(world.inbox()[0]["signal"]["branch"], mavi_branch);
+}
