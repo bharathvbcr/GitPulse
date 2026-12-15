@@ -156,6 +156,28 @@ describe("maxOccupiedLane", () => {
     expect(maxOccupiedLane(danglingHop)).toBe(0);
   });
 
+  it("includes live bridge via_lane in maxOccupiedLane", () => {
+    const rows = [
+      row({
+        id: "m",
+        lane: 1,
+        active_lanes: [0, 1],
+        connections: [
+          {
+            from_lane: 1,
+            to_lane: 0,
+            to_row_offset: 3,
+            is_merge: true,
+            color_index: 0,
+            route: "bridge",
+            via_lane: 7,
+          },
+        ],
+      }),
+    ];
+    expect(maxOccupiedLane(rows)).toBe(7);
+  });
+
   it("stays zero for empty or NaN-only rows", () => {
     expect(maxOccupiedLane([])).toBe(0);
     expect(

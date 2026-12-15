@@ -24,7 +24,7 @@
 mod hermetic_env;
 
 use std::collections::{BTreeMap, BTreeSet};
-use waylode_lib::graph::{LaneSolver, RawCommitNode, VisualCommitRow};
+use waylode_lib::graph::{EdgeRoute, LaneSolver, RawCommitNode, VisualCommitRow};
 
 fn make_commit(id: &str, parents: Vec<&str>) -> RawCommitNode {
     RawCommitNode {
@@ -382,12 +382,14 @@ fn no_two_branches_share_a_column_on_any_row() {
                 if target <= i || target >= rows.len() {
                     continue;
                 }
-                // in flight across row i: it occupies from_lane (closing)
-                // or to_lane (merge peel) depending on shape; both recorded.
-                let lane = if conn.is_merge {
-                    conn.to_lane
-                } else {
-                    conn.from_lane
+                // in flight across row i: it occupies via_lane (bridge),
+                // to_lane (merge peel), or from_lane (closing/continuation).
+                let lane = match conn.route {
+                    EdgeRoute::Bridge => conn
+                        .via_lane
+                        .expect("Bridge edge must carry a via_lane column"),
+                    EdgeRoute::CornerAtStart => conn.to_lane,
+                    EdgeRoute::CornerAtEnd | EdgeRoute::Direct => conn.from_lane,
                 };
                 claims.entry(lane).or_default().insert(conn.color_index);
             }

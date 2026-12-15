@@ -187,4 +187,27 @@ describe("collectLongEdges", () => {
     collectLongEdges(rows, 60);
     expect(() => collectLongEdges(rows, 30)).toThrow(/threshold/);
   });
+
+  it("preserves explicit route and viaLane on bridge long edges", () => {
+    const rows = rowsWith([
+      conn({
+        to_row_offset: 100,
+        is_merge: true,
+        route: "bridge",
+        via_lane: 5,
+      }),
+    ]);
+    expect(collectLongEdges(rows, 60)).toEqual([
+      {
+        child: 3,
+        target: 103,
+        fromLane: 0,
+        toLane: 1,
+        colorIndex: 2,
+        isMerge: true,
+        route: "bridge",
+        viaLane: 5,
+      },
+    ]);
+  });
 });

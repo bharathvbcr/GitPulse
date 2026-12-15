@@ -28,7 +28,7 @@ mod common;
 
 use common::{interleave, Case, Report, Sample};
 use waylode_lib::diff::word_diff::{compute_word_diff, DiffChunkKind};
-use waylode_lib::graph::{LaneSolver, RawCommitNode};
+use waylode_lib::graph::{EdgeRoute, LaneSolver, RawCommitNode, MAINLINE_COLUMN};
 
 /// A line of about `chars` characters made of `word_N` tokens, and the same
 /// line with every seventh word replaced.
@@ -91,22 +91,124 @@ fn merge_heavy(cycles: usize) -> Vec<RawCommitNode> {
     commits
 }
 
+/// Monorepo-like pooled-merge history: concurrent worktree branches merge
+/// shared mainline commits across intermediate rows, exercising target-pooled
+/// bridge allocation.
+fn pooled_merges(cycles: usize) -> Vec<RawCommitNode> {
+    let mut commits = Vec::with_capacity(cycles * 6 + 1);
+    for i in (0..cycles).rev() {
+        let base = if i == 0 {
+            "root".to_string()
+        } else {
+            format!("m{}", i - 1)
+        };
+        commits.push(commit(
+            format!("a{i}"),
+            vec![format!("ap{i}"), base.clone()],
+        ));
+        commits.push(commit(
+            format!("b{i}"),
+            vec![format!("bp{i}"), base.clone()],
+        ));
+        commits.push(commit(format!("m{i}"), vec![base.clone()]));
+        commits.push(commit(format!("ap{i}"), vec![base.clone()]));
+        commits.push(commit(format!("bp{i}"), vec![base.clone()]));
+        commits.push(commit(format!("c{i}"), vec![format!("m{i}")]));
+    }
+    commits.push(commit("root".to_string(), vec![]));
+    commits
+}
+
 fn solve_case<'a>(name: &str, commits: &'a [RawCommitNode]) -> Case<'a> {
     Case::new(name, move || {
         let rows = LaneSolver::new(12).solve(commits);
-        let connections: usize = rows.iter().map(|r| r.connections.len()).sum();
-        let merges = rows.iter().filter(|r| r.is_merge).count();
+        let mut connections: u64 = 0;
+        let mut merges: u64 = 0;
+        let mut bridge_edges: u64 = 0;
+        let mut direct_edges: u64 = 0;
+        let mut edge_length: u64 = 0;
+        let mut bends: u64 = 0;
+        let mut overlaps: u64 = 0;
+        let mut active_sum: u64 = 0;
+        let mainline_tip_row = rows.iter().position(|r| r.is_mainline);
+
+        for (i, r) in rows.iter().enumerate() {
+            if r.is_merge {
+                merges += 1;
+            }
+            active_sum += r.active_lanes.len() as u64;
+            for c in &r.connections {
+                connections += 1;
+                if c.is_dangling {
+                    continue;
+                }
+                let target = i + c.to_row_offset as usize;
+                edge_length += u64::from(c.to_row_offset);
+                match c.route {
+                    EdgeRoute::Bridge => {
+                        bridge_edges += 1;
+                        bends += 2;
+                    }
+                    EdgeRoute::Direct => {
+                        direct_edges += 1;
+                        if c.from_lane != c.to_lane {
+                            bends += 1;
+                        }
+                    }
+                    EdgeRoute::CornerAtStart => {
+                        if c.from_lane != c.to_lane {
+                            bends += 1;
+                        }
+                        if c.is_merge && target < rows.len() {
+                            if let Some(ml_tip) = mainline_tip_row {
+                                if c.to_lane == MAINLINE_COLUMN && i < ml_tip {
+                                    overlaps += 1;
+                                }
+                            }
+                            if ((i + 1)..target).any(|mid| rows[mid].lane == c.to_lane) {
+                                overlaps += 1;
+                            }
+                        }
+                    }
+                    EdgeRoute::CornerAtEnd => {
+                        if c.from_lane != c.to_lane {
+                            bends += 1;
+                        }
+                    }
+                }
+            }
+        }
         let width = rows
             .iter()
-            .flat_map(|r| r.active_lanes.iter().copied())
+            .flat_map(|r| {
+                std::iter::once(r.lane)
+                    .chain(r.active_lanes.iter().copied())
+                    .chain(
+                        r.connections
+                            .iter()
+                            .filter(|c| !c.is_dangling)
+                            .flat_map(|c| std::iter::once(c.to_lane).chain(c.via_lane)),
+                    )
+            })
             .max()
             .map_or(0, |lane| u64::from(lane) + 1);
+        let mean_width = if rows.is_empty() {
+            0.0
+        } else {
+            active_sum as f64 / rows.len() as f64
+        };
         std::hint::black_box(&rows);
         Sample::default()
             .counter("rows", rows.len() as u64)
-            .counter("connections", connections as u64)
-            .counter("merges", merges as u64)
+            .counter("connections", connections)
+            .counter("merges", merges)
+            .counter("bridge_edges", bridge_edges)
+            .counter("direct_edges", direct_edges)
+            .counter("edge_length", edge_length)
+            .counter("bends", bends)
+            .counter("overlaps", overlaps)
             .counter("width", width)
+            .metric("mean_width", mean_width)
     })
 }
 
@@ -145,14 +247,15 @@ fn main() {
     let fixtures = [
         ("linear 10k", linear(10_000)),
         ("merge-heavy 10k", merge_heavy(1_666)),
+        ("pooled-merges 10k", pooled_merges(1_666)),
         ("linear 100k", linear(100_000)),
         ("merge-heavy 100k", merge_heavy(16_600)),
     ];
-    let small: Vec<Case> = fixtures[..2]
+    let small: Vec<Case> = fixtures[..3]
         .iter()
         .map(|(name, commits)| solve_case(&format!("lane_solver {name}"), commits))
         .collect();
-    let large: Vec<Case> = fixtures[2..]
+    let large: Vec<Case> = fixtures[3..]
         .iter()
         .map(|(name, commits)| solve_case(&format!("lane_solver {name}"), commits))
         .collect();

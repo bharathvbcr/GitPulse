@@ -457,4 +457,134 @@ describe("connector rails", () => {
       expect(bending).toBeGreaterThanOrEqual(10);
     });
   });
+
+  describe("bridge and direct routes", () => {
+    it("draws a bridge edge as a two-corner rail descending via_lane", () => {
+      const renderer = new GraphRenderer();
+      const { rowHeight } = renderer.getConfig();
+      const rows = [
+        row({
+          id: "merge",
+          lane: 1,
+          active_lanes: [1],
+          is_merge: true,
+          connections: [
+            {
+              from_lane: 1,
+              to_lane: 0,
+              to_row_offset: 4,
+              is_merge: true,
+              color_index: 0,
+              route: "bridge",
+              via_lane: 3,
+            },
+          ],
+        }),
+        row({ id: "m2", lane: 0, active_lanes: [0, 1] }),
+        row({ id: "m1", lane: 0, active_lanes: [0, 1] }),
+        row({ id: "f1", lane: 1, active_lanes: [0, 1] }),
+        row({ id: "m0", lane: 0, active_lanes: [0] }),
+      ];
+      const paths = renderPaths(renderer, rows);
+      const connector = paths.find((pts) => xSpread(pts) > 1);
+      expect(connector, "the bridge connector must be drawn").toBeDefined();
+
+      const xFrom = renderer.getLaneX(1);
+      const xVia = renderer.getLaneX(3);
+      const xTo = renderer.getLaneX(0);
+      const yFrom = renderer.getRowY(0, 0);
+      const yTo = renderer.getRowY(4, 0);
+
+      // Starts at (xFrom, yFrom) and ends at (xTo, yTo).
+      expect(connector![0].x).toBeCloseTo(xFrom, 1);
+      expect(connector![0].y).toBeCloseTo(yFrom, 1);
+      expect(connector![connector!.length - 1].x).toBeCloseTo(xTo, 1);
+      expect(connector![connector!.length - 1].y).toBeCloseTo(yTo, 1);
+
+      // Interior vertical descent sits strictly on xVia (never on xTo / column 0).
+      const band = rowHeight / 2 + 0.75;
+      const interior = connector!.filter((p) => p.y > yFrom + band && p.y < yTo - band);
+      expect(interior.length).toBeGreaterThan(0);
+      for (const p of interior) {
+        expect(Math.abs(p.x - xVia), "bridge interior must descend via_lane").toBeLessThanOrEqual(0.6);
+      }
+      assertRailEnvelope(connector!, rowHeight, "bridge rail");
+    });
+
+    it("draws a direct single-row merge as a smooth curve without a bridge lane", () => {
+      const renderer = new GraphRenderer();
+      const rows = [
+        row({
+          id: "merge",
+          lane: 1,
+          active_lanes: [0, 1],
+          is_merge: true,
+          connections: [
+            {
+              from_lane: 1,
+              to_lane: 0,
+              to_row_offset: 1,
+              is_merge: true,
+              color_index: 0,
+              route: "direct",
+            },
+          ],
+        }),
+        row({ id: "m1", lane: 0, active_lanes: [0] }),
+      ];
+      const { ctx, calls } = makeRecordingCtx(4000);
+      renderer.render(ctx, rows, 0, rows.length, 0, undefined, {
+        theme: THEME,
+        viewportHeight: 4000,
+      });
+      const paths = strokedPaths(calls);
+      const curve = paths.find((ops) => ops.some((o) => o.op === "bezier"));
+      expect(curve, "direct edge must stroke a smooth cubic curve").toBeDefined();
+      const pts = samplePath(curve!);
+      expect(pts[0].x).toBeCloseTo(renderer.getLaneX(1), 1);
+      expect(pts[0].y).toBeCloseTo(renderer.getRowY(0, 0), 1);
+      expect(pts[pts.length - 1].x).toBeCloseTo(renderer.getLaneX(0), 1);
+      expect(pts[pts.length - 1].y).toBeCloseTo(renderer.getRowY(1, 0), 1);
+    });
+
+    it("draws long bridge connectors down via_lane in drawLongConnectors", () => {
+      const renderer = new GraphRenderer();
+      const { rowHeight } = renderer.getConfig();
+      const rows: VisualCommitRow[] = Array.from({ length: 80 }, (_, i) =>
+        row({ id: `c${i}`, lane: 0, active_lanes: [0] }),
+      );
+      rows[0] = row({
+        id: "c0",
+        lane: 1,
+        active_lanes: [1],
+        is_merge: true,
+        connections: [
+          {
+            from_lane: 1,
+            to_lane: 0,
+            to_row_offset: 75,
+            is_merge: true,
+            color_index: 0,
+            route: "bridge",
+            via_lane: 4,
+          },
+        ],
+      });
+      const { ctx, calls } = makeRecordingCtx(4000);
+      renderer.drawLongConnectors(ctx, rows, 0, rows.length, 0, 4000, { theme: THEME });
+      const paths = strokedPaths(calls).map(samplePath);
+      const connector = paths.find((pts) => xSpread(pts) > 1);
+      expect(connector).toBeDefined();
+      const xVia = renderer.getLaneX(4);
+      const yFrom = renderer.getRowY(0, 0);
+      const yTo = renderer.getRowY(75, 0);
+      const interior = connector!.filter(
+        (p) => p.y > yFrom + rowHeight && p.y < yTo - rowHeight,
+      );
+      expect(interior.length).toBeGreaterThan(0);
+      for (const p of interior) {
+        expect(Math.abs(p.x - xVia)).toBeLessThanOrEqual(0.6);
+      }
+    });
+  });
 });

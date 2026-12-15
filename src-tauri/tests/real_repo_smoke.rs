@@ -23,8 +23,9 @@ use waylode_lib::analyzer::CommitFilter;
 use waylode_lib::commands::{assemble_commit_graph, resolve_mainline_hint, GraphNotes};
 use waylode_lib::engine::GitReader;
 use waylode_lib::graph::{
-    hidden_ref_warning, list_ref_decorations, probe_hidden_history, LaneSolver, MainlineHint,
-    RawCommitNode, RefKind, RefScope, VisualCommitRow, MAINLINE_COLOR, MAINLINE_COLUMN,
+    hidden_ref_warning, list_ref_decorations, probe_hidden_history, EdgeRoute, LaneSolver,
+    MainlineHint, RawCommitNode, RefKind, RefScope, VisualCommitRow, MAINLINE_COLOR,
+    MAINLINE_COLUMN,
 };
 
 /// The repository the smoke run reads, from `GITPULSE_SMOKE_REPO`.
@@ -88,6 +89,7 @@ fn check_stable_column_invariants(commits: &[RawCommitNode], rows: &[VisualCommi
                 .insert(row.active_lane_colors[l]);
         }
     }
+    let mainline_tip_row = rows.iter().position(|r| r.is_mainline);
     for (i, row) in rows.iter().enumerate() {
         for (k, conn) in row.connections.iter().enumerate() {
             assert_eq!(conn.from_lane, row.lane);
@@ -113,13 +115,59 @@ fn check_stable_column_invariants(commits: &[RawCommitNode], rows: &[VisualCommi
                 conn.to_lane, rows[t].lane,
                 "edge lands beside its parent's column at row {i}"
             );
-            let lane = if conn.is_merge {
-                conn.to_lane
-            } else {
-                conn.from_lane
-            };
-            for claim_row in claims.iter_mut().take(t + 1).skip(i) {
-                claim_row.entry(lane).or_default().insert(conn.color_index);
+            match conn.route {
+                EdgeRoute::Bridge => {
+                    let via = conn
+                        .via_lane
+                        .expect("Bridge edge must carry a via_lane column");
+                    assert_ne!(via, MAINLINE_COLUMN, "row {i} bridge stole column 0");
+                    for r in (i + 1)..t {
+                        assert_ne!(
+                            rows[r].lane, via,
+                            "row {i} bridge via_lane {via} overlaps node on row {r}"
+                        );
+                    }
+                    for claim_row in claims.iter_mut().take(t + 1).skip(i) {
+                        claim_row.entry(via).or_default().insert(conn.color_index);
+                    }
+                }
+                EdgeRoute::Direct => {
+                    assert!(
+                        t == i + 1 || conn.from_lane == conn.to_lane,
+                        "row {i} cross-lane Direct edge spans > 1 row"
+                    );
+                }
+                EdgeRoute::CornerAtStart => {
+                    if conn.is_merge {
+                        if let Some(ml_tip) = mainline_tip_row {
+                            assert!(
+                                !(conn.to_lane == MAINLINE_COLUMN && i < ml_tip),
+                                "row {i} merge draws on column 0 above mainline tip {ml_tip}"
+                            );
+                        }
+                        for r in (i + 1)..t {
+                            assert_ne!(
+                                rows[r].lane, conn.to_lane,
+                                "row {i} CornerAtStart merge overlaps node on to_lane {} at row {r}",
+                                conn.to_lane
+                            );
+                        }
+                    }
+                    for claim_row in claims.iter_mut().take(t + 1).skip(i) {
+                        claim_row
+                            .entry(conn.to_lane)
+                            .or_default()
+                            .insert(conn.color_index);
+                    }
+                }
+                EdgeRoute::CornerAtEnd => {
+                    for claim_row in claims.iter_mut().take(t + 1).skip(i) {
+                        claim_row
+                            .entry(conn.from_lane)
+                            .or_default()
+                            .insert(conn.color_index);
+                    }
+                }
             }
         }
     }
@@ -187,7 +235,7 @@ fn check_stable_column_invariants(commits: &[RawCommitNode], rows: &[VisualCommi
                     r.connections
                         .iter()
                         .filter(|c| !c.is_dangling)
-                        .map(|c| c.to_lane),
+                        .flat_map(|c| std::iter::once(c.to_lane).chain(c.via_lane)),
                 )
         })
         .max()

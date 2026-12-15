@@ -1,4 +1,4 @@
-import type { LaneConnection, VisualCommitRow } from "./GraphRenderer";
+import type { EdgeRoute, LaneConnection, VisualCommitRow } from "./GraphRenderer";
 
 /**
  * Incoming-edge index over solved graph rows.
@@ -127,6 +127,8 @@ export interface LongEdge {
   toLane: number;
   colorIndex: number;
   isMerge: boolean;
+  route?: EdgeRoute;
+  viaLane?: number;
 }
 
 const longEdgeCache = new WeakMap<VisualCommitRow[], LongEdge[]>();
@@ -177,14 +179,19 @@ export function collectLongEdges(
       if (!Number.isFinite(conn.to_lane)) continue;
       const fromLane = Number.isFinite(conn.from_lane) ? conn.from_lane : rows[i].lane;
       if (!Number.isFinite(fromLane)) continue;
-      edges.push({
+      const edge: LongEdge = {
         child: i,
         target,
         fromLane,
         toLane: conn.to_lane,
         colorIndex: conn.color_index,
         isMerge: conn.is_merge,
-      });
+      };
+      if (conn.route !== undefined) edge.route = conn.route;
+      if (conn.via_lane !== undefined && Number.isFinite(conn.via_lane)) {
+        edge.viaLane = conn.via_lane;
+      }
+      edges.push(edge);
     }
   }
   longEdgeCache.set(rows, edges);

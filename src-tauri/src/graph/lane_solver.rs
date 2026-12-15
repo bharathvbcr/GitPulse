@@ -19,6 +19,28 @@ pub struct RawCommitNode {
 /// with no parent ids at all is.
 pub const UNKNOWN_PARENT: &str = "";
 
+/// Explicit routing geometry chosen by [`LaneSolver`] for a [`LaneConnection`].
+///
+/// The renderer draws the chosen route verbatim without re-solving:
+/// - `CornerAtStart`: horizontal on child row, quarter-turn, vertical down `to_lane`
+///   (spawned merge peels whose `to_lane` is exclusively reserved).
+/// - `CornerAtEnd`: vertical down `from_lane`, quarter-turn, horizontal on parent row
+///   (first-parent continuations and closing edges).
+/// - `Bridge`: two-corner rail stepping from `from_lane` to an exclusive `via_lane`
+///   at the child row, descending `via_lane`, then stepping to `to_lane` at the
+///   parent row (multi-row merges into already-owned segments, pooled per target).
+/// - `Direct`: smooth single-row curve with no intermediate rows (`to_row_offset == 1`),
+///   or a same-lane edge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeRoute {
+    CornerAtStart,
+    #[default]
+    CornerAtEnd,
+    Bridge,
+    Direct,
+}
+
 /// A visual connection link drawn between rows.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LaneConnection {
@@ -36,6 +58,14 @@ pub struct LaneConnection {
     /// happens to sit on the next row. A dangling edge is drawn as a stub that
     /// stops instead.
     pub is_dangling: bool,
+    /// Explicit connector geometry chosen by the solver. `default` keeps rows
+    /// serialized before the field existed deserializable.
+    #[serde(default)]
+    pub route: EdgeRoute,
+    /// Exclusive descent column for [`EdgeRoute::Bridge`] edges. Omitted on the
+    /// wire for non-bridge edges.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via_lane: Option<u32>,
 }
 
 /// Calculated visual representation of a single commit row in the graph.
@@ -165,6 +195,10 @@ struct Segment {
     /// other branch is ever drawn on it — above the mainline's tip, below
     /// its root, or in any hole between its commits.
     pinned: bool,
+    /// Connector-only bridge segment: reserves an exclusive column in Pass 2
+    /// for multi-row merges targeting an already-owned `(owner, parent_row)`,
+    /// without appearing in `active_lanes` or consuming a palette color slot.
+    connector_only: bool,
     column: u32,
     color: u32,
 }
@@ -178,6 +212,21 @@ impl Segment {
             close_target: None,
             dangling_tail: false,
             pinned: false,
+            connector_only: false,
+            column: 0,
+            color: 0,
+        }
+    }
+
+    fn new_bridge(min_child_row: usize, parent_row: usize) -> Self {
+        Self {
+            alloc_from: min_child_row,
+            visual_from: min_child_row,
+            last_row: parent_row,
+            close_target: None,
+            dangling_tail: false,
+            pinned: false,
+            connector_only: true,
             column: 0,
             color: 0,
         }
@@ -207,7 +256,18 @@ enum ConnSpec {
     /// a fading stub on the child's own lane, never a line into a real row.
     Dangling,
     /// Live edge into `segment`'s column, landing on `target_row`.
-    Edge { segment: usize, target_row: usize },
+    Edge {
+        segment: usize,
+        target_row: usize,
+        route: EdgeRoute,
+    },
+    /// Multi-row merge into an already-owned `owner_segment` at `target_row`,
+    /// routed down a target-pooled connector-only `bridge_segment`.
+    Bridge {
+        owner_segment: usize,
+        bridge_segment: usize,
+        target_row: usize,
+    },
 }
 
 /// Rows of the first-parent chain starting at `from`, tip first, strictly
@@ -361,6 +421,10 @@ impl LaneSolver {
         // ---- Pass 1: build segments and per-row connection specs. -------
         let mut seg_of_row: Vec<usize> = vec![0; n];
         let mut conn_specs: Vec<Vec<ConnSpec>> = Vec::with_capacity(n);
+        // Target-pooled connector-only bridge segments keyed by `(owner_seg, parent_row)`.
+        // Pass 1 walks rows in ascending order, so the first child targeting
+        // `(owner, parent_row)` establishes `min_child_row` (`alloc_from`).
+        let mut bridge_by_target: HashMap<(usize, usize), usize> = HashMap::new();
 
         for (i, commit) in commits.iter().enumerate() {
             let seg_id = match pending.remove(commit.id.as_str()) {
@@ -404,6 +468,7 @@ impl LaneSolver {
                             specs.push(ConnSpec::Edge {
                                 segment: owner,
                                 target_row: parent_row,
+                                route: EdgeRoute::CornerAtEnd,
                             });
                             let seg = &mut segments[seg_id];
                             seg.close_target =
@@ -418,6 +483,7 @@ impl LaneSolver {
                             specs.push(ConnSpec::Edge {
                                 segment: seg_id,
                                 target_row: parent_row,
+                                route: EdgeRoute::CornerAtEnd,
                             });
                         }
                         None => {
@@ -425,15 +491,37 @@ impl LaneSolver {
                             specs.push(ConnSpec::Edge {
                                 segment: seg_id,
                                 target_row: parent_row,
+                                route: EdgeRoute::CornerAtEnd,
                             });
                         }
                     }
                     continues_below = true;
                 } else if let Some(&owner) = pending.get(parent_id.as_str()) {
-                    specs.push(ConnSpec::Edge {
-                        segment: owner,
-                        target_row: parent_row,
-                    });
+                    if owner == seg_id || parent_row == i + 1 {
+                        // Same-lane edge (e.g. duplicate parent) or single-row
+                        // owned-segment merge: zero intermediate rows exist, so
+                        // no bridge lane is needed.
+                        specs.push(ConnSpec::Edge {
+                            segment: owner,
+                            target_row: parent_row,
+                            route: EdgeRoute::Direct,
+                        });
+                    } else {
+                        // Multi-row owned-segment merge (`parent_row > i + 1`,
+                        // `owner != seg_id`): pool onto one connector-only
+                        // bridge segment keyed by `(owner, parent_row)`.
+                        let bridge_segment = *bridge_by_target
+                            .entry((owner, parent_row))
+                            .or_insert_with(|| {
+                                segments.push(Segment::new_bridge(i, parent_row));
+                                segments.len() - 1
+                            });
+                        specs.push(ConnSpec::Bridge {
+                            owner_segment: owner,
+                            bridge_segment,
+                            target_row: parent_row,
+                        });
+                    }
                 } else if !continues_below && seg_id != MAINLINE_SEGMENT {
                     // Dead first parent: this live merged-in parent continues
                     // the segment in place, straight down the same column.
@@ -441,6 +529,7 @@ impl LaneSolver {
                     specs.push(ConnSpec::Edge {
                         segment: seg_id,
                         target_row: parent_row,
+                        route: EdgeRoute::CornerAtEnd,
                     });
                     continues_below = true;
                 } else {
@@ -453,6 +542,7 @@ impl LaneSolver {
                     specs.push(ConnSpec::Edge {
                         segment: spawned,
                         target_row: parent_row,
+                        route: EdgeRoute::CornerAtStart,
                     });
                 }
             }
@@ -475,18 +565,22 @@ impl LaneSolver {
         }
 
         // ---- Pass 2: interval column allocation + colors. ---------------
-        // Segments were created in nondecreasing `alloc_from` order (the
-        // mainline at row 0, tips at their own row, spawns at their merge
-        // row), so creation order IS the sweep order. Lowest-free-column
-        // greedy over intervals is optimal: width == maximum number of
-        // concurrently reserved columns, the mainline's whole-window
-        // reservation included. The mainline is swept first from row 0, so
-        // it takes column 0 and — reserved to the window's end — keeps it.
+        // Sweep all branch and connector-only bridge segments in sorted
+        // `(alloc_from, index)` order. Lowest-free-column greedy over intervals
+        // is optimal: width == maximum number of concurrently reserved columns,
+        // the mainline's whole-window reservation included. The mainline is
+        // index 0 at row 0, so it takes column 0 and — reserved to the window's
+        // end — keeps it, guaranteeing every bridge receives an exclusive
+        // `via_lane` outside `MAINLINE_COLUMN`.
+        let mut sweep_order: Vec<usize> = (0..segments.len()).collect();
+        sweep_order.sort_by_key(|&s| (segments[s].alloc_from, s));
+
         let mut width: u32 = 0;
         {
             let mut free: BTreeSet<u32> = BTreeSet::new();
             let mut busy: BinaryHeap<Reverse<(usize, u32)>> = BinaryHeap::new();
-            for seg in segments.iter_mut() {
+            for &s in &sweep_order {
+                let seg = &mut segments[s];
                 let start = seg.alloc_from;
                 while let Some(&Reverse((until, column))) = busy.peek() {
                     if until < start {
@@ -523,6 +617,9 @@ impl LaneSolver {
         // deterministic, unavoidable collision. The mainline is swept first
         // with the cursor at MAINLINE_COLOR, so it always paints in that
         // slot and holds it for the whole window.
+        //
+        // Connector-only bridge segments are skipped here: their edges paint
+        // in their target owner's color and must not consume a palette slot.
         {
             /// Rows between a column's previous occupant ending and its next
             /// beginning under which the two still read as one line.
@@ -534,7 +631,11 @@ impl LaneSolver {
             // Per column: (alloc_until, color) of its latest occupant so far.
             // Allocation order is start order, so this IS the predecessor.
             let mut column_history: Vec<Option<(usize, u32)>> = vec![None; width as usize];
-            for seg in segments.iter_mut() {
+            for &s in &sweep_order {
+                let seg = &mut segments[s];
+                if seg.connector_only {
+                    continue;
+                }
                 let start = seg.alloc_from;
                 while let Some(&Reverse((until, color))) = expiry.peek() {
                     if until < start {
@@ -584,10 +685,14 @@ impl LaneSolver {
         // ---- Pass 3: emit rows. ------------------------------------------
         // Sweep the visual spans so each row snapshots exactly the columns
         // occupied by a node, a pass-through, or a pending reservation —
-        // sorted ascending by construction (BTreeMap keys).
+        // sorted ascending by construction (BTreeMap keys). Connector-only
+        // bridge segments are excluded from `active_lanes`.
         let mut starts_at: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
         let mut ends_before: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
         for (s, seg) in segments.iter().enumerate() {
+            if seg.connector_only {
+                continue;
+            }
             starts_at[seg.visual_from.min(n)].push(s);
             ends_before[(seg.last_row + 1).min(n)].push(s);
         }
@@ -624,10 +729,13 @@ impl LaneSolver {
                         is_merge: k > 0,
                         color_index: color,
                         is_dangling: true,
+                        route: EdgeRoute::CornerAtEnd,
+                        via_lane: None,
                     },
                     ConnSpec::Edge {
                         segment,
                         target_row,
+                        route,
                     } => LaneConnection {
                         from_lane: lane,
                         to_lane: segments[*segment].column,
@@ -644,7 +752,27 @@ impl LaneSolver {
                             segments[*segment].color
                         },
                         is_dangling: false,
+                        route: *route,
+                        via_lane: None,
                     },
+                    ConnSpec::Bridge {
+                        owner_segment,
+                        bridge_segment,
+                        target_row,
+                    } => {
+                        let bridge_col = segments[*bridge_segment].column;
+                        debug_assert_ne!(bridge_col, MAINLINE_COLUMN);
+                        LaneConnection {
+                            from_lane: lane,
+                            to_lane: segments[*owner_segment].column,
+                            to_row_offset: (target_row - i) as u32,
+                            is_merge: true,
+                            color_index: segments[*owner_segment].color,
+                            is_dangling: false,
+                            route: EdgeRoute::Bridge,
+                            via_lane: Some(bridge_col),
+                        }
+                    }
                 })
                 .collect();
 
@@ -1393,5 +1521,142 @@ mod tests {
         assert_eq!(lane_of(&rows, "f2"), 1);
         assert_eq!(lane_of(&rows, "f1"), 1);
         assert_eq!(lane_of(&rows, "g1"), 2);
+    }
+
+    #[test]
+    fn test_owned_merge_multi_row_uses_bridge_lane_not_in_active_lanes() {
+        // Feature branch f2 merges mainline commit m0 while m2 and m1 sit on
+        // column 0 in between. The merge edge must use an exclusive bridge lane
+        // outside column 0, omit it from active_lanes, and paint in main's color.
+        let commits = vec![
+            make_commit("f2", vec!["f1", "m0"]),
+            make_commit("m2", vec!["m1"]),
+            make_commit("m1", vec!["m0"]),
+            make_commit("f1", vec!["m0"]),
+            make_commit("m0", vec![]),
+        ];
+        let rows = LaneSolver::new(12).solve_with_mainline(&commits, &hint(&["m2"], None));
+        assert_eq!(lane_of(&rows, "m2"), MAINLINE_COLUMN);
+        assert_eq!(lane_of(&rows, "f2"), 1);
+        let merge_conn = &rows[0].connections[1];
+        assert!(merge_conn.is_merge);
+        assert_eq!(merge_conn.from_lane, 1);
+        assert_eq!(merge_conn.to_lane, MAINLINE_COLUMN);
+        assert_eq!(merge_conn.to_row_offset, 4);
+        assert_eq!(merge_conn.route, EdgeRoute::Bridge);
+        assert_eq!(merge_conn.color_index, MAINLINE_COLOR);
+        let bridge_col = merge_conn
+            .via_lane
+            .expect("Bridge edge must carry via_lane");
+        assert_ne!(bridge_col, MAINLINE_COLUMN);
+        assert_ne!(bridge_col, rows[0].lane);
+        for row in &rows {
+            assert!(
+                !row.active_lanes.contains(&bridge_col),
+                "bridge column {} must never appear in active_lanes (found on row {})",
+                bridge_col,
+                row.id
+            );
+        }
+    }
+
+    #[test]
+    fn test_concurrent_merges_targeting_same_commit_pool_bridge_lane() {
+        // Two feature branches both merge the same mainline commit m0 across
+        // intermediate mainline commits: both must share one pooled bridge column.
+        let commits = vec![
+            make_commit("f2", vec!["f1", "m0"]),
+            make_commit("g2", vec!["g1", "m0"]),
+            make_commit("m2", vec!["m1"]),
+            make_commit("m1", vec!["m0"]),
+            make_commit("f1", vec!["m0"]),
+            make_commit("g1", vec!["m0"]),
+            make_commit("m0", vec![]),
+        ];
+        let rows = LaneSolver::new(12).solve_with_mainline(&commits, &hint(&["m2"], None));
+        let f_conn = &rows[0].connections[1];
+        let g_conn = &rows[1].connections[1];
+        assert_eq!(f_conn.route, EdgeRoute::Bridge);
+        assert_eq!(g_conn.route, EdgeRoute::Bridge);
+        assert!(f_conn.via_lane.is_some());
+        assert_eq!(
+            f_conn.via_lane, g_conn.via_lane,
+            "concurrent merges targeting the same (owner, parent_row) must share one bridge rail"
+        );
+        assert_eq!(f_conn.color_index, MAINLINE_COLOR);
+        assert_eq!(g_conn.color_index, MAINLINE_COLOR);
+    }
+
+    #[test]
+    fn test_owned_merge_single_row_uses_direct_without_bridge() {
+        // Feature commit f2 merges mainline commit m1 on the immediately next row
+        // (to_row_offset == 1): zero intermediate rows exist, so route is Direct
+        // with no bridge lane allocated.
+        let commits = vec![
+            make_commit("m2", vec!["m1"]),
+            make_commit("f2", vec!["f1", "m1"]),
+            make_commit("m1", vec!["m0"]),
+            make_commit("f1", vec!["m0"]),
+            make_commit("m0", vec![]),
+        ];
+        let rows = LaneSolver::new(12).solve_with_mainline(&commits, &hint(&["m2"], None));
+        let merge_conn = &rows[1].connections[1];
+        assert!(merge_conn.is_merge);
+        assert_eq!(merge_conn.to_row_offset, 1);
+        assert_eq!(merge_conn.route, EdgeRoute::Direct);
+        assert_eq!(merge_conn.via_lane, None);
+        assert_eq!(merge_conn.from_lane, 1);
+        assert_eq!(merge_conn.to_lane, MAINLINE_COLUMN);
+    }
+
+    #[test]
+    fn test_merges_above_mainline_tip_keep_column_zero_empty_and_use_bridge() {
+        // Worktree branches above mainline.visual_from merge m2 (mainline tip)
+        // across intermediate worktree rows: column 0 stays empty above m2 and
+        // the merge uses a bridge lane outside column 0.
+        let commits = vec![
+            make_commit("w2", vec!["w1", "m2"]),
+            make_commit("w1", vec!["m2"]),
+            make_commit("m2", vec!["m1"]),
+            make_commit("m1", vec![]),
+        ];
+        let rows = LaneSolver::new(12).solve_with_mainline(&commits, &hint(&["m2"], None));
+        for row in &rows[..2] {
+            assert!(!row.active_lanes.contains(&MAINLINE_COLUMN));
+        }
+        let merge_conn = &rows[0].connections[1];
+        assert_eq!(merge_conn.route, EdgeRoute::Bridge);
+        assert_ne!(merge_conn.via_lane, Some(MAINLINE_COLUMN));
+        assert!(merge_conn.via_lane.is_some());
+    }
+
+    #[test]
+    fn test_lane_connection_serde_backward_compatibility() {
+        // Legacy payload without `route` or `via_lane` must still deserialize.
+        let legacy = r#"{
+            "from_lane": 1,
+            "to_lane": 0,
+            "to_row_offset": 3,
+            "is_merge": false,
+            "color_index": 2,
+            "is_dangling": false
+        }"#;
+        let conn: LaneConnection = serde_json::from_str(legacy).expect("legacy json deserializes");
+        assert_eq!(conn.route, EdgeRoute::CornerAtEnd);
+        assert_eq!(conn.via_lane, None);
+
+        // Non-bridge connections omit `via_lane` on the wire.
+        let encoded = serde_json::to_string(&conn).expect("serialize");
+        assert!(!encoded.contains("via_lane"));
+
+        // Bridge connections serialize snake_case route and `via_lane`.
+        let bridge = LaneConnection {
+            route: EdgeRoute::Bridge,
+            via_lane: Some(4),
+            ..conn
+        };
+        let bridge_json = serde_json::to_string(&bridge).expect("serialize bridge");
+        assert!(bridge_json.contains(r#""route":"bridge""#));
+        assert!(bridge_json.contains(r#""via_lane":4"#));
     }
 }

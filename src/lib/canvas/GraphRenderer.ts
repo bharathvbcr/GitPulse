@@ -12,6 +12,8 @@ import {
 } from "./graphEdges";
 import { collectLiveLanes, liveLanesByRow, maxOccupiedLane } from "./laneDisplay";
 
+export type EdgeRoute = "corner_at_start" | "corner_at_end" | "bridge" | "direct";
+
 export interface LaneConnection {
   from_lane: number;
   to_lane: number;
@@ -20,6 +22,10 @@ export interface LaneConnection {
   color_index: number;
   /** True when the parent is outside the loaded window: the edge leaves the graph. */
   is_dangling?: boolean;
+  /** Explicit connector geometry chosen by LaneSolver. */
+  route?: EdgeRoute;
+  /** Exclusive descent column for `bridge` edges. */
+  via_lane?: number;
 }
 
 export interface VisualCommitRow {
@@ -405,18 +411,31 @@ function closingSpansByLane(rows: readonly VisualCommitRow[]): Map<number, Closi
     const conns = rows[i].connections;
     if (!conns) continue;
     for (const conn of conns) {
-      if (conn.is_dangling || conn.is_merge) continue;
-      if (!Number.isFinite(conn.from_lane) || conn.from_lane < 0) continue;
-      if (conn.from_lane === conn.to_lane) continue;
+      if (conn.is_dangling) continue;
       const target = connectionTargetIndex(i, conn.to_row_offset, rows.length);
       if (target === null || target <= i + 1) continue;
-      let spans = map.get(conn.from_lane);
+      let spanLane: number;
+      if (conn.route === "bridge") {
+        if (typeof conn.via_lane !== "number" || !Number.isFinite(conn.via_lane) || conn.via_lane < 0) {
+          continue;
+        }
+        spanLane = conn.via_lane;
+      } else {
+        if (conn.is_merge || conn.route === "direct") continue;
+        if (!Number.isFinite(conn.from_lane) || conn.from_lane < 0) continue;
+        if (conn.from_lane === conn.to_lane) continue;
+        spanLane = conn.from_lane;
+      }
+      let spans = map.get(spanLane);
       if (!spans) {
         spans = { starts: [], ends: [], child: [] };
-        map.set(conn.from_lane, spans);
+        map.set(spanLane, spans);
       }
       // Build order ascends in child row, so starts are non-decreasing and
-      // binary search needs no sort.
+      // binary search needs no sort. For pooled bridge rails sharing one
+      // via_lane toward the same target, scanning backward from the greatest
+      // start <= rowIdx resolves hover hits to the nearest child commit on
+      // that confluence bus.
       spans.starts.push(i + 1);
       spans.ends.push(target - 1);
       spans.child.push(i);
@@ -840,6 +859,10 @@ export class GraphRenderer {
             continue;
           }
 
+          const xVia =
+            conn.via_lane !== undefined && Number.isFinite(conn.via_lane)
+              ? this.getLaneX(conn.via_lane)
+              : undefined;
           ctx.strokeStyle = getBranchColor(conn.color_index, theme.appearance ?? "dark");
           ctx.beginPath();
           this.strokeConnector(
@@ -849,6 +872,8 @@ export class GraphRenderer {
             this.getLaneX(conn.to_lane),
             yTo,
             conn.is_merge,
+            conn.route,
+            xVia,
           );
           ctx.stroke();
         }
@@ -1203,6 +1228,8 @@ export class GraphRenderer {
       yTo: number;
       colorIndex: number;
       isMerge: boolean;
+      route?: EdgeRoute;
+      viaLane?: number;
     };
     const edges: VisibleLongEdge[] = [];
     for (const e of collectLongEdges(rows, LOOKBACK_ROWS)) {
@@ -1224,6 +1251,8 @@ export class GraphRenderer {
         yTo,
         colorIndex: e.colorIndex,
         isMerge: e.isMerge,
+        route: e.route,
+        viaLane: e.viaLane,
       });
     }
     if (edges.length === 0) return;
@@ -1236,6 +1265,10 @@ export class GraphRenderer {
 
       const appearance = theme.appearance ?? "dark";
       for (const e of edges) {
+        const xVia =
+          e.viaLane !== undefined && Number.isFinite(e.viaLane)
+            ? this.getLaneX(e.viaLane)
+            : undefined;
         ctx.strokeStyle = getBranchColor(e.colorIndex, appearance);
         ctx.beginPath();
         this.strokeConnector(
@@ -1245,6 +1278,8 @@ export class GraphRenderer {
           this.getLaneX(e.toLane),
           e.yTo,
           e.isMerge,
+          e.route,
+          xVia,
         );
         ctx.stroke();
       }
@@ -1307,16 +1342,98 @@ export class GraphRenderer {
     xTo: number,
     yTo: number,
     isMerge: boolean,
+    route?: EdgeRoute,
+    xVia?: number,
   ): void {
-    if (Math.abs(xFrom - xTo) < 0.5 || yTo <= yFrom) {
+    if (yTo <= yFrom) {
       ctx.moveTo(xFrom, yFrom);
       ctx.lineTo(xTo, yTo);
       return;
     }
-    if (isMerge) {
+    const effectiveRoute: EdgeRoute = route ?? (isMerge ? "corner_at_start" : "corner_at_end");
+    if (effectiveRoute === "bridge" && xVia !== undefined && Number.isFinite(xVia)) {
+      this.bridgeRail(ctx, xFrom, yFrom, xVia, xTo, yTo);
+      return;
+    }
+    if (Math.abs(xFrom - xTo) < 0.5) {
+      ctx.moveTo(xFrom, yFrom);
+      ctx.lineTo(xTo, yTo);
+      return;
+    }
+    if (effectiveRoute === "direct") {
+      const midY = (yFrom + yTo) / 2;
+      ctx.moveTo(xFrom, yFrom);
+      ctx.bezierCurveTo(xFrom, midY, xTo, midY, xTo, yTo);
+      return;
+    }
+    if (effectiveRoute === "corner_at_start") {
       this.cornerAtStart(ctx, xFrom, yFrom, xTo, yTo);
     } else {
       this.cornerAtEnd(ctx, xFrom, yFrom, xTo, yTo);
+    }
+  }
+
+  /**
+   * Two-corner confluence rail for `bridge` edges: horizontal from `xFrom` to
+   * `xVia` at `yFrom`, quarter-turn into `xVia`, straight vertical down `xVia`,
+   * quarter-turn out of `xVia` at `yTo`, horizontal from `xVia` to `xTo`.
+   */
+  private bridgeRail(
+    ctx: CanvasRenderingContext2D,
+    xFrom: number,
+    yFrom: number,
+    xVia: number,
+    xTo: number,
+    yTo: number,
+  ): void {
+    if (Math.abs(xFrom - xVia) < 0.5) {
+      this.cornerAtEnd(ctx, xVia, yFrom, xTo, yTo);
+      return;
+    }
+    if (Math.abs(xVia - xTo) < 0.5) {
+      this.cornerAtStart(ctx, xFrom, yFrom, xVia, yTo);
+      return;
+    }
+    const halfSpanY = (yTo - yFrom) / 2;
+    const r1 = this.cornerRadius(halfSpanY, xVia - xFrom);
+    const r2 = this.cornerRadius(halfSpanY, xTo - xVia);
+    const sgn1 = xVia > xFrom ? 1 : -1;
+    const sgn2 = xTo > xVia ? 1 : -1;
+
+    ctx.moveTo(xFrom, yFrom);
+    let vertStartY = yFrom;
+    if (r1 < 0.75) {
+      ctx.lineTo(xVia, yFrom);
+    } else {
+      const turn1StartX = xVia - sgn1 * r1;
+      if (Math.abs(turn1StartX - xFrom) > 0.1) ctx.lineTo(turn1StartX, yFrom);
+      ctx.bezierCurveTo(
+        xVia - sgn1 * r1 * (1 - QUARTER_ARC_K),
+        yFrom,
+        xVia,
+        yFrom + r1 * (1 - QUARTER_ARC_K),
+        xVia,
+        yFrom + r1,
+      );
+      vertStartY = yFrom + r1;
+    }
+
+    const vertEndY = r2 < 0.75 ? yTo : yTo - r2;
+    if (vertEndY > vertStartY + 0.1) ctx.lineTo(xVia, vertEndY);
+
+    if (r2 < 0.75) {
+      ctx.lineTo(xVia, yTo);
+      ctx.lineTo(xTo, yTo);
+    } else {
+      ctx.bezierCurveTo(
+        xVia,
+        yTo - r2 * (1 - QUARTER_ARC_K),
+        xVia + sgn2 * r2 * (1 - QUARTER_ARC_K),
+        yTo,
+        xVia + sgn2 * r2,
+        yTo,
+      );
+      if (Math.abs(xTo - (xVia + sgn2 * r2)) > 0.1) ctx.lineTo(xTo, yTo);
     }
   }
 

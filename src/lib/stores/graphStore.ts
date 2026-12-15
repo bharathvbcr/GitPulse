@@ -391,7 +391,9 @@ function emptyVisible(
 
 /** Structural fingerprint of one rendered lane connection. */
 function laneConnectionSignature(c: LaneConnection): string {
-  return `${c.from_lane}>${c.to_lane}@${c.to_row_offset}${c.is_merge ? "M" : ""}${c.is_dangling ? "d" : ""}:${c.color_index}`;
+  const via = c.via_lane !== undefined ? `~${c.via_lane}` : "";
+  const route = c.route !== undefined ? `/${c.route}` : "";
+  return `${c.from_lane}>${c.to_lane}${via}@${c.to_row_offset}${c.is_merge ? "M" : ""}${c.is_dangling ? "d" : ""}${route}:${c.color_index}`;
 }
 
 /** Structural fingerprint of one rendered row; field order is fixed, so two

@@ -281,4 +281,62 @@ describe("in-flight closing connectors are hoverable", () => {
     expect(hit?.kind).toBe("avatar");
     expect(hit?.row.id).toBe("c3");
   });
+
+  it("attributes pooled bridge confluence hits to the nearest child commit above the pointer", () => {
+    const renderer = new GraphRenderer();
+    // Two merges (row 1 on lane 1, row 4 on lane 2) share bridge via_lane 3
+    // targeting mainline commit at row 8 on lane 0.
+    const rows: VisualCommitRow[] = Array.from({ length: 9 }, (_, i) =>
+      baseRow(i, { lane: 0, active_lanes: [0], active_lane_colors: [0] }),
+    );
+    rows[1] = baseRow(1, {
+      id: "mergeA",
+      lane: 1,
+      is_merge: true,
+      active_lanes: [0, 1],
+      active_lane_colors: [0, 1],
+      connections: [
+        {
+          from_lane: 1,
+          to_lane: 0,
+          to_row_offset: 7,
+          is_merge: true,
+          color_index: 0,
+          route: "bridge",
+          via_lane: 3,
+        },
+      ],
+    });
+    rows[4] = baseRow(4, {
+      id: "mergeB",
+      lane: 2,
+      is_merge: true,
+      active_lanes: [0, 2],
+      active_lane_colors: [0, 2],
+      connections: [
+        {
+          from_lane: 2,
+          to_lane: 0,
+          to_row_offset: 4,
+          is_merge: true,
+          color_index: 0,
+          route: "bridge",
+          via_lane: 3,
+        },
+      ],
+    });
+
+    const bridgeX = renderer.getLaneX(3);
+    // Above mergeB (row 2 and row 3): only mergeA covers this part of the rail.
+    const upper = renderer.getGraphHitAtPoint(bridgeX, probeY(renderer, 3), rows, 0, rows.length);
+    expect(upper?.kind).toBe("connector");
+    expect(upper?.row.id).toBe("mergeA");
+    expect(upper?.connectorTarget?.id).toBe("c8");
+
+    // Below mergeB (row 6): both mergeA and mergeB share the rail; nearest child is mergeB.
+    const lower = renderer.getGraphHitAtPoint(bridgeX, probeY(renderer, 6), rows, 0, rows.length);
+    expect(lower?.kind).toBe("connector");
+    expect(lower?.row.id).toBe("mergeB");
+    expect(lower?.connectorTarget?.id).toBe("c8");
+  });
 });

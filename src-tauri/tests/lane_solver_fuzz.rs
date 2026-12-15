@@ -63,8 +63,8 @@ mod hermetic_env;
 
 use std::collections::{HashMap, HashSet};
 use waylode_lib::graph::{
-    mainline_chain_ids, simplify_history, LaneSolver, MainlineHint, RawCommitNode, VisualCommitRow,
-    MAINLINE_COLOR, MAINLINE_COLUMN, MAX_REWRITTEN_PARENTS,
+    mainline_chain_ids, simplify_history, EdgeRoute, LaneSolver, MainlineHint, RawCommitNode,
+    VisualCommitRow, MAINLINE_COLOR, MAINLINE_COLUMN, MAX_REWRITTEN_PARENTS,
 };
 
 const LCG_MUL: u64 = 6364136223846793005;
@@ -411,6 +411,7 @@ fn assert_width_is_peak_occupancy(rows: &[VisualCommitRow], seed: u64, label: &s
             std::iter::once(r.lane)
                 .chain(r.active_lanes.iter().copied())
                 .chain(r.connections.iter().map(|c| c.to_lane))
+                .chain(r.connections.iter().filter_map(|c| c.via_lane))
         })
         .max()
         .unwrap_or(0);
@@ -423,6 +424,7 @@ fn assert_width_is_peak_occupancy(rows: &[VisualCommitRow], seed: u64, label: &s
             set
         })
         .collect();
+    let mainline_tip_row = rows.iter().position(|r| r.is_mainline);
     for (i, row) in rows.iter().enumerate() {
         for conn in &row.connections {
             if conn.is_dangling {
@@ -435,13 +437,76 @@ fn assert_width_is_peak_occupancy(rows: &[VisualCommitRow], seed: u64, label: &s
             if target >= n {
                 continue;
             }
-            let lane = if conn.is_merge {
-                conn.to_lane
-            } else {
-                conn.from_lane
-            };
-            for slot in occupied.iter_mut().take(target + 1).skip(i) {
-                slot.insert(lane);
+            match conn.route {
+                EdgeRoute::Bridge => {
+                    let via = conn
+                        .via_lane
+                        .expect("Bridge edge must carry a via_lane column");
+                    assert_ne!(
+                        via, MAINLINE_COLUMN,
+                        "{label} seed={seed}: row {i} bridge edge stole MAINLINE_COLUMN"
+                    );
+                    assert!(
+                        target > i + 1,
+                        "{label} seed={seed}: row {i} bridge edge must span > 1 row"
+                    );
+                    for r in (i + 1)..target {
+                        assert_ne!(
+                            rows[r].lane, via,
+                            "{label} seed={seed}: row {i} bridge via_lane {via} hits node on row {r}"
+                        );
+                        assert!(
+                            !rows[r].active_lanes.contains(&via),
+                            "{label} seed={seed}: row {i} bridge via_lane {via} overlaps active_lanes on row {r}"
+                        );
+                    }
+                    for slot in occupied.iter_mut().take(target + 1).skip(i) {
+                        slot.insert(via);
+                    }
+                }
+                EdgeRoute::Direct => {
+                    assert_eq!(
+                        conn.via_lane, None,
+                        "{label} seed={seed}: row {i} direct edge must not carry via_lane"
+                    );
+                    assert!(
+                        target == i + 1 || conn.from_lane == conn.to_lane,
+                        "{label} seed={seed}: row {i} cross-lane direct edge spans > 1 row"
+                    );
+                }
+                EdgeRoute::CornerAtStart => {
+                    assert_eq!(
+                        conn.via_lane, None,
+                        "{label} seed={seed}: row {i} CornerAtStart edge must not carry via_lane"
+                    );
+                    if conn.is_merge {
+                        if let Some(ml_tip) = mainline_tip_row {
+                            assert!(
+                                !(conn.to_lane == MAINLINE_COLUMN && i < ml_tip),
+                                "{label} seed={seed}: row {i} CornerAtStart merge draws on column 0 above mainline tip {ml_tip}"
+                            );
+                        }
+                        for r in (i + 1)..target {
+                            assert_ne!(
+                                rows[r].lane, conn.to_lane,
+                                "{label} seed={seed}: row {i} CornerAtStart merge overlaps node on to_lane {} at row {r}",
+                                conn.to_lane
+                            );
+                        }
+                    }
+                    for slot in occupied.iter_mut().take(target + 1).skip(i) {
+                        slot.insert(conn.to_lane);
+                    }
+                }
+                EdgeRoute::CornerAtEnd => {
+                    assert_eq!(
+                        conn.via_lane, None,
+                        "{label} seed={seed}: row {i} CornerAtEnd edge must not carry via_lane"
+                    );
+                    for slot in occupied.iter_mut().take(target + 1).skip(i) {
+                        slot.insert(conn.from_lane);
+                    }
+                }
             }
         }
     }
