@@ -34,6 +34,7 @@ import {
   SHIPPED_CONTRAST,
   SYNTAX_KEYS,
   TOKEN_KEYS,
+  ansiVarName,
   deriveTokens,
   type Appearance,
   type DeriveInputs,
@@ -52,7 +53,7 @@ import {
 import { setUserTransparencyReduced } from "../transparencyPreference";
 import { DEFAULT_MONO_STACK, DEFAULT_UI_STACK, fontStack, normalizeFamily } from "./fonts";
 import { derivedPalette, measureFloor } from "./materialModel";
-import { ANSI_COLOR_KEYS, RADIUS_SCALE_RANGE, THEME_SYNTAX_KEYS, validateTheme, type AnsiColorKey, type GitPulseTheme } from "./themeSchema";
+import { ANSI_COLOR_KEYS, RADIUS_SCALE_RANGE, THEME_SYNTAX_KEYS, validateTheme, type GitPulseTheme } from "./themeSchema";
 import { backdropCssValue, builtinBackdropUrl, isBackdropId, isBuiltinBackdrop, type BackdropId } from "./backdrops";
 import {
   DEFAULT_BRAND_LOGO_PALETTE,
@@ -383,10 +384,6 @@ export interface AppearanceContext {
   readonly modThemes?: readonly GitPulseTheme[];
 }
 
-function ansiVarName(key: AnsiColorKey): string {
-  return `--gp-ansi-${key.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`)}`;
-}
-
 /** Every inline property this module may set, so a plan can clear what it no longer sets. */
 export const MANAGED_VARS: readonly string[] = [
   ...TOKEN_KEYS.filter((key) => key !== "--c-accent"),
@@ -427,6 +424,8 @@ function themeInputs(theme: GitPulseTheme, accent: string): DeriveInputs {
     ...(colors.info === undefined ? {} : { info: colors.info }),
     ...(colors.text === undefined ? {} : { text: colors.text }),
     ...(colors.textMuted === undefined ? {} : { textMuted: colors.textMuted }),
+    ...(theme.syntax === undefined ? {} : { syntax: theme.syntax }),
+    ...(theme.ansi === undefined ? {} : { ansi: theme.ansi }),
   };
 }
 
@@ -485,17 +484,9 @@ export function planAppearance(prefs: AppearancePrefs, context: AppearanceContex
       }
       // The code colours follow the palette: guarded against its own code background.
       for (const key of SYNTAX_KEYS) vars[key] = result.syntax[key];
-      if (customTheme.syntax) {
-        for (const key of THEME_SYNTAX_KEYS) {
-          const hex = customTheme.syntax[key];
-          if (hex) vars[`--c-syntax-${key}`] = hex;
-        }
-      }
-      if (customTheme.ansi) {
-        for (const key of ANSI_COLOR_KEYS) {
-          const hex = customTheme.ansi[key];
-          if (hex) vars[ansiVarName(key)] = hex;
-        }
+      for (const key of ANSI_COLOR_KEYS) {
+        const hex = result.ansi[key];
+        if (hex) vars[ansiVarName(key)] = hex;
       }
       const entry = accentEntry(result.report);
       if (entry?.adjusted) {
@@ -503,6 +494,25 @@ export function planAppearance(prefs: AppearancePrefs, context: AppearanceContex
           id: "accent-adjusted",
           tone: "info",
           text: `The accent was adjusted to ${entry.ratio.toFixed(1)}:1 so it stays readable on this theme.`,
+        });
+      }
+      const customSyntaxKeys = new Set<string>(
+        customTheme.syntax
+          ? THEME_SYNTAX_KEYS.filter((key) => customTheme.syntax?.[key] !== undefined).map(
+              (key) => `--c-syntax-${key}`,
+            )
+          : [],
+      );
+      const adjustedCustomCount = result.report.filter(
+        (reportEntry) =>
+          reportEntry.adjusted &&
+          (customSyntaxKeys.has(reportEntry.key) || reportEntry.key.startsWith("--gp-ansi-")),
+      ).length;
+      if (adjustedCustomCount > 0) {
+        notes.push({
+          id: "theme-colors-adjusted",
+          tone: "info",
+          text: `${adjustedCustomCount} custom ${adjustedCustomCount === 1 ? "color was" : "colors were"} adjusted to stay readable on this theme.`,
         });
       }
     } else {

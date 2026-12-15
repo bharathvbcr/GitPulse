@@ -100,7 +100,7 @@
       fail("import", "the theme", result.reason);
       return;
     }
-    interfaceStore.patchAppearance(themeToPatch(result.theme));
+    interfaceStore.patchAppearance(themeToPatch(result.theme, prefs));
     themeStore.setTheme(result.theme.appearance);
     // Kept on the shelf too, so it can be switched back to after trying another.
     const shelved = interfaceStore.saveTheme(result.theme);

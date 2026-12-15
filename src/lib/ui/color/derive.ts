@@ -18,6 +18,7 @@ import { TEXT_MIN, ensureContrast } from "./guard";
 import {
   clampToGamut,
   contrastRatio,
+  formatHex,
   formatTriplet,
   normalizeHue,
   oklchToRgb,
@@ -26,6 +27,12 @@ import {
   type Oklch,
   type Rgb,
 } from "./oklch";
+import {
+  ANSI_COLOR_KEYS,
+  THEME_SYNTAX_KEYS,
+  type AnsiColorKey,
+  type ThemeSyntaxKey,
+} from "../appearance/themeSchema";
 
 export type Appearance = "dark" | "light";
 
@@ -75,6 +82,13 @@ export const SYNTAX_KEYS = [
 ] as const;
 
 export type SyntaxKey = (typeof SYNTAX_KEYS)[number];
+
+export type AnsiTokenKey = `--gp-ansi-${string}`;
+
+/** CSS custom property name for an ANSI terminal palette slot. */
+export function ansiVarName(key: AnsiColorKey): AnsiTokenKey {
+  return `--gp-ansi-${key.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`)}` as AnsiTokenKey;
+}
 
 /**
  * The syntax colours app.css ships, per appearance, as the OKLCH it declares.
@@ -130,6 +144,10 @@ export interface DeriveInputs {
   readonly info?: string;
   readonly text?: string;
   readonly textMuted?: string;
+  /** Optional hex overrides for code syntax roles; still guarded against code backgrounds. */
+  readonly syntax?: Readonly<Partial<Record<ThemeSyntaxKey, string>>>;
+  /** Optional hex overrides for terminal ANSI slots; still guarded against bg and surface. */
+  readonly ansi?: Readonly<Partial<Record<AnsiColorKey, string>>>;
 }
 
 /**
@@ -244,7 +262,7 @@ export function ladderOffsets(appearance: Appearance): Readonly<Record<LadderRol
 }
 
 export interface GuardReportEntry {
-  readonly key: TokenKey | SyntaxKey;
+  readonly key: TokenKey | SyntaxKey | AnsiTokenKey;
   /** The colour before the guard, as `#rrggbb`. */
   readonly requested: Rgb;
   readonly minimum: number;
@@ -268,6 +286,8 @@ export type DeriveResult =
       readonly tokens: Readonly<Record<TokenKey, string>>;
       /** `rgb()` colours for the code roles, each held to 4.5:1 on the derived code background. */
       readonly syntax: Readonly<Record<SyntaxKey, string>>;
+      /** Guarded `#rrggbb` colours for any custom ANSI overrides supplied in `inputs.ansi`. */
+      readonly ansi: Readonly<Partial<Record<AnsiColorKey, string>>>;
       /** One entry per guarded token: what the guard measured and whether it moved. */
       readonly report: readonly GuardReportEntry[];
     }
@@ -323,6 +343,25 @@ export function deriveTokens(inputs: DeriveInputs, appearance: Appearance): Deri
     text: optional("text"),
     textMuted: optional("textMuted"),
   };
+  const syntaxOverrides: Partial<Record<SyntaxKey, Rgb>> = {};
+  if (inputs.syntax) {
+    for (const key of THEME_SYNTAX_KEYS) {
+      const value: unknown = inputs.syntax[key];
+      if (value === undefined) continue;
+      const tokenKey = `--c-syntax-${key}` as SyntaxKey;
+      const rgb = parsed(tokenKey, value);
+      if (rgb) syntaxOverrides[tokenKey] = rgb;
+    }
+  }
+  const ansiOverrides: Partial<Record<AnsiColorKey, Rgb>> = {};
+  if (inputs.ansi) {
+    for (const key of ANSI_COLOR_KEYS) {
+      const value: unknown = inputs.ansi[key];
+      if (value === undefined) continue;
+      const rgb = parsed(ansiVarName(key), value);
+      if (rgb) ansiOverrides[key] = rgb;
+    }
+  }
   if (typeof inputs.contrast !== "number" || !Number.isFinite(inputs.contrast) || inputs.contrast < 0 || inputs.contrast > 1) {
     failures.push({ key: "contrast", message: "must be a number from 0 to 1" });
   }
@@ -339,7 +378,7 @@ export function deriveTokens(inputs: DeriveInputs, appearance: Appearance): Deri
   const border = oklchToRgb(placeAt(anchor, offsets.border, scale));
   const surfaces: readonly Rgb[] = [bg, surface, surfaceHover];
 
-  const resolved = new Map<TokenKey | SyntaxKey, Rgb>([
+  const resolved = new Map<TokenKey | SyntaxKey | AnsiTokenKey, Rgb>([
     ["--c-bg", bg],
     ["--c-surface", surface],
     ["--c-surface-hover", surfaceHover],
@@ -349,7 +388,7 @@ export function deriveTokens(inputs: DeriveInputs, appearance: Appearance): Deri
 
   /** Runs `requested` through the guard against the worst of `against`. */
   const guard = (
-    key: TokenKey | SyntaxKey,
+    key: TokenKey | SyntaxKey | AnsiTokenKey,
     requested: Rgb,
     against: readonly Rgb[],
     minimum: number,
@@ -444,8 +483,20 @@ export function deriveTokens(inputs: DeriveInputs, appearance: Appearance): Deri
       }
     }
     for (const key of SYNTAX_KEYS) {
-      guard(key, oklchToRgb(clampToGamut(SHIPPED_SYNTAX[appearance][key])), codeBackgrounds, SYNTAX_MIN);
+      const requested = syntaxOverrides[key] ?? oklchToRgb(clampToGamut(SHIPPED_SYNTAX[appearance][key]));
+      guard(key, requested, codeBackgrounds, SYNTAX_MIN);
     }
+  }
+
+  // Terminal ANSI overrides: guarded against bg and surface at TEXT_MIN so
+  // custom themes never ship unreadable terminal glyphs.
+  const ansiBackgrounds: readonly Rgb[] = [bg, surface];
+  const ansi: Partial<Record<AnsiColorKey, string>> = {};
+  for (const key of ANSI_COLOR_KEYS) {
+    const requested = ansiOverrides[key];
+    if (!requested) continue;
+    const guarded = guard(ansiVarName(key), requested, ansiBackgrounds, TEXT_MIN);
+    ansi[key] = formatHex(guarded);
   }
 
   if (failures.length > 0) return { ok: false, failures };
@@ -495,5 +546,5 @@ export function deriveTokens(inputs: DeriveInputs, appearance: Appearance): Deri
     "--c-syntax-variable": pickSyntax("--c-syntax-variable"),
     "--c-syntax-punctuation": pickSyntax("--c-syntax-punctuation"),
   };
-  return { ok: true, tokens, syntax, report };
+  return { ok: true, tokens, syntax, ansi, report };
 }

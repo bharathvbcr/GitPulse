@@ -21,11 +21,11 @@ import {
   type AppearanceTarget,
 } from "./apply";
 import { setAccentOverride } from "../accents";
-import { contrastRatio, parseHex } from "../color/oklch";
-import { SHIPPED_LADDER, SYNTAX_KEYS } from "../color/derive";
+import { contrastRatio, parseHex, type Rgb } from "../color/oklch";
+import { SHIPPED_LADDER, SYNTAX_KEYS, SYNTAX_MIN } from "../color/derive";
 import { TEXT_MIN } from "../color/guard";
 import { TRANSPARENCY_ATTRIBUTE, applyTransparency, setUserTransparencyReduced } from "../transparencyPreference";
-import { exportTheme } from "./themeSchema";
+import { THEME_SCHEMA_ID, exportTheme, validateTheme } from "./themeSchema";
 
 const css = readFileSync(new URL("../../../app.css", import.meta.url), "utf8");
 
@@ -289,6 +289,87 @@ describe("imported theme", () => {
     const note = plan.notes.find((entry) => entry.id === "theme-refused");
     expect(note?.tone).toBe("warn");
     expect(note?.text).toContain("Mid");
+  });
+
+  it("guards low-contrast custom syntax and ANSI overrides instead of writing raw hex", () => {
+    const validated = validateTheme({
+      schema: THEME_SCHEMA_ID,
+      name: "Dim Overrides",
+      appearance: "dark",
+      colors: { base: "#14101f", accent: "#c08cff", contrast: 0.5 },
+      syntax: { keyword: "#6b5a94" },
+      ansi: { red: "#6e3a46", brightGreen: "#3b6b52" },
+    });
+    if (!validated.ok) throw new Error("fixture theme invalid");
+    const plan = planAppearance(prefs({ customTheme: validated.theme }), mac);
+    expect(plan.notes.some((entry) => entry.id === "theme-refused")).toBe(false);
+
+    const triplet = (value: string): Rgb => {
+      const [r, g, b] = value.split(" ").map(Number);
+      return [r, g, b];
+    };
+    const parseRgbFunc = (value: string): Rgb => {
+      const match = /^rgb\((\d+)\s+(\d+)\s+(\d+)\)$/.exec(value);
+      expect(match, `expected rgb() token, got ${value}`).toBeTruthy();
+      return [Number(match![1]), Number(match![2]), Number(match![3])];
+    };
+
+    const bg = triplet(plan.vars["--c-bg"]);
+    const surface = triplet(plan.vars["--c-surface"]);
+    const surfaceHover = triplet(plan.vars["--c-surface-hover"]);
+
+    const keyword = parseRgbFunc(plan.vars["--c-syntax-keyword"]);
+    for (const s of [bg, surface, surfaceHover]) {
+      expect(contrastRatio(keyword, s)).toBeGreaterThanOrEqual(SYNTAX_MIN);
+    }
+
+    const ansiRed = parseHex(plan.vars["--gp-ansi-red"]);
+    const ansiBrightGreen = parseHex(plan.vars["--gp-ansi-bright-green"]);
+    expect(ansiRed).not.toBeNull();
+    expect(ansiBrightGreen).not.toBeNull();
+    expect(plan.vars["--gp-ansi-red"]).not.toBe("#6e3a46");
+    expect(plan.vars["--gp-ansi-bright-green"]).not.toBe("#3b6b52");
+    for (const s of [bg, surface]) {
+      expect(contrastRatio(ansiRed!, s)).toBeGreaterThanOrEqual(TEXT_MIN);
+      expect(contrastRatio(ansiBrightGreen!, s)).toBeGreaterThanOrEqual(TEXT_MIN);
+    }
+
+    const adjustedNote = plan.notes.find((entry) => entry.id === "theme-colors-adjusted");
+    expect(adjustedNote?.tone).toBe("info");
+  });
+
+  it("refuses themes with uncorrectable custom syntax or ANSI overrides", () => {
+    // Pure black on a dark ground is darker than bg, so ensureContrast moves
+    // downward and hits LIGHTNESS_FLOOR without reaching minimum contrast.
+    const badSyntax = validateTheme({
+      schema: THEME_SCHEMA_ID,
+      name: "Unreadable Syntax",
+      appearance: "dark",
+      colors: { base: "#14101f", accent: "#c08cff", contrast: 0.5 },
+      syntax: { keyword: "#000000" },
+    });
+    if (!badSyntax.ok) throw new Error("fixture theme invalid");
+    const syntaxPlan = planAppearance(prefs({ customTheme: badSyntax.theme }), mac);
+    expect(syntaxPlan.vars["--c-bg"]).toBeUndefined();
+    expect(syntaxPlan.vars["--c-syntax-keyword"]).toBeUndefined();
+    const syntaxRefused = syntaxPlan.notes.find((entry) => entry.id === "theme-refused");
+    expect(syntaxRefused?.tone).toBe("warn");
+    expect(syntaxRefused?.text).toContain("--c-syntax-keyword");
+
+    const badAnsi = validateTheme({
+      schema: THEME_SCHEMA_ID,
+      name: "Unreadable ANSI",
+      appearance: "dark",
+      colors: { base: "#14101f", accent: "#c08cff", contrast: 0.5 },
+      ansi: { red: "#000000" },
+    });
+    if (!badAnsi.ok) throw new Error("fixture theme invalid");
+    const ansiPlan = planAppearance(prefs({ customTheme: badAnsi.theme }), mac);
+    expect(ansiPlan.vars["--c-bg"]).toBeUndefined();
+    expect(ansiPlan.vars["--gp-ansi-red"]).toBeUndefined();
+    const ansiRefused = ansiPlan.notes.find((entry) => entry.id === "theme-refused");
+    expect(ansiRefused?.tone).toBe("warn");
+    expect(ansiRefused?.text).toContain("--gp-ansi-red");
   });
 });
 

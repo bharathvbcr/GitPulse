@@ -9,6 +9,11 @@ interface MediaList {
 
 function installGlobals(storage: Record<string, string>) {
   const media: MediaList = { matches: true, listener: null };
+  const storageListeners: Array<(event: { key: string | null; newValue: string | null }) => void> = [];
+  const classToggle = vi.fn();
+  const setItem = vi.fn((key: string, value: string) => {
+    storage[key] = value;
+  });
   const fakeWindow = {
     matchMedia: (_query: string) => ({
       get matches() {
@@ -23,9 +28,13 @@ function installGlobals(storage: Record<string, string>) {
       },
       removeListener: () => {},
     }),
+    addEventListener: (type: string, cb: (event: { key: string | null; newValue: string | null }) => void) => {
+      if (type === "storage") storageListeners.push(cb);
+    },
+    removeEventListener: () => {},
   };
   const fakeDocument = {
-    documentElement: { classList: { toggle: () => {} } },
+    documentElement: { classList: { toggle: classToggle } },
     startViewTransition: undefined,
   };
   const originals = {
@@ -38,9 +47,7 @@ function installGlobals(storage: Record<string, string>) {
   Object.defineProperty(globalThis, "localStorage", {
     value: {
       getItem: (key: string) => (key in storage ? storage[key] : null),
-      setItem: (key: string, value: string) => {
-        storage[key] = value;
-      },
+      setItem,
       removeItem: (key: string) => {
         delete storage[key];
       },
@@ -48,9 +55,14 @@ function installGlobals(storage: Record<string, string>) {
     configurable: true,
   });
   return {
+    classToggle,
+    setItem,
     flipSystem: () => {
       media.matches = !media.matches;
       media.listener?.();
+    },
+    dispatchStorage: (key: string | null, newValue: string | null) => {
+      for (const cb of storageListeners) cb({ key, newValue });
     },
     restore: () => {
       for (const [key, value] of Object.entries(originals)) {
@@ -105,6 +117,57 @@ describe("themeStore persistence", () => {
 
       store.setPreference("system");
       expect(backing.gitpulse_theme_preference).toBe("system");
+    } finally {
+      env.restore();
+    }
+  });
+
+  it("syncs themeStore and documentElement classes across windows on storage events without writing localStorage", () => {
+    const backing: Record<string, string> = {};
+    const env = installGlobals(backing);
+    try {
+      const store = createThemeStore();
+      env.classToggle.mockClear();
+      env.setItem.mockClear();
+
+      env.dispatchStorage("gitpulse_theme_preference", "light");
+      expect(store.preference()).toBe("light");
+      expect(get(store.preferenceState)).toBe("light");
+      expect(get(store)).toBe("light");
+      expect(env.classToggle).toHaveBeenCalledWith("dark", false);
+      expect(env.classToggle).toHaveBeenCalledWith("light", true);
+      expect(env.setItem).not.toHaveBeenCalled();
+
+      // Null (key removed in another window) defaults back to "system" (dark OS in this fixture).
+      env.classToggle.mockClear();
+      env.dispatchStorage("gitpulse_theme_preference", null);
+      expect(store.preference()).toBe("system");
+      expect(get(store.preferenceState)).toBe("system");
+      expect(get(store)).toBe("dark");
+      expect(env.classToggle).toHaveBeenCalledWith("dark", true);
+      expect(env.classToggle).toHaveBeenCalledWith("light", false);
+      expect(env.setItem).not.toHaveBeenCalled();
+    } finally {
+      env.restore();
+    }
+  });
+
+  it("ignores storage events for unrelated keys, invalid values, or unchanged preferences", () => {
+    const backing: Record<string, string> = { gitpulse_theme_preference: "light" };
+    const env = installGlobals(backing);
+    try {
+      const store = createThemeStore();
+      env.classToggle.mockClear();
+      env.setItem.mockClear();
+
+      env.dispatchStorage("other_key", "dark");
+      env.dispatchStorage("gitpulse_theme_preference", "sepia");
+      env.dispatchStorage("gitpulse_theme_preference", "light");
+
+      expect(store.preference()).toBe("light");
+      expect(get(store)).toBe("light");
+      expect(env.classToggle).not.toHaveBeenCalled();
+      expect(env.setItem).not.toHaveBeenCalled();
     } finally {
       env.restore();
     }

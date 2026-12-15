@@ -22,6 +22,7 @@ import {
   type AppearancePrefs,
 } from "./apply";
 import { DEFAULT_ACCENT } from "../accents";
+import { themeSelectionPatch } from "./presets";
 import {
   exportTheme,
   validateTheme,
@@ -134,13 +135,13 @@ export async function importThemeFile(
   return importThemeText(await file.text());
 }
 
-/** The preference changes importing `theme` makes. The palette stays in `customTheme`. */
-export function themeToPatch(theme: GitPulseTheme): Partial<AppearancePrefs> {
+/** The preference changes importing `theme` makes, updating the matching appearance slot. */
+export function themeToPatch(
+  theme: GitPulseTheme,
+  current?: Pick<AppearancePrefs, "customThemeByAppearance">,
+): Partial<AppearancePrefs> {
   return {
-    customTheme: theme,
-    // The theme brings its own accent; a leftover custom accent would hide it.
-    customAccent: "",
-    ...(theme.shape === undefined ? {} : { radiusScale: theme.shape.radiusScale }),
+    ...themeSelectionPatch(theme, current),
     ...(theme.fonts === undefined
       ? {}
       : {

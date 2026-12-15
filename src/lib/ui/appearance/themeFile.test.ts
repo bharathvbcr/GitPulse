@@ -7,6 +7,7 @@ import {
   themeToPatch,
 } from "./themeFile";
 import { APPEARANCE_DEFAULTS, planAppearance, type AppearancePrefs } from "./apply";
+import { presetById } from "./presets";
 import { validateTheme } from "./themeSchema";
 
 function prefs(changes: Partial<AppearancePrefs> = {}): AppearancePrefs {
@@ -149,6 +150,36 @@ describe("themeToPatch", () => {
     if (!parsed.ok) throw new Error("fixture");
     const plan = planAppearance(prefs(themeToPatch(parsed.theme)), { theme: "dark", nativeMaterial: true });
     expect(plan.vars["--c-bg"]).toBeDefined();
+  });
+
+  it("updates customThemeByAppearance for the imported mode without clearing the opposite slot", () => {
+    const darkPreset = presetById("crimson")!.theme;
+    const lightPreset = presetById("paper")!.theme;
+    const current = prefs({
+      customTheme: darkPreset,
+      customThemeByAppearance: { dark: darkPreset, light: lightPreset },
+    });
+
+    const parsed = validateTheme({
+      schema: "gitpulse-theme/1",
+      name: "Imported Forest",
+      appearance: "dark",
+      colors: { base: "#0e1c14", accent: "#52e09b" },
+    });
+    if (!parsed.ok) throw new Error("fixture");
+
+    const patch = themeToPatch(parsed.theme, current);
+    expect(patch.customTheme).toBe(parsed.theme);
+    expect(patch.customThemeByAppearance).toEqual({
+      dark: parsed.theme,
+      light: lightPreset,
+    });
+
+    const next = { ...current, ...patch };
+    const importedPlan = planAppearance(next, { theme: "dark", nativeMaterial: true });
+    const presetPlan = planAppearance(current, { theme: "dark", nativeMaterial: true });
+    expect(importedPlan.vars["--c-bg"]).not.toBe(presetPlan.vars["--c-bg"]);
+    expect(importedPlan.accentOverride).not.toBe(presetPlan.accentOverride);
   });
 });
 

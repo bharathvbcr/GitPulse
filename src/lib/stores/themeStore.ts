@@ -94,8 +94,8 @@ export function createThemeStore() {
     resolveTo(preference === "system" ? systemTheme() : preference);
   }
 
-  // A module-singleton store lives as long as the webview, so this listener
-  // is never torn down: there is no second consumer to leak into and no
+  // A module-singleton store lives as long as the webview, so these listeners
+  // are never torn down: there is no second consumer to leak into and no
   // lifetime that outlives the document it watches.
   if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
     const media = window.matchMedia("(prefers-color-scheme: dark)");
@@ -107,6 +107,22 @@ export function createThemeStore() {
     } else if (typeof media.addListener === "function") {
       media.addListener(onChange);
     }
+  }
+
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("storage", (event) => {
+      if (event.key !== STORAGE_KEY) return;
+      const next: ThemePreference | null =
+        event.newValue === null
+          ? "system"
+          : event.newValue === "light" || event.newValue === "dark" || event.newValue === "system"
+            ? event.newValue
+            : null;
+      if (next === null || next === preference) return;
+      preference = next;
+      preferenceState.set(preference);
+      resolveTo(preference === "system" ? systemTheme() : preference);
+    });
   }
 
   return {
