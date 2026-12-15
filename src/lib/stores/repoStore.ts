@@ -1231,9 +1231,13 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         endSweep();
       }
     },
-    operationAction: async (action: OperationAction) =>
+    operationAction: async (action: OperationAction, commitMessage?: string) =>
       runMutating(`operation-${action}`, action, (path) =>
-        invokeFn("cmd_repo_operation_action", { repoPath: path, action }),
+        invokeFn("cmd_repo_operation_action", {
+          repoPath: path,
+          action,
+          ...(commitMessage !== undefined ? { commitMessage } : {}),
+        }),
       ),
     rebaseInteractive: (ontoCommit: string, steps: RebaseStep[]) =>
       runMutating("rebase", ontoCommit, (path) =>

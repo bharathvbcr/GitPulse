@@ -471,6 +471,7 @@ fn quick_commit_gates_add_all_then_commit_minus_m() {
 
 #[test]
 fn reworded_message_keeps_body_rewrites_subject() {
+    use crate::engine::git_writer::reworded_message;
     assert_eq!(reworded_message("old\n\nbody", "new"), "new\n\nbody");
     assert_eq!(reworded_message("subject only", "new"), "new");
 }
@@ -542,10 +543,9 @@ fn run_git(cwd: &std::path::Path, args: &[&str]) {
     );
 }
 
-/// The planned sequence for pick+squash on a branch mirrors
-/// execute_rebase_sequence exactly: detach onto the base, replay the
-/// steps (squash picks -n and amends --no-edit), then move the branch
-/// and check it back out. The rollback pair is gated proactively.
+/// The planned command for native interactive rebase is `git rebase -i <onto>`,
+/// followed by every `exec` step so the write gate judges both the rebase and
+/// every shell command before any repository state is touched.
 #[test]
 fn rebase_planned_commands_mirror_the_writer_sequence_on_a_branch() {
     let (dir, base, c_a, c_b) = init_repo_with_branch_commits();
@@ -557,120 +557,27 @@ fn rebase_planned_commands_mirror_the_writer_sequence_on_a_branch() {
         },
         RebaseStep {
             commit_id: c_b.clone(),
-            action: crate::engine::git_writer::RebaseActionKind::Squash,
+            action: crate::engine::git_writer::RebaseActionKind::Squash(Some(
+                "combined message".into(),
+            )),
+        },
+        RebaseStep {
+            commit_id: String::new(),
+            action: crate::engine::git_writer::RebaseActionKind::Exec("cargo test --lib".into()),
         },
     ];
     let planned = rebase_planned_commands(path, &base, &steps).unwrap();
     assert_eq!(
         planned,
         vec![
-            vec!["git", "checkout", "--detach", &base],
-            vec!["git", "cherry-pick", &c_a],
-            vec!["git", "cherry-pick", "-n", &c_b],
-            vec!["git", "commit", "--amend", "--no-edit"],
-            vec!["git", "cherry-pick", "--abort"],
-            vec!["git", "checkout", "-f", "main"],
-            vec!["git", "branch", "-f", "main", "HEAD"],
-            vec!["git", "checkout", "main"],
+            vec!["git", "rebase", "-i", &base],
+            vec!["sh", "-c", "cargo test --lib"],
         ]
     );
 }
 
-/// Detached sessions have no branch to fast-forward: the restore target
-/// is the detached HEAD oid and there is no branch -f / checkout tail.
 #[test]
-fn rebase_planned_commands_detached_session_restores_to_head_oid() {
-    let (dir, base, c_a, c_b) = init_repo_with_branch_commits();
-    let path = dir.path().to_str().unwrap();
-    let head = {
-        let output = std::process::Command::new("git")
-            .args(["rev-parse", "HEAD"])
-            .current_dir(dir.path())
-            .output_locked()
-            .unwrap();
-        String::from_utf8(output.stdout).unwrap().trim().to_string()
-    };
-    let detached = std::process::Command::new("git")
-        .args(["checkout", "-q", "--detach"])
-        .current_dir(dir.path())
-        .output_locked()
-        .unwrap();
-    assert!(
-        detached.status.success(),
-        "detaching failed: {}",
-        String::from_utf8_lossy(&detached.stderr)
-    );
-    let planned = rebase_planned_commands(
-        path,
-        &base,
-        &[
-            RebaseStep {
-                commit_id: c_a.clone(),
-                action: crate::engine::git_writer::RebaseActionKind::Pick,
-            },
-            RebaseStep {
-                commit_id: c_b.clone(),
-                action: crate::engine::git_writer::RebaseActionKind::Fixup,
-            },
-        ],
-    )
-    .unwrap();
-    assert_eq!(
-        planned,
-        vec![
-            vec!["git", "checkout", "--detach", &base],
-            vec!["git", "cherry-pick", &c_a],
-            vec!["git", "cherry-pick", "-n", &c_b],
-            vec!["git", "commit", "--amend", "--no-edit"],
-            vec!["git", "cherry-pick", "--abort"],
-            vec!["git", "checkout", "-f", &head],
-        ]
-    );
-}
-
-/// A reword step composes its amend message from the original body plus
-/// the new subject, so the gate judges the real `-m` payload.
-#[test]
-fn rebase_planned_commands_reword_composes_the_real_message() {
-    let (dir, base, _c_a, _c_b) = init_repo_with_branch_commits();
-    // Rewrite HEAD's message so it has a body worth preserving.
-    let output = std::process::Command::new("git")
-        .args(["-c", "user.name=t", "-c", "user.email=t@t"])
-        .args(["commit", "--amend", "-m", "A\n\nbody of A"])
-        .current_dir(dir.path())
-        .output_locked()
-        .unwrap();
-    assert!(output.status.success());
-    let c_a = {
-        let output = std::process::Command::new("git")
-            .args(["rev-parse", "HEAD"])
-            .current_dir(dir.path())
-            .output_locked()
-            .unwrap();
-        String::from_utf8(output.stdout).unwrap().trim().to_string()
-    };
-    let planned = rebase_planned_commands(
-        dir.path().to_str().unwrap(),
-        &base,
-        &[RebaseStep {
-            commit_id: c_a.clone(),
-            action: crate::engine::git_writer::RebaseActionKind::Reword("renamed subject".into()),
-        }],
-    )
-    .unwrap();
-    assert_eq!(planned[2][0], "git");
-    assert_eq!(planned[2][1], "commit");
-    assert_eq!(planned[2][2], "-m");
-    assert!(
-        planned[2][3].starts_with("renamed subject\n\nbody of A"),
-        "reword must keep the original body, got {:?}",
-        planned[2][3]
-    );
-    assert_eq!(planned[2][4], "--amend");
-}
-
-#[test]
-fn rebase_planned_commands_refuses_empty_steps_and_invalid_oids() {
+fn rebase_planned_commands_refuses_empty_steps_invalid_oids_and_empty_exec() {
     let (dir, base, _c_a, _c_b) = init_repo_with_branch_commits();
     let path = dir.path().to_str().unwrap();
     let err = rebase_planned_commands(path, &base, &[]).unwrap_err();
@@ -687,6 +594,20 @@ fn rebase_planned_commands_refuses_empty_steps_and_invalid_oids() {
     assert!(
         err.contains("Invalid revision"),
         "{err}",
+        err = err.message()
+    );
+    let err = rebase_planned_commands(
+        path,
+        &base,
+        &[RebaseStep {
+            commit_id: String::new(),
+            action: crate::engine::git_writer::RebaseActionKind::Exec("   ".into()),
+        }],
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("empty"),
+        "empty exec must be refused: {err}",
         err = err.message()
     );
 }

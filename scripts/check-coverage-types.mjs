@@ -337,6 +337,7 @@ export const CONTRACTS = Object.freeze([
   // Rust field would otherwise surface as a silently `undefined` property in
   // the operation banner, the stash list, or the remotes panel.
   { label: "repo-operation", rustPath: rust("engine", "repo_op.rs"), tsPath: ts("repos", "operation.ts"), structs: ["RepoOperation"] },
+  { label: "rebase-outcome", rustPath: rust("engine", "git_writer.rs"), tsPath: ts("rebase", "planner.ts"), structs: ["RebaseOutcome"] },
   { label: "stash-options", rustPath: rust("engine", "git_writer.rs"), tsPath: ts("repos", "stash.ts"), structs: ["StashSaveOptions"] },
   { label: "file-delete", rustPath: rust("engine", "git_writer.rs"), tsPath: ts("files", "types.ts"), structs: ["DeleteOutcome"] },
   { label: "checkout-outcome", rustPath: rust("engine", "git_writer.rs"), tsPath: ts("repos", "storeTypes.ts"), structs: ["CheckoutOutcome"] },

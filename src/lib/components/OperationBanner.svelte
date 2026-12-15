@@ -16,6 +16,7 @@
 </script>
 
 <script lang="ts">
+  import { untrack } from "svelte";
   import { get } from "svelte/store";
   import { keyedList } from "../ui/eachKeys";
   import { describeFailure } from "../ui/copy/describeFailure";
@@ -59,12 +60,13 @@
   let {
     operationState,
     /** Injected in tests; defaults to the real store action. */
-    run = (action: OperationAction) => repoStore.operationAction(action),
+    run = (action: OperationAction, commitMessage?: string) =>
+      repoStore.operationAction(action, commitMessage),
     /** Injected in tests; defaults to running `git bisect <verdict>` via `cmd_terminal_run`. */
     runBisect = defaultRunBisect,
   }: {
     operationState: OperationState;
-    run?: (action: OperationAction) => Promise<{ ok: boolean; error?: string }>;
+    run?: (action: OperationAction, commitMessage?: string) => Promise<{ ok: boolean; error?: string }>;
     runBisect?: (verdict: BisectVerdict) => Promise<{ ok: boolean; output?: string; error?: string }>;
   } = $props();
 
@@ -73,22 +75,40 @@
   let bisectMessage = $state<string | null>(null);
   let armed = $state<OperationAction | null>(null);
   let failure = $state<string | null>(null);
+  let draftMessage = $state<string>(untrack(() => operationState.operation?.pending_message ?? ""));
 
   const operation = $derived(operationState.operation);
   const actions = $derived(operation ? orderedActions(operation) : []);
+  const showMessageEditor = $derived(
+    Boolean(
+      operation &&
+        operation.pending_message !== undefined &&
+        operation.available.includes("continue") &&
+        operation.pause_reason !== "ExecFailed",
+    ),
+  );
 
   // Disarm whenever the underlying operation changes shape: an armed "Abort
   // rebase" that survives into a different operation would fire at something
-  // the user never looked at.
+  // the user never looked at. Also re-seed the pending message draft when the
+  // parked step changes.
   /** Last armed signature. A plain `let`, never $state. */
   let armedFor: string | null = null;
+  let messageFor: string | null = null;
   $effect(() => {
     const signature = operation
-      ? `${operation.kind}:${operation.current_step ?? ""}:${operation.conflicted_total}`
+      ? `${operation.kind}:${operation.current_step ?? ""}:${operation.conflicted_total}:${operation.pause_reason ?? ""}`
       : "idle";
     if (signature !== armedFor) {
       armedFor = signature;
       armed = null;
+    }
+    const msgSignature = operation
+      ? `${operation.kind}:${operation.current_step ?? ""}:${operation.pending_message ?? ""}`
+      : "idle";
+    if (msgSignature !== messageFor) {
+      messageFor = msgSignature;
+      draftMessage = operation?.pending_message ?? "";
     }
   });
 
@@ -102,7 +122,9 @@
     busy = action;
     failure = null;
     try {
-      const outcome = await run(action);
+      const commitMessage =
+        action === "continue" && showMessageEditor ? draftMessage : undefined;
+      const outcome = await run(action, commitMessage);
       if (!outcome.ok) {
         const copy = describeFailure({ verb: "finish", object: "the operation" }, outcome.error);
         failure = copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
@@ -179,6 +201,21 @@
           <p class="mt-1 truncate text-meta text-textMuted">
             Applying <span class="font-mono text-textPrimary">{operation.incoming_ref}</span>
           </p>
+        {/if}
+
+        {#if showMessageEditor}
+          <div class="mt-2 flex flex-col gap-1" data-testid="operation-pending-message">
+            <label for="operation-commit-message" class="text-meta font-medium text-textMuted">
+              Commit message
+            </label>
+            <textarea
+              id="operation-commit-message"
+              rows="3"
+              bind:value={draftMessage}
+              disabled={busy !== null}
+              class="gp-field-multi w-full font-mono text-xs resize-y leading-relaxed"
+            ></textarea>
+          </div>
         {/if}
 
         {#if operation.warnings && operation.warnings.length > 0}

@@ -315,6 +315,7 @@ pub async fn cmd_last_fetch_at(repo_path: String) -> Result<Option<i64>, IpcErro
 pub async fn cmd_repo_operation_action(
     repo_path: String,
     action: OperationAction,
+    commit_message: Option<String>,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
         // The gate runs inside `run_action_with`, under the repository lock and
@@ -322,10 +323,12 @@ pub async fn cmd_repo_operation_action(
         // would let a concurrent abort change the operation in between, so the
         // gate would approve `git rebase --abort` while a cherry-pick abort is
         // what actually ran.
-        let (policy, output) =
-            crate::engine::repo_op::run_action_with(&repo_path, action, |argv| {
-                guard(&repo_path, argv).map_err(CommandError::from)
-            })?;
+        let (policy, output) = crate::engine::repo_op::run_action_with(
+            &repo_path,
+            action,
+            commit_message.as_deref(),
+            |argv| guard(&repo_path, argv).map_err(CommandError::from),
+        )?;
         Ok(Guarded { policy, output })
     })
     .await

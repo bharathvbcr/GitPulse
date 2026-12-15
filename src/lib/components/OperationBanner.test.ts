@@ -134,6 +134,66 @@ describe("OperationBanner", () => {
     expect(body).not.toContain("<script>alert(1)</script>");
     expect(body).toContain("&lt;script>alert(1)&lt;/script>");
   });
+
+  it("shows edit-pause guidance without claiming a conflict", () => {
+    const { body } = render(OperationBanner, {
+      props: {
+        operationState: state({
+          operation: op({
+            kind: "Rebase",
+            current_step: 2,
+            total_steps: 4,
+            conflicted_total: 0,
+            pause_reason: "Edit",
+            available: ["abort", "skip", "continue"],
+          }),
+        }),
+      },
+    });
+    expect(body).toContain("Paused to edit this commit");
+    expect(body).not.toContain("All conflicts are resolved");
+  });
+
+  it("shows exec-failed guidance and omits the commit message editor", () => {
+    const { body } = render(OperationBanner, {
+      props: {
+        operationState: state({
+          operation: op({
+            kind: "Rebase",
+            current_step: 2,
+            total_steps: 4,
+            conflicted_total: 0,
+            pause_reason: "ExecFailed",
+            pending_message: "should not appear",
+            available: ["abort", "skip", "continue"],
+          }),
+        }),
+      },
+    });
+    expect(body).toContain("An exec command failed during the rebase");
+    expect(body).not.toContain("operation-pending-message");
+  });
+
+  it("renders the pending commit message editor when continuing a rebase message edit", () => {
+    const { body } = render(OperationBanner, {
+      props: {
+        operationState: state({
+          operation: op({
+            kind: "Rebase",
+            current_step: 2,
+            total_steps: 3,
+            conflicted_total: 0,
+            pause_reason: "MessageEdit",
+            pending_message: "Combined squash title",
+            available: ["abort", "skip", "continue"],
+          }),
+        }),
+      },
+    });
+    expect(body).toContain("Review or edit the commit message below");
+    expect(body).toContain("operation-pending-message");
+    expect(body).toContain("Combined squash title");
+  });
 });
 
 describe("armedLabel", () => {

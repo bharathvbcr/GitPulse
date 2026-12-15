@@ -117,6 +117,19 @@ impl OperationAction {
     }
 }
 
+/// Why a parked operation is paused waiting for the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PauseReason {
+    /// Merge conflict markers or unmerged paths require resolution.
+    Conflict,
+    /// Interactive rebase stopped at an `edit` step for amending/splitting.
+    Edit,
+    /// Interactive rebase stopped because an `exec` command exited non-zero.
+    ExecFailed,
+    /// Interactive rebase stopped for editing a `reword` or `squash` message.
+    MessageEdit,
+}
+
 /// A parked operation and everything the UI needs to describe and escape it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoOperation {
@@ -140,6 +153,13 @@ pub struct RepoOperation {
     pub conflicted_total: usize,
     /// Actions git will accept for this operation right now.
     pub available: Vec<OperationAction>,
+    /// Why the operation is currently paused, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_reason: Option<PauseReason>,
+    /// Pending commit message prepared by Git for the paused step (e.g. a
+    /// `squash` or `reword` message), cleaned of `#` comment lines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_message: Option<String>,
     /// Probes that failed while assembling this report. A degraded field is
     /// never allowed to read as an honest empty one.
     #[serde(default)]
@@ -209,6 +229,8 @@ pub fn detect(repo: &Path) -> Result<Option<RepoOperation>, CommandError> {
     let incoming_ref = incoming_ref_for(repo, kind, &paths, &mut warnings);
     let (conflicted_paths, conflicted_total) = conflicted_files(repo, &mut warnings);
     let available = available_actions(kind, conflicted_total);
+    let (pause_reason, pending_message) =
+        pause_details_for(kind, marker, conflicted_total, &mut warnings);
 
     Ok(Some(RepoOperation {
         kind,
@@ -219,6 +241,8 @@ pub fn detect(repo: &Path) -> Result<Option<RepoOperation>, CommandError> {
         conflicted_paths,
         conflicted_total,
         available,
+        pause_reason,
+        pending_message,
         warnings,
     }))
 }
@@ -692,6 +716,80 @@ fn conflicted_files(repo: &Path, warnings: &mut Vec<String>) -> (Vec<String>, us
     }
 }
 
+/// Strips `#`-prefixed comment lines from a Git-prepared commit message file
+/// and trims leading/trailing blank lines.
+fn clean_pending_message(raw: &str) -> Option<String> {
+    let lines: Vec<&str> = raw
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .collect();
+    let trimmed = lines.join("\n").trim().to_string();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+/// Returns the last non-empty, non-comment command word in a rebase `done` file.
+fn last_done_verb(done_content: &str) -> Option<&str> {
+    done_content
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .last()
+        .and_then(|line| line.split_whitespace().next())
+}
+
+/// Inspects `.git/rebase-merge/` control files (`stopped-sha`, `amend`, `done`,
+/// `message`, `message-squash`) to classify why the operation is paused and
+/// extract any pending commit message.
+fn pause_details_for(
+    kind: OperationKind,
+    marker: &Path,
+    conflicted_total: usize,
+    warnings: &mut Vec<String>,
+) -> (Option<PauseReason>, Option<String>) {
+    if kind != OperationKind::Rebase {
+        let reason = if conflicted_total > 0 {
+            Some(PauseReason::Conflict)
+        } else {
+            None
+        };
+        return (reason, None);
+    }
+
+    let stopped_sha_exists = marker.join("stopped-sha").exists();
+    let amend_exists = marker.join("amend").exists();
+    let message_squash_exists = marker.join("message-squash").exists();
+    let done = read_control(&marker.join("done"), warnings);
+    let last_verb = done.as_deref().and_then(last_done_verb);
+
+    let raw_message = read_control(&marker.join("message"), warnings)
+        .or_else(|| read_control(&marker.join("message-squash"), warnings));
+    let pending_message = raw_message.as_deref().and_then(clean_pending_message);
+
+    let pause_reason = if conflicted_total > 0 {
+        Some(PauseReason::Conflict)
+    } else if amend_exists {
+        Some(PauseReason::Edit)
+    } else if matches!(last_verb, Some("exec" | "x")) {
+        Some(PauseReason::ExecFailed)
+    } else if message_squash_exists || matches!(last_verb, Some("reword" | "r" | "squash" | "s")) {
+        Some(PauseReason::MessageEdit)
+    } else if stopped_sha_exists {
+        Some(PauseReason::Conflict)
+    } else {
+        None
+    };
+
+    (pause_reason, pending_message)
+}
+
+/// Static zero-interpolation `GIT_EDITOR` helper for writing a single pre-authored
+/// commit message from `WAYLODE_REBASE_MSG` into the file Git passes as `$1`.
+const REBASE_SINGLE_MESSAGE_EDITOR: &str = r#"sh -c 'cat -- "$WAYLODE_REBASE_MSG" > "$1"' _"#;
+
 /// Which verbs git will accept for this kind right now.
 fn available_actions(kind: OperationKind, conflicted_total: usize) -> Vec<OperationAction> {
     match kind {
@@ -763,6 +861,61 @@ pub fn action_argv(kind: OperationKind, action: OperationAction) -> Vec<&'static
     }
 }
 
+/// RAII temporary directory created under `std::env::temp_dir()` without
+/// pulling `tempfile` into non-dev dependencies. Uses PID + atomic sequence +
+/// create_dir (O_EXCL) so concurrent rebases never collide, and sets 0700
+/// permissions on Unix.
+pub(crate) struct EphemeralDir {
+    path: PathBuf,
+}
+
+impl EphemeralDir {
+    pub(crate) fn new(prefix: &str) -> std::io::Result<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+        let base = std::env::temp_dir();
+        let pid = std::process::id();
+        for _ in 0..64 {
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let candidate = base.join(format!("{prefix}{pid}-{nanos}-{seq}"));
+            match std::fs::create_dir(&candidate) {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = std::fs::set_permissions(
+                            &candidate,
+                            std::fs::Permissions::from_mode(0o700),
+                        );
+                    }
+                    return Ok(Self { path: candidate });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "exhausted temporary directory name attempts",
+        ))
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for EphemeralDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
 /// Runs a recovery verb against `repo_path`, judging it through `judge` first.
 ///
 /// Takes the repository mutation lock for the same reason every other writer
@@ -781,6 +934,7 @@ pub fn action_argv(kind: OperationKind, action: OperationAction) -> Vec<&'static
 pub fn run_action_with<J, V>(
     repo_path: &str,
     action: OperationAction,
+    commit_message: Option<&str>,
     judge: J,
 ) -> Result<(V, String), CommandError>
 where
@@ -847,10 +1001,58 @@ where
     // argv[0] is the program name the gate judges; git itself takes the rest.
     let args: Vec<&str> = argv[1..].to_vec();
     // `rebase --continue` and `am --continue` resolve a commit message through
-    // the editor and accept no `--no-edit`. They are only non-blocking because
-    // `git_command` pins GIT_EDITOR to `true`; without that this call would
-    // hang until the command timeout. See git_cli::git_command.
-    let output = git_text(&repo, &args)?;
+    // the editor and accept no `--no-edit`. By default `git_command` pins
+    // GIT_EDITOR to `true`. When the user supplies an updated commit message
+    // for a rebase `Continue`, override `GIT_EDITOR` via `git_captured_with_env`
+    // using a static helper that reads the message file from an env var.
+    let output = if action == OperationAction::Continue
+        && matches!(
+            operation.kind,
+            OperationKind::Rebase | OperationKind::RebaseApply
+        ) {
+        if let Some(msg) = commit_message.filter(|m| !m.trim().is_empty()) {
+            let msg_dir = EphemeralDir::new("waylode-rebase-msg-").map_err(|e| {
+                CommandError::from(format!("failed to prepare commit message: {e}"))
+            })?;
+            let msg_path = msg_dir.path().join("message.txt");
+            std::fs::write(&msg_path, msg)
+                .map_err(|e| CommandError::from(format!("failed to write commit message: {e}")))?;
+            let msg_path_str = msg_path.to_str().ok_or_else(|| {
+                CommandError::from("temporary commit message path is not valid UTF-8")
+            })?;
+            let timeout = crate::engine::git_cli::hooks::default_timeout_for(
+                operation.kind.recovery_subcommand(),
+            );
+            let run = crate::engine::git_cli::git_captured_with_env(
+                &repo,
+                &args,
+                timeout,
+                &[
+                    ("GIT_EDITOR", REBASE_SINGLE_MESSAGE_EDITOR),
+                    ("WAYLODE_REBASE_MSG", msg_path_str),
+                ],
+            )?;
+            if !run.success {
+                let stderr = String::from_utf8_lossy(&run.stderr).trim().to_string();
+                let stdout = String::from_utf8_lossy(&run.stdout).trim().to_string();
+                let detail = if !stderr.is_empty() { stderr } else { stdout };
+                return Err(CommandError::from(if detail.is_empty() {
+                    format!(
+                        "git {} exited with status {}",
+                        operation.kind.recovery_subcommand(),
+                        run.status_code
+                    )
+                } else {
+                    detail
+                }));
+            }
+            String::from_utf8_lossy(&run.stdout).into_owned()
+        } else {
+            git_text(&repo, &args)?
+        }
+    } else {
+        git_text(&repo, &args)?
+    };
     Ok((verdict, output))
 }
 

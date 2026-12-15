@@ -30,6 +30,9 @@ export type OperationKind =
 /** Mirrors the Rust `OperationAction` under `rename_all = "lowercase"`. */
 export type OperationAction = "abort" | "continue" | "skip";
 
+/** Mirrors the Rust `PauseReason`; serde emits unit variants as their names. */
+export type PauseReason = "Conflict" | "Edit" | "ExecFailed" | "MessageEdit";
+
 /** Wire shape of `cmd_repo_operation`; snake_case like every other command. */
 export interface RepoOperation {
   kind: OperationKind;
@@ -40,6 +43,8 @@ export interface RepoOperation {
   conflicted_paths: string[];
   conflicted_total: number;
   available: OperationAction[];
+  pause_reason?: PauseReason;
+  pending_message?: string;
   warnings?: string[];
 }
 
@@ -146,6 +151,15 @@ export function nextStep(op: RepoOperation): string {
   if (n > 0) {
     const files = n === 1 ? "1 file" : `${n} files`;
     return `Resolve ${files} in ${describeDestination("work", "overview")}, stage the result, then continue.`;
+  }
+  if (op.pause_reason === "Edit") {
+    return "Paused to edit this commit. Amend or update your changes, then continue the rebase.";
+  }
+  if (op.pause_reason === "ExecFailed") {
+    return "An exec command failed during the rebase. Fix the issue, then continue or skip the step.";
+  }
+  if (op.pause_reason === "MessageEdit") {
+    return "Review or edit the commit message below, then continue the rebase.";
   }
   if (op.available.includes("continue")) {
     return "All conflicts are resolved — continue to finish the operation.";
@@ -297,6 +311,8 @@ export function operationStatesEqual(a: OperationState, b: OperationState): bool
     left.head_ref === right.head_ref &&
     left.incoming_ref === right.incoming_ref &&
     left.conflicted_total === right.conflicted_total &&
+    left.pause_reason === right.pause_reason &&
+    left.pending_message === right.pending_message &&
     stringListsEqual(left.conflicted_paths, right.conflicted_paths) &&
     stringListsEqual(left.available, right.available) &&
     stringListsEqual(left.warnings ?? [], right.warnings ?? [])

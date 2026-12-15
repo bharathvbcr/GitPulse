@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { moveRebaseItem, rebasePlanProblem, seedRebasePlan, shouldReseed, shouldSeed, type PlannerAction } from "./planner";
+import {
+  moveRebaseItem,
+  rebasePlanProblem,
+  seedRebasePlan,
+  shouldReseed,
+  shouldSeed,
+  squashGroupInfo,
+  type PlannerAction,
+} from "./planner";
 import planCases from "./planCases.json";
 import type { VisualCommitRow } from "../canvas/GraphRenderer";
 
@@ -46,6 +54,55 @@ describe("rebasePlanProblem", () => {
     expect(rebasePlanProblem(plan("Drop", "Pick", "Fixup"))).toBeNull();
     expect(rebasePlanProblem(plan("Pick", "Drop", "Drop"))).toBeNull();
     expect(rebasePlanProblem([])).toBeNull();
+  });
+
+  it("treats Edit as a kept commit and validates Exec commands", () => {
+    expect(
+      rebasePlanProblem([
+        { id: "c0", action: "Edit" },
+        { id: "c1", action: "Squash" },
+      ]),
+    ).toBeNull();
+    expect(
+      rebasePlanProblem([
+        { id: "c0", action: "Pick" },
+        { id: "exec-1", action: "Exec", summary: "cargo test --lib" },
+      ]),
+    ).toBeNull();
+    expect(
+      rebasePlanProblem([
+        { id: "c0", action: "Pick" },
+        { id: "exec-1", action: "Exec", summary: "   " },
+      ]),
+    ).toMatch(/empty/i);
+    expect(
+      rebasePlanProblem([
+        { id: "c0", action: "Pick" },
+        { id: "exec-1", action: "Exec", summary: "echo a\necho b" },
+      ]),
+    ).toMatch(/single line/i);
+  });
+});
+
+describe("squashGroupInfo", () => {
+  it("combines summaries for a squash group and marks only the group tail", () => {
+    const items = [
+      { action: "Pick" as PlannerAction, summary: "Add token refresh middleware" },
+      { action: "Squash" as PlannerAction, summary: "Handle expired refresh token" },
+      { action: "Squash" as PlannerAction, summary: "Add unit tests" },
+      { action: "Pick" as PlannerAction, summary: "Update auth docs" },
+    ];
+    expect(squashGroupInfo(items, 0)).toBeNull();
+    expect(squashGroupInfo(items, 1)).toEqual({
+      isGroupTail: false,
+      commitCount: 3,
+      defaultMessage: "Add token refresh middleware\n\nHandle expired refresh token\n\nAdd unit tests",
+    });
+    expect(squashGroupInfo(items, 2)).toEqual({
+      isGroupTail: true,
+      commitCount: 3,
+      defaultMessage: "Add token refresh middleware\n\nHandle expired refresh token\n\nAdd unit tests",
+    });
   });
 });
 

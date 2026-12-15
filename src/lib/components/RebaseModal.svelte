@@ -10,13 +10,22 @@
     cardScale,
     cardScaleOut,
   } from "../ui/transitions";
-  import { rebasePlanProblem, moveRebaseItem, seedRebasePlan, shouldReseed, type RebaseStep } from "../rebase/planner";
+  import { rebasePlanProblem, moveRebaseItem, seedRebasePlan, shouldReseed, squashGroupInfo, type PlannerAction, type RebaseStep } from "../rebase/planner";
   import { trapFocus } from "../ui/focusTrap";
   import { LAYERS } from "../ui/layers";
   import { scrollEdgeFade } from "../ui/scrollEdgeFade";
   import { reportPanelError } from "../diagnostics/report";
   import { describeFailure } from "../ui/copy/describeFailure";
-  import { GitMerge, Check, AlertCircle, ArrowUp, ArrowDown } from "@lucide/svelte";
+  import {
+    GitMerge,
+    Check,
+    AlertCircle,
+    ArrowUp,
+    ArrowDown,
+    Terminal,
+    X,
+    FilePenLine,
+  } from "@lucide/svelte";
 
   let {
     isOpen = false,
@@ -28,14 +37,16 @@
 
   interface EditableRebaseItem {
     id: string;
-    action: "Pick" | "Squash" | "Fixup" | "Drop" | "Reword";
+    action: PlannerAction;
     summary: string;
+    squashMessage?: string;
   }
 
   let items = $state<EditableRebaseItem[]>([]);
   let ontoBranch = $state("main");
   let isExecuting = $state(false);
   let errorMsg = $state<string | null>(null);
+  let nextExecSeq = 1;
 
   let planRepoPath = $state<string | null>(null);
   let planGeneration = $state(0);
@@ -72,6 +83,36 @@
     wasOpen = isOpen;
   });
 
+  function onActionChange(idx: number) {
+    planDirty = true;
+    const item = items[idx];
+    if (item && item.action === "Squash" && item.squashMessage === undefined) {
+      const info = squashGroupInfo(items, idx);
+      if (info) {
+        item.squashMessage = info.defaultMessage;
+      }
+    }
+  }
+
+  function addExecRow() {
+    if (isExecuting) return;
+    const id = `exec-${nextExecSeq++}`;
+    items = [...items, { id, action: "Exec", summary: "" }];
+    planDirty = true;
+    queueMicrotask(() => {
+      const input = listEl?.querySelector<HTMLInputElement>(`[data-exec-input="${id}"]`);
+      input?.focus();
+    });
+  }
+
+  function removeExecRow(idx: number) {
+    if (isExecuting) return;
+    const target = items[idx];
+    if (!target || target.action !== "Exec") return;
+    items = items.filter((_, i) => i !== idx);
+    planDirty = true;
+  }
+
   async function executeRebase() {
     // Capture the repo once: a tab switch while the rebase runs must not
     // redirect the completion effects ($repoStore.currentPath re-read after
@@ -82,12 +123,30 @@
     errorMsg = null;
 
     try {
-      const steps = items.map((it) => {
-        const action: RebaseStep["action"] =
-          it.action === "Reword" ? { Reword: it.summary } : it.action;
+      const steps: RebaseStep[] = items.map((it, idx) => {
+        if (it.action === "Exec") {
+          return {
+            commit_id: "",
+            action: { Exec: it.summary.trim() },
+          };
+        }
+        if (it.action === "Reword") {
+          return {
+            commit_id: it.id,
+            action: { Reword: it.summary },
+          };
+        }
+        if (it.action === "Squash") {
+          const info = squashGroupInfo(items, idx);
+          const message = (it.squashMessage ?? info?.defaultMessage ?? "").trim();
+          return {
+            commit_id: it.id,
+            action: { Squash: message.length > 0 ? message : null },
+          };
+        }
         return {
           commit_id: it.id,
-          action,
+          action: it.action,
         };
       });
 
@@ -147,7 +206,7 @@
       use:trapFocus
       in:scale={cardScale()}
       out:scale={cardScaleOut()}
-      class="w-full max-w-xl gp-card shadow-float rounded-2xl overflow-hidden flex flex-col font-sans text-xs gp-gpu"
+      class="w-full max-w-2xl gp-card shadow-float rounded-2xl overflow-hidden flex flex-col font-sans text-xs gp-gpu"
     >
       <div class="p-4 flex items-center justify-between">
         <h2 id="rebase-modal-title" class="flex items-center gap-2 text-sm font-semibold text-textPrimary">
@@ -183,74 +242,142 @@
       {/if}
 
       <div bind:this={listEl}>
-      <div class="p-4 space-y-2 max-h-80 overflow-y-auto scroll-py-8" data-dialog-body use:scrollEdgeFade>
+      <div class="p-4 space-y-2 max-h-96 overflow-y-auto scroll-py-8" data-dialog-body use:scrollEdgeFade>
         {#each items as commit}
           {@const idx = items.indexOf(commit)}
-          <!-- Justified: Alt+ArrowUp/ArrowDown on the row (focused programmatically
-               after a move, tabindex -1) is a shortcut for the row's own Move up /
-               Move down buttons, which stay the keyboard route. -->
-          <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-          <div
-            class="flex items-center gap-2 p-2.5 bg-background rounded-xl text-xs"
-            role="group"
-            aria-label="Rebase commit {commit.id.substring(0, 8)}"
-            data-rebase-id={commit.id}
-            tabindex="-1"
-            onkeydown={(e) => {
-              if (e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
-                e.preventDefault();
-                e.stopPropagation();
-                reorderCommit(idx, e.key === "ArrowUp" ? -1 : 1);
-              }
-            }}
-          >
-            <div class="flex flex-col gap-0.5 shrink-0">
-              <button
-                type="button"
-                class="gp-icon-btn"
-                data-size="sm"
-                aria-label="Move commit {commit.id.substring(0, 8)} up"
-                title="Move up (Alt+↑)"
-                disabled={isExecuting || idx <= 0}
-                onclick={() => reorderCommit(idx, -1)}
-              >
-                <ArrowUp size={11} />
-              </button>
-              <button
-                type="button"
-                class="gp-icon-btn"
-                data-size="sm"
-                aria-label="Move commit {commit.id.substring(0, 8)} down"
-                title="Move down (Alt+↓)"
-                disabled={isExecuting || idx >= items.length - 1}
-                onclick={() => reorderCommit(idx, 1)}
-              >
-                <ArrowDown size={11} />
-              </button>
-            </div>
-            <span class="font-mono text-accent w-20 truncate" title={commit.id}>{commit.id.substring(0, 8)}</span>
-            <select
-              bind:value={commit.action}
-              onchange={() => (planDirty = true)}
-              aria-label="Action for {commit.id.substring(0, 8)}"
-              class="gp-select"
+          {@const squashGroup = commit.action === "Squash" ? squashGroupInfo(items, idx) : null}
+          <div class="flex flex-col">
+            <!-- Justified: Alt+ArrowUp/ArrowDown on the row (focused programmatically
+                 after a move, tabindex -1) is a shortcut for the row's own Move up /
+                 Move down buttons, which stay the keyboard route. -->
+            <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+            <div
+              class="flex items-center gap-2 p-2.5 bg-background rounded-xl text-xs"
+              role="group"
+              aria-label={commit.action === "Exec" ? "Rebase exec command" : `Rebase commit ${commit.id.substring(0, 8)}`}
+              data-rebase-id={commit.id}
+              tabindex="-1"
+              onkeydown={(e) => {
+                if (e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  reorderCommit(idx, e.key === "ArrowUp" ? -1 : 1);
+                }
+              }}
             >
-              <option value="Pick">pick</option>
-              <option value="Squash">squash</option>
-              <option value="Fixup">fixup</option>
-              <option value="Reword">reword</option>
-              <option value="Drop">drop</option>
-            </select>
-            <input
-              type="text"
-              bind:value={commit.summary}
-              oninput={() => (planDirty = true)}
-              aria-label="Summary for {commit.id.substring(0, 8)}"
-              class="gp-field min-w-0 flex-1"
-            />
+              <div class="flex flex-col gap-0.5 shrink-0">
+                <button
+                  type="button"
+                  class="gp-icon-btn"
+                  data-size="sm"
+                  aria-label={commit.action === "Exec" ? "Move exec command up" : `Move commit ${commit.id.substring(0, 8)} up`}
+                  title="Move up (Alt+↑)"
+                  disabled={isExecuting || idx <= 0}
+                  onclick={() => reorderCommit(idx, -1)}
+                >
+                  <ArrowUp size={11} />
+                </button>
+                <button
+                  type="button"
+                  class="gp-icon-btn"
+                  data-size="sm"
+                  aria-label={commit.action === "Exec" ? "Move exec command down" : `Move commit ${commit.id.substring(0, 8)} down`}
+                  title="Move down (Alt+↓)"
+                  disabled={isExecuting || idx >= items.length - 1}
+                  onclick={() => reorderCommit(idx, 1)}
+                >
+                  <ArrowDown size={11} />
+                </button>
+              </div>
+
+              {#if commit.action === "Exec"}
+                <span class="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-surfaceHover text-textMuted font-mono text-xs shrink-0">
+                  <Terminal size={12} />
+                  <span>exec</span>
+                </span>
+                <input
+                  type="text"
+                  bind:value={commit.summary}
+                  oninput={() => (planDirty = true)}
+                  placeholder="Enter shell command…"
+                  aria-label="Exec shell command"
+                  data-exec-input={commit.id}
+                  class="gp-field min-w-0 flex-1 font-mono"
+                />
+                <button
+                  type="button"
+                  class="gp-icon-btn shrink-0"
+                  data-size="sm"
+                  aria-label="Remove exec command"
+                  title="Remove exec command"
+                  disabled={isExecuting}
+                  onclick={() => removeExecRow(idx)}
+                >
+                  <X size={13} />
+                </button>
+              {:else}
+                <span class="font-mono text-accent w-20 truncate shrink-0" title={commit.id}>{commit.id.substring(0, 8)}</span>
+                <select
+                  bind:value={commit.action}
+                  onchange={() => onActionChange(idx)}
+                  aria-label="Action for {commit.id.substring(0, 8)}"
+                  class="gp-select"
+                >
+                  <option value="Pick">pick</option>
+                  <option value="Reword">reword</option>
+                  <option value="Edit">edit</option>
+                  <option value="Squash">squash</option>
+                  <option value="Fixup">fixup</option>
+                  <option value="Drop">drop</option>
+                </select>
+                <input
+                  type="text"
+                  bind:value={commit.summary}
+                  oninput={() => (planDirty = true)}
+                  aria-label="Summary for {commit.id.substring(0, 8)}"
+                  class="gp-field min-w-0 flex-1"
+                />
+              {/if}
+            </div>
+
+            {#if squashGroup?.isGroupTail}
+              <div class="ml-8 mr-1 mt-1 p-3 bg-surfaceHover/35 rounded-xl flex flex-col gap-1.5" data-testid="squash-message-panel">
+                <div class="flex items-center justify-between text-meta">
+                  <span class="flex items-center gap-1.5 text-textMuted font-medium">
+                    <FilePenLine size={12} class="text-accent" />
+                    <span>Combined squash message</span>
+                  </span>
+                  <span class="text-textMuted">{squashGroup.commitCount} commits combined</span>
+                </div>
+                <textarea
+                  rows="3"
+                  value={commit.squashMessage ?? squashGroup.defaultMessage}
+                  oninput={(e) => {
+                    commit.squashMessage = e.currentTarget.value;
+                    planDirty = true;
+                  }}
+                  aria-label="Combined squash message for {commit.id.substring(0, 8)}"
+                  class="gp-field-multi w-full font-mono text-xs resize-y leading-relaxed"
+                ></textarea>
+              </div>
+            {/if}
           </div>
         {/each}
       </div>
+      </div>
+
+      <div class="px-4 pb-3 flex items-center">
+        <button
+          type="button"
+          onclick={addExecRow}
+          disabled={isExecuting}
+          data-testid="add-exec-command"
+          class="gp-btn"
+          data-size="sm"
+          data-variant="secondary"
+        >
+          <span>+ Add exec command</span>
+        </button>
       </div>
 
       <div class="p-4 bg-surfaceHover/30 flex justify-end gap-2">
