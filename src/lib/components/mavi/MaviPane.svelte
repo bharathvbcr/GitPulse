@@ -22,6 +22,7 @@
   import { onMount, tick, type Snippet } from "svelte";
   import {
     ArrowRightLeft,
+    Award,
     Columns2,
     Laptop,
     MessagesSquare,
@@ -622,6 +623,20 @@
           </div>
         </div>
         <div class="flex items-center gap-1.5 shrink-0">
+          {#if record.raceId}
+            <button
+              type="button"
+              class="gp-btn"
+              data-variant="ghost"
+              data-size="sm"
+              aria-label="Compare race candidates"
+              title="Open race comparison drawer"
+              data-testid="mavi-pane-compare-btn"
+              onclick={() => maviStore.openCompareDrawer(record.raceId!)}
+            >
+              <Award size={12} aria-hidden="true" /> <span class="mavi-head-label">Compare</span>
+            </button>
+          {/if}
           {#if record.target.kind === "local"}
             <button class="gp-icon-btn" aria-label="Open a terminal here" title="Open a shell in this thread's worktree, in the terminal dock" onclick={shellHere}>
               <SquareTerminal size={14} aria-hidden="true" />

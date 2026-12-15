@@ -8,7 +8,8 @@
    * title) and removed after a confirmation that says what removal ends.
    */
   import { tick } from "svelte";
-  import { Columns2, Plus, Server, Laptop, Trash2, Pencil, Search, X, MessagesSquare } from "@lucide/svelte";
+  import { Award, Columns2, GitFork, Plus, Server, Laptop, Trash2, Pencil, Search, X, MessagesSquare } from "@lucide/svelte";
+  import type { BestOfNRaceView } from "../../campaigns/client";
   import { askConfirm } from "../../stores/modalStore";
   import { maviStore } from "../../mavi/store.svelte";
   import { stepRailThreadKey } from "../../mavi/triageJump";
@@ -20,7 +21,13 @@
     onNew,
     onOpen,
     onOpenSplit,
-  }: { onNew: () => void; onOpen: (key: string) => void; onOpenSplit?: (key: string) => void } = $props();
+    onOpenCompare,
+  }: {
+    onNew: () => void;
+    onOpen: (key: string) => void;
+    onOpenSplit?: (key: string) => void;
+    onOpenCompare?: (raceId: string) => void;
+  } = $props();
 
   // Relative ages only need re-rendering while the rail is on screen.
   let now = $state(Date.now());
@@ -28,10 +35,40 @@
 
   let query = $state("");
 
+  function raceStatusChip(status: BestOfNRaceView["status"]): { label: string; tone: "ok" | "accent" | "warn" | "neutral" } {
+    switch (status) {
+      case "running":
+        return { label: "Running", tone: "accent" };
+      case "ready_for_selection":
+        return { label: "Ready", tone: "warn" };
+      case "promoted":
+        return { label: "Promoted", tone: "ok" };
+      case "cancelled":
+        return { label: "Cancelled", tone: "neutral" };
+    }
+  }
+
+  let raceGroups = $derived.by(() => {
+    const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const out: { race: BestOfNRaceView; records: ThreadRecord[] }[] = [];
+    for (const race of maviStore.races) {
+      const records = maviStore.records.filter((r) => r.raceId === race.id);
+      if (tokens.length > 0) {
+        const haystack = `${race.title.toLowerCase()} ${race.status} ${records.map((r) => r.title.toLowerCase()).join(" ")}`;
+        if (!tokens.every((token) => haystack.includes(token))) continue;
+      }
+      out.push({ race, records });
+    }
+    return out;
+  });
+
+  let raceRecordKeys = $derived(new Set(raceGroups.flatMap((g) => g.records.map((r) => r.key))));
+
   let groups = $derived.by(() => {
     const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
     const byTarget = new Map<string, { label: string; ssh: boolean; records: ThreadRecord[] }>();
     for (const record of maviStore.records) {
+      if (raceRecordKeys.has(record.key)) continue;
       const label = targetLabel(record.target);
       if (tokens.length > 0) {
         const statusText = STATUS_LABEL[maviStore.status(record)].toLowerCase();
@@ -56,7 +93,10 @@
   let renameField: HTMLInputElement | undefined = $state();
   let navEl: HTMLElement | undefined = $state();
   let focusedKey = $state<string | null>(null);
-  const flatKeys = $derived(groups.flatMap((group) => group.records.map((r) => r.key)));
+  const flatKeys = $derived([
+    ...raceGroups.flatMap((group) => group.records.map((r) => r.key)),
+    ...groups.flatMap((group) => group.records.map((r) => r.key)),
+  ]);
 
   function focusThreadButton(key: string | null) {
     if (!key || !navEl) return;
@@ -183,7 +223,7 @@
     </div>
   {/if}
   <div class="flex-1 min-h-0 overflow-y-auto py-1">
-    {#if maviStore.records.length === 0}
+    {#if maviStore.records.length === 0 && maviStore.races.length === 0}
       <div class="flex flex-col items-center text-center px-4 py-8 gap-2">
         <span class="mavi-empty-badge flex items-center justify-center rounded-xl text-textMuted">
           <MessagesSquare size={16} aria-hidden="true" />
@@ -191,12 +231,98 @@
         <p class="text-xs font-medium text-textPrimary">No threads yet</p>
         <p class="text-meta text-textMuted">A thread is one conversation with an agent in one repository or on one host.</p>
       </div>
-    {:else if groups.length === 0}
+    {:else if groups.length === 0 && raceGroups.length === 0}
       <div class="px-3 py-4 text-meta text-textMuted">
         <p>No threads match “{query.trim()}”.</p>
         <button class="gp-btn mt-1.5" data-variant="ghost" onclick={() => (query = "")}>Clear filter</button>
       </div>
     {/if}
+
+    {#each raceGroups as rg (rg.race.id)}
+      {@const chip = raceStatusChip(rg.race.status)}
+      <div class="mavi-race-group mx-1.5 my-1.5 rounded-xl border border-borderSoft bg-background/40" data-testid={`mavi-rail-race-${rg.race.id}`}>
+        <div class="flex items-center gap-1.5 px-2.5 pt-2 pb-1">
+          <GitFork size={11} class="text-accent shrink-0" aria-hidden="true" />
+          <span class="text-xs font-medium text-textPrimary truncate flex-1 min-w-0" title={rg.race.title}>
+            {rg.race.title}
+          </span>
+          <span class="gp-chip shrink-0" data-tone={chip.tone}>{chip.label}</span>
+        </div>
+        <div class="flex items-center justify-between gap-1 px-2.5 pb-1.5">
+          <span class="text-micro text-textMuted">{rg.race.candidates.length} worktrees</span>
+          <div class="flex items-center gap-1">
+            <button
+              type="button"
+              class="gp-btn"
+              data-variant="ghost"
+              data-size="sm"
+              title="Open all candidate worktrees side by side"
+              onclick={() => void maviStore.openRaceLanes(rg.race.id)}
+            >
+              <Columns2 size={11} aria-hidden="true" />
+              <span>Split</span>
+            </button>
+            <button
+              type="button"
+              class="gp-btn"
+              data-variant="ghost"
+              data-size="sm"
+              data-testid={`mavi-rail-compare-${rg.race.id}`}
+              title="Compare candidates, run CI verification, and merge winner"
+              onclick={() => (onOpenCompare ? onOpenCompare(rg.race.id) : maviStore.openCompareDrawer(rg.race.id))}
+            >
+              <Award size={11} aria-hidden="true" />
+              <span>Compare</span>
+            </button>
+          </div>
+        </div>
+        {#if rg.records.length > 0}
+          <ul class="py-0.5">
+            {#each rg.records as record (record.key)}
+              {@const status = maviStore.status(record)}
+              {@const tone = statusTone(status)}
+              <li
+                class="mavi-thread"
+                class:mavi-thread-open={maviStore.openKey === record.key}
+                class:mavi-thread-shown={maviStore.openKey !== record.key && !!maviStore.paneShowing(record.key)}
+              >
+                <button
+                  class="mavi-thread-row rounded-lg flex items-start gap-2 w-full text-left"
+                  data-thread-key={record.key}
+                  aria-current={maviStore.openKey === record.key ? "true" : undefined}
+                  onfocus={() => (focusedKey = record.key)}
+                  onclick={() => {
+                    focusedKey = record.key;
+                    onOpen(record.key);
+                  }}
+                >
+                  <span class="mavi-dot mt-1.5" class:animate-pulse={tone === "accent"} data-tone={tone} aria-hidden="true"></span>
+                  <span class="min-w-0 flex-1">
+                    <span class="block truncate text-xs text-textPrimary">{record.candidateLabel ?? record.title}</span>
+                    <span class="block text-micro" class:text-warn={tone === "warn"} class:text-danger={tone === "danger"} class:text-textMuted={tone !== "warn" && tone !== "danger"}>
+                      {STATUS_LABEL[status]}{record.lastActivityAt ? ` · ${age(record.lastActivityAt)}` : ""}
+                    </span>
+                  </span>
+                </button>
+                {#if onOpenSplit}
+                  <span class="mavi-thread-actions rounded-full flex items-center gap-0.5">
+                    <button
+                      class="gp-icon-btn"
+                      data-size="sm"
+                      aria-label="Open {record.candidateLabel ?? record.title} in a split pane"
+                      title="Open beside the current conversation"
+                      onclick={() => onOpenSplit(record.key)}
+                    >
+                      <Columns2 size={11} aria-hidden="true" />
+                    </button>
+                  </span>
+                {/if}
+              </li>
+            {/each}
+          </ul>
+        {/if}
+      </div>
+    {/each}
     {#each groups as group (group.label + group.ssh)}
       <div class="mavi-group-label flex items-center gap-1.5 gp-label">
         {#if group.ssh}<Server size={11} aria-hidden="true" />{:else}<Laptop size={11} aria-hidden="true" />{/if}

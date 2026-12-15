@@ -792,6 +792,11 @@ impl Session {
             }
             summary
         };
+        if (summary.phase == MaviPhase::Idle && summary.turns > 0)
+            || summary.phase == MaviPhase::Ended
+        {
+            crate::engine::best_of_n::on_mavi_session_summary(&summary);
+        }
         (self.emit)(
             STATUS_EVENT,
             serde_json::to_value(summary).unwrap_or(Value::Null),

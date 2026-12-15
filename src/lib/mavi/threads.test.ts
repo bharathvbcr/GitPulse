@@ -78,6 +78,22 @@ describe("thread records in storage", () => {
     writeThreadRecords(null, [record("a")]);
     writeThreadRecords({ getItem: () => null, setItem: () => { throw new Error("full"); } }, [record("a")]);
   });
+
+  it("preserves optional Best-of-N race metadata across storage round-trips", () => {
+    const storage = new MemoryStorage();
+    writeThreadRecords(storage, [
+      record("race-cand-1", {
+        raceId: "race-42",
+        candidateId: "cand-1",
+        candidateLabel: "Claude Sonnet",
+      }),
+    ]);
+    const loaded = readThreadRecords(storage);
+    expect(loaded).toHaveLength(1);
+    expect(loaded[0]?.raceId).toBe("race-42");
+    expect(loaded[0]?.candidateId).toBe("cand-1");
+    expect(loaded[0]?.candidateLabel).toBe("Claude Sonnet");
+  });
 });
 
 describe("labels", () => {

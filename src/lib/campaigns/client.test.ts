@@ -6,6 +6,8 @@ vi.mock("../ipc/invoke", () => ({
 }));
 
 import {
+  cancelBestOfNRace,
+  compareBestOfNRace,
   computeCampaignDagLayers,
   createCampaign,
   exportCampaignReplayBundle,
@@ -14,6 +16,7 @@ import {
   listCampaigns,
   promoteBestOfNWinner,
   startBestOfNRace,
+  verifyBestOfNCandidate,
 } from "./client";
 
 describe("campaigns/client — Campaign DAGs & Best-of-N IPCs", () => {
@@ -84,6 +87,58 @@ describe("campaigns/client — Campaign DAGs & Best-of-N IPCs", () => {
       repoPath: "/repo",
       raceId: "race-1",
       candidateId: "cand-1",
+    });
+  });
+
+  it("invokes Best-of-N verify, compare, cancel, and extended start/promote options", async () => {
+    const candidates = [{ label: "A", provider: "claude", model: "sonnet", thread_key: "tk-1" }];
+    invokeMock.mockResolvedValueOnce({ id: "race-2" });
+    await startBestOfNRace("/repo", "Race", "Solve it", candidates, {
+      mode: "edit",
+      acknowledged: true,
+    });
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_best_of_n_start", {
+      repoPath: "/repo",
+      title: "Race",
+      prompt: "Solve it",
+      candidates,
+      mode: "edit",
+      acknowledged: true,
+    });
+
+    invokeMock.mockResolvedValueOnce({ race_id: "race-2", rows: [], recommended_winner_id: null });
+    await verifyBestOfNCandidate("race-2", "cand-1");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_best_of_n_verify", {
+      raceId: "race-2",
+      candidateId: "cand-1",
+    });
+
+    invokeMock.mockResolvedValueOnce({ race_id: "race-2", rows: [], recommended_winner_id: null });
+    await compareBestOfNRace("race-2");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_best_of_n_compare", {
+      raceId: "race-2",
+    });
+
+    invokeMock.mockResolvedValueOnce({ id: "race-2", winner_id: "cand-1" });
+    await promoteBestOfNWinner("/repo", "race-2", "cand-1", {
+      targetBranch: "main",
+      squash: true,
+      requireCiPass: true,
+    });
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_best_of_n_promote", {
+      repoPath: "/repo",
+      raceId: "race-2",
+      candidateId: "cand-1",
+      targetBranch: "main",
+      squash: true,
+      requireCiPass: true,
+    });
+
+    invokeMock.mockResolvedValueOnce({ id: "race-2", status: "cancelled" });
+    await cancelBestOfNRace("/repo", "race-2");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_best_of_n_cancel", {
+      repoPath: "/repo",
+      raceId: "race-2",
     });
   });
 });

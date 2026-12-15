@@ -34,6 +34,12 @@ export interface ThreadRecord {
    */
   movedToTerminalAt: number | null;
   workSummary?: ThreadWorkSummary | null;
+  /** Parent Best-of-N race id when this thread was launched as a fan-out candidate. */
+  raceId?: string | null;
+  /** Candidate lane id within `raceId` (e.g. `cand-1`). */
+  candidateId?: string | null;
+  /** Human-readable candidate label shown in the rail and compare drawer. */
+  candidateLabel?: string | null;
 }
 
 function parseWorkSummary(value: unknown): ThreadWorkSummary | undefined {
@@ -97,6 +103,13 @@ export function readThreadRecords(storage: StorageLike | null): ThreadRecord[] {
         seenAt: typeof r.seenAt === "number" ? r.seenAt : 0,
         movedToTerminalAt: typeof r.movedToTerminalAt === "number" ? r.movedToTerminalAt : null,
         ...(workSummary ? { workSummary } : {}),
+        ...(typeof r.raceId === "string" && r.raceId.trim() ? { raceId: r.raceId.slice(0, 120) } : {}),
+        ...(typeof r.candidateId === "string" && r.candidateId.trim()
+          ? { candidateId: r.candidateId.slice(0, 80) }
+          : {}),
+        ...(typeof r.candidateLabel === "string" && r.candidateLabel.trim()
+          ? { candidateLabel: r.candidateLabel.slice(0, 120) }
+          : {}),
       });
       if (out.length >= MAX_THREAD_RECORDS) break;
     }

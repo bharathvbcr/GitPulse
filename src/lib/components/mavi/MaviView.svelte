@@ -16,6 +16,7 @@
    * in Mavi preferences, and from any file chip or turn footer.
    */
   import { onMount } from "svelte";
+  import { currentRepoPath } from "../../stores/repoStore";
   import { toastStore } from "../../stores/toastStore";
   import { MAX_MAVI_PANES, maviStore } from "../../mavi/store.svelte";
   import { hasAnyChange } from "../../mavi/changes";
@@ -32,6 +33,7 @@
   import MaviRail from "./MaviRail.svelte";
   import MaviPane, { type EndRequest } from "./MaviPane.svelte";
   import MaviChanges from "./MaviChanges.svelte";
+  import MaviCompareDrawer from "./MaviCompareDrawer.svelte";
   import MaviCustomizePopover from "./MaviCustomizePopover.svelte";
   import MaviEndSessionDialog from "./MaviEndSessionDialog.svelte";
 
@@ -183,6 +185,13 @@
     };
   });
 
+  // Restore active Best-of-N races and reattach live Mavi sessions on mount or repo switch.
+  $effect(() => {
+    const repo = $currentRepoPath;
+    if (!repo) return;
+    void maviStore.loadRaces(repo).catch(() => {});
+  });
+
   /** Pane components by pane id, for the requests the page routes to the focused one. */
   const paneRefs: Record<string, ReturnType<typeof MaviPane> | undefined> = {};
   /** Panes currently showing the new-thread form, so the changes column steps aside for it. */
@@ -311,7 +320,12 @@
 >
   {#if railOpen}
     <div class="mavi-rail-col relative shrink-0" style:width="{maviPrefs.railWidth}px">
-      <MaviRail onNew={startFreshThread} onOpen={open} onOpenSplit={openInSplit} />
+      <MaviRail
+        onNew={startFreshThread}
+        onOpen={open}
+        onOpenSplit={openInSplit}
+        onOpenCompare={(raceId) => maviStore.openCompareDrawer(raceId)}
+      />
       <!-- Justified: WAI-ARIA window-splitter pattern — a focusable `separator` with aria-valuenow/min/max is interactive by spec, though the linter treats every `separator` as non-interactive. -->
       <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
       <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
@@ -383,7 +397,15 @@
     <MaviCustomizePopover bind:open={customizeOpen} />
   {/snippet}
 
-  {#if changesOpen && record && thread && !focusedComposing}
+  {#if maviStore.activeCompareRaceId}
+    <div class="mavi-compare-col relative shrink-0">
+      <MaviCompareDrawer
+        raceId={maviStore.activeCompareRaceId}
+        onClose={() => maviStore.closeCompareDrawer()}
+        onOpenThread={(key) => void open(key)}
+      />
+    </div>
+  {:else if changesOpen && record && thread && !focusedComposing}
     <div class="mavi-changes-col relative shrink-0" style:width="{maviPrefs.changesWidth}px">
       <!-- Justified: WAI-ARIA window-splitter pattern — a focusable `separator` with aria-valuenow/min/max is interactive by spec, though the linter treats every `separator` as non-interactive. -->
       <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
@@ -450,5 +472,10 @@
     max-width: 52cqi;
     min-height: 0;
     border-left: 1px solid var(--gp-edge-soft);
+  }
+  .mavi-compare-col {
+    width: 440px;
+    max-width: 54cqi;
+    min-height: 0;
   }
 </style>

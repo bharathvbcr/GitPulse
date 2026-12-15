@@ -15,8 +15,9 @@ use crate::engine::worktree::{
 };
 use crate::ipc_error::{CommandError, IpcError};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -63,6 +64,12 @@ pub struct BestOfNCandidateSpec {
     pub provider: String,
     #[serde(default)]
     pub model: Option<String>,
+    /// Optional custom ACP launcher profile id in `tools.json`.
+    #[serde(default)]
+    pub launcher_id: Option<String>,
+    /// Optional frontend-generated thread key (UUID) so the UI can pre-link panes.
+    #[serde(default)]
+    pub thread_key: Option<String>,
 }
 
 /// Lifecycle status of one candidate lane.
@@ -227,6 +234,10 @@ pub struct CandidateLane {
     pub branch: String,
     pub worktree_path: String,
     pub base_oid: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub thread_key: Option<String>,
     pub status: CandidateStatus,
     pub metrics: CandidateMetrics,
     pub score: CandidateScore,
@@ -312,6 +323,10 @@ pub struct BestOfNCandidateResult {
     pub model: Option<String>,
     pub branch: String,
     pub worktree_path: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub thread_key: Option<String>,
     pub status: String,
     pub ci_passed: Option<bool>,
     pub files_changed: usize,
@@ -355,6 +370,8 @@ impl BestOfNRace {
                     model: c.model.clone(),
                     branch: c.branch.clone(),
                     worktree_path: c.worktree_path.clone(),
+                    session_id: c.session_id.clone(),
+                    thread_key: c.thread_key.clone(),
                     status: c.status.as_str().to_string(),
                     ci_passed: c.score.ci_passed,
                     files_changed: c.metrics.diff.files_changed,
@@ -369,10 +386,72 @@ impl BestOfNRace {
     }
 }
 
-/// Coordinates Best-of-N candidate worktree races in memory.
+/// Coordinates Best-of-N candidate worktree races in memory and persists race
+/// metadata under `<repo>/.gitpulse/races/<race_id>.json`.
 #[derive(Default)]
 pub struct BestOfNCoordinator {
     races: Mutex<BTreeMap<String, BestOfNRace>>,
+    loaded_repos: Mutex<HashSet<String>>,
+}
+
+fn race_metadata_dir(repo_path: &str) -> PathBuf {
+    Path::new(repo_path).join(".gitpulse").join("races")
+}
+
+fn race_metadata_path(repo_path: &str, race_id: &str) -> PathBuf {
+    race_metadata_dir(repo_path).join(format!("{race_id}.json"))
+}
+
+fn persist_race_metadata(race: &BestOfNRace) {
+    let dir = race_metadata_dir(&race.repo_path);
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let path = race_metadata_path(&race.repo_path, &race.id);
+    if let Ok(json) = serde_json::to_string_pretty(race) {
+        let tmp = dir.join(format!(".{}.json.tmp", race.id));
+        if std::fs::write(&tmp, &json).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
+            return;
+        }
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::write(&path, json);
+    }
+}
+
+fn remove_race_metadata(repo_path: &str, race_id: &str) {
+    let _ = std::fs::remove_file(race_metadata_path(repo_path, race_id));
+}
+
+fn generate_thread_uuid(race_id: &str, candidate_id: &str) -> String {
+    let seq = RACE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut hasher = Sha256::new();
+    hasher.update(race_id.as_bytes());
+    hasher.update(b":");
+    hasher.update(candidate_id.as_bytes());
+    hasher.update(now_ms().to_le_bytes());
+    hasher.update(seq.to_le_bytes());
+    hasher.update(std::process::id().to_le_bytes());
+    let digest = hasher.finalize();
+    let mut b = [0u8; 16];
+    b.copy_from_slice(&digest[..16]);
+    b[6] = (b[6] & 0x0f) | 0x40; // UUID v4
+    b[8] = (b[8] & 0x3f) | 0x80; // RFC 4122 variant
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+    )
+}
+
+fn worktree_has_uncommitted_changes(worktree_path: &str) -> Result<bool, CommandError> {
+    let repo = validate_repo(worktree_path)?;
+    let out = git_captured(&repo, &["status", "--porcelain"])?;
+    if !out.success {
+        return Err(CommandError::plain(format!(
+            "Failed to inspect worktree status at '{}'.",
+            worktree_path
+        )));
+    }
+    Ok(!String::from_utf8_lossy(&out.stdout).trim().is_empty())
 }
 
 impl BestOfNCoordinator {
@@ -499,6 +578,13 @@ impl BestOfNCoordinator {
                         branch,
                         worktree_path: created.path,
                         base_oid: base_oid.clone(),
+                        session_id: None,
+                        thread_key: spec
+                            .thread_key
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned),
                         status: CandidateStatus::Provisioned,
                         metrics: initial_metrics,
                         score: initial_score,
@@ -534,11 +620,130 @@ impl BestOfNCoordinator {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(race_id, race.clone());
+        persist_race_metadata(&race);
         Ok(race)
+    }
+
+    /// Loads persisted race metadata from `<repo>/.gitpulse/races/*.json` once
+    /// per repository so races survive restarts and webview reloads.
+    pub fn ensure_loaded_for_repo(&self, repo_path: &str) {
+        let canon = match validate_repo(repo_path) {
+            Ok(p) => p.to_string_lossy().into_owned(),
+            Err(_) => return,
+        };
+        {
+            let mut loaded = self
+                .loaded_repos
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !loaded.insert(canon.clone()) {
+                return;
+            }
+        }
+        let dir = race_metadata_dir(&canon);
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return;
+        };
+        let mut restored = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                if let Ok(race) = serde_json::from_str::<BestOfNRace>(&raw) {
+                    restored.push(race);
+                }
+            }
+        }
+        if restored.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .races
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for race in restored {
+            guard.entry(race.id.clone()).or_insert(race);
+        }
+    }
+
+    /// Attaches a Mavi `session_id` and `thread_key` to a candidate lane and
+    /// marks the lane as `Running`.
+    pub fn attach_candidate_session(
+        &self,
+        race_id: &str,
+        candidate_id: &str,
+        session_id: String,
+        thread_key: String,
+    ) -> Result<BestOfNRace, CommandError> {
+        let mut guard = self
+            .races
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let race = guard
+            .get_mut(race_id)
+            .ok_or_else(|| CommandError::plain(format!("Unknown Best-of-N race '{race_id}'.")))?;
+        let cand = race
+            .candidates
+            .iter_mut()
+            .find(|c| c.id == candidate_id)
+            .ok_or_else(|| CommandError::plain(format!("Unknown candidate '{candidate_id}'.")))?;
+        cand.session_id = Some(session_id);
+        cand.thread_key = Some(thread_key);
+        cand.status = CandidateStatus::Running;
+        let snapshot = race.clone();
+        drop(guard);
+        persist_race_metadata(&snapshot);
+        Ok(snapshot)
+    }
+
+    /// Finds the `(race_id, candidate_id)` owning `session_id` in an active
+    /// (non-Promoted, non-Cancelled) race.
+    pub fn find_candidate_by_session(&self, session_id: &str) -> Option<(String, String)> {
+        let guard = self
+            .races
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for race in guard.values() {
+            if matches!(race.status, RaceStatus::Promoted | RaceStatus::Cancelled) {
+                continue;
+            }
+            if let Some(cand) = race
+                .candidates
+                .iter()
+                .find(|c| c.session_id.as_deref() == Some(session_id))
+            {
+                return Some((race.id.clone(), cand.id.clone()));
+            }
+        }
+        None
+    }
+
+    /// Rolls back a race whose agent launch failed: retires every created
+    /// worktree and branch and removes the race record and metadata file.
+    pub fn rollback_race(&self, race_id: &str) {
+        let removed = self
+            .races
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(race_id);
+        let Some(race) = removed else {
+            return;
+        };
+        for cand in &race.candidates {
+            let _ = retire_candidate_lane(&race.repo_path, cand);
+        }
+        let race_dir = race_metadata_dir(&race.repo_path).join(&race.id);
+        let _ = std::fs::remove_dir_all(&race_dir);
+        remove_race_metadata(&race.repo_path, &race.id);
     }
 
     /// Lists races (optionally filtered to `repo_path`), newest first.
     pub fn list_races(&self, repo_path: Option<&str>) -> Vec<BestOfNRace> {
+        if let Some(rp) = repo_path {
+            self.ensure_loaded_for_repo(rp);
+        }
         let filter_canon = repo_path.and_then(|p| validate_repo(p).ok());
         let guard = self
             .races
@@ -605,6 +810,9 @@ impl BestOfNCoordinator {
         let race = guard
             .get_mut(race_id)
             .ok_or_else(|| CommandError::plain(format!("Unknown Best-of-N race '{race_id}'.")))?;
+        if matches!(race.status, RaceStatus::Promoted | RaceStatus::Cancelled) {
+            return Ok(race.clone());
+        }
         let cand = race
             .candidates
             .iter_mut()
@@ -630,7 +838,10 @@ impl BestOfNCoordinator {
         {
             race.status = RaceStatus::ReadyForSelection;
         }
-        Ok(race.clone())
+        let snapshot = race.clone();
+        drop(guard);
+        persist_race_metadata(&snapshot);
+        Ok(snapshot)
     }
 
     /// Runs `ci_local::run_ci_local_for` inside a candidate worktree and records
@@ -713,7 +924,11 @@ impl BestOfNCoordinator {
             race.status = RaceStatus::ReadyForSelection;
         }
 
-        Ok(build_comparison_matrix(race))
+        let matrix = build_comparison_matrix(race);
+        let snapshot = race.clone();
+        drop(guard);
+        persist_race_metadata(&snapshot);
+        Ok(matrix)
     }
 
     /// Produces a deterministic comparison matrix ranking every candidate lane.
@@ -767,6 +982,13 @@ impl BestOfNCoordinator {
             )));
         }
 
+        if worktree_has_uncommitted_changes(&winner.worktree_path)? {
+            return Err(CommandError::plain(format!(
+                "Cannot promote candidate '{}' ({winner_id}): its worktree has uncommitted edits. Commit or discard them before merging.",
+                winner.label
+            )));
+        }
+
         let target = target_branch
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -791,20 +1013,28 @@ impl BestOfNCoordinator {
             retired.push(retire_candidate_lane(&race.repo_path, loser));
         }
 
-        let mut guard = self
-            .races
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(stored) = guard.get_mut(race_id) {
-            stored.status = RaceStatus::Promoted;
-            stored.winner_id = Some(winner.id.clone());
-            for cand in &mut stored.candidates {
-                if cand.id == winner.id {
-                    cand.status = CandidateStatus::Promoted;
-                } else {
-                    cand.status = CandidateStatus::Retired;
+        let snapshot = {
+            let mut guard = self
+                .races
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(stored) = guard.get_mut(race_id) {
+                stored.status = RaceStatus::Promoted;
+                stored.winner_id = Some(winner.id.clone());
+                for cand in &mut stored.candidates {
+                    if cand.id == winner.id {
+                        cand.status = CandidateStatus::Promoted;
+                    } else {
+                        cand.status = CandidateStatus::Retired;
+                    }
                 }
+                Some(stored.clone())
+            } else {
+                None
             }
+        };
+        if let Some(snap) = snapshot {
+            persist_race_metadata(&snap);
         }
 
         Ok(PromotionReport {
@@ -831,15 +1061,23 @@ impl BestOfNCoordinator {
                 retired.push(retire_candidate_lane(&race.repo_path, cand));
             }
         }
-        let mut guard = self
-            .races
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(stored) = guard.get_mut(race_id) {
-            stored.status = RaceStatus::Cancelled;
-            for cand in &mut stored.candidates {
-                cand.status = CandidateStatus::Retired;
+        let snapshot = {
+            let mut guard = self
+                .races
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(stored) = guard.get_mut(race_id) {
+                stored.status = RaceStatus::Cancelled;
+                for cand in &mut stored.candidates {
+                    cand.status = CandidateStatus::Retired;
+                }
+                Some(stored.clone())
+            } else {
+                None
             }
+        };
+        if let Some(snap) = snapshot {
+            persist_race_metadata(&snap);
         }
         Ok(retired)
     }
@@ -986,6 +1224,74 @@ fn shared_coordinator() -> &'static BestOfNCoordinator {
     COORDINATOR.get_or_init(BestOfNCoordinator::new)
 }
 
+/// Automatically feeds Mavi session turn-end and exit summaries into
+/// [`BestOfNCoordinator::record_candidate_run`] off the Mavi processor thread.
+#[cfg(feature = "gui")]
+pub(crate) fn on_mavi_session_summary(summary: &crate::mavi::session::MaviSummary) {
+    let Some((race_id, candidate_id)) = shared_coordinator().find_candidate_by_session(&summary.id)
+    else {
+        return;
+    };
+    let duration_ms = summary
+        .last_activity_ms
+        .saturating_sub(summary.started_at_ms);
+    let cost_usd = summary.cost_usd;
+    let error = if summary.last_turn.as_deref() == Some("failed") {
+        Some("Agent turn failed.".to_string())
+    } else if summary.phase == crate::mavi::session::MaviPhase::Ended && !summary.exit_ok {
+        Some(
+            summary
+                .exit
+                .clone()
+                .unwrap_or_else(|| "Agent exited unexpectedly.".to_string()),
+        )
+    } else {
+        None
+    };
+    let _ = crate::supervisor::spawn_one_of_many("best-of-n-record", "best_of_n", move || {
+        let _ = shared_coordinator().record_candidate_run(
+            &race_id,
+            &candidate_id,
+            duration_ms,
+            cost_usd,
+            error,
+        );
+    });
+}
+
+#[cfg(feature = "gui")]
+fn resolve_candidate_backend(
+    spec: &BestOfNCandidateSpec,
+) -> Result<(crate::mavi::MaviBackend, Option<String>), CommandError> {
+    let provider = spec.provider.trim().to_ascii_lowercase();
+    if let Some(lid) = spec
+        .launcher_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok((crate::mavi::MaviBackend::Acp, Some(lid.to_string())));
+    }
+    match provider.as_str() {
+        "claude" | "claude-code" => Ok((crate::mavi::MaviBackend::Claude, None)),
+        "codex" => Ok((crate::mavi::MaviBackend::Codex, None)),
+        "acp" => Err(CommandError::plain(format!(
+            "Candidate '{}' uses provider 'acp' without a launcher_id.",
+            spec.label
+        ))),
+        other => {
+            if crate::tool_config::custom_launcher(other).is_some() {
+                Ok((crate::mavi::MaviBackend::Acp, Some(other.to_string())))
+            } else {
+                Err(CommandError::plain(format!(
+                    "Unsupported Mavi fan-out provider '{}' for candidate '{}'. Use 'claude', 'codex', or a configured ACP launcher.",
+                    spec.provider, spec.label
+                )))
+            }
+        }
+    }
+}
+
 /// Wave-3 IPC helper: lists Best-of-N races for `repo_path`.
 #[cfg(feature = "gui")]
 #[tauri::command(async)]
@@ -998,33 +1304,110 @@ pub async fn cmd_best_of_n_list(repo_path: String) -> Result<Vec<BestOfNRaceView
 }
 
 /// Wave-3 IPC helper: starts a new Best-of-N worktree race across heterogeneous
-/// candidate providers/models.
+/// candidate providers/models, launching each candidate Mavi session and sending
+/// the initial prompt. Rolls back created worktrees and sessions if any launch fails.
 #[cfg(feature = "gui")]
 #[tauri::command(async)]
+#[allow(clippy::too_many_arguments)]
 pub async fn cmd_best_of_n_start(
+    app: tauri::AppHandle,
+    mavi_state: tauri::State<'_, crate::mavi::MaviState>,
     repo_path: String,
     title: String,
     prompt: String,
     candidates: Vec<BestOfNCandidateSpec>,
+    mode: Option<String>,
+    acknowledged: Option<bool>,
 ) -> Result<BestOfNRaceView, IpcError> {
+    let mavi_state = mavi_state.inner().clone();
     crate::commands::off_thread(move || {
+        let mode = mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("ask")
+            .to_string();
+        let acknowledged = acknowledged.unwrap_or(false);
+
+        let (used, max_live) = crate::mavi::live_session_capacity(&mavi_state);
+        if used + candidates.len() > max_live {
+            return Err(CommandError::plain(format!(
+                "Cannot start {} candidate agents: {} of {} live Mavi sessions are already in use. Stop a session first.",
+                candidates.len(),
+                used,
+                max_live
+            )));
+        }
+
+        // Validate candidate backends before creating worktrees.
+        let mut resolved_backends = Vec::with_capacity(candidates.len());
+        for spec in &candidates {
+            resolved_backends.push(resolve_candidate_backend(spec)?);
+        }
+
         let race =
             shared_coordinator().create_race(&repo_path, &title, &prompt, &candidates, None)?;
-        Ok(race.to_view())
+
+        let mut started_session_ids: Vec<String> = Vec::with_capacity(race.candidates.len());
+        for (cand, (backend, launcher_id)) in race.candidates.iter().zip(resolved_backends) {
+            let thread_key = cand
+                .thread_key
+                .clone()
+                .unwrap_or_else(|| generate_thread_uuid(&race.id, &cand.id));
+            let req = crate::mavi::StartRequest {
+                repo_path: Some(cand.worktree_path.clone()),
+                host: None,
+                dir: None,
+                mode: mode.clone(),
+                acknowledged,
+                model: cand.model.clone(),
+                resume: None,
+                thread_key: Some(thread_key.clone()),
+                backend,
+                launcher_id,
+            };
+            let launched = crate::mavi::start_internal(&app, &mavi_state, req).and_then(|summary| {
+                started_session_ids.push(summary.id.clone());
+                crate::mavi::send_internal(&mavi_state, &summary.id, &race.prompt)?;
+                shared_coordinator().attach_candidate_session(
+                    &race.id,
+                    &cand.id,
+                    summary.id,
+                    thread_key,
+                )?;
+                Ok(())
+            });
+            if let Err(err) = launched {
+                crate::mavi::stop_sessions_and_wait(&mavi_state, &started_session_ids);
+                shared_coordinator().rollback_race(&race.id);
+                return Err(err);
+            }
+        }
+
+        let updated = shared_coordinator().get_race(&race.id)?;
+        Ok(updated.to_view())
     })
     .await
 }
 
-/// Wave-3 IPC helper: promotes the selected winning candidate into the race's
-/// base branch and retires all losing worktrees.
+/// Wave-3 IPC helper: stops all race sessions, promotes the selected winning
+/// candidate into `target_branch` (defaulting to the race's base branch), and
+/// retires all losing worktrees.
 #[cfg(feature = "gui")]
 #[tauri::command(async)]
+#[allow(clippy::too_many_arguments)]
 pub async fn cmd_best_of_n_promote(
+    mavi_state: tauri::State<'_, crate::mavi::MaviState>,
     repo_path: String,
     race_id: String,
     candidate_id: String,
+    target_branch: Option<String>,
+    squash: Option<bool>,
+    require_ci_pass: Option<bool>,
 ) -> Result<BestOfNRaceView, IpcError> {
+    let mavi_state = mavi_state.inner().clone();
     crate::commands::off_thread(move || {
+        shared_coordinator().ensure_loaded_for_repo(&repo_path);
         let race = shared_coordinator().get_race(&race_id)?;
         let expected_repo = validate_repo(&repo_path)?;
         if Path::new(&race.repo_path) != expected_repo.as_path() {
@@ -1032,15 +1415,54 @@ pub async fn cmd_best_of_n_promote(
                 "Race does not belong to the requested repository.",
             ));
         }
+        let session_ids: Vec<String> = race
+            .candidates
+            .iter()
+            .filter_map(|c| c.session_id.clone())
+            .collect();
+        crate::mavi::stop_sessions_and_wait(&mavi_state, &session_ids);
+
         let mut gate = |_argv: &[&str]| Ok(());
         shared_coordinator().promote_winner(
             &race_id,
             &candidate_id,
-            None,
-            false,
-            false,
+            target_branch.as_deref(),
+            squash.unwrap_or(false),
+            require_ci_pass.unwrap_or(false),
             &mut gate,
         )?;
+        let updated = shared_coordinator().get_race(&race_id)?;
+        Ok(updated.to_view())
+    })
+    .await
+}
+
+/// Wave-3 IPC helper: stops all race sessions, cancels the race, and removes
+/// every candidate worktree and branch cleanly.
+#[cfg(feature = "gui")]
+#[tauri::command(async)]
+pub async fn cmd_best_of_n_cancel(
+    mavi_state: tauri::State<'_, crate::mavi::MaviState>,
+    repo_path: String,
+    race_id: String,
+) -> Result<BestOfNRaceView, IpcError> {
+    let mavi_state = mavi_state.inner().clone();
+    crate::commands::off_thread(move || {
+        shared_coordinator().ensure_loaded_for_repo(&repo_path);
+        let race = shared_coordinator().get_race(&race_id)?;
+        let expected_repo = validate_repo(&repo_path)?;
+        if Path::new(&race.repo_path) != expected_repo.as_path() {
+            return Err(CommandError::plain(
+                "Race does not belong to the requested repository.",
+            ));
+        }
+        let session_ids: Vec<String> = race
+            .candidates
+            .iter()
+            .filter_map(|c| c.session_id.clone())
+            .collect();
+        crate::mavi::stop_sessions_and_wait(&mavi_state, &session_ids);
+        shared_coordinator().cancel_race(&race_id)?;
         let updated = shared_coordinator().get_race(&race_id)?;
         Ok(updated.to_view())
     })
@@ -1050,7 +1472,7 @@ pub async fn cmd_best_of_n_promote(
 /// Wave-3 Rust/IPC helper: runs `ci_local` verification inside a candidate lane
 /// and returns the updated comparison matrix.
 #[cfg(feature = "gui")]
-#[allow(dead_code)]
+#[tauri::command(async)]
 pub async fn cmd_best_of_n_verify(
     race_id: String,
     candidate_id: String,
@@ -1063,7 +1485,7 @@ pub async fn cmd_best_of_n_verify(
 
 /// Wave-3 Rust/IPC helper: returns the current comparison matrix for `race_id`.
 #[cfg(feature = "gui")]
-#[allow(dead_code)]
+#[tauri::command(async)]
 pub async fn cmd_best_of_n_compare(race_id: String) -> Result<ComparisonMatrix, IpcError> {
     crate::commands::off_thread(move || shared_coordinator().comparison_matrix(&race_id)).await
 }
@@ -1183,16 +1605,22 @@ mod tests {
                         label: "Claude Sonnet".into(),
                         provider: "claude".into(),
                         model: Some("sonnet".into()),
+                        launcher_id: None,
+                        thread_key: None,
                     },
                     BestOfNCandidateSpec {
                         label: "Codex".into(),
                         provider: "codex".into(),
                         model: Some("gpt-5-codex".into()),
+                        launcher_id: None,
+                        thread_key: None,
                     },
                     BestOfNCandidateSpec {
                         label: "OpenCode ACP".into(),
                         provider: "opencode".into(),
                         model: None,
+                        launcher_id: None,
+                        thread_key: None,
                     },
                 ],
                 Some(&wt_parent),
@@ -1291,6 +1719,8 @@ mod tests {
             label: "Only One".into(),
             provider: "claude".into(),
             model: None,
+            launcher_id: None,
+            thread_key: None,
         }];
         assert!(coordinator
             .create_race(&root.to_string_lossy(), "Title", "Prompt", &one, None)
@@ -1301,15 +1731,89 @@ mod tests {
                 label: "Same".into(),
                 provider: "claude".into(),
                 model: None,
+                launcher_id: None,
+                thread_key: None,
             },
             BestOfNCandidateSpec {
                 label: "same".into(),
                 provider: "codex".into(),
                 model: None,
+                launcher_id: None,
+                thread_key: None,
             },
         ];
         assert!(coordinator
             .create_race(&root.to_string_lossy(), "Title", "Prompt", &dup, None)
             .is_err());
+    }
+
+    #[test]
+    fn persists_and_restores_race_metadata_and_blocks_dirty_promotion() {
+        let (_dir, root) = init_repo();
+        let coordinator = BestOfNCoordinator::new();
+        let specs = [
+            BestOfNCandidateSpec {
+                label: "Claude".into(),
+                provider: "claude".into(),
+                model: Some("sonnet".into()),
+                launcher_id: None,
+                thread_key: Some("00000000-0000-4000-8000-000000000001".into()),
+            },
+            BestOfNCandidateSpec {
+                label: "Codex".into(),
+                provider: "codex".into(),
+                model: None,
+                launcher_id: None,
+                thread_key: Some("00000000-0000-4000-8000-000000000002".into()),
+            },
+        ];
+        let race = coordinator
+            .create_race(
+                &root.to_string_lossy(),
+                "Persist test",
+                "Fix it",
+                &specs,
+                None,
+            )
+            .unwrap();
+        coordinator
+            .attach_candidate_session(
+                &race.id,
+                "cand-1",
+                "mavi-100-1".into(),
+                "00000000-0000-4000-8000-000000000001".into(),
+            )
+            .unwrap();
+
+        // A fresh coordinator restores the persisted metadata from .gitpulse/races/
+        let fresh = BestOfNCoordinator::new();
+        let restored = fresh.list_races(Some(&root.to_string_lossy()));
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].id, race.id);
+        assert_eq!(
+            restored[0].candidates[0].session_id.as_deref(),
+            Some("mavi-100-1")
+        );
+        assert_eq!(
+            restored[0].candidates[0].thread_key.as_deref(),
+            Some("00000000-0000-4000-8000-000000000001")
+        );
+
+        // Uncommitted changes in winner worktree block promotion.
+        let c1_wt = PathBuf::from(&race.candidates[0].worktree_path);
+        std::fs::write(c1_wt.join("lib.rs"), "pub fn v() -> i32 { 99 }\n").unwrap();
+        let mut gate = |_argv: &[&str]| Ok(());
+        let err = fresh
+            .promote_winner(&race.id, "cand-1", None, false, false, &mut gate)
+            .expect_err("dirty worktree must be blocked");
+        assert!(err.message().contains("uncommitted"), "{}", err.message());
+
+        // Cancel cleans up both worktrees and branches.
+        let retired = fresh.cancel_race(&race.id).unwrap();
+        assert_eq!(retired.len(), 2);
+        for outcome in &retired {
+            assert!(outcome.worktree_removed);
+            assert!(outcome.branch_deleted);
+        }
     }
 }

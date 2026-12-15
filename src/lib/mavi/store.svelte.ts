@@ -23,6 +23,17 @@ import {
 import { childTabs, closeThreadChildren } from "./childTabs.svelte";
 import { maviClient, onMaviEvents, onMaviStatus, type MaviModeId, type StartRequest } from "./client";
 import {
+  cancelBestOfNRace,
+  compareBestOfNRace,
+  listBestOfNRaces,
+  promoteBestOfNWinner,
+  startBestOfNRace,
+  verifyBestOfNCandidate,
+  type BestOfNCandidateSpec,
+  type BestOfNRaceView,
+  type ComparisonMatrix,
+} from "../campaigns/client";
+import {
   readThreadRecords,
   threadStatus,
   titleFrom,
@@ -196,8 +207,23 @@ export interface NewThreadOptions {
   paneId?: string;
 }
 
+export interface StartRaceOptions {
+  repoPath: string;
+  title?: string;
+  prompt: string;
+  mode: MaviModeId;
+  acknowledged?: boolean;
+  candidates: readonly BestOfNCandidateSpec[];
+}
+
 class MaviStore {
   records = $state<ThreadRecord[]>([]);
+  /** Active and historical Best-of-N races for the current repository. */
+  races = $state<BestOfNRaceView[]>([]);
+  /** Latest comparison matrix fetched per race id. */
+  raceMatrices = $state<Record<string, ComparisonMatrix>>({});
+  /** Race currently open in the MaviView compare-and-merge drawer, if any. */
+  activeCompareRaceId = $state<string | null>(null);
   summaries = $state<Record<string, MaviSummary>>({});
   timelines = $state<Record<string, ThreadState>>({});
   /** Messages written while a turn runs, sent in order when it ends. */
@@ -1091,6 +1117,209 @@ class MaviStore {
       for (const path of summary.touched) out.push({ path, key: record.key, title: record.title, working });
     }
     return out;
+  }
+
+  raceFor(raceId: string): BestOfNRaceView | undefined {
+    return this.races.find((r) => r.id === raceId);
+  }
+
+  raceForThread(key: string): BestOfNRaceView | undefined {
+    const rec = this.record(key);
+    if (!rec?.raceId) return undefined;
+    return this.raceFor(rec.raceId);
+  }
+
+  #upsertRace(race: BestOfNRaceView): void {
+    const idx = this.races.findIndex((r) => r.id === race.id);
+    if (idx >= 0) {
+      this.races = [...this.races.slice(0, idx), race, ...this.races.slice(idx + 1)];
+    } else {
+      this.races = [race, ...this.races];
+    }
+  }
+
+  /**
+   * Reconciles a race's candidate lanes with `this.records` so webview reloads
+   * reattach each candidate thread to its live Mavi session.
+   */
+  #syncRaceRecords(race: BestOfNRaceView, mode = "ask"): string[] {
+    const keys: string[] = [];
+    let changed = false;
+    const now = Date.now();
+    for (const cand of race.candidates) {
+      const existing =
+        (cand.thread_key ? this.record(cand.thread_key) : undefined) ??
+        (cand.session_id ? this.recordFor(cand.session_id) : undefined) ??
+        this.records.find((r) => r.raceId === race.id && r.candidateId === cand.id);
+      if (existing) {
+        if (cand.session_id && existing.sessionId !== cand.session_id && race.status !== "promoted" && race.status !== "cancelled") {
+          existing.sessionId = cand.session_id;
+          changed = true;
+        }
+        if (existing.raceId !== race.id) {
+          existing.raceId = race.id;
+          changed = true;
+        }
+        if (existing.candidateId !== cand.id) {
+          existing.candidateId = cand.id;
+          changed = true;
+        }
+        if (existing.candidateLabel !== cand.label) {
+          existing.candidateLabel = cand.label;
+          changed = true;
+        }
+        keys.push(existing.key);
+      } else {
+        const key = cand.thread_key || newKey();
+        const record: ThreadRecord = {
+          key,
+          sessionId: race.status === "promoted" || race.status === "cancelled" ? null : (cand.session_id ?? null),
+          title: `${cand.label} · ${race.title}`,
+          target: { kind: "local", root: cand.worktree_path },
+          mode,
+          model: cand.model,
+          conversationId: null,
+          createdAt: now,
+          lastActivityAt: now,
+          seenAt: now,
+          movedToTerminalAt: null,
+          raceId: race.id,
+          candidateId: cand.id,
+          candidateLabel: cand.label,
+        };
+        this.records = [record, ...this.records];
+        if (!this.timelines[key]) this.timelines[key] = emptyThread();
+        changed = true;
+        keys.push(key);
+      }
+    }
+    if (changed) this.#persist();
+    return keys;
+  }
+
+  /** Fetches races for `repoPath` from the host and reattaches live sessions. */
+  async loadRaces(repoPath: string): Promise<BestOfNRaceView[]> {
+    const trimmed = repoPath.trim();
+    if (!trimmed) return [];
+    const list = await listBestOfNRaces(trimmed);
+    for (const race of list) {
+      this.#upsertRace(race);
+      if (race.status === "running" || race.status === "ready_for_selection") {
+        this.#syncRaceRecords(race);
+      }
+    }
+    try {
+      const live = await maviClient.list();
+      for (const summary of live) this.#onSummary(summary);
+    } catch {
+      /* host list is best-effort */
+    }
+    return list;
+  }
+
+  /**
+   * Starts a multi-agent Best-of-N fan-out race from Mavi, links every
+   * candidate thread, and opens the launched lanes side by side in split panes
+   * (up to `MAX_MAVI_PANES`).
+   */
+  async startRace(options: StartRaceOptions): Promise<{ race: BestOfNRaceView; keys: string[] }> {
+    const title = (options.title?.trim() || titleFrom(options.prompt)).slice(0, 200);
+    const specs: BestOfNCandidateSpec[] = options.candidates.map((c) => ({
+      ...c,
+      thread_key: c.thread_key || newKey(),
+    }));
+    const race = await startBestOfNRace(options.repoPath, title, options.prompt, specs, {
+      mode: options.mode,
+      acknowledged: options.mode === "bypass" ? Boolean(options.acknowledged) : false,
+    });
+    this.#upsertRace(race);
+    const keys = this.#syncRaceRecords(race, options.mode);
+    try {
+      const live = await maviClient.list();
+      for (const summary of live) this.#onSummary(summary);
+    } catch {
+      /* summaries will also arrive via mavi-status events */
+    }
+    await this.openRaceLanes(race.id);
+    return { race, keys };
+  }
+
+  /** Opens all candidate threads for `raceId` side by side (up to `MAX_MAVI_PANES`). */
+  async openRaceLanes(raceId: string): Promise<void> {
+    const race = this.raceFor(raceId);
+    if (!race) return;
+    const keys = this.#syncRaceRecords(race).slice(0, MAX_MAVI_PANES);
+    if (keys.length === 0) return;
+    const nextPanes: MaviPane[] = keys.map((key) => ({ id: newPaneId(), key }));
+    this.panes = nextPanes;
+    this.focusedPaneId = nextPanes[0]!.id;
+    this.#persistPanes();
+    const now = Date.now();
+    await Promise.all(
+      keys.map(async (key) => {
+        const rec = this.record(key);
+        if (!rec) return;
+        if (this.viewing) rec.seenAt = now;
+        await this.#ensureLoaded(rec);
+      }),
+    );
+    if (this.viewing) this.#persist();
+  }
+
+  openCompareDrawer(raceId: string): void {
+    this.activeCompareRaceId = raceId;
+    void this.compareRace(raceId).catch(() => {});
+  }
+
+  closeCompareDrawer(): void {
+    this.activeCompareRaceId = null;
+  }
+
+  async compareRace(raceId: string): Promise<ComparisonMatrix> {
+    const matrix = await compareBestOfNRace(raceId);
+    this.raceMatrices[raceId] = matrix;
+    return matrix;
+  }
+
+  async verifyRaceCandidate(raceId: string, candidateId: string): Promise<ComparisonMatrix> {
+    const matrix = await verifyBestOfNCandidate(raceId, candidateId);
+    this.raceMatrices[raceId] = matrix;
+    return matrix;
+  }
+
+  async promoteRaceWinner(
+    repoPath: string,
+    raceId: string,
+    candidateId: string,
+    options?: { targetBranch?: string; squash?: boolean; requireCiPass?: boolean },
+  ): Promise<BestOfNRaceView> {
+    const updated = await promoteBestOfNWinner(repoPath, raceId, candidateId, options);
+    this.#upsertRace(updated);
+    for (const rec of this.records) {
+      if (rec.raceId === raceId) rec.sessionId = null;
+    }
+    this.#persist();
+    try {
+      await this.compareRace(raceId);
+    } catch {
+      /* matrix refresh is best-effort */
+    }
+    return updated;
+  }
+
+  async cancelRace(repoPath: string, raceId: string): Promise<BestOfNRaceView> {
+    const updated = await cancelBestOfNRace(repoPath, raceId);
+    this.#upsertRace(updated);
+    for (const rec of this.records) {
+      if (rec.raceId === raceId) rec.sessionId = null;
+    }
+    this.#persist();
+    try {
+      await this.compareRace(raceId);
+    } catch {
+      /* matrix refresh is best-effort */
+    }
+    return updated;
   }
 }
 

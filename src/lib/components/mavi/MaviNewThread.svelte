@@ -11,16 +11,20 @@
     Check,
     ChevronDown,
     CircleCheck,
+    GitFork,
     Laptop,
     LoaderCircle,
     Paperclip,
+    Plus,
     RefreshCw,
     RotateCcw,
     Server,
     Slash,
+    Trash2,
     TriangleAlert,
   } from "@lucide/svelte";
   import { MAVI_SSH_MODES, maviClient, type MaviModeId, type Probe } from "../../mavi/client";
+  import type { BestOfNCandidateSpec } from "../../campaigns/client";
   import { maviStore } from "../../mavi/store.svelte";
   import { maviPrefs } from "../../mavi/prefs.svelte";
   import {
@@ -157,6 +161,64 @@
   let message = $state(untrack(() => prefill));
   let attachments = $state<MaviAttachmentDraft[]>(untrack(() => [...(initialAttachments ?? [])]));
   let caret = $state(untrack(() => prefill.length));
+
+  // Multi-agent fan-out (Best-of-N) state: 2 to 4 local candidates.
+  interface FanOutCandidateDraft {
+    id: string;
+    label: string;
+    provider: "claude" | "codex";
+    model: string;
+  }
+  const MIN_FANOUT = 2;
+  const MAX_FANOUT = 4;
+  let fanOutEnabled = $state(false);
+  let fanOutSeq = 2;
+  let fanOutCandidates = $state<FanOutCandidateDraft[]>([
+    { id: "c1", label: "Claude", provider: "claude", model: untrack(() => seededModelFor("claude")) },
+    { id: "c2", label: "Codex", provider: "codex", model: "" },
+  ]);
+
+  function toggleFanOut() {
+    fanOutEnabled = !fanOutEnabled;
+    if (fanOutEnabled) {
+      where = "local";
+      agent = "claude";
+      ensureAgentCatalogs();
+    }
+  }
+
+  function addFanOutCandidate() {
+    if (fanOutCandidates.length >= MAX_FANOUT) return;
+    fanOutSeq += 1;
+    const provider: "claude" | "codex" = fanOutCandidates.length % 2 === 0 ? "claude" : "codex";
+    const baseLabel = provider === "claude" ? "Claude" : "Codex";
+    fanOutCandidates = [
+      ...fanOutCandidates,
+      {
+        id: `c${fanOutSeq}`,
+        label: `${baseLabel} ${fanOutSeq}`,
+        provider,
+        model: provider === "claude" ? defaultClaudeModel : "",
+      },
+    ];
+  }
+
+  function removeFanOutCandidate(id: string) {
+    if (fanOutCandidates.length <= MIN_FANOUT) return;
+    fanOutCandidates = fanOutCandidates.filter((c) => c.id !== id);
+  }
+
+  let fanOutValid = $derived.by(() => {
+    if (!fanOutEnabled) return true;
+    if (fanOutCandidates.length < MIN_FANOUT || fanOutCandidates.length > MAX_FANOUT) return false;
+    const seen = new Set<string>();
+    for (const c of fanOutCandidates) {
+      const lbl = c.label.trim().toLowerCase();
+      if (!lbl || seen.has(lbl)) return false;
+      seen.add(lbl);
+    }
+    return true;
+  });
   let promptEl: HTMLTextAreaElement | undefined = $state();
   let fileInputEl: HTMLInputElement | undefined = $state();
   let dragDepth = 0;
@@ -344,11 +406,16 @@
   );
   let probeOk = $derived(probe?.kind === "ok" || probe?.kind === "not_a_repo");
   let ready = $derived(
-    (message.trim().length > 0 || attachments.length > 0) &&
-      (agent === "agy"
-        ? !!$currentRepoPath
-        : (mode !== "bypass" || acknowledged) &&
-          (where === "local" ? !!$currentRepoPath : host.trim().length > 0 && dir.trim().length > 0 && probeOk)),
+    fanOutEnabled
+      ? message.trim().length > 0 &&
+          !!$currentRepoPath &&
+          fanOutValid &&
+          (mode !== "bypass" || acknowledged)
+      : (message.trim().length > 0 || attachments.length > 0) &&
+          (agent === "agy"
+            ? !!$currentRepoPath
+            : (mode !== "bypass" || acknowledged) &&
+              (where === "local" ? !!$currentRepoPath : host.trim().length > 0 && dir.trim().length > 0 && probeOk)),
   );
 
   $effect(() => {
@@ -625,6 +692,29 @@
     error = null;
     try {
       const finalMessage = message.trim();
+      if (fanOutEnabled) {
+        const repoPath = $currentRepoPath;
+        if (!repoPath) return;
+        const specs: BestOfNCandidateSpec[] = fanOutCandidates.map((c) => ({
+          label: c.label.trim(),
+          provider: c.provider,
+          model: c.model.trim() || null,
+        }));
+        const { keys } = await maviStore.startRace({
+          repoPath,
+          prompt: finalMessage,
+          mode,
+          acknowledged: mode === "bypass" ? acknowledged : false,
+          candidates: specs,
+        });
+        message = "";
+        attachments = [];
+        caret = 0;
+        fanOutEnabled = false;
+        if (keys[0]) onStarted(keys[0]);
+        return;
+      }
+
       if (agent === "agy") {
         let repoPath = $currentRepoPath;
         if (!repoPath) return;
@@ -1060,8 +1150,8 @@
           {/if}
         </div>
 
-        <!-- Mode pill (Claude Code native threads) -->
-        {#if agent === "claude"}
+        <!-- Mode pill (Claude Code native threads & multi-agent fan-out) -->
+        {#if agent === "claude" || fanOutEnabled}
           <MaviModePicker
             {mode}
             place="below"
@@ -1075,6 +1165,25 @@
             }}
           />
         {/if}
+
+        <!-- Multi-agent fan-out toggle (local repositories only) -->
+        <button
+          type="button"
+          class="gp-chip cursor-pointer px-2.5 py-1 text-xs gap-1.5"
+          data-tone={fanOutEnabled ? "accent" : "neutral"}
+          aria-pressed={fanOutEnabled}
+          disabled={!$currentRepoPath || (!fanOutEnabled && where === "ssh")}
+          title={!$currentRepoPath
+            ? "Open a local repository to compare multiple agents"
+            : where === "ssh" && !fanOutEnabled
+              ? "Multi-agent fan-out runs on local git worktrees only"
+              : "Fan this prompt out to 2–4 agents in isolated worktrees"}
+          data-testid="mavi-fanout-toggle"
+          onclick={toggleFanOut}
+        >
+          <GitFork size={12} aria-hidden="true" />
+          <span>{fanOutEnabled ? `Compare ${fanOutCandidates.length}` : "Compare"}</span>
+        </button>
       </div>
 
       <div class="flex items-center gap-1.5 shrink-0">
@@ -1130,12 +1239,99 @@
         {/if}
         <button type="submit" class="gp-btn" data-variant="primary" data-size="md" disabled={!ready || starting}>
           {#if starting}<LoaderCircle size={12} class="animate-spin" aria-hidden="true" />{/if}
-          <span>Start</span>
+          <span>{fanOutEnabled ? `Run ${fanOutCandidates.length} agents` : "Start"}</span>
         </button>
         <span class="gp-keycap">{sendKeyLabel}</span>
       </div>
     </div>
   </div>
+
+  {#if fanOutEnabled}
+    <div
+      class="gp-card w-full p-3 flex flex-col gap-2.5"
+      data-testid="mavi-fanout-panel"
+      aria-label="Multi-agent comparison candidates"
+    >
+      <div class="flex items-center justify-between gap-2">
+        <div class="min-w-0">
+          <span class="gp-label">Parallel candidates ({fanOutCandidates.length}/{MAX_FANOUT})</span>
+          <p class="text-micro text-textMuted">
+            Each candidate gets an isolated git worktree and opens side by side in split panes.
+          </p>
+        </div>
+        <button
+          type="button"
+          class="gp-btn shrink-0"
+          data-variant="ghost"
+          data-size="sm"
+          disabled={fanOutCandidates.length >= MAX_FANOUT}
+          data-testid="mavi-fanout-add"
+          onclick={addFanOutCandidate}
+        >
+          <Plus size={11} aria-hidden="true" />
+          <span>Add candidate</span>
+        </button>
+      </div>
+
+      <div class="flex flex-col gap-1.5">
+        {#each fanOutCandidates as cand, idx (cand.id)}
+          <div class="grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)_auto] items-center gap-1.5" data-testid={`mavi-fanout-row-${idx}`}>
+            <input
+              type="text"
+              class="gp-field text-xs"
+              data-size="sm"
+              bind:value={cand.label}
+              placeholder={`Candidate ${idx + 1}`}
+              aria-label={`Candidate ${idx + 1} label`}
+              maxlength="80"
+            />
+            <select
+              class="gp-select text-xs"
+              data-size="sm"
+              bind:value={cand.provider}
+              aria-label={`Candidate ${idx + 1} provider`}
+            >
+              <option value="claude">Claude Code</option>
+              <option value="codex">Codex</option>
+            </select>
+            <input
+              type="text"
+              class="gp-field font-mono text-xs"
+              data-size="sm"
+              list={cand.provider === "claude" ? `${uid}-claude-models` : undefined}
+              bind:value={cand.model}
+              placeholder="Default model"
+              aria-label={`Candidate ${idx + 1} model`}
+              spellcheck="false"
+            />
+            <button
+              type="button"
+              class="gp-icon-btn"
+              data-size="sm"
+              disabled={fanOutCandidates.length <= MIN_FANOUT}
+              aria-label={`Remove candidate ${cand.label || idx + 1}`}
+              title="Remove candidate"
+              onclick={() => removeFanOutCandidate(cand.id)}
+            >
+              <Trash2 size={11} aria-hidden="true" />
+            </button>
+          </div>
+        {/each}
+      </div>
+
+      <datalist id={`${uid}-claude-models`}>
+        {#each claudeCatalogModels as opt (opt.id)}
+          <option value={opt.id}></option>
+        {/each}
+      </datalist>
+
+      {#if !fanOutValid}
+        <p class="text-micro text-warn" role="status">
+          Each candidate needs a unique, non-empty label (2 to {MAX_FANOUT} candidates).
+        </p>
+      {/if}
+    </div>
+  {/if}
 
   {#if error}
     <p class="gp-notice gp-notice-error text-meta w-full mx-0" role="alert">{error}</p>

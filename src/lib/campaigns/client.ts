@@ -66,6 +66,8 @@ export interface BestOfNCandidateSpec {
   label: string;
   provider: string;
   model: string | null;
+  launcher_id?: string | null;
+  thread_key?: string | null;
 }
 
 export interface BestOfNCandidateResult {
@@ -75,6 +77,8 @@ export interface BestOfNCandidateResult {
   model: string | null;
   branch: string;
   worktree_path: string;
+  session_id?: string | null;
+  thread_key?: string | null;
   status: CandidateStatus;
   ci_passed: boolean | null;
   files_changed: number;
@@ -83,6 +87,34 @@ export interface BestOfNCandidateResult {
   duration_ms: number;
   cost_usd: number;
   score: number;
+}
+
+export interface ComparisonRow {
+  rank: number;
+  candidate_id: string;
+  label: string;
+  provider: string;
+  model: string | null;
+  branch: string;
+  status: CandidateStatus;
+  ci_passed: boolean | null;
+  ci_summary: string;
+  files_changed: number;
+  insertions: number;
+  deletions: number;
+  duration_ms: number;
+  cost_usd: number;
+  score: number;
+  rationale: string;
+}
+
+export interface ComparisonMatrix {
+  race_id: string;
+  title: string;
+  prompt: string;
+  recommended_winner_id: string | null;
+  tie_break_rule: string;
+  rows: ComparisonRow[];
 }
 
 export interface BestOfNRaceView {
@@ -135,25 +167,46 @@ export function startBestOfNRace(
   title: string,
   prompt: string,
   candidates: BestOfNCandidateSpec[],
+  options?: { mode?: string; acknowledged?: boolean },
 ): Promise<BestOfNRaceView> {
-  return invoke<BestOfNRaceView>("cmd_best_of_n_start", {
+  const payload: Record<string, unknown> = {
     repoPath,
     title,
     prompt,
     candidates,
-  });
+  };
+  if (options?.mode !== undefined) payload.mode = options.mode;
+  if (options?.acknowledged !== undefined) payload.acknowledged = options.acknowledged;
+  return invoke<BestOfNRaceView>("cmd_best_of_n_start", payload);
 }
 
 export function promoteBestOfNWinner(
   repoPath: string,
   raceId: string,
   candidateId: string,
+  options?: { targetBranch?: string; squash?: boolean; requireCiPass?: boolean },
 ): Promise<BestOfNRaceView> {
-  return invoke<BestOfNRaceView>("cmd_best_of_n_promote", {
+  const payload: Record<string, unknown> = {
     repoPath,
     raceId,
     candidateId,
-  });
+  };
+  if (options?.targetBranch !== undefined) payload.targetBranch = options.targetBranch;
+  if (options?.squash !== undefined) payload.squash = options.squash;
+  if (options?.requireCiPass !== undefined) payload.requireCiPass = options.requireCiPass;
+  return invoke<BestOfNRaceView>("cmd_best_of_n_promote", payload);
+}
+
+export function verifyBestOfNCandidate(raceId: string, candidateId: string): Promise<ComparisonMatrix> {
+  return invoke<ComparisonMatrix>("cmd_best_of_n_verify", { raceId, candidateId });
+}
+
+export function compareBestOfNRace(raceId: string): Promise<ComparisonMatrix> {
+  return invoke<ComparisonMatrix>("cmd_best_of_n_compare", { raceId });
+}
+
+export function cancelBestOfNRace(repoPath: string, raceId: string): Promise<BestOfNRaceView> {
+  return invoke<BestOfNRaceView>("cmd_best_of_n_cancel", { repoPath, raceId });
 }
 
 /**

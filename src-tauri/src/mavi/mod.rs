@@ -120,6 +120,61 @@ impl MaviState {
     }
 }
 
+/// Stops a specific set of Mavi sessions and waits up to [`session::STOP_GRACE`]
+/// before killing any survivors. Used by Best-of-N promotion, cancellation, and
+/// launch rollback so no agent process outlives its worktree.
+pub(crate) fn stop_sessions_and_wait(state: &MaviState, session_ids: &[String]) {
+    if session_ids.is_empty() {
+        return;
+    }
+    let live: Vec<Arc<Session>> = {
+        let sessions = state.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        session_ids
+            .iter()
+            .filter_map(|id| sessions.get(id).cloned())
+            .filter(|s| !s.has_exited())
+            .collect()
+    };
+    if live.is_empty() {
+        return;
+    }
+    for session in &live {
+        session.stop();
+    }
+    let deadline = std::time::Instant::now() + session::STOP_GRACE;
+    while std::time::Instant::now() < deadline && live.iter().any(|s| !s.has_exited()) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    for session in &live {
+        session.kill_now();
+    }
+}
+
+/// Returns `(currently_live_or_starting, MAX_LIVE)` so multi-agent fan-out can
+/// enforce [`MAX_LIVE`] before provisioning worktrees.
+pub(crate) fn live_session_capacity(state: &MaviState) -> (usize, usize) {
+    let sessions = state.sessions.lock().unwrap_or_else(|p| p.into_inner());
+    let starting = state.starting.lock().unwrap_or_else(|p| p.into_inner());
+    let used = sessions.values().filter(|s| s.is_live()).count() + starting.len();
+    (used, MAX_LIVE)
+}
+
+/// Internal session-launch entrypoint for host-side orchestrators (e.g.
+/// Best-of-N fan-out). Applies the same trust, permission-mode, and `MAX_LIVE`
+/// checks as `cmd_mavi_start`.
+pub(crate) fn start_internal(
+    app: &tauri::AppHandle,
+    state: &MaviState,
+    request: StartRequest,
+) -> Result<MaviSummary, CommandError> {
+    start(state, request, tauri_emit(app.clone()))
+}
+
+/// Internal turn-send entrypoint for host-side orchestrators.
+pub(crate) fn send_internal(state: &MaviState, id: &str, text: &str) -> Result<u64, CommandError> {
+    Ok(state.get(id)?.send_with_attachments(text, &[])?)
+}
+
 /// Stops every agent. Called when the app exits, so no agent outlives it:
 /// the grace period is waited here (a detached thread would not outlive the
 /// app), then whatever is left is killed.
@@ -146,30 +201,30 @@ pub fn stop_all(state: &MaviState) {
 pub struct StartRequest {
     /// Local: the repository or worktree to run in.
     #[serde(default)]
-    repo_path: Option<String>,
+    pub(crate) repo_path: Option<String>,
     /// Remote: an ssh destination and a directory on it.
     #[serde(default)]
-    host: Option<String>,
+    pub(crate) host: Option<String>,
     #[serde(default)]
-    dir: Option<String>,
-    mode: String,
+    pub(crate) dir: Option<String>,
+    pub(crate) mode: String,
     #[serde(default)]
-    acknowledged: bool,
+    pub(crate) acknowledged: bool,
     #[serde(default)]
-    model: Option<String>,
+    pub(crate) model: Option<String>,
     /// A conversation to continue.
     #[serde(default)]
-    resume: Option<String>,
+    pub(crate) resume: Option<String>,
     /// The page's thread key (a UUID, stable across resumes). On a local start
     /// it becomes the agent's orchestrate owner key.
     #[serde(default)]
-    thread_key: Option<String>,
+    pub(crate) thread_key: Option<String>,
     /// Backend runtime (`claude` default, `codex`, or `acp`).
     #[serde(default)]
-    backend: MaviBackend,
+    pub(crate) backend: MaviBackend,
     /// Custom BYO ACP launcher profile id in `tools.json` when `backend == Acp`.
     #[serde(default)]
-    launcher_id: Option<String>,
+    pub(crate) launcher_id: Option<String>,
 }
 
 /// The owner key a local agent orchestrates as, from the page's thread key:
