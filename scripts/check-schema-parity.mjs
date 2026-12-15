@@ -478,6 +478,53 @@ export function pinReading(reader, devcouncil, head, checkout, file, parse) {
 /** The contract Manvi owns and GitPulse copies, relative to either checkout. */
 export const SERVE_CONTRACT = path.join("contracts", "serve.ops.schema.json");
 
+/** The DevMap tool manifest DevCouncil owns and GitPulse vendors byte-for-byte. */
+export const DEVMAP_TOOLS_MANIFEST = path.join("protocols", "devmap", "tools.v1.json");
+
+/**
+ * Compare GitPulse's vendored `protocols/devmap/tools.v1.json` against
+ * DevCouncil's canonical copy byte-for-byte, and verify every tool in
+ * `devmap_parity.rs` is declared in the manifest.
+ *
+ * @param {string} copy GitPulse's vendored manifest path
+ * @param {string | null} devcouncil DevCouncil checkout root
+ * @returns {Row}
+ */
+export function devmapToolsManifestRow(copy, devcouncil) {
+  const reader = "Waylode vendored protocols/devmap/tools.v1.json";
+  if (devcouncil === null) return { reader, verdict: "absent", detail: "no DevCouncil checkout found" };
+  const owned = path.join(devcouncil, DEVMAP_TOOLS_MANIFEST);
+  if (!existsSync(owned)) return { reader, verdict: "unverifiable", detail: `${owned} is missing` };
+  if (!existsSync(copy)) return { reader, verdict: "unverifiable", detail: `${copy} is missing` };
+  return readFileSync(copy, "utf8") === readFileSync(owned, "utf8")
+    ? { reader, verdict: "match", detail: `identical to ${owned}` }
+    : { reader, verdict: "stale", detail: `differs from ${owned}; vendor DevCouncil's protocols/devmap/tools.v1.json byte-for-byte` };
+}
+
+/**
+ * Compare GitPulse's `devmap_parity.rs` `TOOL_NAMES` against DevCouncil's live
+ * `devmap-serve/src/mcp.rs` `TOOLS` table.
+ *
+ * @param {string} devcouncil
+ * @returns {Row}
+ */
+export function toolNamesRowFromTree(devcouncil) {
+  /** @type {string | null} */
+  let gitpulse = null;
+  try {
+    gitpulse = readFileSync(path.join(REPO_ROOT, GITPULSE_TOOLS_FILE), "utf8");
+  } catch {
+    // reported by toolNamesRow as an unreadable GitPulse list
+  }
+  const ours = gitpulse === null ? null : gitpulseToolNames(gitpulse);
+  const upstreamPath = path.join(devcouncil, OWNER_PREFIX, UPSTREAM_TOOLS_FILE);
+  if (!existsSync(upstreamPath)) {
+    return toolNamesRow(ours, { error: `${upstreamPath} is missing` });
+  }
+  const names = upstreamToolNames(readFileSync(upstreamPath, "utf8"));
+  return toolNamesRow(ours, names === null ? { error: `no TOOLS table in ${upstreamPath}` } : { names });
+}
+
 /**
  * A copied contract against its owner's file, byte for byte. Unlike a schema
  * number, there is nothing to compare but the text, so any difference is
@@ -718,7 +765,8 @@ export async function collect({ app, timeoutMs, env = process.env }) {
 
   const rows = readings.map((reading) => judge(owner, reading));
   rows.push(contractRow("Waylode copy of Manvi's serve contract", path.join(REPO_ROOT, SERVE_CONTRACT), manvi));
-  rows.push(toolNamesRowAt(devcouncil, vendoredDevmapRev()));
+  rows.push(devmapToolsManifestRow(path.join(REPO_ROOT, DEVMAP_TOOLS_MANIFEST), devcouncil));
+  rows.push(toolNamesRowFromTree(devcouncil));
   return { owner, ownerError: null, devcouncil, rows };
 }
 

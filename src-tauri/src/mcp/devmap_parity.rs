@@ -42,6 +42,9 @@ pub const TOOL_NAMES: &[&str] = &[
     "devmap_explore",
     "devmap_affected_tests",
     "devmap_ask_evidence",
+    "devmap_architecture",
+    "devmap_diagnostics",
+    "devmap_repo_map",
 ];
 
 fn depth_spec() -> Spec {
@@ -230,6 +233,43 @@ tool_args! {
         min_confidence: Option<f32> = confidence_spec(),
         paths: Option<Vec<String>> = paths_spec(),
         languages: Option<Vec<String>> = languages_spec(),
+    }
+}
+
+tool_args! {
+    pub(super) struct ArchitectureArgs {
+        repo_path: String = repo_spec(),
+        subsystem: Option<String> = path_spec("Optional subsystem prefix to scope the architecture view"),
+        layer: Option<String> = Spec::chars("Optional layer name filter", 1, 64),
+        depth: Option<usize> = depth_spec(),
+        budget: Option<u32> = budget_spec(),
+    }
+}
+
+tool_args! {
+    pub(super) struct DiagnosticsArgs {
+        repo_path: String = repo_spec(),
+        check: Option<String> = Spec::Enum {
+            desc: "Diagnostic check to run: dead_symbols, clones, or graph_health (default dead_symbols)",
+            values: &["dead_symbols", "clones", "graph_health"],
+        },
+        budget: Option<u32> = budget_spec(),
+        kind: Option<String> = Spec::chars("Optional clone or intel kind filter", 1, 64),
+        min_nodes: Option<u32> = Spec::int("Minimum AST node count for clone detection", 1, 100_000),
+        path: Option<String> = path_spec("Optional repository-relative path prefix filter"),
+    }
+}
+
+tool_args! {
+    pub(super) struct RepoMapArgs {
+        repo_path: String = repo_spec(),
+        budget: Option<u32> = budget_spec(),
+        focus_paths: Option<Vec<String>> = paths_spec(),
+        languages: Option<Vec<String>> = languages_spec(),
+        include_tests: Option<bool> = Spec::Bool {
+            desc: "Include test files in the ranked symbol map (default false)",
+        },
+        min_confidence: Option<f32> = confidence_spec(),
     }
 }
 
@@ -610,6 +650,58 @@ pub fn tool_definitions() -> Vec<Value> {
             &AskEvidenceArgs::required(),
             ask_evidence_output_schema(),
         ),
+        tool(
+            "devmap_architecture",
+            "DevMap architecture",
+            "High-level repository architecture view (layers, subsystems, dependency edges). Proxies to `devmap architecture --json` in approved repositories when `devmap` is on PATH, otherwise reports `available: false`.",
+            ArchitectureArgs::properties(),
+            &ArchitectureArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "available": { "type": "boolean" },
+                    "reason": { "type": ["string", "null"] },
+                    "layers": { "type": "array" },
+                    "subsystems": { "type": "array" },
+                    "edges": { "type": "array" }
+                }
+            }),
+        ),
+        tool(
+            "devmap_diagnostics",
+            "DevMap diagnostics",
+            "Structural code-graph diagnostics (`dead_symbols`, `clones`, or `graph_health`). Answers `dead_symbols` and `clones` in-process and proxies `graph_health` to `devmap intel --json` in approved repositories.",
+            DiagnosticsArgs::properties(),
+            &DiagnosticsArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "available": { "type": "boolean" },
+                    "reason": { "type": ["string", "null"] },
+                    "check": { "type": "string" }
+                }
+            }),
+        ),
+        tool(
+            "devmap_repo_map",
+            "DevMap repo map",
+            "Whole-repository token-budgeted PageRank symbol map. Proxies to `devmap repo-map --json` in approved repositories when `devmap` is on PATH, otherwise reports `available: false`.",
+            RepoMapArgs::properties(),
+            &RepoMapArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "available": { "type": "boolean" },
+                    "reason": { "type": ["string", "null"] },
+                    "budget": { "type": "integer", "minimum": 0 },
+                    "estimated_tokens": { "type": "integer", "minimum": 0 },
+                    "items": { "type": "array" },
+                    "shown": { "type": "integer", "minimum": 0 },
+                    "total": { "type": "integer", "minimum": 0 },
+                    "truncated": { "type": "boolean" }
+                }
+            }),
+        ),
     ]
 }
 
@@ -758,8 +850,207 @@ pub fn handle(name: &str, arguments: &Value) -> Result<Value, CommandError> {
                 true,
             )))
         }
+        "devmap_architecture" => {
+            let a: ArchitectureArgs = parse(name, arguments)?;
+            let mut extra: Vec<String> = Vec::new();
+            if let Some(sub) = a.subsystem.as_deref() {
+                extra.push("--subsystem".into());
+                extra.push(sub.into());
+            }
+            if let Some(layer) = a.layer.as_deref() {
+                extra.push("--layer".into());
+                extra.push(layer.into());
+            }
+            if let Some(depth) = a.depth {
+                extra.push("--depth".into());
+                extra.push(depth.to_string());
+            }
+            if let Some(budget) = a.budget {
+                extra.push("--budget".into());
+                extra.push(budget.to_string());
+            }
+            Ok(proxy_devmap_cli_json(
+                &a.repo_path,
+                "devmap_architecture",
+                "architecture",
+                &extra,
+            ))
+        }
+        "devmap_diagnostics" => {
+            let a: DiagnosticsArgs = parse(name, arguments)?;
+            let check = a.check.as_deref().unwrap_or("dead_symbols");
+            match check {
+                "dead_symbols" => {
+                    let mut val = json!(crate::codeintel::dead_symbols(&a.repo_path, a.budget));
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("check".into(), json!("dead_symbols"));
+                    }
+                    Ok(val)
+                }
+                "clones" => {
+                    let mut val = json!(crate::codeintel::clones(&a.repo_path, a.budget));
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("check".into(), json!("clones"));
+                    }
+                    Ok(val)
+                }
+                "graph_health" => {
+                    let mut extra: Vec<String> = Vec::new();
+                    if let Some(budget) = a.budget {
+                        extra.push("--budget".into());
+                        extra.push(budget.to_string());
+                    }
+                    if let Some(kind) = a.kind.as_deref() {
+                        extra.push("--kind".into());
+                        extra.push(kind.into());
+                    }
+                    if let Some(path) = a.path.as_deref() {
+                        extra.push("--path".into());
+                        extra.push(path.into());
+                    }
+                    let mut val = proxy_devmap_cli_json(
+                        &a.repo_path,
+                        "devmap_diagnostics",
+                        "intel",
+                        &extra,
+                    );
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("check".into(), json!("graph_health"));
+                    }
+                    Ok(val)
+                }
+                other => Err(format!("Unknown diagnostics check: {other}").into()),
+            }
+        }
+        "devmap_repo_map" => {
+            let a: RepoMapArgs = parse(name, arguments)?;
+            let mut extra: Vec<String> = Vec::new();
+            if let Some(budget) = a.budget {
+                extra.push("--budget".into());
+                extra.push(budget.to_string());
+            }
+            if let Some(focus_paths) = a.focus_paths.as_ref() {
+                for p in focus_paths {
+                    extra.push("--focus-path".into());
+                    extra.push(p.clone());
+                }
+            }
+            if let Some(languages) = a.languages.as_ref() {
+                for lang in languages {
+                    extra.push("--language".into());
+                    extra.push(lang.clone());
+                }
+            }
+            if a.include_tests.unwrap_or(false) {
+                extra.push("--include-tests".into());
+            }
+            if let Some(min_confidence) = a.min_confidence {
+                extra.push("--min-confidence".into());
+                extra.push(min_confidence.to_string());
+            }
+            Ok(proxy_devmap_cli_json(
+                &a.repo_path,
+                "devmap_repo_map",
+                "repo-map",
+                &extra,
+            ))
+        }
         _ => Err(format!("Unknown tool: {name}").into()),
     }
+}
+
+fn cli_unavailable(tool_name: &str, reason: impl Into<String>) -> Value {
+    json!({
+        "available": false,
+        "reason": reason.into(),
+        "tool": tool_name,
+    })
+}
+
+fn proxy_devmap_cli_json(
+    repo_path: &str,
+    tool_name: &str,
+    subcommand: &str,
+    extra_args: &[String],
+) -> Value {
+    let repo = match crate::engine::git_cli::validate_repo_git_safe(repo_path) {
+        Ok(repo) => repo,
+        Err(e) => return cli_unavailable(tool_name, e.into_message()),
+    };
+    if crate::repository_trust::require(&repo).is_err() {
+        return cli_unavailable(
+            tool_name,
+            format!(
+                "{tool_name} runs the devmap program, which Waylode starts only in a repository a person approved; \
+                 approve it in Waylode or with {}, or run `devmap {subcommand}` yourself",
+                crate::repository_trust::trust_command(&repo)
+            ),
+        );
+    }
+    let binary = match crate::devmap::cli::resolve_binary() {
+        Ok(b) => b,
+        Err(e) => return cli_unavailable(tool_name, e),
+    };
+    let repo_str = repo.to_string_lossy().into_owned();
+    let mut args: Vec<&str> = vec![
+        subcommand,
+        "--root",
+        &repo_str,
+        "--json",
+        "--progress",
+        "never",
+    ];
+    for arg in extra_args {
+        args.push(arg.as_str());
+    }
+    let cmd = crate::engine::process::build_capture_command(
+        &binary.path,
+        &args,
+        Some(&repo),
+        &[],
+        None,
+        None,
+    );
+    let run = match crate::engine::process::run_bounded_capped(
+        cmd,
+        "devmap",
+        crate::devmap::cli::PREVIEW_DEADLINE,
+        None,
+        crate::devmap::cli::STDOUT_CAP,
+    )
+    .and_then(|r| r.require_complete("devmap"))
+    {
+        Ok(run) => run,
+        Err(e) => return cli_unavailable(tool_name, e.into_message()),
+    };
+    let stdout_str = String::from_utf8_lossy(&run.stdout);
+    let stderr_str = String::from_utf8_lossy(&run.stderr);
+    if !run.success {
+        let msg = stderr_str.trim();
+        let detail = if msg.is_empty() {
+            stdout_str.trim()
+        } else {
+            msg
+        };
+        let reason = if detail.is_empty() {
+            format!("devmap {subcommand} exited {}", run.status_code)
+        } else {
+            detail.chars().take(512).collect()
+        };
+        return cli_unavailable(tool_name, reason);
+    }
+    let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(stdout_str.trim()) else {
+        return cli_unavailable(
+            tool_name,
+            format!("devmap {subcommand} returned non-JSON stdout"),
+        );
+    };
+    if let Some(err) = obj.get("error").and_then(Value::as_str) {
+        return cli_unavailable(tool_name, err);
+    }
+    obj.insert("available".into(), json!(true));
+    obj.insert("reason".into(), Value::Null);
+    Value::Object(obj)
 }
 
 fn preview_unavailable(file: &str, reason: impl Into<String>) -> Value {
@@ -917,7 +1208,29 @@ mod tests {
             .map(|t| t["name"].as_str().unwrap())
             .collect();
         assert_eq!(advertised, TOOL_NAMES);
-        assert_eq!(TOOL_NAMES.len(), 12);
+        assert_eq!(TOOL_NAMES.len(), 15);
+    }
+
+    #[test]
+    fn repo_map_architecture_and_diagnostics_fail_honestly_when_untrusted_or_in_process() {
+        let (_dir, root) = two_hop_repo();
+        // devmap_diagnostics(dead_symbols) runs in-process without needing CLI trust.
+        let diag = handle(
+            "devmap_diagnostics",
+            &json!({ "repo_path": root, "check": "dead_symbols" }),
+        )
+        .expect("dead_symbols diagnostics");
+        assert_eq!(diag["check"], "dead_symbols");
+
+        // devmap_repo_map and devmap_architecture are trust-gated CLI proxies;
+        // on an untrusted temp repo they return honest available: false.
+        let repo_map = handle("devmap_repo_map", &json!({ "repo_path": root, "budget": 500 }))
+            .expect("repo_map returns structured envelope");
+        assert_eq!(repo_map["available"], json!(false));
+
+        let arch = handle("devmap_architecture", &json!({ "repo_path": root }))
+            .expect("architecture returns structured envelope");
+        assert_eq!(arch["available"], json!(false));
     }
 
     /// A two-hop chain behind one indexed generation: `probe_caller` calls

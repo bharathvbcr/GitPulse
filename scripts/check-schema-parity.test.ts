@@ -9,7 +9,9 @@ import { readCliSchema } from "./check-vendor-schema.mjs";
 import {
   SCHEMAS,
   SERVE_CONTRACT,
+  DEVMAP_TOOLS_MANIFEST,
   contractRow,
+  devmapToolsManifestRow,
   devmapReading,
   gitpulseToolNames,
   jarvisPin,
@@ -548,6 +550,22 @@ describe("protocolManifestReading and legacy server mismatch detection", () => {
     const stale = judge(owner, protocolManifestReading(root));
     expect(stale.verdict).toBe("stale");
     expect(stale.detail).toContain("devmap-extract 91, DevCouncil writes 94");
+  });
+
+  it("checks vendored protocols/devmap/tools.v1.json byte-for-byte against DevCouncil", () => {
+    const devcouncil = mkdtempSync(path.join(tmpdir(), "waylode-dc-manifest-"));
+    const copyDir = mkdtempSync(path.join(tmpdir(), "waylode-gp-manifest-"));
+    tempDirs.push(devcouncil, copyDir);
+    const owned = path.join(devcouncil, DEVMAP_TOOLS_MANIFEST);
+    const copy = path.join(copyDir, DEVMAP_TOOLS_MANIFEST);
+    mkdirSync(path.dirname(owned), { recursive: true });
+    mkdirSync(path.dirname(copy), { recursive: true });
+    writeFileSync(owned, '{"schema_version":1,"tools":[]}\n');
+    writeFileSync(copy, '{"schema_version":1,"tools":[]}\n');
+    expect(devmapToolsManifestRow(copy, devcouncil).verdict).toBe("match");
+
+    writeFileSync(copy, '{"schema_version":1,"tools":["drifted"]}\n');
+    expect(devmapToolsManifestRow(copy, devcouncil).verdict).toBe("stale");
   });
 
   it.skipIf(process.platform === "win32")(
