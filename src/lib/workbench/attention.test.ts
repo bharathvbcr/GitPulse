@@ -21,6 +21,12 @@ describe("CI notices from a host watcher", () => {
     const local = attention({ ...ciFailed, signal: { ...signal, source: "ci_local", url: null, workflow: "ci.local" } });
     expect(local.signal).toMatchObject({ source: "ci_local", url: null, workflow: "ci.local" });
   });
+  it.each(["gitlab", "bitbucket"] as const)("decodes %s CI signals without rejecting the inbox page", (source) => {
+    const notice = attention({ ...ciFailed, signal: { ...signal, source } });
+    expect(notice.signal?.source).toBe(source);
+    const row = attentionRow({ ...ciFailed, signal: { ...signal, source } });
+    expect("unreadable" in row).toBe(false);
+  });
   it("refuses a CI notice without its facts, and facts on a notice that has none", () => {
     const { signal: _omitted, ...bare } = ciFailed;
     expect(() => attention(bare)).toThrow();

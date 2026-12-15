@@ -37,7 +37,7 @@ pub struct CodeintelBlastUnattributed {
     /// `None` means through the end of the file (`WHOLE_FILE_END_LINE`).
     pub end_line: Option<u32>,
     /// `outside_every_symbol`, `file_not_indexed`, `no_post_image_lines`,
-    /// `basis_mismatch`, `beyond_end_of_file`, or `content_unavailable`.
+    /// `file_renamed`, `basis_mismatch`, `beyond_end_of_file`, or `content_unavailable`.
     pub reason_kind: String,
     pub reason: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
