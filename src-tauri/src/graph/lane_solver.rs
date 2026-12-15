@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
+use std::collections::{BTreeMap, BinaryHeap, HashMap};
 
 /// Representation of a raw commit input to the lane solver.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -104,10 +104,14 @@ pub struct MainlineHint {
 ///
 /// Each segment holds ONE column for its ENTIRE lifetime — including the
 /// rows its closing connector is still descending through and the stub row
-/// under a window-cut tail. Columns are assigned by greedy interval
-/// allocation in birth order (lowest free column whose previous occupant
-/// has fully ended), which is optimal for interval graphs: the graph is
-/// exactly as wide as its peak concurrent occupancy, never wider.
+/// under a window-cut tail. Columns are assigned by span-weighted barycenter
+/// interval allocation (ordering non-mainline segments by finish row
+/// `alloc_from + span` and placing each into the collision-free column closest
+/// to its already-placed neighbor barycenter) paired with a width-budget
+/// guardrail that caps how far right long-lived columns can be displaced when
+/// inner collision-free columns exist. This dramatically reduces edge
+/// crossings on merge-heavy histories while keeping peak and mean width
+/// tightly bounded.
 ///
 /// One segment is special. The **mainline** — the first-parent chain of the
 /// branch named by [`MainlineHint`] — is reserved BEFORE any row is walked:
@@ -157,6 +161,10 @@ struct Segment {
     /// into a column another segment owns; the closing connector keeps this
     /// segment's column busy down to that row.
     close_target: Option<usize>,
+    /// Connected neighbor segments (spawn parent, closing target owner, and
+    /// cross-segment merge endpoints), recorded symmetrically during Pass 1
+    /// so Pass 2 can place segments near their connected neighbors' barycenter.
+    neighbors: Vec<usize>,
     /// The segment's last commit carries a dangling edge, whose fading stub
     /// protrudes into the row below; pad the reservation so a later tip
     /// cannot be drawn under the stub.
@@ -176,6 +184,7 @@ impl Segment {
             visual_from,
             last_row,
             close_target: None,
+            neighbors: Vec::new(),
             dangling_tail: false,
             pinned: false,
             column: 0,
@@ -198,6 +207,403 @@ impl Segment {
         }
         until
     }
+}
+
+/// Per-column sorted non-overlapping interval index.
+///
+/// Tracks `(min_start, max_end)` for O(1) fast-path checks when a candidate
+/// interval lies completely above or below the column's current occupancy,
+/// falling back to a `BTreeMap<usize, usize>` for O(log k) exact overlap
+/// queries and insertions so 100k-commit histories stay near-linear.
+struct ColumnSlot {
+    min_start: usize,
+    max_end: usize,
+    intervals: BTreeMap<usize, usize>,
+}
+
+impl ColumnSlot {
+    fn new(start: usize, end: usize) -> Self {
+        let mut intervals = BTreeMap::new();
+        intervals.insert(start, end);
+        Self {
+            min_start: start,
+            max_end: end,
+            intervals,
+        }
+    }
+
+    #[inline]
+    fn is_free(&self, start: usize, end: usize) -> bool {
+        if start > self.max_end || end < self.min_start {
+            return true;
+        }
+        if self.intervals.len() == 1 {
+            return false;
+        }
+        if let Some((_, &prev_end)) = self.intervals.range(..=start).next_back() {
+            if prev_end >= start {
+                return false;
+            }
+        }
+        if let Some((&next_start, _)) = self.intervals.range(start..).next() {
+            if next_start <= end {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[inline]
+    fn insert(&mut self, start: usize, end: usize) {
+        if start < self.min_start {
+            self.min_start = start;
+        }
+        if end > self.max_end {
+            self.max_end = end;
+        }
+        self.intervals.insert(start, end);
+    }
+}
+
+/// Multi-column interval occupancy index with bounded spiral candidate search.
+struct ColumnOccupancy {
+    cols: Vec<ColumnSlot>,
+}
+
+impl ColumnOccupancy {
+    fn new(capacity: usize) -> Self {
+        Self {
+            cols: Vec::with_capacity(capacity),
+        }
+    }
+
+    #[inline]
+    fn is_free(&self, col: usize, start: usize, end: usize) -> bool {
+        col >= self.cols.len() || self.cols[col].is_free(start, end)
+    }
+
+    #[inline]
+    fn insert(&mut self, col: usize, start: usize, end: usize) {
+        if col < self.cols.len() {
+            self.cols[col].insert(start, end);
+        } else {
+            while self.cols.len() < col {
+                self.cols.push(ColumnSlot {
+                    min_start: usize::MAX,
+                    max_end: 0,
+                    intervals: BTreeMap::new(),
+                });
+            }
+            self.cols.push(ColumnSlot::new(start, end));
+        }
+    }
+
+    /// Finds the collision-free column in `[min_col, max_col]` closest to
+    /// `target`, scanning outward up to `max_radius` steps and preferring the
+    /// inner (smaller) column on ties.
+    fn find_closest(
+        &self,
+        target: usize,
+        min_col: usize,
+        max_col: usize,
+        start: usize,
+        end: usize,
+        max_radius: usize,
+    ) -> Option<usize> {
+        if min_col > max_col {
+            return None;
+        }
+        let clamped = target.clamp(min_col, max_col);
+        if self.is_free(clamped, start, end) {
+            return Some(clamped);
+        }
+        let max_d = (clamped - min_col).max(max_col - clamped).min(max_radius);
+        for d in 1..=max_d {
+            if clamped >= min_col + d {
+                let c = clamped - d;
+                if self.is_free(c, start, end) {
+                    return Some(c);
+                }
+            }
+            if clamped + d <= max_col {
+                let c = clamped + d;
+                if self.is_free(c, start, end) {
+                    return Some(c);
+                }
+            }
+        }
+        None
+    }
+
+    fn find_lowest(&self, min_col: usize, start: usize, end: usize) -> usize {
+        for (c, slot) in self.cols.iter().enumerate().skip(min_col) {
+            if slot.is_free(start, end) {
+                return c;
+            }
+        }
+        self.cols.len().max(min_col)
+    }
+}
+
+/// Evaluates the exact mean visual row width under a column permutation `perm`
+/// in O(N + M log M) time via a max-heap sweep over visual spans.
+fn eval_mean_width_with_perm(segments: &[Segment], perm: &[u32], window_end: usize) -> f64 {
+    let n = window_end + 1;
+    let mut starts: Vec<Vec<(u32, usize)>> = vec![Vec::new(); n];
+    for seg in segments {
+        let vf = seg.visual_from.min(window_end);
+        let lr = seg.last_row.min(window_end);
+        if lr >= vf {
+            starts[vf].push((perm[seg.column as usize], lr));
+        }
+    }
+    let mut heap: BinaryHeap<(u32, usize)> = BinaryHeap::new();
+    let mut sum_w = 0u64;
+    for (r, row_starts) in starts.iter().enumerate() {
+        for &item in row_starts {
+            heap.push(item);
+        }
+        while let Some(&(_, lr)) = heap.peek() {
+            if lr < r {
+                heap.pop();
+            } else {
+                break;
+            }
+        }
+        let max_col = heap.peek().map_or(0, |&(c, _)| c);
+        sum_w += (max_col + 1) as u64;
+    }
+    sum_w as f64 / n.max(1) as f64
+}
+
+/// Performs barycenter column refinement within `[lo, hi)` using a pure
+/// column bijection (preserving both `peak_w` and interval non-overlap).
+fn refine_band_barycenter(
+    segments: &mut [Segment],
+    width: usize,
+    lo: usize,
+    hi: usize,
+    iters: usize,
+) {
+    if hi <= lo + 1 {
+        return;
+    }
+    let m = segments.len();
+    for _ in 0..iters {
+        let mut sum = vec![0.0f64; width];
+        let mut cnt = vec![0u32; width];
+        for seg in segments.iter().skip(1) {
+            let c = seg.column as usize;
+            if c < lo || c >= hi {
+                continue;
+            }
+            for &nb in &seg.neighbors {
+                let nc = segments[nb].column as usize;
+                if nc != c {
+                    sum[c] += nc as f64;
+                    cnt[c] += 1;
+                }
+            }
+        }
+        let mut band: Vec<usize> = (lo..hi).collect();
+        band.sort_by(|&a, &b| {
+            let ba = if cnt[a] > 0 {
+                sum[a] / cnt[a] as f64
+            } else {
+                a as f64
+            };
+            let bb = if cnt[b] > 0 {
+                sum[b] / cnt[b] as f64
+            } else {
+                b as f64
+            };
+            ba.total_cmp(&bb).then_with(|| a.cmp(&b))
+        });
+        let mut perm: Vec<u32> = (0..width as u32).collect();
+        for (idx, old_c) in band.into_iter().enumerate() {
+            perm[old_c] = (lo + idx) as u32;
+        }
+        for s in 1..m {
+            segments[s].column = perm[segments[s].column as usize];
+        }
+    }
+}
+
+/// Assigns non-overlapping columns to all segments using span-weighted
+/// barycenter ordering and a width-budget guardrail, returning total width.
+fn allocate_columns_barycenter(segments: &mut [Segment], window_end: usize) -> u32 {
+    let n = window_end + 1;
+    let m = segments.len();
+    if m == 0 {
+        return 0;
+    }
+    segments[MAINLINE_SEGMENT].column = MAINLINE_COLUMN;
+    if m == 1 {
+        return 1;
+    }
+
+    let ends: Vec<usize> = segments.iter().map(|s| s.alloc_until(window_end)).collect();
+
+    // Compute exact per-row concurrency, mean concurrency, and optimal peak
+    // width in O(N) via a difference array.
+    let mut diff = vec![0i32; n + 2];
+    for (s, seg) in segments.iter().enumerate() {
+        let a = seg.alloc_from.min(window_end);
+        let b = ends[s].min(window_end);
+        diff[a] += 1;
+        diff[b + 1] -= 1;
+    }
+    let mut cur = 0i32;
+    let mut sum_conc = 0u64;
+    let mut opt_w = 0u32;
+    for &d in &diff[..n] {
+        cur += d;
+        let c = cur.max(0) as u32;
+        sum_conc += c as u64;
+        opt_w = opt_w.max(c);
+    }
+    let mean_conc = sum_conc as f64 / n.max(1) as f64;
+    let peak_cap = if opt_w <= 64 {
+        (opt_w as usize).saturating_sub(1).max(1)
+    } else {
+        ((opt_w as f64) * 1.03).ceil() as usize
+    };
+    const MAX_SCAN_RADIUS: usize = 64;
+
+    let mut occ = ColumnOccupancy::new(opt_w as usize + 8);
+    occ.insert(MAINLINE_COLUMN as usize, 0, window_end);
+
+    // Order non-mainline segments by finish row `alloc_from + span` (earliest
+    // finish first), breaking ties by `alloc_from` and segment id. Short
+    // closing branches finish early and claim columns closest to their placed
+    // neighbors' barycenter, while open branches reaching `window_end` fall
+    // back to birth order.
+    let mut order: Vec<usize> = (1..m).collect();
+    order.sort_by_key(|&s| (ends[s], segments[s].alloc_from, s));
+
+    let mut placed = vec![false; m];
+    placed[MAINLINE_SEGMENT] = true;
+    let mut nb_sum = vec![0u64; m];
+    let mut nb_cnt = vec![0u32; m];
+    for &nb in &segments[MAINLINE_SEGMENT].neighbors {
+        nb_cnt[nb] += 1;
+    }
+
+    for s in order {
+        let start = segments[s].alloc_from;
+        let end = ends[s];
+        let col = if nb_cnt[s] > 0 {
+            let target = ((nb_sum[s] + nb_cnt[s] as u64 / 2) / nb_cnt[s] as u64).max(1) as usize;
+            let max_c = occ.cols.len().min(peak_cap).max(1);
+            occ.find_closest(target, 1, max_c, start, end, MAX_SCAN_RADIUS)
+                .unwrap_or_else(|| occ.find_lowest(1, start, end))
+        } else {
+            occ.find_lowest(1, start, end)
+        };
+        segments[s].column = col as u32;
+        occ.insert(col, start, end);
+        placed[s] = true;
+        for &nb in &segments[s].neighbors {
+            if !placed[nb] {
+                nb_sum[nb] += col as u64;
+                nb_cnt[nb] += 1;
+            }
+        }
+    }
+
+    let width = occ.cols.len();
+    if width <= 2 {
+        return width as u32;
+    }
+
+    // Width-budget guardrail: cap how far right long-lived columns can be
+    // displaced so mean visual width stays within budget (`1.15 * mean_conc`)
+    // without introducing any overlaps or increasing `peak_w`.
+    let id_perm: Vec<u32> = (0..width as u32).collect();
+    let cur_mean_w = eval_mean_width_with_perm(segments, &id_perm, window_end);
+    let target_mean_w = mean_conc * 1.15;
+
+    if cur_mean_w > target_mean_w {
+        let mut col_rows = vec![0usize; width];
+        for seg in segments.iter().skip(1) {
+            let c = seg.column as usize;
+            let vf = seg.visual_from.min(window_end);
+            let lr = seg.last_row.min(window_end);
+            if lr >= vf {
+                col_rows[c] += lr - vf + 1;
+            }
+        }
+
+        // Case A: Long-lived backbone columns (>= 25% of window) displaced
+        // outward by a burst. Pull them inward to `1..split`, keep short
+        // burst columns together in `split..width`, and run 2 iterations of
+        // within-band barycenter refinement to align neighbors across `split`.
+        let long_thresh = (n / 4).max(32);
+        let mut long_cols = Vec::new();
+        let mut short_cols = Vec::new();
+        for (c, &rows_occ) in col_rows.iter().enumerate().skip(1) {
+            if rows_occ >= long_thresh {
+                long_cols.push(c);
+            } else {
+                short_cols.push(c);
+            }
+        }
+
+        let mut satisfied = false;
+        if !long_cols.is_empty() && !short_cols.is_empty() {
+            let mut perm: Vec<u32> = (0..width as u32).collect();
+            for (nc, &c) in (1u32..).zip(long_cols.iter().chain(short_cols.iter())) {
+                perm[c] = nc;
+            }
+            if eval_mean_width_with_perm(segments, &perm, window_end) <= target_mean_w {
+                for seg in segments.iter_mut().skip(1) {
+                    seg.column = perm[seg.column as usize];
+                }
+                let split = 1 + long_cols.len();
+                for _ in 0..2 {
+                    refine_band_barycenter(segments, width, 1, split, 1);
+                    refine_band_barycenter(segments, width, split, width, 1);
+                }
+                satisfied = true;
+            }
+        }
+
+        // Case B: Medium-span columns pushing mean width above budget. Binary
+        // search for the largest protected inner core `1..=protected` whose
+        // outer columns sorted by occupied rows descending meet the budget.
+        if !satisfied {
+            let build_perm = |protected: usize| -> Vec<u32> {
+                let mut outer: Vec<usize> = ((protected + 1)..width).collect();
+                outer.sort_by(|&a, &b| col_rows[b].cmp(&col_rows[a]).then_with(|| a.cmp(&b)));
+                let mut perm: Vec<u32> = (0..width as u32).collect();
+                for (idx, old_c) in outer.into_iter().enumerate() {
+                    perm[old_c] = (protected + 1 + idx) as u32;
+                }
+                perm
+            };
+            let mut lo = 0usize;
+            let mut hi = width - 1;
+            let mut best_perm = build_perm(0);
+            while lo <= hi {
+                let mid = lo + (hi - lo) / 2;
+                let perm = build_perm(mid);
+                if eval_mean_width_with_perm(segments, &perm, window_end) <= target_mean_w {
+                    best_perm = perm;
+                    lo = mid + 1;
+                } else {
+                    if mid == 0 {
+                        break;
+                    }
+                    hi = mid - 1;
+                }
+            }
+            for seg in segments.iter_mut().skip(1) {
+                seg.column = best_perm[seg.column as usize];
+            }
+        }
+    }
+
+    width as u32
 }
 
 /// One outgoing edge, resolved during the segment pass and emitted later
@@ -410,6 +816,8 @@ impl LaneSolver {
                                 Some(seg.close_target.map_or(parent_row, |existing: usize| {
                                     existing.max(parent_row)
                                 }));
+                            seg.neighbors.push(owner);
+                            segments[owner].neighbors.push(seg_id);
                         }
                         Some(_) => {
                             // Pre-claimed by this very segment (the mainline
@@ -434,6 +842,10 @@ impl LaneSolver {
                         segment: owner,
                         target_row: parent_row,
                     });
+                    if owner != seg_id {
+                        segments[seg_id].neighbors.push(owner);
+                        segments[owner].neighbors.push(seg_id);
+                    }
                 } else if !continues_below && seg_id != MAINLINE_SEGMENT {
                     // Dead first parent: this live merged-in parent continues
                     // the segment in place, straight down the same column.
@@ -447,8 +859,11 @@ impl LaneSolver {
                     // A genuinely new branch peels off this merge: born at
                     // the merge row (the connector occupies its column from
                     // here), visible in active_lanes from the row below.
-                    segments.push(Segment::new(i, i + 1, parent_row));
+                    let mut spawned_seg = Segment::new(i, i + 1, parent_row);
+                    spawned_seg.neighbors.push(seg_id);
+                    segments.push(spawned_seg);
                     let spawned = segments.len() - 1;
+                    segments[seg_id].neighbors.push(spawned);
                     pending.insert(parent_id.as_str(), spawned);
                     specs.push(ConnSpec::Edge {
                         segment: spawned,
@@ -475,41 +890,10 @@ impl LaneSolver {
         }
 
         // ---- Pass 2: interval column allocation + colors. ---------------
-        // Segments were created in nondecreasing `alloc_from` order (the
-        // mainline at row 0, tips at their own row, spawns at their merge
-        // row), so creation order IS the sweep order. Lowest-free-column
-        // greedy over intervals is optimal: width == maximum number of
-        // concurrently reserved columns, the mainline's whole-window
-        // reservation included. The mainline is swept first from row 0, so
-        // it takes column 0 and — reserved to the window's end — keeps it.
-        let mut width: u32 = 0;
-        {
-            let mut free: BTreeSet<u32> = BTreeSet::new();
-            let mut busy: BinaryHeap<Reverse<(usize, u32)>> = BinaryHeap::new();
-            for seg in segments.iter_mut() {
-                let start = seg.alloc_from;
-                while let Some(&Reverse((until, column))) = busy.peek() {
-                    if until < start {
-                        busy.pop();
-                        free.insert(column);
-                    } else {
-                        break;
-                    }
-                }
-                let column = match free.iter().next().copied() {
-                    Some(c) => {
-                        free.remove(&c);
-                        c
-                    }
-                    None => {
-                        width += 1;
-                        width - 1
-                    }
-                };
-                seg.column = column;
-                busy.push(Reverse((seg.alloc_until(window_end), column)));
-            }
-        }
+        // Columns are assigned by span-weighted barycenter ordering with a
+        // width-budget guardrail while keeping MAINLINE_SEGMENT pinned to
+        // column 0 for the full window.
+        let width: u32 = allocate_columns_barycenter(&mut segments, window_end);
         debug_assert_eq!(segments[MAINLINE_SEGMENT].column, MAINLINE_COLUMN);
 
         // Colors rotate through the palette, never handing a live neighbour's
@@ -520,9 +904,10 @@ impl LaneSolver {
         // column, same color, a row or two apart reads as ONE continuous
         // branch, which is a lie. When more segments overlap than the
         // palette has entries, the cursor's color is taken — a
-        // deterministic, unavoidable collision. The mainline is swept first
-        // with the cursor at MAINLINE_COLOR, so it always paints in that
-        // slot and holds it for the whole window.
+        // deterministic, unavoidable collision. Because Pass 2 no longer
+        // assigns columns in start-row order, we explicitly sweep segments
+        // sorted by `(alloc_from, column, seg_id)` with MAINLINE_SEGMENT first
+        // so `column_history` and `in_use` stay exact for every column.
         {
             /// Rows between a column's previous occupant ending and its next
             /// beginning under which the two still read as one line.
@@ -532,9 +917,19 @@ impl LaneSolver {
             let mut expiry: BinaryHeap<Reverse<(usize, u32)>> = BinaryHeap::new();
             let mut cursor: usize = MAINLINE_COLOR as usize;
             // Per column: (alloc_until, color) of its latest occupant so far.
-            // Allocation order is start order, so this IS the predecessor.
             let mut column_history: Vec<Option<(usize, u32)>> = vec![None; width as usize];
-            for seg in segments.iter_mut() {
+            let mut color_order: Vec<usize> = (0..segments.len()).collect();
+            color_order.sort_by_key(|&s| {
+                let seg = &segments[s];
+                (
+                    usize::from(s != MAINLINE_SEGMENT),
+                    seg.alloc_from,
+                    seg.column,
+                    s,
+                )
+            });
+            for s in color_order {
+                let seg = &mut segments[s];
                 let start = seg.alloc_from;
                 while let Some(&Reverse((until, color))) = expiry.peek() {
                     if until < start {
@@ -545,6 +940,11 @@ impl LaneSolver {
                     }
                 }
                 let avoid = column_history[seg.column as usize].and_then(|(until, color)| {
+                    debug_assert!(
+                        until < start,
+                        "column {} has overlapping reservations ({until} >= {start})",
+                        seg.column
+                    );
                     (start <= until.saturating_add(ADJACENT_REUSE_ROWS)).then_some(color)
                 });
                 let mut chosen = (cursor % palette) as u32;
@@ -1393,5 +1793,270 @@ mod tests {
         assert_eq!(lane_of(&rows, "f2"), 1);
         assert_eq!(lane_of(&rows, "f1"), 1);
         assert_eq!(lane_of(&rows, "g1"), 2);
+    }
+
+    #[test]
+    fn test_criss_cross_merge_preserves_edges_and_non_overlap() {
+        let commits = vec![
+            make_commit("top", vec!["m1", "m2"]),
+            make_commit("m1", vec!["a", "b"]),
+            make_commit("m2", vec!["b", "a"]),
+            make_commit("a", vec!["base"]),
+            make_commit("b", vec!["base"]),
+            make_commit("base", vec![]),
+        ];
+        let rows = LaneSolver::new(12).solve_with_mainline(&commits, &hint(&["top"], None));
+        assert_eq!(rows.len(), commits.len());
+        let row_of: HashMap<&str, usize> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r.id.as_str(), i))
+            .collect();
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(row.connections.len(), commits[i].parent_ids.len());
+            for (k, parent_id) in commits[i].parent_ids.iter().enumerate() {
+                let conn = &row.connections[k];
+                let target_idx = row_of[parent_id.as_str()];
+                assert!(!conn.is_dangling);
+                assert_eq!(conn.from_lane, row.lane);
+                assert_eq!(conn.to_lane, rows[target_idx].lane);
+                assert_eq!(conn.to_row_offset, (target_idx - i) as u32);
+            }
+            assert!(row.active_lanes.windows(2).all(|w| w[0] < w[1]));
+            assert!(row.active_lanes.contains(&row.lane));
+        }
+    }
+
+    #[test]
+    fn test_octopus_merge_with_orphan_and_shallow_parents() {
+        let commits = vec![
+            make_commit("octo", vec!["m1", "b1", "b2", "", "outside"]),
+            make_commit("b1", vec!["m0"]),
+            make_commit("b2", vec!["orphan"]),
+            make_commit("m1", vec!["m0"]),
+            make_commit("orphan", vec![]),
+            make_commit("m0", vec![]),
+        ];
+        let rows = LaneSolver::new(8).solve_with_mainline(&commits, &hint(&["octo"], None));
+        assert_eq!(rows[0].connections.len(), 5);
+        assert!(!rows[0].connections[0].is_dangling);
+        assert!(!rows[0].connections[1].is_dangling);
+        assert!(!rows[0].connections[2].is_dangling);
+        assert!(rows[0].connections[3].is_dangling);
+        assert!(rows[0].connections[4].is_dangling);
+        assert_eq!(mainline_ids(&rows), vec!["octo", "m1", "m0"]);
+        for row in &rows {
+            assert_eq!(row.is_mainline, row.lane == MAINLINE_COLUMN);
+            if row.is_mainline {
+                assert_eq!(row.color_index, MAINLINE_COLOR);
+            }
+        }
+    }
+
+    #[test]
+    fn test_grafts_and_detached_head_hint() {
+        let commits = vec![
+            make_commit("detached_tip", vec!["detached_p"]),
+            make_commit("detached_p", vec!["graft_root"]),
+            make_commit("graft_root", vec![]),
+            make_commit("other_graft", vec![]),
+        ];
+        let rows = LaneSolver::new(6)
+            .solve_with_mainline(&commits, &hint(&["missing_main"], Some("detached_tip")));
+        assert_eq!(
+            mainline_ids(&rows),
+            vec!["detached_tip", "detached_p", "graft_root"]
+        );
+        assert_eq!(lane_of(&rows, "other_graft"), 1);
+        assert!(!rows[3].is_mainline);
+        assert_ne!(rows[3].lane, MAINLINE_COLUMN);
+    }
+
+    mod prop_invariants {
+        use super::*;
+        use proptest::prelude::*;
+
+        /// Generates a valid newest-first topological DAG with 1..=max_nodes
+        /// commits, mixing linear chains, binary/octopus merges, criss-cross
+        /// merges, orphan roots, shallow empty parents, and out-of-window ids.
+        fn arb_dag_and_hint() -> impl Strategy<Value = (Vec<RawCommitNode>, MainlineHint, u32)> {
+            (1usize..=48, 1u32..=12, any::<u64>()).prop_map(|(n, palette, seed)| {
+                let mut state = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut next_u64 = || {
+                    state ^= state >> 12;
+                    state ^= state << 25;
+                    state ^= state >> 27;
+                    state.wrapping_mul(0x2545_f491_4f6c_dd1d)
+                };
+
+                let mut commits = Vec::with_capacity(n);
+                for i in 0..n {
+                    let rem = n - 1 - i;
+                    let r = next_u64() % 100;
+                    let parent_count = if rem == 0 {
+                        if r < 20 {
+                            1
+                        } else {
+                            0
+                        }
+                    } else if r < 8 {
+                        0 // orphan root / graft
+                    } else if r < 58 {
+                        1 // linear
+                    } else if r < 86 {
+                        2 // binary merge
+                    } else {
+                        3 + (next_u64() % 2) as usize // 3- or 4-parent octopus merge
+                    };
+
+                    let mut parents = Vec::with_capacity(parent_count);
+                    for _ in 0..parent_count {
+                        let kind = next_u64() % 100;
+                        if rem == 0 || kind < 6 {
+                            parents.push(String::new()); // shallow / UNKNOWN_PARENT
+                        } else if kind < 12 {
+                            parents.push(format!("outside_{}", next_u64() % 8));
+                        } else {
+                            // Bias toward nearby rows while still allowing long spans
+                            let span = if next_u64() % 4 == 0 {
+                                1 + (next_u64() as usize % rem)
+                            } else {
+                                1 + (next_u64() as usize % rem.min(8))
+                            };
+                            let target = i + span;
+                            let pid = format!("c{target}");
+                            if !parents.contains(&pid) {
+                                parents.push(pid);
+                            }
+                        }
+                    }
+
+                    commits.push(RawCommitNode {
+                        id: format!("c{i}"),
+                        parent_ids: parents,
+                        timestamp: 1_700_000_000 - i as i64,
+                        author_name: "Prop".to_string(),
+                        author_email: "prop@example.com".to_string(),
+                        summary: format!("commit {i}"),
+                    });
+                }
+
+                let tip_choice = next_u64() % 4;
+                let branch_tips = match tip_choice {
+                    0 => Vec::new(),
+                    1 => vec![format!("c{}", next_u64() as usize % n)],
+                    2 => vec![
+                        "absent_tip".to_string(),
+                        format!("c{}", next_u64() as usize % n),
+                    ],
+                    _ => vec!["absent_only".to_string()],
+                };
+                let head_tip = if next_u64() % 2 == 0 {
+                    Some(format!("c{}", next_u64() as usize % n))
+                } else {
+                    None
+                };
+
+                (
+                    commits,
+                    MainlineHint {
+                        branch_tips,
+                        fallback_tip: head_tip,
+                    },
+                    palette,
+                )
+            })
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(128))]
+
+            #[test]
+            fn prop_edges_non_overlap_mainline_and_determinism(
+                (commits, hint, palette) in arb_dag_and_hint()
+            ) {
+                let rows = LaneSolver::new(palette).solve_with_mainline(&commits, &hint);
+                let rows_again = LaneSolver::new(palette).solve_with_mainline(&commits, &hint);
+
+                // Determinism: identical inputs produce identical layouts.
+                prop_assert_eq!(rows.len(), rows_again.len());
+                for (a, b) in rows.iter().zip(rows_again.iter()) {
+                    prop_assert_eq!(a.lane, b.lane);
+                    prop_assert_eq!(a.color_index, b.color_index);
+                    prop_assert_eq!(&a.active_lanes, &b.active_lanes);
+                    prop_assert_eq!(&a.active_lane_colors, &b.active_lane_colors);
+                    prop_assert_eq!(a.is_mainline, b.is_mainline);
+                    prop_assert_eq!(a.connections.len(), b.connections.len());
+                    for (ca, cb) in a.connections.iter().zip(b.connections.iter()) {
+                        prop_assert_eq!(ca.from_lane, cb.from_lane);
+                        prop_assert_eq!(ca.to_lane, cb.to_lane);
+                        prop_assert_eq!(ca.to_row_offset, cb.to_row_offset);
+                        prop_assert_eq!(ca.is_merge, cb.is_merge);
+                        prop_assert_eq!(ca.color_index, cb.color_index);
+                        prop_assert_eq!(ca.is_dangling, cb.is_dangling);
+                    }
+                }
+
+                let mut row_of: HashMap<&str, usize> = HashMap::with_capacity(commits.len());
+                for (i, c) in commits.iter().enumerate() {
+                    row_of.entry(c.id.as_str()).or_insert(i);
+                }
+
+                // Independent mainline check.
+                let expected_mainline: HashSet<usize> =
+                    mainline_chain(&commits, &row_of, &hint).into_iter().collect();
+
+                for (i, (commit, row)) in commits.iter().zip(rows.iter()).enumerate() {
+                    // Mainline invariant: trunk stays in lane 0 / color 0.
+                    let on_main = expected_mainline.contains(&i);
+                    prop_assert_eq!(row.is_mainline, on_main);
+                    if on_main {
+                        prop_assert_eq!(row.lane, MAINLINE_COLUMN);
+                        prop_assert_eq!(row.color_index, MAINLINE_COLOR % palette);
+                    } else {
+                        prop_assert_ne!(row.lane, MAINLINE_COLUMN);
+                    }
+
+                    // Active lanes invariant: strictly sorted, deduplicated, contains commit's lane/color.
+                    prop_assert_eq!(row.active_lanes.len(), row.active_lane_colors.len());
+                    prop_assert!(row.active_lanes.windows(2).all(|w| w[0] < w[1]));
+                    let pos = row.active_lanes.binary_search(&row.lane);
+                    prop_assert!(pos.is_ok(), "row {i} lane {} missing from active_lanes", row.lane);
+                    prop_assert_eq!(row.active_lane_colors[pos.unwrap()], row.color_index);
+
+                    // Edge completeness invariant: every parent edge is drawn accurately.
+                    prop_assert_eq!(row.connections.len(), commit.parent_ids.len());
+                    for (k, parent_id) in commit.parent_ids.iter().enumerate() {
+                        let conn = &row.connections[k];
+                        prop_assert_eq!(conn.from_lane, row.lane);
+                        prop_assert_eq!(conn.is_merge, k > 0);
+                        let target_row = if parent_id.is_empty() {
+                            None
+                        } else {
+                            row_of.get(parent_id.as_str()).copied().filter(|&r| r > i)
+                        };
+                        match target_row {
+                            Some(r) => {
+                                prop_assert!(!conn.is_dangling);
+                                prop_assert_eq!(conn.to_row_offset, (r - i) as u32);
+                                prop_assert_eq!(conn.to_lane, rows[r].lane);
+                                // Straight same-lane edges must remain present in active_lanes
+                                // across all intermediate rows (no cell theft).
+                                if conn.from_lane == conn.to_lane {
+                                    for mid in &rows[(i + 1)..r] {
+                                        prop_assert!(mid.active_lanes.contains(&conn.from_lane));
+                                    }
+                                }
+                            }
+                            None => {
+                                prop_assert!(conn.is_dangling);
+                                prop_assert_eq!(conn.to_lane, row.lane);
+                                prop_assert_eq!(conn.to_row_offset, 1);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
