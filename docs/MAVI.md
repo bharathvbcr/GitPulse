@@ -291,13 +291,33 @@ CI runs no sshd.
 Codex (`codex app-server`), image attachments, restoring files to a turn,
 and a remote daemon that keeps the agent alive across disconnects.
 
-## Design sources
+## Chat parity: Mavi & Manvi vs. T3 Code and Orca
 
-The design follows an audit of T3 Code (MIT) and Herdr (Apache-2.0; its
-reviewer and sidebar plugins are MIT) for their chat and SSH models; no code
-was copied. Patterns adopted: one typed item model behind the timeline, tool
-runs collapsed by verb with failures surviving collapse, approvals as items
-answered in place, a snapshot-plus-cursor replay, a priority-ordered thread
-status, a per-turn baseline taken at the host's own turn start, attribution
-per tool call with an explicit bucket for everything else, and gating any
-send-back on the agent's state.
+The design follows an audit of [T3 Code](https://github.com/pingdotgg/t3code) (MIT), [Orca](https://github.com/stablyai/orca), and Herdr (Apache-2.0; its reviewer and sidebar plugins are MIT) for their chat and SSH models; no code was copied. Patterns adopted: one typed item model behind the timeline, tool runs collapsed by verb with failures surviving collapse, approvals as items answered in place, a snapshot-plus-cursor replay, a priority-ordered thread status, a per-turn baseline taken at the host's own turn start, attribution per tool call with an explicit bucket for everything else, and gating any send-back on the agent's state.
+
+<!-- parity-matrix:manvi-chat:start -->
+_Generated from [`docs/perf-data/parity-matrix.json`](perf-data/parity-matrix.json) · verified `2026-12-15` against Waylode `583b6408a`. Legend: ✅ verified yes · ◐ partial · ❌ verified no · **?** unverified (never rendered as ✅ or ❌) · n/a._
+
+| Dimension | **Waylode** (`583b6408a`) | [T3 Code](https://github.com/pingdotgg/t3code) | [Orca](https://github.com/stablyai/orca) |
+| --- | --- | --- | --- |
+| **Structured turn timeline** | ✅ Typed Mavi timeline collapses tool runs by verb with failure counts and file chips ([2026-12-15](https://github.com/bharathvbcr/GitPulse/blob/main/docs/MAVI.md)) | ✅ Typed turn timeline for coding-agent tool calls and messages ([2026-12-15](https://github.com/pingdotgg/t3code)) | ? Tool-run collapsing semantics not verified in official Orca docs |
+| **Inline permission approvals** | ✅ In-place Allow/Deny cards with proposed diff/command, host-echoed input, and no single-key allow ([2026-12-15](https://github.com/bharathvbcr/GitPulse/blob/main/docs/MAVI.md)) | ✅ Inline approval prompts inside agent threads ([2026-12-15](https://github.com/pingdotgg/t3code)) | ? Inline approval behavior not verified in official Orca docs |
+| **Structured AskUserQuestion cards** | ✅ `MaviQuestion.svelte` choice cards; declined/unanswered returns explicit `QUESTION_DECLINED` refusal ([2026-12-15](https://github.com/bharathvbcr/GitPulse/blob/main/docs/MAVI.md)) | ? Explicit refusal contract for declined `AskUserQuestion` not verified in T3 Code docs | ? Not verified in official Orca docs |
+| **Live per-turn diffs and Other attribution** | ✅ Read-only worktree fingerprint per turn separates agent `structuredPatch` edits from 'Other' changes ([2026-12-15](https://github.com/bharathvbcr/GitPulse/blob/main/docs/MAVI.md)) | ◐ Diff panel for thread changes; separate 'Other' non-tool attribution not verified ([2026-12-15](https://github.com/pingdotgg/t3code)) | ? Per-turn diff attribution not verified in official Orca docs |
+| **Subagent stream and approval isolation** | ✅ Subagent prose stays with its Task row while its permission requests surface in the main flow ([2026-12-15](https://github.com/bharathvbcr/GitPulse/blob/main/docs/MAVI.md)) | ◐ Supports `delegate_task` subagents; main-flow approval surfacing not verified ([2026-12-15](https://github.com/pingdotgg/t3code)) | ? Subagent stream/approval isolation not verified in official Orca docs |
+| **Queued turns and persistent drafts** | ✅ Visible turn queue with rollback to composer draft on failure/exit and per-thread saved drafts ([2026-12-15](https://github.com/bharathvbcr/GitPulse/blob/main/docs/MAVI.md)) | ? Queue-to-draft recovery across quit not verified in official T3 Code docs | ? Not verified in official Orca docs |
+| **Transcript-backed session resume** | ✅ Seeds earlier turns from local or SSH Claude Code JSONL transcripts (bounded 16 MiB / 4,000 lines) ([2026-12-15](https://github.com/bharathvbcr/GitPulse/blob/main/docs/MAVI.md)) | ✅ Persistent threads and background service scrollback ([2026-12-15](https://github.com/pingdotgg/t3code)) | ? Transcript resume behavior not verified in official Orca docs |
+| **Bidirectional chat to terminal handoff** | ✅ Continue in terminal / Bring back to Mavi / Continue in Mavi with one-process-per-conversation lock ([2026-12-15](https://github.com/bharathvbcr/GitPulse/blob/main/docs/MAVI.md)) | ◐ Per-thread handoff documented; one-process-per-conversation chat↔dock lock not verified ([2026-12-15](https://github.com/pingdotgg/t3code)) | ? Chat-to-terminal handoff not verified in official Orca docs |
+| **Spawned child terminal cards** | ✅ `MaviChildTabs.svelte` tracks `needs_input`/`done` child tabs and cleans up unprotected children on forget ([2026-12-15](https://github.com/bharathvbcr/GitPulse/blob/main/docs/MAVI.md)) | ? Spawned child terminal cards not verified in official T3 Code docs | ? Not verified in official Orca docs |
+| **Remote SSH execution** | ◐ System `ssh` stdio transport with remote fingerprinting and transcript resume; stops on disconnect (no remote daemon yet) ([2026-12-15](https://github.com/bharathvbcr/GitPulse/blob/main/docs/MAVI.md)) | ✅ T3 Connect over LAN/Tailscale with web and mobile access ([2026-12-15](https://www.mintlify.com/pingdotgg/t3code/guides/desktop-app)) | ? Remote SSH execution not verified in official Orca docs |
+| **Multi-provider chat backends** | ◐ Claude Code structured stream-json only today; Codex (`codex app-server`) listed in Not yet ([2026-12-15](https://github.com/bharathvbcr/GitPulse/blob/main/docs/MAVI.md)) | ✅ Broad multi-provider support via ACP and provider adapters ([2026-12-15](https://github.com/pingdotgg/t3code)) | ? Exact chat provider adapter matrix not verified in official Orca docs |
+| **Worktree-scoped chat threads** | ✅ One live local Mavi thread per worktree with automatic sibling `mavi/<slug>` worktree creation ([2026-12-15](https://github.com/bharathvbcr/GitPulse/blob/main/docs/MAVI.md)) | ✅ Per-thread Git worktrees ([2026-12-15](https://github.com/pingdotgg/t3code)) | ✅ Git worktree isolation per workspace/agent session ([2026-12-15](https://github.com/stablyai/orca)) |
+| **Policy command gate and stream redaction** | ✅ Manvi 8-status command gate, repo trust, host-echoed approvals, and `dc-redact` before ring/UI ([2026-12-15](https://github.com/bharathvbcr/GitPulse/blob/main/docs/MAVI.md)) | ◐ Approval prompts; write-time credential redaction and deterministic 8-status policy verdicts not verified ([2026-12-15](https://github.com/pingdotgg/t3code)) | ? Policy guard and stream redaction not verified in official Orca docs |
+| **Image attachments and turn file restore** | ❌ Explicitly listed under Not yet in `docs/MAVI.md` (no image attachments or turn-restore button) ([2026-12-15](https://github.com/bharathvbcr/GitPulse/blob/main/docs/MAVI.md)) | ? Not verified in official T3 Code docs | ? Not verified in official Orca docs |
+
+**Sources (official documentation and repositories):**
+
+- **Waylode:** [github.com/bharathvbcr/GitPulse](https://github.com/bharathvbcr/GitPulse) · [github.com/bharathvbcr/GitPulse/blob/main/docs/MAVI.md](https://github.com/bharathvbcr/GitPulse/blob/main/docs/MAVI.md)
+- **T3 Code:** [github.com/pingdotgg/t3code](https://github.com/pingdotgg/t3code) · [www.mintlify.com/pingdotgg/t3code/guides/desktop-app](https://www.mintlify.com/pingdotgg/t3code/guides/desktop-app)
+- **Orca:** [github.com/stablyai/orca](https://github.com/stablyai/orca)
+<!-- parity-matrix:manvi-chat:end -->

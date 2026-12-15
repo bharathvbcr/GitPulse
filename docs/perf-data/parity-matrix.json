@@ -1,0 +1,2099 @@
+{
+  "schema_version": 1,
+  "waylode_commit": "583b6408a",
+  "verified_date": "2026-12-15",
+  "max_staleness_commits": 100,
+  "competitors": [
+    {
+      "id": "waylode",
+      "name": "Waylode",
+      "group": "baseline",
+      "official_url": "https://github.com/bharathvbcr/GitPulse",
+      "chat_parity": true
+    },
+    {
+      "id": "tower",
+      "name": "Tower",
+      "group": "git_clients",
+      "official_url": "https://www.git-tower.com/features/all-features",
+      "chat_parity": false
+    },
+    {
+      "id": "fork",
+      "name": "Fork",
+      "group": "git_clients",
+      "official_url": "https://git-fork.com/",
+      "chat_parity": false
+    },
+    {
+      "id": "sublime-merge",
+      "name": "Sublime Merge",
+      "group": "git_clients",
+      "official_url": "https://www.sublimemerge.com/",
+      "chat_parity": false
+    },
+    {
+      "id": "gitkraken-desktop",
+      "name": "GitKraken Desktop",
+      "group": "git_clients",
+      "official_url": "https://help.gitkraken.com/gitkraken-desktop/",
+      "chat_parity": false
+    },
+    {
+      "id": "github-desktop",
+      "name": "GitHub Desktop",
+      "group": "git_clients",
+      "official_url": "https://docs.github.com/en/desktop",
+      "chat_parity": false
+    },
+    {
+      "id": "lazygit",
+      "name": "lazygit",
+      "group": "git_clients",
+      "official_url": "https://github.com/jesseduffield/lazygit",
+      "chat_parity": false
+    },
+    {
+      "id": "claude-code",
+      "name": "Claude Code",
+      "group": "agent_workbenches",
+      "official_url": "https://code.claude.com/docs/en/overview",
+      "chat_parity": false
+    },
+    {
+      "id": "codex-app",
+      "name": "Codex app",
+      "group": "agent_workbenches",
+      "official_url": "https://developers.openai.com/codex",
+      "chat_parity": false
+    },
+    {
+      "id": "cursor",
+      "name": "Cursor",
+      "group": "agent_workbenches",
+      "official_url": "https://cursor.com/docs/agent",
+      "chat_parity": false
+    },
+    {
+      "id": "t3-code",
+      "name": "T3 Code",
+      "group": "agent_workbenches",
+      "official_url": "https://github.com/pingdotgg/t3code",
+      "chat_parity": true
+    },
+    {
+      "id": "conductor",
+      "name": "Conductor",
+      "group": "agent_workbenches",
+      "official_url": "https://www.conductor.build/changelog",
+      "chat_parity": false
+    },
+    {
+      "id": "vibe-kanban",
+      "name": "Vibe Kanban",
+      "group": "agent_workbenches",
+      "official_url": "https://github.com/BloopAI/vibe-kanban",
+      "chat_parity": false
+    },
+    {
+      "id": "orca",
+      "name": "Orca",
+      "group": "agent_workbenches",
+      "official_url": "https://github.com/stablyai/orca",
+      "chat_parity": true
+    }
+  ],
+  "dimensions": [
+    {
+      "id": "staging",
+      "name": "Staging",
+      "section": "git_workbench",
+      "category": "git",
+      "description": "Stage, unstage, and commit working-tree files from the UI.",
+      "requires_benchmark": false,
+      "cells": {
+        "waylode": {
+          "status": "verified_yes",
+          "note": "File staging, commit composer, and secret gate (`dc-redact`)",
+          "source_url": "https://github.com/bharathvbcr/GitPulse/blob/main/docs/FEATURES.md",
+          "verified_date": "2026-12-15"
+        },
+        "tower": {
+          "status": "verified_yes",
+          "note": "Working copy staging and commit view",
+          "source_url": "https://www.git-tower.com/features/all-features",
+          "verified_date": "2026-12-15"
+        },
+        "fork": {
+          "status": "verified_yes",
+          "note": "Local changes staging and commit panel",
+          "source_url": "https://git-fork.com/",
+          "verified_date": "2026-12-15"
+        },
+        "sublime-merge": {
+          "status": "verified_yes",
+          "note": "Files view staging and commit workflow",
+          "source_url": "https://www.sublimemerge.com/",
+          "verified_date": "2026-12-15"
+        },
+        "gitkraken-desktop": {
+          "status": "verified_yes",
+          "note": "Commit panel file staging and unstaging",
+          "source_url": "https://help.gitkraken.com/gitkraken-desktop/",
+          "verified_date": "2026-12-15"
+        },
+        "github-desktop": {
+          "status": "verified_yes",
+          "note": "Changes list file selection and commit",
+          "source_url": "https://docs.github.com/en/desktop",
+          "verified_date": "2026-12-15"
+        },
+        "lazygit": {
+          "status": "verified_yes",
+          "note": "Interactive TUI file staging and commit",
+          "source_url": "https://github.com/jesseduffield/lazygit",
+          "verified_date": "2026-12-15"
+        },
+        "claude-code": {
+          "status": "partial",
+          "note": "Desktop diff view and git CLI via agent; no dedicated staging index GUI",
+          "source_url": "https://code.claude.com/docs/en/desktop",
+          "verified_date": "2026-12-15"
+        },
+        "codex-app": {
+          "status": "partial",
+          "note": "Diff and PR review workflow; no full staging index GUI documented",
+          "source_url": "https://openai.com/index/introducing-the-codex-app",
+          "verified_date": "2026-12-15"
+        },
+        "cursor": {
+          "status": "verified_yes",
+          "note": "Built-in VS Code Source Control staging view",
+          "source_url": "https://cursor.com/docs/agent",
+          "verified_date": "2026-12-15"
+        },
+        "t3-code": {
+          "status": "partial",
+          "note": "Diff, commit, and PR actions in source-control panel",
+          "source_url": "https://github.com/pingdotgg/t3code",
+          "verified_date": "2026-12-15"
+        },
+        "conductor": {
+          "status": "partial",
+          "note": "Workspace diff and PR flow; no full staging index GUI documented",
+          "source_url": "https://www.conductor.build/changelog",
+          "verified_date": "2026-12-15"
+        },
+        "vibe-kanban": {
+          "status": "unverified",
+          "note": "Not verified in official Vibe Kanban docs",
+          "source_url": null,
+          "verified_date": null
+        },
+        "orca": {
+          "status": "unverified",
+          "note": "Not verified in official Orca repository docs",
+          "source_url": null,
+          "verified_date": null
+        }
+      }
+    },
+    {
+      "id": "hunk_line_editing",
+      "name": "Hunk and line editing",
+      "section": "git_workbench",
+      "category": "git",
+      "description": "Stage, unstage, or discard individual hunks and lines.",
+      "requires_benchmark": false,
+      "cells": {
+        "waylode": {
+          "status": "verified_yes",
+          "note": "Hunk and line staging plus split/unified diff",
+          "source_url": "https://github.com/bharathvbcr/GitPulse/blob/main/docs/FEATURES.md",
+          "verified_date": "2026-12-15"
+        },
+        "tower": {
+          "status": "verified_yes",
+          "note": "Chunk and single-line staging and discard",
+          "source_url": "https://www.git-tower.com/features/all-features",
+          "verified_date": "2026-12-15"
+        },
+        "fork": {
+          "status": "verified_yes",
+          "note": "Hunk and line-by-line staging and discard",
+          "source_url": "https://git-fork.com/",
+          "verified_date": "2026-12-15"
+        },
+        "sublime-merge": {
+          "status": "verified_yes",
+          "note": "Hunk and line staging/discard in native diff view",
+          "source_url": "https://www.sublimemerge.com/",
+          "verified_date": "2026-12-15"
+        },
+        "gitkraken-desktop": {
+          "status": "verified_yes",
+          "note": "Hunk and line staging/discard in diff view",
+          "source_url": "https://help.gitkraken.com/gitkraken-desktop/",
+          "verified_date": "2026-12-15"
+        },
+        "github-desktop": {
+          "status": "verified_yes",
+          "note": "Include/exclude individual lines and hunks in commits",
+          "source_url": "https://docs.github.com/en/desktop",
+          "verified_date": "2026-12-15"
+        },
+        "lazygit": {
+          "status": "verified_yes",
+          "note": "Line-by-line and hunk staging/discard in patch mode",
+          "source_url": "https://github.com/jesseduffield/lazygit",
+          "verified_date": "2026-12-15"
+        },
+        "claude-code": {
+          "status": "unverified",
+          "note": "Desktop diff view supports line comments; hunk staging not verified",
+          "source_url": null,
+          "verified_date": null
+        },
+        "codex-app": {
+          "status": "unverified",
+          "note": "Not verified in official Codex docs",
+          "source_url": null,
+          "verified_date": null
+        },
+        "cursor": {
+          "status": "verified_yes",
+          "note": "VS Code stage/revert selected ranges and hunks",
+          "source_url": "https://cursor.com/docs/agent",
+          "verified_date": "2026-12-15"
+        },
+        "t3-code": {
+          "status": "unverified",
+          "note": "Not verified in official T3 Code docs",
+          "source_url": null,
+          "verified_date": null
+        },
+        "conductor": {
+          "status": "unverified",
+          "note": "Not verified in official Conductor docs",
+          "source_url": null,
+          "verified_date": null
+        },
+        "vibe-kanban": {
+          "status": "unverified",
+          "note": "Not verified in official Vibe Kanban docs",
+          "source_url": null,
+          "verified_date": null
+        },
+        "orca": {
+          "status": "unverified",
+          "note": "Not verified in official Orca repository docs",
+          "source_url": null,
+          "verified_date": null
+        }
+      }
+    },
+    {
+      "id": "interactive_rebase",
+      "name": "Interactive rebase",
+      "section": "git_workbench",
+      "category": "git",
+      "description": "Visual or interactive squash, fixup, reorder, reword, and drop rebase workflow.",
+      "requires_benchmark": false,
+      "cells": {
+        "waylode": {
+          "status": "verified_yes",
+          "note": "Interactive rebase plus `git replay` branch stack restacking",
+          "source_url": "https://github.com/bharathvbcr/GitPulse/blob/main/docs/FEATURES.md",
+          "verified_date": "2026-12-15"
+        },
+        "tower": {
+          "status": "verified_yes",
+          "note": "Drag-and-drop interactive rebase, squash, fixup, and edit",
+          "source_url": "https://www.git-tower.com/features/all-features",
+          "verified_date": "2026-12-15"
+        },
+        "fork": {
+          "status": "verified_yes",
+          "note": "Visual interactive rebase sheet (squash, fixup, reorder, drop)",
+          "source_url": "https://git-fork.com/",
+          "verified_date": "2026-12-15"
+        },
+        "sublime-merge": {
+          "status": "verified_yes",
+          "note": "Built-in interactive rebase editor",
+          "source_url": "https://www.sublimemerge.com/",
+          "verified_date": "2026-12-15"
+        },
+        "gitkraken-desktop": {
+          "status": "verified_yes",
+          "note": "Interactive rebase UI on commit graph",
+          "source_url": "https://help.gitkraken.com/gitkraken-desktop/",
+          "verified_date": "2026-12-15"
+        },
+        "github-desktop": {
+          "status": "partial",
+          "note": "Squash, amend, and reorder commits; not full interactive rebase",
+          "source_url": "https://docs.github.com/en/desktop",
+          "verified_date": "2026-12-15"
+        },
+        "lazygit": {
+          "status": "verified_yes",
+          "note": "Full interactive rebase in commits panel (squash, fixup, drop, reorder)",
+          "source_url": "https://github.com/jesseduffield/lazygit",
+          "verified_date": "2026-12-15"
+        },
+        "claude-code": {
+          "status": "unverified",
+          "note": "CLI git rebase only; no GUI interactive rebase verified",
+          "source_url": null,
+          "verified_date": null
+        },
+        "codex-app": {
+          "status": "unverified",
+          "note": "Not verified in official Codex docs",
+          "source_url": null,
+          "verified_date": null
+        },
+        "cursor": {
+          "status": "unverified",
+          "note": "Not verified in built-in Cursor docs without extensions",
+          "source_url": null,
+          "verified_date": null
+        },
+        "t3-code": {
+          "status": "unverified",
+          "note": "Not verified in official T3 Code docs",
+          "source_url": null,
+          "verified_date": null
+        },
+        "conductor": {
+          "status": "unverified",
+          "note": "Not verified in official Conductor docs",
+          "source_url": null,
+          "verified_date": null
+        },
+        "vibe-kanban": {
+          "status": "unverified",
+          "note": "Not verified in official Vibe Kanban docs",
+          "source_url": null,
+          "verified_date": null
+        },
+        "orca": {
+          "status": "unverified",
+          "note": "Not verified in official Orca repository docs",
+          "source_url": null,
+          "verified_date": null
+        }
+      }
+    },
+    {
+      "id": "stash",
+      "name": "Stash",
+      "section": "git_workbench",
+      "category": "git",
+      "description": "Create, inspect, apply, pop, and drop Git stashes.",
+      "requires_benchmark": false,
+      "cells": {
+        "waylode": {
+          "status": "verified_yes",
+          "note": "Stash create, inspect, apply, pop, and drop",
+          "source_url": "https://github.com/bharathvbcr/GitPulse/blob/main/docs/FEATURES.md",
+          "verified_date": "2026-12-15"
+        },
+        "tower": {
+          "status": "verified_yes",
+          "note": "Stash creation, inspection, and selective apply",
+          "source_url": "https://www.git-tower.com/features/all-features",
+          "verified_date": "2026-12-15"
+        },
+        "fork": {
+          "status": "verified_yes",
+          "note": "Stash manager with diff preview and partial stash",
+          "source_url": "https://git-fork.com/",
+          "verified_date": "2026-12-15"
+        },
+        "sublime-merge": {
+          "status": "verified_yes",
+          "note": "Stash list, diff inspection, apply, and pop",
+          "source_url": "https://www.sublimemerge.com/",
+          "verified_date": "2026-12-15"
+        },
+        "gitkraken-desktop": {
+          "status": "verified_yes",
+          "note": "Stash creation, pop, apply, and graph visibility",
+          "source_url": "https://help.gitkraken.com/gitkraken-desktop/",
+          "verified_date": "2026-12-15"
+        },
+        "github-desktop": {
+          "status": "partial",
+          "note": "Branch-switch stash and restore; no multi-stash manager UI",
+          "source_url": "https://docs.github.com/en/desktop",
+          "verified_date": "2026-12-15"
+        },
+        "lazygit": {
+          "status": "verified_yes",
+          "note": "Dedicated stash panel with apply, pop, drop, and patch view",
+          "source_url": "https://github.com/jesseduffield/lazygit",
+          "verified_date": "2026-12-15"
+        },
+        "claude-code": {
+          "status": "unverified",
+          "note": "Not verified in official Claude Code docs",
+          "source_url": null,
+          "verified_date": null
+        },
+        "codex-app": {
+          "status": "unverified",
+          "note": "Not verified in official Codex docs",
+          "source_url": null,
+          "verified_date": null
+        },
+        "cursor": {
+          "status": "verified_yes",
+          "note": "VS Code Source Control stash commands",
+          "source_url": "https://cursor.com/docs/agent",
+          "verified_date": "2026-12-15"
+        },
+        "t3-code": {
+          "status": "unverified",
+          "note": "Not verified in official T3 Code docs",
+          "source_url": null,
+          "verified_date": null
+        },
+        "conductor": {
+          "status": "unverified",
+          "note": "Not verified in official Conductor docs",
+          "source_url": null,
+          "verified_date": null
+        },
+        "vibe-kanban": {
+          "status": "unverified",
+          "note": "Not verified in official Vibe Kanban docs",
+          "source_url": null,
+          "verified_date": null
+        },
+        "orca": {
+          "status": "unverified",
+          "note": "Not verified in official Orca repository docs",
+          "source_url": null,
+          "verified_date": null
+        }
+      }
+    },
+    {
+      "id": "submodules_lfs",
+      "name": "Submodules and LFS",
+      "section": "git_workbench",
+      "category": "git",
+      "description": "Submodule management and Git LFS tracking or storage inspection.",
+      "requires_benchmark": false,
+      "cells": {
+        "waylode": {
+          "status": "partial",
+          "note": "Submodule management plus LFS storage audit; no dedicated LFS track UI",
+          "source_url": "https://github.com/bharathvbcr/GitPulse/blob/main/docs/FEATURES.md",
+          "verified_date": "2026-12-15"
+        },
+        "tower": {
+          "status": "verified_yes",
+          "note": "Dedicated Submodules and Git LFS management",
+          "source_url": "https://www.git-tower.com/features/all-features",
+          "verified_date": "2026-12-15"
+        },
+        "fork": {
+          "status": "verified_yes",
+          "note": "Submodule management and Git LFS support",
+          "source_url": "https://git-fork.com/",
+          "verified_date": "2026-12-15"
+        },
+        "sublime-merge": {
+          "status": "verified_yes",
+          "note": "Submodule navigation and Git LFS support",
+          "source_url": "https://www.sublimemerge.com/",
+          "verified_date": "2026-12-15"
+        },
+        "gitkraken-desktop": {
+          "status": "verified_yes",
+          "note": "Submodule panel and Git LFS integration",
+          "source_url": "https://help.gitkraken.com/gitkraken-desktop/",
+          "verified_date": "2026-12-15"
+        },
+        "github-desktop": {
+          "status": "partial",
+          "note": "Git LFS support; limited submodule management",
+          "source_url": "https://docs.github.com/en/desktop",
+          "verified_date": "2026-12-15"
+        },
+        "lazygit": {
+          "status": "partial",
+          "note": "Submodule panel supported; LFS workflow relies on git hooks/CLI",
+          "source_url": "https://github.com/jesseduffield/lazygit",
+          "verified_date": "2026-12-15"
+        },
+        "claude-code": {
+          "status": "unverified",
+          "note": "Not verified in official Claude Code docs",
+          "source_url": null,
+          "verified_date": null
+        },
+        "codex-app": {
+          "status": "unverified",
+          "note": "Not verified in official Codex docs",
+          "source_url": null,
+          "verified_date": null
+        },
+        "cursor": {
+          "status": "unverified",
+          "note": "Not verified in official Cursor docs",
+          "source_url": null,
+          "verified_date": null
+        },
+        "t3-code": {
+          "status": "unverified",
+          "note": "Not verified in official T3 Code docs",
+          "source_url": null,
+          "verified_date": null
+        },
+        "conductor": {
+          "status": "unverified",
+          "note": "Not verified in official Conductor docs",
+          "source_url": null,
+          "verified_date": null
+        },
+        "vibe-kanban": {
+          "status": "unverified",
+          "note": "Not verified in official Vibe Kanban docs",
+          "source_url": null,
+          "verified_date": null
+        },
+        "orca": {
+          "status": "unverified",
+          "note": "Not verified in official Orca repository docs",
+          "source_url": null,
+          "verified_date": null
+        }
+      }
+    },
+    {
+      "id": "blame",
+      "name": "Blame",
+      "section": "git_workbench",
+      "category": "git",
+      "description": "Line-level commit annotation and code-age history traversal.",
+      "requires_benchmark": false,
+      "cells": {
+        "waylode": {
+          "status": "verified_yes",
+          "note": "Blame toggle with code-age timeline and regression suspects",
+          "source_url": "https://github.com/bharathvbcr/GitPulse/blob/main/docs/FEATURES.md",
+          "verified_date": "2026-12-15"
+        },
+        "tower": {
+          "status": "verified_yes",
+          "note": "Built-in file blame view with commit navigation",
+          "source_url": "https://www.git-tower.com/features/all-features",
+          "verified_date": "2026-12-15"
+        },
+        "fork": {
+          "status": "verified_yes",
+          "note": "Blame view with revision history",
+          "source_url": "https://git-fork.com/",
+          "verified_date": "2026-12-15"
+        },
+        "sublime-merge": {
+          "status": "verified_yes",
+          "note": "Built-in blame view with age heatmap",
+          "source_url": "https://www.sublimemerge.com/",
+          "verified_date": "2026-12-15"
+        },
+        "gitkraken-desktop": {
+          "status": "verified_yes",
+          "note": "File blame and history inspection",
+          "source_url": "https://help.gitkraken.com/gitkraken-desktop/",
+          "verified_date": "2026-12-15"
+        },
+        "github-desktop": {
+          "status": "unverified",
+          "note": "Built-in blame view not verified in official GitHub Desktop docs",
+          "source_url": null,
+          "verified_date": null
+        },
+        "lazygit": {
+          "status": "unverified",
+          "note": "Dedicated blame view not verified in official lazygit README",
+          "source_url": null,
+          "verified_date": null
+        },
+        "claude-code": {
+          "status": "unverified",
+          "note": "Not verified in official Claude Code docs",
+          "source_url": null,
+          "verified_date": null
+        },
+        "codex-app": {
+          "status": "unverified",
+          "note": "Not verified in official Codex docs",
+          "source_url": null,
+          "verified_date": null
+        },
+        "cursor": {
+          "status": "unverified",
+          "note": "Not verified without third-party extensions",
+          "source_url": null,
+          "verified_date": null
+        },
+        "t3-code": {
+          "status": "unverified",
+          "note": "Not verified in official T3 Code docs",
+          "source_url": null,
+          "verified_date": null
+        },
+        "conductor": {
+          "status": "unverified",
+          "note": "Not verified in official Conductor docs",
+          "source_url": null,
+          "verified_date": null
+        },
+        "vibe-kanban": {
+          "status": "unverified",
+          "note": "Not verified in official Vibe Kanban docs",
+          "source_url": null,
+          "verified_date": null
+        },
+        "orca": {
+          "status": "unverified",
+          "note": "Not verified in official Orca repository docs",
+          "source_url": null,
+          "verified_date": null
+        }
+      }
+    },
+    {
+      "id": "history_search",
+      "name": "History and search",
+      "section": "git_workbench",
+      "category": "git",
+      "description": "Commit graph, log filtering, and repository-wide content/commit search.",
+      "requires_benchmark": false,
+      "cells": {
+        "waylode": {
+          "status": "verified_yes",
+          "note": "Lane-solved commit graph, commit search, `dcgrep` repo search, and `:`/`::` symbol palette",
+          "source_url": "https://github.com/bharathvbcr/GitPulse/blob/main/docs/FEATURES.md",
+          "verified_date": "2026-12-15"
+        },
+        "tower": {
+          "status": "verified_yes",
+          "note": "Commit history graph and multi-criteria search",
+          "source_url": "https://www.git-tower.com/features/all-features",
+          "verified_date": "2026-12-15"
+        },
+        "fork": {
+          "status": "verified_yes",
+          "note": "Commit graph and fast history search",
+          "source_url": "https://git-fork.com/",
+          "verified_date": "2026-12-15"
+        },
+        "sublime-merge": {
+          "status": "verified_yes",
+          "note": "Commit graph and structured query search (`file:`, `author:`, `contents:`)",
+          "source_url": "https://www.sublimemerge.com/",
+          "verified_date": "2026-12-15"
+        },
+        "gitkraken-desktop": {
+          "status": "verified_yes",
+          "note": "Commit graph with filter and search",
+          "source_url": "https://help.gitkraken.com/gitkraken-desktop/",
+          "verified_date": "2026-12-15"
+        },
+        "github-desktop": {
+          "status": "partial",
+          "note": "Linear branch history list and commit filter; no multi-branch graph",
+          "source_url": "https://docs.github.com/en/desktop",
+          "verified_date": "2026-12-15"
+        },
+        "lazygit": {
+          "status": "verified_yes",
+          "note": "Branch graph, commit log, and interactive filter/search",
+          "source_url": "https://github.com/jesseduffield/lazygit",
+          "verified_date": "2026-12-15"
+        },
+        "claude-code": {
+          "status": "unverified",
+          "note": "No commit graph UI verified in official Claude Code docs",
+          "source_url": null,
+          "verified_date": null
+        },
+        "codex-app": {
+          "status": "unverified",
+          "note": "No commit graph UI verified in official Codex docs",
+          "source_url": null,
+          "verified_date": null
+        },
+        "cursor": {
+          "status": "partial",
+          "note": "Editor workspace search; built-in commit graph not verified",
+          "source_url": "https://cursor.com/docs/context/codebase-indexing",
+          "verified_date": "2026-12-15"
+        },
+        "t3-code": {
+          "status": "unverified",
+          "note": "No commit graph UI verified in official T3 Code docs",
+          "source_url": null,
+          "verified_date": null
+        },
+        "conductor": {
+          "status": "unverified",
+          "note": "No commit graph UI verified in official Conductor docs",
+          "source_url": null,
+          "verified_date": null
+        },
+        "vibe-kanban": {
+          "status": "unverified",
+          "note": "Not verified in official Vibe Kanban docs",
+          "source_url": null,
+          "verified_date": null
+        },
+        "orca": {
+          "status": "unverified",
+          "note": "Not verified in official Orca repository docs",
+          "source_url": null,
+          "verified_date": null
+        }
+      }
+    },
+    {
+      "id": "undo",
+      "name": "Undo",
+      "section": "git_workbench",
+      "category": "git",
+      "description": "Reflog inspection, pre-operation snapshots, and one-click Git undo.",
+      "requires_benchmark": false,
+      "cells": {
+        "waylode": {
+          "status": "verified_yes",
+          "note": "Reflog HEAD moves with undo plus best-effort CAS pre-op snapshots (`refs/gitpulse/ops/`, macOS)",
+          "source_url": "https://github.com/bharathvbcr/GitPulse/blob/main/docs/FEATURES.md",
+          "verified_date": "2026-12-15"
+        },
+        "tower": {
+          "status": "verified_yes",
+          "note": "Undo (`⌘Z`) for Git actions and reflog recovery",
+          "source_url": "https://www.git-tower.com/features/all-features",
+          "verified_date": "2026-12-15"
+        },
+        "fork": {
+          "status": "verified_yes",
+          "note": "Reflog viewer and reset/undo actions",
+          "source_url": "https://git-fork.com/",
+          "verified_date": "2026-12-15"
+        },
+        "sublime-merge": {
+          "status": "verified_yes",
+          "note": "Reflog and undo/redo support",
+          "source_url": "https://www.sublimemerge.com/",
+          "verified_date": "2026-12-15"
+        },
+        "gitkraken-desktop": {
+          "status": "verified_yes",
+          "note": "One-click Undo/Redo toolbar for Git operations",
+          "source_url": "https://help.gitkraken.com/gitkraken-desktop/",
+          "verified_date": "2026-12-15"
+        },
+        "github-desktop": {
+          "status": "partial",
+          "note": "Undo most recent commit; no full reflog browser",
+          "source_url": "https://docs.github.com/en/desktop",
+          "verified_date": "2026-12-15"
+        },
+        "lazygit": {
+          "status": "verified_yes",
+          "note": "Reflog-backed undo (`z`) and redo (`Ctrl+z`)",
+          "source_url": "https://github.com/jesseduffield/lazygit",
+          "verified_date": "2026-12-15"
+        },
+        "claude-code": {
+          "status": "unverified",
+          "note": "Git reflog undo UI not verified in official Claude Code docs",
+          "source_url": null,
+          "verified_date": null
+        },
+        "codex-app": {
+          "status": "unverified",
+          "note": "Not verified in official Codex docs",
+          "source_url": null,
+          "verified_date": null
+        },
+        "cursor": {
+          "status": "unverified",
+          "note": "Git reflog undo UI not verified in official Cursor docs",
+          "source_url": null,
+          "verified_date": null
+        },
+        "t3-code": {
+          "status": "unverified",
+          "note": "Not verified in official T3 Code docs",
+          "source_url": null,
+          "verified_date": null
+        },
+        "conductor": {
+          "status": "unverified",
+          "note": "Not verified in official Conductor docs",
+          "source_url": null,
+          "verified_date": null
+        },
+        "vibe-kanban": {
+          "status": "unverified",
+          "note": "Not verified in official Vibe Kanban docs",
+          "source_url": null,
+          "verified_date": null
+        },
+        "orca": {
+          "status": "unverified",
+          "note": "Not verified in official Orca repository docs",
+          "source_url": null,
+          "verified_date": null
+        }
+      }
+    },
+    {
+      "id": "commit_signing",
+      "name": "Commit signing",
+      "section": "git_workbench",
+      "category": "git",
+      "description": "GPG/SSH commit signing configuration and signature verification display.",
+      "requires_benchmark": false,
+      "cells": {
+        "waylode": {
+          "status": "partial",
+          "note": "Honors repo Git signing config and verifies selected commit signatures; no in-app key wizard",
+          "source_url": "https://github.com/bharathvbcr/GitPulse/blob/main/src-tauri/src/engine/commit_signature.rs",
+          "verified_date": "2026-12-15"
+        },
+        "tower": {
+          "status": "verified_yes",
+          "note": "GPG and SSH commit signing and signature verification",
+          "source_url": "https://www.git-tower.com/features/all-features",
+          "verified_date": "2026-12-15"
+        },
+        "fork": {
+          "status": "verified_yes",
+          "note": "GPG commit signing support",
+          "source_url": "https://git-fork.com/",
+          "verified_date": "2026-12-15"
+        },
+        "sublime-merge": {
+          "status": "verified_yes",
+          "note": "GPG/SSH commit signing and signature verification badges",
+          "source_url": "https://www.sublimemerge.com/",
+          "verified_date": "2026-12-15"
+        },
+        "gitkraken-desktop": {
+          "status": "verified_yes",
+          "note": "GPG commit signing configuration in preferences",
+          "source_url": "https://help.gitkraken.com/gitkraken-desktop/",
+          "verified_date": "2026-12-15"
+        },
+        "github-desktop": {
+          "status": "partial",
+          "note": "Respects Git `commit.gpgsign` config; no built-in key setup UI",
+          "source_url": "https://docs.github.com/en/desktop",
+          "verified_date": "2026-12-15"
+        },
+        "lazygit": {
+          "status": "partial",
+          "note": "Honors Git GPG/SSH signing configuration",
+          "source_url": "https://github.com/jesseduffield/lazygit",
+          "verified_date": "2026-12-15"
+        },
+        "claude-code": {
+          "status": "unverified",
+          "note": "Not verified in official Claude Code docs",
+          "source_url": null,
+          "verified_date": null
+        },
+        "codex-app": {
+          "status": "unverified",
+          "note": "Not verified in official Codex docs",
+          "source_url": null,
+          "verified_date": null
+        },
+        "cursor": {
+          "status": "unverified",
+          "note": "Not verified in official Cursor docs",
+          "source_url": null,
+          "verified_date": null
+        },
+        "t3-code": {
+          "status": "unverified",
+          "note": "Not verified in official T3 Code docs",
+          "source_url": null,
+          "verified_date": null
+        },
+        "conductor": {
+          "status": "unverified",
+          "note": "Not verified in official Conductor docs",
+          "source_url": null,
+          "verified_date": null
+        },
+        "vibe-kanban": {
+          "status": "unverified",
+          "note": "Not verified in official Vibe Kanban docs",
+          "source_url": null,
+          "verified_date": null
+        },
+        "orca": {
+          "status": "unverified",
+          "note": "Not verified in official Orca repository docs",
+          "source_url": null,
+          "verified_date": null
+        }
+      }
+    },
+    {
+      "id": "keyboard_coverage",
+      "name": "Keyboard coverage",
+      "section": "git_workbench",
+      "category": "git",
+      "description": "Command palette, full keyboard navigation, and customizable keybindings.",
+      "requires_benchmark": false,
+      "cells": {
+        "waylode": {
+          "status": "verified_yes",
+          "note": "8-mode command palette (`⌘K`) and custom keybinding recorder (`main`)",
+          "source_url": "https://github.com/bharathvbcr/GitPulse/blob/main/docs/FEATURES.md",
+          "verified_date": "2026-12-15"
+        },
+        "tower": {
+          "status": "verified_yes",
+          "note": "Quick Actions command palette and keyboard shortcuts",
+          "source_url": "https://www.git-tower.com/features/all-features",
+          "verified_date": "2026-12-15"
+        },
+        "fork": {
+          "status": "verified_yes",
+          "note": "Command palette and keyboard-driven navigation",
+          "source_url": "https://git-fork.com/",
+          "verified_date": "2026-12-15"
+        },
+        "sublime-merge": {
+          "status": "verified_yes",
+          "note": "Command palette and customizable JSON keybindings",
+          "source_url": "https://www.sublimemerge.com/",
+          "verified_date": "2026-12-15"
+        },
+        "gitkraken-desktop": {
+          "status": "verified_yes",
+          "note": "Fuzzy Finder command palette and keyboard shortcuts",
+          "source_url": "https://help.gitkraken.com/gitkraken-desktop/",
+          "verified_date": "2026-12-15"
+        },
+        "github-desktop": {
+          "status": "partial",
+          "note": "Standard shortcuts; no customizable keymap documented",
+          "source_url": "https://docs.github.com/en/desktop",
+          "verified_date": "2026-12-15"
+        },
+        "lazygit": {
+          "status": "verified_yes",
+          "note": "100% keyboard-first TUI with customizable keybindings",
+          "source_url": "https://github.com/jesseduffield/lazygit",
+          "verified_date": "2026-12-15"
+        },
+        "claude-code": {
+          "status": "partial",
+          "note": "CLI slash commands and keybindings; Desktop shortcuts limited",
+          "source_url": "https://code.claude.com/docs/en/overview",
+          "verified_date": "2026-12-15"
+        },
+        "codex-app": {
+          "status": "unverified",
+          "note": "Keybinding customization not verified in official Codex docs",
+          "source_url": null,
+          "verified_date": null
+        },
+        "cursor": {
+          "status": "verified_yes",
+          "note": "Full VS Code command palette and keybindings",
+          "source_url": "https://cursor.com/docs/agent",
+          "verified_date": "2026-12-15"
+        },
+        "t3-code": {
+          "status": "unverified",
+          "note": "Keybinding coverage not verified in official T3 Code docs",
+          "source_url": null,
+          "verified_date": null
+        },
+        "conductor": {
+          "status": "unverified",
+          "note": "Keybinding coverage not verified in official Conductor docs",
+          "source_url": null,
+          "verified_date": null
+        },
+        "vibe-kanban": {
+          "status": "unverified",
+          "note": "Not verified in official Vibe Kanban docs",
+          "source_url": null,
+          "verified_date": null
+        },
+        "orca": {
+          "status": "unverified",
+          "note": "Not verified in official Orca repository docs",
+          "source_url": null,
+          "verified_date": null
+        }
+      }
+    },
+    {
+      "id": "accessibility",
+      "name": "Accessibility",
+      "section": "git_workbench",
+      "category": "git",
+      "description": "Screen reader / ARIA semantics, reduced-motion respect, and keyboard focus management.",
+      "requires_benchmark": false,
+      "cells": {
+        "waylode": {
+          "status": "partial",
+          "note": "Reduced-motion support, keyboard focus management, and ARIA landmarks; full screen-reader audit pending",
+          "source_url": "https://github.com/bharathvbcr/GitPulse/blob/main/docs/CUSTOMIZATION.md",
+          "verified_date": "2026-12-15"
+        },
+        "tower": {
+          "status": "unverified",
+          "note": "Accessibility conformance not verified in official Tower docs",
+          "source_url": null,
+          "verified_date": null
+        },
+        "fork": {
+          "status": "unverified",
+          "note": "Accessibility conformance not verified in official Fork docs",
+          "source_url": null,
+          "verified_date": null
+        },
+        "sublime-merge": {
+          "status": "unverified",
+          "note": "Accessibility conformance not verified in official Sublime Merge docs",
+          "source_url": null,
+          "verified_date": null
+        },
+        "gitkraken-desktop": {
+          "status": "unverified",
+          "note": "Accessibility conformance not verified in official GitKraken docs",
+          "source_url": null,
+          "verified_date": null
+        },
+        "github-desktop": {
+          "status": "verified_yes",
+          "note": "Documented keyboard and screen-reader accessibility support",
+          "source_url": "https://docs.github.com/en/desktop",
+          "verified_date": "2026-12-15"
+        },
+        "lazygit": {
+          "status": "unverified",
+          "note": "Screen-reader accessibility not verified in official lazygit docs",
+          "source_url": null,
+          "verified_date": null
+        },
+        "claude-code": {
+          "status": "unverified",
+          "note": "Accessibility conformance not verified in official Claude Code docs",
+          "source_url": null,
+          "verified_date": null
+        },
+        "codex-app": {
+          "status": "unverified",
+          "note": "Accessibility conformance not verified in official Codex docs",
+          "source_url": null,
+          "verified_date": null
+        },
+        "cursor": {
+          "status": "partial",
+          "note": "Inherits VS Code accessibility primitives; agent UI audit not verified",
+          "source_url": "https://cursor.com/docs/agent",
+          "verified_date": "2026-12-15"
+        },
+        "t3-code": {
+          "status": "unverified",
+          "note": "Not verified in official T3 Code docs",
+          "source_url": null,
+          "verified_date": null
+        },
+        "conductor": {
+          "status": "unverified",
+          "note": "Not verified in official Conductor docs",
+          "source_url": null,
+          "verified_date": null
+        },
+        "vibe-kanban": {
+          "status": "unverified",
+          "note": "Not verified in official Vibe Kanban docs",
+          "source_url": null,
+          "verified_date": null
+        },
+        "orca": {
+          "status": "unverified",
+          "note": "Not verified in official Orca repository docs",
+          "source_url": null,
+          "verified_date": null
+        }
+      }
+    },
+    {
+      "id": "startup_memory_footprint",
+      "name": "Startup and memory footprint",
+      "section": "git_workbench",
+      "category": "git",
+      "description": "Measured cold startup latency and resident memory footprint (must remain unverified until backed by a committed benchmark in docs/PERFORMANCE.md).",
+      "requires_benchmark": true,
+      "cells": {
+        "waylode": {
+          "status": "unverified",
+          "note": "No cross-product startup or memory benchmark committed in `docs/PERFORMANCE.md`",
+          "source_url": null,
+          "verified_date": null
+        },
+        "tower": {
+          "status": "unverified",
+          "note": "Not measured in `docs/PERFORMANCE.md`",
+          "source_url": null,
+          "verified_date": null
+        },
+        "fork": {
+          "status": "unverified",
+          "note": "Not measured in `docs/PERFORMANCE.md`",
+          "source_url": null,
+          "verified_date": null
+        },
+        "sublime-merge": {
+          "status": "unverified",
+          "note": "Not measured in `docs/PERFORMANCE.md`",
+          "source_url": null,
+          "verified_date": null
+        },
+        "gitkraken-desktop": {
+          "status": "unverified",
+          "note": "Not measured in `docs/PERFORMANCE.md`",
+          "source_url": null,
+          "verified_date": null
+        },
+        "github-desktop": {
+          "status": "unverified",
+          "note": "Not measured in `docs/PERFORMANCE.md`",
+          "source_url": null,
+          "verified_date": null
+        },
+        "lazygit": {
+          "status": "unverified",
+          "note": "Not measured in `docs/PERFORMANCE.md`",
+          "source_url": null,
+          "verified_date": null
+        },
+        "claude-code": {
+          "status": "unverified",
+          "note": "Not measured in `docs/PERFORMANCE.md`",
+          "source_url": null,
+          "verified_date": null
+        },
+        "codex-app": {
+          "status": "unverified",
+          "note": "Not measured in `docs/PERFORMANCE.md`",
+          "source_url": null,
+          "verified_date": null
+        },
+        "cursor": {
+          "status": "unverified",
+          "note": "Not measured in `docs/PERFORMANCE.md`",
+          "source_url": null,
+          "verified_date": null
+        },
+        "t3-code": {
+          "status": "unverified",
+          "note": "Not measured in `docs/PERFORMANCE.md`",
+          "source_url": null,
+          "verified_date": null
+        },
+        "conductor": {
+          "status": "unverified",
+          "note": "Not measured in `docs/PERFORMANCE.md`",
+          "source_url": null,
+          "verified_date": null
+        },
+        "vibe-kanban": {
+          "status": "unverified",
+          "note": "Not measured in `docs/PERFORMANCE.md`",
+          "source_url": null,
+          "verified_date": null
+        },
+        "orca": {
+          "status": "unverified",
+          "note": "Not measured in `docs/PERFORMANCE.md`",
+          "source_url": null,
+          "verified_date": null
+        }
+      }
+    },
+    {
+      "id": "large_repo_graph_speed",
+      "name": "Large-repo graph speed",
+      "section": "git_workbench",
+      "category": "git",
+      "description": "Measured commit-graph solve and assembly latency on 100k+ commit repositories (requires committed benchmark reference in docs/PERFORMANCE.md).",
+      "requires_benchmark": true,
+      "cells": {
+        "waylode": {
+          "status": "partial",
+          "note": "Synthetic 100k-row lane solve ~41 ms / assembly ~58 ms; no head-to-head client comparison measured",
+          "source_url": "https://github.com/bharathvbcr/GitPulse/blob/main/docs/PERFORMANCE.md",
+          "verified_date": "2026-12-15",
+          "benchmark_ref": "docs/PERFORMANCE.md#L1376-L1399"
+        },
+        "tower": {
+          "status": "unverified",
+          "note": "Not measured in `docs/PERFORMANCE.md`",
+          "source_url": null,
+          "verified_date": null
+        },
+        "fork": {
+          "status": "unverified",
+          "note": "Not measured in `docs/PERFORMANCE.md`",
+          "source_url": null,
+          "verified_date": null
+        },
+        "sublime-merge": {
+          "status": "unverified",
+          "note": "Not measured in `docs/PERFORMANCE.md`",
+          "source_url": null,
+          "verified_date": null
+        },
+        "gitkraken-desktop": {
+          "status": "unverified",
+          "note": "Not measured in `docs/PERFORMANCE.md`",
+          "source_url": null,
+          "verified_date": null
+        },
+        "github-desktop": {
+          "status": "unverified",
+          "note": "Not measured in `docs/PERFORMANCE.md`",
+          "source_url": null,
+          "verified_date": null
+        },
+        "lazygit": {
+          "status": "unverified",
+          "note": "Not measured in `docs/PERFORMANCE.md`",
+          "source_url": null,
+          "verified_date": null
+        },
+        "claude-code": {
+          "status": "unverified",
+          "note": "Not measured in `docs/PERFORMANCE.md`",
+          "source_url": null,
+          "verified_date": null
+        },
+        "codex-app": {
+          "status": "unverified",
+          "note": "Not measured in `docs/PERFORMANCE.md`",
+          "source_url": null,
+          "verified_date": null
+        },
+        "cursor": {
+          "status": "unverified",
+          "note": "Not measured in `docs/PERFORMANCE.md`",
+          "source_url": null,
+          "verified_date": null
+        },
+        "t3-code": {
+          "status": "unverified",
+          "note": "Not measured in `docs/PERFORMANCE.md`",
+          "source_url": null,
+          "verified_date": null
+        },
+        "conductor": {
+          "status": "unverified",
+          "note": "Not measured in `docs/PERFORMANCE.md`",
+          "source_url": null,
+          "verified_date": null
+        },
+        "vibe-kanban": {
+          "status": "unverified",
+          "note": "Not measured in `docs/PERFORMANCE.md`",
+          "source_url": null,
+          "verified_date": null
+        },
+        "orca": {
+          "status": "unverified",
+          "note": "Not measured in `docs/PERFORMANCE.md`",
+          "source_url": null,
+          "verified_date": null
+        }
+      }
+    },
+    {
+      "id": "parallel_worktree_agents",
+      "name": "Parallel worktree agents",
+      "section": "git_workbench",
+      "category": "workbench",
+      "description": "Run multiple coding agents concurrently in isolated Git worktrees across one or more repositories.",
+      "requires_benchmark": false,
+      "cells": {
+        "waylode": {
+          "status": "verified_yes",
+          "note": "Multi-vendor parallel worktree agents with APFS CoW caches and `StackedStore` DevMap",
+          "source_url": "https://github.com/bharathvbcr/GitPulse/blob/main/docs/FEATURES.md",
+          "verified_date": "2026-12-15"
+        },
+        "tower": {
+          "status": "partial",
+          "note": "Human-driven Git worktree UI; no parallel agent runner documented",
+          "source_url": "https://www.git-tower.com/features/worktrees",
+          "verified_date": "2026-12-15"
+        },
+        "fork": {
+          "status": "partial",
+          "note": "Git worktree management for humans; no agent orchestration",
+          "source_url": "https://git-fork.com/",
+          "verified_date": "2026-12-15"
+        },
+        "sublime-merge": {
+          "status": "partial",
+          "note": "Git worktree support for humans; no agent orchestration",
+          "source_url": "https://www.sublimemerge.com/",
+          "verified_date": "2026-12-15"
+        },
+        "gitkraken-desktop": {
+          "status": "verified_yes",
+          "note": "Agents view with 1 worktree per agent session across 6 vendors",
+          "source_url": "https://help.gitkraken.com/gitkraken-desktop/agents/",
+          "verified_date": "2026-12-15"
+        },
+        "github-desktop": {
+          "status": "verified_no",
+          "note": "No built-in parallel agent worktree runner documented",
+          "source_url": "https://docs.github.com/en/desktop",
+          "verified_date": "2026-12-15"
+        },
+        "lazygit": {
+          "status": "partial",
+          "note": "Git worktrees panel for humans; no built-in agent runner",
+          "source_url": "https://github.com/jesseduffield/lazygit",
+          "verified_date": "2026-12-15"
+        },
+        "claude-code": {
+          "status": "verified_yes",
+          "note": "`--worktree` isolated parallel sessions (Claude only)",
+          "source_url": "https://code.claude.com/docs/en/worktrees",
+          "verified_date": "2026-12-15"
+        },
+        "codex-app": {
+          "status": "verified_yes",
+          "note": "Parallel Codex worktree threads across multi-folder projects (OpenAI only)",
+          "source_url": "https://openai.com/index/introducing-the-codex-app",
+          "verified_date": "2026-12-15"
+        },
+        "cursor": {
+          "status": "verified_yes",
+          "note": "Parallel agent worktrees (single-root) and Cloud VMs",
+          "source_url": "https://cursor.com/docs/configuration/worktrees",
+          "verified_date": "2026-12-15"
+        },
+        "t3-code": {
+          "status": "verified_yes",
+          "note": "Per-thread worktrees with multi-repo projects and multi-provider adapters",
+          "source_url": "https://github.com/pingdotgg/t3code",
+          "verified_date": "2026-12-15"
+        },
+        "conductor": {
+          "status": "verified_yes",
+          "note": "Parallel worktree workspaces across Claude, Codex, Cursor, and OpenCode",
+          "source_url": "https://www.conductor.build/docs/concepts/parallel-agents",
+          "verified_date": "2026-12-15"
+        },
+        "vibe-kanban": {
+          "status": "verified_yes",
+          "note": "Parallel coding agent workspaces driven from Kanban tasks",
+          "source_url": "https://github.com/BloopAI/vibe-kanban",
+          "verified_date": "2026-12-15"
+        },
+        "orca": {
+          "status": "verified_yes",
+          "note": "Worktree-based parallel coding agent desktop workspace",
+          "source_url": "https://github.com/stablyai/orca",
+          "verified_date": "2026-12-15"
+        }
+      }
+    },
+    {
+      "id": "collision_a2a_coordination",
+      "name": "Collision detection and A2A coordination",
+      "section": "git_workbench",
+      "category": "workbench",
+      "description": "Cross-agent messaging, unlaunched session detection, and file/call-graph collision warnings.",
+      "requires_benchmark": false,
+      "cells": {
+        "waylode": {
+          "status": "partial",
+          "note": "Cross-vendor peer bus, unlaunched session detection, and 3-layer CSR/ODB radar (on demand; automatic edit hook in Claude Code only)",
+          "source_url": "https://github.com/bharathvbcr/GitPulse/blob/main/docs/WHY_WAYLODE.md",
+          "verified_date": "2026-12-15"
+        },
+        "tower": {
+          "status": "verified_no",
+          "note": "No agent messaging or collision radar",
+          "source_url": "https://www.git-tower.com/features/all-features",
+          "verified_date": "2026-12-15"
+        },
+        "fork": {
+          "status": "verified_no",
+          "note": "Pure Git client; no A2A coordination",
+          "source_url": "https://git-fork.com/",
+          "verified_date": "2026-12-15"
+        },
+        "sublime-merge": {
+          "status": "verified_no",
+          "note": "Pure Git client; no A2A coordination",
+          "source_url": "https://www.sublimemerge.com/",
+          "verified_date": "2026-12-15"
+        },
+        "gitkraken-desktop": {
+          "status": "partial",
+          "note": "Detects outside sessions (6 vendors) and checks branch/worktree names only; no A2A bus",
+          "source_url": "https://help.gitkraken.com/gitkraken-desktop/agents/",
+          "verified_date": "2026-12-15"
+        },
+        "github-desktop": {
+          "status": "verified_no",
+          "note": "Pure Git client; no A2A coordination",
+          "source_url": "https://docs.github.com/en/desktop",
+          "verified_date": "2026-12-15"
+        },
+        "lazygit": {
+          "status": "verified_no",
+          "note": "Pure Git TUI; no A2A coordination",
+          "source_url": "https://github.com/jesseduffield/lazygit",
+          "verified_date": "2026-12-15"
+        },
+        "claude-code": {
+          "status": "partial",
+          "note": "Agent Teams and cross-session messaging (Claude only); docs warn same-file edits overwrite",
+          "source_url": "https://code.claude.com/docs/en/agent-teams",
+          "verified_date": "2026-12-15"
+        },
+        "codex-app": {
+          "status": "partial",
+          "note": "CLI agent mailbox (0.171.0); no call-graph collision warning",
+          "source_url": "https://learn.chatgpt.com/docs/changelog",
+          "verified_date": "2026-12-15"
+        },
+        "cursor": {
+          "status": "partial",
+          "note": "Projects coordinators message each other (Cursor only, 3.26.13+); no call-graph collision radar",
+          "source_url": "https://cursor.com/docs/agent/projects",
+          "verified_date": "2026-12-15"
+        },
+        "t3-code": {
+          "status": "partial",
+          "note": "Cross-provider `delegate_task` subagents and MCP thread messaging; no call-graph collision radar verified",
+          "source_url": "https://github.com/pingdotgg/t3code",
+          "verified_date": "2026-12-15"
+        },
+        "conductor": {
+          "status": "partial",
+          "note": "Cross-vendor agent chats (v0.95.0); docs warn agents in one workspace can edit the same files",
+          "source_url": "https://www.conductor.build/docs/concepts/parallel-agents",
+          "verified_date": "2026-12-15"
+        },
+        "vibe-kanban": {
+          "status": "unverified",
+          "note": "Cross-agent collision warning and A2A messaging not verified in official docs",
+          "source_url": null,
+          "verified_date": null
+        },
+        "orca": {
+          "status": "unverified",
+          "note": "Cross-agent collision warning and A2A messaging not verified in official Orca docs",
+          "source_url": null,
+          "verified_date": null
+        }
+      }
+    },
+    {
+      "id": "code_graph_impact",
+      "name": "Code-graph impact and affected tests",
+      "section": "git_workbench",
+      "category": "workbench",
+      "description": "Shared AST/call-graph blast radius, affected tests, and exposed MCP server tools.",
+      "requires_benchmark": false,
+      "cells": {
+        "waylode": {
+          "status": "verified_yes",
+          "note": "Stacked DevMap AST graph (`StackedStore`), blast radius, affected tests, regression suspects, and 86-tool MCP server",
+          "source_url": "https://github.com/bharathvbcr/GitPulse/blob/main/docs/FEATURES.md",
+          "verified_date": "2026-12-15"
+        },
+        "tower": {
+          "status": "verified_no",
+          "note": "No code-graph impact analysis or MCP server (`gittower` CLI only)",
+          "source_url": "https://www.git-tower.com/help/guides/integration/cli-tool/mac",
+          "verified_date": "2026-12-15"
+        },
+        "fork": {
+          "status": "verified_no",
+          "note": "No AST code graph or MCP server",
+          "source_url": "https://git-fork.com/",
+          "verified_date": "2026-12-15"
+        },
+        "sublime-merge": {
+          "status": "verified_no",
+          "note": "No AST code graph or MCP server",
+          "source_url": "https://www.sublimemerge.com/",
+          "verified_date": "2026-12-15"
+        },
+        "gitkraken-desktop": {
+          "status": "partial",
+          "note": "Exposes 22-tool MCP server; no AST blast radius or affected-test graph documented",
+          "source_url": "https://help.gitkraken.com/mcp/MCP-tools-reference/",
+          "verified_date": "2026-12-15"
+        },
+        "github-desktop": {
+          "status": "verified_no",
+          "note": "No AST code graph or MCP server",
+          "source_url": "https://docs.github.com/en/desktop",
+          "verified_date": "2026-12-15"
+        },
+        "lazygit": {
+          "status": "verified_no",
+          "note": "No AST code graph or MCP server",
+          "source_url": "https://github.com/jesseduffield/lazygit",
+          "verified_date": "2026-12-15"
+        },
+        "claude-code": {
+          "status": "partial",
+          "note": "LSP references and call hierarchy via plugins plus `claude mcp serve`; no shared worktree impact/affected-tests graph",
+          "source_url": "https://code.claude.com/docs/en/plugins/code-intelligence",
+          "verified_date": "2026-12-15"
+        },
+        "codex-app": {
+          "status": "verified_no",
+          "note": "No AST blast-radius graph; MCP client only (`codex mcp-server` removed)",
+          "source_url": "https://learn.chatgpt.com/docs/changelog",
+          "verified_date": "2026-12-15"
+        },
+        "cursor": {
+          "status": "partial",
+          "note": "Instant Grep and embedding index; blast radius and affected-test graph not described",
+          "source_url": "https://cursor.com/docs/context/codebase-indexing",
+          "verified_date": "2026-12-15"
+        },
+        "t3-code": {
+          "status": "partial",
+          "note": "Exposes `/mcp` endpoint; no AST blast-radius or affected-tests graph documented",
+          "source_url": "https://github.com/pingdotgg/t3code",
+          "verified_date": "2026-12-15"
+        },
+        "conductor": {
+          "status": "partial",
+          "note": "Conductor MCP server (v0.82.0); no AST blast-radius or affected-tests graph documented",
+          "source_url": "https://www.conductor.build/changelog",
+          "verified_date": "2026-12-15"
+        },
+        "vibe-kanban": {
+          "status": "partial",
+          "note": "MCP server for task/workspace orchestration; no AST code-graph impact documented",
+          "source_url": "https://vibekanban.com/docs/integrations/vibe-kanban-mcp-server",
+          "verified_date": "2026-12-15"
+        },
+        "orca": {
+          "status": "unverified",
+          "note": "Not verified in official Orca repository docs",
+          "source_url": null,
+          "verified_date": null
+        }
+      }
+    },
+    {
+      "id": "policy_load_task_gates",
+      "name": "Policy guards, load scheduling, and task board",
+      "section": "git_workbench",
+      "category": "workbench",
+      "description": "Deterministic command policy guard, host-load admission scheduler, and verification-gated agent task board.",
+      "requires_benchmark": false,
+      "cells": {
+        "waylode": {
+          "status": "partial",
+          "note": "Host-load admission + build slots + pressure relief, verification-gated 5-col Kanban, and Manvi 8-status command gate (Claude Code hook only)",
+          "source_url": "https://github.com/bharathvbcr/GitPulse/blob/main/docs/WHY_WAYLODE.md",
+          "verified_date": "2026-12-15"
+        },
+        "tower": {
+          "status": "verified_no",
+          "note": "No agent command gate, host-load scheduler, or agent task board",
+          "source_url": "https://www.git-tower.com/features/all-features",
+          "verified_date": "2026-12-15"
+        },
+        "fork": {
+          "status": "verified_no",
+          "note": "Pure Git client; no agent policy, load, or task gates",
+          "source_url": "https://git-fork.com/",
+          "verified_date": "2026-12-15"
+        },
+        "sublime-merge": {
+          "status": "verified_no",
+          "note": "Pure Git client; no agent policy, load, or task gates",
+          "source_url": "https://www.sublimemerge.com/",
+          "verified_date": "2026-12-15"
+        },
+        "gitkraken-desktop": {
+          "status": "partial",
+          "note": "Allow/Deny approvals and Launchpad board; no host-load admission scheduler",
+          "source_url": "https://help.gitkraken.com/gitkraken-desktop/agents/",
+          "verified_date": "2026-12-15"
+        },
+        "github-desktop": {
+          "status": "verified_no",
+          "note": "Pure Git client; no agent policy, load, or task gates",
+          "source_url": "https://docs.github.com/en/desktop",
+          "verified_date": "2026-12-15"
+        },
+        "lazygit": {
+          "status": "verified_no",
+          "note": "Pure Git TUI; no agent policy, load, or task gates",
+          "source_url": "https://github.com/jesseduffield/lazygit",
+          "verified_date": "2026-12-15"
+        },
+        "claude-code": {
+          "status": "partial",
+          "note": "Hooks + permissions and low-memory idle supervisor; no verification-gated Kanban board",
+          "source_url": "https://code.claude.com/docs/en/hooks",
+          "verified_date": "2026-12-15"
+        },
+        "codex-app": {
+          "status": "partial",
+          "note": "OS sandbox + approvals, thread cap (`agents.max_concurrent_threads_per_session`), and Triage inbox",
+          "source_url": "https://learn.chatgpt.com/docs/agent-configuration/subagents",
+          "verified_date": "2026-12-15"
+        },
+        "cursor": {
+          "status": "partial",
+          "note": "Allowlists/hooks and Projects board (3.26.13+); no host-load admission control verified",
+          "source_url": "https://cursor.com/docs/agent/projects",
+          "verified_date": "2026-12-15"
+        },
+        "t3-code": {
+          "status": "partial",
+          "note": "Approval prompts, Linux deprioritization, and Thread Sidebar inbox; no admission control or verification-gated Kanban",
+          "source_url": "https://github.com/pingdotgg/t3code",
+          "verified_date": "2026-12-15"
+        },
+        "conductor": {
+          "status": "partial",
+          "note": "Human approvals, status-grouped sidebar, and memory-pressure check (v0.96.0); no documented human-override admission or verification-gated `done`",
+          "source_url": "https://www.conductor.build/changelog",
+          "verified_date": "2026-12-15"
+        },
+        "vibe-kanban": {
+          "status": "partial",
+          "note": "Kanban board with MCP issue tools (cloud-backed); no host-load scheduler or verification-gated `done` verified",
+          "source_url": "https://vibekanban.com/docs/integrations/vibe-kanban-mcp-server",
+          "verified_date": "2026-12-15"
+        },
+        "orca": {
+          "status": "unverified",
+          "note": "Not verified in official Orca repository docs",
+          "source_url": null,
+          "verified_date": null
+        }
+      }
+    },
+    {
+      "id": "chat_structured_timeline",
+      "name": "Structured turn timeline",
+      "section": "manvi_chat",
+      "category": "manvi_chat",
+      "description": "Typed conversation item model collapsing tool runs by verb while preserving failed/denied counts and edited-file chips.",
+      "requires_benchmark": false,
+      "cells": {
+        "waylode": {
+          "status": "verified_yes",
+          "note": "Typed Mavi timeline collapses tool runs by verb with failure counts and file chips",
+          "source_url": "https://github.com/bharathvbcr/GitPulse/blob/main/docs/MAVI.md",
+          "verified_date": "2026-12-15"
+        },
+        "t3-code": {
+          "status": "verified_yes",
+          "note": "Typed turn timeline for coding-agent tool calls and messages",
+          "source_url": "https://github.com/pingdotgg/t3code",
+          "verified_date": "2026-12-15"
+        },
+        "orca": {
+          "status": "unverified",
+          "note": "Tool-run collapsing semantics not verified in official Orca docs",
+          "source_url": null,
+          "verified_date": null
+        }
+      }
+    },
+    {
+      "id": "chat_inline_approvals",
+      "name": "Inline permission approvals",
+      "section": "manvi_chat",
+      "category": "manvi_chat",
+      "description": "Answer tool permission requests in place with proposed command/diff preview and accidental-approval protection.",
+      "requires_benchmark": false,
+      "cells": {
+        "waylode": {
+          "status": "verified_yes",
+          "note": "In-place Allow/Deny cards with proposed diff/command, host-echoed input, and no single-key allow",
+          "source_url": "https://github.com/bharathvbcr/GitPulse/blob/main/docs/MAVI.md",
+          "verified_date": "2026-12-15"
+        },
+        "t3-code": {
+          "status": "verified_yes",
+          "note": "Inline approval prompts inside agent threads",
+          "source_url": "https://github.com/pingdotgg/t3code",
+          "verified_date": "2026-12-15"
+        },
+        "orca": {
+          "status": "unverified",
+          "note": "Inline approval behavior not verified in official Orca docs",
+          "source_url": null,
+          "verified_date": null
+        }
+      }
+    },
+    {
+      "id": "chat_ask_user_question",
+      "name": "Structured AskUserQuestion cards",
+      "section": "manvi_chat",
+      "category": "manvi_chat",
+      "description": "Render structured agent questions as interactive choice cards where decline is explicit refusal, never implicit consent.",
+      "requires_benchmark": false,
+      "cells": {
+        "waylode": {
+          "status": "verified_yes",
+          "note": "`MaviQuestion.svelte` choice cards; declined/unanswered returns explicit `QUESTION_DECLINED` refusal",
+          "source_url": "https://github.com/bharathvbcr/GitPulse/blob/main/docs/MAVI.md",
+          "verified_date": "2026-12-15"
+        },
+        "t3-code": {
+          "status": "unverified",
+          "note": "Explicit refusal contract for declined `AskUserQuestion` not verified in T3 Code docs",
+          "source_url": null,
+          "verified_date": null
+        },
+        "orca": {
+          "status": "unverified",
+          "note": "Not verified in official Orca docs",
+          "source_url": null,
+          "verified_date": null
+        }
+      }
+    },
+    {
+      "id": "chat_live_per_turn_diffs",
+      "name": "Live per-turn diffs and Other attribution",
+      "section": "manvi_chat",
+      "category": "manvi_chat",
+      "description": "Per-turn file changes column distinguishing agent tool edits from shell/formatter 'Other' worktree changes.",
+      "requires_benchmark": false,
+      "cells": {
+        "waylode": {
+          "status": "verified_yes",
+          "note": "Read-only worktree fingerprint per turn separates agent `structuredPatch` edits from 'Other' changes",
+          "source_url": "https://github.com/bharathvbcr/GitPulse/blob/main/docs/MAVI.md",
+          "verified_date": "2026-12-15"
+        },
+        "t3-code": {
+          "status": "partial",
+          "note": "Diff panel for thread changes; separate 'Other' non-tool attribution not verified",
+          "source_url": "https://github.com/pingdotgg/t3code",
+          "verified_date": "2026-12-15"
+        },
+        "orca": {
+          "status": "unverified",
+          "note": "Per-turn diff attribution not verified in official Orca docs",
+          "source_url": null,
+          "verified_date": null
+        }
+      }
+    },
+    {
+      "id": "chat_subagent_isolation",
+      "name": "Subagent stream and approval isolation",
+      "section": "manvi_chat",
+      "category": "manvi_chat",
+      "description": "Keep subagent prose scoped to its Task row while surfacing subagent permission requests in the main approval flow.",
+      "requires_benchmark": false,
+      "cells": {
+        "waylode": {
+          "status": "verified_yes",
+          "note": "Subagent prose stays with its Task row while its permission requests surface in the main flow",
+          "source_url": "https://github.com/bharathvbcr/GitPulse/blob/main/docs/MAVI.md",
+          "verified_date": "2026-12-15"
+        },
+        "t3-code": {
+          "status": "partial",
+          "note": "Supports `delegate_task` subagents; main-flow approval surfacing not verified",
+          "source_url": "https://github.com/pingdotgg/t3code",
+          "verified_date": "2026-12-15"
+        },
+        "orca": {
+          "status": "unverified",
+          "note": "Subagent stream/approval isolation not verified in official Orca docs",
+          "source_url": null,
+          "verified_date": null
+        }
+      }
+    },
+    {
+      "id": "chat_message_queue_drafts",
+      "name": "Queued turns and persistent drafts",
+      "section": "manvi_chat",
+      "category": "manvi_chat",
+      "description": "Queue follow-up prompts while a turn runs and restore unsent or unconsumed queued prompts as drafts across quit.",
+      "requires_benchmark": false,
+      "cells": {
+        "waylode": {
+          "status": "verified_yes",
+          "note": "Visible turn queue with rollback to composer draft on failure/exit and per-thread saved drafts",
+          "source_url": "https://github.com/bharathvbcr/GitPulse/blob/main/docs/MAVI.md",
+          "verified_date": "2026-12-15"
+        },
+        "t3-code": {
+          "status": "unverified",
+          "note": "Queue-to-draft recovery across quit not verified in official T3 Code docs",
+          "source_url": null,
+          "verified_date": null
+        },
+        "orca": {
+          "status": "unverified",
+          "note": "Not verified in official Orca docs",
+          "source_url": null,
+          "verified_date": null
+        }
+      }
+    },
+    {
+      "id": "chat_transcript_resume",
+      "name": "Transcript-backed session resume",
+      "section": "manvi_chat",
+      "category": "manvi_chat",
+      "description": "Resume conversations after quit or handoff by seeding earlier turns directly from saved transcripts.",
+      "requires_benchmark": false,
+      "cells": {
+        "waylode": {
+          "status": "verified_yes",
+          "note": "Seeds earlier turns from local or SSH Claude Code JSONL transcripts (bounded 16 MiB / 4,000 lines)",
+          "source_url": "https://github.com/bharathvbcr/GitPulse/blob/main/docs/MAVI.md",
+          "verified_date": "2026-12-15"
+        },
+        "t3-code": {
+          "status": "verified_yes",
+          "note": "Persistent threads and background service scrollback",
+          "source_url": "https://github.com/pingdotgg/t3code",
+          "verified_date": "2026-12-15"
+        },
+        "orca": {
+          "status": "unverified",
+          "note": "Transcript resume behavior not verified in official Orca docs",
+          "source_url": null,
+          "verified_date": null
+        }
+      }
+    },
+    {
+      "id": "chat_terminal_handoff",
+      "name": "Bidirectional chat to terminal handoff",
+      "section": "manvi_chat",
+      "category": "manvi_chat",
+      "description": "Move a live conversation safely between structured chat and interactive terminal dock enforcing one process per conversation.",
+      "requires_benchmark": false,
+      "cells": {
+        "waylode": {
+          "status": "verified_yes",
+          "note": "Continue in terminal / Bring back to Mavi / Continue in Mavi with one-process-per-conversation lock",
+          "source_url": "https://github.com/bharathvbcr/GitPulse/blob/main/docs/MAVI.md",
+          "verified_date": "2026-12-15"
+        },
+        "t3-code": {
+          "status": "partial",
+          "note": "Per-thread handoff documented; one-process-per-conversation chat↔dock lock not verified",
+          "source_url": "https://github.com/pingdotgg/t3code",
+          "verified_date": "2026-12-15"
+        },
+        "orca": {
+          "status": "unverified",
+          "note": "Chat-to-terminal handoff not verified in official Orca docs",
+          "source_url": null,
+          "verified_date": null
+        }
+      }
+    },
+    {
+      "id": "chat_child_terminal_cards",
+      "name": "Spawned child terminal cards",
+      "section": "manvi_chat",
+      "category": "manvi_chat",
+      "description": "Track agent-spawned child terminal tabs as live cards inside the thread with protected-tab cleanup on forget.",
+      "requires_benchmark": false,
+      "cells": {
+        "waylode": {
+          "status": "verified_yes",
+          "note": "`MaviChildTabs.svelte` tracks `needs_input`/`done` child tabs and cleans up unprotected children on forget",
+          "source_url": "https://github.com/bharathvbcr/GitPulse/blob/main/docs/MAVI.md",
+          "verified_date": "2026-12-15"
+        },
+        "t3-code": {
+          "status": "unverified",
+          "note": "Spawned child terminal cards not verified in official T3 Code docs",
+          "source_url": null,
+          "verified_date": null
+        },
+        "orca": {
+          "status": "unverified",
+          "note": "Not verified in official Orca docs",
+          "source_url": null,
+          "verified_date": null
+        }
+      }
+    },
+    {
+      "id": "chat_ssh_remote_execution",
+      "name": "Remote SSH execution",
+      "section": "manvi_chat",
+      "category": "manvi_chat",
+      "description": "Run structured agent conversations over SSH with remote file diffs and transcript resume.",
+      "requires_benchmark": false,
+      "cells": {
+        "waylode": {
+          "status": "partial",
+          "note": "System `ssh` stdio transport with remote fingerprinting and transcript resume; stops on disconnect (no remote daemon yet)",
+          "source_url": "https://github.com/bharathvbcr/GitPulse/blob/main/docs/MAVI.md",
+          "verified_date": "2026-12-15"
+        },
+        "t3-code": {
+          "status": "verified_yes",
+          "note": "T3 Connect over LAN/Tailscale with web and mobile access",
+          "source_url": "https://www.mintlify.com/pingdotgg/t3code/guides/desktop-app",
+          "verified_date": "2026-12-15"
+        },
+        "orca": {
+          "status": "unverified",
+          "note": "Remote SSH execution not verified in official Orca docs",
+          "source_url": null,
+          "verified_date": null
+        }
+      }
+    },
+    {
+      "id": "chat_multi_provider_backends",
+      "name": "Multi-provider chat backends",
+      "section": "manvi_chat",
+      "category": "manvi_chat",
+      "description": "Host multiple structured coding-agent backends inside the chat timeline (Claude Code, Codex, ACP adapters).",
+      "requires_benchmark": false,
+      "cells": {
+        "waylode": {
+          "status": "partial",
+          "note": "Claude Code structured stream-json only today; Codex (`codex app-server`) listed in Not yet",
+          "source_url": "https://github.com/bharathvbcr/GitPulse/blob/main/docs/MAVI.md",
+          "verified_date": "2026-12-15"
+        },
+        "t3-code": {
+          "status": "verified_yes",
+          "note": "Broad multi-provider support via ACP and provider adapters",
+          "source_url": "https://github.com/pingdotgg/t3code",
+          "verified_date": "2026-12-15"
+        },
+        "orca": {
+          "status": "unverified",
+          "note": "Exact chat provider adapter matrix not verified in official Orca docs",
+          "source_url": null,
+          "verified_date": null
+        }
+      }
+    },
+    {
+      "id": "chat_worktree_isolation",
+      "name": "Worktree-scoped chat threads",
+      "section": "manvi_chat",
+      "category": "manvi_chat",
+      "description": "Bind chat threads to dedicated Git worktrees to isolate concurrent edits.",
+      "requires_benchmark": false,
+      "cells": {
+        "waylode": {
+          "status": "verified_yes",
+          "note": "One live local Mavi thread per worktree with automatic sibling `mavi/<slug>` worktree creation",
+          "source_url": "https://github.com/bharathvbcr/GitPulse/blob/main/docs/MAVI.md",
+          "verified_date": "2026-12-15"
+        },
+        "t3-code": {
+          "status": "verified_yes",
+          "note": "Per-thread Git worktrees",
+          "source_url": "https://github.com/pingdotgg/t3code",
+          "verified_date": "2026-12-15"
+        },
+        "orca": {
+          "status": "verified_yes",
+          "note": "Git worktree isolation per workspace/agent session",
+          "source_url": "https://github.com/stablyai/orca",
+          "verified_date": "2026-12-15"
+        }
+      }
+    },
+    {
+      "id": "chat_policy_guard_redaction",
+      "name": "Policy command gate and stream redaction",
+      "section": "manvi_chat",
+      "category": "manvi_chat",
+      "description": "Deterministic command policy verdicts, repository trust, and write-time credential redaction before UI/ring storage.",
+      "requires_benchmark": false,
+      "cells": {
+        "waylode": {
+          "status": "verified_yes",
+          "note": "Manvi 8-status command gate, repo trust, host-echoed approvals, and `dc-redact` before ring/UI",
+          "source_url": "https://github.com/bharathvbcr/GitPulse/blob/main/docs/MAVI.md",
+          "verified_date": "2026-12-15"
+        },
+        "t3-code": {
+          "status": "partial",
+          "note": "Approval prompts; write-time credential redaction and deterministic 8-status policy verdicts not verified",
+          "source_url": "https://github.com/pingdotgg/t3code",
+          "verified_date": "2026-12-15"
+        },
+        "orca": {
+          "status": "unverified",
+          "note": "Policy guard and stream redaction not verified in official Orca docs",
+          "source_url": null,
+          "verified_date": null
+        }
+      }
+    },
+    {
+      "id": "chat_attachments_turn_restore",
+      "name": "Image attachments and turn file restore",
+      "section": "manvi_chat",
+      "category": "manvi_chat",
+      "description": "Attach images in chat prompts and roll back worktree files to an earlier conversation turn.",
+      "requires_benchmark": false,
+      "cells": {
+        "waylode": {
+          "status": "verified_no",
+          "note": "Explicitly listed under Not yet in `docs/MAVI.md` (no image attachments or turn-restore button)",
+          "source_url": "https://github.com/bharathvbcr/GitPulse/blob/main/docs/MAVI.md",
+          "verified_date": "2026-12-15"
+        },
+        "t3-code": {
+          "status": "unverified",
+          "note": "Not verified in official T3 Code docs",
+          "source_url": null,
+          "verified_date": null
+        },
+        "orca": {
+          "status": "unverified",
+          "note": "Not verified in official Orca docs",
+          "source_url": null,
+          "verified_date": null
+        }
+      }
+    }
+  ]
+}

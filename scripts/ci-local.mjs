@@ -179,6 +179,13 @@ export const GATES = [
     covers: ["bun run check:brand-assets"],
   },
   {
+    id: "parity-docs",
+    name: "Canonical parity matrix docs sync",
+    program: "bun",
+    args: ["run", "check:parity-docs"],
+    covers: ["bun run check:parity-docs"],
+  },
+  {
     // docs/design/UI_RULES.md section 1, mechanically. --strict fails on any violation
     // outside the allow-list in scripts/design-lint.config.json (brand art, each with a
     // reason) and on a count that rose over the baseline; allowed and deferred hits are

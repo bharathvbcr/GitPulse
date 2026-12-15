@@ -4,6 +4,17 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { parseRegisteredHandlers, DEFAULT_LIB_RS } from "./check-ipc-contract.mjs";
 import * as checkCoverageTypes from "./check-coverage-types.mjs";
+import {
+  PARITY_DATA_REL_PATH,
+  REQUIRED_AGENT_WORKBENCH_IDS,
+  REQUIRED_GIT_CLIENT_IDS,
+  REQUIRED_GIT_WORKBENCH_DIMENSION_IDS,
+  REQUIRED_MANVI_CHAT_DIMENSION_IDS,
+  formatParityCell,
+  renderStatusGlyph,
+  syncParityDocs,
+  validateParityMatrix,
+} from "./generate-parity-docs.mjs";
 import { REGISTERED_VIEWS } from "../src/lib/views/viewRegistry";
 import { DEFAULT_LIVE_RUNS, MAX_LIVE_RUNS } from "../src/lib/workbench/vocabulary";
 
@@ -493,5 +504,94 @@ describe("cross-boundary caps", () => {
 
     expect(DEFAULT_LIVE_RUNS).toBe(Number(defaultMatch![1]));
     expect(MAX_LIVE_RUNS).toBe(Number(ceilingMatch![1]));
+  });
+});
+
+describe("canonical parity matrix contract", () => {
+  const repoRoot = fileURLToPath(new URL("..", import.meta.url));
+  const loadMatrix = () => JSON.parse(read(PARITY_DATA_REL_PATH));
+
+  it("exists and passes full schema, provenance, benchmark, and staleness validation", () => {
+    expect(existsSync(fileURLToPath(docUrl(PARITY_DATA_REL_PATH)))).toBe(true);
+    const matrix = loadMatrix();
+    const result = validateParityMatrix(matrix, { repoRoot, checkStaleness: true });
+    expect(result.errors).toEqual([]);
+    expect(result.valid).toBe(true);
+
+    // Explicit cardinality checks: Waylode + 6 Git clients + 7 agent workbenches = 14
+    expect(REQUIRED_GIT_CLIENT_IDS).toHaveLength(6);
+    expect(REQUIRED_AGENT_WORKBENCH_IDS).toHaveLength(7);
+    expect(matrix.competitors).toHaveLength(14);
+    // 17 Git/workbench + 14 Manvi chat = 31 dimensions
+    expect(REQUIRED_GIT_WORKBENCH_DIMENSION_IDS).toHaveLength(17);
+    expect(REQUIRED_MANVI_CHAT_DIMENSION_IDS).toHaveLength(14);
+    expect(matrix.dimensions).toHaveLength(31);
+  });
+
+  it("fails validation when a required competitor is removed", () => {
+    const matrix = loadMatrix();
+    matrix.competitors = matrix.competitors.filter((c: { id: string }) => c.id !== "orca");
+    const result = validateParityMatrix(matrix, { repoRoot, checkStaleness: false });
+    expect(result.valid).toBe(false);
+    expect(result.errors.some((e: string) => e.includes("orca"))).toBe(true);
+  });
+
+  it("fails validation when a required dimension is removed", () => {
+    const matrix = loadMatrix();
+    matrix.dimensions = matrix.dimensions.filter((d: { id: string }) => d.id !== "interactive_rebase");
+    const result = validateParityMatrix(matrix, { repoRoot, checkStaleness: false });
+    expect(result.valid).toBe(false);
+    expect(result.errors.some((e: string) => e.includes("interactive_rebase"))).toBe(true);
+  });
+
+  it("fails validation when source_url or verified_date is missing from a claimed cell", () => {
+    const noUrl = loadMatrix();
+    noUrl.dimensions[0].cells.tower.source_url = null;
+    const urlResult = validateParityMatrix(noUrl, { repoRoot, checkStaleness: false });
+    expect(urlResult.valid).toBe(false);
+    expect(urlResult.errors.some((e: string) => e.includes("source_url"))).toBe(true);
+
+    const noDate = loadMatrix();
+    noDate.dimensions[0].cells.tower.verified_date = null;
+    const dateResult = validateParityMatrix(noDate, { repoRoot, checkStaleness: false });
+    expect(dateResult.valid).toBe(false);
+    expect(dateResult.errors.some((e: string) => e.includes("verified_date"))).toBe(true);
+  });
+
+  it("rejects claimed benchmark cells without a committed benchmark_ref and rejects /tmp/ paths", () => {
+    const unbacked = loadMatrix();
+    const startupDim = unbacked.dimensions.find(
+      (d: { id: string }) => d.id === "startup_memory_footprint",
+    );
+    startupDim.cells.waylode = {
+      status: "verified_yes",
+      note: "Fast startup",
+      source_url: "https://github.com/bharathvbcr/GitPulse",
+      verified_date: "2026-12-15",
+    };
+    const benchResult = validateParityMatrix(unbacked, { repoRoot, checkStaleness: false });
+    expect(benchResult.valid).toBe(false);
+    expect(benchResult.errors.some((e: string) => e.includes("benchmark_ref"))).toBe(true);
+
+    const withTmp = loadMatrix();
+    withTmp.dimensions[0].cells.waylode.note = "See /tmp/parity.json";
+    const tmpResult = validateParityMatrix(withTmp, { repoRoot, checkStaleness: false });
+    expect(tmpResult.valid).toBe(false);
+    expect(tmpResult.errors.some((e: string) => e.includes("/tmp/"))).toBe(true);
+  });
+
+  it("never renders unverified or unknown cells as verified (contracts/README.md rule)", () => {
+    expect(renderStatusGlyph("unverified")).toBe("?");
+    expect(renderStatusGlyph("unknown_future_status")).toBe("?");
+    expect(formatParityCell({ status: "unverified", note: "Not measured" })).toMatch(/^\?/);
+    expect(formatParityCell({ status: "unverified", note: "Not measured" })).not.toContain("✅");
+    expect(formatParityCell({ status: "unverified", note: "Not measured" })).not.toContain("❌");
+  });
+
+  it("keeps generated Markdown tables in sync across WHY_WAYLODE, MAVI, and WHALE_FIELD_GUIDE", () => {
+    const sync = syncParityDocs({ repoRoot, checkOnly: true, checkStaleness: true });
+    expect(sync.errors).toEqual([]);
+    expect(sync.staleFiles).toEqual([]);
+    expect(sync.ok).toBe(true);
   });
 });
