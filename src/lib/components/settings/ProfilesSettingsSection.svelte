@@ -1,6 +1,6 @@
 <script lang="ts">
-  import { Download, Upload, Check } from "@lucide/svelte";
-  import { interfaceStore } from "../../stores/interfaceStore";
+  import { Download, Upload, Check, Trash2 } from "@lucide/svelte";
+  import { interfaceStore, type SavedInterfaceProfile } from "../../stores/interfaceStore";
   import { featureStore } from "../../features/featureStore";
   import {
     WORKSPACE_PRESETS,
@@ -14,7 +14,7 @@
    * Which card to draw. Settings stamps each card as its own catalog row (one
    * pill each); a card's status and error lines are its own.
    */
-  let { part }: { part: "presets" | "portable" } = $props();
+  let { part }: { part: "presets" | "saved" | "portable" } = $props();
 
   let profileName = $state("My Workspace");
   let exportedJson = $state("");
@@ -40,6 +40,38 @@
     }
     interfaceStore.applySettingsPatch(preset.prefsPatch);
     statusMsg = `Applied "${preset.name}" preset.`;
+  }
+
+  async function applySavedProfile(profile: SavedInterfaceProfile) {
+    statusMsg = null;
+    errorMsg = null;
+    const res = validateProfileImport(profile.payload);
+    if (!res.ok) {
+      errorMsg = `"${profile.name}" could not be applied: ${res.errors.join("; ")}`;
+      return;
+    }
+    if (res.disabledFeatures !== null && !(await featureStore.save(res.disabledFeatures))) {
+      errorMsg = `"${profile.name}" was not applied: ${featureFailure()}`;
+      return;
+    }
+    interfaceStore.applySettingsPatch({ ...res.patch, activeProfileId: profile.id });
+    statusMsg = `Applied saved profile "${profile.name}".`;
+  }
+
+  function removeSavedProfile(profile: SavedInterfaceProfile) {
+    statusMsg = null;
+    errorMsg = null;
+    interfaceStore.deleteProfile(profile.id);
+    statusMsg = `Deleted saved profile "${profile.name}".`;
+  }
+
+  function formatSavedDate(timestamp: number): string {
+    if (!Number.isFinite(timestamp) || timestamp <= 0) return "";
+    return new Date(timestamp).toLocaleDateString(undefined, {
+      year: "numeric",
+      month: "short",
+      day: "numeric",
+    });
   }
 
   function exportProfile() {
@@ -126,6 +158,70 @@
         </button>
       {/each}
     </div>
+    {@render feedback()}
+  </section>
+{:else if part === "saved"}
+  <section class="gp-card p-4 flex flex-col gap-3">
+    <div class="flex items-center justify-between gap-2">
+      <h3 class="gp-label">Saved Profiles</h3>
+      <span class="text-micro text-textMuted">
+        {$interfaceStore.savedProfiles.length}
+        {$interfaceStore.savedProfiles.length === 1 ? "profile" : "profiles"}
+      </span>
+    </div>
+    {#if $interfaceStore.savedProfiles.length === 0}
+      <p class="text-micro text-textMuted">
+        No saved profiles yet. Import a portable profile below to save it here for one-click switching.
+      </p>
+    {:else}
+      <div class="flex flex-col gap-2">
+        {#each $interfaceStore.savedProfiles as profile (profile.id)}
+          {@const active = $interfaceStore.activeProfileId === profile.id}
+          {@const savedDate = formatSavedDate(profile.createdAt)}
+          <div
+            data-saved-profile={profile.id}
+            class="flex items-center justify-between gap-3 p-3 rounded-xl border transition-colors {active
+              ? 'border-accent bg-accent/10'
+              : 'border-edge bg-background/40'}"
+          >
+            <div class="min-w-0 flex-1">
+              <div class="flex items-center gap-2 text-xs font-semibold text-textPrimary">
+                <span class="truncate">{profile.name}</span>
+                {#if active}
+                  <span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-micro font-medium bg-accent/15 text-accent">
+                    <Check size={10} />
+                    Active
+                  </span>
+                {/if}
+              </div>
+              {#if savedDate}
+                <div class="text-micro text-textMuted mt-0.5">Saved {savedDate}</div>
+              {/if}
+            </div>
+            <div class="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                class="gp-btn"
+                data-size="sm"
+                onclick={() => void applySavedProfile(profile)}
+              >
+                Apply
+              </button>
+              <button
+                type="button"
+                class="gp-btn text-textMuted hover:text-danger"
+                data-size="sm"
+                aria-label="Delete profile {profile.name}"
+                onclick={() => removeSavedProfile(profile)}
+              >
+                <Trash2 size={12} />
+                <span>Delete</span>
+              </button>
+            </div>
+          </div>
+        {/each}
+      </div>
+    {/if}
     {@render feedback()}
   </section>
 {:else}

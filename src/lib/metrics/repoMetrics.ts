@@ -44,6 +44,8 @@ import type { StorageReport } from "../storage/types";
 import { formatDisplayFailure, reportPanelError } from "../diagnostics/report";
 import { INTERNAL_ERROR_COPY } from "../ui/formatError";
 import { createMetric, createMetricRegistry, type Metric } from "./freshness";
+import { isWorkerActive } from "../features/catalog";
+import { featureStore } from "../features/featureStore";
 import { dependsOnStorage, dependsOnWorktreeContent } from "../repos/changeScope";
 
 /**
@@ -161,6 +163,11 @@ export const repoMetrics = createMetricRegistry();
 repoMetrics.register(locMetric as never);
 repoMetrics.register(coverageMetric as never);
 repoMetrics.register(storageMetric as never);
+
+const METRICS_WORKER_ID = "bg:metrics-refresh" as const;
+featureStore.subscribe((state) => {
+  repoMetrics.setBackgroundEnabled(isWorkerActive(METRICS_WORKER_ID, state.disabled));
+});
 
 /**
  * Total lines of code in a report, or null when there is nothing measured.

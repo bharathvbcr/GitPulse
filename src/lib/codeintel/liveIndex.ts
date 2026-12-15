@@ -28,6 +28,8 @@ import { get, writable } from "svelte/store";
 import { jitteredDelayMs, jitteredRetryDelayMs, MAX_DEFERRED_RETRIES } from "../async/deferral";
 import { createPacedQueue, type BackgroundScope } from "../async/pacedQueue";
 import { diagnostics } from "../diagnostics/diagnostics";
+import { isWorkerActive } from "../features/catalog";
+import { disabledFeatures, featureStore } from "../features/featureStore";
 import { maybeRefreshDevmap } from "./client";
 import type { DevmapBuildOutcome, LiveRefreshDecision, LiveRefreshOutcome } from "./types";
 import { describeError } from "../ui/copy/describeFailure";
@@ -149,6 +151,8 @@ export interface LiveIndexController {
   onBuildProgress(repoPath: string, stage: number, total: number): void;
   /** Snapshot for one repo, or idle defaults. */
   get(repoPath: string): LiveIndexSnapshot;
+  /** Cancel queued/held refreshes immediately without erasing settled snapshots. */
+  cancelPending(): void;
   /** Drop timers and forget state (tests / teardown). */
   reset(): void;
   setScope(scope: BackgroundScope): void;
@@ -170,10 +174,13 @@ export function createLiveIndex(opts?: {
   scope?: BackgroundScope;
   /** Source in [0, 1) that spreads retry waits; see `jitteredDelayMs`. */
   random?: () => number;
+  /** Optional gate returning whether background devmap refreshes are enabled. */
+  isEnabled?: () => boolean;
 }): LiveIndexController {
   const debounceMs = opts?.debounceMs ?? LIVE_INDEX_DEBOUNCE_MS;
   const maybeRefresh = opts?.maybeRefresh ?? maybeRefreshDevmap;
   const random = opts?.random ?? Math.random;
+  const isEnabled = opts?.isEnabled ?? (() => true);
   const snapshots = writable<Record<string, LiveIndexSnapshot>>({});
   const retained = new Set<string>();
   const busyRetries = new Map<string, number>();
@@ -484,13 +491,15 @@ export function createLiveIndex(opts?: {
       });
       // A tab focused with a watcher edit held for it: that edit's build is
       // owed now, still no sooner than the backend's wait allows.
-      if (focused !== null && held.delete(focused) && !enqueueEdit(focused)) dirty.delete(focused);
+      if (isEnabled() && focused !== null && held.delete(focused) && !enqueueEdit(focused)) dirty.delete(focused);
       const scheduled: string[] = [];
-      for (const key of scope.retainedKeys) {
-        if (!key || offered.has(key)) continue;
-        if (!queue.enqueue(key)) continue;
-        offered.add(key);
-        scheduled.push(key);
+      if (isEnabled()) {
+        for (const key of scope.retainedKeys) {
+          if (!key || offered.has(key)) continue;
+          if (!queue.enqueue(key)) continue;
+          offered.add(key);
+          scheduled.push(key);
+        }
       }
       if (scheduled.length) {
         snapshots.update((map) => {
@@ -506,6 +515,7 @@ export function createLiveIndex(opts?: {
       }
     },
     onRepoChanged(repoPath: string) {
+      if (!isEnabled()) return;
       if (!repoPath || (retainedScope !== null && !retainedScope.has(repoPath))) return;
       // Only the focused tab is live. Another tab's edit is held, once, until
       // that tab is focused; the status poll and the watcher both land here,
@@ -554,6 +564,24 @@ export function createLiveIndex(opts?: {
       })();
       return current;
     },
+    cancelPending() {
+      queue.reset();
+      busyRetries.clear();
+      deferrals.clear();
+      dirty.clear();
+      held.clear();
+      awaiting.clear();
+      cooldownAsks.clear();
+      snapshots.update((map) => {
+        let next = map;
+        for (const [key, prev] of Object.entries(map)) {
+          if (prev.phase !== "scheduled") continue;
+          if (next === map) next = { ...map };
+          next[key] = { ...prev, phase: "idle" };
+        }
+        return next;
+      });
+    },
     reset() {
       queue.reset();
       retained.clear();
@@ -572,7 +600,16 @@ export function createLiveIndex(opts?: {
   };
 }
 
+const DEVMAP_WORKER_ID = "bg:devmap-live-refresh" as const;
+
 /** App-wide live index — wired from `App.svelte` on `repo-changed`. */
 export const liveIndex = createLiveIndex({
   scope: { activeKey: null, retainedKeys: [], visible: false },
+  isEnabled: () => isWorkerActive(DEVMAP_WORKER_ID, disabledFeatures()),
+});
+
+featureStore.subscribe((state) => {
+  if (!isWorkerActive(DEVMAP_WORKER_ID, state.disabled)) {
+    liveIndex.cancelPending();
+  }
 });

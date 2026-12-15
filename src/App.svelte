@@ -1,6 +1,8 @@
 <script lang="ts">
   import type { RepoChange, RepoChangedPayload, RepoGonePayload } from "./lib/repos/events";
   import { readRepoChange, routeRepoChange } from "./lib/repos/changeScope";
+  import { createDerivedWorkTargets } from "./lib/features/derivedWork";
+  import { disabledFeatures } from "./lib/features/featureStore";
   import type { LedgerAppended } from "./lib/ledger/types";
   import { onDestroy, onMount, tick, untrack } from "svelte";
   import { invoke } from "./lib/ipc/invoke";
@@ -240,7 +242,10 @@
   // unsaved-drafts registry, and registers its own quit flush.
   import "./lib/diff/conflictSession";
   import { flushPendingWrites } from "./lib/async/deferredWrite";
-  import { isSettingsSectionId, type SettingsSectionId } from "./lib/ui/settingsSections";
+  import {
+    resolveSettingsSection,
+    type SettingsSectionInput,
+  } from "./lib/ui/settingsSections";
 
   const isPopoutMode =
     typeof window !== "undefined" && /[?&]popout=(diff|terminal)\b/.test(window.location.search);
@@ -248,7 +253,7 @@
   let isRebaseModalOpen = $state(false);
   let isCloneModalOpen = $state(false);
   let isSettingsModalOpen = $state(false);
-  let requestedSettingsSection = $state<SettingsSectionId | null>(null);
+  let requestedSettingsSection = $state<SettingsSectionInput | null>(null);
   let isShortcutsOpen = $state(false);
   let isDiagnosticsOpen = $state(false);
 
@@ -288,7 +293,7 @@
   }
 
   /** Opens Settings directly to a section, waiting for the lazy chunk on first open. */
-  async function openSettingsSection(section: SettingsSectionId) {
+  async function openSettingsSection(section: SettingsSectionInput) {
     requestedSettingsSection = section;
     isSettingsModalOpen = true;
     await loadSettingsModal();
@@ -832,8 +837,8 @@
 
     const openSettingsWithSection = (event: Event) => {
       const section = (event as CustomEvent<{ section?: unknown }>).detail?.section;
-      if (typeof section !== "string" || section.length === 0) return;
-      const typed = section as SettingsSectionId;
+      if (!resolveSettingsSection(section)) return;
+      const typed = section as SettingsSectionInput;
       requestedSettingsSection = typed;
       if (!isSettingsModalOpen) {
         void openSettingsSection(typed);
@@ -1362,13 +1367,13 @@
     // Views derived from the checkout's files. Shared by watcher events and by
     // the status poll, which sees the nested edits the non-recursive worktree
     // watch cannot.
-    const fileDerivedTargets = {
+    const fileDerivedTargets = createDerivedWorkTargets(disabledFeatures, {
       metrics: (repo: string, touched: RepoChange | null) => repoMetrics.invalidate(repo, touched),
       // Live index: gated incremental `devmap build` when the map is stale
       // (or the watcher dirty signal forces it) and no build is in flight.
       codeIndex: (repo: string) => liveIndex.onRepoChanged(repo),
       docs: (repo: string) => onDocsRepoChanged(repo),
-    };
+    });
     track(
       repoStore.onPolledChange((repo, polled) => {
         const blocked = get(repoStore).openTabs.some(
@@ -1455,7 +1460,9 @@
     // section natively; route them through the one section-opening path so an
     // already-open modal switches too.
     const awakeOpenSettingsListenReady = listen<string>("awake-open-settings", (event) => {
-      void openSettingsSection(isSettingsSectionId(event.payload) ? event.payload : "awake");
+      void openSettingsSection(
+        resolveSettingsSection(event.payload) ? (event.payload as SettingsSectionInput) : "awake",
+      );
     }).then(
       (unlisten) => track(unlisten),
       (err) => diagnostics.warn("boot:awake-open-settings", err),

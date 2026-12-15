@@ -1175,7 +1175,7 @@ pub fn start_refresh(repo_path: &str, repo_changed: bool) -> LiveRefreshOutcome 
     start_refresh_if(
         repo_path,
         repo_changed,
-        crate::tool_config::feature_enabled(LIVE_REFRESH_FEATURE),
+        crate::tool_config::worker_enabled(LIVE_REFRESH_FEATURE),
     )
 }
 

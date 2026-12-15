@@ -29,13 +29,26 @@ pub async fn cmd_markdown_render(
     .await
 }
 
-/// Refreshes tracked documents; watcher work yields subprocess capacity to user actions.
+/// The background worker id for automatic doc vault refreshes.
+const DOCS_LIVE_REFRESH_WORKER: &str = "bg:docs-live-refresh";
+
+/// Refreshes tracked documents; watcher work yields subprocess capacity to user actions
+/// and stops when `bg:docs-live-refresh` or its owning module is disabled.
 #[tauri::command(async)]
 pub async fn cmd_docs_refresh(
     repo_path: String,
     background: Option<bool>,
 ) -> Result<crate::docs::DocsStatus, IpcError> {
     if background.unwrap_or(false) {
+        if !crate::tool_config::worker_enabled(DOCS_LIVE_REFRESH_WORKER) {
+            return Ok(crate::docs::DocsStatus {
+                note_count: 0,
+                truncated: false,
+                skipped_oversized: 0,
+                skipped_unreadable: 0,
+                not_scanned: 0,
+            });
+        }
         off_thread_background(move || crate::docs::refresh(&repo_path)).await
     } else {
         off_thread(move || crate::docs::refresh(&repo_path)).await

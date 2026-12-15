@@ -1,30 +1,20 @@
-import { KEEP_AWAKE_SUMMARY, PRIVACY_PERMISSIONS_SUMMARY } from "./platformCopy";
-
 /**
- * The Settings modal's category rail.
+ * The Settings modal's flat 8-category rail.
  *
- * One catalog so the rail, the panel switch and the contract test all derive
- * from the same list: adding a category here and its panel branch is the whole
- * change, and a category without a panel fails the test rather than rendering
- * an empty pane.
+ * One catalog so the rail, the panel switch, legacy alias resolution, and the
+ * contract tests all derive from the same list: adding a category here and its
+ * panel branch is the whole change, and a category without a panel fails the
+ * test rather than rendering an empty pane.
  */
 export const SETTINGS_SECTION_IDS = [
   "appearance",
-  "layout",
-  "views",
-  "features",
-  "mods",
+  "workspace",
   "terminal",
-  "profiles",
-  "graph",
-  "diff",
-  "analysis",
-  "keybindings",
+  "git",
   "agents",
-  "permissions",
-  "hygiene",
-  "awake",
-  "updates",
+  "profiles",
+  "keybindings",
+  "system",
 ] as const;
 
 export type SettingsSectionId = (typeof SETTINGS_SECTION_IDS)[number];
@@ -44,24 +34,9 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
     summary: "Theme, colors, type, shape, material, motion and density.",
   },
   {
-    id: "layout",
-    label: "Layout",
-    summary: "Which parts of the window frame stay on screen.",
-  },
-  {
-    id: "views",
-    label: "Views",
-    summary: "Which views the header lists. Hidden ones stay in the command palette.",
-  },
-  {
-    id: "features",
-    label: "Features",
-    summary: "Turn views, sections and background work off. Unlike Views, this closes every door.",
-  },
-  {
-    id: "mods",
-    label: "Mods",
-    summary: "Install declarative mods: scoped CSS, palette commands and status-bar slots. A mod stays off until you enable it.",
+    id: "workspace",
+    label: "Modules & Workspace",
+    summary: "Control optional views, background indexing, and window layout from one place.",
   },
   {
     id: "terminal",
@@ -69,24 +44,20 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
     summary: "Dock placement, fonts, scrollback buffers, input, and WebGL rendering.",
   },
   {
+    id: "git",
+    label: "Git & Diff",
+    summary: "Commit graph, diff display, code formatting, and repository hygiene.",
+  },
+  {
+    id: "agents",
+    label: "Agents & Tools",
+    summary:
+      "MCP for agents, Manvi policy, local model servers, external CLIs, and declarative mods.",
+  },
+  {
     id: "profiles",
     label: "Profiles & Sync",
-    summary: "Switch workspace presets or export and import portable settings.",
-  },
-  {
-    id: "graph",
-    label: "Commit graph",
-    summary: "Graph width, which refs are drawn and the author gutter.",
-  },
-  {
-    id: "diff",
-    label: "Diff & code",
-    summary: "How a diff opens, and how code is drawn everywhere.",
-  },
-  {
-    id: "analysis",
-    label: "Analysis",
-    summary: "Work Waylode may run against the repository itself.",
+    summary: "Switch workspace presets, manage saved profiles, or export and import portable settings.",
   },
   {
     id: "keybindings",
@@ -94,37 +65,59 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
     summary: "Custom keymaps, Vim triage preset, tmux leader key, and dotfile config export/import.",
   },
   {
-    id: "agents",
-    label: "Agents",
-    summary:
-      "MCP for agents, the Manvi policy connection, local model servers, and installing the DevMap and Manvi CLIs.",
-  },
-  {
-    id: "permissions",
-    label: "Privacy & Permissions",
-    summary: PRIVACY_PERMISSIONS_SUMMARY,
-  },
-  {
-    id: "hygiene",
-    label: "Repository hygiene",
-    summary:
-      "Defaults every repository inherits, and the scheduled cleaner's own roots, limits and history.",
-  },
-  {
-    id: "awake",
-    label: "Keep Awake",
-    summary: KEEP_AWAKE_SUMMARY,
-  },
-  {
-    id: "updates",
-    label: "Updates",
-    summary: "Whether Waylode checks its own repository for releases.",
+    id: "system",
+    label: "System & Privacy",
+    summary: "System permissions, repository trust, Keep Awake, and release updates.",
   },
 ];
+
+export interface SettingsSectionTarget {
+  readonly section: SettingsSectionId;
+  /** Optional group pill label to scroll to when opened via a legacy alias. */
+  readonly group?: string;
+}
+
+/**
+ * Backward-compatible alias map for retired 16-category section IDs used in
+ * shortcuts, command palette entries, native menus, and deep links.
+ */
+export const LEGACY_SETTINGS_SECTION_ALIASES = {
+  layout: { section: "workspace", group: "Window frame" },
+  views: { section: "workspace", group: "Views & order" },
+  features: { section: "workspace", group: "Modules & background work" },
+  analysis: { section: "workspace", group: "Repository startup" },
+  mods: { section: "agents", group: "Installed mods & Safe Mode" },
+  graph: { section: "git", group: "Graph" },
+  diff: { section: "git", group: "Opening a diff" },
+  hygiene: { section: "git", group: "Hygiene defaults" },
+  permissions: { section: "system", group: "Install & signing" },
+  awake: { section: "system", group: "Session status" },
+  updates: { section: "system", group: "Releases" },
+} as const satisfies Readonly<Record<string, SettingsSectionTarget>>;
+
+export type LegacySettingsSectionId = keyof typeof LEGACY_SETTINGS_SECTION_ALIASES;
+export type SettingsSectionInput = SettingsSectionId | LegacySettingsSectionId;
 
 export function isSettingsSectionId(value: unknown): value is SettingsSectionId {
   return (
     typeof value === "string" &&
     (SETTINGS_SECTION_IDS as readonly string[]).includes(value)
   );
+}
+
+/**
+ * Resolves either a canonical 8-category section ID or a retired legacy ID
+ * into its target section (and optional group pill to scroll into view).
+ */
+export function resolveSettingsSection(value: unknown): SettingsSectionTarget | null {
+  if (isSettingsSectionId(value)) {
+    return { section: value };
+  }
+  if (
+    typeof value === "string" &&
+    Object.hasOwn(LEGACY_SETTINGS_SECTION_ALIASES, value)
+  ) {
+    return LEGACY_SETTINGS_SECTION_ALIASES[value as LegacySettingsSectionId];
+  }
+  return null;
 }

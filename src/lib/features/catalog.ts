@@ -42,7 +42,132 @@ export const BACKGROUND_FEATURES: readonly BackgroundFeature[] = [
     summary:
       "Rebuilds the code map when files change. Manual builds and worktree seeding still run.",
   },
+  {
+    id: "bg:docs-live-refresh",
+    label: "Docs live refresh",
+    summary:
+      "Rebuilds the markdown document vault when tracked docs change. Manual refreshes still run.",
+  },
+  {
+    id: "bg:metrics-refresh",
+    label: "Metrics refresh",
+    summary:
+      "Revalidates repository LOC, coverage, and storage metrics when files change. Manual rescans still run.",
+  },
 ];
+
+export type BackgroundWorkerId =
+  | "bg:ci-watch"
+  | "bg:devmap-live-refresh"
+  | "bg:docs-live-refresh"
+  | "bg:metrics-refresh";
+
+export type OptionalModuleId = "code:map" | "insights" | "mavi" | "fleet" | "tasks";
+
+export interface ModuleCapability {
+  readonly id: OptionalModuleId;
+  readonly label: string;
+  readonly summary: string;
+  /** UI feature IDs (`view:*`, `section:*`, `surface:*`) that gate this module. */
+  readonly featureIds: readonly string[];
+  /** Background worker IDs (`bg:*`) bound to this module's lifecycle. */
+  readonly workerIds: readonly BackgroundWorkerId[];
+}
+
+/**
+ * Single declarative capability registry coupling every optional module to its
+ * UI doors and background workers. Core Git (`view:work`) and agent safety
+ * controls are pinned and never registered here.
+ *
+ * Mirrored in Rust by `WORKER_MODULE_DEPENDENCIES` in `src-tauri/src/tool_config.rs`
+ * and enforced by `src/lib/features/featureParity.test.ts`.
+ */
+export const MODULE_CAPABILITY_REGISTRY: Readonly<Record<OptionalModuleId, ModuleCapability>> = {
+  "code:map": {
+    id: "code:map",
+    label: "Code Map & Docs",
+    summary: "Code → Map, docs search, doc graph",
+    featureIds: ["view:code", "section:code:map"],
+    workerIds: ["bg:devmap-live-refresh", "bg:docs-live-refresh"],
+  },
+  insights: {
+    id: "insights",
+    label: "Insights",
+    summary: "Repository health & metrics",
+    featureIds: ["view:insights"],
+    workerIds: ["bg:metrics-refresh"],
+  },
+  mavi: {
+    id: "mavi",
+    label: "Mavi",
+    summary: "Agent conversations",
+    featureIds: ["view:mavi"],
+    workerIds: [],
+  },
+  fleet: {
+    id: "fleet",
+    label: "Fleet",
+    summary: "Cross-repository overview grid",
+    featureIds: ["surface:fleet"],
+    workerIds: ["bg:ci-watch"],
+  },
+  tasks: {
+    id: "tasks",
+    label: "Tasks",
+    summary: "Global and workspace task boards",
+    featureIds: ["surface:tasks"],
+    workerIds: ["bg:ci-watch"],
+  },
+};
+
+export const REGISTERED_MODULES: readonly ModuleCapability[] = Object.values(
+  MODULE_CAPABILITY_REGISTRY,
+);
+
+/**
+ * Derived worker-to-module dependency table: every feature ID whose disablement
+ * automatically suppresses `workerId`.
+ */
+export const WORKER_MODULE_DEPENDENCIES: Readonly<Record<BackgroundWorkerId, readonly string[]>> = (
+  () => {
+    const map: Record<string, string[]> = {};
+    for (const mod of REGISTERED_MODULES) {
+      for (const workerId of mod.workerIds) {
+        const deps = (map[workerId] ??= []);
+        for (const featureId of mod.featureIds) {
+          if (!deps.includes(featureId)) deps.push(featureId);
+        }
+      }
+    }
+    return map as Record<BackgroundWorkerId, readonly string[]>;
+  }
+)();
+
+/** Feature IDs whose disablement suppresses `workerId`. */
+export function workerDependencies(workerId: string): readonly string[] {
+  return Object.hasOwn(WORKER_MODULE_DEPENDENCIES, workerId)
+    ? WORKER_MODULE_DEPENDENCIES[workerId as BackgroundWorkerId]
+    : [];
+}
+
+/**
+ * True when `workerId` may run in the background: neither the worker itself nor
+ * any of its owning module features is disabled.
+ */
+export function isWorkerActive(workerId: string, disabled: readonly string[]): boolean {
+  if (disabled.includes(workerId)) return false;
+  for (const dep of workerDependencies(workerId)) {
+    if (!isPinned(dep) && disabled.includes(dep)) return false;
+  }
+  return true;
+}
+
+/** True when all UI feature IDs of `moduleId` are enabled. */
+export function isModuleEnabled(moduleId: OptionalModuleId, disabled: readonly string[]): boolean {
+  return MODULE_CAPABILITY_REGISTRY[moduleId].featureIds.every(
+    (id) => isPinned(id) || !disabled.includes(id),
+  );
+}
 
 /**
  * Whole surfaces beside the repository views. Off closes every door to the

@@ -4,8 +4,12 @@ import {
   BACKGROUND_FEATURES,
   FEATURE_CATALOG,
   HIDE_FEATURES,
+  MODULE_CAPABILITY_REGISTRY,
   PINNED_FEATURES,
+  REGISTERED_MODULES,
   SURFACE_FEATURES,
+  WORKER_MODULE_DEPENDENCIES,
+  isWorkerActive,
   type NamedFeature,
 } from "./catalog";
 
@@ -109,5 +113,79 @@ describe("the one feature id grammar", () => {
       expect(entry.label.startsWith("Hide")).toBe(true);
       expect(entry.summary).toMatch(/keeps? /);
     }
+  });
+});
+
+describe("module capability registry parity with Rust", () => {
+  const source = readFileSync(
+    new URL("../../../src-tauri/src/tool_config.rs", import.meta.url),
+    "utf8",
+  );
+
+  function parseRustWorkerDeps(): Record<string, string[]> | null {
+    const block = /pub const WORKER_MODULE_DEPENDENCIES:\s*&\[\(&str,\s*&\[&str\]\)\]\s*=\s*&\[([\s\S]*?)\];/.exec(
+      source,
+    );
+    if (!block) return null;
+    const result: Record<string, string[]> = {};
+    for (const match of block[1].matchAll(/\(\s*"([^"]+)"\s*,\s*&\[([^\]]*)\]\s*\)/g)) {
+      const workerId = match[1];
+      const deps = [...match[2].matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+      result[workerId] = deps;
+    }
+    return result;
+  }
+
+  it("registers every background worker in MODULE_CAPABILITY_REGISTRY", () => {
+    const registeredWorkers = new Set(REGISTERED_MODULES.flatMap((m) => m.workerIds));
+    for (const bg of BACKGROUND_FEATURES) {
+      expect(
+        registeredWorkers.has(bg.id as never),
+        `background worker ${bg.id} has no MODULE_CAPABILITY_REGISTRY entry`,
+      ).toBe(true);
+    }
+    for (const workerId of registeredWorkers) {
+      expect(
+        BACKGROUND_FEATURES.some((bg) => bg.id === workerId),
+        `registry worker ${workerId} is missing from BACKGROUND_FEATURES`,
+      ).toBe(true);
+    }
+  });
+
+  it("never registers a pinned core feature as an optional module", () => {
+    const pinned = new Set(PINNED_FEATURES.map((entry) => entry.id));
+    for (const mod of REGISTERED_MODULES) {
+      for (const featureId of mod.featureIds) {
+        expect(pinned.has(featureId), `pinned feature ${featureId} in module ${mod.id}`).toBe(
+          false,
+        );
+      }
+    }
+  });
+
+  it("mirrors worker-to-module dependencies identically in Rust tool_config.rs", () => {
+    const rust = parseRustWorkerDeps();
+    expect(rust, "WORKER_MODULE_DEPENDENCIES is not in tool_config.rs").not.toBeNull();
+    const tsKeys = Object.keys(WORKER_MODULE_DEPENDENCIES).sort();
+    const rustKeys = Object.keys(rust ?? {}).sort();
+    expect(rustKeys).toEqual(tsKeys);
+    for (const workerId of tsKeys) {
+      expect([...(rust?.[workerId] ?? [])].sort(), workerId).toEqual(
+        [...WORKER_MODULE_DEPENDENCIES[workerId as keyof typeof WORKER_MODULE_DEPENDENCIES]].sort(),
+      );
+    }
+  });
+
+  it("marks a worker inactive when either the worker or any owning module feature is disabled", () => {
+    expect(isWorkerActive("bg:devmap-live-refresh", [])).toBe(true);
+    expect(isWorkerActive("bg:devmap-live-refresh", ["bg:devmap-live-refresh"])).toBe(false);
+    expect(isWorkerActive("bg:devmap-live-refresh", ["section:code:map"])).toBe(false);
+    expect(isWorkerActive("bg:devmap-live-refresh", ["view:code"])).toBe(false);
+    expect(isWorkerActive("bg:docs-live-refresh", ["section:code:map"])).toBe(false);
+    expect(isWorkerActive("bg:docs-live-refresh", ["view:code"])).toBe(false);
+    expect(isWorkerActive("bg:metrics-refresh", ["view:insights"])).toBe(false);
+    expect(isWorkerActive("bg:ci-watch", ["surface:fleet"])).toBe(false);
+    expect(isWorkerActive("bg:ci-watch", ["surface:tasks"])).toBe(false);
+    expect(MODULE_CAPABILITY_REGISTRY.mavi.workerIds).toEqual([]);
   });
 });

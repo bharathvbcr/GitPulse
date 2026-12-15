@@ -6,15 +6,9 @@ import type { SettingsSectionId } from "./settingsSections";
  *
  * The catalog answers "which controls exist" and the rail answers "which
  * pages exist". Neither says what a page holds until it is scrolled through,
- * and the long pages (Appearance, Agents, Keep Awake) run to two dozen
+ * and the long pages (Appearance, Agents, System) run to two dozen
  * controls. These groups are the pills across the top of each page and the
  * lines of the rail's hover tooltip.
- *
- * A group is the unit, not a single setting: a pill per control would put
- * thirty pills on Agents. Labels follow the page's own card headings, shortened
- * where a heading is too long for a pill, and name the cards that have no
- * heading. The settings in a group are catalog ids, in the order the page
- * draws them.
  *
  * SettingsModal.test.ts holds this list to the page: every catalog entry is in
  * exactly one group of its own section, and walking the groups in order visits
@@ -29,6 +23,7 @@ export interface SettingsGroup {
 }
 
 export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
+  // Appearance (zero duplicate terminal controls)
   { section: "appearance", label: "Theme and wallpaper", settings: ["theme", "theme-gallery", "wallpaper", "theme-file"] },
   { section: "appearance", label: "Brand mark", settings: ["appearance.logoStyle", "appearance.logoPalette"] },
   { section: "appearance", label: "Colors", settings: ["accent"] },
@@ -41,62 +36,58 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   },
   { section: "appearance", label: "Motion", settings: ["motion", "high-refresh"] },
   { section: "appearance", label: "Density", settings: ["density"] },
-  {
-    section: "appearance",
-    label: "Terminal",
-    settings: [
-      "terminal-screen-reader",
-      "terminal-gpu",
-      "terminal-option-as-meta",
-      "terminal-smooth-wheel",
-      "terminal-copy-on-select",
-      "terminal-agent-composer",
-      "terminal-scrollback",
-    ],
-  },
   { section: "appearance", label: "Interface", settings: ["timestamps", "branch-rows", "coach-marks", "walkthrough-replay"] },
 
+  // Modules & Workspace (merged layout, views, features, analysis)
   {
-    section: "layout",
-    label: "Background and startup",
-    settings: ["status-icon", "hide-dock", "status-icon-counts", "launch-at-login"],
+    section: "workspace",
+    label: "Modules & background work",
+    settings: [
+      "modules-overview",
+      "features-views",
+      "features-sections",
+      "features-surfaces",
+      "features-hide",
+      "features-background",
+    ],
   },
-  { section: "layout", label: "Header", settings: ["header-labels", "diagnostics-button"] },
-  { section: "layout", label: "Status bar", settings: ["status-bar", "language-bar", "harness-badges"] },
+  { section: "workspace", label: "Views & order", settings: ["view-visibility", "view-sections"] },
   {
-    section: "layout",
-    label: "Repository tabs",
-    settings: ["repo-tabs", "stack-worktree-tabs", "collapse-inactive-group-tabs", "collapse-inactive-include-shells"],
+    section: "workspace",
+    label: "Window frame",
+    settings: [
+      "status-icon",
+      "hide-dock",
+      "status-icon-counts",
+      "launch-at-login",
+      "header-labels",
+      "diagnostics-button",
+      "status-bar",
+      "language-bar",
+      "harness-badges",
+      "repo-tabs",
+      "stack-worktree-tabs",
+      "collapse-inactive-group-tabs",
+      "collapse-inactive-include-shells",
+      "workspace-chrome",
+    ],
   },
-  { section: "layout", label: "Workspace frame & widgets", settings: ["workspace-chrome"] },
+  { section: "workspace", label: "Repository startup", settings: ["auto-github-alerts", "auto-coverage"] },
 
-  { section: "views", label: "Views in the header", settings: ["view-visibility"] },
-  { section: "views", label: "Order, sections & surfaces", settings: ["view-sections"] },
-
-  { section: "features", label: "Views", settings: ["features-views"] },
-  { section: "features", label: "Sections", settings: ["features-sections"] },
-  { section: "features", label: "Surfaces", settings: ["features-surfaces"] },
-  { section: "features", label: "Interface elements", settings: ["features-hide"] },
-  { section: "features", label: "Background work", settings: ["features-background"] },
-
-  { section: "mods", label: "Installed mods & Safe Mode", settings: ["mods-manager"] },
+  // Terminal (single canonical owner)
   { section: "terminal", label: "Dock & new tab", settings: ["terminal-dock"] },
   { section: "terminal", label: "Font & scrollback", settings: ["terminal-type"] },
   { section: "terminal", label: "Input & rendering", settings: ["terminal-input"] },
-  { section: "profiles", label: "Workspace presets", settings: ["profiles-presets"] },
-  { section: "profiles", label: "Export & import", settings: ["profiles-portable"] },
 
-  { section: "keybindings", label: "Keybindings", settings: ["keybindings-editor"] },
-  { section: "keybindings", label: "Export & import", settings: ["config-portability"] },
+  // Git & Diff (merged graph, diff, hygiene)
+  { section: "git", label: "Graph", settings: ["graph-width", "ref-scope"] },
+  { section: "git", label: "Authors", settings: ["graph-avatars", "github-avatars"] },
+  { section: "git", label: "Opening a diff", settings: ["diff-layout", "diff-wrap", "diff-syntax", "diff-whitespace"] },
+  { section: "git", label: "Code display", settings: ["tab-width", "preferred-editor"] },
+  { section: "git", label: "Hygiene defaults", settings: ["hygiene-defaults"] },
+  { section: "git", label: "Global build cleaner", settings: ["global-cleaner"] },
 
-  { section: "graph", label: "Graph", settings: ["graph-width", "ref-scope"] },
-  { section: "graph", label: "Authors", settings: ["graph-avatars", "github-avatars"] },
-
-  { section: "diff", label: "Opening a diff", settings: ["diff-layout", "diff-wrap", "diff-syntax", "diff-whitespace"] },
-  { section: "diff", label: "Code display", settings: ["tab-width", "preferred-editor"] },
-
-  { section: "analysis", label: "When a repository opens", settings: ["auto-github-alerts", "auto-coverage"] },
-
+  // Agents & Tools (merged agents, mods)
   { section: "agents", label: "Agent defaults", settings: ["agent-defaults", "agent-isolation"] },
   {
     section: "agents",
@@ -128,24 +119,31 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   },
   { section: "agents", label: "Trust and plugins", settings: ["trusted-folders", "mcp-plugin"] },
   { section: "agents", label: "DevMap and Manvi", settings: ["external-tools"] },
+  { section: "agents", label: "Installed mods & Safe Mode", settings: ["mods-manager"] },
 
-  { section: "permissions", label: "Install & signing", settings: ["permissions-environment"] },
-  { section: "permissions", label: "System permissions", settings: ["permissions-macos"] },
-  { section: "permissions", label: "Trusted repositories", settings: ["permissions-repo-trust"] },
-  { section: "permissions", label: "Never requested", settings: ["permissions-privacy-label"] },
+  // Profiles & Sync
+  { section: "profiles", label: "Workspace presets", settings: ["profiles-presets"] },
+  { section: "profiles", label: "Saved profiles", settings: ["profiles-saved"] },
+  { section: "profiles", label: "Export & import", settings: ["profiles-portable"] },
 
-  { section: "hygiene", label: "Hygiene defaults", settings: ["hygiene-defaults"] },
-  { section: "hygiene", label: "Global build cleaner", settings: ["global-cleaner"] },
+  // Keybindings
+  { section: "keybindings", label: "Keybindings", settings: ["keybindings-editor"] },
+  { section: "keybindings", label: "Export & import", settings: ["config-portability"] },
 
-  { section: "awake", label: "Session status", settings: ["awake-session-control"] },
-  { section: "awake", label: "Lid-closed setup", settings: ["awake-setup"] },
+  // System & Privacy (merged permissions, awake, updates)
+  { section: "system", label: "Install & signing", settings: ["permissions-environment"] },
+  { section: "system", label: "System permissions", settings: ["permissions-macos"] },
+  { section: "system", label: "Trusted repositories", settings: ["permissions-repo-trust"] },
+  { section: "system", label: "Never requested", settings: ["permissions-privacy-label"] },
+  { section: "system", label: "Session status", settings: ["awake-session-control"] },
+  { section: "system", label: "Lid-closed setup", settings: ["awake-setup"] },
   {
-    section: "awake",
+    section: "system",
     label: "Session and screen",
     settings: ["awake-default-duration", "awake-auto-agents", "awake-keep-screen", "awake-tray-countdown"],
   },
   {
-    section: "awake",
+    section: "system",
     label: "When the lid closes",
     settings: [
       "awake-darken-display",
@@ -157,11 +155,10 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
       "awake-app-nap",
     ],
   },
-  { section: "awake", label: "Battery and heat", settings: ["awake-battery-floors", "awake-thermal-rules"] },
-  { section: "awake", label: "Browser throttling", settings: ["awake-browser-throttling"] },
-  { section: "awake", label: "iPhone Hotspot", settings: ["awake-hotspot"] },
-
-  { section: "updates", label: "Releases", settings: ["update-check", "update-betas", "update-now"] },
+  { section: "system", label: "Battery and heat", settings: ["awake-battery-floors", "awake-thermal-rules"] },
+  { section: "system", label: "Browser throttling", settings: ["awake-browser-throttling"] },
+  { section: "system", label: "iPhone Hotspot", settings: ["awake-hotspot"] },
+  { section: "system", label: "Releases", settings: ["update-check", "update-betas", "update-now"] },
 ];
 
 /** One group as the reader can see it right now: only the settings still on screen. */

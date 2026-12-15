@@ -1061,7 +1061,7 @@ pub(crate) fn install(host: WorkbenchState) {
         // `gh`, and the board's reads must not queue behind that.
         let mut held: Option<(Store, super::store_probe::FileId)> = None;
         while host.check_open().is_ok() {
-            let enabled = crate::tool_config::feature_enabled(FEATURE_ID);
+            let enabled = crate::tool_config::worker_enabled(FEATURE_ID);
             let open = watcher_store(&host, &mut held);
             let report = watcher.tick(enabled, open, &backend);
             if let Some(report) = report.filter(|report| *report != Report::default()) {

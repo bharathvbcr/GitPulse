@@ -233,6 +233,10 @@ export interface Metric<T> {
   invalidate(repoPath: string, change?: RepoChange | null): void;
   /** Automatic measurements follow the application's visible repository. */
   setScope(scope: BackgroundScope | null): void;
+  /** Enable or pause automatic background refreshes; pausing cancels queued timers immediately. */
+  setBackgroundEnabled(enabled: boolean): void;
+  /** Cancel all pending non-manual refresh timers immediately. */
+  cancelPending(): void;
   /** Drops all state and pending timers for one repository. */
   forget(repoPath: string): void;
   /** Drops everything. Cancels pending timers; in-flight work is ignored. */
@@ -296,6 +300,7 @@ export function createMetric<T>(
   // Insertion-ordered, so the head is the least recently touched repository.
   const cells = new Map<string, Cell<T>>();
   let disposed = false;
+  let backgroundEnabled = true;
   let scope: BackgroundScope | null = null;
 
   /**
@@ -332,7 +337,7 @@ export function createMetric<T>(
   }
 
   function canMeasureAutomatically(repoPath: string, cell: Cell<T>): boolean {
-    return cell.listeners.size > 0 && (scope === null ||
+    return backgroundEnabled && cell.listeners.size > 0 && (scope === null ||
       (scope.visible && scope.activeKey === repoPath && scope.retainedKeys.includes(repoPath)));
   }
 
@@ -585,6 +590,27 @@ export function createMetric<T>(
       }
     },
 
+    setBackgroundEnabled(enabled): void {
+      backgroundEnabled = enabled;
+      if (!enabled) {
+        for (const cell of cells.values()) {
+          if (!cell.pendingManual) {
+            cancelTimer(cell);
+            cell.pending = false;
+          }
+        }
+      }
+    },
+
+    cancelPending(): void {
+      for (const cell of cells.values()) {
+        if (!cell.pendingManual) {
+          cancelTimer(cell);
+          cell.pending = false;
+        }
+      }
+    },
+
     forget(repoPath): void {
       const cell = cells.get(repoPath);
       if (!cell) return;
@@ -620,6 +646,8 @@ export function createMetric<T>(
 export interface MetricRegistry {
   register(metric: Metric<unknown>): void;
   setScope(scope: BackgroundScope | null): void;
+  setBackgroundEnabled(enabled: boolean): void;
+  cancelPending(): void;
   /** Route a `repo-changed` event to every metric that depends on `change`. */
   invalidate(repoPath: string, change?: RepoChange | null): void;
   /** A repository was closed: drop its state everywhere. */
@@ -631,16 +659,25 @@ export interface MetricRegistry {
 export function createMetricRegistry(): MetricRegistry {
   const metrics: Metric<unknown>[] = [];
   let scope: BackgroundScope | null = null;
+  let backgroundEnabled = true;
   return {
     register(metric) {
       if (!metrics.includes(metric)) {
         metrics.push(metric);
         metric.setScope(scope);
+        metric.setBackgroundEnabled(backgroundEnabled);
       }
     },
     setScope(next) {
       scope = next ? { ...next, retainedKeys: [...next.retainedKeys] } : null;
       for (const metric of metrics) metric.setScope(scope);
+    },
+    setBackgroundEnabled(enabled) {
+      backgroundEnabled = enabled;
+      for (const metric of metrics) metric.setBackgroundEnabled(enabled);
+    },
+    cancelPending() {
+      for (const metric of metrics) metric.cancelPending();
     },
     invalidate(repoPath, change) {
       for (const metric of metrics) metric.invalidate(repoPath, change);

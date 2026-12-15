@@ -1477,9 +1477,25 @@ where
     )
 }
 
-/// Background work the person can turn off from Settings → Features, by id.
+/// Background work the person can turn off from Settings → Modules & Workspace, by id.
 /// Mirrored by the frontend's background catalog (a parity test pins both).
-pub const KNOWN_BACKGROUND_FEATURES: &[&str] = &["bg:ci-watch", "bg:devmap-live-refresh"];
+pub const KNOWN_BACKGROUND_FEATURES: &[&str] = &[
+    "bg:ci-watch",
+    "bg:devmap-live-refresh",
+    "bg:docs-live-refresh",
+    "bg:metrics-refresh",
+];
+
+/// Owning module feature IDs for each background worker. Disabling either the
+/// worker itself or any of its owning module features suppresses the worker.
+/// Mirrored by `MODULE_CAPABILITY_REGISTRY` in `src/lib/features/catalog.ts`
+/// (enforced by `src/lib/features/featureParity.test.ts`).
+pub const WORKER_MODULE_DEPENDENCIES: &[(&str, &[&str])] = &[
+    ("bg:ci-watch", &["surface:fleet", "surface:tasks"]),
+    ("bg:devmap-live-refresh", &["view:code", "section:code:map"]),
+    ("bg:docs-live-refresh", &["view:code", "section:code:map"]),
+    ("bg:metrics-refresh", &["view:insights"]),
+];
 
 /// Whole surfaces the person can turn off (`surface:<name>`): the planes
 /// beside the repository views. Mirrored by the frontend's catalog (a parity
@@ -4069,6 +4085,38 @@ pub fn feature_enabled(id: &str) -> bool {
     })
 }
 
+/// Evaluates whether `worker_id` is enabled against a concrete disabled list:
+/// true only when neither the worker itself nor any of its owning module
+/// features in [`WORKER_MODULE_DEPENDENCIES`] is disabled.
+fn worker_enabled_in(worker_id: &str, disabled: &[String], unreadable: bool) -> bool {
+    if unreadable {
+        return true;
+    }
+    if disabled.iter().any(|off| off == worker_id) {
+        return false;
+    }
+    if let Some((_, deps)) = WORKER_MODULE_DEPENDENCIES
+        .iter()
+        .find(|(id, _)| *id == worker_id)
+    {
+        for dep in *deps {
+            if !PINNED_FEATURES.contains(dep) && disabled.iter().any(|off| off == dep) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Whether the background worker `worker_id` may run: evaluates both the worker
+/// toggle itself and its owning module toggles in [`WORKER_MODULE_DEPENDENCIES`].
+/// Fails open on an unreadable config, matching [`feature_enabled`].
+pub fn worker_enabled(worker_id: &str) -> bool {
+    load().map_or(true, |cfg| {
+        worker_enabled_in(worker_id, &cfg.features.disabled, cfg.features.unreadable)
+    })
+}
+
 /// Replaces the disabled list. Refused while the block is unreadable and when
 /// an id fails the shape or bounds. Ids this build does not know are kept.
 pub fn set_features(disabled: Vec<String>) -> Result<(), String> {
@@ -4888,8 +4936,48 @@ mod tests {
             assert!(view.disabled.is_empty() && !view.unreadable && view.error.is_none());
             assert_eq!(
                 view.known_background,
-                ["bg:ci-watch", "bg:devmap-live-refresh"]
+                [
+                    "bg:ci-watch",
+                    "bg:devmap-live-refresh",
+                    "bg:docs-live-refresh",
+                    "bg:metrics-refresh"
+                ]
             );
+        });
+    }
+
+    #[test]
+    fn worker_enabled_respects_worker_and_owning_module_toggles() {
+        with_temp_config(|path| {
+            write_raw(path, r#"{"version":1}"#);
+            assert!(worker_enabled("bg:devmap-live-refresh"));
+            assert!(worker_enabled("bg:docs-live-refresh"));
+            assert!(worker_enabled("bg:metrics-refresh"));
+            assert!(worker_enabled("bg:ci-watch"));
+
+            set_features(vec!["section:code:map".into()]).unwrap();
+            assert!(!worker_enabled("bg:devmap-live-refresh"));
+            assert!(!worker_enabled("bg:docs-live-refresh"));
+            assert!(worker_enabled("bg:metrics-refresh"));
+            assert!(worker_enabled("bg:ci-watch"));
+
+            set_features(vec!["view:code".into()]).unwrap();
+            assert!(!worker_enabled("bg:devmap-live-refresh"));
+            assert!(!worker_enabled("bg:docs-live-refresh"));
+
+            set_features(vec!["view:insights".into()]).unwrap();
+            assert!(!worker_enabled("bg:metrics-refresh"));
+            assert!(worker_enabled("bg:devmap-live-refresh"));
+
+            set_features(vec!["surface:fleet".into()]).unwrap();
+            assert!(!worker_enabled("bg:ci-watch"));
+
+            set_features(vec!["surface:tasks".into()]).unwrap();
+            assert!(!worker_enabled("bg:ci-watch"));
+
+            set_features(vec!["bg:docs-live-refresh".into()]).unwrap();
+            assert!(!worker_enabled("bg:docs-live-refresh"));
+            assert!(worker_enabled("bg:devmap-live-refresh"));
         });
     }
 

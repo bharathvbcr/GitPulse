@@ -72,11 +72,11 @@ describe("matchSettings", () => {
   });
 
   it("keeps a whole category when the category's own name matches", () => {
-    // Searching "graph" should hand back the Graph panel intact, not just the
+    // Searching "git" should hand back the Git & Diff panel intact, not just the
     // rows that happen to repeat the word.
-    const graph = SETTINGS_CATALOG.filter((entry) => entry.section === "graph");
-    expect(matchSettings("graph").settings).toEqual(
-      expect.arrayContaining(graph.map((entry) => entry.id)),
+    const git = SETTINGS_CATALOG.filter((entry) => entry.section === "git");
+    expect(matchSettings("git").settings).toEqual(
+      expect.arrayContaining(git.map((entry) => entry.id)),
     );
   });
 
@@ -238,13 +238,13 @@ describe("search on a host missing a capability", () => {
       }),
     );
     expect(result.settings).toContain("hide-dock");
-    expect(result.sections).toContain("layout");
+    expect(result.sections).toContain("workspace");
   });
 
   it("keeps a whole-section match free of unsupported controls", () => {
-    // "layout" matches the section by name, which keeps all of its controls —
+    // "workspace" matches the section by name, which keeps all of its controls —
     // that shortcut must still not resurrect a gated one.
-    const result = matchSettings("layout", WITHOUT_DOCK);
+    const result = matchSettings("workspace", WITHOUT_DOCK);
     expect(result.settings).not.toContain("hide-dock");
   });
 
