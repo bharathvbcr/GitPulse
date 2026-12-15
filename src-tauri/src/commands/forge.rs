@@ -198,6 +198,46 @@ pub async fn cmd_github_pr_diff(
     off_thread(move || crate::github::fetch_pull_request_diff(&repo_path, number)).await
 }
 
+/// Runs Manvi's `work.review.pr` for a pull request after explicit third-party
+/// egress consent, then verifies `PRReviewAttestation` and `redaction` metadata
+/// before returning findings and verdict to the UI.
+#[tauri::command(async)]
+#[allow(clippy::too_many_arguments)]
+pub async fn cmd_github_pr_review(
+    state: tauri::State<'_, crate::workbench::WorkbenchState>,
+    repo_path: String,
+    number: u64,
+    base_ref: String,
+    head_oid: String,
+    repository: String,
+    title: String,
+    description: String,
+    consent_granted: bool,
+    max_spend_nano_usd: Option<i64>,
+) -> Result<crate::github::pr_review::PrReviewResponse, IpcError> {
+    let workbench = state.inner().clone();
+    off_thread(move || {
+        let started = std::time::Instant::now();
+        let params = crate::github::pr_review::build_pr_review_params(
+            &repo_path,
+            number,
+            &base_ref,
+            &head_oid,
+            &repository,
+            &title,
+            &description,
+            consent_granted,
+            max_spend_nano_usd,
+        )?;
+        let raw = workbench
+            .call_pr_review(params)
+            .map_err(|e| CommandError::plain(e.message))?;
+        let elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+        crate::github::pr_review::parse_and_verify_pr_review_result(raw, elapsed_ms)
+    })
+    .await
+}
+
 /// Creates, reviews or merges a pull request through gh. Each is published
 /// on GitHub, so the frontend confirms first. The argv is built once, judged,
 /// and that same argv is what runs.

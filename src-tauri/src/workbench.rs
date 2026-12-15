@@ -1111,6 +1111,11 @@ impl WorkbenchState {
         self.call_worker(worker, method, params)
     }
 
+    /// Invokes Manvi's `work.review.pr` on the active profile worker.
+    pub(crate) fn call_pr_review(&self, params: Value) -> Result<Value, WorkbenchError> {
+        self.worker_call_current("work.review.pr", params)
+    }
+
     fn current_worker(
         &self,
     ) -> Result<Arc<crate::harness::sidecar::ProfileConnection>, WorkbenchError> {

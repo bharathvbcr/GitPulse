@@ -13,6 +13,8 @@
     comments?: readonly ReviewComment[];
     onAddComment?: (input: Omit<AddReviewCommentInput, "scopeKey">) => void;
     onRemoveComment?: (id: string) => void;
+    /** Optional file and line citation to expand and highlight (e.g. from an AI PR review finding). */
+    focusTarget?: { path: string; line?: number | null } | null;
   }
 
   let {
@@ -25,6 +27,7 @@
     comments = [],
     onAddComment,
     onRemoveComment,
+    focusTarget = null,
   }: Props = $props();
 
   let draftAnchor = $state<{
@@ -107,6 +110,18 @@
     expandedMap = initial;
     lineLimits = {};
     fileFilter = "";
+  });
+
+  $effect(() => {
+    if (!focusTarget?.path) return;
+    const targetPath = focusTarget.path;
+    const idx = files.findIndex((f) => f.path === targetPath || f.oldPath === targetPath);
+    if (idx < 0) return;
+    const key = `${idx}:${files[idx].path}`;
+    expandedMap = { ...expandedMap, [key]: true };
+    if (focusTarget.line && focusTarget.line > MAX_LINES_PER_FILE) {
+      lineLimits = { ...lineLimits, [key]: MAX_RENDERED_LINES_PER_FILE };
+    }
   });
 
   function isExpanded(key: string): boolean {
@@ -267,14 +282,18 @@
                       {@const lineNum = side === "old" ? (line.oldLine ?? 0) : (line.newLine ?? line.oldLine ?? 0)}
                       {@const rowKey = `${key}:${hunkIdx}:${lineIdx}`}
                       {@const lineComments = lineNum > 0 ? commentsForLine(file.path, lineNum, side) : []}
+                      {@const isFocusedLine = Boolean(focusTarget && focusTarget.path === file.path && focusTarget.line && (line.newLine === focusTarget.line || line.oldLine === focusTarget.line))}
                       <div
-                        class="group flex items-stretch whitespace-pre {line.kind === 'add'
-                          ? 'bg-ok/10 text-text'
-                          : line.kind === 'del'
-                            ? 'bg-danger/10 text-text'
-                            : line.kind === 'meta'
-                              ? 'text-textMuted italic'
-                              : 'text-textMuted'}"
+                        data-focused-line={isFocusedLine ? "true" : undefined}
+                        class="group flex items-stretch whitespace-pre {isFocusedLine
+                          ? 'bg-accent/20 ring-1 ring-inset ring-accent/50 text-text'
+                          : line.kind === 'add'
+                            ? 'bg-ok/10 text-text'
+                            : line.kind === 'del'
+                              ? 'bg-danger/10 text-text'
+                              : line.kind === 'meta'
+                                ? 'text-textMuted italic'
+                                : 'text-textMuted'}"
                       >
                         {#if onAddComment && lineNum > 0 && line.kind !== "meta"}
                           <button

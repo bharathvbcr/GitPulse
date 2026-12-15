@@ -204,6 +204,16 @@ export interface PullRequestInfo {
   head_owner?: string;
 }
 
+/** One CI check entry from `gh pr view --json statusCheckRollup`. Mirrors `PullRequestCheck` in src-tauri/src/github/mod.rs. */
+export interface PullRequestCheck {
+  name: string;
+  /** Normalized fail-closed status: `success`, `failure`, `pending`, `skipped`, or `unknown`. */
+  status: string;
+  /** Raw uppercased conclusion/state/status string from GitHub, empty when absent. */
+  raw_state: string;
+  details_url: string;
+}
+
 /** Mirrors `PullRequestDetail` in src-tauri/src/github/mod.rs (`gh pr view`). */
 export interface PullRequestDetail {
   number: number;
@@ -225,6 +235,7 @@ export interface PullRequestDetail {
   merge_state: string;
   review_decision: string;
   ci_status: string;
+  checks: PullRequestCheck[];
 }
 
 /** Mirrors `PullRequestDiff` in src-tauri/src/github/mod.rs (`gh pr diff`). */

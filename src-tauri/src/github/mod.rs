@@ -9,6 +9,7 @@ pub mod avatars;
 pub mod ci_watch_playbook;
 pub mod forge;
 pub mod outcome;
+pub mod pr_review;
 pub mod pr_worktree;
 /// Used by the crash report's commands, which only the app registers.
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
@@ -807,8 +808,89 @@ fn check_state_is_failure(state: &str) -> bool {
 fn check_state_is_pending(state: &str) -> bool {
     matches!(
         state,
-        "PENDING" | "IN_PROGRESS" | "QUEUED" | "EXPECTED" | "WAITING"
+        "PENDING" | "IN_PROGRESS" | "QUEUED" | "EXPECTED" | "WAITING" | "REQUESTED"
     )
+}
+
+/// Explicit passing states allowlist. Only checks that demonstrably ran and
+/// passed belong here; skipped, neutral, and unrecognized states never pass.
+fn check_state_is_passing(state: &str) -> bool {
+    matches!(state, "SUCCESS" | "COMPLETED")
+}
+
+/// States for checks that were skipped or returned neutral rather than passing.
+fn check_state_is_skipped(state: &str) -> bool {
+    matches!(state, "SKIPPED" | "NEUTRAL")
+}
+
+/// Extracts a non-null, non-empty trimmed string property from a JSON object.
+fn non_null_str<'a>(check: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    check
+        .get(key)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// Resolves the effective uppercased state of one CheckRun or StatusContext,
+/// filtering out JSON `null` values before falling back from `conclusion` to
+/// `status`.
+fn resolve_check_raw_state(check: &serde_json::Value) -> String {
+    non_null_str(check, "state")
+        .or_else(|| non_null_str(check, "conclusion"))
+        .or_else(|| non_null_str(check, "status"))
+        .unwrap_or("")
+        .to_ascii_uppercase()
+}
+
+/// Fail-closed classification of a single uppercased GitHub check state.
+fn classify_check_state(state: &str) -> &'static str {
+    if state.is_empty() {
+        "unknown"
+    } else if check_state_is_failure(state) {
+        "failure"
+    } else if check_state_is_pending(state) {
+        "pending"
+    } else if check_state_is_passing(state) {
+        "success"
+    } else if check_state_is_skipped(state) {
+        "skipped"
+    } else {
+        "unknown"
+    }
+}
+
+/// Extracts structured per-check status entries from `statusCheckRollup`.
+fn extract_pr_checks(value: &Option<serde_json::Value>) -> Vec<PullRequestCheck> {
+    let Some(v) = value else {
+        return Vec::new();
+    };
+    let checks = match v {
+        serde_json::Value::Array(items) => items.as_slice(),
+        other => std::slice::from_ref(other),
+    };
+    checks
+        .iter()
+        .enumerate()
+        .map(|(idx, check)| {
+            let name = non_null_str(check, "name")
+                .or_else(|| non_null_str(check, "context"))
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("check-{}", idx + 1));
+            let raw_state = resolve_check_raw_state(check);
+            let status = classify_check_state(&raw_state).to_string();
+            let details_url = non_null_str(check, "detailsUrl")
+                .or_else(|| non_null_str(check, "targetUrl"))
+                .unwrap_or("")
+                .to_string();
+            PullRequestCheck {
+                name,
+                status,
+                raw_state,
+                details_url,
+            }
+        })
+        .collect()
 }
 
 fn summarize_checks(value: &Option<serde_json::Value>) -> String {
@@ -816,8 +898,8 @@ fn summarize_checks(value: &Option<serde_json::Value>) -> String {
         return "unknown".into();
     };
     let checks = match v {
-        serde_json::Value::Array(items) => items.clone(),
-        other => vec![other.clone()],
+        serde_json::Value::Array(items) => items.as_slice(),
+        other => std::slice::from_ref(other),
     };
     if checks.is_empty() {
         return "none".into();
@@ -825,25 +907,16 @@ fn summarize_checks(value: &Option<serde_json::Value>) -> String {
     let mut pending = false;
     let mut failed = false;
     let mut unknown = false;
-    for check in &checks {
-        let state = check
-            .get("state")
-            .or_else(|| check.get("conclusion"))
-            .or_else(|| check.get("status"))
-            .and_then(|s| s.as_str())
-            .unwrap_or("")
-            .to_ascii_uppercase();
-        if state.is_empty() {
-            // An entry with no readable state is a check we could not run
-            // our logic on — it must never count as a pass.
-            unknown = true;
-        } else if check_state_is_failure(&state) {
-            failed = true;
-        } else if check_state_is_pending(&state) {
-            pending = true;
+    let mut skipped = false;
+    for check in checks {
+        let raw_state = resolve_check_raw_state(check);
+        match classify_check_state(&raw_state) {
+            "failure" => failed = true,
+            "pending" => pending = true,
+            "skipped" => skipped = true,
+            "success" => {}
+            _ => unknown = true,
         }
-        // SUCCESS / NEUTRAL / SKIPPED / COMPLETED fall through as passing:
-        // a rollup of only those genuinely has nothing red or in flight.
     }
     if failed {
         "failure".into()
@@ -851,6 +924,8 @@ fn summarize_checks(value: &Option<serde_json::Value>) -> String {
         "pending".into()
     } else if unknown {
         "unknown".into()
+    } else if skipped {
+        "skipped".into()
     } else {
         "success".into()
     }
@@ -2795,6 +2870,17 @@ pub fn execute_outbox_update_issue(
     }
 }
 
+/// One CI check entry from `gh pr view --json statusCheckRollup`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestCheck {
+    pub name: String,
+    /// Normalized fail-closed status: `success`, `failure`, `pending`, `skipped`, or `unknown`.
+    pub status: String,
+    /// Raw uppercased conclusion/state/status string from GitHub, empty when absent.
+    pub raw_state: String,
+    pub details_url: String,
+}
+
 /// One pull request in detail, from `gh pr view`: what a reader needs before
 /// reviewing or merging it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2823,6 +2909,8 @@ pub struct PullRequestDetail {
     pub merge_state: String,
     pub review_decision: String,
     pub ci_status: String,
+    #[serde(default)]
+    pub checks: Vec<PullRequestCheck>,
 }
 
 /// How much of a pull request's description the detail view carries.
@@ -2907,6 +2995,7 @@ fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
         merge_state: pr.merge_state_status,
         review_decision: pr.review_decision.unwrap_or_default(),
         ci_status: summarize_checks(&pr.status_check_rollup),
+        checks: extract_pr_checks(&pr.status_check_rollup),
     })
 }
 
@@ -4061,6 +4150,43 @@ mod tests {
             {"conclusion": "SUCCESS"}, {"weird": 1}
         ]));
         assert_eq!(summarize_checks(&mixed), "unknown");
+    }
+
+    /// Regression: SKIPPED, NEUTRAL, unrecognized states, and CheckRuns with
+    /// `status: "IN_PROGRESS"` and `conclusion: null` must fail closed and
+    /// never read as passing.
+    #[test]
+    fn skipped_neutral_unrecognized_and_null_conclusion_in_progress_fail_closed() {
+        let in_progress_null = Some(serde_json::json!([
+            {"status": "IN_PROGRESS", "conclusion": null}
+        ]));
+        assert_eq!(summarize_checks(&in_progress_null), "pending");
+
+        let skipped = Some(serde_json::json!([
+            {"status": "COMPLETED", "conclusion": "SKIPPED"}
+        ]));
+        assert_eq!(summarize_checks(&skipped), "skipped");
+
+        let neutral = Some(serde_json::json!([
+            {"status": "COMPLETED", "conclusion": "NEUTRAL"}
+        ]));
+        assert_eq!(summarize_checks(&neutral), "skipped");
+
+        let mixed_pass_and_skipped = Some(serde_json::json!([
+            {"status": "COMPLETED", "conclusion": "SUCCESS"},
+            {"status": "COMPLETED", "conclusion": "SKIPPED"}
+        ]));
+        assert_eq!(summarize_checks(&mixed_pass_and_skipped), "skipped");
+
+        let unrecognized = Some(serde_json::json!([
+            {"status": "COMPLETED", "conclusion": "BOGUS_STATE"}
+        ]));
+        assert_eq!(summarize_checks(&unrecognized), "unknown");
+
+        let completed_without_conclusion = Some(serde_json::json!([
+            {"status": "COMPLETED", "conclusion": null}
+        ]));
+        assert_eq!(summarize_checks(&completed_without_conclusion), "success");
     }
 
     #[test]

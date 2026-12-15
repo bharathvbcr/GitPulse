@@ -23,6 +23,14 @@
     withVerdict,
   } from "../../github/prActions";
   import type { PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff } from "../../github/types";
+  import {
+    confirmAndRunPrReview,
+    verifyPrReviewResult,
+    type PrReviewAttestationVerification,
+    type PrReviewResponse,
+  } from "../../github/prReview";
+  import PrChecksStrip from "./PrChecksStrip.svelte";
+  import PrReviewSection from "./PrReviewSection.svelte";
   import { shortHash } from "../../format";
   import UnifiedPatchView from "../UnifiedPatchView.svelte";
   import {
@@ -178,6 +186,33 @@
   let diffGuard: AsyncGuard | null = null;
   let loadedDiffKey = "";
   let sendingComments = $state(false);
+  let diffFocusTarget = $state<{ path: string; line?: number | null } | null>(null);
+
+  let aiReviewRunning = $state(false);
+  let aiReviewError = $state<string | null>(null);
+  let aiReviewResult = $state<PrReviewResponse | null>(null);
+  let aiReviewVerification = $state<PrReviewAttestationVerification | null>(null);
+
+  async function runAiReview() {
+    if (!detail || busy || locked || aiReviewRunning) return;
+    aiReviewError = null;
+    aiReviewRunning = true;
+    try {
+      const response = await confirmAndRunPrReview(repoPath, detail, slug);
+      if (!response) return;
+      aiReviewResult = response;
+      aiReviewVerification = await verifyPrReviewResult(response);
+    } catch (error) {
+      aiReviewError = failure("run", `AI review for #${number}`, error);
+    } finally {
+      aiReviewRunning = false;
+    }
+  }
+
+  function jumpToFileLine(path: string, line: number) {
+    diffFocusTarget = { path, line };
+    selectTab("files");
+  }
 
   const reviewScopeKey = $derived(`pr:${repoPath}:${number}:${detail?.head_oid ?? ""}`);
   const prComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
@@ -248,6 +283,11 @@
     diffLoading = false;
     diffError = null;
     loadedDiffKey = "";
+    diffFocusTarget = null;
+    aiReviewRunning = false;
+    aiReviewError = null;
+    aiReviewResult = null;
+    aiReviewVerification = null;
     return () => {
       diffGuard?.cancel();
     };
@@ -274,7 +314,7 @@
       <span>by {detail.author || "unknown"}</span>
       <span>{detail.head_ref} → {detail.base_ref} @ {shortHash(detail.head_oid)}</span>
       <span><span class="text-ok">+{detail.additions}</span> <span class="text-danger">−{detail.deletions}</span> in {detail.changed_files} files</span>
-      <span>CI {detail.ci_status}</span>
+      <PrChecksStrip ciStatus={detail.ci_status} checks={detail.checks ?? []} />
       <span>{detail.mergeable.toLowerCase()} · {detail.merge_state.toLowerCase()}</span>
       {#if detail.review_decision}<span>{detail.review_decision.toLowerCase().replace("_", " ")}</span>{/if}
       {#if !open}<span class="gp-chip" data-tone="neutral">{detail.state.toLowerCase()}</span>{/if}
@@ -369,6 +409,7 @@
           totalBytes={diff.total_bytes}
           emptyMessage="No textual file changes in this pull request."
           comments={prComments}
+          focusTarget={diffFocusTarget}
           onAddComment={addPrComment}
           onRemoveComment={removePrComment}
         />
@@ -382,6 +423,17 @@
     {:else}
       <div class="text-textMuted italic">No description.</div>
     {/if}
+
+    <PrReviewSection
+      headOid={detail.head_oid}
+      busy={busy || locked}
+      reviewRunning={aiReviewRunning}
+      reviewError={aiReviewError}
+      result={aiReviewResult}
+      verification={aiReviewVerification}
+      onRunReview={() => void runAiReview()}
+      onJumpToFileLine={jumpToFileLine}
+    />
 
     <div class="flex flex-wrap gap-1.5">
       <button

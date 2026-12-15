@@ -78,6 +78,7 @@ pub(crate) fn op_deadline(op: &str) -> Duration {
         "work.enhancements.refine" => REFINE_TIMEOUT,
         "work.assist.complete" => ASSIST_TIMEOUT,
         "work.scan.gaps" => SCAN_START_TIMEOUT,
+        "work.review.pr" => MAX_ADVERTISED_TIMEOUT,
         _ => DEFAULT_CALL_TIMEOUT,
     }
 }
@@ -3054,6 +3055,7 @@ fn missing_op_message(op: &str) -> String {
         }
         "work.runs.managed.continue" => "follow-ups to a managed run",
         "work.assist.complete" => "GitPulse's AI features through Manvi",
+        "work.review.pr" => "automated pull request review",
         _ => "task enhancements",
     };
     format!("This Manvi binary does not advertise {op}. Update Manvi to use {feature}.")
@@ -3354,6 +3356,7 @@ impl ProfileConnection {
                 | "work.scan.cancel"
                 | "work.tasks.suggest"
                 | "work.tasks.organize"
+                | "work.review.pr"
         ) {
             return Err(HarnessError::Protocol(
                 "unsupported profile worker operation".into(),
@@ -5745,6 +5748,26 @@ done
             .is_err());
         assert!(connection.slot.lock().unwrap().sidecar.is_none());
         assert!(connection.shutdown());
+    }
+
+    #[test]
+    fn profile_connection_allows_work_review_pr_through_allowlist() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let connection = ProfileConnection::new(dir.path().join("profile.sqlite"), None).unwrap();
+        // Shut down before calling so an allowlisted op reaches the closing
+        // check (`Unavailable`) without spawning a child, while an unlisted op
+        // is rejected earlier with `Protocol("unsupported profile worker operation")`.
+        assert!(connection.shutdown());
+        let err = connection
+            .call("work.review.pr", serde_json::json!({}))
+            .unwrap_err();
+        assert!(
+            matches!(err, HarnessError::Unavailable(_)),
+            "work.review.pr should pass call_within allowlist and reach closing check, got: {err:?}"
+        );
+        let msg = missing_op_message("work.review.pr");
+        assert!(msg.contains("work.review.pr"), "{msg}");
+        assert!(msg.contains("automated pull request review"), "{msg}");
     }
 
     /// A fake `manvi serve` with managed lanes: every request is handled in the
