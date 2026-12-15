@@ -280,6 +280,7 @@ describe("report alignment (A3)", () => {
       unregistered: [] as string[],
       annotatedCount: 95,
       ungranted: [] as string[] | null,
+      popoutUngranted: [] as string[] | null,
       hostWorkbench: null,
       ok: true,
     };
@@ -568,6 +569,78 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     const granted = runContractCheck({ libPath, srcDirs: [frontend] });
     expect(granted.ungranted).toEqual([]);
     expect(granted.violations.filter((v) => v.startsWith("ungranted:"))).toEqual([]);
+  });
+
+  it("fails when popout.json omits a permission from default.json and passes once synced", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "gp-popout-parity-"));
+    tempDirs.push(dir);
+    const srcDir = path.join(dir, "src-tauri", "src");
+    await mkdir(srcDir, { recursive: true });
+    await writeFile(
+      path.join(srcDir, "lib.rs"),
+      "fn main() {\n  tauri::generate_handler![commands::cmd_granted];\n}\n",
+    );
+    await writeFile(
+      path.join(srcDir, "commands.rs"),
+      "#[tauri::command]\npub fn cmd_granted() {}\n",
+    );
+    const frontend = path.join(dir, "src");
+    await mkdir(frontend, { recursive: true });
+    await writeFile(path.join(frontend, "app.ts"), 'invoke("cmd_granted");\n');
+    const libPath = path.join(srcDir, "lib.rs");
+
+    const capabilities = path.join(dir, "src-tauri", "capabilities");
+    await mkdir(capabilities, { recursive: true });
+    const defaultPermissions = [
+      "core:event:default",
+      "core:window:allow-create",
+      allowPermissionFor("cmd_granted"),
+    ];
+    await writeFile(
+      path.join(capabilities, "default.json"),
+      JSON.stringify({ identifier: "default", windows: ["main"], permissions: defaultPermissions }),
+    );
+
+    // Without popout.json in a synthetic fixture, the parity check is skipped cleanly.
+    const withoutPopout = runContractCheck({ libPath, srcDirs: [frontend] });
+    expect(withoutPopout.popoutUngranted).toBeNull();
+    expect(withoutPopout.ok).toBe(true);
+    expect(formatReport(withoutPopout, "lib.rs")).toMatch(/popout ungranted\s*: not checked/);
+
+    // When popout.json omits a permission from default.json, the contract check fails.
+    await writeFile(
+      path.join(capabilities, "popout.json"),
+      JSON.stringify({
+        identifier: "popout",
+        windows: ["waylode-popout-*"],
+        permissions: ["core:event:default", allowPermissionFor("cmd_granted")],
+      }),
+    );
+    const drifted = runContractCheck({ libPath, srcDirs: [frontend] });
+    expect(drifted.ok).toBe(false);
+    expect(drifted.popoutUngranted).toEqual(["core:window:allow-create"]);
+    expect(drifted.violations).toContainEqual(
+      expect.stringContaining('popout-ungranted: "core:window:allow-create"'),
+    );
+    expect(formatReport(drifted, "lib.rs")).toContain("popout ungranted permissions:");
+
+    // Once popout.json grants all permissions from default.json, the contract check passes.
+    await writeFile(
+      path.join(capabilities, "popout.json"),
+      JSON.stringify({
+        identifier: "popout",
+        windows: ["waylode-popout-*"],
+        permissions: [
+          "core:event:default",
+          { identifier: "core:window:allow-create" },
+          allowPermissionFor("cmd_granted"),
+        ],
+      }),
+    );
+    const synced = runContractCheck({ libPath, srcDirs: [frontend] });
+    expect(synced.ok).toBe(true);
+    expect(synced.popoutUngranted).toEqual([]);
+    expect(synced.violations.filter((v) => v.startsWith("popout-ungranted:"))).toEqual([]);
   });
 
   it("reports multiplexed HostWorkbenchMethod sub-commands over cmd_workbench_request and fails on drift", async () => {

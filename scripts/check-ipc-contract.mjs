@@ -14,7 +14,10 @@
  *       call site): reported as manual-review and failed loudly instead of
  *       silently passing an unverified seam, or
  *   (d) an invoked, registered command that src-tauri/capabilities/default.json
- *       does not grant (`allow-cmd-*`): Tauri refuses it for the main window.
+ *       does not grant (`allow-cmd-*`): Tauri refuses it for the main window, or
+ *   (e) a permission granted in src-tauri/capabilities/default.json that is
+ *       missing from src-tauri/capabilities/popout.json: Tauri refuses it in
+ *       detached popout windows (`waylode-popout-*`).
  *
  * Exit codes: 0 contract holds · 1 contract violation · 2 internal error.
  *
@@ -60,12 +63,43 @@ export function capabilitiesPathFor(libPath) {
 }
 
 /**
+ * The detached popout window's capability file, beside `default.json`. Popout
+ * windows mount the same DiffViewer and TerminalPanel views as the main window,
+ * so any permission granted in `default.json` must also be granted here.
+ *
+ * @param {string} libPath
+ */
+export function popoutCapabilitiesPathFor(libPath) {
+  return path.resolve(path.dirname(libPath), "..", "capabilities", "popout.json");
+}
+
+/**
  * Tauri's generated permission for a command: `cmd_foo_bar` -> `allow-cmd-foo-bar`.
  *
  * @param {string} command
  */
 export function allowPermissionFor(command) {
   return `allow-${command.replace(/_/g, "-")}`;
+}
+
+/**
+ * Extract permission identifiers from a Tauri capability manifest.
+ * Returns null when the file does not exist.
+ *
+ * @param {string} capabilitiesPath
+ * @returns {Set<string> | null}
+ */
+function readCapabilityPermissions(capabilitiesPath) {
+  if (!existsSync(capabilitiesPath)) return null;
+  const capability = JSON.parse(readFileSync(capabilitiesPath, "utf8"));
+  const permissions = Array.isArray(capability?.permissions) ? capability.permissions : [];
+  /** @type {Set<string>} */
+  const granted = new Set();
+  for (const entry of permissions) {
+    if (typeof entry === "string") granted.add(entry);
+    else if (entry && typeof entry.identifier === "string") granted.add(entry.identifier);
+  }
+  return granted;
 }
 
 /**
@@ -79,17 +113,28 @@ export function allowPermissionFor(command) {
  * @returns {string[] | null}
  */
 export function ungrantedCommands(capabilitiesPath, registered, invoked) {
-  if (!existsSync(capabilitiesPath)) return null;
-  const capability = JSON.parse(readFileSync(capabilitiesPath, "utf8"));
-  const permissions = Array.isArray(capability?.permissions) ? capability.permissions : [];
-  /** @type {Set<string>} */
-  const granted = new Set();
-  for (const entry of permissions) {
-    if (typeof entry === "string") granted.add(entry);
-    else if (entry && typeof entry.identifier === "string") granted.add(entry.identifier);
-  }
+  const granted = readCapabilityPermissions(capabilitiesPath);
+  if (granted === null) return null;
   return [...invoked.keys()]
     .filter((name) => registered.has(name) && !granted.has(allowPermissionFor(name)))
+    .sort();
+}
+
+/**
+ * Permissions granted in `default.json` that are missing from `popout.json`.
+ * Returns null when either capability file does not exist, so a caller can
+ * distinguish "not checked" from "in sync".
+ *
+ * @param {string} defaultCapabilitiesPath
+ * @param {string} popoutCapabilitiesPath
+ * @returns {string[] | null}
+ */
+export function popoutMissingPermissions(defaultCapabilitiesPath, popoutCapabilitiesPath) {
+  const defaultGranted = readCapabilityPermissions(defaultCapabilitiesPath);
+  const popoutGranted = readCapabilityPermissions(popoutCapabilitiesPath);
+  if (defaultGranted === null || popoutGranted === null) return null;
+  return [...defaultGranted]
+    .filter((permission) => !popoutGranted.has(permission))
     .sort();
 }
 
@@ -684,9 +729,15 @@ export function compareContract(registered, invoked) {
  *   libPath: string,
  *   srcDirs: string[],
  *   capabilitiesPath?: string,
+ *   popoutCapabilitiesPath?: string,
  * }} input
  */
-export function runContractCheck({ libPath, srcDirs, capabilitiesPath = capabilitiesPathFor(libPath) }) {
+export function runContractCheck({
+  libPath,
+  srcDirs,
+  capabilitiesPath = capabilitiesPathFor(libPath),
+  popoutCapabilitiesPath = popoutCapabilitiesPathFor(libPath),
+}) {
   const libSource = readFileSync(libPath, "utf8");
   const { handlers: registered, errors } = parseRegisteredHandlers(libSource);
   // The Rust crate root is lib.rs's directory: scan it for annotated commands
@@ -735,6 +786,17 @@ export function runContractCheck({ libPath, srcDirs, capabilitiesPath = capabili
   // check that could not run, not one that passed.
   if (ungranted === null && path.resolve(libPath) === DEFAULT_LIB_RS) {
     violations.push(`capabilities: ${repoRelative(capabilitiesPath)} is missing, so command grants could not be checked`);
+  }
+  const popoutUngranted = popoutMissingPermissions(capabilitiesPath, popoutCapabilitiesPath);
+  for (const permission of popoutUngranted ?? []) {
+    violations.push(
+      `popout-ungranted: "${permission}" is granted in ${repoRelative(capabilitiesPath)} but missing from ${repoRelative(popoutCapabilitiesPath)}, so detached popout windows will be refused`,
+    );
+  }
+  if (popoutUngranted === null && path.resolve(libPath) === DEFAULT_LIB_RS) {
+    violations.push(
+      `capabilities: ${repoRelative(popoutCapabilitiesPath)} is missing, so popout capability parity could not be checked`,
+    );
   }
   for (const review of manualReviews) {
     violations.push(`manual-review needed: ${review.file}:${review.line} ${review.detail}`);
@@ -822,6 +884,7 @@ export function runContractCheck({ libPath, srcDirs, capabilitiesPath = capabili
     allowedOrphans,
     staleAllowlist,
     ungranted,
+    popoutUngranted,
     manualReviews,
     hostWorkbench,
     violations,
@@ -861,6 +924,17 @@ export function formatReport(result, libLabel) {
       label: "ungranted commands",
       value: result.ungranted === null || result.ungranted === undefined ? "not checked" : String(result.ungranted.length),
       note: result.ungranted === null || result.ungranted === undefined ? "no capability file to read" : "invoked, but no allow-* in capabilities/default.json",
+    },
+    {
+      label: "popout ungranted",
+      value:
+        result.popoutUngranted === null || result.popoutUngranted === undefined
+          ? "not checked"
+          : String(result.popoutUngranted.length),
+      note:
+        result.popoutUngranted === null || result.popoutUngranted === undefined
+          ? "no popout capability file to read"
+          : "granted in capabilities/default.json, missing from capabilities/popout.json",
     },
     {
       label: "manual-review sites",
@@ -905,6 +979,7 @@ export function formatReport(result, libLabel) {
   detail("missing commands", result.missing);
   detail("orphaned handlers", result.orphans);
   detail("ungranted commands", result.ungranted ?? []);
+  detail("popout ungranted permissions", result.popoutUngranted ?? []);
   detail("manual-review sites", result.manualReviews.map((r) => `${r.file}:${r.line} ${r.detail}`));
   detail("annotated but never registered", result.unregistered ?? []);
   if (hw) {
@@ -920,7 +995,7 @@ export function formatReport(result, libLabel) {
     "other violations",
     (result.violations ?? []).filter(
       (v) =>
-        !/^(missing|orphan|unregistered|ungranted|workbench-missing|workbench-orphan|workbench-unimplemented|workbench-manual-review):/.test(
+        !/^(missing|orphan|unregistered|ungranted|popout-ungranted|workbench-missing|workbench-orphan|workbench-unimplemented|workbench-manual-review):/.test(
           v,
         ),
     ),

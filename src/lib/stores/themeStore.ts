@@ -1,5 +1,7 @@
+import { emit } from "@tauri-apps/api/event";
 import { writable } from "svelte/store";
 import { prefersReducedMotion } from "../motion/easing";
+import { isTauri } from "../platform";
 
 export type Theme = "dark" | "light";
 export type ThemePreference = "system" | Theme;
@@ -82,6 +84,9 @@ export function createThemeStore() {
   function resolveTo(resolved: Theme) {
     applyWithTransition(resolved);
     set(resolved);
+    if (isTauri()) {
+      void emit("waylode:theme-changed", resolved).catch(() => {});
+    }
   }
 
   function apply(nextPreference: ThemePreference) {
