@@ -1,0 +1,33 @@
+{
+  "normalizationCases": [
+    {
+      "name": "strips trailing spaces before LF and EOF while preserving indentation",
+      "raw": "  fn main() {   \n    println!(\"hi\");\t  \n}   ",
+      "expected": "  fn main() {\n    println!(\"hi\");\n}"
+    },
+    {
+      "name": "preserves CRLF line endings while stripping trailing tabs",
+      "raw": "alpha\t \r\nbeta   \r\ngamma  ",
+      "expected": "alpha\r\nbeta\r\ngamma"
+    },
+    {
+      "name": "empty string stays empty",
+      "raw": "",
+      "expected": ""
+    },
+    {
+      "name": "preserves interior spacing",
+      "raw": "col1    col2    col3   ",
+      "expected": "col1    col2    col3"
+    }
+  ],
+  "dragCoalescingSteps": [
+    { "action": "pointerDown", "button": 0 },
+    { "action": "selectionChange", "text": "hel   ", "expectedCopy": null },
+    { "action": "selectionChange", "text": "hello world   ", "expectedCopy": null },
+    { "action": "pointerUp", "text": "hello world   ", "expectedCopy": "hello world" },
+    { "action": "selectionChange", "text": "hello world   ", "expectedCopy": null },
+    { "action": "selectionChange", "text": "   \t  ", "expectedCopy": null },
+    { "action": "selectionChange", "text": "next selection  ", "expectedCopy": "next selection" }
+  ]
+}

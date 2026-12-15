@@ -1,0 +1,134 @@
+{
+  "policyCases": [
+    {
+      "name": "shell default when setting missing",
+      "launcher": "shell",
+      "hasTaskRunId": false,
+      "shellSetting": null,
+      "agentSetting": null,
+      "expected": 10000
+    },
+    {
+      "name": "agent default when launcher is claude",
+      "launcher": "claude",
+      "hasTaskRunId": false,
+      "shellSetting": null,
+      "agentSetting": null,
+      "expected": 4000
+    },
+    {
+      "name": "shell with taskRunId uses agent budget",
+      "launcher": "shell",
+      "hasTaskRunId": true,
+      "shellSetting": 12000,
+      "agentSetting": 4000,
+      "expected": 4000
+    },
+    {
+      "name": "clamps below minimum to 100",
+      "launcher": "shell",
+      "hasTaskRunId": false,
+      "shellSetting": 25,
+      "agentSetting": 4000,
+      "expected": 100
+    },
+    {
+      "name": "clamps above maximum to 50000",
+      "launcher": "shell",
+      "hasTaskRunId": false,
+      "shellSetting": 100000,
+      "agentSetting": 4000,
+      "expected": 50000
+    },
+    {
+      "name": "rounds fractional valid value",
+      "launcher": "codex",
+      "hasTaskRunId": false,
+      "shellSetting": 10000,
+      "agentSetting": 2500.6,
+      "expected": 2501
+    }
+  ],
+  "wheelNotchCases": [
+    {
+      "name": "physical wheel notch via wheelDeltaY -120",
+      "event": { "deltaY": -100, "deltaMode": 0, "wheelDeltaY": 120, "atMs": 0 },
+      "expectedNotch": true
+    },
+    {
+      "name": "line deltaMode is always a notch",
+      "event": { "deltaY": -3, "deltaMode": 1, "wheelDeltaY": null, "atMs": 0 },
+      "expectedNotch": true
+    },
+    {
+      "name": "trackpad fractional delta is not a notch",
+      "event": { "deltaY": -12.5, "deltaMode": 0, "wheelDeltaY": null, "atMs": 0 },
+      "expectedNotch": false
+    },
+    {
+      "name": "sub-pixel trackpad jitter is not a notch",
+      "event": { "deltaY": -0.5, "deltaMode": 0, "wheelDeltaY": 120, "atMs": 0 },
+      "expectedNotch": false
+    },
+    {
+      "name": "non-multiple wheelDeltaY is not a notch",
+      "event": { "deltaY": -40, "deltaMode": 0, "wheelDeltaY": 48, "atMs": 0 },
+      "expectedNotch": false
+    }
+  ],
+  "bottomPinCases": [
+    {
+      "name": "scroll up at bottom with history leaves bottom",
+      "deltaY": -100,
+      "alternateScreen": false,
+      "mouseTracking": false,
+      "historyRows": 20,
+      "displayOffset": 0,
+      "expectedLeave": true
+    },
+    {
+      "name": "scroll down does not trigger leave-bottom guard",
+      "deltaY": 100,
+      "alternateScreen": false,
+      "mouseTracking": false,
+      "historyRows": 20,
+      "displayOffset": 0,
+      "expectedLeave": false
+    },
+    {
+      "name": "already scrolled back does not re-trigger guard",
+      "deltaY": -100,
+      "alternateScreen": false,
+      "mouseTracking": false,
+      "historyRows": 20,
+      "displayOffset": 5,
+      "expectedLeave": false
+    },
+    {
+      "name": "alternate screen never triggers guard",
+      "deltaY": -100,
+      "alternateScreen": true,
+      "mouseTracking": false,
+      "historyRows": 20,
+      "displayOffset": 0,
+      "expectedLeave": false
+    },
+    {
+      "name": "mouse tracking app receives wheel directly",
+      "deltaY": -100,
+      "alternateScreen": false,
+      "mouseTracking": true,
+      "historyRows": 20,
+      "displayOffset": 0,
+      "expectedLeave": false
+    }
+  ],
+  "streamingAnchor": {
+    "rows": 4,
+    "cols": 40,
+    "scrollback": 100,
+    "initialLines": 12,
+    "scrollUpRows": 3,
+    "streamedLines": 4
+  }
+}

@@ -1,0 +1,34 @@
+[package]
+name = "waylode-gpui-term"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100"
+description = "Standalone Stage 1 GPUI terminal pane prototype with direct waylode-ptyd Unix-socket I/O, parity fixtures, and benchmark instrumentation"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+name = "waylode_gpui_term"
+path = "src/lib.rs"
+
+[[bin]]
+name = "waylode-gpui-term"
+path = "src/main.rs"
+
+[dependencies]
+# Stage 1 pre-1.0 isolation: exact pin so upstream GPUI churn cannot break src-tauri.
+gpui = { version = "=0.3.0" }
+gpui_platform = { version = "=0.3.0" }
+waylode-vt = { path = "../../src-tauri/crates/waylode-vt" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+unicode-width = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui_platform = { version = "=0.3.0", features = ["wayland", "x11"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3.27"

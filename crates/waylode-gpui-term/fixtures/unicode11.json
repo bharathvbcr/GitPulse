@@ -1,0 +1,47 @@
+{
+  "cols": 40,
+  "rows": 4,
+  "exactCases": [
+    {
+      "name": "single emoji takes 2 cells",
+      "text": "🚀",
+      "expectedCursorX": 2,
+      "expectedWidths": [2, 0]
+    },
+    {
+      "name": "emoji between ASCII characters",
+      "text": "a🚀b",
+      "expectedCursorX": 4,
+      "expectedWidths": [1, 2, 0, 1]
+    },
+    {
+      "name": "three consecutive emojis take 6 cells",
+      "text": "🚀🔥✅",
+      "expectedCursorX": 6,
+      "expectedWidths": [2, 0, 2, 0, 2, 0]
+    },
+    {
+      "name": "BMP CJK takes 2 cells each",
+      "text": "世界",
+      "expectedCursorX": 4,
+      "expectedWidths": [2, 0, 2, 0]
+    },
+    {
+      "name": "astral CJK takes 2 cells",
+      "text": "𠀀",
+      "expectedCursorX": 2,
+      "expectedWidths": [2, 0]
+    },
+    {
+      "name": "precomposed Latin accent takes 1 cell each",
+      "text": "café",
+      "expectedCursorX": 4,
+      "expectedWidths": [1, 1, 1, 1]
+    }
+  ],
+  "vs16Case": {
+    "name": "VS16 selector adds zero width before trailing ASCII",
+    "text": "❤️x",
+    "expectedLastWidth": 1
+  }
+}

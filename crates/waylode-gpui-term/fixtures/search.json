@@ -1,0 +1,29 @@
+{
+  "queryLimit": 256,
+  "highlightLimit": 1000,
+  "summaryCases": [
+    { "index": -1, "count": 0, "expected": "No matches" },
+    { "index": 0, "count": 3, "expected": "1 of 3" },
+    { "index": 2, "count": 3, "expected": "3 of 3" },
+    { "index": -1, "count": 5, "expected": "5 matches" },
+    { "index": 0, "count": 1000, "expected": "1000+ matches" },
+    { "index": 42, "count": 1500, "expected": "1000+ matches" }
+  ],
+  "searchScenario": {
+    "lines": [
+      "Alpha beta ALPHA",
+      "second line alpha",
+      "no match here",
+      "ALPHA final"
+    ],
+    "query": "alpha",
+    "expectedInsensitiveCount": 4,
+    "expectedSensitiveCount": 1
+  },
+  "capScenario": {
+    "lineCount": 1100,
+    "lineText": "needle match",
+    "query": "needle",
+    "expectedSummary": "1000+ matches"
+  }
+}
