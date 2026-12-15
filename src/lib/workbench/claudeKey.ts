@@ -1,16 +1,36 @@
 /**
  * The Claude API key Manvi uses when the Manvi pane picks Claude.
  *
- * The key is stored by the backend in the macOS Keychain. The webview can save
+ * The key is stored by the backend in the OS credential store (macOS Keychain,
+ * Windows Credential Manager, or Linux Secret Service). The webview can save
  * one, remove it and ask whether one exists; it can never read it back.
  */
 
 import { invoke } from "../ipc/invoke";
+import type { HostOS } from "../platform";
+
+/**
+ * Platform-native phrasing for the OS credential store.
+ * `phrase` fits after `"saved in "` (e.g. `"the Keychain"`, `"Windows Credential Manager"`).
+ * `label` is the standalone store name (e.g. `"Keychain"`, `"Windows Credential Manager"`).
+ */
+export function claudeCredentialStoreName(os: HostOS): { phrase: string; label: string } {
+  switch (os) {
+    case "macos":
+      return { phrase: "the Keychain", label: "Keychain" };
+    case "windows":
+      return { phrase: "Windows Credential Manager", label: "Windows Credential Manager" };
+    case "linux":
+      return { phrase: "Linux Secret Service", label: "Linux Secret Service" };
+    default:
+      return { phrase: "the OS credential store", label: "OS credential store" };
+  }
+}
 
 /**
  * Why `raw` cannot be a key, or null when it can. Mirrors the backend's check
  * (`harness::claude_key::validate`), which stays the authority, so a paste of
- * the wrong thing is caught before a Keychain round trip.
+ * the wrong thing is caught before a credential store round trip.
  */
 export function claudeKeyProblem(raw: string): string | null {
   const key = raw.trim();
@@ -33,12 +53,16 @@ export interface ClaudeAccount {
 
 /** Where a Claude-selected Manvi gets its credential (`cmd_claude_key_status`). */
 export interface ClaudeCredentialStatus {
-  /** Whether GitPulse's own Keychain entry holds a key. */
+  /** Whether GitPulse's own credential store entry holds a key. */
   keySaved: boolean;
   /** The registry account; used instead of the saved key when present. */
   account: ClaudeAccount | null;
   /** A registry exists but could not be read: Manvi will not start on Claude. */
   accountError: string | null;
+  /** Whether the OS credential store could be queried for a saved key. */
+  keyStoreAvailable: boolean;
+  /** Why the OS credential store could not be queried (e.g. locked keyring). */
+  keyStoreError: string | null;
 }
 
 /** `claude-sonnet-5-5` → `Sonnet 5.5`; an id of another shape is returned as is. */
@@ -56,6 +80,9 @@ export function claudeModelLabel(id: string): string {
 export function claudeCredentialProblem(status: ClaudeCredentialStatus): string | null {
   if (status.accountError) return `~/.anthropic-accounts could not be read: ${status.accountError}`;
   if (status.account || status.keySaved) return null;
+  if (!status.keyStoreAvailable && status.keyStoreError) {
+    return `OS credential store unavailable: ${status.keyStoreError}`;
+  }
   return "No Claude credential: no ~/.anthropic-accounts registry and no key saved in Waylode.";
 }
 
@@ -68,6 +95,9 @@ export function claudeCredentialStatus(raw: unknown): ClaudeCredentialStatus {
   if (!raw || typeof raw !== "object") throw new Error("Unexpected Claude credential status from the backend.");
   const value = raw as Record<string, unknown>;
   if (typeof value.key_saved !== "boolean") throw new Error("Unexpected Claude credential status from the backend.");
+  if (value.key_store_available !== undefined && typeof value.key_store_available !== "boolean") {
+    throw new Error("Unexpected Claude credential status from the backend.");
+  }
   let account: ClaudeAccount | null = null;
   if (value.account != null) {
     const found = value.account as Record<string, unknown>;
@@ -75,7 +105,13 @@ export function claudeCredentialStatus(raw: unknown): ClaudeCredentialStatus {
     if (!name) throw new Error("The Anthropic account status named no account.");
     account = { name, workspace: text(found.workspace), source: text(found.source) ?? "default" };
   }
-  return { keySaved: value.key_saved, account, accountError: text(value.account_error) };
+  return {
+    keySaved: value.key_saved,
+    account,
+    accountError: text(value.account_error),
+    keyStoreAvailable: value.key_store_available ?? true,
+    keyStoreError: text(value.key_store_error),
+  };
 }
 
 export const claudeKey = {

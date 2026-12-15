@@ -45,6 +45,15 @@ pub struct HostPlatform {
     /// [`crate::native_rendering::HIGH_REFRESH`]. Whether WebKit still has the
     /// switch is likewise answered when it is applied, with the reason.
     pub high_refresh: bool,
+    /// Whether agent turn checkpoints (hook-to-app mailbox + checkpoint writer)
+    /// are compiled in on this host.
+    pub turn_checkpoints: bool,
+    /// Whether an OS-native credential store (macOS Keychain, Windows
+    /// Credential Manager, or Linux Secret Service) is compiled in on this host.
+    pub secret_store: bool,
+    /// Whether the out-of-process persistent terminal host (`waylode-ptyd`) is
+    /// compiled in on this host.
+    pub persistent_terminals: bool,
 }
 
 impl HostPlatform {
@@ -56,6 +65,9 @@ impl HostPlatform {
             native_material: crate::desktop::NATIVE_MATERIAL,
             liquid_glass: crate::native_rendering::LIQUID_GLASS,
             high_refresh: crate::native_rendering::HIGH_REFRESH,
+            turn_checkpoints: true,
+            secret_store: true,
+            persistent_terminals: true,
         }
     }
 }
@@ -149,6 +161,26 @@ mod tests {
             object.contains_key("high_refresh"),
             "missing high_refresh: {json}"
         );
-        assert_eq!(object.len(), 6, "unexpected extra fields: {json}");
+        assert!(
+            object.contains_key("turn_checkpoints"),
+            "missing turn_checkpoints: {json}"
+        );
+        assert!(
+            object.contains_key("secret_store"),
+            "missing secret_store: {json}"
+        );
+        assert!(
+            object.contains_key("persistent_terminals"),
+            "missing persistent_terminals: {json}"
+        );
+        assert_eq!(object.len(), 9, "unexpected extra fields: {json}");
+    }
+
+    #[test]
+    fn cross_platform_parity_capabilities_are_enabled() {
+        let platform = HostPlatform::detect();
+        assert!(platform.turn_checkpoints);
+        assert!(platform.secret_store);
+        assert!(platform.persistent_terminals);
     }
 }

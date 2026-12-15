@@ -6850,7 +6850,6 @@ impl GitWriter {
     /// so the app's deadline never falls after the asker gave up. A refusal for a passed deadline is
     /// logged like any other failure (under the request's id), which is also
     /// what settles the hook's "unknown" row for the same write.
-    #[cfg(target_os = "macos")]
     pub fn serve_op_record(
         request: &crate::desktop::instance::Request,
         not_after_send: Instant,
@@ -6873,28 +6872,6 @@ impl GitWriter {
             task_id.as_deref(),
             not_after_send,
             crate::desktop::instance::OP_RECORD_DEADLINE,
-        )
-    }
-
-    /// Non-macOS entrypoint for op-record snapshot handling (delegates to
-    /// [`Self::serve_op_record_fields`] with the 2s default op-record budget).
-    #[cfg(not(target_os = "macos"))]
-    pub fn serve_op_record(
-        id: &str,
-        cwd: &str,
-        command: &str,
-        session_id: Option<&str>,
-        task_id: Option<&str>,
-        not_after_send: Instant,
-    ) -> Result<serde_json::Value, String> {
-        Self::serve_op_record_fields(
-            id,
-            cwd,
-            command,
-            session_id,
-            task_id,
-            not_after_send,
-            Duration::from_secs(2),
         )
     }
 }

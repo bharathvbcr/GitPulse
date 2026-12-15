@@ -6,14 +6,11 @@
 //! git admission scope that pool's wrapper sets up, or an async-runtime worker.
 
 use super::TerminalSessions;
-#[cfg(not(unix))]
-use super::{resize_session, write_binary_to_session, write_to_session};
 
 /// Keystrokes for a session the terminal host holds: the same conversion and
 /// bound as in-process, then one request, answered once the host's lane for
 /// the session has delivered them. The host queues a session's writes in the
 /// order they arrive, so the order of these calls is the order typed.
-#[cfg(unix)]
 async fn write_to_host(
     host: &super::host::client::HostClient,
     session_id: String,
@@ -47,23 +44,7 @@ pub async fn write_async(
     data: String,
     binary: bool,
 ) -> Result<(), String> {
-    #[cfg(unix)]
-    {
-        write_to_host(&state.host, session_id, data, binary).await
-    }
-    #[cfg(not(unix))]
-    {
-        let lane = state.input_lane(&session_id)?;
-        let state = state.clone();
-        lane.run("terminal_write", move || {
-            if binary {
-                write_binary_to_session(&state, &session_id, &data)
-            } else {
-                write_to_session(&state, &session_id, &data)
-            }
-        })
-        .await
-    }
+    write_to_host(&state.host, session_id, data, binary).await
 }
 
 /// Verifies unread peer messages exist in `agent_mailbox` (without claiming
@@ -74,10 +55,7 @@ pub async fn deliver_peer_wake_async(
     session_id: String,
     provider_session_id: String,
 ) -> Result<bool, String> {
-    #[cfg(unix)]
     let lane = state.host.input_lane(&session_id)?;
-    #[cfg(not(unix))]
-    let lane = state.input_lane(&session_id)?;
     let state = state.clone();
     lane.run("terminal_deliver_peer", move || {
         super::deliver_peer_wake(&state, &session_id, &provider_session_id)
@@ -92,24 +70,12 @@ pub async fn resize_async(
     rows: u16,
     cols: u16,
 ) -> Result<(), String> {
-    #[cfg(unix)]
-    {
-        let lane = state.host.geometry_lane(&session_id)?;
-        let host = state.host.clone();
-        lane.run("terminal_resize", move || {
-            host.resize_blocking(&session_id, rows, cols)
-        })
-        .await
-    }
-    #[cfg(not(unix))]
-    {
-        let lane = state.geometry_lane(&session_id)?;
-        let state = state.clone();
-        lane.run("terminal_resize", move || {
-            resize_session(&state, &session_id, rows, cols)
-        })
-        .await
-    }
+    let lane = state.host.geometry_lane(&session_id)?;
+    let host = state.host.clone();
+    lane.run("terminal_resize", move || {
+        host.resize_blocking(&session_id, rows, cols)
+    })
+    .await
 }
 
 /// Runs a slower terminal command (reading a session's context, closing or

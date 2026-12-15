@@ -16,6 +16,7 @@ use super::proto::{
 };
 use super::receipts::Receipts;
 use super::transcripts::{ArmError, Limits, Transcripts};
+use crate::local_socket::{bind_private_ipc, LocalStream};
 use crate::terminal::{
     engine, Engine, OutputSink, Place, SessionEnded, SessionEvents, TerminalLossPayload,
     TranscriptRead,
@@ -23,8 +24,6 @@ use crate::terminal::{
 use serde::Serialize;
 use std::collections::HashMap;
 use std::io::BufReader;
-use std::os::unix::io::AsRawFd;
-use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -49,6 +48,7 @@ const HANDOFF_GRACE: Duration = Duration::from_millis(250);
 pub const DEFAULT_IDLE_EXIT: Duration = Duration::from_secs(30);
 /// Socket send buffer asked for: a few output messages, so a burst does not
 /// make the reader wait on the app's read loop for each one.
+#[cfg(unix)]
 const SEND_BUFFER_BYTES: libc::c_int = 1024 * 1024;
 
 /// How `serve` was started.
@@ -116,15 +116,15 @@ pub mod exit_code {
 
 /// The one app connection.
 struct Conn {
-    writer: Mutex<UnixStream>,
+    writer: Mutex<LocalStream>,
     /// Kept to shut the connection down from any thread, which ends its read
     /// loop as well.
-    control: UnixStream,
+    control: LocalStream,
     closed: AtomicBool,
 }
 
 impl Conn {
-    fn new(stream: &UnixStream) -> std::io::Result<Self> {
+    fn new(stream: &LocalStream) -> std::io::Result<Self> {
         Ok(Self {
             writer: Mutex::new(stream.try_clone()?),
             control: stream.try_clone()?,
@@ -260,7 +260,7 @@ impl Link {
             let Some(prev) = state.current.as_ref() else {
                 return state;
             };
-            if prev.is_closed() || crate::local_socket::peer_hung_up_silently(&prev.control) {
+            if prev.is_closed() || prev.control.peer_hung_up_silently() {
                 prev.close();
                 break;
             }
@@ -707,7 +707,7 @@ fn json(value: impl Serialize) -> Result<serde_json::Value, String> {
 }
 
 /// Serves one connection until it ends.
-fn serve_connection(host: Arc<Host>, stream: UnixStream, introducing: Introducing) {
+fn serve_connection(host: Arc<Host>, stream: LocalStream, introducing: Introducing) {
     if let Err(error) = prepare(&stream) {
         log::warn!(target: "terminal_host", "a connection could not be set up: {error}");
         return;
@@ -759,7 +759,7 @@ fn serve_connection(host: Arc<Host>, stream: UnixStream, introducing: Introducin
 pub(super) const RETIRING: &str = "This terminal host is retiring.";
 
 /// The first frame: `hello` (become the connected app) or `retire`.
-fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<UnixStream>) -> bool {
+fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<LocalStream>) -> bool {
     let _ = reader.get_ref().set_read_timeout(Some(HELLO_DEADLINE));
     let first = proto::read_frame(reader)
         .ok()
@@ -832,21 +832,25 @@ fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<UnixStre
     }
 }
 
-fn prepare(stream: &UnixStream) -> std::io::Result<()> {
+fn prepare(stream: &LocalStream) -> std::io::Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_write_timeout(Some(WRITE_DEADLINE))?;
-    // SAFETY: a valid descriptor, a correctly sized int option.
-    let rc = unsafe {
-        libc::setsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_SNDBUF,
-            (&SEND_BUFFER_BYTES as *const libc::c_int).cast(),
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        )
-    };
-    if rc != 0 {
-        log::debug!(target: "terminal_host", "the send buffer was left at its default: {}", std::io::Error::last_os_error());
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: a valid descriptor, a correctly sized int option.
+        let rc = unsafe {
+            libc::setsockopt(
+                stream.as_unix().as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                (&SEND_BUFFER_BYTES as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            log::debug!(target: "terminal_host", "the send buffer was left at its default: {}", std::io::Error::last_os_error());
+        }
     }
     Ok(())
 }
@@ -906,7 +910,7 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
         log::warn!(target: "terminal_host", "{recovered} session(s) outlived by an earlier host were recorded as ended with it");
     }
     let socket = config.dir.join(super::socket_name(PROTOCOL));
-    let listener = match crate::local_socket::bind_private(&socket, "terminal host socket") {
+    let listener = match bind_private_ipc(&socket, "terminal host socket") {
         Ok(listener) => listener,
         Err(error) => {
             eprintln!("waylode-ptyd: {error}");
@@ -948,8 +952,6 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
         });
     }
     log::info!(target: "terminal_host", "terminal host (protocol {PROTOCOL}, build {}) listening", crate::updates::CURRENT_VERSION);
-    // SAFETY: `getuid` reads this process's real user id and cannot fail.
-    let own = unsafe { libc::getuid() };
     let mut clock = IdleClock {
         since: Some(Instant::now()),
         visits_seen: 0,
@@ -973,21 +975,17 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
             break exit_code::IDLE;
         }
         let wait = accept_wait(idle_for, config.idle_exit);
-        let ready = crate::local_socket::wait_readable_or_woken_within(
-            listener.as_raw_fd(),
-            host.wake.reader_fd(),
-            Some(wait),
-        );
+        let ready = listener.wait_or_wake(&host.wake, Some(wait));
         if ready.woken {
             host.wake.drain();
         }
         if !ready.listener {
             continue;
         }
-        match crate::procguard::with_inheritance_lock(|| listener.accept()) {
-            Ok((stream, _)) => {
-                if crate::local_socket::peer_uid(&stream) != Some(own) {
-                    log::warn!(target: "terminal_host", "a connection from another user was refused");
+        match listener.accept() {
+            Ok(stream) => {
+                if let Err(why) = stream.verify_same_user() {
+                    log::warn!(target: "terminal_host", "a connection from another user was refused ({why})");
                     continue;
                 }
                 // Counted before the next look at the idle clock; if the thread

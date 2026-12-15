@@ -23,7 +23,6 @@ const GUI_CRATES = [
   "tauri-build",
   "tauri-plugin-opener",
   "tauri-plugin-autostart",
-  "tauri-plugin-single-instance",
   "rfd",
   "wry",
 ];

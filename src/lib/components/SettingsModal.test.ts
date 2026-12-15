@@ -696,6 +696,9 @@ describe("SettingsModal native rendering switches", () => {
     native_material: true,
     liquid_glass: true,
     high_refresh: true,
+    turn_checkpoints: true,
+    secret_store: true,
+    persistent_terminals: true,
   } as const;
 
   /** The opening tag of one setting row, so the assertion reads that row and not a neighbour. */
@@ -842,6 +845,9 @@ describe("SettingsModal Keep Awake panel", () => {
       native_material: true,
       liquid_glass: false,
       high_refresh: false,
+      turn_checkpoints: true,
+      secret_store: true,
+      persistent_terminals: true,
     });
     const awakePanel = panel(open(), "awake");
     expect(awakePanel).toContain("Use on a stable, well-ventilated surface");

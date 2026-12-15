@@ -18,7 +18,6 @@ pub mod events;
 mod executor;
 mod flow;
 pub(crate) mod foreground;
-#[cfg(unix)]
 pub mod host;
 pub mod incident;
 #[cfg(unix)]
@@ -46,7 +45,6 @@ pub use events::AppEvents;
 pub use events::{SessionEnded, SessionEvents};
 use executor::Executor;
 use flow::{OutputFlow, Route};
-#[cfg(unix)]
 pub use host::legacy::LegacyHostReport;
 pub use ipc::{control_async, deliver_peer_wake_async, resize_async, write_async};
 pub use lifecycle::{KillOrigin, KillOutcome};
@@ -358,10 +356,8 @@ pub(crate) trait SessionObserver: Send + Sync {
 /// release LTO folded those calls into the app's one implementor
 /// (`workbench::terminal_run::RunObserver<Wry>`), whose window-stack code the
 /// host's own LTO had already dropped: `gitpulse-ptyd` stopped linking.
-#[cfg(unix)]
 pub(crate) enum NoObserver {}
 
-#[cfg(unix)]
 impl SessionObserver for NoObserver {
     fn run_id(&self) -> &str {
         match *self {}
@@ -501,7 +497,6 @@ impl OutputMessageCounters {
         self.buckets[bucket].fetch_add(1, Ordering::Relaxed);
     }
 
-    #[cfg(unix)]
     fn snapshot(&self) -> OutputMessageStats {
         OutputMessageStats {
             messages: self.messages.load(Ordering::Relaxed),
@@ -618,10 +613,10 @@ struct SessionEntry {
     /// The view reports this session's tab is not on screen, so its output is
     /// batched harder (see `HIDDEN_MAX_HOLD`). Unreported is visible.
     hidden: Arc<AtomicBool>,
-    /// How the reader has cut this session's output into messages. Read by the
-    /// telemetry snapshot, which only Unix hosts serve.
-    #[cfg_attr(not(unix), allow(dead_code))]
+    /// How the reader has cut this session's output into messages.
     output_messages: Arc<OutputMessageCounters>,
+    #[cfg(windows)]
+    job: Option<Arc<win_job::SessionJob>>,
     /// Closes in progress on this session (see `ClosingGuard`).
     closing: Arc<AtomicUsize>,
     /// Whether requests its views were shown may still be waiting on an
@@ -1016,7 +1011,6 @@ fn clock_ms() -> u64 {
 /// What older-protocol hosts hold, for the ledger's startup reconcile. An older
 /// host whose socket has nothing behind it is gone (its sessions died with it);
 /// one that is refused, failed or has no dialect here could not be asked.
-#[cfg(unix)]
 pub(crate) fn foreign_holds(reports: &[LegacyHostReport]) -> session_ledger::ForeignHolds {
     use host::legacy::LegacyStatus;
     let mut holds = session_ledger::ForeignHolds::default();
@@ -1046,20 +1040,6 @@ pub(crate) fn foreign_holds(reports: &[LegacyHostReport]) -> session_ledger::For
         }
     }
     holds
-}
-
-/// No terminal hosts off Unix, so nothing is held elsewhere.
-#[cfg(not(unix))]
-pub(crate) fn foreign_holds(_reports: &[LegacyHostReport]) -> session_ledger::ForeignHolds {
-    session_ledger::ForeignHolds::default()
-}
-
-/// An earlier terminal host's report. Only Unix has terminal hosts; here the
-/// list is always empty, so this carries nothing.
-#[cfg(not(unix))]
-#[derive(Debug, Clone, Serialize)]
-pub struct LegacyHostReport {
-    pub protocol: u32,
 }
 
 /// Which backend holds the terminals, as Settings and the quit dialog read it.
@@ -1198,9 +1178,8 @@ impl Engine {
 
 /// Thread-safe registry of live PTY sessions.
 ///
-/// On Unix, PTYs always live in `gitpulse-ptyd` behind `host` (with an embedded
-/// unit-test server in `#[cfg(test)]`); non-Unix platforms run `Engine` inline.
-#[cfg(unix)]
+/// PTYs always live in `waylode-ptyd` behind `host` across macOS, Linux, and
+/// Windows (with an embedded unit-test server in `#[cfg(test)]`).
 #[derive(Clone)]
 pub struct TerminalSessions {
     limit: Arc<AtomicUsize>,
@@ -1215,7 +1194,7 @@ pub struct TerminalSessions {
     /// host directory itself is unavailable.
     leave_running: Arc<AtomicBool>,
     /// Latest agent `SessionStart` hook metadata per `session_id`, kept live across
-    /// app restarts by syncing through `gitpulse-ptyd`.
+    /// app restarts by syncing through `waylode-ptyd`.
     agent_meta: Arc<Mutex<HashMap<String, AgentSessionMeta>>>,
     /// Option A child orchestration registry shared with `HostClient::output`.
     pub(crate) orchestration: Arc<orchestrate::OrchestrationRegistry>,
@@ -1229,34 +1208,7 @@ pub struct TerminalSessions {
     _unit_host_dir: Option<Arc<tempfile::TempDir>>,
 }
 
-/// Thread-safe registry of live PTY sessions for non-Unix platforms without
-/// `gitpulse-ptyd`.
-#[cfg(not(unix))]
-#[derive(Clone)]
-pub struct TerminalSessions {
-    engine: Engine,
-    pub(crate) incidents: Arc<incident::Recorder>,
-    control: Executor,
-    pub(crate) orchestration: Arc<orchestrate::OrchestrationRegistry>,
-    /// Durable per-tab recovery ledger (`session_ledger`).
-    pub(crate) session_ledger: Arc<session_ledger::SessionLedger>,
-}
-
-#[cfg(not(unix))]
-impl Default for TerminalSessions {
-    fn default() -> Self {
-        let engine = Engine::default();
-        Self {
-            control: engine.control.clone(),
-            orchestration: engine.orchestration.clone(),
-            engine,
-            incidents: Arc::default(),
-            session_ledger: Arc::new(session_ledger::SessionLedger::in_memory()),
-        }
-    }
-}
-
-#[cfg(all(unix, test))]
+#[cfg(test)]
 impl Default for TerminalSessions {
     /// Unit-test host-backed registry running an in-process `gitpulse-ptyd` server
     /// over a real private Unix socket inside a short-lived temp directory.
@@ -1330,7 +1282,6 @@ impl Default for TerminalSessions {
 
 /// [`TerminalSessions`] without the claim on the host connection: it can be
 /// stored inside the registry the sessions own and still let them drop.
-#[cfg(unix)]
 struct WeakTerminalSessions {
     host: host::client::WeakHostClient,
     orchestration: std::sync::Weak<orchestrate::OrchestrationRegistry>,
@@ -1338,7 +1289,6 @@ struct WeakTerminalSessions {
 }
 
 /// What a weak handle keeps strongly: state that owns no connection.
-#[cfg(unix)]
 struct SessionParts {
     limit: Arc<AtomicUsize>,
     output_stall_ms: Arc<AtomicU64>,
@@ -1353,7 +1303,6 @@ struct SessionParts {
     unit_host_dir: Option<Arc<tempfile::TempDir>>,
 }
 
-#[cfg(unix)]
 impl TerminalSessions {
     fn downgrade(&self) -> WeakTerminalSessions {
         WeakTerminalSessions {
@@ -1376,7 +1325,6 @@ impl TerminalSessions {
     }
 }
 
-#[cfg(unix)]
 impl WeakTerminalSessions {
     /// `None` once the app has dropped its sessions.
     fn upgrade(&self) -> Option<TerminalSessions> {
@@ -1399,26 +1347,7 @@ impl WeakTerminalSessions {
     }
 }
 
-/// No host connection exists off Unix, so there is nothing to keep open.
-#[cfg(not(unix))]
-struct WeakTerminalSessions(TerminalSessions);
-
-#[cfg(not(unix))]
-impl TerminalSessions {
-    fn downgrade(&self) -> WeakTerminalSessions {
-        WeakTerminalSessions(self.clone())
-    }
-}
-
-#[cfg(not(unix))]
-impl WeakTerminalSessions {
-    fn upgrade(&self) -> Option<TerminalSessions> {
-        Some(self.0.clone())
-    }
-}
-
-/// The durable session ledger is the same on every platform: Unix keeps it
-/// beside the terminal host, Windows beside the in-process engine.
+/// The durable session ledger is the same on every platform.
 impl TerminalSessions {
     /// Durable per-tab recovery ledger for hosted agent & shell tabs.
     pub fn session_ledger(&self) -> &Arc<session_ledger::SessionLedger> {
@@ -1473,9 +1402,7 @@ impl TerminalSessions {
             .then(|| self.reconcile_session_ledger())
     }
 
-    /// The hosted session's input lane. Windows runs sessions in process and
-    /// takes its lane from the engine (the `cfg(not(unix))` impl below).
-    #[cfg(unix)]
+    /// The hosted session's input lane.
     pub(crate) fn input_lane(&self, session_id: &str) -> Result<Executor, String> {
         self.host.input_lane(session_id)
     }
@@ -1521,7 +1448,6 @@ impl TerminalSessions {
     }
 }
 
-#[cfg(unix)]
 impl TerminalSessions {
     /// Creates an isolated registry backed by `ledger` (used by persistence tests).
     #[cfg(test)]
@@ -1796,111 +1722,6 @@ impl TerminalSessions {
     }
 }
 
-#[cfg(not(unix))]
-impl TerminalSessions {
-    /// Option A orchestration registry.
-    pub fn orchestration(&self) -> &Arc<orchestrate::OrchestrationRegistry> {
-        &self.orchestration
-    }
-
-    pub fn from_settings() -> Self {
-        Self::default()
-    }
-
-    #[doc(hidden)]
-    pub fn host_pid(&self) -> Option<u32> {
-        None
-    }
-
-    pub fn backend(&self) -> &'static str {
-        "in-process"
-    }
-
-    #[cfg(feature = "gui")]
-    pub fn bind_app<R: tauri::Runtime>(&self, app: &AppHandle<R>) {
-        self.bind_orchestration_events(app);
-    }
-
-    pub fn connect_host(&self) -> Result<(), String> {
-        Ok(())
-    }
-
-    pub fn host_trouble(&self) -> Vec<String> {
-        Vec::new()
-    }
-
-    /// No terminal host here, so no earlier one to list.
-    pub fn legacy_hosts(&self) -> Vec<LegacyHostReport> {
-        Vec::new()
-    }
-
-    pub fn legacy_kill(&self, _protocol: u32, _session: &str) -> Result<(), String> {
-        Err("There is no earlier terminal host on this platform.".into())
-    }
-
-    pub fn legacy_transcript(
-        &self,
-        _protocol: u32,
-        _session: &str,
-        _max_bytes: usize,
-        _redact: bool,
-    ) -> Result<TranscriptRead, String> {
-        Err("There is no earlier terminal host on this platform.".into())
-    }
-
-    pub fn leaves_sessions_running(&self) -> bool {
-        false
-    }
-
-    pub fn set_leave_running(&self, _leave: bool) {}
-
-    pub fn disconnect_host(&self) {}
-
-    pub(in crate::terminal) fn input_lane(&self, session_id: &str) -> Result<Executor, String> {
-        self.engine.input_lane(session_id)
-    }
-
-    pub(in crate::terminal) fn geometry_lane(&self, session_id: &str) -> Result<Executor, String> {
-        self.engine.geometry_lane(session_id)
-    }
-
-    #[doc(hidden)]
-    pub fn lane_threads(&self) -> usize {
-        self.engine.lane_threads()
-    }
-
-    pub fn incidents(&self) -> Vec<incident::TerminalIncidentPayload> {
-        self.incidents.recent()
-    }
-
-    pub fn session_limit(&self) -> usize {
-        self.engine.session_limit()
-    }
-
-    pub fn apply_stored_limit(&self) -> usize {
-        self.set_session_limit(crate::tool_config::agent_defaults().terminal_sessions() as usize);
-        self.session_limit()
-    }
-
-    pub fn set_session_limit(&self, limit: usize) {
-        self.engine.set_session_limit(limit);
-    }
-
-    #[doc(hidden)]
-    pub fn set_output_stall_timeout(&self, timeout: Duration) {
-        self.engine.set_output_stall_timeout(timeout);
-    }
-
-    pub fn record_agent_meta(&self, session_id: &str, meta: AgentSessionMeta) {
-        self.engine.record_agent_meta_local(session_id, meta);
-    }
-
-    pub fn agent_meta_for(&self, session_id: &str) -> Option<AgentSessionMeta> {
-        self.engine.agent_meta_for(session_id)
-    }
-}
-
-#[cfg(unix)]
 pub(in crate::terminal) fn engine_session_telemetry(
     engine: &Engine,
     session_id: &str,
@@ -1917,7 +1738,6 @@ pub(in crate::terminal) fn engine_session_telemetry(
     })
 }
 
-#[cfg(unix)]
 pub(in crate::terminal) fn engine_hosted_session_snapshot(
     engine: &Engine,
 ) -> Vec<HostedSessionMeta> {
@@ -3582,14 +3402,7 @@ pub fn session_context(
     state: &TerminalSessions,
     session_id: &str,
 ) -> Result<TerminalContext, String> {
-    #[cfg(unix)]
-    {
-        state.host.context(session_id)
-    }
-    #[cfg(not(unix))]
-    {
-        engine_session_context(&state.engine, session_id)
-    }
+    state.host.context(session_id)
 }
 
 /// Lightweight foreground process snapshot (skips full-host PID table walks).
@@ -3637,14 +3450,7 @@ pub(crate) fn foreground_fast(
     state: &TerminalSessions,
     session_id: &str,
 ) -> Result<ForegroundFast, String> {
-    #[cfg(unix)]
-    {
-        state.host.foreground_fast(session_id)
-    }
-    #[cfg(not(unix))]
-    {
-        engine_foreground_fast(&state.engine, session_id)
-    }
+    state.host.foreground_fast(session_id)
 }
 
 pub(in crate::terminal) fn engine_foreground_fast(
@@ -3799,14 +3605,7 @@ pub fn session_listening_ports(
     state: &TerminalSessions,
     session_id: &str,
 ) -> Result<Vec<u16>, String> {
-    #[cfg(unix)]
-    {
-        state.host.listening_ports(session_id)
-    }
-    #[cfg(not(unix))]
-    {
-        engine_session_listening_ports(&state.engine, session_id)
-    }
+    state.host.listening_ports(session_id)
 }
 
 pub(in crate::terminal) fn engine_session_listening_ports(
@@ -3848,19 +3647,7 @@ pub fn session_transcript(
     redact: bool,
     run_id: Option<&str>,
 ) -> Result<TranscriptRead, String> {
-    #[cfg(unix)]
-    {
-        state.host.transcript(session_id, max_bytes, redact, run_id)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (state, session_id, max_bytes, redact, run_id);
-        Ok(TranscriptRead::Unavailable {
-            reason:
-                "Terminal transcripts are only recorded on Unix where gitpulse-ptyd hosts sessions."
-                    .into(),
-        })
-    }
+    state.host.transcript(session_id, max_bytes, redact, run_id)
 }
 
 /// Whether the terminal host still holds the PTY session of `run_id`, dead or not.
@@ -3870,18 +3657,7 @@ pub fn session_transcript(
 /// the exit receipt, so while it is here the real outcome may still arrive,
 /// and nothing else may record one in its place.
 pub(crate) fn tracks_run(state: &TerminalSessions, run_id: &str) -> bool {
-    #[cfg(unix)]
-    {
-        state.host.tracks_run(run_id)
-    }
-    #[cfg(not(unix))]
-    {
-        state
-            .engine
-            .lock_sessions()
-            .values()
-            .any(|s| s.tracked_run.as_deref() == Some(run_id))
-    }
+    state.host.tracks_run(run_id)
 }
 
 /// A live PTY as a reloaded renderer needs to see it: enough to count it
@@ -3940,16 +3716,7 @@ pub struct TerminalListing {
 /// ending. Bounded by `MAX_PTY_SESSIONS`. `Err` when the host could not be
 /// asked, which is not the same as holding nothing.
 pub fn list_sessions(state: &TerminalSessions) -> Result<Vec<TerminalListing>, String> {
-    let mut listed = {
-        #[cfg(unix)]
-        {
-            state.host.list()?
-        }
-        #[cfg(not(unix))]
-        {
-            engine_list_sessions(&state.engine)?
-        }
-    };
+    let mut listed = state.host.list()?;
     for item in &mut listed {
         item.title = state
             .session_ledger()
@@ -4085,27 +3852,20 @@ pub fn record_webview_evidence(
 /// Each live session stops waiting on that page's acknowledgements; none is
 /// stopped. Returns how many were detached.
 pub fn detach_all(state: &TerminalSessions) -> usize {
-    #[cfg(unix)]
-    {
-        // The ids are read before the detach so the lifecycle log can say
-        // which sessions a page reload left without a view.
-        let ids = live_session_ids(state);
-        // A count is all the caller logs; a host that could not be told has
-        // already detached every view of an app whose page it cannot reach.
-        let detached = state.host.detach_all().unwrap_or_else(|error| {
-            log::warn!(target: "terminal", "the terminal host could not be told the page reloaded: {error}");
-            0
-        });
-        state.session_ledger().record_lifecycle(
-            "page_reload_detach",
-            serde_json::json!({ "detached": detached, "session_ids": ids }),
-        );
-        detached
-    }
-    #[cfg(not(unix))]
-    {
-        engine_detach_all(&state.engine)
-    }
+    // The ids are read before the detach so the lifecycle log can say
+    // which sessions a page reload left without a view.
+    let ids = live_session_ids(state);
+    // A count is all the caller logs; a host that could not be told has
+    // already detached every view of an app whose page it cannot reach.
+    let detached = state.host.detach_all().unwrap_or_else(|error| {
+        log::warn!(target: "terminal", "the terminal host could not be told the page reloaded: {error}");
+        0
+    });
+    state.session_ledger().record_lifecycle(
+        "page_reload_detach",
+        serde_json::json!({ "detached": detached, "session_ids": ids }),
+    );
+    detached
 }
 
 pub(in crate::terminal) fn engine_detach_all(engine: &Engine) -> usize {
@@ -4259,19 +4019,12 @@ impl Takeover {
 /// stops it. Returns whether it was live and is now detached; an id that has
 /// already ended is not an error, there is simply nothing left to keep.
 pub fn detach_session(state: &TerminalSessions, session_id: &str) -> Result<bool, String> {
-    #[cfg(unix)]
-    {
-        let detached = state.host.detach(session_id)?;
-        state.session_ledger().record_lifecycle(
-            "detach",
-            serde_json::json!({ "session_id": session_id, "was_live": detached }),
-        );
-        Ok(detached)
-    }
-    #[cfg(not(unix))]
-    {
-        engine_detach_session(&state.engine, session_id)
-    }
+    let detached = state.host.detach(session_id)?;
+    state.session_ledger().record_lifecycle(
+        "detach",
+        serde_json::json!({ "session_id": session_id, "was_live": detached }),
+    );
+    Ok(detached)
 }
 
 pub(in crate::terminal) fn engine_detach_session(
@@ -4308,26 +4061,19 @@ pub fn attach_session(
     cols: u16,
     output: OutputSink,
 ) -> Result<TerminalSpawned, String> {
-    #[cfg(unix)]
-    {
-        let out = state.host.attach(session_id, rows, cols, output);
-        if out.is_ok() {
-            state.orchestration.resize(session_id, rows, cols);
-        }
-        state.session_ledger().record_lifecycle(
-            "attach",
-            serde_json::json!({
-                "session_id": session_id,
-                "ok": out.is_ok(),
-                "error": out.as_ref().err(),
-            }),
-        );
-        out
+    let out = state.host.attach(session_id, rows, cols, output);
+    if out.is_ok() {
+        state.orchestration.resize(session_id, rows, cols);
     }
-    #[cfg(not(unix))]
-    {
-        engine_attach_session(&state.engine, session_id, rows, cols, output)
-    }
+    state.session_ledger().record_lifecycle(
+        "attach",
+        serde_json::json!({
+            "session_id": session_id,
+            "ok": out.is_ok(),
+            "error": out.as_ref().err(),
+        }),
+    );
+    out
 }
 
 pub(in crate::terminal) fn engine_attach_session(
@@ -4366,14 +4112,7 @@ pub(crate) fn attach_tracked_session(
     cols: u16,
     output: OutputSink,
 ) -> Option<TerminalSpawned> {
-    #[cfg(unix)]
-    {
-        state.host.attach_tracked(run_id, rows, cols, output)
-    }
-    #[cfg(not(unix))]
-    {
-        engine_attach_tracked_session(&state.engine, run_id, rows, cols, output)
-    }
+    state.host.attach_tracked(run_id, rows, cols, output)
 }
 
 pub(in crate::terminal) fn engine_attach_tracked_session(
@@ -4963,13 +4702,10 @@ pub(crate) fn spawn_at_with_isolation(
     );
     let recorded_events = events.clone();
     let parent_terminal = request.parent_session_id.clone();
-    #[cfg(unix)]
     let started_res = state
         .host
         .spawn(events, request, output, observer)
         .map_err(CommandError::from);
-    #[cfg(not(unix))]
-    let started_res = engine_start_session(&state.engine, request, output, events, observer);
 
     let started = match started_res {
         Ok(started) => started,
@@ -5087,7 +4823,6 @@ pub(in crate::terminal) fn engine_start_session(
 /// [`engine_start_session`] for a session nobody observes: the terminal host's.
 /// Its own instantiation, so no observer call is compiled into it (see
 /// [`NoObserver`]).
-#[cfg(unix)]
 pub(in crate::terminal) fn engine_start_unobserved(
     engine: &Engine,
     request: SpawnRequest,
@@ -5538,6 +5273,10 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
     // Registered before the reader exists and before anything can have asked
     // the child whether it ran: a child that exits from here on is reported to
     // the watch, and one that already has is found by the reader's first ask.
+    #[cfg(windows)]
+    let win_session_job = child
+        .process_id()
+        .and_then(|pid| win_job::SessionJob::for_pid(pid).map(Arc::new));
     #[cfg(unix)]
     let readiness = readiness::Readiness::new(reader_fd, child.process_id());
     let child = Arc::new(Mutex::new(child));
@@ -5589,6 +5328,8 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
         output: output_slot.clone(),
         hidden: hidden.clone(),
         output_messages: output_messages.clone(),
+        #[cfg(windows)]
+        job: win_session_job,
         closing: closing.clone(),
         console_wait,
         tracked_run: run_id.clone(),
@@ -6297,7 +6038,6 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             cwd: start.to_string_lossy().into_owned(),
             isolation: effective_isolation,
         },
-        #[cfg(unix)]
         process: identity,
     })
 }
@@ -6307,7 +6047,6 @@ pub(crate) struct Started {
     pub spawned: TerminalSpawned,
     /// The process's id and creation identity (`process_birth`), or why they
     /// could not be read.
-    #[cfg(unix)]
     pub process: Result<(u32, String), String>,
 }
 
@@ -6492,26 +6231,15 @@ pub(crate) fn write_input_with_origin(
     data: &[u8],
     origin: InputOrigin,
 ) -> Result<(), String> {
-    #[cfg(unix)]
-    {
-        if data.len() > MAX_PTY_INPUT_BYTES {
-            return Err(format!(
-                "Terminal input is {} bytes; the per-write limit is {MAX_PTY_INPUT_BYTES}",
-                data.len()
-            ));
-        }
-        state
-            .host
-            .write_blocking_with_origin(session_id, data, origin)
+    if data.len() > MAX_PTY_INPUT_BYTES {
+        return Err(format!(
+            "Terminal input is {} bytes; the per-write limit is {MAX_PTY_INPUT_BYTES}",
+            data.len()
+        ));
     }
-    #[cfg(not(unix))]
-    {
-        engine_write_pty_bytes_with_origin(&state.engine, session_id, data, origin)?;
-        state
-            .orchestration
-            .note_input_with_origin(session_id, data, origin);
-        Ok(())
-    }
+    state
+        .host
+        .write_blocking_with_origin(session_id, data, origin)
 }
 
 struct EraseInputCounts {
@@ -6574,7 +6302,6 @@ fn note_erase_input(data: &[u8]) {
     }
 }
 
-#[cfg(unix)]
 pub(in crate::terminal) fn engine_write_pty_bytes(
     engine: &Engine,
     session_id: &str,
@@ -6650,18 +6377,11 @@ pub fn resize_session(
     rows: u16,
     cols: u16,
 ) -> Result<(), String> {
-    #[cfg(unix)]
-    {
-        let out = state.host.resize_blocking(session_id, rows, cols);
-        if out.is_ok() {
-            state.orchestration.resize(session_id, rows, cols);
-        }
-        out
+    let out = state.host.resize_blocking(session_id, rows, cols);
+    if out.is_ok() {
+        state.orchestration.resize(session_id, rows, cols);
     }
-    #[cfg(not(unix))]
-    {
-        engine_resize_session(&state.engine, session_id, rows, cols)
-    }
+    out
 }
 
 pub(in crate::terminal) fn engine_resize_session(
@@ -6738,7 +6458,6 @@ pub struct MasterHold {
     release: Option<std::sync::mpsc::Sender<()>>,
     holder: Option<thread::JoinHandle<()>>,
     /// Held in the terminal host instead: released by asking it.
-    #[cfg(unix)]
     remote: Option<(host::client::HostClient, String)>,
 }
 
@@ -6748,7 +6467,6 @@ impl MasterHold {
         self.finish();
     }
 
-    #[cfg(unix)]
     pub(crate) fn remote(host: host::client::HostClient, session_id: String) -> Self {
         Self {
             release: None,
@@ -6758,7 +6476,6 @@ impl MasterHold {
     }
 
     fn finish(&mut self) {
-        #[cfg(unix)]
         if let Some((host, session_id)) = self.remote.take() {
             host.release(&session_id);
         }
@@ -6779,14 +6496,7 @@ impl Drop for MasterHold {
 /// tests that need to know which of many resizes was applied last.
 #[doc(hidden)]
 pub fn pty_size(state: &TerminalSessions, session_id: &str) -> Result<(u16, u16), String> {
-    #[cfg(unix)]
-    {
-        state.host.size(session_id)
-    }
-    #[cfg(not(unix))]
-    {
-        engine_pty_size(&state.engine, session_id)
-    }
+    state.host.size(session_id)
 }
 
 pub(in crate::terminal) fn engine_pty_size(
@@ -6812,14 +6522,7 @@ pub(in crate::terminal) fn engine_pty_size(
 /// is held.
 #[doc(hidden)]
 pub fn hold_master(state: &TerminalSessions, session_id: &str) -> Result<MasterHold, String> {
-    #[cfg(unix)]
-    {
-        state.host.hold(session_id)
-    }
-    #[cfg(not(unix))]
-    {
-        engine_hold_master(&state.engine, session_id)
-    }
+    state.host.hold(session_id)
 }
 
 pub(in crate::terminal) fn engine_hold_master(
@@ -6850,7 +6553,6 @@ pub(in crate::terminal) fn engine_hold_master(
     Ok(MasterHold {
         release: Some(release),
         holder: Some(holder),
-        #[cfg(unix)]
         remote: None,
     })
 }
@@ -6952,14 +6654,7 @@ pub fn kill_session_as(
             "repo": repo,
         }),
     );
-    #[cfg(unix)]
-    {
-        state.host.kill(session_id)?;
-    }
-    #[cfg(not(unix))]
-    {
-        engine_kill_session(&state.engine, session_id)?;
-    }
+    state.host.kill(session_id)?;
     state.orchestration.mark_ended(session_id, None);
     Ok(KillOutcome::Killed)
 }
@@ -6977,16 +6672,26 @@ pub(in crate::terminal) fn engine_kill_session(
                 s.flow.clone(),
                 s.dead.clone(),
                 s.closing.clone(),
+                #[cfg(windows)]
+                s.job.clone(),
             )
         })
     };
-    if let Some((child, master, flow, dead, closing)) = handles {
+    if let Some(h) = handles {
+        #[cfg(unix)]
+        let (child, master, flow, dead, closing) = h;
+        #[cfg(windows)]
+        let (child, master, flow, dead, closing, job) = h;
         log::info!(target: "terminal", "terminal close requested");
         // Marked before the first signal, not after: the reader that sees the
         // child die reads this flag to tell a close GitPulse asked for from an
         // external death, and a reader finishing between the signal and the
         // store would count our own hangup as someone else's kill.
         dead.store(true, Ordering::SeqCst);
+        #[cfg(windows)]
+        if let Some(job) = job {
+            job.terminate();
+        }
         terminate_pty_child(&child, &master, &closing)?;
         flow.stop();
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -7022,14 +6727,7 @@ pub fn shutdown_sessions(state: &TerminalSessions) -> Result<(), String> {
         serde_json::json!({ "origin": KillOrigin::QuitStopAll, "session_ids": ids }),
     );
     ledger.set_closed_by_many(&ids, KillOrigin::QuitStopAll);
-    #[cfg(unix)]
-    {
-        state.host.stop_all()
-    }
-    #[cfg(not(unix))]
-    {
-        engine_shutdown_sessions(&state.engine)
-    }
+    state.host.stop_all()
 }
 
 pub(in crate::terminal) fn engine_shutdown_sessions(engine: &Engine) -> Result<(), String> {
@@ -7068,16 +6766,10 @@ pub(in crate::terminal) fn engine_shutdown_sessions(engine: &Engine) -> Result<(
 /// for a session that is not (or no longer) open. An idle session's reader
 /// sleeps until output, an exit or its safety net, so this does not move.
 pub fn reader_wakeups(state: &TerminalSessions, session_id: &str) -> Option<u64> {
-    #[cfg(unix)]
-    {
-        state.host.wakeups(session_id).unwrap_or_else(|error| {
-            panic!("the terminal host's reader could not be asked: {error}")
-        })
-    }
-    #[cfg(not(unix))]
-    {
-        engine_reader_wakeups(&state.engine, session_id)
-    }
+    state
+        .host
+        .wakeups(session_id)
+        .unwrap_or_else(|error| panic!("the terminal host's reader could not be asked: {error}"))
 }
 
 pub(in crate::terminal) fn engine_reader_wakeups(engine: &Engine, session_id: &str) -> Option<u64> {
@@ -7096,15 +6788,8 @@ const MAX_BACKGROUND_REPORT: usize = 256;
 /// including one the view has never mentioned, is treated as seen. The list
 /// is the whole truth each time, so a session that left it is visible again.
 pub fn set_background_sessions(state: &TerminalSessions, session_ids: &[String]) {
-    #[cfg(unix)]
-    {
-        let bounded = &session_ids[..session_ids.len().min(MAX_BACKGROUND_REPORT)];
-        state.host.set_background(bounded);
-    }
-    #[cfg(not(unix))]
-    {
-        engine_set_background_sessions(&state.engine, session_ids);
-    }
+    let bounded = &session_ids[..session_ids.len().min(MAX_BACKGROUND_REPORT)];
+    state.host.set_background(bounded);
 }
 
 pub(in crate::terminal) fn engine_set_background_sessions(engine: &Engine, session_ids: &[String]) {
@@ -7126,14 +6811,7 @@ pub fn acknowledge_output(
     session_id: &str,
     bytes: usize,
 ) -> Result<(), String> {
-    #[cfg(unix)]
-    {
-        state.host.ack(session_id, bytes)
-    }
-    #[cfg(not(unix))]
-    {
-        engine_acknowledge_output(&state.engine, session_id, bytes)
-    }
+    state.host.ack(session_id, bytes)
 }
 
 pub(in crate::terminal) fn engine_acknowledge_output(
@@ -7152,30 +6830,105 @@ pub(in crate::terminal) fn engine_acknowledge_output(
     Ok(())
 }
 
-/// Internal PTY engine entry points used directly by `host::server` (Unix)
-/// and by [`TerminalSessions`] on non-Unix platforms.
-#[cfg_attr(not(unix), allow(unused_imports))]
+/// Internal PTY engine entry points used directly by `host::server`.
 pub(in crate::terminal) mod engine {
-    #[cfg(any(not(unix), test))]
+    #[cfg(test)]
     pub(in crate::terminal) use super::engine_start_session as start_session;
     pub(in crate::terminal) use super::{
         default_shell, engine_acknowledge_output as acknowledge_output,
         engine_attach_session as attach_session,
         engine_attach_tracked_session as attach_tracked_session, engine_detach_all as detach_all,
         engine_detach_session as detach_session, engine_hold_master as hold_master,
+        engine_hosted_session_snapshot as hosted_session_snapshot,
         engine_kill_session as kill_session, engine_list_sessions as list_sessions,
         engine_pty_size as pty_size, engine_reader_wakeups as reader_wakeups,
         engine_resize_session as resize_session, engine_session_context as session_context,
         engine_session_listening_ports as session_listening_ports,
+        engine_session_telemetry as session_telemetry,
         engine_set_background_sessions as set_background_sessions,
-        engine_shutdown_sessions as shutdown_sessions, MasterHold,
+        engine_shutdown_sessions as shutdown_sessions, engine_start_unobserved as start_unobserved,
+        engine_write_pty_bytes as write_pty_bytes, MasterHold,
     };
-    #[cfg(unix)]
-    pub(in crate::terminal) use super::{
-        engine_hosted_session_snapshot as hosted_session_snapshot,
-        engine_session_telemetry as session_telemetry, engine_start_unobserved as start_unobserved,
-        engine_write_pty_bytes as write_pty_bytes,
+}
+
+/// Windows Job Object containment for ConPTY sessions so closing a session or
+/// exiting `waylode-ptyd.exe` terminates the entire child process tree.
+#[cfg(windows)]
+mod win_job {
+    use std::ffi::c_void;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+    };
+
+    pub(crate) struct SessionJob(HANDLE);
+
+    // SAFETY: Windows job object handles are kernel handles safe to share across threads.
+    unsafe impl Send for SessionJob {}
+    unsafe impl Sync for SessionJob {}
+
+    impl SessionJob {
+        pub(crate) fn for_pid(pid: u32) -> Option<Self> {
+            let job = unsafe { CreateJobObjectW(null_mut(), null_mut()) };
+            if job.is_null() {
+                return None;
+            }
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = unsafe {
+                SetInformationJobObject(
+                    job,
+                    JobObjectExtendedLimitInformation,
+                    (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast::<c_void>(),
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                )
+            };
+            if ok == 0 {
+                unsafe {
+                    CloseHandle(job);
+                }
+                return None;
+            }
+            let proc = unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid) };
+            if proc.is_null() {
+                unsafe {
+                    CloseHandle(job);
+                }
+                return None;
+            }
+            let assigned = unsafe { AssignProcessToJobObject(job, proc) };
+            unsafe {
+                CloseHandle(proc);
+            }
+            if assigned == 0 {
+                unsafe {
+                    CloseHandle(job);
+                }
+                return None;
+            }
+            Some(Self(job))
+        }
+
+        pub(crate) fn terminate(&self) {
+            unsafe {
+                TerminateJobObject(self.0, 1);
+            }
+        }
+    }
+
+    impl Drop for SessionJob {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
 }
 
 /// Whether the session's own process has exited. Reaping here is safe: the

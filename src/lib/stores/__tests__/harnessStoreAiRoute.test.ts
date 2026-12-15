@@ -56,7 +56,7 @@ const ai = (m: ManviStatus, over: Partial<AiStatus> = {}) =>
   }) as unknown as AiStatus;
 
 const credential = (over: Partial<NonNullable<ClaudeCredentialState["status"]>> | null): ClaudeCredentialState => ({
-  status: over === null ? null : { keySaved: true, account: null, accountError: null, ...over },
+  status: over === null ? null : { keySaved: true, keyStoreAvailable: true, keyStoreError: null, account: null, accountError: null, ...over },
   error: null,
 });
 

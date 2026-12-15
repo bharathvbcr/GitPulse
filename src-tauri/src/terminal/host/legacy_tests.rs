@@ -8,7 +8,7 @@ use crate::terminal::host::compat_v4::{
     read_frame, write_frame, HostFrame, Listing, TranscriptRead, TranscriptTail,
 };
 use serde_json::{json, Value};
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 

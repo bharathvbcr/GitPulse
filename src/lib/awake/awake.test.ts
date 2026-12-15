@@ -199,6 +199,9 @@ describe("AwakeSettings.svelte rendering", () => {
       native_material: true,
       liquid_glass: false,
       high_refresh: false,
+      turn_checkpoints: true,
+      secret_store: true,
+      persistent_terminals: true,
     });
     const { body } = render(AwakeSettings, {
       props: { shown: () => true, filtering: false, active: true },
@@ -219,6 +222,9 @@ describe("AwakeSettings.svelte rendering", () => {
       native_material: false,
       liquid_glass: false,
       high_refresh: false,
+      turn_checkpoints: true,
+      secret_store: true,
+      persistent_terminals: true,
     });
     const { body } = render(AwakeSettings, {
       props: { shown: () => false, filtering: false, active: true },

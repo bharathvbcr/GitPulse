@@ -173,7 +173,41 @@ pub(crate) fn strip_injected_git_env(cmd: &mut Command) {
 /// would find nothing. In the launches where it *is* set, PATH was inherited
 /// too and resolution never reaches this list. `~/.cargo/bin` is rustup's
 /// default and the only spelling reachable here.
+/// Standard CLI tool install directories on Windows that GUI launches or
+/// stripped environments may omit from `PATH`.
+pub(super) fn windows_fallback_dirs(
+    home: Option<&std::ffi::OsStr>,
+    local_app_data: Option<&std::ffi::OsStr>,
+    program_files: Option<&std::ffi::OsStr>,
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(home) = home {
+        let home = PathBuf::from(home);
+        dirs.push(home.join(".cargo").join("bin"));
+        dirs.push(home.join("go").join("bin"));
+        dirs.push(home.join(".local").join("bin"));
+        dirs.push(home.join(".grok").join("bin"));
+    }
+    if let Some(local) = local_app_data {
+        let local = PathBuf::from(local);
+        dirs.push(local.join("Programs").join("Git").join("cmd"));
+        dirs.push(local.join("Microsoft").join("WinGet").join("Links"));
+    }
+    let pf = program_files
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
+    dirs.push(pf.join("Git").join("cmd"));
+    dirs.push(pf.join("GitHub CLI"));
+    dirs.push(pf.join("Go").join("bin"));
+    dirs
+}
+
 pub(super) fn gui_launch_fallback_dirs(home: Option<&std::ffi::OsStr>) -> Vec<PathBuf> {
+    if cfg!(windows) {
+        let local_app_data = std::env::var_os("LOCALAPPDATA");
+        let program_files = std::env::var_os("ProgramFiles");
+        return windows_fallback_dirs(home, local_app_data.as_deref(), program_files.as_deref());
+    }
     let mut dirs = vec![
         PathBuf::from("/opt/homebrew/bin"),
         PathBuf::from("/usr/local/bin"),
@@ -518,9 +552,6 @@ pub(super) fn default_child_path_with_env(
     path_var: Option<&std::ffi::OsStr>,
     home: Option<&std::ffi::OsStr>,
 ) {
-    if cfg!(windows) {
-        return;
-    }
     // `components()` rather than a `/` scan: it is the same question `std`
     // asks (`program_is_path`), and it answers it identically for "./devmap"
     // and for a `Path`-typed program built without a literal separator.
@@ -765,24 +796,22 @@ pub(crate) fn build_capture_command_in(
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
-    if !cfg!(windows) {
-        // Applied before `extra_env` so an explicit caller-provided PATH wins.
-        match source {
-            PathSource::Inherited => {
-                if let Some(child_path) = extended_child_path(path_var, home) {
-                    cmd.env("PATH", child_path);
-                }
+    // Applied before `extra_env` so an explicit caller-provided PATH wins.
+    match source {
+        PathSource::Inherited => {
+            if let Some(child_path) = extended_child_path(path_var, home) {
+                cmd.env("PATH", child_path);
             }
-            // Never left to inherit: the process PATH is exactly what an
-            // explicit one replaces.
-            PathSource::Explicit => {
-                match path_var.and_then(|value| {
-                    std::env::join_paths(tool_search_dirs(Some(value), home, source)).ok()
-                }) {
-                    Some(child_path) => cmd.env("PATH", child_path),
-                    None => cmd.env_remove("PATH"),
-                };
-            }
+        }
+        // Never left to inherit: the process PATH is exactly what an
+        // explicit one replaces.
+        PathSource::Explicit => {
+            match path_var.and_then(|value| {
+                std::env::join_paths(tool_search_dirs(Some(value), home, source)).ok()
+            }) {
+                Some(child_path) => cmd.env("PATH", child_path),
+                None => cmd.env_remove("PATH"),
+            };
         }
     }
     for (key, value) in extra_env {
@@ -919,5 +948,55 @@ pub(super) fn restrict_env_to_allowlist_plus<I>(
     }
     for (key, value) in explicit {
         cmd.env(key, value);
+    }
+}
+
+#[cfg(test)]
+mod windows_path_tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn windows_fallback_dirs_include_user_and_system_cli_locations() {
+        let dirs = windows_fallback_dirs(
+            Some(OsStr::new(r"C:\Users\alice")),
+            Some(OsStr::new(r"C:\Users\alice\AppData\Local")),
+            Some(OsStr::new(r"C:\Program Files")),
+        );
+        assert!(dirs.contains(&PathBuf::from(r"C:\Users\alice").join(".cargo").join("bin")));
+        assert!(dirs.contains(&PathBuf::from(r"C:\Users\alice").join("go").join("bin")));
+        assert!(dirs.contains(&PathBuf::from(r"C:\Program Files").join("Git").join("cmd")));
+        assert!(dirs.contains(&PathBuf::from(r"C:\Program Files").join("GitHub CLI")));
+        assert!(dirs.contains(
+            &PathBuf::from(r"C:\Users\alice\AppData\Local")
+                .join("Programs")
+                .join("Git")
+                .join("cmd")
+        ));
+    }
+
+    #[test]
+    fn default_child_path_populates_path_on_every_platform() {
+        let mut cmd = if cfg!(windows) {
+            Command::new(r"C:\tools\git.exe")
+        } else {
+            Command::new("/usr/bin/git")
+        };
+        let home = if cfg!(windows) {
+            OsStr::new(r"C:\Users\alice")
+        } else {
+            OsStr::new("/home/alice")
+        };
+        default_child_path_with_env(&mut cmd, Some(OsStr::new("")), Some(home));
+        let path = cmd
+            .get_envs()
+            .find(|(k, _)| *k == OsStr::new("PATH"))
+            .and_then(|(_, v)| v)
+            .expect("PATH must be set for path-qualified commands on all platforms");
+        let joined = path.to_string_lossy();
+        assert!(
+            joined.contains(".cargo"),
+            "expected cargo fallback dir in child PATH, got: {joined}"
+        );
     }
 }

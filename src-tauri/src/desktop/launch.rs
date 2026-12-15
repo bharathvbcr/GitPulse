@@ -15,14 +15,20 @@
 //! what it heard over the connection [`super::instance::claim`] opened. Tauri
 //! never starts in this process.
 
+#[cfg(target_os = "macos")]
 use std::cell::{Cell, RefCell};
 use std::path::Path;
 use std::sync::OnceLock;
+#[cfg(target_os = "macos")]
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "macos")]
 use objc2::rc::{autoreleasepool, Retained};
+#[cfg(target_os = "macos")]
 use objc2::runtime::{AnyObject, Bool, NSObject, NSObjectProtocol};
+#[cfg(target_os = "macos")]
 use objc2::{class, define_class, msg_send, sel, AnyThread, DefinedClass, MainThreadMarker};
+#[cfg(target_os = "macos")]
 use objc2_foundation::{NSArray, NSString};
 
 use super::instance::{self, Claim, Primary, Request};
@@ -31,23 +37,31 @@ use super::{launch_path, second_launch, SecondLaunch};
 /// The owner's guard, held for the life of the process.
 static PRIMARY: OnceLock<Primary> = OnceLock::new();
 
+#[cfg(target_os = "macos")]
 /// Longest a hand-off waits for AppKit to say what it was launched for.
 /// Inside [`instance::HANDLER_TIMEOUT`], which is how long the owner holds the
 /// connection open for it.
 const CAPTURE_LIMIT: Duration = Duration::from_millis(2500);
+#[cfg(target_os = "macos")]
 /// How long after an ordinary launch finishes a banner response may still
 /// arrive. AppKit does not mark a launch for a notification response as
 /// non-default on every release, so a default launch waits this long too.
 const RESPONSE_GRACE: Duration = Duration::from_millis(300);
+#[cfg(target_os = "macos")]
 const PUMP_SLICE: f64 = 0.05;
+#[cfg(target_os = "macos")]
 /// `NSApplicationActivationPolicyAccessory`: may be active, has no Dock icon.
 const POLICY_ACCESSORY: isize = 1;
+#[cfg(target_os = "macos")]
 /// `NSApplicationActivationPolicyProhibited`: a command-line tool.
 const POLICY_PROHIBITED: isize = 2;
+#[cfg(target_os = "macos")]
 /// `NSApplicationActivateAllWindows`.
 const ACTIVATE_ALL_WINDOWS: usize = 1;
 
+#[cfg(target_os = "macos")]
 const _: () = assert!(CAPTURE_LIMIT.as_millis() < instance::HANDLER_TIMEOUT.as_millis());
+#[cfg(target_os = "macos")]
 /// How long an unguarded GitPulse is given to finish quitting before this
 /// launch defers to it. An approved quit is over in about a second; the
 /// sidecar's reaping, its slowest step, gives up after ~1.2s.
@@ -56,12 +70,15 @@ const UNGUARDED_QUIT_WAIT: Duration = Duration::from_secs(3);
 /// run outside its bundle (`tauri dev`, `target/*/waylode`) has no identifier
 /// of its own, yet the copy it must not double is the one LaunchServices knows
 /// by this one.
+#[cfg(any(target_os = "macos", test))]
 const SHIPPED_IDENTIFIER: &str = super::identity_migration::SHIPPED_IDENTIFIER;
 
+#[cfg(target_os = "macos")]
 #[link(name = "AppKit", kind = "framework")]
 extern "C" {
     static NSApplicationLaunchIsDefaultLaunchKey: &'static NSString;
 }
+#[cfg(target_os = "macos")]
 #[link(name = "Foundation", kind = "framework")]
 extern "C" {
     static NSDefaultRunLoopMode: &'static NSString;
@@ -98,10 +115,13 @@ pub fn establish() -> Launch {
                 // only moment the previous identifier's WebKit store is safe
                 // to copy, and before Tauri opens the webview on the new one.
                 // A failed copy never blocks startup.
-                let own = objc2_foundation::NSBundle::mainBundle()
-                    .bundleIdentifier()
-                    .map(|identifier| identifier.to_string());
-                super::identity_migration::run(own.as_deref(), SHIPPED_IDENTIFIER);
+                #[cfg(target_os = "macos")]
+                {
+                    let own = objc2_foundation::NSBundle::mainBundle()
+                        .bundleIdentifier()
+                        .map(|identifier| identifier.to_string());
+                    super::identity_migration::run(own.as_deref(), SHIPPED_IDENTIFIER);
+                }
                 // Agent hooks' command verdicts, answered here instead of by a
                 // `manvi serve` each hook would start.
                 primary.attach_gate(std::sync::Arc::new(|cwd, command| {
@@ -243,29 +263,39 @@ pub fn request_for(
 
 fn capture(argv: &[String]) -> Option<Request> {
     let cwd = std::env::current_dir().unwrap_or_default();
-    // Without a bundle there is no LaunchServices launch to read: no Apple
-    // events and no notification centre. The command line is everything.
-    let bundled = objc2_foundation::NSBundle::mainBundle()
-        .bundleIdentifier()
-        .is_some();
-    if !bundled || MainThreadMarker::new().is_none() {
-        return request_for(argv, &cwd, &[], None);
+    #[cfg(target_os = "macos")]
+    {
+        // Without a bundle there is no LaunchServices launch to read: no Apple
+        // events and no notification centre. The command line is everything.
+        let bundled = objc2_foundation::NSBundle::mainBundle()
+            .bundleIdentifier()
+            .is_some();
+        if !bundled || MainThreadMarker::new().is_none() {
+            return request_for(argv, &cwd, &[], None);
+        }
+        let heard = listen();
+        request_for(argv, &cwd, &heard.opened, heard.response)
     }
-    let heard = listen();
-    request_for(argv, &cwd, &heard.opened, heard.response)
+    #[cfg(not(target_os = "macos"))]
+    {
+        request_for(argv, &cwd, &[], None)
+    }
 }
 
+#[cfg(target_os = "macos")]
 struct Heard {
     opened: Vec<String>,
     response: Option<(String, bool)>,
 }
 
+#[cfg(target_os = "macos")]
 struct CaptureIvars {
     opened: RefCell<Vec<String>>,
     /// `Some(is_default_launch)` once AppKit finished launching.
     finished: Cell<Option<bool>>,
 }
 
+#[cfg(target_os = "macos")]
 define_class!(
     // SAFETY: NSObject has no subclassing requirements. The methods match
     // NSApplicationDelegate's `application:openURLs:` and
@@ -299,6 +329,7 @@ define_class!(
     }
 );
 
+#[cfg(target_os = "macos")]
 fn is_default_launch(notification: &AnyObject) -> bool {
     // SAFETY: an NSNotification; its userInfo is an NSDictionary or nil, and
     // the value under this key is an NSNumber when present.
@@ -318,6 +349,7 @@ fn is_default_launch(notification: &AnyObject) -> bool {
 }
 
 /// Runs AppKit just long enough to hear what LaunchServices launched us for.
+#[cfg(target_os = "macos")]
 fn listen() -> Heard {
     let tap = match crate::workbench::notifications::responses() {
         Ok(tap) => Some(tap),
@@ -382,22 +414,29 @@ fn listen() -> Heard {
     Heard { opened, response }
 }
 
-/// `Proceed` only when LaunchServices knows no other GitPulse. The last word
-/// for every launch that would start, whether or not the profile guard ran:
-/// a guard that could not run is no reason to double a GitPulse it cannot see.
+/// `Proceed` only when LaunchServices knows no other GitPulse (macOS) or
+/// unconditionally when `desktop::instance` is the sole guard (Linux/Windows).
 fn unless_already_running() -> Launch {
-    let Some(pid) = unguarded_instance() else {
-        return Launch::Proceed;
-    };
-    log::warn!(target: "desktop", "single instance: Waylode {pid} is running but not under this profile's guard; bringing it forward instead of starting");
-    bring_forward(pid);
-    Launch::Exit
+    #[cfg(target_os = "macos")]
+    {
+        let Some(pid) = unguarded_instance() else {
+            return Launch::Proceed;
+        };
+        log::warn!(target: "desktop", "single instance: Waylode {pid} is running but not under this profile's guard; bringing it forward instead of starting");
+        bring_forward(pid);
+        Launch::Exit
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Launch::Proceed
+    }
 }
 
 /// Whose running copies count as Waylode for this launch: its own bundle's,
 /// or the shipped app's when it was started outside a bundle. The shipped app
 /// also answers to the legacy identifiers it had before the Waylode rename:
 /// those copies share this profile/WebKit store, and must not run beside this one.
+#[cfg(any(target_os = "macos", test))]
 fn watched_identifiers(own: Option<String>) -> Vec<String> {
     let own = own.unwrap_or_else(|| SHIPPED_IDENTIFIER.to_owned());
     if own == SHIPPED_IDENTIFIER {
@@ -416,6 +455,7 @@ fn watched_identifiers(own: Option<String>) -> Vec<String> {
 /// Another process that LaunchServices knows as GitPulse and that is not this
 /// one: the signature of a copy started before this guard existed. Waits,
 /// bounded, for one that is quitting to finish.
+#[cfg(target_os = "macos")]
 fn unguarded_instance() -> Option<i32> {
     let own_identifier = objc2_foundation::NSBundle::mainBundle()
         .bundleIdentifier()
@@ -459,31 +499,39 @@ fn unguarded_instance() -> Option<i32> {
 /// focus unless the active app — this launch, which the user just started —
 /// yields it.
 fn bring_forward(pid: impl TryInto<i32>) {
-    let Ok(pid) = pid.try_into() else { return };
-    if MainThreadMarker::new().is_none() {
-        return;
-    }
-    autoreleasepool(|_| {
-        // SAFETY: main thread; NSApplication and NSRunningApplication methods,
-        // with `yieldActivationToApplication:` probed before it is sent.
-        unsafe {
-            let target: Option<Retained<AnyObject>> = msg_send![
-                class!(NSRunningApplication),
-                runningApplicationWithProcessIdentifier: pid
-            ];
-            let Some(target) = target else { return };
-            let app: Retained<AnyObject> = msg_send![class!(NSApplication), sharedApplication];
-            let yields: Bool =
-                msg_send![&*app, respondsToSelector: sel!(yieldActivationToApplication:)];
-            if yields.as_bool() {
-                let _: () = msg_send![&*app, yieldActivationToApplication: &*target];
-            }
-            let activated: Bool = msg_send![&*target, activateWithOptions: ACTIVATE_ALL_WINDOWS];
-            if !activated.as_bool() {
-                log::info!(target: "desktop", "single instance: macOS declined to activate Waylode {pid}");
-            }
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(pid) = pid.try_into() else { return };
+        if MainThreadMarker::new().is_none() {
+            return;
         }
-    });
+        autoreleasepool(|_| {
+            // SAFETY: main thread; NSApplication and NSRunningApplication methods,
+            // with `yieldActivationToApplication:` probed before it is sent.
+            unsafe {
+                let target: Option<Retained<AnyObject>> = msg_send![
+                    class!(NSRunningApplication),
+                    runningApplicationWithProcessIdentifier: pid
+                ];
+                let Some(target) = target else { return };
+                let app: Retained<AnyObject> = msg_send![class!(NSApplication), sharedApplication];
+                let yields: Bool =
+                    msg_send![&*app, respondsToSelector: sel!(yieldActivationToApplication:)];
+                if yields.as_bool() {
+                    let _: () = msg_send![&*app, yieldActivationToApplication: &*target];
+                }
+                let activated: Bool =
+                    msg_send![&*target, activateWithOptions: ACTIVATE_ALL_WINDOWS];
+                if !activated.as_bool() {
+                    log::info!(target: "desktop", "single instance: macOS declined to activate Waylode {pid}");
+                }
+            }
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = pid;
+    }
 }
 
 #[cfg(test)]

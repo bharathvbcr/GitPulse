@@ -220,25 +220,34 @@ pub(crate) fn validate_setup_token(raw: &str) -> Result<&str, String> {
     Ok(token)
 }
 
-/// The program and item store of the login Keychain, or `None` off macOS.
-fn system_backend() -> Option<(PathBuf, Arc<dyn GenericPasswords>)> {
+/// The optional legacy `security` CLI (macOS only) and in-process generic
+/// password store for this platform.
+fn system_backend() -> Option<(Option<PathBuf>, Arc<dyn GenericPasswords>)> {
     #[cfg(target_os = "macos")]
     {
         Some((
-            PathBuf::from("/usr/bin/security"),
+            Some(PathBuf::from("/usr/bin/security")),
             Arc::new(crate::secitem::SecItems),
         ))
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        Some((None, Arc::new(crate::secitem::WindowsCredStore)))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Some((None, Arc::new(crate::secitem::LinuxSecretService)))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         None
     }
 }
 
-/// The login Keychain: the app-owned item through an in-process store, and the
-/// legacy items through one `security` program.
+/// The system credential store: the app-owned item through an in-process store,
+/// and on macOS legacy items through `/usr/bin/security`.
 pub(crate) struct Keychain {
-    program: PathBuf,
+    program: Option<PathBuf>,
     items: Arc<dyn GenericPasswords>,
 }
 
@@ -257,7 +266,7 @@ impl Keychain {
     /// flag. `backend` is not called for a refusal.
     fn system_as(
         owner: bool,
-        backend: impl FnOnce() -> Option<(PathBuf, Arc<dyn GenericPasswords>)>,
+        backend: impl FnOnce() -> Option<(Option<PathBuf>, Arc<dyn GenericPasswords>)>,
     ) -> Result<Self, String> {
         if !owner {
             return Err(NOT_OWNER.into());
@@ -268,10 +277,8 @@ impl Keychain {
                 "The Claude API key cannot use the login Keychain: {why}"
             ));
         }
-        // Keychain storage exists only on macOS; on any other platform every
-        // operation is refused rather than silently storing nothing.
         let (program, items) =
-            backend().ok_or("Saving a Claude API key needs the macOS Keychain.")?;
+            backend().ok_or("Saving a Claude API key needs a supported OS credential store.")?;
         Ok(Self { program, items })
     }
 
@@ -283,12 +290,23 @@ impl Keychain {
         program: PathBuf,
         items: Arc<dyn GenericPasswords>,
     ) -> Result<Self, String> {
-        Self::system_as(owner, || Some((program, items)))
+        Self::system_as(owner, || Some((Some(program), items)))
     }
 
     #[cfg(all(test, unix))]
     pub(crate) fn at(program: PathBuf, items: Arc<dyn GenericPasswords>) -> Self {
-        Self { program, items }
+        Self {
+            program: Some(program),
+            items,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn in_memory(items: Arc<dyn GenericPasswords>) -> Self {
+        Self {
+            program: None,
+            items,
+        }
     }
 
     /// Stores `raw` (validated first), replacing any key already saved.
@@ -390,7 +408,11 @@ impl Keychain {
                     None => return Ok(None),
                 }
             } else {
+                let Some(program) = self.program.as_deref() else {
+                    return Ok(None);
+                };
                 let (ok, stdout, stderr, code) = self.run_with_code(
+                    program,
                     &[
                         "find-generic-password",
                         "-s",
@@ -456,7 +478,11 @@ impl Keychain {
                 format!("Could not check the {} in the Keychain: {e}", item.what).into()
             });
         }
+        let Some(program) = self.program.as_deref() else {
+            return Ok(false);
+        };
         let (ok, _, stderr, code) = self.run_with_code(
+            program,
             &["find-generic-password", "-s", service, "-a", item.account],
             None,
             "",
@@ -502,7 +528,11 @@ impl Keychain {
                 format!("Could not remove the {} from the Keychain: {e}", item.what).into()
             });
         }
+        let Some(program) = self.program.as_deref() else {
+            return Ok(());
+        };
         let (ok, _, stderr, code) = self.run_with_code(
+            program,
             &["delete-generic-password", "-s", service, "-a", item.account],
             None,
             "",
@@ -580,11 +610,12 @@ impl Keychain {
     /// legacy items go through it.
     fn run_with_code(
         &self,
+        program: &std::path::Path,
         args: &[&str],
         stdin: Option<&[u8]>,
         secret: &str,
     ) -> Result<(bool, Zeroizing<String>, String, i32), CommandError> {
-        let mut command = Command::new(&self.program);
+        let mut command = Command::new(program);
         command.args(args).env_clear();
         // `security` finds the login keychain through the user's home.
         for name in ["HOME", "USER", "LOGNAME", "TMPDIR"] {
@@ -1379,5 +1410,39 @@ exit 2
         assert!(ask(Keychain::present).is_err());
         assert!(ask(Keychain::item_exists).is_err());
         assert!(mem.ops().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod cross_platform_tests {
+    use super::*;
+    use crate::secitem::MemGenericPasswords;
+
+    const KEY: &str = "sk-ant-api03-Test_key-0123456789abcdef";
+
+    #[test]
+    fn system_backend_is_present_on_macos_windows_and_linux() {
+        let expected = cfg!(any(
+            target_os = "macos",
+            target_os = "windows",
+            target_os = "linux"
+        ));
+        assert_eq!(system_backend().is_some(), expected);
+    }
+
+    #[test]
+    fn in_memory_keychain_round_trips_without_legacy_security_cli() {
+        let mem = Arc::new(MemGenericPasswords::default());
+        let kc = Keychain::in_memory(mem.clone());
+        assert_eq!(kc.present(), Ok(false));
+        assert_eq!(kc.item_exists(), Ok(false));
+        assert_eq!(kc.load(), Ok(None));
+        kc.save(KEY).unwrap();
+        assert_eq!(kc.present(), Ok(true));
+        assert_eq!(kc.item_exists(), Ok(true));
+        assert_eq!(kc.load(), Ok(Some(KEY.to_string())));
+        kc.delete().unwrap();
+        assert_eq!(kc.present(), Ok(false));
+        assert_eq!(kc.load(), Ok(None));
     }
 }

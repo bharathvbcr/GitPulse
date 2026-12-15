@@ -6,10 +6,12 @@
 //! across processes than across descriptors, and only a process can die.
 
 use super::*;
+use crate::local_socket::LocalStream as UnixStream;
 use crate::procguard::LockedSpawn as _;
 use crate::test_support::{coverage_relaxed, isolated_libtest_command};
 use std::collections::BTreeSet;
 use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::net::UnixListener;
 use std::process::{Child, Stdio};
 use std::sync::mpsc;
 
@@ -262,6 +264,7 @@ fn requests_are_bounded_before_anything_acts_on_them() {
 /// What `gitpulse_browser_open` sends reaches the owner's sink as is, and an
 /// owner that does not know the request (a GitPulse built before browser
 /// sessions) refuses it with a reason rather than accepting it silently.
+#[cfg(target_os = "macos")]
 #[test]
 fn a_browse_request_reaches_the_owner_and_an_older_owner_refuses_it() {
     let dir = profile();
@@ -300,6 +303,7 @@ fn a_browse_request_reaches_the_owner_and_an_older_owner_refuses_it() {
     drop(owner);
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn a_browse_request_with_no_app_running_says_so() {
     let dir = profile();
@@ -549,7 +553,7 @@ fn converse(peer: impl FnOnce(&mut UnixStream)) -> (Result<(), Ended>, Shared) {
     peer(&mut client);
     drop(client);
     // SAFETY: `getuid` has no preconditions.
-    let shared = Shared::new(unsafe { libc::getuid() });
+    let shared = Shared::new();
     (answer(&mut server, &shared), shared)
 }
 
@@ -603,7 +607,7 @@ fn a_failed_greeting_is_a_probe_only_when_the_peer_is_gone_and_sent_nothing() {
 fn a_peer_that_leaves_after_the_greeting_without_a_frame_ends_quietly() {
     let (mut server, client) = UnixStream::pair().unwrap();
     // SAFETY: `getuid` has no preconditions.
-    let shared = Shared::new(unsafe { libc::getuid() });
+    let shared = Shared::new();
     let reader = std::thread::spawn(move || {
         let mut greeting = BufReader::new(client);
         read_frame(&mut greeting).unwrap().expect("greeting");
@@ -619,7 +623,7 @@ fn a_peer_that_sent_part_of_a_frame_is_refused_at_warn() {
     // Hello reaches the peer, which answers with half a request and goes.
     let (mut server, client) = UnixStream::pair().unwrap();
     // SAFETY: `getuid` has no preconditions.
-    let shared = Shared::new(unsafe { libc::getuid() });
+    let shared = Shared::new();
     let peer = std::thread::spawn(move || {
         let mut writer = client.try_clone().unwrap();
         let mut greeting = BufReader::new(client);
@@ -672,7 +676,7 @@ fn a_broken_pipe_while_answering_a_real_request_is_refused_at_warn() {
     // the shutdown before the write.
     let (mut server, client) = UnixStream::pair().unwrap();
     // SAFETY: `getuid` has no preconditions.
-    let shared = Shared::new(unsafe { libc::getuid() });
+    let shared = Shared::new();
     let line = serde_json::to_string(&Envelope {
         v: PROTOCOL,
         request: Request::Reveal,
@@ -714,7 +718,7 @@ fn a_broken_pipe_while_answering_a_real_request_is_refused_at_warn() {
 fn a_full_frame_from_a_peer_that_then_left_is_refused_not_probed() {
     let (mut server, client) = UnixStream::pair().unwrap();
     // SAFETY: `getuid` has no preconditions.
-    let shared = Shared::new(unsafe { libc::getuid() });
+    let shared = Shared::new();
     let line = serde_json::to_string(&Envelope {
         v: PROTOCOL,
         request: Request::Reveal,
@@ -801,7 +805,7 @@ fn a_gate_asker_that_left_before_its_verdict_is_not_a_refused_launch() {
     // much.
     let (mut server, client) = UnixStream::pair().unwrap();
     // SAFETY: `getuid` has no preconditions.
-    let shared = Shared::new(unsafe { libc::getuid() });
+    let shared = Shared::new();
     let control = server.try_clone().unwrap();
     *shared.gate.lock().unwrap() = Some(Arc::new(move |_cwd: &str, _command: &str| {
         wait_for_hang_up(&control);
@@ -879,7 +883,7 @@ fn an_op_record_asker_that_gave_up_is_not_a_refused_launch() {
     // Nothing was refused and no launch was involved.
     let (mut server, client) = UnixStream::pair().unwrap();
     // SAFETY: `getuid` has no preconditions.
-    let shared = Shared::new(unsafe { libc::getuid() });
+    let shared = Shared::new();
     let control = server.try_clone().unwrap();
     *shared.op_record.lock().unwrap() = Some(Arc::new(move |_, _| {
         wait_for_hang_up(&control);
@@ -920,7 +924,7 @@ fn abandoned_pair() -> (UnixStream, Shared) {
     drop(client);
     wait_for_hang_up(&control);
     // SAFETY: `getuid` has no preconditions.
-    (server, Shared::new(unsafe { libc::getuid() }))
+    (server, Shared::new())
 }
 
 #[test]
@@ -1043,7 +1047,7 @@ fn gate_asker_leaves_midway(later: usize) -> (Result<(), String>, Stages) {
     let repo = crate::test_support::git_repo();
     let (mut server, client) = UnixStream::pair().unwrap();
     // SAFETY: `getuid` has no preconditions.
-    let shared = Shared::new(unsafe { libc::getuid() });
+    let shared = Shared::new();
     let (started, running) = mpsc::channel();
     let seen = Arc::new(Mutex::new(Stages::default()));
     *shared.gate.lock().unwrap() = Some(gate_in_stages(
@@ -1109,7 +1113,7 @@ fn a_cancelled_computation_does_not_leave_its_flag_on_the_handler_thread() {
     // one on the same thread starts with a live flag.
     let (mut server, client) = UnixStream::pair().unwrap();
     // SAFETY: `getuid` has no preconditions.
-    let shared = Shared::new(unsafe { libc::getuid() });
+    let shared = Shared::new();
     let live = Arc::new(AtomicUsize::new(0));
     let seen = Arc::clone(&live);
     *shared.gate.lock().unwrap() = Some(Arc::new(move |_: &str, _: &str| {
@@ -1130,7 +1134,7 @@ fn a_verdict_whose_asker_stays_is_computed_in_full_and_delivered() {
     let repo = crate::test_support::git_repo();
     let (mut server, client) = UnixStream::pair().unwrap();
     // SAFETY: `getuid` has no preconditions.
-    let shared = Shared::new(unsafe { libc::getuid() });
+    let shared = Shared::new();
     let path = repo.path().to_path_buf();
     let spawned = Arc::new(Mutex::new(Vec::new()));
     let record = Arc::clone(&spawned);
@@ -1170,7 +1174,7 @@ fn an_asker_that_hangs_up_as_the_verdict_completes_ends_cleanly_either_way() {
     for round in 0..20 {
         let (mut server, client) = UnixStream::pair().unwrap();
         // SAFETY: `getuid` has no preconditions.
-        let shared = Shared::new(unsafe { libc::getuid() });
+        let shared = Shared::new();
         let go = Arc::new(std::sync::Barrier::new(2));
         let at = Arc::clone(&go);
         *shared.gate.lock().unwrap() = Some(Arc::new(move |_: &str, _: &str| {
@@ -1203,7 +1207,7 @@ fn an_ask_that_acts_runs_under_no_cancel_flag_even_when_its_asker_leaves() {
     // git children because the asker gave up.
     let (mut server, client) = UnixStream::pair().unwrap();
     // SAFETY: `getuid` has no preconditions.
-    let shared = Shared::new(unsafe { libc::getuid() });
+    let shared = Shared::new();
     let flagged = Arc::new(AtomicUsize::new(0));
     let seen = Arc::clone(&flagged);
     let control = server.try_clone().unwrap();
@@ -1244,7 +1248,7 @@ fn many_askers_leaving_midway_each_stop_and_the_ones_that_stay_are_answered() {
                         let repo = crate::test_support::git_repo();
                         let (mut server, client) = UnixStream::pair().unwrap();
                         // SAFETY: `getuid` has no preconditions.
-                        let shared = Shared::new(unsafe { libc::getuid() });
+                        let shared = Shared::new();
                         let path = repo.path().to_path_buf();
                         *shared.gate.lock().unwrap() = Some(Arc::new(move |_: &str, _: &str| {
                             git_stage(&path, &mut Vec::new())?;
@@ -1298,7 +1302,7 @@ fn an_ask_that_acts_is_still_carried_out_when_its_asker_hung_up() {
 fn a_read_only_ask_whose_asker_is_still_connected_is_answered_as_before() {
     let (mut server, client) = UnixStream::pair().unwrap();
     // SAFETY: `getuid` has no preconditions.
-    let shared = Shared::new(unsafe { libc::getuid() });
+    let shared = Shared::new();
     let calls = Arc::new(AtomicUsize::new(0));
     let seen = Arc::clone(&calls);
     *shared.gate.lock().unwrap() = Some(Arc::new(move |_: &str, command: &str| {
@@ -1338,7 +1342,7 @@ fn a_write_error_says_its_peer_left_only_for_the_errors_a_departed_peer_causes()
 fn a_valid_frame_is_handled_and_logs_nothing() {
     let (mut server, client) = UnixStream::pair().unwrap();
     // SAFETY: `getuid` has no preconditions.
-    let shared = Shared::new(unsafe { libc::getuid() });
+    let shared = Shared::new();
     let line = serde_json::to_string(&Envelope {
         v: PROTOCOL,
         request: Request::Reveal,
@@ -1366,7 +1370,7 @@ fn a_stranger_is_refused_at_warn_not_taken_for_a_probe() {
     let (mut server, _client) = UnixStream::pair().unwrap();
     // SAFETY: `getuid` has no preconditions.
     let own = unsafe { libc::getuid() };
-    let shared = Shared::new(own.wrapping_add(1));
+    let shared = Shared::with_uid(own.wrapping_add(1));
     let outcome = answer(&mut server, &shared);
     let Err(ended) = outcome else {
         panic!("another user's connection must not be served")
@@ -1897,7 +1901,7 @@ fn a_killed_owner_frees_the_profile_even_if_its_child_lives_on() {
 
 #[test]
 fn a_panicking_mailbox_handler_releases_its_slot() {
-    let shared = Arc::new(Shared::new(0));
+    let shared = Arc::new(Shared::new());
     // More panics than there are slots: without release-on-drop the mailbox
     // would be full after MAX_HANDLERS of them and refuse every later launch.
     for _ in 0..MAX_HANDLERS * 2 {
@@ -1915,7 +1919,7 @@ fn a_panicking_mailbox_handler_releases_its_slot() {
 
 #[test]
 fn a_panicking_job_keeps_its_worker_and_gives_back_its_slot() {
-    let shared = Arc::new(Shared::new(0));
+    let shared = Arc::new(Shared::new());
     let pool = HandlerPool::new(shared.clone());
     shared.active.fetch_add(1, Ordering::AcqRel);
     let slot = HandlerSlot(shared.clone());
@@ -1950,7 +1954,7 @@ fn a_panicking_job_keeps_its_worker_and_gives_back_its_slot() {
 
 #[test]
 fn the_pool_never_starts_more_threads_than_the_mailbox_admits() {
-    let shared = Arc::new(Shared::new(0));
+    let shared = Arc::new(Shared::new());
     let pool = HandlerPool::new(shared.clone());
     let release = Arc::new(AtomicBool::new(false));
     let ran = Arc::new(AtomicUsize::new(0));
@@ -1984,7 +1988,7 @@ fn the_pool_never_starts_more_threads_than_the_mailbox_admits() {
 
 #[test]
 fn closing_the_pool_ends_idle_workers() {
-    let shared = Arc::new(Shared::new(0));
+    let shared = Arc::new(Shared::new());
     let pool = HandlerPool::new(shared);
     let (done, finished) = mpsc::channel();
     pool.submit(Box::new(move || done.send(()).unwrap()))

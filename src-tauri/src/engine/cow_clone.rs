@@ -1474,13 +1474,51 @@ fn copy_link(link: &Path, target: &Path) -> Result<(), CommandError> {
         .map_err(CommandError::from)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn copy_link(link: &Path, target: &Path) -> Result<(), CommandError> {
+    use std::os::windows::fs::{symlink_dir, symlink_file, MetadataExt};
+
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+
+    let points_to =
+        fs::read_link(link).map_err(|e| format!("Cannot read link '{}': {e}", link.display()))?;
+    let is_dir = fs::symlink_metadata(link)
+        .map(|meta| (meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY) != 0)
+        .unwrap_or_else(|_| {
+            fs::metadata(link)
+                .map(|meta| meta.is_dir())
+                .unwrap_or(false)
+        });
+    let created = if is_dir {
+        symlink_dir(&points_to, target)
+    } else {
+        symlink_file(&points_to, target)
+    };
+    created.map_err(|e| {
+        if e.raw_os_error() == Some(1314) {
+            CommandError::from(format!(
+                "Could not copy link '{}': {e} (enable Windows Developer Mode or symlink privileges)",
+                link.display()
+            ))
+        } else {
+            CommandError::from(format!("Could not copy link '{}': {e}", link.display()))
+        }
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
 fn copy_link(link: &Path, _target: &Path) -> Result<(), CommandError> {
     Err(format!(
         "'{}' is a link, which this platform's copy does not recreate, so the tree was not copied",
         link.display()
     )
     .into())
+}
+
+#[cfg(target_os = "linux")]
+fn preserve_ficlone_permissions(src_file: &fs::File, dst_file: &fs::File) -> std::io::Result<()> {
+    let permissions = src_file.metadata()?.permissions();
+    dst_file.set_permissions(permissions)
 }
 
 #[cfg(target_os = "linux")]
@@ -1503,8 +1541,14 @@ fn try_linux_ficlone(src: &Path, dst: &Path) -> Result<bool, ()> {
     // its integer argument and writes no memory of ours.
     let res = unsafe { libc::ioctl(dst_file.as_raw_fd(), FICLONE, src_file.as_raw_fd()) };
     if res == 0 {
+        if preserve_ficlone_permissions(&src_file, &dst_file).is_err() {
+            drop(dst_file);
+            let _ = fs::remove_file(dst);
+            return Ok(false);
+        }
         Ok(true)
     } else {
+        drop(dst_file);
         let _ = fs::remove_file(dst);
         Ok(false)
     }
@@ -4056,6 +4100,80 @@ mod tests {
             fs::read(wt_build_pkg.join("out/native.o")).unwrap(),
             macho_bytes
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_ficlone_preserves_execute_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("tool.sh");
+        let dst = dir.path().join("tool-clone.sh");
+        fs::write(&src, "#!/bin/sh\necho ok\n").unwrap();
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let src_file = fs::File::open(&src).unwrap();
+        let dst_file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&dst)
+            .unwrap();
+        preserve_ficlone_permissions(&src_file, &dst_file).unwrap();
+        drop(dst_file);
+        let dst_mode = fs::metadata(&dst).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            dst_mode, 0o755,
+            "ficlone permission copy must preserve execute bits"
+        );
+
+        // Also exercise try_linux_ficlone directly: on reflink filesystems it
+        // clones with 0o755; on non-reflink filesystems it cleans up cleanly.
+        let dst2 = dir.path().join("tool-ficlone.sh");
+        match try_linux_ficlone(&src, &dst2).unwrap() {
+            true => {
+                let mode = fs::metadata(&dst2).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o755, "try_linux_ficlone must preserve execute bits");
+            }
+            false => {
+                assert!(
+                    !dst2.exists(),
+                    "failed ficlone must not leave a partial destination"
+                );
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_copy_link_recreates_file_and_dir_symlinks() {
+        use std::os::windows::fs::{symlink_dir, symlink_file};
+
+        let dir = tempfile::tempdir().unwrap();
+        let real_file = dir.path().join("target.txt");
+        fs::write(&real_file, "hello").unwrap();
+        let real_dir = dir.path().join("target_dir");
+        fs::create_dir(&real_dir).unwrap();
+
+        let src_file_link = dir.path().join("link.txt");
+        if let Err(err) = symlink_file(&real_file, &src_file_link) {
+            if err.raw_os_error() == Some(1314) {
+                // Host lacks Developer Mode / SeCreateSymbolicLinkPrivilege; skip gracefully.
+                return;
+            }
+            panic!("failed to create test file symlink: {err}");
+        }
+        let dst_file_link = dir.path().join("copied_link.txt");
+        copy_link(&src_file_link, &dst_file_link).unwrap();
+        assert_eq!(fs::read_link(&dst_file_link).unwrap(), real_file);
+        assert_eq!(fs::read_to_string(&dst_file_link).unwrap(), "hello");
+
+        let src_dir_link = dir.path().join("link_dir");
+        symlink_dir(&real_dir, &src_dir_link).unwrap();
+        let dst_dir_link = dir.path().join("copied_link_dir");
+        copy_link(&src_dir_link, &dst_dir_link).unwrap();
+        assert_eq!(fs::read_link(&dst_dir_link).unwrap(), real_dir);
+        assert!(fs::metadata(&dst_dir_link).unwrap().is_dir());
     }
 }
 

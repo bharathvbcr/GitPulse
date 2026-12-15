@@ -9,8 +9,14 @@
    */
   import { onMount } from "svelte";
   import { harnessStore, manviWritable } from "../stores/harnessStore";
+  import { hostPlatform } from "../stores/platformStore";
   import { CLAUDE_MODELS } from "../workbench/taskModel";
-  import { claudeKey, claudeKeyProblem, type ClaudeCredentialStatus } from "../workbench/claudeKey";
+  import {
+    claudeCredentialStoreName,
+    claudeKey,
+    claudeKeyProblem,
+    type ClaudeCredentialStatus,
+  } from "../workbench/claudeKey";
   import { formatDisplayFailure } from "../diagnostics/report";
   import BrandMark from "./BrandMark.svelte";
 
@@ -30,6 +36,9 @@
   let keySaved = $derived(status?.keySaved ?? null);
   let account = $derived(status?.account ?? null);
   let accountError = $derived(status?.accountError ?? null);
+  let keyStoreAvailable = $derived(status?.keyStoreAvailable ?? true);
+  let keyStoreError = $derived(status?.keyStoreError ?? null);
+  let storeName = $derived(claudeCredentialStoreName($hostPlatform.os));
   /** The registry decides; a key saved here is not used while it exists. */
   let registryInUse = $derived(Boolean(account || accountError));
   let draft = $state("");
@@ -172,7 +181,7 @@
         <div class="text-textMuted">Change it with <span class="font-mono">anthropic-account</span>; Waylode never reads the key.</div>
         {#if keySaved}
           <div class="flex items-center gap-2 text-textMuted" data-testid="manvi-claude-unused-key">
-            <span>A key is also saved in Waylode's Keychain entry; it is not used while this account is.</span>
+            <span>A key is also saved in Waylode's {storeName.label} entry; it is not used while this account is.</span>
             <button
               class="hover:text-textPrimary underline disabled:opacity-50"
               disabled={working}
@@ -181,6 +190,10 @@
               Remove
             </button>
           </div>
+        {:else if !keyStoreAvailable && keyStoreError}
+          <div class="text-textMuted" data-testid="manvi-claude-keystore-error">
+            {storeName.label} could not be queried ({keyStoreError}); this account from <span class="font-mono">~/.anthropic-accounts</span> is unaffected.
+          </div>
         {/if}
       </div>
     {:else if accountError}
@@ -188,8 +201,8 @@
         ~/.anthropic-accounts exists but couldn't be read, so Manvi will not start on Claude: {accountError}
       </p>
     {:else if keySaved}
-      <div class="flex items-center gap-2">
-        <span>Claude API key saved in the Keychain.</span>
+      <div class="flex items-center gap-2" data-testid="manvi-claude-key-saved">
+        <span>Claude API key saved in {storeName.phrase}.</span>
         <button
           class="text-textMuted hover:text-textPrimary underline disabled:opacity-50"
           disabled={working}
@@ -198,6 +211,10 @@
           Remove
         </button>
       </div>
+    {:else if !keyStoreAvailable && keyStoreError}
+      <p class="text-warn" data-testid="manvi-claude-keystore-error">
+        {storeName.label} is unavailable: {keyStoreError}
+      </p>
     {:else if choice && status}
       <span class="text-warn">
         No Claude API key saved and no ~/.anthropic-accounts registry: Manvi cannot run until you add one.

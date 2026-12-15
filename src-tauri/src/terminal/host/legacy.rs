@@ -22,9 +22,9 @@
 //! answer.
 
 use super::compat_v4 as v4;
+use crate::local_socket::{connect_private_ipc, LocalStream};
 use serde::Serialize;
 use std::io::{self, Read};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -300,7 +300,7 @@ fn inspect_with(dir: &Path, protocol: u32, deadline: Duration) -> LegacyStatus {
 
 /// A connection to a host of an earlier protocol.
 pub struct LegacyHost {
-    stream: UnixStream,
+    stream: LocalStream,
     info: LegacyHostInfo,
     next_id: u64,
     broken: bool,
@@ -310,7 +310,7 @@ pub struct LegacyHost {
 /// Reads from a socket until an absolute instant, however slowly the peer
 /// sends: each read is given only the time that is left.
 struct UntilDeadline<'a> {
-    stream: &'a UnixStream,
+    stream: &'a LocalStream,
     end: Instant,
 }
 
@@ -342,7 +342,7 @@ impl LegacyHost {
             return Err(LegacyError::NoCompat(protocol));
         }
         let path = dir.join(super::socket_name(protocol));
-        let stream = UnixStream::connect(&path)
+        let stream = connect_private_ipc(&path)
             .map_err(|error| LegacyError::Unreachable(format!("{}: {error}", path.display())))?;
         let mut host = Self {
             stream,

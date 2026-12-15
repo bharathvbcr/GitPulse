@@ -3,6 +3,7 @@
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { describeError } from "../ui/copy/describeFailure";
   import { shortHash } from "../format";
+  import { hostPlatform } from "../stores/platformStore";
   import UnifiedPatchView from "./UnifiedPatchView.svelte";
   import {
     diffTurnCheckpoint,
@@ -149,6 +150,16 @@
 </script>
 
 <div class="flex flex-1 flex-col min-h-0 overflow-hidden text-meta">
+  {#if !$hostPlatform.turn_checkpoints}
+    <div
+      class="gp-notice m-2 text-micro"
+      data-tone="info"
+      data-testid="turn-checkpoints-unsupported"
+      role="status"
+    >
+      Automatic turn checkpoint capture is not enabled on this host. Existing checkpoints in the repository can still be inspected below.
+    </div>
+  {/if}
   {#if !repoPath}
     <div class="p-3 text-textMuted text-micro">Open a repository to inspect agent turn checkpoints.</div>
   {:else if selected}

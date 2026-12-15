@@ -60,6 +60,9 @@ export interface HostPlatform {
   readonly native_material: boolean;
   readonly liquid_glass: boolean;
   readonly high_refresh: boolean;
+  readonly turn_checkpoints: boolean;
+  readonly secret_store: boolean;
+  readonly persistent_terminals: boolean;
 }
 
 /** The same facts with `os` narrowed to a host this app knows how to address. */
@@ -75,6 +78,12 @@ export interface HostProfile {
   readonly liquid_glass: boolean;
   /** Whether this build can lift the webview's 60 Hz frame-rate cap; WebKit's answer comes when it is applied. */
   readonly high_refresh: boolean;
+  /** Whether agent turn checkpoints are compiled in on this host. */
+  readonly turn_checkpoints: boolean;
+  /** Whether an OS-native credential store is compiled in on this host. */
+  readonly secret_store: boolean;
+  /** Whether the out-of-process persistent terminal host (`waylode-ptyd`) is compiled in. */
+  readonly persistent_terminals: boolean;
 }
 
 export function isHostOS(value: unknown): value is HostOS {
@@ -118,6 +127,9 @@ export function fallbackHostPlatform(): HostProfile {
     native_material: false,
     liquid_glass: false,
     high_refresh: false,
+    turn_checkpoints: false,
+    secret_store: false,
+    persistent_terminals: false,
   };
 }
 
@@ -136,5 +148,8 @@ export function parseHostPlatform(value: unknown): HostProfile {
     native_material: raw.native_material === true,
     liquid_glass: raw.liquid_glass === true,
     high_refresh: raw.high_refresh === true,
+    turn_checkpoints: raw.turn_checkpoints === true,
+    secret_store: raw.secret_store === true,
+    persistent_terminals: raw.persistent_terminals === true,
   };
 }

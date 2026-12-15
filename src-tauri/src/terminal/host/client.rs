@@ -16,6 +16,7 @@
 use super::proto::{
     self, Envelope, Hello, HostFrame, Request, Retired, SpawnReply, WireEnded, PROTOCOL,
 };
+use crate::local_socket::{connect_private_ipc, LocalStream};
 use crate::terminal::executor::Executor;
 use crate::terminal::sink::OutputSlot;
 use crate::terminal::{
@@ -25,7 +26,6 @@ use crate::terminal::{
 use serde::de::DeserializeOwned;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::BufReader;
-use std::os::unix::net::UnixStream;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -137,8 +137,8 @@ pub(crate) type Adopter = Arc<dyn Fn(&str) -> Option<Arc<dyn SessionObserver>> +
 
 /// One open connection to the host.
 struct Connection {
-    writer: Mutex<UnixStream>,
-    control: UnixStream,
+    writer: Mutex<LocalStream>,
+    control: LocalStream,
     next_id: AtomicU64,
     pending: Mutex<HashMap<u64, (Instant, Waiter)>>,
     closed: AtomicBool,
@@ -170,7 +170,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Connection {
     /// A connection over `stream`, with nothing pending and no sweeper yet.
-    fn over(stream: &UnixStream) -> Result<Arc<Self>, String> {
+    fn over(stream: &LocalStream) -> Result<Arc<Self>, String> {
         Ok(Arc::new(Self {
             writer: Mutex::new(stream.try_clone().map_err(|e| e.to_string())?),
             control: stream.try_clone().map_err(|e| e.to_string())?,
@@ -1519,7 +1519,7 @@ impl Inner {
             return Ok(conn);
         }
         let socket = self.config.dir.join(super::socket_name(PROTOCOL));
-        let stream = match UnixStream::connect(&socket) {
+        let stream = match connect_private_ipc(&socket) {
             Ok(stream) => stream,
             Err(error)
                 if matches!(
@@ -1564,7 +1564,7 @@ impl Inner {
                 } else {
                     // Could not retire (e.g. a session started meanwhile, or the
                     // idle host exited on its own between close and retire).
-                    match UnixStream::connect(&socket) {
+                    match connect_private_ipc(&socket) {
                         Ok(retry_stream) => {
                             conn = self.open_with_hello(retry_stream)?.0;
                         }
@@ -1650,7 +1650,7 @@ impl Inner {
     /// trouble for a refusal that was never about this app.
     fn open_with_hello(
         self: &Arc<Self>,
-        stream: UnixStream,
+        stream: LocalStream,
     ) -> Result<(Arc<Connection>, Hello), String> {
         let result = match self.hello_on(stream) {
             Err(HelloFailure::Retiring) => {
@@ -1673,7 +1673,7 @@ impl Inner {
     /// One attempt at [`Self::open_with_hello`]: no trouble is recorded here.
     fn hello_on(
         self: &Arc<Self>,
-        stream: UnixStream,
+        stream: LocalStream,
     ) -> Result<(Arc<Connection>, Hello), HelloFailure> {
         stream
             .set_write_timeout(Some(super::server::WRITE_DEADLINE))
@@ -2352,14 +2352,14 @@ impl Inner {
         crate::local_socket::private_dir(&self.config.dir)?;
         let log_path = self.config.dir.join("ptyd.log");
         let log = {
-            use std::os::unix::fs::OpenOptionsExt;
-            std::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(&log_path)
+            let mut opts = std::fs::OpenOptions::new();
+            opts.create(true).write(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+            }
+            opts.open(&log_path)
                 .map_err(|e| format!("{}: {e}", log_path.display()))?
         };
         let mut command = std::process::Command::new(&binary);
@@ -2376,6 +2376,7 @@ impl Inner {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(log);
+        #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
             // SAFETY: `setsid` is async-signal-safe and touches nothing but
@@ -2388,6 +2389,17 @@ impl Inner {
                     Ok(())
                 });
             }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            // Detach the terminal host from the app's console and process group
+            // so closing or crashing Waylode leaves `waylode-ptyd.exe` and its
+            // ConPTY sessions alive.
+            const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+            const DETACHED_PROCESS: u32 = 0x0000_0008;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS | CREATE_NO_WINDOW);
         }
         // Under the inheritance lock, and not registered with procguard: its
         // quit sweep must never reach the host.
@@ -2416,10 +2428,10 @@ impl Inner {
         Ok(())
     }
 
-    fn wait_for_socket(&self, socket: &std::path::Path) -> Result<UnixStream, String> {
+    fn wait_for_socket(&self, socket: &std::path::Path) -> Result<LocalStream, String> {
         let deadline = Instant::now() + START_DEADLINE;
         loop {
-            match UnixStream::connect(socket) {
+            match connect_private_ipc(socket) {
                 Ok(stream) => return Ok(stream),
                 Err(error) if Instant::now() >= deadline => {
                     let log = std::fs::read_to_string(self.config.dir.join("ptyd.log"))
@@ -2608,7 +2620,7 @@ impl HelloFailure {
 fn wait_for_socket_gone(socket: &std::path::Path) {
     let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline {
-        if UnixStream::connect(socket).is_err() {
+        if connect_private_ipc(socket).is_err() {
             break;
         }
         std::thread::sleep(Duration::from_millis(25));
@@ -2647,7 +2659,7 @@ fn skew(
 
 /// One request on a connection of its own, for a host this app will not use.
 fn probe(path: &std::path::Path, request: Request) -> Result<serde_json::Value, String> {
-    let mut stream = UnixStream::connect(path).map_err(|e| e.to_string())?;
+    let mut stream = connect_private_ipc(path).map_err(|e| e.to_string())?;
     stream
         .set_read_timeout(Some(PROBE_DEADLINE))
         .map_err(|e| e.to_string())?;
@@ -2677,7 +2689,7 @@ fn probe(path: &std::path::Path, request: Request) -> Result<serde_json::Value, 
 /// that answers output with a call to the host (an acknowledgement, a write)
 /// then waits on a reply this thread is free to read; done here, it would wait
 /// on itself.
-fn read_loop(inner: Weak<Inner>, conn: Arc<Connection>, mut reader: BufReader<UnixStream>) {
+fn read_loop(inner: Weak<Inner>, conn: Arc<Connection>, mut reader: BufReader<LocalStream>) {
     let (deliver, deliveries) = mpsc::channel::<(HostFrame, Vec<u8>)>();
     let delivering = {
         let (inner, conn) = (inner.clone(), conn.clone());
@@ -2781,13 +2793,16 @@ mod reconnect_tests;
 #[path = "client_upgrade_tests.rs"]
 mod upgrade_tests;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod sweep_tests {
     use super::*;
+    use std::os::unix::net::UnixStream;
 
     /// A connection to a peer that never answers, with its sweeper running.
-    fn silent_connection() -> (Arc<Connection>, UnixStream) {
+    fn silent_connection() -> (Arc<Connection>, LocalStream) {
         let (ours, peer) = UnixStream::pair().expect("socket pair");
+        let ours = LocalStream::from_unix(ours);
+        let peer = LocalStream::from_unix(peer);
         let conn = Connection::over(&ours).expect("connection");
         let sweeping = conn.clone();
         crate::supervisor::spawn_one_of_many(

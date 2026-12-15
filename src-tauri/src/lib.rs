@@ -60,7 +60,6 @@ pub mod leak_scan;
 pub mod ledger;
 pub mod limits;
 pub mod listeners;
-#[cfg(unix)]
 pub mod local_socket;
 pub mod logging;
 pub mod lru_map;
@@ -268,12 +267,11 @@ pub fn run() {
     #[cfg(not(test))]
     logging::install_panic_hook();
 
-    // Before anything else is built. LaunchServices starts a second copy of
-    // Waylode whenever it prefers another bundle of the same identifier —
-    // which is what a banner click does once the running copy's bundle was
-    // rebuilt or deleted. That launch hands its request to the running one and
-    // leaves here, without a window, watchers or a code-intelligence build.
-    #[cfg(target_os = "macos")]
+    // Before anything else is built: single-instance ownership is decided by
+    // the profile lock and private mailbox (`desktop::launch` / `desktop::instance`)
+    // across macOS, Linux, and Windows. A secondary launch hands its request to
+    // the running owner and exits here, without a window, watchers, or a
+    // code-intelligence build.
     if let desktop::launch::Launch::Exit = desktop::launch::establish() {
         return;
     }
@@ -323,15 +321,6 @@ pub fn run() {
     // puts in the log whether that can work here.
     procguard::containment().log_setup();
     let builder = tauri::Builder::default();
-    // Registered before every other plugin, as this one requires: it decides
-    // whether this process is the app or a message to the app, and nothing
-    // should have started initialising by the time it answers that. macOS
-    // answers the same question with `desktop::launch` above, which also
-    // carries banner responses and Apple-event opens the plugin cannot see.
-    #[cfg(not(target_os = "macos"))]
-    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, argv, cwd| {
-        desktop::handle_second_instance(app, &argv, &cwd);
-    }));
     // Replaces Tauri's silent, unbounded reload of a crashed page.
     #[cfg(target_os = "macos")]
     let builder = builder.on_web_content_process_terminate(desktop::webcrash::on_terminated);
@@ -656,7 +645,6 @@ pub fn run() {
             // Last, so a request another launch sent while this one started is
             // answered after the `--background` hide above rather than undone
             // by it, and after the notification worker it may need exists.
-            #[cfg(target_os = "macos")]
             desktop::launch::attach(app.handle());
             Ok(())
         })

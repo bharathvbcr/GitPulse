@@ -27,6 +27,9 @@ const MAC = {
   native_material: true,
   liquid_glass: true,
   high_refresh: true,
+  turn_checkpoints: true,
+  secret_store: true,
+  persistent_terminals: true,
 } as const;
 
 function deps(apply: NativeRenderingDeps["apply"]) {

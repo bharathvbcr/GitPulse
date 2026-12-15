@@ -194,7 +194,7 @@ pub async fn cmd_harness_reconnect() -> crate::harness::HarnessStatus {
 /// and the reason it was chosen are not secrets.
 #[derive(Debug, serde::Serialize)]
 pub struct ClaudeCredentialStatus {
-    /// Whether GitPulse's own Keychain entry holds a key.
+    /// Whether GitPulse's own credential store entry holds a key.
     pub key_saved: bool,
     /// The `~/.anthropic-accounts` account Manvi will bill. When set it is
     /// used instead of the saved key.
@@ -202,6 +202,34 @@ pub struct ClaudeCredentialStatus {
     /// Why a registry that exists could not be read. Manvi will not start on
     /// Claude until it is fixed, rather than fall back to the saved key.
     pub account_error: Option<String>,
+    /// Whether the OS credential store could be queried for a saved key.
+    pub key_store_available: bool,
+    /// Why the OS credential store could not be queried (e.g. locked keyring
+    /// or unavailable Secret Service). Never hides `~/.anthropic-accounts`.
+    pub key_store_error: Option<String>,
+}
+
+fn claude_key_status_with(
+    detection: crate::harness::anthropic_account::Detection,
+    probe_key_store: impl FnOnce() -> Result<bool, String>,
+) -> ClaudeCredentialStatus {
+    use crate::harness::anthropic_account::Detection;
+    let (account, account_error) = match detection {
+        Detection::Absent => (None, None),
+        Detection::Found { account, .. } => (Some(account), None),
+        Detection::Broken(why) => (None, Some(why)),
+    };
+    let (key_saved, key_store_available, key_store_error) = match probe_key_store() {
+        Ok(saved) => (saved, true, None),
+        Err(why) => (false, false, Some(why)),
+    };
+    ClaudeCredentialStatus {
+        key_saved,
+        account,
+        account_error,
+        key_store_available,
+        key_store_error,
+    }
 }
 
 /// Which credential Manvi would use for Claude: the machine's
@@ -209,18 +237,11 @@ pub struct ClaudeCredentialStatus {
 #[tauri::command(async)]
 pub async fn cmd_claude_key_status() -> Result<ClaudeCredentialStatus, IpcError> {
     off_thread(|| {
-        use crate::harness::anthropic_account::{detect, Detection};
-        let (account, account_error) = match detect() {
-            Detection::Absent => (None, None),
-            Detection::Found { account, .. } => (Some(account), None),
-            Detection::Broken(why) => (None, Some(why)),
-        };
-        let key_saved = crate::harness::claude_key::Keychain::system()?.present()?;
-        Ok(ClaudeCredentialStatus {
-            key_saved,
-            account,
-            account_error,
-        })
+        let detection = crate::harness::anthropic_account::detect();
+        Ok(claude_key_status_with(detection, || {
+            let keychain = crate::harness::claude_key::Keychain::system()?;
+            keychain.present().map_err(|e| e.message().to_string())
+        }))
     })
     .await
 }
@@ -393,5 +414,44 @@ mod policy_command_tests {
 
         assert!(crate::grants::revoke_grant(repo, &created.id).unwrap());
         assert!(crate::grants::list_active_grants(repo).unwrap().is_empty());
+    }
+
+    #[test]
+    fn claude_key_status_preserves_account_when_key_store_is_degraded() {
+        use crate::harness::anthropic_account::{Account, Detection};
+        let status = super::claude_key_status_with(
+            Detection::Found {
+                program: std::path::PathBuf::from("/usr/local/bin/claude"),
+                home: std::path::PathBuf::from("/tmp/.anthropic-accounts"),
+                account: Account {
+                    name: "acme".into(),
+                    workspace: Some("wrkspc_123".into()),
+                    source: "default".into(),
+                },
+            },
+            || Err("Secret Service keyring is locked".into()),
+        );
+        assert!(!status.key_saved);
+        assert!(!status.key_store_available);
+        assert_eq!(
+            status.key_store_error.as_deref(),
+            Some("Secret Service keyring is locked")
+        );
+        assert_eq!(
+            status.account.as_ref().map(|a| a.name.as_str()),
+            Some("acme")
+        );
+        assert!(status.account_error.is_none());
+    }
+
+    #[test]
+    fn claude_key_status_reports_healthy_key_store_without_account() {
+        use crate::harness::anthropic_account::Detection;
+        let status = super::claude_key_status_with(Detection::Absent, || Ok(true));
+        assert!(status.key_saved);
+        assert!(status.key_store_available);
+        assert!(status.key_store_error.is_none());
+        assert!(status.account.is_none());
+        assert!(status.account_error.is_none());
     }
 }

@@ -559,6 +559,15 @@ pub(crate) fn forward(app: &tauri::AppHandle, native: String, snooze: bool) -> R
     enqueue_response(&app.state::<WorkbenchState>(), native, snooze)
 }
 
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn forward(
+    _app: &tauri::AppHandle,
+    _native: String,
+    _snooze: bool,
+) -> Result<(), String> {
+    Err("native notifications are not installed on this platform".to_string())
+}
+
 #[cfg(any(target_os = "macos", test))]
 fn enqueue_response(host: &WorkbenchState, native: String, snooze: bool) -> Result<(), String> {
     let coordinator = host
