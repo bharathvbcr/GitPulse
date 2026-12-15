@@ -30,6 +30,7 @@ const pr: PullRequestDetail = {
   merge_state: "CLEAN",
   review_decision: "",
   ci_status: "success",
+  updated_at: "2026-12-14T12:00:00Z",
 };
 
 describe("describePrAction", () => {
@@ -38,6 +39,16 @@ describe("describePrAction", () => {
       { kind: "create", title: "t", body: "", base: "main", draft: false } as const,
       { kind: "review", number: 7, verdict: "approve", body: "" } as const,
       { kind: "merge", number: 7, method: "squash", delete_branch: false, head_oid: pr.head_oid } as const,
+      { kind: "comment", number: 7, body: "Looks good!" } as const,
+      {
+        kind: "toggle_checklist_item",
+        number: 7,
+        item_index: 0,
+        expected_checked: false,
+        expected_updated_at: pr.updated_at,
+        expected_body: "- [ ] Verify build",
+        item_label: "Verify build",
+      } as const,
     ]) {
       expect(describePrAction(action, "acme/gitpulse", { pr, headBranch: "feat/x" }).message).toContain(
         "published on GitHub (acme/gitpulse)",
@@ -74,6 +85,38 @@ describe("describePrAction", () => {
     expect(review.message).toContain("Request changes on #7 Add search?");
     expect(review.message).toContain("Please add tests");
     expect(review.destructive).toBe(false);
+  });
+
+  it("quotes standalone comments and names checklist toggles with conflict protection", () => {
+    const comment = describePrAction(
+      { kind: "comment", number: 7, body: "Ready once CI passes" },
+      "acme/gitpulse",
+      { pr },
+    );
+    expect(comment.title).toBe("Post Pull Request Comment");
+    expect(comment.confirmLabel).toBe("Post Comment");
+    expect(comment.message).toContain("Post a comment on #7 Add search?");
+    expect(comment.message).toContain("Ready once CI passes");
+    expect(comment.destructive).toBe(false);
+
+    const toggle = describePrAction(
+      {
+        kind: "toggle_checklist_item",
+        number: 7,
+        item_index: 1,
+        expected_checked: false,
+        expected_updated_at: pr.updated_at,
+        expected_body: "- [ ] A\n- [ ] Verify tests",
+        item_label: "Verify tests",
+      },
+      "acme/gitpulse",
+      { pr },
+    );
+    expect(toggle.title).toBe("Update Pull Request Checklist");
+    expect(toggle.confirmLabel).toBe("Check Off Item");
+    expect(toggle.message).toContain('Check off "Verify tests" in #7 Add search?');
+    expect(toggle.message).toContain("refuses to save if it changed on GitHub");
+    expect(toggle.destructive).toBe(false);
   });
 });
 

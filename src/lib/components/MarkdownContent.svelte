@@ -17,6 +17,7 @@
     handleMarkdownClick,
     handleMarkdownKeydown,
     prepareRenderedMarkdown,
+    type MarkdownCheckboxToggleEvent,
     type MarkdownNote,
   } from "../files/markdownLinks";
 
@@ -24,16 +25,23 @@
     html,
     note = null,
     class: className = "",
+    onToggleCheckbox = undefined,
   }: {
     html: string;
     /** Where the note lives; `null` for text that is not a file. */
     note?: MarkdownNote | null;
     class?: string;
+    /** Opt-in handler for interactive GFM task checkboxes; omitted keeps checkboxes read-only. */
+    onToggleCheckbox?: (event: MarkdownCheckboxToggleEvent) => void;
   } = $props();
 
   let container: HTMLDivElement | undefined = $state();
   let notice = $state<string | null>(null);
-  const prepared = $derived(prepareRenderedMarkdown(html, note));
+  const prepared = $derived(
+    prepareRenderedMarkdown(html, note, document, {
+      interactiveCheckboxes: Boolean(onToggleCheckbox),
+    }),
+  );
 
   $effect(() => {
     // A notice describes the document it was raised on.
@@ -73,6 +81,7 @@
       openFile,
       copy: copyText,
       report: (message) => (notice = message),
+      onToggleCheckbox,
     });
   }
 

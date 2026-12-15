@@ -2823,10 +2823,14 @@ pub struct PullRequestDetail {
     pub merge_state: String,
     pub review_decision: String,
     pub ci_status: String,
+    /// Last modification timestamp from GitHub (`updatedAt`), used as an
+    /// optimistic concurrency token before patching checklist items.
+    pub updated_at: String,
 }
 
-/// How much of a pull request's description the detail view carries.
-pub const PR_BODY_DISPLAY_BYTES: usize = 16 * 1024;
+/// How much of a pull request's description (or timeline comment) the detail
+/// view carries before truncating on a UTF-8 boundary.
+pub const PR_BODY_DISPLAY_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Deserialize)]
 struct GhPullRequestDetail {
@@ -2859,6 +2863,8 @@ struct GhPullRequestDetail {
     review_decision: Option<String>,
     #[serde(rename = "statusCheckRollup")]
     status_check_rollup: Option<Value>,
+    #[serde(rename = "updatedAt", default)]
+    updated_at: String,
 }
 
 /// The `gh pr view` arguments for one pull request. Every field name is from
@@ -2870,14 +2876,12 @@ fn pr_view_leading_args(number: &str) -> Vec<&str> {
         "view",
         number,
         "--json",
-        "number,title,state,url,isDraft,author,headRefName,baseRefName,headRefOid,body,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup",
+        "number,title,state,url,isDraft,author,headRefName,baseRefName,headRefOid,body,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,updatedAt",
     ]
 }
 
-fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
-    let pr: GhPullRequestDetail = serde_json::from_slice(stdout)
-        .map_err(|e| format!("could not parse gh pull-request detail: {e}"))?;
-    let clean_body = sanitize_gh_body(&pr.body);
+fn cap_gh_body(raw: &str) -> (String, bool) {
+    let clean_body = sanitize_gh_body(raw);
     let body_truncated = clean_body.len() > PR_BODY_DISPLAY_BYTES;
     let body = if body_truncated {
         let mut cut = PR_BODY_DISPLAY_BYTES;
@@ -2888,6 +2892,13 @@ fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
     } else {
         clean_body
     };
+    (body, body_truncated)
+}
+
+fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
+    let pr: GhPullRequestDetail = serde_json::from_slice(stdout)
+        .map_err(|e| format!("could not parse gh pull-request detail: {e}"))?;
+    let (body, body_truncated) = cap_gh_body(&pr.body);
     Ok(PullRequestDetail {
         number: pr.number,
         title: sanitize_gh_title(&pr.title),
@@ -2907,6 +2918,7 @@ fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
         merge_state: pr.merge_state_status,
         review_decision: pr.review_decision.unwrap_or_default(),
         ci_status: summarize_checks(&pr.status_check_rollup),
+        updated_at: pr.updated_at,
     })
 }
 
@@ -3040,6 +3052,572 @@ pub enum PrAction {
         delete_branch: bool,
         head_oid: String,
     },
+    /// Posts a standalone discussion comment on the pull request (`gh pr comment`).
+    Comment { number: u64, body: String },
+    /// Toggles one Markdown task-list checkbox in the pull request description
+    /// after re-fetching the latest body and `updatedAt` timestamp so remote
+    /// concurrent edits are never overwritten.
+    ToggleChecklistItem {
+        number: u64,
+        item_index: usize,
+        expected_checked: bool,
+        expected_updated_at: String,
+        expected_body: String,
+        item_label: String,
+    },
+}
+
+/// One inline review comment attached to a pull-request review in the timeline.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestReviewComment {
+    pub id: String,
+    pub author: String,
+    pub body: String,
+    pub body_truncated: bool,
+    pub path: String,
+    pub line: Option<u64>,
+    pub created_at: String,
+    pub url: String,
+}
+
+/// One chronological entry in a pull request's GraphQL conversation timeline.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestTimelineItem {
+    pub id: String,
+    /// `"issue_comment"` or `"review"`.
+    pub kind: String,
+    pub author: String,
+    pub body: String,
+    pub body_truncated: bool,
+    pub created_at: String,
+    pub url: String,
+    /// Review verdict (`APPROVED`, `CHANGES_REQUESTED`, `COMMENTED`, `DISMISSED`, `PENDING`); empty for issue comments.
+    pub state: String,
+    /// Inline review comments belonging to this review; empty for issue comments.
+    pub review_comments: Vec<PullRequestReviewComment>,
+    /// True when the review carried more inline comments than the per-review fetch cap.
+    pub review_comments_truncated: bool,
+}
+
+/// One page of a pull request's GraphQL conversation timeline.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestTimelinePage {
+    pub number: u64,
+    pub items: Vec<PullRequestTimelineItem>,
+    pub total_count: u64,
+    pub has_next_page: bool,
+    pub end_cursor: Option<String>,
+}
+
+const DEFAULT_PR_TIMELINE_PAGE_SIZE: u32 = 25;
+const MAX_PR_TIMELINE_PAGE_SIZE: u32 = 50;
+const MAX_PR_TIMELINE_CURSOR_BYTES: usize = 256;
+const PR_REVIEW_COMMENTS_PER_REVIEW: u32 = 20;
+
+/// Builds the GraphQL query for one page of a pull request's conversation
+/// timeline (`IssueComment` and `PullRequestReview` nodes, with nested inline
+/// review comments). `owner` and `name` are bound by [`gh_graphql_args`].
+pub fn pr_timeline_graphql_query(
+    number: u64,
+    page_size: Option<u32>,
+    after: Option<&str>,
+) -> Result<String, CommandError> {
+    if number == 0 {
+        return Err("Invalid pull request number".into());
+    }
+    let first = page_size
+        .unwrap_or(DEFAULT_PR_TIMELINE_PAGE_SIZE)
+        .clamp(1, MAX_PR_TIMELINE_PAGE_SIZE);
+    let after_clause = match after.map(str::trim).filter(|c| !c.is_empty()) {
+        Some(cursor) => {
+            if cursor.len() > MAX_PR_TIMELINE_CURSOR_BYTES {
+                return Err("Timeline cursor is too long".into());
+            }
+            if cursor.chars().any(char::is_control) {
+                return Err("Timeline cursor must not contain control characters".into());
+            }
+            let escaped = serde_json::to_string(cursor)
+                .map_err(|e| format!("could not encode timeline cursor: {e}"))?;
+            format!(", after: {escaped}")
+        }
+        None => String::new(),
+    };
+    Ok(format!(
+        "query($owner: String!, $name: String!) {{\
+         repository(owner: $owner, name: $name) {{\
+           pullRequest(number: {number}) {{\
+             timelineItems(first: {first}{after_clause}, itemTypes: [ISSUE_COMMENT, PULL_REQUEST_REVIEW]) {{\
+               totalCount\
+               pageInfo {{ hasNextPage endCursor }}\
+               nodes {{\
+                 __typename\
+                 ... on IssueComment {{\
+                   id\
+                   author {{ login }}\
+                   body\
+                   createdAt\
+                   url\
+                 }}\
+                 ... on PullRequestReview {{\
+                   id\
+                   author {{ login }}\
+                   body\
+                   state\
+                   submittedAt\
+                   createdAt\
+                   url\
+                   comments(first: {PR_REVIEW_COMMENTS_PER_REVIEW}) {{\
+                     pageInfo {{ hasNextPage }}\
+                     nodes {{\
+                       id\
+                       author {{ login }}\
+                       body\
+                       path\
+                       line\
+                       originalLine\
+                       createdAt\
+                       url\
+                     }}\
+                   }}\
+                 }}\
+               }}\
+             }}\
+           }}\
+         }}\
+        }}"
+    ))
+}
+
+/// Parses one `gh api graphql` response for [`pr_timeline_graphql_query`].
+pub fn parse_pr_timeline_response(
+    number: u64,
+    stdout: &str,
+) -> Result<PullRequestTimelinePage, CommandError> {
+    let root: Value = serde_json::from_str(stdout.trim())
+        .map_err(|e| format!("could not parse pull-request timeline: {e}"))?;
+    if let Some(errors) = root.get("errors").and_then(Value::as_array) {
+        let messages: Vec<&str> = errors
+            .iter()
+            .filter_map(|e| e.get("message").and_then(Value::as_str))
+            .collect();
+        if !messages.is_empty() {
+            return Err(bounded_error(messages.join("; ")).into());
+        }
+    }
+    let pr = root
+        .get("data")
+        .and_then(|d| d.get("repository"))
+        .and_then(|r| r.get("pullRequest"))
+        .filter(|v| !v.is_null())
+        .ok_or_else(|| format!("Pull request #{number} was not found"))?;
+    let timeline = pr
+        .get("timelineItems")
+        .ok_or_else(|| "Pull request timeline response was missing timelineItems".to_string())?;
+    let total_count = timeline
+        .get("totalCount")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let page_info = timeline.get("pageInfo");
+    let has_next_page = page_info
+        .and_then(|p| p.get("hasNextPage"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let end_cursor = page_info
+        .and_then(|p| p.get("endCursor"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
+    let mut items = Vec::new();
+    if let Some(nodes) = timeline.get("nodes").and_then(Value::as_array) {
+        for node in nodes {
+            if node.is_null() {
+                continue;
+            }
+            let typename = node
+                .get("__typename")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let id = node
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let author = node
+                .get("author")
+                .and_then(|a| a.get("login"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let url = node
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let (body, body_truncated) =
+                cap_gh_body(node.get("body").and_then(Value::as_str).unwrap_or_default());
+
+            match typename {
+                "IssueComment" => {
+                    let created_at = node
+                        .get("createdAt")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    items.push(PullRequestTimelineItem {
+                        id,
+                        kind: "issue_comment".to_string(),
+                        author,
+                        body,
+                        body_truncated,
+                        created_at,
+                        url,
+                        state: String::new(),
+                        review_comments: Vec::new(),
+                        review_comments_truncated: false,
+                    });
+                }
+                "PullRequestReview" => {
+                    let state = node
+                        .get("state")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let created_at = node
+                        .get("submittedAt")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| node.get("createdAt").and_then(Value::as_str))
+                        .unwrap_or_default()
+                        .to_string();
+                    let comments_conn = node.get("comments");
+                    let review_comments_truncated = comments_conn
+                        .and_then(|c| c.get("pageInfo"))
+                        .and_then(|p| p.get("hasNextPage"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let mut review_comments = Vec::new();
+                    if let Some(comment_nodes) = comments_conn
+                        .and_then(|c| c.get("nodes"))
+                        .and_then(Value::as_array)
+                    {
+                        for cn in comment_nodes {
+                            if cn.is_null() {
+                                continue;
+                            }
+                            let (cbody, cbody_truncated) = cap_gh_body(
+                                cn.get("body").and_then(Value::as_str).unwrap_or_default(),
+                            );
+                            let line = cn
+                                .get("line")
+                                .and_then(Value::as_u64)
+                                .or_else(|| cn.get("originalLine").and_then(Value::as_u64));
+                            review_comments.push(PullRequestReviewComment {
+                                id: cn
+                                    .get("id")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_string(),
+                                author: cn
+                                    .get("author")
+                                    .and_then(|a| a.get("login"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_string(),
+                                body: cbody,
+                                body_truncated: cbody_truncated,
+                                path: cn
+                                    .get("path")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_string(),
+                                line,
+                                created_at: cn
+                                    .get("createdAt")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_string(),
+                                url: cn
+                                    .get("url")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_string(),
+                            });
+                        }
+                    }
+                    items.push(PullRequestTimelineItem {
+                        id,
+                        kind: "review".to_string(),
+                        author,
+                        body,
+                        body_truncated,
+                        created_at,
+                        url,
+                        state,
+                        review_comments,
+                        review_comments_truncated,
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    Ok(PullRequestTimelinePage {
+        number,
+        items,
+        total_count,
+        has_next_page,
+        end_cursor,
+    })
+}
+
+/// Fetches one paginated page of a pull request's GraphQL conversation
+/// timeline via `gh api graphql`. Read-only and lazily requested by the UI.
+pub fn fetch_pull_request_timeline(
+    repo_path: &str,
+    number: u64,
+    after: Option<&str>,
+    page_size: Option<u32>,
+) -> Result<PullRequestTimelinePage, CommandError> {
+    let query = pr_timeline_graphql_query(number, page_size, after)?;
+    let _repo = validate_repo(repo_path)?;
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    let remote = discover_github_remote(repo_path)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    let out = capture_gh_graphql(&remote, &query, Duration::from_secs(30))?;
+    let stdout = out.stdout_text();
+    if out.success {
+        return parse_pr_timeline_response(number, &stdout);
+    }
+    if serde_json::from_str::<Value>(stdout.trim())
+        .is_ok_and(|v| v.get("errors").is_some() || v.get("data").is_some())
+    {
+        return parse_pr_timeline_response(number, &stdout);
+    }
+    Err(bounded_error(gh_api_error_message(&out)).into())
+}
+
+/// Latest remote PR body and `updatedAt` timestamp fetched right before
+/// patching a checklist item.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct PrBodySnapshot {
+    #[serde(default)]
+    pub body: String,
+    #[serde(rename = "updatedAt", default)]
+    pub updated_at: String,
+}
+
+/// Fetches the latest PR `body` and `updatedAt` from GitHub for optimistic
+/// concurrency checking before a checklist toggle.
+pub fn fetch_pr_body_snapshot(
+    repo_path: &str,
+    remote: &GitHubRepoRef,
+    number: u64,
+) -> Result<PrBodySnapshot, CommandError> {
+    if number == 0 {
+        return Err("Invalid pull request number".into());
+    }
+    let repo = validate_repo(repo_path)?;
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    let num_str = number.to_string();
+    let stdout = run_gh(
+        remote,
+        &["pr", "view", &num_str, "--json", "body,updatedAt"],
+        Duration::from_secs(30),
+        Some(&repo),
+    )?;
+    serde_json::from_slice(&stdout)
+        .map_err(|e| CommandError::from(format!("could not parse pull-request body snapshot: {e}")))
+}
+
+/// Detects the fence character and length (` ``` ` or `~~~`) of a Markdown
+/// fenced code block opener/closer, ignoring up to three leading spaces and
+/// optional blockquote `>` prefixes.
+fn markdown_fence_marker(line: &str) -> Option<(u8, usize, bool)> {
+    let mut rest = line;
+    loop {
+        let trimmed = rest.trim_start_matches([' ', '\t']);
+        if let Some(after) = trimmed.strip_prefix('>') {
+            rest = after;
+        } else {
+            rest = trimmed;
+            break;
+        }
+    }
+    let bytes = rest.as_bytes();
+    let first = *bytes.first()?;
+    if first != b'`' && first != b'~' {
+        return None;
+    }
+    let count = bytes.iter().take_while(|&&b| b == first).count();
+    if count < 3 {
+        return None;
+    }
+    let trailing = rest[count..].trim();
+    let is_closing_only = trailing.is_empty();
+    // Backtick info strings cannot contain backticks per CommonMark.
+    if first == b'`' && trailing.contains('`') {
+        return None;
+    }
+    Some((first, count, is_closing_only))
+}
+
+/// If `line` is a GFM task-list item, returns `(checkbox_char_byte_offset, is_checked)`
+/// where `checkbox_char_byte_offset` points to the single byte inside `[ ]` / `[x]` / `[X]`.
+fn find_task_checkbox_offset(line: &str) -> Option<(usize, bool)> {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    // Skip leading indentation and any blockquote `>` markers.
+    loop {
+        while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'>' {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    if i >= bytes.len() {
+        return None;
+    }
+    // Unordered list marker (`-`, `*`, `+`) or ordered list marker (`1.`, `1)`).
+    if matches!(bytes[i], b'-' | b'*' | b'+') {
+        i += 1;
+    } else if bytes[i].is_ascii_digit() {
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i - start > 9 || i >= bytes.len() || !matches!(bytes[i], b'.' | b')') {
+            return None;
+        }
+        i += 1;
+    } else {
+        return None;
+    }
+    // At least one space/tab between list marker and `[`.
+    let ws_start = i;
+    while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+        i += 1;
+    }
+    if i == ws_start || i + 3 > bytes.len() {
+        return None;
+    }
+    if bytes[i] != b'[' || bytes[i + 2] != b']' {
+        return None;
+    }
+    let state_byte = bytes[i + 1];
+    let checked = match state_byte {
+        b' ' => false,
+        b'x' | b'X' => true,
+        _ => return None,
+    };
+    // GFM requires whitespace (or end of line) immediately after `]`.
+    if i + 3 < bytes.len() && !matches!(bytes[i + 3], b' ' | b'\t' | b'\r') {
+        return None;
+    }
+    Some((i + 1, checked))
+}
+
+/// Deterministically toggles the `item_index`-th Markdown task-list checkbox in
+/// `remote_body` after verifying that neither `remote_updated_at` nor the body
+/// content changed since the reviewer loaded the pull request.
+///
+/// Only the single byte inside `[ ]` or `[x]`/`[X]` is changed; all other bytes
+/// (including `\r\n` line endings) are preserved verbatim.
+pub fn patch_checklist_item_body(
+    remote_body: &str,
+    remote_updated_at: &str,
+    expected_updated_at: &str,
+    expected_body: &str,
+    item_index: usize,
+    expected_checked: bool,
+) -> Result<String, CommandError> {
+    if expected_updated_at.trim().is_empty() {
+        return Err(
+            "Missing pull request timestamp; reload the pull request and try again.".into(),
+        );
+    }
+    if remote_updated_at != expected_updated_at || sanitize_gh_body(remote_body) != expected_body {
+        return Err(
+            "Conflict: the pull request description changed on GitHub since you loaded it. Reload the pull request and try again."
+                .into(),
+        );
+    }
+
+    let mut open_fence: Option<(u8, usize)> = None;
+    let mut seen = 0usize;
+    let mut offset = 0usize;
+    for raw_line in remote_body.split_inclusive('\n') {
+        let line = raw_line.trim_end_matches(['\r', '\n']);
+        if let Some((fence_ch, fence_len)) = open_fence {
+            if let Some((ch, len, closing_only)) = markdown_fence_marker(line) {
+                if ch == fence_ch && len >= fence_len && closing_only {
+                    open_fence = None;
+                }
+            }
+            offset += raw_line.len();
+            continue;
+        }
+        if let Some((ch, len, _)) = markdown_fence_marker(line) {
+            open_fence = Some((ch, len));
+            offset += raw_line.len();
+            continue;
+        }
+        if let Some((rel_pos, is_checked)) = find_task_checkbox_offset(line) {
+            if seen == item_index {
+                if is_checked != expected_checked {
+                    return Err(
+                        "Conflict: this checklist item changed on GitHub since you loaded it. Reload the pull request and try again."
+                            .into(),
+                    );
+                }
+                let abs_pos = offset + rel_pos;
+                let replacement = if expected_checked { " " } else { "x" };
+                let mut patched = String::with_capacity(remote_body.len());
+                patched.push_str(&remote_body[..abs_pos]);
+                patched.push_str(replacement);
+                patched.push_str(&remote_body[abs_pos + 1..]);
+                return Ok(patched);
+            }
+            seen += 1;
+        }
+        offset += raw_line.len();
+    }
+
+    Err(
+        "Conflict: the targeted checklist item could not be found in the pull request description. Reload the pull request and try again."
+            .into(),
+    )
+}
+
+/// Builds the exact `gh pr edit <number> --body <body>` argv for a checklist
+/// update, judged by the command gate and executed verbatim by [`run_pr_action`].
+pub fn pr_edit_body_argv(
+    remote: &GitHubRepoRef,
+    number: u64,
+    body: &str,
+) -> Result<Vec<String>, CommandError> {
+    if number == 0 {
+        return Err("Invalid pull request number".into());
+    }
+    validate_gh_body("Pull request", body)?;
+    let mut args = vec![
+        "gh".to_string(),
+        "pr".to_string(),
+        "edit".to_string(),
+        number.to_string(),
+        "--body".to_string(),
+        body.to_string(),
+    ];
+    args.extend(gh_repo_flags(remote));
+    Ok(args)
 }
 
 /// The exact argv a [`PrAction`] runs, program name included — the single
@@ -3142,6 +3720,26 @@ pub fn pr_action_argv(
             if *delete_branch {
                 args.push("--delete-branch".into());
             }
+        }
+        PrAction::Comment { number, body } => {
+            if *number == 0 {
+                return Err("Invalid pull request number".into());
+            }
+            validate_gh_body("Comment", body)?;
+            if body.trim().is_empty() {
+                return Err("A comment needs a body".into());
+            }
+            args.extend([
+                "comment".to_string(),
+                number.to_string(),
+                "--body".to_string(),
+                body.clone(),
+            ]);
+        }
+        PrAction::ToggleChecklistItem { .. } => {
+            return Err(
+                "Checklist toggle requires a freshly fetched pull request body snapshot".into(),
+            );
         }
     }
     args.extend(gh_repo_flags(remote));
@@ -4238,6 +4836,36 @@ mod tests {
                 "acme/gitpulse"
             ]
         );
+        let comment = PrAction::Comment {
+            number: 1880,
+            body: "Looks good to me!".into(),
+        };
+        assert_eq!(
+            pr_action_argv(&acme(), &comment, None).unwrap(),
+            [
+                "gh",
+                "pr",
+                "comment",
+                "1880",
+                "--body",
+                "Looks good to me!",
+                "--repo",
+                "acme/gitpulse"
+            ]
+        );
+        assert_eq!(
+            pr_edit_body_argv(&acme(), 1880, "- [x] Done").unwrap(),
+            [
+                "gh",
+                "pr",
+                "edit",
+                "1880",
+                "--body",
+                "- [x] Done",
+                "--repo",
+                "acme/gitpulse"
+            ]
+        );
     }
 
     #[test]
@@ -4283,6 +4911,37 @@ mod tests {
                 "{head_oid:?}"
             );
         }
+        // Standalone comment validation.
+        assert!(pr_action_argv(
+            &acme(),
+            &PrAction::Comment {
+                number: 0,
+                body: "hello".into()
+            },
+            None
+        )
+        .is_err());
+        assert!(pr_action_argv(
+            &acme(),
+            &PrAction::Comment {
+                number: 12,
+                body: "   \n\t ".into()
+            },
+            None
+        )
+        .unwrap_err()
+        .contains("needs a body"));
+        assert!(pr_action_argv(
+            &acme(),
+            &PrAction::Comment {
+                number: 12,
+                body: "bad\u{202E}bidi".into()
+            },
+            None
+        )
+        .is_err());
+        assert!(pr_edit_body_argv(&acme(), 0, "- [x] a").is_err());
+        assert!(pr_edit_body_argv(&acme(), 12, "x\u{0007}").is_err());
         // The issue messages kept their wording through the generalization.
         assert_eq!(
             validate_issue_payload("", "", &[]).unwrap_err(),
@@ -4316,6 +4975,173 @@ mod tests {
                 ..
             }
         ));
+        let comment: PrAction =
+            serde_json::from_str(r#"{"kind":"comment","number":1880,"body":"Thanks!"}"#).unwrap();
+        assert!(matches!(comment, PrAction::Comment { number: 1880, .. }));
+        let toggle: PrAction = serde_json::from_str(
+            r#"{"kind":"toggle_checklist_item","number":1880,"item_index":2,"expected_checked":false,"expected_updated_at":"2026-12-15T00:00:00Z","expected_body":"- [ ] a","item_label":"a"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            toggle,
+            PrAction::ToggleChecklistItem {
+                number: 1880,
+                item_index: 2,
+                expected_checked: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn patch_checklist_item_body_toggles_exact_line_and_skips_fenced_code() {
+        let body = concat!(
+            "## Verification\r\n",
+            "```markdown\r\n",
+            "- [ ] inside fence\r\n",
+            "```\r\n",
+            "- [ ] First task\r\n",
+            "  * [X] Nested checked task\r\n",
+            "1. [ ] Ordered task\r\n",
+            "> + [ ] Quoted task\r\n",
+        );
+        let ts = "2026-12-15T00:00:00Z";
+
+        // Toggle item 0: `- [ ] First task` -> `- [x] First task`
+        let patched0 = patch_checklist_item_body(body, ts, ts, body, 0, false).unwrap();
+        assert!(patched0.contains("- [ ] inside fence\r\n"));
+        assert!(patched0.contains("- [x] First task\r\n"));
+        assert!(patched0.contains("  * [X] Nested checked task\r\n"));
+        assert_eq!(patched0.len(), body.len());
+
+        // Toggle item 1: `  * [X] Nested checked task` -> `  * [ ] Nested checked task`
+        let patched1 = patch_checklist_item_body(body, ts, ts, body, 1, true).unwrap();
+        assert!(patched1.contains("  * [ ] Nested checked task\r\n"));
+        assert!(patched1.contains("- [ ] First task\r\n"));
+
+        // Toggle item 2: `1. [ ] Ordered task` -> `1. [x] Ordered task`
+        let patched2 = patch_checklist_item_body(body, ts, ts, body, 2, false).unwrap();
+        assert!(patched2.contains("1. [x] Ordered task\r\n"));
+
+        // Toggle item 3: `> + [ ] Quoted task` -> `> + [x] Quoted task`
+        let patched3 = patch_checklist_item_body(body, ts, ts, body, 3, false).unwrap();
+        assert!(patched3.contains("> + [x] Quoted task\r\n"));
+    }
+
+    #[test]
+    fn patch_checklist_item_body_refuses_conflicts() {
+        let body = "- [ ] First\n- [x] Second\n";
+        let ts = "2026-12-15T00:00:00Z";
+        // Remote updatedAt changed.
+        assert!(
+            patch_checklist_item_body(body, "2026-12-15T00:01:00Z", ts, body, 0, false)
+                .unwrap_err()
+                .contains("Conflict")
+        );
+        // Remote body changed even with same updatedAt.
+        assert!(patch_checklist_item_body(
+            "- [ ] First edited\n- [x] Second\n",
+            ts,
+            ts,
+            body,
+            0,
+            false
+        )
+        .unwrap_err()
+        .contains("Conflict"));
+        // Expected checked state disagrees.
+        assert!(patch_checklist_item_body(body, ts, ts, body, 0, true)
+            .unwrap_err()
+            .contains("Conflict"));
+        // Item index out of range.
+        assert!(patch_checklist_item_body(body, ts, ts, body, 5, false)
+            .unwrap_err()
+            .contains("Conflict"));
+        // Empty expected timestamp refused.
+        assert!(patch_checklist_item_body(body, ts, "", body, 0, false).is_err());
+    }
+
+    #[test]
+    fn pr_timeline_graphql_query_and_parser_handle_comments_reviews_and_pagination() {
+        assert!(pr_timeline_graphql_query(0, None, None).is_err());
+        assert!(pr_timeline_graphql_query(1880, None, Some("bad\ncursor")).is_err());
+        let q = pr_timeline_graphql_query(1880, Some(100), Some("cursor\"1")).unwrap();
+        assert!(q.contains("pullRequest(number: 1880)"));
+        assert!(q.contains("first: 50"));
+        assert!(q.contains(r#"after: "cursor\"1""#));
+
+        let payload = serde_json::json!({
+            "data": {
+                "repository": {
+                    "pullRequest": {
+                        "timelineItems": {
+                            "totalCount": 3,
+                            "pageInfo": { "hasNextPage": true, "endCursor": "Y3Vyc29yOjI=" },
+                            "nodes": [
+                                {
+                                    "__typename": "IssueComment",
+                                    "id": "IC_1",
+                                    "author": { "login": "ada" },
+                                    "body": "Looks promising!\u{202E}",
+                                    "createdAt": "2026-12-14T10:00:00Z",
+                                    "url": "https://github.com/acme/gitpulse/pull/1880#issuecomment-1"
+                                },
+                                null,
+                                {
+                                    "__typename": "PullRequestReview",
+                                    "id": "PRR_1",
+                                    "author": { "login": "grace" },
+                                    "body": "Two small notes",
+                                    "state": "CHANGES_REQUESTED",
+                                    "submittedAt": "2026-12-14T11:00:00Z",
+                                    "createdAt": "2026-12-14T10:55:00Z",
+                                    "url": "https://github.com/acme/gitpulse/pull/1880#pullrequestreview-1",
+                                    "comments": {
+                                        "pageInfo": { "hasNextPage": false },
+                                        "nodes": [
+                                            {
+                                                "id": "PRRC_1",
+                                                "author": { "login": "grace" },
+                                                "body": "Guard against empty cursor",
+                                                "path": "src-tauri/src/github/mod.rs",
+                                                "line": null,
+                                                "originalLine": 42,
+                                                "createdAt": "2026-12-14T10:58:00Z",
+                                                "url": "https://github.com/acme/gitpulse/pull/1880#discussion_r1"
+                                            }
+                                        ]
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+        let page = parse_pr_timeline_response(1880, &payload.to_string()).unwrap();
+        assert_eq!(page.number, 1880);
+        assert_eq!(page.total_count, 3);
+        assert!(page.has_next_page);
+        assert_eq!(page.end_cursor.as_deref(), Some("Y3Vyc29yOjI="));
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.items[0].kind, "issue_comment");
+        assert_eq!(page.items[0].author, "ada");
+        assert_eq!(page.items[0].body, "Looks promising!");
+        assert_eq!(page.items[1].kind, "review");
+        assert_eq!(page.items[1].state, "CHANGES_REQUESTED");
+        assert_eq!(page.items[1].review_comments.len(), 1);
+        assert_eq!(
+            page.items[1].review_comments[0].path,
+            "src-tauri/src/github/mod.rs"
+        );
+        assert_eq!(page.items[1].review_comments[0].line, Some(42));
+
+        let err_payload = serde_json::json!({
+            "errors": [{ "message": "Could not resolve to a PullRequest" }]
+        });
+        assert!(parse_pr_timeline_response(1880, &err_payload.to_string())
+            .unwrap_err()
+            .contains("Could not resolve"));
     }
 
     #[test]
@@ -4326,10 +5152,12 @@ mod tests {
             "isDraft": false, "author": {"login": "ada"}, "headRefName": "feat", "baseRefName": "main",
             "headRefOid": "b".repeat(40), "body": body, "additions": 3, "deletions": 1, "changedFiles": 2,
             "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "reviewDecision": null,
-            "statusCheckRollup": [{"conclusion": "SUCCESS", "status": "COMPLETED"}]
+            "statusCheckRollup": [{"conclusion": "SUCCESS", "status": "COMPLETED"}],
+            "updatedAt": "2026-12-14T12:00:00Z"
         });
         let detail = parse_pr_view(json.to_string().as_bytes()).unwrap();
         assert_eq!(detail.author, "ada");
+        assert_eq!(detail.updated_at, "2026-12-14T12:00:00Z");
         assert_eq!(detail.head_oid, "b".repeat(40));
         assert_eq!(
             (detail.additions, detail.deletions, detail.changed_files),

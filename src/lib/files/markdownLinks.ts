@@ -113,6 +113,25 @@ export function findFragmentTarget(container: ParentNode, id: string): Element |
   return null;
 }
 
+export interface MarkdownCheckboxToggleEvent {
+  /** 0-based index of the task checkbox in document order. */
+  index: number;
+  /** Whether the checkbox was checked before this click. */
+  checked: boolean;
+  /** Trimmed single-line label of the task item, for confirmation prompts. */
+  label: string;
+}
+
+export interface MarkdownPrepareOptions {
+  /**
+   * When true, enables rendered GFM task-list checkboxes (`input[type="checkbox"]`)
+   * with `data-task-index` and `data-task-checked` attributes so the host can
+   * intercept clicks via {@link handleMarkdownClick}. Defaults to false so all
+   * other Markdown surfaces remain strictly read-only.
+   */
+  interactiveCheckboxes?: boolean;
+}
+
 export interface MarkdownClickContext {
   container: ParentNode;
   note: MarkdownNote | null;
@@ -121,6 +140,8 @@ export interface MarkdownClickContext {
   copy: (text: string) => Promise<boolean>;
   /** Says why a click did nothing — silence reads as a click that missed. */
   report: (message: string) => void;
+  /** Optional opt-in handler for interactive GFM task checkboxes. */
+  onToggleCheckbox?: (event: MarkdownCheckboxToggleEvent) => void;
 }
 
 /** Duck-typed so it also runs where `Element` is not a global (unit tests). */
@@ -131,6 +152,25 @@ function closest(target: EventTarget | null, selector: string): Element | null {
 
 /** Withheld pictures: the renderer leaves `src="#"` and the address as data. */
 const WITHHELD_IMAGE = "img[data-withheld-src]";
+const INTERACTIVE_CHECKBOX = 'input[type="checkbox"][data-task-index]';
+const TASK_CHECKBOX_CLASS = "gp-md-task-checkbox";
+
+function taskItemLabel(checkbox: Element): string {
+  const item = checkbox.closest?.("li");
+  if (!item) return "";
+  const parts: string[] = [];
+  for (const child of Array.from(item.childNodes ?? [])) {
+    const node = child as { nodeType?: number; tagName?: string; textContent?: string | null };
+    if (node.nodeType === 1) {
+      const tag = (node.tagName ?? "").toUpperCase();
+      if (tag === "UL" || tag === "OL" || tag === "INPUT") continue;
+    }
+    const text = node.textContent ?? "";
+    if (text) parts.push(text);
+  }
+  const singleLine = parts.join(" ").replace(/\s+/g, " ").trim();
+  return singleLine.length > 120 ? `${singleLine.slice(0, 117)}…` : singleLine;
+}
 
 /**
  * Repository Markdown is untrusted, and a remote picture is a request the
@@ -182,6 +222,23 @@ export function handleMarkdownKeydown(event: KeyboardEvent): void {
  * {@link resolveMarkdownLink}.
  */
 export function handleMarkdownClick(event: MouseEvent, context: MarkdownClickContext): void {
+  if (context.onToggleCheckbox) {
+    const checkbox = closest(event.target, INTERACTIVE_CHECKBOX);
+    if (checkbox) {
+      event.preventDefault();
+      const rawIndex = checkbox.getAttribute("data-task-index");
+      const index = rawIndex === null ? Number.NaN : Number.parseInt(rawIndex, 10);
+      if (Number.isInteger(index) && index >= 0) {
+        const checked = checkbox.getAttribute("data-task-checked") === "true";
+        context.onToggleCheckbox({
+          index,
+          checked,
+          label: taskItemLabel(checkbox),
+        });
+      }
+      return;
+    }
+  }
   const withheld = closest(event.target, WITHHELD_IMAGE);
   if (withheld) {
     event.preventDefault();
@@ -282,7 +339,12 @@ function namespaceFootnotes(root: ParentNode): void {
  * The work happens in an inert `<template>`, where nothing loads or runs.
  * Idempotent: preparing prepared HTML changes nothing.
  */
-export function prepareRenderedMarkdown(html: string, note: MarkdownNote | null, doc: Document = document): string {
+export function prepareRenderedMarkdown(
+  html: string,
+  note: MarkdownNote | null,
+  doc: Document = document,
+  options?: MarkdownPrepareOptions,
+): string {
   if (!html) return "";
   const template = doc.createElement("template");
   template.innerHTML = html;
@@ -291,6 +353,16 @@ export function prepareRenderedMarkdown(html: string, note: MarkdownNote | null,
   namespaceFootnotes(root);
   for (const element of root.querySelectorAll("[id]")) {
     if (!element.id.startsWith(MARKDOWN_ID_PREFIX)) element.id = `${MARKDOWN_ID_PREFIX}${element.id}`;
+  }
+  if (options?.interactiveCheckboxes) {
+    let taskIndex = 0;
+    for (const checkbox of root.querySelectorAll('input[type="checkbox"]')) {
+      checkbox.removeAttribute("disabled");
+      checkbox.classList.add(TASK_CHECKBOX_CLASS);
+      checkbox.setAttribute("data-task-index", String(taskIndex));
+      checkbox.setAttribute("data-task-checked", checkbox.hasAttribute("checked") ? "true" : "false");
+      taskIndex += 1;
+    }
   }
   for (const block of root.querySelectorAll("pre")) {
     const parent = block.parentNode;

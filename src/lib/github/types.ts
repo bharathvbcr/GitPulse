@@ -225,6 +225,45 @@ export interface PullRequestDetail {
   merge_state: string;
   review_decision: string;
   ci_status: string;
+  /** Last modification timestamp from GitHub (`updatedAt`), for conflict-safe checklist updates. */
+  updated_at: string;
+}
+
+/** Mirrors `PullRequestReviewComment` in src-tauri/src/github/mod.rs. */
+export interface PullRequestReviewComment {
+  id: string;
+  author: string;
+  body: string;
+  body_truncated: boolean;
+  path: string;
+  line: number | null;
+  created_at: string;
+  url: string;
+}
+
+/** Mirrors `PullRequestTimelineItem` in src-tauri/src/github/mod.rs. */
+export interface PullRequestTimelineItem {
+  id: string;
+  /** `"issue_comment"` or `"review"`. */
+  kind: string;
+  author: string;
+  body: string;
+  body_truncated: boolean;
+  created_at: string;
+  url: string;
+  /** Review verdict (`APPROVED`, `CHANGES_REQUESTED`, `COMMENTED`, `DISMISSED`, `PENDING`); empty for issue comments. */
+  state: string;
+  review_comments: PullRequestReviewComment[];
+  review_comments_truncated: boolean;
+}
+
+/** Mirrors `PullRequestTimelinePage` in src-tauri/src/github/mod.rs. */
+export interface PullRequestTimelinePage {
+  number: number;
+  items: PullRequestTimelineItem[];
+  total_count: number;
+  has_next_page: boolean;
+  end_cursor: string | null;
 }
 
 /** Mirrors `PullRequestDiff` in src-tauri/src/github/mod.rs (`gh pr diff`). */
@@ -242,7 +281,17 @@ export type PrMergeMethod = "merge" | "squash" | "rebase";
 export type PrAction =
   | { kind: "create"; title: string; body: string; base: string; draft: boolean }
   | { kind: "review"; number: number; verdict: PrReviewVerdict; body: string }
-  | { kind: "merge"; number: number; method: PrMergeMethod; delete_branch: boolean; head_oid: string };
+  | { kind: "merge"; number: number; method: PrMergeMethod; delete_branch: boolean; head_oid: string }
+  | { kind: "comment"; number: number; body: string }
+  | {
+      kind: "toggle_checklist_item";
+      number: number;
+      item_index: number;
+      expected_checked: boolean;
+      expected_updated_at: string;
+      expected_body: string;
+      item_label: string;
+    };
 
 /**
  * The full context payload. Declared inside GitHubPanel until `check:types`

@@ -22,8 +22,17 @@
     openPullRequestWorktree,
     withVerdict,
   } from "../../github/prActions";
-  import type { PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff } from "../../github/types";
+  import type {
+    PrMergeMethod,
+    PrReviewVerdict,
+    PullRequestDetail,
+    PullRequestDiff,
+    PullRequestTimelineItem,
+    PullRequestTimelinePage,
+  } from "../../github/types";
   import { shortHash } from "../../format";
+  import MarkdownBody from "../MarkdownBody.svelte";
+  import type { MarkdownCheckboxToggleEvent } from "../../files/markdownLinks";
   import UnifiedPatchView from "../UnifiedPatchView.svelte";
   import {
     dispatchReviewCommentsToAgent,
@@ -118,15 +127,24 @@
     try {
       const result = await confirmAndRunPrAction(repoPath, action, slug, { pr: detail });
       if (!result) return;
-      reviewBody = "";
+      if (action.kind === "review") reviewBody = "";
+      if (action.kind === "comment") commentBody = "";
       onChanged(`${result.output || done}${result.policy ? ` — ${verdictLabel(result.policy)}` : ""}`);
       // The list reload may drop this pull request and unmount the row; the
       // effect's teardown then cancels this read, so it is not wasted work.
-      await load();
+      if (action.kind === "comment") {
+        await loadTimeline({ force: true });
+      } else {
+        await load();
+      }
     } catch (error) {
       actionError = action.kind === "merge"
         ? failure("merge", `#${number}`, error)
-        : failure("submit", "the review", error);
+        : action.kind === "comment"
+          ? failure("post", "the comment", error)
+          : action.kind === "toggle_checklist_item"
+            ? failure("update", "the checklist", error)
+            : failure("submit", "the review", error);
     } finally {
       busy = false;
     }
@@ -171,7 +189,38 @@
       `Merged #${number}.`,
     );
   }
-  let activeTab = $state<"overview" | "files">("overview");
+
+  function postComment() {
+    if (!commentBody.trim()) return;
+    void run({ kind: "comment", number, body: commentBody }, "Comment posted.");
+  }
+
+  function toggleChecklistItem(event: MarkdownCheckboxToggleEvent) {
+    if (!detail || busy || locked || detail.body_truncated) return;
+    void run(
+      {
+        kind: "toggle_checklist_item",
+        number,
+        item_index: event.index,
+        expected_checked: event.checked,
+        expected_updated_at: detail.updated_at,
+        expected_body: detail.body,
+        item_label: event.label,
+      },
+      "Checklist updated.",
+    );
+  }
+
+  let activeTab = $state<"overview" | "conversation" | "files">("overview");
+  let commentBody = $state("");
+  let timelineItems = $state<PullRequestTimelineItem[]>([]);
+  let timelineTotalCount = $state(0);
+  let timelineHasNext = $state(false);
+  let timelineCursor = $state<string | null>(null);
+  let timelineLoaded = $state(false);
+  let timelineLoading = $state(false);
+  let timelineError = $state<string | null>(null);
+  let timelineGuard: AsyncGuard | null = null;
   let diff = $state<PullRequestDiff | null>(null);
   let diffLoading = $state(false);
   let diffError = $state<string | null>(null);
@@ -235,21 +284,84 @@
     }
   }
 
-  function selectTab(tab: "overview" | "files") {
+  function reviewStateTone(state: string): "ok" | "danger" | "neutral" {
+    if (state === "APPROVED") return "ok";
+    if (state === "CHANGES_REQUESTED") return "danger";
+    return "neutral";
+  }
+
+  function reviewStateLabel(state: string): string {
+    return state ? state.toLowerCase().replaceAll("_", " ") : "reviewed";
+  }
+
+  function formatTimelineTimestamp(iso: string): string {
+    if (!iso) return "";
+    const parsed = new Date(iso);
+    if (Number.isNaN(parsed.getTime())) return iso;
+    return parsed.toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+  }
+
+  async function loadTimeline(options: { append?: boolean; force?: boolean } = {}) {
+    const { append = false, force = false } = options;
+    if (!append && !force && timelineLoaded) return;
+    if (append && (!timelineHasNext || !timelineCursor || timelineLoading)) return;
+    timelineGuard?.cancel();
+    const guard = createAsyncGuard();
+    timelineGuard = guard;
+    timelineLoading = true;
+    timelineError = null;
+    try {
+      const page = await invoke<PullRequestTimelinePage>("cmd_github_pr_timeline", {
+        repoPath,
+        number,
+        after: append ? timelineCursor : null,
+        pageSize: 25,
+      });
+      if (!guard.isLive()) return;
+      if (append) {
+        const seen = new Set(timelineItems.map((item) => item.id).filter(Boolean));
+        const nextItems = page.items.filter((item) => !item.id || !seen.has(item.id));
+        timelineItems = [...timelineItems, ...nextItems];
+      } else {
+        timelineItems = page.items;
+      }
+      timelineTotalCount = page.total_count;
+      timelineHasNext = page.has_next_page;
+      timelineCursor = page.end_cursor;
+      timelineLoaded = true;
+    } catch (error) {
+      if (guard.isLive()) timelineError = failure("load", `#${number} conversation`, error);
+    } finally {
+      if (guard.isLive()) timelineLoading = false;
+    }
+  }
+
+  function selectTab(tab: "overview" | "conversation" | "files") {
     activeTab = tab;
+    if (tab === "conversation") void loadTimeline();
     if (tab === "files") void loadDiff();
   }
 
   $effect(() => {
     void `${repoPath}:${number}`;
     diffGuard?.cancel();
+    timelineGuard?.cancel();
     activeTab = "overview";
+    commentBody = "";
+    timelineItems = [];
+    timelineTotalCount = 0;
+    timelineHasNext = false;
+    timelineCursor = null;
+    timelineLoaded = false;
+    timelineLoading = false;
+    timelineError = null;
     diff = null;
     diffLoading = false;
     diffError = null;
     loadedDiffKey = "";
     return () => {
       diffGuard?.cancel();
+      timelineGuard?.cancel();
     };
   });
 
@@ -302,6 +414,25 @@
         type="button"
         role="tab"
         class="gp-seg-btn px-2! text-micro"
+        aria-selected={activeTab === "conversation"}
+        data-active={activeTab === "conversation" ? "true" : "false"}
+        data-testid="pr-tab-conversation"
+        onclick={() => selectTab("conversation")}
+      >
+        {#if macos && activeTab === "conversation"}
+          <span
+            class="gp-liquid-selection gp-gpu"
+            aria-hidden="true"
+            in:receiveSelection={{ key: "pr-detail-view" }}
+            out:sendSelection={{ key: "pr-detail-view" }}
+          ></span>
+        {/if}
+        <span>Conversation{timelineLoaded ? ` (${timelineTotalCount})` : ""}</span>
+      </button>
+      <button
+        type="button"
+        role="tab"
+        class="gp-seg-btn px-2! text-micro"
         aria-selected={activeTab === "files"}
         data-active={activeTab === "files" ? "true" : "false"}
         onclick={() => selectTab("files")}
@@ -317,7 +448,114 @@
         <span>Files ({detail.changed_files})</span>
       </button>
     </div>
-    {#if activeTab === "files"}
+    {#if activeTab === "conversation"}
+      <div class="space-y-3" data-testid="pr-conversation-panel">
+        <div class="flex items-center justify-between gap-2 text-micro text-textMuted">
+          <span>
+            {#if timelineLoaded}
+              Showing {timelineItems.length} of {timelineTotalCount} {timelineTotalCount === 1 ? "entry" : "entries"}
+            {:else if timelineLoading}
+              Loading conversation…
+            {:else}
+              Conversation
+            {/if}
+          </span>
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            disabled={timelineLoading}
+            onclick={() => void loadTimeline({ force: true })}
+          >Refresh</button>
+        </div>
+
+        {#if timelineLoading && !timelineLoaded}
+          <Skeleton variant="text" count={3} />
+        {:else if timelineError}
+          <div class="gp-notice flex items-center justify-between gap-2" data-tone="danger" role="alert">
+            <span>{timelineError}</span>
+            <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadTimeline({ force: true })}>Try again</button>
+          </div>
+        {:else if timelineItems.length === 0}
+          <div class="text-meta text-textMuted italic">No comments or reviews yet.</div>
+        {:else}
+          <div class="space-y-2.5 max-h-96 overflow-auto pr-1" data-testid="pr-timeline-list">
+            {#each timelineItems as item (item.id || `${item.kind}:${item.created_at}:${item.author}`)}
+              <article class="rounded-lg border border-edge bg-surface/50 p-2.5 space-y-1.5" data-timeline-kind={item.kind}>
+                <header class="flex flex-wrap items-center gap-2 text-micro text-textMuted">
+                  <span class="font-medium text-textPrimary">{item.author || "ghost"}</span>
+                  {#if item.kind === "review"}
+                    <span class="gp-chip" data-tone={reviewStateTone(item.state)}>{reviewStateLabel(item.state)}</span>
+                  {:else}
+                    <span>commented</span>
+                  {/if}
+                  {#if item.created_at}
+                    <span class="font-mono">{formatTimelineTimestamp(item.created_at)}</span>
+                  {/if}
+                </header>
+                {#if item.body.trim()}
+                  <MarkdownBody source={item.body} class="text-meta text-textPrimary/90 select-text" />
+                  {#if item.body_truncated}
+                    <div class="text-micro text-warn">This comment is longer than shown here; open it on GitHub for the rest.</div>
+                  {/if}
+                {/if}
+                {#if item.review_comments.length > 0}
+                  <div class="mt-2 space-y-2 pl-2.5">
+                    {#each item.review_comments as rc (rc.id || `${rc.path}:${rc.line}:${rc.created_at}`)}
+                      <div class="space-y-1 rounded-md bg-background/40 p-2">
+                        <div class="flex flex-wrap items-center gap-2 text-micro text-textMuted font-mono">
+                          <span class="text-textPrimary/90">{rc.path}{rc.line ? `:${rc.line}` : ""}</span>
+                          <span>by {rc.author || "ghost"}</span>
+                        </div>
+                        {#if rc.body.trim()}
+                          <MarkdownBody source={rc.body} class="text-meta text-textPrimary/90 select-text" />
+                        {/if}
+                      </div>
+                    {/each}
+                    {#if item.review_comments_truncated}
+                      <div class="text-micro text-warn">Additional inline comments exist on GitHub.</div>
+                    {/if}
+                  </div>
+                {/if}
+              </article>
+            {/each}
+          </div>
+
+          {#if timelineHasNext && timelineCursor}
+            <div>
+              <button
+                type="button"
+                class="gp-btn"
+                data-size="sm"
+                disabled={timelineLoading}
+                data-testid="pr-timeline-load-more"
+                onclick={() => void loadTimeline({ append: true })}
+              >{timelineLoading ? "Loading…" : "Load more"}</button>
+            </div>
+          {/if}
+        {/if}
+
+        <div class="space-y-1.5 pt-2">
+          <textarea
+            class="gp-field-multi w-full min-h-16 font-sans"
+            placeholder="Write a comment (Markdown supported)"
+            aria-label="Discussion comment for #{number}"
+            bind:value={commentBody}
+            disabled={busy || locked}
+          ></textarea>
+          <div class="flex items-center gap-1.5">
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              data-testid="pr-post-comment-btn"
+              disabled={busy || locked || !commentBody.trim()}
+              onclick={postComment}
+            >Comment…</button>
+          </div>
+        </div>
+      </div>
+    {:else if activeTab === "files"}
       {#if diffLoading && !diff}
         <Skeleton variant="text" count={4} />
       {:else if diffError}
@@ -375,7 +613,13 @@
       {/if}
     {:else}
       {#if detail.body.trim()}
-      <div class="max-h-48 overflow-auto whitespace-pre-wrap text-textPrimary/90 font-sans leading-relaxed">{detail.body}</div>
+      <div class="max-h-72 overflow-auto" data-testid="pr-description-body">
+        <MarkdownBody
+          source={detail.body}
+          class="text-meta text-textPrimary/90 select-text"
+          onToggleCheckbox={!detail.body_truncated ? toggleChecklistItem : undefined}
+        />
+      </div>
       {#if detail.body_truncated}
         <div class="text-meta text-warn">The description is longer than shown here; open it on GitHub for the rest.</div>
       {/if}
