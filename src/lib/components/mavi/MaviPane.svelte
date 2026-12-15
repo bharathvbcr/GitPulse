@@ -6,6 +6,14 @@
     working: boolean;
     hasActivity: boolean;
   }
+
+  /** What the page's rewind dialog needs about the turn a pane asks to rewind. */
+  export interface RewindRequest {
+    key: string;
+    turn: number;
+    repoPath: string;
+    checkpointRef: string;
+  }
 </script>
 
 <script lang="ts">
@@ -87,6 +95,7 @@
     onShowTurn,
     onOpenCustomize,
     onRequestEnd,
+    onRequestRewind,
     onComposing,
   }: {
     paneId: string;
@@ -108,6 +117,7 @@
     onShowTurn: (turn: number) => void;
     onOpenCustomize: () => void;
     onRequestEnd: (request: EndRequest) => void;
+    onRequestRewind?: (request: RewindRequest) => void;
     /** Told whether the pane shows the new-thread form, so the page's changes column can step aside. */
     onComposing?: (on: boolean) => void;
   } = $props();
@@ -526,6 +536,28 @@
     onShowTurn(turn);
   }
 
+  function requestRewind(turn: number) {
+    if (!record || !root || !thread || !onRequestRewind) return;
+    const cp = thread.turnCheckpoints[turn]?.end ?? thread.turnCheckpoints[turn]?.start;
+    if (!cp) return;
+    onRequestRewind({
+      key: record.key,
+      turn,
+      repoPath: root,
+      checkpointRef: cp.refName,
+    });
+  }
+
+  async function undoRewind(rewindId: string) {
+    if (!record) return;
+    try {
+      await maviStore.undoRewind(record.key, rewindId);
+      toastStore.info("Rewind undone.");
+    } catch (e) {
+      toastStore.warning(`Couldn't undo rewind: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+
   /** Brings the first request off screen into view. Focus lands on the card, which answers nothing by itself. */
   function reviewApproval() {
     if (!paneEl) return;
@@ -764,6 +796,8 @@
           onShowTurn={showTurn}
           onOpenFile={showFile}
           onOpenAttachment={openAttachmentFile}
+          onRewindTurn={root && onRequestRewind ? requestRewind : undefined}
+          onUndoRewind={root ? undoRewind : undefined}
         />
       {/key}
       {#if maviStore.errors[record.key]}

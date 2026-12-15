@@ -2,6 +2,7 @@
  * Mavi's typed model. Components read these shapes only; the agent's wire
  * format (Claude Code stream-json) stays inside `reduce.ts`.
  */
+import type { Omissions, TurnCheckpointRestore } from "../diff/turnCheckpoints";
 
 /** Where a thread's agent runs (`Target` in src-tauri/src/mavi/session.rs). */
 export type MaviTarget =
@@ -244,7 +245,65 @@ export interface TurnEndItem {
   readonly history: boolean;
 }
 
-export type TimelineItem = UserItem | AssistantItem | ThinkingItem | ToolItem | NoticeItem | TurnEndItem;
+export type RewindMode = "files_only" | "files_and_chat" | "file_revert";
+
+export interface RewindItem {
+  readonly kind: "rewind";
+  readonly id: string;
+  readonly turn: number;
+  readonly targetTurn: number;
+  readonly mode: RewindMode;
+  readonly path?: string | null;
+  readonly checkpointRef: string;
+  readonly opSnapshotRef: string;
+  readonly opSnapshotSeq: number;
+  readonly backupCheckpointRef?: string | null;
+  readonly removedUntracked?: readonly string[];
+  undone?: boolean;
+}
+
+export type TimelineItem =
+  | UserItem
+  | AssistantItem
+  | ThinkingItem
+  | ToolItem
+  | NoticeItem
+  | TurnEndItem
+  | RewindItem;
+
+/** One captured checkpoint at a turn boundary (`mavi_turn_checkpoint`). */
+export interface TurnCheckpointInfo {
+  readonly refName: string;
+  readonly commit: string;
+  readonly omissions: Omissions | null;
+}
+
+export interface TurnCheckpoints {
+  start?: TurnCheckpointInfo;
+  end?: TurnCheckpointInfo;
+}
+
+export interface MaviRewindRequest {
+  readonly sessionId?: string | null;
+  readonly repoPath: string;
+  readonly turn: number;
+  readonly checkpointRef: string;
+  readonly mode: "files_only" | "files_and_chat";
+  readonly removeUntracked?: readonly string[];
+  readonly handoffContext?: string | null;
+  readonly threadKey?: string | null;
+  readonly agentMode?: string | null;
+  readonly acknowledged?: boolean;
+  readonly model?: string | null;
+  readonly backend?: MaviBackend;
+  readonly launcherId?: string | null;
+}
+
+export interface MaviRewindResult {
+  readonly restore: TurnCheckpointRestore;
+  readonly session: MaviSummary | null;
+  readonly mode: string;
+}
 
 /** A path that moved in the worktree during a turn (`Moved` in worktree.rs). */
 export interface MovedPath {
@@ -277,6 +336,9 @@ export interface ThreadState {
   /** The host's receive time of the line being applied; null when unknown. Read while applying only. */
   lineAt: number | null;
   turnFiles: Record<number, TurnFiles>;
+  turnCheckpoints: Record<number, TurnCheckpoints>;
+  /** Turns visually dimmed & collapsed after a paired conversation rewind. */
+  rewoundTurns: Record<number, boolean>;
   stderr: string[];
   ended: string | null;
   lastSeq: number;

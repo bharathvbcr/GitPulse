@@ -354,6 +354,124 @@ pub async fn cmd_restore_turn_checkpoint(
 }
 
 #[tauri::command(async)]
+pub async fn cmd_list_post_checkpoint_untracked(
+    repo_path: String,
+    worktree_path: Option<String>,
+    checkpoint_ref: String,
+) -> Result<Vec<String>, IpcError> {
+    off_thread(move || {
+        let wt_str = worktree_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&repo_path);
+        let paths = crate::engine::turn_checkpoint::list_post_checkpoint_untracked(
+            std::path::Path::new(&repo_path),
+            std::path::Path::new(wt_str),
+            &checkpoint_ref,
+        )
+        .map_err(CommandError::from)?;
+        Ok(paths)
+    })
+    .await
+}
+
+#[tauri::command(async)]
+pub async fn cmd_restore_turn_checkpoint_with_cleanup(
+    repo_path: String,
+    worktree_path: Option<String>,
+    checkpoint_ref: String,
+    force: Option<bool>,
+    remove_untracked: Option<Vec<String>>,
+) -> Result<crate::engine::turn_checkpoint::TurnCheckpointRestore, IpcError> {
+    off_thread(move || {
+        let cleanup = remove_untracked.unwrap_or_default();
+        for p in &cleanup {
+            crate::engine::turn_checkpoint::validate_restore_relative_path(p)
+                .map_err(CommandError::from)?;
+        }
+        let wt_str = worktree_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&repo_path);
+        let argv = ["git", "read-tree", "--reset", "-u", &checkpoint_ref];
+        let _ = guard(wt_str, &argv)?;
+        let restored = crate::engine::turn_checkpoint::restore_turn_checkpoint_with_cleanup(
+            std::path::Path::new(&repo_path),
+            std::path::Path::new(wt_str),
+            &checkpoint_ref,
+            force.unwrap_or(false),
+            &cleanup,
+        )
+        .map_err(CommandError::from)?;
+        crate::ledger::record_turn_checkpoint_restore_event(
+            wt_str,
+            &restored.checkpoint_ref,
+            &restored.commit,
+            &restored.tree,
+            restored.head_before.as_deref(),
+            restored.head_after.as_deref(),
+            &restored.op_snapshot_ref,
+            restored.op_snapshot_seq,
+            restored.forced,
+            crate::ledger::ids::now_millis(),
+        );
+        Ok(restored)
+    })
+    .await
+}
+
+#[tauri::command(async)]
+pub async fn cmd_restore_turn_checkpoint_paths(
+    repo_path: String,
+    worktree_path: Option<String>,
+    checkpoint_ref: String,
+    paths: Vec<String>,
+) -> Result<crate::engine::turn_checkpoint::TurnCheckpointPathsRestore, IpcError> {
+    off_thread(move || {
+        if paths.is_empty() {
+            return Err(CommandError::plain(
+                "at least one path is required for path-scoped restore",
+            ));
+        }
+        for p in &paths {
+            crate::engine::turn_checkpoint::validate_restore_relative_path(p)
+                .map_err(CommandError::from)?;
+        }
+        let wt_str = worktree_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&repo_path);
+        let mut argv: Vec<&str> = vec!["git", "checkout", &checkpoint_ref, "--"];
+        argv.extend(paths.iter().map(String::as_str));
+        let _ = guard(wt_str, &argv)?;
+        let restored = crate::engine::turn_checkpoint::restore_turn_checkpoint_paths(
+            std::path::Path::new(&repo_path),
+            std::path::Path::new(wt_str),
+            &checkpoint_ref,
+            &paths,
+        )
+        .map_err(CommandError::from)?;
+        crate::ledger::record_turn_checkpoint_restore_event(
+            wt_str,
+            &restored.checkpoint_ref,
+            &restored.commit,
+            &restored.tree,
+            None,
+            None,
+            &restored.op_snapshot_ref,
+            restored.op_snapshot_seq,
+            true,
+            crate::ledger::ids::now_millis(),
+        );
+        Ok(restored)
+    })
+    .await
+}
+
+#[tauri::command(async)]
 pub async fn cmd_non_standard_ref_inventory(
     repo_path: String,
 ) -> Result<crate::ops::NonStandardRefInventory, IpcError> {

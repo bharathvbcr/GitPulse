@@ -22,7 +22,7 @@ pub struct Guarded<T> {
 ///
 /// Thin delegate to the harness's canonical owner (`crate::harness::
 /// guard_command`), so this file keeps no second copy of render→check→refuse.
-pub(super) fn guard(
+pub(crate) fn guard(
     repo_path: &str,
     argv: &[&str],
 ) -> Result<crate::harness::PolicyVerdict, String> {

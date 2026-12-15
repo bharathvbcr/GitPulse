@@ -19,8 +19,10 @@
     CircleCheck,
     CircleStop,
     CircleX,
+    History,
     Info,
     LoaderCircle,
+    RotateCcw,
     TriangleAlert,
   } from "@lucide/svelte";
   import MarkdownBody from "../MarkdownBody.svelte";
@@ -30,7 +32,7 @@
   import MaviSessionSummary from "./MaviSessionSummary.svelte";
   import MaviQuestion from "./MaviQuestion.svelte";
   import { ASK_TOOL, encodeAnswers, parseQuestions } from "../../mavi/questions";
-  import { toRows } from "../../mavi/rows";
+  import { toRows, type Row } from "../../mavi/rows";
   import { sharedContextLabel, splitSharedContext } from "../../mavi/sharedContext";
   import { allTurnTotals } from "../../mavi/changes";
   import {
@@ -71,6 +73,8 @@
     onOpenAttachment,
     onRegenerateSummary,
     onDismissSummary,
+    onRewindTurn,
+    onUndoRewind,
   }: {
     thread: ThreadState;
     root: string | null;
@@ -90,14 +94,80 @@
     onOpenAttachment?: (relPath: string) => void;
     onRegenerateSummary?: () => void;
     onDismissSummary?: () => void;
+    onRewindTurn?: (turn: number) => void;
+    onUndoRewind?: (rewindId: string) => Promise<void>;
   } = $props();
 
   let scroller: HTMLDivElement | undefined = $state();
   let lane: HTMLDivElement | undefined = $state();
   let pin = $state(createScrollPinState({ autoScroll: untrack(() => autoScroll) }));
   let openThinking = $state<Record<string, boolean>>({});
+  let openRewound = $state<Record<string, boolean>>({});
+  let undoingId = $state<string | null>(null);
+
+  type DisplayEntry =
+    | { readonly kind: "row"; readonly key: string; readonly row: Row }
+    | {
+        readonly kind: "rewound_turn";
+        readonly key: string;
+        readonly turn: number;
+        readonly prompt: string;
+        readonly rows: Row[];
+      };
+
+  function rowTurn(row: Row): number {
+    if (row.kind === "item") return row.item.turn;
+    if (row.kind === "tools") return row.tools[0]?.turn ?? 0;
+    return row.tool.turn;
+  }
 
   let rows = $derived(toRows(thread.items, root));
+  let displayEntries = $derived.by<DisplayEntry[]>(() => {
+    const out: DisplayEntry[] = [];
+    let currentGroup: { turn: number; prompt: string; rows: Row[] } | null = null;
+    let groupSeq = 0;
+    const flushGroup = () => {
+      if (!currentGroup) return;
+      out.push({
+        kind: "rewound_turn",
+        key: `rewound:${currentGroup.turn}:${groupSeq++}`,
+        turn: currentGroup.turn,
+        prompt: currentGroup.prompt,
+        rows: currentGroup.rows,
+      });
+      currentGroup = null;
+    };
+    for (const row of rows) {
+      const isRewindMarker = row.kind === "item" && row.item.kind === "rewind";
+      const turn = rowTurn(row);
+      if (!isRewindMarker && turn > 0 && thread.rewoundTurns[turn]) {
+        if (!currentGroup || currentGroup.turn !== turn) {
+          flushGroup();
+          currentGroup = { turn, prompt: "", rows: [] };
+        }
+        if (!currentGroup.prompt && row.kind === "item" && row.item.kind === "user") {
+          const { body } = splitSharedContext(row.item.text);
+          currentGroup.prompt = body.trim().replace(/\s+/g, " ");
+        }
+        currentGroup.rows.push(row);
+      } else {
+        flushGroup();
+        out.push({ kind: "row", key: row.key, row });
+      }
+    }
+    flushGroup();
+    return out;
+  });
+
+  async function handleUndoRewind(rewindId: string) {
+    if (!onUndoRewind || undoingId || working) return;
+    undoingId = rewindId;
+    try {
+      await onUndoRewind(rewindId);
+    } finally {
+      undoingId = null;
+    }
+  }
   /** Every turn's footer totals, in one pass. */
   let totals = $derived(allTurnTotals(thread, root));
   let showLatestPill = $derived(shouldShowLatestPill(pin));
@@ -312,7 +382,7 @@
       {#if rows.length === 0}
         <p class="text-xs text-textMuted py-8 text-center">The conversation starts with your first message.</p>
       {/if}
-      {#each rows as row (row.key)}
+      {#snippet renderRow(row: Row)}
         {#if row.kind === "tools"}
           <div class="mavi-row">
             <MaviToolGroup
@@ -424,10 +494,53 @@
               <span>{row.item.text}</span>
             </span>
           </div>
+        {:else if row.item.kind === "rewind"}
+          {@const rw = row.item}
+          {@const canUndo = Boolean(!rw.undone && root && onUndoRewind && (rw.opSnapshotSeq > 0 || rw.backupCheckpointRef))}
+          <div class="mavi-row mavi-rewind-divider flex items-center gap-3 text-meta" data-testid="mavi-rewind-divider" role="status">
+            <span class="mavi-rewind-rule flex-1" aria-hidden="true"></span>
+            <span class="inline-flex items-center gap-1.5 text-textMuted shrink-0">
+              <History size={12} class="text-accent shrink-0" aria-hidden="true" />
+              {#if rw.mode === "files_and_chat"}
+                <span>Rewound to Turn {rw.targetTurn} · Files and chat reset</span>
+              {:else if rw.mode === "files_only"}
+                <span>Rewound to Turn {rw.targetTurn} · Files restored</span>
+              {:else}
+                {@const revertedName = rw.path ?? "file"}
+                <span>Reverted <span class="font-mono text-textPrimary">{revertedName}</span> to start of Turn {rw.targetTurn}</span>
+              {/if}
+              {#if rw.removedUntracked && rw.removedUntracked.length > 0 && rw.mode !== "file_revert"}
+                <span>· {rw.removedUntracked.length} untracked removed</span>
+              {/if}
+              {#if rw.undone}
+                <span class="gp-chip" data-tone="neutral">Undone</span>
+              {:else if canUndo}
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-variant="ghost"
+                  data-size="sm"
+                  data-testid="mavi-undo-rewind"
+                  disabled={working || undoingId === rw.id}
+                  onclick={() => void handleUndoRewind(rw.id)}
+                >
+                  {#if undoingId === rw.id}
+                    <LoaderCircle size={11} class="animate-spin" aria-hidden="true" />
+                  {:else}
+                    <RotateCcw size={11} aria-hidden="true" />
+                  {/if}
+                  <span>Undo rewind</span>
+                </button>
+              {/if}
+            </span>
+            <span class="mavi-rewind-rule flex-1" aria-hidden="true"></span>
+          </div>
         {:else if row.item.kind === "turn_end"}
           {@const end = row.item}
           {@const turnTotal = totals.get(end.turn)}
           {@const files = thread.turnFiles[end.turn]}
+          {@const cp = thread.turnCheckpoints[end.turn]}
+          {@const canRewind = Boolean(root && onRewindTurn && (cp?.end || cp?.start))}
           <div class="mavi-row mavi-turn-end flex flex-wrap items-center gap-2 text-meta text-textMuted">
             {#if end.interrupted}
               <CircleStop size={12} class="text-warn shrink-0" aria-hidden="true" />
@@ -448,10 +561,65 @@
             {:else if files && !files.available}
               <span>· changes outside edit tools not tracked</span>
             {/if}
+            {#if canRewind}
+              <button
+                type="button"
+                class="gp-btn ml-auto"
+                data-variant="ghost"
+                data-size="sm"
+                data-testid="mavi-turn-rewind"
+                disabled={working}
+                title={working ? "Wait for the current turn to finish before rewinding" : `Rewind to Turn ${end.turn}`}
+                onclick={() => onRewindTurn?.(end.turn)}
+              >
+                <History size={11} aria-hidden="true" />
+                <span>Rewind</span>
+              </button>
+            {/if}
             {#if end.summary?.needsAction}
               <div class="mavi-next w-full flex items-start gap-1.5 text-meta">
                 <ArrowRight size={12} class="text-accent shrink-0 mt-0.5" aria-hidden="true" />
                 <span class="text-textPrimary"><span class="font-medium text-accent">Next:</span> {end.summary.needsAction}</span>
+              </div>
+            {/if}
+          </div>
+        {/if}
+      {/snippet}
+
+      {#each displayEntries as entry (entry.key)}
+        {#if entry.kind === "row"}
+          {@render renderRow(entry.row)}
+        {:else}
+          {@const expanded = !!openRewound[entry.key]}
+          {@const turnTotal = totals.get(entry.turn)}
+          <div class="mavi-row mavi-rewound-turn" class:mavi-rewound-turn-open={expanded} data-testid="mavi-rewound-turn">
+            <button
+              type="button"
+              class="mavi-rewound-head flex items-center gap-2 w-full text-left text-meta text-textMuted"
+              aria-expanded={expanded}
+              onclick={() => (openRewound[entry.key] = !expanded)}
+            >
+              <ChevronRight size={12} class="mavi-chevron shrink-0 {expanded ? 'mavi-chevron-open' : ''}" aria-hidden="true" />
+              <span class="font-medium text-textPrimary shrink-0">Turn {entry.turn}</span>
+              {#if entry.prompt}
+                <span class="truncate min-w-0 flex-1">{entry.prompt}</span>
+              {:else}
+                <span class="flex-1"></span>
+              {/if}
+              {#if turnTotal && turnTotal.files > 0}
+                <span class="text-micro tabular-nums shrink-0">
+                  {turnTotal.files} {turnTotal.files === 1 ? "file" : "files"}
+                  {#if turnTotal.added > 0}<span class="text-ok">+{turnTotal.added}</span>{/if}
+                  {#if turnTotal.removed > 0}<span class="text-danger">−{turnTotal.removed}</span>{/if}
+                </span>
+              {/if}
+              <span class="gp-chip shrink-0" data-tone="neutral">Rewound</span>
+            </button>
+            {#if expanded}
+              <div class="mavi-rewound-body">
+                {#each entry.rows as innerRow (innerRow.key)}
+                  {@render renderRow(innerRow)}
+                {/each}
               </div>
             {/if}
           </div>
@@ -578,5 +746,36 @@
     max-height: 14rem;
     overflow-y: auto;
     margin: 4px 0 0;
+  }
+  .mavi-rewind-divider {
+    margin-top: 18px;
+    margin-bottom: 12px;
+  }
+  .mavi-rewind-rule {
+    border-top: 1px dashed var(--gp-edge);
+  }
+  .mavi-rewound-turn {
+    opacity: 0.48;
+    border: 1px solid var(--gp-edge-soft);
+    border-radius: var(--gp-r-md);
+    background: rgb(var(--c-surface) / 0.4);
+    transition: opacity var(--gp-dur-fast) var(--gp-ease-effect);
+  }
+  .mavi-rewound-turn:hover,
+  .mavi-rewound-turn-open {
+    opacity: 0.78;
+  }
+  .mavi-rewound-head {
+    padding: 8px 12px;
+  }
+  .mavi-rewound-head :global(.mavi-chevron) {
+    transition: transform var(--gp-dur-fast) var(--gp-ease-effect);
+  }
+  .mavi-rewound-head :global(.mavi-chevron-open) {
+    transform: rotate(90deg);
+  }
+  .mavi-rewound-body {
+    padding: 0 12px 12px;
+    border-top: 1px dashed var(--gp-edge-soft);
   }
 </style>

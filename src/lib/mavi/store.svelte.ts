@@ -7,6 +7,14 @@
  * summary (`mavi-status`), so the rail never has to replay a thread it is not
  * showing.
  */
+import { invoke } from "../ipc/invoke";
+import type { Guarded } from "../stores/harnessStore";
+import type { OpSnapshotList, OpUndoOutcome, OpUndoPlan } from "../ops/model";
+import {
+  restoreTurnCheckpoint,
+  restoreTurnCheckpointPaths,
+  restoreTurnCheckpointWithCleanup,
+} from "../diff/turnCheckpoints";
 import { applyLine, continueInNewSession, emptyThread } from "./reduce";
 import { fallbackTitleForAttachments, mergeAttachments, toAttachmentInputs } from "./attachments";
 import { changedPaths } from "./files";
@@ -36,6 +44,7 @@ import type {
   MaviSummary,
   MaviSummaryEngine,
   MaviTarget,
+  RewindItem,
   SummarizeRequest,
   ThreadState,
   ThreadWorkSummary,
@@ -43,6 +52,7 @@ import type {
 } from "./types";
 
 const MAX_CLIENT_TRANSCRIPT_CHARS = 24_000;
+const MAX_REWIND_HANDOFF_CHARS = 10_000;
 
 function toolPrimaryArg(tool: ToolItem): string | null {
   const input = tool.input;
@@ -98,6 +108,44 @@ export function buildClientTranscript(timeline: ThreadState | null | undefined):
     if (!line) continue;
     const nextLen = totalChars + line.length + (lines.length > 0 ? 1 : 0);
     if (nextLen > MAX_CLIENT_TRANSCRIPT_CHARS) break;
+    lines.push(line);
+    totalChars = nextLen;
+  }
+  return lines.join("\n");
+}
+
+/**
+ * Builds a compact, bounded handoff prompt for a replacement session started
+ * after rewinding a thread to `upToTurn`. Excludes turns after `upToTurn` and
+ * any turns already marked as rewound.
+ */
+export function buildRewindHandoff(timeline: ThreadState | null | undefined, upToTurn: number): string {
+  const header =
+    `You are continuing a Mavi conversation that was rewound to Turn ${upToTurn}. ` +
+    `The worktree files have been restored to their state at Turn ${upToTurn}. ` +
+    `Use the conversation up to Turn ${upToTurn} below as context and do not assume changes from later rewound turns exist.`;
+  if (!timeline?.items.length) return header;
+  const lines: string[] = [header, ""];
+  let totalChars = header.length + 1;
+  for (const item of timeline.items) {
+    if (item.turn > upToTurn || timeline.rewoundTurns[item.turn]) continue;
+    let line: string | null = null;
+    if (item.kind === "user") {
+      const { body } = splitSharedContext(item.text);
+      const text = body.trim();
+      if (text) line = `User (Turn ${item.turn}): ${text.length > 1000 ? `${text.slice(0, 999)}…` : text}`;
+    } else if (item.kind === "assistant") {
+      const text = item.text.trim();
+      if (text) line = `Assistant (Turn ${item.turn}): ${text.length > 1000 ? `${text.slice(0, 999)}…` : text}`;
+    } else if (item.kind === "tool") {
+      const arg = toolPrimaryArg(item);
+      line = arg ? `Tool ${item.name} (${item.status}): ${arg}` : `Tool ${item.name} (${item.status})`;
+    } else if (item.kind === "turn_end" && item.summary?.detail) {
+      line = `Turn ${item.turn} summary: ${item.summary.detail.trim()}`;
+    }
+    if (!line) continue;
+    const nextLen = totalChars + line.length + 1;
+    if (nextLen > MAX_REWIND_HANDOFF_CHARS) break;
     lines.push(line);
     totalChars = nextLen;
   }
@@ -495,6 +543,214 @@ class MaviStore {
     for (const path of changedPaths(record.target.root, entries)) {
       for (const listener of this.#fileListeners) listener(record, path);
     }
+  }
+
+  #notifyFiles(record: ThreadRecord, paths: readonly string[]): void {
+    if (record.target.kind !== "local") return;
+    const seen = new Set<string>();
+    for (const raw of paths) {
+      const path = raw.trim();
+      if (!path || seen.has(path)) continue;
+      seen.add(path);
+      for (const listener of this.#fileListeners) listener(record, path);
+    }
+  }
+
+  #assertCanRewind(key: string): { record: ThreadRecord; root: string; timeline: ThreadState } {
+    const record = this.record(key);
+    if (!record) throw new Error("This thread no longer exists.");
+    if (record.target.kind !== "local") {
+      throw new Error("Checkpoints and file restore are only available for local Git threads.");
+    }
+    const summary = this.summaryOf(record);
+    if (summary && (summary.phase === "working" || summary.phase === "approval")) {
+      throw new Error("Wait for the current turn to finish or stop the agent before rewinding.");
+    }
+    const timeline = this.timelines[key];
+    if (!timeline) throw new Error("Thread timeline is not loaded yet.");
+    return { record, root: record.target.root, timeline };
+  }
+
+  #collectAffectedPaths(record: ThreadRecord, timeline: ThreadState, afterTurn: number, extra: readonly string[] = []): string[] {
+    const paths = new Set<string>(extra);
+    for (const [turnKey, tf] of Object.entries(timeline.turnFiles)) {
+      if (Number(turnKey) > afterTurn) {
+        for (const moved of tf.moved) {
+          if (moved.path) paths.add(moved.path);
+        }
+      }
+    }
+    for (const item of timeline.items) {
+      if (item.kind === "tool" && item.turn > afterTurn) {
+        const candidate = item.input.file_path ?? item.input.notebook_path ?? item.input.path;
+        if (typeof candidate === "string" && candidate.trim()) {
+          const normRoot = record.target.kind === "local" ? record.target.root.replace(/\\/g, "/").replace(/\/+$/, "") : "";
+          const normPath = candidate.replace(/\\/g, "/");
+          if (normRoot && normPath.startsWith(`${normRoot}/`)) {
+            paths.add(normPath.slice(normRoot.length + 1));
+          } else if (!normPath.startsWith("/")) {
+            paths.add(normPath);
+          }
+        }
+      }
+    }
+    return [...paths];
+  }
+
+  /** Restores a single file back to its state at the start of `turn`. */
+  async revertFile(key: string, turn: number, path: string): Promise<void> {
+    const { record, root, timeline } = this.#assertCanRewind(key);
+    const startCp = timeline.turnCheckpoints[turn]?.start;
+    if (!startCp) {
+      throw new Error(`No turn-start checkpoint is recorded for Turn ${turn}.`);
+    }
+    const restored = await restoreTurnCheckpointPaths(root, startCp.refName, [path]);
+    const item: RewindItem = {
+      kind: "rewind",
+      id: `rewind:file:${turn}:${path}:${Date.now()}`,
+      turn: timeline.turn,
+      targetTurn: turn,
+      mode: "file_revert",
+      path,
+      checkpointRef: restored.checkpoint_ref,
+      opSnapshotRef: restored.op_snapshot_ref,
+      opSnapshotSeq: restored.op_snapshot_seq,
+      backupCheckpointRef: restored.backup_checkpoint_ref ?? null,
+    };
+    timeline.items.push(item);
+    this.#notifyFiles(record, [...restored.restored_paths, ...restored.removed_paths, path]);
+  }
+
+  /**
+   * Rewinds a thread to `options.turn`, either restoring files only (keeping
+   * the live agent running) or restoring files and starting a fresh replacement
+   * session seeded with a compact handoff up to `options.turn`.
+   */
+  async rewindTurn(
+    key: string,
+    options: { turn: number; mode: "files_only" | "files_and_chat"; removeUntracked?: readonly string[] },
+  ): Promise<void> {
+    const { record, root, timeline } = this.#assertCanRewind(key);
+    const cp = timeline.turnCheckpoints[options.turn]?.end ?? timeline.turnCheckpoints[options.turn]?.start;
+    if (!cp) {
+      throw new Error(`No checkpoint is recorded for Turn ${options.turn}.`);
+    }
+    const removeUntracked = [...(options.removeUntracked ?? [])];
+    const affected = this.#collectAffectedPaths(record, timeline, options.turn, removeUntracked);
+    delete this.errors[key];
+
+    if (options.mode === "files_only") {
+      const restored =
+        removeUntracked.length > 0
+          ? await restoreTurnCheckpointWithCleanup(root, cp.refName, { removeUntracked })
+          : await restoreTurnCheckpoint(root, cp.refName);
+      const item: RewindItem = {
+        kind: "rewind",
+        id: `rewind:files:${options.turn}:${Date.now()}`,
+        turn: timeline.turn,
+        targetTurn: options.turn,
+        mode: "files_only",
+        checkpointRef: restored.checkpoint_ref,
+        opSnapshotRef: restored.op_snapshot_ref,
+        opSnapshotSeq: restored.op_snapshot_seq,
+        backupCheckpointRef: restored.backup_checkpoint_ref ?? null,
+        removedUntracked: restored.removed_untracked ?? [],
+      };
+      timeline.items.push(item);
+      this.#notifyFiles(record, [...affected, ...(restored.removed_untracked ?? [])]);
+      return;
+    }
+
+    const handoffContext = buildRewindHandoff(timeline, options.turn);
+    const result = await maviClient.rewind({
+      ...(record.sessionId ? { sessionId: record.sessionId } : {}),
+      repoPath: root,
+      turn: options.turn,
+      checkpointRef: cp.refName,
+      mode: "files_and_chat",
+      removeUntracked,
+      handoffContext,
+      threadKey: record.key,
+      agentMode: record.mode,
+      ...(record.model ? { model: record.model } : {}),
+    });
+
+    // Mark every turn after `options.turn` as rewound so the timeline collapses and dims them.
+    for (const existing of timeline.items) {
+      if (existing.turn > options.turn) {
+        timeline.rewoundTurns[existing.turn] = true;
+      }
+    }
+    continueInNewSession(timeline);
+    const item: RewindItem = {
+      kind: "rewind",
+      id: `rewind:chat:${options.turn}:${Date.now()}`,
+      turn: timeline.turn,
+      targetTurn: options.turn,
+      mode: "files_and_chat",
+      checkpointRef: result.restore.checkpoint_ref,
+      opSnapshotRef: result.restore.op_snapshot_ref,
+      opSnapshotSeq: result.restore.op_snapshot_seq,
+      backupCheckpointRef: result.restore.backup_checkpoint_ref ?? null,
+      removedUntracked: result.restore.removed_untracked ?? [],
+    };
+    timeline.items.push(item);
+
+    if (result.session) {
+      record.sessionId = result.session.id;
+      record.conversationId = null;
+      record.lastActivityAt = Date.now();
+      this.summaries[result.session.id] = result.session;
+      this.#persist();
+    }
+    this.#notifyFiles(record, [...affected, ...(result.restore.removed_untracked ?? [])]);
+    if (result.session) {
+      await this.#load(record);
+    }
+  }
+
+  /** Undoes a previous rewind or file revert using its op snapshot and pre-rewind backup. */
+  async undoRewind(key: string, rewindId: string): Promise<void> {
+    const { record, root, timeline } = this.#assertCanRewind(key);
+    const item = timeline.items.find((i): i is RewindItem => i.kind === "rewind" && i.id === rewindId);
+    if (!item || item.undone) return;
+
+    if (item.opSnapshotSeq > 0) {
+      const list = await invoke<OpSnapshotList>("cmd_list_op_snapshots", {
+        repoPath: root,
+        limit: 50,
+      });
+      const snap = list.entries.find((e) => e.seq === item.opSnapshotSeq);
+      if (snap) {
+        const plan: OpUndoPlan = {
+          seq: snap.seq,
+          expected_refs: snap.refs.map((r) => ({
+            refname: r.refname,
+            expected_oid: r.current_oid,
+          })),
+          confirm_dirty: true,
+        };
+        await invoke<Guarded<OpUndoOutcome>>("cmd_undo_op_snapshot", {
+          repoPath: root,
+          plan,
+        });
+      }
+    }
+
+    if (item.backupCheckpointRef) {
+      if (item.mode === "file_revert" && item.path) {
+        await restoreTurnCheckpointPaths(root, item.backupCheckpointRef, [item.path]);
+      } else {
+        await restoreTurnCheckpoint(root, item.backupCheckpointRef);
+      }
+    }
+
+    item.undone = true;
+    const affected = this.#collectAffectedPaths(record, timeline, item.targetTurn, [
+      ...(item.path ? [item.path] : []),
+      ...(item.removedUntracked ?? []),
+    ]);
+    this.#notifyFiles(record, affected);
   }
 
   #onEntries(sessionId: string, entries: MaviEntry[]): void {

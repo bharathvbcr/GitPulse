@@ -798,6 +798,16 @@ impl Session {
         );
     }
 
+    /// Current lifecycle phase of this session.
+    pub(crate) fn phase(&self) -> MaviPhase {
+        self.core.lock().unwrap_or_else(|p| p.into_inner()).phase
+    }
+
+    /// Appends a `mavi_rewind` boundary marker to this session's timeline.
+    pub(crate) fn record_rewind(&self, fields: Value) {
+        self.note("mavi_rewind", fields);
+    }
+
     /// Adds a host line (a `mavi_*` marker). It goes through the processor,
     /// so it is numbered and emitted after every agent line received before
     /// it; once the processor has stopped (after the exit) it is pushed and
@@ -900,6 +910,15 @@ impl Session {
             std::thread::sleep(Duration::from_millis(50));
         }
         let (baseline, baseline_note) = turn_baseline(take_fingerprint(&self.target));
+        let start_checkpoint = match (local_root, baseline.is_some()) {
+            (Some(root), true) => capture_local_turn_checkpoint(
+                root,
+                &self.id,
+                crate::engine::turn_checkpoint::TurnEvent::TurnStart,
+                Some(text.trim()),
+            ),
+            _ => None,
+        };
         let turn = {
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
             if matches!(
@@ -926,6 +945,9 @@ impl Session {
             note["attachments"] = json!(timeline_attachments);
         }
         self.note("mavi_user", note);
+        if let Some(cp) = start_checkpoint {
+            self.note("mavi_turn_checkpoint", turn_checkpoint_event(turn, cp));
+        }
         let deliver = if self.has_backend_ctrl() {
             self.send_backend(super::codex::BackendControl::SendTurn {
                 text: text.trim_end().to_owned(),
@@ -1678,6 +1700,17 @@ impl Session {
                         "mavi_turn_files",
                         json!({"turn": turn, "available": true, "partial": baseline.partial || after.partial, "moved": moved}),
                     );
+                    if let MaviTarget::Local { root } = &target {
+                        let label = format!("turn {turn} end");
+                        if let Some(cp) = capture_local_turn_checkpoint(
+                            root,
+                            &me.id,
+                            crate::engine::turn_checkpoint::TurnEvent::TurnEnd,
+                            Some(&label),
+                        ) {
+                            me.note("mavi_turn_checkpoint", turn_checkpoint_event(turn, cp));
+                        }
+                    }
                 }
                 Err(reason) => {
                     me.note(
@@ -1714,6 +1747,44 @@ fn turn_baseline(
 /// Git (there was never anything to list), otherwise "not available".
 fn unbaselined_turn_files(no_repo: bool, turn: u32) -> Option<Value> {
     (!no_repo).then(|| json!({"turn": turn, "available": false}))
+}
+
+/// Captures a local turn checkpoint when `turn_checkpoints.enabled` is on.
+/// Remote SSH targets never call this.
+fn capture_local_turn_checkpoint(
+    root: &str,
+    session_id: &str,
+    event: crate::engine::turn_checkpoint::TurnEvent,
+    label: Option<&str>,
+) -> Option<crate::engine::turn_checkpoint::CaptureResult> {
+    if !crate::tool_config::turn_checkpoint_settings().enabled {
+        return None;
+    }
+    let result = crate::engine::turn_checkpoint::capture_turn_checkpoint(
+        root,
+        &crate::engine::turn_checkpoint::CaptureRequest {
+            event,
+            session_id: Some(session_id),
+            label,
+        },
+        &crate::engine::turn_checkpoint::CaptureConfig::production(),
+    );
+    if result.ref_name.is_some() && result.commit.is_some() {
+        Some(result)
+    } else {
+        None
+    }
+}
+
+/// Formats a captured turn checkpoint into the `mavi_turn_checkpoint` event payload.
+fn turn_checkpoint_event(turn: u32, cp: crate::engine::turn_checkpoint::CaptureResult) -> Value {
+    json!({
+        "turn": turn,
+        "event": cp.event.as_str(),
+        "ref_name": cp.ref_name,
+        "commit": cp.commit,
+        "omissions": cp.omissions,
+    })
 }
 
 /// The fingerprint of a thread's worktree, wherever the agent runs: read here

@@ -11,8 +11,11 @@ import {
   filterTurnCheckpoints,
   formatOmissionSummary,
   formatRelativeTurnTime,
+  listPostCheckpointUntracked,
   listTurnCheckpoints,
   restoreTurnCheckpoint,
+  restoreTurnCheckpointPaths,
+  restoreTurnCheckpointWithCleanup,
   totalOmittedFiles,
   type Omissions,
   type TurnCheckpointSummary,
@@ -77,6 +80,46 @@ describe("turnCheckpoints IPC wrappers", () => {
           worktreePath: "/tmp/wt",
           checkpointRef: "refs/gitpulse/turns/key/001",
           force: true,
+        },
+      ],
+    ]);
+  });
+
+  it("calls post-checkpoint untracked, cleanup restore, and path-scoped restore commands with exact parameter names", async () => {
+    invoke.mockClear();
+    await listPostCheckpointUntracked("/tmp/repo", "refs/gitpulse/turns/key/001", "/tmp/wt");
+    await restoreTurnCheckpointWithCleanup("/tmp/repo", "refs/gitpulse/turns/key/001", {
+      worktreePath: "/tmp/wt",
+      force: false,
+      removeUntracked: ["new.txt"],
+    });
+    await restoreTurnCheckpointPaths("/tmp/repo", "refs/gitpulse/turns/key/001", ["src/a.ts"], "/tmp/wt");
+    expect(invoke.mock.calls).toEqual([
+      [
+        "cmd_list_post_checkpoint_untracked",
+        {
+          repoPath: "/tmp/repo",
+          worktreePath: "/tmp/wt",
+          checkpointRef: "refs/gitpulse/turns/key/001",
+        },
+      ],
+      [
+        "cmd_restore_turn_checkpoint_with_cleanup",
+        {
+          repoPath: "/tmp/repo",
+          worktreePath: "/tmp/wt",
+          checkpointRef: "refs/gitpulse/turns/key/001",
+          force: false,
+          removeUntracked: ["new.txt"],
+        },
+      ],
+      [
+        "cmd_restore_turn_checkpoint_paths",
+        {
+          repoPath: "/tmp/repo",
+          worktreePath: "/tmp/wt",
+          checkpointRef: "refs/gitpulse/turns/key/001",
+          paths: ["src/a.ts"],
         },
       ],
     ]);

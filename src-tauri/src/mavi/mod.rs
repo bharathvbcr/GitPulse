@@ -170,6 +170,10 @@ pub struct StartRequest {
     /// Custom BYO ACP launcher profile id in `tools.json` when `backend == Acp`.
     #[serde(default)]
     launcher_id: Option<String>,
+    /// Bounded extra system prompt context (used when seeding a fresh session
+    /// after a paired conversation rewind without mutating `.jsonl` transcripts).
+    #[serde(default)]
+    system_prompt_extra: Option<String>,
 }
 
 /// The owner key a local agent orchestrates as, from the page's thread key:
@@ -241,10 +245,19 @@ fn claude_args(request: &StartRequest) -> Result<Vec<String>, String> {
     }
     // An unanswered question is not consent, and a terminal agent waiting on
     // the person must be named to them: said to the agent up front.
-    let mut args: Vec<String> = vec![
-        "--append-system-prompt".to_owned(),
-        wire::AGENT_GUIDANCE.to_owned(),
-    ];
+    let mut system_prompt = wire::AGENT_GUIDANCE.to_owned();
+    if let Some(extra) = request
+        .system_prompt_extra
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let redacted = dc_redact::redact_secrets(extra);
+        let bounded: String = redacted.chars().take(12_000).collect();
+        system_prompt.push_str("\n\n");
+        system_prompt.push_str(&bounded);
+    }
+    let mut args: Vec<String> = vec!["--append-system-prompt".to_owned(), system_prompt];
     // A remote agent never gets the switch that lets a live control request
     // move it into bypass: the mode refusal is Waylode's, this is the agent's
     // own second wall (spec 004 [T-06]).
@@ -936,6 +949,220 @@ pub async fn cmd_mavi_summarize(
     off_thread(move || summary::summarize(&state, &workbench, request)).await
 }
 
+/// Request payload for `cmd_mavi_rewind`.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct RewindRequest {
+    /// Active session id in this window, if one is running.
+    #[serde(default)]
+    pub session_id: Option<String>,
+    /// Local worktree root.
+    pub repo_path: String,
+    /// Target turn number being rewound to.
+    pub turn: u32,
+    /// Checkpoint ref (`refs/gitpulse/turns/...`) to restore.
+    pub checkpoint_ref: String,
+    /// `"files_only"` or `"files_and_chat"`.
+    pub mode: String,
+    /// Opt-in post-checkpoint untracked files to remove after the op snapshot.
+    #[serde(default)]
+    pub remove_untracked: Vec<String>,
+    /// Compact bounded conversation summary up to `turn` for seeding a fresh
+    /// replacement session when `mode == "files_and_chat"`.
+    #[serde(default)]
+    pub handoff_context: Option<String>,
+    /// Stable thread key for the replacement session.
+    #[serde(default)]
+    pub thread_key: Option<String>,
+    /// Permission mode for the replacement session.
+    #[serde(default)]
+    pub agent_mode: Option<String>,
+    #[serde(default)]
+    pub acknowledged: bool,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub backend: MaviBackend,
+    #[serde(default)]
+    pub launcher_id: Option<String>,
+}
+
+/// Result returned by `cmd_mavi_rewind`.
+#[derive(Serialize)]
+pub struct MaviRewindResult {
+    pub restore: crate::engine::turn_checkpoint::TurnCheckpointRestore,
+    pub session: Option<MaviSummary>,
+    pub mode: String,
+}
+
+fn rewind_session(
+    state: &MaviState,
+    request: RewindRequest,
+    emit: session::Emit,
+) -> Result<MaviRewindResult, CommandError> {
+    let mode = request.mode.trim().to_owned();
+    if mode != "files_only" && mode != "files_and_chat" {
+        return Err(CommandError::plain(
+            "Rewind mode must be 'files_only' or 'files_and_chat'.",
+        ));
+    }
+    for path in &request.remove_untracked {
+        crate::engine::turn_checkpoint::validate_restore_relative_path(path)?;
+    }
+
+    let active_session = match request
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(id) => state.get(id).ok(),
+        None => None,
+    };
+
+    if let Some(session) = &active_session {
+        if matches!(session.target, MaviTarget::Ssh { .. }) {
+            return Err(CommandError::plain(
+                "Checkpoint rewind is only available for local Git threads.",
+            ));
+        }
+        let phase = session.phase();
+        if matches!(
+            phase,
+            session::MaviPhase::Working | session::MaviPhase::Approval
+        ) {
+            return Err(CommandError::plain(
+                "Cannot rewind while a turn is running or waiting for approval.",
+            ));
+        }
+    }
+
+    let root = worktree_root(&request.repo_path)?;
+    crate::repository_trust::require(&root)?;
+    let root_text = crate::engine::process::plain_path_text(&root.to_string_lossy());
+
+    let argv = ["git", "read-tree", "--reset", "-u", &request.checkpoint_ref];
+    let _ = crate::commands::guard(&root_text, &argv)?;
+
+    let restore = crate::engine::turn_checkpoint::restore_turn_checkpoint_with_cleanup(
+        &root,
+        &root,
+        &request.checkpoint_ref,
+        true,
+        &request.remove_untracked,
+    )?;
+
+    crate::ledger::record_turn_checkpoint_restore_event(
+        &root_text,
+        &restore.checkpoint_ref,
+        &restore.commit,
+        &restore.tree,
+        restore.head_before.as_deref(),
+        restore.head_after.as_deref(),
+        &restore.op_snapshot_ref,
+        restore.op_snapshot_seq,
+        restore.forced,
+        crate::ledger::ids::now_millis(),
+    );
+
+    let rewind_note = serde_json::json!({
+        "target_turn": request.turn,
+        "mode": mode,
+        "checkpoint_ref": restore.checkpoint_ref,
+        "op_snapshot_ref": restore.op_snapshot_ref,
+        "op_snapshot_seq": restore.op_snapshot_seq,
+        "backup_checkpoint_ref": restore.backup_checkpoint_ref,
+        "removed_untracked": restore.removed_untracked,
+    });
+
+    if mode == "files_only" {
+        if let Some(session) = &active_session {
+            session.record_rewind(rewind_note);
+        }
+        return Ok(MaviRewindResult {
+            restore,
+            session: None,
+            mode,
+        });
+    }
+
+    // Paired files + chat rewind: stop the active agent cleanly, never mutate
+    // Claude Code's original `.jsonl` transcript file, and start a fresh
+    // replacement session seeded with a compact rewind handoff up to `turn`.
+    if let Some(session) = &active_session {
+        if !session.has_exited() {
+            session.stop();
+            let deadline = std::time::Instant::now() + session::STOP_GRACE;
+            while std::time::Instant::now() < deadline && !session.has_exited() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if !session.has_exited() {
+                session.kill_now();
+            }
+        }
+    }
+
+    let handoff = request
+        .handoff_context
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|ctx| {
+            format!(
+                "The user rewound this worktree and conversation to the end of Turn {}.\n\
+                 All file edits after Turn {} have been reverted. Continue from Turn {} using the context below:\n\n{}",
+                request.turn, request.turn, request.turn, ctx
+            )
+        });
+
+    let agent_mode = request
+        .agent_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| active_session.as_ref().map(|s| s.summary().mode))
+        .unwrap_or_else(|| "ask".to_owned());
+
+    let start_req = StartRequest {
+        repo_path: Some(root_text),
+        host: None,
+        dir: None,
+        mode: agent_mode,
+        acknowledged: request.acknowledged,
+        model: request.model,
+        resume: None,
+        thread_key: request.thread_key,
+        backend: request.backend,
+        launcher_id: request.launcher_id,
+        system_prompt_extra: handoff,
+    };
+
+    let new_summary = start(state, start_req, emit)?;
+    if let Ok(new_session) = state.get(&new_summary.id) {
+        new_session.record_rewind(rewind_note);
+    }
+
+    Ok(MaviRewindResult {
+        restore,
+        session: Some(new_summary),
+        mode,
+    })
+}
+
+/// Rewinds a local Mavi thread's worktree (and optionally replaces its live
+/// agent session with a fresh session seeded up to the target turn).
+#[tauri::command(async)]
+pub async fn cmd_mavi_rewind(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, MaviState>,
+    request: RewindRequest,
+) -> Result<MaviRewindResult, IpcError> {
+    let state = state.inner().clone();
+    let emit = tauri_emit(app);
+    off_thread(move || rewind_session(&state, request, emit)).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -952,6 +1179,7 @@ mod tests {
             thread_key: None,
             backend: MaviBackend::Claude,
             launcher_id: None,
+            system_prompt_extra: None,
         }
     }
 

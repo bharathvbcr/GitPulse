@@ -65,6 +65,19 @@ export interface TurnCheckpointRestore {
   op_snapshot_ref: string;
   op_snapshot_seq: number;
   forced: boolean;
+  removed_untracked?: string[];
+  backup_checkpoint_ref?: string | null;
+}
+
+export interface TurnCheckpointPathsRestore {
+  checkpoint_ref: string;
+  commit: string;
+  tree: string;
+  restored_paths: string[];
+  removed_paths: string[];
+  op_snapshot_ref: string;
+  op_snapshot_seq: number;
+  backup_checkpoint_ref?: string | null;
 }
 
 export async function listTurnCheckpoints(
@@ -92,6 +105,46 @@ export async function restoreTurnCheckpoint(
     worktreePath: options.worktreePath ?? null,
     checkpointRef,
     force: options.force ?? false,
+  });
+}
+
+export async function listPostCheckpointUntracked(
+  repoPath: string,
+  checkpointRef: string,
+  worktreePath?: string | null,
+): Promise<string[]> {
+  return invoke<string[]>("cmd_list_post_checkpoint_untracked", {
+    repoPath,
+    worktreePath: worktreePath ?? null,
+    checkpointRef,
+  });
+}
+
+export async function restoreTurnCheckpointWithCleanup(
+  repoPath: string,
+  checkpointRef: string,
+  options: { worktreePath?: string | null; force?: boolean; removeUntracked?: readonly string[] } = {},
+): Promise<TurnCheckpointRestore> {
+  return invoke<TurnCheckpointRestore>("cmd_restore_turn_checkpoint_with_cleanup", {
+    repoPath,
+    worktreePath: options.worktreePath ?? null,
+    checkpointRef,
+    force: options.force ?? false,
+    removeUntracked: options.removeUntracked ? [...options.removeUntracked] : [],
+  });
+}
+
+export async function restoreTurnCheckpointPaths(
+  repoPath: string,
+  checkpointRef: string,
+  paths: readonly string[],
+  worktreePath?: string | null,
+): Promise<TurnCheckpointPathsRestore> {
+  return invoke<TurnCheckpointPathsRestore>("cmd_restore_turn_checkpoint_paths", {
+    repoPath,
+    worktreePath: worktreePath ?? null,
+    checkpointRef,
+    paths: [...paths],
   });
 }
 

@@ -13,6 +13,8 @@ import type {
   MaviFileDiff,
   MaviProbe,
   MaviReplay,
+  MaviRewindRequest,
+  MaviRewindResult,
   MaviSummary,
   MaviWorkSummary,
   SummarizeRequest,
@@ -85,6 +87,7 @@ export const maviClient = {
   conversationCheck: (repoPath: string, conversationId: string) =>
     invoke<MaviConversationCheck>("cmd_mavi_conversation_check", { repoPath, conversationId }),
   summarize: (request: SummarizeRequest) => invoke<MaviWorkSummary>("cmd_mavi_summarize", { request }),
+  rewind: (request: MaviRewindRequest) => invoke<MaviRewindResult>("cmd_mavi_rewind", { request }),
 };
 
 export function onMaviEvents(handler: (id: string, entries: MaviEntry[]) => void): Promise<UnlistenFn> {

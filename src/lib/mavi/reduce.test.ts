@@ -462,4 +462,58 @@ describe("mavi_mode", () => {
     applyLine(state, JSON.stringify({ type: "mavi_mode", at: 4000 }));
     expect(state.items).toHaveLength(countBefore);
   });
+
+  it("records turn_start and turn_end checkpoints and collapses turns after a mavi_rewind boundary", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "mavi_user", turn: 1, text: "First turn" }));
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "mavi_turn_checkpoint",
+        turn: 1,
+        event: "turn_start",
+        ref_name: "refs/gitpulse/turns/repo/t1-start",
+        commit: "aaa111",
+        omissions: null,
+      }),
+    );
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "mavi_turn_checkpoint",
+        turn: 1,
+        event: "turn_end",
+        ref_name: "refs/gitpulse/turns/repo/t1-end",
+        commit: "aaa222",
+        omissions: null,
+      }),
+    );
+    applyLine(state, JSON.stringify({ type: "mavi_user", turn: 2, text: "Second turn" }));
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "mavi_rewind",
+        turn: 1,
+        mode: "files_and_chat",
+        checkpoint_ref: "refs/gitpulse/turns/repo/t1-end",
+        op_snapshot_ref: "refs/gitpulse/ops/3",
+        op_snapshot_seq: 3,
+        backup_checkpoint_ref: "refs/gitpulse/turns/repo/backup",
+        removed_untracked: ["scratch.txt"],
+      }),
+      42,
+    );
+
+    expect(state.turnCheckpoints[1]?.start?.refName).toBe("refs/gitpulse/turns/repo/t1-start");
+    expect(state.turnCheckpoints[1]?.end?.commit).toBe("aaa222");
+    expect(state.rewoundTurns[1]).toBeUndefined();
+    expect(state.rewoundTurns[2]).toBe(true);
+    expect(state.items.at(-1)).toMatchObject({
+      kind: "rewind",
+      targetTurn: 1,
+      mode: "files_and_chat",
+      opSnapshotSeq: 3,
+      removedUntracked: ["scratch.txt"],
+    });
+  });
 });

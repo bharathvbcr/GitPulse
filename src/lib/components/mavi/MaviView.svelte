@@ -30,10 +30,11 @@
   } from "../../mavi/prefs.svelte";
   import { LAYERS } from "../../ui/layers";
   import MaviRail from "./MaviRail.svelte";
-  import MaviPane, { type EndRequest } from "./MaviPane.svelte";
+  import MaviPane, { type EndRequest, type RewindRequest } from "./MaviPane.svelte";
   import MaviChanges from "./MaviChanges.svelte";
   import MaviCustomizePopover from "./MaviCustomizePopover.svelte";
   import MaviEndSessionDialog from "./MaviEndSessionDialog.svelte";
+  import MaviRewindDialog from "./MaviRewindDialog.svelte";
 
   const RAIL_KEY = "gitpulse.mavi.rail";
   const CHANGES_KEY = "gitpulse.mavi.changes";
@@ -62,6 +63,8 @@
   let initError = $state<string | null>(null);
   let endDialogOpen = $state(false);
   let endDialogTarget = $state<EndRequest | null>(null);
+  let rewindDialogOpen = $state(false);
+  let rewindDialogTarget = $state<RewindRequest | null>(null);
 
   let viewEl: HTMLDivElement | undefined = $state();
 
@@ -229,6 +232,8 @@
   }
 
   let record = $derived(maviStore.openKey ? maviStore.record(maviStore.openKey) : undefined);
+  let summary = $derived(record ? maviStore.summaryOf(record) : null);
+  let focusedWorking = $derived(summary?.phase === "working" || summary?.phase === "approval");
   let thread = $derived(record ? maviStore.timelines[record.key] : undefined);
   let root = $derived(record?.target.kind === "local" ? record.target.root : null);
   let hasChanges = $derived(thread ? hasAnyChange(thread) : false);
@@ -296,6 +301,40 @@
     if (opts.summarize) {
       void maviStore.summarize(key, { engine: opts.engine, model: opts.model });
     }
+  }
+
+  function openRewindForFocusedTurn(turn: number) {
+    if (!record || !root || !thread) return;
+    const cp = thread.turnCheckpoints[turn]?.end ?? thread.turnCheckpoints[turn]?.start;
+    if (!cp) return;
+    rewindDialogTarget = {
+      key: record.key,
+      turn,
+      repoPath: root,
+      checkpointRef: cp.refName,
+    };
+    rewindDialogOpen = true;
+  }
+
+  async function revertFocusedFile(turn: number, path: string) {
+    if (!record) return;
+    await maviStore.revertFile(record.key, turn, path);
+    toastStore.info(`Reverted ${path} to start of Turn ${turn}.`);
+  }
+
+  async function confirmRewind(options: {
+    turn: number;
+    mode: "files_only" | "files_and_chat";
+    removeUntracked: string[];
+  }) {
+    const target = rewindDialogTarget;
+    if (!target) return;
+    await maviStore.rewindTurn(target.key, options);
+    toastStore.info(
+      options.mode === "files_and_chat"
+        ? `Rewound files and chat to Turn ${options.turn}.`
+        : `Restored files to Turn ${options.turn}.`,
+    );
   }
 </script>
 
@@ -371,6 +410,10 @@
             endDialogTarget = target;
             endDialogOpen = true;
           }}
+          onRequestRewind={(target) => {
+            rewindDialogTarget = target;
+            rewindDialogOpen = true;
+          }}
           onComposing={(on) => {
             if (!!composingPanes[pane.id] !== on) composingPanes[pane.id] = on;
           }}
@@ -413,9 +456,12 @@
           {thread}
           {root}
           sessionId={record.sessionId}
+          working={focusedWorking}
           bind:focus={focusPath}
           bind:turn={focusTurn}
           onHide={hideChanges}
+          onRevertFile={root ? revertFocusedFile : undefined}
+          onRewindTurn={root ? openRewindForFocusedTurn : undefined}
         />
       {/key}
     </div>
@@ -434,6 +480,17 @@
     }}
     onclose={() => {
       endDialogTarget = null;
+    }}
+  />
+
+  <MaviRewindDialog
+    bind:open={rewindDialogOpen}
+    turn={rewindDialogTarget?.turn ?? 0}
+    repoPath={rewindDialogTarget?.repoPath ?? null}
+    checkpointRef={rewindDialogTarget?.checkpointRef ?? null}
+    onConfirm={confirmRewind}
+    onclose={() => {
+      rewindDialogTarget = null;
     }}
   />
 </div>

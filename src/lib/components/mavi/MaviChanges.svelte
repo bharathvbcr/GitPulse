@@ -12,7 +12,21 @@
    * shell or editor change was the agent's.
    */
   import { untrack } from "svelte";
-  import { FileCode2, FilePlus2, FileMinus2, ShieldQuestion, Ban, TriangleAlert, LoaderCircle, ExternalLink, GitCompareArrows, Pencil, PanelRightClose } from "@lucide/svelte";
+  import {
+    FileCode2,
+    FilePlus2,
+    FileMinus2,
+    ShieldQuestion,
+    Ban,
+    TriangleAlert,
+    LoaderCircle,
+    ExternalLink,
+    GitCompareArrows,
+    History,
+    Pencil,
+    PanelRightClose,
+    RotateCcw,
+  } from "@lucide/svelte";
   import { changedTurns, collectChanges, describeCode, parsePatch, type ChangeScope, type FileChange } from "../../mavi/changes";
   import { maviClient } from "../../mavi/client";
   import type { MaviHunk, ThreadState } from "../../mavi/types";
@@ -25,21 +39,29 @@
     thread,
     root,
     sessionId,
+    working = false,
     focus = $bindable(null),
     turn = $bindable(null),
     onHide,
+    onRevertFile,
+    onRewindTurn,
   }: {
     thread: ThreadState;
     root: string | null;
     sessionId: string | null;
+    working?: boolean;
     /** The file expanded; set from a chip in the timeline. */
     focus?: string | null;
     /** The turn shown; null follows the newest turn that changed anything. */
     turn?: number | null;
     onHide: () => void;
+    onRevertFile?: (turn: number, path: string) => Promise<void>;
+    onRewindTurn?: (turn: number) => void;
   } = $props();
 
   let wholeThread = $state(false);
+  let revertingKey = $state<string | null>(null);
+  let revertError = $state<string | null>(null);
   let turns = $derived(changedTurns(thread));
   let shownTurn = $derived(turn ?? turns[0] ?? thread.turn);
   let scope = $derived<ChangeScope>(wholeThread ? { kind: "thread" } : { kind: "turn", turn: shownTurn });
@@ -102,6 +124,36 @@
   }
 
   let canOpen = $derived(Boolean(root));
+  let shownCheckpoint = $derived(wholeThread ? null : thread.turnCheckpoints[shownTurn] ?? null);
+  let canRewindShownTurn = $derived(
+    Boolean(!wholeThread && root && onRewindTurn && (shownCheckpoint?.end || shownCheckpoint?.start)),
+  );
+
+  function revertTurnFor(change: FileChange): number | null {
+    if (!root || !onRevertFile) return null;
+    if (!wholeThread) {
+      return thread.turnCheckpoints[shownTurn]?.start ? shownTurn : null;
+    }
+    const latestTurn = change.turns[change.turns.length - 1];
+    if (latestTurn && thread.turnCheckpoints[latestTurn]?.start) return latestTurn;
+    return null;
+  }
+
+  async function handleRevertFile(change: FileChange, targetTurn: number) {
+    if (!onRevertFile || revertingKey || working) return;
+    const key = `${targetTurn}:${change.path}`;
+    revertingKey = key;
+    revertError = null;
+    try {
+      await onRevertFile(targetTurn, change.path);
+      const pKey = patchKey(change);
+      delete fetched[pKey];
+    } catch (e) {
+      revertError = e instanceof Error ? e.message : String(e);
+    } finally {
+      revertingKey = null;
+    }
+  }
 
   function firstChangedLine(change: FileChange): number | undefined {
     const editHunk = change.edits.flatMap((e) => (e.fromInput ? [] : e.hunks))[0];
@@ -169,6 +221,20 @@
       {/if}
     {/if}
     <span class="ml-auto"></span>
+    {#if canRewindShownTurn}
+      <button
+        type="button"
+        class="gp-btn"
+        data-variant="ghost"
+        data-size="sm"
+        data-testid="mavi-changes-rewind-turn"
+        disabled={working}
+        title={working ? "Wait for the current turn to finish before rewinding" : `Rewind to Turn ${shownTurn}`}
+        onclick={() => onRewindTurn?.(shownTurn)}
+      >
+        <History size={11} aria-hidden="true" /> Rewind turn
+      </button>
+    {/if}
     <div class="gp-segmented" role="group" aria-label="Scope">
       <button class="gp-seg-btn" data-active={!wholeThread} onclick={() => (wholeThread = false)}>Turn</button>
       <button class="gp-seg-btn" data-active={wholeThread} onclick={() => (wholeThread = true)}>Thread</button>
@@ -189,6 +255,9 @@
   <div class="flex-1 min-h-0 overflow-y-auto mavi-changes-body">
     {#if liveTurn && changes.length}
       <p class="text-micro text-textMuted px-3 pt-2.5 pb-1" aria-live="polite">Live: edits appear as the agent makes them; other changes are listed when the turn ends.</p>
+    {/if}
+    {#if revertError}
+      <p class="gp-notice text-meta mx-3 mt-2" data-tone="danger" role="alert">{revertError}</p>
     {/if}
     {#if turnFiles && !turnFiles.available}
       <p class="gp-notice text-meta mx-3 mt-2" data-tone="unknown">
@@ -271,7 +340,29 @@
                 {/if}
               {/if}
               {#if canOpen}
+                {@const revertTurn = revertTurnFor(change)}
+                {@const isReverting = revertTurn !== null && revertingKey === `${revertTurn}:${change.path}`}
                 <div class="mt-2.5 flex flex-wrap items-center gap-1.5">
+                  {#if revertTurn !== null}
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-variant="danger"
+                      data-size="sm"
+                      data-testid="mavi-change-revert-file"
+                      disabled={working || Boolean(revertingKey)}
+                      title={working ? "Wait for the current turn to finish before reverting" : `Restore ${change.path} to its state at the start of Turn ${revertTurn}`}
+                      onclick={() => void handleRevertFile(change, revertTurn)}
+                    >
+                      {#if isReverting}
+                        <LoaderCircle size={11} class="animate-spin" aria-hidden="true" />
+                        <span>Reverting…</span>
+                      {:else}
+                        <RotateCcw size={11} aria-hidden="true" />
+                        <span>Revert file</span>
+                      {/if}
+                    </button>
+                  {/if}
                   <button
                     type="button"
                     class="gp-btn"

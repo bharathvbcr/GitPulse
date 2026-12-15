@@ -16,12 +16,14 @@
  * - Unknown line types are skipped, never an error.
  */
 import { MAVI_MODES } from "./client";
+import type { Omissions } from "../diff/turnCheckpoints";
 import type {
   AssistantItem,
   BackgroundTask,
   MaviAttachmentInfo,
   MaviAttachmentKind,
   MaviHunk,
+  RewindMode,
   ThinkingItem,
   ThreadState,
   TimelineItem,
@@ -48,6 +50,8 @@ export function emptyThread(): ThreadState {
     backgroundTasks: [],
     lineAt: null,
     turnFiles: {},
+    turnCheckpoints: {},
+    rewoundTurns: {},
     stderr: [],
     ended: null,
     lastSeq: 0,
@@ -591,6 +595,61 @@ function onMavi(state: ThreadState, line: Json): void {
         reason: str(line.reason),
       };
       break;
+    case "mavi_turn_checkpoint": {
+      const turn = num(line.turn) === null ? state.turn : num(line.turn)! + scratchOf(state).turnBase;
+      const event = str(line.event);
+      const refName = str(line.ref_name);
+      const commit = str(line.commit);
+      if (!refName || !commit || (event !== "turn_start" && event !== "turn_end")) break;
+      const existing = state.turnCheckpoints[turn] ?? {};
+      const info = {
+        refName,
+        commit,
+        omissions: (obj(line.omissions) as Omissions | null) ?? null,
+      };
+      if (event === "turn_start") existing.start = info;
+      else existing.end = info;
+      state.turnCheckpoints[turn] = existing;
+      break;
+    }
+    case "mavi_rewind": {
+      const targetTurn = num(line.target_turn) ?? num(line.turn) ?? state.turn;
+      const rawMode = str(line.mode);
+      const mode: RewindMode =
+        rawMode === "files_and_chat" || rawMode === "file_revert" ? rawMode : "files_only";
+      const checkpointRef = str(line.checkpoint_ref) ?? "";
+      const opSnapshotRef = str(line.op_snapshot_ref) ?? "";
+      const opSnapshotSeq = num(line.op_snapshot_seq) ?? 0;
+      const backupCheckpointRef = str(line.backup_checkpoint_ref);
+      const path = str(line.path);
+      const removedUntracked = arr(line.removed_untracked).filter((p): p is string => typeof p === "string");
+      // Avoid duplicating if the store already pushed this exact rewind marker locally.
+      if (
+        opSnapshotSeq > 0 &&
+        state.items.some((i) => i.kind === "rewind" && i.opSnapshotSeq === opSnapshotSeq)
+      ) {
+        break;
+      }
+      if (mode === "files_and_chat") {
+        for (const item of state.items) {
+          if (item.turn > targetTurn) state.rewoundTurns[item.turn] = true;
+        }
+      }
+      push(state, {
+        kind: "rewind",
+        id: `rewind:${opSnapshotSeq || uid(state)}:${uid(state)}`,
+        turn: state.turn,
+        targetTurn,
+        mode,
+        ...(path ? { path } : {}),
+        checkpointRef,
+        opSnapshotRef,
+        opSnapshotSeq,
+        ...(backupCheckpointRef ? { backupCheckpointRef } : {}),
+        ...(removedUntracked.length > 0 ? { removedUntracked } : {}),
+      });
+      break;
+    }
     case "mavi_stderr": {
       const text = str(line.text);
       if (text) {
