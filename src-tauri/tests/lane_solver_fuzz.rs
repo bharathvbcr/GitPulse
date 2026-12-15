@@ -660,6 +660,7 @@ fn hinted_mainline_invariants_hold_across_seeds() {
         let hint = MainlineHint {
             branch_tips,
             fallback_tip,
+            ..MainlineHint::default()
         };
         let palette = 1 + (seed % 24) as u32;
         let rows = LaneSolver::new(palette).solve_with_mainline(&history.commits, &hint);
@@ -710,6 +711,7 @@ fn simplified_histories_stay_connected_and_keep_the_mainline_straight() {
         let hint = MainlineHint {
             branch_tips: vec![format!("n{}", rng.below(n as u64))],
             fallback_tip: None,
+            ..MainlineHint::default()
         };
         let chain = mainline_chain_ids(commits, &hint);
         let simplified = simplify_history(commits, &keep);
@@ -785,6 +787,7 @@ fn simplified_histories_stay_connected_and_keep_the_mainline_straight() {
         let re_hint = MainlineHint {
             branch_tips: survivor.into_iter().collect(),
             fallback_tip: None,
+            ..MainlineHint::default()
         };
         let palette = 1 + (seed % 24) as u32;
         let rows = LaneSolver::new(palette).solve_with_mainline(&simplified, &re_hint);

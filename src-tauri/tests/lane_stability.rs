@@ -23,8 +23,12 @@
 #[path = "../src/test_support/env.rs"]
 mod hermetic_env;
 
+use proptest::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
-use waylode_lib::graph::{LaneSolver, RawCommitNode, VisualCommitRow};
+use waylode_lib::graph::{
+    head_chain_ids, mainline_chain_ids, LaneSolver, MainlineHint, RawCommitNode, RefPriority,
+    VisualCommitRow, HEAD_COLUMN, MAINLINE_COLUMN,
+};
 
 fn make_commit(id: &str, parents: Vec<&str>) -> RawCommitNode {
     RawCommitNode {
@@ -402,6 +406,188 @@ fn no_two_branches_share_a_column_on_any_row() {
                 colors.len(),
                 colors
             );
+        }
+    }
+}
+
+/// Strategy generating a valid topologically sorted DAG with random timestamps,
+/// an optional trunk tip, an optional `HEAD` tip, and random `RefPriority`
+/// annotations.
+fn dag_and_hint_strategy() -> impl Strategy<Value = (Vec<RawCommitNode>, MainlineHint, u32)> {
+    (2usize..=45, 0u64..100_000, 2u32..=12).prop_map(|(n, seed, palette)| {
+        // Deterministic LCG seeded by proptest so shrinking `n` or `seed`
+        // produces compact, reproducible counterexamples.
+        let mut state = seed ^ 0x9E37_79B9_7F4A_7C15;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            state >> 32
+        };
+
+        let mut commits = Vec::with_capacity(n);
+        for i in 0..n {
+            let later = n - i - 1;
+            let parent_count = if later == 0 {
+                0
+            } else {
+                match next() % 100 {
+                    0..=9 => 0,
+                    10..=74 => 1,
+                    75..=94 => 2.min(later),
+                    _ => (3 + (next() % 3) as usize).min(later),
+                }
+            };
+            let mut picks = Vec::with_capacity(parent_count);
+            while picks.len() < parent_count {
+                let p = i + 1 + (next() as usize % later);
+                if !picks.contains(&p) {
+                    picks.push(p);
+                }
+            }
+            let parent_ids = picks.into_iter().map(|p| format!("c{p}")).collect();
+            let ts = 10_000 - (i as i64 * 10) + ((next() % 25) as i64);
+            commits.push(RawCommitNode {
+                id: format!("c{i}"),
+                parent_ids,
+                timestamp: ts,
+                author_name: "Prop".to_string(),
+                author_email: "prop@example.com".to_string(),
+                summary: format!("Commit c{i}"),
+            });
+        }
+
+        let trunk_idx = (next() as usize) % n;
+        let head_tip = if next() % 5 == 0 {
+            None
+        } else {
+            Some(format!("c{}", (next() as usize) % n))
+        };
+
+        let mut tip_priorities = BTreeMap::new();
+        for i in 0..n {
+            let prio = match next() % 6 {
+                0 => Some(RefPriority::Local),
+                1 => Some(RefPriority::Remote),
+                2 => Some(RefPriority::Tag),
+                3 => Some(RefPriority::Other),
+                _ => None,
+            };
+            if let Some(p) = prio {
+                tip_priorities.insert(format!("c{i}"), p);
+            }
+        }
+
+        let hint = MainlineHint {
+            branch_tips: vec![format!("c{trunk_idx}")],
+            fallback_tip: head_tip.clone(),
+            head_tip,
+            tip_priorities,
+        };
+        (commits, hint, palette)
+    })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    #[test]
+    fn prop_lane_solver_invariants_with_head_and_priorities(
+        (commits, hint, palette) in dag_and_hint_strategy()
+    ) {
+        let rows = LaneSolver::new(palette).solve_with_mainline(&commits, &hint);
+        let again = LaneSolver::new(palette).solve_with_mainline(&commits, &hint);
+
+        // 1. Determinism: identical inputs produce identical output.
+        prop_assert_eq!(&rows, &again);
+        prop_assert_eq!(rows.len(), commits.len());
+
+        let index: BTreeMap<&str, usize> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r.id.as_str(), i))
+            .collect();
+
+        // 2. Every parent edge is drawn and lands on the exact parent cell.
+        for (i, r) in rows.iter().enumerate() {
+            prop_assert_eq!(r.connections.len(), r.parent_ids.len());
+            for (k, (parent_id, conn)) in r.parent_ids.iter().zip(r.connections.iter()).enumerate() {
+                prop_assert_eq!(conn.is_merge, k > 0);
+                prop_assert_eq!(conn.from_lane, r.lane);
+                if let Some(&target_row) = index.get(parent_id.as_str()) {
+                    if target_row > i {
+                        prop_assert!(!conn.is_dangling);
+                        prop_assert_eq!(i + conn.to_row_offset as usize, target_row);
+                        prop_assert_eq!(conn.to_lane, rows[target_row].lane);
+                    } else {
+                        prop_assert!(conn.is_dangling);
+                    }
+                } else {
+                    prop_assert!(conn.is_dangling);
+                }
+            }
+        }
+
+        // 3. No two nodes or active connectors share a cell (column on a row).
+        // Each segment owns a single column across [alloc_from, alloc_until];
+        // check that at every row, no column is claimed by both a node/pass-through
+        // and an unrelated in-flight closing connector or merge peel.
+        for (i, r) in rows.iter().enumerate() {
+            // Active lanes on row i must be strictly unique and include r.lane.
+            let unique_active: BTreeSet<u32> = r.active_lanes.iter().copied().collect();
+            prop_assert_eq!(unique_active.len(), r.active_lanes.len());
+            prop_assert!(unique_active.contains(&r.lane));
+
+            // Check in-flight connectors from rows j < i landing on target > i.
+            // A closing first-parent edge (from_lane != to_lane) occupies
+            // `from_lane` across (j, target); no other node or active lane on
+            // row i may occupy `from_lane`.
+            for (j, other) in rows.iter().enumerate().take(i) {
+                for conn in &other.connections {
+                    if conn.is_dangling {
+                        continue;
+                    }
+                    let target = j + conn.to_row_offset as usize;
+                    if target <= i || target >= rows.len() {
+                        continue;
+                    }
+                    if !conn.is_merge && conn.from_lane != conn.to_lane {
+                        prop_assert_ne!(
+                            r.lane,
+                            conn.from_lane,
+                            "row {} ({}) sits on closing connector column {} from row {}",
+                            i,
+                            r.id,
+                            conn.from_lane,
+                            j
+                        );
+                        prop_assert!(
+                            !unique_active.contains(&conn.from_lane),
+                            "row {} ({}) has active lane on closing connector column {} from row {}",
+                            i,
+                            r.id,
+                            conn.from_lane,
+                            j
+                        );
+                    }
+                }
+            }
+        }
+
+        // 4. Trunk stays in lane 0 (MAINLINE_COLUMN).
+        let trunk_ids = mainline_chain_ids(&commits, &hint);
+        for id in &trunk_ids {
+            let r = &rows[index[id.as_str()]];
+            prop_assert_eq!(r.lane, MAINLINE_COLUMN);
+            prop_assert!(r.is_mainline);
+        }
+
+        // 5. Distinct HEAD stays in lane 1 (HEAD_COLUMN).
+        let head_ids = head_chain_ids(&commits, &hint);
+        for id in &head_ids {
+            let r = &rows[index[id.as_str()]];
+            prop_assert_eq!(r.lane, HEAD_COLUMN);
+            prop_assert!(!r.is_mainline);
         }
     }
 }

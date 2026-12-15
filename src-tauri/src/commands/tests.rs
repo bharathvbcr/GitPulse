@@ -993,6 +993,13 @@ fn mainline_hint_takes_the_default_branch_local_then_remotes() {
         MainlineHint {
             branch_tips: vec!["m1".into(), "o1".into(), "u1".into()],
             fallback_tip: Some("f1".into()),
+            head_tip: Some("f1".into()),
+            tip_priorities: std::collections::BTreeMap::from([
+                ("f1".into(), RefPriority::Local),
+                ("m1".into(), RefPriority::Local),
+                ("o1".into(), RefPriority::Remote),
+                ("u1".into(), RefPriority::Remote),
+            ]),
         }
     );
     assert_eq!(resolved.name_for("m1", &refs).as_deref(), Some("main"));
@@ -1035,6 +1042,8 @@ fn mainline_hint_falls_back_to_conventional_names_and_remote_only_labels() {
         MainlineHint {
             branch_tips: Vec::new(),
             fallback_tip: Some("h".into()),
+            head_tip: Some("h".into()),
+            tip_priorities: std::collections::BTreeMap::new(),
         }
     );
 }
@@ -1052,6 +1061,190 @@ fn mainline_hint_detached_head_and_blank_ids() {
             .hint
             .fallback_tip,
         None
+    );
+}
+
+/// `assemble_commit_graph` pins feature HEAD on column 1 beside trunk column 0
+/// and places local branches ahead of newer remote branches.
+#[test]
+fn assemble_commit_graph_pins_head_and_prioritizes_local_over_remote() {
+    let raw = vec![
+        RawCommitNode {
+            id: "r1".into(),
+            parent_ids: vec!["m0".into()],
+            timestamp: 500,
+            author_name: "Dev".into(),
+            author_email: "dev@example.com".into(),
+            summary: "remote tip".into(),
+        },
+        RawCommitNode {
+            id: "l1".into(),
+            parent_ids: vec!["m0".into()],
+            timestamp: 400,
+            author_name: "Dev".into(),
+            author_email: "dev@example.com".into(),
+            summary: "local tip".into(),
+        },
+        RawCommitNode {
+            id: "h1".into(),
+            parent_ids: vec!["m0".into()],
+            timestamp: 300,
+            author_name: "Dev".into(),
+            author_email: "dev@example.com".into(),
+            summary: "head feature".into(),
+        },
+        RawCommitNode {
+            id: "m1".into(),
+            parent_ids: vec!["m0".into()],
+            timestamp: 200,
+            author_name: "Dev".into(),
+            author_email: "dev@example.com".into(),
+            summary: "main tip".into(),
+        },
+        RawCommitNode {
+            id: "m0".into(),
+            parent_ids: vec![],
+            timestamp: 100,
+            author_name: "Dev".into(),
+            author_email: "dev@example.com".into(),
+            summary: "root".into(),
+        },
+    ];
+    let refs = vec![
+        decoration("feat-head", RefKind::Local, "h1", true),
+        decoration("local-branch", RefKind::Local, "l1", false),
+        decoration("origin/remote-branch", RefKind::Remote, "r1", false),
+        decoration("main", RefKind::Local, "m1", false),
+    ];
+    let payload = assemble_commit_graph(
+        raw,
+        100,
+        &CommitFilter::default(),
+        refs,
+        Some("main"),
+        Some("h1".into()),
+        GraphNotes::default(),
+    );
+    let lane_of = |id: &str| payload.rows.iter().find(|r| r.id == id).unwrap().lane;
+    assert_eq!(lane_of("m1"), crate::graph::MAINLINE_COLUMN);
+    assert_eq!(lane_of("m0"), crate::graph::MAINLINE_COLUMN);
+    assert_eq!(lane_of("h1"), crate::graph::HEAD_COLUMN);
+    assert_eq!(
+        lane_of("l1"),
+        2,
+        "local branch claims inner lane before remote"
+    );
+    assert_eq!(lane_of("r1"), 3, "remote branch sits outside local branch");
+}
+
+/// Filtering a history re-anchors `head_tip` on its first surviving commit, and
+/// drops the lane-1 pin cleanly when every HEAD commit is filtered out.
+#[test]
+fn assemble_commit_graph_filtered_reanchors_or_drops_head_tip() {
+    let commit = |id: &str, parents: Vec<&str>, summary: &str, ts: i64| RawCommitNode {
+        id: id.into(),
+        parent_ids: parents.into_iter().map(String::from).collect(),
+        timestamp: ts,
+        author_name: "Dev".into(),
+        author_email: "dev@example.com".into(),
+        summary: summary.into(),
+    };
+    let raw = vec![
+        commit("r1", vec!["m0"], "keep remote", 500),
+        commit("h2", vec!["h1"], "drop head tip", 400),
+        commit("h1", vec!["m0"], "keep head ancestor", 300),
+        commit("m1", vec!["m0"], "keep main", 200),
+        commit("m0", vec![], "keep root", 100),
+    ];
+    let refs = vec![
+        decoration("feat-head", RefKind::Local, "h2", true),
+        decoration("origin/remote", RefKind::Remote, "r1", false),
+        decoration("main", RefKind::Local, "m1", false),
+    ];
+
+    // Filter drops h2 but keeps h1: h1 re-anchors HEAD on column 1.
+    let kept_head = assemble_commit_graph(
+        raw.clone(),
+        100,
+        &CommitFilter::parse("keep"),
+        refs.clone(),
+        Some("main"),
+        Some("h2".into()),
+        GraphNotes::default(),
+    );
+    let lane_of = |id: &str| kept_head.rows.iter().find(|r| r.id == id).unwrap().lane;
+    assert_eq!(lane_of("m1"), crate::graph::MAINLINE_COLUMN);
+    assert_eq!(lane_of("h1"), crate::graph::HEAD_COLUMN);
+    assert_eq!(lane_of("r1"), 2);
+
+    // Filter drops all HEAD commits (h2 and h1): column 1 is NOT left empty.
+    let dropped_head = assemble_commit_graph(
+        raw,
+        100,
+        &CommitFilter::parse("remote"),
+        refs,
+        Some("main"),
+        Some("h2".into()),
+        GraphNotes::default(),
+    );
+    assert_eq!(dropped_head.rows.len(), 1);
+    assert_eq!(dropped_head.rows[0].id, "r1");
+    assert_eq!(dropped_head.rows[0].lane, crate::graph::MAINLINE_COLUMN);
+}
+
+/// `window_key` invalidates when HEAD moves to a different commit or when a
+/// non-pinned in-window commit changes ref priority tier.
+#[test]
+fn window_key_invalidates_on_head_or_ref_tier_change() {
+    let raw = vec![
+        RawCommitNode {
+            id: "f1".into(),
+            parent_ids: vec!["m0".into()],
+            timestamp: 300,
+            author_name: "Dev".into(),
+            author_email: "dev@example.com".into(),
+            summary: "feature".into(),
+        },
+        RawCommitNode {
+            id: "m1".into(),
+            parent_ids: vec!["m0".into()],
+            timestamp: 200,
+            author_name: "Dev".into(),
+            author_email: "dev@example.com".into(),
+            summary: "main".into(),
+        },
+        RawCommitNode {
+            id: "m0".into(),
+            parent_ids: vec![],
+            timestamp: 100,
+            author_name: "Dev".into(),
+            author_email: "dev@example.com".into(),
+            summary: "root".into(),
+        },
+    ];
+    let refs_remote = vec![
+        decoration("main", RefKind::Local, "m1", true),
+        decoration("origin/feat", RefKind::Remote, "f1", false),
+    ];
+    let refs_local = vec![
+        decoration("main", RefKind::Local, "m1", true),
+        decoration("feat", RefKind::Local, "f1", false),
+        decoration("origin/feat", RefKind::Remote, "f1", false),
+    ];
+    let refs_head_on_feat = vec![
+        decoration("main", RefKind::Local, "m1", false),
+        decoration("feat", RefKind::Local, "f1", true),
+    ];
+    let k_remote = commit_graph::window_key(&raw, &refs_remote, Some("main"), Some("m1"));
+    let k_local = commit_graph::window_key(&raw, &refs_local, Some("main"), Some("m1"));
+    let k_head_feat = commit_graph::window_key(&raw, &refs_head_on_feat, Some("main"), Some("f1"));
+    assert_ne!(
+        k_remote, k_local,
+        "promoting a non-pinned remote tip to local must invalidate window_key"
+    );
+    assert_ne!(
+        k_local, k_head_feat,
+        "moving HEAD to a distinct feature branch must invalidate window_key"
     );
 }
 

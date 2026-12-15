@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
+use std::collections::{BTreeMap, BinaryHeap, HashMap};
 
 /// Representation of a raw commit input to the lane solver.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -65,11 +65,28 @@ pub struct VisualCommitRow {
 
 /// The column the mainline is pinned to for the whole window.
 pub const MAINLINE_COLUMN: u32 = 0;
+/// The column the checked-out HEAD chain is pinned to beside the mainline
+/// whenever HEAD is in the window and distinct from trunk.
+pub const HEAD_COLUMN: u32 = 1;
 /// The palette slot the mainline always paints in, so `main` looks the
 /// same in every repository and on every reload.
 pub const MAINLINE_COLOR: u32 = 0;
 
-/// Which branch the solver keeps straight.
+/// Priority tier of a ref decorating a commit, used by [`LaneSolver`] to keep
+/// local branches on inner lanes ahead of remote-tracking branches, tags,
+/// non-named refs, and unlabeled merged history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum RefPriority {
+    Local = 0,
+    Remote = 1,
+    Tag = 2,
+    Other = 3,
+    #[default]
+    Unlabeled = 4,
+}
+
+/// Which branch the solver keeps straight, plus optional HEAD pinning and
+/// per-commit ref priorities for non-pinned lane ordering.
 ///
 /// The solver pins ONE first-parent chain — the mainline — to column 0 for
 /// the entire window, in colour 0, so `main` reads as a single vertical rail
@@ -86,6 +103,12 @@ pub const MAINLINE_COLOR: u32 = 0;
 /// 3. row 0, the newest commit in the window, when nothing was given or
 ///    nothing resolved. An unhinted [`LaneSolver::solve`] pins exactly this.
 ///
+/// When `head_tip` resolves to a commit in the window that is not already on
+/// the pinned mainline, its first-parent chain (stopping before any mainline
+/// commit) is pinned to [`HEAD_COLUMN`] (column 1). Remaining non-pinned
+/// segments are ordered by `tip_priorities` and tip recency when
+/// `tip_priorities` is non-empty.
+///
 /// Extension is deliberately limited to `branch_tips`: HEAD on a feature
 /// branch forked from main's tip would otherwise extend the rail through
 /// the feature's commits and paint them as main.
@@ -93,6 +116,11 @@ pub const MAINLINE_COLOR: u32 = 0;
 pub struct MainlineHint {
     pub branch_tips: Vec<String>,
     pub fallback_tip: Option<String>,
+    /// Commit id of the checked-out `HEAD`, pinned to [`HEAD_COLUMN`] when
+    /// present in the window and not already claimed by the mainline.
+    pub head_tip: Option<String>,
+    /// Best [`RefPriority`] per commit id for ordering non-pinned segments.
+    pub tip_priorities: BTreeMap<String, RefPriority>,
 }
 
 /// Stable-column lane solver with a pinned mainline.
@@ -161,10 +189,13 @@ struct Segment {
     /// protrudes into the row below; pad the reservation so a later tip
     /// cannot be drawn under the stub.
     dangling_tail: bool,
-    /// The mainline: its column is reserved for the whole window, so no
-    /// other branch is ever drawn on it — above the mainline's tip, below
-    /// its root, or in any hole between its commits.
+    /// Pinned rail (mainline on column 0, or distinct HEAD on column 1): its
+    /// column is reserved for the whole window, so no other branch is ever
+    /// drawn on it — above its tip, below its root, or in any hole between
+    /// its commits.
     pinned: bool,
+    priority: RefPriority,
+    tip_timestamp: i64,
     column: u32,
     color: u32,
 }
@@ -178,6 +209,8 @@ impl Segment {
             close_target: None,
             dangling_tail: false,
             pinned: false,
+            priority: RefPriority::Unlabeled,
+            tip_timestamp: 0,
             column: 0,
             color: 0,
         }
@@ -279,6 +312,32 @@ fn mainline_chain(
     first_parent_chain(commits, row_of, tip)
 }
 
+/// First-parent chain starting at `from`, stopping before any commit already
+/// claimed in `claimed` (so a pinned `HEAD` closes cleanly into trunk at its
+/// fork point).
+fn first_parent_chain_until_claimed(
+    commits: &[RawCommitNode],
+    row_of: &HashMap<&str, usize>,
+    claimed: &HashMap<&str, usize>,
+    from: usize,
+) -> Vec<usize> {
+    let mut chain = vec![from];
+    let mut current = from;
+    while let Some(parent) = commits[current].parent_ids.first() {
+        if parent.is_empty() || claimed.contains_key(parent.as_str()) {
+            break;
+        }
+        match row_of.get(parent.as_str()) {
+            Some(&row) if row > current => {
+                chain.push(row);
+                current = row;
+            }
+            _ => break,
+        }
+    }
+    chain
+}
+
 /// The ids of the chain [`LaneSolver::solve_with_mainline`] pins for
 /// `commits` under `hint`, tip first (empty for an empty window).
 ///
@@ -291,9 +350,49 @@ pub fn mainline_chain_ids(commits: &[RawCommitNode], hint: &MainlineHint) -> Vec
     }
     let mut row_of: HashMap<&str, usize> = HashMap::with_capacity(commits.len());
     for (i, commit) in commits.iter().enumerate() {
+        if commit.id.is_empty() {
+            continue;
+        }
         row_of.entry(commit.id.as_str()).or_insert(i);
     }
     mainline_chain(commits, &row_of, hint)
+        .into_iter()
+        .map(|row| commits[row].id.clone())
+        .collect()
+}
+
+/// The ids of the `HEAD` first-parent chain before it meets the pinned
+/// mainline, tip first (empty when `head_tip` is absent, outside the window,
+/// or already on the mainline).
+///
+/// Used by filtered commit-graph assembly to re-anchor `head_tip` on its
+/// first surviving commit after history simplification.
+pub fn head_chain_ids(commits: &[RawCommitNode], hint: &MainlineHint) -> Vec<String> {
+    if commits.is_empty() {
+        return Vec::new();
+    }
+    let Some(head_id) = hint.head_tip.as_deref().filter(|id| !id.is_empty()) else {
+        return Vec::new();
+    };
+    let mut row_of: HashMap<&str, usize> = HashMap::with_capacity(commits.len());
+    for (i, commit) in commits.iter().enumerate() {
+        if commit.id.is_empty() {
+            continue;
+        }
+        row_of.entry(commit.id.as_str()).or_insert(i);
+    }
+    let Some(&head_row) = row_of.get(head_id) else {
+        return Vec::new();
+    };
+    let mainline = mainline_chain(commits, &row_of, hint);
+    let mut claimed: HashMap<&str, usize> = HashMap::with_capacity(mainline.len());
+    for &row in &mainline {
+        claimed.insert(commits[row].id.as_str(), MAINLINE_SEGMENT);
+    }
+    if claimed.contains_key(commits[head_row].id.as_str()) {
+        return Vec::new();
+    }
+    first_parent_chain_until_claimed(commits, &row_of, &claimed, head_row)
         .into_iter()
         .map(|row| commits[row].id.clone())
         .collect()
@@ -336,14 +435,14 @@ impl LaneSolver {
             row_of.entry(commit.id.as_str()).or_insert(idx);
         }
 
-        // ---- Pass 0: reserve the mainline. ------------------------------
+        // ---- Pass 0: reserve the mainline (col 0) and distinct HEAD (col 1).
         // Every commit on the pinned chain is claimed for segment 0 before
         // any row is walked, so no feature chain reaching a main ancestor
         // first in row order can take ownership of it.
         let mut segments: Vec<Segment> = Vec::new();
         // Parent id -> segment that reserved it. A reservation exists only
         // for ids whose first occurrence lies strictly below the reserving
-        // row (or, for the mainline, on the pre-claimed chain itself), so it
+        // row (or, for pinned rails, on the pre-claimed chain itself), so it
         // is always consumed exactly at that first occurrence.
         let mut pending: HashMap<&str, usize> = HashMap::new();
         {
@@ -351,10 +450,30 @@ impl LaneSolver {
             let tip = chain[0];
             let mut mainline = Segment::new(0, tip, tip);
             mainline.pinned = true;
+            mainline.column = MAINLINE_COLUMN;
+            mainline.tip_timestamp = commits[tip].timestamp;
             segments.push(mainline);
             debug_assert_eq!(segments.len() - 1, MAINLINE_SEGMENT);
             for &row in &chain {
                 pending.insert(commits[row].id.as_str(), MAINLINE_SEGMENT);
+            }
+        }
+        if let Some(head_id) = hint.head_tip.as_deref().filter(|id| !id.is_empty()) {
+            if let Some(&head_row) = row_of.get(head_id) {
+                if !pending.contains_key(commits[head_row].id.as_str()) {
+                    let head_chain =
+                        first_parent_chain_until_claimed(commits, &row_of, &pending, head_row);
+                    let mut head_seg = Segment::new(0, head_row, head_row);
+                    head_seg.pinned = true;
+                    head_seg.column = HEAD_COLUMN;
+                    head_seg.priority = RefPriority::Local;
+                    head_seg.tip_timestamp = commits[head_row].timestamp;
+                    let head_seg_id = segments.len();
+                    segments.push(head_seg);
+                    for &row in &head_chain {
+                        pending.insert(commits[row].id.as_str(), head_seg_id);
+                    }
+                }
             }
         }
 
@@ -366,12 +485,19 @@ impl LaneSolver {
             let seg_id = match pending.remove(commit.id.as_str()) {
                 Some(seg) => seg,
                 None => {
-                    segments.push(Segment::new(i, i, i));
+                    let mut seg = Segment::new(i, i, i);
+                    seg.tip_timestamp = commit.timestamp;
+                    segments.push(seg);
                     segments.len() - 1
                 }
             };
             seg_of_row[i] = seg_id;
             segments[seg_id].last_row = i;
+            if let Some(&prio) = hint.tip_priorities.get(commit.id.as_str()) {
+                if prio < segments[seg_id].priority {
+                    segments[seg_id].priority = prio;
+                }
+            }
 
             // Does this segment's chain continue below this commit? Set by a
             // live first parent (continuation or close); when the first
@@ -434,7 +560,7 @@ impl LaneSolver {
                         segment: owner,
                         target_row: parent_row,
                     });
-                } else if !continues_below && seg_id != MAINLINE_SEGMENT {
+                } else if !continues_below && !segments[seg_id].pinned {
                     // Dead first parent: this live merged-in parent continues
                     // the segment in place, straight down the same column.
                     pending.insert(parent_id.as_str(), seg_id);
@@ -447,7 +573,12 @@ impl LaneSolver {
                     // A genuinely new branch peels off this merge: born at
                     // the merge row (the connector occupies its column from
                     // here), visible in active_lanes from the row below.
-                    segments.push(Segment::new(i, i + 1, parent_row));
+                    let mut spawned_seg = Segment::new(i, i + 1, parent_row);
+                    spawned_seg.tip_timestamp = commits[parent_row].timestamp;
+                    if let Some(&prio) = hint.tip_priorities.get(commits[parent_row].id.as_str()) {
+                        spawned_seg.priority = prio;
+                    }
+                    segments.push(spawned_seg);
                     let spawned = segments.len() - 1;
                     pending.insert(parent_id.as_str(), spawned);
                     specs.push(ConnSpec::Edge {
@@ -475,41 +606,64 @@ impl LaneSolver {
         }
 
         // ---- Pass 2: interval column allocation + colors. ---------------
-        // Segments were created in nondecreasing `alloc_from` order (the
-        // mainline at row 0, tips at their own row, spawns at their merge
-        // row), so creation order IS the sweep order. Lowest-free-column
-        // greedy over intervals is optimal: width == maximum number of
-        // concurrently reserved columns, the mainline's whole-window
-        // reservation included. The mainline is swept first from row 0, so
-        // it takes column 0 and — reserved to the window's end — keeps it.
-        let mut width: u32 = 0;
-        {
-            let mut free: BTreeSet<u32> = BTreeSet::new();
-            let mut busy: BinaryHeap<Reverse<(usize, u32)>> = BinaryHeap::new();
-            for seg in segments.iter_mut() {
-                let start = seg.alloc_from;
-                while let Some(&Reverse((until, column))) = busy.peek() {
-                    if until < start {
-                        busy.pop();
-                        free.insert(column);
-                    } else {
+        // Pinned segments (mainline on column 0, and distinct HEAD on column 1
+        // when present) reserve their whole-window spans first. Remaining
+        // non-pinned segments are ordered by `(priority, Reverse(timestamp),
+        // alloc_from, seg_idx)` when `tip_priorities` is populated, or by
+        // creation (`alloc_from`) order when unhinted, and assigned to the
+        // lowest column whose reserved `[alloc_from, alloc_until]` spans do
+        // not overlap.
+        let width: u32 = {
+            let mut column_spans: Vec<BTreeMap<usize, usize>> = Vec::new();
+            for seg in segments.iter() {
+                if seg.pinned {
+                    let col = seg.column as usize;
+                    if column_spans.len() <= col {
+                        column_spans.resize_with(col + 1, BTreeMap::new);
+                    }
+                    column_spans[col].insert(seg.alloc_from, seg.alloc_until(window_end));
+                }
+            }
+            let mut non_pinned: Vec<usize> = (0..segments.len())
+                .filter(|&idx| !segments[idx].pinned)
+                .collect();
+            if !hint.tip_priorities.is_empty() {
+                non_pinned.sort_by_key(|&idx| {
+                    let seg = &segments[idx];
+                    (
+                        seg.priority,
+                        Reverse(seg.tip_timestamp),
+                        seg.alloc_from,
+                        idx,
+                    )
+                });
+            }
+            for idx in non_pinned {
+                let start = segments[idx].alloc_from;
+                let end = segments[idx].alloc_until(window_end);
+                let mut chosen_col: Option<usize> = None;
+                for (col, spans) in column_spans.iter().enumerate() {
+                    let overlaps = spans
+                        .range(..=end)
+                        .next_back()
+                        .is_some_and(|(_, &prev_end)| prev_end >= start);
+                    if !overlaps {
+                        chosen_col = Some(col);
                         break;
                     }
                 }
-                let column = match free.iter().next().copied() {
-                    Some(c) => {
-                        free.remove(&c);
-                        c
-                    }
+                let col = match chosen_col {
+                    Some(c) => c,
                     None => {
-                        width += 1;
-                        width - 1
+                        column_spans.push(BTreeMap::new());
+                        column_spans.len() - 1
                     }
                 };
-                seg.column = column;
-                busy.push(Reverse((seg.alloc_until(window_end), column)));
+                column_spans[col].insert(start, end);
+                segments[idx].column = col as u32;
             }
-        }
+            column_spans.len() as u32
+        };
         debug_assert_eq!(segments[MAINLINE_SEGMENT].column, MAINLINE_COLUMN);
 
         // Colors rotate through the palette, never handing a live neighbour's
@@ -520,9 +674,9 @@ impl LaneSolver {
         // column, same color, a row or two apart reads as ONE continuous
         // branch, which is a lie. When more segments overlap than the
         // palette has entries, the cursor's color is taken — a
-        // deterministic, unavoidable collision. The mainline is swept first
-        // with the cursor at MAINLINE_COLOR, so it always paints in that
-        // slot and holds it for the whole window.
+        // deterministic, unavoidable collision. Sweeping in `(alloc_from,
+        // column)` order guarantees mainline (0, 0) paints in MAINLINE_COLOR
+        // and each column's occupants are visited in start order.
         {
             /// Rows between a column's previous occupant ending and its next
             /// beginning under which the two still read as one line.
@@ -532,9 +686,14 @@ impl LaneSolver {
             let mut expiry: BinaryHeap<Reverse<(usize, u32)>> = BinaryHeap::new();
             let mut cursor: usize = MAINLINE_COLOR as usize;
             // Per column: (alloc_until, color) of its latest occupant so far.
-            // Allocation order is start order, so this IS the predecessor.
+            // Sweeping in `(alloc_from, column)` order visits each column's
+            // disjoint intervals in strictly ascending start order, so this IS
+            // the predecessor.
             let mut column_history: Vec<Option<(usize, u32)>> = vec![None; width as usize];
-            for seg in segments.iter_mut() {
+            let mut color_order: Vec<usize> = (0..segments.len()).collect();
+            color_order.sort_by_key(|&idx| (segments[idx].alloc_from, segments[idx].column, idx));
+            for idx in color_order {
+                let seg = &mut segments[idx];
                 let start = seg.alloc_from;
                 while let Some(&Reverse((until, color))) = expiry.peek() {
                     if until < start {
@@ -1146,6 +1305,7 @@ mod tests {
         MainlineHint {
             branch_tips: branch_tips.iter().map(|s| s.to_string()).collect(),
             fallback_tip: fallback.map(String::from),
+            ..MainlineHint::default()
         }
     }
 
@@ -1393,5 +1553,254 @@ mod tests {
         assert_eq!(lane_of(&rows, "f2"), 1);
         assert_eq!(lane_of(&rows, "f1"), 1);
         assert_eq!(lane_of(&rows, "g1"), 2);
+    }
+
+    fn make_commit_at(id: &str, parents: Vec<&str>, timestamp: i64) -> RawCommitNode {
+        RawCommitNode {
+            id: id.to_string(),
+            parent_ids: parents.into_iter().map(String::from).collect(),
+            timestamp,
+            author_name: "Developer".to_string(),
+            author_email: "dev@example.com".to_string(),
+            summary: format!("Commit {}", id),
+        }
+    }
+
+    /// Feature HEAD is pinned to column 1 beside trunk column 0 even when newer
+    /// remote branches appear above it in row order, and closes cleanly into
+    /// trunk at its fork point.
+    #[test]
+    fn test_feature_head_pinned_to_column_1_beside_trunk() {
+        let commits = vec![
+            make_commit_at("r2", vec!["r1"], 600),
+            make_commit_at("r1", vec!["m1"], 500),
+            make_commit_at("h2", vec!["h1"], 400),
+            make_commit_at("h1", vec!["m1"], 300),
+            make_commit_at("m2", vec!["m1"], 200),
+            make_commit_at("m1", vec!["m0"], 100),
+            make_commit_at("m0", vec![], 50),
+        ];
+        let hint = MainlineHint {
+            branch_tips: vec!["m2".into()],
+            fallback_tip: Some("h2".into()),
+            head_tip: Some("h2".into()),
+            tip_priorities: BTreeMap::from([
+                ("m2".into(), RefPriority::Local),
+                ("h2".into(), RefPriority::Local),
+                ("r2".into(), RefPriority::Remote),
+            ]),
+        };
+        let rows = LaneSolver::new(12).solve_with_mainline(&commits, &hint);
+        for id in ["m2", "m1", "m0"] {
+            assert_eq!(lane_of(&rows, id), MAINLINE_COLUMN, "{id} off trunk");
+        }
+        for id in ["h2", "h1"] {
+            assert_eq!(lane_of(&rows, id), HEAD_COLUMN, "{id} off HEAD column");
+            assert!(!rows.iter().find(|r| r.id == id).unwrap().is_mainline);
+        }
+        // HEAD closes cleanly into trunk at m1.
+        let h1 = rows.iter().find(|r| r.id == "h1").unwrap();
+        assert_eq!(h1.connections[0].to_lane, MAINLINE_COLUMN);
+        assert!(!h1.connections[0].is_dangling);
+        // Newer remote branch is pushed outside HEAD column.
+        assert_eq!(lane_of(&rows, "r2"), 2);
+        assert_eq!(lane_of(&rows, "r1"), 2);
+    }
+
+    /// Detached HEAD (distinct from trunk) is pinned to column 1 just like a
+    /// checked-out feature branch.
+    #[test]
+    fn test_detached_head_pinned_to_column_1() {
+        let commits = vec![
+            make_commit_at("r1", vec!["m1"], 400),
+            make_commit_at("d1", vec!["m1"], 300),
+            make_commit_at("m2", vec!["m1"], 200),
+            make_commit_at("m1", vec![], 100),
+        ];
+        let hint = MainlineHint {
+            branch_tips: vec!["m2".into()],
+            fallback_tip: Some("d1".into()),
+            head_tip: Some("d1".into()),
+            tip_priorities: BTreeMap::from([
+                ("m2".into(), RefPriority::Local),
+                ("d1".into(), RefPriority::Local),
+                ("r1".into(), RefPriority::Remote),
+            ]),
+        };
+        let rows = LaneSolver::new(12).solve_with_mainline(&commits, &hint);
+        assert_eq!(lane_of(&rows, "m2"), MAINLINE_COLUMN);
+        assert_eq!(lane_of(&rows, "m1"), MAINLINE_COLUMN);
+        assert_eq!(lane_of(&rows, "d1"), HEAD_COLUMN);
+        assert_eq!(lane_of(&rows, "r1"), 2);
+    }
+
+    /// When HEAD points at a trunk commit (either trunk tip or a trunk
+    /// ancestor), column 1 is NOT reserved as a pinned HEAD lane and stays free
+    /// for the highest-priority non-pinned branch.
+    #[test]
+    fn test_head_on_trunk_skips_lane_1_pin() {
+        let commits = vec![
+            make_commit_at("f1", vec!["m1"], 300),
+            make_commit_at("m2", vec!["m1"], 200),
+            make_commit_at("m1", vec![], 100),
+        ];
+        for head_on in ["m2", "m1"] {
+            let hint = MainlineHint {
+                branch_tips: vec!["m2".into()],
+                fallback_tip: Some(head_on.into()),
+                head_tip: Some(head_on.into()),
+                tip_priorities: BTreeMap::from([
+                    ("m2".into(), RefPriority::Local),
+                    ("f1".into(), RefPriority::Local),
+                ]),
+            };
+            let rows = LaneSolver::new(12).solve_with_mainline(&commits, &hint);
+            assert_eq!(lane_of(&rows, "m2"), MAINLINE_COLUMN);
+            assert_eq!(lane_of(&rows, "m1"), MAINLINE_COLUMN);
+            assert_eq!(
+                lane_of(&rows, "f1"),
+                1,
+                "HEAD on {head_on} should leave column 1 free for f1"
+            );
+            assert_eq!(max_lane_used(&rows), 1);
+        }
+    }
+
+    /// When trunk is absent and `fallback_tip` promotes HEAD to lane 0, the
+    /// lane-1 pin is skipped so column 1 stays free.
+    #[test]
+    fn test_head_promoted_to_mainline_via_fallback_skips_lane_1_pin() {
+        let commits = vec![
+            make_commit_at("other", vec!["h1"], 300),
+            make_commit_at("h2", vec!["h1"], 200),
+            make_commit_at("h1", vec![], 100),
+        ];
+        let hint = MainlineHint {
+            branch_tips: vec!["absent-main".into()],
+            fallback_tip: Some("h2".into()),
+            head_tip: Some("h2".into()),
+            tip_priorities: BTreeMap::from([
+                ("h2".into(), RefPriority::Local),
+                ("other".into(), RefPriority::Remote),
+            ]),
+        };
+        let rows = LaneSolver::new(12).solve_with_mainline(&commits, &hint);
+        assert_eq!(lane_of(&rows, "h2"), MAINLINE_COLUMN);
+        assert_eq!(lane_of(&rows, "h1"), MAINLINE_COLUMN);
+        assert_eq!(lane_of(&rows, "other"), 1);
+        assert_eq!(max_lane_used(&rows), 1);
+    }
+
+    /// Unborn HEAD (`head_tip: None`), orphan HEAD (no shared trunk ancestor),
+    /// and shallow boundary (`UNKNOWN_PARENT`) on HEAD all solve cleanly.
+    #[test]
+    fn test_unborn_orphan_and_shallow_head_edge_cases() {
+        // Unborn HEAD: column 1 stays free.
+        let commits = vec![
+            make_commit_at("f1", vec!["m1"], 300),
+            make_commit_at("m2", vec!["m1"], 200),
+            make_commit_at("m1", vec![], 100),
+        ];
+        let unborn = MainlineHint {
+            branch_tips: vec!["m2".into()],
+            fallback_tip: None,
+            head_tip: None,
+            tip_priorities: BTreeMap::from([
+                ("m2".into(), RefPriority::Local),
+                ("f1".into(), RefPriority::Local),
+            ]),
+        };
+        let rows = LaneSolver::new(12).solve_with_mainline(&commits, &unborn);
+        assert_eq!(lane_of(&rows, "f1"), 1);
+        assert_eq!(max_lane_used(&rows), 1);
+
+        // Orphan HEAD: stays on column 1 down to its own root.
+        let orphan_commits = vec![
+            make_commit_at("r1", vec!["m1"], 400),
+            make_commit_at("o2", vec!["o1"], 300),
+            make_commit_at("o1", vec![], 200),
+            make_commit_at("m1", vec![], 100),
+        ];
+        let orphan_hint = MainlineHint {
+            branch_tips: vec!["m1".into()],
+            fallback_tip: Some("o2".into()),
+            head_tip: Some("o2".into()),
+            tip_priorities: BTreeMap::from([
+                ("m1".into(), RefPriority::Local),
+                ("o2".into(), RefPriority::Local),
+                ("r1".into(), RefPriority::Remote),
+            ]),
+        };
+        let rows = LaneSolver::new(12).solve_with_mainline(&orphan_commits, &orphan_hint);
+        assert_eq!(lane_of(&rows, "m1"), MAINLINE_COLUMN);
+        assert_eq!(lane_of(&rows, "o2"), HEAD_COLUMN);
+        assert_eq!(lane_of(&rows, "o1"), HEAD_COLUMN);
+        assert_eq!(lane_of(&rows, "r1"), 2);
+
+        // Shallow boundary (UNKNOWN_PARENT) on HEAD merge: HEAD ends in a
+        // dangling stub and does not steal the merged-in parent onto column 1.
+        let shallow_commits = vec![
+            make_commit_at("h1", vec![UNKNOWN_PARENT, "merged"], 300),
+            make_commit_at("merged", vec!["m1"], 200),
+            make_commit_at("m1", vec![], 100),
+        ];
+        let shallow_hint = MainlineHint {
+            branch_tips: vec!["m1".into()],
+            fallback_tip: Some("h1".into()),
+            head_tip: Some("h1".into()),
+            tip_priorities: BTreeMap::from([
+                ("m1".into(), RefPriority::Local),
+                ("h1".into(), RefPriority::Local),
+            ]),
+        };
+        let rows = LaneSolver::new(12).solve_with_mainline(&shallow_commits, &shallow_hint);
+        assert_eq!(lane_of(&rows, "h1"), HEAD_COLUMN);
+        assert!(rows[0].connections[0].is_dangling);
+        assert!(!rows[0].connections[1].is_dangling);
+        assert_ne!(lane_of(&rows, "merged"), HEAD_COLUMN);
+    }
+
+    /// Non-pinned lanes are ordered by RefPriority (`Local` > `Remote` > `Tag`
+    /// > `Other` > `Unlabeled`) and tip recency (`Reverse(timestamp)`) within
+    /// each tier, regardless of row order.
+    #[test]
+    fn test_local_before_remote_and_recency_ordering() {
+        // Concurrent branches all forking from m0, listed in reverse priority
+        // order so row order would place unlabeled/remote innermost without
+        // priority sorting.
+        let commits = vec![
+            make_commit_at("unlabeled", vec!["m0"], 900),
+            make_commit_at("other", vec!["m0"], 800),
+            make_commit_at("tag", vec!["m0"], 700),
+            make_commit_at("remote_new", vec!["m0"], 600),
+            make_commit_at("remote_old", vec!["m0"], 500),
+            make_commit_at("local_old", vec!["m0"], 300),
+            make_commit_at("local_new", vec!["m0"], 400),
+            make_commit_at("m1", vec!["m0"], 200),
+            make_commit_at("m0", vec![], 100),
+        ];
+        let hint = MainlineHint {
+            branch_tips: vec!["m1".into()],
+            fallback_tip: Some("m1".into()),
+            head_tip: Some("m1".into()),
+            tip_priorities: BTreeMap::from([
+                ("m1".into(), RefPriority::Local),
+                ("local_new".into(), RefPriority::Local),
+                ("local_old".into(), RefPriority::Local),
+                ("remote_new".into(), RefPriority::Remote),
+                ("remote_old".into(), RefPriority::Remote),
+                ("tag".into(), RefPriority::Tag),
+                ("other".into(), RefPriority::Other),
+            ]),
+        };
+        let rows = LaneSolver::new(12).solve_with_mainline(&commits, &hint);
+        assert_eq!(lane_of(&rows, "m1"), 0);
+        assert_eq!(lane_of(&rows, "local_new"), 1);
+        assert_eq!(lane_of(&rows, "local_old"), 2);
+        assert_eq!(lane_of(&rows, "remote_new"), 3);
+        assert_eq!(lane_of(&rows, "remote_old"), 4);
+        assert_eq!(lane_of(&rows, "tag"), 5);
+        assert_eq!(lane_of(&rows, "other"), 6);
+        assert_eq!(lane_of(&rows, "unlabeled"), 7);
     }
 }

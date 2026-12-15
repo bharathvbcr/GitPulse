@@ -34,8 +34,8 @@ use crate::github::{
     DependabotReport, GitHubContext, IssueBody,
 };
 use crate::graph::{
-    mainline_chain_ids, simplify_history_reporting, LaneSolver, MainlineHint, RawCommitNode,
-    RefDecoration, RefKind, RefScope, VisualCommitRow,
+    head_chain_ids, mainline_chain_ids, simplify_history_reporting, LaneSolver, MainlineHint,
+    RawCommitNode, RefDecoration, RefKind, RefPriority, RefScope, VisualCommitRow,
 };
 use crate::ipc_error::CommandError;
 use crate::ipc_error::IpcError;

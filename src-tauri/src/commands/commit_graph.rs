@@ -193,13 +193,39 @@ pub fn resolve_mainline_hint(
         break;
     }
 
+    let head_tip = head_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
+    let mut tip_priorities: std::collections::BTreeMap<String, RefPriority> =
+        std::collections::BTreeMap::new();
+    for r in refs {
+        if r.commit_id.is_empty() {
+            continue;
+        }
+        let priority = match r.kind {
+            RefKind::Head | RefKind::Local => RefPriority::Local,
+            RefKind::Remote => RefPriority::Remote,
+            RefKind::Tag => RefPriority::Tag,
+            RefKind::Other => RefPriority::Other,
+        };
+        tip_priorities
+            .entry(r.commit_id.clone())
+            .and_modify(|existing| {
+                if priority < *existing {
+                    *existing = priority;
+                }
+            })
+            .or_insert(priority);
+    }
+
     ResolvedMainline {
         hint: MainlineHint {
             branch_tips: tips.iter().map(|(id, _)| id.clone()).collect(),
-            fallback_tip: head_id
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(String::from),
+            fallback_tip: head_tip.clone(),
+            head_tip,
+            tip_priorities,
         },
         tips,
     }
@@ -241,6 +267,7 @@ pub fn assemble_commit_graph(
             .collect();
         if keep.iter().any(|kept| !kept) {
             let chain = mainline_chain_ids(&raw_commits, &hint);
+            let head_chain = head_chain_ids(&raw_commits, &hint);
             let simplified = simplify_history_reporting(&raw_commits, &keep);
             // The parent cap protects the solver's width; say when it cut.
             notes.notices.extend(simplified.notice());
@@ -250,12 +277,23 @@ pub fn assemble_commit_graph(
             if survivor.is_some() {
                 label_tip = chain.first().cloned();
             }
+            let head_survivor = head_chain
+                .iter()
+                .find(|id| kept.contains(id.as_str()))
+                .cloned();
+            let tip_priorities = hint
+                .tip_priorities
+                .into_iter()
+                .filter(|(id, _)| kept.contains(id.as_str()))
+                .collect();
             // A chain with no survivor leaves the hint empty on purpose: the
             // solver then pins the newest survivor's own chain rather than
             // an unrelated branch that happens to be loaded.
             hint = MainlineHint {
                 branch_tips: survivor.into_iter().collect(),
                 fallback_tip: None,
+                head_tip: head_survivor,
+                tip_priorities,
             };
         }
     }
@@ -434,7 +472,7 @@ fn issued_token(view: u64, stamp: u64, content: u64, window: u64, issued: u64) -
 /// (a new branch or tag, a tip shared by two refs, a ref moving within or
 /// beyond the window) leaves the drawn page as it was. Never zero, which a
 /// token carries for "no window hash".
-fn window_key(
+pub(super) fn window_key(
     raw: &[RawCommitNode],
     refs: &[RefDecoration],
     default_branch: Option<&str>,
@@ -454,6 +492,25 @@ fn window_key(
     let mainline = resolve_mainline_hint(refs, default_branch, head_id);
     mainline.tips.hash(&mut hasher);
     mainline.hint.fallback_tip.hash(&mut hasher);
+    mainline.hint.head_tip.hash(&mut hasher);
+    // Hash tip_priorities for in-window, non-pinned commits: refs outside the
+    // window or on pinned rails (mainline / HEAD) cannot affect Pass 2 lane
+    // placement, while any ref tier change on a non-pinned in-window commit
+    // invalidates `window_unchanged`.
+    let in_window: HashSet<&str> = raw.iter().map(|c| c.id.as_str()).collect();
+    let pinned_mainline = mainline_chain_ids(raw, &mainline.hint);
+    let pinned_head = head_chain_ids(raw, &mainline.hint);
+    let pinned: HashSet<&str> = pinned_mainline
+        .iter()
+        .chain(pinned_head.iter())
+        .map(String::as_str)
+        .collect();
+    for (id, prio) in &mainline.hint.tip_priorities {
+        if in_window.contains(id.as_str()) && !pinned.contains(id.as_str()) {
+            id.hash(&mut hasher);
+            prio.hash(&mut hasher);
+        }
+    }
     // The fallback rail is labelled by the HEAD branch's name.
     refs.iter()
         .find(|r| r.is_head)
