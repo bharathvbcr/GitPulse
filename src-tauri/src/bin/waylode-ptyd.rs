@@ -103,9 +103,9 @@ fn main() {
             0
         }
         Parsed::Version => {
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             let protocol = waylode_lib::terminal::host::PROTOCOL.to_string();
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, windows)))]
             let protocol = "none".to_string();
             println!(
                 "waylode-ptyd {} protocol {protocol}",
@@ -122,9 +122,14 @@ fn main() {
     waylode_lib::procguard::exit(code);
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn run(dir: Option<std::path::PathBuf>, idle_exit: Option<Duration>) -> i32 {
     use waylode_lib::terminal::host;
+    #[cfg(windows)]
+    if let Err(error) = host::windows_pipe::ConPtyHostConfig::default().validate() {
+        eprintln!("waylode-ptyd: invalid ConPTY daemon configuration: {error}");
+        return host::server::exit_code::FAILED;
+    }
     let Some(dir) = dir.or_else(host::default_dir) else {
         eprintln!("waylode-ptyd: the application config directory is unavailable; pass --dir");
         return host::server::exit_code::FAILED;
@@ -136,7 +141,7 @@ fn run(dir: Option<std::path::PathBuf>, idle_exit: Option<Duration>) -> i32 {
     })
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn run(_dir: Option<std::path::PathBuf>, _idle_exit: Option<Duration>) -> i32 {
     eprintln!("waylode-ptyd: this platform has no terminal host; terminals stay in the app");
     2

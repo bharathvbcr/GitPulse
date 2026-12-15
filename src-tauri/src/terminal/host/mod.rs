@@ -11,16 +11,41 @@
 //! a protocol bump does not orphan the sessions that host still holds.
 
 pub mod client;
+#[cfg(unix)]
 pub mod compat_v4;
+#[cfg(unix)]
 pub mod legacy;
 pub mod proto;
 mod receipts;
 pub mod server;
 mod transcripts;
+pub mod transport;
+pub mod windows_pipe;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub use proto::PROTOCOL;
+
+/// Creates `dir` (and any missing parents) with private permissions, refusing
+/// any symlink component along the path.
+pub(crate) fn private_dir(dir: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        crate::local_socket::private_dir(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        for ancestor in dir.ancestors() {
+            if ancestor.try_exists().map_err(|e| e.to_string())? {
+                crate::storage::hygiene::tree::no_symlinks(ancestor)?;
+                break;
+            }
+        }
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        crate::storage::hygiene::tree::no_symlinks(dir)?;
+        Ok(())
+    }
+}
 
 /// The host's executable, found beside the app's own (`Contents/MacOS`).
 pub const BINARY: &str = "waylode-ptyd";

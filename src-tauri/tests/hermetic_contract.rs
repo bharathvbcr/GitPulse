@@ -153,6 +153,14 @@ const ALLOWED_ENV_NAMES: &[(&str, &str)] = &[
         "rewritten to the per-process root by the constructor",
     ),
     (
+        "USERNAME",
+        "OS account name read on Windows to derive the per-user Named Pipe hash in waylode-ptyd",
+    ),
+    (
+        "USERDOMAIN",
+        "OS domain name read on Windows to qualify the per-user Named Pipe hash in waylode-ptyd",
+    ),
+    (
         "XDG_CONFIG_HOME",
         "rewritten to the per-process root by the constructor",
     ),

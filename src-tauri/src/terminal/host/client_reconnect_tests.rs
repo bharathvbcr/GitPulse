@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::terminal::host::proto::{decode, read_frame, write_frame};
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 
 #[test]
 fn reconnect_delays_span_wake_window_with_bounded_jitter() {

@@ -52,7 +52,7 @@ pub(super) struct Receipts {
 impl Receipts {
     /// The receipts directory, created private and refused if it is a link.
     pub(super) fn open(dir: PathBuf) -> Result<Self, String> {
-        crate::local_socket::private_dir(&dir)?;
+        super::private_dir(&dir)?;
         Ok(Self { dir })
     }
 

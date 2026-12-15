@@ -57,6 +57,7 @@ use base64::Engine;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -298,7 +299,7 @@ impl Transcripts {
     /// The store in `dir`, created private and refused if it is a link, with
     /// what the limits no longer allow already deleted.
     pub(super) fn open(dir: PathBuf, limits: Limits) -> Result<Self, String> {
-        crate::local_socket::private_dir(&dir)?;
+        super::private_dir(&dir)?;
         let limits = Limits {
             segment_bytes: limits.segment_bytes.max(MIN_SEGMENT_BYTES),
             ..limits
@@ -690,9 +691,9 @@ impl Inner {
     /// file, and a pipe is refused by the check below.
     fn create_file(path: &Path) -> Result<File, String> {
         let mut options = OpenOptions::new();
+        options.append(true).create(true);
+        #[cfg(unix)]
         options
-            .append(true)
-            .create(true)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         let file = options
@@ -701,13 +702,20 @@ impl Inner {
         let meta = file
             .metadata()
             .map_err(|e| format!("{}: {e}", path.display()))?;
-        // SAFETY: `getuid` reads this process's real user id and cannot fail.
-        if !meta.is_file() || meta.uid() != unsafe { libc::getuid() } {
-            return Err(format!("{} is not a file this host owns", path.display()));
+        #[cfg(unix)]
+        {
+            // SAFETY: `getuid` reads this process's real user id and cannot fail.
+            if !meta.is_file() || meta.uid() != unsafe { libc::getuid() } {
+                return Err(format!("{} is not a file this host owns", path.display()));
+            }
+            if meta.permissions().mode() & 0o777 != 0o600 {
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+            }
         }
-        if meta.permissions().mode() & 0o777 != 0o600 {
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))
-                .map_err(|e| format!("{}: {e}", path.display()))?;
+        #[cfg(not(unix))]
+        if !meta.is_file() {
+            return Err(format!("{} is not a file this host owns", path.display()));
         }
         Ok(file)
     }
@@ -742,10 +750,9 @@ impl Inner {
     /// (cut on a character boundary): `0600`, never through a link, and ours.
     fn write_small(path: &Path, text: &str, max: usize) -> Result<(), String> {
         let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
         options
-            .write(true)
-            .create(true)
-            .truncate(true)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         let mut file = options
@@ -754,8 +761,15 @@ impl Inner {
         let meta = file
             .metadata()
             .map_err(|e| format!("{}: {e}", path.display()))?;
-        // SAFETY: `getuid` reads this process's real user id and cannot fail.
-        if !meta.is_file() || meta.uid() != unsafe { libc::getuid() } {
+        #[cfg(unix)]
+        {
+            // SAFETY: `getuid` reads this process's real user id and cannot fail.
+            if !meta.is_file() || meta.uid() != unsafe { libc::getuid() } {
+                return Err(format!("{} is not a file this host owns", path.display()));
+            }
+        }
+        #[cfg(not(unix))]
+        if !meta.is_file() {
             return Err(format!("{} is not a file this host owns", path.display()));
         }
         let mut end = text.len().min(max);
@@ -772,17 +786,24 @@ impl Inner {
     /// cannot be read (a link, a file of another user, a failed read).
     fn read_small(path: &Path, max: usize) -> Result<Option<String>, String> {
         let mut options = OpenOptions::new();
-        options
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        options.read(true);
+        #[cfg(unix)]
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         let file = match options.open(path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.to_string()),
         };
         let meta = file.metadata().map_err(|e| e.to_string())?;
-        // SAFETY: `getuid` reads this process's real user id and cannot fail.
-        if !meta.is_file() || meta.uid() != unsafe { libc::getuid() } {
+        #[cfg(unix)]
+        {
+            // SAFETY: `getuid` reads this process's real user id and cannot fail.
+            if !meta.is_file() || meta.uid() != unsafe { libc::getuid() } {
+                return Err("it is not a file this host wrote".to_owned());
+            }
+        }
+        #[cfg(not(unix))]
+        if !meta.is_file() {
             return Err("it is not a file this host wrote".to_owned());
         }
         let mut bytes = Vec::new();
@@ -1338,9 +1359,7 @@ impl Inner {
             let (from, to) = (at.max(start), (at + segment.effective).min(retained));
             if from < to {
                 let mut part = vec![0u8; (to - from) as usize];
-                segment
-                    .file
-                    .read_exact_at(&mut part, segment.skip + (from - at))
+                read_exact_at_cross(&segment.file, &mut part, segment.skip + (from - at))
                     .map_err(|e| format!("{}: {e}", segment.path.display()))?;
                 bytes.extend_from_slice(&part);
             }
@@ -1367,13 +1386,42 @@ struct RawTail {
     ended: bool,
 }
 
+/// Cross-platform positional exact read helper.
+#[cfg(unix)]
+fn read_exact_at_cross(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    file.read_exact_at(buf, offset)
+}
+
+#[cfg(windows)]
+fn read_exact_at_cross(file: &File, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt as WinFileExt;
+    while !buf.is_empty() {
+        let n = file.seek_read(buf, offset)?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "failed to fill whole buffer",
+            ));
+        }
+        buf = &mut buf[n..];
+        offset += n as u64;
+    }
+    Ok(())
+}
+
 /// One segment opened to be read.
 struct Segment {
     file: File,
     path: PathBuf,
     /// Which file this is, to tell it from whatever the name points to later.
+    #[cfg(unix)]
     device: u64,
+    #[cfg(unix)]
     inode: u64,
+    #[cfg(not(unix))]
+    len: u64,
+    #[cfg(not(unix))]
+    modified: Option<SystemTime>,
     /// Bytes of continuation line at its head, which the read leaves out.
     skip: u64,
     /// Bytes it contributes to the output.
@@ -1388,40 +1436,59 @@ impl Segment {
         // `O_NONBLOCK` keeps a named pipe planted here from holding the open
         // for ever; it does nothing to a regular file, and the check below
         // refuses anything that is not one.
+        #[cfg(not(unix))]
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "{}: it is a symbolic link, which the host never follows",
+                    path.display()
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            _ => {}
+        }
         let mut options = OpenOptions::new();
-        options
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        options.read(true);
+        #[cfg(unix)]
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         let file = match options.open(path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => {
-                // `O_NOFOLLOW` on a link is ELOOP; say what it means.
+                #[cfg(unix)]
                 let why = if error.raw_os_error() == Some(libc::ELOOP) {
                     "it is a symbolic link, which the host never follows".to_owned()
                 } else {
                     error.to_string()
                 };
+                #[cfg(not(unix))]
+                let why = error.to_string();
                 return Err(format!("{}: {why}", path.display()));
             }
         };
         let meta = file
             .metadata()
             .map_err(|e| format!("{}: {e}", path.display()))?;
-        // SAFETY: `getuid` reads this process's real user id and cannot fail.
-        if !meta.is_file() || meta.uid() != unsafe { libc::getuid() } {
+        #[cfg(unix)]
+        {
+            // SAFETY: `getuid` reads this process's real user id and cannot fail.
+            if !meta.is_file() || meta.uid() != unsafe { libc::getuid() } {
+                return Err(format!("{} is not a file this host wrote", path.display()));
+            }
+        }
+        #[cfg(not(unix))]
+        if !meta.is_file() {
             return Err(format!("{} is not a file this host wrote", path.display()));
         }
         let len = meta.len();
         let mut head = vec![0u8; CONTINUED.len().min(len as usize)];
-        file.read_exact_at(&mut head, 0)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
+        read_exact_at_cross(&file, &mut head, 0).map_err(|e| format!("{}: {e}", path.display()))?;
         let continued = head == CONTINUED;
         let skip = if continued { CONTINUED.len() as u64 } else { 0 };
         let mut ended = false;
         if len - skip >= ENDED.len() as u64 {
             let mut last = vec![0u8; ENDED.len()];
-            file.read_exact_at(&mut last, len - ENDED.len() as u64)
+            read_exact_at_cross(&file, &mut last, len - ENDED.len() as u64)
                 .map_err(|e| format!("{}: {e}", path.display()))?;
             ended = last == ENDED;
         }
@@ -1429,8 +1496,14 @@ impl Segment {
         Ok(Some(Self {
             file,
             path: path.to_owned(),
+            #[cfg(unix)]
             device: meta.dev(),
+            #[cfg(unix)]
             inode: meta.ino(),
+            #[cfg(not(unix))]
+            len,
+            #[cfg(not(unix))]
+            modified: meta.modified().ok(),
             skip,
             effective: len - skip - marker,
             continued,
@@ -1444,7 +1517,14 @@ impl Segment {
     fn is_current(opened: &Option<Self>, path: &Path) -> Result<bool, String> {
         match (std::fs::symlink_metadata(path), opened) {
             (Ok(meta), Some(segment)) => {
-                Ok(meta.dev() == segment.device && meta.ino() == segment.inode)
+                #[cfg(unix)]
+                {
+                    Ok(meta.dev() == segment.device && meta.ino() == segment.inode)
+                }
+                #[cfg(not(unix))]
+                {
+                    Ok(meta.len() == segment.len && meta.modified().ok() == segment.modified)
+                }
             }
             (Ok(_), None) => Ok(false),
             (Err(error), _) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
@@ -1612,6 +1692,6 @@ fn redacted(bytes: &[u8], max: usize) -> (Vec<u8>, bool) {
     (text.as_bytes()[cut..].to_vec(), true)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "transcripts_tests.rs"]
 mod tests;

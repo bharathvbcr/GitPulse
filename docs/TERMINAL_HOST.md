@@ -546,13 +546,27 @@ to the socket exactly as to a pipe).
 
 ## Platforms
 
-Unix only, as the PTY internals already are (`cfg(unix)` around `input`,
-`jobs`, `readiness`). On Windows the in-process backend is the only one and the
-host binary prints that it is unsupported. A ConPTY host is a separate card.
-Gatekeeper: the helper ships beside the app binary in `Contents/MacOS`, where a
-signed and notarized bundle carries it; nothing is loaded from outside the
-bundle except through the explicit `WAYLODE_PTYD` (legacy `GITPULSE_PTYD`) override that development
-builds use.
+* **macOS and Linux (Unix):** `waylode-ptyd` listens on a private `0600` Unix
+  domain socket inside a `0700` directory with `getpeereid` / `SO_PEERCRED`
+  same-UID checks, and the desktop app uses `HostClient` unconditionally.
+  Unix-only PTY helpers (`input`, `jobs`, `readiness`, `sync_scan`) stay behind
+  `#[cfg(unix)]`.
+* **Windows:** `waylode-ptyd` listens on a hardened per-user Windows Named Pipe
+  (`\\.\pipe\waylode-ptyd-v6-<user-hash>`) carrying the exact same protocol-6
+  wire framing (`Envelope` / `HostFrame`), backed by `windows-sys` overlapped
+  pipe I/O and the ConPTY `Engine`. The pipe security descriptor grants access
+  strictly to the owner (`OW`) and `SYSTEM` (`SY`) with a Medium or High
+  mandatory integrity label (`D:(A;;GA;;;OW)(A;;GA;;;SY)S:(ML;;NW;;;ME)`),
+  refuses broad principals (`WD`, `AU`, `AN`, `NU`, `BU`, `BG`), sets
+  `PIPE_REJECT_REMOTE_CLIENTS`, and enforces ConPTY daemon safety flags
+  (`CREATE_NEW_PROCESS_GROUP` and `CREATE_NO_WINDOW`). During Stage 1, the
+  shipping Windows Tauri app remains on its in-process `Engine` while
+  `waylode-ptyd` and `HostClient` serve the standalone Stage 1 GPUI terminal
+  pane.
+* **Gatekeeper (macOS):** the helper ships beside the app binary in
+  `Contents/MacOS`, where a signed and notarized bundle carries it; nothing is
+  loaded from outside the bundle except through the explicit `WAYLODE_PTYD`
+  (legacy `GITPULSE_PTYD`) override that development builds use.
 
 ## Coupling inventory (S2-10)
 

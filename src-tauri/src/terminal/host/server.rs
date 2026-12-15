@@ -16,6 +16,7 @@ use super::proto::{
 };
 use super::receipts::Receipts;
 use super::transcripts::{ArmError, Limits, Transcripts};
+use super::transport::{HostStream, Wake};
 use crate::terminal::{
     engine, Engine, OutputSink, Place, SessionEnded, SessionEvents, TerminalLossPayload,
     TranscriptRead,
@@ -23,8 +24,8 @@ use crate::terminal::{
 use serde::Serialize;
 use std::collections::HashMap;
 use std::io::BufReader;
+#[cfg(unix)]
 use std::os::unix::io::AsRawFd;
-use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -47,9 +48,6 @@ const HANDOFF_GRACE: Duration = Duration::from_millis(250);
 /// The default for how long a host with no app and no sessions waits before it
 /// exits.
 pub const DEFAULT_IDLE_EXIT: Duration = Duration::from_secs(30);
-/// Socket send buffer asked for: a few output messages, so a burst does not
-/// make the reader wait on the app's read loop for each one.
-const SEND_BUFFER_BYTES: libc::c_int = 1024 * 1024;
 
 /// How `serve` was started.
 #[derive(Debug, Clone)]
@@ -116,15 +114,15 @@ pub mod exit_code {
 
 /// The one app connection.
 struct Conn {
-    writer: Mutex<UnixStream>,
+    writer: Mutex<HostStream>,
     /// Kept to shut the connection down from any thread, which ends its read
     /// loop as well.
-    control: UnixStream,
+    control: HostStream,
     closed: AtomicBool,
 }
 
 impl Conn {
-    fn new(stream: &UnixStream) -> std::io::Result<Self> {
+    fn new(stream: &HostStream) -> std::io::Result<Self> {
         Ok(Self {
             writer: Mutex::new(stream.try_clone()?),
             control: stream.try_clone()?,
@@ -164,7 +162,7 @@ impl Conn {
 
     fn close(&self) {
         if !self.closed.swap(true, Ordering::AcqRel) {
-            let _ = self.control.shutdown(std::net::Shutdown::Both);
+            self.control.shutdown();
         }
     }
 
@@ -260,7 +258,7 @@ impl Link {
             let Some(prev) = state.current.as_ref() else {
                 return state;
             };
-            if prev.is_closed() || crate::local_socket::peer_hung_up_silently(&prev.control) {
+            if prev.is_closed() || prev.control.peer_hung_up_silently() {
                 prev.close();
                 break;
             }
@@ -388,7 +386,7 @@ struct Host {
     /// Wakes the accept loop when `retire` is set, when an introduction ends
     /// and when an app leaves, which it would otherwise find only at its next
     /// look.
-    wake: crate::local_socket::Wake,
+    wake: Wake,
     /// Set by the signal hook before it stops every session, so their exits
     /// say the system stopped them ([`HOST_SIGNALLED`]).
     signalled: Arc<AtomicBool>,
@@ -707,8 +705,8 @@ fn json(value: impl Serialize) -> Result<serde_json::Value, String> {
 }
 
 /// Serves one connection until it ends.
-fn serve_connection(host: Arc<Host>, stream: UnixStream, introducing: Introducing) {
-    if let Err(error) = prepare(&stream) {
+fn serve_connection(host: Arc<Host>, stream: HostStream, introducing: Introducing) {
+    if let Err(error) = stream.prepare_server(WRITE_DEADLINE) {
         log::warn!(target: "terminal_host", "a connection could not be set up: {error}");
         return;
     }
@@ -759,7 +757,7 @@ fn serve_connection(host: Arc<Host>, stream: UnixStream, introducing: Introducin
 pub(super) const RETIRING: &str = "This terminal host is retiring.";
 
 /// The first frame: `hello` (become the connected app) or `retire`.
-fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<UnixStream>) -> bool {
+fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<HostStream>) -> bool {
     let _ = reader.get_ref().set_read_timeout(Some(HELLO_DEADLINE));
     let first = proto::read_frame(reader)
         .ok()
@@ -832,25 +830,6 @@ fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<UnixStre
     }
 }
 
-fn prepare(stream: &UnixStream) -> std::io::Result<()> {
-    stream.set_nonblocking(false)?;
-    stream.set_write_timeout(Some(WRITE_DEADLINE))?;
-    // SAFETY: a valid descriptor, a correctly sized int option.
-    let rc = unsafe {
-        libc::setsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_SNDBUF,
-            (&SEND_BUFFER_BYTES as *const libc::c_int).cast(),
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        )
-    };
-    if rc != 0 {
-        log::debug!(target: "terminal_host", "the send buffer was left at its default: {}", std::io::Error::last_os_error());
-    }
-    Ok(())
-}
-
 /// Runs the host until it is idle long enough, retired, or signalled. Returns
 /// the process exit code.
 pub fn serve(config: ServeConfig) -> i32 {
@@ -863,7 +842,7 @@ pub(in crate::terminal) fn serve_for_unit_test(config: ServeConfig, engine: Engi
 }
 
 fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) -> i32 {
-    if let Err(error) = crate::local_socket::private_dir(&config.dir) {
+    if let Err(error) = super::private_dir(&config.dir) {
         eprintln!("waylode-ptyd: {error}");
         return exit_code::FAILED;
     }
@@ -905,15 +884,36 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
     if recovered > 0 {
         log::warn!(target: "terminal_host", "{recovered} session(s) outlived by an earlier host were recorded as ended with it");
     }
-    let socket = config.dir.join(super::socket_name(PROTOCOL));
-    let listener = match crate::local_socket::bind_private(&socket, "terminal host socket") {
-        Ok(listener) => listener,
-        Err(error) => {
-            eprintln!("waylode-ptyd: {error}");
-            return exit_code::FAILED;
+    #[cfg(unix)]
+    let (socket, listener) = {
+        let socket = config.dir.join(super::socket_name(PROTOCOL));
+        let listener = match crate::local_socket::bind_private(&socket, "terminal host socket") {
+            Ok(listener) => listener,
+            Err(error) => {
+                eprintln!("waylode-ptyd: {error}");
+                return exit_code::FAILED;
+            }
+        };
+        (socket, listener)
+    };
+    #[cfg(windows)]
+    let mut listener = {
+        let endpoint = match super::windows_pipe::native::endpoint_for_dir(PROTOCOL, &config.dir) {
+            Ok(endpoint) => endpoint,
+            Err(error) => {
+                eprintln!("waylode-ptyd: {error}");
+                return exit_code::FAILED;
+            }
+        };
+        match super::transport::WindowsPipeListener::bind(&endpoint) {
+            Ok(listener) => listener,
+            Err(error) => {
+                eprintln!("waylode-ptyd: {error}");
+                return exit_code::FAILED;
+            }
         }
     };
-    let wake = match crate::local_socket::Wake::new() {
+    let wake = match Wake::new() {
         Ok(wake) => wake,
         Err(error) => {
             eprintln!("waylode-ptyd: {error}");
@@ -947,7 +947,11 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
             }
         });
     }
+    #[cfg(unix)]
     log::info!(target: "terminal_host", "terminal host (protocol {PROTOCOL}, build {}) listening", crate::updates::CURRENT_VERSION);
+    #[cfg(windows)]
+    log::info!(target: "terminal_host", "terminal host (protocol {PROTOCOL}, build {}) listening on {}", crate::updates::CURRENT_VERSION, listener.pipe_name());
+    #[cfg(unix)]
     // SAFETY: `getuid` reads this process's real user id and cannot fail.
     let own = unsafe { libc::getuid() };
     let mut clock = IdleClock {
@@ -973,43 +977,74 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
             break exit_code::IDLE;
         }
         let wait = accept_wait(idle_for, config.idle_exit);
-        let ready = crate::local_socket::wait_readable_or_woken_within(
-            listener.as_raw_fd(),
-            host.wake.reader_fd(),
-            Some(wait),
-        );
-        if ready.woken {
-            host.wake.drain();
-        }
-        if !ready.listener {
-            continue;
-        }
-        match crate::procguard::with_inheritance_lock(|| listener.accept()) {
-            Ok((stream, _)) => {
-                if crate::local_socket::peer_uid(&stream) != Some(own) {
-                    log::warn!(target: "terminal_host", "a connection from another user was refused");
-                    continue;
+        #[cfg(unix)]
+        {
+            let ready = crate::local_socket::wait_readable_or_woken_within(
+                listener.as_raw_fd(),
+                host.wake.reader_fd(),
+                Some(wait),
+            );
+            if ready.woken {
+                host.wake.drain();
+            }
+            if !ready.listener {
+                continue;
+            }
+            match crate::procguard::with_inheritance_lock(|| listener.accept()) {
+                Ok((stream, _)) => {
+                    if crate::local_socket::peer_uid(&stream) != Some(own) {
+                        log::warn!(target: "terminal_host", "a connection from another user was refused");
+                        continue;
+                    }
+                    // Counted before the next look at the idle clock; if the thread
+                    // cannot start, the closure drops the count with it.
+                    let introducing = Introducing::begin(&host);
+                    let host = host.clone();
+                    let stream = HostStream::from_unix(stream);
+                    if let Err(error) = crate::supervisor::spawn_one_of_many(
+                        "terminal-host-connection",
+                        "terminal host connection",
+                        move || serve_connection(host, stream, introducing),
+                    ) {
+                        log::warn!(target: "terminal_host", "a connection could not be served: {error}");
+                    }
                 }
-                // Counted before the next look at the idle clock; if the thread
-                // cannot start, the closure drops the count with it.
-                let introducing = Introducing::begin(&host);
-                let host = host.clone();
-                if let Err(error) = crate::supervisor::spawn_one_of_many(
-                    "terminal-host-connection",
-                    "terminal host connection",
-                    move || serve_connection(host, stream, introducing),
-                ) {
-                    log::warn!(target: "terminal_host", "a connection could not be served: {error}");
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) => {}
+                Err(error) => {
+                    log::error!(target: "terminal_host", "the terminal host stopped accepting: {error}");
+                    break exit_code::FAILED;
                 }
             }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+        }
+        #[cfg(windows)]
+        {
+            match listener.accept_or_woken(&host.wake, wait) {
+                Ok(super::transport::AcceptOutcome::Connected(stream)) => {
+                    // The Named Pipe SDDL (D:(A;;GA;;;OW)(A;;GA;;;SY)S:(ML;;NW;;;ME))
+                    // and PIPE_REJECT_REMOTE_CLIENTS enforce same-user local access
+                    // in the Windows kernel before ConnectNamedPipe completes.
+                    let introducing = Introducing::begin(&host);
+                    let host = host.clone();
+                    if let Err(error) = crate::supervisor::spawn_one_of_many(
+                        "terminal-host-connection",
+                        "terminal host connection",
+                        move || serve_connection(host, stream, introducing),
+                    ) {
+                        log::warn!(target: "terminal_host", "a connection could not be served: {error}");
+                    }
+                }
+                Ok(
+                    super::transport::AcceptOutcome::Woken
+                    | super::transport::AcceptOutcome::TimedOut,
                 ) => {}
-            Err(error) => {
-                log::error!(target: "terminal_host", "the terminal host stopped accepting: {error}");
-                break exit_code::FAILED;
+                Err(error) => {
+                    log::error!(target: "terminal_host", "the terminal host stopped accepting: {error}");
+                    break exit_code::FAILED;
+                }
             }
         }
     };
@@ -1019,10 +1054,13 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
     if let Ok(transcripts) = &host.transcripts {
         transcripts.shutdown();
     }
-    // Only a socket, and only ours: a successor binding the path after this
-    // host decided to go must keep it, and nothing but this host binds it
-    // while the lock is held.
-    let _ = std::fs::remove_file(&socket);
+    #[cfg(unix)]
+    {
+        // Only a socket, and only ours: a successor binding the path after this
+        // host decided to go must keep it, and nothing but this host binds it
+        // while the lock is held.
+        let _ = std::fs::remove_file(&socket);
+    }
     code
 }
 
@@ -1139,10 +1177,10 @@ mod tests {
     /// restart the idle clock (the loop saw an idle host both before and after
     /// the visit), so the host exited at its original deadline, possibly the
     /// moment the app left. The clock now restarts for every visit.
+    #[cfg(unix)]
     #[test]
     fn an_app_visit_inside_one_idle_sleep_restarts_the_idle_clock() {
         use crate::terminal::host::proto::{decode, read_frame, write_frame, Envelope, Request};
-        use std::os::unix::net::UnixStream;
         use std::sync::mpsc;
         use std::time::{Duration, Instant};
         let dir = tempfile::Builder::new()
@@ -1178,7 +1216,8 @@ mod tests {
         // Three quarters of the idle limit pass before the visit.
         std::thread::sleep(Duration::from_millis(1500));
         {
-            let mut stream = UnixStream::connect(&socket).unwrap();
+            let mut stream =
+                super::HostStream::connect_for_dir(dir.path(), super::PROTOCOL).unwrap();
             let hello = Envelope {
                 id: 1,
                 request: Request::Hello {
@@ -1241,7 +1280,8 @@ mod tests {
         let laps = Arc::new(AtomicU64::new(0));
         // Long enough that the loop's own look is ACTIVE_LOOK away.
         let host = start_host(Duration::from_secs(60), Some(laps.clone()));
-        let mut stream = std::os::unix::net::UnixStream::connect(&host.socket).unwrap();
+        let mut stream =
+            super::HostStream::connect_for_dir(host.dir.path(), super::PROTOCOL).unwrap();
         send_hello(&mut stream);
         assert!(read_reply(&mut stream).is_some_and(|r| r.get("ok").is_some()));
         // The laps the connection itself caused have happened by now; the next
@@ -1293,7 +1333,6 @@ mod tests {
     fn a_granted_retire_ends_a_host_asleep_until_its_idle_exit() {
         use crate::terminal::host::proto::{decode, read_frame, write_frame, Envelope, Request};
         use crate::test_support::env::{coverage_relaxed, wait_until};
-        use std::os::unix::net::UnixStream;
         use std::sync::mpsc;
         use std::time::Duration;
         let dir = tempfile::Builder::new()
@@ -1318,14 +1357,13 @@ mod tests {
             },
         )
         .unwrap();
-        let socket = dir
-            .path()
-            .join(crate::terminal::host::socket_name(super::PROTOCOL));
         assert!(
-            wait_until(Duration::from_secs(10), || socket.exists()),
-            "the host never bound its socket"
+            wait_until(Duration::from_secs(10), || {
+                super::HostStream::endpoint_exists_for_dir(dir.path(), super::PROTOCOL)
+            }),
+            "the host never bound its endpoint"
         );
-        let mut stream = UnixStream::connect(&socket).unwrap();
+        let mut stream = super::HostStream::connect_for_dir(dir.path(), super::PROTOCOL).unwrap();
         write_frame(
             &mut stream,
             &Envelope {
@@ -1348,10 +1386,9 @@ mod tests {
         assert_eq!(code, super::exit_code::IDLE);
     }
 
-    /// A host served on a private socket, for the tests that speak to it.
+    /// A host served on a private endpoint, for the tests that speak to it.
     struct TestHost {
-        _dir: tempfile::TempDir,
-        socket: std::path::PathBuf,
+        dir: tempfile::TempDir,
         exited: std::sync::mpsc::Receiver<i32>,
     }
 
@@ -1378,21 +1415,16 @@ mod tests {
             ));
         })
         .unwrap();
-        let socket = dir
-            .path()
-            .join(crate::terminal::host::socket_name(super::PROTOCOL));
         assert!(
-            wait_until(Duration::from_secs(10), || socket.exists()),
-            "the host never bound its socket"
+            wait_until(Duration::from_secs(10), || {
+                super::HostStream::endpoint_exists_for_dir(dir.path(), super::PROTOCOL)
+            }),
+            "the host never bound its endpoint"
         );
-        TestHost {
-            _dir: dir,
-            socket,
-            exited,
-        }
+        TestHost { dir, exited }
     }
 
-    fn send_hello(stream: &mut std::os::unix::net::UnixStream) {
+    fn send_hello(stream: &mut super::HostStream) {
         use crate::terminal::host::proto::{write_frame, Envelope, Request};
         let hello = Envelope {
             id: 1,
@@ -1405,7 +1437,7 @@ mod tests {
         let _ = write_frame(stream, &hello, &[]);
     }
 
-    fn read_reply(stream: &mut std::os::unix::net::UnixStream) -> Option<serde_json::Value> {
+    fn read_reply(stream: &mut super::HostStream) -> Option<serde_json::Value> {
         use crate::terminal::host::proto::{decode, read_frame};
         read_frame(stream)
             .ok()
@@ -1425,7 +1457,8 @@ mod tests {
         use std::time::Duration;
         let idle_exit = Duration::from_millis(300);
         let host = start_host(idle_exit, None);
-        let mut stream = std::os::unix::net::UnixStream::connect(&host.socket).unwrap();
+        let mut stream =
+            super::HostStream::connect_for_dir(host.dir.path(), super::PROTOCOL).unwrap();
         // Several idle limits pass between the connect and the hello. Not
         // scaled: it is a delay, and the hello must still beat HELLO_DEADLINE.
         std::thread::sleep(Duration::from_millis(1500));
@@ -1460,8 +1493,10 @@ mod tests {
         use std::time::Duration;
         let host = start_host(Duration::from_secs(120), None);
         // Accepted first (the backlog is in order), then silent.
-        let mut late = std::os::unix::net::UnixStream::connect(&host.socket).unwrap();
-        let mut retirer = std::os::unix::net::UnixStream::connect(&host.socket).unwrap();
+        let mut late =
+            super::HostStream::connect_for_dir(host.dir.path(), super::PROTOCOL).unwrap();
+        let mut retirer =
+            super::HostStream::connect_for_dir(host.dir.path(), super::PROTOCOL).unwrap();
         write_frame(
             &mut retirer,
             &Envelope {
@@ -1496,5 +1531,149 @@ mod tests {
         payload.error = Some("PTY reader failed: x".into());
         mark_signalled(&mut payload, true);
         assert_eq!(payload.error.as_deref(), Some("PTY reader failed: x"));
+    }
+
+    /// Windows integration test verifying that a same-user client spawns,
+    /// writes, resizes, reads output from, and closes a ConPTY session through
+    /// `waylode-ptyd` over a hardened per-user Windows Named Pipe.
+    #[cfg(windows)]
+    #[test]
+    fn windows_named_pipe_conpty_session_spawn_write_resize_read_close() {
+        use crate::terminal::host::proto::{
+            decode, read_frame, write_frame, Envelope, HostFrame, Request,
+        };
+        use crate::terminal::{Place, SpawnRequest};
+        use std::time::{Duration, Instant};
+
+        let host = start_host(Duration::from_secs(30), None);
+        let work_dir = tempfile::tempdir().unwrap();
+        let mut stream =
+            super::HostStream::connect_for_dir(host.dir.path(), super::PROTOCOL).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+
+        // 1. Handshake
+        send_hello(&mut stream);
+        let hello = read_reply(&mut stream).expect("hello reply");
+        assert_eq!(
+            hello.pointer("/ok/protocol"),
+            Some(&serde_json::json!(super::PROTOCOL))
+        );
+
+        // 2. Spawn a ConPTY session (`cmd.exe`)
+        let session_id = "term-win-conpty-1".to_string();
+        let spawn_req = SpawnRequest {
+            session_id: session_id.clone(),
+            place: Place::Task {
+                cwd: work_dir.path().to_string_lossy().into_owned(),
+            },
+            rows: 24,
+            cols: 80,
+            program: Some("cmd.exe".into()),
+            args: None,
+            env: None,
+            run_id: None,
+            parent_session_id: None,
+            child_launcher: None,
+            child_title: None,
+            token_hash_hex: None,
+            isolation: None,
+        };
+        write_frame(
+            &mut stream,
+            &Envelope {
+                id: 2,
+                request: Request::Spawn { request: spawn_req },
+            },
+            &[],
+        )
+        .unwrap();
+
+        let wait_reply = |stream: &mut super::HostStream, want_id: u64, captured: &mut Vec<u8>| {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for reply {want_id}"
+                );
+                let (header, payload) = read_frame(stream)
+                    .expect("read frame")
+                    .expect("stream closed before reply");
+                match decode::<HostFrame>(&header).expect("decode HostFrame") {
+                    HostFrame::Reply { id, ok, error } if id == want_id => {
+                        assert!(error.is_none(), "request {want_id} failed: {error:?}");
+                        return ok.expect("ok reply");
+                    }
+                    HostFrame::Output { .. } => captured.extend_from_slice(&payload),
+                    _ => {}
+                }
+            }
+        };
+
+        let mut captured = Vec::new();
+        let _spawned = wait_reply(&mut stream, 2, &mut captured);
+
+        // 3. Resize ConPTY
+        write_frame(
+            &mut stream,
+            &Envelope {
+                id: 3,
+                request: Request::Resize {
+                    session: session_id.clone(),
+                    rows: 36,
+                    cols: 120,
+                },
+            },
+            &[],
+        )
+        .unwrap();
+        let _ = wait_reply(&mut stream, 3, &mut captured);
+
+        // 4. Write a marker command and read ConPTY output
+        write_frame(
+            &mut stream,
+            &Envelope {
+                id: 4,
+                request: Request::Write {
+                    session: session_id.clone(),
+                },
+            },
+            b"echo WAYLODE_CONPTY_OK\r\n",
+        )
+        .unwrap();
+        let _ = wait_reply(&mut stream, 4, &mut captured);
+
+        let read_deadline = Instant::now() + Duration::from_secs(15);
+        while !String::from_utf8_lossy(&captured).contains("WAYLODE_CONPTY_OK") {
+            assert!(
+                Instant::now() < read_deadline,
+                "did not observe ConPTY marker output; captured: {:?}",
+                String::from_utf8_lossy(&captured)
+            );
+            let (header, payload) = read_frame(&mut stream)
+                .expect("read output frame")
+                .expect("stream closed before marker output");
+            if let HostFrame::Output { .. } = decode::<HostFrame>(&header).expect("decode") {
+                captured.extend_from_slice(&payload);
+            }
+        }
+
+        // 5. Close / Kill the session
+        write_frame(
+            &mut stream,
+            &Envelope {
+                id: 5,
+                request: Request::Kill {
+                    session: session_id,
+                },
+            },
+            &[],
+        )
+        .unwrap();
+        let _ = wait_reply(&mut stream, 5, &mut captured);
     }
 }

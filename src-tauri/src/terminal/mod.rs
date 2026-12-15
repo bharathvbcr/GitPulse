@@ -18,7 +18,6 @@ pub mod events;
 mod executor;
 mod flow;
 pub(crate) mod foreground;
-#[cfg(unix)]
 pub mod host;
 pub mod incident;
 #[cfg(unix)]
@@ -358,10 +357,8 @@ pub(crate) trait SessionObserver: Send + Sync {
 /// release LTO folded those calls into the app's one implementor
 /// (`workbench::terminal_run::RunObserver<Wry>`), whose window-stack code the
 /// host's own LTO had already dropped: `gitpulse-ptyd` stopped linking.
-#[cfg(unix)]
 pub(crate) enum NoObserver {}
 
-#[cfg(unix)]
 impl SessionObserver for NoObserver {
     fn run_id(&self) -> &str {
         match *self {}
@@ -501,7 +498,6 @@ impl OutputMessageCounters {
         self.buckets[bucket].fetch_add(1, Ordering::Relaxed);
     }
 
-    #[cfg(unix)]
     fn snapshot(&self) -> OutputMessageStats {
         OutputMessageStats {
             messages: self.messages.load(Ordering::Relaxed),
@@ -1900,7 +1896,6 @@ impl TerminalSessions {
     }
 }
 
-#[cfg(unix)]
 pub(in crate::terminal) fn engine_session_telemetry(
     engine: &Engine,
     session_id: &str,
@@ -1917,7 +1912,6 @@ pub(in crate::terminal) fn engine_session_telemetry(
     })
 }
 
-#[cfg(unix)]
 pub(in crate::terminal) fn engine_hosted_session_snapshot(
     engine: &Engine,
 ) -> Vec<HostedSessionMeta> {
@@ -5087,7 +5081,6 @@ pub(in crate::terminal) fn engine_start_session(
 /// [`engine_start_session`] for a session nobody observes: the terminal host's.
 /// Its own instantiation, so no observer call is compiled into it (see
 /// [`NoObserver`]).
-#[cfg(unix)]
 pub(in crate::terminal) fn engine_start_unobserved(
     engine: &Engine,
     request: SpawnRequest,
@@ -6297,7 +6290,6 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             cwd: start.to_string_lossy().into_owned(),
             isolation: effective_isolation,
         },
-        #[cfg(unix)]
         process: identity,
     })
 }
@@ -6307,7 +6299,6 @@ pub(crate) struct Started {
     pub spawned: TerminalSpawned,
     /// The process's id and creation identity (`process_birth`), or why they
     /// could not be read.
-    #[cfg(unix)]
     pub process: Result<(u32, String), String>,
 }
 
@@ -6574,7 +6565,6 @@ fn note_erase_input(data: &[u8]) {
     }
 }
 
-#[cfg(unix)]
 pub(in crate::terminal) fn engine_write_pty_bytes(
     engine: &Engine,
     session_id: &str,
@@ -6738,7 +6728,6 @@ pub struct MasterHold {
     release: Option<std::sync::mpsc::Sender<()>>,
     holder: Option<thread::JoinHandle<()>>,
     /// Held in the terminal host instead: released by asking it.
-    #[cfg(unix)]
     remote: Option<(host::client::HostClient, String)>,
 }
 
@@ -6748,7 +6737,6 @@ impl MasterHold {
         self.finish();
     }
 
-    #[cfg(unix)]
     pub(crate) fn remote(host: host::client::HostClient, session_id: String) -> Self {
         Self {
             release: None,
@@ -6758,7 +6746,6 @@ impl MasterHold {
     }
 
     fn finish(&mut self) {
-        #[cfg(unix)]
         if let Some((host, session_id)) = self.remote.take() {
             host.release(&session_id);
         }
@@ -6850,7 +6837,6 @@ pub(in crate::terminal) fn engine_hold_master(
     Ok(MasterHold {
         release: Some(release),
         holder: Some(holder),
-        #[cfg(unix)]
         remote: None,
     })
 }
@@ -7170,7 +7156,6 @@ pub(in crate::terminal) mod engine {
         engine_set_background_sessions as set_background_sessions,
         engine_shutdown_sessions as shutdown_sessions, MasterHold,
     };
-    #[cfg(unix)]
     pub(in crate::terminal) use super::{
         engine_hosted_session_snapshot as hosted_session_snapshot,
         engine_session_telemetry as session_telemetry, engine_start_unobserved as start_unobserved,

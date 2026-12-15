@@ -8,7 +8,7 @@
 use super::*;
 use crate::terminal::host::proto::{decode, read_frame, write_frame};
 use crate::terminal::{TerminalExitPayload, TerminalSessions};
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::AtomicBool;
 use tauri::Manager as _;
 
