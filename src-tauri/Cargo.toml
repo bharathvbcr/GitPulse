@@ -105,6 +105,8 @@ sha2 = "0.10"
 # Shared audited protocol, canonical JSON/SHA-256 hashing, DeviceCertificate +
 # SignedRevocationList verification, and P-256 hardware approval verification.
 waylode-protocol = { path = "crates/waylode-protocol" }
+# Shared terminal host wire protocol, roles, capabilities, and framing codec.
+waylode-ptyd-proto = { path = "crates/waylode-ptyd-proto" }
 rayon = "1.12"
 # The async runtime `pools::install_async_runtime` builds and hands to tauri.
 # Pinned to the version already resolved in Cargo.lock (the framework's own
@@ -327,6 +329,7 @@ tauri-build = { git = "https://github.com/tauri-apps/tauri", rev = "9379ff12ec0d
 
 [dev-dependencies]
 tempfile = "3.27"
+waylode-ptyd-client = { path = "crates/waylode-ptyd-client" }
 # Property tests for the git output parsers (engine/git_reader.rs). Default
 # features are off: `fork` and `timeout` add rusty-fork and a second tempfile
 # path that these pure, in-process parser properties never need.

@@ -1,0 +1,17 @@
+[package]
+name = "waylode-ptyd-client"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "Lightweight Unix-socket client for waylode-ptyd supporting Controller and Observer handshakes"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+name = "waylode_ptyd_client"
+path = "src/lib.rs"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+waylode-ptyd-proto = { path = "../waylode-ptyd-proto" }

@@ -194,6 +194,13 @@ impl Ring {
         }
     }
 
+    /// Read-only copy of the bytes currently retained in the ring, without
+    /// altering controller attachment state or loss accounting.
+    #[cfg(unix)]
+    pub(super) fn snapshot(&self) -> Vec<u8> {
+        self.bytes.iter().copied().collect()
+    }
+
     /// Every byte ever appended, kept or not.
     #[cfg(test)]
     pub(super) fn written(&self) -> u64 {

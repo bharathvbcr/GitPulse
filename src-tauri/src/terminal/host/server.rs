@@ -12,7 +12,8 @@
 //! stopped reading for [`WRITE_DEADLINE`] — the next is welcome.
 
 use super::proto::{
-    self, Envelope, Hello, HostFrame, Request, Retired, WireEnded, WireNotice, PROTOCOL,
+    self, CapabilityFlags, ClientRole, Envelope, Hello, HostFrame, Request, Retired, WireEnded,
+    WireNotice, PROTOCOL,
 };
 use super::receipts::Receipts;
 use super::transcripts::{ArmError, Limits, Transcripts};
@@ -27,7 +28,7 @@ use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 /// How long a write to the app may block before the app is taken to be gone.
@@ -50,6 +51,15 @@ pub const DEFAULT_IDLE_EXIT: Duration = Duration::from_secs(30);
 /// Socket send buffer asked for: a few output messages, so a burst does not
 /// make the reader wait on the app's read loop for each one.
 const SEND_BUFFER_BYTES: libc::c_int = 1024 * 1024;
+/// Bounded per-observer outbound queue depth. If an observer falls behind by
+/// more than this many frames, it is closed and evicted without ever blocking
+/// the controller or PTY reader.
+const OBSERVER_QUEUE_CAPACITY: usize = 256;
+/// Chunk size used when replaying a live session's ring buffer to an observer.
+const OBSERVER_REPLAY_CHUNK_BYTES: usize = 16 * 1024;
+/// Error returned when an observer connection attempts a mutating operation.
+const READ_ONLY_DENIED: &str =
+    "This connection is read-only (observer) and cannot perform mutating operations.";
 
 /// How `serve` was started.
 #[derive(Debug, Clone)]
@@ -114,22 +124,83 @@ pub mod exit_code {
     pub const OCCUPIED: i32 = 3;
 }
 
-/// The one app connection.
+/// Queued frame delivered asynchronously to an [`ClientRole::Observer`] socket.
+struct ObserverFrame {
+    frame: HostFrame,
+    payload: Vec<u8>,
+}
+
+/// Authenticated role and capability set of an active client connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PeerSession {
+    role: ClientRole,
+    capabilities: CapabilityFlags,
+}
+
+/// One client connection (either the active controller or a concurrent observer).
 struct Conn {
+    id: u64,
     writer: Mutex<UnixStream>,
     /// Kept to shut the connection down from any thread, which ends its read
     /// loop as well.
     control: UnixStream,
     closed: AtomicBool,
+    /// Present only for admitted [`ClientRole::Observer`] connections: frames
+    /// are enqueued non-blocking and written by a dedicated observer thread.
+    observer_tx: OnceLock<mpsc::SyncSender<ObserverFrame>>,
 }
 
 impl Conn {
-    fn new(stream: &UnixStream) -> std::io::Result<Self> {
+    fn new(id: u64, stream: &UnixStream) -> std::io::Result<Self> {
         Ok(Self {
+            id,
             writer: Mutex::new(stream.try_clone()?),
             control: stream.try_clone()?,
             closed: AtomicBool::new(false),
+            observer_tx: OnceLock::new(),
         })
+    }
+
+    fn attach_observer_queue(self: &Arc<Self>, link: &Arc<Link>) -> Result<(), String> {
+        let (tx, rx) = mpsc::sync_channel::<ObserverFrame>(OBSERVER_QUEUE_CAPACITY);
+        let _ = self.observer_tx.set(tx);
+        let conn = Arc::clone(self);
+        let weak_link: Weak<Link> = Arc::downgrade(link);
+        crate::supervisor::spawn_one_of_many(
+            format!("terminal-host-observer-{}", self.id),
+            "terminal host observer writer",
+            move || {
+                while let Ok(item) = rx.recv() {
+                    if conn.send(&item.frame, &item.payload).is_err() {
+                        break;
+                    }
+                }
+                conn.close();
+                if let Some(link) = weak_link.upgrade() {
+                    link.remove_observer(conn.id);
+                }
+            },
+        )
+        .map(|_| ())
+        .map_err(|error| format!("observer writer could not start: {error}"))
+    }
+
+    /// Non-blocking enqueue for observer fan-out and observer replies.
+    /// Returns `false` and closes the observer if its queue is full or closed.
+    fn try_enqueue_observer(&self, frame: HostFrame, payload: Vec<u8>) -> bool {
+        if self.is_closed() {
+            return false;
+        }
+        let Some(tx) = self.observer_tx.get() else {
+            return false;
+        };
+        match tx.try_send(ObserverFrame { frame, payload }) {
+            Ok(()) => true,
+            Err(_) => {
+                self.close();
+                false
+            }
+        }
     }
 
     fn send(&self, header: &HostFrame, payload: &[u8]) -> Result<(), String> {
@@ -157,6 +228,12 @@ impl Conn {
                 error: Some(error),
             },
         };
+        if self.observer_tx.get().is_some() {
+            if !self.try_enqueue_observer(frame, Vec::new()) {
+                log::debug!(target: "terminal_host", "an observer reply was dropped (stalled or closed)");
+            }
+            return;
+        }
         if let Err(error) = self.send(&frame, &[]) {
             log::debug!(target: "terminal_host", "a reply was not delivered: {error}");
         }
@@ -175,26 +252,28 @@ impl Conn {
 
 #[derive(Default)]
 struct LinkState {
-    current: Option<Arc<Conn>>,
-    /// True while a departing connection is running `detach_all` and releasing
-    /// holds, so a successor never attaches views before the departing cleanup
-    /// finishes.
+    controller: Option<Arc<Conn>>,
+    observers: HashMap<u64, Arc<Conn>>,
+    /// True while a departing controller connection is running `detach_all` and
+    /// releasing holds, so a successor never attaches views before the
+    /// departing cleanup finishes.
     disconnecting: bool,
     /// Connections accepted whose first frame has not been dealt with. Each
-    /// is an app that may be about to connect, so the host is not idle while
+    /// is a client that may be about to connect, so the host is not idle while
     /// any exist: a visit begins at the accept, not at the hello.
     introducing: usize,
 }
 
-/// Whichever app is connected now.
+/// Active controller and concurrent read-only observers.
 #[derive(Default)]
 struct Link {
     state: Mutex<LinkState>,
     changed: Condvar,
-    /// How many apps have connected. The accept loop compares it from lap to
+    /// How many clients have connected. The accept loop compares it from lap to
     /// lap, so a visit that began and ended between two laps still restarts
     /// the idle clock.
     visits: AtomicU64,
+    next_conn_id: AtomicU64,
 }
 
 /// A connection that has been accepted and has not yet been introduced. The
@@ -231,33 +310,73 @@ impl Drop for Introducing {
 }
 
 impl Link {
-    fn current(&self) -> Option<Arc<Conn>> {
+    fn alloc_conn_id(&self) -> u64 {
+        self.next_conn_id.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    fn controller(&self) -> Option<Arc<Conn>> {
         self.state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .current
+            .controller
             .clone()
     }
 
     fn is_idle(&self) -> bool {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.current.is_none() && !state.disconnecting && state.introducing == 0
+        state.controller.is_none()
+            && state.observers.is_empty()
+            && !state.disconnecting
+            && state.introducing == 0
+    }
+
+    fn remove_observer(&self, id: u64) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let removed = state.observers.remove(&id).is_some();
+        if removed {
+            self.changed.notify_all();
+        }
+        removed
+    }
+
+    fn fan_out_observers(&self, header: &HostFrame, payload: &[u8]) {
+        let observers: Vec<Arc<Conn>> = {
+            let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.observers.is_empty() {
+                return;
+            }
+            state.observers.values().cloned().collect()
+        };
+        let mut evict = Vec::new();
+        for observer in observers {
+            if !observer.try_enqueue_observer(header.clone(), payload.to_vec()) {
+                evict.push(observer.id);
+            }
+        }
+        if !evict.is_empty() {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            for id in evict {
+                state.observers.remove(&id);
+            }
+            self.changed.notify_all();
+        }
     }
 
     fn send(&self, header: &HostFrame, payload: &[u8]) -> Result<(), String> {
-        self.current()
+        self.fan_out_observers(header, payload);
+        self.controller()
             .ok_or_else(|| "no Waylode app is connected".to_string())?
             .send(header, payload)
     }
 
-    /// Waits out a connection that is already disconnecting or whose peer has
-    /// hung up (`local_socket::peer_hung_up_silently`), plus a brief
+    /// Waits out a controller connection that is already disconnecting or whose
+    /// peer has hung up (`local_socket::peer_hung_up_silently`), plus a brief
     /// `HANDOFF_GRACE` in case final bytes precede FIN.
     fn wait_for_departing(&self) -> std::sync::MutexGuard<'_, LinkState> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let grace_deadline = Instant::now() + HANDOFF_GRACE;
         while !state.disconnecting {
-            let Some(prev) = state.current.as_ref() else {
+            let Some(prev) = state.controller.as_ref() else {
                 return state;
             };
             if prev.is_closed() || crate::local_socket::peer_hung_up_silently(&prev.control) {
@@ -275,7 +394,7 @@ impl Link {
                 .0;
         }
         let settle_deadline = Instant::now() + DEPARTING_SETTLE;
-        while state.disconnecting || state.current.as_ref().is_some_and(|c| c.is_closed()) {
+        while state.disconnecting || state.controller.as_ref().is_some_and(|c| c.is_closed()) {
             let left = settle_deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 break;
@@ -403,9 +522,20 @@ impl Host {
         link_sink(self.link.clone())
     }
 
-    fn control(&self, request: Request) -> Result<serde_json::Value, String> {
+    fn control(
+        &self,
+        peer: PeerSession,
+        conn: &Arc<Conn>,
+        request: Request,
+    ) -> Result<serde_json::Value, String> {
+        let can_mutate =
+            peer.role == ClientRole::Controller && peer.capabilities.has_full_control();
+        let can_read = peer.capabilities.can_read();
         match request {
             Request::Spawn { request } => {
+                if !can_mutate {
+                    return Err(READ_ONLY_DENIED.into());
+                }
                 let session = request.session_id.clone();
                 // Refused before a receipt is written: a duplicate must not
                 // touch the live session's file.
@@ -470,61 +600,164 @@ impl Host {
                     }
                 }
             }
-            Request::Detach { session } => json(engine::detach_session(&self.engine, &session)?),
-            Request::DetachAll => json(engine::detach_all(&self.engine)),
+            Request::Detach { session } => {
+                if !can_mutate {
+                    return Err(READ_ONLY_DENIED.into());
+                }
+                json(engine::detach_session(&self.engine, &session)?)
+            }
+            Request::DetachAll => {
+                if !can_mutate {
+                    return Err(READ_ONLY_DENIED.into());
+                }
+                json(engine::detach_all(&self.engine))
+            }
             Request::Attach {
                 session,
                 rows,
                 cols,
-            } => json(engine::attach_session(
-                &self.engine,
-                &session,
-                rows,
-                cols,
-                self.sink(),
-            )?),
-            Request::AttachTracked { run_id, rows, cols } => json(engine::attach_tracked_session(
-                &self.engine,
-                &run_id,
-                rows,
-                cols,
-                self.sink(),
-            )),
-            Request::Kill { session } => json(engine::kill_session(&self.engine, &session)?),
-            Request::StopAll => json(engine::shutdown_sessions(&self.engine)?),
-            Request::List => json(engine::list_sessions(&self.engine)?),
-            Request::Context { session } => json(engine::session_context(&self.engine, &session)?),
-            Request::Foreground { session } => json(crate::terminal::engine_foreground_fast(
-                &self.engine,
-                &session,
-            )?),
+            } => {
+                if !can_read {
+                    return Err(READ_ONLY_DENIED.into());
+                }
+                if !can_mutate {
+                    let (spawned, replay) = engine::observe_session(&self.engine, &session)?;
+                    for chunk in replay.chunks(OBSERVER_REPLAY_CHUNK_BYTES) {
+                        if !conn.try_enqueue_observer(
+                            HostFrame::Output {
+                                session: session.clone(),
+                            },
+                            chunk.to_vec(),
+                        ) {
+                            break;
+                        }
+                    }
+                    return json(spawned);
+                }
+                json(engine::attach_session(
+                    &self.engine,
+                    &session,
+                    rows,
+                    cols,
+                    self.sink(),
+                )?)
+            }
+            Request::AttachTracked { run_id, rows, cols } => {
+                if !can_mutate {
+                    return Err(READ_ONLY_DENIED.into());
+                }
+                json(engine::attach_tracked_session(
+                    &self.engine,
+                    &run_id,
+                    rows,
+                    cols,
+                    self.sink(),
+                ))
+            }
+            Request::Kill { session } => {
+                if !can_mutate {
+                    return Err(READ_ONLY_DENIED.into());
+                }
+                json(engine::kill_session(&self.engine, &session)?)
+            }
+            Request::StopAll => {
+                if !can_mutate {
+                    return Err(READ_ONLY_DENIED.into());
+                }
+                json(engine::shutdown_sessions(&self.engine)?)
+            }
+            Request::List => {
+                if !can_read {
+                    return Err(READ_ONLY_DENIED.into());
+                }
+                json(engine::list_sessions(&self.engine)?)
+            }
+            Request::Context { session } => {
+                if !can_read {
+                    return Err(READ_ONLY_DENIED.into());
+                }
+                json(engine::session_context(&self.engine, &session)?)
+            }
+            Request::Foreground { session } => {
+                if !can_read {
+                    return Err(READ_ONLY_DENIED.into());
+                }
+                json(crate::terminal::engine_foreground_fast(
+                    &self.engine,
+                    &session,
+                )?)
+            }
             Request::ListeningPorts { session } => {
+                if !can_read {
+                    return Err(READ_ONLY_DENIED.into());
+                }
                 json(engine::session_listening_ports(&self.engine, &session)?)
             }
-            Request::Receipts => json(self.receipts.pending()),
-            Request::Forget { session } => json(self.receipts.forget(&session)?),
+            Request::Receipts => {
+                if !can_read {
+                    return Err(READ_ONLY_DENIED.into());
+                }
+                json(self.receipts.pending())
+            }
+            Request::Forget { session } => {
+                if !can_mutate {
+                    return Err(READ_ONLY_DENIED.into());
+                }
+                json(self.receipts.forget(&session)?)
+            }
             Request::Transcript {
                 session,
                 max_bytes,
                 redact,
                 run_id,
-            } => json(match &self.transcripts {
-                Ok(transcripts) => transcripts.read(&session, max_bytes, redact, run_id.as_deref()),
-                Err(why) => TranscriptRead::Unreadable {
-                    reason: format!("this host could not open its transcript store: {why}"),
-                },
-            }),
+            } => {
+                if !can_read {
+                    return Err(READ_ONLY_DENIED.into());
+                }
+                json(match &self.transcripts {
+                    Ok(transcripts) => {
+                        transcripts.read(&session, max_bytes, redact, run_id.as_deref())
+                    }
+                    Err(why) => TranscriptRead::Unreadable {
+                        reason: format!("this host could not open its transcript store: {why}"),
+                    },
+                })
+            }
             Request::Telemetry { session } => {
+                if !can_read {
+                    return Err(READ_ONLY_DENIED.into());
+                }
                 json(engine::session_telemetry(&self.engine, &session))
             }
             Request::SetAgentMeta { session, meta } => {
+                if !can_mutate {
+                    return Err(READ_ONLY_DENIED.into());
+                }
                 self.engine.record_agent_meta_local(&session, meta);
                 json(())
             }
-            Request::OrchestrationSnapshot => json(engine::hosted_session_snapshot(&self.engine)),
-            Request::Wakeups { session } => json(engine::reader_wakeups(&self.engine, &session)),
-            Request::Size { session } => json(engine::pty_size(&self.engine, &session)?),
+            Request::OrchestrationSnapshot => {
+                if !can_read {
+                    return Err(READ_ONLY_DENIED.into());
+                }
+                json(engine::hosted_session_snapshot(&self.engine))
+            }
+            Request::Wakeups { session } => {
+                if !can_read {
+                    return Err(READ_ONLY_DENIED.into());
+                }
+                json(engine::reader_wakeups(&self.engine, &session))
+            }
+            Request::Size { session } => {
+                if !can_read {
+                    return Err(READ_ONLY_DENIED.into());
+                }
+                json(engine::pty_size(&self.engine, &session)?)
+            }
             Request::Hold { session } => {
+                if !can_mutate {
+                    return Err(READ_ONLY_DENIED.into());
+                }
                 let hold = engine::hold_master(&self.engine, &session)?;
                 if let Some(earlier) = self
                     .holds
@@ -537,6 +770,9 @@ impl Host {
                 json(())
             }
             Request::Release { session } => {
+                if !can_mutate {
+                    return Err(READ_ONLY_DENIED.into());
+                }
                 let hold = self
                     .holds
                     .lock()
@@ -548,6 +784,7 @@ impl Host {
                 json(())
             }
             Request::Hello { .. }
+            | Request::HelloPeer { .. }
             | Request::Retire
             | Request::Write { .. }
             | Request::Resize { .. }
@@ -561,9 +798,18 @@ impl Host {
     /// One request: keystrokes and resizes on the session's own lanes, the
     /// cheap bookkeeping inline, everything else on the control pool, so a
     /// close waiting out its hangup grace never holds up typing.
-    fn dispatch(self: &Arc<Self>, conn: &Arc<Conn>, id: u64, request: Request, payload: Vec<u8>) {
+    fn dispatch(
+        self: &Arc<Self>,
+        peer: PeerSession,
+        conn: &Arc<Conn>,
+        id: u64,
+        request: Request,
+        payload: Vec<u8>,
+    ) {
+        let can_mutate =
+            peer.role == ClientRole::Controller && peer.capabilities.has_full_control();
         match request {
-            Request::Hello { .. } | Request::Retire => conn.reply(
+            Request::Hello { .. } | Request::HelloPeer { .. } | Request::Retire => conn.reply(
                 id,
                 Err("this connection has already introduced itself".into()),
             ),
@@ -571,6 +817,9 @@ impl Host {
             // acknowledgement the window refuses is refused to the view, as
             // in-process.
             Request::Ack { session, bytes } => {
+                if !can_mutate {
+                    return conn.reply(id, Err(READ_ONLY_DENIED.into()));
+                }
                 conn.reply(
                     id,
                     engine::acknowledge_output(&self.engine, &session, bytes)
@@ -578,19 +827,31 @@ impl Host {
                 );
             }
             Request::Background { sessions } => {
+                if !can_mutate {
+                    return conn.reply(id, Err(READ_ONLY_DENIED.into()));
+                }
                 engine::set_background_sessions(&self.engine, &sessions);
                 conn.reply(id, json(()));
             }
             Request::Limit { limit } => {
+                if !can_mutate {
+                    return conn.reply(id, Err(READ_ONLY_DENIED.into()));
+                }
                 self.engine.set_session_limit(limit);
                 conn.reply(id, json(self.engine.session_limit()));
             }
             Request::Stall { ms } => {
+                if !can_mutate {
+                    return conn.reply(id, Err(READ_ONLY_DENIED.into()));
+                }
                 self.engine
                     .set_output_stall_timeout(Duration::from_millis(ms));
                 conn.reply(id, json(()));
             }
             Request::Write { session } => {
+                if !can_mutate {
+                    return conn.reply(id, Err(READ_ONLY_DENIED.into()));
+                }
                 let lane = match self.engine.input_lane(&session) {
                     Ok(lane) => lane,
                     Err(error) => return conn.reply(id, Err(error)),
@@ -610,6 +871,9 @@ impl Host {
                 rows,
                 cols,
             } => {
+                if !can_mutate {
+                    return conn.reply(id, Err(READ_ONLY_DENIED.into()));
+                }
                 let lane = match self.engine.geometry_lane(&session) {
                     Ok(lane) => lane,
                     Err(error) => return conn.reply(id, Err(error)),
@@ -628,7 +892,7 @@ impl Host {
                 let operation = operation_label(&request);
                 let (host, reply_to) = (self.clone(), conn.clone());
                 let queued = self.engine.control.spawn(operation, move || {
-                    let result = host.control(request);
+                    let result = host.control(peer, &reply_to, request);
                     let outcome = result.as_ref().map(|_| ()).map_err(Clone::clone);
                     reply_to.reply(id, result);
                     outcome
@@ -640,8 +904,9 @@ impl Host {
         }
     }
 
-    /// The connection ended. If it was the current one, every session loses its
-    /// view, exactly as a page reload would, and keeps running.
+    /// The connection ended. An observer disconnect removes only that observer
+    /// and never detaches sessions or releases controller holds. A controller
+    /// disconnect detaches every session so it keeps running for the next app.
     fn disconnected(&self, conn: &Arc<Conn>) {
         conn.close();
         {
@@ -650,10 +915,21 @@ impl Host {
                 .state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if !state.current.as_ref().is_some_and(|c| Arc::ptr_eq(c, conn)) {
+            if state.observers.remove(&conn.id).is_some() {
+                self.link.changed.notify_all();
+                drop(state);
+                self.wake.notify();
+                log::info!(target: "terminal_host", "an observer disconnected");
                 return;
             }
-            state.current = None;
+            if !state
+                .controller
+                .as_ref()
+                .is_some_and(|c| Arc::ptr_eq(c, conn))
+            {
+                return;
+            }
+            state.controller = None;
             state.disconnecting = true;
             self.link.changed.notify_all();
         }
@@ -712,7 +988,7 @@ fn serve_connection(host: Arc<Host>, stream: UnixStream, introducing: Introducin
         log::warn!(target: "terminal_host", "a connection could not be set up: {error}");
         return;
     }
-    let conn = match Conn::new(&stream) {
+    let conn = match Conn::new(host.link.alloc_conn_id(), &stream) {
         Ok(conn) => Arc::new(conn),
         Err(error) => {
             log::warn!(target: "terminal_host", "a connection could not be set up: {error}");
@@ -720,12 +996,12 @@ fn serve_connection(host: Arc<Host>, stream: UnixStream, introducing: Introducin
         }
     };
     let mut reader = BufReader::new(stream);
-    let introduced = introduce(&host, &conn, &mut reader);
+    let peer = introduce(&host, &conn, &mut reader);
     drop(introducing);
-    if !introduced {
+    let Some(peer) = peer else {
         conn.close();
         return;
-    }
+    };
     struct ActiveConn<'a>(&'a Host, &'a Arc<Conn>);
     impl Drop for ActiveConn<'_> {
         fn drop(&mut self) {
@@ -743,7 +1019,7 @@ fn serve_connection(host: Arc<Host>, stream: UnixStream, introducing: Introducin
             }
         };
         match proto::decode::<Envelope>(&frame.0) {
-            Ok(envelope) => host.dispatch(&conn, envelope.id, envelope.request, frame.1),
+            Ok(envelope) => host.dispatch(peer, &conn, envelope.id, envelope.request, frame.1),
             Err(error) => {
                 // A frame this host cannot read means the two do not speak the
                 // same protocol after all; carrying on would guess.
@@ -758,32 +1034,35 @@ fn serve_connection(host: Arc<Host>, stream: UnixStream, introducing: Introducin
 /// app tells it from a refusal of the app itself, and starts another host.
 pub(super) const RETIRING: &str = "This terminal host is retiring.";
 
-/// The first frame: `hello` (become the connected app) or `retire`.
-fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<UnixStream>) -> bool {
+/// The first frame: `hello` (backward-compatible controller), `hello_peer`
+/// (controller or concurrent read-only observer), or `retire`.
+fn introduce(
+    host: &Arc<Host>,
+    conn: &Arc<Conn>,
+    reader: &mut BufReader<UnixStream>,
+) -> Option<PeerSession> {
     let _ = reader.get_ref().set_read_timeout(Some(HELLO_DEADLINE));
     let first = proto::read_frame(reader)
         .ok()
         .flatten()
         .and_then(|(header, _)| proto::decode::<Envelope>(&header).ok());
     let _ = reader.get_ref().set_read_timeout(None);
-    let Some(Envelope { id, request }) = first else {
-        return false;
-    };
+    let Envelope { id, request } = first?;
     match request {
         Request::Hello { protocol, build } => {
             let mut state = host.link.wait_for_departing();
             if host.retire.load(Ordering::Acquire) {
                 drop(state);
                 conn.reply(id, Err(RETIRING.into()));
-                return false;
+                return None;
             }
-            if state.disconnecting || state.current.is_some() {
+            if state.disconnecting || state.controller.is_some() {
                 drop(state);
                 conn.reply(
                     id,
                     Err("Another Waylode window is connected to this terminal host.".into()),
                 );
-                return false;
+                return None;
             }
             conn.reply(
                 id,
@@ -792,20 +1071,128 @@ fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<UnixStre
                     build: crate::updates::CURRENT_VERSION.to_owned(),
                     pid: std::process::id(),
                     sessions: host.session_count(),
+                    role: None,
+                    granted_capabilities: None,
                 }),
             );
             if protocol != PROTOCOL {
                 log::warn!(target: "terminal_host", "an app speaking protocol {protocol} (build {build}) was turned away; this host speaks {PROTOCOL}");
-                return false;
+                return None;
             }
             if build != crate::updates::CURRENT_VERSION {
                 log::info!(target: "terminal_host", "app build {build} connected to host build {}", crate::updates::CURRENT_VERSION);
             }
-            state.current = Some(conn.clone());
+            state.controller = Some(conn.clone());
             host.link.visits.fetch_add(1, Ordering::Release);
             host.link.changed.notify_all();
             drop(state);
-            true
+            Some(PeerSession {
+                role: ClientRole::Controller,
+                capabilities: CapabilityFlags::CONTROLLER_ALL,
+            })
+        }
+        Request::HelloPeer {
+            protocol,
+            build,
+            role,
+            capabilities,
+        } => {
+            let granted = capabilities
+                .unwrap_or_else(|| CapabilityFlags::for_role(role))
+                .clamp_for_role(role);
+            match role {
+                ClientRole::Controller => {
+                    let mut state = host.link.wait_for_departing();
+                    if host.retire.load(Ordering::Acquire) {
+                        drop(state);
+                        conn.reply(id, Err(RETIRING.into()));
+                        return None;
+                    }
+                    if state.disconnecting || state.controller.is_some() {
+                        drop(state);
+                        conn.reply(
+                            id,
+                            Err("Another Waylode window is connected to this terminal host.".into()),
+                        );
+                        return None;
+                    }
+                    conn.reply(
+                        id,
+                        json(Hello {
+                            protocol: PROTOCOL,
+                            build: crate::updates::CURRENT_VERSION.to_owned(),
+                            pid: std::process::id(),
+                            sessions: host.session_count(),
+                            role: Some(ClientRole::Controller),
+                            granted_capabilities: Some(granted),
+                        }),
+                    );
+                    if protocol != PROTOCOL {
+                        log::warn!(target: "terminal_host", "a controller speaking protocol {protocol} (build {build}) was turned away; this host speaks {PROTOCOL}");
+                        return None;
+                    }
+                    state.controller = Some(conn.clone());
+                    host.link.visits.fetch_add(1, Ordering::Release);
+                    host.link.changed.notify_all();
+                    drop(state);
+                    Some(PeerSession {
+                        role: ClientRole::Controller,
+                        capabilities: granted,
+                    })
+                }
+                ClientRole::Observer => {
+                    let mut state = host
+                        .link
+                        .state
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    if host.retire.load(Ordering::Acquire) {
+                        drop(state);
+                        conn.reply(id, Err(RETIRING.into()));
+                        return None;
+                    }
+                    if protocol != PROTOCOL {
+                        drop(state);
+                        conn.reply(
+                            id,
+                            json(Hello {
+                                protocol: PROTOCOL,
+                                build: crate::updates::CURRENT_VERSION.to_owned(),
+                                pid: std::process::id(),
+                                sessions: host.session_count(),
+                                role: Some(ClientRole::Observer),
+                                granted_capabilities: Some(granted),
+                            }),
+                        );
+                        log::warn!(target: "terminal_host", "an observer speaking protocol {protocol} (build {build}) was turned away; this host speaks {PROTOCOL}");
+                        return None;
+                    }
+                    if let Err(error) = conn.attach_observer_queue(&host.link) {
+                        drop(state);
+                        conn.reply(id, Err(error));
+                        return None;
+                    }
+                    state.observers.insert(conn.id, conn.clone());
+                    host.link.visits.fetch_add(1, Ordering::Release);
+                    host.link.changed.notify_all();
+                    drop(state);
+                    conn.reply(
+                        id,
+                        json(Hello {
+                            protocol: PROTOCOL,
+                            build: crate::updates::CURRENT_VERSION.to_owned(),
+                            pid: std::process::id(),
+                            sessions: host.session_count(),
+                            role: Some(ClientRole::Observer),
+                            granted_capabilities: Some(granted),
+                        }),
+                    );
+                    Some(PeerSession {
+                        role: ClientRole::Observer,
+                        capabilities: granted,
+                    })
+                }
+            }
         }
         Request::Retire => {
             // Decided under the link lock, which a hello also takes before it
@@ -813,7 +1200,8 @@ fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<UnixStre
             // refused, or the retire is set and the hello is.
             let state = host.link.wait_for_departing();
             let sessions = host.session_count();
-            let connected = state.disconnecting || state.current.is_some();
+            let connected =
+                state.disconnecting || state.controller.is_some() || !state.observers.is_empty();
             let retired = sessions == 0 && !connected;
             if retired {
                 host.retire.store(true, Ordering::Release);
@@ -823,11 +1211,11 @@ fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<UnixStre
                 host.wake.notify();
             }
             conn.reply(id, json(Retired { retired, sessions }));
-            false
+            None
         }
         _ => {
             conn.reply(id, Err("the first request must be hello".into()));
-            false
+            None
         }
     }
 }
@@ -1496,5 +1884,384 @@ mod tests {
         payload.error = Some("PTY reader failed: x".into());
         mark_signalled(&mut payload, true);
         assert_eq!(payload.error.as_deref(), Some("PTY reader failed: x"));
+    }
+
+    fn init_test_repo(parent: &std::path::Path) -> String {
+        let repo = parent.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .arg(&repo)
+                .status()
+                .unwrap()
+                .success(),
+            "git init failed"
+        );
+        let path = repo.to_string_lossy().into_owned();
+        let preview = crate::repository_trust::inspect(&path).unwrap();
+        crate::repository_trust::grant(&path, &preview.identity, false).unwrap();
+        path
+    }
+
+    #[test]
+    fn controller_and_observer_receive_identical_output_and_second_controller_is_rejected() {
+        use std::time::{Duration, Instant};
+        use waylode_ptyd_client::{ClientError, ConnectOptions, PtydClient};
+        use waylode_ptyd_proto::{CapabilityFlags, ClientRole, HostFrame};
+
+        let host = start_host(Duration::from_secs(60), None);
+        let cwd = init_test_repo(host._dir.path());
+
+        // 1. Connect primary Controller via backward-compatible Request::Hello.
+        let mut ctrl_stream = std::os::unix::net::UnixStream::connect(&host.socket).unwrap();
+        ctrl_stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        send_hello(&mut ctrl_stream);
+        let hello_reply = read_reply(&mut ctrl_stream).expect("controller hello reply");
+        assert!(hello_reply.get("ok").is_some(), "{hello_reply}");
+        // Frozen wire shape: legacy Hello omits role and granted_capabilities.
+        assert!(hello_reply["ok"].get("role").is_none());
+        assert!(hello_reply["ok"].get("granted_capabilities").is_none());
+
+        // 2. Reject a second Controller via HelloPeer.
+        let second_ctrl_err = PtydClient::connect_unix(
+            &host.socket,
+            &ConnectOptions {
+                read_timeout: Some(Duration::from_secs(5)),
+                ..ConnectOptions::controller()
+            },
+        )
+        .err()
+        .expect("second controller must be rejected");
+        assert!(
+            matches!(second_ctrl_err, ClientError::Handshake(ref msg) if msg.contains("Another Waylode window is connected")),
+            "unexpected second controller error: {second_ctrl_err}"
+        );
+
+        // 3. Connect concurrent Observer while Controller is connected.
+        let mut observer = PtydClient::connect_unix(
+            &host.socket,
+            &ConnectOptions {
+                read_timeout: Some(Duration::from_secs(10)),
+                ..ConnectOptions::observer()
+            },
+        )
+        .expect("observer must connect alongside controller");
+        assert_eq!(observer.role(), ClientRole::Observer);
+        assert_eq!(observer.granted_capabilities(), CapabilityFlags::READ_ONLY);
+
+        // 4. Controller spawns a shell session at 24x80.
+        let session_id = "term-1001-1".to_owned();
+        let spawn_env = crate::terminal::host::proto::Envelope {
+            id: 2,
+            request: crate::terminal::host::proto::Request::Spawn {
+                request: crate::terminal::SpawnRequest {
+                    session_id: session_id.clone(),
+                    place: crate::terminal::Place::Task { cwd },
+                    rows: 24,
+                    cols: 80,
+                    program: Some("/bin/sh".into()),
+                    args: Some(vec!["-c".into(), "cat".into()]),
+                    env: None,
+                    run_id: None,
+                    parent_session_id: None,
+                    child_launcher: None,
+                    child_title: None,
+                    token_hash_hex: None,
+                    isolation: None,
+                },
+            },
+        };
+        crate::terminal::host::proto::write_frame(&mut ctrl_stream, &spawn_env, &[]).unwrap();
+        let spawn_reply = loop {
+            let (hdr, _) = crate::terminal::host::proto::read_frame(&mut ctrl_stream)
+                .unwrap()
+                .unwrap();
+            let val: serde_json::Value = crate::terminal::host::proto::decode(&hdr).unwrap();
+            if val["kind"] == "reply" && val["id"] == 2 {
+                break val;
+            }
+        };
+        assert!(spawn_reply.get("ok").is_some(), "{spawn_reply}");
+
+        // 5. Observer calls read-only RPCs and non-resizing Attach with different dimensions.
+        let sessions = observer.list_sessions().expect("observer list");
+        assert!(sessions.iter().any(|s| s.id == session_id));
+        let _ = observer
+            .transcript(&session_id, 4096, false, None)
+            .expect("observer transcript");
+        let _ = observer.telemetry(&session_id).expect("observer telemetry");
+        let _ = observer.context(&session_id).expect("observer context");
+        let attach_reply = observer
+            .attach(&session_id, 55, 140)
+            .expect("observer non-resizing attach");
+        assert_eq!(attach_reply["id"], session_id);
+
+        // Verify PTY size was NOT changed by observer's Attach(55, 140).
+        let size = observer
+            .call(
+                waylode_ptyd_proto::Request::Size {
+                    session: session_id.clone(),
+                },
+                b"",
+            )
+            .expect("observer size");
+        assert_eq!(size, serde_json::json!([24, 80]));
+
+        // 6. Controller writes live data; both Controller and Observer receive identical bytes.
+        let marker = b"MIRROR-LIVE-BYTES-777\n";
+        let write_env = crate::terminal::host::proto::Envelope {
+            id: 3,
+            request: crate::terminal::host::proto::Request::Write {
+                session: session_id.clone(),
+            },
+        };
+        crate::terminal::host::proto::write_frame(&mut ctrl_stream, &write_env, marker).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut ctrl_bytes = Vec::new();
+        while !ctrl_bytes
+            .windows(b"MIRROR-LIVE-BYTES-777".len())
+            .any(|w| w == b"MIRROR-LIVE-BYTES-777")
+        {
+            assert!(
+                Instant::now() < deadline,
+                "controller timed out waiting for output"
+            );
+            let (hdr, payload) = crate::terminal::host::proto::read_frame(&mut ctrl_stream)
+                .unwrap()
+                .unwrap();
+            let val: serde_json::Value = crate::terminal::host::proto::decode(&hdr).unwrap();
+            if val["kind"] == "output" && val["session"] == session_id {
+                ctrl_bytes.extend_from_slice(&payload);
+            }
+        }
+
+        let mut obs_bytes = Vec::new();
+        while !obs_bytes
+            .windows(b"MIRROR-LIVE-BYTES-777".len())
+            .any(|w| w == b"MIRROR-LIVE-BYTES-777")
+        {
+            assert!(
+                Instant::now() < deadline,
+                "observer timed out waiting for output"
+            );
+            let (frame, payload) = observer.read_frame().unwrap().unwrap();
+            if let HostFrame::Output { session } = frame {
+                if session == session_id {
+                    obs_bytes.extend_from_slice(&payload);
+                }
+            }
+        }
+        assert!(
+            obs_bytes
+                .windows(b"MIRROR-LIVE-BYTES-777".len())
+                .any(|w| w == b"MIRROR-LIVE-BYTES-777"),
+            "observer did not receive mirrored bytes"
+        );
+
+        // 7. Dropping Observer must NOT detach the Controller's session.
+        drop(observer);
+        std::thread::sleep(Duration::from_millis(100));
+
+        let write_after_env = crate::terminal::host::proto::Envelope {
+            id: 4,
+            request: crate::terminal::host::proto::Request::Write {
+                session: session_id.clone(),
+            },
+        };
+        crate::terminal::host::proto::write_frame(
+            &mut ctrl_stream,
+            &write_after_env,
+            b"STILL-ATTACHED-888\n",
+        )
+        .unwrap();
+        let mut after_bytes = Vec::new();
+        while !after_bytes
+            .windows(b"STILL-ATTACHED-888".len())
+            .any(|w| w == b"STILL-ATTACHED-888")
+        {
+            assert!(
+                Instant::now() < deadline,
+                "controller lost output after observer disconnected"
+            );
+            let (hdr, payload) = crate::terminal::host::proto::read_frame(&mut ctrl_stream)
+                .unwrap()
+                .unwrap();
+            let val: serde_json::Value = crate::terminal::host::proto::decode(&hdr).unwrap();
+            if val["kind"] == "output" && val["session"] == session_id {
+                after_bytes.extend_from_slice(&payload);
+            }
+        }
+
+        // Clean up the session.
+        let kill_env = crate::terminal::host::proto::Envelope {
+            id: 5,
+            request: crate::terminal::host::proto::Request::Kill {
+                session: session_id,
+            },
+        };
+        crate::terminal::host::proto::write_frame(&mut ctrl_stream, &kill_env, &[]).unwrap();
+    }
+
+    #[test]
+    fn observer_mutating_requests_fail_closed() {
+        use std::time::Duration;
+        use waylode_ptyd_client::{ClientError, ConnectOptions, PtydClient};
+        use waylode_ptyd_proto::{CapabilityFlags, ClientRole, Request};
+
+        let host = start_host(Duration::from_secs(60), None);
+        // Even if an observer asks for CONTROLLER_ALL, the daemon clamps to READ_ONLY.
+        let mut observer = PtydClient::connect_unix(
+            &host.socket,
+            &ConnectOptions {
+                role: ClientRole::Observer,
+                capabilities: CapabilityFlags::CONTROLLER_ALL,
+                read_timeout: Some(Duration::from_secs(5)),
+                ..ConnectOptions::observer()
+            },
+        )
+        .expect("observer handshake");
+        assert_eq!(observer.role(), ClientRole::Observer);
+        assert_eq!(observer.granted_capabilities(), CapabilityFlags::READ_ONLY);
+
+        assert!(matches!(
+            observer.resize("s1", 30, 100),
+            Err(ClientError::Rejected(_))
+        ));
+        assert!(matches!(
+            observer.write_input("s1", b"ls\n"),
+            Err(ClientError::Rejected(_))
+        ));
+        assert!(matches!(
+            observer.spawn(serde_json::json!({
+                "session_id": "s1",
+                "place": {"kind": "task", "cwd": "/tmp"},
+                "rows": 24,
+                "cols": 80
+            })),
+            Err(ClientError::Rejected(_))
+        ));
+        assert!(matches!(observer.kill("s1"), Err(ClientError::Rejected(_))));
+        assert!(matches!(
+            observer.call(Request::StopAll, b""),
+            Err(ClientError::Rejected(_))
+        ));
+        assert!(matches!(
+            observer.call(
+                Request::Forget {
+                    session: "s1".into()
+                },
+                b""
+            ),
+            Err(ClientError::Rejected(_))
+        ));
+    }
+
+    #[test]
+    fn stalled_observer_disconnects_without_affecting_controller() {
+        use std::os::unix::io::AsRawFd;
+        use std::time::{Duration, Instant};
+        use waylode_ptyd_client::{ConnectOptions, PtydClient};
+
+        let host = start_host(Duration::from_secs(60), None);
+        let cwd = init_test_repo(host._dir.path());
+
+        // 1. Connect Controller.
+        let mut ctrl = PtydClient::connect_unix(
+            &host.socket,
+            &ConnectOptions {
+                read_timeout: Some(Duration::from_secs(10)),
+                ..ConnectOptions::controller()
+            },
+        )
+        .expect("controller connect");
+
+        // 2. Connect a stalled Observer with a tiny receive buffer and NEVER read after handshake.
+        let stalled_stream = std::os::unix::net::UnixStream::connect(&host.socket).unwrap();
+        stalled_stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let tiny_buf: libc::c_int = 4096;
+        // SAFETY: valid fd and properly sized c_int for SO_RCVBUF.
+        unsafe {
+            libc::setsockopt(
+                stalled_stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                (&tiny_buf as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+        let stalled_writer = stalled_stream.try_clone().unwrap();
+        let mut stalled_observer = PtydClient::from_stream(
+            Box::new(stalled_stream),
+            Box::new(stalled_writer),
+            &ConnectOptions::observer(),
+        )
+        .expect("stalled observer handshake");
+
+        // 3. Spawn a session that emits a large burst (~8 MiB) followed by a final marker.
+        //    8 MiB exceeds the kernel socket buffer plus OBSERVER_QUEUE_CAPACITY (256 frames),
+        //    forcing the daemon to evict the stalled observer without slowing the controller.
+        let session_id = "term-1002-1".to_owned();
+        ctrl.spawn(serde_json::json!({
+            "session_id": session_id,
+            "place": { "kind": "task", "cwd": cwd },
+            "rows": 24,
+            "cols": 80,
+            "program": "/bin/sh",
+            "args": [
+                "-c",
+                "head -c 8388608 /dev/zero | tr '\\0' 'A'; printf '\\nBURST-DONE-MARKER\\n'"
+            ]
+        }))
+        .expect("spawn burst session");
+
+        // 4. Controller reads and acknowledges all output smoothly without stalling.
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(15);
+        let mut saw_marker = false;
+        let mut total_bytes = 0usize;
+        while Instant::now() < deadline {
+            let Some((frame, payload)) = ctrl.read_frame().expect("controller read_frame") else {
+                panic!("controller connection closed unexpectedly");
+            };
+            match frame {
+                waylode_ptyd_proto::HostFrame::Output { session } if session == session_id => {
+                    total_bytes += payload.len();
+                    let _ = ctrl.ack(&session_id, payload.len());
+                    if payload
+                        .windows(b"BURST-DONE-MARKER".len())
+                        .any(|w| w == b"BURST-DONE-MARKER")
+                    {
+                        saw_marker = true;
+                        break;
+                    }
+                }
+                waylode_ptyd_proto::HostFrame::End { session } if session == session_id => {
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            saw_marker,
+            "controller did not receive BURST-DONE-MARKER (got {total_bytes} bytes in {:?})",
+            started.elapsed()
+        );
+        // Controller still responds normally to RPCs.
+        let _ = ctrl.list_sessions().expect("controller still healthy");
+
+        // 5. Stalled observer must have been closed/evicted by the daemon.
+        let evicted = loop {
+            match stalled_observer.read_frame() {
+                Ok(Some(_)) => continue,
+                Ok(None) | Err(_) => break true,
+            }
+        };
+        assert!(evicted, "stalled observer was not disconnected");
     }
 }

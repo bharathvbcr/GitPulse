@@ -4353,6 +4353,27 @@ pub(in crate::terminal) fn engine_attach_session(
     out
 }
 
+/// Non-resizing read-only attach for a concurrent `Observer` connection:
+/// returns the session's metadata and a query-stripped copy of its ring buffer
+/// without touching `OutputFlow`, `OutputSlot`, or PTY dimensions.
+#[cfg(unix)]
+pub(in crate::terminal) fn engine_observe_session(
+    engine: &Engine,
+    session_id: &str,
+) -> Result<(TerminalSpawned, Vec<u8>), String> {
+    let (spawned, ring) = engine
+        .lock_sessions()
+        .get(session_id)
+        .filter(|s| !s.dead.load(Ordering::Acquire))
+        .map(|s| (s.spawned.clone(), s.ring.clone()))
+        .ok_or_else(|| format!("Terminal session '{session_id}' has ended"))?;
+    let bytes = ring
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .snapshot();
+    Ok((spawned, cursor_query::without_queries(&bytes).into_owned()))
+}
+
 /// The live tracked task session of `run_id`, which repairs a lost launch
 /// response without issuing another process. The binding is created by the
 /// PTY host, never supplied by storage.
@@ -7173,8 +7194,8 @@ pub(in crate::terminal) mod engine {
     #[cfg(unix)]
     pub(in crate::terminal) use super::{
         engine_hosted_session_snapshot as hosted_session_snapshot,
-        engine_session_telemetry as session_telemetry, engine_start_unobserved as start_unobserved,
-        engine_write_pty_bytes as write_pty_bytes,
+        engine_observe_session as observe_session, engine_session_telemetry as session_telemetry,
+        engine_start_unobserved as start_unobserved, engine_write_pty_bytes as write_pty_bytes,
     };
 }
 
