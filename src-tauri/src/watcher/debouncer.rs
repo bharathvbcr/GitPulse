@@ -182,6 +182,13 @@ impl Registration {
         }
         if let Some(root) = &target.root {
             paths.push((root.clone(), target.root_mode));
+            if target.root_mode == RecursiveMode::NonRecursive {
+                for cov_dir in scope::coverage_output_dirs(root, &[]) {
+                    if !paths.iter().any(|(existing, _)| existing == &cov_dir) {
+                        paths.push((cov_dir, RecursiveMode::NonRecursive));
+                    }
+                }
+            }
         }
         paths
     }

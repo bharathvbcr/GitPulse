@@ -1,4 +1,4 @@
-import type { CoverageFamilyStatus } from "./types";
+import type { CoverageArtifact, CoverageFamilyStatus, FileCoverageSummary } from "./types";
 
 export type CoveragePipelineKind = "setup" | "generate";
 
@@ -104,6 +104,10 @@ export interface CoverageFamilyView {
   family: string;
   label: string;
   found: boolean;
+  /** True when at least one file or artifact in this family was edited after its report was written. */
+  stale: boolean;
+  /** Count of stale/unverified files attributed to this family. */
+  staleFiles: number;
   /** The plan to run, or null when nothing about this family is runnable. */
   pipeline: MissingCoveragePipeline | null;
   /**
@@ -126,8 +130,12 @@ export interface CoverageFamilyView {
  */
 export function coverageFamilyViews(
   families: CoverageFamilyStatus[] | null | undefined,
+  artifacts?: readonly CoverageArtifact[] | null,
+  files?: readonly FileCoverageSummary[] | null,
 ): CoverageFamilyView[] {
   if (!Array.isArray(families)) return [];
+  const artifactList = Array.isArray(artifacts) ? artifacts : [];
+  const fileList = Array.isArray(files) ? files : [];
   const views: CoverageFamilyView[] = [];
   for (const family of families) {
     if (!family || typeof family !== "object") continue;
@@ -142,8 +150,21 @@ export function coverageFamilyViews(
     const toolDetail =
       !toolReady && typeof family.tool_detail === "string" ? family.tool_detail : "";
 
+    const langs = Array.isArray(family.languages) ? family.languages : [];
+    const staleFromFiles = fileList.filter(
+      (f) => f && f.stale === true && langs.includes(f.language),
+    ).length;
+    const staleFromArtifacts = artifactList
+      .filter((a) => a && a.family === name)
+      .reduce((sum, a) => {
+        const n = a.stale_files;
+        return typeof n === "number" && Number.isFinite(n) && n > 0 ? sum + n : sum;
+      }, 0);
+    const staleFiles = staleFromFiles > 0 ? staleFromFiles : staleFromArtifacts;
+    const stale = staleFiles > 0;
+
     let pipeline: MissingCoveragePipeline | null = null;
-    if (!found && generate.length > 0) {
+    if (generate.length > 0) {
       const setup = toolReady ? [] : setupCoverageCommands(family);
       pipeline = {
         family: name,
@@ -164,8 +185,10 @@ export function coverageFamilyViews(
       family: name,
       label: coverageFamilyRunLabel(name),
       found,
+      stale,
+      staleFiles,
       pipeline,
-      commands: !found && toolReady ? generate : [],
+      commands: toolReady ? generate : [],
       toolDetail,
       durationHint,
     });
@@ -185,6 +208,22 @@ export function missingCoveragePipelines(
   families: CoverageFamilyStatus[] | null | undefined,
 ): MissingCoveragePipeline[] {
   return coverageFamilyViews(families)
+    .filter((view) => !view.found)
+    .map((view) => view.pipeline)
+    .filter((pipeline): pipeline is MissingCoveragePipeline => pipeline !== null);
+}
+
+/**
+ * Pipelines for families that currently have stale (edited since last run)
+ * coverage artifacts, used by the "Regenerate stale" action.
+ */
+export function staleCoveragePipelines(
+  families: CoverageFamilyStatus[] | null | undefined,
+  artifacts?: readonly CoverageArtifact[] | null,
+  files?: readonly FileCoverageSummary[] | null,
+): MissingCoveragePipeline[] {
+  return coverageFamilyViews(families, artifacts, files)
+    .filter((view) => view.stale)
     .map((view) => view.pipeline)
     .filter((pipeline): pipeline is MissingCoveragePipeline => pipeline !== null);
 }

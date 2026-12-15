@@ -44,7 +44,7 @@ import type { StorageReport } from "../storage/types";
 import { formatDisplayFailure, reportPanelError } from "../diagnostics/report";
 import { INTERNAL_ERROR_COPY } from "../ui/formatError";
 import { createMetric, createMetricRegistry, type Metric } from "./freshness";
-import { dependsOnStorage, dependsOnWorktreeContent } from "../repos/changeScope";
+import { dependsOnCoverage, dependsOnStorage, dependsOnWorktreeContent } from "../repos/changeScope";
 
 /**
  * Shared failure wiring for every metric.
@@ -133,7 +133,7 @@ export const coverageMetric: Metric<CoverageReport> = createMetric<CoverageRepor
   costFloor: COST_FLOOR,
   isPartial: (report) => report?.truncated === true,
   maxRepos: MAX_TRACKED_REPOS,
-  dependsOn: dependsOnWorktreeContent,
+  dependsOn: dependsOnCoverage,
   ...failureWiring("coverage"),
 });
 

@@ -689,6 +689,28 @@ export async function runCoverageChecks(ctx) {
     await settle();
     setRunDelay(0);
     ok("and it is available again once the run settles", () => !issueButton().disabled);
+
+    // ---- Live stale coverage tracking & post-edit verification ---------------
+    resetKnobs();
+    setMode("stale");
+    await switchTo("Other"); await switchTo("GitPulse");
+    await until(() => header().includes("Stale coverage") && idle());
+    ok("stale report shows Stale coverage, unverified count, real report age, and Regenerate stale action",
+      () => header().includes("Stale coverage")
+        && header().includes("2 edited files are unverified")
+        && header().includes("Report updated 12m ago")
+        && !header().includes("Artifact age unknown")
+        && !!byText("Regenerate stale (2)"), header);
+    const gapFilter = document.querySelector('select[aria-label="Filter coverage gaps"]');
+    gapFilter.value = "stale"; gapFilter.dispatchEvent(new Event("change", { bubbles: true })); await wait();
+    ok("Edited since last run filter narrows the list to stale files",
+      () => region().textContent.includes("Showing 2 of 4 scanned files"));
+    button("src-tauri/src/analyzer/coverage.rs, stale, edited since last coverage run").click();
+    await until(() => !!document.querySelector("[data-coverage-stale-banner]") && !!document.querySelector("[data-coverage-line]"));
+    ok("stale file shows inline amber post-edit banner and muted dot gutter without hit highlights",
+      () => document.querySelector("[data-coverage-stale-banner]").textContent.includes("Edited since last coverage run")
+        && ![...document.querySelectorAll("[data-coverage-line]")].some(n => n.className.includes("bg-ok/") || n.className.includes("bg-danger/")));
+    gapFilter.value = "all"; gapFilter.dispatchEvent(new Event("change", { bubbles: true })); await wait();
   } finally {
     // Leaves the page for the checks that follow in coverage.html.
   }

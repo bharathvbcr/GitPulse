@@ -55,6 +55,91 @@ const MAX_HEAVY_CANDIDATES: usize = 128;
 const MAX_NESTED_SCAN: usize = 512;
 /// Entries of one split ancestor read before the layout is called too big.
 const MAX_ANCESTOR_ENTRIES: usize = MAX_REGISTERED_PATHS * 4;
+/// Maximum number of targeted non-recursive coverage output directory watches
+/// attached alongside narrowed or non-recursive root watches so build trees
+/// (`target/`, `node_modules/`) can never exhaust OS watch descriptors.
+pub(crate) const MAX_COVERAGE_WATCH_DIRS: usize = 16;
+
+const ROOT_COVERAGE_OUTPUT_DIRS: &[&str] = &[
+    "coverage",
+    "htmlcov",
+    "TestResults",
+    "build-gitpulse-coverage",
+    "target/llvm-cov",
+    "target/llvm-cov-target",
+    "target/tarpaulin",
+    "target/coverage",
+    "target/site/jacoco",
+    "build/reports/jacoco",
+    "build/reports/jacoco/test",
+    "build/logs",
+];
+
+const TARGET_COVERAGE_SUBDIRS: &[&str] = &[
+    "llvm-cov",
+    "llvm-cov-target",
+    "tarpaulin",
+    "coverage",
+    "site/jacoco",
+];
+
+const BUILD_COVERAGE_SUBDIRS: &[&str] = &["reports/jacoco", "reports/jacoco/test", "logs"];
+
+/// Returns existing known coverage output directories to watch non-recursively.
+/// When `excluded` is non-empty, only directories inside `excluded` are returned
+/// (everything outside `excluded` is already covered by the narrowed recursive
+/// cover). When `excluded` is empty (non-recursive root mode on Linux/Windows),
+/// known top-level coverage output directories under `root` are returned.
+/// Always capped at [`MAX_COVERAGE_WATCH_DIRS`].
+pub(crate) fn coverage_output_dirs(root: &Path, excluded: &[String]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut push_if_dir = |candidate: PathBuf| {
+        if out.len() >= MAX_COVERAGE_WATCH_DIRS {
+            return;
+        }
+        if candidate.is_dir() && seen.insert(candidate.clone()) {
+            out.push(candidate);
+        }
+    };
+
+    if excluded.is_empty() {
+        for rel in ROOT_COVERAGE_OUTPUT_DIRS {
+            push_if_dir(root.join(rel));
+        }
+        return out;
+    }
+
+    for ex in excluded {
+        let ex_lower = ex.to_ascii_lowercase();
+        if ex_lower
+            .split('/')
+            .any(|seg| seg == "node_modules" || seg == ".git")
+        {
+            continue;
+        }
+        let last = ex_lower.rsplit('/').next().unwrap_or("");
+        let ex_path = root.join(ex);
+        match last {
+            "coverage" | "htmlcov" | "testresults" | "build-gitpulse-coverage" => {
+                push_if_dir(ex_path);
+            }
+            "target" => {
+                for sub in TARGET_COVERAGE_SUBDIRS {
+                    push_if_dir(ex_path.join(sub));
+                }
+            }
+            "build" => {
+                for sub in BUILD_COVERAGE_SUBDIRS {
+                    push_if_dir(ex_path.join(sub));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    out
+}
 
 /// How much of the worktree a watch registers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -408,6 +493,14 @@ fn layout(
             }
         }
         entries.insert(ancestor.clone(), names);
+    }
+    for cov_dir in coverage_output_dirs(root, &excluded) {
+        if paths.len() >= MAX_REGISTERED_PATHS {
+            break;
+        }
+        if !paths.iter().any(|(existing, _)| existing == &cov_dir) {
+            paths.push((cov_dir, RecursiveMode::NonRecursive));
+        }
     }
     if paths.len() > MAX_REGISTERED_PATHS {
         return Err(format!(
@@ -815,5 +908,40 @@ mod tests {
         );
         write(&root, "new.txt", "n");
         assert!(entries_changed(&root, &layout));
+    }
+
+    #[test]
+    fn narrow_layout_attaches_bounded_non_recursive_coverage_output_watches() {
+        let (_dir, root) = repo();
+        write(&root, ".gitignore", "target/\nnode_modules/\n");
+        write(&root, "target/debug/app.o", "x");
+        write(
+            &root,
+            "target/llvm-cov/lcov.info",
+            "SF:src/lib.rs\nend_of_record\n",
+        );
+        write(
+            &root,
+            "node_modules/pkg/coverage/lcov.info",
+            "SF:a.js\nend_of_record\n",
+        );
+        write(&root, "src/lib.rs", "pub fn f() {}\n");
+
+        let Plan::Narrow(layout) = plan_of(&root) else {
+            panic!("expected a narrowed plan");
+        };
+        assert!(layout.excluded.iter().any(|d| d == "target"));
+        assert!(layout.excluded.iter().any(|d| d == "node_modules"));
+
+        // target/llvm-cov gets a targeted NonRecursive watch; target/ itself does not.
+        assert!(layout
+            .paths
+            .contains(&(root.join("target/llvm-cov"), RecursiveMode::NonRecursive)));
+        assert!(!layout.paths.iter().any(|(p, _)| p == &root.join("target")));
+        // Nothing inside node_modules is watched.
+        assert!(!layout
+            .paths
+            .iter()
+            .any(|(p, _)| p.starts_with(root.join("node_modules"))));
     }
 }

@@ -211,6 +211,9 @@ pub enum ChangeKind {
     /// entry with no extension (it may have been one). Decided here so the
     /// extension list has one owner, `markdev_vault`.
     Documents,
+    /// A known coverage report artifact (e.g. `lcov.info`, `coverage-final.json`,
+    /// `cobertura.xml`, `coverage.out`, `jacoco.xml`, `clover.xml`).
+    Coverage,
     /// The backend could not say what changed (an error, or an event naming
     /// no path). Every view must treat it as touching everything.
     Unknown,
@@ -630,6 +633,54 @@ fn is_build_or_ignored_path(relative: &Path, rules: &IgnoreRules) -> bool {
     false
 }
 
+/// True when `relative` names a known coverage report artifact produced by a
+/// test/coverage runner (LCOV, Istanbul, Cobertura, Clover, Go cover, JaCoCo,
+/// SimpleCov, or coverage.py). Writes inside `node_modules` or `.git` are
+/// never treated as repository coverage artifacts.
+pub(crate) fn is_coverage_artifact_path(relative: &Path) -> bool {
+    let Some(file_name) = relative.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if relative.components().any(|c| {
+        let s = c.as_os_str().to_string_lossy();
+        s.eq_ignore_ascii_case("node_modules") || s == ".git"
+    }) {
+        return false;
+    }
+    let lower = file_name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "lcov.info"
+            | "coverage.info"
+            | "coverage-final.json"
+            | "cobertura-coverage.xml"
+            | "cobertura.xml"
+            | "coverage.cobertura.xml"
+            | "coverage.xml"
+            | "clover.xml"
+            | "coverage.out"
+            | "cover.out"
+            | "coverage.txt"
+            | "jacoco.xml"
+            | "jacocotestreport.xml"
+            | ".resultset.json"
+            | "coverage.json"
+            | ".coverage"
+    )
+}
+
+fn is_listed_ignored_file(relative: &Path, rules: &IgnoreRules) -> bool {
+    if rules.files.is_empty() {
+        return false;
+    }
+    let printed = relative.to_string_lossy();
+    if cfg!(windows) {
+        rules.files.contains(printed.replace('\\', "/").as_str())
+    } else {
+        rules.files.contains(printed.as_ref())
+    }
+}
+
 /// Reload ignore rules after a real `.gitignore` edit, but not on every
 /// keystroke, and retry a failed query on [`IGNORE_RETRY`] rather than on
 /// every debounce tick.
@@ -769,7 +820,14 @@ fn record_event_signal(
         }
         match worktree_relative(path, worktree, worktree_canonical) {
             Some(relative) => {
-                if !is_build_or_ignored_path(&relative, rules) {
+                let is_coverage = is_coverage_artifact_path(&relative);
+                if is_coverage {
+                    change.kind(ChangeKind::Coverage);
+                    significant = true;
+                }
+                if !is_build_or_ignored_path(&relative, rules)
+                    && !(is_coverage && is_listed_ignored_file(&relative, rules))
+                {
                     change.worktree(&relative);
                     if may_hold_documents(path, &relative) {
                         change.kind(ChangeKind::Documents);
@@ -7134,5 +7192,79 @@ mod tests {
             }
             assert_eq!(reads_of(reads), 4);
         });
+    }
+
+    #[test]
+    fn coverage_artifact_writes_emit_coverage_change_kind_only_when_ignored() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let internal = vec![root.join(".git")];
+        let mut rules = IgnoreRules::builtin();
+        rules.prefixes.insert("coverage".to_string());
+        rules.files.insert("crates/p/lcov.info".to_string());
+
+        // Write to gitignored target/llvm-cov/lcov.info -> Coverage only (no Worktree).
+        let mut change = ChangeAccumulator::default();
+        let ev = Event::new(EventKind::Modify(notify::event::ModifyKind::Data(
+            notify::event::DataChange::Content,
+        )))
+        .add_path(root.join("target/llvm-cov/lcov.info"));
+        assert!(record_event_signal(
+            &ev,
+            &internal,
+            &root,
+            Some(&root),
+            &rules,
+            &mut change,
+        ));
+        let repo_change = change.take();
+        assert_eq!(repo_change.kinds, vec![ChangeKind::Coverage]);
+
+        // Write to listed-ignored nested lcov.info -> Coverage only (no Worktree).
+        let mut change = ChangeAccumulator::default();
+        let ev = Event::new(EventKind::Modify(notify::event::ModifyKind::Data(
+            notify::event::DataChange::Content,
+        )))
+        .add_path(root.join("crates/p/lcov.info"));
+        assert!(record_event_signal(
+            &ev,
+            &internal,
+            &root,
+            Some(&root),
+            &rules,
+            &mut change,
+        ));
+        let repo_change = change.take();
+        assert_eq!(repo_change.kinds, vec![ChangeKind::Coverage]);
+
+        // Write to non-coverage file inside target/ -> ignored (no signal).
+        let mut change = ChangeAccumulator::default();
+        let ev = Event::new(EventKind::Modify(notify::event::ModifyKind::Data(
+            notify::event::DataChange::Content,
+        )))
+        .add_path(root.join("target/debug/app.o"));
+        assert!(!record_event_signal(
+            &ev,
+            &internal,
+            &root,
+            Some(&root),
+            &rules,
+            &mut change,
+        ));
+
+        // Write to lcov.info inside node_modules/ -> ignored (not a repo coverage artifact).
+        let mut change = ChangeAccumulator::default();
+        let ev = Event::new(EventKind::Modify(notify::event::ModifyKind::Data(
+            notify::event::DataChange::Content,
+        )))
+        .add_path(root.join("node_modules/pkg/lcov.info"));
+        assert!(!record_event_signal(
+            &ev,
+            &internal,
+            &root,
+            Some(&root),
+            &rules,
+            &mut change,
+        ));
     }
 }

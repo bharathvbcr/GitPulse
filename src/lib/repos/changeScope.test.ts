@@ -1,7 +1,15 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import type { ChangeKind, RepoChange } from "./events";
-import { CHANGE_KINDS, readRepoChange, routeRepoChange } from "./changeScope";
+import {
+  CHANGE_KINDS,
+  dependsOnCoverage,
+  dependsOnDocuments,
+  dependsOnStorage,
+  dependsOnWorktreeContent,
+  readRepoChange,
+  routeRepoChange,
+} from "./changeScope";
 
 const REPO = "/repos/app";
 
@@ -49,6 +57,22 @@ describe("routing a repository change to the views that depend on it", () => {
     const all = [`state:${REPO}`, `metrics:${REPO}:true`, `index:${REPO}`, `docs:${REPO}`];
     expect(route(change(["config", "unknown"]))).toEqual(all);
     expect(route(null)).toEqual(all);
+  });
+
+  it("a coverage artifact write reaches metrics (coverage) but not the code index or documents", () => {
+    const cov = change(["coverage"]);
+    expect(route(cov)).toEqual([`state:${REPO}`, `metrics:${REPO}:true`]);
+    expect(dependsOnCoverage(cov)).toBe(true);
+    expect(dependsOnWorktreeContent(cov)).toBe(false);
+    expect(dependsOnDocuments(cov)).toBe(false);
+    expect(dependsOnStorage(cov)).toBe(false);
+  });
+
+  it("a source edit reaches coverage staleness as well as worktree content", () => {
+    expect(dependsOnCoverage(change(["worktree"], ["src/lib.rs"]))).toBe(true);
+    expect(dependsOnCoverage(change(["index"]))).toBe(true);
+    expect(dependsOnCoverage(change(["ignore"]))).toBe(true);
+    expect(dependsOnCoverage(change(["refs", "objects"]))).toBe(false);
   });
 
   it("a repository awaiting trust refreshes its state and nothing derived from its files", () => {

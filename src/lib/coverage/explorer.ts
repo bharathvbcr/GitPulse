@@ -1,15 +1,33 @@
 import type { CoverageReport, FileCoverageSummary } from "./types";
 
-export type CoverageFilter = "all" | "missed" | "below80";
+export type CoverageFilter = "all" | "missed" | "below80" | "stale";
 export type CoverageSort = "path" | "missed" | "coverage";
 export interface MissedBlock { start: number; end: number }
 
+export function staleCoverageFileCount(report: CoverageReport | null): number {
+  if (!report) return 0;
+  const fromFiles = report.files.filter(f => f.stale === true).length;
+  if (fromFiles > 0) return fromFiles;
+  return report.artifacts.reduce((sum, a) => {
+    const n = a.stale_files;
+    return typeof n === "number" && Number.isFinite(n) && n > 0 ? sum + n : sum;
+  }, 0);
+}
+
 export function filterCoverageFiles(files: readonly FileCoverageSummary[], query: string, language: string, filter: CoverageFilter, sort: CoverageSort): FileCoverageSummary[] {
   const needle = query.trim().toLowerCase();
-  return files.filter(file => file.path.toLowerCase().includes(needle) && (!language || file.language === language)
-    && (filter === "all" || (file.lines_found > 0 && (filter === "missed" ? file.lines_hit < file.lines_found : file.percentage < 80))))
+  return files.filter(file => {
+    if (!file.path.toLowerCase().includes(needle)) return false;
+    if (language && file.language !== language) return false;
+    if (filter === "all") return true;
+    if (filter === "stale") return file.stale === true;
+    if (file.stale) return false;
+    return file.lines_found > 0 && (filter === "missed" ? file.lines_hit < file.lines_found : file.percentage < 80);
+  })
     .sort((a, b) => {
       if (sort !== "path") {
+        const staleOrder = Number(Boolean(b.stale)) - Number(Boolean(a.stale));
+        if (staleOrder) return staleOrder;
         const unmeasured = Number(a.lines_found <= 0) - Number(b.lines_found <= 0);
         if (unmeasured) return unmeasured;
         const delta = sort === "missed" ? (b.lines_found - b.lines_hit) - (a.lines_found - a.lines_hit) : a.percentage - b.percentage;
@@ -66,6 +84,8 @@ export function coverageScanReasons(report: CoverageReport | null, excluded: boo
     return typeof n === "number" && Number.isFinite(n) && n > 0 ? sum + n : sum;
   }, 0);
   if (unresolved > 0) reasons.push(`${unresolved} reported ${unresolved === 1 ? "file" : "files"} matched no file in this repository`);
+  const staleCount = staleCoverageFileCount(report);
+  if (staleCount > 0) reasons.push(`${staleCount} edited ${staleCount === 1 ? "file is" : "files are"} unverified`);
   const missing = report.families.filter(f => !f.found);
   if (missing.length > 0) reasons.push(`no report found for ${missing.map(f => f.family).join(", ")}`);
   if (excluded) reasons.push("a command only passed with files excluded from measurement");
@@ -76,6 +96,7 @@ export function coverageScanStatus(report: CoverageReport | null, scanning: bool
   if (scanning) return "Scanning…";
   if (failed) return report ? "Stale · scan failed" : "Scan failed";
   if (!report) return "Not scanned";
+  if (staleCoverageFileCount(report) > 0) return "Stale coverage";
   if (report.overall.lines_found <= 0) return report.truncated ? "Unmeasured · partial scan" : "Unmeasured";
   return coverageScanReasons(report, excluded).length > 0 ? "Partial coverage" : "Measured";
 }

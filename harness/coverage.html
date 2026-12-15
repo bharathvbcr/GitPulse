@@ -82,6 +82,32 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
             }
             if (knobs.scanDelay) return new Promise(resolve => setTimeout(() => resolve(report(mode === "measured")), knobs.scanDelay));
             if (mode === "ojas") return ojasReport();
+            if (mode === "stale") {
+              const mtime = Date.now() - 12 * 60_000;
+              return {
+                families: [
+                  { family: "rust", languages: ["Rust"], color_hex: "#dea584", expected_formats: ["lcov"], expected_paths: ["src-tauri/lcov.info"], found: true, suggested_commands: ["cargo llvm-cov --workspace --lcov --output-path src-tauri/lcov.info"], setup_commands: [], tool_ready: true, tool_detail: "", duration_hint: "" },
+                  { family: "javascript", languages: ["TypeScript"], color_hex: "#3178c6", expected_formats: ["lcov"], expected_paths: ["coverage/lcov.info"], found: true, suggested_commands: ["npm run coverage"], setup_commands: [], tool_ready: true, tool_detail: "", duration_hint: "" },
+                ],
+                files: [
+                  { path: "src-tauri/src/analyzer/coverage.rs", language: "Rust", color_hex: "#dea584", lines_found: 0, lines_hit: 0, percentage: 0, stale: true, artifact_mtime_ms: mtime },
+                  { path: "src/lib/coverage/explorer.ts", language: "TypeScript", color_hex: "#3178c6", lines_found: 0, lines_hit: 0, percentage: 0, stale: true, artifact_mtime_ms: mtime },
+                  { path: "src/lib/coverage/scripts.ts", language: "TypeScript", color_hex: "#3178c6", lines_found: 42, lines_hit: 38, percentage: 90.5, stale: false, artifact_mtime_ms: mtime },
+                  { path: "src/lib/coverage/format.ts", language: "TypeScript", color_hex: "#3178c6", lines_found: 18, lines_hit: 18, percentage: 100, stale: false, artifact_mtime_ms: mtime },
+                ],
+                languages: [
+                  { language: "TypeScript", color_hex: "#3178c6", files: 3, lines_found: 60, lines_hit: 56, percentage: 93.3 },
+                  { language: "Rust", color_hex: "#dea584", files: 1, lines_found: 120, lines_hit: 96, percentage: 80.0 },
+                ],
+                artifacts: [
+                  { path: "src-tauri/lcov.info", format: "lcov", family: "rust", skipped: false, totals: { lines_found: 120, lines_hit: 96, percentage: 80.0 }, stale_files: 1, artifact_mtime_ms: mtime },
+                  { path: "coverage/lcov.info", format: "lcov", family: "javascript", skipped: false, totals: { lines_found: 60, lines_hit: 56, percentage: 93.3 }, stale_files: 1, artifact_mtime_ms: mtime },
+                ],
+                overall: { lines_found: 180, lines_hit: 152, percentage: 84.4 },
+                truncated: false,
+                artifact_mtime_ms: mtime,
+              };
+            }
             // Measured files beside families that still owe a report: the
             // state in which the strip, not the wide pane, carries them.
             const measured = report(true);
@@ -93,7 +119,13 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
             try { resolve((knobs.runHandler ?? runResult)(args.args, args)); } catch (error) { reject(error); }
           }, runDelay));
           case "cmd_ai_coverage_report": aiCalls.push(args); if (knobs.aiHandler) return knobs.aiHandler(args); return { text: "1. Regenerate the JavaScript report: `npm run coverage`", reasoning: "", model: "fixture-model", base_url: "", context_window: 0, context_source: "fixture", prompt_tokens: 1, completion_tokens: 1, truncated: false, diff_truncated: false, diff_used_bytes: 0, diff_total_bytes: 0, budget: { planned_by_harness: false, before_tokens: 0, threshold_tokens: 0, insufficient: false, calibration_samples: 0 }, warnings: [] };
-          case "cmd_get_file_coverage": if (knobs.detailHandler) return knobs.detailHandler(args); return { path: args.filePath, language: "TypeScript", color_hex: "#3178c6", lines: [...[1, 4, 5, 6, 7, 8, 9].map(line_no => ({ line_no, hits: 1 })), ...(mode === "redistributed" ? [45, 46, 60] : [2, 3, 60]).map(line_no => ({ line_no, hits: 0 }))], totals, truncated: false, lines_truncated: false };
+          case "cmd_get_file_coverage": {
+            if (knobs.detailHandler) return knobs.detailHandler(args);
+            if (mode === "stale" && (args.filePath === "src-tauri/src/analyzer/coverage.rs" || args.filePath === "src/lib/coverage/explorer.ts")) {
+              return { path: args.filePath, language: args.filePath.endsWith(".rs") ? "Rust" : "TypeScript", color_hex: args.filePath.endsWith(".rs") ? "#dea584" : "#3178c6", lines: [], totals: { lines_found: 0, lines_hit: 0, percentage: 0 }, truncated: false, lines_truncated: false, stale: true, artifact_mtime_ms: Date.now() - 12 * 60_000 };
+            }
+            return { path: args.filePath, language: "TypeScript", color_hex: "#3178c6", lines: [...[1, 4, 5, 6, 7, 8, 9].map(line_no => ({ line_no, hits: 1 })), ...(mode === "redistributed" ? [45, 46, 60] : [2, 3, 60]).map(line_no => ({ line_no, hits: 0 }))], totals, truncated: false, lines_truncated: false };
+          }
           case "cmd_get_file_content": {
             if (knobs.contentHandler) return knobs.contentHandler(args);
             const content = Array.from({ length: 100 }, (_, i) => `export const line${i + 1} = ${i + 1};`).join("\n");

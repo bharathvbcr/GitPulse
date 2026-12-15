@@ -54,7 +54,7 @@
 
 use super::debouncer::Registration;
 use super::skip::PollSkip;
-use super::{event_has_signal, is_worktree_root, IgnoreRules};
+use super::{event_has_signal, is_coverage_artifact_path, is_worktree_root, IgnoreRules};
 use crate::engine::git_reader::FileStatus;
 use notify::{Event, RecursiveMode};
 use std::path::{Path, PathBuf};
@@ -252,6 +252,9 @@ impl EventFilter {
                 .ok()
                 .or_else(|| root_canonical.and_then(|root| path.strip_prefix(root).ok()));
             relative.is_some_and(|relative| {
+                if is_coverage_artifact_path(relative) {
+                    return false;
+                }
                 let printed = relative.to_string_lossy();
                 if cfg!(windows) {
                     rules.files.contains(printed.replace('\\', "/").as_str())
@@ -451,6 +454,8 @@ mod tests {
 
     /// Main produced no event at all for a nested ignored file (the backend
     /// discarded every nested path), so forwarding one is a new cost.
+    /// Known coverage artifacts are explicitly exempted so regenerating a
+    /// gitignored report triggers `ChangeKind::Coverage`.
     #[test]
     fn a_write_to_a_listed_ignored_nested_file_forwards_nothing() {
         let temp = tempfile::TempDir::new().unwrap();
@@ -458,13 +463,21 @@ mod tests {
         let filter = filter(&root, RecursiveMode::Recursive);
         with_files(
             &filter,
-            &["crates/p/lcov.info", ".claude/settings.local.json"],
+            &[
+                "crates/p/debug.log",
+                "crates/p/lcov.info",
+                ".claude/settings.local.json",
+            ],
         );
-        assert!(!filter.admit(&write(root.join("crates/p/lcov.info"))));
+        assert!(!filter.admit(&write(root.join("crates/p/debug.log"))));
         assert!(!filter.admit(&write(root.join(".claude/settings.local.json"))));
+        // Known coverage artifacts are admitted even when gitignored.
+        assert!(filter.admit(&write(root.join("crates/p/lcov.info"))));
+        assert!(filter.admit(&write(root.join("target/llvm-cov/lcov.info"))));
+        assert!(filter.admit(&write(root.join("coverage/coverage-final.json"))));
         // Not listed: forwarded, as is a tracked nested file.
         assert!(filter.admit(&write(root.join("crates/p/Cargo.toml"))));
-        assert!(filter.admit(&write(root.join("crates/p/lcov.info.bak"))));
+        assert!(filter.admit(&write(root.join("crates/p/debug.log.bak"))));
     }
 
     /// An editor's atomic save writes a temporary file and renames it over the

@@ -5,10 +5,11 @@ import {
   coverageFamilyViews,
   missingCoveragePipelines,
   setupCoverageCommands,
+  staleCoveragePipelines,
   suggestedCoverageCommands,
 } from "./scripts";
 import { tokenizeCommand } from "../terminal/tokenize";
-import type { CoverageFamilyStatus } from "./types";
+import type { CoverageArtifact, CoverageFamilyStatus, FileCoverageSummary } from "./types";
 
 function family(overrides: Partial<CoverageFamilyStatus> = {}): CoverageFamilyStatus {
   return {
@@ -403,13 +404,79 @@ describe("coverageFamilyViews (one decision point)", () => {
     expect(ready.commands).toEqual([".venv/bin/python -m pytest --cov --cov-report=xml"]);
   });
 
-  it("offers nothing for a family that already has a report", () => {
-    const [view] = coverageFamilyViews([
-      family({ family: "go", found: true, tool_ready: true, suggested_commands: ["go test ./..."] }),
-    ]);
+  it("retains rerun pipeline and commands for a family that already has a report while missingCoveragePipelines excludes it", () => {
+    const goFamily = family({
+      family: "go",
+      languages: ["Go"],
+      found: true,
+      tool_ready: true,
+      suggested_commands: ["go test ./..."],
+    });
+    const [view] = coverageFamilyViews([goFamily]);
     expect(view.found).toBe(true);
-    expect(view.pipeline).toBeNull();
-    expect(view.commands).toEqual([]);
+    expect(view.stale).toBe(false);
+    expect(view.staleFiles).toBe(0);
+    expect(view.pipeline?.steps).toEqual([
+      { family: "go", kind: "generate", command: "go test ./..." },
+    ]);
+    expect(view.commands).toEqual(["go test ./..."]);
+    expect(missingCoveragePipelines([goFamily])).toEqual([]);
+  });
+
+  it("tags families with stale files or artifacts and exposes staleCoveragePipelines", () => {
+    const rust = family({
+      family: "rust",
+      languages: ["Rust"],
+      found: true,
+      tool_ready: true,
+      suggested_commands: ["cargo llvm-cov --workspace --lcov --output-path lcov.info"],
+    });
+    const js = family({
+      family: "javascript",
+      languages: ["TypeScript", "JavaScript"],
+      found: true,
+      tool_ready: true,
+      suggested_commands: ["npm run coverage"],
+    });
+    const artifacts: CoverageArtifact[] = [
+      {
+        path: "lcov.info",
+        format: "lcov",
+        family: "rust",
+        skipped: false,
+        totals: { lines_found: 10, lines_hit: 8, percentage: 80 },
+        stale_files: 2,
+      },
+    ];
+    const files: FileCoverageSummary[] = [
+      {
+        path: "src/lib.rs",
+        language: "Rust",
+        color_hex: "#dea584",
+        lines_found: 0,
+        lines_hit: 0,
+        percentage: 0,
+        stale: true,
+      },
+      {
+        path: "src/main.rs",
+        language: "Rust",
+        color_hex: "#dea584",
+        lines_found: 0,
+        lines_hit: 0,
+        percentage: 0,
+        stale: true,
+      },
+    ];
+
+    const views = coverageFamilyViews([rust, js], artifacts, files);
+    expect(views[0].stale).toBe(true);
+    expect(views[0].staleFiles).toBe(2);
+    expect(views[1].stale).toBe(false);
+    expect(views[1].staleFiles).toBe(0);
+
+    const stalePipelines = staleCoveragePipelines([rust, js], artifacts, files);
+    expect(stalePipelines.map((p) => p.family)).toEqual(["rust"]);
   });
 
   it("survives hostile family payloads without inventing an offer", () => {

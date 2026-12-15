@@ -116,4 +116,31 @@ describe("coverage exploration", () => {
     const unmeasured = { ...base, truncated: true, overall: { lines_found: 0, lines_hit: 0, percentage: 0 } };
     expect(coverageScanStatus(unmeasured, false, false, false)).toBe("Unmeasured · partial scan");
   });
+
+  it("filters stale files, sorts them first, and reports Stale coverage with exact unverified count", () => {
+    const staleFile: FileCoverageSummary = { ...file("src/edited.ts", 0, 0), stale: true };
+    const list = [file("src/Good.ts", 10, 10), staleFile, file("src/b.ts", 0, 2)];
+    expect(filterCoverageFiles(list, "", "", "stale", "path").map(f => f.path)).toEqual(["src/edited.ts"]);
+    expect(filterCoverageFiles(list, "", "", "all", "missed").map(f => f.path)).toEqual(["src/edited.ts", "src/b.ts", "src/Good.ts"]);
+    expect(filterCoverageFiles(list, "", "", "missed", "missed").map(f => f.path)).toEqual(["src/b.ts"]);
+
+    const staleReport: CoverageReport = {
+      files: list,
+      families: [family("javascript", true)],
+      languages: [],
+      artifacts: [{ ...artifact(false), stale_files: 1 }],
+      overall: { lines_found: 12, lines_hit: 10, percentage: 83.3 },
+      truncated: false,
+    };
+    expect(coverageScanStatus(staleReport, false, false, false)).toBe("Stale coverage");
+    expect(coverageScanReasons(staleReport, false)).toEqual(["1 edited file is unverified"]);
+
+    const allStaleReport: CoverageReport = {
+      ...staleReport,
+      files: [staleFile, { ...file("src/edited2.ts", 0, 0), stale: true }],
+      overall: { lines_found: 0, lines_hit: 0, percentage: 0 },
+    };
+    expect(coverageScanStatus(allStaleReport, false, false, false)).toBe("Stale coverage");
+    expect(coverageScanReasons(allStaleReport, false)).toEqual(["2 edited files are unverified"]);
+  });
 });

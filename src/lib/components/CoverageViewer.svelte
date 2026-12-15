@@ -15,7 +15,9 @@
       a.language === b.language &&
       a.lines_found === b.lines_found &&
       a.lines_hit === b.lines_hit &&
-      a.percentage === b.percentage
+      a.percentage === b.percentage &&
+      Boolean(a.stale) === Boolean(b.stale) &&
+      (a.artifact_mtime_ms ?? null) === (b.artifact_mtime_ms ?? null)
     );
   }
 </script>
@@ -50,6 +52,7 @@
     coverageBarColor,
     coverageHitClass,
     formatCoveragePercent,
+    formatRelativeAge,
   } from "../coverage/format";
   import { buildHitMap, fetchFileCoverage, hitBadgeClass } from "../coverage/fileCoverage";
   import {
@@ -95,7 +98,16 @@
   import ListPreviewToggle from "./ListPreviewToggle.svelte";
   import { LIST_PREVIEW_ROWS, previewSlice } from "../ui/previewList";
   import CoverageAgentPrompt from "./CoverageAgentPrompt.svelte";
-  import { filterCoverageFiles, missedLineBlocks, moveMissedBlock, coverageScanReasons, coverageScanStatus, type CoverageFilter, type CoverageSort } from "../coverage/explorer";
+  import {
+    filterCoverageFiles,
+    missedLineBlocks,
+    moveMissedBlock,
+    coverageScanReasons,
+    coverageScanStatus,
+    staleCoverageFileCount,
+    type CoverageFilter,
+    type CoverageSort,
+  } from "../coverage/explorer";
   import { isImeComposition } from "../keyboard/imeGuard";
 
   let report: CoverageReport | null = $state(null);
@@ -109,6 +121,8 @@
   let contentError = $state<string | null>(null);
   let isLoadingFile = $state(false);
   let fileLoaded = $state(false);
+  let fileStale = $state(false);
+  let fileArtifactMtimeMs = $state<number | null>(null);
   let linesTruncated = $state(false);
   let scanTruncated = $state(false);
   let reportVersion = $state(0);
@@ -139,7 +153,11 @@
   const visibleFiles = $derived.by(() => filterCoverageFiles(report?.files ?? [], fileQuery, languageFilter, coverageFilter, fileSort));
   const filterLanguages = $derived.by(() => [...new Set(report?.files.map(file => file.language) ?? [])].sort());
   const selectedFile = $derived.by(() => report?.files.find(file => file.path.toLowerCase() === selectedPath?.toLowerCase()));
-  const missedBlocks = $derived(isLoadingFile || !fileLoaded || fileError ? [] : missedLineBlocks(hitMap, sourceLines.length));
+  const isSelectedFileStale = $derived(selectedFile?.stale === true || fileStale);
+  const selectedFileArtifactAge = $derived(
+    formatRelativeAge(fileArtifactMtimeMs ?? selectedFile?.artifact_mtime_ms ?? report?.artifact_mtime_ms),
+  );
+  const missedBlocks = $derived(isLoadingFile || !fileLoaded || fileError || isSelectedFileStale ? [] : missedLineBlocks(hitMap, sourceLines.length));
   const activeBlockIndex = $derived(missedBlocks.findIndex(block => block.start === activeMissed));
   const activeBlock = $derived(missedBlocks[activeBlockIndex]);
   const selectedVisible = $derived(visibleFiles.some(file => file.path === selectedFile?.path));
@@ -407,27 +425,46 @@
    * re-derives runnability from the raw family rows.
    */
   let familyViews = $derived.by<CoverageFamilyView[]>(() =>
-    coverageFamilyViews((report as CoverageReport | null)?.families),
+    coverageFamilyViews(
+      (report as CoverageReport | null)?.families,
+      (report as CoverageReport | null)?.artifacts,
+      (report as CoverageReport | null)?.files,
+    ),
   );
   let missingPipelines = $derived.by<MissingCoveragePipeline[]>(() =>
     familyViews
+      .filter((view) => !view.found)
       .map((view) => view.pipeline)
       .filter((pipeline): pipeline is MissingCoveragePipeline => pipeline !== null),
   );
+  let stalePipelines = $derived.by<MissingCoveragePipeline[]>(() =>
+    familyViews
+      .filter((view) => view.stale)
+      .map((view) => view.pipeline)
+      .filter((pipeline): pipeline is MissingCoveragePipeline => pipeline !== null),
+  );
+  let staleFileCount = $derived(staleCoverageFileCount(report as CoverageReport | null));
+  let reportAgeLabel = $derived(formatRelativeAge((report as CoverageReport | null)?.artifact_mtime_ms));
+  let selectedFileFamilyView = $derived.by<CoverageFamilyView | null>(() => {
+    const lang = selectedFile?.language;
+    if (!lang) return null;
+    return familyViews.find((view) => view.status.languages.includes(lang)) ?? null;
+  });
   /**
-   * The strip renders the families that still owe a report; the rest are
-   * summarised by count. Split here rather than in the template so the two
-   * halves cannot disagree about which family belongs to which.
+   * The strip renders the families that still owe a report or have stale files;
+   * the rest are summarised by count. Split here rather than in the template so
+   * the two halves cannot disagree about which family belongs to which.
    */
   let unfoundViews = $derived(familyViews.filter((view) => !view.found));
-  let foundViews = $derived(familyViews.filter((view) => view.found));
+  let staleFoundViews = $derived(familyViews.filter((view) => view.found && view.stale));
+  let foundViews = $derived(familyViews.filter((view) => view.found && !view.stale));
   /**
    * A scan landed and no artifact contributed a file. The wide pane then
    * carries the per-family guidance, so the strip and the file sidebar do not
    * repeat it.
    */
   let noCoverageFiles = $derived(((report as CoverageReport | null)?.files.length ?? -1) === 0);
-  let stripFamilies = $derived(noCoverageFiles ? [] : unfoundViews);
+  let stripFamilies = $derived(noCoverageFiles ? [] : [...unfoundViews, ...staleFoundViews]);
   /** The family whose pipeline is running, so only its button says "Running…". */
   let activeFamily = $state<string | null>(null);
   /**
@@ -1176,7 +1213,7 @@
 
   async function runCoverageFamily(familyName: string) {
     if (runningMissing || runningAll || anyScriptRunning || issueSubmitting) return;
-    const pipeline = missingPipelines.find((item) => item.family === familyName);
+    const pipeline = familyViews.find((item) => item.family === familyName)?.pipeline;
     if (!pipeline) return;
     runningMissing = true;
     const guard = beginOps();
@@ -1191,6 +1228,30 @@
       // early returns used to skip the rescan, so the panel went on showing
       // the tree as it was before the command ran.
       if (guard.isLive()) rescan();
+    }
+  }
+
+  async function runStaleCoverage() {
+    if (
+      runningMissing ||
+      runningAll ||
+      anyScriptRunning ||
+      issueSubmitting ||
+      stalePipelines.length === 0
+    ) return;
+    runningMissing = true;
+    const batchGuard = beginOps();
+    const batch = stalePipelines;
+    try {
+      for (const pipeline of batch) {
+        if (!batchGuard.isLive()) return;
+        activeFamily = pipeline.family;
+        await runCoveragePipeline(pipeline, { rescan: false, guard: batchGuard });
+      }
+    } finally {
+      runningMissing = false;
+      activeFamily = null;
+      if (batchGuard.isLive()) rescan();
     }
   }
 
@@ -1302,6 +1363,8 @@
       sourceLines = [];
       hitMap = new Map();
       fileLoaded = false;
+      fileStale = false;
+      fileArtifactMtimeMs = null;
       linesTruncated = false;
       scanTruncated = false;
       // Hydrate last-known data synchronously so a revisit renders instantly;
@@ -1353,6 +1416,8 @@
         hitMap = new Map();
         contentError = null;
         fileLoaded = false;
+        fileStale = false;
+        fileArtifactMtimeMs = null;
         linesTruncated = false;
         scanTruncated = false;
         return;
@@ -1366,6 +1431,8 @@
       fileError = null;
       contentError = null;
       fileLoaded = false;
+      fileStale = false;
+      fileArtifactMtimeMs = null;
       linesTruncated = false;
       scanTruncated = false;
       void (async () => {
@@ -1391,7 +1458,9 @@
             ),
           ]);
           if (cancelled) return;
-          hitMap = buildHitMap(detail.lines);
+          fileStale = detail.stale === true;
+          fileArtifactMtimeMs = detail.artifact_mtime_ms ?? null;
+          hitMap = detail.stale ? new Map() : buildHitMap(detail.lines);
           linesTruncated = detail.lines_truncated;
           // The backend flags a capped scan explicitly so absence here reads as
           // "unknown", not "uncovered"; surfacing it keeps that contract.
@@ -1518,13 +1587,21 @@
       {#if scanReasons.length > 0}
         <span class="text-meta text-warn truncate min-w-0" title={scanStatusTitle}>{scanReasons[0]}{scanReasons.length > 1 ? ` · +${scanReasons.length - 1} more` : ""}</span>
       {/if}
-      <!-- Qualifies a report that was read. With nothing parsed there is no
-           artifact whose age could be unknown, and the caveat was noise. -->
+      <!-- Qualifies a report that was read. Shows real report age when the
+           scanner returned an artifact mtime, falling back to "Artifact age unknown"
+           for legacy reports without timestamps. -->
       {#if report?.artifacts.some((artifact) => !artifact.skipped)}
-        <span
-          class="text-meta text-faint shrink-0"
-          title="The scanner does not receive artifact generation timestamps or test outcomes, so it cannot say how old a report on disk is."
-        >Artifact age unknown</span>
+        {#if reportAgeLabel}
+          <span
+            class="text-meta text-faint shrink-0"
+            title={report.artifact_mtime_ms ? `Coverage artifact updated ${new Date(report.artifact_mtime_ms).toLocaleString()}` : undefined}
+          >Report updated {reportAgeLabel}</span>
+        {:else}
+          <span
+            class="text-meta text-faint shrink-0"
+            title="The scanner does not receive artifact generation timestamps or test outcomes, so it cannot say how old a report on disk is."
+          >Artifact age unknown</span>
+        {/if}
       {/if}
       {#if scanError}<button type="button" class="gp-btn shrink-0" data-size="sm" disabled={isScanning} onclick={rescan}>Try again</button>{/if}
     {/snippet}
@@ -1569,11 +1646,30 @@
           <Bug size={13} />
         {/if}
       </button>
-      {#if missingPipelines.length > 0}
+      {#if stalePipelines.length > 0}
         <button
           type="button"
           class="gp-btn"
           data-variant="primary"
+          data-size="sm"
+          title="Regenerate coverage for languages with files edited since the last report"
+          onclick={() => void runStaleCoverage()}
+          disabled={runControlsDisabled}
+        >
+          {#if runningMissing}
+            <LoaderCircle size={11} class="animate-spin" />
+            Running…
+          {:else}
+            <RefreshCw size={11} />
+            Regenerate stale ({staleFileCount})
+          {/if}
+        </button>
+      {/if}
+      {#if missingPipelines.length > 0}
+        <button
+          type="button"
+          class="gp-btn"
+          data-variant={stalePipelines.length > 0 ? "secondary" : "primary"}
           data-size="sm"
           title="Generate each missing language with Manvi. Rust needs cargo-llvm-cov; a full run can take several minutes."
           onclick={() => void runMissingCoverage()}
@@ -1675,7 +1771,11 @@
           <div data-coverage-family={view.family} class="flex flex-wrap items-center gap-x-1.5 gap-y-1 min-w-0 max-w-full" title="{view.status.expected_formats.join(', ')} · {view.status.expected_paths.join(', ')}">
             <span class="w-2 h-2 rounded-full shrink-0" style="background-color: {view.status.color_hex}"></span>
             <span class="text-textPrimary/80 shrink-0">{view.status.languages.join(", ") || view.label}</span>
-            <span class="text-faint shrink-0">no report</span>
+            {#if view.stale}
+              <span class="text-warn shrink-0">{view.staleFiles} {view.staleFiles === 1 ? "file" : "files"} stale</span>
+            {:else}
+              <span class="text-faint shrink-0">no report</span>
+            {/if}
             {#if view.toolDetail}
               <span class="text-warn truncate min-w-0 max-w-[32rem]" data-width-cap="one truncating line of tool output beside the family label" title={view.toolDetail}>{view.toolDetail}</span>
             {/if}
@@ -1809,14 +1909,37 @@
            80.2% Go paint near-identical fills: the one comparison this row
            exists to support was the one it could not be read for. -->
       {#each report.languages as lang (lang.language)}
-        <div class="shrink-0 w-44" title="{lang.language}: {lang.lines_hit.toLocaleString()} of {lang.lines_found.toLocaleString()} lines across {lang.files} {lang.files === 1 ? 'file' : 'files'}">
-          <div class="flex items-center justify-between gap-2 mb-1">
+        {@const langFamily = familyViews.find((v) => v.status.languages.includes(lang.language))}
+        <div class="shrink-0 w-52" title="{lang.language}: {lang.lines_hit.toLocaleString()} of {lang.lines_found.toLocaleString()} lines across {lang.files} {lang.files === 1 ? 'file' : 'files'}">
+          <div class="flex items-center justify-between gap-1.5 mb-1">
             <span class="flex items-center gap-1.5 min-w-0">
               <span class="w-2 h-2 rounded-full shrink-0" style="background-color: {lang.color_hex}"></span>
               <span class="truncate text-textPrimary/80">{lang.language}</span>
               <span class="text-micro text-faint shrink-0">{lang.files}</span>
+              {#if langFamily?.stale}
+                <span class="text-micro text-warn shrink-0" title={`${langFamily.staleFiles} edited since last run`}>{langFamily.staleFiles} stale</span>
+              {/if}
             </span>
-            <span class="tabular-nums shrink-0" style="color: {coverageBarColor(lang.percentage)}">{formatCoveragePercent(lang.percentage)}</span>
+            <span class="flex items-center gap-1 shrink-0">
+              <span class="tabular-nums" style="color: {coverageBarColor(lang.percentage)}">{formatCoveragePercent(lang.percentage)}</span>
+              {#if langFamily?.pipeline}
+                <button
+                  type="button"
+                  class="gp-icon-btn"
+                  data-size="sm"
+                  aria-label="Run {langFamily.label} coverage"
+                  title={langFamily.durationHint || `Rerun ${langFamily.label} coverage`}
+                  disabled={runControlsDisabled}
+                  onclick={() => void runCoverageFamily(langFamily.family)}
+                >
+                  {#if activeFamily === langFamily.family}
+                    <LoaderCircle size={10} class="animate-spin" />
+                  {:else}
+                    <Play size={10} />
+                  {/if}
+                </button>
+              {/if}
+            </span>
           </div>
           <div data-coverage-bar={lang.language} class="h-1.5 rounded-full bg-surfaceHover overflow-hidden">
             <div
@@ -1856,7 +1979,7 @@
               <option value="">All languages</option>{#each filterLanguages as language}<option value={language}>{language}</option>{/each}
             </select>
             <select aria-label="Filter coverage gaps" bind:value={coverageFilter} class="gp-select flex-1 min-w-0">
-              <option value="all">All files</option><option value="missed">With missed lines</option><option value="below80">Below 80%</option>
+              <option value="all">All files</option><option value="stale">Edited since last run</option><option value="missed">With missed lines</option><option value="below80">Below 80%</option>
             </select>
           </div>
           <select aria-label="Sort coverage files" bind:value={fileSort} class="gp-select w-full">
@@ -1879,7 +2002,9 @@
               <button
                 type="button"
                 onclick={() => selectFile(file.path)}
-                aria-label={`${file.path}, ${file.lines_found > 0 ? formatCoveragePercent(file.percentage) : 'unmeasured'}, ${Math.max(0, file.lines_found - file.lines_hit)} missed lines`}
+                aria-label={file.stale
+                  ? `${file.path}, stale, edited since last coverage run`
+                  : `${file.path}, ${file.lines_found > 0 ? formatCoveragePercent(file.percentage) : 'unmeasured'}, ${Math.max(0, file.lines_found - file.lines_hit)} missed lines`}
                 aria-current={selectedPath === file.path ? "true" : undefined}
                 style:height={`${rowHeight("coverageFile", $densityStore)}px`}
                 class="w-full px-2.5 rounded-full text-left flex items-center gap-2 transition-colors {selectedPath === file.path ? 'bg-accent/15 ring-1 ring-inset ring-accent/30' : 'hover:bg-surfaceHover'}"
@@ -1890,7 +2015,11 @@
                       >{label.dir}</span
                     >{/if}</span
                 >
-                <span class="tabular-nums shrink-0" title={`${Math.max(0, file.lines_found - file.lines_hit)} missed lines`} style="color: {coverageBarColor(file.percentage)}">{file.lines_found > 0 ? formatCoveragePercent(file.percentage) : "—"}</span>
+                {#if file.stale}
+                  <span class="gp-chip shrink-0" data-tone="warn" data-kind="label" title="Edited after coverage report was written">Stale</span>
+                {:else}
+                  <span class="tabular-nums shrink-0" title={`${Math.max(0, file.lines_found - file.lines_hit)} missed lines`} style="color: {coverageBarColor(file.percentage)}">{file.lines_found > 0 ? formatCoveragePercent(file.percentage) : "—"}</span>
+                {/if}
               </button>
             {/if}
           {/snippet}
@@ -1969,15 +2098,49 @@
             <button type="button" class="gp-btn" data-size="sm" aria-label="Previous missed block" title={prevBlockTip} aria-keyshortcuts="Alt+ArrowUp" disabled={!missedBlocks.length} onclick={() => jumpMissed(-1)}>↑ Prev</button>
             <button type="button" class="gp-btn" data-size="sm" aria-label="Next missed block" title={nextBlockTip} aria-keyshortcuts="Alt+ArrowDown" disabled={!missedBlocks.length} onclick={() => jumpMissed(1)}>↓ Next</button>
           </div>
-          <span class="text-meta text-textMuted shrink-0 tabular-nums" role="status">{isLoadingFile ? "Loading line details…" : !fileLoaded || fileError ? "Line details unavailable" : missedBlocks.length ? `${activeBlockIndex < 0 ? missedBlocks.length : `${activeBlockIndex + 1} of ${missedBlocks.length}`} missed blocks${activeBlock ? ` · lines ${activeBlock.start}–${activeBlock.end}` : ""}` : "No missed lines in available details"}</span>
+          <span class="text-meta text-textMuted shrink-0 tabular-nums" role="status">{isLoadingFile ? "Loading line details…" : !fileLoaded || fileError ? "Line details unavailable" : isSelectedFileStale ? "Coverage stale · edited after last run" : missedBlocks.length ? `${activeBlockIndex < 0 ? missedBlocks.length : `${activeBlockIndex + 1} of ${missedBlocks.length}`} missed blocks${activeBlock ? ` · lines ${activeBlock.start}–${activeBlock.end}` : ""}` : "No missed lines in available details"}</span>
+          {#if isSelectedFileStale}
+            <span class="gp-chip shrink-0" data-tone="warn" data-kind="label">Stale</span>
+          {/if}
           {#if selectedFile && !selectedVisible}<span class="text-meta text-textMuted shrink-0">Selected file is outside the current filters.</span>{/if}
           <span class="w-px self-stretch bg-border/60 shrink-0" aria-hidden="true"></span>
           <div class="flex items-center gap-2 text-micro text-textMuted shrink-0" aria-label="Gutter legend">
             <span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-ok/50"></span> hit</span>
             <span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-danger/50"></span> missed</span>
-            <span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-unknown/30"></span> uninstrumented</span>
+            <span class="flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-unknown/30"></span> {isSelectedFileStale ? "unverified" : "uninstrumented"}</span>
           </div>
           {#if selectedFile}<button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => (selectedScope = true)}>Improve this file’s coverage</button>{/if}
+        </div>
+      {/if}
+      {#if isSelectedFileStale && !noCoverageFiles}
+        <div class="px-4 py-1.5 font-sans shrink-0" data-coverage-stale-banner>
+          <div class="gp-notice text-meta" data-tone="warn" role="status">
+            <TriangleAlert size={12} class="mt-px shrink-0" style="color: var(--gp-notice-ink)" />
+            <div class="min-w-0 flex-1">
+              <span class="font-medium">Edited since last coverage run</span>
+              <span class="text-textMuted">
+                — line hits were cleared so stale data is not shown as verified.{selectedFileArtifactAge ? ` Last report: ${selectedFileArtifactAge}.` : ""}
+              </span>
+            </div>
+            {#if selectedFileFamilyView?.pipeline}
+              <button
+                type="button"
+                class="gp-btn shrink-0"
+                data-size="sm"
+                title={selectedFileFamilyView.durationHint || `Run ${selectedFileFamilyView.label} coverage`}
+                disabled={runControlsDisabled}
+                onclick={() => void runCoverageFamily(selectedFileFamilyView.family)}
+              >
+                {#if activeFamily === selectedFileFamilyView.family}
+                  <LoaderCircle size={11} class="animate-spin" />
+                  Running…
+                {:else}
+                  <Play size={11} />
+                  Run {selectedFileFamilyView.label} coverage
+                {/if}
+              </button>
+            {/if}
+          </div>
         </div>
       {/if}
       {#if scanTruncated && !noCoverageFiles}
@@ -2103,7 +2266,7 @@
         <VirtualList items={sourceLines} contentWidth bind:scrollTop={sourceScrollTop} rowHeight={rowHeight("coverageSource", $densityStore)} overscan={15} class="flex-1 min-h-0">
           {#snippet row(line, index)}
             {#if line !== undefined}
-              {@const hits = hitMap.get(index + 1)}
+              {@const hits = isSelectedFileStale ? undefined : hitMap.get(index + 1)}
               <div data-coverage-line={index + 1} data-missed-active={activeBlock && index + 1 >= activeBlock.start && index + 1 <= activeBlock.end ? "true" : undefined} class="flex items-center hover:bg-surfaceHover/40 {coverageHitClass(hits)}" class:ring-1={activeBlock && index + 1 >= activeBlock.start && index + 1 <= activeBlock.end} class:ring-inset={!!activeBlock} class:ring-accent={!!activeBlock} style:height={`${rowHeight("coverageSource", $densityStore)}px`}>
                 <span class="w-10 px-2 text-right text-faint text-micro select-none shrink-0">{index + 1}</span>
                 <span class={hitBadgeClass(hits)}>{hits === undefined ? "·" : hits}</span>
