@@ -35,6 +35,9 @@ pub use hooks::{
     cancel as cancel_hooked_git, is_cancelled as is_hooked_git_cancelled, HOOK_TIMEOUT,
 };
 
+pub(crate) mod remote_ops;
+pub use remote_ops::{build_ssh_command, cancel as cancel_remote_op, ssh_command_for_repo};
+
 mod preflight;
 pub use preflight::{
     git_preflight, require_git_for_clone, GitPreflight, GitPreflightStatus, MIN_CLONE_GIT_VERSION,
@@ -1542,9 +1545,63 @@ pub fn git_text_with_timeout(
     Ok(text_from_bytes(bytes))
 }
 
-/// Runs network-bound git plumbing in `repo` under [`NETWORK_TIMEOUT`].
+/// Runs network-bound git plumbing in `repo` under [`NETWORK_TIMEOUT`] with
+/// non-interactive OpenSSH guards (`GIT_SSH_COMMAND`) and a cancellable
+/// [`remote_ops::RemoteObserver`] registered for [`cancel_remote_op`].
 pub fn git_text_network(repo: &Path, args: &[&str]) -> Result<String, CommandError> {
-    git_text_with_timeout(repo, args, NETWORK_TIMEOUT)
+    git_network_with_timeout(repo, args, NETWORK_TIMEOUT)
+}
+
+/// Runs a network-bound git command in `repo` under `timeout`, injecting
+/// non-interactive OpenSSH guards (`BatchMode=yes`, `ConnectTimeout=15`) via
+/// `GIT_SSH_COMMAND` (preserving any configured `core.sshCommand`) and
+/// observing [`cancel_remote_op`] so stalled transfers can be aborted cleanly.
+pub fn git_network_with_timeout(
+    repo: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<String, CommandError> {
+    crate::repository_trust::require_git_safe(repo)?;
+    let sub = subcommand(args);
+    let label = format!("git {sub}");
+    let ssh_cmd = remote_ops::ssh_command_for_repo(repo);
+    let remote_run = remote_ops::RemoteRun::enter(repo);
+    let hooked_run = hooks::hooks_run_by(sub).map(|_| hooks::HookedRun::enter(repo));
+    let mut cmd = git_command(Some(repo), args);
+    cmd.env("GIT_SSH_COMMAND", &ssh_cmd);
+    let mut observer = remote_ops::RemoteObserver::new(&remote_run, hooked_run.as_ref());
+    let _keep_deadline_prefix = KeepDeadlinePrefix::enter();
+    let out = run_observed(
+        &mut cmd,
+        &label,
+        timeout,
+        None,
+        MAX_OUTPUT_BYTES,
+        &mut observer,
+    )?;
+    if out.cancelled {
+        if remote_run.is_cancelled() {
+            return Err(remote_ops::cancelled_error(sub));
+        }
+        return Err(hooks::cancelled_message(repo, sub).into());
+    }
+    if let Some(reason) = out.incomplete {
+        return Err(incomplete_is_failure(sub, reason).into());
+    }
+    if out.success {
+        return Ok(text_from_bytes(out.stdout));
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let diagnosis = if stderr.trim().is_empty() {
+        stdout.trim()
+    } else {
+        stderr.trim()
+    };
+    if !diagnosis.is_empty() {
+        return Err(clamp_failure_message(diagnosis, sub).into());
+    }
+    Err(format!("git {sub} failed with status {}", out.status_code).into())
 }
 
 /// The git command `args` runs, past any global options before it, for the

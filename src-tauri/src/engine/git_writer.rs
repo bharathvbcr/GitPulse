@@ -1,6 +1,6 @@
 use crate::engine::git_cli::{
-    git_captured, git_captured_with_stdin, git_global_observed_with_env, git_text,
-    git_text_network, git_with_stdin, git_with_timeout, is_transient_git_lock_error,
+    git_captured, git_captured_with_stdin, git_global_observed_with_env, git_network_with_timeout,
+    git_text, git_text_network, git_with_stdin, is_transient_git_lock_error,
     resolve_git_common_dir, resolve_git_dir, sandbox_join, validate_repo,
 };
 use crate::engine::git_reader::{config_snapshot, config_snapshot_fresh};
@@ -8,6 +8,7 @@ use crate::engine::process::{
     is_deferred_under_load, is_slot_wait_timeout, with_background_processes, BoundedRun,
     OutputStream, ProcessObserver, NETWORK_TIMEOUT,
 };
+use crate::engine::remote_error::classify_repo_remote_failure;
 use crate::ipc_error::CommandError;
 use crate::leak_scan::range::{guard_push as guard_pushed_secrets, PushRefs};
 use crate::leak_scan::staged::guard_commit as guard_staged_secrets;
@@ -2896,7 +2897,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
             }
         };
         match with_background_processes(|| {
-            git_with_timeout(&repo, &AUTO_FETCH_ARGV[1..], AUTO_FETCH_TIMEOUT)
+            git_network_with_timeout(&repo, &AUTO_FETCH_ARGV[1..], AUTO_FETCH_TIMEOUT)
         }) {
             Ok(_) => Ok(AutoFetchOutcome::Fetched),
             Err(error)
@@ -2905,7 +2906,13 @@ Unset the local override with `git config --local --unset-all user.name` and \
             {
                 skipped("the app is busy; deferred to the next interval")
             }
-            Err(error) => Err(error),
+            Err(error) => Err(classify_repo_remote_failure(
+                &repo,
+                "auto_fetch",
+                None,
+                None,
+                error,
+            )),
         }
     }
 
@@ -2915,13 +2922,14 @@ Unset the local override with `git config --local --unset-all user.name` and \
         let _guard = _repo_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(r) = remote {
+        let result = if let Some(r) = remote {
             crate::engine::remotes::require_configured(&repo, r)?;
             validate_ref_name(r)?;
             git_text_network(&repo, &["fetch", r])
         } else {
             git_text_network(&repo, &["fetch", "--all", "--prune"])
-        }
+        };
+        result.map_err(|err| classify_repo_remote_failure(&repo, "fetch", remote, None, err))
     }
 
     /// The line a confirmed commit-graph write runs, program included: the one
@@ -3254,6 +3262,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         // commits, and either one writes the configured identity.
         Self::refuse_fixture_identity(&repo, false)?;
         git_text_network(&repo, &Self::pull_argv(remote, branch, rebase))
+            .map_err(|err| classify_repo_remote_failure(&repo, "pull", remote, branch, err))
     }
 
     /// `pull.rebase` as configured for `repo` (`true`, `false`, `merges`,
@@ -3362,6 +3371,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         guard_pushed_secrets(&repo, repository, PushRefs::Branch(branch), secrets)?;
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         git_text_network(&repo, &refs)
+            .map_err(|err| classify_repo_remote_failure(&repo, "push", repository, branch, err))
     }
 
     /// Pushes exactly one tag ref. Using a fully-qualified refspec avoids an

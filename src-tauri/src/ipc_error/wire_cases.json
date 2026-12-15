@@ -54,5 +54,65 @@
     "kind": "editor_not_found",
     "message": "Cursor is not installed: no `cursor` command was found. Install it, or choose another editor in Settings.",
     "detail": { "editor": "cursor" }
+  },
+  {
+    "kind": "remote_auth_failed",
+    "message": "git@github.com: Permission denied (publickey).\nfatal: Could not read from remote repository.",
+    "detail": {
+      "branch": null,
+      "can_force_with_lease": false,
+      "host": "github.com",
+      "operation": "fetch",
+      "remote": "origin",
+      "transport": "ssh"
+    }
+  },
+  {
+    "kind": "remote_host_key_untrusted",
+    "message": "Host key verification failed.\nfatal: Could not read from remote repository.",
+    "detail": {
+      "branch": "main",
+      "can_force_with_lease": false,
+      "host": "git.corp.internal",
+      "operation": "pull",
+      "remote": "origin",
+      "transport": "ssh"
+    }
+  },
+  {
+    "kind": "remote_non_fast_forward",
+    "message": "! [rejected] feat/rebased -> feat/rebased (non-fast-forward)",
+    "detail": {
+      "branch": "feat/rebased",
+      "can_force_with_lease": true,
+      "host": "github.com",
+      "operation": "push",
+      "remote": "origin",
+      "transport": "https"
+    }
+  },
+  {
+    "kind": "remote_unreachable",
+    "message": "fatal: unable to access 'https://git.internal.example/org/repo.git/': Could not resolve host: git.internal.example",
+    "detail": {
+      "branch": null,
+      "can_force_with_lease": false,
+      "host": "git.internal.example",
+      "operation": "fetch",
+      "remote": "origin",
+      "transport": "https"
+    }
+  },
+  {
+    "kind": "remote_cancelled",
+    "message": "git fetch was cancelled.",
+    "detail": {
+      "branch": null,
+      "can_force_with_lease": false,
+      "host": "github.com",
+      "operation": "fetch",
+      "remote": "origin",
+      "transport": "ssh"
+    }
   }
 ]

@@ -41,6 +41,7 @@ pub(super) const STRIPPED_GIT_ENV: &[&str] = &[
     "GIT_SSH_VARIANT",
     "GIT_PROXY_COMMAND",
     "GIT_ASKPASS",
+    "SSH_ASKPASS",
     "GIT_DIFF_OPTS",
     "GIT_LITERAL_PATHSPECS",
     "GIT_GLOB_PATHSPECS",
@@ -116,6 +117,7 @@ pub(crate) fn lc_ctype_from_inherited(
 pub(crate) fn pin_git_environment(cmd: &mut Command) {
     cmd.env("GIT_TERMINAL_PROMPT", "0")
         .env("GCM_INTERACTIVE", "never")
+        .env("SSH_ASKPASS_REQUIRE", "never")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("LC_MESSAGES", "C")
         .env("LANGUAGE", "C");
@@ -919,5 +921,36 @@ pub(super) fn restrict_env_to_allowlist_plus<I>(
     }
     for (key, value) in explicit {
         cmd.env(key, value);
+    }
+}
+
+#[cfg(test)]
+mod ssh_env_tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn pin_git_environment_strips_ssh_askpass_and_sets_askpass_require_never() {
+        assert!(
+            STRIPPED_GIT_ENV.contains(&"SSH_ASKPASS"),
+            "SSH_ASKPASS must be in STRIPPED_GIT_ENV"
+        );
+        assert!(is_injected_git_env("SSH_ASKPASS"));
+
+        let mut cmd = Command::new("git");
+        pin_git_environment(&mut cmd);
+
+        let envs: Vec<(&OsStr, Option<&OsStr>)> = cmd.get_envs().collect();
+        assert!(
+            envs.iter()
+                .any(|(k, v)| *k == OsStr::new("SSH_ASKPASS") && v.is_none()),
+            "pin_git_environment must explicitly remove SSH_ASKPASS"
+        );
+        assert!(
+            envs.iter()
+                .any(|(k, v)| *k == OsStr::new("SSH_ASKPASS_REQUIRE")
+                    && *v == Some(OsStr::new("never"))),
+            "pin_git_environment must set SSH_ASKPASS_REQUIRE=never"
+        );
     }
 }

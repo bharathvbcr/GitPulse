@@ -10,6 +10,13 @@ import { diagnostics } from "../diagnostics/diagnostics";
 import { harnessStore } from "./harnessStore";
 import { toastStore } from "./toastStore";
 import {
+  isRemoteCancelledError,
+  isRemoteFailureError,
+  parseRemoteRecoveryState,
+  remoteRecoveryStore,
+  type RemoteOperationKind,
+} from "./remoteRecoveryStore";
+import {
   type BranchInfo,
   type DeadbranchCleanResult,
   type DeadbranchRestoreResult,
@@ -718,6 +725,29 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     return collectRepoFacts(internal.workspace.tabs, internal.sessions);
   }
 
+  function handleRemoteFailure(
+    outcome: MutationOutcome,
+    operation: RemoteOperationKind,
+    ctx: { remote?: string; branch?: string; target: MutationTarget | null },
+  ): MutationOutcome {
+    if (outcome.ok || !isRemoteFailureError(outcome.cause)) return outcome;
+    if (isRemoteCancelledError(outcome.cause)) {
+      const label =
+        operation === "fetch" ? "Fetch" : operation === "pull" ? "Pull" : "Push";
+      toastStore.info(`${label} cancelled.`);
+      return { ...outcome, surfaced: true };
+    }
+    const state = parseRemoteRecoveryState(outcome.cause, {
+      operation,
+      remote: ctx.remote,
+      branch: ctx.branch,
+      target: ctx.target,
+    });
+    if (!state) return outcome;
+    remoteRecoveryStore.open(state);
+    return { ...outcome, surfaced: true };
+  }
+
   let autoFetchPrefs: AutoFetchPrefs = loadAutoFetchPrefs();
 
   async function autoFetchRepo(path: string): Promise<AutoFetchOutcome> {
@@ -1243,25 +1273,35 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       runMutating(mode === "squash" ? "merge-squash" : "merge", branchName, (path) =>
         invokeFn("cmd_merge_branch", { repoPath: path, branchName, mode }),
       ),
-    fetch: async (remote?: string, target?: MutationTarget | null) =>
-      runMutating(
+    fetch: async (remote?: string, target?: MutationTarget | null) => {
+      const session = target === undefined ? activeSession() : undefined;
+      const captured: MutationTarget | null =
+        target !== undefined ? target : session ? { tabId: session.id, path: session.path } : null;
+      const outcome = await runMutating(
         "fetch",
         remote ?? "origin",
         (path) => invokeFn("cmd_fetch", { repoPath: path, remote }),
-        { target },
-      ),
+        { target, expected: isRemoteFailureError },
+      );
+      return handleRemoteFailure(outcome, "fetch", { remote, target: captured });
+    },
     pull: async (
       remote?: string,
       branch?: string,
       rebase?: boolean,
       target?: MutationTarget | null,
-    ) =>
-      runMutating(
+    ) => {
+      const session = target === undefined ? activeSession() : undefined;
+      const captured: MutationTarget | null =
+        target !== undefined ? target : session ? { tabId: session.id, path: session.path } : null;
+      const outcome = await runMutating(
         rebase ? "pull-rebase" : "pull",
         [remote, branch].filter(Boolean).join(" ") || "upstream",
         (path) => invokeFn("cmd_pull", { repoPath: path, remote, branch, rebase }),
-        { target },
-      ),
+        { target, expected: isRemoteFailureError },
+      );
+      return handleRemoteFailure(outcome, "pull", { remote, branch, target: captured });
+    },
     pullRebaseConfig: async (): Promise<string | null> => {
       const session = activeSession();
       if (!session) return null;
@@ -1274,6 +1314,14 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       const session = activeSession();
       if (!session) return 0;
       const stopped = await invokeFn<unknown>("cmd_cancel_git_hooks", {
+        repoPath: session.path,
+      });
+      return typeof stopped === "number" ? stopped : 0;
+    },
+    cancelRemoteOp: async (): Promise<number> => {
+      const session = activeSession();
+      if (!session) return 0;
+      const stopped = await invokeFn<unknown>("cmd_cancel_remote_op", {
         repoPath: session.path,
       });
       return typeof stopped === "number" ? stopped : 0;
@@ -1350,9 +1398,14 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
               force,
               ...(allowSecrets ? { allowSecrets } : {}),
             }),
-          { target: at, expected: allowSecrets ? undefined : secretScanRefused },
+          {
+            target: at,
+            expected: (err) =>
+              (!allowSecrets && secretScanRefused(err)) || isRemoteFailureError(err),
+          },
         );
-      return offerPushPastSecretScan(await run(false, target), () => run(true, refused));
+      const outcome = offerPushPastSecretScan(await run(false, target), () => run(true, refused));
+      return handleRemoteFailure(outcome, "push", { remote, branch, target: refused });
     },
     reportIssue: async (
       title: string,

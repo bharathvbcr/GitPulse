@@ -112,6 +112,56 @@ fn produced(kind: IpcErrorKind) -> IpcError {
             );
             run_command(|| Err::<(), _>(refused)).expect_err("the body failed")
         }
+        IpcErrorKind::RemoteAuthFailed => {
+            let err = crate::engine::remote_error::classify_remote_failure(
+                "fetch",
+                Some("origin"),
+                None,
+                Some("git@github.com:org/repo.git"),
+                CommandError::plain(message),
+            );
+            run_command(|| Err::<(), _>(err)).expect_err("the body failed")
+        }
+        IpcErrorKind::RemoteHostKeyUntrusted => {
+            let err = crate::engine::remote_error::classify_remote_failure(
+                "pull",
+                Some("origin"),
+                Some("main"),
+                Some("git@git.corp.internal:team/app.git"),
+                CommandError::plain(message),
+            );
+            run_command(|| Err::<(), _>(err)).expect_err("the body failed")
+        }
+        IpcErrorKind::RemoteNonFastForward => {
+            let err = crate::engine::remote_error::classify_remote_failure(
+                "push",
+                Some("origin"),
+                Some("feat/rebased"),
+                Some("https://github.com/org/repo.git"),
+                CommandError::plain(message),
+            );
+            run_command(|| Err::<(), _>(err)).expect_err("the body failed")
+        }
+        IpcErrorKind::RemoteUnreachable => {
+            let err = crate::engine::remote_error::classify_remote_failure(
+                "fetch",
+                Some("origin"),
+                None,
+                Some("https://git.internal.example/org/repo.git"),
+                CommandError::plain(message),
+            );
+            run_command(|| Err::<(), _>(err)).expect_err("the body failed")
+        }
+        IpcErrorKind::RemoteCancelled => {
+            let err = crate::engine::remote_error::classify_remote_failure(
+                "fetch",
+                Some("origin"),
+                None,
+                Some("git@github.com:org/repo.git"),
+                CommandError::typed(IpcErrorKind::RemoteCancelled, message),
+            );
+            run_command(|| Err::<(), _>(err)).expect_err("the body failed")
+        }
         _ => written_as(kind, message),
     }
 }
@@ -148,7 +198,12 @@ fn the_kind_list_is_the_whole_enum() {
             | IpcErrorKind::AiEndpointUnconfirmed
             | IpcErrorKind::ReadCancelled
             | IpcErrorKind::SecretScanBlocked
-            | IpcErrorKind::EditorNotFound => {}
+            | IpcErrorKind::EditorNotFound
+            | IpcErrorKind::RemoteAuthFailed
+            | IpcErrorKind::RemoteHostKeyUntrusted
+            | IpcErrorKind::RemoteNonFastForward
+            | IpcErrorKind::RemoteUnreachable
+            | IpcErrorKind::RemoteCancelled => {}
         }
     }
     let mut names: Vec<String> = IpcErrorKind::ALL.into_iter().map(kind_name).collect();

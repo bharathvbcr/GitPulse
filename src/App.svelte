@@ -176,6 +176,7 @@
   import RepoTabBar from "./lib/components/RepoTabBar.svelte";
   import ViewBar from "./lib/components/ViewBar.svelte";
   import PromptModal from "./lib/components/PromptModal.svelte";
+  import RemoteRecoveryDrawer from "./lib/components/RemoteRecoveryDrawer.svelte";
   import {
     FolderOpen,
     Download,
@@ -2147,6 +2148,7 @@
       <LazyMount load={loadBranchCleanupModal} name="Branch cleanup" props={{ isOpen: isBranchCleanupOpen, onClose: () => (isBranchCleanupOpen = false) }} />
     {/if}
     <LeaderHud />
+    <RemoteRecoveryDrawer />
     <Tooltip />
   </svelte:boundary>
   <div data-waylode-protected="true" class="contents">

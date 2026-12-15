@@ -90,12 +90,30 @@ pub enum IpcErrorKind {
     /// none of the supported ones for `Auto`. `detail.editor` is the choice
     /// that was asked for; the frontend points at the editor setting.
     EditorNotFound,
+    /// A remote fetch, pull, or push failed authentication (SSH key/agent or
+    /// HTTPS credentials rejected). `detail` carries structured remote context
+    /// without credentials.
+    RemoteAuthFailed,
+    /// OpenSSH refused to connect because the remote host key is unknown or
+    /// changed. Host-key checks are never bypassed; `detail` carries host and
+    /// transport so the UI can show a safe verification command.
+    RemoteHostKeyUntrusted,
+    /// A push was rejected because the remote branch has commits not present
+    /// locally (non-fast-forward or stale lease). `detail` indicates whether
+    /// `--force-with-lease` recovery is available.
+    RemoteNonFastForward,
+    /// The remote host could not be reached (DNS, timeout, connection refused,
+    /// or network unavailable).
+    RemoteUnreachable,
+    /// An in-flight remote fetch, pull, or push was cancelled by the user via
+    /// `cmd_cancel_remote_op`.
+    RemoteCancelled,
 }
 
 impl IpcErrorKind {
     /// Every kind, in wire spelling order. The round-trip tests walk this so a
     /// new kind cannot be added without being serialised and read back.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 16] = [
         Self::Unclassified,
         Self::DeferredUnderLoad,
         Self::RepositoryTrustRequired,
@@ -107,6 +125,11 @@ impl IpcErrorKind {
         Self::ReadCancelled,
         Self::SecretScanBlocked,
         Self::EditorNotFound,
+        Self::RemoteAuthFailed,
+        Self::RemoteHostKeyUntrusted,
+        Self::RemoteNonFastForward,
+        Self::RemoteUnreachable,
+        Self::RemoteCancelled,
     ];
 }
 

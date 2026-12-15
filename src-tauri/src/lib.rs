@@ -801,6 +801,7 @@ pub fn run() {
             cmd_pull_rebase_config,
             cmd_git_preflight,
             cmd_cancel_git_hooks,
+            cmd_cancel_remote_op,
             cmd_git_identity,
             cmd_set_git_identity,
             cmd_push,

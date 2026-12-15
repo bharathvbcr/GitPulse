@@ -59,6 +59,18 @@ pub async fn cmd_cancel_git_hooks(repo_path: String) -> Result<usize, IpcError> 
     .await
 }
 
+/// Cancels any in-flight remote git operation (`fetch`, `pull`, `push`,
+/// `auto_fetch`) in this repository so stalled transfers terminate cleanly and
+/// release `repo_mutation_lock`. Returns how many active runs were signalled.
+#[tauri::command(async)]
+pub async fn cmd_cancel_remote_op(repo_path: String) -> Result<usize, IpcError> {
+    off_thread(move || {
+        let repo = validate_repo(&repo_path)?;
+        Ok(crate::engine::git_cli::cancel_remote_op(&repo))
+    })
+    .await
+}
+
 /// The name and email a commit here would be recorded under.
 #[tauri::command(async)]
 pub async fn cmd_git_identity(repo_path: String) -> Result<GitIdentity, IpcError> {
