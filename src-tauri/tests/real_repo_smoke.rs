@@ -23,8 +23,9 @@ use waylode_lib::analyzer::CommitFilter;
 use waylode_lib::commands::{assemble_commit_graph, resolve_mainline_hint, GraphNotes};
 use waylode_lib::engine::GitReader;
 use waylode_lib::graph::{
-    hidden_ref_warning, list_ref_decorations, probe_hidden_history, LaneSolver, MainlineHint,
-    RawCommitNode, RefKind, RefScope, VisualCommitRow, MAINLINE_COLOR, MAINLINE_COLUMN,
+    hidden_ref_warning, list_ref_decorations, probe_hidden_history, LaneSolver, LaneSpan,
+    MainlineHint, RawCommitNode, RefKind, RefScope, VisualCommitRow, MAINLINE_COLOR,
+    MAINLINE_COLUMN,
 };
 
 /// The repository the smoke run reads, from `GITPULSE_SMOKE_REPO`.
@@ -62,7 +63,11 @@ fn load_history(repo: &str, max: usize) -> Vec<RawCommitNode> {
         .expect("history through the production reader")
 }
 
-fn check_stable_column_invariants(commits: &[RawCommitNode], rows: &[VisualCommitRow]) {
+fn check_stable_column_invariants(
+    commits: &[RawCommitNode],
+    rows: &[VisualCommitRow],
+    lane_spans: &[LaneSpan],
+) {
     let n = rows.len();
     assert_eq!(n, commits.len());
     let row_of: HashMap<&str, usize> = commits
@@ -74,19 +79,23 @@ fn check_stable_column_invariants(commits: &[RawCommitNode], rows: &[VisualCommi
     // Per-row claims: column -> set of colors. Any column claimed by two
     // colors on one row is the branch-overlap artifact.
     let mut claims: Vec<HashMap<u32, HashSet<u32>>> = vec![HashMap::new(); n];
+    for span in lane_spans {
+        let start = (span.start_row as usize).min(n.saturating_sub(1));
+        let end = (span.end_row as usize).min(n.saturating_sub(1));
+        for claim_row in claims.iter_mut().take(end + 1).skip(start) {
+            claim_row
+                .entry(span.lane)
+                .or_default()
+                .insert(span.color_index);
+        }
+    }
     for (i, row) in rows.iter().enumerate() {
         assert_eq!(row.connections.len(), commits[i].parent_ids.len());
-        assert!(row.active_lanes.contains(&row.lane));
+        assert!(claims[i].contains_key(&row.lane));
         claims[i]
             .entry(row.lane)
             .or_default()
             .insert(row.color_index);
-        for (l, &lane) in row.active_lanes.iter().enumerate() {
-            claims[i]
-                .entry(lane)
-                .or_default()
-                .insert(row.active_lane_colors[l]);
-        }
     }
     for (i, row) in rows.iter().enumerate() {
         for (k, conn) in row.connections.iter().enumerate() {
@@ -181,15 +190,14 @@ fn check_stable_column_invariants(commits: &[RawCommitNode], rows: &[VisualCommi
     let width = rows
         .iter()
         .flat_map(|r| {
-            std::iter::once(r.lane)
-                .chain(r.active_lanes.iter().copied())
-                .chain(
-                    r.connections
-                        .iter()
-                        .filter(|c| !c.is_dangling)
-                        .map(|c| c.to_lane),
-                )
+            std::iter::once(r.lane).chain(
+                r.connections
+                    .iter()
+                    .filter(|c| !c.is_dangling)
+                    .map(|c| c.to_lane),
+            )
         })
+        .chain(lane_spans.iter().map(|s| s.lane))
         .max()
         .unwrap_or(0)
         + 1;
@@ -204,6 +212,7 @@ fn check_stable_column_invariants(commits: &[RawCommitNode], rows: &[VisualCommi
 fn check_mainline_invariants(
     commits: &[RawCommitNode],
     rows: &[VisualCommitRow],
+    lane_spans: &[LaneSpan],
     hint: &MainlineHint,
 ) {
     if rows.is_empty() {
@@ -249,6 +258,16 @@ fn check_mainline_invariants(
         }
     }
     let chain: HashSet<usize> = chain_from(tip).into_iter().collect();
+    for span in lane_spans {
+        if span.lane == MAINLINE_COLUMN {
+            assert!(
+                span.start_row as usize >= tip,
+                "column 0 drawn above the mainline tip at row {}",
+                span.start_row
+            );
+            assert_eq!(span.color_index, MAINLINE_COLOR);
+        }
+    }
     for (i, row) in rows.iter().enumerate() {
         assert_eq!(
             row.is_mainline,
@@ -273,12 +292,6 @@ fn check_mainline_invariants(
                 "row {i} ({}) sits on main's column",
                 row.id
             );
-        }
-        for (l, &lane) in row.active_lanes.iter().enumerate() {
-            if lane == MAINLINE_COLUMN {
-                assert!(i >= tip, "column 0 drawn above the mainline tip at row {i}");
-                assert_eq!(row.active_lane_colors[l], MAINLINE_COLOR);
-            }
         }
     }
 }
@@ -412,6 +425,7 @@ fn real_repository_filtered_graphs_stay_connected() {
                 })
                 .collect::<Vec<_>>(),
             &payload.rows,
+            &payload.lane_spans,
         );
         // The rail: anchored on the chain's first survivor, straight, in
         // the mainline colour, and named after the branch it came from.
@@ -504,9 +518,10 @@ fn real_repository_mainline_is_one_straight_rail() {
         !resolved.hint.branch_tips.is_empty(),
         "smoke repo {repo} has no default-branch tip to pin — the check did not run"
     );
-    let rows = LaneSolver::new(12).solve_with_mainline(&commits, &resolved.hint);
-    check_stable_column_invariants(&commits, &rows);
-    check_mainline_invariants(&commits, &rows, &resolved.hint);
+    let page = LaneSolver::new(12).solve_page_with_mainline(&commits, &resolved.hint);
+    let rows = &page.rows;
+    check_stable_column_invariants(&commits, rows, &page.lane_spans);
+    check_mainline_invariants(&commits, rows, &page.lane_spans, &resolved.hint);
 
     // The repository's own default branch tip, when loaded, is ON the rail.
     if let Some(name) = default_branch.as_deref() {
@@ -531,9 +546,9 @@ fn real_repository_mainline_is_one_straight_rail() {
 
     for window in [1, 2, 10, 127, 300, 1000] {
         let cut: Vec<RawCommitNode> = commits.iter().take(window).cloned().collect();
-        let rows = LaneSolver::new(12).solve_with_mainline(&cut, &resolved.hint);
-        check_stable_column_invariants(&cut, &rows);
-        check_mainline_invariants(&cut, &rows, &resolved.hint);
+        let page = LaneSolver::new(12).solve_page_with_mainline(&cut, &resolved.hint);
+        check_stable_column_invariants(&cut, &page.rows, &page.lane_spans);
+        check_mainline_invariants(&cut, &page.rows, &page.lane_spans, &resolved.hint);
     }
 
     if let Ok(out) = std::env::var("GITPULSE_SMOKE_DUMP") {
@@ -573,15 +588,15 @@ fn real_repository_history_solves_clean() {
         !commits.is_empty(),
         "smoke repo {repo} produced no history — the check did not run"
     );
-    let rows = LaneSolver::new(12).solve(&commits);
-    check_stable_column_invariants(&commits, &rows);
+    let page = LaneSolver::new(12).solve_page_with_mainline(&commits, &MainlineHint::default());
+    check_stable_column_invariants(&commits, &page.rows, &page.lane_spans);
 
     // Windowed loads must also hold: truncation turns tail parents into
     // dangling stubs, never into edges pointing at wrong rows.
     for window in [1, 2, 10, 127, 1000] {
         let cut: Vec<RawCommitNode> = commits.iter().take(window).cloned().collect();
-        let rows = LaneSolver::new(12).solve(&cut);
-        check_stable_column_invariants(&cut, &rows);
+        let page = LaneSolver::new(12).solve_page_with_mainline(&cut, &MainlineHint::default());
+        check_stable_column_invariants(&cut, &page.rows, &page.lane_spans);
     }
 }
 

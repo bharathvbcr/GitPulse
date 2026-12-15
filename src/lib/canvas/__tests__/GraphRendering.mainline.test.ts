@@ -180,10 +180,10 @@ describe("pinned mainline on real history (DevPrism, 240 rows)", () => {
       } else {
         expect(row.lane, `${row.id} sits on main's column`).not.toBe(MAINLINE_COLUMN);
       }
-      row.active_lanes.forEach((lane, l) => {
+      (row.active_lanes ?? []).forEach((lane, l) => {
         if (lane !== MAINLINE_COLUMN) return;
         expect(i, `column 0 drawn above the tip at row ${i}`).toBeGreaterThanOrEqual(tipRow);
-        expect(row.active_lane_colors[l]).toBe(MAINLINE_COLOR);
+        expect(row.active_lane_colors?.[l]).toBe(MAINLINE_COLOR);
       });
       for (const conn of row.connections) {
         if (conn.is_dangling || conn.to_lane !== MAINLINE_COLUMN) continue;

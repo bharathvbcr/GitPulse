@@ -59,6 +59,172 @@ pub struct CommitGraphPayload {
     /// Any difference in what the walk returned is a full page instead.
     #[serde(default)]
     pub window_unchanged: bool,
+    /// Compact pass-through vertical lane segments for this page (inclusive
+    /// `[start_row, end_row]` bounds), replacing per-row `active_lanes`.
+    #[serde(default)]
+    pub lane_spans: Vec<crate::graph::LaneSpan>,
+    /// Highest column index occupied across the solved graph so far.
+    #[serde(default)]
+    pub max_lane: u32,
+    /// Seam patches resolving earlier-page dangling connections whose parent
+    /// commits arrived on this incremental page.
+    #[serde(default)]
+    pub seam_patches: Vec<crate::graph::SeamPatch>,
+    /// Opaque cursor referencing the backend solver checkpoint for the next
+    /// incremental `loadMore` page. `None` when checkpointing is unavailable.
+    #[serde(default)]
+    pub page_cursor: Option<String>,
+    /// True when an incremental `skip > 0` request referenced a checkpoint
+    /// that was evicted or invalidated by a ref change; the client should
+    /// fall back to a fresh `skip = 0` reload.
+    #[serde(default)]
+    pub checkpoint_stale: bool,
+}
+
+/// Strict cap on solver checkpoints kept across open repositories.
+const MAX_SOLVER_CHECKPOINTS: usize = 16;
+/// Strict heap budget for cached solver checkpoints (8 MiB).
+const MAX_CHECKPOINT_CACHE_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CheckpointKey {
+    repo_path: String,
+    view_key: u64,
+    stamp: u64,
+    row_offset: usize,
+}
+
+struct CachedCheckpoint {
+    key: CheckpointKey,
+    checkpoint: crate::graph::SolverCheckpoint,
+    estimated_bytes: usize,
+}
+
+struct SolverCheckpointCache {
+    entries: Vec<CachedCheckpoint>,
+    total_bytes: usize,
+}
+
+impl SolverCheckpointCache {
+    fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            total_bytes: 0,
+        }
+    }
+
+    fn get(&mut self, key: &CheckpointKey) -> Option<crate::graph::SolverCheckpoint> {
+        let pos = self.entries.iter().position(|e| &e.key == key)?;
+        let entry = self.entries.remove(pos);
+        let cp = entry.checkpoint.clone();
+        self.entries.push(entry);
+        Some(cp)
+    }
+
+    fn insert(&mut self, key: CheckpointKey, checkpoint: crate::graph::SolverCheckpoint) {
+        let estimated_bytes = checkpoint.estimated_bytes();
+        // Evict stale-stamp entries for the same (repo_path, view_key) and any
+        // exact duplicate key so ref moves never leave stale checkpoints behind.
+        let mut idx = 0;
+        while idx < self.entries.len() {
+            let e = &self.entries[idx];
+            let same_view_other_stamp = e.key.repo_path == key.repo_path
+                && e.key.view_key == key.view_key
+                && e.key.stamp != key.stamp;
+            if same_view_other_stamp || e.key == key {
+                let removed = self.entries.remove(idx);
+                self.total_bytes = self.total_bytes.saturating_sub(removed.estimated_bytes);
+            } else {
+                idx += 1;
+            }
+        }
+        if estimated_bytes > MAX_CHECKPOINT_CACHE_BYTES {
+            return;
+        }
+        while self.entries.len() >= MAX_SOLVER_CHECKPOINTS
+            || self.total_bytes.saturating_add(estimated_bytes) > MAX_CHECKPOINT_CACHE_BYTES
+        {
+            if let Some(evicted) = self.entries.first() {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.estimated_bytes);
+                self.entries.remove(0);
+            } else {
+                break;
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(estimated_bytes);
+        self.entries.push(CachedCheckpoint {
+            key,
+            checkpoint,
+            estimated_bytes,
+        });
+    }
+
+    fn evict_stale_for_view(&mut self, repo_path: &str, view_key: u64, current_stamp: Option<u64>) {
+        let mut idx = 0;
+        while idx < self.entries.len() {
+            let e = &self.entries[idx];
+            if e.key.repo_path == repo_path
+                && e.key.view_key == view_key
+                && current_stamp != Some(e.key.stamp)
+            {
+                let removed = self.entries.remove(idx);
+                self.total_bytes = self.total_bytes.saturating_sub(removed.estimated_bytes);
+            } else {
+                idx += 1;
+            }
+        }
+    }
+}
+
+fn checkpoint_cache() -> &'static std::sync::Mutex<SolverCheckpointCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<SolverCheckpointCache>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(SolverCheckpointCache::new()))
+}
+
+fn checkpoint_view_key(
+    repo_path: &str,
+    query: Option<&str>,
+    revision: Option<&str>,
+    ref_scope: RefScope,
+) -> u64 {
+    hash_of((repo_path, query, revision, ref_scope == RefScope::All))
+}
+
+fn format_page_cursor(view_key: u64, stamp: u64, row_offset: usize) -> String {
+    format!("{view_key:016x}-{stamp:016x}-{row_offset}")
+}
+
+fn parse_page_cursor(cursor: &str) -> Option<(u64, u64, usize)> {
+    let mut parts = cursor.split('-');
+    let view = u64::from_str_radix(parts.next()?, 16).ok()?;
+    let stamp = u64::from_str_radix(parts.next()?, 16).ok()?;
+    let offset = parts.next()?.parse::<usize>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((view, stamp, offset))
+}
+
+fn stale_checkpoint_payload(head_id: Option<String>, notes: GraphNotes) -> CommitGraphPayload {
+    CommitGraphPayload {
+        rows: Vec::new(),
+        head_id,
+        refs: Vec::new(),
+        has_more: false,
+        warnings: notes.warnings,
+        notices: notes.notices,
+        mainline_id: None,
+        mainline_name: None,
+        graph_token: None,
+        unchanged: false,
+        window_unchanged: false,
+        lane_spans: Vec::new(),
+        max_lane: 0,
+        seam_patches: Vec::new(),
+        page_cursor: None,
+        checkpoint_stale: true,
+    }
 }
 
 /// What a graph load has to say about itself, in the two kinds that must not
@@ -260,7 +426,8 @@ pub fn assemble_commit_graph(
         }
     }
 
-    let rows = LaneSolver::new(12).solve_with_mainline(&raw_commits, &hint);
+    let solved = LaneSolver::new(12).solve_page_with_mainline(&raw_commits, &hint);
+    let rows = solved.rows;
     // The solver owns which chain was pinned; the payload only reports it,
     // so the two can never disagree.
     let mainline_id = rows.iter().find(|r| r.is_mainline).map(|r| r.id.clone());
@@ -283,6 +450,11 @@ pub fn assemble_commit_graph(
         graph_token: None,
         unchanged: false,
         window_unchanged: false,
+        lane_spans: solved.lane_spans,
+        max_lane: solved.max_lane,
+        seam_patches: solved.seam_patches,
+        page_cursor: None,
+        checkpoint_stale: false,
     }
 }
 
@@ -312,6 +484,7 @@ pub async fn cmd_get_commit_graph(
     ref_scope: Option<RefScope>,
     request_id: Option<String>,
     known_token: Option<String>,
+    page_cursor: Option<String>,
 ) -> Result<CommitGraphPayload, IpcError> {
     // Registered before the body is queued, so a cancel that arrives while
     // the walk waits for a pool thread still finds it. Only the history walk
@@ -329,6 +502,7 @@ pub async fn cmd_get_commit_graph(
             skip,
             ref_scope,
             known_token,
+            page_cursor,
         )
     })
     .await
@@ -531,57 +705,122 @@ pub(super) fn commit_graph_page(
     skip: Option<usize>,
     ref_scope: Option<RefScope>,
     known_token: Option<String>,
+    page_cursor: Option<String>,
 ) -> Result<CommitGraphPayload, CommandError> {
     {
-        // One row over the cap: the extra row is the has_more probe and is
-        // dropped before lanes are solved. This arithmetic and the reader's
-        // page_count_limit clamp must stay in lockstep — if the clamp swallows
-        // the extra row, has_more dies at exactly MAX_HISTORY_COMMITS and a
-        // ceiling-scale repository truncates silently (both helpers carry
-        // tests pinning their side of the contract).
         let fetch_limit = graph_fetch_limit(max_commits);
-        // Absent, or from a client built before the field existed: the named
-        // set. A MALFORMED value never reaches here — serde refuses the whole
-        // argument struct, which is the right answer at an IPC boundary and is
-        // why the frontend normalizes the persisted preference before sending
-        // it. Widening the graph beyond the refs it can label stays opt-in.
         let ref_scope = ref_scope.unwrap_or_default();
-        // Two lists, not one: see [`GraphNotes`]. `warnings` is what someone
-        // has to fix; `notices` is what this graph is honestly not drawing.
         let mut notes = GraphNotes::default();
-        // Parsing is pure string work, so it happens BEFORE the walk: a `path:`
-        // token has to reach git itself. Narrowing a full walk afterwards left
-        // every survivor naming parents that had been filtered out, and the
-        // lane solver drew the result as disconnected stubs; git's own
-        // path-limited log rewrites those parents to the nearest surviving
-        // ancestors and keeps the history connected.
         let filter = query
             .as_deref()
             .map(CommitFilter::parse)
             .unwrap_or_default();
         let path_filter = filter.path.clone();
-        // History is the long pole; HEAD and ref decorations are independent of
-        // it, so they run concurrently instead of serializing three walks behind
-        // one another on a large repository.
-        // A named-scope walk deliberately leaves some refs out. Probing what
-        // it left out only makes sense when the scope is what chose the tips:
-        // an explicit `revision` already narrows the walk on the caller's
-        // orders, and RefScope::All leaves nothing out to report.
-        //
-        // Paging is excluded too. What a scope hides is a property of the
-        // repository's refs, not of the page being read, so re-probing on
-        // every "load more" would spend a subprocess to recompute a warning
-        // the first page already carries.
-        let probe_hidden =
-            revision.is_none() && ref_scope == RefScope::Named && skip.unwrap_or(0) == 0;
-        // A token is only vouched for on the plain first page of a view: a
-        // named revision may start anywhere in the ref store, and a paged read
-        // is a different window. The stamp is read BEFORE anything is walked,
-        // so a ref that moves during this load makes the token it issues stale
-        // on arrival instead of naming a state newer than the rows.
-        let tokenable = revision.is_none() && skip.unwrap_or(0) == 0;
+        let has_simplify_filter = filter.author.is_some()
+            || filter.sha.is_some()
+            || filter.commit_type.is_some()
+            || !filter.text.is_empty();
+        let skip_offset = skip.unwrap_or(0);
+        let cp_view =
+            checkpoint_view_key(&repo_path, query.as_deref(), revision.as_deref(), ref_scope);
+
+        // Incremental continuation page (`skip > 0` with a `page_cursor`):
+        // validate the checkpoint against the current settled ref stamp before
+        // running a history walk so ref changes fail fast to a clean page-0 reload.
+        if skip_offset > 0 {
+            if let Some(cursor) = page_cursor.as_deref() {
+                if has_simplify_filter {
+                    return Ok(stale_checkpoint_payload(None, notes));
+                }
+                let current_stamp = graph_stamp(&repo_path, ref_scope);
+                let parsed = parse_page_cursor(cursor);
+                let checkpoint = match (parsed, current_stamp) {
+                    (Some((view, stamp, offset)), Some(now_stamp))
+                        if view == cp_view && stamp == now_stamp && offset == skip_offset =>
+                    {
+                        let key = CheckpointKey {
+                            repo_path: repo_path.clone(),
+                            view_key: cp_view,
+                            stamp,
+                            row_offset: skip_offset,
+                        };
+                        checkpoint_cache()
+                            .lock()
+                            .ok()
+                            .and_then(|mut cache| cache.get(&key))
+                    }
+                    _ => {
+                        if let Ok(mut cache) = checkpoint_cache().lock() {
+                            cache.evict_stale_for_view(&repo_path, cp_view, current_stamp);
+                        }
+                        None
+                    }
+                };
+                let Some(cp) = checkpoint else {
+                    return Ok(stale_checkpoint_payload(None, notes));
+                };
+                let stamp = current_stamp.expect("stamp validated above");
+                let mut raw_commits = GitReader::read_commit_history_paged(
+                    &repo_path,
+                    skip_offset,
+                    fetch_limit,
+                    revision.as_deref(),
+                    path_filter.as_deref(),
+                    ref_scope,
+                )?;
+                // Verify no ref moved while the paged walk ran.
+                if graph_stamp(&repo_path, ref_scope) != Some(stamp) {
+                    if let Ok(mut cache) = checkpoint_cache().lock() {
+                        cache.evict_stale_for_view(&repo_path, cp_view, None);
+                    }
+                    return Ok(stale_checkpoint_payload(None, notes));
+                }
+                let has_more = raw_commits.len() > max_commits;
+                if has_more {
+                    raw_commits.truncate(max_commits);
+                }
+                let mut solver = crate::graph::IncrementalLaneSolver::from_checkpoint(cp);
+                let solved = solver.solve_next_page(&raw_commits, has_more);
+                let next_offset = solver.next_row_offset();
+                let next_cursor = if has_more {
+                    let key = CheckpointKey {
+                        repo_path: repo_path.clone(),
+                        view_key: cp_view,
+                        stamp,
+                        row_offset: next_offset,
+                    };
+                    if let Ok(mut cache) = checkpoint_cache().lock() {
+                        cache.insert(key, solver.checkpoint());
+                    }
+                    Some(format_page_cursor(cp_view, stamp, next_offset))
+                } else {
+                    None
+                };
+                return Ok(CommitGraphPayload {
+                    rows: solved.rows,
+                    head_id: None,
+                    refs: Vec::new(),
+                    has_more,
+                    warnings: notes.warnings,
+                    notices: notes.notices,
+                    mainline_id: None,
+                    mainline_name: None,
+                    graph_token: None,
+                    unchanged: false,
+                    window_unchanged: false,
+                    lane_spans: solved.lane_spans,
+                    max_lane: solved.max_lane,
+                    seam_patches: solved.seam_patches,
+                    page_cursor: next_cursor,
+                    checkpoint_stale: false,
+                });
+            }
+        }
+
+        let probe_hidden = revision.is_none() && ref_scope == RefScope::Named && skip_offset == 0;
+        let tokenable = revision.is_none() && skip_offset == 0;
         let issued = issue_seconds();
-        let stamp_before = if tokenable {
+        let stamp_before = if tokenable || (!has_simplify_filter && skip_offset == 0) {
             graph_stamp(&repo_path, ref_scope)
         } else {
             None
@@ -765,6 +1004,11 @@ pub(super) fn commit_graph_page(
                     graph_token: Some(known.to_string()),
                     unchanged: true,
                     window_unchanged: false,
+                    lane_spans: Vec::new(),
+                    max_lane: 0,
+                    seam_patches: Vec::new(),
+                    page_cursor: None,
+                    checkpoint_stale: false,
                 });
             }
         }
@@ -822,24 +1066,85 @@ pub(super) fn commit_graph_page(
                     graph_token: token,
                     unchanged: false,
                     window_unchanged: true,
+                    lane_spans: Vec::new(),
+                    max_lane: 0,
+                    seam_patches: Vec::new(),
+                    page_cursor: None,
+                    checkpoint_stale: false,
                 });
             }
         }
-        let mut payload = assemble_commit_graph(
-            raw_commits,
-            max_commits,
-            &filter,
-            refs,
-            default_branch.as_deref(),
-            head_id,
-            notes,
-        );
+        let stamp_unchanged =
+            stamp_before.is_some() && graph_stamp(&repo_path, ref_scope) == stamp_before;
+        let can_checkpoint = skip_offset == 0 && !has_simplify_filter && stamp_unchanged;
+        let mut payload = if can_checkpoint {
+            let has_more = raw_commits.len() > max_commits;
+            let mut page_commits = raw_commits;
+            if has_more {
+                page_commits.truncate(max_commits);
+            }
+            let mainline =
+                resolve_mainline_hint(&refs, default_branch.as_deref(), head_id.as_deref());
+            let mut solver = crate::graph::IncrementalLaneSolver::new(12);
+            let solved = solver.solve_first_page(&page_commits, &mainline.hint, has_more);
+            let rows = solved.rows;
+            let mainline_id = rows.iter().find(|r| r.is_mainline).map(|r| r.id.clone());
+            let mainline_name = mainline_id
+                .as_deref()
+                .and_then(|id| mainline.name_for(id, &refs));
+            let page_cursor = if has_more {
+                if let Some(stamp) = stamp_before {
+                    let next_offset = solver.next_row_offset();
+                    let key = CheckpointKey {
+                        repo_path: repo_path.clone(),
+                        view_key: cp_view,
+                        stamp,
+                        row_offset: next_offset,
+                    };
+                    if let Ok(mut cache) = checkpoint_cache().lock() {
+                        cache.insert(key, solver.checkpoint());
+                    }
+                    Some(format_page_cursor(cp_view, stamp, next_offset))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            CommitGraphPayload {
+                rows,
+                head_id,
+                refs,
+                has_more,
+                warnings: notes.warnings,
+                notices: notes.notices,
+                mainline_id,
+                mainline_name,
+                graph_token: None,
+                unchanged: false,
+                window_unchanged: false,
+                lane_spans: solved.lane_spans,
+                max_lane: solved.max_lane,
+                seam_patches: solved.seam_patches,
+                page_cursor,
+                checkpoint_stale: false,
+            }
+        } else {
+            assemble_commit_graph(
+                raw_commits,
+                max_commits,
+                &filter,
+                refs,
+                default_branch.as_deref(),
+                head_id,
+                notes,
+            )
+        };
         // Vouched for only if no ref, config or history-rewriting file moved
         // while the page was being drawn: the rows were read after the stamp
         // and the decorations in the same window, so an unchanged stamp ties
         // them to one state.
-        if tokenable && stamp_before.is_some() && graph_stamp(&repo_path, ref_scope) == stamp_before
-        {
+        if tokenable && stamp_unchanged {
             payload.graph_token = current.map(|(stamp, content)| {
                 issued_token(view, stamp, content, window.unwrap_or(0), issued)
             });

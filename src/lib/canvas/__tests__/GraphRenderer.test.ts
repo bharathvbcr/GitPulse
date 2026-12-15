@@ -949,3 +949,99 @@ describe("long connectors: strip/overlay ownership split", () => {
     expect(bezierEndYs.some((y) => Math.abs(y - parentY) < 0.5)).toBe(true);
   });
 });
+
+describe("GraphRenderer laneSpans rendering and hit-testing", () => {
+  it("strokes pass-through vertical lines directly from laneSpans without active_lanes and clamps at endpoint nodes", () => {
+    const renderer = new GraphRenderer();
+    const { rowHeight } = renderer.getConfig();
+    const rows: VisualCommitRow[] = [
+      {
+        id: "r0",
+        parent_ids: ["r2"],
+        summary: "tip",
+        author_name: "Dev",
+        author_email: "dev@example.com",
+        timestamp: 3,
+        lane: 0,
+        color_index: 0,
+        connections: [],
+        is_merge: false,
+        is_root: false,
+      },
+      {
+        id: "r1",
+        parent_ids: [],
+        summary: "side",
+        author_name: "Dev",
+        author_email: "dev@example.com",
+        timestamp: 2,
+        lane: 1,
+        color_index: 1,
+        connections: [],
+        is_merge: false,
+        is_root: true,
+      },
+      {
+        id: "r2",
+        parent_ids: [],
+        summary: "root",
+        author_name: "Dev",
+        author_email: "dev@example.com",
+        timestamp: 1,
+        lane: 0,
+        color_index: 0,
+        connections: [],
+        is_merge: false,
+        is_root: true,
+      },
+    ];
+    const laneSpans = [
+      { lane: 0, color_index: 0, start_row: 0, end_row: 2 },
+      { lane: 1, color_index: 1, start_row: 1, end_row: 1 },
+    ];
+
+    const lines: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
+    let curX = 0;
+    let curY = 0;
+    const ctx = createMockContext();
+    (ctx.moveTo as ReturnType<typeof vi.fn>).mockImplementation((x: number, y: number) => {
+      curX = x;
+      curY = y;
+    });
+    (ctx.lineTo as ReturnType<typeof vi.fn>).mockImplementation((x: number, y: number) => {
+      lines.push({ x1: curX, y1: curY, x2: x, y2: y });
+    });
+
+    renderer.render(ctx, rows, 0, rows.length, 0, undefined, { laneSpans });
+
+    // Lane 0 span starts at node r0's centre (no stub above tip) and ends at r2's centre (no stub below root).
+    const lane0X = renderer.getLaneX(0);
+    const lane0Line = lines.find((l) => Math.abs(l.x1 - lane0X) < 0.5 && Math.abs(l.x2 - lane0X) < 0.5);
+    expect(lane0Line).toBeDefined();
+    expect(lane0Line!.y1).toBeCloseTo(renderer.getRowY(0, 0), 3);
+    expect(lane0Line!.y2).toBeCloseTo(renderer.getRowY(2, 0), 3);
+
+    // Single-row node on lane 1 must NOT draw a stray vertical line.
+    const lane1X = renderer.getLaneX(1);
+    expect(lines.some((l) => Math.abs(l.x1 - lane1X) < 0.5)).toBe(false);
+
+    // Hit-testing on row 1 at lane 0 resolves to pass-through lane occupant via laneSpans.
+    const hit = renderer.getGraphHitAtPoint(
+      lane0X,
+      1 * rowHeight + rowHeight / 2,
+      rows,
+      0,
+      rows.length,
+      0,
+      null,
+      laneSpans,
+    );
+    expect(hit?.kind).toBe("lane");
+    expect(hit?.row.id).toBe("r2");
+
+    // measureWidth honors maxLane hint.
+    expect(renderer.measureWidth(rows, laneSpans, 4)).toBe(
+      renderer.getConfig().originX + 4 * renderer.getConfig().laneWidth + renderer.getConfig().nodeRadius + renderer.getConfig().originX,
+    );
+  });
+});

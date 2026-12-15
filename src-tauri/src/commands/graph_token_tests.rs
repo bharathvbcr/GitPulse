@@ -29,6 +29,7 @@ fn page(root: &str, max: usize, known: Option<&str>) -> Result<CommitGraphPayloa
         None,
         None,
         known.map(str::to_string),
+        None,
     )
 }
 
@@ -91,6 +92,7 @@ fn a_graph_token_does_not_answer_for_a_state_or_view_it_was_not_issued_for() {
             None,
             None,
             Some(token.clone()),
+            None,
         )
         .unwrap();
         assert!(!other_query.unchanged, "query");
@@ -102,6 +104,7 @@ fn a_graph_token_does_not_answer_for_a_state_or_view_it_was_not_issued_for() {
             None,
             None,
             Some(token.clone()),
+            None,
         )
         .unwrap();
         assert!(
@@ -580,6 +583,7 @@ fn a_filtered_view_is_never_answered_refs_only() {
                 None,
                 None,
                 known.map(str::to_string),
+                None,
             )
             .unwrap()
         };
@@ -631,5 +635,59 @@ fn a_token_in_the_old_48_character_format_is_refused() {
         let answer = page(&root, 100, Some(&old)).unwrap();
         assert!(!answer.unchanged && !answer.window_unchanged);
         assert!(!answer.rows.is_empty());
+    });
+}
+
+#[test]
+fn incremental_page_cursor_continues_from_checkpoint_and_marks_stale_on_ref_move() {
+    crate::engine::ref_cache::eager(|| {
+        let repo = window_repo(12);
+        let root = repo.path().to_string_lossy().into_owned();
+
+        let p1 = commit_graph_page(root.clone(), 5, None, None, Some(0), None, None, None)
+            .expect("page 1");
+        assert_eq!(p1.rows.len(), 5);
+        assert!(p1.has_more);
+        assert!(!p1.checkpoint_stale);
+        assert!(!p1.lane_spans.is_empty());
+        let cursor1 = p1.page_cursor.clone().expect("page 1 issues a cursor");
+
+        // Request page 2 with cursor1: should resume incrementally and patch seam.
+        let p2 = commit_graph_page(
+            root.clone(),
+            5,
+            None,
+            None,
+            Some(5),
+            None,
+            None,
+            Some(cursor1.clone()),
+        )
+        .expect("page 2");
+        assert_eq!(p2.rows.len(), 5);
+        assert!(!p2.checkpoint_stale);
+        assert!(
+            !p2.seam_patches.is_empty(),
+            "page 2 should patch page 1 seam"
+        );
+        let cursor2 = p2.page_cursor.clone().expect("page 2 issues next cursor");
+        assert_ne!(cursor1, cursor2);
+
+        // Move a ref: cursor2 must now be reported stale so the caller reloads from skip=0.
+        crate::test_support::git_in(repo.path(), &["commit", "--allow-empty", "-m", "new tip"]);
+        let stale = commit_graph_page(
+            root.clone(),
+            5,
+            None,
+            None,
+            Some(10),
+            None,
+            None,
+            Some(cursor2),
+        )
+        .expect("stale cursor response");
+        assert!(stale.checkpoint_stale);
+        assert!(stale.rows.is_empty());
+        assert!(stale.page_cursor.is_none());
     });
 }

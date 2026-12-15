@@ -127,6 +127,11 @@ fn main() {
         graph_token: Some("0123456789abcdef".to_string()),
         unchanged: true,
         window_unchanged: false,
+        lane_spans: Vec::new(),
+        max_lane: 0,
+        seam_patches: Vec::new(),
+        page_cursor: None,
+        checkpoint_stale: false,
     };
 
     let mut cases: Vec<Case> = Vec::new();

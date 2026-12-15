@@ -2,10 +2,16 @@ import { get, writable } from "svelte/store";
 import { invoke } from "../ipc/invoke";
 import { formatError, formatErrorRaw } from "../ui/formatError";
 import { diagnostics, type DiagnosticsStore } from "../diagnostics/diagnostics";
-import type { VisualCommitRow, LaneConnection } from "../canvas/GraphRenderer";
+import type {
+  VisualCommitRow,
+  LaneConnection,
+  LaneSpan,
+  SeamPatch,
+} from "../canvas/GraphRenderer";
 import {
   DEFAULT_MAX_COMMITS,
   GRAPH_CACHE_LIMIT,
+  LOAD_MORE_STEP,
   nextLoadLimit,
 } from "./graphLimits";
 import { normalizeGraphQuery } from "../graph/graphFetchScheduler";
@@ -231,6 +237,16 @@ export interface CommitGraphPayload {
    * `rows` is empty. The window is recognised as identical, never patched.
    */
   window_unchanged?: boolean;
+  /** Compact payload-level vertical lane spans `[start_row, end_row]`. */
+  lane_spans?: LaneSpan[];
+  /** Highest lane column occupied across the loaded pages. */
+  max_lane?: number;
+  /** Patches resolving dangling parent connections from prior pages across a seam. */
+  seam_patches?: SeamPatch[];
+  /** Opaque cursor referencing the backend's incremental solver checkpoint. */
+  page_cursor?: string | null;
+  /** True when the requested `page_cursor` was evicted or invalidated by a ref change. */
+  checkpoint_stale?: boolean;
 }
 
 /**
@@ -282,6 +298,10 @@ export interface GraphState {
   mainlineId: string | null;
   /** Ref the mainline is anchored on, for labelling; null when unnamed. */
   mainlineName: string | null;
+  /** Compact vertical lane spans covering the loaded rows. */
+  laneSpans: LaneSpan[];
+  /** Highest lane column occupied across the loaded rows. */
+  maxLane: number;
 }
 
 /**
@@ -322,6 +342,9 @@ interface CachedGraph {
   notices: string[];
   mainlineId: string | null;
   mainlineName: string | null;
+  laneSpans: LaneSpan[];
+  maxLane: number;
+  pageCursor: string | null;
   /**
    * {@link graphPayloadSignature} of the payload this entry was built from.
    * Stored, not re-derived: a reload compares against it, and re-deriving it
@@ -386,7 +409,69 @@ function emptyVisible(
     notices: [],
     mainlineId: null,
     mainlineName: null,
+    laneSpans: [],
+    maxLane: 0,
   };
+}
+
+/** Merges and coalesces contiguous/overlapping lane spans across incremental pages. */
+export function mergeLaneSpans(
+  existing: readonly LaneSpan[],
+  incoming: readonly LaneSpan[],
+): LaneSpan[] {
+  if (incoming.length === 0) return existing.slice();
+  if (existing.length === 0) return incoming.slice();
+  const combined = [...existing, ...incoming].sort(
+    (a, b) => a.lane - b.lane || a.start_row - b.start_row || a.end_row - b.end_row,
+  );
+  const merged: LaneSpan[] = [];
+  for (const span of combined) {
+    const last = merged[merged.length - 1];
+    if (
+      last &&
+      last.lane === span.lane &&
+      last.color_index === span.color_index &&
+      span.start_row <= last.end_row + 1
+    ) {
+      if (span.end_row > last.end_row) {
+        last.end_row = span.end_row;
+      }
+      continue;
+    }
+    merged.push({ ...span });
+  }
+  return merged;
+}
+
+/** Applies cross-page seam patches to existing rows without mutating untouched rows. */
+export function applySeamPatches(
+  rows: readonly VisualCommitRow[],
+  patches: readonly SeamPatch[],
+): VisualCommitRow[] {
+  if (patches.length === 0) return rows.slice();
+  const next = rows.slice();
+  const clonedRows = new Set<number>();
+  for (const patch of patches) {
+    const idx = patch.row_index;
+    if (idx < 0 || idx >= next.length) continue;
+    let row = next[idx];
+    if (!clonedRows.has(idx)) {
+      row = { ...row, connections: row.connections.slice() };
+      next[idx] = row;
+      clonedRows.add(idx);
+    }
+    const connIdx = patch.connection_index;
+    if (connIdx < 0 || connIdx >= row.connections.length) continue;
+    const prev = row.connections[connIdx];
+    row.connections[connIdx] = {
+      ...prev,
+      to_lane: patch.to_lane,
+      to_row_offset: patch.to_row_offset,
+      color_index: patch.color_index,
+      is_dangling: patch.is_dangling,
+    };
+  }
+  return next;
 }
 
 /** Structural fingerprint of one rendered lane connection. */
@@ -445,6 +530,9 @@ export function graphPayloadSignature(payload: {
   notices?: readonly string[] | null;
   mainline_id?: string | null;
   mainline_name?: string | null;
+  lane_spans?: readonly LaneSpan[] | null;
+  max_lane?: number | null;
+  seam_patches?: readonly SeamPatch[] | null;
 }): string {
   return graphSignatureFrom(payload, graphRowsSignature(payload.rows));
 }
@@ -452,6 +540,14 @@ export function graphPayloadSignature(payload: {
 /** The part of {@link graphPayloadSignature} that walks the rows. */
 function graphRowsSignature(rows: readonly SignatureRow[]): string {
   return rows.map(rowSignature).join(";");
+}
+
+function laneSpanSignature(span: LaneSpan): string {
+  return `${span.lane}:${span.color_index}@${span.start_row}-${span.end_row}`;
+}
+
+function seamPatchSignature(patch: SeamPatch): string {
+  return `${patch.row_index}#${patch.connection_index}>${patch.to_lane}@${patch.to_row_offset}:${patch.color_index}${patch.is_dangling ? "d" : ""}`;
 }
 
 function graphSignatureFrom(
@@ -462,6 +558,9 @@ function graphSignatureFrom(
     notices?: readonly string[] | null;
     mainline_id?: string | null;
     mainline_name?: string | null;
+    lane_spans?: readonly LaneSpan[] | null;
+    max_lane?: number | null;
+    seam_patches?: readonly SeamPatch[] | null;
   },
   rows: string
 ): string {
@@ -476,7 +575,10 @@ function graphSignatureFrom(
   // pushing "36 not drawn" to "37" — would otherwise short-circuit here and
   // leave a stale count on screen.
   const notices = (payload.notices ?? []).join("\u0002");
-  return `${payload.head_id ?? ""}\u0001${payload.has_more === true ? "more" : "end"}\u0001${refs}\u0001${mainline}\u0001${notices}\u0001${rows}`;
+  const spans = (payload.lane_spans ?? []).map(laneSpanSignature).join(",");
+  const patches = (payload.seam_patches ?? []).map(seamPatchSignature).join(",");
+  const maxLane = payload.max_lane ?? 0;
+  return `${payload.head_id ?? ""}\u0001${payload.has_more === true ? "more" : "end"}\u0001${refs}\u0001${mainline}\u0001${notices}\u0001${maxLane}\u0001${spans}\u0001${patches}\u0001${rows}`;
 }
 
 /** What a graph store has decoded from the backend; see `createGraphStore`. */
@@ -802,6 +904,8 @@ export function createGraphStore(
           notices: cached.notices,
           mainlineId: cached.mainlineId,
           mainlineName: cached.mainlineName,
+          laneSpans: cached.laneSpans,
+          maxLane: cached.maxLane,
           error: null,
           errorRequest: null,
           isLoading: false,
@@ -851,6 +955,8 @@ export function createGraphStore(
         update((s) => ({
           ...s,
           rows: [],
+          laneSpans: [],
+          maxLane: 0,
           isLoading: false,
           visiblePath: path,
         }));
@@ -1033,6 +1139,8 @@ export function createGraphStore(
                 notices,
                 mainline_id: previous.mainlineId,
                 mainline_name: previous.mainlineName,
+                lane_spans: previous.laneSpans,
+                max_lane: previous.maxLane,
               },
               previous.rowsSignature
             );
@@ -1133,6 +1241,9 @@ export function createGraphStore(
           notices: payload.notices ?? [],
           mainlineId: payload.mainline_id ?? null,
           mainlineName: payload.mainline_name ?? null,
+          laneSpans: payload.lane_spans ?? [],
+          maxLane: payload.max_lane ?? 0,
+          pageCursor: payload.page_cursor ?? null,
           signature,
           rowsSignature,
           graphToken: payload.graph_token ?? null,
@@ -1157,6 +1268,8 @@ export function createGraphStore(
             notices: next.notices,
             mainlineId: next.mainlineId,
             mainlineName: next.mainlineName,
+            laneSpans: next.laneSpans,
+            maxLane: next.maxLane,
             error: null,
             errorRequest: null,
             isLoading: false,
@@ -1206,11 +1319,135 @@ export function createGraphStore(
         }
       }
     },
-    /** Raises the page ceiling for a repository and reloads. */
+    /**
+     * Loads the next page of older history. When a live incremental solver
+     * checkpoint cursor is available for the current view, requests only the
+     * next `LOAD_MORE_STEP` commits starting at `skip = cached.rows.length`,
+     * applies returned `seam_patches`, and merges `lane_spans`. If the backend
+     * reports `checkpoint_stale`, transparently falls back to a full reload
+     * from `skip = 0` at the raised ceiling.
+     */
     loadMore: async (repoPath: string, query = "", revision: string | null = null) => {
       const current = limitFor(repoPath);
       const next = nextLoadLimit(current);
       if (next === null || !repoPath) return false;
+      const normalizedQuery = normalizeGraphQuery(query);
+      const refScope = refScopeOf();
+      const cached = cache.get(repoPath);
+      if (
+        cached &&
+        cached.pageCursor &&
+        cached.query === normalizedQuery &&
+        cached.revision === revision &&
+        cached.refScope === refScope &&
+        !revision
+      ) {
+        const token = bump(repoPath);
+        const controller = new AbortController();
+        const olderLoad = loads.get(repoPath);
+        loads.set(repoPath, controller);
+        try {
+          let pending: Promise<CommitGraphPayload>;
+          try {
+            pending = invokeFn<CommitGraphPayload>(
+              "cmd_get_commit_graph",
+              {
+                repoPath,
+                maxCommits: LOAD_MORE_STEP,
+                skip: cached.rows.length,
+                pageCursor: cached.pageCursor,
+                query: normalizedQuery || null,
+                revision: null,
+                refScope,
+                knownToken: null,
+              },
+              { signal: controller.signal },
+            );
+          } finally {
+            olderLoad?.abort();
+          }
+          const payload = await pending;
+          if (!isCurrent(repoPath, token)) return false;
+          if (payload.checkpoint_stale === true) {
+            await api.loadGraph(repoPath, query, revision, { forceLimit: next });
+            return true;
+          }
+          decodeCounters.answers += 1;
+          decodeCounters.rowsDecoded += payload.rows?.length ?? 0;
+          decodeCounters.refsDecoded += payload.refs?.length ?? 0;
+          decodeCounters.full += 1;
+
+          const patchedExisting = applySeamPatches(cached.rows, payload.seam_patches ?? []);
+          const combinedRows = patchedExisting.concat(payload.rows ?? []);
+          const mergedSpans = mergeLaneSpans(cached.laneSpans, payload.lane_spans ?? []);
+          const maxLane = Math.max(cached.maxLane, payload.max_lane ?? 0);
+          const rowsSignature = graphRowsSignature(combinedRows);
+          const nextEntry: CachedGraph = {
+            ...cached,
+            rows: combinedRows,
+            commits: combinedRows,
+            headId: payload.head_id ?? cached.headId,
+            maxCommits: next,
+            hasMore: payload.has_more === true,
+            warnings: payload.warnings ?? cached.warnings,
+            notices: payload.notices ?? cached.notices,
+            laneSpans: mergedSpans,
+            maxLane,
+            pageCursor: payload.page_cursor ?? null,
+            rowsSignature,
+            signature: graphSignatureFrom(
+              {
+                head_id: payload.head_id ?? cached.headId,
+                refs: cached.refs,
+                has_more: payload.has_more === true,
+                notices: payload.notices ?? cached.notices,
+                mainline_id: cached.mainlineId,
+                mainline_name: cached.mainlineName,
+                lane_spans: mergedSpans,
+                max_lane: maxLane,
+              },
+              rowsSignature,
+            ),
+            graphToken: null,
+          };
+          touch(repoPath, nextEntry);
+          if (visiblePath === repoPath) {
+            update((s) => ({
+              ...s,
+              rows: nextEntry.rows,
+              commits: nextEntry.commits,
+              headId: nextEntry.headId,
+              maxCommits: next,
+              hasMore: nextEntry.hasMore,
+              warnings: nextEntry.warnings,
+              notices: nextEntry.notices,
+              laneSpans: nextEntry.laneSpans,
+              maxLane: nextEntry.maxLane,
+              error: null,
+              errorRequest: null,
+              isLoading: false,
+              visiblePath: repoPath,
+            }));
+          }
+          return true;
+        } catch (err: unknown) {
+          if (!isCurrent(repoPath, token)) return false;
+          if (visiblePath !== repoPath) {
+            reportFailure("graph-load", `graph load failed for ${repoPath}: ${formatErrorRaw(err)}`);
+          }
+          if (visiblePath === repoPath) {
+            update((s) => ({
+              ...s,
+              isLoading: false,
+              hasMore: s.hasMore,
+              error: formatError(err),
+              errorRequest: { limit: next, refining: false },
+              visiblePath: repoPath,
+            }));
+          }
+          return false;
+        }
+      }
       await api.loadGraph(repoPath, query, revision, { forceLimit: next });
       return true;
     },

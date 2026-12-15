@@ -93,14 +93,16 @@ fn merge_heavy(cycles: usize) -> Vec<RawCommitNode> {
 
 fn solve_case<'a>(name: &str, commits: &'a [RawCommitNode]) -> Case<'a> {
     Case::new(name, move || {
-        let rows = LaneSolver::new(12).solve(commits);
+        let solved = LaneSolver::new(12)
+            .solve_page_with_mainline(commits, &waylode_lib::graph::MainlineHint::default());
+        let rows = solved.rows;
         let connections: usize = rows.iter().map(|r| r.connections.len()).sum();
         let merges = rows.iter().filter(|r| r.is_merge).count();
-        let width = rows
-            .iter()
-            .flat_map(|r| r.active_lanes.iter().copied())
-            .max()
-            .map_or(0, |lane| u64::from(lane) + 1);
+        let width = if rows.is_empty() {
+            0
+        } else {
+            u64::from(solved.max_lane) + 1
+        };
         std::hint::black_box(&rows);
         Sample::default()
             .counter("rows", rows.len() as u64)

@@ -960,3 +960,189 @@ describe("graphStore signature label when the details never load", () => {
     expect(signatureLabel(details?.signature_check).text).not.toBe("Checking signature…");
   });
 });
+
+describe("graphStore incremental pagination, lane_spans, and seam_patches", () => {
+  it("appends rows, applies seam_patches, and merges lane_spans when pageCursor is active", async () => {
+    const calls: Array<Record<string, unknown>> = [];
+    const invoke: InvokeFn = async (cmd, args) => {
+      if (cmd === "cmd_get_commit_graph") {
+        calls.push(args ?? {});
+        if (args?.pageCursor === "cursor-1") {
+          return {
+            rows: [
+              {
+                id: "c2",
+                parent_ids: [],
+                summary: "older",
+                author_name: "Dev",
+                author_email: "dev@example.com",
+                timestamp: 1,
+                lane: 0,
+                color_index: 0,
+                connections: [],
+                is_merge: false,
+                is_root: true,
+                is_mainline: true,
+              },
+            ],
+            head_id: "c1",
+            refs: [],
+            has_more: false,
+            lane_spans: [{ lane: 0, color_index: 0, start_row: 1, end_row: 1 }],
+            max_lane: 2,
+            seam_patches: [
+              {
+                row_index: 0,
+                connection_index: 0,
+                to_lane: 0,
+                to_row_offset: 1,
+                color_index: 0,
+                is_dangling: false,
+              },
+            ],
+            page_cursor: "cursor-2",
+            checkpoint_stale: false,
+          } as never;
+        }
+        return {
+          rows: [
+            {
+              id: "c1",
+              parent_ids: ["c2"],
+              summary: "tip",
+              author_name: "Dev",
+              author_email: "dev@example.com",
+              timestamp: 2,
+              lane: 0,
+              color_index: 0,
+              connections: [
+                {
+                  from_lane: 0,
+                  to_lane: 0,
+                  to_row_offset: 1,
+                  is_merge: false,
+                  color_index: 0,
+                  is_dangling: true,
+                },
+              ],
+              is_merge: false,
+              is_root: false,
+              is_mainline: true,
+            },
+          ],
+          head_id: "c1",
+          refs: [],
+          has_more: true,
+          lane_spans: [{ lane: 0, color_index: 0, start_row: 0, end_row: 0 }],
+          max_lane: 0,
+          seam_patches: [],
+          page_cursor: "cursor-1",
+          checkpoint_stale: false,
+        } as never;
+      }
+      if (cmd === "cmd_get_commit_details") {
+        return { id: args?.commitId, summary: "s", changed_files: [] } as never;
+      }
+      if (cmd === "cmd_verify_commit_signature") return undefined as never;
+      throw new Error(cmd);
+    };
+
+    const store = createGraphStore({ invoke });
+    store.showRepo("/r/inc");
+    await store.loadGraph("/r/inc");
+    expect(get(store).rows).toHaveLength(1);
+    expect(get(store).rows[0].connections[0].is_dangling).toBe(true);
+    expect(get(store).laneSpans).toEqual([{ lane: 0, color_index: 0, start_row: 0, end_row: 0 }]);
+
+    const loaded = await store.loadMore("/r/inc");
+    expect(loaded).toBe(true);
+    expect(calls[1]).toMatchObject({
+      repoPath: "/r/inc",
+      skip: 1,
+      pageCursor: "cursor-1",
+    });
+
+    const state = get(store);
+    expect(state.rows.map((r) => r.id)).toEqual(["c1", "c2"]);
+    expect(state.rows[0].connections[0].is_dangling).toBe(false);
+    expect(state.rows[0].connections[0].to_row_offset).toBe(1);
+    expect(state.laneSpans).toEqual([{ lane: 0, color_index: 0, start_row: 0, end_row: 1 }]);
+    expect(state.maxLane).toBe(2);
+    expect(state.hasMore).toBe(false);
+  });
+
+  it("falls back to a full skip=0 reload when checkpoint_stale is true", async () => {
+    const calls: Array<Record<string, unknown>> = [];
+    const invoke: InvokeFn = async (cmd, args) => {
+      if (cmd === "cmd_get_commit_graph") {
+        calls.push(args ?? {});
+        if (args?.pageCursor === "stale-cursor") {
+          return {
+            rows: [],
+            head_id: "c1",
+            refs: [],
+            has_more: false,
+            checkpoint_stale: true,
+          } as never;
+        }
+        return {
+          ...payload("c1"),
+          has_more: true,
+          page_cursor: args?.maxCommits === 5000 ? "stale-cursor" : "fresh-cursor",
+          lane_spans: [{ lane: 0, color_index: 0, start_row: 0, end_row: 0 }],
+          max_lane: 0,
+        } as never;
+      }
+      if (cmd === "cmd_get_commit_details") {
+        return { id: args?.commitId, summary: "s", changed_files: [] } as never;
+      }
+      if (cmd === "cmd_verify_commit_signature") return undefined as never;
+      throw new Error(cmd);
+    };
+
+    const store = createGraphStore({ invoke });
+    store.showRepo("/r/stale");
+    await store.loadGraph("/r/stale");
+    await store.loadMore("/r/stale");
+
+    expect(calls).toHaveLength(3);
+    expect(calls[1]).toMatchObject({ pageCursor: "stale-cursor", skip: 1 });
+    expect(calls[2]).toMatchObject({ maxCommits: 15000 });
+    expect(calls[2].pageCursor).toBeUndefined();
+  });
+
+  it("hashes lane_spans, max_lane, and seam_patches in graphPayloadSignature", () => {
+    const base = {
+      rows: [{ id: "c1" }],
+      head_id: "c1",
+      lane_spans: [{ lane: 0, color_index: 0, start_row: 0, end_row: 3 }],
+      max_lane: 1,
+      seam_patches: [],
+    };
+    const sigBase = graphPayloadSignature(base);
+    const sigSpanChanged = graphPayloadSignature({
+      ...base,
+      lane_spans: [{ lane: 0, color_index: 0, start_row: 0, end_row: 4 }],
+    });
+    const sigMaxLaneChanged = graphPayloadSignature({
+      ...base,
+      max_lane: 2,
+    });
+    const sigPatchChanged = graphPayloadSignature({
+      ...base,
+      seam_patches: [
+        {
+          row_index: 0,
+          connection_index: 0,
+          to_lane: 1,
+          to_row_offset: 2,
+          color_index: 1,
+          is_dangling: false,
+        },
+      ],
+    });
+    expect(sigSpanChanged).not.toBe(sigBase);
+    expect(sigMaxLaneChanged).not.toBe(sigBase);
+    expect(sigPatchChanged).not.toBe(sigBase);
+  });
+});

@@ -63,6 +63,8 @@
 
   let {
     rows,
+    laneSpans = undefined,
+    maxLane = undefined,
     refsByCommit,
     closeTargets,
     authorCounts,
@@ -88,6 +90,10 @@
   }: {
     /** Solved graph rows, newest first, exactly as the Graph view drew them. */
     rows: VisualCommitRow[];
+    /** Compact vertical lane spans from the solver payload. */
+    laneSpans?: readonly import("../canvas/GraphRenderer").LaneSpan[];
+    /** Highest occupied lane column from the solver payload. */
+    maxLane?: number;
     refsByCommit: ReadonlyMap<string, RefItem[]>;
     closeTargets: ReadonlyMap<string, VisualCommitRow>;
     authorCounts: ReadonlyMap<string, number>;
@@ -154,7 +160,7 @@
   const onWorkingTree = $derived(selectedCommitId === null);
   const comparing = $derived(compareBase !== null && selectedCommitId !== null);
 
-  const gutter = $derived(gutterLayout(renderer.measureWidth(rows), width));
+  const gutter = $derived(gutterLayout(renderer.measureWidth(rows, laneSpans, maxLane), width));
 
   const win = $derived.by(() => {
     const clamped = clampScrollTop(scrollTop, rows.length, ROW, viewportHeight);
@@ -356,6 +362,7 @@
       theme: currentTheme(),
       viewportHeight: req.viewportCssHeight,
       skipLongConnectors: true,
+      laneSpans,
     });
   }, createOffscreenSurface);
 
@@ -387,6 +394,7 @@
     if (!ctx || !canvas || viewportHeight <= 0) return;
     paintGraphFrame(ctx, canvas, renderer, graphCache, {
       rows,
+      laneSpans,
       dataVersion: currentRowsVersion(),
       widthCss: gutter.width,
       heightCss: viewportHeight,

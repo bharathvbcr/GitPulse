@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
+use std::collections::{BTreeSet, BinaryHeap, HashMap};
 
 /// Representation of a raw commit input to the lane solver.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -38,6 +38,29 @@ pub struct LaneConnection {
     pub is_dangling: bool,
 }
 
+/// A compact pass-through vertical lane segment across inclusive row bounds
+/// `[start_row, end_row]`. Emitted at payload level in place of per-row
+/// `active_lanes` / `active_lane_colors` vectors.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LaneSpan {
+    pub lane: u32,
+    pub color_index: u32,
+    pub start_row: u32,
+    pub end_row: u32,
+}
+
+/// Patch for an earlier page's dangling connection whose parent arrived on a
+/// subsequent incremental page.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SeamPatch {
+    pub row_index: u32,
+    pub connection_index: u32,
+    pub to_lane: u32,
+    pub to_row_offset: u32,
+    pub color_index: u32,
+    pub is_dangling: bool,
+}
+
 /// Calculated visual representation of a single commit row in the graph.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct VisualCommitRow {
@@ -49,8 +72,6 @@ pub struct VisualCommitRow {
     pub timestamp: i64,
     pub lane: u32,
     pub color_index: u32,
-    pub active_lanes: Vec<u32>,       // All lanes passing through this row
-    pub active_lane_colors: Vec<u32>, // Matching color indices for active lanes
     pub connections: Vec<LaneConnection>, // Outgoing connections to parents
     pub is_merge: bool,
     pub is_root: bool,
@@ -61,6 +82,15 @@ pub struct VisualCommitRow {
     /// existed deserializable.
     #[serde(default)]
     pub is_mainline: bool,
+}
+
+/// Output of solving one graph page (or a complete single-page window).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SolvedPage {
+    pub rows: Vec<VisualCommitRow>,
+    pub lane_spans: Vec<LaneSpan>,
+    pub seam_patches: Vec<SeamPatch>,
+    pub max_lane: u32,
 }
 
 /// The column the mainline is pinned to for the whole window.
@@ -141,54 +171,109 @@ pub struct LaneSolver {
 /// Index of the mainline segment; it is always created first.
 const MAINLINE_SEGMENT: usize = 0;
 
-/// One branch segment: a maximal first-parent chain and the column
-/// reservation that carries it.
-struct Segment {
-    /// Row where the column reservation begins: the tip row, or the merge
-    /// row that spawned this segment as a second-or-later parent.
-    alloc_from: usize,
-    /// First row on which the column appears in `active_lanes`. Equal to
-    /// `alloc_from` for tips; the row below the merge for spawned segments
-    /// (the merge row itself shows only the peeling connector).
-    visual_from: usize,
-    /// Row of the segment's last own commit. Updated as members join.
-    last_row: usize,
-    /// Row of the parent this segment closes into when it ends by merging
-    /// into a column another segment owns; the closing connector keeps this
-    /// segment's column busy down to that row.
-    close_target: Option<usize>,
-    /// The segment's last commit carries a dangling edge, whose fading stub
-    /// protrudes into the row below; pad the reservation so a later tip
-    /// cannot be drawn under the stub.
-    dangling_tail: bool,
-    /// The mainline: its column is reserved for the whole window, so no
-    /// other branch is ever drawn on it — above the mainline's tip, below
-    /// its root, or in any hole between its commits.
-    pinned: bool,
-    column: u32,
-    color: u32,
+/// Rows between a column's previous occupant ending and its next beginning
+/// under which the two still read as one continuous line if painted in the
+/// same colour.
+const ADJACENT_REUSE_ROWS: usize = 2;
+
+/// An edge emitted as a dangling seam stub on an earlier page that is waiting
+/// for its target parent commit to arrive on a later page.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OpenEdge {
+    pub row_index: usize,
+    pub connection_index: usize,
+    pub from_segment: usize,
+    pub from_color: u32,
+    pub is_merge: bool,
 }
 
-impl Segment {
-    fn new(alloc_from: usize, visual_from: usize, last_row: usize) -> Self {
-        Self {
-            alloc_from,
-            visual_from,
-            last_row,
-            close_target: None,
-            dangling_tail: false,
-            pinned: false,
-            column: 0,
-            color: 0,
-        }
-    }
+/// Open parent reservation held across a page seam.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PendingParent {
+    pub owner_segment: usize,
+    pub waiting_edges: Vec<OpenEdge>,
+}
 
-    /// Last row this segment's column reservation covers; `window_end` is
-    /// the window's final row index.
-    fn alloc_until(&self, window_end: usize) -> usize {
-        if self.pinned {
-            return window_end;
+/// Segment state carried across page boundaries while the segment still owns
+/// a pending parent, has an unresolved closing connector, or is the pinned
+/// mainline.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OpenSegment {
+    pub column: u32,
+    pub color: u32,
+    pub pinned: bool,
+    pub visual_from: usize,
+    pub has_commit: bool,
+    pub last_row: usize,
+    pub close_target: Option<usize>,
+    pub dangling_tail: bool,
+    pub open_refs: usize,
+}
+
+/// Serializable snapshot of [`IncrementalLaneSolver`] state between pages.
+///
+/// Size is bounded by O(W) — the number of concurrently active branches at the
+/// page seam — rather than total history length N.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SolverCheckpoint {
+    pub palette_size: u32,
+    pub next_row_offset: usize,
+    pub width: u32,
+    pub max_lane: u32,
+    pub free_columns: BTreeSet<u32>,
+    pub busy_columns: Vec<(usize, u32)>,
+    pub in_use_colors: Vec<u32>,
+    pub color_expiries: Vec<(usize, u32)>,
+    pub column_history: Vec<Option<(usize, u32)>>,
+    pub color_cursor: usize,
+    pub mainline_tail_commit_id: Option<String>,
+    pub next_segment_id: usize,
+    pub open_segments: HashMap<usize, OpenSegment>,
+    pub pending_parents: HashMap<String, PendingParent>,
+}
+
+impl SolverCheckpoint {
+    /// Approximate heap footprint in bytes for bounded cache eviction.
+    pub fn estimated_bytes(&self) -> usize {
+        let mut bytes = std::mem::size_of::<Self>();
+        bytes += self.free_columns.len() * 16;
+        bytes += self.busy_columns.len() * std::mem::size_of::<(usize, u32)>();
+        bytes += self.in_use_colors.len() * std::mem::size_of::<u32>();
+        bytes += self.color_expiries.len() * std::mem::size_of::<(usize, u32)>();
+        bytes += self.column_history.len() * std::mem::size_of::<Option<(usize, u32)>>();
+        if let Some(ref tail) = self.mainline_tail_commit_id {
+            bytes += tail.capacity();
         }
+        bytes += self.open_segments.len() * (std::mem::size_of::<(usize, OpenSegment)>() + 16);
+        for (k, v) in &self.pending_parents {
+            bytes += k.capacity()
+                + std::mem::size_of::<PendingParent>()
+                + v.waiting_edges.len() * std::mem::size_of::<OpenEdge>()
+                + 32;
+        }
+        bytes
+    }
+}
+
+/// Per-page working state for a segment during [`IncrementalLaneSolver`] solving.
+struct PageSegment {
+    id: usize,
+    column: u32,
+    color: u32,
+    pinned: bool,
+    visual_from: usize,
+    span_start: usize,
+    has_commit_ever: bool,
+    touched_this_page: bool,
+    last_row: usize,
+    close_target: Option<usize>,
+    dangling_tail: bool,
+    open_refs: usize,
+    released: bool,
+}
+
+impl PageSegment {
+    fn alloc_until(&self) -> usize {
         let mut until = self.last_row;
         if let Some(target) = self.close_target {
             until = until.max(target);
@@ -198,16 +283,6 @@ impl Segment {
         }
         until
     }
-}
-
-/// One outgoing edge, resolved during the segment pass and emitted later
-/// once columns and colors exist.
-enum ConnSpec {
-    /// Empty id, out-of-window parent, or malformed (at-or-above) parent:
-    /// a fading stub on the child's own lane, never a line into a real row.
-    Dangling,
-    /// Live edge into `segment`'s column, landing on `target_row`.
-    Edge { segment: usize, target_row: usize },
 }
 
 /// Rows of the first-parent chain starting at `from`, tip first, strictly
@@ -259,9 +334,6 @@ fn mainline_chain(
     let Some(anchor) = anchor else {
         return first_parent_chain(commits, row_of, 0);
     };
-    // Extend upward through same-branch tips that are ahead of the anchor:
-    // a remote-tracking branch not yet pulled continues the same rail. Each
-    // extension moves the tip strictly upward, so the loop terminates.
     let mut tip = anchor;
     let mut extended = true;
     while extended {
@@ -281,10 +353,6 @@ fn mainline_chain(
 
 /// The ids of the chain [`LaneSolver::solve_with_mainline`] pins for
 /// `commits` under `hint`, tip first (empty for an empty window).
-///
-/// Callers that thin the window AFTER deciding the hint (server-side commit
-/// filters) use it to re-anchor on the chain's first survivor, so the
-/// filtered graph keeps the same branch straight as the unfiltered one.
 pub fn mainline_chain_ids(commits: &[RawCommitNode], hint: &MainlineHint) -> Vec<String> {
     if commits.is_empty() {
         return Vec::new();
@@ -299,32 +367,220 @@ pub fn mainline_chain_ids(commits: &[RawCommitNode], hint: &MainlineHint) -> Vec
         .collect()
 }
 
-impl LaneSolver {
+/// Stateful streaming lane solver that resolves pages incrementally with
+/// online column and color allocation, emitting compact [`LaneSpan`]s and
+/// [`SeamPatch`]es across page seams.
+pub struct IncrementalLaneSolver {
+    palette_size: u32,
+    next_row_offset: usize,
+    width: u32,
+    max_lane: u32,
+    free_columns: BTreeSet<u32>,
+    busy_columns: BinaryHeap<Reverse<(usize, u32)>>,
+    in_use_colors: Vec<u32>,
+    color_expiries: BinaryHeap<Reverse<(usize, u32)>>,
+    column_history: Vec<Option<(usize, u32)>>,
+    color_cursor: usize,
+    mainline_tail_commit_id: Option<String>,
+    next_segment_id: usize,
+    open_segments: HashMap<usize, OpenSegment>,
+    pending_parents: HashMap<String, PendingParent>,
+}
+
+impl IncrementalLaneSolver {
     pub fn new(palette_size: u32) -> Self {
+        let palette = if palette_size > 0 { palette_size } else { 12 };
         Self {
-            palette_size: if palette_size > 0 { palette_size } else { 12 },
+            palette_size: palette,
+            next_row_offset: 0,
+            width: 0,
+            max_lane: 0,
+            free_columns: BTreeSet::new(),
+            busy_columns: BinaryHeap::new(),
+            in_use_colors: vec![0u32; palette as usize],
+            color_expiries: BinaryHeap::new(),
+            column_history: Vec::new(),
+            color_cursor: MAINLINE_COLOR as usize % palette as usize,
+            mainline_tail_commit_id: None,
+            next_segment_id: 0,
+            open_segments: HashMap::new(),
+            pending_parents: HashMap::new(),
         }
     }
 
-    /// Solves the visual DAG layout for a topologically sorted list of
-    /// commits, pinning the newest commit's first-parent chain as the
-    /// mainline (an empty [`MainlineHint`]).
-    pub fn solve(&mut self, commits: &[RawCommitNode]) -> Vec<VisualCommitRow> {
-        self.solve_with_mainline(commits, &MainlineHint::default())
+    pub fn from_checkpoint(cp: SolverCheckpoint) -> Self {
+        let palette = if cp.palette_size > 0 {
+            cp.palette_size
+        } else {
+            12
+        };
+        let mut in_use_colors = cp.in_use_colors;
+        in_use_colors.resize(palette as usize, 0);
+        let busy_columns = cp.busy_columns.into_iter().map(Reverse).collect();
+        let color_expiries = cp.color_expiries.into_iter().map(Reverse).collect();
+        Self {
+            palette_size: palette,
+            next_row_offset: cp.next_row_offset,
+            width: cp.width,
+            max_lane: cp.max_lane,
+            free_columns: cp.free_columns,
+            busy_columns,
+            in_use_colors,
+            color_expiries,
+            column_history: cp.column_history,
+            color_cursor: cp.color_cursor % palette as usize,
+            mainline_tail_commit_id: cp.mainline_tail_commit_id,
+            next_segment_id: cp.next_segment_id,
+            open_segments: cp.open_segments,
+            pending_parents: cp.pending_parents,
+        }
     }
 
-    /// Solves the visual DAG layout for a topologically sorted list of
-    /// commits, keeping the branch described by `hint` straight on column 0.
-    pub fn solve_with_mainline(
+    pub fn checkpoint(&self) -> SolverCheckpoint {
+        let mut busy_columns: Vec<(usize, u32)> =
+            self.busy_columns.iter().map(|Reverse(x)| *x).collect();
+        busy_columns.sort_unstable();
+        let mut color_expiries: Vec<(usize, u32)> =
+            self.color_expiries.iter().map(|Reverse(x)| *x).collect();
+        color_expiries.sort_unstable();
+        SolverCheckpoint {
+            palette_size: self.palette_size,
+            next_row_offset: self.next_row_offset,
+            width: self.width,
+            max_lane: self.max_lane,
+            free_columns: self.free_columns.clone(),
+            busy_columns,
+            in_use_colors: self.in_use_colors.clone(),
+            color_expiries,
+            column_history: self.column_history.clone(),
+            color_cursor: self.color_cursor,
+            mainline_tail_commit_id: self.mainline_tail_commit_id.clone(),
+            next_segment_id: self.next_segment_id,
+            open_segments: self.open_segments.clone(),
+            pending_parents: self.pending_parents.clone(),
+        }
+    }
+
+    pub fn next_row_offset(&self) -> usize {
+        self.next_row_offset
+    }
+
+    fn expire_before(&mut self, row: usize) {
+        while let Some(&Reverse((until, column))) = self.busy_columns.peek() {
+            if until < row {
+                self.busy_columns.pop();
+                self.free_columns.insert(column);
+            } else {
+                break;
+            }
+        }
+        while let Some(&Reverse((until, color))) = self.color_expiries.peek() {
+            if until < row {
+                self.color_expiries.pop();
+                if let Some(slot) = self.in_use_colors.get_mut(color as usize) {
+                    *slot = slot.saturating_sub(1);
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn allocate_column_and_color(&mut self, alloc_from: usize) -> (usize, u32, u32) {
+        self.expire_before(alloc_from);
+        let column = match self.free_columns.iter().next().copied() {
+            Some(c) => {
+                self.free_columns.remove(&c);
+                c
+            }
+            None => {
+                let c = self.width;
+                self.width += 1;
+                self.column_history.push(None);
+                c
+            }
+        };
+
+        let palette = self.palette_size as usize;
+        let avoid = self
+            .column_history
+            .get(column as usize)
+            .copied()
+            .flatten()
+            .and_then(|(until, color)| {
+                (alloc_from <= until.saturating_add(ADJACENT_REUSE_ROWS)).then_some(color)
+            });
+
+        let mut chosen = (self.color_cursor % palette) as u32;
+        let mut found = false;
+        for step in 0..palette {
+            let candidate = (self.color_cursor + step) % palette;
+            if self.in_use_colors[candidate] == 0 && avoid != Some(candidate as u32) {
+                chosen = candidate as u32;
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            for step in 0..palette {
+                let candidate = (self.color_cursor + step) % palette;
+                if self.in_use_colors[candidate] == 0 {
+                    chosen = candidate as u32;
+                    break;
+                }
+            }
+        }
+
+        self.color_cursor = (chosen as usize + 1) % palette;
+        self.in_use_colors[chosen as usize] += 1;
+        let seg_id = self.next_segment_id;
+        self.next_segment_id += 1;
+        (seg_id, column, chosen)
+    }
+
+    fn schedule_release(&mut self, column: u32, color: u32, until: usize) {
+        self.busy_columns.push(Reverse((until, column)));
+        self.color_expiries.push(Reverse((until, color)));
+        if let Some(slot) = self.column_history.get_mut(column as usize) {
+            *slot = Some((until, color));
+        }
+    }
+
+    /// Solves the initial page (`skip == 0`) with the given [`MainlineHint`].
+    /// When `has_more` is true, out-of-page parents are preserved in the
+    /// checkpoint so subsequent calls to [`Self::solve_next_page`] can stitch
+    /// seams without re-solving earlier rows.
+    pub fn solve_first_page(
         &mut self,
         commits: &[RawCommitNode],
         hint: &MainlineHint,
-    ) -> Vec<VisualCommitRow> {
+        has_more: bool,
+    ) -> SolvedPage {
+        self.solve_page_internal(commits, Some(hint), has_more)
+    }
+
+    /// Solves a continuation page (`skip > 0`) from the solver's current state.
+    pub fn solve_next_page(&mut self, commits: &[RawCommitNode], has_more: bool) -> SolvedPage {
+        self.solve_page_internal(commits, None, has_more)
+    }
+
+    fn solve_page_internal(
+        &mut self,
+        commits: &[RawCommitNode],
+        first_page_hint: Option<&MainlineHint>,
+        has_more: bool,
+    ) -> SolvedPage {
         let n = commits.len();
         if n == 0 {
-            return Vec::new();
+            return SolvedPage {
+                rows: Vec::new(),
+                lane_spans: Vec::new(),
+                seam_patches: Vec::new(),
+                max_lane: self.max_lane,
+            };
         }
-        let window_end = n - 1;
+
+        let base_row = self.next_row_offset;
 
         // First occurrence wins: a later duplicate id is corrupt input and
         // must not steal endpoints from the earlier row.
@@ -336,317 +592,467 @@ impl LaneSolver {
             row_of.entry(commit.id.as_str()).or_insert(idx);
         }
 
-        // ---- Pass 0: reserve the mainline. ------------------------------
-        // Every commit on the pinned chain is claimed for segment 0 before
-        // any row is walked, so no feature chain reaching a main ancestor
-        // first in row order can take ownership of it.
-        let mut segments: Vec<Segment> = Vec::new();
-        // Parent id -> segment that reserved it. A reservation exists only
-        // for ids whose first occurrence lies strictly below the reserving
-        // row (or, for the mainline, on the pre-claimed chain itself), so it
-        // is always consumed exactly at that first occurrence.
-        let mut pending: HashMap<&str, usize> = HashMap::new();
-        {
+        // Load carried-over open segments into a dense page-local vector for
+        // O(1) indexing during the row walk.
+        let mut segs: Vec<PageSegment> = Vec::with_capacity(self.open_segments.len() + 64);
+        let mut id_to_local: HashMap<usize, usize> =
+            HashMap::with_capacity(self.open_segments.len() + 64);
+        let mut open_keys: Vec<usize> = self.open_segments.keys().copied().collect();
+        open_keys.sort_unstable();
+        for seg_id in open_keys {
+            if let Some(open) = self.open_segments.remove(&seg_id) {
+                let span_start = if open.has_commit {
+                    open.last_row.saturating_add(1)
+                } else {
+                    open.visual_from
+                };
+                let local_idx = segs.len();
+                segs.push(PageSegment {
+                    id: seg_id,
+                    column: open.column,
+                    color: open.color,
+                    pinned: open.pinned,
+                    visual_from: open.visual_from,
+                    span_start,
+                    has_commit_ever: open.has_commit,
+                    touched_this_page: false,
+                    last_row: open.last_row,
+                    close_target: open.close_target,
+                    dangling_tail: open.dangling_tail,
+                    open_refs: open.open_refs,
+                    released: false,
+                });
+                id_to_local.insert(seg_id, local_idx);
+            }
+        }
+
+        // In-page parent ownership map (zero String allocations for in-page edges).
+        let mut in_page_owner: HashMap<&str, usize> = HashMap::new();
+
+        // ---- Pass 0: reserve / continue the mainline. --------------------
+        if let Some(hint) = first_page_hint {
             let chain = mainline_chain(commits, &row_of, hint);
             let tip = chain[0];
-            let mut mainline = Segment::new(0, tip, tip);
-            mainline.pinned = true;
-            segments.push(mainline);
-            debug_assert_eq!(segments.len() - 1, MAINLINE_SEGMENT);
+            let mainline_color = MAINLINE_COLOR % self.palette_size;
+            let local_idx = segs.len();
+            segs.push(PageSegment {
+                id: MAINLINE_SEGMENT,
+                column: MAINLINE_COLUMN,
+                color: mainline_color,
+                pinned: true,
+                visual_from: base_row + tip,
+                span_start: base_row + tip,
+                has_commit_ever: false,
+                touched_this_page: false,
+                last_row: base_row + tip,
+                close_target: None,
+                dangling_tail: false,
+                open_refs: 0,
+                released: false,
+            });
+            id_to_local.insert(MAINLINE_SEGMENT, local_idx);
+            self.width = self.width.max(MAINLINE_COLUMN + 1);
+            if self.column_history.len() < self.width as usize {
+                self.column_history.resize(self.width as usize, None);
+            }
+            self.in_use_colors[mainline_color as usize] += 1;
+            self.color_cursor = (mainline_color as usize + 1) % self.palette_size as usize;
+            self.next_segment_id = self.next_segment_id.max(MAINLINE_SEGMENT + 1);
+
             for &row in &chain {
-                pending.insert(commits[row].id.as_str(), MAINLINE_SEGMENT);
+                in_page_owner.insert(commits[row].id.as_str(), local_idx);
             }
-        }
 
-        // ---- Pass 1: build segments and per-row connection specs. -------
-        let mut seg_of_row: Vec<usize> = vec![0; n];
-        let mut conn_specs: Vec<Vec<ConnSpec>> = Vec::with_capacity(n);
-
-        for (i, commit) in commits.iter().enumerate() {
-            let seg_id = match pending.remove(commit.id.as_str()) {
-                Some(seg) => seg,
-                None => {
-                    segments.push(Segment::new(i, i, i));
-                    segments.len() - 1
-                }
-            };
-            seg_of_row[i] = seg_id;
-            segments[seg_id].last_row = i;
-
-            // Does this segment's chain continue below this commit? Set by a
-            // live first parent (continuation or close); when the first
-            // parent is dead (empty / ghost / malformed), the first unowned
-            // merged-in parent inherits the column instead, so a merge whose
-            // mainline left the window still draws compactly straight down.
-            // The mainline itself never inherits: its rail means "main's own
-            // first-parent history", so it ends with a stub instead.
-            let mut continues_below = false;
-
-            let mut specs = Vec::with_capacity(commit.parent_ids.len());
-            for (k, parent_id) in commit.parent_ids.iter().enumerate() {
-                let target_row = if parent_id.is_empty() {
-                    None
-                } else {
-                    row_of.get(parent_id.as_str()).copied().filter(|&r| r > i)
-                };
-                let Some(parent_row) = target_row else {
-                    specs.push(ConnSpec::Dangling);
-                    continue;
-                };
-
-                if k == 0 {
-                    match pending.get(parent_id.as_str()) {
-                        Some(&owner) if owner != seg_id => {
-                            // Another segment already reserved this parent:
-                            // this chain ends here and its connector descends
-                            // to the owner's row, keeping the column busy
-                            // until then.
-                            specs.push(ConnSpec::Edge {
-                                segment: owner,
-                                target_row: parent_row,
-                            });
-                            let seg = &mut segments[seg_id];
-                            seg.close_target =
-                                Some(seg.close_target.map_or(parent_row, |existing: usize| {
-                                    existing.max(parent_row)
-                                }));
-                        }
-                        Some(_) => {
-                            // Pre-claimed by this very segment (the mainline
-                            // chain): straight continuation, nothing to
-                            // reserve.
-                            specs.push(ConnSpec::Edge {
-                                segment: seg_id,
-                                target_row: parent_row,
-                            });
-                        }
-                        None => {
-                            pending.insert(parent_id.as_str(), seg_id);
-                            specs.push(ConnSpec::Edge {
-                                segment: seg_id,
-                                target_row: parent_row,
-                            });
+            // Record the mainline tail parent if the chain leaves page 0.
+            self.mainline_tail_commit_id = None;
+            if has_more {
+                if let Some(&last_local) = chain.last() {
+                    if let Some(p0) = commits[last_local].parent_ids.first() {
+                        if !p0.is_empty() && !row_of.contains_key(p0.as_str()) {
+                            self.mainline_tail_commit_id = Some(p0.clone());
                         }
                     }
-                    continues_below = true;
-                } else if let Some(&owner) = pending.get(parent_id.as_str()) {
-                    specs.push(ConnSpec::Edge {
-                        segment: owner,
-                        target_row: parent_row,
-                    });
-                } else if !continues_below && seg_id != MAINLINE_SEGMENT {
-                    // Dead first parent: this live merged-in parent continues
-                    // the segment in place, straight down the same column.
-                    pending.insert(parent_id.as_str(), seg_id);
-                    specs.push(ConnSpec::Edge {
-                        segment: seg_id,
-                        target_row: parent_row,
-                    });
-                    continues_below = true;
-                } else {
-                    // A genuinely new branch peels off this merge: born at
-                    // the merge row (the connector occupies its column from
-                    // here), visible in active_lanes from the row below.
-                    segments.push(Segment::new(i, i + 1, parent_row));
-                    let spawned = segments.len() - 1;
-                    pending.insert(parent_id.as_str(), spawned);
-                    specs.push(ConnSpec::Edge {
-                        segment: spawned,
-                        target_row: parent_row,
-                    });
                 }
             }
-            conn_specs.push(specs);
-        }
-        debug_assert!(
-            pending.is_empty(),
-            "every reservation targets an in-window row and must be consumed"
-        );
-
-        // Stub padding: a dangling edge on a segment's LAST commit protrudes
-        // into the row below; keep the column reserved for it.
-        for (i, specs) in conn_specs.iter().enumerate() {
-            if specs.iter().any(|s| matches!(s, ConnSpec::Dangling)) {
-                let seg = &mut segments[seg_of_row[i]];
-                if seg.last_row == i {
-                    seg.dangling_tail = true;
-                }
-            }
-        }
-
-        // ---- Pass 2: interval column allocation + colors. ---------------
-        // Segments were created in nondecreasing `alloc_from` order (the
-        // mainline at row 0, tips at their own row, spawns at their merge
-        // row), so creation order IS the sweep order. Lowest-free-column
-        // greedy over intervals is optimal: width == maximum number of
-        // concurrently reserved columns, the mainline's whole-window
-        // reservation included. The mainline is swept first from row 0, so
-        // it takes column 0 and — reserved to the window's end — keeps it.
-        let mut width: u32 = 0;
-        {
-            let mut free: BTreeSet<u32> = BTreeSet::new();
-            let mut busy: BinaryHeap<Reverse<(usize, u32)>> = BinaryHeap::new();
-            for seg in segments.iter_mut() {
-                let start = seg.alloc_from;
-                while let Some(&Reverse((until, column))) = busy.peek() {
-                    if until < start {
-                        busy.pop();
-                        free.insert(column);
+        } else if let Some(tail_id) = self.mainline_tail_commit_id.clone() {
+            if let Some(&local_tip) = row_of.get(tail_id.as_str()) {
+                let mainline_local = id_to_local[&MAINLINE_SEGMENT];
+                let chain = first_parent_chain(commits, &row_of, local_tip);
+                for &row in &chain {
+                    let cid = commits[row].id.as_str();
+                    if let Some(pp) = self.pending_parents.get_mut(cid) {
+                        if pp.owner_segment != MAINLINE_SEGMENT {
+                            // Reclaim this mainline ancestor from an earlier-page
+                            // side branch that reached it before mainline did.
+                            let old_owner_id = pp.owner_segment;
+                            pp.owner_segment = MAINLINE_SEGMENT;
+                            segs[mainline_local].open_refs += 1;
+                            if let Some(&old_local) = id_to_local.get(&old_owner_id) {
+                                // Any first-parent waiting edge from old_owner_id
+                                // now becomes a closing edge into MAINLINE_SEGMENT,
+                                // which holds one open_ref until `cid` is visited.
+                                let closing_edges = pp
+                                    .waiting_edges
+                                    .iter()
+                                    .filter(|e| !e.is_merge && e.from_segment == old_owner_id)
+                                    .count();
+                                // Lose the 1 ownership ref, gain `closing_edges` closing refs.
+                                segs[old_local].open_refs =
+                                    segs[old_local].open_refs.saturating_sub(1) + closing_edges;
+                                if !segs[old_local].pinned
+                                    && segs[old_local].open_refs == 0
+                                    && !segs[old_local].released
+                                {
+                                    let until = if segs[old_local].has_commit_ever {
+                                        segs[old_local].alloc_until()
+                                    } else {
+                                        base_row.saturating_sub(1)
+                                    };
+                                    let col = segs[old_local].column;
+                                    let clr = segs[old_local].color;
+                                    segs[old_local].released = true;
+                                    self.schedule_release(col, clr, until);
+                                }
+                            }
+                        }
                     } else {
-                        break;
+                        in_page_owner.insert(cid, mainline_local);
                     }
                 }
-                let column = match free.iter().next().copied() {
-                    Some(c) => {
-                        free.remove(&c);
-                        c
-                    }
-                    None => {
-                        width += 1;
-                        width - 1
-                    }
-                };
-                seg.column = column;
-                busy.push(Reverse((seg.alloc_until(window_end), column)));
-            }
-        }
-        debug_assert_eq!(segments[MAINLINE_SEGMENT].column, MAINLINE_COLUMN);
-
-        // Colors rotate through the palette, never handing a live neighbour's
-        // color to a new segment while a free one remains: two same-colored
-        // lanes crossing is exactly the case a reader cannot untangle. A
-        // recycled column's next occupant additionally avoids its previous
-        // occupant's color while the two are visually adjacent — same
-        // column, same color, a row or two apart reads as ONE continuous
-        // branch, which is a lie. When more segments overlap than the
-        // palette has entries, the cursor's color is taken — a
-        // deterministic, unavoidable collision. The mainline is swept first
-        // with the cursor at MAINLINE_COLOR, so it always paints in that
-        // slot and holds it for the whole window.
-        {
-            /// Rows between a column's previous occupant ending and its next
-            /// beginning under which the two still read as one line.
-            const ADJACENT_REUSE_ROWS: usize = 2;
-            let palette = self.palette_size as usize;
-            let mut in_use = vec![0u32; palette];
-            let mut expiry: BinaryHeap<Reverse<(usize, u32)>> = BinaryHeap::new();
-            let mut cursor: usize = MAINLINE_COLOR as usize;
-            // Per column: (alloc_until, color) of its latest occupant so far.
-            // Allocation order is start order, so this IS the predecessor.
-            let mut column_history: Vec<Option<(usize, u32)>> = vec![None; width as usize];
-            for seg in segments.iter_mut() {
-                let start = seg.alloc_from;
-                while let Some(&Reverse((until, color))) = expiry.peek() {
-                    if until < start {
-                        expiry.pop();
-                        in_use[color as usize] = in_use[color as usize].saturating_sub(1);
-                    } else {
-                        break;
-                    }
-                }
-                let avoid = column_history[seg.column as usize].and_then(|(until, color)| {
-                    (start <= until.saturating_add(ADJACENT_REUSE_ROWS)).then_some(color)
-                });
-                let mut chosen = (cursor % palette) as u32;
-                let mut found = false;
-                for step in 0..palette {
-                    let candidate = (cursor + step) % palette;
-                    if in_use[candidate] == 0 && avoid != Some(candidate as u32) {
-                        chosen = candidate as u32;
-                        found = true;
-                        break;
-                    }
-                }
-                if !found {
-                    // Every non-adjacent color is live: the predecessor's
-                    // color beats colliding with a concurrently visible lane.
-                    for step in 0..palette {
-                        let candidate = (cursor + step) % palette;
-                        if in_use[candidate] == 0 {
-                            chosen = candidate as u32;
-                            break;
+                self.mainline_tail_commit_id = None;
+                if has_more {
+                    if let Some(&last_local) = chain.last() {
+                        if let Some(p0) = commits[last_local].parent_ids.first() {
+                            if !p0.is_empty() && !row_of.contains_key(p0.as_str()) {
+                                self.mainline_tail_commit_id = Some(p0.clone());
+                            }
                         }
                     }
                 }
-                seg.color = chosen;
-                cursor = (chosen as usize + 1) % palette;
-                in_use[chosen as usize] += 1;
-                let until = seg.alloc_until(window_end);
-                expiry.push(Reverse((until, chosen)));
-                column_history[seg.column as usize] = Some((until, chosen));
             }
         }
-        debug_assert_eq!(
-            segments[MAINLINE_SEGMENT].color,
-            MAINLINE_COLOR % self.palette_size
-        );
 
-        // ---- Pass 3: emit rows. ------------------------------------------
-        // Sweep the visual spans so each row snapshots exactly the columns
-        // occupied by a node, a pass-through, or a pending reservation —
-        // sorted ascending by construction (BTreeMap keys).
-        let mut starts_at: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
-        let mut ends_before: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
-        for (s, seg) in segments.iter().enumerate() {
-            starts_at[seg.visual_from.min(n)].push(s);
-            ends_before[(seg.last_row + 1).min(n)].push(s);
-        }
-
-        let mut active: BTreeMap<u32, u32> = BTreeMap::new(); // column -> color
+        // ---- Pass 1+2 (online): walk commits, allocate columns/colors, emit rows. ----
         let mut visual_rows = Vec::with_capacity(n);
+        let mut seam_patches: Vec<SeamPatch> = Vec::new();
+        let mut page_max_lane = self.max_lane;
+
         for (i, commit) in commits.iter().enumerate() {
-            for &s in &ends_before[i] {
-                active.remove(&segments[s].column);
-            }
-            for &s in &starts_at[i] {
-                active.insert(segments[s].column, segments[s].color);
-            }
+            let g = base_row + i;
+            self.expire_before(g);
 
-            let seg = &segments[seg_of_row[i]];
-            let lane = seg.column;
-            let color = seg.color;
+            let seg_local = if let Some(pp) = self.pending_parents.remove(commit.id.as_str()) {
+                let owner_local = id_to_local[&pp.owner_segment];
+                let owner_col = segs[owner_local].column;
+                let owner_color = segs[owner_local].color;
+                segs[owner_local].open_refs = segs[owner_local].open_refs.saturating_sub(1);
 
-            let mut active_lanes = Vec::with_capacity(active.len());
-            let mut active_lane_colors = Vec::with_capacity(active.len());
-            for (&column, &lane_color) in active.iter() {
-                active_lanes.push(column);
-                active_lane_colors.push(lane_color);
-            }
+                for edge in pp.waiting_edges {
+                    let patch_color = if edge.is_merge {
+                        owner_color
+                    } else {
+                        edge.from_color
+                    };
+                    seam_patches.push(SeamPatch {
+                        row_index: edge.row_index as u32,
+                        connection_index: edge.connection_index as u32,
+                        to_lane: owner_col,
+                        to_row_offset: (g - edge.row_index) as u32,
+                        color_index: patch_color,
+                        is_dangling: false,
+                    });
+                    page_max_lane = page_max_lane.max(owner_col);
 
-            let connections = conn_specs[i]
-                .iter()
-                .enumerate()
-                .map(|(k, spec)| match spec {
-                    ConnSpec::Dangling => LaneConnection {
+                    if !edge.is_merge && edge.from_segment != pp.owner_segment {
+                        if let Some(&from_local) = id_to_local.get(&edge.from_segment) {
+                            let from_seg = &mut segs[from_local];
+                            from_seg.close_target =
+                                Some(from_seg.close_target.map_or(g, |e| e.max(g)));
+                            from_seg.open_refs = from_seg.open_refs.saturating_sub(1);
+                            if !from_seg.pinned && from_seg.open_refs == 0 && !from_seg.released {
+                                let until = from_seg.alloc_until();
+                                let col = from_seg.column;
+                                let clr = from_seg.color;
+                                from_seg.released = true;
+                                self.schedule_release(col, clr, until);
+                            }
+                        }
+                    }
+                }
+                owner_local
+            } else if let Some(local_idx) = in_page_owner.remove(commit.id.as_str()) {
+                local_idx
+            } else {
+                let (seg_id, column, color) = self.allocate_column_and_color(g);
+                let local_idx = segs.len();
+                segs.push(PageSegment {
+                    id: seg_id,
+                    column,
+                    color,
+                    pinned: false,
+                    visual_from: g,
+                    span_start: g,
+                    has_commit_ever: false,
+                    touched_this_page: false,
+                    last_row: g,
+                    close_target: None,
+                    dangling_tail: false,
+                    open_refs: 0,
+                    released: false,
+                });
+                id_to_local.insert(seg_id, local_idx);
+                local_idx
+            };
+
+            segs[seg_local].last_row = g;
+            segs[seg_local].has_commit_ever = true;
+            segs[seg_local].touched_this_page = true;
+
+            let seg_id = segs[seg_local].id;
+            let lane = segs[seg_local].column;
+            let color = segs[seg_local].color;
+            page_max_lane = page_max_lane.max(lane);
+
+            let mut continues_below = false;
+            let mut has_in_page_continuation = false;
+            let mut has_dangling_dead = false;
+            let mut connections = Vec::with_capacity(commit.parent_ids.len());
+
+            for (k, parent_id) in commit.parent_ids.iter().enumerate() {
+                if parent_id.is_empty() {
+                    connections.push(LaneConnection {
                         from_lane: lane,
                         to_lane: lane,
                         to_row_offset: 1,
                         is_merge: k > 0,
                         color_index: color,
                         is_dangling: true,
-                    },
-                    ConnSpec::Edge {
-                        segment,
-                        target_row,
-                    } => LaneConnection {
-                        from_lane: lane,
-                        to_lane: segments[*segment].column,
-                        to_row_offset: (target_row - i) as u32,
-                        is_merge: k > 0,
-                        // First-parent edges carry their row's color (the
-                        // branch keeps its color while it descends, even
-                        // into a merge point); merged-in edges carry the
-                        // merged branch's color, so the peel reads as that
-                        // branch arriving.
-                        color_index: if k == 0 {
-                            color
-                        } else {
-                            segments[*segment].color
+                    });
+                    has_dangling_dead = true;
+                    continue;
+                }
+
+                if let Some(&parent_local_row) = row_of.get(parent_id.as_str()) {
+                    if parent_local_row <= i {
+                        // Malformed / cyclic parent at or above current row.
+                        connections.push(LaneConnection {
+                            from_lane: lane,
+                            to_lane: lane,
+                            to_row_offset: 1,
+                            is_merge: k > 0,
+                            color_index: color,
+                            is_dangling: true,
+                        });
+                        has_dangling_dead = true;
+                        continue;
+                    }
+
+                    let parent_global_row = base_row + parent_local_row;
+                    let existing_owner =
+                        in_page_owner.get(parent_id.as_str()).copied().or_else(|| {
+                            self.pending_parents
+                                .get(parent_id.as_str())
+                                .map(|pp| id_to_local[&pp.owner_segment])
+                        });
+
+                    if k == 0 {
+                        match existing_owner {
+                            Some(owner_local) if owner_local != seg_local => {
+                                let owner_col = segs[owner_local].column;
+                                segs[seg_local].close_target = Some(
+                                    segs[seg_local]
+                                        .close_target
+                                        .map_or(parent_global_row, |e| e.max(parent_global_row)),
+                                );
+                                connections.push(LaneConnection {
+                                    from_lane: lane,
+                                    to_lane: owner_col,
+                                    to_row_offset: (parent_local_row - i) as u32,
+                                    is_merge: false,
+                                    color_index: color,
+                                    is_dangling: false,
+                                });
+                                page_max_lane = page_max_lane.max(owner_col);
+                            }
+                            Some(_) => {
+                                connections.push(LaneConnection {
+                                    from_lane: lane,
+                                    to_lane: lane,
+                                    to_row_offset: (parent_local_row - i) as u32,
+                                    is_merge: false,
+                                    color_index: color,
+                                    is_dangling: false,
+                                });
+                                has_in_page_continuation = true;
+                            }
+                            None => {
+                                in_page_owner.insert(parent_id.as_str(), seg_local);
+                                connections.push(LaneConnection {
+                                    from_lane: lane,
+                                    to_lane: lane,
+                                    to_row_offset: (parent_local_row - i) as u32,
+                                    is_merge: false,
+                                    color_index: color,
+                                    is_dangling: false,
+                                });
+                                has_in_page_continuation = true;
+                            }
+                        }
+                        continues_below = true;
+                    } else if let Some(owner_local) = existing_owner {
+                        let owner_col = segs[owner_local].column;
+                        let owner_color = segs[owner_local].color;
+                        connections.push(LaneConnection {
+                            from_lane: lane,
+                            to_lane: owner_col,
+                            to_row_offset: (parent_local_row - i) as u32,
+                            is_merge: true,
+                            color_index: owner_color,
+                            is_dangling: false,
+                        });
+                        page_max_lane = page_max_lane.max(owner_col);
+                    } else if !continues_below && seg_id != MAINLINE_SEGMENT {
+                        in_page_owner.insert(parent_id.as_str(), seg_local);
+                        connections.push(LaneConnection {
+                            from_lane: lane,
+                            to_lane: lane,
+                            to_row_offset: (parent_local_row - i) as u32,
+                            is_merge: true,
+                            color_index: color,
+                            is_dangling: false,
+                        });
+                        continues_below = true;
+                        has_in_page_continuation = true;
+                    } else {
+                        let (spawned_id, spawned_col, spawned_color) =
+                            self.allocate_column_and_color(g);
+                        let spawned_local = segs.len();
+                        segs.push(PageSegment {
+                            id: spawned_id,
+                            column: spawned_col,
+                            color: spawned_color,
+                            pinned: false,
+                            visual_from: g + 1,
+                            span_start: g + 1,
+                            has_commit_ever: false,
+                            touched_this_page: false,
+                            last_row: parent_global_row,
+                            close_target: None,
+                            dangling_tail: false,
+                            open_refs: 0,
+                            released: false,
+                        });
+                        id_to_local.insert(spawned_id, spawned_local);
+                        in_page_owner.insert(parent_id.as_str(), spawned_local);
+                        connections.push(LaneConnection {
+                            from_lane: lane,
+                            to_lane: spawned_col,
+                            to_row_offset: (parent_local_row - i) as u32,
+                            is_merge: true,
+                            color_index: spawned_color,
+                            is_dangling: false,
+                        });
+                        page_max_lane = page_max_lane.max(spawned_col);
+                    }
+                    continue;
+                }
+
+                // Parent is NOT in this page.
+                connections.push(LaneConnection {
+                    from_lane: lane,
+                    to_lane: lane,
+                    to_row_offset: 1,
+                    is_merge: k > 0,
+                    color_index: color,
+                    is_dangling: true,
+                });
+
+                if !has_more {
+                    has_dangling_dead = true;
+                    continue;
+                }
+
+                // Cross-page parent: preserve open reservation for future pages.
+                let edge = OpenEdge {
+                    row_index: g,
+                    connection_index: k,
+                    from_segment: seg_id,
+                    from_color: color,
+                    is_merge: k > 0,
+                };
+                if k == 0 {
+                    if let Some(pp) = self.pending_parents.get_mut(parent_id.as_str()) {
+                        if pp.owner_segment != seg_id {
+                            segs[seg_local].open_refs += 1;
+                        }
+                        pp.waiting_edges.push(edge);
+                    } else {
+                        segs[seg_local].open_refs += 1;
+                        self.pending_parents.insert(
+                            parent_id.clone(),
+                            PendingParent {
+                                owner_segment: seg_id,
+                                waiting_edges: vec![edge],
+                            },
+                        );
+                    }
+                    continues_below = true;
+                } else if let Some(pp) = self.pending_parents.get_mut(parent_id.as_str()) {
+                    pp.waiting_edges.push(edge);
+                } else if !continues_below && seg_id != MAINLINE_SEGMENT {
+                    segs[seg_local].open_refs += 1;
+                    self.pending_parents.insert(
+                        parent_id.clone(),
+                        PendingParent {
+                            owner_segment: seg_id,
+                            waiting_edges: vec![edge],
                         },
-                        is_dangling: false,
-                    },
-                })
-                .collect();
+                    );
+                    continues_below = true;
+                } else {
+                    let (spawned_id, spawned_col, spawned_color) =
+                        self.allocate_column_and_color(g);
+                    let spawned_local = segs.len();
+                    segs.push(PageSegment {
+                        id: spawned_id,
+                        column: spawned_col,
+                        color: spawned_color,
+                        pinned: false,
+                        visual_from: g + 1,
+                        span_start: g + 1,
+                        has_commit_ever: false,
+                        touched_this_page: false,
+                        last_row: g,
+                        close_target: None,
+                        dangling_tail: false,
+                        open_refs: 1,
+                        released: false,
+                    });
+                    id_to_local.insert(spawned_id, spawned_local);
+                    self.pending_parents.insert(
+                        parent_id.clone(),
+                        PendingParent {
+                            owner_segment: spawned_id,
+                            waiting_edges: vec![edge],
+                        },
+                    );
+                }
+            }
+
+            // If this segment does not continue (in-page or cross-page) and is
+            // not pinned, schedule its column and color for release.
+            if !segs[seg_local].pinned
+                && !has_in_page_continuation
+                && segs[seg_local].open_refs == 0
+                && !segs[seg_local].released
+            {
+                if has_dangling_dead {
+                    segs[seg_local].dangling_tail = true;
+                }
+                let until = segs[seg_local].alloc_until();
+                segs[seg_local].released = true;
+                self.schedule_release(lane, color, until);
+            }
 
             visual_rows.push(VisualCommitRow {
                 id: commit.id.clone(),
@@ -657,16 +1063,89 @@ impl LaneSolver {
                 timestamp: commit.timestamp,
                 lane,
                 color_index: color,
-                active_lanes,
-                active_lane_colors,
                 connections,
                 is_merge: commit.parent_ids.len() > 1,
                 is_root: commit.parent_ids.is_empty(),
-                is_mainline: seg_of_row[i] == MAINLINE_SEGMENT,
+                is_mainline: seg_id == MAINLINE_SEGMENT,
             });
         }
 
-        visual_rows
+        // ---- Pass 3: emit compact LaneSpans directly from segment bounds. ----
+        let mut lane_spans = Vec::new();
+        for seg in segs {
+            if seg.touched_this_page && seg.span_start <= seg.last_row {
+                page_max_lane = page_max_lane.max(seg.column);
+                lane_spans.push(LaneSpan {
+                    lane: seg.column,
+                    color_index: seg.color,
+                    start_row: seg.span_start as u32,
+                    end_row: seg.last_row as u32,
+                });
+            }
+            if seg.pinned || seg.open_refs > 0 {
+                self.open_segments.insert(
+                    seg.id,
+                    OpenSegment {
+                        column: seg.column,
+                        color: seg.color,
+                        pinned: seg.pinned,
+                        visual_from: seg.visual_from,
+                        has_commit: seg.has_commit_ever,
+                        last_row: seg.last_row,
+                        close_target: seg.close_target,
+                        dangling_tail: seg.dangling_tail,
+                        open_refs: seg.open_refs,
+                    },
+                );
+            }
+        }
+
+        self.next_row_offset = base_row + n;
+        self.max_lane = page_max_lane;
+
+        SolvedPage {
+            rows: visual_rows,
+            lane_spans,
+            seam_patches,
+            max_lane: page_max_lane,
+        }
+    }
+}
+
+impl LaneSolver {
+    pub fn new(palette_size: u32) -> Self {
+        Self {
+            palette_size: if palette_size > 0 { palette_size } else { 12 },
+        }
+    }
+
+    /// Solves the visual DAG layout for a topologically sorted list of
+    /// commits, pinning the newest commit's first-parent chain as the
+    /// mainline (an empty [`MainlineHint`]).
+    pub fn solve(&mut self, commits: &[RawCommitNode]) -> Vec<VisualCommitRow> {
+        self.solve_page_with_mainline(commits, &MainlineHint::default())
+            .rows
+    }
+
+    /// Solves the visual DAG layout for a topologically sorted list of
+    /// commits, keeping the branch described by `hint` straight on column 0.
+    pub fn solve_with_mainline(
+        &mut self,
+        commits: &[RawCommitNode],
+        hint: &MainlineHint,
+    ) -> Vec<VisualCommitRow> {
+        self.solve_page_with_mainline(commits, hint).rows
+    }
+
+    /// Solves a single-page graph window and returns rows together with
+    /// compact [`LaneSpan`]s and `max_lane`.
+    pub fn solve_page_with_mainline(
+        &mut self,
+        commits: &[RawCommitNode],
+        hint: &MainlineHint,
+    ) -> SolvedPage {
+        let mut inc = IncrementalLaneSolver::new(self.palette_size);
+        inc.solve_first_page(commits, hint, false)
     }
 }
 
@@ -907,12 +1386,27 @@ mod tests {
     fn max_lane_used(rows: &[VisualCommitRow]) -> u32 {
         rows.iter()
             .flat_map(|r| {
-                std::iter::once(r.lane)
-                    .chain(r.active_lanes.iter().copied())
-                    .chain(r.connections.iter().map(|c| c.to_lane))
+                std::iter::once(r.lane).chain(
+                    r.connections
+                        .iter()
+                        .filter(|c| !c.is_dangling)
+                        .map(|c| c.to_lane),
+                )
             })
             .max()
             .unwrap_or(0)
+    }
+
+    fn active_lanes_at(spans: &[LaneSpan], row: usize) -> Vec<u32> {
+        let r = row as u32;
+        let mut lanes: Vec<u32> = spans
+            .iter()
+            .filter(|s| s.start_row <= r && r <= s.end_row)
+            .map(|s| s.lane)
+            .collect();
+        lanes.sort_unstable();
+        lanes.dedup();
+        lanes
     }
 
     #[test]
@@ -1006,11 +1500,10 @@ mod tests {
         commits.push(make_commit("root", vec![]));
 
         let mut solver = LaneSolver::new(12);
-        let rows = solver.solve(&commits);
-        let max_lane = max_lane_used(&rows);
-        let max_live = rows
-            .iter()
-            .map(|r| r.active_lanes.len() as u32)
+        let solved = solver.solve_page_with_mainline(&commits, &MainlineHint::default());
+        let max_lane = solved.max_lane;
+        let max_live = (0..solved.rows.len())
+            .map(|i| active_lanes_at(&solved.lane_spans, i).len() as u32)
             .max()
             .unwrap_or(0);
         assert!(
@@ -1236,19 +1729,20 @@ mod tests {
             make_commit("m2", vec!["m1"]),
             make_commit("m1", vec![]),
         ];
-        let rows = LaneSolver::new(12).solve_with_mainline(&commits, &hint(&["m2"], None));
-        assert_eq!(mainline_ids(&rows), vec!["m2", "m1"]);
-        assert_eq!(lane_of(&rows, "m2"), 0);
-        assert_eq!(lane_of(&rows, "f2"), 1);
-        assert_eq!(lane_of(&rows, "f1"), 1);
-        for row in &rows[..2] {
+        let solved = LaneSolver::new(12).solve_page_with_mainline(&commits, &hint(&["m2"], None));
+        let rows = &solved.rows;
+        assert_eq!(mainline_ids(rows), vec!["m2", "m1"]);
+        assert_eq!(lane_of(rows, "m2"), 0);
+        assert_eq!(lane_of(rows, "f2"), 1);
+        assert_eq!(lane_of(rows, "f1"), 1);
+        for i in 0..2 {
             assert!(
-                !row.active_lanes.contains(&MAINLINE_COLUMN),
+                !active_lanes_at(&solved.lane_spans, i).contains(&MAINLINE_COLUMN),
                 "column 0 must stay empty above the mainline tip, row {} shows it",
-                row.id
+                rows[i].id
             );
         }
-        assert!(rows[2].active_lanes.contains(&MAINLINE_COLUMN));
+        assert!(active_lanes_at(&solved.lane_spans, 2).contains(&MAINLINE_COLUMN));
         assert_eq!(rows[1].connections[0].to_lane, MAINLINE_COLUMN);
         assert_eq!(rows[0].color_index, rows[1].color_index);
         assert_ne!(rows[0].color_index, MAINLINE_COLOR);
@@ -1351,15 +1845,17 @@ mod tests {
             make_commit("other", vec!["other-root"]),
             make_commit("other-root", vec![]),
         ];
-        let rows = LaneSolver::new(12).solve(&commits);
-        assert_eq!(mainline_ids(&rows), vec!["m2", "m1"]);
-        for row in &rows[2..] {
+        let solved =
+            LaneSolver::new(12).solve_page_with_mainline(&commits, &MainlineHint::default());
+        let rows = &solved.rows;
+        assert_eq!(mainline_ids(rows), vec!["m2", "m1"]);
+        for (idx, row) in rows.iter().enumerate().skip(2) {
             assert_ne!(
                 row.lane, MAINLINE_COLUMN,
                 "{} was drawn on main's column",
                 row.id
             );
-            assert!(!row.active_lanes.contains(&MAINLINE_COLUMN));
+            assert!(!active_lanes_at(&solved.lane_spans, idx).contains(&MAINLINE_COLUMN));
         }
     }
 
@@ -1393,5 +1889,199 @@ mod tests {
         assert_eq!(lane_of(&rows, "f2"), 1);
         assert_eq!(lane_of(&rows, "f1"), 1);
         assert_eq!(lane_of(&rows, "g1"), 2);
+    }
+
+    fn apply_seam_patches(rows: &mut [VisualCommitRow], patches: &[SeamPatch]) {
+        for p in patches {
+            let conn = &mut rows[p.row_index as usize].connections[p.connection_index as usize];
+            conn.to_lane = p.to_lane;
+            conn.to_row_offset = p.to_row_offset;
+            conn.color_index = p.color_index;
+            conn.is_dangling = p.is_dangling;
+        }
+    }
+
+    fn assert_graph_invariants(
+        commits: &[RawCommitNode],
+        rows: &[VisualCommitRow],
+        spans: &[LaneSpan],
+        hint: &MainlineHint,
+    ) {
+        assert_eq!(commits.len(), rows.len());
+        let row_of: HashMap<&str, usize> = commits
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.id.as_str(), i))
+            .collect();
+
+        // Invariant 1: Every in-window parent edge is drawn and lands on the parent's lane.
+        for (i, (commit, row)) in commits.iter().zip(rows.iter()).enumerate() {
+            assert_eq!(row.connections.len(), commit.parent_ids.len());
+            for (k, pid) in commit.parent_ids.iter().enumerate() {
+                let conn = &row.connections[k];
+                if let Some(&parent_row) = row_of.get(pid.as_str()).filter(|&&r| r > i) {
+                    assert!(
+                        !conn.is_dangling,
+                        "row {i} ({}) parent {k} ({pid}) at row {parent_row} remained dangling",
+                        commit.id
+                    );
+                    assert_eq!(conn.to_row_offset as usize, parent_row - i);
+                    assert_eq!(conn.to_lane, rows[parent_row].lane);
+                } else {
+                    assert!(conn.is_dangling);
+                }
+            }
+        }
+
+        // Invariant 2: No two nodes share a (row, lane) cell — guaranteed by one node per row —
+        // and no two lane spans on the same lane overlap in rows with different colors.
+        let mut by_lane: HashMap<u32, Vec<(u32, u32)>> = HashMap::new();
+        for s in spans {
+            assert!(s.start_row <= s.end_row);
+            by_lane
+                .entry(s.lane)
+                .or_default()
+                .push((s.start_row, s.end_row));
+        }
+        for (lane, mut intervals) in by_lane {
+            intervals.sort_unstable();
+            for win in intervals.windows(2) {
+                assert!(
+                    win[0].1 < win[1].0,
+                    "overlapping spans on lane {lane}: {:?} vs {:?}",
+                    win[0],
+                    win[1]
+                );
+            }
+        }
+
+        // Invariant 3: Trunk (mainline) stays in lane 0 across all pages.
+        let expected_mainline: HashSet<String> =
+            mainline_chain_ids(commits, hint).into_iter().collect();
+        for row in rows {
+            if expected_mainline.contains(&row.id) {
+                assert!(row.is_mainline, "{} should be mainline", row.id);
+                assert_eq!(row.lane, MAINLINE_COLUMN, "{} left lane 0", row.id);
+                assert_eq!(row.color_index, MAINLINE_COLOR);
+            } else {
+                assert_ne!(
+                    row.lane, MAINLINE_COLUMN,
+                    "non-mainline {} on lane 0",
+                    row.id
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_incremental_paged_solve_matches_invariants_and_determinism() {
+        // Multi-branch tangled history with merges, criss-cross, octopus, orphan root, shallow boundary.
+        let commits = vec![
+            make_commit("m5", vec!["m4", "f3", "g2"]),
+            make_commit("f3", vec!["f2"]),
+            make_commit("g2", vec!["g1"]),
+            make_commit("m4", vec!["m3"]),
+            make_commit("f2", vec!["f1", "g1"]),
+            make_commit("g1", vec!["f1", "m2"]),
+            make_commit("m3", vec!["m2"]),
+            make_commit("f1", vec!["m1"]),
+            make_commit("orphan", vec![]),
+            make_commit("m2", vec!["m1"]),
+            make_commit("shallow", vec![UNKNOWN_PARENT]),
+            make_commit("m1", vec!["m0"]),
+            make_commit("m0", vec![]),
+        ];
+        let h = hint(&["m5"], None);
+
+        // Single-page reference solve.
+        let single = LaneSolver::new(12).solve_page_with_mainline(&commits, &h);
+        assert_graph_invariants(&commits, &single.rows, &single.lane_spans, &h);
+
+        // Multi-page solve across every split size 1..=commits.len() with checkpoint serialization round-trip.
+        for page_size in [1usize, 2, 3, 4, 5, 7, 13] {
+            let mut inc = IncrementalLaneSolver::new(12);
+            let mut all_rows = Vec::new();
+            let mut all_spans = Vec::new();
+            let mut offset = 0;
+            let mut first = true;
+            while offset < commits.len() {
+                let end = (offset + page_size).min(commits.len());
+                let has_more = end < commits.len();
+                let page = if first {
+                    first = false;
+                    inc.solve_first_page(&commits[offset..end], &h, has_more)
+                } else {
+                    // Round-trip checkpoint through serde_json to verify serializability.
+                    let cp_json = serde_json::to_vec(&inc.checkpoint()).expect("serialize cp");
+                    let cp: SolverCheckpoint =
+                        serde_json::from_slice(&cp_json).expect("deserialize cp");
+                    inc = IncrementalLaneSolver::from_checkpoint(cp);
+                    inc.solve_next_page(&commits[offset..end], has_more)
+                };
+                apply_seam_patches(&mut all_rows, &page.seam_patches);
+                all_rows.extend(page.rows);
+                all_spans.extend(page.lane_spans);
+                offset = end;
+            }
+            assert_graph_invariants(&commits, &all_rows, &all_spans, &h);
+
+            // Invariant 4: Determinism — running the same paged sequence again produces identical output.
+            let mut inc2 = IncrementalLaneSolver::new(12);
+            let mut all_rows2 = Vec::new();
+            let mut all_spans2 = Vec::new();
+            let mut offset2 = 0;
+            let mut first2 = true;
+            while offset2 < commits.len() {
+                let end = (offset2 + page_size).min(commits.len());
+                let has_more = end < commits.len();
+                let page = if first2 {
+                    first2 = false;
+                    inc2.solve_first_page(&commits[offset2..end], &h, has_more)
+                } else {
+                    inc2.solve_next_page(&commits[offset2..end], has_more)
+                };
+                apply_seam_patches(&mut all_rows2, &page.seam_patches);
+                all_rows2.extend(page.rows);
+                all_spans2.extend(page.lane_spans);
+                offset2 = end;
+            }
+            assert_eq!(all_rows, all_rows2);
+            assert_eq!(all_spans, all_spans2);
+        }
+    }
+
+    #[test]
+    fn test_mainline_reclamation_across_page_seam() {
+        // Page 0: feature f1 points directly to m0 (which is on page 1), while
+        // mainline m2 points to m1 (also on page 1). On page 0, f1 optimistically
+        // reserves m0. On page 1, mainline continues m2 -> m1 -> m0 and MUST
+        // reclaim m0 so m0 stays on column 0 and f1 closes into column 0.
+        let commits = vec![
+            make_commit("f2", vec!["f1"]),
+            make_commit("m2", vec!["m1"]),
+            make_commit("f1", vec!["m0"]),
+            // --- page seam ---
+            make_commit("m1", vec!["m0"]),
+            make_commit("m0", vec![]),
+        ];
+        let h = hint(&["m2"], None);
+        let mut inc = IncrementalLaneSolver::new(12);
+        let p0 = inc.solve_first_page(&commits[..3], &h, true);
+        let p1 = inc.solve_next_page(&commits[3..], false);
+
+        let mut rows = p0.rows;
+        apply_seam_patches(&mut rows, &p1.seam_patches);
+        rows.extend(p1.rows);
+        let mut spans = p0.lane_spans;
+        spans.extend(p1.lane_spans);
+
+        assert_graph_invariants(&commits, &rows, &spans, &h);
+        assert_eq!(lane_of(&rows, "m2"), 0);
+        assert_eq!(lane_of(&rows, "m1"), 0);
+        assert_eq!(lane_of(&rows, "m0"), 0);
+        assert_eq!(lane_of(&rows, "f1"), 1);
+        assert_eq!(rows[2].connections[0].to_lane, 0);
+        assert_eq!(rows[2].connections[0].to_row_offset, 2);
+        assert!(!rows[2].connections[0].is_dangling);
     }
 }

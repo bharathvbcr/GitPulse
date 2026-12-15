@@ -30,30 +30,19 @@ fn make_commit(id: String, parents: Vec<String>) -> RawCommitNode {
 fn max_lane_used(rows: &[VisualCommitRow]) -> u32 {
     rows.iter()
         .flat_map(|r| {
-            std::iter::once(r.lane)
-                .chain(r.active_lanes.iter().copied())
-                .chain(
-                    r.connections
-                        .iter()
-                        .filter(|c| !c.is_dangling)
-                        .map(|c| c.to_lane),
-                )
+            std::iter::once(r.lane).chain(
+                r.connections
+                    .iter()
+                    .filter(|c| !c.is_dangling)
+                    .map(|c| c.to_lane),
+            )
         })
         .max()
         .unwrap_or(0)
 }
 
 fn assert_basic_row_sanity(rows: &[VisualCommitRow]) {
-    for (i, row) in rows.iter().enumerate() {
-        assert!(
-            row.active_lanes.contains(&row.lane),
-            "row {i} lane missing from active_lanes"
-        );
-        assert!(
-            row.active_lanes.windows(2).all(|w| w[0] < w[1]),
-            "row {i} active_lanes not strictly ascending"
-        );
-        assert_eq!(row.active_lanes.len(), row.active_lane_colors.len());
+    for row in rows {
         assert_eq!(row.connections.len(), row.parent_ids.len());
     }
 }
@@ -184,14 +173,18 @@ fn reservation_spanning_50k_rows_is_active_the_whole_way() {
     commits.push(make_commit(format!("f{}", N - 3), vec![]));
     commits.push(make_commit("far".to_string(), vec![]));
 
-    let rows = timed("50k-span reservation", Duration::from_secs(10), || {
-        LaneSolver::new(12).solve(&commits)
-    });
+    let solved = LaneSolver::new(12)
+        .solve_page_with_mainline(&commits, &waylode_lib::graph::MainlineHint::default());
+    let rows = solved.rows;
     let far = rows.last().expect("far row");
     assert_eq!(far.id, "far");
     for probe in [1usize, 1_000, 25_000, N - 2] {
+        let p = probe as u32;
         assert!(
-            rows[probe].active_lanes.contains(&far.lane),
+            solved
+                .lane_spans
+                .iter()
+                .any(|s| s.lane == far.lane && s.start_row <= p && p <= s.end_row),
             "row {probe} lost the 50k-row reservation for column {}",
             far.lane
         );

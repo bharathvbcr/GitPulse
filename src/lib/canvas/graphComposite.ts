@@ -1,4 +1,4 @@
-import type { GraphRenderer, GraphTheme, VisualCommitRow } from "./GraphRenderer";
+import type { GraphRenderer, GraphTheme, LaneSpan, VisualCommitRow } from "./GraphRenderer";
 import { themeSignatureOf, type GraphStaticCache } from "./graphCache";
 import { resetGraphSurface, syncCanvasBackingStore } from "./gpuContext";
 
@@ -14,6 +14,8 @@ import { resetGraphSurface, syncCanvasBackingStore } from "./gpuContext";
 
 export interface GraphFrameRequest {
   rows: VisualCommitRow[];
+  /** Compact payload-level vertical lane spans; falls back to per-row active_lanes when omitted. */
+  laneSpans?: readonly LaneSpan[];
   /** Bumped when the row array identity changed (payload, filter, repo). */
   dataVersion: number;
   widthCss: number;
@@ -124,6 +126,7 @@ export function paintGraphFrame(
       showAvatars: req.showAvatars === true,
       avatarX: req.showAvatars ? (req.avatarX ?? null) : null,
       avatarImageFor: req.avatarImageFor,
+      laneSpans: req.laneSpans,
     },
   );
 

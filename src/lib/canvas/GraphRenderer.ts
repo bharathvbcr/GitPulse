@@ -10,7 +10,23 @@ import {
   isLongConnection,
   connectionTargetIndex,
 } from "./graphEdges";
-import { collectLiveLanes, liveLanesByRow, maxOccupiedLane } from "./laneDisplay";
+import { liveLanesAtRow, maxOccupiedLane } from "./laneDisplay";
+
+export interface LaneSpan {
+  lane: number;
+  color_index: number;
+  start_row: number;
+  end_row: number;
+}
+
+export interface SeamPatch {
+  row_index: number;
+  connection_index: number;
+  to_lane: number;
+  to_row_offset: number;
+  color_index: number;
+  is_dangling: boolean;
+}
 
 export interface LaneConnection {
   from_lane: number;
@@ -31,8 +47,10 @@ export interface VisualCommitRow {
   timestamp: number;
   lane: number;
   color_index: number;
-  active_lanes: number[];
-  active_lane_colors: number[];
+  /** Legacy per-row pass-through lanes; omitted by payloads using `lane_spans`. */
+  active_lanes?: number[];
+  /** Legacy per-row pass-through colors; omitted by payloads using `lane_spans`. */
+  active_lane_colors?: number[];
   connections: LaneConnection[];
   is_merge: boolean;
   is_root: boolean;
@@ -208,6 +226,12 @@ export interface RenderOptions {
    * Default false — direct renders draw every edge themselves.
    */
   skipLongConnectors?: boolean;
+  /**
+   * Compact payload-level vertical lane spans `[start_row, end_row]`. When
+   * supplied, pass-through vertical lines are stroked directly from these
+   * spans instead of scanning per-row `active_lanes`.
+   */
+  laneSpans?: readonly LaneSpan[];
 }
 
 /** Outer radius of the hover/selection ring at a given animation strength. */
@@ -569,10 +593,19 @@ export class GraphRenderer {
     endIndex: number,
     scrollOffset: number = 0,
     avatarX: number | null = null,
+    laneSpans?: readonly LaneSpan[],
   ): VisualCommitRow | null {
     return (
-      this.getGraphHitAtPoint(x, y, rows, startIndex, endIndex, scrollOffset, avatarX)?.row ??
-      null
+      this.getGraphHitAtPoint(
+        x,
+        y,
+        rows,
+        startIndex,
+        endIndex,
+        scrollOffset,
+        avatarX,
+        laneSpans,
+      )?.row ?? null
     );
   }
 
@@ -597,6 +630,7 @@ export class GraphRenderer {
     endIndex: number,
     scrollOffset: number = 0,
     avatarX: number | null = null,
+    laneSpans?: readonly LaneSpan[],
   ): GraphHit | null {
     const { nodeRadius, mergeNodeRadius, rowHeight, lineWidth, originX, laneWidth } =
       this.config;
@@ -611,7 +645,7 @@ export class GraphRenderer {
     if (!Number.isFinite(idx) || idx < lo || idx >= limit) return null;
 
     const row = rows[idx];
-    const live = liveLanesByRow(rows)[idx] ?? collectLiveLanes(row);
+    const live = liveLanesAtRow(rows, idx, laneSpans);
     const slop = Math.max(
       (row.is_merge ? mergeNodeRadius : nodeRadius) + 4,
       lineWidth / 2 + 4,
@@ -668,10 +702,14 @@ export class GraphRenderer {
    * allocation keeps that equal to peak concurrent occupancy, so transient
    * holes never cost extra width beyond what the history genuinely needs.
    */
-  public measureWidth(rows: VisualCommitRow[]): number {
+  public measureWidth(
+    rows: VisualCommitRow[],
+    laneSpans?: readonly LaneSpan[],
+    maxLane?: number,
+  ): number {
     const { originX, laneWidth, nodeRadius } = this.config;
-    const maxLane = maxOccupiedLane(rows);
-    return originX + maxLane * laneWidth + nodeRadius + originX;
+    const highest = maxOccupiedLane(rows, laneSpans, maxLane);
+    return originX + highest * laneWidth + nodeRadius + originX;
   }
 
 
@@ -752,56 +790,96 @@ export class GraphRenderer {
     //
     // Stroking a separate segment per row leaves a visible seam at every row
     // boundary once the line has any transparency or antialiasing, and costs
-    // a path per row per lane. Lanes are stable columns, so a run only ever
-    // extends downward at one x; it breaks when the lane's colour changes (a
-    // recycled column's next occupant) or its rows stop being contiguous.
+    // a path per row per lane. Lanes are stable columns, so when payload-level
+    // `laneSpans` are supplied we stroke each intersecting span directly in
+    // one line; otherwise we fall back to coalescing legacy per-row
+    // `active_lanes`.
     if (!options.emphasisOnly) {
-      for (let i = startIndex; i < renderEnd && i < rows.length; i++) {
-        const row = rows[i];
-        const yCenter = calcY(i);
-        const yTop = yCenter - rowHeight / 2;
-        const yBottom = yCenter + rowHeight / 2;
-        scratchSeenLanes.length = 0;
-
-        for (let l = 0; l < row.active_lanes.length; l++) {
-          const lane = row.active_lanes[l];
-          if (lane === row.lane) continue;
-          if (!scratchSeenLanes.includes(lane)) scratchSeenLanes.push(lane);
-          const colorIndex = row.active_lane_colors[l] ?? lane;
-          const open = scratchOpenRuns.get(lane);
-          if (
-            open &&
-            open.colorIndex === colorIndex &&
-            Math.abs(open.yBottom - yTop) < 0.5
-          ) {
-            open.yBottom = yBottom;
-          } else {
-            if (open) scratchRuns.push(open);
-            scratchOpenRuns.set(lane, acquireRun(colorIndex, this.getLaneX(lane), yTop, yBottom));
-          }
-        }
-        for (const [lane, run] of scratchOpenRuns) {
-          if (!scratchSeenLanes.includes(lane)) {
-            scratchRuns.push(run);
-            scratchOpenRuns.delete(lane);
-          }
-        }
-      }
-      // Flush surviving runs and drain the map in the same pass: leaving
-      // entries here made releaseLaneScratch pool each of them twice, which
-      // aliased two lanes onto one recycled object on the next paint.
-      for (const [lane, run] of scratchOpenRuns) {
-        scratchRuns.push(run);
-        scratchOpenRuns.delete(lane);
-      }
-
       const appearance = theme.appearance ?? "dark";
-      for (const run of scratchRuns) {
-        ctx.strokeStyle = getBranchColor(run.colorIndex, appearance);
-        ctx.beginPath();
-        ctx.moveTo(run.x, run.yTop);
-        ctx.lineTo(run.x, run.yBottom);
-        ctx.stroke();
+      const laneSpans = options.laneSpans;
+      if (laneSpans && laneSpans.length > 0 && renderEnd > startIndex) {
+        const minY = calcY(startIndex) - rowHeight / 2;
+        const maxY = calcY(renderEnd - 1) + rowHeight / 2;
+        for (let s = 0; s < laneSpans.length; s++) {
+          const span = laneSpans[s];
+          if (span.end_row < startIndex || span.start_row >= renderEnd) continue;
+          if (span.start_row === span.end_row && rows[span.start_row]?.lane === span.lane) {
+            continue;
+          }
+          const rawTop =
+            rows[span.start_row]?.lane === span.lane
+              ? calcY(span.start_row)
+              : calcY(span.start_row) - rowHeight / 2;
+          const rawBottom =
+            rows[span.end_row]?.lane === span.lane
+              ? calcY(span.end_row)
+              : calcY(span.end_row) + rowHeight / 2;
+          const yTop = Math.max(minY, rawTop);
+          const yBottom = Math.min(maxY, rawBottom);
+          if (yBottom <= yTop + 0.5) continue;
+          const x = this.getLaneX(span.lane);
+          ctx.strokeStyle = getBranchColor(span.color_index, appearance);
+          ctx.beginPath();
+          ctx.moveTo(x, yTop);
+          ctx.lineTo(x, yBottom);
+          ctx.stroke();
+        }
+      } else {
+        for (let i = startIndex; i < renderEnd && i < rows.length; i++) {
+          const row = rows[i];
+          const activeLanes = row.active_lanes;
+          if (!activeLanes || activeLanes.length === 0) {
+            for (const [lane, run] of scratchOpenRuns) {
+              scratchRuns.push(run);
+              scratchOpenRuns.delete(lane);
+            }
+            continue;
+          }
+          const activeColors = row.active_lane_colors;
+          const yCenter = calcY(i);
+          const yTop = yCenter - rowHeight / 2;
+          const yBottom = yCenter + rowHeight / 2;
+          scratchSeenLanes.length = 0;
+
+          for (let l = 0; l < activeLanes.length; l++) {
+            const lane = activeLanes[l];
+            if (lane === row.lane) continue;
+            if (!scratchSeenLanes.includes(lane)) scratchSeenLanes.push(lane);
+            const colorIndex = activeColors?.[l] ?? lane;
+            const open = scratchOpenRuns.get(lane);
+            if (
+              open &&
+              open.colorIndex === colorIndex &&
+              Math.abs(open.yBottom - yTop) < 0.5
+            ) {
+              open.yBottom = yBottom;
+            } else {
+              if (open) scratchRuns.push(open);
+              scratchOpenRuns.set(lane, acquireRun(colorIndex, this.getLaneX(lane), yTop, yBottom));
+            }
+          }
+          for (const [lane, run] of scratchOpenRuns) {
+            if (!scratchSeenLanes.includes(lane)) {
+              scratchRuns.push(run);
+              scratchOpenRuns.delete(lane);
+            }
+          }
+        }
+        // Flush surviving runs and drain the map in the same pass: leaving
+        // entries here made releaseLaneScratch pool each of them twice, which
+        // aliased two lanes onto one recycled object on the next paint.
+        for (const [lane, run] of scratchOpenRuns) {
+          scratchRuns.push(run);
+          scratchOpenRuns.delete(lane);
+        }
+
+        for (const run of scratchRuns) {
+          ctx.strokeStyle = getBranchColor(run.colorIndex, appearance);
+          ctx.beginPath();
+          ctx.moveTo(run.x, run.yTop);
+          ctx.lineTo(run.x, run.yBottom);
+          ctx.stroke();
+        }
       }
     }
 

@@ -18,6 +18,13 @@
  * solver's interval allocation is optimal.
  */
 
+export interface LaneSpanLike {
+  lane: number;
+  color_index: number;
+  start_row: number;
+  end_row: number;
+}
+
 export interface LaneDisplayRow {
   lane?: number;
   active_lanes?: readonly number[] | null;
@@ -41,9 +48,15 @@ function addLive(used: Set<number>, value: unknown): void {
  * pass-throughs, and connector origins. Used by hit-testing to know which
  * columns are interactive on a row.
  */
-export function collectLiveLanes(row: LaneDisplayRow): number[] {
+export function collectLiveLanes(
+  row: LaneDisplayRow,
+  spanLanes?: readonly number[],
+): number[] {
   const used = new Set<number>();
   addLive(used, row.lane);
+  if (spanLanes) {
+    for (const lane of spanLanes) addLive(used, lane);
+  }
   if (row.active_lanes) {
     for (const lane of row.active_lanes) addLive(used, lane);
   }
@@ -56,13 +69,57 @@ export function collectLiveLanes(row: LaneDisplayRow): number[] {
 }
 
 /**
+ * Live lanes on a single row `rowIdx`, using payload-level `laneSpans` when
+ * provided (without materializing an O(rows * width) table) and falling back
+ * to `row.active_lanes` for legacy/test payloads.
+ */
+export function liveLanesAtRow(
+  rows: readonly LaneDisplayRow[],
+  rowIdx: number,
+  laneSpans?: readonly LaneSpanLike[],
+): number[] {
+  const row = rows[rowIdx];
+  if (!row) return [];
+  if (laneSpans && laneSpans.length > 0) {
+    const used = new Set<number>();
+    addLive(used, row.lane);
+    for (let i = 0; i < laneSpans.length; i++) {
+      const span = laneSpans[i];
+      if (span.start_row <= rowIdx && rowIdx <= span.end_row) {
+        addLive(used, span.lane);
+      }
+    }
+    if (row.connections) {
+      for (const conn of row.connections) {
+        addLive(used, conn.from_lane);
+      }
+    }
+    return [...used].sort((a, b) => a - b);
+  }
+  return liveLanesByRow(rows)[rowIdx] ?? collectLiveLanes(row);
+}
+
+/**
  * Highest column index anything in these rows occupies: nodes,
  * pass-throughs, connector origins, and live connector destinations (an
  * edge needs its target column even when the parent row is far below).
  * Dangling to_lanes are ignored — stubs draw on from_lane.
  */
-export function maxOccupiedLane(rows: readonly LaneDisplayRow[]): number {
-  let max = 0;
+export function maxOccupiedLane(
+  rows: readonly LaneDisplayRow[],
+  laneSpans?: readonly LaneSpanLike[],
+  maxLaneHint?: number,
+): number {
+  let max = isLiveLane(maxLaneHint) ? maxLaneHint : 0;
+  if (laneSpans && laneSpans.length > 0) {
+    for (let i = 0; i < laneSpans.length; i++) {
+      const lane = laneSpans[i].lane;
+      if (isLiveLane(lane) && lane > max) max = lane;
+    }
+    if (isLiveLane(maxLaneHint)) return max;
+  } else if (isLiveLane(maxLaneHint) && maxLaneHint > 0) {
+    return max;
+  }
   for (const row of rows) {
     if (isLiveLane(row.lane) && row.lane > max) max = row.lane;
     if (row.active_lanes) {
@@ -85,10 +142,32 @@ export function maxOccupiedLane(rows: readonly LaneDisplayRow[]): number {
 const liveCache = new WeakMap<object, number[][]>();
 
 /** Per-row live sets, memoized on the payload array identity. */
-export function liveLanesByRow(rows: readonly LaneDisplayRow[]): number[][] {
+export function liveLanesByRow(
+  rows: readonly LaneDisplayRow[],
+  laneSpans?: readonly LaneSpanLike[],
+): number[][] {
+  if (laneSpans && laneSpans.length > 0) {
+    const sets: Set<number>[] = rows.map((row) => {
+      const used = new Set<number>();
+      addLive(used, row.lane);
+      if (row.connections) {
+        for (const conn of row.connections) addLive(used, conn.from_lane);
+      }
+      return used;
+    });
+    for (const span of laneSpans) {
+      if (!isLiveLane(span.lane)) continue;
+      const start = Math.max(0, span.start_row);
+      const end = Math.min(rows.length - 1, span.end_row);
+      for (let r = start; r <= end; r++) {
+        sets[r].add(span.lane);
+      }
+    }
+    return sets.map((s) => [...s].sort((a, b) => a - b));
+  }
   const hit = liveCache.get(rows as object);
   if (hit && hit.length === rows.length) return hit;
-  const lives = rows.map(collectLiveLanes);
+  const lives = rows.map((row) => collectLiveLanes(row));
   liveCache.set(rows as object, lives);
   return lives;
 }

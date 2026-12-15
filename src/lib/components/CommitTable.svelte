@@ -171,6 +171,8 @@
   // identical reloads (signature check), which is what keeps the strip cache
   // alive between watcher refreshes.
   let filteredRows = $derived($graphStore.rows);
+  let laneSpans = $derived($graphStore.laneSpans);
+  let maxLane = $derived($graphStore.maxLane);
   // Commits Graph's Suspects list ranked, chipped on their rows here.
   let suspectByCommit = $derived(suspectMarks($suspectsQuery, $currentRepoPath));
 
@@ -204,7 +206,7 @@
   // stable columns (the solver's interval allocation keeps width equal to
   // peak concurrent occupancy), so the gutter genuinely reaches every
   // branch — transient holes included — and never shifts under a hover.
-  let laneAreaWidth = $derived(renderer.measureWidth(filteredRows));
+  let laneAreaWidth = $derived(renderer.measureWidth(filteredRows, laneSpans, maxLane));
   let graphLayout = $derived(
     resolveGraphLayout({
       measuredLaneWidth: laneAreaWidth,
@@ -405,6 +407,7 @@
           showAvatars,
           avatarX: avatarCenterX,
           avatarImageFor,
+          laneSpans,
         },
         null,
       );
@@ -470,6 +473,7 @@
     // lives in paintGraphFrame; see graphComposite.ts.
     paintGraphFrame(ctx, canvas, renderer, graphCache, {
       rows: filteredRows,
+      laneSpans,
       dataVersion: currentRowsVersion(),
       widthCss: graphContentWidth,
       heightCss: containerHeight,
@@ -556,6 +560,7 @@
       endIndex,
       scrollTop,
       showAvatars ? avatarCenterX : null,
+      laneSpans,
     );
   }
 

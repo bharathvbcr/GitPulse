@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 import type { VisualCommitRow } from "../GraphRenderer";
-import { collectLiveLanes, liveLanesByRow, maxOccupiedLane } from "../laneDisplay";
+import {
+  collectLiveLanes,
+  liveLanesAtRow,
+  liveLanesByRow,
+  maxOccupiedLane,
+} from "../laneDisplay";
 
 /**
  * Lanes are stable columns: this module reports occupancy, it never renames
@@ -176,5 +181,27 @@ describe("liveLanesByRow", () => {
     expect(first[0]).toEqual([0, 8]);
     expect(first[1]).toEqual([8]);
     expect(liveLanesByRow(rows)).toBe(first);
+  });
+
+  it("derives per-row live lanes and maxOccupiedLane from laneSpans without active_lanes", () => {
+    const rows = [
+      row({ id: "a", lane: 0, active_lanes: undefined, active_lane_colors: undefined }),
+      row({ id: "b", lane: 2, active_lanes: undefined, active_lane_colors: undefined }),
+      row({ id: "c", lane: 0, active_lanes: undefined, active_lane_colors: undefined }),
+    ];
+    const spans = [
+      { lane: 0, color_index: 0, start_row: 0, end_row: 2 },
+      { lane: 2, color_index: 1, start_row: 1, end_row: 1 },
+      { lane: 5, color_index: 2, start_row: 0, end_row: 2 },
+    ];
+    expect(liveLanesAtRow(rows, 0, spans)).toEqual([0, 5]);
+    expect(liveLanesAtRow(rows, 1, spans)).toEqual([0, 2, 5]);
+    expect(liveLanesByRow(rows, spans)).toEqual([
+      [0, 5],
+      [0, 2, 5],
+      [0, 5],
+    ]);
+    expect(maxOccupiedLane(rows, spans)).toBe(5);
+    expect(maxOccupiedLane(rows, spans, 7)).toBe(7);
   });
 });

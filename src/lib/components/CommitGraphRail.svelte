@@ -129,6 +129,8 @@
 
 <DiffHistoryGraph
   {rows}
+  laneSpans={$graphStore.laneSpans}
+  maxLane={$graphStore.maxLane}
   {refsByCommit}
   {closeTargets}
   {authorCounts}

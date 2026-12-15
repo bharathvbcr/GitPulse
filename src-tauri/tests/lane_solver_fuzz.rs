@@ -63,8 +63,9 @@ mod hermetic_env;
 
 use std::collections::{HashMap, HashSet};
 use waylode_lib::graph::{
-    mainline_chain_ids, simplify_history, LaneSolver, MainlineHint, RawCommitNode, VisualCommitRow,
-    MAINLINE_COLOR, MAINLINE_COLUMN, MAX_REWRITTEN_PARENTS,
+    mainline_chain_ids, simplify_history, IncrementalLaneSolver, LaneSolver, LaneSpan,
+    MainlineHint, RawCommitNode, SolvedPage, SolverCheckpoint, VisualCommitRow, MAINLINE_COLOR,
+    MAINLINE_COLUMN, MAX_REWRITTEN_PARENTS,
 };
 
 const LCG_MUL: u64 = 6364136223846793005;
@@ -221,12 +222,48 @@ fn check_all_invariants(
     seed: u64,
     label: &str,
     rows: &[VisualCommitRow],
+    lane_spans: &[LaneSpan],
 ) {
     let commits = &history.commits;
     let n = commits.len();
     let ctx = || format!("{label} seed={seed} nodes={n}");
 
     assert_eq!(rows.len(), n, "row count changed; {}", ctx());
+    let mut active_by_row: Vec<HashMap<u32, u32>> = vec![HashMap::new(); n];
+    for span in lane_spans {
+        assert!(
+            span.start_row <= span.end_row && (span.end_row as usize) < n,
+            "invalid lane_span {:?} for {n} rows; {}",
+            span,
+            ctx()
+        );
+        assert!(
+            (span.lane as usize) < history.max_columns,
+            "span lane {} outside bound {}; {}",
+            span.lane,
+            history.max_columns,
+            ctx()
+        );
+        assert!(
+            (span.color_index as usize) < palette_size as usize,
+            "span color {} outside palette {palette_size}; {}",
+            span.color_index,
+            ctx()
+        );
+        for row_idx in span.start_row as usize..=span.end_row as usize {
+            if let Some(prev_color) = active_by_row[row_idx].insert(span.lane, span.color_index) {
+                assert_eq!(
+                    prev_color,
+                    span.color_index,
+                    "row {row_idx} lane {} claimed by two span colors ({prev_color} vs {}); {}",
+                    span.lane,
+                    span.color_index,
+                    ctx()
+                );
+            }
+        }
+    }
+
     for (i, row) in rows.iter().enumerate() {
         assert_eq!(row.id, commits[i].id, "row {i} lost its id; {}", ctx());
         assert_eq!(
@@ -253,23 +290,12 @@ fn check_all_invariants(
             history.max_columns,
             ctx()
         );
-        assert!(
-            row.active_lanes.contains(&row.lane),
-            "row {i} lane {} missing from its own active_lanes {:?}; {}",
-            row.lane,
-            row.active_lanes,
-            ctx()
-        );
-        assert!(
-            row.active_lanes.windows(2).all(|w| w[0] < w[1]),
-            "row {i} active_lanes not strictly ascending: {:?}; {}",
-            row.active_lanes,
-            ctx()
-        );
         assert_eq!(
-            row.active_lanes.len(),
-            row.active_lane_colors.len(),
-            "row {i} active lane/color vectors diverge; {}",
+            active_by_row[i].get(&row.lane).copied(),
+            Some(row.color_index),
+            "row {i} lane {} missing or color-mismatched in lane_spans {:?}; {}",
+            row.lane,
+            active_by_row[i],
             ctx()
         );
         assert!(
@@ -286,7 +312,7 @@ fn check_all_invariants(
             let fail = |msg: String| {
                 panic!(
                     "{msg}\n  at row {i} connection {k} (parent {pk:?})\n  connection: {conn:#?}\n  row: lane {}, active_lanes {:?}\n  {}",
-                    row.lane, row.active_lanes,
+                    row.lane, active_by_row[i],
                     ctx()
                 )
             };
@@ -400,29 +426,38 @@ fn check_all_invariants(
 /// reserves, so greedy interval allocation makes the graph EXACTLY
 /// `max_occupancy` columns wide: wider means a reservation leaked; narrower
 /// is impossible by pigeonhole.
-fn assert_width_is_peak_occupancy(rows: &[VisualCommitRow], seed: u64, label: &str) {
+fn assert_width_is_peak_occupancy(
+    rows: &[VisualCommitRow],
+    lane_spans: &[LaneSpan],
+    seed: u64,
+    label: &str,
+) {
     let n = rows.len();
     if n == 0 {
         return;
     }
     let high_water = rows
         .iter()
-        .flat_map(|r| {
-            std::iter::once(r.lane)
-                .chain(r.active_lanes.iter().copied())
-                .chain(r.connections.iter().map(|c| c.to_lane))
-        })
+        .flat_map(|r| std::iter::once(r.lane).chain(r.connections.iter().map(|c| c.to_lane)))
+        .chain(lane_spans.iter().map(|s| s.lane))
         .max()
         .unwrap_or(0);
 
     let mut occupied: Vec<std::collections::HashSet<u32>> = rows
         .iter()
         .map(|r| {
-            let mut set: std::collections::HashSet<u32> = r.active_lanes.iter().copied().collect();
+            let mut set = std::collections::HashSet::new();
             set.insert(r.lane);
             set
         })
         .collect();
+    for span in lane_spans {
+        let start = (span.start_row as usize).min(n - 1);
+        let end = (span.end_row as usize).min(n - 1);
+        for slot in occupied.iter_mut().take(end + 1).skip(start) {
+            slot.insert(span.lane);
+        }
+    }
     for (i, row) in rows.iter().enumerate() {
         for conn in &row.connections {
             if conn.is_dangling {
@@ -534,6 +569,7 @@ fn expected_mainline_tip(commits: &[RawCommitNode], hint: &MainlineHint) -> usiz
 fn assert_mainline_invariants(
     commits: &[RawCommitNode],
     rows: &[VisualCommitRow],
+    lane_spans: &[LaneSpan],
     expected_tip: usize,
     palette_size: u32,
     seed: u64,
@@ -555,14 +591,25 @@ fn assert_mainline_invariants(
     // documented unavoidable case and the check does not apply.
     let width = rows
         .iter()
-        .flat_map(|r| {
-            std::iter::once(r.lane)
-                .chain(r.active_lanes.iter().copied())
-                .chain(r.connections.iter().map(|c| c.to_lane))
-        })
+        .flat_map(|r| std::iter::once(r.lane).chain(r.connections.iter().map(|c| c.to_lane)))
+        .chain(lane_spans.iter().map(|s| s.lane))
         .max()
         .map_or(0, |max| max as usize + 1);
     let colour_slots_suffice = palette_size as usize > width;
+    for span in lane_spans {
+        if span.lane != MAINLINE_COLUMN {
+            continue;
+        }
+        assert!(
+            span.start_row as usize >= expected_tip,
+            "{label} seed={seed}: column 0 is drawn on row {}, above the mainline tip {expected_tip}",
+            span.start_row
+        );
+        assert_eq!(
+            span.color_index, mainline_color,
+            "{label} seed={seed}: column 0 carries a foreign colour on span {span:?}"
+        );
+    }
     for (i, row) in rows.iter().enumerate() {
         assert_eq!(
             row.is_mainline,
@@ -592,19 +639,6 @@ fn assert_mainline_invariants(
                 );
             }
         }
-        for (l, &lane) in row.active_lanes.iter().enumerate() {
-            if lane != MAINLINE_COLUMN {
-                continue;
-            }
-            assert!(
-                i >= expected_tip,
-                "{label} seed={seed}: column 0 is drawn on row {i}, above the mainline tip {expected_tip}"
-            );
-            assert_eq!(
-                row.active_lane_colors[l], mainline_color,
-                "{label} seed={seed}: column 0 carries a foreign colour on row {i}"
-            );
-        }
         for conn in &row.connections {
             if conn.is_dangling || conn.to_lane != MAINLINE_COLUMN {
                 continue;
@@ -618,7 +652,7 @@ fn assert_mainline_invariants(
     }
 }
 
-/// Solves with a fresh solver, checks every invariant, and returns the rows
+/// Solves with a fresh solver, checks every invariant, and returns the page
 /// for further comparison.
 fn assert_all_invariants(
     history: &GeneratedHistory,
@@ -626,11 +660,28 @@ fn assert_all_invariants(
     allow_dangling: bool,
     seed: u64,
     label: &str,
-) -> Vec<VisualCommitRow> {
-    let rows = LaneSolver::new(palette_size).solve(&history.commits);
-    check_all_invariants(history, palette_size, allow_dangling, seed, label, &rows);
-    assert_mainline_invariants(&history.commits, &rows, 0, palette_size, seed, label);
-    rows
+) -> SolvedPage {
+    let page = LaneSolver::new(palette_size)
+        .solve_page_with_mainline(&history.commits, &MainlineHint::default());
+    check_all_invariants(
+        history,
+        palette_size,
+        allow_dangling,
+        seed,
+        label,
+        &page.rows,
+        &page.lane_spans,
+    );
+    assert_mainline_invariants(
+        &history.commits,
+        &page.rows,
+        &page.lane_spans,
+        0,
+        palette_size,
+        seed,
+        label,
+    );
+    page
 }
 
 /// Hinted solves: random branch tips (some absent), a random fallback, and
@@ -662,20 +713,36 @@ fn hinted_mainline_invariants_hold_across_seeds() {
             fallback_tip,
         };
         let palette = 1 + (seed % 24) as u32;
-        let rows = LaneSolver::new(palette).solve_with_mainline(&history.commits, &hint);
-        check_all_invariants(&history, palette, false, seed, "hinted", &rows);
-        assert_width_is_peak_occupancy(&rows, seed, "hinted");
+        let page = LaneSolver::new(palette).solve_page_with_mainline(&history.commits, &hint);
+        check_all_invariants(
+            &history,
+            palette,
+            false,
+            seed,
+            "hinted",
+            &page.rows,
+            &page.lane_spans,
+        );
+        assert_width_is_peak_occupancy(&page.rows, &page.lane_spans, seed, "hinted");
         let expected_tip = expected_mainline_tip(&history.commits, &hint);
         assert_mainline_invariants(
             &history.commits,
-            &rows,
+            &page.rows,
+            &page.lane_spans,
             expected_tip,
             palette,
             seed,
             "hinted",
         );
-        let again = LaneSolver::new(palette).solve_with_mainline(&history.commits, &hint);
-        assert_eq!(rows, again, "hinted solve is nondeterministic; seed={seed}");
+        let again = LaneSolver::new(palette).solve_page_with_mainline(&history.commits, &hint);
+        assert_eq!(
+            page.rows, again.rows,
+            "hinted solve is nondeterministic; seed={seed}"
+        );
+        assert_eq!(
+            page.lane_spans, again.lane_spans,
+            "hinted lane_spans are nondeterministic; seed={seed}"
+        );
     }
 }
 
@@ -787,22 +854,32 @@ fn simplified_histories_stay_connected_and_keep_the_mainline_straight() {
             fallback_tip: None,
         };
         let palette = 1 + (seed % 24) as u32;
-        let rows = LaneSolver::new(palette).solve_with_mainline(&simplified, &re_hint);
+        let page = LaneSolver::new(palette).solve_page_with_mainline(&simplified, &re_hint);
         let filtered = GeneratedHistory {
             commits: simplified.clone(),
             max_columns: history.max_columns,
         };
-        check_all_invariants(&filtered, palette, ghosts, seed, "simplified", &rows);
-        assert_width_is_peak_occupancy(&rows, seed, "simplified");
+        check_all_invariants(
+            &filtered,
+            palette,
+            ghosts,
+            seed,
+            "simplified",
+            &page.rows,
+            &page.lane_spans,
+        );
+        assert_width_is_peak_occupancy(&page.rows, &page.lane_spans, seed, "simplified");
         let expected_tip = expected_mainline_tip(&simplified, &re_hint);
         assert_mainline_invariants(
             &simplified,
-            &rows,
+            &page.rows,
+            &page.lane_spans,
             expected_tip,
             palette,
             seed,
             "simplified",
         );
+        let rows = &page.rows;
         let sindex = row_index(&simplified);
         for (i, row) in rows.iter().enumerate() {
             assert_eq!(
@@ -838,14 +915,19 @@ fn randomized_dag_invariants_hold_across_seeds() {
         let history = generate_history(seed);
         let palette = 1 + (seed % 24) as u32;
 
-        let rows = assert_all_invariants(&history, palette, false, seed, "randomized_dag");
-        assert_width_is_peak_occupancy(&rows, seed, "randomized_dag");
+        let page = assert_all_invariants(&history, palette, false, seed, "randomized_dag");
+        assert_width_is_peak_occupancy(&page.rows, &page.lane_spans, seed, "randomized_dag");
 
         // DETERMINISM: same input, fresh solver, identical output.
-        let again = LaneSolver::new(palette).solve(&history.commits);
+        let again = LaneSolver::new(palette)
+            .solve_page_with_mainline(&history.commits, &MainlineHint::default());
         assert_eq!(
-            rows, again,
+            page.rows, again.rows,
             "solver is nondeterministic across runs; seed={seed}"
+        );
+        assert_eq!(
+            page.lane_spans, again.lane_spans,
+            "lane_spans are nondeterministic across runs; seed={seed}"
         );
     }
 }
@@ -855,8 +937,8 @@ fn dangling_parent_edges_stay_stubs_across_seeds() {
     const SEEDS: u64 = 256;
     for seed in 10_000..10_000 + SEEDS {
         let history = generate_history_with_ghost_parents(seed);
-        let rows = assert_all_invariants(&history, 12, true, seed, "dangling_fuzz");
-        assert_width_is_peak_occupancy(&rows, seed, "dangling_fuzz");
+        let page = assert_all_invariants(&history, 12, true, seed, "dangling_fuzz");
+        assert_width_is_peak_occupancy(&page.rows, &page.lane_spans, seed, "dangling_fuzz");
     }
 }
 
@@ -873,21 +955,26 @@ fn solver_state_does_not_leak_between_solves() {
         let b = generate_history(seed + 500);
 
         let mut reused = LaneSolver::new(12);
-        let _ = reused.solve(&a.commits);
-        let b_on_reused = reused.solve(&b.commits);
+        let _ = reused.solve_page_with_mainline(&a.commits, &MainlineHint::default());
+        let b_on_reused = reused.solve_page_with_mainline(&b.commits, &MainlineHint::default());
         check_all_invariants(
             &b,
             12,
             false,
             seed,
             "state_reset_reused_after_a",
-            &b_on_reused,
+            &b_on_reused.rows,
+            &b_on_reused.lane_spans,
         );
 
         let b_fresh = assert_all_invariants(&b, 12, false, seed, "state_reset_fresh");
         assert_eq!(
-            b_fresh, b_on_reused,
+            b_fresh.rows, b_on_reused.rows,
             "solving B after A on a reused solver differed from solving B alone; seed={seed}"
+        );
+        assert_eq!(
+            b_fresh.lane_spans, b_on_reused.lane_spans,
+            "lane_spans solving B after A differed from solving B alone; seed={seed}"
         );
     }
 }
@@ -907,7 +994,8 @@ fn duplicate_first_parent_merge_edge_converges_on_one_column() {
         max_columns: commits.len(),
         commits: commits.clone(),
     };
-    let rows = assert_all_invariants(&history, 12, false, 42, "dup_first_parent");
+    let page = assert_all_invariants(&history, 12, false, 42, "dup_first_parent");
+    let rows = &page.rows;
 
     let merge_row = &rows[0];
     let (first, dup) = (&merge_row.connections[0], &merge_row.connections[1]);
@@ -995,18 +1083,119 @@ fn deep_fuzz_many_seeds_and_large_dags() {
     for seed in 0..4_000 * scale {
         let history = generate_history(seed);
         let palette = 1 + (seed % 24) as u32;
-        let rows = assert_all_invariants(&history, palette, false, seed, "deep_small");
-        assert_width_is_peak_occupancy(&rows, seed, "deep_small");
+        let page = assert_all_invariants(&history, palette, false, seed, "deep_small");
+        assert_width_is_peak_occupancy(&page.rows, &page.lane_spans, seed, "deep_small");
     }
     for seed in 40_000_000..40_000_000 + 800 * scale {
         let history = generate_history_sized(seed, 600);
-        let rows = assert_all_invariants(&history, 12, false, seed, "deep_large");
-        assert_width_is_peak_occupancy(&rows, seed, "deep_large");
+        let page = assert_all_invariants(&history, 12, false, seed, "deep_large");
+        assert_width_is_peak_occupancy(&page.rows, &page.lane_spans, seed, "deep_large");
     }
     for seed in 60_000_000..60_000_000 + 2_000 * scale {
         let history = generate_history_with_ghost_parents(seed);
-        let rows = assert_all_invariants(&history, 12, true, seed, "deep_ghost");
-        assert_width_is_peak_occupancy(&rows, seed, "deep_ghost");
+        let page = assert_all_invariants(&history, 12, true, seed, "deep_ghost");
+        assert_width_is_peak_occupancy(&page.rows, &page.lane_spans, seed, "deep_ghost");
+    }
+}
+
+fn merge_spans_for_test(existing: &mut Vec<LaneSpan>, incoming: Vec<LaneSpan>) {
+    existing.extend(incoming);
+    existing.sort_unstable_by_key(|s| (s.lane, s.start_row, s.end_row));
+    let mut merged: Vec<LaneSpan> = Vec::with_capacity(existing.len());
+    for span in existing.drain(..) {
+        if let Some(last) = merged.last_mut() {
+            if last.lane == span.lane
+                && last.color_index == span.color_index
+                && span.start_row <= last.end_row.saturating_add(1)
+            {
+                last.end_row = last.end_row.max(span.end_row);
+                continue;
+            }
+        }
+        merged.push(span);
+    }
+    *existing = merged;
+}
+
+fn solve_in_pages(
+    commits: &[RawCommitNode],
+    hint: &MainlineHint,
+    palette_size: u32,
+    page_size: usize,
+    roundtrip_checkpoint: bool,
+) -> (Vec<VisualCommitRow>, Vec<LaneSpan>) {
+    let mut solver = IncrementalLaneSolver::new(palette_size);
+    let mut all_rows: Vec<VisualCommitRow> = Vec::with_capacity(commits.len());
+    let mut all_spans: Vec<LaneSpan> = Vec::new();
+
+    let total_chunks = commits.chunks(page_size.max(1)).len();
+    for (page_idx, chunk) in commits.chunks(page_size.max(1)).enumerate() {
+        let has_more = page_idx + 1 < total_chunks;
+        let page = if page_idx == 0 {
+            solver.solve_first_page(chunk, hint, has_more)
+        } else {
+            if roundtrip_checkpoint {
+                let cp = solver.checkpoint();
+                let json = serde_json::to_string(&cp).expect("serialize checkpoint");
+                let restored: SolverCheckpoint =
+                    serde_json::from_str(&json).expect("deserialize checkpoint");
+                solver = IncrementalLaneSolver::from_checkpoint(restored);
+            }
+            solver.solve_next_page(chunk, has_more)
+        };
+        for patch in &page.seam_patches {
+            let conn = &mut all_rows[patch.row_index as usize].connections
+                [patch.connection_index as usize];
+            conn.to_lane = patch.to_lane;
+            conn.to_row_offset = patch.to_row_offset;
+            conn.color_index = patch.color_index;
+            conn.is_dangling = patch.is_dangling;
+        }
+        all_rows.extend(page.rows);
+        merge_spans_for_test(&mut all_spans, page.lane_spans);
+    }
+
+    (all_rows, all_spans)
+}
+
+/// Multi-page incremental parity and property test: verifies all four core
+/// invariants across arbitrary page boundaries and checkpoint round-trips:
+/// (1) every parent edge is drawn and lands on its parent's row and lane,
+/// (2) no two nodes or spans conflict on (row, lane),
+/// (3) the mainline trunk stays in lane 0 with color 0 across all pages,
+/// (4) output is completely deterministic across repeated runs.
+#[test]
+fn incremental_multi_page_invariants_and_determinism() {
+    const SEEDS: u64 = 120;
+    for seed in 80_000..80_000 + SEEDS {
+        let history = generate_history(seed);
+        let palette = 1 + (seed % 16) as u32;
+        let hint = MainlineHint::default();
+        let n = history.commits.len();
+        for page_size in [1usize, 7, 17, (n / 2).max(1)] {
+            let (rows, spans) = solve_in_pages(&history.commits, &hint, palette, page_size, true);
+            check_all_invariants(&history, palette, false, seed, "multi_page", &rows, &spans);
+            assert_mainline_invariants(
+                &history.commits,
+                &rows,
+                &spans,
+                0,
+                palette,
+                seed,
+                "multi_page",
+            );
+
+            let (rows_again, spans_again) =
+                solve_in_pages(&history.commits, &hint, palette, page_size, false);
+            assert_eq!(
+                rows, rows_again,
+                "multi-page solve nondeterministic; seed={seed} page_size={page_size}"
+            );
+            assert_eq!(
+                spans, spans_again,
+                "multi-page lane_spans nondeterministic; seed={seed} page_size={page_size}"
+            );
+        }
     }
 }
 

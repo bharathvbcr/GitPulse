@@ -60,7 +60,7 @@ fn occupied_columns_by_row(rows: &[VisualCommitRow]) -> Vec<BTreeSet<u32>> {
     let mut occupied: Vec<BTreeSet<u32>> = rows
         .iter()
         .map(|r| {
-            let mut set: BTreeSet<u32> = r.active_lanes.iter().copied().collect();
+            let mut set = BTreeSet::new();
             set.insert(r.lane);
             set
         })
@@ -86,14 +86,12 @@ fn occupied_columns_by_row(rows: &[VisualCommitRow]) -> Vec<BTreeSet<u32>> {
 fn max_lane_used(rows: &[VisualCommitRow]) -> u32 {
     rows.iter()
         .flat_map(|r| {
-            std::iter::once(r.lane)
-                .chain(r.active_lanes.iter().copied())
-                .chain(
-                    r.connections
-                        .iter()
-                        .filter(|c| !c.is_dangling)
-                        .map(|c| c.to_lane),
-                )
+            std::iter::once(r.lane).chain(
+                r.connections
+                    .iter()
+                    .filter(|c| !c.is_dangling)
+                    .map(|c| c.to_lane),
+            )
         })
         .max()
         .unwrap_or(0)
@@ -123,7 +121,9 @@ fn closing_connector_column_is_not_reused_while_in_flight() {
         make_commit("t", vec![]),
         make_commit("b", vec![]),
     ];
-    let rows = solve(&commits);
+    let solved = LaneSolver::new(12)
+        .solve_page_with_mainline(&commits, &waylode_lib::graph::MainlineHint::default());
+    let rows = solved.rows;
 
     let x = row(&rows, "x");
     let close = &x.connections[0];
@@ -142,14 +142,14 @@ fn closing_connector_column_is_not_reused_while_in_flight() {
             "row {} ({}) was drawn on top of x's in-flight closing connector (column {})",
             j, intermediate.id, close.from_lane
         );
+        let j_u32 = j as u32;
         assert!(
-            !intermediate.active_lanes.contains(&close.from_lane)
-                || intermediate.active_lane_colors[intermediate
-                    .active_lanes
-                    .iter()
-                    .position(|&l| l == close.from_lane)
-                    .unwrap()]
-                    == close.color_index,
+            solved.lane_spans.iter().all(|s| {
+                !(s.lane == close.from_lane
+                    && s.start_row <= j_u32
+                    && j_u32 <= s.end_row
+                    && s.color_index != close.color_index)
+            }),
             "row {} ({}) routed a different branch through x's connector column",
             j,
             intermediate.id
@@ -360,17 +360,22 @@ fn no_two_branches_share_a_column_on_any_row() {
         make_commit("t", vec![]),
         make_commit("b", vec![]),
     ];
-    let rows = solve(&commits);
+    let solved = LaneSolver::new(12)
+        .solve_page_with_mainline(&commits, &waylode_lib::graph::MainlineHint::default());
+    let rows = solved.rows;
 
     // column -> colour claims per row
     for (i, r) in rows.iter().enumerate() {
         let mut claims: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
         claims.entry(r.lane).or_default().insert(r.color_index);
-        for (l, &lane) in r.active_lanes.iter().enumerate() {
-            claims
-                .entry(lane)
-                .or_default()
-                .insert(r.active_lane_colors[l]);
+        let i_u32 = i as u32;
+        for span in &solved.lane_spans {
+            if span.start_row <= i_u32 && i_u32 <= span.end_row {
+                claims
+                    .entry(span.lane)
+                    .or_default()
+                    .insert(span.color_index);
+            }
         }
         // connectors crossing row i
         for (j, other) in rows.iter().enumerate().take(i) {
