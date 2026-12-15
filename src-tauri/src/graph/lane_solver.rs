@@ -165,6 +165,12 @@ struct Segment {
     /// other branch is ever drawn on it — above the mainline's tip, below
     /// its root, or in any hole between its commits.
     pinned: bool,
+    /// Segment of the merge commit that spawned this segment as a
+    /// second-or-later parent, if any.
+    spawn_host: Option<usize>,
+    /// Segment owning the parent this segment closes into on its first-parent
+    /// edge, if any.
+    close_target_seg: Option<usize>,
     column: u32,
     color: u32,
 }
@@ -178,6 +184,8 @@ impl Segment {
             close_target: None,
             dangling_tail: false,
             pinned: false,
+            spawn_host: None,
+            close_target_seg: None,
             column: 0,
             color: 0,
         }
@@ -410,6 +418,7 @@ impl LaneSolver {
                                 Some(seg.close_target.map_or(parent_row, |existing: usize| {
                                     existing.max(parent_row)
                                 }));
+                            seg.close_target_seg = Some(owner);
                         }
                         Some(_) => {
                             // Pre-claimed by this very segment (the mainline
@@ -447,7 +456,9 @@ impl LaneSolver {
                     // A genuinely new branch peels off this merge: born at
                     // the merge row (the connector occupies its column from
                     // here), visible in active_lanes from the row below.
-                    segments.push(Segment::new(i, i + 1, parent_row));
+                    let mut spawned_seg = Segment::new(i, i + 1, parent_row);
+                    spawned_seg.spawn_host = Some(seg_id);
+                    segments.push(spawned_seg);
                     let spawned = segments.len() - 1;
                     pending.insert(parent_id.as_str(), spawned);
                     specs.push(ConnSpec::Edge {
@@ -477,52 +488,63 @@ impl LaneSolver {
         // ---- Pass 2: interval column allocation + colors. ---------------
         // Segments were created in nondecreasing `alloc_from` order (the
         // mainline at row 0, tips at their own row, spawns at their merge
-        // row), so creation order IS the sweep order. Lowest-free-column
-        // greedy over intervals is optimal: width == maximum number of
-        // concurrently reserved columns, the mainline's whole-window
-        // reservation included. The mainline is swept first from row 0, so
-        // it takes column 0 and — reserved to the window's end — keeps it.
+        // row), so creation order IS the sweep order. Greedy allocation over
+        // intervals is optimal: width == maximum number of concurrently
+        // reserved columns, the mainline's whole-window reservation included.
+        // Free columns are split into `cooled_free` (at least one blank row
+        // since the previous occupant ended: `until + 1 < start`) and
+        // `fresh_free` (`until + 1 == start`). Preferring the lowest cooled
+        // column before falling back to a fresh column reduces zero-gap
+        // visual adjacency without ever allocating an extra column. The
+        // mainline is swept first from row 0, so it takes column 0 and —
+        // reserved to the window's end — keeps it.
         let mut width: u32 = 0;
         {
-            let mut free: BTreeSet<u32> = BTreeSet::new();
+            let mut cooled_free: BTreeSet<u32> = BTreeSet::new();
+            let mut fresh_free: BTreeSet<u32> = BTreeSet::new();
             let mut busy: BinaryHeap<Reverse<(usize, u32)>> = BinaryHeap::new();
+            let mut prev_start: usize = 0;
             for seg in segments.iter_mut() {
                 let start = seg.alloc_from;
+                if start > prev_start {
+                    // Every column that was fresh at `prev_start` now has at
+                    // least one blank row before `start`.
+                    cooled_free.append(&mut fresh_free);
+                    prev_start = start;
+                }
                 while let Some(&Reverse((until, column))) = busy.peek() {
                     if until < start {
                         busy.pop();
-                        free.insert(column);
+                        if until.saturating_add(1) < start {
+                            cooled_free.insert(column);
+                        } else {
+                            fresh_free.insert(column);
+                        }
                     } else {
                         break;
                     }
                 }
-                let column = match free.iter().next().copied() {
-                    Some(c) => {
-                        free.remove(&c);
-                        c
-                    }
-                    None => {
+                let column = cooled_free
+                    .pop_first()
+                    .or_else(|| fresh_free.pop_first())
+                    .unwrap_or_else(|| {
                         width += 1;
                         width - 1
-                    }
-                };
+                    });
                 seg.column = column;
                 busy.push(Reverse((seg.alloc_until(window_end), column)));
             }
         }
         debug_assert_eq!(segments[MAINLINE_SEGMENT].column, MAINLINE_COLUMN);
 
-        // Colors rotate through the palette, never handing a live neighbour's
-        // color to a new segment while a free one remains: two same-colored
-        // lanes crossing is exactly the case a reader cannot untangle. A
-        // recycled column's next occupant additionally avoids its previous
-        // occupant's color while the two are visually adjacent — same
-        // column, same color, a row or two apart reads as ONE continuous
-        // branch, which is a lie. When more segments overlap than the
-        // palette has entries, the cursor's color is taken — a
-        // deterministic, unavoidable collision. The mainline is swept first
-        // with the cursor at MAINLINE_COLOR, so it always paints in that
-        // slot and holds it for the whole window.
+        // Colors are assigned by constraint scoring rather than blind
+        // round-robin fallback. Whenever `palette_size > 1`, `MAINLINE_COLOR`
+        // (slot 0) is reserved exclusively for the pinned mainline segment,
+        // even under palette exhaustion (when `palette_size == 1`, slot 0 is
+        // the only valid color). Every non-mainline segment evaluates all
+        // candidates in `1..palette_size` and picks the minimum tuple:
+        //   (hits_avoid, adjacent_hits, edge_target_hits, in_use[c], rot_distance)
+        // breaking ties deterministically by rotation distance from `cursor`.
         {
             /// Rows between a column's previous occupant ending and its next
             /// beginning under which the two still read as one line.
@@ -530,50 +552,103 @@ impl LaneSolver {
             let palette = self.palette_size as usize;
             let mut in_use = vec![0u32; palette];
             let mut expiry: BinaryHeap<Reverse<(usize, u32)>> = BinaryHeap::new();
-            let mut cursor: usize = MAINLINE_COLOR as usize;
+            // When a segment closes into a later-born segment (`target > s`),
+            // record the reverse link so `target` penalizes `s`'s already-
+            // assigned color when `target` is colored.
+            let mut incoming_closers: Vec<Vec<usize>> = vec![Vec::new(); segments.len()];
+            for (s, seg) in segments.iter().enumerate() {
+                if let Some(target) = seg.close_target_seg {
+                    if target > s {
+                        incoming_closers[target].push(s);
+                    }
+                }
+            }
+            // Rotation cursor over non-mainline slots `1..palette` (unused
+            // when `palette == 1`).
+            let mut cursor: usize = if palette > 1 { 1 } else { 0 };
             // Per column: (alloc_until, color) of its latest occupant so far.
-            // Allocation order is start order, so this IS the predecessor.
+            // Allocation order is start order, so this IS the predecessor, and
+            // `until >= start` iff that column is currently active at `start`.
             let mut column_history: Vec<Option<(usize, u32)>> = vec![None; width as usize];
-            for seg in segments.iter_mut() {
-                let start = seg.alloc_from;
-                while let Some(&Reverse((until, color))) = expiry.peek() {
-                    if until < start {
+            for seg_idx in 0..segments.len() {
+                let start = segments[seg_idx].alloc_from;
+                let col = segments[seg_idx].column as usize;
+                let until = segments[seg_idx].alloc_until(window_end);
+
+                while let Some(&Reverse((exp_until, color))) = expiry.peek() {
+                    if exp_until < start {
                         expiry.pop();
                         in_use[color as usize] = in_use[color as usize].saturating_sub(1);
                     } else {
                         break;
                     }
                 }
-                let avoid = column_history[seg.column as usize].and_then(|(until, color)| {
-                    (start <= until.saturating_add(ADJACENT_REUSE_ROWS)).then_some(color)
-                });
-                let mut chosen = (cursor % palette) as u32;
-                let mut found = false;
-                for step in 0..palette {
-                    let candidate = (cursor + step) % palette;
-                    if in_use[candidate] == 0 && avoid != Some(candidate as u32) {
-                        chosen = candidate as u32;
-                        found = true;
-                        break;
-                    }
-                }
-                if !found {
-                    // Every non-adjacent color is live: the predecessor's
-                    // color beats colliding with a concurrently visible lane.
-                    for step in 0..palette {
-                        let candidate = (cursor + step) % palette;
-                        if in_use[candidate] == 0 {
-                            chosen = candidate as u32;
-                            break;
+
+                let chosen = if seg_idx == MAINLINE_SEGMENT {
+                    MAINLINE_COLOR % self.palette_size
+                } else if palette == 1 {
+                    0
+                } else {
+                    let avoid = column_history[col].and_then(|(prev_until, color)| {
+                        (start <= prev_until.saturating_add(ADJACENT_REUSE_ROWS)).then_some(color)
+                    });
+                    let left_color = col
+                        .checked_sub(1)
+                        .and_then(|c| column_history[c])
+                        .filter(|&(adj_until, _)| adj_until >= start)
+                        .map(|(_, color)| color);
+                    let right_color = (col + 1 < width as usize)
+                        .then(|| column_history[col + 1])
+                        .flatten()
+                        .filter(|&(adj_until, _)| adj_until >= start)
+                        .map(|(_, color)| color);
+                    let spawn_host_color = segments[seg_idx]
+                        .spawn_host
+                        .filter(|&h| h < seg_idx)
+                        .map(|h| segments[h].color);
+                    let close_target_color = segments[seg_idx]
+                        .close_target_seg
+                        .filter(|&t| t < seg_idx)
+                        .map(|t| segments[t].color);
+
+                    let non_mainline = palette - 1;
+                    let mut best_candidate = 1u32;
+                    let mut best_score = (u8::MAX, u8::MAX, u32::MAX, u32::MAX, usize::MAX);
+
+                    for step in 0..non_mainline {
+                        let candidate = 1 + ((cursor - 1 + step) % non_mainline);
+                        let cand_u32 = candidate as u32;
+                        let hits_avoid = u8::from(avoid == Some(cand_u32));
+                        let adjacent_hits = u8::from(left_color == Some(cand_u32))
+                            + u8::from(right_color == Some(cand_u32));
+                        let mut edge_target_hits = u32::from(spawn_host_color == Some(cand_u32))
+                            + u32::from(close_target_color == Some(cand_u32));
+                        for &closer in &incoming_closers[seg_idx] {
+                            if segments[closer].color == cand_u32 {
+                                edge_target_hits += 1;
+                            }
+                        }
+                        let score = (
+                            hits_avoid,
+                            adjacent_hits,
+                            edge_target_hits,
+                            in_use[candidate],
+                            step,
+                        );
+                        if score < best_score {
+                            best_score = score;
+                            best_candidate = cand_u32;
                         }
                     }
-                }
-                seg.color = chosen;
-                cursor = (chosen as usize + 1) % palette;
+
+                    cursor = 1 + ((best_candidate as usize) % non_mainline);
+                    best_candidate
+                };
+
+                segments[seg_idx].color = chosen;
                 in_use[chosen as usize] += 1;
-                let until = seg.alloc_until(window_end);
                 expiry.push(Reverse((until, chosen)));
-                column_history[seg.column as usize] = Some((until, chosen));
+                column_history[col] = Some((until, chosen));
             }
         }
         debug_assert_eq!(
@@ -1335,6 +1410,173 @@ mod tests {
                     row.color_index, MAINLINE_COLOR,
                     "{} stole main's colour",
                     row.id
+                );
+            }
+        }
+    }
+
+    /// Even when concurrent branches vastly outnumber the palette, slot 0
+    /// (`MAINLINE_COLOR`) remains reserved exclusively for the mainline
+    /// whenever `palette_size > 1`.
+    #[test]
+    fn test_mainline_colour_is_reserved_under_palette_exhaustion() {
+        let mut commits = Vec::new();
+        let branch_count = 18;
+        let parents: Vec<String> = std::iter::once("m1".to_string())
+            .chain((0..branch_count).map(|i| format!("b{i}")))
+            .collect();
+        let parent_refs: Vec<&str> = parents.iter().map(String::as_str).collect();
+        commits.push(make_commit("m2", parent_refs));
+        for i in 0..branch_count {
+            commits.push(make_commit(&format!("b{i}"), vec!["m1"]));
+        }
+        commits.push(make_commit("m1", vec![]));
+
+        for palette_size in [2, 3, 4, 12] {
+            let rows =
+                LaneSolver::new(palette_size).solve_with_mainline(&commits, &hint(&["m2"], None));
+            for row in &rows {
+                if row.is_mainline {
+                    assert_eq!(
+                        row.color_index, MAINLINE_COLOR,
+                        "palette={palette_size}: mainline row {} lost slot 0",
+                        row.id
+                    );
+                } else {
+                    assert_ne!(
+                        row.color_index, MAINLINE_COLOR,
+                        "palette={palette_size}: non-mainline row {} leaked MAINLINE_COLOR under exhaustion",
+                        row.id
+                    );
+                }
+                for (lane, color) in row.active_lanes.iter().zip(row.active_lane_colors.iter()) {
+                    if *lane == MAINLINE_COLUMN {
+                        assert_eq!(*color, MAINLINE_COLOR);
+                    } else {
+                        assert_ne!(
+                            *color, MAINLINE_COLOR,
+                            "palette={palette_size}: non-mainline active lane {lane} leaked MAINLINE_COLOR"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A 1-color palette remains functional by assigning slot 0 to every row.
+    #[test]
+    fn test_palette_size_one_assigns_slot_zero() {
+        let commits = vec![
+            make_commit("m2", vec!["m1", "f1"]),
+            make_commit("f1", vec!["m1"]),
+            make_commit("m1", vec![]),
+        ];
+        let rows = LaneSolver::new(1).solve_with_mainline(&commits, &hint(&["m2"], None));
+        assert_eq!(rows.len(), 3);
+        for row in &rows {
+            assert_eq!(row.color_index, 0);
+        }
+    }
+
+    /// Under palette exhaustion with `palette_size >= 3`, a quickly recycled
+    /// column must still avoid its previous occupant's color.
+    #[test]
+    fn test_recycled_column_avoids_previous_occupant_under_exhaustion() {
+        // Palette 3 -> non-mainline slots are {1, 2}. Create 4 concurrent
+        // branches so the palette is exhausted, then end one branch and
+        // immediately reuse its column on the next row.
+        let commits = vec![
+            make_commit("m0", vec!["m1", "a", "b", "c", "d"]),
+            make_commit("a", vec![]), // ends immediately on row 1 -> column 1 free at row 2
+            make_commit("e", vec!["m1"]), // reuses column 1 at row 2 (zero-gap)
+            make_commit("b", vec!["m1"]),
+            make_commit("c", vec!["m1"]),
+            make_commit("d", vec!["m1"]),
+            make_commit("m1", vec![]),
+        ];
+        let rows = LaneSolver::new(3).solve_with_mainline(&commits, &hint(&["m0"], None));
+        let a_row = rows.iter().find(|r| r.id == "a").unwrap();
+        let e_row = rows.iter().find(|r| r.id == "e").unwrap();
+        assert_eq!(
+            a_row.lane, e_row.lane,
+            "e should reuse a's vacated column without widening"
+        );
+        assert_ne!(
+            a_row.color_index, e_row.color_index,
+            "recycled column reused previous occupant's color under exhaustion"
+        );
+        assert_ne!(e_row.color_index, MAINLINE_COLOR);
+    }
+
+    /// Soft column cooldown prefers a column with at least one blank row over
+    /// a freshly vacated column, while keeping width equal to peak occupancy.
+    #[test]
+    fn test_soft_column_cooldown_prefers_cooled_column_without_widening() {
+        // Row 0: m0 (mainline, col 0) merges a (col 1) and b (col 2)
+        // Row 1: b ends (until = 1) -> col 2 is cooled by row 3 (1 + 1 < 3)
+        // Row 2: a ends (until = 2) -> col 1 is fresh at row 3 (2 + 1 == 3)
+        // Row 3: c starts -> should pick cooled col 2 instead of fresh col 1.
+        let commits = vec![
+            make_commit("m0", vec!["m1", "a", "b"]),
+            make_commit("b", vec![]),
+            make_commit("a", vec![]),
+            make_commit("c", vec!["m1"]),
+            make_commit("m1", vec![]),
+        ];
+        let rows = LaneSolver::new(12).solve_with_mainline(&commits, &hint(&["m0"], None));
+        assert_eq!(lane_of(&rows, "a"), 1);
+        assert_eq!(lane_of(&rows, "b"), 2);
+        assert_eq!(
+            lane_of(&rows, "c"),
+            2,
+            "c should prefer cooled column 2 over freshly vacated column 1"
+        );
+        assert_eq!(
+            max_lane_used(&rows),
+            2,
+            "soft cooldown must not widen the graph beyond peak occupancy"
+        );
+    }
+
+    /// Under palette exhaustion, constraint scoring avoids active adjacent
+    /// columns and merge-host colors rather than blindly rotating into them.
+    #[test]
+    fn test_constraint_scoring_avoids_adjacent_and_host_colors_under_exhaustion() {
+        // Palette 4 -> non-mainline slots {1, 2, 3}.
+        // Spawn 5 concurrent branches from m0 so all 3 non-mainline colors are
+        // in use; then spawn a branch from one of those feature merges.
+        let commits = vec![
+            make_commit("m0", vec!["m1", "b1", "b2", "b3", "b4"]),
+            make_commit("b1", vec!["m1", "sub"]),
+            make_commit("b2", vec!["m1"]),
+            make_commit("b3", vec!["m1"]),
+            make_commit("b4", vec!["m1"]),
+            make_commit("sub", vec!["m1"]),
+            make_commit("m1", vec![]),
+        ];
+        let rows = LaneSolver::new(4).solve_with_mainline(&commits, &hint(&["m0"], None));
+        let b1 = rows.iter().find(|r| r.id == "b1").unwrap();
+        let sub = rows.iter().find(|r| r.id == "sub").unwrap();
+        assert_ne!(sub.color_index, MAINLINE_COLOR);
+        assert_ne!(
+            sub.color_index, b1.color_index,
+            "spawned branch should avoid its merge host's color when alternatives exist"
+        );
+        // Adjacent active columns on row 2 (where b1..b4 and sub are active)
+        // must not collide when 3 non-mainline colors are available.
+        let active_row = &rows[2];
+        for pair in active_row
+            .active_lanes
+            .iter()
+            .zip(active_row.active_lane_colors.iter())
+            .collect::<Vec<_>>()
+            .windows(2)
+        {
+            if pair[0].0 + 1 == *pair[1].0 {
+                assert_ne!(
+                    pair[0].1, pair[1].1,
+                    "adjacent columns {} and {} collided with color {}",
+                    pair[0].0, pair[1].0, pair[0].1
                 );
             }
         }

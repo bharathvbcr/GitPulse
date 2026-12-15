@@ -547,22 +547,8 @@ fn assert_mainline_invariants(
         .into_iter()
         .collect();
     let mainline_color = MAINLINE_COLOR % palette_size;
-    // Every reserved column interval holds a distinct column, so at most
-    // `width` reservations overlap anywhere — and the mainline's colour is
-    // reserved for the whole window. With more palette slots than columns a
-    // free slot therefore always exists when a segment is born, and no
-    // branch may ever take main's colour; with fewer, collisions are the
-    // documented unavoidable case and the check does not apply.
-    let width = rows
-        .iter()
-        .flat_map(|r| {
-            std::iter::once(r.lane)
-                .chain(r.active_lanes.iter().copied())
-                .chain(r.connections.iter().map(|c| c.to_lane))
-        })
-        .max()
-        .map_or(0, |max| max as usize + 1);
-    let colour_slots_suffice = palette_size as usize > width;
+    // Whenever `palette_size > 1`, `MAINLINE_COLOR` is reserved exclusively
+    // for the pinned mainline segment — even under palette exhaustion.
     for (i, row) in rows.iter().enumerate() {
         assert_eq!(
             row.is_mainline,
@@ -585,10 +571,10 @@ fn assert_mainline_invariants(
                 row.lane, MAINLINE_COLUMN,
                 "{label} seed={seed}: row {i} sits on the mainline column"
             );
-            if colour_slots_suffice {
+            if palette_size > 1 {
                 assert_ne!(
                     row.color_index, mainline_color,
-                    "{label} seed={seed}: row {i} paints in the mainline colour with slots free"
+                    "{label} seed={seed}: non-mainline row {i} painted in the mainline colour (palette_size={palette_size})"
                 );
             }
         }
