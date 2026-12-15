@@ -6,7 +6,7 @@ import {
   isAgentCliId,
   openEnvironmentDiagnostics,
   splitPathEntries,
-  type DoctorReport,
+  type EnvironmentDoctorReport,
 } from "./doctor";
 
 const invokeMock = vi.hoisted(() => vi.fn());
@@ -14,7 +14,7 @@ vi.mock("../ipc/invoke", () => ({
   invoke: invokeMock,
 }));
 
-const SAMPLE_REPORT: DoctorReport = {
+const SAMPLE_REPORT: EnvironmentDoctorReport = {
   ok: true,
   fix_requested: false,
   binaries: [

@@ -34,7 +34,7 @@ export interface SandboxSupport {
   detail: string;
 }
 
-export interface DoctorReport {
+export interface EnvironmentDoctorReport {
   ok: boolean;
   fix_requested: boolean;
   binaries: BinaryCheck[];
@@ -51,7 +51,7 @@ export interface DoctorReport {
 export type DiagnosticsTab = "logs" | "environment";
 
 export interface DoctorStoreState {
-  report: DoctorReport | null;
+  report: EnvironmentDoctorReport | null;
   loading: boolean;
   error: string | null;
 }
@@ -97,12 +97,12 @@ function createDoctorStore() {
     error: null,
   });
 
-  let inflight: Promise<DoctorReport | null> | null = null;
+  let inflight: Promise<EnvironmentDoctorReport | null> | null = null;
 
-  async function load(refreshPath = false): Promise<DoctorReport | null> {
+  async function load(refreshPath = false): Promise<EnvironmentDoctorReport | null> {
     if (!refreshPath && inflight) return inflight;
     store.update((s) => ({ ...s, loading: true, error: null }));
-    const req = invoke<DoctorReport>("cmd_doctor_report", {
+    const req = invoke<EnvironmentDoctorReport>("cmd_doctor_report", {
       refreshPath,
     })
       .then((report) => {
@@ -121,7 +121,7 @@ function createDoctorStore() {
     return req;
   }
 
-  async function ensureLoaded(): Promise<DoctorReport | null> {
+  async function ensureLoaded(): Promise<EnvironmentDoctorReport | null> {
     const current = get(store);
     if (current.report) return current.report;
     return load(false);
@@ -130,8 +130,8 @@ function createDoctorStore() {
   async function setAgentBinaryPath(
     agent: string,
     path: string | null,
-  ): Promise<DoctorReport> {
-    const report = await invoke<DoctorReport>("cmd_set_agent_binary_path", {
+  ): Promise<EnvironmentDoctorReport> {
+    const report = await invoke<EnvironmentDoctorReport>("cmd_set_agent_binary_path", {
       agent,
       path: path && path.trim().length > 0 ? path.trim() : null,
     });
@@ -156,7 +156,7 @@ function createDoctorStore() {
 export const doctorStore = createDoctorStore();
 
 export function findAgentCheck(
-  report: DoctorReport | null,
+  report: EnvironmentDoctorReport | null,
   agentId: string,
 ): BinaryCheck | null {
   if (!report) return null;

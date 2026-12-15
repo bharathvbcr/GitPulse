@@ -66,7 +66,8 @@
 
 <script lang="ts">
   import { untrack } from "svelte";
-  import { fade, scale } from "svelte/transition";
+  import { crossfade, fade, scale } from "svelte/transition";
+  import { isMacOS } from "../platform";
   import {
     APP_VERSION,
     diagnostics,
@@ -83,6 +84,7 @@
     backdropFadeOut,
     cardScale,
     cardScaleOut,
+    liquidSelection,
   } from "../ui/transitions";
   import { trapFocus } from "../ui/focusTrap";
   import { scrollEdgeFade } from "../ui/scrollEdgeFade";
@@ -134,6 +136,9 @@
   } = $props();
 
   let activeTab = $state<DiagnosticsTab>(untrack(() => initialTab));
+  /** The tab strip wears the header's glass pill on macOS, like every other tablist. */
+  const macos = isMacOS();
+  const [sendSelection, receiveSelection] = crossfade(liquidSelection());
   let agentDrafts = $state<Record<string, string>>({});
   let agentSaving = $state<string | null>(null);
   let agentError = $state<Record<string, string | null>>({});
@@ -658,7 +663,7 @@
           <span class="px-1.5 py-0.5 rounded bg-surfaceHover text-textMuted font-mono text-micro font-normal" data-app-version>v{APP_VERSION}</span>
         </div>
         <div class="flex items-center gap-2 flex-wrap">
-          <div class="gp-segmented" role="tablist" aria-label="Diagnostics sections">
+          <div class="gp-segmented" class:gp-liquid-tabs={macos} role="tablist" aria-label="Diagnostics sections">
             <button
               type="button"
               role="tab"
@@ -668,7 +673,15 @@
               class="gp-seg-btn"
               onclick={() => selectTab("logs")}
             >
-              Logs
+              {#if macos && activeTab === "logs"}
+                <span
+                  class="gp-liquid-selection gp-gpu"
+                  aria-hidden="true"
+                  in:receiveSelection={{ key: "diagnostics-tab" }}
+                  out:sendSelection={{ key: "diagnostics-tab" }}
+                ></span>
+              {/if}
+              <span>Logs</span>
             </button>
             <button
               type="button"
@@ -679,7 +692,15 @@
               class="gp-seg-btn"
               onclick={() => selectTab("environment")}
             >
-              Environment &amp; Agents
+              {#if macos && activeTab === "environment"}
+                <span
+                  class="gp-liquid-selection gp-gpu"
+                  aria-hidden="true"
+                  in:receiveSelection={{ key: "diagnostics-tab" }}
+                  out:sendSelection={{ key: "diagnostics-tab" }}
+                ></span>
+              {/if}
+              <span>Environment &amp; Agents</span>
             </button>
           </div>
           {#if activeTab === "logs"}
