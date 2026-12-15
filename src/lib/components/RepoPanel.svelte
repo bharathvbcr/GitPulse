@@ -38,7 +38,23 @@
     Plus,
     Trash2,
     Download,
+    Upload,
+    HardDrive,
+    Lock,
+    Unlock,
   } from "@lucide/svelte";
+  import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+  import {
+    describeLfsSummary,
+    formatLfsSize,
+    loadLfsStatus,
+    runLfsAction,
+    shortOid,
+    type LfsAction,
+    type LfsLock,
+    type LfsStatus,
+    type LfsTransferProgressEvent,
+  } from "../repos/lfs";
   import { DEFAULT_AUTO_FETCH_MINUTES, MAX_AUTO_FETCH_MINUTES, MIN_AUTO_FETCH_MINUTES } from "../repos/autoFetch";
   import {
     describeRemotes,
@@ -89,6 +105,16 @@
   let submodulesError = $state<string | null>(null);
   let submodulesLoaded = $state(false);
   let submodulesTruncated = $state(false);
+
+  let lfsStatus = $state<LfsStatus | null>(null);
+  let lfsError = $state<string | null>(null);
+  let lfsLoaded = $state(false);
+  let lfsTrackPattern = $state("");
+  let lfsLockPath = $state("");
+  let lfsLocks = $state<LfsLock[]>([]);
+  let lfsLocksLoaded = $state(false);
+  let lfsProgress = $state<LfsTransferProgressEvent | null>(null);
+  let activeLfsProgressId: string | null = null;
 
   let busy = $state<string | null>(null);
   let stashMessage = $state("");
@@ -173,6 +199,15 @@
       remotesTruncated = false;
       submodulesError = null;
       submodulesTruncated = false;
+      lfsStatus = null;
+      lfsError = null;
+      lfsLoaded = false;
+      lfsTrackPattern = "";
+      lfsLockPath = "";
+      lfsLocks = [];
+      lfsLocksLoaded = false;
+      lfsProgress = null;
+      activeLfsProgressId = null;
       renamingRemote = null;
       editingRemote = null;
       return;
@@ -181,6 +216,66 @@
   }
 
   $effect(() => () => { guard?.cancel(); previewGuard?.cancel(); });
+
+  $effect(() => {
+    let disposed = false;
+    let unlisten: UnlistenFn | null = null;
+    void listen<LfsTransferProgressEvent>("lfs-transfer-progress", (event) => {
+      if (disposed) return;
+      const payload = event.payload;
+      if (activeLfsProgressId && payload.id !== activeLfsProgressId) return;
+      lfsProgress = payload;
+      if (payload.done) {
+        activeLfsProgressId = null;
+      }
+    }).then((fn) => {
+      if (disposed) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    }).catch(() => {});
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  });
+
+  async function executeLfs(key: string, action: LfsAction, trackProgress = false) {
+    const path = repoPath;
+    if (!path || busy) return;
+    busy = key;
+    let progressId: string | undefined;
+    if (trackProgress) {
+      progressId = `lfs-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      activeLfsProgressId = progressId;
+      lfsProgress = null;
+    }
+    try {
+      const guarded = await runLfsAction(path, action, progressId);
+      if (action.kind === "list_locks") {
+        lfsLocks = guarded.output.locks;
+        lfsLocksLoaded = true;
+      } else if (action.kind === "lock" && guarded.output.lock) {
+        lfsLocks = [...lfsLocks.filter((l) => l.id !== guarded.output.lock?.id), guarded.output.lock];
+        lfsLocksLoaded = true;
+        lfsLockPath = "";
+      } else if (action.kind === "unlock" && guarded.output.lock) {
+        lfsLocks = lfsLocks.filter((l) => l.id !== guarded.output.lock?.id);
+      } else if (action.kind === "track") {
+        lfsTrackPattern = "";
+      }
+      toastStore.info(guarded.output.summary);
+      await load();
+    } catch (err) {
+      toastStore.error(formatError(err));
+    } finally {
+      busy = null;
+      if (progressId && activeLfsProgressId === progressId) {
+        activeLfsProgressId = null;
+      }
+    }
+  }
 
   async function previewStash(entry: StashEntry) {
     const key = stashEntryKey(entry);
@@ -276,6 +371,22 @@
           submodulesError = reportPanelError("submodules", err);
         } finally {
           if (active.isLive()) submodulesLoaded = true;
+        }
+      })(),
+      (async () => {
+        const path = repoPath;
+        if (!path) return;
+        try {
+          const status = await loadLfsStatus(path);
+          if (!active.isLive()) return;
+          lfsStatus = status;
+          lfsError = null;
+        } catch (err) {
+          if (!active.isLive()) return;
+          lfsStatus = null;
+          lfsError = formatError(err);
+        } finally {
+          if (active.isLive()) lfsLoaded = true;
         }
       })(),
     ]);
@@ -772,6 +883,251 @@
             </li>
           {/each}
         </ul>
+      {/if}
+    </section>
+
+    <!-- Git LFS -->
+    <section class="gp-card rounded-2xl p-4">
+      <header class="mb-3 flex flex-wrap items-center gap-2">
+        <HardDrive size={15} class="shrink-0 text-accent" />
+        <h2 class="font-semibold text-textPrimary">Git LFS</h2>
+        {#if lfsStatus}
+          <span class="text-meta text-textMuted">{describeLfsSummary(lfsStatus)}</span>
+        {/if}
+        <div class="ml-auto flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            data-variant="primary"
+            disabled={busy !== null || !repoPath}
+            onclick={() => void executeLfs("lfs-pull", { kind: "pull", path: null, remote: null }, true)}
+          >
+            {#if busy === "lfs-pull"}<Loader2 size={11} class="animate-spin" />{:else}<Download size={11} />{/if}
+            <span>Pull</span>
+          </button>
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            disabled={busy !== null || !repoPath}
+            onclick={() => void executeLfs("lfs-fetch", { kind: "fetch", path: null, remote: null }, true)}
+          >
+            {#if busy === "lfs-fetch"}<Loader2 size={11} class="animate-spin" />{/if}
+            <span>Fetch</span>
+          </button>
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            disabled={busy !== null || !repoPath}
+            onclick={() => void executeLfs("lfs-push", { kind: "push", remote: null }, true)}
+          >
+            {#if busy === "lfs-push"}<Loader2 size={11} class="animate-spin" />{:else}<Upload size={11} />{/if}
+            <span>Push</span>
+          </button>
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            disabled={busy !== null || !repoPath}
+            onclick={() => void executeLfs("lfs-prune", { kind: "prune" })}
+          >
+            {#if busy === "lfs-prune"}<Loader2 size={11} class="animate-spin" />{/if}
+            <span>Prune</span>
+          </button>
+        </div>
+      </header>
+
+      {#if lfsProgress}
+        <div class="mb-3 rounded-xl border border-edgeSoft px-3 py-2 text-meta" role="status" aria-live="polite">
+          <div class="flex items-center justify-between gap-2 text-textSecondary">
+            <span class="truncate font-mono">
+              {lfsProgress.operation === "upload" ? "Uploading" : "Downloading"}
+              {lfsProgress.path ?? shortOid(lfsProgress.oid)}
+            </span>
+            <span class="shrink-0 font-mono tabular-nums text-textMuted">
+              {formatLfsSize(lfsProgress.bytes_transferred)} / {formatLfsSize(lfsProgress.bytes_total)}
+              ({lfsProgress.objects_done}/{lfsProgress.objects_total})
+            </span>
+          </div>
+          {#if lfsProgress.bytes_total > 0}
+            {@const pct = Math.min(100, Math.round((lfsProgress.bytes_transferred / lfsProgress.bytes_total) * 100))}
+            <div class="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-surfaceMuted">
+              <div class="h-full bg-accent" style="width: {pct}%"></div>
+            </div>
+          {/if}
+        </div>
+      {/if}
+
+      {#if lfsError}
+        <p class="flex items-start gap-1.5 text-meta text-warn" role="alert">
+          <AlertTriangle size={12} class="mt-0.5 shrink-0" />
+          <span>{lfsError}</span>
+        </p>
+      {:else if !lfsLoaded}
+        <Skeleton variant="text" count={2} />
+      {:else if lfsStatus}
+        {#if lfsStatus.endpoint}
+          <p class="mb-3 truncate font-mono text-meta text-textMuted" title={lfsStatus.endpoint}>
+            Endpoint: {lfsStatus.endpoint}
+          </p>
+        {/if}
+
+        <!-- Tracked patterns (.gitattributes) -->
+        <div class="mb-3 space-y-2">
+          <form
+            class="flex flex-wrap items-end gap-2"
+            onsubmit={(event) => {
+              event.preventDefault();
+              if (lfsTrackPattern.trim()) {
+                void executeLfs("lfs-track", { kind: "track", pattern: lfsTrackPattern.trim() });
+              }
+            }}
+          >
+            <label class="min-w-0 flex-1 text-meta text-textSecondary">
+              Track pattern
+              <input
+                class="gp-field mt-1 w-full font-mono"
+                bind:value={lfsTrackPattern}
+                placeholder="*.psd, *.bin, assets/*.png"
+                disabled={busy !== null}
+              />
+            </label>
+            <button
+              type="submit"
+              class="gp-btn"
+              data-size="sm"
+              disabled={busy !== null || !lfsTrackPattern.trim()}
+            >
+              <Plus size={11} />
+              <span>Track</span>
+            </button>
+          </form>
+
+          {#if lfsStatus.tracked_patterns.length > 0}
+            <div class="flex flex-wrap gap-1.5">
+              {#each lfsStatus.tracked_patterns as pattern (pattern)}
+                <span class="inline-flex items-center gap-1 rounded-lg border border-edgeSoft px-2 py-0.5 font-mono text-meta text-textSecondary">
+                  <span>{pattern}</span>
+                  <button
+                    type="button"
+                    class="text-textMuted hover:text-danger"
+                    aria-label="Untrack {pattern}"
+                    disabled={busy !== null}
+                    onclick={() => void executeLfs(`lfs-untrack-${pattern}`, { kind: "untrack", pattern })}
+                  >
+                    <Trash2 size={11} />
+                  </button>
+                </span>
+              {/each}
+            </div>
+          {:else}
+            <p class="text-meta text-textMuted">No .gitattributes LFS tracking patterns yet.</p>
+          {/if}
+        </div>
+
+        <!-- Tracked pointer objects -->
+        {#if lfsStatus.objects.length > 0}
+          <ul class="mb-3 space-y-1.5">
+            {#each lfsStatus.objects.slice(0, 20) as obj (obj.path)}
+              <li class="flex items-center justify-between gap-2 rounded-xl border border-edgeSoft px-3 py-1.5 text-meta">
+                <div class="min-w-0">
+                  <p class="truncate font-mono text-textPrimary">{obj.path}</p>
+                  <p class="font-mono text-textMuted">
+                    {shortOid(obj.oid)} · {formatLfsSize(obj.size)} · {obj.smudged ? "Checked out" : obj.downloaded ? "Cached" : "Pointer only"}
+                  </p>
+                </div>
+                {#if !obj.smudged}
+                  <button
+                    type="button"
+                    class="gp-btn shrink-0"
+                    data-size="sm"
+                    disabled={busy !== null}
+                    onclick={() => void executeLfs(`lfs-pull-${obj.path}`, { kind: "pull", path: obj.path, remote: null }, true)}
+                  >
+                    Pull
+                  </button>
+                {/if}
+              </li>
+            {/each}
+          </ul>
+        {/if}
+
+        <!-- LFS Locks -->
+        <div class="mt-3 space-y-2 pt-1">
+          <div class="flex items-center justify-between gap-2">
+            <span class="inline-flex items-center gap-1.5 text-meta font-medium text-textSecondary">
+              <Lock size={12} />
+              <span>File locks</span>
+              {#if lfsLocksLoaded}
+                <span class="text-textMuted">({lfsLocks.length})</span>
+              {/if}
+            </span>
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              disabled={busy !== null || !repoPath}
+              onclick={() => void executeLfs("lfs-list-locks", { kind: "list_locks", remote: null })}
+            >
+              <RefreshCw size={11} />
+              <span>Refresh locks</span>
+            </button>
+          </div>
+
+          <form
+            class="flex flex-wrap items-end gap-2"
+            onsubmit={(event) => {
+              event.preventDefault();
+              if (lfsLockPath.trim()) {
+                void executeLfs("lfs-lock", { kind: "lock", path: lfsLockPath.trim(), remote: null });
+              }
+            }}
+          >
+            <label class="min-w-0 flex-1 text-meta text-textSecondary">
+              Lock file path
+              <input
+                class="gp-field mt-1 w-full font-mono"
+                bind:value={lfsLockPath}
+                placeholder="assets/hero.png"
+                disabled={busy !== null}
+              />
+            </label>
+            <button
+              type="submit"
+              class="gp-btn"
+              data-size="sm"
+              disabled={busy !== null || !lfsLockPath.trim()}
+            >
+              <Lock size={11} />
+              <span>Lock</span>
+            </button>
+          </form>
+
+          {#if lfsLocks.length > 0}
+            <ul class="space-y-1.5">
+              {#each lfsLocks as lock (lock.id)}
+                <li class="flex items-center justify-between gap-2 rounded-xl border border-edgeSoft px-3 py-1.5 text-meta">
+                  <div class="min-w-0">
+                    <p class="truncate font-mono text-textPrimary">{lock.path}</p>
+                    <p class="text-textMuted">{lock.owner || "Locked"} · {lock.locked_at}</p>
+                  </div>
+                  <button
+                    type="button"
+                    class="gp-btn shrink-0"
+                    data-size="sm"
+                    disabled={busy !== null}
+                    onclick={() => void executeLfs(`lfs-unlock-${lock.id}`, { kind: "unlock", id: lock.id, force: false, remote: null })}
+                  >
+                    <Unlock size={11} />
+                    <span>Unlock</span>
+                  </button>
+                </li>
+              {/each}
+            </ul>
+          {/if}
+        </div>
       {/if}
     </section>
 

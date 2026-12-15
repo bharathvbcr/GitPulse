@@ -399,6 +399,14 @@
   import { isMacOS } from "../platform";
   import { reportFailure } from "../stores/mutationOutcome";
   import { observeResize } from "../dom/observeResize";
+  import {
+    extractLfsPointerDiff,
+    formatLfsSize,
+    loadLfsPreview,
+    runLfsAction,
+    shortOid,
+    type LfsPreview,
+  } from "../repos/lfs";
 
   // Fixed row geometry keeps the virtualized window math trivial and lets a
   // half-million-line agent diff render exactly like a twenty-line one.
@@ -654,6 +662,73 @@
   $effect(() => () => impactGuard?.cancel());
 
   let allLines = $derived(parseCache.parse($repoStore.selectedDiff));
+  const lfsPointerDiff = $derived(extractLfsPointerDiff($repoStore.selectedDiff));
+  const activeLfsPointer = $derived(
+    lfsPointerDiff?.newPointer ?? lfsPointerDiff?.oldPointer ?? null,
+  );
+  let lfsShowRaw = $state(false);
+  let lfsPreview = $state<LfsPreview | null>(null);
+  let lfsPreviewLoading = $state(false);
+  let lfsPreviewError = $state<string | null>(null);
+  let lfsPulling = $state(false);
+
+  $effect(() => {
+    const _path = currentFilePath;
+    const _oid = activeLfsPointer?.oid ?? null;
+    void _path;
+    void _oid;
+    untrack(() => {
+      lfsShowRaw = false;
+      lfsPreview = null;
+      lfsPreviewLoading = false;
+      lfsPreviewError = null;
+      lfsPulling = false;
+    });
+  });
+
+  async function previewLfsObject(fetchIfMissing = false) {
+    const repoPath = $currentRepoPath;
+    const filePath = singleSection?.path ?? currentFilePath;
+    const ptr = activeLfsPointer;
+    if (!repoPath || !filePath || !ptr || lfsPreviewLoading) return;
+    lfsPreviewLoading = true;
+    lfsPreviewError = null;
+    try {
+      // Loads SHA-256-verified preview via cmd_lfs_smudge_preview.
+      lfsPreview = await loadLfsPreview(repoPath, filePath, {
+        oid: ptr.oid,
+        size: ptr.size,
+        fetchIfMissing,
+      });
+    } catch (err) {
+      lfsPreviewError = formatError(err);
+    } finally {
+      lfsPreviewLoading = false;
+    }
+  }
+
+  async function pullLfsObject() {
+    const repoPath = $currentRepoPath;
+    const filePath = singleSection?.path ?? currentFilePath;
+    if (!repoPath || !filePath || lfsPulling) return;
+    lfsPulling = true;
+    lfsPreviewError = null;
+    try {
+      const guarded = await runLfsAction(repoPath, {
+        kind: "pull",
+        path: filePath,
+        remote: null,
+      });
+      toastStore.info(guarded.output.summary);
+      await previewLfsObject(false);
+    } catch (err) {
+      const msg = formatError(err);
+      lfsPreviewError = msg;
+      toastStore.error(msg);
+    } finally {
+      lfsPulling = false;
+    }
+  }
   // Two independent cuts, one meaning. The backend caps what it reads at its
   // payload budget; this view caps what it renders. Either one makes the rows
   // on screen a prefix, and every consequence — the notice, the staging
@@ -2973,6 +3048,101 @@
                 {diffFailure?.detail ?? ""}
               </span>
               <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={retryDiff}>Try again</button>
+            </div>
+          </div>
+        {:else if lfsPointerDiff && activeLfsPointer && !lfsShowRaw}
+          <div class="flex flex-1 flex-col items-center justify-start overflow-y-auto px-6 py-8 font-sans">
+            <div class="gp-card w-full max-w-2xl rounded-2xl p-5">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <p class="gp-label text-accent">Git LFS pointer</p>
+                  <h3 class="mt-0.5 font-mono text-sm font-semibold text-textPrimary">
+                    {singleSection?.path ?? currentFilePath ?? "LFS object"}
+                  </h3>
+                </div>
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-size="sm"
+                    data-variant="primary"
+                    disabled={lfsPreviewLoading || lfsPulling}
+                    onclick={() => void previewLfsObject(true)}
+                  >
+                    {lfsPreviewLoading ? "Loading preview…" : "Preview"}
+                  </button>
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-size="sm"
+                    disabled={lfsPulling || lfsPreviewLoading}
+                    onclick={() => void pullLfsObject()}
+                  >
+                    {lfsPulling ? "Pulling…" : "Pull object"}
+                  </button>
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-size="sm"
+                    onclick={() => (lfsShowRaw = true)}
+                  >
+                    Show raw pointer
+                  </button>
+                </div>
+              </div>
+
+              <dl class="mt-4 grid grid-cols-2 gap-3 rounded-xl border border-edgeSoft px-3.5 py-2.5 text-meta">
+                <div>
+                  <dt class="text-textMuted">SHA-256 OID</dt>
+                  <dd class="mt-0.5 font-mono text-textPrimary" title={activeLfsPointer.oid}>
+                    {shortOid(activeLfsPointer.oid)}
+                  </dd>
+                </div>
+                <div>
+                  <dt class="text-textMuted">Object size</dt>
+                  <dd class="mt-0.5 font-mono tabular-nums text-textPrimary">
+                    {formatLfsSize(activeLfsPointer.size)}
+                  </dd>
+                </div>
+                {#if lfsPointerDiff.oldPointer && lfsPointerDiff.newPointer && lfsPointerDiff.oldPointer.oid !== lfsPointerDiff.newPointer.oid}
+                  <div class="col-span-2">
+                    <dt class="text-textMuted">Pointer change</dt>
+                    <dd class="mt-0.5 font-mono text-textSecondary">
+                      {shortOid(lfsPointerDiff.oldPointer.oid)} ({formatLfsSize(lfsPointerDiff.oldPointer.size)})
+                      → {shortOid(lfsPointerDiff.newPointer.oid)} ({formatLfsSize(lfsPointerDiff.newPointer.size)})
+                    </dd>
+                  </div>
+                {/if}
+              </dl>
+
+              {#if lfsPreviewError}
+                <p class="mt-3 text-meta text-danger" role="alert">{lfsPreviewError}</p>
+              {:else if lfsPreview}
+                <div class="mt-4">
+                  {#if !lfsPreview.cached}
+                    <p class="text-meta text-textMuted">
+                      Object is not in the local cache yet. Choose Preview or Pull object to fetch and verify it.
+                    </p>
+                  {:else if lfsPreview.base64}
+                    <div class="flex justify-center rounded-xl border border-edgeSoft bg-surfaceMuted p-3">
+                      <img
+                        src={`data:${lfsPreview.mime};base64,${lfsPreview.base64}`}
+                        alt={lfsPreview.path}
+                        class="max-h-96 max-w-full rounded object-contain"
+                      />
+                    </div>
+                  {:else if lfsPreview.text !== null}
+                    <pre class="max-h-80 overflow-auto rounded-xl border border-edgeSoft p-3 font-mono text-xs text-textPrimary">{lfsPreview.text}</pre>
+                    {#if lfsPreview.truncated}
+                      <p class="mt-1.5 text-meta text-textMuted">Preview truncated to 64 KB.</p>
+                    {/if}
+                  {:else}
+                    <p class="text-meta text-textMuted">
+                      Verified binary object cached locally ({lfsPreview.mime}, {formatLfsSize(lfsPreview.size)}).
+                    </p>
+                  {/if}
+                </div>
+              {/if}
             </div>
           </div>
         {:else if showingImage}

@@ -59,6 +59,7 @@ mod intel;
 mod isolation;
 mod knowledge;
 mod ledger_adopt;
+mod lfs;
 mod mods;
 mod payload;
 mod policy;
@@ -84,6 +85,7 @@ pub use intel::*;
 pub use isolation::*;
 pub use knowledge::*;
 pub use ledger_adopt::*;
+pub use lfs::*;
 pub use mods::*;
 pub use policy::*;
 pub use refs::*;
@@ -213,3 +215,5 @@ mod tests;
 
 #[cfg(test)]
 mod adv_l5_tests;
+#[cfg(test)]
+mod lfs_tests;
