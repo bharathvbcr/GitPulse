@@ -222,6 +222,37 @@ pub async fn cmd_github_pr_action(
     .await
 }
 
+/// Runs a pull-request lifecycle transition (ready, convert to draft,
+/// update branch, enable/disable auto-merge, close, reopen). The argv is
+/// built once by `pr_lifecycle_argv`, judged by `guard`, and executed directly
+/// via `run_pr_action`.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_lifecycle(
+    repo_path: String,
+    action: crate::github::PrLifecycleAction,
+) -> Result<Guarded<String>, IpcError> {
+    off_thread(move || {
+        let remote = discover_github_remote(&repo_path)?
+            .ok_or_else(|| "No GitHub remote configured".to_string())?;
+        let argv = crate::github::pr_lifecycle_argv(&remote, &action)?;
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let policy = guard(&repo_path, &refs)?;
+        let output = crate::github::run_pr_action(&repo_path, &argv)?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
+/// Lists closed pull requests on demand (`gh pr list --state closed`).
+/// Kept separate from [`cmd_github_context`] so default refreshes and
+/// background timers never fetch closed pull requests.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_list_closed(
+    repo_path: String,
+) -> Result<crate::github::ClosedPullRequestsReport, IpcError> {
+    off_thread(move || crate::github::list_closed_pull_requests(&repo_path)).await
+}
+
 /// The repository's Actions workflows (`gh workflow list`). A separate,
 /// lazily-loaded command rather than another section of
 /// [`cmd_github_context`]: that call already serializes four gh round trips,

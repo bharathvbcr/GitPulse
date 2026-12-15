@@ -225,6 +225,14 @@ export interface PullRequestDetail {
   merge_state: string;
   review_decision: string;
   ci_status: string;
+  /** True when GitHub reports an active `autoMergeRequest` on this PR. */
+  auto_merge: boolean;
+}
+
+/** Mirrors `ClosedPullRequestsReport` in src-tauri/src/github/mod.rs (`gh pr list --state closed`). */
+export interface ClosedPullRequestsReport {
+  pull_requests: PullRequestInfo[];
+  truncated: boolean;
 }
 
 /** Mirrors `PullRequestDiff` in src-tauri/src/github/mod.rs (`gh pr diff`). */
@@ -243,6 +251,16 @@ export type PrAction =
   | { kind: "create"; title: string; body: string; base: string; draft: boolean }
   | { kind: "review"; number: number; verdict: PrReviewVerdict; body: string }
   | { kind: "merge"; number: number; method: PrMergeMethod; delete_branch: boolean; head_oid: string };
+
+/** Mirrors the `PrLifecycleAction` enum `cmd_github_pr_lifecycle` takes. */
+export type PrLifecycleAction =
+  | { kind: "ready"; number: number }
+  | { kind: "convert_to_draft"; number: number }
+  | { kind: "update_branch"; number: number }
+  | { kind: "enable_auto_merge"; number: number; method: PrMergeMethod; delete_branch: boolean; head_oid: string }
+  | { kind: "disable_auto_merge"; number: number }
+  | { kind: "close"; number: number; comment?: string; delete_branch?: boolean }
+  | { kind: "reopen"; number: number; comment?: string };
 
 /**
  * The full context payload. Declared inside GitHubPanel until `check:types`

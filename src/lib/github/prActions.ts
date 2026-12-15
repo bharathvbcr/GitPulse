@@ -1,4 +1,4 @@
-import type { PrAction, PullRequestDetail } from "./types";
+import type { PrAction, PrLifecycleAction, PullRequestDetail } from "./types";
 import { shortHash } from "../format";
 import { invoke } from "../ipc/invoke";
 import { invalidateGitHubContext } from "../ipc/githubContext";
@@ -116,6 +116,34 @@ export async function confirmAndRunPrAction(
   }
 }
 
+/**
+ * Confirms, sends and journals one pull-request lifecycle transition
+ * (`cmd_github_pr_lifecycle`). Resolves `null` when the person cancels;
+ * a refusal or `gh` failure rejects with `gh`'s own message.
+ */
+export async function confirmAndRunPrLifecycle(
+  repoPath: string,
+  action: PrLifecycleAction,
+  slug: string,
+  context: { pr?: PullRequestDetail | null },
+): Promise<Guarded<string> | null> {
+  const confirmation = describePrLifecycleAction(action, slug, context);
+  const confirmed = await askConfirm(confirmation);
+  if (!confirmed) return null;
+  const label = `pr ${action.kind} #${action.number}`;
+  try {
+    const result = await invoke<Guarded<string>>("cmd_github_pr_lifecycle", { repoPath, action });
+    harnessStore.recordVerdict(result.policy, repoPath);
+    harnessStore.recordAction({ repoPath, kind: `pr-${action.kind}`, label, ok: true });
+    return result;
+  } catch (error) {
+    harnessStore.recordAction({ repoPath, kind: `pr-${action.kind}`, label, ok: false });
+    throw error;
+  } finally {
+    invalidateGitHubContext(repoPath);
+  }
+}
+
 export interface PrActionConfirmation {
   title: string;
   message: string;
@@ -193,6 +221,111 @@ export function describePrAction(
         message: lines.join("\n\n"),
         confirmLabel: "Merge",
         destructive: true,
+      };
+    }
+  }
+}
+
+/**
+ * The confirmation every pull-request lifecycle transition shows before it is
+ * sent through `cmd_github_pr_lifecycle`.
+ */
+export function describePrLifecycleAction(
+  action: PrLifecycleAction,
+  slug: string,
+  context: { pr?: PullRequestDetail | null },
+): PrActionConfirmation {
+  const published = `This is published on GitHub (${slug}) under your account.`;
+  const pr = context.pr;
+  const subject = pr ? `#${action.number} ${pr.title}` : `#${action.number}`;
+  switch (action.kind) {
+    case "ready":
+      return {
+        title: "Mark Ready for Review",
+        message: [
+          `Mark ${subject} ready for review?`,
+          "This removes draft status and notifies reviewers if code owners are configured.",
+          published,
+        ].join("\n\n"),
+        confirmLabel: "Ready for review",
+        destructive: false,
+      };
+    case "convert_to_draft":
+      return {
+        title: "Convert to Draft",
+        message: [
+          `Convert ${subject} back to a draft pull request?`,
+          "Draft pull requests cannot be merged until marked ready for review again.",
+          published,
+        ].join("\n\n"),
+        confirmLabel: "Convert to draft",
+        destructive: false,
+      };
+    case "update_branch":
+      return {
+        title: "Update Pull Request Branch",
+        message: [
+          `Update ${subject}${pr ? ` (${pr.head_ref} from ${pr.base_ref})` : ""} on GitHub?`,
+          "GitHub will merge the latest base branch commits into this pull request branch.",
+          published,
+        ].join("\n\n"),
+        confirmLabel: "Update branch",
+        destructive: false,
+      };
+    case "enable_auto_merge": {
+      const lines = [
+        `Enable auto-merge on ${subject}${pr ? ` (${pr.head_ref} → ${pr.base_ref})` : ""} as ${METHOD_LABEL[action.method]}?`,
+        `Pinned to head commit ${shortHash(action.head_oid)} — a newer push makes gh refuse rather than auto-merging unreviewed commits.`,
+      ];
+      if (action.delete_branch) {
+        lines.push(`The branch${pr ? ` ${pr.head_ref}` : ""} will be deleted after auto-merge completes.`);
+      }
+      lines.push(published);
+      return {
+        title: "Enable Auto-Merge",
+        message: lines.join("\n\n"),
+        confirmLabel: "Enable auto-merge",
+        destructive: true,
+      };
+    }
+    case "disable_auto_merge":
+      return {
+        title: "Disable Auto-Merge",
+        message: [
+          `Disable auto-merge on ${subject}?`,
+          "The pull request will stay open until merged manually.",
+          published,
+        ].join("\n\n"),
+        confirmLabel: "Disable auto-merge",
+        destructive: false,
+      };
+    case "close": {
+      const lines = [`Close ${subject} without merging?`];
+      if (action.comment?.trim()) {
+        lines.push(`Comment:\n${action.comment.trim()}`);
+      }
+      if (action.delete_branch) {
+        lines.push(`The branch${pr ? ` ${pr.head_ref}` : ""} will also be deleted.`);
+      }
+      lines.push(published);
+      return {
+        title: "Close Pull Request",
+        message: lines.join("\n\n"),
+        confirmLabel: "Close PR",
+        destructive: true,
+      };
+    }
+    case "reopen": {
+      const lines = [`Reopen ${subject}?`];
+      if (action.comment?.trim()) {
+        lines.push(`Comment:\n${action.comment.trim()}`);
+      }
+      lines.push(published);
+      return {
+        title: "Reopen Pull Request",
+        message: lines.join("\n\n"),
+        confirmLabel: "Reopen PR",
+        destructive: false,
       };
     }
   }

@@ -1132,6 +1132,13 @@ const PR_DISPLAY_LIMIT: usize = 50;
 fn list_pull_requests(
     remote: &GitHubRepoRef,
 ) -> Result<(Vec<PullRequestInfo>, bool), CommandError> {
+    list_pull_requests_by_state(remote, "open")
+}
+
+fn list_pull_requests_by_state(
+    remote: &GitHubRepoRef,
+    state: &str,
+) -> Result<(Vec<PullRequestInfo>, bool), CommandError> {
     let fetch_limit = (PR_DISPLAY_LIMIT + 1).to_string();
     let stdout = run_gh(
         remote,
@@ -1139,7 +1146,7 @@ fn list_pull_requests(
             "pr",
             "list",
             "--state",
-            "open",
+            state,
             "--limit",
             &fetch_limit,
             "--json",
@@ -1152,6 +1159,32 @@ fn list_pull_requests(
         None,
     )?;
     parse_pr_list(&stdout, PR_DISPLAY_LIMIT).map_err(CommandError::from)
+}
+
+/// On-demand closed pull-request listing (`gh pr list --state closed`).
+/// Kept separate from [`GitHubContext`] so background refreshes never fetch
+/// closed pull requests unless the user switches to the Closed filter.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ClosedPullRequestsReport {
+    pub pull_requests: Vec<PullRequestInfo>,
+    pub truncated: bool,
+}
+
+/// Fetches closed pull requests on demand for the Closed filter.
+pub fn list_closed_pull_requests(
+    repo_path: &str,
+) -> Result<ClosedPullRequestsReport, CommandError> {
+    let _repo = validate_repo(repo_path)?;
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    let remote = discover_github_remote(repo_path)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    let (pull_requests, truncated) = list_pull_requests_by_state(&remote, "closed")?;
+    Ok(ClosedPullRequestsReport {
+        pull_requests,
+        truncated,
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -2823,6 +2856,8 @@ pub struct PullRequestDetail {
     pub merge_state: String,
     pub review_decision: String,
     pub ci_status: String,
+    /// True when GitHub reports an active `autoMergeRequest` on this PR.
+    pub auto_merge: bool,
 }
 
 /// How much of a pull request's description the detail view carries.
@@ -2859,6 +2894,8 @@ struct GhPullRequestDetail {
     review_decision: Option<String>,
     #[serde(rename = "statusCheckRollup")]
     status_check_rollup: Option<Value>,
+    #[serde(rename = "autoMergeRequest")]
+    auto_merge_request: Option<Value>,
 }
 
 /// The `gh pr view` arguments for one pull request. Every field name is from
@@ -2870,7 +2907,7 @@ fn pr_view_leading_args(number: &str) -> Vec<&str> {
         "view",
         number,
         "--json",
-        "number,title,state,url,isDraft,author,headRefName,baseRefName,headRefOid,body,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup",
+        "number,title,state,url,isDraft,author,headRefName,baseRefName,headRefOid,body,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup,autoMergeRequest",
     ]
 }
 
@@ -2907,6 +2944,10 @@ fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
         merge_state: pr.merge_state_status,
         review_decision: pr.review_decision.unwrap_or_default(),
         ci_status: summarize_checks(&pr.status_check_rollup),
+        auto_merge: pr
+            .auto_merge_request
+            .as_ref()
+            .is_some_and(|value| !value.is_null()),
     })
 }
 
@@ -3141,6 +3182,157 @@ pub fn pr_action_argv(
             );
             if *delete_branch {
                 args.push("--delete-branch".into());
+            }
+        }
+    }
+    args.extend(gh_repo_flags(remote));
+    Ok(args)
+}
+
+/// Pull-request lifecycle transitions published on GitHub through `gh pr`.
+/// Each variant is built once into a single argv by [`pr_lifecycle_argv`],
+/// judged by the command gate, and executed by [`run_pr_action`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PrLifecycleAction {
+    Ready {
+        number: u64,
+    },
+    ConvertToDraft {
+        number: u64,
+    },
+    UpdateBranch {
+        number: u64,
+    },
+    /// Enables auto-merge pinned to `head_oid` (`--match-head-commit`).
+    EnableAutoMerge {
+        number: u64,
+        method: PrMergeMethod,
+        delete_branch: bool,
+        head_oid: String,
+    },
+    DisableAutoMerge {
+        number: u64,
+    },
+    Close {
+        number: u64,
+        #[serde(default)]
+        comment: String,
+        #[serde(default)]
+        delete_branch: bool,
+    },
+    Reopen {
+        number: u64,
+        #[serde(default)]
+        comment: String,
+    },
+}
+
+/// The exact argv a [`PrLifecycleAction`] runs, program name included — the
+/// single value both the command gate judges and [`run_pr_action`] executes.
+pub fn pr_lifecycle_argv(
+    remote: &GitHubRepoRef,
+    action: &PrLifecycleAction,
+) -> Result<Vec<String>, CommandError> {
+    let mut args: Vec<String> = vec!["gh".into(), "pr".into()];
+    match action {
+        PrLifecycleAction::Ready { number } => {
+            if *number == 0 {
+                return Err("Invalid pull request number".into());
+            }
+            args.extend(["ready".to_string(), number.to_string()]);
+        }
+        PrLifecycleAction::ConvertToDraft { number } => {
+            if *number == 0 {
+                return Err("Invalid pull request number".into());
+            }
+            args.extend([
+                "ready".to_string(),
+                number.to_string(),
+                "--undo".to_string(),
+            ]);
+        }
+        PrLifecycleAction::UpdateBranch { number } => {
+            if *number == 0 {
+                return Err("Invalid pull request number".into());
+            }
+            args.extend(["update-branch".to_string(), number.to_string()]);
+        }
+        PrLifecycleAction::EnableAutoMerge {
+            number,
+            method,
+            delete_branch,
+            head_oid,
+        } => {
+            if *number == 0 {
+                return Err("Invalid pull request number".into());
+            }
+            if !matches!(head_oid.len(), 40 | 64)
+                || !head_oid.chars().all(|c| c.is_ascii_hexdigit())
+            {
+                return Err(
+                    "Auto-merge needs the head commit the pull request was reviewed at".into(),
+                );
+            }
+            let flag = match method {
+                PrMergeMethod::Merge => "--merge",
+                PrMergeMethod::Squash => "--squash",
+                PrMergeMethod::Rebase => "--rebase",
+            };
+            args.extend(
+                [
+                    "merge",
+                    &number.to_string(),
+                    "--auto",
+                    flag,
+                    "--match-head-commit",
+                    head_oid,
+                ]
+                .map(String::from),
+            );
+            if *delete_branch {
+                args.push("--delete-branch".into());
+            }
+        }
+        PrLifecycleAction::DisableAutoMerge { number } => {
+            if *number == 0 {
+                return Err("Invalid pull request number".into());
+            }
+            args.extend([
+                "merge".to_string(),
+                number.to_string(),
+                "--disable-auto".to_string(),
+            ]);
+        }
+        PrLifecycleAction::Close {
+            number,
+            comment,
+            delete_branch,
+        } => {
+            if *number == 0 {
+                return Err("Invalid pull request number".into());
+            }
+            if !comment.trim().is_empty() {
+                validate_gh_body("Comment", comment)?;
+            }
+            args.extend(["close".to_string(), number.to_string()]);
+            if !comment.trim().is_empty() {
+                args.extend(["--comment".to_string(), comment.clone()]);
+            }
+            if *delete_branch {
+                args.push("--delete-branch".into());
+            }
+        }
+        PrLifecycleAction::Reopen { number, comment } => {
+            if *number == 0 {
+                return Err("Invalid pull request number".into());
+            }
+            if !comment.trim().is_empty() {
+                validate_gh_body("Comment", comment)?;
+            }
+            args.extend(["reopen".to_string(), number.to_string()]);
+            if !comment.trim().is_empty() {
+                args.extend(["--comment".to_string(), comment.clone()]);
             }
         }
     }
@@ -4337,6 +4529,7 @@ mod tests {
         );
         assert_eq!(detail.merge_state, "CLEAN");
         assert_eq!(detail.review_decision, "");
+        assert!(!detail.auto_merge);
         assert!(detail.body_truncated);
         assert_eq!(
             detail.body.len(),
@@ -4344,6 +4537,135 @@ mod tests {
             "cut before the 2-byte é"
         );
         assert!(parse_pr_view(b"not json").is_err());
+
+        let auto_json = serde_json::json!({
+            "number": 6, "title": "Auto", "state": "OPEN", "url": "https://github.com/acme/gitpulse/pull/6",
+            "isDraft": false, "author": {"login": "ada"}, "headRefName": "feat", "baseRefName": "main",
+            "headRefOid": "b".repeat(40), "body": "", "additions": 1, "deletions": 0, "changedFiles": 1,
+            "mergeable": "MERGEABLE", "mergeStateStatus": "BLOCKED", "reviewDecision": null,
+            "statusCheckRollup": [],
+            "autoMergeRequest": {"enabledAt": "2026-01-01T00:00:00Z", "mergeMethod": "SQUASH"}
+        });
+        let auto_detail = parse_pr_view(auto_json.to_string().as_bytes()).unwrap();
+        assert!(auto_detail.auto_merge);
+    }
+
+    #[test]
+    fn pr_lifecycle_argv_renders_each_variant_and_validates_inputs() {
+        let oid = "d".repeat(40);
+        assert_eq!(
+            pr_lifecycle_argv(&acme(), &PrLifecycleAction::Ready { number: 7 }).unwrap(),
+            ["gh", "pr", "ready", "7", "--repo", "acme/gitpulse"]
+        );
+        assert_eq!(
+            pr_lifecycle_argv(&acme(), &PrLifecycleAction::ConvertToDraft { number: 7 }).unwrap(),
+            [
+                "gh",
+                "pr",
+                "ready",
+                "7",
+                "--undo",
+                "--repo",
+                "acme/gitpulse"
+            ]
+        );
+        assert_eq!(
+            pr_lifecycle_argv(&acme(), &PrLifecycleAction::UpdateBranch { number: 7 }).unwrap(),
+            ["gh", "pr", "update-branch", "7", "--repo", "acme/gitpulse"]
+        );
+        assert_eq!(
+            pr_lifecycle_argv(
+                &acme(),
+                &PrLifecycleAction::EnableAutoMerge {
+                    number: 7,
+                    method: PrMergeMethod::Squash,
+                    delete_branch: true,
+                    head_oid: oid.clone(),
+                }
+            )
+            .unwrap(),
+            [
+                "gh",
+                "pr",
+                "merge",
+                "7",
+                "--auto",
+                "--squash",
+                "--match-head-commit",
+                oid.as_str(),
+                "--delete-branch",
+                "--repo",
+                "acme/gitpulse"
+            ]
+        );
+        assert_eq!(
+            pr_lifecycle_argv(&acme(), &PrLifecycleAction::DisableAutoMerge { number: 7 }).unwrap(),
+            [
+                "gh",
+                "pr",
+                "merge",
+                "7",
+                "--disable-auto",
+                "--repo",
+                "acme/gitpulse"
+            ]
+        );
+        assert_eq!(
+            pr_lifecycle_argv(
+                &acme(),
+                &PrLifecycleAction::Close {
+                    number: 7,
+                    comment: "Superseded".into(),
+                    delete_branch: true,
+                }
+            )
+            .unwrap(),
+            [
+                "gh",
+                "pr",
+                "close",
+                "7",
+                "--comment",
+                "Superseded",
+                "--delete-branch",
+                "--repo",
+                "acme/gitpulse"
+            ]
+        );
+        assert_eq!(
+            pr_lifecycle_argv(
+                &acme(),
+                &PrLifecycleAction::Reopen {
+                    number: 7,
+                    comment: String::new(),
+                }
+            )
+            .unwrap(),
+            ["gh", "pr", "reopen", "7", "--repo", "acme/gitpulse"]
+        );
+
+        assert!(pr_lifecycle_argv(&acme(), &PrLifecycleAction::Ready { number: 0 }).is_err());
+        assert!(pr_lifecycle_argv(
+            &acme(),
+            &PrLifecycleAction::EnableAutoMerge {
+                number: 7,
+                method: PrMergeMethod::Merge,
+                delete_branch: false,
+                head_oid: "not-a-sha".into(),
+            }
+        )
+        .is_err());
+
+        let parsed: PrLifecycleAction =
+            serde_json::from_str(r#"{"kind":"close","number":7}"#).unwrap();
+        assert_eq!(
+            parsed,
+            PrLifecycleAction::Close {
+                number: 7,
+                comment: String::new(),
+                delete_branch: false,
+            }
+        );
     }
 
     /// The matcher must trust exactly github.com, *.github.com and *.ghe.com.

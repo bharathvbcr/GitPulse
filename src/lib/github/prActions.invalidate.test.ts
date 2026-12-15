@@ -10,7 +10,7 @@ vi.mock("../stores/harnessStore", () => ({
 }));
 
 import { invalidateGitHubContext, invalidateOnReturn, readGitHubContext } from "../ipc/githubContext";
-import { confirmAndRunPrAction } from "./prActions";
+import { confirmAndRunPrAction, confirmAndRunPrLifecycle } from "./prActions";
 
 const context = { available: true, owner: "o", repo: "r", workflow_runs: [], releases: [] };
 const contextReads = () => invoke.mock.calls.filter(([command]) => command === "cmd_github_context").length;
@@ -23,6 +23,7 @@ beforeEach(() => {
   invoke.mockImplementation(async (command: string) => {
     if (command === "cmd_github_context") return context;
     if (command === "cmd_github_pr_action") return { output: "merged", policy: null };
+    if (command === "cmd_github_pr_lifecycle") return { output: "updated", policy: null };
     throw new Error(`unexpected ${command}`);
   });
 });
@@ -61,6 +62,19 @@ describe("a pull-request action invalidates the shared GitHub context", () => {
     await readGitHubContext("/other");
     await confirmAndRunPrAction("/repo", merge, "o/r", {});
     await readGitHubContext("/other");
+    expect(contextReads()).toBe(2);
+  });
+
+  it("lifecycle actions confirm, invoke cmd_github_pr_lifecycle, and invalidate GitHub context", async () => {
+    await readGitHubContext("/repo");
+    expect(contextReads()).toBe(1);
+    const res = await confirmAndRunPrLifecycle("/repo", { kind: "reopen", number: 7 }, "o/r", {});
+    expect(res?.output).toBe("updated");
+    expect(invoke).toHaveBeenCalledWith("cmd_github_pr_lifecycle", {
+      repoPath: "/repo",
+      action: { kind: "reopen", number: 7 },
+    });
+    await readGitHubContext("/repo");
     expect(contextReads()).toBe(2);
   });
 });

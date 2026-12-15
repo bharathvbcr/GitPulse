@@ -196,10 +196,18 @@
           return structuredClone(contexts[a.repoPath]);
         },
         cmd_github_pr_view: (a) => ({
-          number: a.number, title: `PR ${a.number}`, state: "OPEN", url: `https://github.com/acme/app/pull/${a.number}`, is_draft: false,
+          number: a.number, title: a.number === 99 ? "Revert broken cache" : `PR ${a.number}`, state: a.number === 99 ? "CLOSED" : "OPEN", url: `https://github.com/acme/app/pull/${a.number}`, is_draft: false,
           author: "ada", head_ref: `topic-${a.number}`, base_ref: "main", head_oid: "c".repeat(40), body: "Adds repository search.", body_truncated: false,
-          additions: 12, deletions: 3, changed_files: 2, mergeable: "MERGEABLE", merge_state: "CLEAN", review_decision: "APPROVED", ci_status: "success",
+          additions: 12, deletions: 3, changed_files: 2, mergeable: a.number === 99 ? "UNKNOWN" : "MERGEABLE", merge_state: a.number === 99 ? "UNKNOWN" : "CLEAN", review_decision: "APPROVED", ci_status: "success", auto_merge: false,
         }),
+        cmd_github_pr_list_closed: () => ({
+          available: true,
+          pull_requests: [
+            pr(99, { title: "Revert broken cache", state: "CLOSED", head_ref: "fix/cache" }),
+          ],
+          error: null,
+        }),
+        cmd_github_pr_lifecycle: (a) => ({ policy: VERDICT, output: `Lifecycle ${a.action.kind} on #${a.action.number}.` }),
         // A merge takes the pull request out of the next listing, as on GitHub.
         cmd_github_pr_action: (a) => {
           if (a.action.kind === "merge") contexts[A].pull_requests = contexts[A].pull_requests.filter((p) => p.number !== a.action.number);
@@ -882,6 +890,24 @@
           await input($('input[aria-label="Release tag"]', releases()), "v3.0.2");
           check("a typed release message survives a tag edit, even one starting with Release", () =>
             $('input[aria-label="Release message"]', releases())?.value === "Release notes: login hotfix");
+
+          // ---- Pull requests: lazy Closed PR filter -----------------------------------------
+          check("closed PRs are never fetched while viewing Open pull requests", () =>
+            count("cmd_github_pr_list_closed") === 0);
+          $('[data-testid="pr-state-closed"]').click();
+          await until(() => text().includes("Revert broken cache"));
+          await settle();
+          check("switching to Closed lazily calls cmd_github_pr_list_closed and renders closed PRs", () =>
+            count("cmd_github_pr_list_closed") === 1 && !!section("Closed pull requests") && text().includes("#99"));
+          buttonLabelled("Show details for pull request #99").click();
+          await until(() => !!detailOf(99)?.querySelector('[data-testid="pr-completion-primary"]'));
+          await settle();
+          check("expanding a closed PR recommends Reopen PR… as the primary completion action", () =>
+            words($('[data-testid="pr-completion-primary"]', detailOf(99))) === "Reopen PR…");
+          $('[data-testid="pr-state-open"]').click();
+          await settle();
+          check("switching back to Open restores Open pull requests without re-fetching closed PRs", () =>
+            !!section("Open pull requests") && count("cmd_github_pr_list_closed") === 1);
 
           check("no window.open anywhere", () => windowOpens.length === 0);
           check("every IPC call had a fixture", () => unexpected.length === 0);

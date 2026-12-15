@@ -1,14 +1,15 @@
 <script lang="ts">
-  import Checkbox from "../Checkbox.svelte";
+  import PrCompletionBar from "./PrCompletionBar.svelte";
   /**
    * One pull request, read with `gh pr view`, and the things a reader does
    * to it from here: open it in a new worktree, check it out in place,
-   * approve, comment / request changes, merge.
+   * approve, comment / request changes, merge, and run lifecycle transitions.
    *
-   * Published actions go through `confirmAndRunPrAction`, which names what
-   * will be published before sending it. A merge is pinned to the head commit
-   * this view loaded (`--match-head-commit`), so a push made after the reader
-   * looked makes gh refuse instead of merging what was never shown.
+   * Published actions go through `confirmAndRunPrAction` and
+   * `confirmAndRunPrLifecycle`, which name what will be published before
+   * sending it. Merge and auto-merge are pinned to the head commit this view
+   * loaded (`--match-head-commit`), so a push made after the reader looked
+   * makes gh refuse instead of merging what was never shown.
    */
   import { invoke } from "../../ipc/invoke";
   import { describeFailure } from "../../ui/copy/describeFailure";
@@ -18,11 +19,18 @@
   import {
     checkoutPullRequestInPlace,
     confirmAndRunPrAction,
+    confirmAndRunPrLifecycle,
     describePrWorktree,
     openPullRequestWorktree,
     withVerdict,
   } from "../../github/prActions";
-  import type { PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff } from "../../github/types";
+  import type {
+    PrLifecycleAction,
+    PrMergeMethod,
+    PrReviewVerdict,
+    PullRequestDetail,
+    PullRequestDiff,
+  } from "../../github/types";
   import { shortHash } from "../../format";
   import UnifiedPatchView from "../UnifiedPatchView.svelte";
   import {
@@ -171,6 +179,60 @@
       `Merged #${number}.`,
     );
   }
+
+  function lifecycleFallbackMessage(action: PrLifecycleAction): string {
+    switch (action.kind) {
+      case "ready":
+        return `Marked #${action.number} ready for review.`;
+      case "convert_to_draft":
+        return `Converted #${action.number} to draft.`;
+      case "update_branch":
+        return `Updated branch for #${action.number}.`;
+      case "enable_auto_merge":
+        return `Enabled auto-merge on #${action.number}.`;
+      case "disable_auto_merge":
+        return `Disabled auto-merge on #${action.number}.`;
+      case "close":
+        return `Closed #${action.number}.`;
+      case "reopen":
+        return `Reopened #${action.number}.`;
+    }
+  }
+
+  function lifecycleFailureVerb(action: PrLifecycleAction): string {
+    switch (action.kind) {
+      case "ready":
+        return "mark ready";
+      case "convert_to_draft":
+        return "convert to draft";
+      case "update_branch":
+        return "update branch for";
+      case "enable_auto_merge":
+        return "enable auto-merge on";
+      case "disable_auto_merge":
+        return "disable auto-merge on";
+      case "close":
+        return "close";
+      case "reopen":
+        return "reopen";
+    }
+  }
+
+  async function runLifecycle(action: PrLifecycleAction) {
+    if (busy || locked) return;
+    busy = true;
+    actionError = null;
+    try {
+      const result = await confirmAndRunPrLifecycle(repoPath, action, slug, { pr: detail });
+      if (!result) return;
+      onChanged(withVerdict(result.output || lifecycleFallbackMessage(action), result.policy));
+      await load();
+    } catch (error) {
+      actionError = failure(lifecycleFailureVerb(action), `#${number}`, error);
+    } finally {
+      busy = false;
+    }
+  }
   let activeTab = $state<"overview" | "files">("overview");
   let diff = $state<PullRequestDiff | null>(null);
   let diffLoading = $state(false);
@@ -277,6 +339,7 @@
       <span>CI {detail.ci_status}</span>
       <span>{detail.mergeable.toLowerCase()} · {detail.merge_state.toLowerCase()}</span>
       {#if detail.review_decision}<span>{detail.review_decision.toLowerCase().replace("_", " ")}</span>{/if}
+      {#if detail.auto_merge}<span class="gp-chip" data-tone="accent">auto-merge</span>{/if}
       {#if !open}<span class="gp-chip" data-tone="neutral">{detail.state.toLowerCase()}</span>{/if}
     </div>
     <div class="gp-segmented my-2 inline-flex p-0.5!" class:gp-liquid-tabs={macos} role="tablist" aria-label="Pull request view">
@@ -415,30 +478,17 @@
           <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked || !reviewBody.trim()} onclick={() => review("request_changes")}>Request changes…</button>
         </div>
       </div>
-      <div class="flex flex-wrap items-center gap-2 pt-3">
-        <label class="flex items-center gap-1.5 text-meta text-textMuted">
-          Merge as
-          <select class="gp-select" bind:value={mergeMethod} disabled={busy || locked} aria-label="Merge method for #{number}">
-            <option value="squash">squash</option>
-            <option value="merge">merge commit</option>
-            <option value="rebase">rebase</option>
-          </select>
-        </label>
-        <label class="flex items-center gap-1.5 text-meta text-textMuted">
-          <Checkbox ariaLabel="Delete branch" checked={deleteBranch} disabled={busy || locked} onchange={(next) => (deleteBranch = next)} />
-          delete branch
-        </label>
-        <button
-          type="button"
-          class="gp-btn"
-          data-variant="danger"
-          data-size="sm"
-          disabled={busy || locked || detail.is_draft}
-          title={detail.is_draft ? "A draft cannot be merged" : `Merge, pinned to ${shortHash(detail.head_oid)}`}
-          onclick={merge}
-        >Merge…</button>
-      </div>
     {/if}
+
+    <PrCompletionBar
+      {detail}
+      {busy}
+      {locked}
+      bind:mergeMethod
+      bind:deleteBranch
+      onMerge={merge}
+      onLifecycle={(action) => void runLifecycle(action)}
+    />
     {/if}
   {/if}
   {#if actionError}<div class="gp-notice" data-tone="danger" role="alert">{actionError}</div>{/if}

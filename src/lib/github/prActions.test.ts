@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   checkoutPullRequestInPlace,
   describePrAction,
+  describePrLifecycleAction,
   describePrWorktree,
   openPullRequestWorktree,
   type PrWorktreeOpened,
@@ -30,6 +31,7 @@ const pr: PullRequestDetail = {
   merge_state: "CLEAN",
   review_decision: "",
   ci_status: "success",
+  auto_merge: false,
 };
 
 describe("describePrAction", () => {
@@ -74,6 +76,47 @@ describe("describePrAction", () => {
     expect(review.message).toContain("Request changes on #7 Add search?");
     expect(review.message).toContain("Please add tests");
     expect(review.destructive).toBe(false);
+  });
+});
+
+describe("describePrLifecycleAction", () => {
+  it("says every lifecycle action is published on GitHub and names the slug", () => {
+    for (const action of [
+      { kind: "ready", number: 7 } as const,
+      { kind: "convert_to_draft", number: 7 } as const,
+      { kind: "update_branch", number: 7 } as const,
+      { kind: "enable_auto_merge", number: 7, method: "squash", delete_branch: true, head_oid: pr.head_oid } as const,
+      { kind: "disable_auto_merge", number: 7 } as const,
+      { kind: "close", number: 7, delete_branch: false } as const,
+      { kind: "reopen", number: 7 } as const,
+    ]) {
+      expect(describePrLifecycleAction(action, "acme/gitpulse", { pr }).message).toContain(
+        "published on GitHub (acme/gitpulse)",
+      );
+    }
+  });
+
+  it("pins auto-merge to the reviewed head commit and marks auto-merge and close destructive", () => {
+    const autoMerge = describePrLifecycleAction(
+      { kind: "enable_auto_merge", number: 7, method: "squash", delete_branch: true, head_oid: pr.head_oid },
+      "acme/gitpulse",
+      { pr },
+    );
+    expect(autoMerge.destructive).toBe(true);
+    expect(autoMerge.message).toContain("Pinned to head commit ccccccc");
+    expect(autoMerge.message).toContain("will be deleted after auto-merge completes");
+
+    const close = describePrLifecycleAction(
+      { kind: "close", number: 7, delete_branch: true },
+      "acme/gitpulse",
+      { pr },
+    );
+    expect(close.destructive).toBe(true);
+    expect(close.message).toContain("Close #7 Add search without merging?");
+
+    const reopen = describePrLifecycleAction({ kind: "reopen", number: 7 }, "acme/gitpulse", { pr });
+    expect(reopen.destructive).toBe(false);
+    expect(reopen.confirmLabel).toBe("Reopen PR");
   });
 });
 

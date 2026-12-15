@@ -116,6 +116,8 @@ describe("GitHubPanel silent background refresh", () => {
   it("drops a background answer for a repository that is no longer open", () => {
     const body = source.slice(source.indexOf("async function refreshQuietly"), source.indexOf("/** A failed refresh over data already on screen"));
     expect(body).toContain("if ($repoStore.currentPath !== repo || loading) return;");
+    expect(body).not.toContain("cmd_github_pr_list_closed");
+    expect(body).not.toContain("loadClosedPrs");
   });
 });
 

@@ -48,6 +48,10 @@
             if (refuseNext) { const message = refuseNext; refuseNext = null; throw new Error(message); }
             sent.push(args.action);
             return { policy: null, output: `done ${args.action.kind}` };
+          case "cmd_github_pr_lifecycle":
+            if (refuseNext) { const message = refuseNext; refuseNext = null; throw new Error(message); }
+            sent.push(args.action);
+            return { policy: null, output: `done ${args.action.kind}` };
           case "cmd_github_open_pr_worktree":
             sent.push({ kind: "worktree", number: args.number, cowCaches: args.cowCaches, runHooks: args.runHooks });
             return {
@@ -220,6 +224,29 @@
             sent.at(-1).kind === "worktree" && sent.at(-1).number === 9 &&
             sent.at(-1).cowCaches === true && sent.at(-1).runHooks === false &&
             sent.filter(action => action.kind === "checkout").length === 1);
+
+          // --- lifecycle actions: draft ready-for-review and closed reopen ---
+          check("a draft highlights Ready for review as its primary action", () =>
+            pane(8).querySelector('[data-testid="pr-completion-primary"]')?.textContent.trim() === "Ready for review…");
+          button(pane(8), "Ready for review…").click();
+          await until(() => !!prompt());
+          check("marking ready asks before sending", () =>
+            prompt().options.confirmLabel === "Ready for review" && sent.at(-1)?.kind !== "ready");
+          completePrompt(true);
+          await until(() => sent.at(-1)?.kind === "ready");
+          check("and sends ready lifecycle action for #8", () =>
+            sent.at(-1).kind === "ready" && sent.at(-1).number === 8);
+
+          check("a closed PR highlights Reopen PR as its primary action", () =>
+            pane(9).querySelector('[data-testid="pr-completion-primary"]')?.textContent.trim() === "Reopen PR…");
+          button(pane(9), "Reopen PR…").click();
+          await until(() => !!prompt());
+          check("reopening asks before sending", () =>
+            prompt().options.confirmLabel === "Reopen PR" && sent.at(-1)?.kind !== "reopen");
+          completePrompt(true);
+          await until(() => sent.at(-1)?.kind === "reopen");
+          check("and sends reopen lifecycle action for #9", () =>
+            sent.at(-1).kind === "reopen" && sent.at(-1).number === 9);
 
           check("no unhandled runtime errors", () => errors.length === 0);
           report();
