@@ -143,11 +143,18 @@ struct PendingModeSwitch {
     tx: SummaryReply,
 }
 
+/// Pending pre-turn worktree fingerprint resolved on a background worker.
+type PendingBaseline = mpsc::Receiver<Result<Option<Fingerprint>, String>>;
+
+#[cfg(test)]
+type BaselineHook = Arc<dyn Fn(&MaviTarget) -> Result<Option<Fingerprint>, String> + Send + Sync>;
+
 struct LineOutcome {
     entry: MaviEntry,
     mode_entry: Option<MaviEntry>,
     dirty: bool,
-    turn_ended: Option<(Option<Fingerprint>, u32)>,
+    flush_immediately: bool,
+    turn_ended: Option<(Option<PendingBaseline>, u32)>,
     mode_reply: Option<(SummaryReply, Result<MaviSummary, String>)>,
 }
 
@@ -163,8 +170,9 @@ struct Core {
     cost_usd: f64,
     touched: Vec<String>,
     background: HashSet<String>,
-    /// The worktree's fingerprint when the running turn was sent.
-    baseline: Option<Fingerprint>,
+    /// The worktree's pending fingerprint taken in the background when the
+    /// running turn was sent.
+    baseline: Option<PendingBaseline>,
     /// The thread's remote directory is outside Git, so its turns have no
     /// fingerprint by design: no "not tracked" note each turn.
     no_repo: bool,
@@ -179,9 +187,13 @@ struct Core {
     exit_ok: bool,
     /// An interrupt was sent during the running turn.
     interrupting: bool,
-    /// The turn-end fingerprint is being taken; a new turn waits for it, so
-    /// none of its edits are counted in the turn that just ended.
-    finishing: bool,
+    /// Turns whose closing fingerprint is still being taken; a newer turn's
+    /// background baseline worker waits for earlier turns (`< turn`) so none
+    /// of its edits are counted in the turn that just ended.
+    finishing_turns: HashSet<u32>,
+    /// Whether the first main-stream `content_block_delta` of the current turn
+    /// has already bypassed [`COALESCE`].
+    first_token_flushed: bool,
     /// Transient SSH transport reconnect is in progress (phase stays non-Ended).
     reconnecting: bool,
     last_turn: Option<String>,
@@ -235,6 +247,8 @@ pub(crate) struct Session {
     /// offering, so the hub hears status changes in the order they happened.
     alert: Mutex<super::alerts::Tracker>,
     emit: Emit,
+    #[cfg(test)]
+    baseline_hook: Mutex<Option<BaselineHook>>,
 }
 
 pub(crate) enum Msg {
@@ -352,13 +366,16 @@ impl Session {
                 stopped: false,
                 exit_ok: false,
                 interrupting: false,
-                finishing: false,
+                finishing_turns: HashSet::new(),
+                first_token_flushed: false,
                 reconnecting: false,
                 last_turn: None,
                 turn_ends: 0,
             }),
             alert: Mutex::new(super::alerts::Tracker::default()),
             emit,
+            #[cfg(test)]
+            baseline_hook: Mutex::new(None),
         });
         // Earlier turns of a resumed conversation go first in the ring, so a
         // page replays them like any other lines, and the next turn continues
@@ -493,13 +510,16 @@ impl Session {
                 stopped: false,
                 exit_ok: false,
                 interrupting: false,
-                finishing: false,
+                finishing_turns: HashSet::new(),
+                first_token_flushed: false,
                 reconnecting: false,
                 last_turn: None,
                 turn_ends: 0,
             }),
             alert: Mutex::new(super::alerts::Tracker::default()),
             emit,
+            #[cfg(test)]
+            baseline_hook: Mutex::new(None),
         });
         let (tx, rx) = mpsc::channel::<Msg>();
         *session.events.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx.clone());
@@ -848,16 +868,17 @@ impl Session {
         }
     }
 
-    /// Sends one user turn. The turn's baseline fingerprint is taken first, so
-    /// it describes the worktree before the agent could touch it.
+    /// Sends one user turn. The turn's baseline fingerprint is taken in the
+    /// background after prompt dispatch so stdin delivery never blocks on Git
+    /// or SSH I/O.
     #[allow(dead_code)]
-    pub(crate) fn send(&self, text: &str) -> Result<u64, String> {
+    pub(crate) fn send(self: &Arc<Self>, text: &str) -> Result<u64, String> {
         self.send_with_attachments(text, &[])
     }
 
     /// Sends one user turn with optional file/image attachments.
     pub(crate) fn send_with_attachments(
-        &self,
+        self: &Arc<Self>,
         text: &str,
         attachments: &[wire::MaviAttachmentInput],
     ) -> Result<u64, String> {
@@ -875,9 +896,10 @@ impl Session {
         };
         let (line, timeline_attachments) =
             wire::user_message_with_attachments(text, attachments, local_root)?;
-        let started = std::time::Instant::now();
-        loop {
-            let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+        let (baseline_tx, baseline_rx) = mpsc::channel::<Result<Option<Fingerprint>, String>>();
+        let sent_at_ms = now_ms();
+        let turn = {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
             match core.phase {
                 MaviPhase::Ended => {
                     return Err("The agent has ended. Start or resume the thread.".into())
@@ -891,36 +913,18 @@ impl Session {
                     }
                 }
             }
-            // The last turn's closing fingerprint first, so this turn's edits
-            // are never counted in it.
-            if !core.finishing || started.elapsed() > FINISH_WAIT {
-                break;
-            }
-            drop(core);
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        let (baseline, baseline_note) = turn_baseline(take_fingerprint(&self.target));
-        let turn = {
-            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
-            if matches!(
-                core.phase,
-                MaviPhase::Working | MaviPhase::Approval | MaviPhase::Ended
-            ) {
-                return Err("The thread changed state; try again.".into());
-            }
             core.turns += 1;
             core.phase = MaviPhase::Working;
-            core.baseline = baseline;
-            core.no_repo = baseline_note == Some("no_repo");
+            core.baseline = Some(baseline_rx);
             core.interrupting = false;
-            core.last_activity_ms = now_ms();
+            core.first_token_flushed = false;
+            core.last_activity_ms = sent_at_ms;
             core.turns
         };
         let mut note = json!({
             "text": text.trim_end(),
             "turn": turn,
-            "at": now_ms(),
-            "baseline": baseline_note,
+            "at": sent_at_ms,
         });
         if !timeline_attachments.is_empty() {
             note["attachments"] = json!(timeline_attachments);
@@ -939,10 +943,38 @@ impl Session {
             // landed meanwhile stays ended.
             if core.phase == MaviPhase::Working {
                 core.phase = MaviPhase::Idle;
+                core.baseline = None;
+                core.first_token_flushed = false;
             }
             drop(core);
             self.emit_status();
             return Err(e);
+        }
+        let me = Arc::clone(self);
+        let target = self.target.clone();
+        let worker_tx = baseline_tx.clone();
+        if crate::supervisor::spawn_one_of_many("mavi-baseline", SUBSYSTEM, move || {
+            let started = std::time::Instant::now();
+            loop {
+                let earlier_finishing = me
+                    .core
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .finishing_turns
+                    .iter()
+                    .any(|&t| t < turn);
+                if !earlier_finishing || started.elapsed() > FINISH_WAIT {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let _ = worker_tx.send(me.take_baseline_fingerprint(&target));
+        })
+        .is_err()
+        {
+            let _ = baseline_tx.send(Err(
+                "Could not start the worktree fingerprint worker.".into()
+            ));
         }
         self.emit_status();
         Ok(u64::from(turn))
@@ -1195,7 +1227,9 @@ impl Session {
                 Some(Msg::Line(line)) => {
                     let outcome = self.take_line(line);
                     batch.push(outcome.entry);
-                    let flush_now = outcome.mode_entry.is_some() || outcome.mode_reply.is_some();
+                    let flush_now = outcome.flush_immediately
+                        || outcome.mode_entry.is_some()
+                        || outcome.mode_reply.is_some();
                     if let Some(mode_entry) = outcome.mode_entry {
                         batch.push(mode_entry);
                     }
@@ -1248,10 +1282,14 @@ impl Session {
                         core.pending.clear();
                         if matches!(core.phase, MaviPhase::Working | MaviPhase::Approval) {
                             let baseline = core.baseline.take();
-                            core.finishing = baseline.is_some();
+                            let turn = core.turns;
+                            if baseline.is_some() {
+                                core.finishing_turns.insert(turn);
+                            }
+                            core.first_token_flushed = false;
                             core.last_turn = Some("interrupted".to_owned());
                             core.phase = MaviPhase::Idle;
-                            Some((baseline, core.turns))
+                            Some((baseline, turn))
                         } else {
                             None
                         }
@@ -1299,8 +1337,12 @@ impl Session {
                         core.reconnecting = false;
                         if matches!(core.phase, MaviPhase::Working | MaviPhase::Approval) {
                             let baseline = core.baseline.take();
-                            core.finishing = baseline.is_some();
-                            Some((baseline, core.turns))
+                            let turn = core.turns;
+                            if baseline.is_some() {
+                                core.finishing_turns.insert(turn);
+                            }
+                            core.first_token_flushed = false;
+                            Some((baseline, turn))
                         } else {
                             None
                         }
@@ -1415,6 +1457,7 @@ impl Session {
         core.last_activity_ms = now_ms();
         core.reconnecting = false;
         let mut dirty = false;
+        let mut flush_immediately = false;
         let mut turn_ended = None;
         let mut confirmed_mode: Option<String> = None;
         let mut pending_reply: Option<(SummaryReply, Result<(), String>)> = None;
@@ -1456,11 +1499,15 @@ impl Session {
                     .to_owned(),
                 );
                 core.interrupting = false;
+                core.first_token_flushed = false;
                 // The baseline leaves with the phase change, in one step, so a
                 // turn sent right after cannot replace it first.
                 let baseline = core.baseline.take();
-                core.finishing = baseline.is_some();
-                turn_ended = Some((baseline, core.turns));
+                let turn = core.turns;
+                if baseline.is_some() {
+                    core.finishing_turns.insert(turn);
+                }
+                turn_ended = Some((baseline, turn));
                 if let Some(cost) = prepared
                     .value
                     .as_ref()
@@ -1549,6 +1596,10 @@ impl Session {
         }
         if let Some(value) = &prepared.value {
             dirty |= self.track(&mut core, value);
+            if !core.first_token_flushed && is_main_content_block_delta(value) {
+                core.first_token_flushed = true;
+                flush_immediately = true;
+            }
         }
         let entry = Self::push(&mut core, prepared.text, prepared.keep);
         let mode_entry = confirmed_mode
@@ -1565,6 +1616,7 @@ impl Session {
             entry,
             mode_entry,
             dirty,
+            flush_immediately,
             turn_ended,
             mode_reply,
         }
@@ -1656,10 +1708,26 @@ impl Session {
         }
     }
 
+    fn take_baseline_fingerprint(
+        &self,
+        target: &MaviTarget,
+    ) -> Result<Option<Fingerprint>, String> {
+        #[cfg(test)]
+        if let Some(hook) = self
+            .baseline_hook
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        {
+            return hook(target);
+        }
+        take_fingerprint(target)
+    }
+
     /// Fingerprints the worktree again and records what moved during the turn,
     /// off the processor thread (git status can take seconds).
-    fn finish_turn(self: &Arc<Self>, baseline: Option<Fingerprint>, turn: u32) {
-        let Some(baseline) = baseline else {
+    fn finish_turn(self: &Arc<Self>, baseline: Option<PendingBaseline>, turn: u32) {
+        let Some(baseline_rx) = baseline else {
             let no_repo = self.core.lock().unwrap_or_else(|p| p.into_inner()).no_repo;
             if let Some(files) = unbaselined_turn_files(no_repo, turn) {
                 self.note("mavi_turn_files", files);
@@ -1668,27 +1736,74 @@ impl Session {
         };
         let target = self.target.clone();
         let me = Arc::clone(self);
-        let _ = crate::supervisor::spawn_one_of_many("mavi-turn", SUBSYSTEM, move || {
-            match take_fingerprint(&target).and_then(|print| {
-                print.ok_or_else(|| "The directory is no longer in a Git repository.".to_string())
-            }) {
-                Ok(after) => {
-                    let moved = worktree::moved(&baseline, &after);
-                    me.note(
-                        "mavi_turn_files",
-                        json!({"turn": turn, "available": true, "partial": baseline.partial || after.partial, "moved": moved}),
-                    );
+        if crate::supervisor::spawn_one_of_many("mavi-turn", SUBSYSTEM, move || {
+            let resolved = match baseline_rx.recv_timeout(FINISH_WAIT) {
+                Ok(read) => {
+                    let (print, note) = turn_baseline(read);
+                    let no_repo = note == Some("no_repo");
+                    me.core.lock().unwrap_or_else(|p| p.into_inner()).no_repo = no_repo;
+                    (print, no_repo)
                 }
-                Err(reason) => {
-                    me.note(
-                        "mavi_turn_files",
-                        json!({"turn": turn, "available": false, "reason": reason}),
-                    );
+                Err(_) => {
+                    let no_repo = me.core.lock().unwrap_or_else(|p| p.into_inner()).no_repo;
+                    (None, no_repo)
+                }
+            };
+            match resolved {
+                (Some(baseline), _) => {
+                    match take_fingerprint(&target).and_then(|print| {
+                        print.ok_or_else(|| {
+                            "The directory is no longer in a Git repository.".to_string()
+                        })
+                    }) {
+                        Ok(after) => {
+                            let moved = worktree::moved(&baseline, &after);
+                            me.note(
+                                "mavi_turn_files",
+                                json!({"turn": turn, "available": true, "partial": baseline.partial || after.partial, "moved": moved}),
+                            );
+                        }
+                        Err(reason) => {
+                            me.note(
+                                "mavi_turn_files",
+                                json!({"turn": turn, "available": false, "reason": reason}),
+                            );
+                        }
+                    }
+                }
+                (None, no_repo) => {
+                    if let Some(files) = unbaselined_turn_files(no_repo, turn) {
+                        me.note("mavi_turn_files", files);
+                    }
                 }
             }
-            me.core.lock().unwrap_or_else(|p| p.into_inner()).finishing = false;
-        });
+            me.core
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .finishing_turns
+                .remove(&turn);
+        })
+        .is_err()
+        {
+            self.core
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .finishing_turns
+                .remove(&turn);
+        }
     }
+}
+
+/// Returns `true` when `value` is a main-stream `stream_event` carrying a
+/// `content_block_delta`. Used to flush the first token of a turn immediately
+/// instead of waiting for [`COALESCE`].
+fn is_main_content_block_delta(value: &Value) -> bool {
+    value.get("type").and_then(Value::as_str) == Some("stream_event")
+        && value
+            .get("parent_tool_use_id")
+            .and_then(Value::as_str)
+            .is_none_or(str::is_empty)
+        && value.pointer("/event/type").and_then(Value::as_str) == Some("content_block_delta")
 }
 
 /// What a turn starts from, given the fingerprint read before it: the
@@ -3006,6 +3121,222 @@ read never
         assert_eq!(summary.touched, vec!["a.txt"]);
         assert!(summary.conversation_id.is_some());
         session.stop();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn send_dispatches_prompt_without_waiting_on_slow_baseline() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let git = |args: &[&str]| {
+            let mut command = Command::new("git");
+            assert!(crate::test_support::pin_git(&mut command)
+                .args([
+                    "-c",
+                    "user.email=t@t",
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .current_dir(root)
+                .status_locked()
+                .unwrap()
+                .success())
+        };
+        git(&["init", "-q"]);
+        crate::test_support::trust_repo(root);
+        std::fs::write(root.join("a.txt"), "before\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "init"]);
+
+        let root_text = root.to_string_lossy().into_owned();
+        let script = r#"read prompt
+printf '%s\n' "$prompt" > received.txt
+echo after > a.txt
+echo '{"type":"result","subtype":"success","total_cost_usd":0.01}'
+read never
+"#;
+        let mut command = Command::new("sh");
+        command.args(["-c", script]).current_dir(root);
+        let (emit, seen) = collector();
+        let session = Session::spawn(
+            "slow-baseline".into(),
+            MaviTarget::Local { root: root_text },
+            "ask".into(),
+            None,
+            command,
+            emit,
+            super::super::history::History::default(),
+        )
+        .unwrap();
+
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        *session.baseline_hook.lock().unwrap() = Some(Arc::new(move |target| {
+            let _ = release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5));
+            take_fingerprint(target)
+        }));
+
+        let started = Instant::now();
+        session.send("fast prompt").unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "send() must not block on the pre-turn baseline worker"
+        );
+
+        // The prompt reaches the agent and the turn even finishes while the
+        // baseline worker is still blocked.
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || root.join("received.txt").exists() && session.summary().phase == MaviPhase::Idle
+        ));
+
+        // Releasing the slow baseline lets finish_turn resolve mavi_turn_files.
+        release_tx.send(()).unwrap();
+        wait_for(&seen, |s| {
+            lines_of(s)
+                .iter()
+                .any(|l| l["type"] == "mavi_turn_files" && l["turn"] == 1)
+        });
+        let files_line = lines_of(&seen.lock().unwrap())
+            .into_iter()
+            .find(|l| l["type"] == "mavi_turn_files" && l["turn"] == 1)
+            .unwrap();
+        assert_eq!(files_line["available"], true);
+
+        session.stop();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || session.summary().phase == MaviPhase::Ended
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn first_main_delta_flushes_immediately_and_subsequent_deltas_coalesce() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut git = Command::new("git");
+        assert!(crate::test_support::pin_git(&mut git)
+            .args(["init", "-q"])
+            .current_dir(root)
+            .status_locked()
+            .unwrap()
+            .success());
+        crate::test_support::trust_repo(root);
+
+        let script = r#"read prompt
+echo '{"type":"stream_event","parent_tool_use_id":"sub1","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"sub"}}}'
+echo '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"message_start","message":{"id":"m1"}}}'
+echo '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}}'
+echo '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"first"}}}'
+sleep 0.01
+echo '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"second"}}}'
+echo '{"type":"stream_event","parent_tool_use_id":null,"event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"third"}}}'
+read hold
+echo '{"type":"result","subtype":"success","total_cost_usd":0.01}'
+read never
+"#;
+        let mut command = Command::new("sh");
+        command.args(["-c", script]).current_dir(root);
+        let (emit, seen) = collector();
+        let session = Session::spawn(
+            "first-delta-flush".into(),
+            MaviTarget::Local {
+                root: root.to_string_lossy().into_owned(),
+            },
+            "ask".into(),
+            None,
+            command,
+            emit,
+            super::super::history::History::default(),
+        )
+        .unwrap();
+
+        session.send("stream").unwrap();
+
+        wait_for(&seen, |s| {
+            lines_of(s)
+                .iter()
+                .any(|l| l.pointer("/event/delta/text").and_then(Value::as_str) == Some("third"))
+        });
+
+        let event_batches: Vec<Vec<String>> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(name, _)| *name == EVENT)
+            .map(|(_, v)| {
+                v["entries"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|e| {
+                        serde_json::from_str::<Value>(e["line"].as_str()?)
+                            .ok()?
+                            .pointer("/event/delta/text")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .filter(|texts| !texts.is_empty())
+            .collect();
+
+        // First main delta ("first") must flush immediately in its own batch
+        // (along with any preceding buffered subagent delta), while "second"
+        // and "third" coalesce into a later batch under COALESCE.
+        let first_idx = event_batches
+            .iter()
+            .position(|b| b.iter().any(|t| t == "first"))
+            .expect("first delta batch");
+        assert!(
+            !event_batches[first_idx].iter().any(|t| t == "second"),
+            "first delta should flush before subsequent deltas arrive: {event_batches:?}"
+        );
+        assert!(
+            event_batches[first_idx + 1..]
+                .iter()
+                .any(|b| b.iter().any(|t| t == "second") && b.iter().any(|t| t == "third")),
+            "subsequent deltas should coalesce into one batch: {event_batches:?}"
+        );
+
+        // Verify unit-level reset of first_token_flushed on TurnEnded.
+        let sub_delta = json!({
+            "type": "stream_event",
+            "parent_tool_use_id": "sub1",
+            "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "x"}}
+        });
+        let main_delta = json!({
+            "type": "stream_event",
+            "parent_tool_use_id": null,
+            "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "y"}}
+        });
+        assert!(!is_main_content_block_delta(&sub_delta));
+        assert!(is_main_content_block_delta(&main_delta));
+        assert!(
+            !session.take_line(main_delta.to_string()).flush_immediately,
+            "subsequent delta in the same turn must not flush immediately"
+        );
+        let _ = session.take_line(
+            json!({"type": "result", "subtype": "success", "total_cost_usd": 0.01}).to_string(),
+        );
+        assert!(
+            session.take_line(main_delta.to_string()).flush_immediately,
+            "first delta of the next turn must flush immediately after TurnEnded resets state"
+        );
+
+        session.stop();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || session.summary().phase == MaviPhase::Ended
+        ));
     }
 }
 

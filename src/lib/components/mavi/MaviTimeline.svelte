@@ -428,6 +428,7 @@
           {@const end = row.item}
           {@const turnTotal = totals.get(end.turn)}
           {@const files = thread.turnFiles[end.turn]}
+          {@const ttftMs = end.clientTtftMs ?? end.ttftMs}
           <div class="mavi-row mavi-turn-end flex flex-wrap items-center gap-2 text-meta text-textMuted">
             {#if end.interrupted}
               <CircleStop size={12} class="text-warn shrink-0" aria-hidden="true" />
@@ -438,6 +439,7 @@
             {/if}
             <span class="font-medium text-textPrimary">{endLabel(end)}</span>
             {#if showTurnMeta && end.durationMs !== null}<span>· {formatDuration(end.durationMs)}</span>{/if}
+            {#if showTurnMeta && ttftMs !== null}<span title="Time to first token">· TTFT {formatDuration(ttftMs)}</span>{/if}
             {#if showTurnMeta && end.costUsd !== null && end.costUsd > 0}<span>· ${end.costUsd.toFixed(2)}</span>{/if}
             {#if turnTotal && turnTotal.files > 0}
               <button class="gp-chip" data-tone="accent" onclick={() => onShowTurn(end.turn)} title="Review what this turn changed">

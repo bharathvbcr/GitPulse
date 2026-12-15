@@ -88,6 +88,12 @@ interface Scratch {
    * turns from 1 again; this keeps them after the ones already shown.
    */
   turnBase: number;
+  /** Host timestamp (`mavi_user.at`) when the current turn was sent. */
+  turnSentAtMs: number | null;
+  /** Host timestamp (`at_ms`) of the first main-stream `content_block_delta` in the current turn. */
+  turnFirstTokenAtMs: number | null;
+  /** Agent-reported `ttft_ms` from the first main-stream `message_start` in the current turn. */
+  streamTtftMs: number | null;
 }
 
 interface Stream {
@@ -112,7 +118,16 @@ function streamOf(s: Scratch, parent: string | null): Stream {
 function scratchOf(state: ThreadState): Scratch {
   let s = scratch.get(state);
   if (!s) {
-    s = { streams: new Map(), summary: null, costBefore: state.costUsd, nextId: state.items.length, turnBase: 0 };
+    s = {
+      streams: new Map(),
+      summary: null,
+      costBefore: state.costUsd,
+      nextId: state.items.length,
+      turnBase: 0,
+      turnSentAtMs: null,
+      turnFirstTokenAtMs: null,
+      streamTtftMs: null,
+    };
     scratch.set(state, s);
   }
   return s;
@@ -144,6 +159,9 @@ export function continueInNewSession(state: ThreadState): void {
   s.costBefore = 0;
   s.streams.clear();
   s.summary = null;
+  s.turnSentAtMs = null;
+  s.turnFirstTokenAtMs = null;
+  s.streamTtftMs = null;
   state.lastSeq = 0;
   state.ended = null;
   // The old process's background tasks went with it.
@@ -257,6 +275,10 @@ function onStreamEvent(state: ThreadState, line: Json, s: Scratch): void {
     case "message_start": {
       stream.messageId = str(obj(event.message)?.id) ?? `m${uid(state)}`;
       stream.blocks.clear();
+      if (!parent && s.streamTtftMs === null) {
+        const ttft = num(line.ttft_ms);
+        if (ttft !== null && ttft >= 0) s.streamTtftMs = ttft;
+      }
       break;
     }
     case "content_block_start": {
@@ -282,6 +304,9 @@ function onStreamEvent(state: ThreadState, line: Json, s: Scratch): void {
       break;
     }
     case "content_block_delta": {
+      if (!parent && s.turnFirstTokenAtMs === null && state.lineAt !== null) {
+        s.turnFirstTokenAtMs = state.lineAt;
+      }
       const id = stream.blocks.get(num(event.index) ?? -1);
       const delta = obj(event.delta);
       if (!id || !delta) break;
@@ -434,6 +459,17 @@ function onResult(state: ThreadState, line: Json, s: Scratch): void {
       item.streaming = false;
     }
   }
+  const history = line.mavi_history === true;
+  const ttftMs = history ? null : (num(line.ttft_ms) ?? s.streamTtftMs);
+  const ttftStreamMs = history ? null : num(line.ttft_stream_ms);
+  const firstContentFrameMs = history ? null : num(line.first_content_frame_ms);
+  const clientTtftMs =
+    !history &&
+    s.turnSentAtMs !== null &&
+    s.turnFirstTokenAtMs !== null &&
+    s.turnFirstTokenAtMs >= s.turnSentAtMs
+      ? s.turnFirstTokenAtMs - s.turnSentAtMs
+      : null;
   const end: TurnEndItem = {
     kind: "turn_end",
     id: `end:${state.turn}:${uid(state)}`,
@@ -442,11 +478,18 @@ function onResult(state: ThreadState, line: Json, s: Scratch): void {
     ok: subtype === "success" && line.is_error !== true,
     interrupted,
     durationMs: num(line.duration_ms),
+    ttftMs,
+    ttftStreamMs,
+    firstContentFrameMs,
+    clientTtftMs,
     costUsd: cost,
     summary: s.summary,
-    history: line.mavi_history === true,
+    history,
   };
   s.summary = null;
+  s.turnSentAtMs = null;
+  s.turnFirstTokenAtMs = null;
+  s.streamTtftMs = null;
   state.activity = null;
   push(state, end);
 }
@@ -529,9 +572,13 @@ function parseUserAttachments(raw: unknown): MaviAttachmentInfo[] {
 function onMavi(state: ThreadState, line: Json): void {
   switch (line.type) {
     case "mavi_user": {
+      const s = scratchOf(state);
       const sent = num(line.turn);
-      const turn = sent === null ? state.turn + 1 : sent + scratchOf(state).turnBase;
+      const turn = sent === null ? state.turn + 1 : sent + s.turnBase;
       state.turn = Math.max(state.turn, turn);
+      s.turnSentAtMs = line.automatic === true ? null : num(line.at);
+      s.turnFirstTokenAtMs = null;
+      s.streamTtftMs = null;
       if (line.automatic === true) {
         // A turn Claude Code started itself (a background task reporting
         // back): not the person's words, so not a message bubble.

@@ -237,6 +237,14 @@ export interface TurnEndItem {
   readonly ok: boolean;
   readonly interrupted: boolean;
   readonly durationMs: number | null;
+  /** Agent-reported time to first token (ms) from `result.ttft_ms`, falling back to `message_start.ttft_ms`. */
+  readonly ttftMs: number | null;
+  /** Agent-reported stream time to first token (ms) from `result.ttft_stream_ms`. */
+  readonly ttftStreamMs: number | null;
+  /** Agent-reported time to first content frame (ms) from `result.first_content_frame_ms`. */
+  readonly firstContentFrameMs: number | null;
+  /** Host send (`mavi_user.at`) to first main-stream delta (`at_ms`) latency in ms. */
+  readonly clientTtftMs: number | null;
   /** This turn's cost: the cumulative total minus the previous total. */
   readonly costUsd: number | null;
   summary: TurnSummary | null;

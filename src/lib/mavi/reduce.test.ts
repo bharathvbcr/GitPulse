@@ -463,3 +463,189 @@ describe("mavi_mode", () => {
     expect(state.items).toHaveLength(countBefore);
   });
 });
+
+describe("TTFT telemetry", () => {
+  it("extracts agent TTFT fields from allow-edit.jsonl result frames", () => {
+    const state = applyAll(emptyThread(), fixture("allow-edit.jsonl"));
+    const ends = state.items.filter((i) => i.kind === "turn_end");
+    expect(ends).toHaveLength(2);
+    expect(ends[0]).toMatchObject({
+      ttftMs: 1251,
+      ttftStreamMs: 1101,
+      firstContentFrameMs: 1101,
+      clientTtftMs: null,
+    });
+    expect(ends[1]).toMatchObject({
+      ttftMs: 1460,
+      ttftStreamMs: 780,
+      firstContentFrameMs: 781,
+      clientTtftMs: null,
+    });
+  });
+
+  it("extracts result TTFT and falls back to message_start ttft_ms on interrupted turns in deny-interrupt.jsonl", () => {
+    const state = applyAll(emptyThread(), fixture("deny-interrupt.jsonl"));
+    const ends = state.items.filter((i) => i.kind === "turn_end");
+    expect(ends).toHaveLength(2);
+    expect(ends[0]).toMatchObject({
+      ttftMs: 2038,
+      ttftStreamMs: 1286,
+      firstContentFrameMs: 1287,
+      clientTtftMs: null,
+    });
+    expect(ends[1]).toMatchObject({
+      interrupted: true,
+      ttftMs: 725,
+      ttftStreamMs: null,
+      firstContentFrameMs: null,
+      clientTtftMs: null,
+    });
+  });
+
+  it("computes clientTtftMs from mavi_user.at to the first main-stream delta and ignores subagents", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "hi", turn: 1, at: 1000 }), 1, 1000);
+    // Subagent delta arrives earlier and must not count as the main stream's first token.
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "stream_event",
+        parent_tool_use_id: "task-1",
+        event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "sub" } },
+      }),
+      2,
+      1150,
+    );
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "stream_event",
+        parent_tool_use_id: null,
+        ttft_ms: 210,
+        event: { type: "message_start", message: { id: "m1" } },
+      }),
+      3,
+      1220,
+    );
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "stream_event",
+        parent_tool_use_id: null,
+        event: { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+      }),
+      4,
+      1230,
+    );
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "stream_event",
+        parent_tool_use_id: null,
+        event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Hi" } },
+      }),
+      5,
+      1280,
+    );
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "stream_event",
+        parent_tool_use_id: null,
+        event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "!" } },
+      }),
+      6,
+      1400,
+    );
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "result",
+        subtype: "success",
+        duration_ms: 500,
+        ttft_ms: 240,
+        ttft_stream_ms: 220,
+        first_content_frame_ms: 225,
+      }),
+      7,
+      1500,
+    );
+
+    const end = state.items.find((i) => i.kind === "turn_end");
+    expect(end).toMatchObject({
+      ttftMs: 240,
+      ttftStreamMs: 220,
+      firstContentFrameMs: 225,
+      clientTtftMs: 280,
+    });
+  });
+
+  it("omits clientTtftMs on clock skew, replay without deltas, and resets across continueInNewSession", () => {
+    // Clock skew: delta timestamp earlier than mavi_user.at.
+    const skewed = emptyThread();
+    applyLine(skewed, JSON.stringify({ type: "mavi_user", text: "hi", turn: 1, at: 2000 }), 1, 2000);
+    applyLine(
+      skewed,
+      JSON.stringify({
+        type: "stream_event",
+        parent_tool_use_id: null,
+        event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "x" } },
+      }),
+      2,
+      1950,
+    );
+    applyLine(skewed, JSON.stringify({ type: "result", subtype: "success", duration_ms: 100 }), 3, 2100);
+    expect(skewed.items.find((i) => i.kind === "turn_end")).toMatchObject({
+      ttftMs: null,
+      clientTtftMs: null,
+    });
+
+    // continueInNewSession clears in-flight timing scratch.
+    const restarted = emptyThread();
+    applyLine(restarted, JSON.stringify({ type: "mavi_user", text: "one", turn: 1, at: 1000 }), 1, 1000);
+    applyLine(
+      restarted,
+      JSON.stringify({
+        type: "stream_event",
+        parent_tool_use_id: null,
+        ttft_ms: 333,
+        event: { type: "message_start", message: { id: "m1" } },
+      }),
+      2,
+      1100,
+    );
+    applyLine(
+      restarted,
+      JSON.stringify({
+        type: "stream_event",
+        parent_tool_use_id: null,
+        event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "a" } },
+      }),
+      3,
+      1200,
+    );
+    continueInNewSession(restarted);
+    applyLine(restarted, JSON.stringify({ type: "result", subtype: "success", duration_ms: 50 }), 1, 1300);
+    expect(restarted.items.find((i) => i.kind === "turn_end")).toMatchObject({
+      ttftMs: null,
+      ttftStreamMs: null,
+      firstContentFrameMs: null,
+      clientTtftMs: null,
+    });
+  });
+
+  it("keeps all TTFT fields null for transcript history turns", () => {
+    const state = applyAll(emptyThread(), fixture("history-allow-edit.jsonl"));
+    const ends = state.items.filter((i) => i.kind === "turn_end");
+    expect(ends).toHaveLength(3);
+    for (const end of ends) {
+      expect(end).toMatchObject({
+        history: true,
+        ttftMs: null,
+        ttftStreamMs: null,
+        firstContentFrameMs: null,
+        clientTtftMs: null,
+      });
+    }
+  });
+});
