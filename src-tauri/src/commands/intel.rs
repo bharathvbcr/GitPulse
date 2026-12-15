@@ -571,6 +571,19 @@ pub async fn cmd_forge_load_context(
     off_thread(move || Ok(crate::github::forge::load_non_github_forge_context(&repo))).await
 }
 
+/// Load one paginated section (`pull_requests`, `issues`, or `workflow_runs`) from GitLab or Bitbucket.
+#[tauri::command(async)]
+pub async fn cmd_forge_load_page(
+    repo: crate::github::forge::ForgeRepoRef,
+    section: String,
+    cursor: Option<String>,
+) -> Result<crate::github::GitHubSectionPage, IpcError> {
+    off_thread(move || {
+        crate::github::forge::load_non_github_forge_page(&repo, &section, cursor.as_deref())
+    })
+    .await
+}
+
 /// Post a note/comment on a GitLab MR or Bitbucket PR.
 #[tauri::command(async)]
 pub async fn cmd_forge_post_note(
@@ -605,6 +618,23 @@ pub async fn cmd_tracker_import_linear(
     .await
 }
 
+/// Import one paginated page of issues from Linear GraphQL using an optional cursor.
+#[tauri::command(async)]
+pub async fn cmd_tracker_import_linear_page(
+    team_key: Option<String>,
+    limit: usize,
+    cursor: Option<String>,
+) -> Result<crate::github::forge::trackers::TrackerPage, IpcError> {
+    off_thread(move || {
+        crate::github::forge::trackers::fetch_linear_issues_page(
+            team_key.as_deref(),
+            limit,
+            cursor.as_deref(),
+        )
+    })
+    .await
+}
+
 /// Import issues from Jira REST v3 using local keychain or `JIRA_API_TOKEN`.
 #[tauri::command(async)]
 pub async fn cmd_tracker_import_jira(
@@ -619,6 +649,27 @@ pub async fn cmd_tracker_import_jira(
             &jql,
             email.as_deref(),
             limit,
+        )
+    })
+    .await
+}
+
+/// Import one paginated page of issues from Jira REST v3 using an optional `nextPageToken` cursor.
+#[tauri::command(async)]
+pub async fn cmd_tracker_import_jira_page(
+    site_base_url: String,
+    jql: String,
+    email: Option<String>,
+    limit: usize,
+    cursor: Option<String>,
+) -> Result<crate::github::forge::trackers::TrackerPage, IpcError> {
+    off_thread(move || {
+        crate::github::forge::trackers::fetch_jira_issues_page(
+            &site_base_url,
+            &jql,
+            email.as_deref(),
+            limit,
+            cursor.as_deref(),
         )
     })
     .await

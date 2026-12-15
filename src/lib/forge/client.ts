@@ -1,5 +1,5 @@
 import { invoke } from "../ipc/invoke";
-import type { GitHubContext } from "../github/types";
+import type { GitHubContext, GitHubSectionKind, GitHubSectionPage } from "../github/types";
 import { taskWrite, type Task, type TaskDraft, type TaskStatus } from "../workbench/client";
 
 /** Mirrors Rust `ForgeKind` (`#[serde(rename_all = "snake_case")]`). */
@@ -45,6 +45,14 @@ export interface WorkbenchImportedTask {
   outbox_seed: WorkbenchOutboxSeed;
 }
 
+/** Mirrors `TrackerPage` in src-tauri/src/github/forge/trackers.rs. */
+export interface TrackerPage {
+  items: WorkbenchImportedTask[];
+  truncated: boolean;
+  total_count?: number;
+  next_cursor?: string;
+}
+
 export function forgeKindLabel(kind: ForgeKind): string {
   switch (kind) {
     case "git_lab":
@@ -69,6 +77,18 @@ export function loadForgeContext(repo: ForgeRepoRef): Promise<GitHubContext> {
   return invoke<GitHubContext>("cmd_forge_load_context", { repo });
 }
 
+export function loadForgePage(
+  repo: ForgeRepoRef,
+  section: GitHubSectionKind,
+  cursor?: string | null,
+): Promise<GitHubSectionPage> {
+  return invoke<GitHubSectionPage>("cmd_forge_load_page", {
+    repo,
+    section,
+    cursor: cursor?.trim() ? cursor.trim() : null,
+  });
+}
+
 export function postForgeNote(
   repo: ForgeRepoRef,
   prNumber: number,
@@ -91,6 +111,18 @@ export function importLinearIssues(
   });
 }
 
+export function importLinearIssuesPage(
+  teamKey: string | null | undefined,
+  limit = 20,
+  cursor?: string | null,
+): Promise<TrackerPage> {
+  return invoke<TrackerPage>("cmd_tracker_import_linear_page", {
+    teamKey: teamKey?.trim() ? teamKey.trim() : null,
+    limit,
+    cursor: cursor?.trim() ? cursor.trim() : null,
+  });
+}
+
 export function importJiraIssues(params: {
   siteBaseUrl: string;
   jql: string;
@@ -102,6 +134,22 @@ export function importJiraIssues(params: {
     jql: params.jql.trim(),
     email: params.email?.trim() ? params.email.trim() : null,
     limit: params.limit ?? 20,
+  });
+}
+
+export function importJiraIssuesPage(params: {
+  siteBaseUrl: string;
+  jql: string;
+  email?: string | null;
+  limit?: number;
+  cursor?: string | null;
+}): Promise<TrackerPage> {
+  return invoke<TrackerPage>("cmd_tracker_import_jira_page", {
+    siteBaseUrl: params.siteBaseUrl.trim(),
+    jql: params.jql.trim(),
+    email: params.email?.trim() ? params.email.trim() : null,
+    limit: params.limit ?? 20,
+    cursor: params.cursor?.trim() ? params.cursor.trim() : null,
   });
 }
 

@@ -11,9 +11,12 @@ import {
   forgeKindLabel,
   forgePrNoun,
   importJiraIssues,
+  importJiraIssuesPage,
   importLinearIssues,
+  importLinearIssuesPage,
   importTasksToWorkbench,
   loadForgeContext,
+  loadForgePage,
   postForgeNote,
   type ForgeRepoRef,
   type WorkbenchImportedTask,
@@ -113,5 +116,47 @@ describe("forge/client — all 5 Wave-2 multi-forge & tracker IPCs", () => {
     const res = await importTasksToWorkbench([imported], "repo-1", putTaskFn, () => "req-1");
     expect(res.imported).toHaveLength(1);
     expect(res.failed).toEqual([]);
+  });
+
+  it("invokes paginated forge and tracker IPC commands with cursor forwarding", async () => {
+    const repo: ForgeRepoRef = {
+      kind: "bitbucket",
+      host: "bitbucket.org",
+      owner: "acme",
+      name: "app",
+      full_path: "acme/app",
+    };
+
+    invokeMock.mockResolvedValueOnce({ section: "pull_requests", truncated: false });
+    await loadForgePage(repo, "pull_requests", "https://api.bitbucket.org/2.0/repositories/acme/app/pullrequests?page=2");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_load_page", {
+      repo,
+      section: "pull_requests",
+      cursor: "https://api.bitbucket.org/2.0/repositories/acme/app/pullrequests?page=2",
+    });
+
+    invokeMock.mockResolvedValueOnce({ items: [], truncated: false });
+    await importLinearIssuesPage("ENG", 25, "cursor-2");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_tracker_import_linear_page", {
+      teamKey: "ENG",
+      limit: 25,
+      cursor: "cursor-2",
+    });
+
+    invokeMock.mockResolvedValueOnce({ items: [], truncated: false });
+    await importJiraIssuesPage({
+      siteBaseUrl: "https://acme.atlassian.net",
+      jql: "project = WAY",
+      email: "ada@example.com",
+      limit: 30,
+      cursor: "tok-2",
+    });
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_tracker_import_jira_page", {
+      siteBaseUrl: "https://acme.atlassian.net",
+      jql: "project = WAY",
+      email: "ada@example.com",
+      limit: 30,
+      cursor: "tok-2",
+    });
   });
 });

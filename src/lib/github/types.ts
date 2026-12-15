@@ -96,6 +96,8 @@ export interface WorkflowsReport {
   cli_present: boolean;
   workflows: WorkflowInfo[];
   truncated: boolean;
+  total_count?: number;
+  next_cursor?: string;
   error: string | null;
 }
 
@@ -169,12 +171,16 @@ export interface GitHubContextBase {
   workflow_runs: WorkflowRunInfo[];
   releases: ReleaseInfo[];
   releases_truncated?: boolean;
+  releases_total?: number;
+  releases_next_cursor?: string;
   releases_error?: string | null;
   error?: string | null;
   /** Set when the workflow-run listing could not run or be parsed. */
   runs_error?: string | null;
   /** True when more workflow runs exist than the display cap kept. */
   runs_truncated?: boolean;
+  runs_total?: number;
+  runs_next_cursor?: string;
   /**
    * Section-level degradations that did not fail the whole context (e.g. a
    * PR-listing parse failure). Empty while everything fetched cleanly.
@@ -256,10 +262,34 @@ export interface GitHubContext extends GitHubContextBase {
   pull_requests: PullRequestInfo[];
   /** True when more open PRs exist than the display cap kept. */
   prs_truncated?: boolean;
+  prs_total?: number;
+  prs_next_cursor?: string;
   /** Set when the pull-request listing could not run or be parsed. */
   prs_error?: string | null;
   issues: IssueInfo[];
   /** True when more open issues exist than the display cap kept. */
   issues_truncated: boolean;
+  issues_total?: number;
+  issues_next_cursor?: string;
   issues_error?: string | null;
+}
+
+export type GitHubSectionKind =
+  | "pull_requests"
+  | "issues"
+  | "workflow_runs"
+  | "releases"
+  | "workflows";
+
+/** Mirrors `GitHubSectionPage` in src-tauri/src/github/mod.rs. */
+export interface GitHubSectionPage {
+  section: string;
+  pull_requests?: PullRequestInfo[];
+  issues?: IssueInfo[];
+  workflow_runs?: WorkflowRunInfo[];
+  releases?: ReleaseInfo[];
+  workflows?: WorkflowInfo[];
+  truncated: boolean;
+  total_count?: number;
+  next_cursor?: string;
 }

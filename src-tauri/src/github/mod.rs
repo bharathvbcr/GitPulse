@@ -144,6 +144,12 @@ pub struct GitHubContext {
     /// True when more open pull requests exist than the display cap kept.
     #[serde(default)]
     pub prs_truncated: bool,
+    /// True total open pull request count when supplied by the upstream forge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prs_total: Option<u64>,
+    /// Opaque pagination cursor (page number or next URL) for loading more pull requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prs_next_cursor: Option<String>,
     /// Set when the `gh pr list` listing could not run or be parsed, while the
     /// rest of the context is still usable. An empty `pull_requests` with this
     /// set is "could not check", not "no open pull requests".
@@ -151,6 +157,12 @@ pub struct GitHubContext {
     pub prs_error: Option<String>,
     pub issues: Vec<IssueInfo>,
     pub issues_truncated: bool,
+    /// True total open issue count when supplied by the upstream forge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issues_total: Option<u64>,
+    /// Opaque pagination cursor for loading more issues.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issues_next_cursor: Option<String>,
     pub issues_error: Option<String>,
     pub workflow_runs: Vec<WorkflowRunInfo>,
     /// Set when the `gh` workflow-run listing could not run or be parsed,
@@ -160,10 +172,22 @@ pub struct GitHubContext {
     /// True when more workflow runs exist than the display cap kept.
     #[serde(default)]
     pub runs_truncated: bool,
+    /// True total workflow run count when supplied by the upstream forge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runs_total: Option<u64>,
+    /// Opaque pagination cursor for loading more workflow runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runs_next_cursor: Option<String>,
     #[serde(default)]
     pub releases: Vec<ReleaseInfo>,
     #[serde(default)]
     pub releases_truncated: bool,
+    /// True total release count when supplied by the upstream forge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub releases_total: Option<u64>,
+    /// Opaque pagination cursor for loading more releases.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub releases_next_cursor: Option<String>,
     #[serde(default)]
     pub releases_error: Option<String>,
     pub error: Option<String>,
@@ -175,6 +199,27 @@ pub struct GitHubContext {
     /// shape change.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+}
+
+/// One paginated section response returned by `cmd_github_list_page` and `cmd_forge_load_page`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitHubSectionPage {
+    pub section: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pull_requests: Vec<PullRequestInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub issues: Vec<IssueInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workflow_runs: Vec<WorkflowRunInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub releases: Vec<ReleaseInfo>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workflows: Vec<actions::WorkflowInfo>,
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 /// Just the workflow-run listing, for the live poll.
@@ -3181,15 +3226,23 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
                 html_url: String::new(),
                 pull_requests: Vec::new(),
                 prs_truncated: false,
+                prs_total: None,
+                prs_next_cursor: None,
                 prs_error: None,
                 issues: Vec::new(),
                 issues_truncated: false,
+                issues_total: None,
+                issues_next_cursor: None,
                 runs_error: None,
                 issues_error: None,
                 workflow_runs: Vec::new(),
                 runs_truncated: false,
+                runs_total: None,
+                runs_next_cursor: None,
                 releases: Vec::new(),
                 releases_truncated: false,
+                releases_total: None,
+                releases_next_cursor: None,
                 releases_error: None,
                 error: Some("No GitHub remote configured".into()),
                 warnings: Vec::new(),
@@ -3205,15 +3258,23 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
                 html_url: String::new(),
                 pull_requests: Vec::new(),
                 prs_truncated: false,
+                prs_total: None,
+                prs_next_cursor: None,
                 prs_error: None,
                 issues: Vec::new(),
                 issues_truncated: false,
+                issues_total: None,
+                issues_next_cursor: None,
                 runs_error: None,
                 issues_error: None,
                 workflow_runs: Vec::new(),
                 runs_truncated: false,
+                runs_total: None,
+                runs_next_cursor: None,
                 releases: Vec::new(),
                 releases_truncated: false,
+                releases_total: None,
+                releases_next_cursor: None,
                 releases_error: None,
                 error: Some(e.into_message()),
                 warnings: Vec::new(),
@@ -3231,15 +3292,23 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
             html_url: remote.html_url(),
             pull_requests: Vec::new(),
             prs_truncated: false,
+            prs_total: None,
+            prs_next_cursor: None,
             prs_error: None,
             issues: Vec::new(),
             issues_truncated: false,
+            issues_total: None,
+            issues_next_cursor: None,
             runs_error: None,
             issues_error: None,
             workflow_runs: Vec::new(),
             runs_truncated: false,
+            runs_total: None,
+            runs_next_cursor: None,
             releases: Vec::new(),
             releases_truncated: false,
+            releases_total: None,
+            releases_next_cursor: None,
             releases_error: None,
             error: Some(reason),
             warnings: Vec::new(),
@@ -3371,18 +3440,472 @@ fn assemble_github_context(
         html_url,
         pull_requests,
         prs_truncated,
+        prs_total: None,
+        prs_next_cursor: prs_truncated.then(|| "2".to_string()),
         prs_error: pr_error.map(CommandError::into_message),
         issues,
         issues_truncated,
+        issues_total: None,
+        issues_next_cursor: issues_truncated.then(|| "2".to_string()),
         issues_error: issues_error.map(CommandError::into_message),
         workflow_runs,
         runs_error: runs_error.map(CommandError::into_message),
         runs_truncated,
+        runs_total: None,
+        runs_next_cursor: runs_truncated.then(|| "2".to_string()),
         releases,
         releases_truncated,
+        releases_total: None,
+        releases_next_cursor: releases_truncated.then(|| "2".to_string()),
         releases_error: releases_error.map(CommandError::into_message),
         error: error.map(CommandError::into_message),
         warnings,
+    }
+}
+
+/// Validates a GitHub REST page cursor as a positive integer (`>= 1`).
+fn parse_github_page_cursor(cursor: Option<&str>) -> Result<u64, CommandError> {
+    let Some(raw) = cursor.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(2);
+    };
+    let page = raw
+        .parse::<u64>()
+        .map_err(|_| CommandError::from("Invalid GitHub pagination cursor"))?;
+    if page == 0 {
+        return Err(CommandError::from("GitHub pagination page must be >= 1"));
+    }
+    Ok(page)
+}
+
+/// Splits `gh api -i` output into `(headers_block, json_body)`.
+fn split_http_headers_and_body(raw: &[u8]) -> Result<(String, &[u8]), String> {
+    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+        let headers = String::from_utf8_lossy(&raw[..pos]).into_owned();
+        return Ok((headers, &raw[pos + 4..]));
+    }
+    if let Some(pos) = raw.windows(2).position(|w| w == b"\n\n") {
+        let headers = String::from_utf8_lossy(&raw[..pos]).into_owned();
+        return Ok((headers, &raw[pos + 2..]));
+    }
+    Err("gh api -i output did not contain an HTTP header separator".to_string())
+}
+
+/// Extracts the `page=` query parameter from a `Link: <...>; rel="next"` header.
+fn parse_github_link_next_page(headers: &str) -> Option<String> {
+    for line in headers.lines() {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if !name.trim().eq_ignore_ascii_case("link") {
+            continue;
+        }
+        for part in value.split(',') {
+            let mut sections = part.split(';');
+            let Some(url_part) = sections.next().map(str::trim) else {
+                continue;
+            };
+            if !sections.any(|s| s.trim().eq_ignore_ascii_case("rel=\"next\"")) {
+                continue;
+            }
+            let raw_url = url_part.strip_prefix('<')?.strip_suffix('>')?;
+            let parsed = url::Url::parse(raw_url).ok()?;
+            for (k, v) in parsed.query_pairs() {
+                if k == "page" {
+                    let page = v.trim().parse::<u64>().ok().filter(|&n| n > 0)?;
+                    return Some(page.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn capture_gh_api_with_headers(
+    remote: &GitHubRepoRef,
+    endpoint: &str,
+    timeout: Duration,
+) -> Result<(String, Vec<u8>), CommandError> {
+    let mut args: Vec<String> = vec!["api".to_string(), "-i".to_string(), endpoint.to_string()];
+    args.extend(api_host_flags(remote));
+    let output = capture_gh_args(&args, timeout)?;
+    if !output.success {
+        return Err(gh_api_error_message(&output).into());
+    }
+    let (headers, body) =
+        split_http_headers_and_body(&output.stdout).map_err(CommandError::from)?;
+    Ok((headers, body.to_vec()))
+}
+
+#[derive(Debug, Deserialize)]
+struct RestUser {
+    #[serde(default)]
+    login: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RestPrBranch {
+    #[serde(rename = "ref", default)]
+    git_ref: String,
+    #[serde(default)]
+    user: Option<RestUser>,
+    #[serde(default)]
+    repo: Option<RestPrRepo>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RestPrRepo {
+    #[serde(default)]
+    full_name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RestPullRequest {
+    number: u64,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    html_url: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    created_at: String,
+    #[serde(default)]
+    updated_at: String,
+    #[serde(default)]
+    head: Option<RestPrBranch>,
+    #[serde(default)]
+    base: Option<RestPrBranch>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RestIssue {
+    number: u64,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    html_url: String,
+    #[serde(default)]
+    labels: Vec<GhLabel>,
+    #[serde(default)]
+    updated_at: String,
+    #[serde(default)]
+    user: Option<RestUser>,
+    #[serde(default)]
+    pull_request: Option<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RestWorkflowRun {
+    id: u64,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    display_title: Option<String>,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    conclusion: Option<String>,
+    #[serde(default)]
+    head_branch: Option<String>,
+    #[serde(default)]
+    html_url: String,
+    #[serde(default)]
+    created_at: Option<String>,
+    #[serde(default)]
+    run_started_at: Option<String>,
+    #[serde(default)]
+    updated_at: Option<String>,
+    #[serde(default)]
+    head_sha: Option<String>,
+    #[serde(default)]
+    event: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RestWorkflowRunsPage {
+    #[serde(default)]
+    total_count: Option<u64>,
+    #[serde(default)]
+    workflow_runs: Vec<RestWorkflowRun>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RestRelease {
+    #[serde(default)]
+    tag_name: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
+    #[serde(default)]
+    published_at: Option<String>,
+    #[serde(default)]
+    created_at: Option<String>,
+    #[serde(default)]
+    html_url: String,
+}
+
+fn parse_rest_pull_requests_page(
+    body: &[u8],
+    headers: &str,
+    repo_slug: &str,
+) -> Result<GitHubSectionPage, String> {
+    let raw: Vec<RestPullRequest> = serde_json::from_slice(body)
+        .map_err(|e| format!("could not parse GitHub REST pull-request page: {e}"))?;
+    let next_cursor = parse_github_link_next_page(headers);
+    let pull_requests = raw
+        .into_iter()
+        .map(|pr| {
+            let head_ref = pr
+                .head
+                .as_ref()
+                .map(|h| h.git_ref.clone())
+                .unwrap_or_default();
+            let base_ref = pr
+                .base
+                .as_ref()
+                .map(|b| b.git_ref.clone())
+                .unwrap_or_default();
+            let head_owner = pr
+                .head
+                .as_ref()
+                .and_then(|h| h.user.as_ref())
+                .map(|u| u.login.clone())
+                .unwrap_or_default();
+            let is_cross_repository =
+                pr.head
+                    .as_ref()
+                    .and_then(|h| h.repo.as_ref())
+                    .is_some_and(|r| {
+                        !r.full_name.is_empty() && !r.full_name.eq_ignore_ascii_case(repo_slug)
+                    });
+            PullRequestInfo {
+                number: pr.number,
+                title: sanitize_gh_title(&pr.title),
+                state: pr.state.to_ascii_uppercase(),
+                head_ref,
+                base_ref,
+                url: pr.html_url,
+                is_draft: pr.draft,
+                ci_status: String::new(),
+                created_at: pr.created_at,
+                updated_at: pr.updated_at,
+                review_decision: String::new(),
+                first_review_at: String::new(),
+                is_cross_repository,
+                head_owner,
+            }
+        })
+        .collect();
+    Ok(GitHubSectionPage {
+        section: "pull_requests".to_string(),
+        pull_requests,
+        issues: Vec::new(),
+        workflow_runs: Vec::new(),
+        releases: Vec::new(),
+        workflows: Vec::new(),
+        truncated: next_cursor.is_some(),
+        total_count: None,
+        next_cursor,
+    })
+}
+
+fn parse_rest_issues_page(body: &[u8], headers: &str) -> Result<GitHubSectionPage, String> {
+    let raw: Vec<RestIssue> = serde_json::from_slice(body)
+        .map_err(|e| format!("could not parse GitHub REST issue page: {e}"))?;
+    let next_cursor = parse_github_link_next_page(headers);
+    let issues = raw
+        .into_iter()
+        .filter(|issue| issue.pull_request.is_none())
+        .map(|issue| IssueInfo {
+            number: issue.number,
+            title: sanitize_gh_title(&issue.title),
+            state: issue.state.to_ascii_uppercase(),
+            url: issue.html_url,
+            labels: issue.labels.into_iter().map(|l| l.name).collect(),
+            updated_at: issue.updated_at,
+            author: issue.user.map(|u| u.login).unwrap_or_default(),
+        })
+        .collect();
+    Ok(GitHubSectionPage {
+        section: "issues".to_string(),
+        pull_requests: Vec::new(),
+        issues,
+        workflow_runs: Vec::new(),
+        releases: Vec::new(),
+        workflows: Vec::new(),
+        truncated: next_cursor.is_some(),
+        total_count: None,
+        next_cursor,
+    })
+}
+
+fn parse_rest_workflow_runs_page(body: &[u8], headers: &str) -> Result<GitHubSectionPage, String> {
+    let raw: RestWorkflowRunsPage = serde_json::from_slice(body)
+        .map_err(|e| format!("could not parse GitHub REST workflow-run page: {e}"))?;
+    let next_cursor = parse_github_link_next_page(headers);
+    let workflow_runs = raw
+        .workflow_runs
+        .into_iter()
+        .map(|run| {
+            let conclusion = run.conclusion.unwrap_or_default();
+            WorkflowRunInfo {
+                id: run.id,
+                name: run.name,
+                title: run.display_title.unwrap_or_default(),
+                outcome: outcome::classify(&run.status, &conclusion),
+                status: run.status,
+                conclusion,
+                head_branch: run.head_branch.unwrap_or_default(),
+                url: run.html_url,
+                created_at: run.created_at.unwrap_or_default(),
+                started_at: run.run_started_at.unwrap_or_default(),
+                updated_at: run.updated_at.unwrap_or_default(),
+                head_sha: run.head_sha.unwrap_or_default(),
+                event: run.event.unwrap_or_default(),
+            }
+        })
+        .collect();
+    Ok(GitHubSectionPage {
+        section: "workflow_runs".to_string(),
+        pull_requests: Vec::new(),
+        issues: Vec::new(),
+        workflow_runs,
+        releases: Vec::new(),
+        workflows: Vec::new(),
+        truncated: next_cursor.is_some(),
+        total_count: raw.total_count,
+        next_cursor,
+    })
+}
+
+fn parse_rest_releases_page(
+    body: &[u8],
+    headers: &str,
+    base_html_url: &str,
+) -> Result<GitHubSectionPage, String> {
+    let raw: Vec<RestRelease> = serde_json::from_slice(body)
+        .map_err(|e| format!("could not parse GitHub REST release page: {e}"))?;
+    let next_cursor = parse_github_link_next_page(headers);
+    let base = base_html_url.trim_end_matches('/');
+    let releases = raw
+        .into_iter()
+        .map(|rel| {
+            let url = if !rel.html_url.trim().is_empty() {
+                rel.html_url
+            } else if !rel.tag_name.is_empty() {
+                format!("{base}/releases/tag/{}", percent_encode_tag(&rel.tag_name))
+            } else {
+                String::new()
+            };
+            let name = rel
+                .name
+                .map(|s| sanitize_gh_title(&s))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| rel.tag_name.clone());
+            ReleaseInfo {
+                tag_name: rel.tag_name,
+                name,
+                is_draft: rel.draft,
+                is_prerelease: rel.prerelease,
+                is_latest: false,
+                published_at: rel.published_at.unwrap_or_default(),
+                created_at: rel.created_at.unwrap_or_default(),
+                url,
+            }
+        })
+        .collect();
+    Ok(GitHubSectionPage {
+        section: "releases".to_string(),
+        pull_requests: Vec::new(),
+        issues: Vec::new(),
+        workflow_runs: Vec::new(),
+        releases,
+        workflows: Vec::new(),
+        truncated: next_cursor.is_some(),
+        total_count: None,
+        next_cursor,
+    })
+}
+
+/// Loads one paginated section (`pull_requests`, `issues`, `workflow_runs`, `releases`, or
+/// `workflows`) for a GitHub repository via `gh api -i`.
+pub fn load_github_section_page(
+    repo_path: &str,
+    section: &str,
+    cursor: Option<&str>,
+) -> Result<GitHubSectionPage, CommandError> {
+    let page = parse_github_page_cursor(cursor)?;
+    let gh = probe_gh_cli();
+    if let Some(reason) = gh_unavailable_reason(&gh) {
+        return Err(reason.into());
+    }
+    let remote = discover_github_remote(repo_path)?
+        .ok_or_else(|| CommandError::plain("No GitHub remote configured"))?;
+    let owner = &remote.owner;
+    let name = &remote.name;
+    let timeout = Duration::from_secs(45);
+
+    match section {
+        "pull_requests" => {
+            let endpoint = format!(
+                "repos/{owner}/{name}/pulls?state=open&per_page={PR_DISPLAY_LIMIT}&page={page}"
+            );
+            let (headers, body) = capture_gh_api_with_headers(&remote, &endpoint, timeout)?;
+            parse_rest_pull_requests_page(&body, &headers, &remote.slug())
+                .map_err(CommandError::from)
+        }
+        "issues" => {
+            let endpoint =
+                format!("repos/{owner}/{name}/issues?state=open&per_page=50&page={page}");
+            let (headers, body) = capture_gh_api_with_headers(&remote, &endpoint, timeout)?;
+            parse_rest_issues_page(&body, &headers).map_err(CommandError::from)
+        }
+        "workflow_runs" => {
+            let endpoint = format!(
+                "repos/{owner}/{name}/actions/runs?per_page={RUN_DISPLAY_LIMIT}&page={page}"
+            );
+            let (headers, body) = capture_gh_api_with_headers(&remote, &endpoint, timeout)?;
+            parse_rest_workflow_runs_page(&body, &headers).map_err(CommandError::from)
+        }
+        "releases" => {
+            let endpoint = format!(
+                "repos/{owner}/{name}/releases?per_page={RELEASE_DISPLAY_LIMIT}&page={page}"
+            );
+            let (headers, body) = capture_gh_api_with_headers(&remote, &endpoint, timeout)?;
+            parse_rest_releases_page(&body, &headers, &remote.html_url())
+                .map_err(CommandError::from)
+        }
+        "workflows" => {
+            let endpoint = format!(
+                "repos/{owner}/{name}/actions/workflows?per_page={}&page={page}",
+                actions::WORKFLOW_DISPLAY_LIMIT
+            );
+            let (headers, body) = capture_gh_api_with_headers(&remote, &endpoint, timeout)?;
+            let (workflows, total_count) =
+                actions::parse_rest_workflows_page(&body).map_err(CommandError::from)?;
+            let next_cursor = parse_github_link_next_page(&headers);
+            Ok(GitHubSectionPage {
+                section: "workflows".to_string(),
+                pull_requests: Vec::new(),
+                issues: Vec::new(),
+                workflow_runs: Vec::new(),
+                releases: Vec::new(),
+                workflows,
+                truncated: next_cursor.is_some(),
+                total_count,
+                next_cursor,
+            })
+        }
+        other => Err(CommandError::from(format!(
+            "Unsupported GitHub pagination section '{other}'"
+        ))),
     }
 }
 
@@ -6430,5 +6953,48 @@ mod non_ascii_tail_tests {
         assert_eq!(capped.total_bytes, huge.len());
         assert!(capped.patch.len() <= MAX_PR_DIFF_BYTES);
         assert!(capped.patch.ends_with('é'));
+    }
+
+    #[test]
+    fn parses_github_rest_pagination_headers_totals_and_filters_prs_from_issues() {
+        let headers = "HTTP/2 200\r\nLink: <https://api.github.com/repositories/1/actions/runs?per_page=20&page=3>; rel=\"next\", <https://api.github.com/repositories/1/actions/runs?per_page=20&page=9>; rel=\"last\"";
+        assert_eq!(parse_github_link_next_page(headers).as_deref(), Some("3"));
+
+        let runs_body = br#"{
+            "total_count": 128,
+            "workflow_runs": [{
+                "id": 42,
+                "name": "CI",
+                "display_title": "Run CI",
+                "status": "completed",
+                "conclusion": "success",
+                "head_branch": "main",
+                "html_url": "https://github.com/acme/repo/actions/runs/42",
+                "created_at": "2026-01-01T00:00:00Z",
+                "run_started_at": "2026-01-01T00:00:05Z",
+                "updated_at": "2026-01-01T00:01:00Z",
+                "head_sha": "deadbeef",
+                "event": "push"
+            }]
+        }"#;
+        let runs_page = parse_rest_workflow_runs_page(runs_body, headers).unwrap();
+        assert!(runs_page.truncated);
+        assert_eq!(runs_page.total_count, Some(128));
+        assert_eq!(runs_page.next_cursor.as_deref(), Some("3"));
+        assert_eq!(runs_page.workflow_runs.len(), 1);
+
+        let issues_body = br#"[
+            {"number": 10, "title": "Real issue", "state": "open", "html_url": "https://github.com/acme/repo/issues/10", "labels": [], "updated_at": "2026-01-01T00:00:00Z", "user": {"login": "ada"}},
+            {"number": 11, "title": "PR disguised as issue", "state": "open", "html_url": "https://github.com/acme/repo/pull/11", "pull_request": {"url": "https://api.github.com/repos/acme/repo/pulls/11"}}
+        ]"#;
+        let issues_page = parse_rest_issues_page(issues_body, "HTTP/2 200").unwrap();
+        assert!(!issues_page.truncated);
+        assert_eq!(issues_page.issues.len(), 1);
+        assert_eq!(issues_page.issues[0].number, 10);
+
+        assert_eq!(parse_github_page_cursor(None).unwrap(), 2);
+        assert_eq!(parse_github_page_cursor(Some("4")).unwrap(), 4);
+        assert!(parse_github_page_cursor(Some("0")).is_err());
+        assert!(parse_github_page_cursor(Some("2&state=all")).is_err());
     }
 }

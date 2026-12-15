@@ -1,6 +1,7 @@
 import type { RebaseStep } from "../rebase/planner";
 import { derived, get, readable, writable, type Readable } from "svelte/store";
 import { invoke, ipcErrorKind } from "../ipc/invoke";
+import { invalidateGitHubContext } from "../ipc/githubContext";
 import { interfaceStore } from "./interfaceStore";
 import { applyFeatureClamp } from "../features/clamp";
 import { featureStore } from "../features/featureStore";
@@ -720,11 +721,16 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
 
   let autoFetchPrefs: AutoFetchPrefs = loadAutoFetchPrefs();
 
+  function invalidateRemoteContext(path: string): void {
+    invalidateGitHubContext(path);
+  }
+
   async function autoFetchRepo(path: string): Promise<AutoFetchOutcome> {
     const result = await invokeFn<unknown>("cmd_auto_fetch", { repoPath: path });
     recordPolicyVerdict(result, path);
     const outcome = parseAutoFetchOutcome(mutationOutput(result));
     if (outcome.status === "fetched") {
+      invalidateRemoteContext(path);
       watchCoordinator.markEchoSuccess(path);
       const session = activeSession();
       if (session?.path === path) await refresh(path);
@@ -1218,6 +1224,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
               { target: mutationTarget, skipRefresh: true },
             );
             if (!outcome.ok) throw new Error(outcome.error ?? `${kind} failed`);
+            invalidateRemoteContext(target.path);
           },
           runOptions,
         );
@@ -1243,25 +1250,39 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       runMutating(mode === "squash" ? "merge-squash" : "merge", branchName, (path) =>
         invokeFn("cmd_merge_branch", { repoPath: path, branchName, mode }),
       ),
-    fetch: async (remote?: string, target?: MutationTarget | null) =>
-      runMutating(
+    fetch: async (remote?: string, target?: MutationTarget | null) => {
+      let resolvedPath: string | null = null;
+      const outcome = await runMutating(
         "fetch",
         remote ?? "origin",
-        (path) => invokeFn("cmd_fetch", { repoPath: path, remote }),
+        (path) => {
+          resolvedPath = path;
+          return invokeFn("cmd_fetch", { repoPath: path, remote });
+        },
         { target },
-      ),
+      );
+      if (outcome.ok && resolvedPath) invalidateRemoteContext(resolvedPath);
+      return outcome;
+    },
     pull: async (
       remote?: string,
       branch?: string,
       rebase?: boolean,
       target?: MutationTarget | null,
-    ) =>
-      runMutating(
+    ) => {
+      let resolvedPath: string | null = null;
+      const outcome = await runMutating(
         rebase ? "pull-rebase" : "pull",
         [remote, branch].filter(Boolean).join(" ") || "upstream",
-        (path) => invokeFn("cmd_pull", { repoPath: path, remote, branch, rebase }),
+        (path) => {
+          resolvedPath = path;
+          return invokeFn("cmd_pull", { repoPath: path, remote, branch, rebase });
+        },
         { target },
-      ),
+      );
+      if (outcome.ok && resolvedPath) invalidateRemoteContext(resolvedPath);
+      return outcome;
+    },
     pullRebaseConfig: async (): Promise<string | null> => {
       const session = activeSession();
       if (!session) return null;
@@ -1338,20 +1359,26 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       const session = target === undefined ? activeSession() : undefined;
       const refused: MutationTarget | null =
         target !== undefined ? target : session ? { tabId: session.id, path: session.path } : null;
-      const run = (allowSecrets: boolean, at: MutationTarget | null | undefined) =>
-        runMutating(
+      const run = async (allowSecrets: boolean, at: MutationTarget | null | undefined) => {
+        let resolvedPath: string | null = null;
+        const outcome = await runMutating(
           force ? "push-force" : "push",
           [remote, branch].filter(Boolean).join(" ") || "upstream",
-          (path) =>
-            invokeFn("cmd_push", {
+          (path) => {
+            resolvedPath = path;
+            return invokeFn("cmd_push", {
               repoPath: path,
               remote,
               branch,
               force,
               ...(allowSecrets ? { allowSecrets } : {}),
-            }),
+            });
+          },
           { target: at, expected: allowSecrets ? undefined : secretScanRefused },
         );
+        if (outcome.ok && resolvedPath) invalidateRemoteContext(resolvedPath);
+        return outcome;
+      };
       return offerPushPastSecretScan(await run(false, target), () => run(true, refused));
     },
     reportIssue: async (

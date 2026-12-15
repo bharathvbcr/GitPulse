@@ -20,19 +20,41 @@ pub async fn cmd_github_context(repo_path: String) -> GitHubContext {
             html_url: String::new(),
             pull_requests: Vec::new(),
             prs_truncated: false,
+            prs_total: None,
+            prs_next_cursor: None,
             prs_error: None,
             workflow_runs: Vec::new(),
             runs_error: None,
             runs_truncated: false,
+            runs_total: None,
+            runs_next_cursor: None,
             error: Some(e),
             issues: Vec::new(),
             issues_error: None,
             issues_truncated: false,
+            issues_total: None,
+            issues_next_cursor: None,
             releases: Vec::new(),
             releases_error: None,
             releases_truncated: false,
+            releases_total: None,
+            releases_next_cursor: None,
             warnings: Vec::new(),
         })
+}
+
+/// Loads one paginated section (`pull_requests`, `issues`, `workflow_runs`,
+/// `releases`, or `workflows`) for a GitHub repository via `gh api -i`.
+#[tauri::command(async)]
+pub async fn cmd_github_list_page(
+    repo_path: String,
+    section: String,
+    cursor: Option<String>,
+) -> Result<crate::github::GitHubSectionPage, IpcError> {
+    off_thread(move || {
+        crate::github::load_github_section_page(&repo_path, &section, cursor.as_deref())
+    })
+    .await
 }
 
 /// The workflow-run listing alone, for the live delivery poll.

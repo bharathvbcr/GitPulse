@@ -44,6 +44,10 @@ pub struct WorkflowsReport {
     pub cli_present: bool,
     pub workflows: Vec<WorkflowInfo>,
     pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
     pub error: Option<String>,
 }
 
@@ -54,6 +58,8 @@ impl WorkflowsReport {
             cli_present,
             workflows: Vec::new(),
             truncated: false,
+            total_count: None,
+            next_cursor: None,
             error,
         }
     }
@@ -111,6 +117,35 @@ pub fn parse_workflow_list(
             .collect(),
         truncated,
     ))
+}
+
+#[derive(Debug, Deserialize)]
+struct GhWorkflowsRestPage {
+    #[serde(default)]
+    total_count: Option<u64>,
+    #[serde(default)]
+    workflows: Vec<GhWorkflow>,
+}
+
+/// Parses a GitHub REST `/actions/workflows` JSON payload into workflow items and `total_count`.
+pub fn parse_rest_workflows_page(body: &[u8]) -> Result<(Vec<WorkflowInfo>, Option<u64>), String> {
+    let payload: GhWorkflowsRestPage = serde_json::from_slice(body)
+        .map_err(|error| format!("could not parse gh workflows REST page: {error}"))?;
+    let workflows = payload
+        .workflows
+        .into_iter()
+        .map(|wf| WorkflowInfo {
+            id: wf.id,
+            name: if wf.name.trim().is_empty() {
+                workflow_file_label(&wf.path)
+            } else {
+                wf.name
+            },
+            path: wf.path,
+            state: wf.state,
+        })
+        .collect();
+    Ok((workflows, payload.total_count))
 }
 
 /// `.github/workflows/release.yml` → `release.yml`.
@@ -298,6 +333,8 @@ pub fn load_workflows_report(repo_path: &str) -> WorkflowsReport {
             cli_present: true,
             workflows,
             truncated,
+            total_count: None,
+            next_cursor: truncated.then(|| "2".to_string()),
             error: None,
         },
         Err(e) => WorkflowsReport::unavailable(true, Some(e.into_message())),

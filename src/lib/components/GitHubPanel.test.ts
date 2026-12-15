@@ -119,6 +119,26 @@ describe("GitHubPanel silent background refresh", () => {
   });
 });
 
+describe("GitHubPanel cursor pagination contracts", () => {
+  it("loads additional pages via cmd_github_list_page across all five truncated sections", () => {
+    expect(source).toContain('invoke<GitHubSectionPage>("cmd_github_list_page"');
+    expect(source).toContain('data-testid="github-load-more-pull_requests"');
+    expect(source).toContain('data-testid="github-load-more-issues"');
+    expect(source).toContain('data-testid="github-load-more-workflows"');
+    expect(source).toContain('data-testid="github-load-more-workflow_runs"');
+    expect(source).toContain('data-testid="github-load-more-releases"');
+  });
+
+  it("handles Load more errors non-destructively without clearing existing rows", () => {
+    const fnStart = source.indexOf("async function loadMoreSection");
+    const fnEnd = source.indexOf("const prCounts = $derived", fnStart);
+    const body = source.slice(fnStart, fnEnd);
+    expect(body).toContain("sectionPageError = { ...sectionPageError, [section]: formatError(err) }");
+    expect(body).not.toContain("ctx = null");
+    expect(body).not.toContain("workflows = null");
+  });
+});
+
 describe("GitHubPanel's issue, outgoing and release additions", () => {
   it("adds no whole-store array read of its own", () => {
     // repoStoreEffects.contract budgets GitHubPanel at two; these were already there.

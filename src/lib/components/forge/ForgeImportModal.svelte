@@ -5,16 +5,18 @@
     discoverForgeRemote,
     forgeKindLabel,
     forgePrNoun,
-    importJiraIssues,
-    importLinearIssues,
+    importJiraIssuesPage,
+    importLinearIssuesPage,
     importTasksToWorkbench,
     loadForgeContext,
+    loadForgePage,
     postForgeNote,
     type ForgeKind,
     type ForgeNoteReceipt,
     type ForgeRepoRef,
     type WorkbenchImportedTask,
   } from "../../forge/client";
+  import { applyGitHubSectionPage, formatSectionSummary, mergeUniqueByKey } from "../../github/pagination";
   import type { GitHubContext } from "../../github/types";
   import { newID, putTask, type Task } from "../../workbench/client";
   import { currentRepoPath } from "../../stores/repoStore";
@@ -51,6 +53,8 @@
   let manualHost = $state("gitlab.com");
   let manualFullPath = $state("");
   let forgeContext = $state<GitHubContext | null>(null);
+  let forgePaging = $state(false);
+  let forgePageError = $state<string | null>(null);
   let selectedPrNumber = $state<number | null>(null);
   let noteBody = $state("");
   let lastReceipt = $state<ForgeNoteReceipt | null>(null);
@@ -63,6 +67,11 @@
   let jiraEmail = $state("");
   let fetchLimit = $state(20);
   let fetchedTasks = $state<WorkbenchImportedTask[]>([]);
+  let trackerTruncated = $state(false);
+  let trackerTotal = $state<number | undefined>(undefined);
+  let trackerNextCursor = $state<string | undefined>(undefined);
+  let trackerPaging = $state(false);
+  let trackerPageError = $state<string | null>(null);
   let selectedIds = $state<Set<string>>(new Set());
 
   $effect(() => {
@@ -123,6 +132,7 @@
     busy = true;
     error = null;
     notice = null;
+    forgePageError = null;
     try {
       forgeContext = await loadForgeContext(ref);
       selectedPrNumber = forgeContext.pull_requests[0]?.number ?? null;
@@ -131,6 +141,21 @@
       error = formatError(err);
     } finally {
       busy = false;
+    }
+  }
+
+  async function handleLoadMoreForgePrs() {
+    const ref = currentForgeRef();
+    if (!ref || !forgeContext || !forgeContext.prs_next_cursor || forgePaging) return;
+    forgePaging = true;
+    forgePageError = null;
+    try {
+      const page = await loadForgePage(ref, "pull_requests", forgeContext.prs_next_cursor);
+      forgeContext = applyGitHubSectionPage(forgeContext, page);
+    } catch (err) {
+      forgePageError = formatError(err);
+    } finally {
+      forgePaging = false;
     }
   }
 
@@ -157,23 +182,60 @@
     busy = true;
     error = null;
     notice = null;
+    trackerPageError = null;
     try {
-      const items =
+      const page =
         trackerKind === "linear"
-          ? await importLinearIssues(linearTeamKey || null, fetchLimit)
-          : await importJiraIssues({
+          ? await importLinearIssuesPage(linearTeamKey || null, fetchLimit, null)
+          : await importJiraIssuesPage({
               siteBaseUrl: jiraBaseUrl,
               jql: jiraJql,
               email: jiraEmail || null,
               limit: fetchLimit,
+              cursor: null,
             });
-      fetchedTasks = items;
-      selectedIds = new Set(items.map((item) => item.id));
-      notice = `Fetched ${items.length} issue(s) from ${trackerKind === "linear" ? "Linear" : "Jira"}.`;
+      fetchedTasks = page.items;
+      trackerTruncated = page.truncated;
+      trackerTotal = page.total_count;
+      trackerNextCursor = page.next_cursor;
+      selectedIds = new Set(page.items.map((item) => item.id));
+      notice = `Fetched ${page.items.length} issue(s) from ${trackerKind === "linear" ? "Linear" : "Jira"}.`;
     } catch (err) {
       error = formatError(err);
     } finally {
       busy = false;
+    }
+  }
+
+  async function handleLoadMoreTrackerIssues() {
+    if (!trackerNextCursor || trackerPaging) return;
+    trackerPaging = true;
+    trackerPageError = null;
+    try {
+      const page =
+        trackerKind === "linear"
+          ? await importLinearIssuesPage(linearTeamKey || null, fetchLimit, trackerNextCursor)
+          : await importJiraIssuesPage({
+              siteBaseUrl: jiraBaseUrl,
+              jql: jiraJql,
+              email: jiraEmail || null,
+              limit: fetchLimit,
+              cursor: trackerNextCursor,
+            });
+      const prevIds = new Set(fetchedTasks.map((t) => t.id));
+      fetchedTasks = mergeUniqueByKey(fetchedTasks, page.items, (t) => t.id);
+      const nextSelected = new Set(selectedIds);
+      for (const item of page.items) {
+        if (!prevIds.has(item.id)) nextSelected.add(item.id);
+      }
+      selectedIds = nextSelected;
+      trackerTruncated = page.truncated;
+      trackerTotal = page.total_count ?? trackerTotal;
+      trackerNextCursor = page.next_cursor;
+    } catch (err) {
+      trackerPageError = formatError(err);
+    } finally {
+      trackerPaging = false;
     }
   }
 
@@ -343,6 +405,29 @@
                 </ul>
               {/if}
 
+              {#if forgeContext.prs_truncated}
+                {@const prSummary = formatSectionSummary(forgeContext.pull_requests.length, forgeContext.prs_truncated, forgeContext.prs_total)}
+                <div class="flex items-center justify-between gap-2 flex-wrap text-meta text-warn">
+                  <span>{prSummary ?? `Showing ${forgeContext.pull_requests.length}+`} {forgePrNoun(manualKind).toLowerCase()}s</span>
+                  {#if forgeContext.prs_next_cursor}
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-size="sm"
+                      disabled={forgePaging}
+                      onclick={() => void handleLoadMoreForgePrs()}
+                      data-testid="forge-load-more-prs-btn"
+                    >
+                      {#if forgePaging}<LoaderCircle size={11} class="animate-spin" />{/if}
+                      <span>{forgePaging ? "Loading…" : "Load more"}</span>
+                    </button>
+                  {/if}
+                </div>
+              {/if}
+              {#if forgePageError}
+                <div class="gp-notice text-meta" data-tone="danger" role="alert">{forgePageError}</div>
+              {/if}
+
               <form class="gp-card p-3 bg-background/60 flex flex-col gap-2" onsubmit={handlePostNote}>
                 <div class="gp-label">Post review note on {forgePrNoun(manualKind)} {selectedPrNumber !== null ? `!${selectedPrNumber}` : "(select one above)"}</div>
                 <textarea
@@ -470,6 +555,28 @@
                   </li>
                 {/each}
               </ul>
+              {#if trackerTruncated}
+                {@const trackerSummary = formatSectionSummary(fetchedTasks.length, trackerTruncated, trackerTotal)}
+                <div class="flex items-center justify-between gap-2 flex-wrap text-meta text-warn">
+                  <span>{trackerSummary ?? `Showing ${fetchedTasks.length}+`} issues</span>
+                  {#if trackerNextCursor}
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-size="sm"
+                      disabled={trackerPaging}
+                      onclick={() => void handleLoadMoreTrackerIssues()}
+                      data-testid="tracker-load-more-btn"
+                    >
+                      {#if trackerPaging}<LoaderCircle size={11} class="animate-spin" />{/if}
+                      <span>{trackerPaging ? "Loading…" : "Load more"}</span>
+                    </button>
+                  {/if}
+                </div>
+              {/if}
+              {#if trackerPageError}
+                <div class="gp-notice text-meta" data-tone="danger" role="alert">{trackerPageError}</div>
+              {/if}
             </div>
           {/if}
         {/if}
