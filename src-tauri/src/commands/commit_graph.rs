@@ -5,6 +5,138 @@ use crate::engine::git_reader::FirstParentChain;
 use crate::ipc_error::CommandError;
 use crate::stack::StackedBranchNode;
 use std::path::Path;
+#[cfg(not(test))]
+use std::sync::OnceLock;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+/// Maximum number of distinct graph views kept in the session anchor cache.
+const MAX_ANCHOR_VIEWS: usize = 32;
+
+/// Maximum number of segment tip anchors stored for a single view.
+const MAX_ANCHORS_PER_VIEW: usize = 4_096;
+
+/// Total heap byte budget across all views in the session anchor cache.
+const MAX_ANCHOR_CACHE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum lifetime of a cached view's layout anchors before TTL eviction.
+const ANCHOR_CACHE_TTL: Duration = Duration::from_secs(300);
+
+struct CachedAnchors {
+    hint: LayoutAnchorHint,
+    bytes: usize,
+    stored_at: Instant,
+}
+
+type AnchorCacheTable = Mutex<HashMap<u64, CachedAnchors>>;
+
+#[cfg(not(test))]
+fn anchor_cache() -> &'static AnchorCacheTable {
+    static CACHE: OnceLock<AnchorCacheTable> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// One anchor table per test thread so parallel unit tests never evict or
+/// observe each other's cached views, matching `engine::ref_cache::kept`.
+#[cfg(test)]
+fn anchor_cache() -> &'static AnchorCacheTable {
+    thread_local! {
+        static TABLE: &'static AnchorCacheTable = Box::leak(Box::new(Mutex::new(HashMap::new())));
+    }
+    TABLE.with(|table| *table)
+}
+
+fn anchor_entry_fresh(stored_at: Instant, now: Instant) -> bool {
+    now.checked_duration_since(stored_at)
+        .is_some_and(|age| age < ANCHOR_CACHE_TTL)
+}
+
+/// Fetches fresh cached layout anchors for `view`, evicting the entry if it
+/// has expired past [`ANCHOR_CACHE_TTL`].
+fn load_cached_anchors(view: u64) -> Option<LayoutAnchorHint> {
+    let now = crate::engine::ref_cache::mono_now();
+    let mut table = anchor_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some(entry) = table.get(&view) {
+        if anchor_entry_fresh(entry.stored_at, now) {
+            return Some(entry.hint.clone());
+        }
+        table.remove(&view);
+    }
+    None
+}
+
+/// Stores layout anchors for `view` while strictly enforcing TTL, view count
+/// ([`MAX_ANCHOR_VIEWS`]), and total byte budget ([`MAX_ANCHOR_CACHE_BYTES`]).
+fn store_cached_anchors(view: u64, hint: LayoutAnchorHint) {
+    let now = crate::engine::ref_cache::mono_now();
+    let mut table = anchor_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    table.retain(|_, entry| anchor_entry_fresh(entry.stored_at, now));
+    table.remove(&view);
+
+    if hint.is_empty() {
+        return;
+    }
+
+    let bytes = hint.estimated_bytes();
+    if bytes > MAX_ANCHOR_CACHE_BYTES {
+        return;
+    }
+
+    loop {
+        let total_bytes: usize = table.values().map(|entry| entry.bytes).sum();
+        if table.len() < MAX_ANCHOR_VIEWS
+            && total_bytes.saturating_add(bytes) <= MAX_ANCHOR_CACHE_BYTES
+        {
+            break;
+        }
+        let Some(oldest) = table
+            .iter()
+            .min_by_key(|(_, entry)| entry.stored_at)
+            .map(|(&key, _)| key)
+        else {
+            break;
+        };
+        table.remove(&oldest);
+    }
+
+    table.insert(
+        view,
+        CachedAnchors {
+            hint,
+            bytes,
+            stored_at: now,
+        },
+    );
+}
+
+/// Evicts all entries from the session layout anchor cache when idle.
+///
+/// Non-blocking (`try_lock`) so an active graph solve is never stalled.
+pub fn trim_idle_anchor_cache() -> usize {
+    let Ok(mut table) = anchor_cache().try_lock() else {
+        return 0;
+    };
+    let evicted = table.len();
+    if evicted > 0 {
+        table.clear();
+        table.shrink_to_fit();
+    }
+    evicted
+}
+
+/// Returns `(view_count, total_bytes)` currently held in the session anchor
+/// cache, for diagnostics, benchmarks, and tests.
+pub fn anchor_cache_stats() -> (usize, usize) {
+    let table = anchor_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let total_bytes: usize = table.values().map(|entry| entry.bytes).sum();
+    (table.len(), total_bytes)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommitGraphPayload {
@@ -216,6 +348,30 @@ pub fn resolve_mainline_hint(
 /// the unfiltered one. Pure (no git access) so fixtures, smoke checks and
 /// unit tests run exactly the code the command runs.
 pub fn assemble_commit_graph(
+    raw_commits: Vec<RawCommitNode>,
+    max_commits: usize,
+    filter: &CommitFilter,
+    refs: Vec<RefDecoration>,
+    default_branch: Option<&str>,
+    head_id: Option<String>,
+    notes: GraphNotes,
+) -> CommitGraphPayload {
+    assemble_commit_graph_with_anchors(
+        raw_commits,
+        max_commits,
+        filter,
+        refs,
+        default_branch,
+        head_id,
+        notes,
+        None,
+    )
+}
+
+/// Like [`assemble_commit_graph`], forwarding optional prior layout anchors so
+/// refreshes keep existing branches visually anchored to their prior columns.
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_commit_graph_with_anchors(
     mut raw_commits: Vec<RawCommitNode>,
     max_commits: usize,
     filter: &CommitFilter,
@@ -223,6 +379,7 @@ pub fn assemble_commit_graph(
     default_branch: Option<&str>,
     head_id: Option<String>,
     mut notes: GraphNotes,
+    anchors: Option<&LayoutAnchorHint>,
 ) -> CommitGraphPayload {
     let has_more = raw_commits.len() > max_commits;
     if has_more {
@@ -260,7 +417,12 @@ pub fn assemble_commit_graph(
         }
     }
 
-    let rows = LaneSolver::new(12).solve_with_mainline(&raw_commits, &hint);
+    let rows = match anchors {
+        Some(anchors) if !anchors.is_empty() => {
+            LaneSolver::new(12).solve_with_anchors(&raw_commits, &hint, anchors)
+        }
+        _ => LaneSolver::new(12).solve_with_mainline(&raw_commits, &hint),
+    };
     // The solver owns which chain was pinned; the payload only reports it,
     // so the two can never disagree.
     let mainline_id = rows.iter().find(|r| r.is_mainline).map(|r| r.id.clone());
@@ -825,7 +987,12 @@ pub(super) fn commit_graph_page(
                 });
             }
         }
-        let mut payload = assemble_commit_graph(
+        let prior_anchors = if tokenable {
+            load_cached_anchors(view)
+        } else {
+            None
+        };
+        let mut payload = assemble_commit_graph_with_anchors(
             raw_commits,
             max_commits,
             &filter,
@@ -833,7 +1000,13 @@ pub(super) fn commit_graph_page(
             default_branch.as_deref(),
             head_id,
             notes,
+            prior_anchors.as_ref(),
         );
+        if tokenable {
+            let updated_anchors =
+                LayoutAnchorHint::from_rows_capped(&payload.rows, MAX_ANCHORS_PER_VIEW);
+            store_cached_anchors(view, updated_anchors);
+        }
         // Vouched for only if no ref, config or history-rewriting file moved
         // while the page was being drawn: the rows were read after the stamp
         // and the decorations in the same window, so an unchanged stamp ties
@@ -1029,4 +1202,88 @@ pub(super) fn stack_hierarchy(
         unresolved_branches,
         walk_incomplete: cut_short && unresolved_branches > 0,
     })
+}
+
+#[cfg(test)]
+mod anchor_cache_tests {
+    use super::*;
+
+    fn synthetic_hint(prefix: &str, count: usize) -> LayoutAnchorHint {
+        let mut anchors = HashMap::with_capacity(count);
+        for i in 0..count {
+            anchors.insert(
+                format!("{prefix}_{i:040}"),
+                ((i % 8 + 1) as u32, (i % 11 + 1) as u32),
+            );
+        }
+        LayoutAnchorHint { anchors }
+    }
+
+    #[test]
+    fn anchor_cache_bounds_view_count_to_max_anchor_views() {
+        trim_idle_anchor_cache();
+        let clock = crate::engine::ref_cache::ManualClock::install();
+        for view in 0..(MAX_ANCHOR_VIEWS as u64 + 10) {
+            clock.advance(Duration::from_millis(10));
+            store_cached_anchors(view, synthetic_hint("v", 4));
+        }
+        let (views, bytes) = anchor_cache_stats();
+        assert_eq!(views, MAX_ANCHOR_VIEWS);
+        assert!(bytes > 0 && bytes <= MAX_ANCHOR_CACHE_BYTES);
+        // Oldest views were evicted; newest views remain.
+        assert!(load_cached_anchors(0).is_none());
+        assert!(load_cached_anchors(MAX_ANCHOR_VIEWS as u64 + 9).is_some());
+        trim_idle_anchor_cache();
+    }
+
+    #[test]
+    fn anchor_cache_evicts_expired_entries_past_ttl() {
+        trim_idle_anchor_cache();
+        let clock = crate::engine::ref_cache::ManualClock::install();
+        store_cached_anchors(42, synthetic_hint("ttl", 3));
+        assert!(load_cached_anchors(42).is_some());
+        clock.advance(ANCHOR_CACHE_TTL + Duration::from_secs(1));
+        assert!(load_cached_anchors(42).is_none());
+        assert_eq!(anchor_cache_stats().0, 0);
+        trim_idle_anchor_cache();
+    }
+
+    #[test]
+    fn anchor_cache_respects_per_entry_cap_and_trim_idle() {
+        trim_idle_anchor_cache();
+        // Build a synthetic graph with > 10 non-mainline tips and cap to 5.
+        let mut commits = vec![RawCommitNode {
+            id: "main".to_string(),
+            parent_ids: vec!["root".to_string()],
+            timestamp: 100,
+            author_name: "A".to_string(),
+            author_email: "a@b".to_string(),
+            summary: "main".to_string(),
+        }];
+        for i in 0..10 {
+            commits.push(RawCommitNode {
+                id: format!("tip_{i}"),
+                parent_ids: vec!["root".to_string()],
+                timestamp: 50 + i as i64,
+                author_name: "A".to_string(),
+                author_email: "a@b".to_string(),
+                summary: format!("tip {i}"),
+            });
+        }
+        commits.push(RawCommitNode {
+            id: "root".to_string(),
+            parent_ids: vec![],
+            timestamp: 1,
+            author_name: "A".to_string(),
+            author_email: "a@b".to_string(),
+            summary: "root".to_string(),
+        });
+        let rows = LaneSolver::new(12).solve(&commits);
+        let capped = LayoutAnchorHint::from_rows_capped(&rows, 5);
+        assert_eq!(capped.len(), 5);
+        store_cached_anchors(7, capped);
+        assert_eq!(anchor_cache_stats().0, 1);
+        assert_eq!(trim_idle_anchor_cache(), 1);
+        assert_eq!(anchor_cache_stats(), (0, 0));
+    }
 }
