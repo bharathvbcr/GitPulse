@@ -2036,6 +2036,44 @@ impl GitReader {
         Self::read_file_blob(repo_path, file_path, commit_id, false)
     }
 
+    /// Reads a UTF-8 text blob bounded to `max_bytes` for syntax highlighting.
+    ///
+    /// `rev` accepts `":worktree"` (working tree file), `":index"` (stage-0 index
+    /// blob), or any valid commit/tree revision. Missing, binary (NUL-containing),
+    /// invalid UTF-8, symlink-escape, or oversized (`> max_bytes`) blobs return
+    /// `None` so callers can fall back to patch-fragment highlighting cleanly.
+    pub fn read_highlight_blob_text(
+        repo_path: &str,
+        file_path: &str,
+        rev: &str,
+        max_bytes: usize,
+    ) -> Option<String> {
+        let repo = validate_repo_git_safe(repo_path).ok()?;
+        sandbox_join(&repo, file_path).ok()?;
+        let cap = max_bytes as u64;
+        let bytes = match rev {
+            ":worktree" => {
+                let dest = sandbox_join_canonical(&repo, file_path).ok()?;
+                if !dest.is_file() {
+                    return None;
+                }
+                read_working_tree_file(&dest, cap).ok()?
+            }
+            ":index" => read_index_blob_capped(&repo, file_path, cap).ok()?,
+            other => {
+                crate::engine::git_writer::validate_oid_or_revision(other).ok()?;
+                if other.contains(':') {
+                    return None;
+                }
+                read_commit_blob_capped(&repo, other, file_path, cap).ok()?
+            }
+        };
+        if bytes.len() > max_bytes || bytes.contains(&0) {
+            return None;
+        }
+        String::from_utf8(bytes).ok()
+    }
+
     fn read_file_blob(
         repo_path: &str,
         file_path: &str,
@@ -5498,29 +5536,46 @@ fn ls_tree_records(
 /// into a `git show` object name (`:path` / `:0:path`): those DWIM globs and
 /// revisions, and a missing glob exits 0 with empty stdout.
 fn read_index_blob(repo: &Path, file_path: &str) -> Result<Vec<u8>, CommandError> {
+    read_index_blob_capped(repo, file_path, MAX_WORKING_TREE_BYTES)
+}
+
+fn read_index_blob_capped(
+    repo: &Path,
+    file_path: &str,
+    max_bytes: u64,
+) -> Result<Vec<u8>, CommandError> {
     let entries = ls_files_stage_records(repo, file_path)?;
     let entry = stage0_blob(&entries, file_path)?;
-    read_sized_blob(repo, &entry.oid)
+    read_sized_blob_capped(repo, &entry.oid, max_bytes)
 }
 
 /// Commit blob for `file_path` at `rev`. Uses `ls-tree` + `cat-file` rather
 /// than `git show {rev}:{path}`, which treats `*?[` in the path as globs.
 fn read_commit_blob(repo: &Path, rev: &str, file_path: &str) -> Result<Vec<u8>, CommandError> {
-    let entries = ls_tree_records(repo, rev, file_path)?;
-    let entry = tree_file_blob(&entries, file_path)?;
-    read_sized_blob(repo, &entry.oid)
+    read_commit_blob_capped(repo, rev, file_path, MAX_WORKING_TREE_BYTES)
 }
 
-fn read_sized_blob(repo: &Path, oid: &str) -> Result<Vec<u8>, CommandError> {
+fn read_commit_blob_capped(
+    repo: &Path,
+    rev: &str,
+    file_path: &str,
+    max_bytes: u64,
+) -> Result<Vec<u8>, CommandError> {
+    let entries = ls_tree_records(repo, rev, file_path)?;
+    let entry = tree_file_blob(&entries, file_path)?;
+    read_sized_blob_capped(repo, &entry.oid, max_bytes)
+}
+
+fn read_sized_blob_capped(repo: &Path, oid: &str, max_bytes: u64) -> Result<Vec<u8>, CommandError> {
     validate_oid(oid)?;
     let size: u64 = git_text(repo, &["cat-file", "-s", oid])?
         .trim()
         .parse()
         .map_err(|_| "Invalid Git object size".to_string())?;
-    if size > MAX_WORKING_TREE_BYTES {
+    if size > max_bytes {
         return Err(format!(
             "file exceeds the {} MB working-tree size limit",
-            MAX_WORKING_TREE_BYTES / (1024 * 1024)
+            max_bytes / (1024 * 1024)
         )
         .into());
     }

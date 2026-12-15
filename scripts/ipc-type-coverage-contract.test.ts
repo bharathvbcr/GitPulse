@@ -110,7 +110,6 @@ const UNCHECKED = new Map<string, { reason: string; orphanCommand?: string }>([
   ["RepoMapLoad", { reason: "repo map panel load; pending CONTRACTS row" }],
   ["SearchHit", { reason: "MarkDev / vault search hit; pending CONTRACTS row" }],
   ["ReflinkResult", { reason: "worktree CoW clone result; mirrored in src/lib/branches/types.ts" }],
-  ["SyntaxHighlightSpan", { reason: "syntax highlight IPC; pending CONTRACTS row" }],
   ["ToolConfigView", { reason: "mirrored in src/lib/tools/externalTools.ts — pending CONTRACTS row" }],
   ["ToolsStatus", { reason: "mirrored in src/lib/tools/externalTools.ts — pending CONTRACTS row" }],
   ["VerifyReport", { reason: "mirrored in src/lib/tools/externalTools.ts — pending CONTRACTS row" }],

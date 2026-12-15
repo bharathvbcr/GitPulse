@@ -98,6 +98,7 @@ const twoHunks=()=>[
 let answer={text:twoHunks(),truncated:false}, delayMs=0;
 const stagingCalls=[];
 fixtures.cmd_get_file_diff=async a=>{calls.push(a);if(delayMs)await new Promise(r=>setTimeout(r,delayMs));return answer;};
+fixtures.cmd_highlight_diff_files=()=>[];
 fixtures.cmd_stage_selective_patch=a=>{stagingCalls.push({kind:"stage",...a});return {policy:null,output:""};};
 fixtures.cmd_unstage_selective_patch=a=>{stagingCalls.push({kind:"unstage",...a});return {policy:null,output:""};};
 // Impact answers are per target so a check can hold one back; blobs are per path.

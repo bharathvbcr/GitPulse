@@ -726,6 +726,8 @@ pub fn run() {
             cmd_write_file_content,
             cmd_create_file,
             cmd_syntax_highlight,
+            cmd_highlight_diff_files,
+            cmd_syntax_highlight_batch,
             cmd_stage_file,
             cmd_change_index,
             cmd_unstage_file,

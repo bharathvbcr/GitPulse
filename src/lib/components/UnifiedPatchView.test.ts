@@ -24,4 +24,50 @@ describe("UnifiedPatchView", () => {
     expect(body).toContain("Show 400 more");
     expect(body).not.toContain("const line401");
   });
+
+  it("batches expanded files over syntaxHighlightBatch with createAsyncGuard and preserves inline review comments", () => {
+    expect(source).toContain("syntaxHighlightBatch(entries)");
+    expect(source).toContain("createAsyncGuard()");
+    expect(source).toContain("if (!guard.isLive()) return;");
+    expect(source).toContain("return () => guard.cancel();");
+    expect(source).toContain("tokenClass(tok.type)");
+
+    const patch = [
+      "diff --git a/src/a.ts b/src/a.ts",
+      "--- a/src/a.ts",
+      "+++ b/src/a.ts",
+      "@@ -1,1 +1,2 @@",
+      " const keep = 1;",
+      "+const added = 2;",
+      "diff --git a/src/b.rs b/src/b.rs",
+      "--- a/src/b.rs",
+      "+++ b/src/b.rs",
+      "@@ -1,1 +1,1 @@",
+      "+pub fn greet() {}",
+    ].join("\n");
+
+    const { body } = render(UnifiedPatchView, {
+      props: {
+        patch,
+        comments: [
+          {
+            id: "c1",
+            scopeKey: "pr:1",
+            filePath: "src/a.ts",
+            startLine: 2,
+            endLine: 2,
+            side: "new",
+            snippet: "+ const added = 2;",
+            note: "Looks good",
+            createdAt: 1700000000000,
+          },
+        ],
+      },
+    });
+    // Fallback tokenizeLine() renders syntax token classes immediately while IPC is in flight,
+    // and inline review comments remain intact.
+    expect(body).toContain("text-syntax-keyword");
+    expect(body).toContain("Looks good");
+    expect(body).toContain('data-testid="unified-inline-comment"');
+  });
 });

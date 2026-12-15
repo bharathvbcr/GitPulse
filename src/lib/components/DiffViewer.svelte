@@ -7,8 +7,21 @@
   import { parseHunkHeaderNumbers } from "../diff/patchBuilder";
   import { hostPlatform } from "../stores/platformStore";
   import { shortcutTextLabel } from "../ui/platformCopy";
-  import { composeLineSpans, shiftMatches, type DiffSpan, type Range } from "../diff/highlight";
-  import type { SupportedLanguage } from "../files/syntaxHighlight";
+  import {
+    composeLineSpans,
+    exceedsUtf8Bytes,
+    indexDiffHighlightResults,
+    MAX_BATCH_HIGHLIGHT_BYTES,
+    MAX_BATCH_HIGHLIGHT_FILES,
+    MAX_HIGHLIGHT_DOCUMENT_BYTES,
+    shiftMatches,
+    tokensFromSpans,
+    type DiffFileLineSpans,
+    type DiffSpan,
+    type Range,
+  } from "../diff/highlight";
+  import type { SupportedLanguage, SyntaxToken } from "../files/syntaxHighlight";
+  import { highlightDiffFiles, type DiffFileHighlightRequest } from "../syntax/client";
   import { get } from "svelte/store";
   import { densityStore } from "../stores/densityStore";
   import { interfaceStore } from "../stores/interfaceStore";
@@ -34,8 +47,10 @@
     language: SupportedLanguage,
     syntax: boolean,
     matches: Range[],
+    documentTokens?: readonly SyntaxToken[],
+    tokensRevision = 0,
   ): DiffSpan[] {
-    const sig = `${language}|${syntax ? 1 : 0}|${line.segments ? 1 : 0}|${matches
+    const sig = `${language}|${syntax ? 1 : 0}|${documentTokens ? tokensRevision : 0}|${line.segments ? 1 : 0}|${matches
       .map((r) => `${r.start}:${r.end}`)
       .join(",")}`;
     const hit = spanCache.get(line);
@@ -46,7 +61,7 @@
       line.segments,
       line.type === "del" ? "Removed" : "Added",
       matches,
-      { syntax },
+      { syntax, documentTokens },
     );
     spanCache.set(line, { sig, spans });
     return spans;
@@ -585,6 +600,8 @@
    */
   const currentFilePath = $derived($repoStore.selectedFilePath);
   const currentCommitId = $derived($repoStore.selectedCommitId);
+  const currentSelectionKind = $derived($repoStore.selectionKind);
+  const currentIsStaged = $derived($repoStore.selectedIsStaged);
   /** The comparison's base while one is on screen; a primitive, so effects re-run only when it moves. */
   const compareBase = $derived(
     $repoStore.selectionKind === "compare" ? $repoStore.selectedCompareBase : null,
@@ -779,6 +796,160 @@
 
   const syntaxAvailable = $derived(lines.length <= SYNTAX_MAX_LINES);
   const syntaxActive = $derived(syntaxOn && syntaxAvailable);
+
+  let diffHighlights = $state<Map<string, DiffFileLineSpans>>(new Map());
+  let diffHighlightRevision = $state(0);
+
+  $effect(() => {
+    const repo = $currentRepoPath;
+    const active = syntaxActive;
+    const currentOutline = outline;
+    const currentLines = lines;
+    const commitId = currentCommitId;
+    const baseId = compareBase;
+    const staged = currentIsStaged;
+    const selectionKind = currentSelectionKind;
+    const fallbackPath = currentFilePath;
+
+    if (!active || !repo || currentOutline.files.length === 0) {
+      untrack(() => {
+        if (diffHighlights.size > 0) {
+          diffHighlights = new Map();
+          diffHighlightRevision += 1;
+        }
+      });
+      return;
+    }
+
+    let oldRev: string | undefined;
+    let newRev: string | undefined;
+    if (selectionKind === "range") {
+      const [from, to] = (fallbackPath ?? "").split("...");
+      oldRev = from || undefined;
+      newRev = to || undefined;
+    } else if (baseId && commitId) {
+      oldRev = baseId;
+      newRev = commitId;
+    } else if (commitId) {
+      oldRev = `${commitId}^`;
+      newRev = commitId;
+    } else if (staged) {
+      oldRev = "HEAD";
+      newRev = ":index";
+    } else {
+      oldRev = ":index";
+      newRev = ":worktree";
+    }
+
+    const requests: DiffFileHighlightRequest[] = [];
+    let totalFallbackBytes = 0;
+
+    for (const section of currentOutline.files) {
+      if (requests.length >= MAX_BATCH_HIGHLIGHT_FILES) break;
+      if (section.binary) continue;
+      const filePath = section.path || fallbackPath || "";
+      if (!filePath) continue;
+
+      const oldSeen = new Set<number>();
+      const oldLines: number[] = [];
+      const oldCodeLines: string[] = [];
+      const newSeen = new Set<number>();
+      const newLines: number[] = [];
+      const newCodeLines: string[] = [];
+
+      for (let i = section.index; i < section.end; i += 1) {
+        const row = currentLines[i];
+        if (!row) continue;
+        if (row.type === "del") {
+          if (row.oldNo && row.oldNo > 0 && !oldSeen.has(row.oldNo)) {
+            oldSeen.add(row.oldNo);
+            oldLines.push(row.oldNo);
+            oldCodeLines.push(renderedText(row));
+          }
+        } else if (row.type === "add") {
+          if (row.newNo && row.newNo > 0 && !newSeen.has(row.newNo)) {
+            newSeen.add(row.newNo);
+            newLines.push(row.newNo);
+            newCodeLines.push(renderedText(row));
+          }
+        } else if (row.type === "ctx") {
+          if (row.newNo && row.newNo > 0 && !newSeen.has(row.newNo)) {
+            newSeen.add(row.newNo);
+            newLines.push(row.newNo);
+            newCodeLines.push(renderedText(row));
+          } else if (row.oldNo && row.oldNo > 0 && !oldSeen.has(row.oldNo)) {
+            oldSeen.add(row.oldNo);
+            oldLines.push(row.oldNo);
+            oldCodeLines.push(renderedText(row));
+          }
+        }
+      }
+
+      if (oldLines.length === 0 && newLines.length === 0) continue;
+
+      let fallbackOldCode: string | undefined;
+      if (oldCodeLines.length > 0) {
+        const joined = oldCodeLines.join("\n");
+        if (
+          !exceedsUtf8Bytes(joined, MAX_HIGHLIGHT_DOCUMENT_BYTES) &&
+          totalFallbackBytes + joined.length <= MAX_BATCH_HIGHLIGHT_BYTES
+        ) {
+          fallbackOldCode = joined;
+          totalFallbackBytes += joined.length;
+        }
+      }
+
+      let fallbackNewCode: string | undefined;
+      if (newCodeLines.length > 0) {
+        const joined = newCodeLines.join("\n");
+        if (
+          !exceedsUtf8Bytes(joined, MAX_HIGHLIGHT_DOCUMENT_BYTES) &&
+          totalFallbackBytes + joined.length <= MAX_BATCH_HIGHLIGHT_BYTES
+        ) {
+          fallbackNewCode = joined;
+          totalFallbackBytes += joined.length;
+        }
+      }
+
+      const req: DiffFileHighlightRequest = {
+        file_key: `${section.index}:${filePath}`,
+        file_path: filePath,
+        old_lines: oldLines,
+        new_lines: newLines,
+      };
+      if (section.oldPath) req.old_file_path = section.oldPath;
+      if (!section.created && oldRev) req.old_rev = oldRev;
+      if (!section.deleted && newRev) req.new_rev = newRev;
+      if (fallbackOldCode !== undefined) req.fallback_old_code = fallbackOldCode;
+      if (fallbackNewCode !== undefined) req.fallback_new_code = fallbackNewCode;
+      requests.push(req);
+    }
+
+    if (requests.length === 0) {
+      untrack(() => {
+        if (diffHighlights.size > 0) {
+          diffHighlights = new Map();
+          diffHighlightRevision += 1;
+        }
+      });
+      return;
+    }
+
+    const guard = createAsyncGuard();
+    void highlightDiffFiles(repo, requests)
+      .then((results) => {
+        if (!guard.isLive()) return;
+        untrack(() => {
+          diffHighlights = indexDiffHighlightResults(results);
+          diffHighlightRevision += 1;
+        });
+      })
+      .catch(() => {
+        // Keep sync tokenizeLine() fallback when IPC is unavailable or fails.
+      });
+
+    return () => guard.cancel();
+  });
 
   // --- search --------------------------------------------------------------
 
@@ -2167,7 +2338,42 @@
     const text = renderedText(line);
     const hits = matchesByLine.get(index);
     const ranges = hits ? shiftMatches(hits, markerOffset(line), text.length) : [];
-    return spansFor(line, text, languageForLine(index), syntaxActive, ranges);
+    let documentTokens: SyntaxToken[] | undefined;
+    if (
+      syntaxActive &&
+      diffHighlights.size > 0 &&
+      (line.type === "add" || line.type === "del" || line.type === "ctx")
+    ) {
+      const sec = sectionAt(outline, index);
+      const filePath = sec?.path || currentFilePath || "";
+      const fileKey = sec ? `${sec.index}:${filePath}` : "";
+      const fileSpans = fileKey ? diffHighlights.get(fileKey) : undefined;
+      if (fileSpans) {
+        const lineSpans =
+          line.type === "del"
+            ? line.oldNo
+              ? fileSpans.oldLines.get(line.oldNo)
+              : undefined
+            : line.type === "add"
+              ? line.newNo
+                ? fileSpans.newLines.get(line.newNo)
+                : undefined
+              : (line.newNo ? fileSpans.newLines.get(line.newNo) : undefined) ??
+                (line.oldNo ? fileSpans.oldLines.get(line.oldNo) : undefined);
+        if (lineSpans) {
+          documentTokens = tokensFromSpans(text, lineSpans);
+        }
+      }
+    }
+    return spansFor(
+      line,
+      text,
+      languageForLine(index),
+      syntaxActive,
+      ranges,
+      documentTokens,
+      diffHighlightRevision,
+    );
   }
 
   /**

@@ -188,4 +188,20 @@ describe("DiffViewer source contracts", () => {
     expect(source).toContain('event.key === "F12"');
     expect(source).toContain("pendingDiffGdPrefix");
   });
+
+  it("batches whole-file Rust syntax highlighting with createAsyncGuard cancellation and preserves overlays", () => {
+    expect(source).toContain("highlightDiffFiles(");
+    expect(source).toContain("SYNTAX_MAX_LINES = 60_000");
+    expect(source).toContain("{ syntax, documentTokens }");
+    // The batch highlight effect must guard stale responses and stay off $repoStore.
+    const at = source.indexOf("highlightDiffFiles(repo, requests)");
+    expect(at).toBeGreaterThan(-1);
+    const start = source.lastIndexOf("$effect(() => {", at);
+    const end = source.indexOf("\n  });\n", at);
+    const effectBody = source.slice(start, end);
+    expect(effectBody).toContain("createAsyncGuard()");
+    expect(effectBody).toContain("if (!guard.isLive()) return;");
+    expect(effectBody).toContain("return () => guard.cancel();");
+    expect(effectBody).not.toContain("$repoStore");
+  });
 });

@@ -375,6 +375,8 @@
     "allow-cmd-storage-stale-worktrees",
     "allow-cmd-submodule-change",
     "allow-cmd-syntax-highlight",
+    "allow-cmd-highlight-diff-files",
+    "allow-cmd-syntax-highlight-batch",
     "allow-cmd-system-permissions-status",
     "allow-cmd-tag-cleanup-plan",
     "allow-cmd-take-pending-open",

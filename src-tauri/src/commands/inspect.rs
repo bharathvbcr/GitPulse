@@ -325,6 +325,29 @@ pub async fn cmd_syntax_highlight(
     off_thread(move || crate::syntax::highlight(&language, &code).map_err(CommandError::from)).await
 }
 
+/// Batch syntax highlight for local diff files: loads full old/new git blobs
+/// when available (up to 1 MiB per file), runs `syntax::highlight()` in
+/// parallel with `rayon` inside `off_thread`, and slices exact UTF-16 spans for
+/// the requested 1-based line numbers.
+#[tauri::command(async)]
+pub async fn cmd_highlight_diff_files(
+    repo_path: String,
+    requests: Vec<crate::syntax::DiffFileHighlightRequest>,
+) -> Result<Vec<crate::syntax::DiffFileHighlightResult>, IpcError> {
+    off_thread(move || crate::syntax::highlight_diff_files(&repo_path, requests)).await
+}
+
+/// Batch syntax highlight for remote/patch fragments (`UnifiedPatchView`):
+/// highlights all expanded file fragments in parallel on the `rayon` thread
+/// pool inside `off_thread` and returns per-file line-indexed UTF-16 spans in
+/// one IPC response.
+#[tauri::command(async)]
+pub async fn cmd_syntax_highlight_batch(
+    entries: Vec<crate::syntax::BatchHighlightEntry>,
+) -> Result<Vec<crate::syntax::BatchHighlightResult>, IpcError> {
+    off_thread(move || crate::syntax::highlight_batch(entries).map_err(CommandError::from)).await
+}
+
 #[tauri::command(async)]
 pub fn cmd_detect_language(file_path: String) -> LanguageInfo {
     LanguageDetector::detect_from_path(&file_path)

@@ -169,6 +169,36 @@ describe("composeSpans / composeLineSpans", () => {
     expect(tokens).toEqual(documentTokens);
   });
 
+  it("uses Rust documentTokens even when JS detectLanguageFromPath falls back to plaintext", () => {
+    const swiftTokens = [
+      { text: "struct", type: "keyword" as const },
+      { text: " ", type: "text" as const },
+      { text: "User", type: "type" as const },
+    ];
+    expect(resolveLineTokens("struct User", "plaintext", { documentTokens: swiftTokens })).toEqual(
+      swiftTokens,
+    );
+    // Explicit syntax: false still suppresses highlighting.
+    expect(
+      resolveLineTokens("struct User", "plaintext", { syntax: false, documentTokens: swiftTokens }),
+    ).toEqual([{ text: "struct User", type: "text" }]);
+  });
+
+  it("preserves word-diff and search overlays when composing Rust multi-line comment documentTokens", () => {
+    const before = "  const oldName = 1;";
+    const after = "  const newName = 1;";
+    const diff = computeWordDiff(before, after);
+    // Rust whole-blob pass marked this entire line as inside a multi-line comment.
+    const documentTokens = [{ text: after, type: "comment" as const }];
+    const spans = composeLineSpans(after, "typescript", diff.modified_segments, "Added", [{ start: 2, end: 7 }], {
+      documentTokens,
+    });
+    expect(text(spans)).toBe(after);
+    expect(spans.every((s) => s.token === "comment")).toBe(true);
+    expect(spans.some((s) => s.changed)).toBe(true);
+    expect(spans.some((s) => s.match)).toBe(true);
+  });
+
   it("reproduces the line for every language it claims to support", () => {
     const samples: Array<[string, string]> = [
       ["typescript", "export const x: number = 1; // c"],

@@ -1,7 +1,24 @@
 <script lang="ts">
   import { ChevronDown, ChevronRight, FileDiff, Filter, MessageSquarePlus, Trash2 } from "@lucide/svelte";
+  import { untrack } from "svelte";
   import { splitUnifiedPatch, type UnifiedFileStatus } from "../diff/unifiedPatch";
   import type { AddReviewCommentInput, ReviewComment, ReviewCommentSide } from "../diff/reviewComments";
+  import { createAsyncGuard } from "../async/guard";
+  import { detectLanguageFromPath, tokenClass, tokenizeLine, type SyntaxToken } from "../files/syntaxHighlight";
+  import {
+    exceedsUtf8Bytes,
+    indexBatchHighlightResults,
+    MAX_BATCH_HIGHLIGHT_BYTES,
+    MAX_BATCH_HIGHLIGHT_FILES,
+    MAX_HIGHLIGHT_CHARS,
+    MAX_HIGHLIGHT_DOCUMENT_BYTES,
+    tokensFromSpans,
+  } from "../diff/highlight";
+  import {
+    syntaxHighlightBatch,
+    type BatchHighlightEntry,
+    type SyntaxHighlightSpan,
+  } from "../syntax/client";
 
   interface Props {
     patch: string;
@@ -87,6 +104,9 @@
 
   let expandedMap = $state<Record<string, boolean>>({});
   let lineLimits = $state<Record<string, number>>({});
+  let batchHighlights = $state<Map<string, Map<number, readonly SyntaxHighlightSpan[]>>>(new Map());
+  let highlightedLimits = new Map<string, number>();
+  let lastHighlightedPatch = "";
 
   const MAX_LINES_PER_FILE = 400;
   const LINE_CHUNK_SIZE = 400;
@@ -107,7 +127,106 @@
     expandedMap = initial;
     lineLimits = {};
     fileFilter = "";
+    batchHighlights = new Map();
+    highlightedLimits = new Map();
+    lastHighlightedPatch = patch;
   });
+
+  $effect(() => {
+    const currentPatch = patch;
+    const currentFiles = files;
+    // Read expandedMap and lineLimits so expanding files or showing more lines
+    // batches all newly visible files into a single Rust IPC call.
+    const currentExpanded = expandedMap;
+    const currentLimits = lineLimits;
+    if (currentFiles.length === 0) return;
+
+    const entries: BatchHighlightEntry[] = [];
+    const requestedLimits = new Map<string, number>();
+    let totalBytes = 0;
+
+    for (let i = 0; i < currentFiles.length; i += 1) {
+      if (entries.length >= MAX_BATCH_HIGHLIGHT_FILES) break;
+      const file = currentFiles[i];
+      if (file.binary || file.hunks.length === 0) continue;
+      const key = `${i}:${file.path}`;
+      const open =
+        key in currentExpanded
+          ? currentExpanded[key]
+          : currentFiles.length <= defaultExpandLimit || i < 2;
+      if (!open) continue;
+
+      const limit = Math.min(currentLimits[key] ?? MAX_LINES_PER_FILE, MAX_RENDERED_LINES_PER_FILE);
+      const totalLines = file.hunks.reduce((acc, h) => acc + h.lines.length, 0);
+      const shownLines = Math.min(limit, totalLines);
+      if (shownLines === 0) continue;
+      if (currentPatch === lastHighlightedPatch && (highlightedLimits.get(key) ?? 0) >= shownLines) {
+        continue;
+      }
+
+      const codeLines: string[] = [];
+      for (const hunk of file.hunks) {
+        for (const line of hunk.lines) {
+          if (codeLines.length >= shownLines) break;
+          codeLines.push(line.kind === "meta" ? "" : line.text);
+        }
+        if (codeLines.length >= shownLines) break;
+      }
+      const code = codeLines.join("\n");
+      if (code.length === 0 || exceedsUtf8Bytes(code, MAX_HIGHLIGHT_DOCUMENT_BYTES)) continue;
+      const approxBytes = code.length;
+      if (totalBytes + approxBytes > MAX_BATCH_HIGHLIGHT_BYTES) break;
+      totalBytes += approxBytes;
+
+      entries.push({
+        file_key: key,
+        language_hint: file.path,
+        code,
+      });
+      requestedLimits.set(key, shownLines);
+    }
+
+    if (entries.length === 0) return;
+    const guard = createAsyncGuard();
+    void syntaxHighlightBatch(entries)
+      .then((results) => {
+        if (!guard.isLive()) return;
+        const indexed = indexBatchHighlightResults(results);
+        untrack(() => {
+          const next = new Map(batchHighlights);
+          for (const [fileKey, lineMap] of indexed) {
+            next.set(fileKey, lineMap);
+            const shown = requestedLimits.get(fileKey);
+            if (shown !== undefined) highlightedLimits.set(fileKey, shown);
+          }
+          batchHighlights = next;
+        });
+      })
+      .catch(() => {
+        // Fallback tokenizeLine() stays active when IPC is unavailable or fails.
+      });
+
+    return () => guard.cancel();
+  });
+
+  function tokensForLine(
+    fileKey: string,
+    filePath: string,
+    flatLineIdx: number,
+    lineKind: string,
+    text: string,
+  ): SyntaxToken[] {
+    if (text.length === 0) return [];
+    if (lineKind === "meta" || text.length > MAX_HIGHLIGHT_CHARS) {
+      return [{ text, type: "text" }];
+    }
+    const fileMap = batchHighlights.get(fileKey);
+    if (fileMap !== undefined) {
+      const spans = fileMap.get(flatLineIdx);
+      return spans ? tokensFromSpans(text, spans) : [{ text, type: "text" }];
+    }
+    return tokenizeLine(text, detectLanguageFromPath(filePath));
+  }
 
   function isExpanded(key: string): boolean {
     if (key in expandedMap) return expandedMap[key];
@@ -300,7 +419,7 @@
                         <span class="w-10 shrink-0 px-1.5 text-right select-none opacity-60">{line.oldLine ?? ""}</span>
                         <span class="w-10 shrink-0 pr-2 pl-1.5 text-right select-none opacity-60">{line.newLine ?? ""}</span>
                         <span class="w-5 shrink-0 text-center select-none">{line.kind === "add" ? "+" : line.kind === "del" ? "-" : line.kind === "meta" ? "\\" : " "}</span>
-                        <span class="px-1.5 flex-1">{line.text}</span>
+                        <span class="px-1.5 flex-1">{#each tokensForLine(key, file.path, priorLines + lineIdx, line.kind, line.text) as tok, tokIdx (tokIdx)}<span class={tokenClass(tok.type)}>{tok.text}</span>{/each}</span>
                       </div>
                       {#each lineComments as c (c.id)}
                         <div class="mx-4 my-1 flex items-start justify-between gap-2 rounded border border-accent/35 bg-accent/10 px-2.5 py-1.5 font-sans text-micro text-textPrimary" data-testid="unified-inline-comment">

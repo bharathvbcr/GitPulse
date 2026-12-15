@@ -21,10 +21,16 @@ import {
   type SyntaxToken,
   type TokenType,
 } from "../files/syntaxHighlight";
-import { syntaxHighlight, type TreeSitterSpan } from "../syntax/client";
+import {
+  syntaxHighlight,
+  type BatchHighlightResult,
+  type DiffFileHighlightResult,
+  type SyntaxHighlightSpan,
+  type TreeSitterSpan,
+} from "../syntax/client";
 import type { DiffChunkKind, DiffSegment } from "./wordDiff";
 
-export type { TreeSitterSpan };
+export type { SyntaxHighlightSpan, TreeSitterSpan };
 
 export interface Range {
   start: number;
@@ -80,6 +86,18 @@ export function usesBackendHighlight(language: SupportedLanguage): boolean {
  * copies megabytes across IPC to be told no.
  */
 export const MAX_HIGHLIGHT_DOCUMENT_BYTES = 1024 * 1024;
+
+/**
+ * Maximum combined UTF-8 bytes sent in one batch highlight IPC call.
+ * Mirrors `MAX_BATCH_HIGHLIGHT_BYTES` in `src-tauri/src/syntax/mod.rs`.
+ */
+export const MAX_BATCH_HIGHLIGHT_BYTES = 8 * 1024 * 1024;
+
+/**
+ * Maximum file entries sent in one batch highlight IPC call.
+ * Mirrors `MAX_BATCH_HIGHLIGHT_FILES` in `src-tauri/src/syntax/mod.rs`.
+ */
+export const MAX_BATCH_HIGHLIGHT_FILES = 256;
 
 /**
  * Whether `text` encodes to more than `limit` UTF-8 bytes, without encoding it.
@@ -289,13 +307,17 @@ export function resolveLineTokens(
   options: { syntax?: boolean; documentTokens?: readonly SyntaxToken[] } = {},
 ): SyntaxToken[] {
   if (text.length === 0) return [];
-  const wantSyntax =
-    options.syntax !== false && language !== "plaintext" && text.length <= MAX_HIGHLIGHT_CHARS;
-  if (!wantSyntax) return [{ text, type: "text" }];
+  if (options.syntax === false || text.length > MAX_HIGHLIGHT_CHARS) {
+    return [{ text, type: "text" }];
+  }
+  // Backend Rust highlighting covers 100+ languages (including Swift, Kotlin,
+  // Java, Ruby, HCL, etc.) that `detectLanguageFromPath` maps to "plaintext",
+  // so valid `documentTokens` must win even when `language === "plaintext"`.
   if (options.documentTokens) {
     const joined = options.documentTokens.map((t) => t.text).join("");
-    return joined === text ? [...options.documentTokens] : tokenizeLine(text, language);
+    if (joined === text) return [...options.documentTokens];
   }
+  if (language === "plaintext") return [{ text, type: "text" }];
   return tokenizeLine(text, language);
 }
 
@@ -417,6 +439,47 @@ export async function highlightDocument(
   } catch {
     return null;
   }
+}
+
+/** Indexed line spans for one diff file (1-based line number -> line-local UTF-16 spans). */
+export interface DiffFileLineSpans {
+  oldLines: Map<number, readonly SyntaxHighlightSpan[]>;
+  newLines: Map<number, readonly SyntaxHighlightSpan[]>;
+  usedFallback: boolean;
+}
+
+/** Indexes `cmd_highlight_diff_files` results by `file_key` for O(1) row lookup. */
+export function indexDiffHighlightResults(
+  results: readonly DiffFileHighlightResult[],
+): Map<string, DiffFileLineSpans> {
+  const byFile = new Map<string, DiffFileLineSpans>();
+  for (const res of results) {
+    const oldLines = new Map<number, readonly SyntaxHighlightSpan[]>();
+    for (const entry of res.old_lines) {
+      oldLines.set(entry.line, entry.spans);
+    }
+    const newLines = new Map<number, readonly SyntaxHighlightSpan[]>();
+    for (const entry of res.new_lines) {
+      newLines.set(entry.line, entry.spans);
+    }
+    byFile.set(res.file_key, { oldLines, newLines, usedFallback: res.used_fallback });
+  }
+  return byFile;
+}
+
+/** Indexes `cmd_syntax_highlight_batch` results by `file_key` -> 0-based line index -> spans. */
+export function indexBatchHighlightResults(
+  results: readonly BatchHighlightResult[],
+): Map<string, Map<number, readonly SyntaxHighlightSpan[]>> {
+  const byFile = new Map<string, Map<number, readonly SyntaxHighlightSpan[]>>();
+  for (const res of results) {
+    const lineMap = new Map<number, readonly SyntaxHighlightSpan[]>();
+    for (const entry of res.lines) {
+      lineMap.set(entry.line, entry.spans);
+    }
+    byFile.set(res.file_key, lineMap);
+  }
+  return byFile;
 }
 
 /**
