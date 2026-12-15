@@ -17,7 +17,11 @@ import {
 import type { LiveRefreshOutcome } from "./types";
 
 const warnings = vi.hoisted(() => vi.fn());
+const disabled = vi.hoisted(() => ({ current: [] as string[] }));
 vi.mock("../diagnostics/diagnostics", () => ({ diagnostics: { warn: warnings } }));
+vi.mock("../features/featureStore", () => ({
+  disabledFeatures: () => disabled.current,
+}));
 
 function outcome(
   decision: LiveRefreshOutcome["decision"],
@@ -916,5 +920,24 @@ describe("liveIndex controller", () => {
     expect(maybeRefresh.mock.calls.length).toBeGreaterThan(0);
     expect(maybeRefresh.mock.calls.every((call) => call[1] === false)).toBe(true);
     index.reset();
+  });
+
+  it.each([
+    ["view:code"],
+    ["section:code:map"],
+    ["bg:devmap-live-refresh"],
+  ])("skips onRepoChanged when %s is disabled", async (featureId) => {
+    disabled.current = [featureId];
+    try {
+      const maybeRefresh = vi.fn(async () => outcome("refresh"));
+      const index = createLiveIndex({ debounceMs: 0, maybeRefresh });
+      index.onRepoChanged("/repo");
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(maybeRefresh).not.toHaveBeenCalled();
+      expect(index.get("/repo").phase).toBe("idle");
+      index.reset();
+    } finally {
+      disabled.current = [];
+    }
   });
 });

@@ -362,7 +362,7 @@ pub struct BrokenLink {
 }
 
 /// Summary of the vault currently cached for a repo.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct DocsStatus {
     pub note_count: u32,
@@ -381,6 +381,28 @@ pub struct DocsStatus {
 /// Builds (or rebuilds) the vault for `repo_path` from tracked markdown files.
 pub fn refresh(repo_path: &str) -> Result<DocsStatus, CommandError> {
     Ok(load_vault(repo_path, true)?.status.clone())
+}
+
+/// Whether background document vault refreshes are enabled (`view:code`,
+/// `section:code:map`, and `bg:docs-live-refresh` are all on).
+pub fn background_refresh_enabled() -> bool {
+    crate::tool_config::feature_enabled("view:code")
+        && crate::tool_config::feature_enabled("section:code:map")
+        && crate::tool_config::feature_enabled("bg:docs-live-refresh")
+}
+
+/// Runs [`refresh`] for background triggers only when the docs/code-map
+/// features are enabled; otherwise returns an empty status without touching
+/// the repository.
+pub fn refresh_background_gated(repo_path: &str) -> Result<DocsStatus, CommandError> {
+    refresh_background_if(repo_path, background_refresh_enabled())
+}
+
+fn refresh_background_if(repo_path: &str, enabled: bool) -> Result<DocsStatus, CommandError> {
+    if !enabled {
+        return Ok(DocsStatus::default());
+    }
+    refresh(repo_path)
 }
 
 /// Drops a cached vault so the next query rebuilds.
@@ -1664,6 +1686,13 @@ mod tests {
         assert!(!active.vault.search("Plan", 10).is_empty());
         // Next query transparently rebuilds into the cache.
         assert!(!search(path, "Plan", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn background_refresh_skips_without_touching_repo_when_disabled() {
+        let status = refresh_background_if("/nonexistent/repo/path", false)
+            .expect("disabled background refresh should return empty status");
+        assert_eq!(status, DocsStatus::default());
     }
 }
 

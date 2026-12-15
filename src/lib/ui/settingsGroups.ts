@@ -41,19 +41,6 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   },
   { section: "appearance", label: "Motion", settings: ["motion", "high-refresh"] },
   { section: "appearance", label: "Density", settings: ["density"] },
-  {
-    section: "appearance",
-    label: "Terminal",
-    settings: [
-      "terminal-screen-reader",
-      "terminal-gpu",
-      "terminal-option-as-meta",
-      "terminal-smooth-wheel",
-      "terminal-copy-on-select",
-      "terminal-agent-composer",
-      "terminal-scrollback",
-    ],
-  },
   { section: "appearance", label: "Interface", settings: ["timestamps", "branch-rows", "coach-marks", "walkthrough-replay"] },
 
   {
@@ -84,6 +71,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   { section: "terminal", label: "Font & scrollback", settings: ["terminal-type"] },
   { section: "terminal", label: "Input & rendering", settings: ["terminal-input"] },
   { section: "profiles", label: "Workspace presets", settings: ["profiles-presets"] },
+  { section: "profiles", label: "Saved profiles", settings: ["profiles-saved"] },
   { section: "profiles", label: "Export & import", settings: ["profiles-portable"] },
 
   { section: "keybindings", label: "Keybindings", settings: ["keybindings-editor"] },

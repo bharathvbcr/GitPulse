@@ -1,4 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
+const disabled = vi.hoisted(() => ({ current: [] as string[] }));
+vi.mock("../features/featureStore", () => ({
+  disabledFeatures: () => disabled.current,
+}));
 import {
   createMetric,
   createMetricRegistry,
@@ -1109,5 +1113,25 @@ describe("cost-derived refresh floor", () => {
     await metric.refresh(REPO);
     await settle();
     expect(source.calls).toHaveLength(2);
+  });
+
+  it("skips MetricRegistry.invalidate when view:insights is disabled", async () => {
+    const c = fakeClock();
+    const source = counting();
+    const metric = createMetric({ name: "loc", measure: source.measure, debounceMs: 10, minIntervalMs: 50 }, c.clock);
+    const registry = createMetricRegistry();
+    registry.register(metric as never);
+    metric.subscribe(REPO, () => {});
+    await settle();
+    const before = source.calls.length;
+    disabled.current = ["view:insights"];
+    try {
+      registry.invalidate(REPO);
+      c.advance(1_000);
+      await settle();
+      expect(source.calls).toHaveLength(before);
+    } finally {
+      disabled.current = [];
+    }
   });
 });

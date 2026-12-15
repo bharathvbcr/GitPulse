@@ -346,52 +346,6 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     keywords: "animation animations transition accessibility vestibular reduce motion",
   },
   {
-    id: "terminal-screen-reader",
-    section: "appearance",
-    label: "Terminal screen reader support",
-    keywords: "terminal screen reader voiceover accessibility a11y announce assistive shell console",
-  },
-  {
-    id: "terminal-option-as-meta",
-    section: "appearance",
-    label: "Option as Meta in terminals",
-    keywords:
-      "terminal option alt meta mac macos keyboard layout at sign german word motion escape b f shell console",
-    requires: "macos",
-  },
-  {
-    id: "terminal-gpu",
-    section: "appearance",
-    label: "GPU terminal rendering",
-    keywords: "terminal gpu webgl hardware acceleration renderer rendering draw cpu performance glitch shell console",
-  },
-  {
-    id: "terminal-smooth-wheel",
-    section: "appearance",
-    label: "Smooth mouse-wheel scrolling",
-    keywords: "terminal smooth mouse wheel scroll scrolling glide animate animation notch trackpad shell console",
-  },
-  {
-    id: "terminal-copy-on-select",
-    section: "appearance",
-    label: "Select to copy in terminals",
-    keywords: "terminal select to copy selection auto copy mouse highlight clipboard xterm shell console",
-  },
-  {
-    id: "terminal-agent-composer",
-    section: "appearance",
-    label: "Prompt box under agent terminals",
-    keywords:
-      "terminal agent prompt box composer input field message claude codex dictation voice typing proofread devtype writing tools send",
-  },
-  {
-    id: "terminal-scrollback",
-    section: "appearance",
-    label: "Terminal scrollback",
-    keywords:
-      "terminal scrollback history rows lines buffer memory ram agent shell console output scroll back",
-  },
-  {
     id: "timestamps",
     section: "appearance",
     label: "Timestamps",
@@ -505,7 +459,7 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     id: "features-background",
     section: "features",
     label: "Turn background work off",
-    keywords: "disable stop ci watch verification sweep code map live refresh devmap polling gh github actions background worker",
+    keywords: "disable stop ci watch verification sweep code map live refresh devmap docs markdown vault polling gh github actions background worker",
   },
   {
     id: "graph-width",
@@ -767,19 +721,27 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     id: "terminal-type",
     section: "terminal",
     label: "Terminal font size & scrollback",
-    keywords: "terminal font size text scrollback rows lines buffer history shell agent session memory",
+    keywords:
+      "terminal font size text scrollback scroll back rows lines buffer history shell agent session memory ram output console",
   },
   {
     id: "terminal-input",
     section: "terminal",
     label: "Terminal input & rendering",
-    keywords: "terminal copy select option alt meta smooth wheel scroll webgl gpu renderer hardware screen reader voiceover accessibility",
+    keywords:
+      "terminal copy select auto copy selection clipboard xterm prompt box composer input field message claude codex dictation voice typing proofread writing tools option alt meta mac macos keyboard layout german word motion escape smooth mouse wheel scroll scrolling glide notch trackpad webgl gpu renderer rendering hardware acceleration cpu performance glitch screen reader voiceover accessibility a11y announce assistive shell console",
   },
   {
     id: "profiles-presets",
     section: "profiles",
     label: "Workspace presets",
     keywords: "preset presets full agentic pure git minimal workspace profile apply",
+  },
+  {
+    id: "profiles-saved",
+    section: "profiles",
+    label: "Saved profiles",
+    keywords: "saved profiles imported workspace profile switch apply delete remove list",
   },
   {
     id: "profiles-portable",

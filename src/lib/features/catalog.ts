@@ -42,6 +42,12 @@ export const BACKGROUND_FEATURES: readonly BackgroundFeature[] = [
     summary:
       "Rebuilds the code map when files change. Manual builds and worktree seeding still run.",
   },
+  {
+    id: "bg:docs-live-refresh",
+    label: "Docs live refresh",
+    summary:
+      "Rebuilds the document vault when tracked markdown files change. Opening a document manually still refreshes it.",
+  },
 ];
 
 /**

@@ -3,8 +3,12 @@ import { onDocsRepoChanged, resetDocsVaultRefresh, setDocsVaultRefreshScope } fr
 
 const refresh = vi.hoisted(() => vi.fn<(path: string) => Promise<void>>());
 const warn = vi.hoisted(() => vi.fn());
+const disabled = vi.hoisted(() => ({ current: [] as string[] }));
 vi.mock("./client", () => ({ docsRefresh: refresh }));
 vi.mock("../diagnostics/diagnostics", () => ({ diagnostics: { warn } }));
+vi.mock("../features/featureStore", () => ({
+  disabledFeatures: () => disabled.current,
+}));
 
 function deferred() {
   let resolve!: () => void;
@@ -138,5 +142,20 @@ describe("background document refresh", () => {
     resetDocsVaultRefresh();
     await vi.advanceTimersByTimeAsync(10_000);
     expect(refresh).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["view:code"],
+    ["section:code:map"],
+    ["bg:docs-live-refresh"],
+  ])("skips background docs refresh when %s is disabled", async (featureId) => {
+    disabled.current = [featureId];
+    try {
+      onDocsRepoChanged("/repo");
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(refresh).not.toHaveBeenCalled();
+    } finally {
+      disabled.current = [];
+    }
   });
 });

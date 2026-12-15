@@ -104,39 +104,72 @@
         onchange={(e) => interfaceStore.setTerminalAgentScrollback(Number((e.currentTarget as HTMLInputElement).value))}
       />
     </div>
+    <p class="text-micro text-textMuted">
+      Rows of history each terminal keeps. Lowering a value trims open terminals at once.
+    </p>
   </section>
 {:else}
-  <section class="gp-card p-4 flex flex-col gap-2">
+  <section class="gp-card p-4 flex flex-col gap-3">
     <h3 class="gp-label">Input &amp; Rendering</h3>
-    <Checkbox
-      label="Copy selected text automatically"
-      checked={$interfaceStore.terminalCopyOnSelect}
-      onchange={(next) => interfaceStore.setTerminalCopyOnSelect(next)}
-    />
-    <Checkbox
-      label="Prompt box under agent terminals (for dictation and proofreading)"
-      checked={$interfaceStore.terminalAgentComposer}
-      onchange={(next) => interfaceStore.setTerminalAgentComposer(next)}
-    />
-    <Checkbox
-      label={`Treat ${$hostPlatform.os === "macos" ? "Option" : "Alt"} as Meta`}
-      checked={$interfaceStore.terminalOptionAsMeta}
-      onchange={(next) => interfaceStore.setTerminalOptionAsMeta(next)}
-    />
-    <Checkbox
-      label="Smooth wheel scrolling"
-      checked={$interfaceStore.terminalSmoothWheel}
-      onchange={(next) => interfaceStore.setTerminalSmoothWheel(next)}
-    />
-    <Checkbox
-      label="Hardware-accelerated WebGL terminal renderer"
-      checked={$interfaceStore.terminalGpu}
-      onchange={(next) => interfaceStore.setTerminalGpu(next)}
-    />
-    <Checkbox
-      label="Screen-reader accessibility tree (VoiceOver)"
-      checked={$interfaceStore.terminalScreenReader}
-      onchange={(next) => interfaceStore.setTerminalScreenReader(next)}
-    />
+    <div class="flex flex-col gap-0.5">
+      <Checkbox
+        label="Copy selected text automatically"
+        checked={$interfaceStore.terminalCopyOnSelect}
+        onchange={(next) => interfaceStore.setTerminalCopyOnSelect(next)}
+      />
+      <p class="text-micro text-textMuted pl-6">
+        Selecting text in a terminal copies it to your clipboard on mouse release, stripping trailing padding. Applies to open terminals at once.
+      </p>
+    </div>
+    <div class="flex flex-col gap-0.5">
+      <Checkbox
+        label="Prompt box under agent terminals (for dictation and proofreading)"
+        checked={$interfaceStore.terminalAgentComposer}
+        onchange={(next) => interfaceStore.setTerminalAgentComposer(next)}
+      />
+      <p class="text-micro text-textMuted pl-6">
+        Adds an editable text field under Claude, Codex, and other agent sessions so dictation and writing tools work. Return sends to the agent.
+      </p>
+    </div>
+    <div class="flex flex-col gap-0.5">
+      <Checkbox
+        label={`Treat ${$hostPlatform.os === "macos" ? "Option" : "Alt"} as Meta`}
+        checked={$interfaceStore.terminalOptionAsMeta}
+        onchange={(next) => interfaceStore.setTerminalOptionAsMeta(next)}
+      />
+      <p class="text-micro text-textMuted pl-6">
+        Moves by word and reaches shell and agent shortcuts instead of typing symbols. Turn off if your keyboard layout needs Option for characters like @.
+      </p>
+    </div>
+    <div class="flex flex-col gap-0.5">
+      <Checkbox
+        label="Smooth wheel scrolling"
+        checked={$interfaceStore.terminalSmoothWheel}
+        onchange={(next) => interfaceStore.setTerminalSmoothWheel(next)}
+      />
+      <p class="text-micro text-textMuted pl-6">
+        Glides mouse-wheel notches smoothly; trackpads always scroll directly and reduced motion turns the glide off.
+      </p>
+    </div>
+    <div class="flex flex-col gap-0.5">
+      <Checkbox
+        label="Hardware-accelerated WebGL terminal renderer"
+        checked={$interfaceStore.terminalGpu}
+        onchange={(next) => interfaceStore.setTerminalGpu(next)}
+      />
+      <p class="text-micro text-textMuted pl-6">
+        Draws visible terminals with WebGL to keep fast agent output off the UI main thread. Turn off if text renders incorrectly on your GPU.
+      </p>
+    </div>
+    <div class="flex flex-col gap-0.5">
+      <Checkbox
+        label="Screen-reader accessibility tree (VoiceOver)"
+        checked={$interfaceStore.terminalScreenReader}
+        onchange={(next) => interfaceStore.setTerminalScreenReader(next)}
+      />
+      <p class="text-micro text-textMuted pl-6">
+        Builds an accessible row-by-row tree of the terminal grid and announces new output. Off by default to avoid overhead during continuous output.
+      </p>
+    </div>
   </section>
 {/if}

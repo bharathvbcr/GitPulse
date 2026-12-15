@@ -1004,7 +1004,7 @@
           await typeSearch("");
           tab("profiles").click();
           await wait(400);
-          check("Profiles has a pill per card", pills().map((b) => b.textContent.trim()).join("|") === "Workspace presets|Export & import");
+          check("Profiles has a pill per card", pills().map((b) => b.textContent.trim()).join("|") === "Workspace presets|Saved profiles|Export & import");
           tab("agents").click();
           await wait(60);
           await wait(1500);

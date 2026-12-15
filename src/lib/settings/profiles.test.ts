@@ -79,6 +79,10 @@ describe("profiles export/import and presets", () => {
 
   it("defines distinct built-in onboarding presets", () => {
     expect(WORKSPACE_PRESETS.map((p) => p.id)).toEqual(["full-agentic", "pure-git", "minimal"]);
+    const minimal = WORKSPACE_PRESETS.find((p) => p.id === "minimal");
+    expect(minimal?.disabledFeatures).toEqual(
+      expect.arrayContaining(["view:insights", "bg:devmap-live-refresh", "bg:docs-live-refresh"]),
+    );
   });
 
   it("only turns off ids the one grammar knows, and never a hide or a pinned id", () => {

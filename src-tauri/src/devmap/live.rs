@@ -1172,26 +1172,42 @@ pub fn maybe_refresh(repo_path: &str, repo_changed: bool) -> LiveRefreshOutcome 
 /// status probe is bounded the same way: it runs on its own thread and the call
 /// waits at most [`PROBE_GRACE`] for it (see "Off the IPC path").
 pub fn start_refresh(repo_path: &str, repo_changed: bool) -> LiveRefreshOutcome {
-    start_refresh_if(
-        repo_path,
-        repo_changed,
-        crate::tool_config::feature_enabled(LIVE_REFRESH_FEATURE),
-    )
+    let module_enabled = crate::tool_config::feature_enabled(CODE_VIEW_FEATURE)
+        && crate::tool_config::feature_enabled(CODE_MAP_SECTION_FEATURE);
+    let edits_refresh = crate::tool_config::feature_enabled(LIVE_REFRESH_FEATURE);
+    start_refresh_with_gates(repo_path, repo_changed, module_enabled, edits_refresh)
 }
+
+/// The view and section ids that gate every background code-map refresh,
+/// including activation and worktree seeding.
+const CODE_VIEW_FEATURE: &str = "view:code";
+const CODE_MAP_SECTION_FEATURE: &str = "section:code:map";
 
 /// The feature id Settings → Features turns watcher-driven refresh off by.
 const LIVE_REFRESH_FEATURE: &str = "bg:devmap-live-refresh";
 
 /// [`start_refresh`] with the feature's state given, so a test states it.
-/// Only a watcher tick (`repo_changed`) is refused when it is off: activation
-/// and worktree seeding pass `false` and still build a stale index.
+/// Only a watcher tick (`repo_changed`) is refused when `bg:devmap-live-refresh`
+/// is off: activation and worktree seeding pass `false` and still build a stale index.
 fn start_refresh_if(repo_path: &str, repo_changed: bool, enabled: bool) -> LiveRefreshOutcome {
+    start_refresh_with_gates(repo_path, repo_changed, true, enabled)
+}
+
+/// [`start_refresh`] with both the module gate (`view:code` & `section:code:map`)
+/// and the watcher gate (`bg:devmap-live-refresh`) stated explicitly.
+fn start_refresh_with_gates(
+    repo_path: &str,
+    repo_changed: bool,
+    module_enabled: bool,
+    edits_refresh: bool,
+) -> LiveRefreshOutcome {
     live_refresh_gated(
         repo_path,
         repo_changed,
         Instant::now(),
         LiveBuildRun::Detached,
-        enabled,
+        module_enabled,
+        edits_refresh,
     )
 }
 
@@ -1444,20 +1460,21 @@ pub(crate) fn live_refresh(
     now: Instant,
     run: LiveBuildRun,
 ) -> LiveRefreshOutcome {
-    live_refresh_gated(repo_path, repo_changed, now, run, true)
+    live_refresh_gated(repo_path, repo_changed, now, run, true, true)
 }
 
-/// [`live_refresh`] with watcher-driven refresh (`bg:devmap-live-refresh`)
-/// on or off. Off refuses only a watcher tick, and only after the two answers
-/// that do not start anything: a finished build is still handed back, and a
-/// running one still answers `skip_building`. Refusing first would strand the
-/// outcome of a build that was running when the switch flipped, and end the
-/// frontend's wait for it with a plain "skipped".
+/// [`live_refresh`] with module (`view:code` + `section:code:map`) and
+/// watcher-driven refresh (`bg:devmap-live-refresh`) gates. A disabled module
+/// refuses every background trigger (watcher ticks, activation, and worktree
+/// seeding); a disabled watcher gate refuses only watcher ticks. Both run
+/// after the two answers that do not start anything: a finished build is still
+/// handed back, and a running one still answers `skip_building`.
 fn live_refresh_gated(
     repo_path: &str,
     repo_changed: bool,
     now: Instant,
     run: LiveBuildRun,
+    module_enabled: bool,
     edits_refresh: bool,
 ) -> LiveRefreshOutcome {
     // A build an earlier ask started has finished: its outcome is the answer,
@@ -1503,7 +1520,7 @@ fn live_refresh_gated(
             probe_pending: false,
         };
     }
-    if repo_changed && !edits_refresh {
+    if !module_enabled || (repo_changed && !edits_refresh) {
         return skip_disabled_outcome();
     }
 
@@ -2035,6 +2052,20 @@ mod tests {
             serde_json::to_value(LiveRefreshDecision::SkipDisabled).unwrap(),
             "skip_disabled"
         );
+    }
+
+    /// When `view:code` or `section:code:map` is disabled, every background
+    /// trigger (watcher ticks, activation, and worktree seeding) is refused
+    /// without probing or spawning `devmap`.
+    #[test]
+    fn a_disabled_code_map_module_refuses_all_background_triggers_without_probing() {
+        let path = "/gitpulse-test/code-map-module-disabled";
+        for repo_changed in [true, false] {
+            let outcome = start_refresh_with_gates(path, repo_changed, false, true);
+            assert_eq!(outcome.decision, LiveRefreshDecision::SkipDisabled);
+            assert!(!outcome.decision.should_refresh());
+            assert!(outcome.build.is_none() && !outcome.probe_pending);
+        }
     }
 
     /// Turning live refresh off while a build runs neither strands the build

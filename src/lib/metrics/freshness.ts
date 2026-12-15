@@ -48,6 +48,8 @@
 
 import type { BackgroundScope } from "../async/pacedQueue";
 import type { RepoChange } from "../repos/events";
+import { disabledFeatures } from "../features/featureStore";
+import { viewDisabled } from "../features/clamp";
 
 /** Why a snapshot's `value` may no longer describe the repository. */
 export type StaleReason =
@@ -643,6 +645,7 @@ export function createMetricRegistry(): MetricRegistry {
       for (const metric of metrics) metric.setScope(scope);
     },
     invalidate(repoPath, change) {
+      if (viewDisabled("insights", disabledFeatures())) return;
       for (const metric of metrics) metric.invalidate(repoPath, change);
     },
     forget(repoPath) {

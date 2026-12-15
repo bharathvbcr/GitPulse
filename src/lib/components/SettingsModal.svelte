@@ -1523,6 +1523,11 @@
                       <LazyMount load={loadProfilesSection} name="Profiles & sync" props={{ part: "presets" }} />
                     {/if}
                   </div>
+                  <div data-setting="profiles-saved" hidden={!shown("profiles-saved")}>
+                    {#if isOpen && activeSection === "profiles"}
+                      <LazyMount load={loadProfilesSection} name="Profiles & sync" props={{ part: "saved" }} />
+                    {/if}
+                  </div>
                   <div data-setting="profiles-portable" hidden={!shown("profiles-portable")}>
                     {#if isOpen && activeSection === "profiles"}
                       <LazyMount load={loadProfilesSection} name="Profiles & sync" props={{ part: "portable" }} />

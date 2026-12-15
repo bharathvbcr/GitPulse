@@ -63,8 +63,8 @@
   import { activeSectionFor } from "./lib/views/viewRegistry";
   import { isImeComposition } from "./lib/keyboard/imeGuard";
   import { sectionForChord } from "./lib/views/viewShortcuts";
-  import { featureStore } from "./lib/features/featureStore";
-  import { elementHidden, featureReason, sectionDisabled, surfaceDisabled, viewDisabled } from "./lib/features/clamp";
+  import { disabledFeatures, featureStore } from "./lib/features/featureStore";
+  import { elementHidden, featureReason, isFeatureDisabled, sectionDisabled, surfaceDisabled, viewDisabled } from "./lib/features/clamp";
   import { VIEW_PANE_ID } from "./lib/views/viewRegistry";
   import Tooltip from "./lib/components/Tooltip.svelte";
   import ToastContainer from "./lib/components/ToastContainer.svelte";
@@ -1363,11 +1363,26 @@
     // the status poll, which sees the nested edits the non-recursive worktree
     // watch cannot.
     const fileDerivedTargets = {
-      metrics: (repo: string, touched: RepoChange | null) => repoMetrics.invalidate(repo, touched),
+      metrics: (repo: string, touched: RepoChange | null) => {
+        if (viewDisabled("insights", disabledFeatures())) return;
+        repoMetrics.invalidate(repo, touched);
+      },
       // Live index: gated incremental `devmap build` when the map is stale
       // (or the watcher dirty signal forces it) and no build is in flight.
-      codeIndex: (repo: string) => liveIndex.onRepoChanged(repo),
-      docs: (repo: string) => onDocsRepoChanged(repo),
+      codeIndex: (repo: string) => {
+        const disabled = disabledFeatures();
+        if (sectionDisabled("code", "map", disabled) || isFeatureDisabled("bg:devmap-live-refresh", disabled)) {
+          return;
+        }
+        liveIndex.onRepoChanged(repo);
+      },
+      docs: (repo: string) => {
+        const disabled = disabledFeatures();
+        if (sectionDisabled("code", "map", disabled) || isFeatureDisabled("bg:docs-live-refresh", disabled)) {
+          return;
+        }
+        onDocsRepoChanged(repo);
+      },
     };
     track(
       repoStore.onPolledChange((repo, polled) => {

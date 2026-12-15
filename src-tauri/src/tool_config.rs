@@ -1479,7 +1479,11 @@ where
 
 /// Background work the person can turn off from Settings → Features, by id.
 /// Mirrored by the frontend's background catalog (a parity test pins both).
-pub const KNOWN_BACKGROUND_FEATURES: &[&str] = &["bg:ci-watch", "bg:devmap-live-refresh"];
+pub const KNOWN_BACKGROUND_FEATURES: &[&str] = &[
+    "bg:ci-watch",
+    "bg:devmap-live-refresh",
+    "bg:docs-live-refresh",
+];
 
 /// Whole surfaces the person can turn off (`surface:<name>`): the planes
 /// beside the repository views. Mirrored by the frontend's catalog (a parity
@@ -4888,7 +4892,11 @@ mod tests {
             assert!(view.disabled.is_empty() && !view.unreadable && view.error.is_none());
             assert_eq!(
                 view.known_background,
-                ["bg:ci-watch", "bg:devmap-live-refresh"]
+                [
+                    "bg:ci-watch",
+                    "bg:devmap-live-refresh",
+                    "bg:docs-live-refresh"
+                ]
             );
         });
     }

@@ -875,9 +875,10 @@ describe("SettingsModal group pills and rail tooltips", () => {
     const start = body.indexOf('data-settings-groups="appearance"');
     expect(start).toBeGreaterThan(-1);
     const nav = body.slice(start, body.indexOf("</nav>", start));
-    for (const label of ["Theme and wallpaper", "Type", "Density", "Terminal", "Interface"]) {
+    for (const label of ["Theme and wallpaper", "Type", "Density", "Interface"]) {
       expect(nav, label).toContain(asRendered(label));
     }
+    expect(nav).not.toContain(asRendered("Terminal"));
     expect(nav).toContain(asRendered("Type\n• Text size\n• Interface font\n• Code font"));
     // Outside the scroller, so it stays in view while the page scrolls.
     expect(start).toBeLessThan(body.indexOf("data-dialog-body"));
@@ -897,13 +898,24 @@ describe("SettingsModal group pills and rail tooltips", () => {
       ["terminal-type", "type"],
       ["terminal-input", "input"],
       ["profiles-presets", "presets"],
+      ["profiles-saved", "saved"],
       ["profiles-portable", "portable"],
     ] as const) {
       const row = source.slice(source.indexOf(`data-setting="${id}"`));
       expect(row.slice(0, row.indexOf("</div>")), id).toContain(`props={{ part: "${part}" }}`);
     }
     expect(SETTINGS_GROUPS.filter((group) => group.section === "terminal")).toHaveLength(3);
-    expect(SETTINGS_GROUPS.filter((group) => group.section === "profiles")).toHaveLength(2);
+    expect(SETTINGS_GROUPS.filter((group) => group.section === "profiles")).toHaveLength(3);
+  });
+
+  it("keeps all terminal preferences in the Terminal section with zero duplicates in Appearance", () => {
+    const appearance = panel(body, "appearance");
+    expect(appearance).not.toContain('data-group="terminal"');
+    for (const query of ["scrollback", "webgl", "option", "smooth wheel", "copy select", "composer", "voiceover"]) {
+      const result = matchSettings(query);
+      expect(result.sections, query).toContain("terminal");
+      expect(result.sections, query).not.toContain("appearance");
+    }
   });
 
   it("lists a page's groups and settings in its rail tab's tooltip", () => {

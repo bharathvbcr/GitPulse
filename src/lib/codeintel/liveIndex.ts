@@ -31,6 +31,8 @@ import { diagnostics } from "../diagnostics/diagnostics";
 import { maybeRefreshDevmap } from "./client";
 import type { DevmapBuildOutcome, LiveRefreshDecision, LiveRefreshOutcome } from "./types";
 import { describeError } from "../ui/copy/describeFailure";
+import { disabledFeatures } from "../features/featureStore";
+import { isFeatureDisabled, sectionDisabled } from "../features/clamp";
 
 /**
  * Mirror of Rust `build_is_echo_or_failure` for the *publication* half:
@@ -506,6 +508,10 @@ export function createLiveIndex(opts?: {
       }
     },
     onRepoChanged(repoPath: string) {
+      const disabled = disabledFeatures();
+      if (sectionDisabled("code", "map", disabled) || isFeatureDisabled("bg:devmap-live-refresh", disabled)) {
+        return;
+      }
       if (!repoPath || (retainedScope !== null && !retainedScope.has(repoPath))) return;
       // Only the focused tab is live. Another tab's edit is held, once, until
       // that tab is focused; the status poll and the watcher both land here,
