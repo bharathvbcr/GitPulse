@@ -1497,27 +1497,6 @@ pub(crate) fn git_captured_quarantined(
     run_bounded(command, &label, timeout, None)
 }
 
-/// [`git_captured_quarantined`] with an additional private `GIT_INDEX_FILE`
-/// override so a quarantined tree can be materialized into an ephemeral scratch
-/// directory without touching the repository's `.git/index` or working tree.
-#[cfg(feature = "research-semantic-collision")]
-pub(crate) fn git_captured_quarantined_with_index(
-    repo: &Path,
-    args: &[&str],
-    object_dir: &Path,
-    alternates: &std::ffi::OsStr,
-    index_file: &Path,
-    timeout: Duration,
-) -> Result<BoundedRun, CommandError> {
-    crate::repository_trust::require_git_safe(repo)?;
-    let label = format!("git {}", subcommand(args));
-    let mut command = git_command(Some(repo), args);
-    command.env("GIT_OBJECT_DIRECTORY", object_dir);
-    command.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", alternates);
-    command.env("GIT_INDEX_FILE", index_file);
-    run_bounded(command, &label, timeout, None)
-}
-
 /// Spawns a quarantined git child process for lockstep stdin/stdout streaming
 /// under one held spawn-gate permit.
 pub(crate) fn git_spawn_quarantined_streaming(

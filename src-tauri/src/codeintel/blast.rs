@@ -416,6 +416,75 @@ pub fn blast_since(repo_path: &str, since: &str, depth: Option<u32>) -> Codeinte
     blast_report(repo_path, Some(since), None, depth)
 }
 
+/// A single-generation DevMap graph pinned for the lifetime of a read-only
+/// semantic blast-cone session.
+///
+/// Why this exists: reopening the store per seed file can mix cones from two
+/// generations written under the same `head_sha` (or a refreshed stacked lane
+/// overlay) and multiplies SQLite open overhead. Pinning one `StoreGraph`
+/// ensures every cone compared within a session comes from the same snapshot.
+#[cfg(feature = "research-semantic-collision")]
+pub(crate) struct PinnedBlastGraph<'a> {
+    repo: std::path::PathBuf,
+    graph: dc_regress_store::StoreGraph<'a>,
+    indexed_head: String,
+}
+
+#[cfg(feature = "research-semantic-collision")]
+impl<'a> PinnedBlastGraph<'a> {
+    /// Commit OID this pinned generation was built at.
+    pub(crate) fn indexed_head(&self) -> &str {
+        &self.indexed_head
+    }
+
+    /// Runs a 1-hop inbound blast query for a single repository-relative file
+    /// path against this pinned graph snapshot.
+    pub(crate) fn blast_file_1hop(&self, path: &str) -> CodeintelBlastPayload {
+        let trimmed = path.trim();
+        let (parsed_path, start, end) = match parse_location(trimmed) {
+            Ok(parsed) => parsed,
+            Err(reason) => return refused(trimmed, reason),
+        };
+        let change = ChangeSet::at(&parsed_path, start, end);
+        let report = dc_regress::blast::blast_change_with_program(
+            std::ffi::OsStr::new("git"),
+            &self.repo,
+            &self.graph,
+            &change,
+            trimmed,
+            &self.indexed_head,
+            1,
+        );
+        to_payload(report, &self.indexed_head)
+    }
+}
+
+/// Opens the repository's DevMap store (and stacked worktree overlay if any)
+/// once, constructs a single pinned [`PinnedBlastGraph`], and passes it to `f`.
+#[cfg(feature = "research-semantic-collision")]
+pub(crate) fn with_pinned_blast_graph<T>(
+    repo_path: &str,
+    f: impl FnOnce(&PinnedBlastGraph<'_>) -> T,
+) -> Result<T, String> {
+    let repo = resolve_repo(repo_path).map_err(|e| e.into_message())?;
+    let (store, stacked) = open_repo_map_with_stacked(repo_path).map_err(|e| e.into_message())?;
+    let graph = dc_regress_store::StoreGraph::new_with_stacked(&store, stacked.as_ref(), &repo)
+        .map_err(|error| format!("Could not read the code graph: {error}"))?;
+    let Some(indexed_head) = graph.indexed_head().map(str::to_string) else {
+        return Err(
+            "This map records no commit it was built at, so diff lines cannot be matched \
+             to graph spans. Rebuild the index inside a git checkout."
+                .into(),
+        );
+    };
+    let pinned = PinnedBlastGraph {
+        repo,
+        graph,
+        indexed_head,
+    };
+    Ok(f(&pinned))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

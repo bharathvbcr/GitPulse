@@ -10,11 +10,12 @@
 
 ### Decision: **`iterate`**
 
-We **do not** enable the hybrid semantic oracle in the default Waylode build yet. Instead, we keep the implementation gated behind `--features research-semantic-collision` and `WAYLODE_RESEARCH_SEMANTIC_ORACLE=1` and **iterate** on three concrete engineering bottlenecks identified by our offline replay benchmark:
+We **do not** enable the hybrid semantic oracle in the default Waylode build yet. Instead, this branch keeps only the **strictly read-only 1-hop DevMap blast-cone pre-filter** gated behind `--features research-semantic-collision` and `WAYLODE_RESEARCH_SEMANTIC_ORACLE=1` (with zero compiler/build-tool execution and zero changes to `git_cli` or `object_quarantine`), and records **`iterate`** on four concrete security and engineering bottlenecks identified by review and our offline replay benchmark:
 
 1. **Accuracy exceeds the hypothesis:** On disjoint-file `MergeCandidate::Clean` merges with cross-file build breakages, the hybrid oracle achieves **1.000 precision** (0 false positives across 24 controlled Rust and Go scenarios) and **0.833 recall** (10/12), far outperforming `diff-tree --name-only` (**0.00 recall**), pairwise `git merge-tree` (**0.00 recall**), the lightweight Git metadata baseline from Owhadi-Kareshk et al. (`DOI:10.1109/ESEM.2019.8870173`, **0.500 precision / 0.500 recall**), and static 1-hop blast-cone filtering alone (**0.714 precision / 0.833 recall**).
 2. **Build-pruning rate meets the goal on `GitPulse` (59.8%–68.5%) but triggers the `< 40%` refutation threshold on `DevCouncil` (30.8%) and `Manvi` (22.7%–34.1%):** Across all 149 historical disjoint clean merges, aggregate pruning is **46.3%** (symmetric cone) to **55.0%** (directed cone). File-level intra-package coupling in Go (`Manvi`) and large multi-file Rust/Go batches (`DevCouncil`) over-connect file-level cones unless narrowed to symbol-level inbound edges.
 3. **Full-repo cold-scratch compiler latency triggers the `> 30s` refutation threshold:** While quarantined scratch-tree materialization is fast (**0.45s–1.36s** median) and isolated single-crate/module checks take **~225–236 ms**, running whole-crate `cargo check --offline --no-default-features` on `GitPulse` (`src-tauri/Cargo.toml`) in a cold isolated `CARGO_TARGET_DIR` takes **180.0 s** (and **43.4 s** even on a warm incremental target), while full-module `go vet ./...` on `Manvi` exceeds **60 s** without pre-warmed module/build caches.
+4. **Arbitrary code execution boundary (`cargo check`, `tsc`, `go vet`):** Running `cargo check` (which executes `build.rs` and procedural macros), `tsc`, or `go vet` on repository content without OS/container sandboxing and per-repository execution approval violates Waylode's read-only / inert-repository trust boundary (`validate_repo_git_safe`). Accordingly, all compiler execution and scratch-tree materialization were **removed** from this branch pending a sandboxed execution design.
 
 ---
 
@@ -28,14 +29,13 @@ Our hypothesis was that pairing a 1-hop DevMap inbound blast-cone pre-filter (`c
 
 ---
 
-## 3. Architecture Implemented (Feature-Gated)
+## 3. Architecture Implemented (Feature-Gated, Strictly Read-Only)
 
-All oracle code is strictly gated behind Cargo feature `research-semantic-collision` (off in `default = ["gui"]` in `src-tauri/Cargo.toml`) and runtime env flag `WAYLODE_RESEARCH_SEMANTIC_ORACLE=1`:
+All oracle code is strictly gated behind Cargo feature `research-semantic-collision` (off in `default = ["gui"]` in `src-tauri/Cargo.toml`) and runtime env flag `WAYLODE_RESEARCH_SEMANTIC_ORACLE=1`. Neither `src-tauri/src/engine/git_cli.rs` nor `src-tauri/src/engine/object_quarantine.rs` is modified, and no compiler or build tool (`cargo check`, `tsc`, `go vet`) is spawned:
 
-- **Quarantined Scratch Tree (`src-tauri/src/engine/object_quarantine.rs`):** `MergeTreeStream::materialize_tree` and `ObjectQuarantine::materialize_tree` materialize a clean merged tree OID into a private `0o700` scratch directory (`gitpulse-scratch-tree-*`) using `git read-tree <tree>` and `git checkout-index -a -f --prefix=<scratch>/worktree/` with a private `GIT_INDEX_FILE` inside the scratch root and `GIT_OBJECT_DIRECTORY` / `GIT_ALTERNATE_OBJECT_DIRECTORIES` pointing to the quarantine. `QuarantinedScratchTree` deletes the scratch directory in `Drop` (covering normal exit, early `?`, timeout, and panic unwind) and leaves `.git/objects`, `.git/index`, and user worktrees untouched.
-- **1-Hop Blast-Cone Pre-Filter (`src-tauri/src/insights/semantic_oracle.rs`):** For each `MergeCandidate::Clean` pair touching disjoint files, `SemanticOracleSession` queries `codeintel::blast::blast_report(repo, None, Some(path), Some(1))` (memoized per file per call, bounded to 32 seed files per lane). If DevMap is unavailable or stale (`scope.indexed_head` mismatches the repository base/HEAD), the pair is explicitly recorded as `SemanticVerdict::Unknown` rather than `VerifiedClean`.
-- **Bounded Allowlisted Compiler Check (`src-tauri/src/insights/semantic_oracle.rs`):** Only pairs with non-empty 1-hop blast-cone overlap proceed to materialization and compiler verification, capped at `MAX_SEMANTIC_BUILD_CHECKS = 4` per call and bounded by dedicated background budgets (`SEMANTIC_TOTAL_BUDGET = 60s`, `SEMANTIC_PAIR_BUDGET = 20s`) separate from `TOTAL_BUDGET` (`25s`), `PAIR_BUDGET` (`5s`), and the interactive `PreToolUse` hook budget (`5s`). Only allowlisted read-only compiler checks (`cargo check --offline --message-format=short` with isolated `CARGO_TARGET_DIR`, or `tsc --noEmit --pretty false`) may execute; diagnostics are truncated to `4096` bytes.
-- **Three-State Semantics:** Every evaluated disjoint clean pair produces `SemanticVerdict::VerifiedClean`, `SemanticVerdict::ConfirmedConflict`, or `SemanticVerdict::Unknown`.
+- **Single-Generation Pinned DevMap Graph (`src-tauri/src/codeintel/blast.rs`):** `with_pinned_blast_graph` opens the DevMap store (and stacked overlay if present) once per pass so every 1-hop cone compared in a session comes from one consistent index generation.
+- **Post-Merge Read-Only 1-Hop Blast-Cone Pre-Filter (`src-tauri/src/insights/semantic_oracle.rs`, `src-tauri/src/insights/merge_conflicts.rs`):** Textual `git merge-tree` checks always complete first. Afterward, for each `MergeCandidate::Clean` pair, the pre-filter resolves the pairwise `git merge-base(a_head, b_head)`, collects each side's changed paths relative to that merge base, verifies that the pinned DevMap `indexed_head` matches the merge base, and compares 1-hop blast cones (memoized per file, bounded to 32 seed files per lane and a dedicated `10s` budget). Optional DevMap ranking in `prioritize_pairs` is bounded by a `250ms` sub-budget so it cannot starve textual merges.
+- **Three-State Read-Only Semantics:** Every evaluated disjoint clean pair produces `SemanticVerdict::VerifiedClean { pruned_by_blast_cone: true }`, `SemanticVerdict::SuspectedOverlap { blast_overlap_files }` (read-only advisory; no compiler run), or `SemanticVerdict::Unknown { reason }` (stale/unavailable DevMap, merge-base/diff-tree failure, seed cap, or budget exceeded).
 
 ---
 
@@ -105,15 +105,17 @@ We executed `n = 5` repeated runs on a 4-core Linux host (`rustc 1.100.1`, `git 
 
 ## 7. Iteration Plan (Prerequisites Before Adoption)
 
-Because accuracy is compelling (**1.000 precision / 0.833 recall**) and the safety invariants hold (zero repo mutation, automatic scratch cleanup, explicit `Unknown` on timeouts/staleness/missing toolchains), we recommend **`iterate`** rather than `drop`. Before proposing promotion to the default Waylode build, a follow-up iteration must satisfy three concrete engineering milestones:
+Because accuracy in the offline replay is compelling (**1.000 precision / 0.833 recall**) while full-repo compiler latency and unsandboxed execution are not acceptable for Waylode's read-only merge inspection path, we recommend **`iterate`** rather than `drop` and keep only the read-only blast-cone pre-filter in this branch. Before proposing any future build-verification oracle or default-build adoption, a follow-up iteration must satisfy four concrete prerequisites:
 
-1. **Crate/Package-Scoped Verification + CoW Target Seeding:**
+1. **Per-Repository Execution Trust & OS/Container Sandboxing (Security Prerequisite):**
+   - Never launch compilers or build tools (`cargo check`, `tsc`, `go vet`) from a read-only / inert-admitted repository (`validate_repo_git_safe`). Require explicit per-repository execution approval (`validate_repo`) AND enforce filesystem, credential, and network containment around any build process so `build.rs` scripts, procedural macros, and compiler plugins cannot access host files or secrets.
+2. **Crate/Package-Scoped Verification + CoW Target Seeding:**
    - Map `blast_overlap_files` to the narrowest enclosing Cargo workspace member (`cargo check --offline -p <member>`) or Go package (`go vet ./<pkg>`) instead of checking the whole workspace.
    - On platforms with copy-on-write filesystems (APFS `clonefile` on macOS, `reflink` on Linux Btrfs/XFS), seed the scratch `CARGO_TARGET_DIR` from a read-only copy of the warm build cache so per-flagged-pair verification stays under **5 s** without mutating the repository's `target/`.
-2. **Symbol-Level Directed Blast-Cone Intersection:**
+3. **Symbol-Level Directed Blast-Cone Intersection:**
    - Intersect `CodeintelBlastPayload.impacted` qualified symbol sets (and directed `(B_1(A) ∩ B) ∪ (B_1(B) ∩ A)` edges) rather than file-level symmetric cones so intra-package Go coupling (`Manvi`) and large Rust modules (`DevCouncil`) exceed the `>= 60%` pruning target.
-3. **Async Background Queue Integration (Never Interactive):**
-   - Run the hybrid oracle exclusively inside an asynchronous background worker decoupled from `waylode_merge_conflicts` interactive latency and strictly isolated from the `5s` `PreToolUse` hook budget (`src-tauri/src/hooks/mod.rs:L97`).
+4. **Async Background Queue Integration (Never Interactive):**
+   - Run any future build verification exclusively inside an asynchronous background worker decoupled from `waylode_merge_conflicts` interactive latency and strictly isolated from the `5s` `PreToolUse` hook budget (`src-tauri/src/hooks/mod.rs:L97`).
 
 ---
 

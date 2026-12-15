@@ -1,38 +1,53 @@
-//! Integration tests for the feature-gated hybrid blast-cone pre-filter and
-//! quarantined build verification oracle (`research-semantic-collision`).
+//! Integration tests for the feature-gated, read-only DevMap 1-hop blast-cone
+//! pre-filter (`research-semantic-collision`).
 
 use crate::engine::git_cli::git_text;
 use crate::engine::object_quarantine::MergeCandidate;
 use crate::engine::worktree::{StatusRead, WorktreeInfo};
 use crate::insights::merge_conflicts::{merge_conflicts_from_lanes, MAX_MERGE_PAIRS};
-use crate::insights::semantic_oracle::test_hooks::{
-    take_scratch_paths, with_budgets, with_custom_verifier, with_oracle_enabled,
-};
+use crate::insights::semantic_oracle::test_hooks::{with_budgets, with_oracle_enabled};
 use crate::insights::semantic_oracle::SemanticVerdict;
 use crate::test_support::{git_in, git_repo, write};
 use devmap_store::Store;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-fn snapshot_dir_bytes(dir: &Path) -> Vec<(String, Vec<u8>)> {
-    fn walk(cur: &Path, root: &Path, out: &mut Vec<(String, Vec<u8>)>) {
-        let Ok(entries) = std::fs::read_dir(cur) else {
-            return;
-        };
-        for entry in entries.flatten() {
+fn snapshot_dir_bytes(dir: &Path) -> io::Result<Vec<(String, Vec<u8>)>> {
+    fn walk(cur: &Path, root: &Path, out: &mut Vec<(String, Vec<u8>)>) -> io::Result<()> {
+        for entry in std::fs::read_dir(cur)? {
+            let entry = entry?;
             let path = entry.path();
-            if path.is_dir() {
-                walk(&path, root, out);
-            } else if let Ok(bytes) = std::fs::read(&path) {
-                let rel = path.strip_prefix(root).unwrap().display().to_string();
+            let file_type = entry.file_type()?;
+            if file_type.is_symlink() {
+                let target = std::fs::read_link(&path)?;
+                let rel = path
+                    .strip_prefix(root)
+                    .map_err(io::Error::other)?
+                    .display()
+                    .to_string();
+                out.push((
+                    format!("symlink:{rel}"),
+                    target.to_string_lossy().as_bytes().to_vec(),
+                ));
+            } else if file_type.is_dir() {
+                walk(&path, root, out)?;
+            } else if file_type.is_file() {
+                let bytes = std::fs::read(&path)?;
+                let rel = path
+                    .strip_prefix(root)
+                    .map_err(io::Error::other)?
+                    .display()
+                    .to_string();
                 out.push((rel, bytes));
             }
         }
+        Ok(())
     }
     let mut out = Vec::new();
-    walk(dir, dir, &mut out);
+    walk(dir, dir, &mut out)?;
     out.sort();
-    out
+    Ok(out)
 }
 
 fn lane_info(root: &Path, name: &str, head: String) -> WorktreeInfo {
@@ -71,9 +86,9 @@ fn make_branch(root: &Path, base_oid: &str, name: &str, file: &str, content: &st
     lane_info(root, name, head)
 }
 
-/// Seeds a minimal pure-Rust crate with zero external dependencies and a real
-/// DevMap SQLite graph recording `src/caller.rs::run -> src/math.rs::compute`,
-/// while `src/unrelated.rs::standalone` has no edges to either file.
+/// Seeds a minimal pure-Rust crate with a real DevMap SQLite graph recording
+/// `src/caller.rs::run -> src/math.rs::compute`, while
+/// `src/unrelated.rs::standalone` has no edges to either file.
 fn setup_rust_repo_with_devmap(
     indexed_head_override: Option<&str>,
 ) -> (tempfile::TempDir, PathBuf, String) {
@@ -216,10 +231,9 @@ fn setup_rust_repo_with_devmap(
 }
 
 #[test]
-fn blast_cone_prefilter_skips_unrelated_pairs_and_confirms_cross_file_build_breakage() {
+fn blast_cone_prefilter_prunes_unrelated_pairs_and_flags_overlapping_cones_read_only() {
     let (_dir, root, base_oid) = setup_rust_repo_with_devmap(None);
 
-    // Lane A changes compute(x) -> compute(x, y) in src/math.rs.
     let lane_api = make_branch(
         &root,
         &base_oid,
@@ -227,283 +241,230 @@ fn blast_cone_prefilter_skips_unrelated_pairs_and_confirms_cross_file_build_brea
         "src/math.rs",
         "pub fn compute(x: i32, y: i32) -> i32 {\n    x + y\n}\n",
     );
-    // Lane B adds another 1-arg call to compute(2) in src/caller.rs.
     let lane_caller = make_branch(
         &root,
         &base_oid,
         "lane-caller",
         "src/caller.rs",
-        "use crate::math::compute;\npub fn run() -> i32 {\n    compute(1) + compute(2)\n}\n",
+        "use crate::math::compute;\npub fn run() -> i32 {\n    compute(42)\n}\n",
     );
-    // Lane C edits completely unrelated src/unrelated.rs.
     let lane_unrelated = make_branch(
         &root,
         &base_oid,
         "lane-unrelated",
         "src/unrelated.rs",
-        "pub fn standalone() -> i32 {\n    42\n}\n",
+        "pub fn standalone() -> i32 {\n    99\n}\n",
     );
 
-    let objects_before = snapshot_dir_bytes(&root.join(".git/objects"));
+    let objects_before = snapshot_dir_bytes(&root.join(".git/objects")).unwrap();
     let index_before = std::fs::read(root.join(".git/index")).unwrap();
-    let _ = take_scratch_paths();
 
-    let refs = [&lane_api, &lane_caller, &lane_unrelated];
-    let report = with_oracle_enabled(true, || {
-        merge_conflicts_from_lanes(&root, &refs, None, MAX_MERGE_PAIRS, Duration::from_secs(30))
+    // Runtime gate OFF: semantic field must stay None.
+    let disabled = with_oracle_enabled(false, || {
+        merge_conflicts_from_lanes(
+            &root,
+            &[&lane_api, &lane_caller, &lane_unrelated],
+            None,
+            MAX_MERGE_PAIRS,
+            Duration::from_secs(20),
+        )
     });
+    assert!(disabled.ok);
+    assert_eq!(disabled.clean, 3);
+    assert!(disabled.items.iter().all(|item| item.semantic.is_none()));
 
-    assert!(report.ok, "{report:?}");
-    assert_eq!(report.clean, 3, "all three pairs merge cleanly textually");
-    assert_eq!(report.conflict, 0);
+    // Runtime gate ON: read-only blast-cone pre-filter runs without spawning compilers.
+    let enabled = with_oracle_enabled(true, || {
+        merge_conflicts_from_lanes(
+            &root,
+            &[&lane_api, &lane_caller, &lane_unrelated],
+            None,
+            MAX_MERGE_PAIRS,
+            Duration::from_secs(20),
+        )
+    });
+    assert!(enabled.ok);
+    assert_eq!(enabled.clean, 3);
 
-    // 1. Overlapping blast-cone pair (lane-api, lane-caller) must be confirmed as a build conflict.
-    let breaking = report
-        .items
-        .iter()
-        .find(|p| {
-            (p.a_path == lane_api.path && p.b_path == lane_caller.path)
-                || (p.a_path == lane_caller.path && p.b_path == lane_api.path)
-        })
-        .expect("api+caller pair");
-    assert!(matches!(breaking.verdict, MergeCandidate::Clean { .. }));
-    match &breaking.semantic {
-        Some(SemanticVerdict::ConfirmedConflict {
-            command,
-            diagnostics,
-            blast_overlap_files,
-        }) => {
-            assert!(command.contains("cargo check --offline"), "{command}");
-            assert!(
-                diagnostics.contains("E0061") || diagnostics.contains("argument"),
-                "expected rustc arity error diagnostics, got: {diagnostics}"
-            );
-            assert!(
-                blast_overlap_files.iter().any(|f| f == "src/caller.rs"),
-                "expected src/caller.rs in blast overlap: {blast_overlap_files:?}"
-            );
-        }
-        other => panic!("expected ConfirmedConflict for api+caller, got {other:?}"),
-    }
-
-    // 2. Unrelated disjoint pairs must be pruned by blast cone without running the compiler.
-    for other_lane in [&lane_api, &lane_caller] {
-        let pair = report
+    let find_pair = |a: &WorktreeInfo, b: &WorktreeInfo| {
+        enabled
             .items
             .iter()
-            .find(|p| {
-                (p.a_path == other_lane.path && p.b_path == lane_unrelated.path)
-                    || (p.a_path == lane_unrelated.path && p.b_path == other_lane.path)
+            .find(|item| {
+                (item.a_head == a.head && item.b_head == b.head)
+                    || (item.a_head == b.head && item.b_head == a.head)
             })
-            .expect("unrelated pair");
-        assert_eq!(
-            pair.semantic,
-            Some(SemanticVerdict::VerifiedClean {
-                pruned_by_blast_cone: true,
-                command: None,
-            }),
-            "expected blast-cone pruning for unrelated pair: {pair:?}"
-        );
+            .expect("pair present")
+    };
+
+    // (lane_api, lane_caller): overlapping 1-hop blast cones -> SuspectedOverlap.
+    let api_caller = find_pair(&lane_api, &lane_caller);
+    assert!(matches!(api_caller.verdict, MergeCandidate::Clean { .. }));
+    match &api_caller.semantic {
+        Some(SemanticVerdict::SuspectedOverlap {
+            blast_overlap_files,
+        }) => {
+            assert!(
+                blast_overlap_files.iter().any(|p| p == "src/caller.rs"),
+                "expected src/caller.rs in blast overlap, got {blast_overlap_files:?}"
+            );
+        }
+        other => panic!("expected SuspectedOverlap for api+caller, got {other:?}"),
     }
 
-    // 3. Only ONE scratch tree was materialized (for api+caller) and it was cleaned up on drop.
-    let scratches = take_scratch_paths();
-    assert_eq!(
-        scratches.len(),
-        1,
-        "expected exactly 1 compiler materialization (2 pruned), got {scratches:?}"
-    );
-    for scratch in scratches {
+    // Unrelated pairs are pruned by disjoint 1-hop blast cones -> VerifiedClean.
+    for (name, pair) in [
+        ("api+unrelated", find_pair(&lane_api, &lane_unrelated)),
+        ("caller+unrelated", find_pair(&lane_caller, &lane_unrelated)),
+    ] {
         assert!(
-            !scratch.exists(),
-            "scratch directory {} survived drop",
-            scratch.display()
+            matches!(
+                &pair.semantic,
+                Some(SemanticVerdict::VerifiedClean {
+                    pruned_by_blast_cone: true,
+                })
+            ),
+            "expected blast-cone pruning for {name}, got {:?}",
+            pair.semantic
         );
     }
 
-    // 4. Repository .git/objects and .git/index are completely untouched.
+    // Repository .git/objects and .git/index must remain byte-for-byte identical.
+    let objects_after = snapshot_dir_bytes(&root.join(".git/objects")).unwrap();
+    let index_after = std::fs::read(root.join(".git/index")).unwrap();
     assert_eq!(
-        snapshot_dir_bytes(&root.join(".git/objects")),
-        objects_before,
-        ".git/objects mutated"
+        objects_before, objects_after,
+        ".git/objects must not be mutated"
     );
-    assert_eq!(
-        std::fs::read(root.join(".git/index")).unwrap(),
-        index_before,
-        ".git/index mutated"
-    );
+    assert_eq!(index_before, index_after, ".git/index must not be mutated");
 }
 
 #[test]
-fn compatible_overlapping_blast_cone_verifies_clean_and_cleans_up_scratch() {
+fn pairwise_merge_base_evaluates_lanes_even_when_main_has_same_change_as_lane_a() {
     let (_dir, root, base_oid) = setup_rust_repo_with_devmap(None);
 
-    let lane_api = make_branch(
+    // Fork lane A and lane B from base_oid.
+    let lane_a = make_branch(
         &root,
         &base_oid,
-        "lane-api-ok",
+        "lane-a",
         "src/math.rs",
-        "pub fn compute(x: i32) -> i32 {\n    x + 10\n}\n",
+        "pub fn compute(x: i32, y: i32) -> i32 {\n    x + y\n}\n",
     );
-    let lane_caller = make_branch(
+    let lane_b = make_branch(
         &root,
         &base_oid,
-        "lane-caller-ok",
+        "lane-b",
         "src/caller.rs",
-        "use crate::math::compute;\npub fn run() -> i32 {\n    compute(5)\n}\n",
+        "use crate::math::compute;\npub fn run() -> i32 {\n    compute(7)\n}\n",
     );
 
-    let _ = take_scratch_paths();
-    let refs = [&lane_api, &lane_caller];
+    // Advance main with the exact same change as lane A so diff-tree(main, lane_a) is empty,
+    // while merge-base(lane_a, lane_b) is still base_oid (which matches the DevMap index).
+    write(
+        &root,
+        "src/math.rs",
+        "pub fn compute(x: i32, y: i32) -> i32 {\n    x + y\n}\n",
+    );
+    git_in(&root, &["add", "src/math.rs"]);
+    git_in(&root, &["commit", "-q", "-m", "main mirrors lane-a"]);
+
     let report = with_oracle_enabled(true, || {
-        merge_conflicts_from_lanes(&root, &refs, None, MAX_MERGE_PAIRS, Duration::from_secs(30))
+        merge_conflicts_from_lanes(
+            &root,
+            &[&lane_a, &lane_b],
+            None,
+            MAX_MERGE_PAIRS,
+            Duration::from_secs(20),
+        )
     });
-
-    assert_eq!(report.items.len(), 1);
-    assert_eq!(
-        report.items[0].semantic,
-        Some(SemanticVerdict::VerifiedClean {
-            pruned_by_blast_cone: false,
-            command: Some("cargo check --offline --message-format=short".into()),
-        }),
-        "{:?}",
-        report.items[0]
-    );
-    let scratches = take_scratch_paths();
-    assert_eq!(scratches.len(), 1);
+    assert!(report.ok);
+    assert_eq!(report.clean, 1);
     assert!(
-        !scratches[0].exists(),
-        "scratch tree must be deleted on drop"
+        matches!(
+            &report.items[0].semantic,
+            Some(SemanticVerdict::SuspectedOverlap { blast_overlap_files })
+                if blast_overlap_files.iter().any(|p| p == "src/caller.rs")
+        ),
+        "expected pairwise merge-base evaluation to detect overlap despite main matching lane A, got {:?}",
+        report.items[0].semantic
     );
 }
 
 #[test]
-fn timeout_and_stale_devmap_and_cap_surface_as_unknown_never_clean() {
-    let (_dir, root, base_oid) = setup_rust_repo_with_devmap(None);
-    let lane_api = make_branch(
-        &root,
-        &base_oid,
-        "lane-api-t",
+fn stale_devmap_and_exhausted_budget_surface_unknown_without_affecting_textual_verdict() {
+    // 1. Stale DevMap index (mismatched with pair's merge base) -> Unknown.
+    let stale_oid = "0".repeat(40);
+    let (_dir_stale, root_stale, base_stale) = setup_rust_repo_with_devmap(Some(&stale_oid));
+    let a = make_branch(
+        &root_stale,
+        &base_stale,
+        "stale-a",
         "src/math.rs",
         "pub fn compute(x: i32) -> i32 {\n    x + 2\n}\n",
     );
-    let lane_caller = make_branch(
-        &root,
-        &base_oid,
-        "lane-caller-t",
-        "src/caller.rs",
-        "use crate::math::compute;\npub fn run() -> i32 {\n    compute(3)\n}\n",
+    let b = make_branch(
+        &root_stale,
+        &base_stale,
+        "stale-b",
+        "src/unrelated.rs",
+        "pub fn standalone() -> i32 {\n    8\n}\n",
     );
-    let refs = [&lane_api, &lane_caller];
-
-    // 1. Zero semantic pair budget -> Unknown (never VerifiedClean).
-    let timeout_report = with_oracle_enabled(true, || {
-        with_budgets(
-            Some(Duration::from_secs(30)),
-            Some(Duration::ZERO),
-            Some(4),
-            || {
-                merge_conflicts_from_lanes(
-                    &root,
-                    &refs,
-                    None,
-                    MAX_MERGE_PAIRS,
-                    Duration::from_secs(30),
-                )
-            },
-        )
-    });
-    assert!(
-        matches!(
-            &timeout_report.items[0].semantic,
-            Some(SemanticVerdict::Unknown { reason }) if reason.contains("deadline") || reason.contains("budget")
-        ),
-        "expected Unknown on zero pair budget, got {:?}",
-        timeout_report.items[0].semantic
-    );
-
-    // 2. Build check cap = 0 -> Unknown.
-    let cap_report = with_oracle_enabled(true, || {
-        with_budgets(None, None, Some(0), || {
-            merge_conflicts_from_lanes(&root, &refs, None, MAX_MERGE_PAIRS, Duration::from_secs(30))
-        })
-    });
-    assert!(
-        matches!(
-            &cap_report.items[0].semantic,
-            Some(SemanticVerdict::Unknown { reason }) if reason.contains("cap (0)")
-        ),
-        "expected Unknown when build cap is 0, got {:?}",
-        cap_report.items[0].semantic
-    );
-
-    // 3. Disabled runtime env flag -> semantic is None and zero scratch trees are created.
-    let _ = take_scratch_paths();
-    let disabled_report = with_oracle_enabled(false, || {
-        merge_conflicts_from_lanes(&root, &refs, None, MAX_MERGE_PAIRS, Duration::from_secs(30))
-    });
-    assert_eq!(disabled_report.items[0].semantic, None);
-    assert!(take_scratch_paths().is_empty());
-
-    // 4. Stale DevMap index -> Unknown (never VerifiedClean).
-    let (_stale_dir, stale_root, stale_base) =
-        setup_rust_repo_with_devmap(Some("0000000000000000000000000000000000000000"));
-    let s_api = make_branch(
-        &stale_root,
-        &stale_base,
-        "stale-api",
-        "src/math.rs",
-        "pub fn compute(x: i32) -> i32 {\n    x + 9\n}\n",
-    );
-    let s_caller = make_branch(
-        &stale_root,
-        &stale_base,
-        "stale-caller",
-        "src/caller.rs",
-        "use crate::math::compute;\npub fn run() -> i32 {\n    compute(9)\n}\n",
-    );
-    let stale_refs = [&s_api, &s_caller];
-    let stale_report = with_oracle_enabled(true, || {
+    let stale_res = with_oracle_enabled(true, || {
         merge_conflicts_from_lanes(
-            &stale_root,
-            &stale_refs,
+            &root_stale,
+            &[&a, &b],
             None,
             MAX_MERGE_PAIRS,
-            Duration::from_secs(30),
+            Duration::from_secs(20),
         )
     });
+    assert!(stale_res.ok);
+    assert_eq!(stale_res.clean, 1);
     assert!(
         matches!(
-            &stale_report.items[0].semantic,
+            &stale_res.items[0].semantic,
             Some(SemanticVerdict::Unknown { reason }) if reason.contains("stale DevMap index")
         ),
-        "expected Unknown on stale DevMap index, got {:?}",
-        stale_report.items[0].semantic
+        "expected Unknown for stale DevMap index, got {:?}",
+        stale_res.items[0].semantic
     );
 
-    // 5. Custom verifier simulating timeout error -> Unknown and scratch tree still cleaned up.
-    let _ = take_scratch_paths();
-    let custom_timeout = with_oracle_enabled(true, || {
-        with_custom_verifier(
-            |_scratch, _overlap, _rem| SemanticVerdict::Unknown {
-                reason: "compiler check timed out".into(),
-            },
-            || {
-                merge_conflicts_from_lanes(
-                    &root,
-                    &refs,
-                    None,
-                    MAX_MERGE_PAIRS,
-                    Duration::from_secs(30),
-                )
-            },
-        )
+    // 2. Zero semantic budget -> textual merge still succeeds (Clean), semantic is Unknown.
+    let (_dir, root, base_oid) = setup_rust_repo_with_devmap(None);
+    let x = make_branch(
+        &root,
+        &base_oid,
+        "budget-a",
+        "src/math.rs",
+        "pub fn compute(x: i32) -> i32 {\n    x + 3\n}\n",
+    );
+    let y = make_branch(
+        &root,
+        &base_oid,
+        "budget-b",
+        "src/caller.rs",
+        "use crate::math::compute;\npub fn run() -> i32 {\n    compute(2)\n}\n",
+    );
+    let budget_res = with_oracle_enabled(true, || {
+        with_budgets(Some(Duration::ZERO), Some(Duration::ZERO), || {
+            merge_conflicts_from_lanes(
+                &root,
+                &[&x, &y],
+                None,
+                MAX_MERGE_PAIRS,
+                Duration::from_secs(20),
+            )
+        })
     });
-    assert!(matches!(
-        &custom_timeout.items[0].semantic,
-        Some(SemanticVerdict::Unknown { reason }) if reason.contains("timed out")
-    ));
-    for scratch in take_scratch_paths() {
-        assert!(!scratch.exists(), "scratch dir survived timeout");
-    }
+    assert!(budget_res.ok);
+    assert_eq!(budget_res.clean, 1);
+    assert!(
+        matches!(
+            &budget_res.items[0].semantic,
+            Some(SemanticVerdict::Unknown { reason }) if reason.contains("budget")
+        ),
+        "expected Unknown for zero semantic budget, got {:?}",
+        budget_res.items[0].semantic
+    );
 }

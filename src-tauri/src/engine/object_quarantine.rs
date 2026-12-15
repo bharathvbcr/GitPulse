@@ -28,8 +28,6 @@
 //! this quarantine cannot be committed there, and the quarantine is deleted
 //! with this value.
 
-#[cfg(feature = "research-semantic-collision")]
-use crate::engine::git_cli::git_captured_quarantined_with_index;
 use crate::engine::git_cli::{
     git_captured, git_captured_quarantined, git_spawn_quarantined_streaming, git_text_with_timeout,
     resolve_git_common_dir, without_lazy_fetch,
@@ -274,152 +272,6 @@ impl ObjectQuarantine {
             single_shot_fallback: false,
         })
     }
-
-    /// Materializes a quarantined merged `tree` OID into an ephemeral private
-    /// scratch directory without touching the repository's `.git/objects`,
-    /// `.git/index`, or working trees.
-    ///
-    /// The returned [`QuarantinedScratchTree`] owns the scratch directory and
-    /// removes it on drop (normal return, early `?`, timeout, or panic unwind).
-    #[cfg(feature = "research-semantic-collision")]
-    pub fn materialize_tree(
-        &self,
-        repo: &Path,
-        tree: &str,
-        deadline: Instant,
-    ) -> Result<QuarantinedScratchTree, QuarantineError> {
-        if !is_object_name(tree) {
-            return Err(QuarantineError::Git(
-                format!("materialize_tree operand {tree:?} is not a full object name").into(),
-            ));
-        }
-        sweep_stale_with_prefix(&std::env::temp_dir(), SCRATCH_TREE_PREFIX, STALE_AFTER);
-        let root = create_private_dir_with_prefix(SCRATCH_TREE_PREFIX)?;
-        let worktree = root.join("worktree");
-        let scratch = QuarantinedScratchTree {
-            root: root.clone(),
-            worktree: worktree.clone(),
-        };
-        std::fs::create_dir_all(&worktree).map_err(|e| {
-            QuarantineError::Setup(format!(
-                "create scratch worktree {}: {e}",
-                worktree.display()
-            ))
-        })?;
-        let index_file = root.join("index");
-
-        let read_remaining = deadline.saturating_duration_since(Instant::now());
-        if read_remaining.is_zero() {
-            return Err(QuarantineError::DeadlineExceeded);
-        }
-        let read_run = git_captured_quarantined_with_index(
-            repo,
-            &["read-tree", tree],
-            &self.dir,
-            &self.alternates,
-            &index_file,
-            read_remaining.min(DEFAULT_TIMEOUT),
-        )
-        .map_err(|e| {
-            if is_run_timeout(e.message()) {
-                QuarantineError::DeadlineExceeded
-            } else {
-                QuarantineError::Git(e)
-            }
-        })?
-        .require_complete("git read-tree")
-        .map_err(QuarantineError::Git)?;
-        if !read_run.success {
-            let stderr = String::from_utf8_lossy(&read_run.stderr);
-            return Err(QuarantineError::Git(
-                format!(
-                    "git read-tree failed (exit {}): {}",
-                    read_run.status_code,
-                    stderr.trim()
-                )
-                .into(),
-            ));
-        }
-
-        let checkout_remaining = deadline.saturating_duration_since(Instant::now());
-        if checkout_remaining.is_zero() {
-            return Err(QuarantineError::DeadlineExceeded);
-        }
-        let mut prefix = worktree.to_string_lossy().into_owned();
-        if !prefix.ends_with('/') && !prefix.ends_with(std::path::MAIN_SEPARATOR) {
-            prefix.push('/');
-        }
-        let prefix_arg = format!("--prefix={prefix}");
-        let checkout_run = git_captured_quarantined_with_index(
-            repo,
-            &["checkout-index", "-a", "-f", &prefix_arg],
-            &self.dir,
-            &self.alternates,
-            &index_file,
-            checkout_remaining.min(DEFAULT_TIMEOUT),
-        )
-        .map_err(|e| {
-            if is_run_timeout(e.message()) {
-                QuarantineError::DeadlineExceeded
-            } else {
-                QuarantineError::Git(e)
-            }
-        })?
-        .require_complete("git checkout-index")
-        .map_err(QuarantineError::Git)?;
-        if !checkout_run.success {
-            let stderr = String::from_utf8_lossy(&checkout_run.stderr);
-            return Err(QuarantineError::Git(
-                format!(
-                    "git checkout-index failed (exit {}): {}",
-                    checkout_run.status_code,
-                    stderr.trim()
-                )
-                .into(),
-            ));
-        }
-
-        Ok(scratch)
-    }
-}
-
-/// An ephemeral materialized working tree created from a quarantined merge tree.
-///
-/// Dropping this value recursively removes both the checked-out files and the
-/// private temporary index, matching [`ObjectQuarantine`]'s cleanup guarantees.
-#[cfg(feature = "research-semantic-collision")]
-#[derive(Debug)]
-pub struct QuarantinedScratchTree {
-    root: PathBuf,
-    worktree: PathBuf,
-}
-
-#[cfg(feature = "research-semantic-collision")]
-impl QuarantinedScratchTree {
-    /// Directory containing the materialized merged files.
-    pub fn worktree_path(&self) -> &Path {
-        &self.worktree
-    }
-
-    /// Root scratch directory (parent of `worktree`, also holding private
-    /// temporary artifacts such as the ephemeral index and scratch target dir).
-    pub fn root_path(&self) -> &Path {
-        &self.root
-    }
-}
-
-#[cfg(feature = "research-semantic-collision")]
-impl Drop for QuarantinedScratchTree {
-    fn drop(&mut self) {
-        if let Err(e) = std::fs::remove_dir_all(&self.root) {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                log::warn!(
-                    "quarantined scratch tree {} was not removed: {e}",
-                    self.root.display()
-                );
-            }
-        }
-    }
 }
 
 struct LiveStream {
@@ -535,18 +387,6 @@ impl MergeTreeStream {
                 reason: e.to_string(),
             },
         }
-    }
-
-    /// Materializes a clean merged `tree` produced by this stream into a
-    /// private scratch directory while the stream's quarantine objects are
-    /// still alive.
-    #[cfg(feature = "research-semantic-collision")]
-    pub fn materialize_tree(
-        &self,
-        tree: &str,
-        deadline: Instant,
-    ) -> Result<QuarantinedScratchTree, QuarantineError> {
-        without_lazy_fetch(|| self.quarantine.materialize_tree(&self.repo, tree, deadline))
     }
 
     /// Resolves `head_or_ref` if it is not already a full object name, then
@@ -1149,10 +989,6 @@ impl Drop for ObjectQuarantine {
 /// What every quarantine directory's name starts with.
 const NAME_PREFIX: &str = "gitpulse-quarantine-";
 
-/// Prefix for ephemeral materialized scratch trees.
-#[cfg(feature = "research-semantic-collision")]
-const SCRATCH_TREE_PREFIX: &str = "gitpulse-scratch-tree-";
-
 /// A quarantine only lives for one command (a minute at most), so one this old
 /// belongs to a process that died without running its Drop guard.
 const STALE_AFTER: Duration = Duration::from_secs(60 * 60);
@@ -1167,10 +1003,6 @@ const SWEEP_ENTRIES: usize = 10_000;
 /// digit groups), a real directory (never a symlink), and owned by this user.
 /// Returns how many were removed.
 pub(crate) fn sweep_stale(base: &Path, older_than: Duration) -> usize {
-    sweep_stale_with_prefix(base, NAME_PREFIX, older_than)
-}
-
-fn sweep_stale_with_prefix(base: &Path, prefix: &str, older_than: Duration) -> usize {
     let Ok(entries) = std::fs::read_dir(base) else {
         return 0;
     };
@@ -1180,7 +1012,7 @@ fn sweep_stale_with_prefix(base: &Path, prefix: &str, older_than: Duration) -> u
             break;
         }
         let name = entry.file_name();
-        let Some(rest) = name.to_str().and_then(|n| n.strip_prefix(prefix)) else {
+        let Some(rest) = name.to_str().and_then(|n| n.strip_prefix(NAME_PREFIX)) else {
             continue;
         };
         if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
@@ -1237,10 +1069,6 @@ fn is_object_name(text: &str) -> bool {
 }
 
 fn create_private_dir() -> Result<PathBuf, QuarantineError> {
-    create_private_dir_with_prefix(NAME_PREFIX)
-}
-
-fn create_private_dir_with_prefix(prefix: &str) -> Result<PathBuf, QuarantineError> {
     let base = std::env::temp_dir();
     let mut last = String::new();
     for _ in 0..NAME_ATTEMPTS {
@@ -1249,7 +1077,7 @@ fn create_private_dir_with_prefix(prefix: &str) -> Result<PathBuf, QuarantineErr
             .unwrap_or(Duration::ZERO)
             .as_nanos();
         let name = format!(
-            "{prefix}{}-{}-{nanos}",
+            "gitpulse-quarantine-{}-{}-{nanos}",
             std::process::id(),
             SEQUENCE.fetch_add(1, Ordering::Relaxed)
         );
