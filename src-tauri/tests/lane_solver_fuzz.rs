@@ -390,16 +390,18 @@ fn check_all_invariants(
     }
 }
 
-/// Width == peak concurrent occupancy, reconstructed from the output alone.
+/// Width == peak concurrent occupancy (including the hard 1-row column
+/// cooldown), reconstructed from the output alone.
 ///
 /// A column is occupied at a row when a node sits on it, a pass-through
 /// lane crosses it, a connector is in flight through it (a merge peel
 /// descending on `to_lane`, or a closing/continuing edge descending on
 /// `from_lane`), or a dangling stub protrudes into it from the row above.
-/// The union of these per column is exactly the interval the solver
-/// reserves, so greedy interval allocation makes the graph EXACTLY
-/// `max_occupancy` columns wide: wider means a reservation leaked; narrower
-/// is impossible by pigeonhole.
+/// Each non-mainline column also holds a 1-row cooldown after its occupant's
+/// final row (`until + 1 < next_start`), and the mainline's column is
+/// reserved for the whole window. Greedy interval allocation in birth order
+/// is optimal for interval graphs, so the graph's width must EQUAL the peak
+/// number of concurrently held columns under the 1-row cooldown contract.
 fn assert_width_is_peak_occupancy(rows: &[VisualCommitRow], seed: u64, label: &str) {
     let n = rows.len();
     if n == 0 {
@@ -423,12 +425,39 @@ fn assert_width_is_peak_occupancy(rows: &[VisualCommitRow], seed: u64, label: &s
             set
         })
         .collect();
+    let mut col_intervals: HashMap<u32, Vec<(usize, usize, u32)>> = HashMap::new();
+    let mut active_seg_end: HashMap<u32, usize> = HashMap::new();
+
     for (i, row) in rows.iter().enumerate() {
+        let mut mark = |col: u32, from: usize, until: usize, color: u32| {
+            if col == MAINLINE_COLUMN {
+                return;
+            }
+            let entry = col_intervals.entry(col).or_default();
+            if let Some(&prev_end) = active_seg_end.get(&col) {
+                if from <= prev_end {
+                    if let Some(last) = entry.last_mut() {
+                        last.1 = last.1.max(until);
+                    }
+                    active_seg_end.insert(col, prev_end.max(until));
+                    return;
+                }
+            }
+            entry.push((from, until, color));
+            active_seg_end.insert(col, until);
+        };
+
+        for (idx, &col) in row.active_lanes.iter().enumerate() {
+            mark(col, i, i, row.active_lane_colors[idx]);
+        }
+        mark(row.lane, i, i, row.color_index);
+
         for conn in &row.connections {
             if conn.is_dangling {
                 // The fading stub protrudes into the row below the commit.
                 let below = (i + 1).min(n - 1);
                 occupied[below].insert(conn.from_lane);
+                mark(conn.from_lane, i, below, conn.color_index);
                 continue;
             }
             let target = i + conn.to_row_offset as usize;
@@ -443,6 +472,19 @@ fn assert_width_is_peak_occupancy(rows: &[VisualCommitRow], seed: u64, label: &s
             for slot in occupied.iter_mut().take(target + 1).skip(i) {
                 slot.insert(lane);
             }
+            mark(lane, i, target, conn.color_index);
+        }
+    }
+    // Verify hard 1-row cooldown: no two non-mainline segments on the same
+    // column may touch with zero blank rows between them.
+    for (&col, intervals) in &col_intervals {
+        for pair in intervals.windows(2) {
+            assert!(
+                pair[0].1 + 1 < pair[1].0,
+                "{label} seed={seed}: zero-gap column recycle on col {col}: prev ended at {}, next started at {}",
+                pair[0].1,
+                pair[1].0
+            );
         }
     }
     // The mainline's column is reserved for the whole window — above its
@@ -450,11 +492,26 @@ fn assert_width_is_peak_occupancy(rows: &[VisualCommitRow], seed: u64, label: &s
     for slot in occupied.iter_mut() {
         slot.insert(MAINLINE_COLUMN);
     }
-    let peak = occupied.iter().map(|s| s.len()).max().unwrap_or(0) as u32;
+    // Account for the 1-row cooldown on non-mainline columns: any column
+    // occupied at row `r - 1` is still held through row `r` (either by the
+    // same continuing segment or as its 1-row cooldown gap).
+    let mut occupied_with_cooldown = occupied.clone();
+    for r in 1..n {
+        for &col in &occupied[r - 1] {
+            if col != MAINLINE_COLUMN {
+                occupied_with_cooldown[r].insert(col);
+            }
+        }
+    }
+    let peak = occupied_with_cooldown
+        .iter()
+        .map(|s| s.len())
+        .max()
+        .unwrap_or(0) as u32;
     assert_eq!(
         high_water + 1,
         peak,
-        "{label} seed={seed}: width {} != peak concurrent occupancy {}",
+        "{label} seed={seed}: width {} != peak concurrent occupancy with 1-row cooldown {}",
         high_water + 1,
         peak
     );
@@ -547,22 +604,10 @@ fn assert_mainline_invariants(
         .into_iter()
         .collect();
     let mainline_color = MAINLINE_COLOR % palette_size;
-    // Every reserved column interval holds a distinct column, so at most
-    // `width` reservations overlap anywhere — and the mainline's colour is
-    // reserved for the whole window. With more palette slots than columns a
-    // free slot therefore always exists when a segment is born, and no
-    // branch may ever take main's colour; with fewer, collisions are the
-    // documented unavoidable case and the check does not apply.
-    let width = rows
-        .iter()
-        .flat_map(|r| {
-            std::iter::once(r.lane)
-                .chain(r.active_lanes.iter().copied())
-                .chain(r.connections.iter().map(|c| c.to_lane))
-        })
-        .max()
-        .map_or(0, |max| max as usize + 1);
-    let colour_slots_suffice = palette_size as usize > width;
+    // Whenever `palette_size > 1`, `MAINLINE_COLOR` is reserved exclusively
+    // for the pinned mainline segment regardless of concurrent width or
+    // palette exhaustion.
+    let reserve_mainline_color = palette_size > 1;
     for (i, row) in rows.iter().enumerate() {
         assert_eq!(
             row.is_mainline,
@@ -585,10 +630,10 @@ fn assert_mainline_invariants(
                 row.lane, MAINLINE_COLUMN,
                 "{label} seed={seed}: row {i} sits on the mainline column"
             );
-            if colour_slots_suffice {
+            if reserve_mainline_color {
                 assert_ne!(
                     row.color_index, mainline_color,
-                    "{label} seed={seed}: row {i} paints in the mainline colour with slots free"
+                    "{label} seed={seed}: non-mainline row {i} painted in MAINLINE_COLOR"
                 );
             }
         }

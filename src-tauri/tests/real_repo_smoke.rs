@@ -169,14 +169,24 @@ fn check_stable_column_invariants(commits: &[RawCommitNode], rows: &[VisualCommi
         }
     }
 
-    // Width == peak occupancy (interval allocation is optimal). The
-    // mainline's column is reserved for the whole window, so it counts on
-    // every row.
+    // Width == peak occupancy under the hard 1-row column cooldown (interval
+    // allocation is optimal). The mainline's column is reserved for the whole
+    // window, so it counts on every row, and any non-mainline column occupied
+    // at row `r - 1` is still held through row `r` (continuing or cooling down).
     for row_claims in claims.iter_mut() {
         row_claims
             .entry(MAINLINE_COLUMN)
             .or_default()
             .insert(MAINLINE_COLOR);
+    }
+    let mut occupied_with_cooldown: Vec<HashSet<u32>> =
+        claims.iter().map(|c| c.keys().copied().collect()).collect();
+    for r in 1..claims.len() {
+        for &col in claims[r - 1].keys() {
+            if col != MAINLINE_COLUMN {
+                occupied_with_cooldown[r].insert(col);
+            }
+        }
     }
     let width = rows
         .iter()
@@ -193,7 +203,11 @@ fn check_stable_column_invariants(commits: &[RawCommitNode], rows: &[VisualCommi
         .max()
         .unwrap_or(0)
         + 1;
-    let peak = claims.iter().map(|c| c.len()).max().unwrap_or(0) as u32;
+    let peak = occupied_with_cooldown
+        .iter()
+        .map(|c| c.len())
+        .max()
+        .unwrap_or(0) as u32;
     assert_eq!(width, peak, "width {width} != peak occupancy {peak}");
 }
 

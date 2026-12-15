@@ -223,11 +223,12 @@ fn duplicate_id_storm_is_deterministic_and_bounded() {
             .all(|r| r.connections.iter().all(|c| c.is_dangling)),
         "self/duplicate parents must all dangle"
     );
-    // Stub padding gives each one-row segment a two-row footprint, and
+    // Stub padding gives each one-row segment a two-row footprint, and the
+    // hard 1-row cooldown adds one blank row before reuse (3-row cycle), while
     // column 0 belongs to the pinned mainline (row 0's chain) for the whole
-    // window, so the storm alternates on the two columns beside it. It
-    // still may not grow past that overlap.
-    assert!(max_lane_used(&rows) <= 2, "duplicate storm leaked columns");
+    // window, so the storm cycles across three columns beside it. It still
+    // may not grow past that overlap.
+    assert!(max_lane_used(&rows) <= 3, "duplicate storm leaked columns");
     assert!(
         rows[1..].iter().all(|r| r.lane != 0),
         "a storm row was drawn on the mainline column"
@@ -258,10 +259,10 @@ fn empty_parent_storm_never_allocates_columns() {
             assert_eq!(conn.to_lane, row.lane, "empty parent invented a column");
         }
     }
-    // Two-row stub footprints alternate on the two columns beside the
-    // pinned mainline column (row 0's, for the whole window).
+    // Two-row stub footprints plus the hard 1-row cooldown cycle across three
+    // columns beside the pinned mainline column (row 0's, for the whole window).
     assert!(
-        max_lane_used(&rows) <= 2,
+        max_lane_used(&rows) <= 3,
         "empty-parent storm leaked columns"
     );
     assert!(
@@ -305,11 +306,12 @@ fn fifty_in_flight_closes_hold_their_columns_against_churn() {
         );
     }
     // t0 continues into base (first claim); t1..t49 close into t0's column
-    // at base's row. 49 descents + t0's own line + one filler column.
+    // at base's row. 49 descents + t0's own line + two alternating filler
+    // columns (hard 1-row cooldown separates consecutive 1-row fillers).
     assert_eq!(
         max_lane_used(&rows) + 1,
-        CLOSERS as u32 + 1,
-        "fillers must recycle one column beyond the closers, not grow"
+        CLOSERS as u32 + 2,
+        "fillers must recycle two alternating columns beyond the closers, not grow"
     );
     let t1 = &rows[1];
     assert_eq!(
