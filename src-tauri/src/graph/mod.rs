@@ -5,7 +5,7 @@ pub mod simplify;
 
 pub use lane_solver::{
     mainline_chain_ids, LaneConnection, LaneSolver, MainlineHint, RawCommitNode, VisualCommitRow,
-    MAINLINE_COLOR, MAINLINE_COLUMN, UNKNOWN_PARENT,
+    MAINLINE_COLOR, MAINLINE_COLUMN, SHORT_CLOSE_ROWS, UNKNOWN_PARENT,
 };
 pub use ref_scope::{
     decoration_patterns, hidden_ref_namespaces, hidden_ref_warning, history_rev_args, is_named_ref,

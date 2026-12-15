@@ -36,6 +36,15 @@ pub struct LaneConnection {
     /// happens to sit on the next row. A dangling edge is drawn as a stub that
     /// stops instead.
     pub is_dangling: bool,
+    /// Optional solver-owned transit column for long closing descents.
+    ///
+    /// When a closing edge spans more than [`SHORT_CLOSE_ROWS`], the closing
+    /// branch releases its own commit column after `last_row` and routes its
+    /// vertical descent through this shared collector column before turning
+    /// into `to_lane` at the parent row. Absent for normal edges and short
+    /// closes, which stay on their own column down to `close_target`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via_lane: Option<u32>,
 }
 
 /// Calculated visual representation of a single commit row in the graph.
@@ -68,6 +77,15 @@ pub const MAINLINE_COLUMN: u32 = 0;
 /// The palette slot the mainline always paints in, so `main` looks the
 /// same in every repository and on every reload.
 pub const MAINLINE_COLOR: u32 = 0;
+/// Maximum closing-edge row span (`close_target - last_row`) that keeps its
+/// segment's own commit column reserved all the way down to `close_target`.
+///
+/// Local merges and forks within this span draw with a single quarter-turn and
+/// zero extra bends. Longer closing descents release their commit column after
+/// `last_row` and route down a solver-owned shared transit column (`via_lane`),
+/// preventing unmerged remote branches from holding empty columns across
+/// thousands of rows.
+pub const SHORT_CLOSE_ROWS: usize = 12;
 
 /// Which branch the solver keeps straight.
 ///
@@ -136,6 +154,7 @@ pub struct MainlineHint {
 /// column: no repacking layer is needed or wanted.
 pub struct LaneSolver {
     palette_size: u32,
+    short_close_rows: usize,
 }
 
 /// Index of the mainline segment; it is always created first.
@@ -154,9 +173,14 @@ struct Segment {
     /// Row of the segment's last own commit. Updated as members join.
     last_row: usize,
     /// Row of the parent this segment closes into when it ends by merging
-    /// into a column another segment owns; the closing connector keeps this
-    /// segment's column busy down to that row.
+    /// into a column another segment owns; short closing connectors keep this
+    /// segment's column busy down to that row, while longer descents release
+    /// the column after `last_row` and route via a shared transit lane.
     close_target: Option<usize>,
+    /// Segment that owns `close_target`, used in Pass 2 to route long mainline
+    /// closes onto the mainline collector column and other long closes onto
+    /// the non-mainline collector column.
+    close_owner: Option<usize>,
     /// The segment's last commit carries a dangling edge, whose fading stub
     /// protrudes into the row below; pad the reservation so a later tip
     /// cannot be drawn under the stub.
@@ -176,6 +200,7 @@ impl Segment {
             visual_from,
             last_row,
             close_target: None,
+            close_owner: None,
             dangling_tail: false,
             pinned: false,
             column: 0,
@@ -183,15 +208,33 @@ impl Segment {
         }
     }
 
+    /// True when this segment ends with a closing edge whose span exceeds
+    /// `short_close_rows` and some later segment is born after `last_row`
+    /// (`last_row < max_alloc_from`) that could reuse its released column.
+    fn is_long_close(&self, short_close_rows: usize, max_alloc_from: usize) -> bool {
+        !self.pinned
+            && self.last_row < max_alloc_from
+            && self
+                .close_target
+                .is_some_and(|target| target.saturating_sub(self.last_row) > short_close_rows)
+    }
+
     /// Last row this segment's column reservation covers; `window_end` is
     /// the window's final row index.
-    fn alloc_until(&self, window_end: usize) -> usize {
+    fn alloc_until(
+        &self,
+        window_end: usize,
+        short_close_rows: usize,
+        max_alloc_from: usize,
+    ) -> usize {
         if self.pinned {
             return window_end;
         }
         let mut until = self.last_row;
         if let Some(target) = self.close_target {
-            until = until.max(target);
+            if !self.is_long_close(short_close_rows, max_alloc_from) {
+                until = until.max(target);
+            }
         }
         if self.dangling_tail {
             until = until.max(self.last_row.saturating_add(1));
@@ -301,8 +344,17 @@ pub fn mainline_chain_ids(commits: &[RawCommitNode], hint: &MainlineHint) -> Vec
 
 impl LaneSolver {
     pub fn new(palette_size: u32) -> Self {
+        Self::with_short_close_rows(palette_size, SHORT_CLOSE_ROWS)
+    }
+
+    /// Creates a solver with a custom short-close threshold. Closing edges
+    /// whose row span (`close_target - last_row`) exceeds `short_close_rows`
+    /// release their commit column after `last_row` and route down a shared
+    /// transit lane.
+    pub fn with_short_close_rows(palette_size: u32, short_close_rows: usize) -> Self {
         Self {
             palette_size: if palette_size > 0 { palette_size } else { 12 },
+            short_close_rows,
         }
     }
 
@@ -406,10 +458,13 @@ impl LaneSolver {
                                 target_row: parent_row,
                             });
                             let seg = &mut segments[seg_id];
-                            seg.close_target =
-                                Some(seg.close_target.map_or(parent_row, |existing: usize| {
-                                    existing.max(parent_row)
-                                }));
+                            if seg
+                                .close_target
+                                .is_none_or(|existing| parent_row >= existing)
+                            {
+                                seg.close_target = Some(parent_row);
+                                seg.close_owner = Some(owner);
+                            }
                         }
                         Some(_) => {
                             // Pre-claimed by this very segment (the mainline
@@ -482,11 +537,58 @@ impl LaneSolver {
         // concurrently reserved columns, the mainline's whole-window
         // reservation included. The mainline is swept first from row 0, so
         // it takes column 0 and — reserved to the window's end — keeps it.
-        let mut width: u32 = 0;
+        //
+        // When any segment closes over a span longer than `short_close_rows`,
+        // we reserve solver-owned transit columns that hold zero commit nodes:
+        // a dedicated collector lane beside `MAINLINE_COLUMN` (column 1) for
+        // mainline closes, and a bounded collector lane beside it for
+        // non-mainline closes.
+        let short_close_rows = self.short_close_rows;
+        let max_alloc_from = segments.iter().map(|s| s.alloc_from).max().unwrap_or(0);
+        let mut has_mainline_long_close = false;
+        let mut has_other_long_close = false;
+        for seg in &segments {
+            if seg.is_long_close(short_close_rows, max_alloc_from) {
+                if seg.close_owner == Some(MAINLINE_SEGMENT) {
+                    has_mainline_long_close = true;
+                } else {
+                    has_other_long_close = true;
+                }
+            }
+        }
+        let mut next_reserved = MAINLINE_COLUMN + 1;
+        let mainline_transit_col = if has_mainline_long_close {
+            let col = next_reserved;
+            next_reserved += 1;
+            Some(col)
+        } else {
+            None
+        };
+        let other_transit_col = if has_other_long_close {
+            let col = next_reserved;
+            next_reserved += 1;
+            Some(col)
+        } else {
+            None
+        };
+
+        let mut width: u32 = next_reserved;
         {
             let mut free: BTreeSet<u32> = BTreeSet::new();
             let mut busy: BinaryHeap<Reverse<(usize, u32)>> = BinaryHeap::new();
-            for seg in segments.iter_mut() {
+            // Pin mainline to MAINLINE_COLUMN; transit columns sit in
+            // `1..next_reserved` and are never inserted into `free` or `busy`,
+            // so no commit segment can ever occupy a transit column.
+            segments[MAINLINE_SEGMENT].column = MAINLINE_COLUMN;
+            busy.push(Reverse((
+                segments[MAINLINE_SEGMENT].alloc_until(
+                    window_end,
+                    short_close_rows,
+                    max_alloc_from,
+                ),
+                MAINLINE_COLUMN,
+            )));
+            for seg in segments.iter_mut().skip(1) {
                 let start = seg.alloc_from;
                 while let Some(&Reverse((until, column))) = busy.peek() {
                     if until < start {
@@ -502,12 +604,16 @@ impl LaneSolver {
                         c
                     }
                     None => {
+                        let c = width;
                         width += 1;
-                        width - 1
+                        c
                     }
                 };
                 seg.column = column;
-                busy.push(Reverse((seg.alloc_until(window_end), column)));
+                busy.push(Reverse((
+                    seg.alloc_until(window_end, short_close_rows, max_alloc_from),
+                    column,
+                )));
             }
         }
         debug_assert_eq!(segments[MAINLINE_SEGMENT].column, MAINLINE_COLUMN);
@@ -571,7 +677,7 @@ impl LaneSolver {
                 seg.color = chosen;
                 cursor = (chosen as usize + 1) % palette;
                 in_use[chosen as usize] += 1;
-                let until = seg.alloc_until(window_end);
+                let until = seg.alloc_until(window_end, short_close_rows, max_alloc_from);
                 expiry.push(Reverse((until, chosen)));
                 column_history[seg.column as usize] = Some((until, chosen));
             }
@@ -624,27 +730,45 @@ impl LaneSolver {
                         is_merge: k > 0,
                         color_index: color,
                         is_dangling: true,
+                        via_lane: None,
                     },
                     ConnSpec::Edge {
                         segment,
                         target_row,
-                    } => LaneConnection {
-                        from_lane: lane,
-                        to_lane: segments[*segment].column,
-                        to_row_offset: (target_row - i) as u32,
-                        is_merge: k > 0,
-                        // First-parent edges carry their row's color (the
-                        // branch keeps its color while it descends, even
-                        // into a merge point); merged-in edges carry the
-                        // merged branch's color, so the peel reads as that
-                        // branch arriving.
-                        color_index: if k == 0 {
-                            color
+                    } => {
+                        let span = target_row.saturating_sub(i);
+                        let via_lane = if k == 0
+                            && *segment != seg_of_row[i]
+                            && i < max_alloc_from
+                            && span > short_close_rows
+                        {
+                            if *segment == MAINLINE_SEGMENT {
+                                mainline_transit_col
+                            } else {
+                                other_transit_col
+                            }
                         } else {
-                            segments[*segment].color
-                        },
-                        is_dangling: false,
-                    },
+                            None
+                        };
+                        LaneConnection {
+                            from_lane: lane,
+                            to_lane: segments[*segment].column,
+                            to_row_offset: (target_row - i) as u32,
+                            is_merge: k > 0,
+                            // First-parent edges carry their row's color (the
+                            // branch keeps its color while it descends, even
+                            // into a merge point); merged-in edges carry the
+                            // merged branch's color, so the peel reads as that
+                            // branch arriving.
+                            color_index: if k == 0 {
+                                color
+                            } else {
+                                segments[*segment].color
+                            },
+                            is_dangling: false,
+                            via_lane,
+                        }
+                    }
                 })
                 .collect();
 
@@ -1393,5 +1517,272 @@ mod tests {
         assert_eq!(lane_of(&rows, "f2"), 1);
         assert_eq!(lane_of(&rows, "f1"), 1);
         assert_eq!(lane_of(&rows, "g1"), 2);
+    }
+
+    /// Verify all four solver invariants on any commit graph and mainline hint:
+    /// 1. Every in-window parent edge has exact `to_row_offset` and `to_lane`,
+    ///    and every out-of-window/malformed parent is marked `is_dangling`.
+    /// 2. No two commit nodes occupy the same `(row, lane)` cell, and no commit
+    ///    node occupies any transit (`via_lane`) column.
+    /// 3. Every mainline commit sits on `MAINLINE_COLUMN` in `MAINLINE_COLOR`
+    ///    with `is_mainline == true`, and non-mainline commits never sit on
+    ///    `MAINLINE_COLUMN`.
+    /// 4. Running `solve_with_mainline` twice on identical inputs yields
+    ///    byte-identical JSON output.
+    fn assert_solver_invariants(commits: &[RawCommitNode], hint: &MainlineHint) {
+        let rows = LaneSolver::new(12).solve_with_mainline(commits, hint);
+        let rows_repeat = LaneSolver::new(12).solve_with_mainline(commits, hint);
+        assert_eq!(
+            serde_json::to_vec(&rows).unwrap(),
+            serde_json::to_vec(&rows_repeat).unwrap(),
+            "solve_with_mainline must be byte-identical across runs"
+        );
+        assert_eq!(rows.len(), commits.len());
+
+        let mut row_of: HashMap<&str, usize> = HashMap::new();
+        for (idx, c) in commits.iter().enumerate() {
+            if !c.id.is_empty() {
+                row_of.entry(c.id.as_str()).or_insert(idx);
+            }
+        }
+
+        let transit_cols: HashSet<u32> = rows
+            .iter()
+            .flat_map(|r| r.connections.iter().filter_map(|c| c.via_lane))
+            .collect();
+
+        let mut occupied_cells: HashSet<(usize, u32)> = HashSet::new();
+        for (i, (commit, row)) in commits.iter().zip(rows.iter()).enumerate() {
+            assert!(
+                occupied_cells.insert((i, row.lane)),
+                "duplicate commit node at (row={i}, lane={})",
+                row.lane
+            );
+            assert!(
+                !transit_cols.contains(&row.lane),
+                "commit {} at row {i} occupies transit column {}",
+                row.id,
+                row.lane
+            );
+            if row.is_mainline {
+                assert_eq!(row.lane, MAINLINE_COLUMN, "mainline commit off column 0");
+                assert_eq!(
+                    row.color_index, MAINLINE_COLOR,
+                    "mainline commit off colour 0"
+                );
+            } else {
+                assert_ne!(
+                    row.lane, MAINLINE_COLUMN,
+                    "non-mainline commit {} on column 0",
+                    row.id
+                );
+            }
+            assert_eq!(row.connections.len(), commit.parent_ids.len());
+            for (parent_id, conn) in commit.parent_ids.iter().zip(row.connections.iter()) {
+                let target = if parent_id.is_empty() {
+                    None
+                } else {
+                    row_of.get(parent_id.as_str()).copied().filter(|&r| r > i)
+                };
+                match target {
+                    Some(target_row) => {
+                        assert!(!conn.is_dangling, "in-window parent marked dangling");
+                        assert_eq!(conn.to_row_offset as usize, target_row - i);
+                        assert_eq!(conn.to_lane, rows[target_row].lane);
+                        if let Some(via) = conn.via_lane {
+                            assert_ne!(via, conn.from_lane);
+                            assert_ne!(via, conn.to_lane);
+                        }
+                    }
+                    None => {
+                        assert!(conn.is_dangling, "out-of-window parent not marked dangling");
+                        assert!(conn.via_lane.is_none());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_long_closing_branches_release_columns_onto_shared_mainline_transit_lane() {
+        // 30 unmerged branches forked from main's root 80 rows down: each
+        // branch has 1 commit near the top, so without early release peak width
+        // would be 31. With early release, all 30 reuse column 2 sequentially
+        // and route their long closing descents down column 1 (via_lane = Some(1)).
+        let mut commits = Vec::new();
+        for b in 0..30 {
+            commits.push(make_commit(&format!("b{b}"), vec!["m0"]));
+        }
+        for k in (1..=80).rev() {
+            commits.push(make_commit(&format!("m{k}"), vec![&format!("m{}", k - 1)]));
+        }
+        commits.push(make_commit("m0", vec![]));
+
+        let h = hint(&["m80"], None);
+        assert_solver_invariants(&commits, &h);
+        let rows = LaneSolver::new(12).solve_with_mainline(&commits, &h);
+        assert_eq!(
+            max_lane_used(&rows) + 1,
+            3,
+            "30 sequential unmerged branches should fit in 3 columns (mainline + transit + 1 commit col)"
+        );
+        for b in 0..29 {
+            let conn = &rows[b].connections[0];
+            assert_eq!(conn.to_lane, MAINLINE_COLUMN);
+            assert_eq!(conn.via_lane, Some(MAINLINE_COLUMN + 1));
+        }
+    }
+
+    #[test]
+    fn test_short_close_keeps_own_column_without_via_lane() {
+        // Branch `f` closes into `m0` across 5 rows (<= SHORT_CLOSE_ROWS):
+        // must keep its own column with via_lane == None.
+        let commits = vec![
+            make_commit("f", vec!["m0"]),
+            make_commit("m4", vec!["m3"]),
+            make_commit("m3", vec!["m2"]),
+            make_commit("m2", vec!["m1"]),
+            make_commit("m1", vec!["m0"]),
+            make_commit("m0", vec![]),
+        ];
+        let h = hint(&["m4"], None);
+        assert_solver_invariants(&commits, &h);
+        let rows = LaneSolver::new(12).solve_with_mainline(&commits, &h);
+        assert_eq!(rows[0].connections[0].via_lane, None);
+        assert_eq!(max_lane_used(&rows) + 1, 2);
+    }
+
+    #[test]
+    fn test_released_column_preserves_adjacent_reuse_color_separation() {
+        // Branch `a` closes into `m0` across 40 rows and releases its column at
+        // row 0. Branch `b` starts at row 1 and reuses `a`'s column immediately:
+        // ADJACENT_REUSE_ROWS must prevent `b` from taking `a`'s color.
+        let mut commits = vec![make_commit("a", vec!["m0"]), make_commit("b", vec!["m0"])];
+        for k in (1..=40).rev() {
+            commits.push(make_commit(&format!("m{k}"), vec![&format!("m{}", k - 1)]));
+        }
+        commits.push(make_commit("m0", vec![]));
+
+        let h = hint(&["m40"], None);
+        assert_solver_invariants(&commits, &h);
+        let rows = LaneSolver::new(12).solve_with_mainline(&commits, &h);
+        assert_eq!(
+            rows[0].lane, rows[1].lane,
+            "b should reuse a's released column"
+        );
+        assert_ne!(
+            rows[0].color_index, rows[1].color_index,
+            "adjacent reuse of released column must not share color"
+        );
+    }
+
+    #[test]
+    fn test_long_close_into_non_mainline_uses_dedicated_non_mainline_transit_col() {
+        // Feature branch `sub` closes into long-lived non-mainline branch `feat`
+        // across 40 rows, while `unmerged` closes into mainline across 40 rows.
+        let mut commits = vec![
+            make_commit("unmerged", vec!["m0"]),
+            make_commit("feat_top", vec!["feat_base"]),
+            make_commit("sub", vec!["feat_base"]),
+            make_commit("later_tip", vec!["m0"]),
+        ];
+        for k in (1..=40).rev() {
+            commits.push(make_commit(&format!("m{k}"), vec![&format!("m{}", k - 1)]));
+        }
+        commits.push(make_commit("feat_base", vec!["m0"]));
+        commits.push(make_commit("m0", vec![]));
+
+        let h = hint(&["m40"], None);
+        assert_solver_invariants(&commits, &h);
+        let rows = LaneSolver::new(12).solve_with_mainline(&commits, &h);
+        let unmerged_via = rows[0].connections[0].via_lane;
+        let sub_via = rows[2].connections[0].via_lane;
+        assert_eq!(unmerged_via, Some(1), "mainline close uses column 1");
+        assert_eq!(sub_via, Some(2), "non-mainline close uses column 2");
+    }
+
+    #[test]
+    fn test_topology_invariants_criss_cross_orphan_shallow_detached() {
+        // Criss-cross merge + orphan root + shallow boundary + detached HEAD.
+        let commits = vec![
+            make_commit("detached", vec!["m3"]),
+            make_commit("cc_a", vec!["b1", "a1"]),
+            make_commit("cc_b", vec!["a1", "b1"]),
+            make_commit("m3", vec!["m2"]),
+            make_commit("a1", vec!["m1"]),
+            make_commit("b1", vec!["m1"]),
+            make_commit("orphan", vec![]),
+            make_commit("shallow", vec![UNKNOWN_PARENT]),
+            make_commit("m2", vec!["m1"]),
+            make_commit("m1", vec!["outside_window"]),
+        ];
+        assert_solver_invariants(&commits, &hint(&["m3"], Some("detached")));
+        assert_solver_invariants(&commits, &hint(&[], Some("detached")));
+        assert_solver_invariants(&commits, &MainlineHint::default());
+    }
+
+    mod prop_tests {
+        use super::*;
+        use proptest::prelude::*;
+
+        /// Generates a valid topologically-ordered DAG (newest first) of `n`
+        /// commits with merges, orphan roots, shallow boundaries, and long
+        /// closing branches.
+        fn arb_dag() -> impl Strategy<Value = (Vec<RawCommitNode>, MainlineHint)> {
+            (4usize..80usize).prop_flat_map(|n| {
+                let edges =
+                    prop::collection::vec(prop::collection::vec(0usize..100usize, 0..=3), n);
+                let hint_idx = 0usize..n;
+                let use_fallback = any::<bool>();
+                (Just(n), edges, hint_idx, use_fallback).prop_map(
+                    move |(n, raw_edges, hint_idx, use_fallback)| {
+                        let mut commits = Vec::with_capacity(n);
+                        for i in 0..n {
+                            let mut parents = Vec::new();
+                            for &r in &raw_edges[i] {
+                                if r == 0 {
+                                    // Shallow boundary
+                                    parents.push(UNKNOWN_PARENT.to_string());
+                                } else if r == 1 {
+                                    // Out-of-window parent
+                                    parents.push("ghost_outside".to_string());
+                                } else if i + 1 < n {
+                                    let target = i + 1 + (r % (n - i - 1));
+                                    let pid = format!("c{target}");
+                                    if !parents.contains(&pid) {
+                                        parents.push(pid);
+                                    }
+                                }
+                            }
+                            commits.push(make_commit(
+                                &format!("c{i}"),
+                                parents.iter().map(|s| s.as_str()).collect(),
+                            ));
+                        }
+                        let hint = if use_fallback {
+                            MainlineHint {
+                                branch_tips: vec![],
+                                fallback_tip: Some(format!("c{hint_idx}")),
+                            }
+                        } else {
+                            MainlineHint {
+                                branch_tips: vec![format!("c{hint_idx}")],
+                                fallback_tip: Some("c0".to_string()),
+                            }
+                        };
+                        (commits, hint)
+                    },
+                )
+            })
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(128))]
+
+            #[test]
+            fn prop_solver_preserves_all_invariants((commits, hint) in arb_dag()) {
+                assert_solver_invariants(&commits, &hint);
+            }
+        }
     }
 }

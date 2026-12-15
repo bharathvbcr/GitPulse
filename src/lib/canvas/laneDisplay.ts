@@ -24,6 +24,7 @@ export interface LaneDisplayRow {
   connections?: readonly {
     from_lane?: number;
     to_lane?: number;
+    via_lane?: number;
     is_dangling?: boolean;
   }[];
 }
@@ -75,6 +76,9 @@ export function maxOccupiedLane(rows: readonly LaneDisplayRow[]): number {
         if (isLiveLane(conn.from_lane) && conn.from_lane > max) max = conn.from_lane;
         if (!conn.is_dangling && isLiveLane(conn.to_lane) && conn.to_lane > max) {
           max = conn.to_lane;
+        }
+        if (!conn.is_dangling && isLiveLane(conn.via_lane) && conn.via_lane > max) {
+          max = conn.via_lane;
         }
       }
     }

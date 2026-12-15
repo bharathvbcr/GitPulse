@@ -125,6 +125,7 @@ export interface LongEdge {
   target: number;
   fromLane: number;
   toLane: number;
+  viaLane?: number;
   colorIndex: number;
   isMerge: boolean;
 }
@@ -177,11 +178,16 @@ export function collectLongEdges(
       if (!Number.isFinite(conn.to_lane)) continue;
       const fromLane = Number.isFinite(conn.from_lane) ? conn.from_lane : rows[i].lane;
       if (!Number.isFinite(fromLane)) continue;
+      const viaLane =
+        typeof conn.via_lane === "number" && Number.isFinite(conn.via_lane)
+          ? conn.via_lane
+          : undefined;
       edges.push({
         child: i,
         target,
         fromLane,
         toLane: conn.to_lane,
+        ...(viaLane !== undefined ? { viaLane } : {}),
         colorIndex: conn.color_index,
         isMerge: conn.is_merge,
       });

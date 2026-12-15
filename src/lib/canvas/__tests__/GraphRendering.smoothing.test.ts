@@ -621,4 +621,102 @@ describe("graph smoothing", () => {
     const linear = renderer.measureWidth([row({ id: "a", lane: 0, active_lanes: [0] })]);
     expect(stub).toBe(linear);
   });
+
+  it("routes a closing connector through solver-supplied via_lane with two quarter-turns", () => {
+    const renderer = new GraphRenderer();
+    const { ctx, calls } = recordingContext();
+    const rows = [
+      row({
+        id: "tip",
+        lane: 4,
+        active_lanes: [0, 4],
+        connections: [
+          connection({
+            from_lane: 4,
+            to_lane: 0,
+            via_lane: 1,
+            to_row_offset: 5,
+            is_merge: false,
+            color_index: 3,
+          }),
+        ],
+      }),
+      row({ id: "r1", lane: 0, active_lanes: [0] }),
+      row({ id: "r2", lane: 0, active_lanes: [0] }),
+      row({ id: "r3", lane: 0, active_lanes: [0] }),
+      row({ id: "r4", lane: 0, active_lanes: [0] }),
+      row({ id: "parent", lane: 0, active_lanes: [0] }),
+    ];
+
+    renderer.render(ctx, rows, 0, 6, 0);
+
+    const xFrom = renderer.getLaneX(4);
+    const xVia = renderer.getLaneX(1);
+    const xTo = renderer.getLaneX(0);
+    const yFrom = renderer.getRowY(0, 0);
+    const yTo = renderer.getRowY(5, 0);
+
+    const curves = calls.filter((c) => c.op === "bezierCurveTo");
+    expect(curves.length).toBe(2);
+    // First quarter-turn enters xVia near the child row.
+    expect(curves[0].args[4]).toBeCloseTo(xVia, 5);
+    expect(curves[0].args[5]).toBeGreaterThan(yFrom);
+    expect(curves[0].args[5]).toBeLessThan((yFrom + yTo) / 2);
+    // Second quarter-turn exits xVia onto yTo toward xTo.
+    expect(curves[1].args[5]).toBeCloseTo(yTo, 5);
+    expect(curves[1].args[4]).toBeLessThan(xVia);
+    expect(curves[1].args[4]).toBeGreaterThanOrEqual(xTo - 0.5);
+    // Vertical segment descends along xVia, starting from xFrom.
+    expect(
+      calls.some(
+        (c) =>
+          c.op === "moveTo" &&
+          Math.abs(c.args[0] - xFrom) < 0.01 &&
+          Math.abs(c.args[1] - yFrom) < 0.01,
+      ),
+    ).toBe(true);
+    expect(
+      calls.some(
+        (c) => c.op === "lineTo" && Math.abs(c.args[0] - xVia) < 0.01,
+      ),
+    ).toBe(true);
+  });
+
+  it("draws long transit connectors through via_lane in drawLongConnectors", () => {
+    const renderer = new GraphRenderer();
+    const { ctx, calls } = recordingContext();
+    const span = 80;
+    const rows: VisualCommitRow[] = [
+      row({
+        id: "tip",
+        lane: 5,
+        active_lanes: [0, 5],
+        connections: [
+          connection({
+            from_lane: 5,
+            to_lane: 0,
+            via_lane: 1,
+            to_row_offset: span,
+            is_merge: false,
+            color_index: 2,
+          }),
+        ],
+      }),
+    ];
+    for (let i = 1; i <= span; i++) {
+      rows.push(row({ id: `m${i}`, lane: 0, active_lanes: [0] }));
+    }
+
+    renderer.drawLongConnectors(ctx, rows, 0, span + 1, 0, 4000);
+
+    const xVia = renderer.getLaneX(1);
+    const curves = calls.filter((c) => c.op === "bezierCurveTo");
+    expect(curves.length).toBe(2);
+    expect(curves[0].args[4]).toBeCloseTo(xVia, 5);
+    expect(
+      calls.some(
+        (c) => c.op === "lineTo" && Math.abs(c.args[0] - xVia) < 0.01,
+      ),
+    ).toBe(true);
+  });
 });

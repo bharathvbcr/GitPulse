@@ -20,6 +20,13 @@ export interface LaneConnection {
   color_index: number;
   /** True when the parent is outside the loaded window: the edge leaves the graph. */
   is_dangling?: boolean;
+  /**
+   * Optional solver-owned transit column for long closing descents.
+   * When present, the connector jogs horizontally from `from_lane` to
+   * `via_lane` at the child row, descends vertically along `via_lane`, and
+   * turns into `to_lane` at the parent row.
+   */
+  via_lane?: number;
 }
 
 export interface VisualCommitRow {
@@ -842,6 +849,10 @@ export class GraphRenderer {
 
           ctx.strokeStyle = getBranchColor(conn.color_index, theme.appearance ?? "dark");
           ctx.beginPath();
+          const xVia =
+            typeof conn.via_lane === "number" && Number.isFinite(conn.via_lane)
+              ? this.getLaneX(conn.via_lane)
+              : undefined;
           this.strokeConnector(
             ctx,
             this.getLaneX(fromLane),
@@ -849,6 +860,7 @@ export class GraphRenderer {
             this.getLaneX(conn.to_lane),
             yTo,
             conn.is_merge,
+            xVia,
           );
           ctx.stroke();
         }
@@ -1199,6 +1211,7 @@ export class GraphRenderer {
       t: number;
       fromLane: number;
       toLane: number;
+      viaLane?: number;
       yFrom: number;
       yTo: number;
       colorIndex: number;
@@ -1220,6 +1233,7 @@ export class GraphRenderer {
         t: e.target,
         fromLane: e.fromLane,
         toLane: e.toLane,
+        viaLane: e.viaLane,
         yFrom,
         yTo,
         colorIndex: e.colorIndex,
@@ -1238,6 +1252,10 @@ export class GraphRenderer {
       for (const e of edges) {
         ctx.strokeStyle = getBranchColor(e.colorIndex, appearance);
         ctx.beginPath();
+        const xVia =
+          typeof e.viaLane === "number" && Number.isFinite(e.viaLane)
+            ? this.getLaneX(e.viaLane)
+            : undefined;
         this.strokeConnector(
           ctx,
           this.getLaneX(e.fromLane),
@@ -1245,6 +1263,7 @@ export class GraphRenderer {
           this.getLaneX(e.toLane),
           e.yTo,
           e.isMerge,
+          xVia,
         );
         ctx.stroke();
       }
@@ -1307,8 +1326,31 @@ export class GraphRenderer {
     xTo: number,
     yTo: number,
     isMerge: boolean,
+    xVia?: number,
   ): void {
-    if (Math.abs(xFrom - xTo) < 0.5 || yTo <= yFrom) {
+    if (yTo <= yFrom) {
+      ctx.moveTo(xFrom, yFrom);
+      ctx.lineTo(xTo, yTo);
+      return;
+    }
+    if (xVia !== undefined && Number.isFinite(xVia)) {
+      if (Math.abs(xVia - xFrom) < 0.5) {
+        if (Math.abs(xFrom - xTo) < 0.5) {
+          ctx.moveTo(xFrom, yFrom);
+          ctx.lineTo(xTo, yTo);
+        } else {
+          this.cornerAtEnd(ctx, xFrom, yFrom, xTo, yTo);
+        }
+        return;
+      }
+      if (Math.abs(xVia - xTo) < 0.5) {
+        this.cornerAtStart(ctx, xFrom, yFrom, xTo, yTo);
+        return;
+      }
+      this.strokeViaTransit(ctx, xFrom, yFrom, xVia, xTo, yTo);
+      return;
+    }
+    if (Math.abs(xFrom - xTo) < 0.5) {
       ctx.moveTo(xFrom, yFrom);
       ctx.lineTo(xTo, yTo);
       return;
@@ -1318,6 +1360,56 @@ export class GraphRenderer {
     } else {
       this.cornerAtEnd(ctx, xFrom, yFrom, xTo, yTo);
     }
+  }
+
+  /**
+   * Three-segment transit rail for long closing descents: horizontal along the
+   * child row to the solver-owned transit column `xVia`, quarter-turn into a
+   * straight vertical descent down `xVia`, then quarter-turn and horizontal
+   * approach along the parent row into `xTo`.
+   */
+  private strokeViaTransit(
+    ctx: CanvasRenderingContext2D,
+    xFrom: number,
+    yFrom: number,
+    xVia: number,
+    xTo: number,
+    yTo: number,
+  ): void {
+    const dy = yTo - yFrom;
+    const r1 = this.cornerRadius(dy, xVia - xFrom);
+    const r2 = this.cornerRadius(dy, xTo - xVia);
+    if (r1 < 0.75 || r2 < 0.75) {
+      ctx.moveTo(xFrom, yFrom);
+      ctx.lineTo(xVia, yFrom);
+      ctx.lineTo(xVia, yTo);
+      ctx.lineTo(xTo, yTo);
+      return;
+    }
+    const sgn1 = xVia > xFrom ? 1 : -1;
+    const sgn2 = xTo > xVia ? 1 : -1;
+    ctx.moveTo(xFrom, yFrom);
+    const topTurnX = xVia - sgn1 * r1;
+    if (Math.abs(topTurnX - xFrom) > 0.1) ctx.lineTo(topTurnX, yFrom);
+    ctx.bezierCurveTo(
+      xVia - sgn1 * r1 * (1 - QUARTER_ARC_K),
+      yFrom,
+      xVia,
+      yFrom + r1 * (1 - QUARTER_ARC_K),
+      xVia,
+      yFrom + r1,
+    );
+    const botTurnY = yTo - r2;
+    if (botTurnY > yFrom + r1 + 0.1) ctx.lineTo(xVia, botTurnY);
+    ctx.bezierCurveTo(
+      xVia,
+      yTo - r2 * (1 - QUARTER_ARC_K),
+      xVia + sgn2 * r2 * (1 - QUARTER_ARC_K),
+      yTo,
+      xVia + sgn2 * r2,
+      yTo,
+    );
+    if (Math.abs(xTo - (xVia + sgn2 * r2)) > 0.1) ctx.lineTo(xTo, yTo);
   }
 
   /**

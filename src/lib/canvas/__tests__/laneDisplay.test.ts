@@ -156,6 +156,46 @@ describe("maxOccupiedLane", () => {
     expect(maxOccupiedLane(danglingHop)).toBe(0);
   });
 
+  it("counts a live via_lane transit column but never a dangling one", () => {
+    const liveTransit = [
+      row({
+        id: "tip",
+        lane: 2,
+        active_lanes: [0, 2],
+        connections: [
+          {
+            from_lane: 2,
+            to_lane: 0,
+            via_lane: 7,
+            to_row_offset: 80,
+            is_merge: false,
+            color_index: 2,
+          },
+        ],
+      }),
+    ];
+    const danglingTransit = [
+      row({
+        id: "tip",
+        lane: 2,
+        active_lanes: [0, 2],
+        connections: [
+          {
+            from_lane: 2,
+            to_lane: 0,
+            via_lane: 15,
+            to_row_offset: 1,
+            is_merge: false,
+            color_index: 2,
+            is_dangling: true,
+          },
+        ],
+      }),
+    ];
+    expect(maxOccupiedLane(liveTransit)).toBe(7);
+    expect(maxOccupiedLane(danglingTransit)).toBe(2);
+  });
+
   it("stays zero for empty or NaN-only rows", () => {
     expect(maxOccupiedLane([])).toBe(0);
     expect(
