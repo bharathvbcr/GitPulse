@@ -22,6 +22,7 @@
   import {
     cancelInstall,
     onboardingStore,
+    openSetupWizard,
     refreshSuiteStatus,
     refreshToolsStatus,
     runInstall,
@@ -728,6 +729,14 @@
             {/each}
           </div>
           <div class="flex flex-wrap gap-2">
+            <button
+              type="button"
+              class="gp-btn"
+              data-testid="tour-open-readiness"
+              onclick={() => openSetupWizard("devmap", "readiness")}
+            >
+              Environment Readiness
+            </button>
             <button type="button" class="gp-btn" onclick={onTools}>Advanced setup…</button>
             <button type="button" class="gp-btn" onclick={openAgentSettingsPanel}>
               <Bot size={14} /> Open Agent Settings

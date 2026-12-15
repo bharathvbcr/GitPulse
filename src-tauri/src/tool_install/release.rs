@@ -120,7 +120,8 @@ fn platform_supported(tool: ExternalTool) -> Result<(), String> {
 /// How a pinned release asset is packaged. Declared by the pin, never guessed
 /// from the file name or the bytes: the digest vouches for the asset, and the
 /// pin vouches for what it is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum AssetFormat {
     /// `.tar.gz`, unpacked with `tar -xzf`; the binary is found inside.
     TarGz,
@@ -130,8 +131,39 @@ pub enum AssetFormat {
     Raw,
 }
 
-/// One prebuilt this build of GitPulse will install: a release tag, the asset
-/// in it for one target, and that asset's SHA-256 as recorded here.
+/// Supported schema version of the embedded prebuilt release manifest.
+pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
+
+const EMBEDDED_MANIFEST_JSON: &str = include_str!("prebuilt_manifest.json");
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct PrebuiltManifest {
+    pub manifest_version: u32,
+    pub assets: Vec<ManifestAsset>,
+}
+
+/// One prebuilt this build of Waylode will install: a release tag, the asset
+/// in it for one target, that asset's SHA-256, and the storage schema version
+/// it targets so incompatible binaries are refused before download.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ManifestAsset {
+    pub tool: String,
+    /// Release tag, `vMAJOR.MINOR.PATCH`.
+    pub version: String,
+    pub target: String,
+    pub asset_name: String,
+    pub format: AssetFormat,
+    /// 64 lowercase hex characters.
+    pub sha256: String,
+    /// Required for `devmap`: store schema written by the binary.
+    #[serde(default)]
+    pub store_schema: Option<i32>,
+    /// Required for `manvi`: `dc-store` schema linked by the binary.
+    #[serde(default)]
+    pub dc_store_schema: Option<u32>,
+}
+
+#[cfg(test)]
 #[derive(Debug, Clone, Copy)]
 pub struct PinnedRelease {
     pub tool: &'static str,
@@ -144,39 +176,98 @@ pub struct PinnedRelease {
     pub sha256: &'static str,
 }
 
-/// The prebuilts GitPulse will install.
-///
-/// A SHA-256 is only worth pinning for an artifact that was downloaded,
-/// checked against its release's published sums, run, and found compatible
-/// with what this build reads. The unpacker handles every format the sibling
-/// projects publish (`devmap-cli-<target>.tar.xz`, Manvi's raw binaries), but
-/// no published release is compatible yet, so the table is empty:
-///
-/// - devmap: the latest release, v0.2.3, writes store schema 22 and this
-///   reader requires at least 29 (`MIN_READER_SCHEMA_VERSION`).
-/// - Manvi: the latest release, v0.0.5, was built against DevCouncil
-///   `97741aec`, whose dc-store is schema 9 with no workbench schema; this
-///   build's profile is dc-store 11 / workbench 17, and the profile migrates
-///   one way, so that Manvi would be a stale reader of the shared task store.
-///
-/// Pin a tool once a release that reads the current schemas is published,
-/// downloaded and checked; until then the rung reports itself unavailable and
-/// the pinned source installs are used.
-pub const PINNED_RELEASES: &[PinnedRelease] = &[];
+#[cfg(test)]
+impl From<&PinnedRelease> for ManifestAsset {
+    fn from(pin: &PinnedRelease) -> Self {
+        Self {
+            tool: pin.tool.to_string(),
+            version: pin.version.to_string(),
+            target: pin.target.to_string(),
+            asset_name: pin.asset_name.to_string(),
+            format: pin.format,
+            sha256: pin.sha256.to_string(),
+            store_schema: (pin.tool == "devmap")
+                .then_some(devmap_store::schema::MIN_READER_SCHEMA_VERSION),
+            dc_store_schema: (pin.tool == "manvi").then_some(dc_store::SCHEMA_VERSION),
+        }
+    }
+}
+
+/// Parses and validates a prebuilt manifest JSON document, refusing unsupported
+/// manifest schema versions.
+pub fn parse_manifest(raw: &str) -> Result<PrebuiltManifest, String> {
+    let manifest: PrebuiltManifest =
+        serde_json::from_str(raw).map_err(|e| format!("invalid prebuilt manifest JSON: {e}"))?;
+    if manifest.manifest_version != MANIFEST_SCHEMA_VERSION {
+        return Err(format!(
+            "unsupported prebuilt manifest_version {} (expected {})",
+            manifest.manifest_version, MANIFEST_SCHEMA_VERSION
+        ));
+    }
+    Ok(manifest)
+}
+
+static PINNED_MANIFEST: std::sync::OnceLock<Vec<ManifestAsset>> = std::sync::OnceLock::new();
+
+/// Embedded, schema-versioned manifest of verified prebuilt release assets.
+pub fn pinned_releases() -> &'static [ManifestAsset] {
+    PINNED_MANIFEST
+        .get_or_init(|| {
+            parse_manifest(EMBEDDED_MANIFEST_JSON)
+                .map(|m| m.assets)
+                .unwrap_or_default()
+        })
+        .as_slice()
+}
+
+/// Validates that a prebuilt manifest asset is schema-compatible with this
+/// build of Waylode before any network download is attempted.
+fn check_asset_schema_compat(tool: ExternalTool, pin: &ManifestAsset) -> Result<(), String> {
+    match tool {
+        ExternalTool::Devmap => {
+            let min = devmap_store::schema::MIN_READER_SCHEMA_VERSION;
+            match pin.store_schema {
+                Some(schema) if schema >= min => Ok(()),
+                Some(schema) => Err(format!(
+                    "prebuilt devmap {} targets store schema {schema}, below reader minimum {min}",
+                    pin.version
+                )),
+                None => Err(format!(
+                    "prebuilt devmap {} omits store_schema metadata; refusing incompatible install",
+                    pin.version
+                )),
+            }
+        }
+        ExternalTool::Manvi => {
+            let required = dc_store::SCHEMA_VERSION;
+            match pin.dc_store_schema {
+                Some(schema) if schema >= required => Ok(()),
+                Some(schema) => Err(format!(
+                    "prebuilt manvi {} targets dc-store schema {schema}, below required {required}",
+                    pin.version
+                )),
+                None => Err(format!(
+                    "prebuilt manvi {} omits dc_store_schema metadata; refusing incompatible install",
+                    pin.version
+                )),
+            }
+        }
+    }
+}
 
 /// The pin for `tool` on `target`, if the table has one.
 fn pinned_for<'a>(
-    table: &'a [PinnedRelease],
+    table: &'a [ManifestAsset],
     tool: ExternalTool,
     target: &str,
-) -> Option<&'a PinnedRelease> {
+) -> Option<&'a ManifestAsset> {
     table
         .iter()
         .find(|pin| pin.tool == tool.as_str() && pin.target == target)
 }
 
-/// Where `pin` is downloaded from: an exact tag, never `latest`.
-fn pinned_asset_url(tool: ExternalTool, pin: &PinnedRelease) -> String {
+/// Where `pin` is downloaded from: an exact tag over HTTPS, never `latest`.
+fn pinned_asset_url(tool: ExternalTool, pin: &ManifestAsset) -> String {
     format!(
         "{}/releases/download/{}/{}",
         repo_for(tool).trim_end_matches(".git"),
@@ -185,18 +276,29 @@ fn pinned_asset_url(tool: ExternalTool, pin: &PinnedRelease) -> String {
     )
 }
 
-fn release_urls_in(table: &[PinnedRelease], tool: ExternalTool) -> ReleaseAvailability {
+fn release_urls_in(table: &[ManifestAsset], tool: ExternalTool) -> ReleaseAvailability {
     if let Err(reason) = platform_supported(tool) {
         return ReleaseAvailability::Unavailable { reason };
     }
     let target = platform_target();
     match pinned_for(table, tool, target) {
-        Some(pin) => ReleaseAvailability::Available {
-            asset_url: pinned_asset_url(tool, pin),
-            version: pin.version.to_string(),
-            sha256: pin.sha256.to_ascii_lowercase(),
-            asset_name: pin.asset_name.to_string(),
-        },
+        Some(pin) => {
+            if let Err(reason) = check_asset_schema_compat(tool, pin) {
+                return ReleaseAvailability::Unavailable { reason };
+            }
+            let asset_url = pinned_asset_url(tool, pin);
+            if !asset_url.starts_with("https://") {
+                return ReleaseAvailability::Unavailable {
+                    reason: format!("refusing non-HTTPS prebuilt URL for {}", tool.as_str()),
+                };
+            }
+            ReleaseAvailability::Available {
+                asset_url,
+                version: pin.version.clone(),
+                sha256: pin.sha256.to_ascii_lowercase(),
+                asset_name: pin.asset_name.clone(),
+            }
+        }
         None => ReleaseAvailability::Unavailable {
             reason: format!(
                 "no pinned prebuilt {} release for {target}; Waylode installs only releases whose \
@@ -208,7 +310,7 @@ fn release_urls_in(table: &[PinnedRelease], tool: ExternalTool) -> ReleaseAvaila
 }
 
 pub fn release_urls(tool: ExternalTool) -> ReleaseAvailability {
-    release_urls_in(PINNED_RELEASES, tool)
+    release_urls_in(pinned_releases(), tool)
 }
 
 /// `1.2.3` from the first `MAJOR.MINOR.PATCH` run in `text` (`v0.2.3`,
@@ -694,7 +796,7 @@ pub fn install_prebuilt(tool: ExternalTool) -> Result<PathBuf, CommandError> {
     // Verify before trusting — mismatch refuses; never fall back.
     verify_checksum(&archive, &sha256)?;
 
-    let format = pinned_for(PINNED_RELEASES, tool, platform_target())
+    let format = pinned_for(pinned_releases(), tool, platform_target())
         .map(|pin| pin.format)
         .ok_or_else(|| {
             format!(
@@ -888,14 +990,17 @@ mod tests {
     #[test]
     fn a_pinned_release_downloads_a_tag_and_carries_its_own_digest() {
         let digest = "AB".repeat(32);
-        let table = [PinnedRelease {
+        let table: Vec<ManifestAsset> = [PinnedRelease {
             tool: "devmap",
             version: "v0.2.3",
             target: platform_target(),
             asset_name: "devmap-x.tar.gz",
             format: AssetFormat::TarGz,
             sha256: Box::leak(digest.into_boxed_str()),
-        }];
+        }]
+        .iter()
+        .map(ManifestAsset::from)
+        .collect();
         if platform_supported(ExternalTool::Devmap).is_err() {
             return;
         }
@@ -924,9 +1029,12 @@ mod tests {
 
     #[test]
     fn every_shipped_pin_is_well_formed() {
-        for pin in PINNED_RELEASES {
+        let manifest = parse_manifest(EMBEDDED_MANIFEST_JSON).expect("embedded manifest parses");
+        assert_eq!(manifest.manifest_version, MANIFEST_SCHEMA_VERSION);
+        assert!(!manifest.assets.is_empty());
+        for pin in pinned_releases() {
             assert!(pin.sha256.len() == 64 && pin.sha256.chars().all(|c| c.is_ascii_hexdigit()));
-            assert!(version_triple(pin.version).is_some(), "{}", pin.version);
+            assert!(version_triple(&pin.version).is_some(), "{}", pin.version);
             assert!(pin.version.starts_with('v'));
         }
     }
@@ -1198,50 +1306,101 @@ mod tests {
         assert!(!dest.exists());
     }
 
-    /// Manvi v0.0.5 links dc-store schema 9 (DevCouncil `97741aec`); this
-    /// build's task store is newer and migrates one way. Until a Manvi release
-    /// that links the current dc-store is pinned, the table must not install a
-    /// stale reader of the shared profile.
     #[test]
-    fn no_manvi_pin_ships_while_the_published_release_links_an_older_dc_store() {
-        const PUBLISHED_MANVI_DC_STORE_SCHEMA: u32 = 9;
-        const {
+    fn shipped_manvi_pins_satisfy_dc_store_schema_and_incompatible_pins_are_refused() {
+        let manvi_pins: Vec<&ManifestAsset> = pinned_releases()
+            .iter()
+            .filter(|pin| pin.tool == "manvi")
+            .collect();
+        assert!(!manvi_pins.is_empty(), "expected embedded manvi pins");
+        for pin in manvi_pins {
             assert!(
-                PUBLISHED_MANVI_DC_STORE_SCHEMA < dc_store::SCHEMA_VERSION,
-                "the published Manvi now links the current dc-store: pin it and delete this test"
+                pin.dc_store_schema >= Some(dc_store::SCHEMA_VERSION),
+                "manvi pin {} must satisfy dc_store::SCHEMA_VERSION ({})",
+                pin.asset_name,
+                dc_store::SCHEMA_VERSION
+            );
+            assert_ne!(
+                pin.target, "x86_64-pc-windows-msvc",
+                "manvi must not ship a Windows prebuilt"
             );
         }
-        assert!(
-            PINNED_RELEASES.iter().all(|pin| pin.tool != "manvi"),
-            "a manvi pin ships a stale reader of the shared task store"
-        );
+
+        if platform_target() != "unsupported" && !cfg!(windows) {
+            let stale = vec![ManifestAsset {
+                tool: "manvi".into(),
+                version: "v0.0.5".into(),
+                target: platform_target().into(),
+                asset_name: "manvi-v0.0.5".into(),
+                format: AssetFormat::Raw,
+                sha256: "ab".repeat(32),
+                store_schema: None,
+                dc_store_schema: Some(dc_store::SCHEMA_VERSION.saturating_sub(1)),
+            }];
+            match release_urls_in(&stale, ExternalTool::Manvi) {
+                ReleaseAvailability::Unavailable { reason } => {
+                    assert!(reason.contains("dc-store schema"), "{reason}");
+                }
+                ReleaseAvailability::Available { .. } => {
+                    panic!("stale dc-store schema pin must be refused")
+                }
+            }
+        }
     }
 
     #[test]
     fn shipped_pins_name_a_unique_tool_and_target_and_their_own_version_in_the_asset() {
         let mut seen = std::collections::HashSet::new();
-        for pin in PINNED_RELEASES {
-            assert!(seen.insert((pin.tool, pin.target)), "duplicate {pin:?}");
-            assert!(pin.asset_name.contains(pin.version), "{pin:?}");
+        for pin in pinned_releases() {
+            assert!(
+                seen.insert((pin.tool.as_str(), pin.target.as_str())),
+                "duplicate {pin:?}"
+            );
+            assert!(pin.asset_name.contains(&pin.version), "{pin:?}");
             assert!(pin.tool == "manvi" || pin.tool == "devmap", "{pin:?}");
         }
     }
 
-    /// Devmap v0.2.3 writes store schema 22; this reader needs 29. Until a
-    /// release that writes the current schema is pinned, the table must not
-    /// hand out an install that GitPulse then refuses.
     #[test]
-    fn no_devmap_pin_ships_while_the_published_release_is_below_the_reader_minimum() {
-        const PUBLISHED_DEVMAP_SCHEMA: i32 = 22;
-        const {
+    fn shipped_devmap_pins_satisfy_reader_minimum_and_incompatible_pins_are_refused() {
+        let devmap_pins: Vec<&ManifestAsset> = pinned_releases()
+            .iter()
+            .filter(|pin| pin.tool == "devmap")
+            .collect();
+        assert!(!devmap_pins.is_empty(), "expected embedded devmap pins");
+        for pin in devmap_pins {
             assert!(
-                PUBLISHED_DEVMAP_SCHEMA < devmap_store::schema::MIN_READER_SCHEMA_VERSION,
-                "the published devmap now meets the reader minimum: pin it and delete this test"
+                pin.store_schema >= Some(devmap_store::schema::MIN_READER_SCHEMA_VERSION),
+                "devmap pin {} must satisfy MIN_READER_SCHEMA_VERSION ({})",
+                pin.asset_name,
+                devmap_store::schema::MIN_READER_SCHEMA_VERSION
             );
         }
+
+        if platform_target() != "unsupported" {
+            let stale = vec![ManifestAsset {
+                tool: "devmap".into(),
+                version: "v0.2.3".into(),
+                target: platform_target().into(),
+                asset_name: "devmap-cli-v0.2.3.tar.xz".into(),
+                format: AssetFormat::TarXz,
+                sha256: "cd".repeat(32),
+                store_schema: Some(devmap_store::schema::MIN_READER_SCHEMA_VERSION - 1),
+                dc_store_schema: None,
+            }];
+            match release_urls_in(&stale, ExternalTool::Devmap) {
+                ReleaseAvailability::Unavailable { reason } => {
+                    assert!(reason.contains("store schema"), "{reason}");
+                }
+                ReleaseAvailability::Available { .. } => {
+                    panic!("stale devmap schema pin must be refused")
+                }
+            }
+        }
+
         assert!(
-            PINNED_RELEASES.iter().all(|pin| pin.tool != "devmap"),
-            "a devmap pin ships a binary this build rejects"
+            parse_manifest(r#"{"manifest_version": 999, "assets": []}"#).is_err(),
+            "unsupported manifest_version must be refused"
         );
     }
 }

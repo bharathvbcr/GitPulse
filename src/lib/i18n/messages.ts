@@ -11,6 +11,7 @@ export const EN = {
   "setup.title": "Set up optional tools",
   "setup.subtitle": "Map and policy are optional",
   "setup.close": "Close",
+  "setup.step.readiness": "Readiness",
   "setup.step.explain": "Why",
   "setup.step.source": "Source",
   "setup.step.preflight": "Check",

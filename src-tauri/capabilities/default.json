@@ -155,6 +155,7 @@
     "allow-cmd-docs-rename",
     "allow-cmd-docs-search",
     "allow-cmd-docs-status",
+    "allow-cmd-doctor-report",
     "allow-cmd-exit-app",
     "allow-cmd-exit-request-answer",
     "allow-cmd-external-tool-install",

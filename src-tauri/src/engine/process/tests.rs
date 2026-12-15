@@ -6154,3 +6154,149 @@ fn an_unmetered_background_spawn_is_admitted_on_a_spent_bucket_a_metered_one_is_
     });
     assert_eq!(gate.state.lock().unwrap().tokens, 0, "no token was spent");
 }
+
+#[cfg(unix)]
+#[test]
+fn gui_launch_fallback_dirs_include_node_version_managers_and_discover_agent_clis() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path();
+
+    // Create mock directories for nvm (multiple versions), fnm, volta, asdf, mise, npm-global, pnpm, bun.
+    let nvm_v18 = home.join(".nvm/versions/node/v18.20.0/bin");
+    let nvm_v22 = home.join(".nvm/versions/node/v22.14.0/bin");
+    let volta_bin = home.join(".volta/bin");
+    let fnm_bin = home.join(".fnm/current/bin");
+    let mise_shims = home.join(".local/share/mise/shims");
+    let asdf_shims = home.join(".asdf/shims");
+    let npm_global = home.join(".npm-global/bin");
+    let pnpm_dir = home.join(".local/share/pnpm");
+    let bun_bin = home.join(".bun/bin");
+
+    for dir in [
+        &nvm_v18,
+        &nvm_v22,
+        &volta_bin,
+        &fnm_bin,
+        &mise_shims,
+        &asdf_shims,
+        &npm_global,
+        &pnpm_dir,
+        &bun_bin,
+    ] {
+        std::fs::create_dir_all(dir).expect("create dir");
+    }
+
+    // Place a mock executable `claude` in nvm v22 and `codex` in volta.
+    let make_exec = |path: PathBuf| {
+        std::fs::write(&path, "#!/bin/sh\necho ok\n").expect("write mock bin");
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).expect("chmod");
+    };
+    make_exec(nvm_v22.join("claude"));
+    make_exec(volta_bin.join("codex"));
+
+    let home_os = home.as_os_str().to_os_string();
+    let dirs = gui_launch_fallback_dirs(Some(&home_os));
+
+    assert!(dirs.contains(&nvm_v22), "missing nvm v22: {dirs:?}");
+    assert!(dirs.contains(&nvm_v18), "missing nvm v18: {dirs:?}");
+    let pos_v22 = dirs.iter().position(|d| d == &nvm_v22).unwrap();
+    let pos_v18 = dirs.iter().position(|d| d == &nvm_v18).unwrap();
+    assert!(
+        pos_v22 < pos_v18,
+        "nvm versions should be ordered newest-first"
+    );
+    assert!(dirs.contains(&volta_bin), "missing volta: {dirs:?}");
+    assert!(dirs.contains(&fnm_bin), "missing fnm: {dirs:?}");
+    assert!(dirs.contains(&mise_shims), "missing mise shims: {dirs:?}");
+    assert!(dirs.contains(&asdf_shims), "missing asdf shims: {dirs:?}");
+    assert!(dirs.contains(&npm_global), "missing npm-global: {dirs:?}");
+    assert!(dirs.contains(&pnpm_dir), "missing pnpm: {dirs:?}");
+    assert!(dirs.contains(&bun_bin), "missing bun: {dirs:?}");
+
+    // Verify find_in_dirs locates the agent CLIs from these fallback dirs.
+    assert_eq!(find_in_dirs("claude", &dirs), Some(nvm_v22.join("claude")));
+    assert_eq!(find_in_dirs("codex", &dirs), Some(volta_bin.join("codex")));
+}
+
+#[test]
+fn windows_gui_launch_fallback_dirs_cover_node_git_gh_and_agent_bins() {
+    let env = |key: &str| -> Option<std::ffi::OsString> {
+        match key {
+            "USERPROFILE" => Some(std::ffi::OsString::from("C:\\Users\\dev")),
+            "APPDATA" => Some(std::ffi::OsString::from("C:\\Users\\dev\\AppData\\Roaming")),
+            "LOCALAPPDATA" => Some(std::ffi::OsString::from("C:\\Users\\dev\\AppData\\Local")),
+            "ProgramFiles" => Some(std::ffi::OsString::from("C:\\Program Files")),
+            "NVM_SYMLINK" => Some(std::ffi::OsString::from("C:\\Program Files\\nodejs-nvm")),
+            _ => None,
+        }
+    };
+    let dirs = windows_gui_launch_fallback_dirs(env);
+    let rendered: Vec<String> = dirs
+        .iter()
+        .map(|d| d.to_string_lossy().replace('/', "\\"))
+        .collect();
+    for expected in [
+        "C:\\Users\\dev\\AppData\\Roaming\\npm",
+        "C:\\Users\\dev\\.volta\\bin",
+        "C:\\Users\\dev\\.bun\\bin",
+        "C:\\Users\\dev\\.cargo\\bin",
+        "C:\\Users\\dev\\go\\bin",
+        "C:\\Program Files\\nodejs",
+        "C:\\Program Files\\Git\\cmd",
+        "C:\\Program Files\\GitHub CLI",
+        "C:\\Program Files\\nodejs-nvm",
+    ] {
+        assert!(
+            rendered.iter().any(|d| d == expected),
+            "expected {expected} in {rendered:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn parse_login_shell_path_extracts_absolute_deduped_dirs() {
+    let parsed =
+        parse_login_shell_path("/opt/custom/bin:/usr/local/bin:relative/dir:/opt/custom/bin\n");
+    assert_eq!(
+        parsed,
+        vec![
+            PathBuf::from("/opt/custom/bin"),
+            PathBuf::from("/usr/local/bin"),
+        ]
+    );
+    assert!(parse_login_shell_path("").is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn probe_login_shell_path_with_returns_path_and_enforces_timeout() {
+    // Fast probe with /bin/sh returns a non-empty PATH directory list.
+    let result = probe_login_shell_path_with(Path::new("/bin/sh"), Duration::from_millis(1500));
+    assert!(
+        !result.is_empty(),
+        "expected /bin/sh login probe to return PATH dirs"
+    );
+
+    // A hanging shell script must be terminated well under 2 seconds.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let slow_shell = tmp.path().join("slow-shell.sh");
+    std::fs::write(&slow_shell, "#!/bin/sh\nsleep 10\n").expect("write slow shell");
+    use std::os::unix::fs::PermissionsExt;
+    let mut perms = std::fs::metadata(&slow_shell).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&slow_shell, perms).expect("chmod");
+
+    let start = Instant::now();
+    let timed_out = probe_login_shell_path_with(&slow_shell, Duration::from_millis(200));
+    let elapsed = start.elapsed();
+    assert!(timed_out.is_empty(), "hanging shell must return empty dirs");
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "login-shell timeout must stay bounded under 2s, took {elapsed:?}"
+    );
+}

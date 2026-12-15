@@ -158,32 +158,46 @@ pub(crate) fn strip_injected_git_env(cmd: &mut Command) {
 /// shebang script's interpreter, `govulncheck` shelling out to `go`) resolve
 /// the same way.
 ///
-/// GUI launches on macOS (Finder, Dock, `open`) hand the app a minimal PATH
-/// (`/usr/bin:/bin:/usr/sbin:/sbin`) that omits Homebrew and user-local bin
-/// directories, so `Command::new("gh")` failed to resolve even though the CLI
-/// was installed — every GitHub view then reported "`gh` is not installed".
-/// Terminal launches never saw this. Superset of the convention mirrored from
-/// [`crate::harness::sidecar::resolve_binary`] with Go and Rust toolchain
-/// locations for scanners that spawn `go` or `cargo` themselves; nonexistent
-/// entries are harmlessly skipped.
-///
-/// `CARGO_HOME` is deliberately not consulted for the Rust entry. A custom
-/// value is set in a shell profile, and a GUI launch inherits no shell
-/// profile — so in the launch this whole mechanism exists for, reading it
-/// would find nothing. In the launches where it *is* set, PATH was inherited
-/// too and resolution never reaches this list. `~/.cargo/bin` is rustup's
-/// default and the only spelling reachable here.
+/// GUI launches on macOS (Finder, Dock, `open`), Linux desktop launchers, and
+/// Windows Start Menu shortcuts hand the app a minimal PATH that omits
+/// Homebrew, Node version managers (`nvm`, `fnm`, `volta`, `asdf`, `mise`),
+/// user-local bin directories, and standard Windows Node/CLI directories.
+/// Nonexistent entries are harmlessly skipped.
 pub(super) fn gui_launch_fallback_dirs(home: Option<&std::ffi::OsStr>) -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        let appdata = std::env::var_os("APPDATA");
+        let localappdata = std::env::var_os("LOCALAPPDATA");
+        let programfiles = std::env::var_os("ProgramFiles");
+        windows_gui_launch_fallback_dirs(
+            home,
+            appdata.as_deref(),
+            localappdata.as_deref(),
+            programfiles.as_deref(),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        unix_gui_launch_fallback_dirs(home)
+    }
+}
+
+/// Unix GUI-launch fallback directories: Homebrew, `/usr/local/bin`, user-local,
+/// Go/Rust toolchains, and Node/JS version & package managers (`volta`, `fnm`,
+/// `nvm`, `asdf`, `mise`, `npm-global`, `pnpm`, `bun`).
+#[cfg(not(windows))]
+fn unix_gui_launch_fallback_dirs(home: Option<&std::ffi::OsStr>) -> Vec<PathBuf> {
     let mut dirs = vec![
         PathBuf::from("/opt/homebrew/bin"),
         PathBuf::from("/usr/local/bin"),
     ];
     if let Some(home) = home {
-        dirs.push(PathBuf::from(home).join(".local/bin"));
+        let home_path = PathBuf::from(home);
+        dirs.push(home_path.join(".local/bin"));
         // Grok Build installs the real binary under `~/.grok/bin` and may
         // only symlink `grok` into `~/.local/bin`. A GUI PATH that sees
         // neither Homebrew nor that symlink still has to find it.
-        dirs.push(PathBuf::from(home).join(".grok/bin"));
+        dirs.push(home_path.join(".grok/bin"));
     }
     // Fixed system path, so it does not depend on knowing `home` — gating it
     // on that withheld a still-valid directory from launchd/daemon contexts,
@@ -191,14 +205,283 @@ pub(super) fn gui_launch_fallback_dirs(home: Option<&std::ffi::OsStr>) -> Vec<Pa
     // position so no existing precedence between these dirs shifts.
     dirs.push(PathBuf::from("/usr/local/go/bin"));
     if let Some(home) = home {
+        let home_path = PathBuf::from(home);
         // Standard GOBIN/GOPATH install location (`go install ...` default).
-        dirs.push(PathBuf::from(home).join("go/bin"));
+        dirs.push(home_path.join("go/bin"));
         // rustup's install root: `cargo`, `rustc`, `rustup` and every
         // `cargo-*` subcommand binary (`cargo-audit`, `cargo-llvm-cov`) live
         // here and nowhere a GUI-launch PATH can see.
-        dirs.push(PathBuf::from(home).join(".cargo/bin"));
+        dirs.push(home_path.join(".cargo/bin"));
+
+        // Node version managers and JS package managers where agent CLIs
+        // (`claude`, `codex`, `cursor`, `agy`) are commonly installed.
+        dirs.push(home_path.join(".volta/bin"));
+        dirs.push(home_path.join(".fnm/current/bin"));
+        dirs.push(home_path.join(".local/share/fnm/aliases/default/bin"));
+        #[cfg(target_os = "macos")]
+        dirs.push(home_path.join("Library/Application Support/fnm/aliases/default/bin"));
+        dirs.push(home_path.join(".nvm/current/bin"));
+        dirs.extend(nvm_node_bin_dirs(&home_path));
+        dirs.push(home_path.join(".asdf/shims"));
+        dirs.push(home_path.join(".local/share/mise/shims"));
+        dirs.push(home_path.join(".npm-global/bin"));
+        dirs.push(home_path.join(".local/share/pnpm"));
+        #[cfg(target_os = "macos")]
+        dirs.push(home_path.join("Library/pnpm"));
+        dirs.push(home_path.join(".bun/bin"));
+    }
+    dirs.retain(|d| d.is_absolute());
+    dirs
+}
+
+/// Discovers installed `~/.nvm/versions/node/<ver>/bin` directories sorted
+/// newest-first so agent CLIs installed under nvm are found from GUI launches.
+#[cfg(not(windows))]
+fn nvm_node_bin_dirs(home: &Path) -> Vec<PathBuf> {
+    let versions_root = home.join(".nvm").join("versions").join("node");
+    let Ok(entries) = std::fs::read_dir(&versions_root) else {
+        return Vec::new();
+    };
+    let mut versions: Vec<((u32, u32, u32), String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let bin = entry.path().join("bin");
+            if !bin.is_dir() {
+                return None;
+            }
+            let parsed = parse_semver_key(&name);
+            Some((parsed, name, bin))
+        })
+        .collect();
+    versions.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    versions.into_iter().take(16).map(|(_, _, p)| p).collect()
+}
+
+#[cfg(not(windows))]
+fn parse_semver_key(name: &str) -> (u32, u32, u32) {
+    let trimmed = name.trim_start_matches('v');
+    let mut parts = trimmed.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
+    (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    )
+}
+
+/// Windows GUI-launch fallback directories covering standard user-local,
+/// Rust/Go, Node (`%APPDATA%\npm`, `volta`, `fnm`, `nvm`, `pnpm`, `bun`,
+/// `nodejs`), Git, GitHub CLI, and Cursor bin locations.
+#[cfg(any(windows, test))]
+pub(super) fn windows_gui_launch_fallback_dirs(
+    home: Option<&std::ffi::OsStr>,
+    appdata: Option<&std::ffi::OsStr>,
+    localappdata: Option<&std::ffi::OsStr>,
+    programfiles: Option<&std::ffi::OsStr>,
+) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |candidate: PathBuf| {
+        if !candidate.as_os_str().is_empty() && !dirs.contains(&candidate) {
+            dirs.push(candidate);
+        }
+    };
+
+    if let Some(home) = home.filter(|v| !v.is_empty()) {
+        let home_path = PathBuf::from(home);
+        push_unique(home_path.join(".local").join("bin"));
+        push_unique(home_path.join(".grok").join("bin"));
+        push_unique(home_path.join("go").join("bin"));
+        push_unique(home_path.join(".cargo").join("bin"));
+        push_unique(home_path.join(".volta").join("bin"));
+        push_unique(home_path.join(".bun").join("bin"));
+        push_unique(home_path.join(".npm-global"));
+        if appdata.is_none() {
+            push_unique(home_path.join("AppData").join("Roaming").join("npm"));
+            push_unique(home_path.join("AppData").join("Roaming").join("nvm"));
+        }
+        if localappdata.is_none() {
+            push_unique(home_path.join("AppData").join("Local").join("pnpm"));
+            push_unique(
+                home_path
+                    .join("AppData")
+                    .join("Local")
+                    .join("Programs")
+                    .join("cursor")
+                    .join("resources")
+                    .join("app")
+                    .join("bin"),
+            );
+        }
+    }
+
+    if let Some(appdata) = appdata.filter(|v| !v.is_empty()) {
+        let base = PathBuf::from(appdata);
+        push_unique(base.join("npm"));
+        push_unique(base.join("fnm").join("aliases").join("default"));
+        push_unique(base.join("nvm"));
+    }
+
+    if let Some(localappdata) = localappdata.filter(|v| !v.is_empty()) {
+        let base = PathBuf::from(localappdata);
+        push_unique(base.join("pnpm"));
+        push_unique(
+            base.join("Programs")
+                .join("cursor")
+                .join("resources")
+                .join("app")
+                .join("bin"),
+        );
+    }
+
+    if let Some(programfiles) = programfiles.filter(|v| !v.is_empty()) {
+        let base = PathBuf::from(programfiles);
+        push_unique(base.join("nodejs"));
+        push_unique(base.join("Git").join("cmd"));
+        push_unique(base.join("GitHub CLI"));
+    }
+
+    dirs
+}
+
+/// Returns the environment variable name to use for `PATH` on the current OS.
+/// On Windows the environment block is case-insensitive (`Path` vs `PATH`), so
+/// reusing the inherited spelling avoids introducing a duplicate entry.
+fn path_env_key() -> std::ffi::OsString {
+    #[cfg(windows)]
+    {
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().eq_ignore_ascii_case("PATH") {
+                return key;
+            }
+        }
+        std::ffi::OsString::from("Path")
+    }
+    #[cfg(not(windows))]
+    {
+        std::ffi::OsString::from("PATH")
+    }
+}
+
+/// Maximum duration allowed for an on-demand login-shell `PATH` probe on Unix.
+/// Strictly under 2 seconds so missing binaries never stall diagnostics.
+#[cfg(unix)]
+const LOGIN_SHELL_PATH_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// Session-wide cache for on-demand login-shell `PATH` directories on Unix.
+#[cfg(unix)]
+static LOGIN_SHELL_PATH_CACHE: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
+
+/// Parses a `PATH`-formatted string from a login shell into deduplicated
+/// absolute directories.
+#[cfg(unix)]
+pub(super) fn parse_login_shell_path(raw: &str) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    for entry in std::env::split_paths(raw.trim()) {
+        if entry.is_absolute() && !dirs.contains(&entry) {
+            dirs.push(entry);
+        }
     }
     dirs
+}
+
+/// Probes `shell -lc "printf '%s' \"$PATH\""` with a strict wall-clock timeout
+/// (`< 2s`), killing and reaping the child if it exceeds the deadline.
+#[cfg(unix)]
+pub(super) fn probe_login_shell_path_with(
+    shell: &Path,
+    timeout: std::time::Duration,
+) -> Vec<PathBuf> {
+    use std::io::Read as _;
+    if !shell.is_absolute() || !is_executable_file(shell) || timeout.is_zero() {
+        return Vec::new();
+    }
+    let mut cmd = Command::new(shell);
+    cmd.args(["-lc", "printf '%s' \"$PATH\""])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let Ok((mut child, _guard)) = crate::procguard::spawn(
+        &mut cmd,
+        "login_shell_path_probe",
+        crate::procguard::Ownership::Owned,
+    ) else {
+        return Vec::new();
+    };
+    let mut stdout = child.stdout.take();
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return Vec::new();
+                }
+                let mut buf = Vec::new();
+                if let Some(out) = stdout.take() {
+                    let _ = out.take(64 * 1024).read_to_end(&mut buf);
+                }
+                let text = String::from_utf8_lossy(&buf);
+                return parse_login_shell_path(&text);
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Vec::new();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Vec::new();
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn default_login_shell() -> PathBuf {
+    if let Some(shell) = std::env::var_os("SHELL").filter(|v| !v.is_empty()) {
+        let candidate = PathBuf::from(shell);
+        if candidate.is_absolute() && is_executable_file(&candidate) {
+            return candidate;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let zsh = PathBuf::from("/bin/zsh");
+        if is_executable_file(&zsh) {
+            return zsh;
+        }
+    }
+    PathBuf::from("/bin/sh")
+}
+
+/// Returns the session-cached login-shell `PATH` directories on Unix, probing
+/// the user's login shell at most once per process when static lookup misses.
+#[cfg(unix)]
+pub(crate) fn login_shell_fallback_dirs() -> &'static [PathBuf] {
+    LOGIN_SHELL_PATH_CACHE
+        .get_or_init(|| {
+            let shell = default_login_shell();
+            probe_login_shell_path_with(&shell, LOGIN_SHELL_PATH_TIMEOUT)
+        })
+        .as_slice()
+}
+
+/// Asynchronous, bounded (`< 2s`) wrapper around [`login_shell_fallback_dirs`]
+/// so async tasks can warm or read the session-cached login-shell `PATH`
+/// without blocking Tokio worker threads.
+#[cfg(unix)]
+pub async fn resolve_login_shell_path_async() -> &'static [PathBuf] {
+    if let Some(cached) = LOGIN_SHELL_PATH_CACHE.get() {
+        return cached.as_slice();
+    }
+    let handle = tokio::task::spawn_blocking(login_shell_fallback_dirs);
+    match tokio::time::timeout(std::time::Duration::from_millis(1900), handle).await {
+        Ok(Ok(dirs)) => dirs,
+        _ => &[],
+    }
 }
 
 /// Whose `PATH` a spawn was handed, which decides whether the
@@ -518,9 +801,6 @@ pub(super) fn default_child_path_with_env(
     path_var: Option<&std::ffi::OsStr>,
     home: Option<&std::ffi::OsStr>,
 ) {
-    if cfg!(windows) {
-        return;
-    }
     // `components()` rather than a `/` scan: it is the same question `std`
     // asks (`program_is_path`), and it answers it identically for "./devmap"
     // and for a `Path`-typed program built without a literal separator.
@@ -529,12 +809,12 @@ pub(super) fn default_child_path_with_env(
     }
     if cmd
         .get_envs()
-        .any(|(key, _)| key == std::ffi::OsStr::new("PATH"))
+        .any(|(key, _)| key.to_string_lossy().eq_ignore_ascii_case("PATH"))
     {
         return;
     }
     if let Some(child_path) = extended_child_path(path_var, home) {
-        cmd.env("PATH", child_path);
+        cmd.env(path_env_key(), child_path);
     }
 }
 
@@ -590,10 +870,26 @@ pub(crate) fn external_tool_fallback_dirs() -> Vec<PathBuf> {
 /// spawning it (the harness sidecar's `manvi`, presence checks that want the
 /// resolved path). Single owner of PATH + GUI-fallback resolution semantics;
 /// bare names only — anything with a separator is not searched.
+///
+/// On Unix, when static inherited + GUI-fallback directories miss, falls back
+/// on demand to a bounded (`< 2s`), session-cached login-shell `PATH` probe.
 pub(crate) fn find_external_tool(program: &str) -> Option<String> {
     let path_var = std::env::var_os("PATH");
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
-    find_external_tool_with(program, path_var.as_deref(), home.as_deref())
+    if let Some(found) = find_external_tool_with(program, path_var.as_deref(), home.as_deref()) {
+        return Some(found);
+    }
+    #[cfg(unix)]
+    {
+        if program.is_empty() || program.contains('/') || program.contains('\\') {
+            return None;
+        }
+        find_in_dirs(program, login_shell_fallback_dirs()).map(|p| p.to_string_lossy().into_owned())
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
 }
 
 /// [`find_external_tool`] with the environment passed in, so a caller can
@@ -765,24 +1061,23 @@ pub(crate) fn build_capture_command_in(
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
-    if !cfg!(windows) {
-        // Applied before `extra_env` so an explicit caller-provided PATH wins.
-        match source {
-            PathSource::Inherited => {
-                if let Some(child_path) = extended_child_path(path_var, home) {
-                    cmd.env("PATH", child_path);
-                }
+    // Applied before `extra_env` so an explicit caller-provided PATH wins.
+    let path_key = path_env_key();
+    match source {
+        PathSource::Inherited => {
+            if let Some(child_path) = extended_child_path(path_var, home) {
+                cmd.env(&path_key, child_path);
             }
-            // Never left to inherit: the process PATH is exactly what an
-            // explicit one replaces.
-            PathSource::Explicit => {
-                match path_var.and_then(|value| {
-                    std::env::join_paths(tool_search_dirs(Some(value), home, source)).ok()
-                }) {
-                    Some(child_path) => cmd.env("PATH", child_path),
-                    None => cmd.env_remove("PATH"),
-                };
-            }
+        }
+        // Never left to inherit: the process PATH is exactly what an
+        // explicit one replaces.
+        PathSource::Explicit => {
+            match path_var.and_then(|value| {
+                std::env::join_paths(tool_search_dirs(Some(value), home, source)).ok()
+            }) {
+                Some(child_path) => cmd.env(&path_key, child_path),
+                None => cmd.env_remove(&path_key),
+            };
         }
     }
     for (key, value) in extra_env {

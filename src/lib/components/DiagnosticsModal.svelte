@@ -108,6 +108,7 @@
     scrubHomeDir,
   } from "../diagnostics/logReport";
   import { hostPlatformNow } from "../stores/platformStore";
+  import { openSetupWizard } from "../tools/onboardingStore";
   import Checkbox from "./Checkbox.svelte";
   import DiagnosticsBundleCard from "./settings/DiagnosticsBundleCard.svelte";
   import Toggle from "./Toggle.svelte";
@@ -580,6 +581,18 @@
           <Activity size={16} class="text-accent" />
           <span>Diagnostics</span>
           <span class="px-1.5 py-0.5 rounded bg-surfaceHover text-textMuted font-mono text-micro font-normal" data-app-version>v{APP_VERSION}</span>
+          <button
+            type="button"
+            class="gp-btn text-micro ml-1"
+            data-size="sm"
+            data-testid="diagnostics-open-readiness"
+            onclick={() => {
+              onClose?.();
+              openSetupWizard("devmap", "readiness");
+            }}
+          >
+            Environment Readiness
+          </button>
         </div>
         <div class="gp-segmented" role="group" aria-label="Filter by severity">
           {#each FILTERS as option (option.value)}

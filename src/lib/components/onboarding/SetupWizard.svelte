@@ -48,6 +48,7 @@
     buildManviInstallCommand,
   } from "../../tools/devcouncilInstall";
   import AgentConnectPanel from "../AgentConnectPanel.svelte";
+  import EnvironmentReadinessPanel from "./EnvironmentReadinessPanel.svelte";
   import { enqueueConsoleLaunch } from "../../terminal/consoleLaunches";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import { copyText } from "../../desktop/clipboard";
@@ -75,6 +76,7 @@
   const actionError = onboardingStore.actionError;
 
   const steps: { id: WizardStep; label: string }[] = [
+    { id: "readiness", label: t("setup.step.readiness") },
     { id: "explain", label: t("setup.step.explain") },
     { id: "source", label: t("setup.step.source") },
     { id: "preflight", label: t("setup.step.preflight") },
@@ -218,7 +220,7 @@
     out:fade={backdropFadeOut()}
   >
     <div
-      class="gp-card w-full max-w-2xl max-h-[88vh] flex flex-col rounded-2xl border border-border bg-surface shadow-float overflow-hidden"
+      class="gp-card w-full {$wizard.step === 'readiness' ? 'max-w-4xl' : 'max-w-2xl'} max-h-[88vh] flex flex-col rounded-2xl border border-border bg-surface shadow-float overflow-hidden"
       role="dialog"
       aria-modal="true"
       aria-label={t("setup.dialogLabel")}
@@ -307,7 +309,7 @@
       </div>
 
       <div class="flex-1 overflow-y-auto px-5 py-4 space-y-3.5 text-xs text-textSecondary">
-        {#if $wizard.tool === "devmap"}
+        {#if $wizard.step !== "readiness" && $wizard.tool === "devmap"}
           <div class="space-y-1.5">
             <p class="gp-label">DevCouncil components</p>
             <div class="grid gap-2 sm:grid-cols-3">
@@ -327,7 +329,13 @@
           </div>
         {/if}
 
-        {#if $wizard.step === "explain"}
+        {#if $wizard.step === "readiness"}
+          <EnvironmentReadinessPanel
+            onConnectAgent={() => setWizardStep("connect")}
+            onOpenPreflight={() => setWizardStep("preflight")}
+          />
+
+        {:else if $wizard.step === "explain"}
           <div class="rounded-xl border border-accent/35 bg-accent/8 p-3.5 space-y-2.5" data-testid="setup-express-install">
             <div class="flex flex-wrap items-center justify-between gap-2">
               <div>
@@ -900,7 +908,11 @@
           <span class="text-micro text-textMuted font-mono">
             Step {stepIndex + 1} of {steps.length}
           </span>
-          {#if $wizard.step === "explain"}
+          {#if $wizard.step === "readiness"}
+            <button type="button" class="gp-btn gp-btn-primary text-meta inline-flex items-center gap-1" onclick={() => setWizardStep("explain")}>
+              Continue <ChevronRight size={12} />
+            </button>
+          {:else if $wizard.step === "explain"}
             <button type="button" class="gp-btn gp-btn-primary text-meta inline-flex items-center gap-1" onclick={() => setWizardStep("source")}>
               Continue <ChevronRight size={12} />
             </button>

@@ -69,6 +69,14 @@ pub async fn cmd_external_tools_status() -> Result<crate::tool_install::ToolsSta
     off_thread(|| Ok(crate::tool_install::status_all())).await
 }
 
+/// Unified setup doctor diagnostics and optional safe remediation (`fix: true`),
+/// sharing the exact check service and schema as `waylode doctor --json`.
+#[tauri::command(async)]
+pub async fn cmd_doctor_report(fix: Option<bool>) -> Result<crate::doctor::DoctorReport, IpcError> {
+    let apply_fix = fix.unwrap_or(false);
+    off_thread(move || Ok(crate::doctor::build_doctor_report(apply_fix))).await
+}
+
 /// Install or force-update `devmap` (optionally with its analysis suite) or `manvi` via the install ladder.
 #[tauri::command(async)]
 pub async fn cmd_external_tool_install(

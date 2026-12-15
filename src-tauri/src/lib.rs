@@ -37,6 +37,7 @@ pub mod desktop;
 pub mod devmap;
 pub mod diff;
 pub mod docs;
+pub mod doctor;
 pub mod engine;
 pub mod env_compat;
 pub mod firebase;
@@ -1032,6 +1033,7 @@ pub fn run() {
             cmd_mcp_info,
             cmd_agent_connect_plan,
             cmd_agent_connect_apply,
+            cmd_doctor_report,
             cmd_external_tools_status,
             cmd_external_tool_install,
             cmd_external_tool_install_cancel,

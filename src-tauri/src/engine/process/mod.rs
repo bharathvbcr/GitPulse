@@ -40,6 +40,8 @@ mod tests;
 /// Public for integration tests, which hand git paths it must be able to open.
 pub use env::canonicalize_plain;
 pub use env::find_external_tool_with;
+#[cfg(unix)]
+pub use env::resolve_login_shell_path_async;
 #[cfg(any(windows, test))]
 pub(crate) use env::simplified_windows_path;
 #[cfg(all(test, target_os = "macos"))]
@@ -57,10 +59,13 @@ pub(crate) use env::{
 #[cfg_attr(not(unix), allow(unused_imports))]
 pub(in crate::engine::process) use env::{
     default_child_path_with_env, gui_launch_fallback_dirs, restrict_env_to_allowlist,
-    restrict_env_to_allowlist_plus, spawn_candidate_names, HOME_ENV_VAR, MAX_INHERITED_PATH_BYTES,
+    restrict_env_to_allowlist_plus, spawn_candidate_names, windows_gui_launch_fallback_dirs,
+    HOME_ENV_VAR, MAX_INHERITED_PATH_BYTES,
 };
 #[cfg(target_os = "macos")]
 pub(crate) use env::{developer_dirs, past_xcrun_git_shim, REAL_GIT_DIRS};
+#[cfg(all(test, unix))]
+pub(in crate::engine::process) use env::{parse_login_shell_path, probe_login_shell_path_with};
 
 #[cfg(not(test))]
 pub use gate::run_process_with_shared_spawn_budget;
