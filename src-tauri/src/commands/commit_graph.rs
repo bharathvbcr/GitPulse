@@ -5,6 +5,97 @@ use crate::engine::git_reader::FirstParentChain;
 use crate::ipc_error::CommandError;
 use crate::stack::StackedBranchNode;
 use std::path::Path;
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::Instant;
+
+/// Maximum number of active views whose solved graph snapshot is cached at once.
+/// Modeled on `engine/ref_cache.rs`: full row state is much larger than
+/// anchor-only maps, so we keep at most 4 active views.
+pub(super) const SOLVED_CACHE_MAX_ENTRIES: usize = 4;
+
+/// Maximum total bytes kept across all cached `SolvedGraphState` snapshots.
+pub(super) const SOLVED_CACHE_MAX_KEPT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Largest single `SolvedGraphState` snapshot cached. Snapshots larger than
+/// this are not stored, keeping memory strictly bounded.
+pub(super) const SOLVED_CACHE_MAX_ENTRY_BYTES: usize = 16 * 1024 * 1024;
+
+struct CachedSolvedGraph {
+    state: SolvedGraphState,
+    bytes: usize,
+    stored_at: Instant,
+}
+
+fn solved_graph_cache() -> &'static Mutex<HashMap<u64, CachedSolvedGraph>> {
+    static CACHE: OnceLock<Mutex<HashMap<u64, CachedSolvedGraph>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Looks up a previously cached [`SolvedGraphState`] for `view`. Cloning the
+/// snapshot is O(1) because its base arrays are `Arc`-backed.
+pub(super) fn lookup_solved_graph(view: u64) -> Option<SolvedGraphState> {
+    let table = solved_graph_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    table.get(&view).map(|entry| entry.state.clone())
+}
+
+/// Stores `state` under `view` while strictly enforcing
+/// [`SOLVED_CACHE_MAX_ENTRIES`], [`SOLVED_CACHE_MAX_KEPT_BYTES`], and
+/// [`SOLVED_CACHE_MAX_ENTRY_BYTES`], evicting the oldest entries first.
+pub(super) fn store_solved_graph(view: u64, state: SolvedGraphState) {
+    let bytes = state.estimated_bytes();
+    let mut table = solved_graph_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    table.remove(&view);
+    if bytes > SOLVED_CACHE_MAX_ENTRY_BYTES {
+        return;
+    }
+    // Oldest first, until both entry-count and total-byte caps hold with this
+    // snapshot added (mirrors `engine/ref_cache.rs`).
+    loop {
+        let kept_bytes: usize = table.values().map(|entry| entry.bytes).sum();
+        if table.len() < SOLVED_CACHE_MAX_ENTRIES
+            && kept_bytes.saturating_add(bytes) <= SOLVED_CACHE_MAX_KEPT_BYTES
+        {
+            break;
+        }
+        let Some(oldest) = table
+            .iter()
+            .min_by_key(|(_, entry)| entry.stored_at)
+            .map(|(k, _)| *k)
+        else {
+            break;
+        };
+        table.remove(&oldest);
+    }
+    table.insert(
+        view,
+        CachedSolvedGraph {
+            state,
+            bytes,
+            stored_at: Instant::now(),
+        },
+    );
+}
+
+#[cfg(test)]
+pub(super) fn clear_solved_graph_cache() {
+    solved_graph_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clear();
+}
+
+#[cfg(test)]
+pub(super) fn solved_graph_cache_stats() -> (usize, usize) {
+    let table = solved_graph_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let total_bytes = table.values().map(|e| e.bytes).sum();
+    (table.len(), total_bytes)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommitGraphPayload {
@@ -216,6 +307,32 @@ pub fn resolve_mainline_hint(
 /// the unfiltered one. Pure (no git access) so fixtures, smoke checks and
 /// unit tests run exactly the code the command runs.
 pub fn assemble_commit_graph(
+    raw_commits: Vec<RawCommitNode>,
+    max_commits: usize,
+    filter: &CommitFilter,
+    refs: Vec<RefDecoration>,
+    default_branch: Option<&str>,
+    head_id: Option<String>,
+    notes: GraphNotes,
+) -> CommitGraphPayload {
+    assemble_commit_graph_with_state(
+        raw_commits,
+        max_commits,
+        filter,
+        refs,
+        default_branch,
+        head_id,
+        notes,
+        None,
+    )
+    .0
+}
+
+/// Assembles a commit graph page, splicing incrementally onto `prev_state`
+/// when available and compatible, and returning the updated
+/// [`SolvedGraphState`] snapshot alongside the payload.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn assemble_commit_graph_with_state(
     mut raw_commits: Vec<RawCommitNode>,
     max_commits: usize,
     filter: &CommitFilter,
@@ -223,7 +340,8 @@ pub fn assemble_commit_graph(
     default_branch: Option<&str>,
     head_id: Option<String>,
     mut notes: GraphNotes,
-) -> CommitGraphPayload {
+    prev_state: Option<&SolvedGraphState>,
+) -> (CommitGraphPayload, SolvedGraphState) {
     let has_more = raw_commits.len() > max_commits;
     if has_more {
         raw_commits.truncate(max_commits);
@@ -234,12 +352,14 @@ pub fn assemble_commit_graph(
     // The tip whose ref labels the rail once the filter has moved the
     // anchor down the chain; None when nothing on the chain survived.
     let mut label_tip: Option<String> = None;
+    let mut filtered_out = false;
     if !filter.is_empty() {
         let keep: Vec<bool> = raw_commits
             .iter()
             .map(|c| filter.matches_commit(c))
             .collect();
         if keep.iter().any(|kept| !kept) {
+            filtered_out = true;
             let chain = mainline_chain_ids(&raw_commits, &hint);
             let simplified = simplify_history_reporting(&raw_commits, &keep);
             // The parent cap protects the solver's width; say when it cut.
@@ -260,7 +380,12 @@ pub fn assemble_commit_graph(
         }
     }
 
-    let rows = LaneSolver::new(12).solve_with_mainline(&raw_commits, &hint);
+    let mut solver = LaneSolver::new(12);
+    let state = match (prev_state, filtered_out) {
+        (Some(prev), false) => solver.solve_incremental(prev, &raw_commits, &hint),
+        _ => solver.solve_with_state(&raw_commits, &hint),
+    };
+    let rows = state.to_visual_rows();
     // The solver owns which chain was pinned; the payload only reports it,
     // so the two can never disagree.
     let mainline_id = rows.iter().find(|r| r.is_mainline).map(|r| r.id.clone());
@@ -271,7 +396,7 @@ pub fn assemble_commit_graph(
                 .and_then(|tip| mainline.name_for(tip, &refs))
         })
     });
-    CommitGraphPayload {
+    let payload = CommitGraphPayload {
         rows,
         head_id,
         refs,
@@ -283,7 +408,8 @@ pub fn assemble_commit_graph(
         graph_token: None,
         unchanged: false,
         window_unchanged: false,
-    }
+    };
+    (payload, state)
 }
 
 /// One page of solved graph rows, with the refs that decorate them.
@@ -825,7 +951,10 @@ pub(super) fn commit_graph_page(
                 });
             }
         }
-        let mut payload = assemble_commit_graph(
+        let prev_state = (tokenable && filter.is_empty())
+            .then(|| lookup_solved_graph(view))
+            .flatten();
+        let (mut payload, solved_state) = assemble_commit_graph_with_state(
             raw_commits,
             max_commits,
             &filter,
@@ -833,7 +962,11 @@ pub(super) fn commit_graph_page(
             default_branch.as_deref(),
             head_id,
             notes,
+            prev_state.as_ref(),
         );
+        if tokenable && filter.is_empty() {
+            store_solved_graph(view, solved_state);
+        }
         // Vouched for only if no ref, config or history-rewriting file moved
         // while the page was being drawn: the rows were read after the stamp
         // and the decorations in the same window, so an unchanged stamp ties

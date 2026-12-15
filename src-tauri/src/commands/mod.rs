@@ -35,7 +35,7 @@ use crate::github::{
 };
 use crate::graph::{
     mainline_chain_ids, simplify_history_reporting, LaneSolver, MainlineHint, RawCommitNode,
-    RefDecoration, RefKind, RefScope, VisualCommitRow,
+    RefDecoration, RefKind, RefScope, SolvedGraphState, VisualCommitRow,
 };
 use crate::ipc_error::CommandError;
 use crate::ipc_error::IpcError;

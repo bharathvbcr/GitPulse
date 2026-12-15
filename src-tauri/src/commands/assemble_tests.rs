@@ -545,3 +545,84 @@ fn a_command_error_that_says_nothing_reaches_the_frontend_unclassified() {
     assert_eq!(error.kind, crate::ipc_error::IpcErrorKind::Unclassified);
     assert_eq!(error.message, "Nothing to commit");
 }
+
+#[test]
+fn solved_graph_cache_enforces_entry_and_byte_caps() {
+    clear_solved_graph_cache();
+    let mut solver = LaneSolver::new(12);
+    let hint = MainlineHint::default();
+    let sample_commits = vec![
+        commit("c2", &["c1"], "Ada", "second"),
+        commit("c1", &[], "Ada", "first"),
+    ];
+
+    // Insert more than SOLVED_CACHE_MAX_ENTRIES distinct views; entry count
+    // must remain capped at SOLVED_CACHE_MAX_ENTRIES and oldest evicted first.
+    for view in 1u64..=(SOLVED_CACHE_MAX_ENTRIES as u64 + 3) {
+        let state = solver.solve_with_state(&sample_commits, &hint);
+        store_solved_graph(view, state);
+        let (count, bytes) = solved_graph_cache_stats();
+        assert!(count <= SOLVED_CACHE_MAX_ENTRIES);
+        assert!(bytes <= SOLVED_CACHE_MAX_KEPT_BYTES);
+    }
+
+    let (count, bytes) = solved_graph_cache_stats();
+    assert_eq!(count, SOLVED_CACHE_MAX_ENTRIES);
+    assert!(bytes <= SOLVED_CACHE_MAX_KEPT_BYTES);
+    assert!(
+        lookup_solved_graph(1).is_none(),
+        "oldest view should have been evicted"
+    );
+    assert!(
+        lookup_solved_graph(SOLVED_CACHE_MAX_ENTRIES as u64 + 3).is_some(),
+        "most recent view should remain cached"
+    );
+
+    clear_solved_graph_cache();
+}
+
+#[test]
+fn assemble_commit_graph_with_state_splices_incrementally_with_zero_suffix_churn() {
+    let base = vec![
+        commit("f1", &["m1"], "Ada", "feature 1"),
+        commit("m2", &["m1"], "Ada", "main 2"),
+        commit("m1", &["m0"], "Ada", "main 1"),
+        commit("m0", &[], "Ada", "root"),
+    ];
+    let refs = vec![RefDecoration {
+        commit_id: "m2".to_string(),
+        name: "main".to_string(),
+        kind: RefKind::Local,
+        remote: None,
+        is_head: true,
+    }];
+    let (p1, state1) = assemble_commit_graph_with_state(
+        base.clone(),
+        100,
+        &CommitFilter::default(),
+        refs.clone(),
+        Some("main"),
+        Some("m2".to_string()),
+        GraphNotes::default(),
+        None,
+    );
+    assert!(!state1.was_incremental());
+
+    let mut next = vec![commit("f2", &["f1"], "Ada", "feature 2")];
+    next.extend(base);
+    let (p2, state2) = assemble_commit_graph_with_state(
+        next,
+        100,
+        &CommitFilter::default(),
+        refs,
+        Some("main"),
+        Some("m2".to_string()),
+        GraphNotes::default(),
+        Some(&state1),
+    );
+    assert!(state2.was_incremental());
+    for (j, old_row) in p1.rows.iter().enumerate() {
+        assert_eq!(p2.rows[j + 1].id, old_row.id);
+        assert_eq!(p2.rows[j + 1].lane, old_row.lane);
+    }
+}
