@@ -18,25 +18,38 @@ use alacritty_terminal::vte::ansi::{
 
 use crate::core::Switches;
 
-/// The one piece of engine state the wrapper needs and the engine keeps
-/// private: where the scrolling region ends. It decides whether a wrap at the
-/// cursor row scrolls, moves down, or has nowhere to go. Mirrors the engine's
-/// handling of DECSTBM, reset and resize.
+/// Engine state the wrapper tracks alongside `Term`: where the scrolling region
+/// ends (kept private by `Term`) and whether an in-place ED 2 bypass requires
+/// reporting full damage on the next `VtCore::damage` call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Shadow {
     region_end: usize,
+    force_full_damage: bool,
 }
 
 impl Shadow {
     pub(crate) fn new(screen_lines: usize) -> Self {
         Self {
             region_end: screen_lines,
+            force_full_damage: false,
         }
     }
 
     /// Region back to the whole screen (reset, or a resize that changed the size).
     pub(crate) fn reset(&mut self, screen_lines: usize) {
         self.region_end = screen_lines;
+    }
+
+    pub(crate) fn mark_full_damage(&mut self) {
+        self.force_full_damage = true;
+    }
+
+    pub(crate) fn force_full_damage(&self) -> bool {
+        self.force_full_damage
+    }
+
+    pub(crate) fn clear_full_damage(&mut self) {
+        self.force_full_damage = false;
     }
 
     fn set_region(&mut self, top: usize, bottom: Option<usize>, screen_lines: usize) {
@@ -213,13 +226,17 @@ impl<L: EventListener> Handler for Guard<'_, L> {
 
     /// ED 2 on the primary screen: clear in place through the same public
     /// path the engine uses on the alternate screen, instead of pushing the
-    /// screen into scrollback.
+    /// screen into scrollback. Because this returns before `Term::clear_screen`,
+    /// also clear the active selection and flag full damage for the next
+    /// `VtCore::damage` call.
     fn clear_screen(&mut self, mode: ClearMode) {
         if self.switches.ed2_in_place
             && matches!(mode, ClearMode::All)
             && !self.term.mode().contains(TermMode::ALT_SCREEN)
         {
             self.term.grid_mut().reset_region(..);
+            self.term.selection = None;
+            self.shadow.mark_full_damage();
             return;
         }
         self.clear_row_zero_for_ed1(&mode);
