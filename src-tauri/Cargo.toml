@@ -27,6 +27,9 @@ gui = [
     "dep:rfd",
     "dep:wry",
 ]
+# Experimental PreToolUse cross-file blast-cone advisory gate (off by default;
+# also requires runtime env `WAYLODE_RESEARCH_HOOK_BLAST=1`).
+research-semantic-collision = []
 
 [lib]
 name = "waylode_lib"

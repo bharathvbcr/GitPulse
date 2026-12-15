@@ -57,6 +57,8 @@ use crate::harness::{self, PolicyStatus, ScopedVerdict};
 use crate::insights::{self, same_path, CollisionRisk, InsightsSnapshot};
 
 pub mod advisory_once;
+#[cfg(feature = "research-semantic-collision")]
+pub mod blast_advisory;
 pub mod deliver;
 mod heavy_commands;
 pub mod lease_env;
@@ -1195,6 +1197,11 @@ pub struct ClaimNotices {
     /// worktree (`None` on `owner_unknown`, dead holder, expired claim, or
     /// unreadable store).
     pub shared_holder: Option<SharedClaimHolder>,
+    /// Experimental 1-hop cross-file DevMap blast-cone intersection against live
+    /// peer-worktree claims (present only when `research-semantic-collision` and
+    /// `WAYLODE_RESEARCH_HOOK_BLAST=1` are active and `facts.others` is empty).
+    #[cfg(feature = "research-semantic-collision")]
+    pub blast_advisory: Option<blast_advisory::BlastAdvisoryOutcome>,
 }
 
 /// The collision-guard contract, over facts someone else gathered.
@@ -1307,26 +1314,34 @@ fn negative_claim_decision(facts: &CollisionFacts, claims: &ClaimNotices) -> Hoo
             or_unknown(&facts.target)
         ));
     }
-    if said.is_empty() && gaps.is_empty() {
-        return HookOutput::silent();
-    }
-    if said.is_empty() {
-        return HookOutput::notice(format!(
+    let base = if said.is_empty() && gaps.is_empty() {
+        HookOutput::silent()
+    } else if said.is_empty() {
+        HookOutput::notice(format!(
             "GitPulse collision check was INCOMPLETE for {}: {}. \
              Nothing was found, but not everything was looked at.",
             or_unknown(&facts.target),
             clause(&gaps.join("; "))
-        ));
+        ))
+    } else {
+        let mut message = format!(
+            "GitPulse: {} — {}.",
+            or_unknown(&facts.target),
+            said.join("; ")
+        );
+        if !gaps.is_empty() {
+            message.push_str(&format!(" The check was INCOMPLETE: {}.", gaps.join("; ")));
+        }
+        HookOutput::notice(message)
+    };
+    #[cfg(feature = "research-semantic-collision")]
+    if let Some(outcome) = claims.blast_advisory.as_ref() {
+        return merge_outputs(
+            base,
+            blast_advisory::advisory_hook_output(&facts.target, outcome),
+        );
     }
-    let mut message = format!(
-        "GitPulse: {} — {}.",
-        or_unknown(&facts.target),
-        said.join("; ")
-    );
-    if !gaps.is_empty() {
-        message.push_str(&format!(" The check was INCOMPLETE: {}.", gaps.join("; ")));
-    }
-    HookOutput::notice(message)
+    base
 }
 
 fn format_shared_holder(holder: &SharedClaimHolder) -> String {
@@ -1972,6 +1987,8 @@ fn claim_notices(
         store_degraded,
         unreadable_lines: read.skipped > 0,
         shared_holder,
+        #[cfg(feature = "research-semantic-collision")]
+        blast_advisory: None,
     }
 }
 
@@ -2254,7 +2271,18 @@ fn collision_guard_evaluated(
     // family's store (and skips its own claims); an unrelated repository's
     // claims are in that repository's store.
     let claims_root = if other == Some(false) { &root } else { &here };
-    let notices = claim_notices(claims_root, &risk, &target, &input.session_id);
+    #[allow(unused_mut)]
+    let mut notices = claim_notices(claims_root, &risk, &target, &input.session_id);
+    #[cfg(feature = "research-semantic-collision")]
+    if facts.ok && facts.others.is_empty() && blast_advisory::is_enabled() {
+        let blast_remaining = budget.saturating_sub(started.elapsed());
+        notices.blast_advisory = Some(blast_advisory::evaluate_blast_advisory(
+            &root,
+            claims_root,
+            &target,
+            blast_remaining,
+        ));
+    }
     let (guard_waivable, guard_enforced) =
         shared_checkout_guard_decision(&facts, &notices, shared_mode);
     let output = merge_outputs(scoped, guard_waivable);
