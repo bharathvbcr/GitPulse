@@ -125,6 +125,93 @@ pub async fn cmd_build_resolved_proposal_tree(
     .await
 }
 
+#[tauri::command(async)]
+pub async fn cmd_rerere_list(
+    repo_path: String,
+) -> Result<conflict_session::RerereListResult, IpcError> {
+    off_thread(move || conflict_session::rerere_list(&repo_path)).await
+}
+
+#[tauri::command(async)]
+pub async fn cmd_rerere_preview(
+    repo_path: String,
+    entry_id: String,
+) -> Result<conflict_session::RererePreview, IpcError> {
+    off_thread(move || conflict_session::rerere_preview(&repo_path, &entry_id)).await
+}
+
+#[tauri::command(async)]
+pub async fn cmd_rerere_apply(
+    repo_path: String,
+) -> Result<Guarded<conflict_session::RerereActionOutcome>, IpcError> {
+    off_thread(move || {
+        let fold = VerdictFold::default();
+        let output = conflict_session::rerere_apply_with_gate(&repo_path, |argv| {
+            fold.record(guard(&repo_path, argv)?);
+            Ok(())
+        })?;
+        let policy = fold
+            .finish()
+            .ok_or("Rerere apply did not produce a verdict")?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
+#[tauri::command(async)]
+pub async fn cmd_rerere_forget(
+    repo_path: String,
+    file_path: String,
+) -> Result<Guarded<conflict_session::RerereActionOutcome>, IpcError> {
+    off_thread(move || {
+        let fold = VerdictFold::default();
+        let output = conflict_session::rerere_forget_with_gate(&repo_path, &file_path, |argv| {
+            fold.record(guard(&repo_path, argv)?);
+            Ok(())
+        })?;
+        let policy = fold
+            .finish()
+            .ok_or("Rerere forget did not produce a verdict")?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
+#[tauri::command(async)]
+pub async fn cmd_rerere_gc(
+    repo_path: String,
+) -> Result<Guarded<conflict_session::RerereActionOutcome>, IpcError> {
+    off_thread(move || {
+        let fold = VerdictFold::default();
+        let output = conflict_session::rerere_gc_with_gate(&repo_path, |argv| {
+            fold.record(guard(&repo_path, argv)?);
+            Ok(())
+        })?;
+        let policy = fold.finish().ok_or("Rerere gc did not produce a verdict")?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
+#[tauri::command(async)]
+pub async fn cmd_rerere_set_enabled(
+    repo_path: String,
+    enabled: bool,
+) -> Result<Guarded<conflict_session::RerereActionOutcome>, IpcError> {
+    off_thread(move || {
+        let fold = VerdictFold::default();
+        let output = conflict_session::rerere_set_enabled_with_gate(&repo_path, enabled, |argv| {
+            fold.record(guard(&repo_path, argv)?);
+            Ok(())
+        })?;
+        let policy = fold
+            .finish()
+            .ok_or("Rerere config update did not produce a verdict")?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
 #[cfg(test)]
 #[path = "conflict_tests.rs"]
 mod tests;

@@ -6,9 +6,18 @@ pub enum ConflictResolutionChoice {
     Unresolved,
     AcceptOurs,
     AcceptTheirs,
+    AcceptBase,
     AcceptBothOursFirst,
     AcceptBothTheirsFirst,
     Custom(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConflictLineOrigin {
+    Unchanged,
+    Ours,
+    Theirs,
+    Both,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,6 +50,15 @@ pub struct ConflictChunk {
     /// marker blocks).
     #[serde(default)]
     pub local_crlf: bool,
+    /// Per-line change origin tags parallel to `ours_content`'s lines.
+    #[serde(default)]
+    pub ours_line_origins: Vec<ConflictLineOrigin>,
+    /// Per-line change origin tags parallel to `base_content`'s lines.
+    #[serde(default)]
+    pub base_line_origins: Vec<ConflictLineOrigin>,
+    /// Per-line change origin tags parallel to `theirs_content`'s lines.
+    #[serde(default)]
+    pub theirs_line_origins: Vec<ConflictLineOrigin>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -306,6 +324,9 @@ impl ConflictResolver {
                         theirs_crlf: theirs_flags,
                         resolution: ConflictResolutionChoice::Unresolved,
                         local_crlf,
+                        ours_line_origins: Vec::new(),
+                        base_line_origins: Vec::new(),
+                        theirs_line_origins: Vec::new(),
                     })));
                     chunk_index += 1;
                 } else {
@@ -501,6 +522,14 @@ impl ConflictResolver {
                     ConflictResolutionChoice::AcceptTheirs => {
                         push_lf_block(&mut lines, &chunk.theirs_content, &chunk.theirs_crlf);
                     }
+                    ConflictResolutionChoice::AcceptBase => {
+                        let base = chunk
+                            .base_content
+                            .as_deref()
+                            .ok_or("Cannot accept base when no common ancestor is available")?;
+                        let flags = chunk.base_crlf.as_deref().unwrap_or(&[]);
+                        push_lf_block(&mut lines, base, flags);
+                    }
                     ConflictResolutionChoice::AcceptBothOursFirst => {
                         push_lf_block(&mut lines, &chunk.ours_content, &chunk.ours_crlf);
                         push_lf_block(&mut lines, &chunk.theirs_content, &chunk.theirs_crlf);
@@ -536,6 +565,457 @@ impl ConflictResolver {
             out.push_str(if doc.final_crlf { "\r\n" } else { "\n" });
         }
         Ok(out)
+    }
+
+    /// Populates missing `base_content` / `base_crlf` on conflict chunks using
+    /// an in-process three-way line alignment of stage 1/2/3 blobs (matching
+    /// `git merge-file --diff3` semantics without spawning any subprocess), and
+    /// computes per-line change origin tags (`ours_line_origins`,
+    /// `base_line_origins`, `theirs_line_origins`) for every chunk.
+    pub fn align_three_way(
+        doc: &mut ConflictDocument,
+        base: Option<&str>,
+        ours: Option<&str>,
+        theirs: Option<&str>,
+    ) {
+        if doc.total_conflicts == 0 || doc.total_conflicts > MAX_CONFLICT_CHUNKS {
+            return;
+        }
+        let within_limit =
+            |text: Option<&str>| text.is_none_or(|s| s.len() <= MAX_CONFLICT_TEXT_BYTES);
+        if !within_limit(base) || !within_limit(ours) || !within_limit(theirs) {
+            return;
+        }
+
+        let extracted = match (base, ours, theirs) {
+            (Some(b), Some(o), Some(t)) => extract_three_way_conflicts(b, o, t),
+            _ => Vec::new(),
+        };
+
+        let mut search_from = 0usize;
+        let exact_count = extracted.len() == doc.total_conflicts;
+        let mut chunk_pos = 0usize;
+
+        for segment in &mut doc.segments {
+            let FileSegment::Conflict(chunk) = segment else {
+                continue;
+            };
+            if chunk.base_content.is_none() && !extracted.is_empty() {
+                let matched = if exact_count
+                    && extracted[chunk_pos].ours_content == chunk.ours_content
+                    && extracted[chunk_pos].theirs_content == chunk.theirs_content
+                {
+                    search_from = chunk_pos + 1;
+                    Some(&extracted[chunk_pos])
+                } else if let Some(offset) = extracted[search_from..].iter().position(|region| {
+                    region.ours_content == chunk.ours_content
+                        && region.theirs_content == chunk.theirs_content
+                }) {
+                    let idx = search_from + offset;
+                    search_from = idx + 1;
+                    Some(&extracted[idx])
+                } else {
+                    None
+                };
+
+                if let Some(region) = matched {
+                    chunk.base_content = Some(region.base_content.clone());
+                    chunk.base_crlf = Some(region.base_crlf.clone());
+                }
+            }
+            compute_chunk_line_origins(chunk);
+            chunk_pos += 1;
+        }
+    }
+}
+
+struct ExtractedConflict {
+    base_content: String,
+    base_crlf: Vec<bool>,
+    ours_content: String,
+    theirs_content: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct EditHunk {
+    base_start: usize,
+    base_end: usize,
+    side_start: usize,
+    side_end: usize,
+}
+
+/// Linear-space Myers diff returning matched `(i, j)` pairs in ascending order.
+fn myers_matches(a: &[u32], b: &[u32]) -> Vec<(usize, usize)> {
+    let mut matches = Vec::new();
+    myers_recurse(a, b, 0, 0, &mut matches);
+    matches
+}
+
+fn myers_recurse(a: &[u32], b: &[u32], a_off: usize, b_off: usize, out: &mut Vec<(usize, usize)>) {
+    let mut prefix = 0usize;
+    let min_len = a.len().min(b.len());
+    while prefix < min_len && a[prefix] == b[prefix] {
+        out.push((a_off + prefix, b_off + prefix));
+        prefix += 1;
+    }
+    let a = &a[prefix..];
+    let b = &b[prefix..];
+    let a_off = a_off + prefix;
+    let b_off = b_off + prefix;
+
+    let mut suffix = 0usize;
+    let min_rem = a.len().min(b.len());
+    while suffix < min_rem && a[a.len() - 1 - suffix] == b[b.len() - 1 - suffix] {
+        suffix += 1;
+    }
+    let n = a.len() - suffix;
+    let m = b.len() - suffix;
+    let a_mid = &a[..n];
+    let b_mid = &b[..m];
+
+    if n > 0 && m > 0 {
+        if let Some((x0, y0, x1, y1)) = find_middle_snake(a_mid, b_mid) {
+            myers_recurse(&a_mid[..x0], &b_mid[..y0], a_off, b_off, out);
+            for step in 0..(x1 - x0) {
+                out.push((a_off + x0 + step, b_off + y0 + step));
+            }
+            myers_recurse(&a_mid[x1..], &b_mid[y1..], a_off + x1, b_off + y1, out);
+        }
+    }
+
+    for k in (0..suffix).rev() {
+        out.push((a_off + a.len() - 1 - k, b_off + b.len() - 1 - k));
+    }
+}
+
+fn find_middle_snake(a: &[u32], b: &[u32]) -> Option<(usize, usize, usize, usize)> {
+    let n = a.len();
+    let m = b.len();
+    let max_d = (n + m).div_ceil(2).min(8192);
+    let delta = n as isize - m as isize;
+    let odd = (delta & 1) != 0;
+    let off = (max_d + 1) as isize;
+    let v_len = 2 * max_d + 3;
+    let mut vf = vec![0isize; v_len];
+    let mut vb = vec![n as isize; v_len];
+
+    for d in 0..=(max_d as isize) {
+        // Forward pass
+        let mut k = -d;
+        while k <= d {
+            let mut x =
+                if k == -d || (k != d && vf[(k - 1 + off) as usize] < vf[(k + 1 + off) as usize]) {
+                    vf[(k + 1 + off) as usize]
+                } else {
+                    vf[(k - 1 + off) as usize] + 1
+                };
+            let mut y = x - k;
+            let (x0, y0) = (x, y);
+            while x >= 0
+                && y >= 0
+                && (x as usize) < n
+                && (y as usize) < m
+                && a[x as usize] == b[y as usize]
+            {
+                x += 1;
+                y += 1;
+            }
+            vf[(k + off) as usize] = x;
+            if odd && k >= delta - (d - 1) && k <= delta + (d - 1) {
+                let rev_k = k - delta;
+                if vf[(k + off) as usize] >= vb[(rev_k + off) as usize] {
+                    return Some((x0 as usize, y0 as usize, x as usize, y as usize));
+                }
+            }
+            k += 2;
+        }
+
+        // Reverse pass
+        let mut c = -d;
+        while c <= d {
+            let mut x =
+                if c == d || (c != -d && vb[(c - 1 + off) as usize] < vb[(c + 1 + off) as usize]) {
+                    vb[(c - 1 + off) as usize]
+                } else {
+                    vb[(c + 1 + off) as usize] - 1
+                };
+            let mut y = x - (c + delta);
+            let (x1, y1) = (x, y);
+            while x > 0
+                && y > 0
+                && (x as usize) <= n
+                && (y as usize) <= m
+                && a[(x - 1) as usize] == b[(y - 1) as usize]
+            {
+                x -= 1;
+                y -= 1;
+            }
+            vb[(c + off) as usize] = x;
+            if !odd && c + delta >= -d && c + delta <= d {
+                let fwd_k = c + delta;
+                if vf[(fwd_k + off) as usize] >= vb[(c + off) as usize] {
+                    return Some((x as usize, y as usize, x1 as usize, y1 as usize));
+                }
+            }
+            c += 2;
+        }
+    }
+    None
+}
+
+fn edit_hunks_from_matches(
+    base_len: usize,
+    side_len: usize,
+    matches: &[(usize, usize)],
+) -> Vec<EditHunk> {
+    let mut hunks = Vec::new();
+    let mut bi = 0usize;
+    let mut si = 0usize;
+    for &(mb, ms) in matches {
+        if mb > bi || ms > si {
+            hunks.push(EditHunk {
+                base_start: bi,
+                base_end: mb,
+                side_start: si,
+                side_end: ms,
+            });
+        }
+        bi = mb + 1;
+        si = ms + 1;
+    }
+    if bi < base_len || si < side_len {
+        hunks.push(EditHunk {
+            base_start: bi,
+            base_end: base_len,
+            side_start: si,
+            side_end: side_len,
+        });
+    }
+    hunks
+}
+
+/// Maps a base boundary index `b_pos` to its aligned coordinate on `side`
+/// given the sorted edit hunks from `base` to `side`.
+fn map_base_to_side(b_pos: usize, hunks: &[EditHunk], is_end: bool) -> usize {
+    let mut delta: isize = 0;
+    for hunk in hunks {
+        if hunk.base_end < b_pos || (!is_end && hunk.base_end == b_pos && hunk.base_start < b_pos) {
+            delta += (hunk.side_end as isize - hunk.side_start as isize)
+                - (hunk.base_end as isize - hunk.base_start as isize);
+        } else if hunk.base_start <= b_pos && b_pos <= hunk.base_end {
+            return if is_end {
+                hunk.side_end
+            } else {
+                hunk.side_start
+            };
+        } else {
+            break;
+        }
+    }
+    (b_pos as isize + delta).max(0) as usize
+}
+
+fn format_raw_slice(lines: &[&str]) -> (String, Vec<bool>) {
+    if lines.is_empty() {
+        return (String::new(), Vec::new());
+    }
+    let mut texts = Vec::with_capacity(lines.len());
+    let mut flags = Vec::with_capacity(lines.len());
+    for raw in lines {
+        let (text, term) = split_line_eol(raw);
+        texts.push(text);
+        flags.push(term.unwrap_or(false));
+    }
+    (texts.join("\n"), flags)
+}
+
+fn intern_lines<'a>(
+    intern: &mut std::collections::HashMap<&'a str, u32>,
+    lines: &[&'a str],
+) -> Vec<u32> {
+    lines
+        .iter()
+        .map(|&line| {
+            let next_id = intern.len() as u32;
+            *intern.entry(line).or_insert(next_id)
+        })
+        .collect()
+}
+
+fn extract_three_way_conflicts(base: &str, ours: &str, theirs: &str) -> Vec<ExtractedConflict> {
+    let base_lines: Vec<&str> = base.split_inclusive('\n').collect();
+    let ours_lines: Vec<&str> = ours.split_inclusive('\n').collect();
+    let theirs_lines: Vec<&str> = theirs.split_inclusive('\n').collect();
+
+    let mut intern: std::collections::HashMap<&str, u32> = std::collections::HashMap::new();
+    let base_ids = intern_lines(&mut intern, &base_lines);
+    let ours_ids = intern_lines(&mut intern, &ours_lines);
+    let theirs_ids = intern_lines(&mut intern, &theirs_lines);
+
+    let ours_matches = myers_matches(&base_ids, &ours_ids);
+    let theirs_matches = myers_matches(&base_ids, &theirs_ids);
+
+    let ours_hunks = edit_hunks_from_matches(base_ids.len(), ours_ids.len(), &ours_matches);
+    let theirs_hunks = edit_hunks_from_matches(base_ids.len(), theirs_ids.len(), &theirs_matches);
+
+    // Combine and coalesce overlapping or touching hunks (`<=`), matching `xdl_merge`.
+    let mut events: Vec<(usize, usize, bool)> =
+        Vec::with_capacity(ours_hunks.len() + theirs_hunks.len());
+    for h in &ours_hunks {
+        events.push((h.base_start, h.base_end, false));
+    }
+    for h in &theirs_hunks {
+        events.push((h.base_start, h.base_end, true));
+    }
+    events.sort_by_key(|&(start, end, is_theirs)| (start, end, is_theirs));
+
+    let mut conflicts = Vec::new();
+    let mut idx = 0usize;
+    while idx < events.len() {
+        let cluster_start = events[idx].0;
+        let mut cluster_end = events[idx].1;
+        let mut has_ours = !events[idx].2;
+        let mut has_theirs = events[idx].2;
+        idx += 1;
+
+        while idx < events.len() && events[idx].0 <= cluster_end {
+            cluster_end = cluster_end.max(events[idx].1);
+            if events[idx].2 {
+                has_theirs = true;
+            } else {
+                has_ours = true;
+            }
+            idx += 1;
+        }
+
+        if !(has_ours && has_theirs) {
+            continue;
+        }
+
+        let o0 = map_base_to_side(cluster_start, &ours_hunks, false);
+        let o1 = map_base_to_side(cluster_end, &ours_hunks, true);
+        let t0 = map_base_to_side(cluster_start, &theirs_hunks, false);
+        let t1 = map_base_to_side(cluster_end, &theirs_hunks, true);
+
+        if ours_ids[o0..o1] == theirs_ids[t0..t1] {
+            continue;
+        }
+
+        let (base_content, base_crlf) = format_raw_slice(&base_lines[cluster_start..cluster_end]);
+        let (ours_content, _) = format_raw_slice(&ours_lines[o0..o1]);
+        let (theirs_content, _) = format_raw_slice(&theirs_lines[t0..t1]);
+
+        conflicts.push(ExtractedConflict {
+            base_content,
+            base_crlf,
+            ours_content,
+            theirs_content,
+        });
+    }
+
+    conflicts
+}
+
+fn split_chunk_lines<'a>(content: &'a str, flags: &[bool]) -> Vec<&'a str> {
+    if content.is_empty() && flags.is_empty() {
+        return Vec::new();
+    }
+    let mut parts: Vec<&str> = content.split('\n').collect();
+    if content.ends_with('\n') && flags.len() < parts.len() {
+        parts.pop();
+    }
+    parts
+}
+
+fn compute_chunk_line_origins(chunk: &mut ConflictChunk) {
+    let ours_lines = split_chunk_lines(&chunk.ours_content, &chunk.ours_crlf);
+    let theirs_lines = split_chunk_lines(&chunk.theirs_content, &chunk.theirs_crlf);
+
+    let mut intern: std::collections::HashMap<&str, u32> = std::collections::HashMap::new();
+    let ours_ids = intern_lines(&mut intern, &ours_lines);
+    let theirs_ids = intern_lines(&mut intern, &theirs_lines);
+
+    if let Some(ref base_content) = chunk.base_content {
+        let base_flags = chunk.base_crlf.as_deref().unwrap_or(&[]);
+        let base_lines = split_chunk_lines(base_content, base_flags);
+        let base_ids = intern_lines(&mut intern, &base_lines);
+
+        let bo_matches = myers_matches(&base_ids, &ours_ids);
+        let bt_matches = myers_matches(&base_ids, &theirs_ids);
+
+        let mut base_in_ours = vec![false; base_ids.len()];
+        let mut ours_in_base = vec![false; ours_ids.len()];
+        for &(bi, oi) in &bo_matches {
+            base_in_ours[bi] = true;
+            ours_in_base[oi] = true;
+        }
+
+        let mut base_in_theirs = vec![false; base_ids.len()];
+        let mut theirs_in_base = vec![false; theirs_ids.len()];
+        for &(bi, ti) in &bt_matches {
+            base_in_theirs[bi] = true;
+            theirs_in_base[ti] = true;
+        }
+
+        chunk.base_line_origins = (0..base_ids.len())
+            .map(|i| match (base_in_ours[i], base_in_theirs[i]) {
+                (true, true) => ConflictLineOrigin::Unchanged,
+                (false, true) => ConflictLineOrigin::Ours,
+                (true, false) => ConflictLineOrigin::Theirs,
+                (false, false) => ConflictLineOrigin::Both,
+            })
+            .collect();
+
+        chunk.ours_line_origins = ours_in_base
+            .into_iter()
+            .map(|kept| {
+                if kept {
+                    ConflictLineOrigin::Unchanged
+                } else {
+                    ConflictLineOrigin::Ours
+                }
+            })
+            .collect();
+
+        chunk.theirs_line_origins = theirs_in_base
+            .into_iter()
+            .map(|kept| {
+                if kept {
+                    ConflictLineOrigin::Unchanged
+                } else {
+                    ConflictLineOrigin::Theirs
+                }
+            })
+            .collect();
+    } else {
+        chunk.base_line_origins = Vec::new();
+        let ot_matches = myers_matches(&ours_ids, &theirs_ids);
+        let mut ours_matched = vec![false; ours_ids.len()];
+        let mut theirs_matched = vec![false; theirs_ids.len()];
+        for &(oi, ti) in &ot_matches {
+            ours_matched[oi] = true;
+            theirs_matched[ti] = true;
+        }
+        chunk.ours_line_origins = ours_matched
+            .into_iter()
+            .map(|eq| {
+                if eq {
+                    ConflictLineOrigin::Unchanged
+                } else {
+                    ConflictLineOrigin::Ours
+                }
+            })
+            .collect();
+        chunk.theirs_line_origins = theirs_matched
+            .into_iter()
+            .map(|eq| {
+                if eq {
+                    ConflictLineOrigin::Unchanged
+                } else {
+                    ConflictLineOrigin::Theirs
+                }
+            })
+            .collect();
     }
 }
 
@@ -848,5 +1328,175 @@ mod tests {
             out, "head\nours\ntail\n",
             "all-LF legacy semantics preserved"
         );
+    }
+
+    fn git_merge_file_diff3(ours: &str, base: &str, theirs: &str) -> String {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ours_p = dir.path().join("ours");
+        let base_p = dir.path().join("base");
+        let theirs_p = dir.path().join("theirs");
+        std::fs::write(&ours_p, ours).unwrap();
+        std::fs::write(&base_p, base).unwrap();
+        std::fs::write(&theirs_p, theirs).unwrap();
+        let output = std::process::Command::new("git")
+            .args(["merge-file", "-p", "--diff3"])
+            .arg(&ours_p)
+            .arg(&base_p)
+            .arg(&theirs_p)
+            .output()
+            .expect("git merge-file --diff3");
+        String::from_utf8(output.stdout).expect("utf-8 merge-file output")
+    }
+
+    fn git_merge_file_two_way(ours: &str, base: &str, theirs: &str) -> String {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ours_p = dir.path().join("ours");
+        let base_p = dir.path().join("base");
+        let theirs_p = dir.path().join("theirs");
+        std::fs::write(&ours_p, ours).unwrap();
+        std::fs::write(&base_p, base).unwrap();
+        std::fs::write(&theirs_p, theirs).unwrap();
+        let output = std::process::Command::new("git")
+            .args(["merge-file", "-p"])
+            .arg(&ours_p)
+            .arg(&base_p)
+            .arg(&theirs_p)
+            .output()
+            .expect("git merge-file");
+        String::from_utf8(output.stdout).expect("utf-8 merge-file output")
+    }
+
+    #[test]
+    fn align_three_way_matches_git_merge_file_diff3_corpus() {
+        let cases: &[(&str, &str, &str, &str)] = &[
+            (
+                "simple_lf",
+                "a\nbase1\nbase2\nd\n",
+                "a\nours1\nours2\nd\n",
+                "a\ntheirs1\nd\n",
+            ),
+            (
+                "crlf",
+                "a\r\nbase1\r\nbase2\r\nd\r\n",
+                "a\r\nours1\r\nd\r\n",
+                "a\r\ntheirs1\r\ntheirs2\r\nd\r\n",
+            ),
+            (
+                "mixed_eol",
+                "h1\nh2\r\nbase_a\r\nbase_b\nt1\nt2\r\n",
+                "h1\nh2\r\nours_a\nt1\nt2\r\n",
+                "h1\nh2\r\ntheirs_a\r\nt1\nt2\r\n",
+            ),
+            (
+                "missing_trailing_newline",
+                "a\nbase_last",
+                "a\nours_last",
+                "a\ntheirs_last",
+            ),
+            (
+                "empty_ancestor",
+                "",
+                "ours_only_1\nours_only_2\n",
+                "theirs_only_1\n",
+            ),
+            (
+                "adjacent_touching_hunks",
+                "a\nb\nc\nd\n",
+                "a\nB_OURS\nc\nd\n",
+                "a\nb\nC_THEIRS\nd\n",
+            ),
+            (
+                "multi_chunk_with_clean_hunks",
+                "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n",
+                "1\n2_O\n3\n4_CLEAN_O\n5\n6\n7\n8_O\n9\n10\n",
+                "1\n2_T\n3\n4\n5\n6_CLEAN_T\n7\n8_T\n9\n10\n",
+            ),
+        ];
+
+        for (name, base, ours, theirs) in cases {
+            let two_way = git_merge_file_two_way(ours, base, theirs);
+            let diff3 = git_merge_file_diff3(ours, base, theirs);
+
+            let mut doc = ConflictResolver::parse(name, &two_way);
+            let expected = ConflictResolver::parse(name, &diff3);
+
+            ConflictResolver::align_three_way(&mut doc, Some(base), Some(ours), Some(theirs));
+
+            let actual_chunks: Vec<&ConflictChunk> = doc
+                .segments
+                .iter()
+                .filter_map(|s| match s {
+                    FileSegment::Conflict(c) => Some(c.as_ref()),
+                    FileSegment::Normal(_) => None,
+                })
+                .collect();
+            let expected_chunks: Vec<&ConflictChunk> = expected
+                .segments
+                .iter()
+                .filter_map(|s| match s {
+                    FileSegment::Conflict(c) => Some(c.as_ref()),
+                    FileSegment::Normal(_) => None,
+                })
+                .collect();
+
+            assert_eq!(
+                actual_chunks.len(),
+                expected_chunks.len(),
+                "case {name}: chunk count mismatch"
+            );
+            for (idx, (act, exp)) in actual_chunks.iter().zip(expected_chunks.iter()).enumerate() {
+                assert_eq!(
+                    act.base_content, exp.base_content,
+                    "case {name} chunk {idx}: base_content mismatch"
+                );
+                assert_eq!(
+                    act.base_crlf, exp.base_crlf,
+                    "case {name} chunk {idx}: base_crlf mismatch"
+                );
+                // Per-line origins must be populated for every non-empty side
+                if !act.ours_content.is_empty() {
+                    assert_eq!(
+                        act.ours_line_origins.len(),
+                        act.ours_content.split('\n').count(),
+                        "case {name} chunk {idx}: ours_line_origins length"
+                    );
+                }
+                if !act.theirs_content.is_empty() {
+                    assert_eq!(
+                        act.theirs_line_origins.len(),
+                        act.theirs_content.split('\n').count(),
+                        "case {name} chunk {idx}: theirs_line_origins length"
+                    );
+                }
+                if let Some(ref bc) = act.base_content {
+                    if !bc.is_empty() {
+                        assert_eq!(
+                            act.base_line_origins.len(),
+                            bc.split('\n').count(),
+                            "case {name} chunk {idx}: base_line_origins length"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn accept_base_renders_base_content_and_preserves_crlf() {
+        let base = "head\r\nbase_one\r\nbase_two\r\ntail\r\n";
+        let ours = "head\r\nours_one\r\ntail\r\n";
+        let theirs = "head\r\ntheirs_one\r\ntail\r\n";
+        let two_way = git_merge_file_two_way(ours, base, theirs);
+        let mut doc = ConflictResolver::parse("crlf.txt", &two_way);
+        ConflictResolver::align_three_way(&mut doc, Some(base), Some(ours), Some(theirs));
+        if let Some(FileSegment::Conflict(ref mut chunk)) = doc.segments.get_mut(1) {
+            assert_eq!(chunk.base_content.as_deref(), Some("base_one\nbase_two"));
+            assert!(chunk.base_line_origins.contains(&ConflictLineOrigin::Both));
+            chunk.resolution = ConflictResolutionChoice::AcceptBase;
+        } else {
+            panic!("expected conflict chunk");
+        }
+        let rendered = ConflictResolver::render_resolved(&doc).expect("render AcceptBase");
+        assert_eq!(rendered, base);
     }
 }

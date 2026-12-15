@@ -90,7 +90,7 @@ export interface ConflictSnapshot {
   reason: string | null;
   worktree_mode: string;
 }
-export type WholeFileChoice = "Ours" | "Theirs" | "WorkingTree";
+export type WholeFileChoice = "Ours" | "Base" | "Theirs" | "WorkingTree";
 export type ConflictFileChoice = { Chunks: ConflictResolutionChoice[] } | WholeFileChoice | "StageOnly";
 export interface ConflictSaveRequest {
   file_path: string;
@@ -103,6 +103,33 @@ export interface ConflictSaveOutcome {
   message: string;
   recovery_path: string | null;
   snapshot: ConflictSnapshot | null;
+}
+export interface RerereEntrySummary {
+  id: string;
+  has_preimage: boolean;
+  has_postimage: boolean;
+  has_thisimage: boolean;
+  preimage_bytes: number;
+  postimage_bytes: number;
+  updated_at_ms: number | null;
+  matched_files: string[];
+}
+export interface RerereListResult {
+  enabled: boolean;
+  cache_exists: boolean;
+  entries: RerereEntrySummary[];
+  remaining_files: string[];
+}
+export interface RererePreview {
+  id: string;
+  preimage: string | null;
+  postimage: string | null;
+  truncated: boolean;
+}
+export interface RerereActionOutcome {
+  ok: boolean;
+  message: string;
+  stdout: string;
 }
 export interface ResolutionState {
   choices: ConflictResolutionChoice[];
@@ -137,8 +164,11 @@ export const initialResolution = (snapshot: ConflictSnapshot): ResolutionState =
 export const hasResolution = (draft: RecoveredResolution): boolean => draft.state.whole !== null || draft.state.choices.some(choice => choice !== "Unresolved") || Object.keys(draft.state.custom).length > 0;
 function isChoice(value: unknown): value is ConflictResolutionChoice {
   return typeof value === "string"
-    ? ["Unresolved", "AcceptOurs", "AcceptTheirs", "AcceptBothOursFirst", "AcceptBothTheirsFirst"].includes(value)
+    ? ["Unresolved", "AcceptOurs", "AcceptBase", "AcceptTheirs", "AcceptBothOursFirst", "AcceptBothTheirsFirst"].includes(value)
     : isRecord(value) && typeof value.Custom === "string";
+}
+function isLineOrigin(value: unknown): boolean {
+  return typeof value === "string" && ["Unchanged", "Ours", "Theirs", "Both"].includes(value);
 }
 function isState(value: unknown): value is ResolutionState {
   if (!isRecord(value) || !Array.isArray(value.choices)) return false;
@@ -147,7 +177,7 @@ function isState(value: unknown): value is ResolutionState {
     && choices.every(choice => typeof choice === "string" || choice.Custom.length <= 1024 * 1024)
     && isRecord(value.custom) && Object.keys(value.custom).length <= choices.length
     && Object.entries(value.custom).every(([key, text]) => /^(0|[1-9]\d*)$/.test(key) && Number(key) < choices.length && typeof text === "string" && text.length <= 1024 * 1024)
-    && (value.whole === null || ["Ours", "Theirs", "WorkingTree"].includes(String(value.whole)));
+    && (value.whole === null || ["Ours", "Base", "Theirs", "WorkingTree"].includes(String(value.whole)));
 }
 function isDocument(value: unknown): value is ConflictDocument {
   if (!isRecord(value) || typeof value.file_path !== "string" || !Array.isArray(value.segments) || value.segments.length > 100_000
@@ -167,7 +197,10 @@ function isDocument(value: unknown): value is ConflictDocument {
       || !Number.isInteger(chunk.start_line) || !Number.isInteger(chunk.end_line) || typeof chunk.local_crlf !== "boolean"
       || !Array.isArray(chunk.ours_crlf) || !chunk.ours_crlf.every(flag => typeof flag === "boolean")
       || !Array.isArray(chunk.theirs_crlf) || !chunk.theirs_crlf.every(flag => typeof flag === "boolean")
-      || !(chunk.base_crlf === null || chunk.base_crlf === undefined || (Array.isArray(chunk.base_crlf) && chunk.base_crlf.every(flag => typeof flag === "boolean")))) return false;
+      || !(chunk.base_crlf === null || chunk.base_crlf === undefined || (Array.isArray(chunk.base_crlf) && chunk.base_crlf.every(flag => typeof flag === "boolean")))
+      || !(chunk.ours_line_origins === undefined || (Array.isArray(chunk.ours_line_origins) && chunk.ours_line_origins.every(isLineOrigin)))
+      || !(chunk.base_line_origins === undefined || (Array.isArray(chunk.base_line_origins) && chunk.base_line_origins.every(isLineOrigin)))
+      || !(chunk.theirs_line_origins === undefined || (Array.isArray(chunk.theirs_line_origins) && chunk.theirs_line_origins.every(isLineOrigin)))) return false;
   }
   return chunks === value.total_conflicts;
 }

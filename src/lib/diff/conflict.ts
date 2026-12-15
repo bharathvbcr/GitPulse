@@ -13,10 +13,14 @@
 export type ConflictResolutionChoice =
   | "Unresolved"
   | "AcceptOurs"
+  | "AcceptBase"
   | "AcceptTheirs"
   | "AcceptBothOursFirst"
   | "AcceptBothTheirsFirst"
   | { Custom: string };
+
+/** Per-line divergence origin relative to the common ancestor (stage 1). */
+export type ConflictLineOrigin = "Unchanged" | "Ours" | "Theirs" | "Both";
 
 export interface ConflictChunk {
   chunk_index: number;
@@ -37,6 +41,12 @@ export interface ConflictChunk {
   base_crlf?: boolean[] | null;
   /** The file's local EOL convention around this conflict. */
   local_crlf: boolean;
+  /** Per-line change origin tags parallel to `ours_content`'s lines. */
+  ours_line_origins: ConflictLineOrigin[];
+  /** Per-line change origin tags parallel to `base_content`'s lines. */
+  base_line_origins: ConflictLineOrigin[];
+  /** Per-line change origin tags parallel to `theirs_content`'s lines. */
+  theirs_line_origins: ConflictLineOrigin[];
 }
 
 /** One serde-externally-tagged `FileSegment` variant. */

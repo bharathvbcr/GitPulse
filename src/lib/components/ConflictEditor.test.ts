@@ -14,6 +14,7 @@ import ConflictEditor, {
   clearCustomDraftsForDocument,
   conflictDraftKey,
   flushCustomDrafts,
+  syncResultEditToChunks,
   type ConflictCustomDrafts,
 } from "./ConflictEditor.svelte";
 
@@ -53,6 +54,9 @@ function chunk(index: number, resolution: ConflictResolutionChoice): ConflictChu
     ours_crlf: [],
     theirs_crlf: [],
     local_crlf: false,
+    ours_line_origins: [],
+    base_line_origins: [],
+    theirs_line_origins: [],
   };
 }
 
@@ -365,5 +369,73 @@ describe("ConflictEditor rendering", () => {
     const { body } = render(ConflictEditor);
     expect(body).toContain("No merge conflicts");
     expect(body).not.toContain("working tree is clean");
+  });
+
+  it("renders three-pane comparison with base pane, line-origin classes, and Accept base button", async () => {
+    const { default: ConflictComparison } = await import("./ConflictComparison.svelte");
+    const threeWayChunk: ConflictChunk = {
+      ...chunk(0, "Unresolved"),
+      ours_content: "shared\nours line",
+      base_content: "shared\nbase line",
+      theirs_content: "shared\ntheirs line",
+      ours_crlf: [false, false],
+      base_crlf: [false, false],
+      theirs_crlf: [false, false],
+      ours_line_origins: ["Unchanged", "Both"],
+      base_line_origins: ["Unchanged", "Both"],
+      theirs_line_origins: ["Unchanged", "Both"],
+    } as ConflictChunk;
+    const { body } = render(ConflictComparison, {
+      props: { chunk: threeWayChunk, disabled: false, choose: () => {} },
+    });
+    expect(body).toContain("Current");
+    expect(body).toContain("Base");
+    expect(body).toContain("Incoming");
+    expect(body).toContain("Accept base");
+    expect(body).toContain("base line");
+    expect(body).toContain("origin-both");
+  });
+
+  it("exposes an editable result pane synchronized with chunk choices", () => {
+    expect(source).toContain('data-testid="resolved-result-editor"');
+    expect(source).toContain("syncResultEditToChunks");
+    expect(source).not.toContain('aria-readonly="true" aria-multiline="true" tabindex="0" aria-label="Resolved file content"');
+
+    const c0 = chunk(0, "AcceptOurs");
+    const c1 = chunk(1, "AcceptTheirs");
+    const sampleDoc: ConflictDocument = {
+      diagnostics: [],
+      marker_size: 7,
+      file_path: "a.txt",
+      segments: [
+        { Normal: "header" },
+        { Conflict: c0 },
+        { Normal: "middle" },
+        { Conflict: c1 },
+        { Normal: "footer" },
+      ],
+      total_conflicts: 2,
+      crlf: false,
+      trailing_newline: true,
+      final_crlf: false,
+      normal_crlf_flags: [[false], [false], [false]],
+    };
+    const synced = syncResultEditToChunks(sampleDoc, "header\nedited zero\nmiddle\ntheirs 1\nfooter\n");
+    expect(synced.matched).toBe(true);
+    expect(synced.choices).toEqual([{ Custom: "edited zero" }, "AcceptTheirs"]);
+
+    const broken = syncResultEditToChunks(sampleDoc, "mutated header\nedited zero\nmiddle\ntheirs 1\nfooter\n");
+    expect(broken.matched).toBe(false);
+  });
+
+  it("renders collapsible rerere cache manager drawer with list, preview, apply, forget, gc, and enable controls", () => {
+    const { body } = render(ConflictEditor);
+    expect(body).toContain('data-testid="rerere-drawer"');
+    expect(source).toContain("cmd_rerere_list");
+    expect(source).toContain("cmd_rerere_preview");
+    expect(source).toContain("cmd_rerere_apply");
+    expect(source).toContain("cmd_rerere_forget");
+    expect(source).toContain("cmd_rerere_gc");
+    expect(source).toContain("cmd_rerere_set_enabled");
   });
 });

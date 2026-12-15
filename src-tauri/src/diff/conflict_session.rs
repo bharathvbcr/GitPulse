@@ -4,8 +4,8 @@
 
 use super::conflict::{ConflictDocument, ConflictResolutionChoice, ConflictResolver, FileSegment};
 use crate::engine::git_cli::{
-    git, git_captured_with_stdin, git_text, git_with_index, git_with_stdin, resolve_git_dir,
-    sandbox_join, validate_repo,
+    git, git_captured_with_stdin, git_text, git_with_index, git_with_stdin, resolve_git_common_dir,
+    resolve_git_dir, sandbox_join, validate_repo,
 };
 use crate::engine::git_writer::{absent_oid_for_len, repo_mutation_lock};
 use crate::engine::land_proposals::{self, ConflictFileKey};
@@ -45,6 +45,7 @@ pub enum ConflictFileChoice {
     Chunks(Vec<ConflictResolutionChoice>),
     Ours,
     Theirs,
+    Base,
     WorkingTree,
     StageOnly,
 }
@@ -386,20 +387,52 @@ fn snapshot_inner(repo: &Path, file: &str) -> Result<(ConflictSnapshot, Worktree
         reason = Some(LINK_LIMITATION.into());
     }
     let identity = revision(repo, &before, &stages, &worktree)?;
+    let gix_repo = gix::open(repo).ok();
+    let mut stage_texts: [Option<String>; 3] = [None, None, None];
     for stage in &mut stages {
         if stage.mode == "160000" {
             continue;
         }
-        stage.size = git_text(repo, &["cat-file", "-s", &stage.oid])?
-            .trim()
-            .parse()
-            .map_err(|_| "Invalid Git object size")?;
-        if stage.size <= 128 * 1024 {
-            let bytes = git(repo, &["cat-file", "blob", &stage.oid])?;
-            if !bytes.contains(&0) {
-                stage.text = String::from_utf8(bytes).ok();
+        let mut loaded_bytes: Option<Vec<u8>> = None;
+        if let Some(ref gr) = gix_repo {
+            if let Ok(oid) = gix::ObjectId::from_hex(stage.oid.as_bytes()) {
+                if let Ok(obj) = gr.find_object(oid) {
+                    stage.size = obj.data.len() as u64;
+                    if obj.data.len() <= super::conflict::MAX_CONFLICT_TEXT_BYTES {
+                        loaded_bytes = Some(obj.data.clone());
+                    }
+                }
             }
         }
+        if loaded_bytes.is_none() && stage.size == 0 {
+            stage.size = git_text(repo, &["cat-file", "-s", &stage.oid])?
+                .trim()
+                .parse()
+                .map_err(|_| "Invalid Git object size")?;
+            if stage.size <= 128 * 1024 {
+                loaded_bytes = Some(git(repo, &["cat-file", "blob", &stage.oid])?);
+            }
+        }
+        if let Some(bytes) = loaded_bytes {
+            if !bytes.contains(&0) {
+                if let Ok(text) = String::from_utf8(bytes) {
+                    if (1..=3).contains(&stage.stage) {
+                        stage_texts[(stage.stage - 1) as usize] = Some(text.clone());
+                    }
+                    if stage.size <= 128 * 1024 {
+                        stage.text = Some(text);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(ref mut doc) = document {
+        ConflictResolver::align_three_way(
+            doc,
+            stage_texts[0].as_deref(),
+            stage_texts[1].as_deref(),
+            stage_texts[2].as_deref(),
+        );
     }
     if operation(repo)? != before
         || revision(
@@ -728,6 +761,7 @@ fn link_limitation(choice: &ConflictFileChoice, stages: &[ConflictStage]) -> Res
             .any(|stage| stage.stage == number && stage.mode == "120000")
     };
     let blocked = match choice {
+        ConflictFileChoice::Base => link(1),
         ConflictFileChoice::Ours => link(2),
         ConflictFileChoice::Theirs => link(3),
         _ => link(2) || link(3),
@@ -749,10 +783,14 @@ fn staged_mode(
     next: &Worktree,
 ) -> String {
     match choice {
-        ConflictFileChoice::Ours | ConflictFileChoice::Theirs if source.mode == "160000" => {
+        ConflictFileChoice::Ours | ConflictFileChoice::Theirs | ConflictFileChoice::Base
+            if source.mode == "160000" =>
+        {
             "160000".into()
         }
-        ConflictFileChoice::Ours | ConflictFileChoice::Theirs => next.mode.clone(),
+        ConflictFileChoice::Ours | ConflictFileChoice::Theirs | ConflictFileChoice::Base => {
+            next.mode.clone()
+        }
         _ if !posix_worktree() && matches!(next.mode.as_str(), "100644" | "100755") => {
             merged_regular_mode(stages).unwrap_or(&next.mode).into()
         }
@@ -768,11 +806,12 @@ fn desired(
     judge: &mut impl FnMut(&[&str]) -> Result<(), CommandError>,
 ) -> Result<(Worktree, Option<String>, bool), CommandError> {
     match choice {
-        ConflictFileChoice::Ours | ConflictFileChoice::Theirs => {
-            let side = if matches!(choice, ConflictFileChoice::Ours) {
-                2
-            } else {
-                3
+        ConflictFileChoice::Ours | ConflictFileChoice::Theirs | ConflictFileChoice::Base => {
+            let side = match choice {
+                ConflictFileChoice::Base => 1,
+                ConflictFileChoice::Ours => 2,
+                ConflictFileChoice::Theirs => 3,
+                _ => unreachable!(),
             };
             let Some(stage) = snap.stages.iter().find(|stage| stage.stage == side) else {
                 if source.mode == "160000" {
@@ -953,6 +992,7 @@ pub fn save_with_gate(
         return Err("The file, Git conflict stages, or operation changed since loading. Reload; your draft is retained.".into());
     }
     let selected_stage = match request.choice {
+        ConflictFileChoice::Base => Some(1),
         ConflictFileChoice::Ours => Some(2),
         ConflictFileChoice::Theirs => Some(3),
         _ => None,
@@ -1046,6 +1086,11 @@ pub fn save_with_gate(
     }
     if let Some(temp) = recovery.as_mut() {
         temp.keep = false;
+    }
+    if is_rerere_enabled(&repo) {
+        if let Err(err) = mutation(&repo, None, &["rerere"], b"", &mut judge) {
+            log::warn!("git rerere after conflict save failed: {}", err.message());
+        }
     }
     Ok(ConflictSaveOutcome {
         written: write,
@@ -1458,14 +1503,13 @@ pub fn build_resolved_proposal_tree(
                 );
             }
             ProposalResolutionChoice::SessionChoice(ConflictFileChoice::Ours)
-            | ProposalResolutionChoice::SessionChoice(ConflictFileChoice::Theirs) => {
-                let side = if matches!(
-                    res.choice,
-                    ProposalResolutionChoice::SessionChoice(ConflictFileChoice::Ours)
-                ) {
-                    2
-                } else {
-                    3
+            | ProposalResolutionChoice::SessionChoice(ConflictFileChoice::Theirs)
+            | ProposalResolutionChoice::SessionChoice(ConflictFileChoice::Base) => {
+                let side = match res.choice {
+                    ProposalResolutionChoice::SessionChoice(ConflictFileChoice::Base) => 1,
+                    ProposalResolutionChoice::SessionChoice(ConflictFileChoice::Ours) => 2,
+                    ProposalResolutionChoice::SessionChoice(ConflictFileChoice::Theirs) => 3,
+                    _ => unreachable!(),
                 };
                 match stages.iter().find(|s| s.stage == side) {
                     Some(stage) => PreparedResolution {
@@ -1659,6 +1703,336 @@ pub fn build_resolved_proposal_tree(
         tree_oid,
         resolved_files,
         keys,
+    })
+}
+
+// ── Git Rerere Cache Inspection & Guarded Operations ─────────────────────────
+
+const MAX_RERERE_ENTRIES: usize = 500;
+const MAX_RERERE_PREVIEW_BYTES: usize = 512 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RerereEntrySummary {
+    pub id: String,
+    pub has_preimage: bool,
+    pub has_postimage: bool,
+    pub has_thisimage: bool,
+    pub preimage_bytes: u64,
+    pub postimage_bytes: u64,
+    pub updated_at_ms: Option<u64>,
+    pub matched_files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RerereListResult {
+    pub enabled: bool,
+    pub cache_exists: bool,
+    pub entries: Vec<RerereEntrySummary>,
+    pub remaining_files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RererePreview {
+    pub id: String,
+    pub preimage: Option<String>,
+    pub postimage: Option<String>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RerereActionOutcome {
+    pub ok: bool,
+    pub message: String,
+    pub stdout: String,
+}
+
+fn is_rerere_enabled(repo: &Path) -> bool {
+    git_text(repo, &["config", "--type=bool", "--get", "rerere.enabled"])
+        .map(|val| val.trim().eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
+fn validate_rr_entry_id(entry_id: &str) -> Result<(), CommandError> {
+    if entry_id.is_empty()
+        || entry_id.len() > 128
+        || entry_id.starts_with('.')
+        || !entry_id
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() || b == b'.' || b == b'-' || b == b'_')
+    {
+        return Err("Invalid rerere cache entry identifier".into());
+    }
+    Ok(())
+}
+
+fn resolve_rr_cache_dir(repo: &Path) -> Result<PathBuf, CommandError> {
+    let common_dir = resolve_git_common_dir(repo)?;
+    Ok(common_dir.join("rr-cache"))
+}
+
+fn system_time_ms(meta: &fs::Metadata) -> Option<u64> {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+}
+
+fn rerere_remaining_files(repo: &Path) -> Vec<String> {
+    git_text(repo, &["rerere", "remaining"])
+        .map(|out| {
+            out.lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Strictly read-only inspection of `.git/rr-cache` inside the resolved Git
+/// common directory. Rejects symlinks and caps enumerated entries.
+pub fn rerere_list(repo_path: &str) -> Result<RerereListResult, CommandError> {
+    let repo = validate_repo(repo_path)?;
+    let enabled = is_rerere_enabled(&repo);
+    let rr_dir = resolve_rr_cache_dir(&repo)?;
+    let remaining_files = if enabled {
+        rerere_remaining_files(&repo)
+    } else {
+        Vec::new()
+    };
+
+    let dir_meta = match fs::symlink_metadata(&rr_dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(RerereListResult {
+                enabled,
+                cache_exists: false,
+                entries: Vec::new(),
+                remaining_files,
+            });
+        }
+        Err(err) => return Err(format!("Cannot inspect rr-cache: {err}").into()),
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Err("rr-cache must be a real directory inside the Git directory".into());
+    }
+
+    let mut entries = Vec::new();
+    let read_dir = fs::read_dir(&rr_dir).map_err(|e| format!("Cannot read rr-cache: {e}"))?;
+    for item in read_dir {
+        if entries.len() >= MAX_RERERE_ENTRIES {
+            break;
+        }
+        let Ok(entry) = item else { continue };
+        let name = entry.file_name();
+        let Some(id) = name.to_str() else { continue };
+        if validate_rr_entry_id(id).is_err() {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+
+        let pre_meta = fs::symlink_metadata(path.join("preimage"))
+            .ok()
+            .filter(|m| m.is_file() && !m.file_type().is_symlink());
+        let post_meta = fs::symlink_metadata(path.join("postimage"))
+            .ok()
+            .filter(|m| m.is_file() && !m.file_type().is_symlink());
+        let this_meta = fs::symlink_metadata(path.join("thisimage"))
+            .ok()
+            .filter(|m| m.is_file() && !m.file_type().is_symlink());
+
+        let updated_at_ms = post_meta
+            .as_ref()
+            .and_then(system_time_ms)
+            .or_else(|| pre_meta.as_ref().and_then(system_time_ms))
+            .or_else(|| system_time_ms(&meta));
+
+        entries.push(RerereEntrySummary {
+            id: id.to_string(),
+            has_preimage: pre_meta.is_some(),
+            has_postimage: post_meta.is_some(),
+            has_thisimage: this_meta.is_some(),
+            preimage_bytes: pre_meta.as_ref().map_or(0, fs::Metadata::len),
+            postimage_bytes: post_meta.as_ref().map_or(0, fs::Metadata::len),
+            updated_at_ms,
+            matched_files: Vec::new(),
+        });
+    }
+
+    entries.sort_by(|a, b| {
+        b.updated_at_ms
+            .cmp(&a.updated_at_ms)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    Ok(RerereListResult {
+        enabled,
+        cache_exists: true,
+        entries,
+        remaining_files,
+    })
+}
+
+/// Strictly read-only, no-symlink preview of a single `.git/rr-cache/<id>`
+/// entry's `preimage` and `postimage`.
+pub fn rerere_preview(repo_path: &str, entry_id: &str) -> Result<RererePreview, CommandError> {
+    let repo = validate_repo(repo_path)?;
+    validate_rr_entry_id(entry_id)?;
+    let rr_dir = resolve_rr_cache_dir(&repo)?;
+
+    let dir_meta =
+        fs::symlink_metadata(&rr_dir).map_err(|e| format!("Cannot inspect rr-cache: {e}"))?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Err("rr-cache must be a real directory inside the Git directory".into());
+    }
+
+    let entry_dir = rr_dir.join(entry_id);
+    let entry_meta = fs::symlink_metadata(&entry_dir)
+        .map_err(|e| format!("Cannot inspect rerere entry {entry_id}: {e}"))?;
+    if entry_meta.file_type().is_symlink() || !entry_meta.is_dir() {
+        return Err("Rerere cache entry must be a real directory".into());
+    }
+
+    let mut truncated = false;
+    let mut read_optional = |name: &str| -> Result<Option<String>, CommandError> {
+        let file_path = entry_dir.join(name);
+        match fs::symlink_metadata(&file_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(format!("Rerere {name} must be a regular file").into());
+                }
+                if meta.len() > MAX_RERERE_PREVIEW_BYTES as u64 {
+                    truncated = true;
+                    return Ok(Some(format!(
+                        "[Truncated: {name} exceeds {} KiB preview limit]",
+                        MAX_RERERE_PREVIEW_BYTES / 1024
+                    )));
+                }
+                let bytes = bounded_read(&file_path, MAX_RERERE_PREVIEW_BYTES)?;
+                Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(format!("Cannot read rerere {name}: {err}").into()),
+        }
+    };
+
+    let preimage = read_optional("preimage")?;
+    let postimage = read_optional("postimage")?;
+
+    Ok(RererePreview {
+        id: entry_id.to_string(),
+        preimage,
+        postimage,
+        truncated,
+    })
+}
+
+pub fn rerere_apply_with_gate(
+    repo_path: &str,
+    mut judge: impl FnMut(&[&str]) -> Result<(), CommandError>,
+) -> Result<RerereActionOutcome, CommandError> {
+    let repo = validate_repo(repo_path)?;
+    let mutex = repo_mutation_lock(&repo);
+    let _guard = mutex.lock().map_err(|_| {
+        "A previous repository mutation panicked; restart Waylode before running rerere"
+    })?;
+    let output = mutation(&repo, None, &["rerere"], b"", &mut judge)?;
+    let stdout = String::from_utf8_lossy(&output).into_owned();
+    let affected = stdout.lines().filter(|l| !l.trim().is_empty()).count();
+    let enabled = is_rerere_enabled(&repo);
+    let message = if affected > 0 {
+        format!("Applied recorded rerere resolutions ({affected} file(s)).")
+    } else if enabled {
+        "No matching recorded rerere resolutions found for current conflicts.".into()
+    } else {
+        "rerere is currently disabled for this repository.".into()
+    };
+    Ok(RerereActionOutcome {
+        ok: true,
+        message,
+        stdout,
+    })
+}
+
+pub fn rerere_forget_with_gate(
+    repo_path: &str,
+    file_path: &str,
+    mut judge: impl FnMut(&[&str]) -> Result<(), CommandError>,
+) -> Result<RerereActionOutcome, CommandError> {
+    let repo = validate_repo(repo_path)?;
+    let _ = conflict_path(&repo, file_path)?;
+    let mutex = repo_mutation_lock(&repo);
+    let _guard = mutex.lock().map_err(|_| {
+        "A previous repository mutation panicked; restart Waylode before running rerere"
+    })?;
+    let literal = format!(":(literal){file_path}");
+    let output = mutation(
+        &repo,
+        None,
+        &["rerere", "forget", "--", &literal],
+        b"",
+        &mut judge,
+    )?;
+    let stdout = String::from_utf8_lossy(&output).into_owned();
+    Ok(RerereActionOutcome {
+        ok: true,
+        message: format!("Forgot recorded rerere resolution for {file_path}."),
+        stdout,
+    })
+}
+
+pub fn rerere_gc_with_gate(
+    repo_path: &str,
+    mut judge: impl FnMut(&[&str]) -> Result<(), CommandError>,
+) -> Result<RerereActionOutcome, CommandError> {
+    let repo = validate_repo(repo_path)?;
+    let mutex = repo_mutation_lock(&repo);
+    let _guard = mutex.lock().map_err(|_| {
+        "A previous repository mutation panicked; restart Waylode before running rerere"
+    })?;
+    let output = mutation(&repo, None, &["rerere", "gc"], b"", &mut judge)?;
+    let stdout = String::from_utf8_lossy(&output).into_owned();
+    Ok(RerereActionOutcome {
+        ok: true,
+        message: "Pruned stale entries from the rerere cache.".into(),
+        stdout,
+    })
+}
+
+pub fn rerere_set_enabled_with_gate(
+    repo_path: &str,
+    enabled: bool,
+    mut judge: impl FnMut(&[&str]) -> Result<(), CommandError>,
+) -> Result<RerereActionOutcome, CommandError> {
+    let repo = validate_repo(repo_path)?;
+    let mutex = repo_mutation_lock(&repo);
+    let _guard = mutex.lock().map_err(|_| {
+        "A previous repository mutation panicked; restart Waylode before running rerere"
+    })?;
+    let value = if enabled { "true" } else { "false" };
+    let output = mutation(
+        &repo,
+        None,
+        &["config", "--local", "rerere.enabled", value],
+        b"",
+        &mut judge,
+    )?;
+    let stdout = String::from_utf8_lossy(&output).into_owned();
+    let actual = is_rerere_enabled(&repo);
+    Ok(RerereActionOutcome {
+        ok: actual == enabled,
+        message: if actual {
+            "Enabled git rerere for this repository.".into()
+        } else {
+            "Disabled git rerere for this repository.".into()
+        },
+        stdout,
     })
 }
 

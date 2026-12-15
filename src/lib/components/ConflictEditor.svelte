@@ -43,10 +43,99 @@
     switch (choice) {
       case "Unresolved": return "Needs resolution";
       case "AcceptOurs": return "Current selected";
+      case "AcceptBase": return "Base selected";
       case "AcceptTheirs": return "Incoming selected";
       case "AcceptBothOursFirst": return "Both · current first";
       case "AcceptBothTheirsFirst": return "Both · incoming first";
     }
+  }
+
+  function chunkRenderedText(chunk: ConflictChunk): string | null {
+    if (typeof chunk.resolution === "object") return chunk.resolution.Custom;
+    switch (chunk.resolution) {
+      case "Unresolved": return null;
+      case "AcceptOurs": return chunk.ours_content;
+      case "AcceptBase": return chunk.base_content ?? null;
+      case "AcceptTheirs": return chunk.theirs_content;
+      case "AcceptBothOursFirst":
+        return chunk.ours_content && chunk.theirs_content
+          ? `${chunk.ours_content}\n${chunk.theirs_content}`
+          : chunk.ours_content || chunk.theirs_content;
+      case "AcceptBothTheirsFirst":
+        return chunk.theirs_content && chunk.ours_content
+          ? `${chunk.theirs_content}\n${chunk.ours_content}`
+          : chunk.theirs_content || chunk.ours_content;
+    }
+  }
+
+  /**
+   * Maps a direct edit in the unified result pane back onto per-chunk
+   * resolutions by anchoring on unchanged Normal segments in document order.
+   */
+  export function syncResultEditToChunks(
+    document: ConflictDocument,
+    editedText: string,
+  ): { matched: boolean; choices: ConflictResolutionChoice[] } {
+    const normalized = editedText.replace(/\r\n/g, "\n");
+    const body = document.trailing_newline && normalized.endsWith("\n")
+      ? normalized.slice(0, -1)
+      : normalized;
+    const segments = document.segments;
+    const chunks = segments.flatMap((seg) => (seg.Conflict ? [seg.Conflict] : []));
+    if (chunks.length === 0) return { matched: false, choices: [] };
+
+    // Build expected anchor list: each Normal segment's text.
+    const anchors: Array<{ segIndex: number; text: string }> = [];
+    for (let i = 0; i < segments.length; i += 1) {
+      if (segments[i].Normal !== undefined) {
+        anchors.push({ segIndex: i, text: segments[i].Normal! });
+      }
+    }
+
+    // Locate each anchor in order inside `body`.
+    const anchorPositions: Array<{ segIndex: number; start: number; end: number }> = [];
+    let cursor = 0;
+    for (let a = 0; a < anchors.length; a += 1) {
+      const anchor = anchors[a];
+      const isFirst = anchor.segIndex === 0;
+      const isLast = anchor.segIndex === segments.length - 1;
+      let pos = -1;
+      if (isFirst) {
+        pos = body.startsWith(anchor.text) ? 0 : -1;
+      } else if (isLast) {
+        const candidate = body.length - anchor.text.length;
+        pos = candidate >= cursor && body.slice(candidate) === anchor.text ? candidate : -1;
+      } else {
+        pos = body.indexOf(anchor.text, cursor);
+      }
+      if (pos === -1) return { matched: false, choices: [] };
+      anchorPositions.push({ segIndex: anchor.segIndex, start: pos, end: pos + anchor.text.length });
+      cursor = pos + anchor.text.length;
+    }
+
+    const anchorMap = new Map(anchorPositions.map((entry) => [entry.segIndex, entry]));
+    const choices: ConflictResolutionChoice[] = [];
+    for (let i = 0; i < segments.length; i += 1) {
+      const chunk = segments[i].Conflict;
+      if (!chunk) continue;
+      // Adjacent conflicts without a Normal anchor between them cannot be unambiguously split.
+      if (i > 0 && segments[i - 1].Conflict) return { matched: false, choices: [] };
+      const prevAnchor = i > 0 ? anchorMap.get(i - 1) : undefined;
+      const nextAnchor = i + 1 < segments.length ? anchorMap.get(i + 1) : undefined;
+      let start = prevAnchor ? prevAnchor.end : 0;
+      let end = nextAnchor ? nextAnchor.start : body.length;
+      if (prevAnchor && body[start] === "\n") start += 1;
+      if (nextAnchor && end > start && body[end - 1] === "\n") end -= 1;
+      if (end < start) return { matched: false, choices: [] };
+      const slice = body.slice(start, end);
+      const currentRendered = chunkRenderedText(chunk);
+      if (currentRendered !== null && currentRendered === slice) {
+        choices.push(chunk.resolution);
+      } else {
+        choices.push({ Custom: slice });
+      }
+    }
+    return { matched: true, choices };
   }
 
   /**
@@ -138,6 +227,9 @@
     type ConflictSaveOutcome,
     type ProposalResolutionChoiceInput,
     type ProposalSessionSnapshot,
+    type RerereActionOutcome,
+    type RerereListResult,
+    type RererePreview,
     type ResolutionState,
     type ResolvedProposalTree,
     type WholeFileChoice,
@@ -171,8 +263,18 @@
   let loadError = $state<string | null>(null);
   let previewError = $state<string | null>(null);
   let resolvedPreview = $state<string | null>(null);
+  let resultEditorText = $state("");
+  let resultOutOfSync = $state(false);
   let isLoading = $state(false);
   let isPreviewing = $state(false);
+  let rerereOpen = $state(false);
+  let rerereState = $state<RerereListResult | null>(null);
+  let rerereLoading = $state(false);
+  let rerereBusy = $state(false);
+  let rerereError = $state<string | null>(null);
+  let rerereNotice = $state<string | null>(null);
+  let rererePreviewData = $state<RererePreview | null>(null);
+  let rererePreviewLoading = $state(false);
   let fileFilter = $state("");
   let activeChunk = $state<number | null>(null);
   let previewExpanded = $state(false);
@@ -371,10 +473,126 @@
     try {
       const res = await invoke<string>("cmd_preview_conflict", { document: $state.snapshot(doc) });
       if (!guard.isLive() || $repoStore.currentPath !== repo || selectedFile !== file || selectedFile !== doc.file_path) return;
-      previewError = null; resolvedPreview = res;
+      previewError = null; resolvedPreview = res; resultEditorText = res; resultOutOfSync = false;
     } catch (err) {
       if (guard.isLive() && $repoStore.currentPath === repo && selectedFile === file) { resolvedPreview = null; previewError = formatError(err); }
     } finally { if (guard.isLive()) isPreviewing = false; }
+  }
+  function onResultEditorInput(value: string) {
+    const repo = $repoStore.currentPath; const document = parsedDoc;
+    if (!repo || !document || isSaving || selectedFile !== document.file_path) return;
+    resultEditorText = value;
+    const synced = syncResultEditToChunks(document, value);
+    if (!synced.matched) {
+      resultOutOfSync = true;
+      return;
+    }
+    resultOutOfSync = false;
+    resolvedPreview = value;
+    const file = document.file_path;
+    for (let i = 0; i < chunks.length; i += 1) {
+      const nextChoice = synced.choices[i];
+      if (!nextChoice) continue;
+      chunks[i].resolution = nextChoice;
+      const key = conflictDraftKey(repo, file, chunks[i].chunk_index);
+      if (typeof nextChoice === "object") {
+        customDrafts[key] = { value: nextChoice.Custom, active: true };
+      } else {
+        deactivateCustomDraft(repo, file, chunks[i].chunk_index);
+      }
+    }
+    persistChoice("result-pane");
+  }
+  function resetResultEditor() {
+    resultOutOfSync = false;
+    if (parsedDoc) void updatePreview(parsedDoc);
+  }
+  async function loadRerereList() {
+    const repo = $currentRepoPath;
+    if (!repo) { rerereState = null; return; }
+    rerereLoading = true; rerereError = null;
+    try {
+      rerereState = await invoke<RerereListResult>("cmd_rerere_list", { repoPath: repo });
+    } catch (error) {
+      rerereError = formatError(error);
+    } finally {
+      rerereLoading = false;
+    }
+  }
+  async function inspectRerereEntry(entryId: string) {
+    const repo = $currentRepoPath;
+    if (!repo) return;
+    rererePreviewLoading = true; rerereError = null;
+    try {
+      rererePreviewData = await invoke<RererePreview>("cmd_rerere_preview", { repoPath: repo, entryId });
+    } catch (error) {
+      rerereError = formatError(error);
+    } finally {
+      rererePreviewLoading = false;
+    }
+  }
+  async function runRerereApply() {
+    const repo = $currentRepoPath;
+    if (!repo || rerereBusy) return;
+    rerereBusy = true; rerereError = null; rerereNotice = null;
+    try {
+      const res = await invoke<Guarded<RerereActionOutcome>>("cmd_rerere_apply", { repoPath: repo });
+      harnessStore.recordVerdict(res.policy, repo);
+      rerereNotice = res.output.message;
+      await loadRerereList();
+      retryRevision += 1;
+    } catch (error) {
+      rerereError = formatError(error);
+    } finally {
+      rerereBusy = false;
+    }
+  }
+  async function runRerereForget(filePath: string) {
+    const repo = $currentRepoPath;
+    if (!repo || !filePath || rerereBusy) return;
+    rerereBusy = true; rerereError = null; rerereNotice = null;
+    try {
+      const res = await invoke<Guarded<RerereActionOutcome>>("cmd_rerere_forget", { repoPath: repo, filePath });
+      harnessStore.recordVerdict(res.policy, repo);
+      rerereNotice = res.output.message;
+      rererePreviewData = null;
+      await loadRerereList();
+    } catch (error) {
+      rerereError = formatError(error);
+    } finally {
+      rerereBusy = false;
+    }
+  }
+  async function runRerereGc() {
+    const repo = $currentRepoPath;
+    if (!repo || rerereBusy) return;
+    rerereBusy = true; rerereError = null; rerereNotice = null;
+    try {
+      const res = await invoke<Guarded<RerereActionOutcome>>("cmd_rerere_gc", { repoPath: repo });
+      harnessStore.recordVerdict(res.policy, repo);
+      rerereNotice = res.output.message;
+      rererePreviewData = null;
+      await loadRerereList();
+    } catch (error) {
+      rerereError = formatError(error);
+    } finally {
+      rerereBusy = false;
+    }
+  }
+  async function toggleRerereEnabled(enabled: boolean) {
+    const repo = $currentRepoPath;
+    if (!repo || rerereBusy) return;
+    rerereBusy = true; rerereError = null; rerereNotice = null;
+    try {
+      const res = await invoke<Guarded<RerereActionOutcome>>("cmd_rerere_set_enabled", { repoPath: repo, enabled });
+      harnessStore.recordVerdict(res.policy, repo);
+      rerereNotice = res.output.message;
+      await loadRerereList();
+    } catch (error) {
+      rerereError = formatError(error);
+    } finally {
+      rerereBusy = false;
+    }
   }
   function travel(direction: "undo" | "redo") {
     if (!draft || isSaving) return;
@@ -582,7 +800,9 @@
       recoveryFile = null; recoveryVersion = 0;
       proposalRefs = []; selectedProposalRef = ""; proposalSnapshot = null; proposalChoices = {};
       proposalError = null; resolvedProposalTree = null;
+      rerereState = null; rererePreviewData = null; rerereError = null; rerereNotice = null;
       void refreshProposalRefs(false);
+      if (rerereOpen) void loadRerereList();
     });
   });
 </script>
@@ -703,6 +923,50 @@
       {/if}
     </div>
   </details>
+  <details class="recovery-panel" data-testid="rerere-drawer" bind:open={rerereOpen} ontoggle={(event) => { if (event.currentTarget.open && !rerereState && !rerereLoading) void loadRerereList(); }}>
+    <summary>Recorded resolutions (git rerere){#if rerereState} · {rerereState.enabled ? "Enabled" : "Disabled"} · {rerereState.entries.length} cached{/if}</summary>
+    <div class="rerere-body">
+      <div class="rerere-controls">
+        <button type="button" class="gp-btn" data-size="sm" data-testid="rerere-toggle-btn" disabled={rerereBusy || !$currentRepoPath} onclick={() => void toggleRerereEnabled(!(rerereState?.enabled ?? false))}>{rerereState?.enabled ? "Disable rerere" : "Enable rerere"}</button>
+        <button type="button" class="gp-btn" data-size="sm" data-testid="rerere-refresh-btn" disabled={rerereLoading || !$currentRepoPath} onclick={() => void loadRerereList()}>{rerereLoading ? "Refreshing…" : "Refresh cache"}</button>
+        <button type="button" class="gp-btn" data-size="sm" data-testid="rerere-apply-btn" disabled={rerereBusy || !$currentRepoPath} onclick={() => void runRerereApply()}>Apply rerere</button>
+        {#if selectedFile}
+          <button type="button" class="gp-btn" data-size="sm" data-testid="rerere-forget-btn" disabled={rerereBusy || !$currentRepoPath} onclick={() => selectedFile && void runRerereForget(selectedFile)}>Forget {selectedFile.split("/").pop()}</button>
+        {/if}
+        <button type="button" class="gp-btn" data-size="sm" data-testid="rerere-gc-btn" disabled={rerereBusy || !$currentRepoPath} onclick={() => void runRerereGc()}>Run rerere gc</button>
+      </div>
+      {#if rerereError}<div class="error-notice" role="alert" data-testid="rerere-error">{rerereError}</div>{/if}
+      {#if rerereNotice}<div class="source-notice" role="status" data-testid="rerere-notice">{rerereNotice}</div>{/if}
+      {#if rerereState && rerereState.entries.length === 0}
+        <p class="rerere-empty">No recorded rerere cache entries in this repository.</p>
+      {:else if rerereState}
+        <div class="rerere-entries">
+          {#each rerereState.entries as entry (entry.id)}
+            <div class="rerere-entry" data-testid="rerere-entry">
+              <div class="rerere-entry-meta">
+                <code>{entry.id.slice(0, 14)}</code>
+                <span>{entry.has_postimage ? "Recorded resolution" : "Preimage only"}</span>
+                <span>{entry.preimage_bytes.toLocaleString()} B pre · {entry.postimage_bytes.toLocaleString()} B post</span>
+              </div>
+              <button type="button" class="gp-btn" data-size="sm" data-testid="rerere-preview-btn" disabled={rererePreviewLoading} onclick={() => void inspectRerereEntry(entry.id)}>Preview</button>
+            </div>
+          {/each}
+        </div>
+      {/if}
+      {#if rererePreviewData}
+        <div class="rerere-preview" data-testid="rerere-preview">
+          <div class="rerere-preview-col">
+            <strong>Preimage ({rererePreviewData.id.slice(0, 12)})</strong>
+            <pre class="source-code">{rererePreviewData.preimage ?? "(No preimage)"}</pre>
+          </div>
+          <div class="rerere-preview-col">
+            <strong>Postimage</strong>
+            <pre class="source-code">{rererePreviewData.postimage ?? "(No postimage recorded yet)"}</pre>
+          </div>
+        </div>
+      {/if}
+    </div>
+  </details>
   {#if retained.some(item => item.recoveryCount || !conflictedFiles.some(file => file.path === item.file))}
     <details class="recovery-panel" bind:open={recoveryOpen}><summary>Draft recovery · retained choices</summary>
       {#if recoveryOpen}<div class="recovery-list">
@@ -774,15 +1038,17 @@
             {#if hasResolution(draft)}<button class="gp-btn" data-variant="ghost" data-size="sm" onclick={() => draft && copyRecovery({ snapshot: draft.snapshot, state: draft.state })}>Copy current draft</button>{/if}
             <details open={!parsedDoc || Boolean(wholeChoice)}><summary>Whole-file resolution {wholeChoice ? "· side chosen" : ""}</summary>
               <p>{draft.snapshot.reason ?? "A complete side replaces this file, including changes outside the text conflict blocks. Git modes and binary bytes are preserved."}</p>
-              <div class="whole-choices">{#each ["Ours", "Theirs"] as side (side)}
-                {@const stage = draft.snapshot.stages.find(stage => stage.stage === (side === "Ours" ? 2 : 3))}
-                <button class="gp-btn" disabled={isSaving || Boolean(stage && stage.size > 16 * 1024 * 1024)} aria-pressed={wholeChoice === side} onclick={() => chooseWhole(side === "Ours" ? "Ours" : "Theirs")}>
-                  {side === "Ours" ? "Use current file" : "Use incoming file"}{stage ? ` · ${stage.mode} · ${stage.size.toLocaleString()} bytes` : " · keep deletion"}
+              <div class="whole-choices">{#each ["Ours", "Base", "Theirs"] as side (side)}
+                {@const stageNum = side === "Ours" ? 2 : side === "Base" ? 1 : 3}
+                {@const stage = draft.snapshot.stages.find(stage => stage.stage === stageNum)}
+                <button class="gp-btn" disabled={isSaving || Boolean(stage && stage.size > 16 * 1024 * 1024)} aria-pressed={wholeChoice === side} onclick={() => chooseWhole(side === "Ours" ? "Ours" : side === "Base" ? "Base" : "Theirs")}>
+                  {side === "Ours" ? "Use current file" : side === "Base" ? "Use base file" : "Use incoming file"}{stage ? ` · ${stage.mode} · ${stage.size.toLocaleString()} bytes` : " · keep deletion"}
                 </button>
               {/each}</div>
               {#if wholeChoice && wholeChoice !== "WorkingTree"}
-                {@const selected = draft.snapshot.stages.find(stage => stage.stage === (wholeChoice === "Ours" ? 2 : 3))}
-                <p role="status">{selected ? `Selected ${wholeChoice === "Ours" ? "current" : "incoming"} Git object ${selected.oid}. This complete side will replace the working file.` : "The selected side deleted this path. Saving will keep the deletion."}</p>
+                {@const selectedStage = wholeChoice === "Ours" ? 2 : wholeChoice === "Base" ? 1 : 3}
+                {@const selected = draft.snapshot.stages.find(stage => stage.stage === selectedStage)}
+                <p role="status">{selected ? `Selected ${wholeChoice === "Ours" ? "current" : wholeChoice === "Base" ? "base" : "incoming"} Git object ${selected.oid}. This complete side will replace the working file.` : "The selected side deleted this path. Saving will keep the deletion."}</p>
                 {#if selected?.text !== null && selected?.text !== undefined}<pre class="source-code">{selected.text || "(Empty file)"}</pre>{/if}
               {/if}
             </details>
@@ -808,6 +1074,7 @@
             <details class="bulk-actions"><summary>Resolve all…</summary><div class="bulk-menu gp-menu" style="z-index: {LAYERS.STICKY}">
               <p>Applies to unresolved blocks. Existing choices are preserved.</p>
               <button class="gp-menu-item" disabled={isSaving} onclick={() => resolveAll("AcceptOurs")}>Accept all current (ours)</button>
+              <button class="gp-menu-item" disabled={isSaving} onclick={() => resolveAll("AcceptBase")}>Accept all base (ancestor)</button>
               <button class="gp-menu-item" disabled={isSaving} onclick={() => resolveAll("AcceptTheirs")}>Accept all incoming (theirs)</button>
               <button class="gp-menu-item" disabled={isSaving} onclick={() => resolveAll("Unresolved")}>Reset all choices</button>
               <button class="gp-menu-item" disabled={isSaving} onclick={() => resolveAll("AcceptOurs", true)}>Replace every choice with current</button>
@@ -847,13 +1114,12 @@
               {/each}
             </div>
             <section class="result-pane" aria-label="Resolved file preview">
-              <div class="result-heading"><div><span class="eyebrow">File result</span><strong>Resolved preview</strong></div><button class="gp-btn" data-variant="ghost" data-size="sm" aria-pressed={previewExpanded} onclick={() => previewExpanded = !previewExpanded}>{previewExpanded ? "Split view" : "Expand"}</button></div>
-              <p class="result-description">{wholeChoice ? "A whole-file choice is selected above. This block preview is retained for comparison." : diagnostics.length ? "Malformed markers block text resolution." : hasUnresolved ? "Unresolved blocks still include conflict markers." : "Review this result, then save and stage the file."}</p>
+              <div class="result-heading"><div><span class="eyebrow">File result</span><strong>Editable resolved output</strong></div><div class="result-heading-actions">{#if resultOutOfSync}<button class="gp-btn" data-variant="ghost" data-size="sm" onclick={resetResultEditor}>Sync from chunks</button>{/if}<button class="gp-btn" data-variant="ghost" data-size="sm" aria-pressed={previewExpanded} onclick={() => previewExpanded = !previewExpanded}>{previewExpanded ? "Split view" : "Expand"}</button></div></div>
+              <p class="result-description">{wholeChoice ? "A whole-file choice is selected above. This block preview is retained for comparison." : diagnostics.length ? "Malformed markers block text resolution." : resultOutOfSync ? "Direct edits outside conflict boundaries cannot map back to individual chunks. Reset to sync from chunk choices." : resolvedPreview === "" ? "Empty file — this resolution removes all content." : hasUnresolved ? "Edit directly here or pick choices on the left; unresolved blocks still include conflict markers." : "Edit directly or review this result, then save and stage the file."}</p>
               {#if isPreviewing}<div class="preview-state" role="status">Updating preview…</div>
               {:else if previewError}<div class="error-notice" role="alert"><span>Couldn't update the preview. {previewError}</span><button class="gp-btn" data-variant="ghost" data-size="sm" onclick={() => parsedDoc && updatePreview(parsedDoc)}>Try again</button></div>
-              {:else if resolvedPreview === ""}<div class="preview-state">Empty file — this resolution removes all content.</div>
-              {:else if resolvedPreview !== null}<div class="result-code" role="textbox" aria-readonly="true" aria-multiline="true" tabindex="0" aria-label="Resolved file content">{resolvedPreview}</div>{/if}
-              <div class="result-footer"><span>{parsedDoc.crlf ? "Contains CRLF" : "LF"} · {parsedDoc.trailing_newline ? "Final newline" : "No final newline"}</span><span>{isPreviewing ? "Updating…" : previewError ? "Preview unavailable" : hasUnresolved ? `${remaining} remaining` : "Ready to stage"}</span></div>
+              {:else if resolvedPreview !== null}<textarea class="result-editor" data-testid="resolved-result-editor" aria-label="Resolved file content" spellcheck="false" disabled={isSaving || Boolean(wholeChoice) || diagnostics.length > 0} value={resultEditorText} oninput={(event) => onResultEditorInput(event.currentTarget.value)}></textarea>{/if}
+              <div class="result-footer"><span>{parsedDoc.crlf ? "Contains CRLF" : "LF"} · {parsedDoc.trailing_newline ? "Final newline" : "No final newline"}</span><span>{isPreviewing ? "Updating…" : previewError ? "Preview unavailable" : resultOutOfSync ? "Manual edit" : hasUnresolved ? `${remaining} remaining` : "Ready to stage"}</span></div>
             </section>
           </div>
         {/if}
@@ -941,11 +1207,22 @@
   .unchanged-context summary { padding: 5px 2px; font-size: var(--text-micro); }
   .unchanged-context summary span { margin-left: 8px; opacity: .7; }
   .result-pane { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: rgb(var(--c-surface) / .35); }
-  .result-heading { display: flex; justify-content: space-between; align-items: center; padding: 17px 16px 6px; }
+  .result-heading { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 17px 16px 6px; }
+  .result-heading-actions { display: flex; align-items: center; gap: 6px; }
   .result-heading strong { display: block; font-size: var(--text-xs); font-weight: 500; margin-top: 4px; }
   .eyebrow { font-size: var(--text-meta); font-weight: 500; color: rgb(var(--c-text-muted)); }
   .result-description { color: rgb(var(--c-text-muted)); font-size: var(--text-micro); padding: 0 16px 12px; line-height: 1.6; }
-  .result-code { flex: 1; min-height: 0; overflow: auto; padding: 15px 16px; margin: 0; background: rgb(var(--c-bg) / .55); font: var(--text-meta)/1.9 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre; user-select: text; }
+  .result-editor { flex: 1; min-height: 140px; width: 100%; overflow: auto; padding: 15px 16px; margin: 0; border: 0; resize: none; background: rgb(var(--c-bg) / .55); color: rgb(var(--c-text)); font: var(--text-meta)/1.9 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre; user-select: text; }
+  .rerere-body { display: flex; flex-direction: column; gap: 10px; margin-top: 8px; }
+  .rerere-controls { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .rerere-empty { margin: 4px 0; color: rgb(var(--c-text-muted)); font-size: var(--text-micro); }
+  .rerere-entries { display: flex; flex-direction: column; gap: 6px; max-height: 180px; overflow: auto; }
+  .rerere-entry { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 6px 10px; border-radius: var(--gp-r-sm); background: rgb(var(--c-surface-hover) / .45); }
+  .rerere-entry-meta { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font-size: var(--text-micro); color: rgb(var(--c-text-muted)); }
+  .rerere-preview { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px; }
+  .rerere-preview-col { min-width: 0; background: rgb(var(--c-bg) / .45); border-radius: var(--gp-r-sm); padding: 8px; }
+  .rerere-preview-col strong { display: block; font-size: var(--text-micro); color: rgb(var(--c-text-muted)); margin-bottom: 4px; }
+  .rerere-preview-col pre { max-height: 180px; }
   .result-footer { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 6px; padding: 10px 14px; font-size: var(--text-micro); color: rgb(var(--c-text-muted)); margin-top: auto; }
   .preview-expanded { grid-template-columns: minmax(0, 1fr); }
   .preview-expanded .conflict-inspector { display: none; }

@@ -49,6 +49,7 @@ const renderDoc=doc=>doc.segments.map(s=>{
  const c=s.Conflict;
  switch(c.resolution){
  case "AcceptOurs":return c.ours_content;
+ case "AcceptBase":return c.base_content??"";
  case "AcceptTheirs":return c.theirs_content;
  case "AcceptBothOursFirst":return [c.ours_content,c.theirs_content].filter(Boolean).join("\n");
  case "AcceptBothTheirsFirst":return [c.theirs_content,c.ours_content].filter(Boolean).join("\n");
@@ -86,6 +87,12 @@ const fixture={
  cmd_repo_operation:()=>({kind:"Merge",current_step:null,total_steps:null,head_ref:"main",incoming_ref:"feature/workspace",conflicted_paths:files,conflicted_total:files.length,available:files.length?["abort"]:["continue","abort"]}),
  cmd_conflict_snapshot:a=>{if(failedRead){failedRead=false;throw Error("Fixture read failed");}const snapshot=makeSnapshot(a.repoPath,a.filePath);if(delayedRead){const callback=delayedRead;delayedRead=null;return new Promise(resolve=>callback(()=>resolve(snapshot)));}return snapshot;},
  cmd_preview_conflict:a=>{if(failedPreview){failedPreview=false;throw Error("Fixture preview failed");}if(delayedPreview){const callback=delayedPreview;delayedPreview=null;return new Promise(resolve=>callback(()=>resolve(renderDoc(a.document))));}return renderDoc(a.document);},
+ cmd_rerere_list:()=>({enabled:true,cache_exists:true,entries:[{id:"a1b2c3d4e5f60718",has_preimage:true,has_postimage:true,has_thisimage:false,preimage_bytes:128,postimage_bytes:96,updated_at_ms:1700000000000,matched_files:["src/lib/workspace.ts"]}],remaining_files:[]}),
+ cmd_rerere_preview:a=>({id:a.entryId,preimage:"<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> branch\n",postimage:"resolved\n",truncated:false}),
+ cmd_rerere_apply:()=>({policy,output:{ok:true,message:"Applied recorded rerere resolutions.",stdout:""}}),
+ cmd_rerere_forget:a=>({policy,output:{ok:true,message:`Forgot recorded rerere resolution for ${a.filePath}.`,stdout:""}}),
+ cmd_rerere_gc:()=>({policy,output:{ok:true,message:"Pruned stale rerere cache entries.",stdout:""}}),
+ cmd_rerere_set_enabled:a=>({policy,output:{ok:true,message:a.enabled?"Enabled git rerere.":"Disabled git rerere.",stdout:""}}),
  cmd_get_file_diff:a=>({text:`diff --git a/${a.filePath} b/${a.filePath}\n+resolved`,truncated:false,truncation_reason:null}),
  cmd_save_conflict:a=>{
   const snapshot=makeSnapshot(a.repoPath,a.request.file_path);
@@ -115,7 +122,7 @@ const click=async(name)=>{const b=button(name);if(!b)throw Error(`Missing button
 const chooseFile=async(path)=>{const select=root.querySelector("select");select.value=path;select.dispatchEvent(new Event("change",{bubbles:true}));await settle();};
 await repoStore.openRepo("/fixture/resolve");
 let editor=mount(ConflictEditor,{target:root});
-await waitFor(()=>root.querySelectorAll("textarea").length===2);
+await waitFor(()=>root.querySelectorAll(".custom-body textarea").length===2);
 if(params.has("check")){
  try{
   // Work → Overview with conflicts: the editor keeps the full pane height it had
@@ -124,7 +131,7 @@ if(params.has("check")){
   await unmount(editor);
   const host=document.createElement("div");host.style.cssText="flex:1;min-height:0;display:flex;flex-direction:column";root.replaceChildren(host);
   const policy=mount(WorkOverviewPane,{target:host,props:{loadConflict:()=>Promise.resolve({default:ConflictEditor})}});
-  await waitFor(()=>host.querySelectorAll("textarea").length===2&&host.querySelector(".work-overview"));
+  await waitFor(()=>host.querySelectorAll(".custom-body textarea").length===2&&host.querySelector(".work-overview"));
   // LazyView hands the editor over with a short rise (a translate on its wrapper);
   // measured mid-rise the editor sits a few px low. Geometry is read once it lands.
   // The intro starts on a frame (settle yields none), so let two pass first.
@@ -227,7 +234,7 @@ if(params.has("check")){
   conflictSessions.clear();takeConflictsFocus();takeConflictsReveal();
   files=parkedFiles;fixture.cmd_repo_operation=operation;await repoStore.openRepo("/fixture/resolve");await repoStore.refresh();await settle();
   await unmount(policy);root.replaceChildren();
-  editor=mount(ConflictEditor,{target:root});await waitFor(()=>root.querySelectorAll("textarea").length===2);
+  editor=mount(ConflictEditor,{target:root});await waitFor(()=>root.querySelectorAll(".custom-body textarea").length===2);
   check("initial choices are unresolved and save is disabled",()=>button("Save & stage file").disabled);
   check("two conflicts are grouped and ancestor is available",()=>root.querySelectorAll(".conflict-block").length===2&&root.textContent.includes("Common ancestor"));
   await click("Accept ours");
@@ -240,18 +247,18 @@ if(params.has("check")){
   await click("Expand");
   await click("Next unresolved 1");
   check("next unresolved restores split view and focuses the unresolved block",()=>document.activeElement?.getAttribute("data-conflict-index")==="1"&&!root.querySelector(".preview-expanded"));
-  const custom=root.querySelectorAll("textarea")[1];custom.value="custom result";custom.dispatchEvent(new Event("input",{bubbles:true}));await new Promise(r=>setTimeout(r,300));await settle();
-  check("custom result reaches preview",()=>root.querySelector(".result-code").textContent.includes("custom result"));
+  const custom=root.querySelectorAll(".custom-body textarea")[1];custom.value="custom result";custom.dispatchEvent(new Event("input",{bubbles:true}));await new Promise(r=>setTimeout(r,300));await settle();
+  check("custom result reaches preview",()=>root.querySelector(".result-editor").value.includes("custom result"));
   await chooseFile("src/styles/theme.css");await chooseFile("src/lib/workspace.ts");
-  check("file round trip retains custom text",()=>root.querySelectorAll("textarea")[1].value==="custom result");
-  await unmount(editor);editor=mount(ConflictEditor,{target:root});await waitFor(()=>root.querySelectorAll("textarea").length===2);
-  check("view remount retains presets and custom drafts",()=>button("Accept ours").getAttribute("aria-pressed")==="true"&&root.querySelectorAll("textarea")[1].value==="custom result");
+  check("file round trip retains custom text",()=>root.querySelectorAll(".custom-body textarea")[1].value==="custom result");
+  await unmount(editor);editor=mount(ConflictEditor,{target:root});await waitFor(()=>root.querySelectorAll(".custom-body textarea").length===2);
+  check("view remount retains presets and custom drafts",()=>button("Accept ours").getAttribute("aria-pressed")==="true"&&root.querySelectorAll(".custom-body textarea")[1].value==="custom result");
   await click("Reset conflict 2");check("reset returns the block to unresolved",()=>button("Save & stage file").disabled&&root.textContent.includes("1 / 2 resolved"));
   failedPreview=true;await click("Accept theirs");check("preview failure disables saving",()=>root.textContent.includes("Fixture preview failed")&&button("Save & stage file").disabled);await click("Try again");
   let releasePreview;delayedPreview=callback=>releasePreview=callback;await click("Accept ours");
   check("pending preview is visibly pending and cannot be saved",()=>root.textContent.includes("Updating preview")&&button("Save & stage file").disabled);
   await click("Accept theirs");releasePreview();await settle();
-  check("a late preview cannot restore a superseded choice",()=>root.querySelector(".result-code").textContent.includes("refreshInterval: 2500")&&!root.querySelector(".result-code").textContent.includes("refreshInterval: 5000"));
+  check("a late preview cannot restore a superseded choice",()=>root.querySelector(".result-editor").value.includes("refreshInterval: 2500")&&!root.querySelector(".result-editor").value.includes("refreshInterval: 5000"));
   await chooseFile("notes/empty.txt");await click("Accept ours");
   check("an empty result is visible and can be saved",()=>root.textContent.includes("Empty file")&&!button("Save & stage file").disabled);
   failedStage=true;await click("Save & stage file");
@@ -262,11 +269,11 @@ if(params.has("check")){
   releaseWrite();await waitFor(()=>!files.includes("notes/empty.txt"));check("saved file leaves the rail",()=>!files.includes("notes/empty.txt"));check("stage-only retry never rewrites the working file",()=>writes.length===writtenBeforeRetry);
   await chooseFile("src/styles/theme.css");failedRead=true;await chooseFile("src/lib/workspace.ts");
   check("load failure has retry and no stale blocks",()=>root.textContent.includes("Fixture read failed")&&root.querySelectorAll("textarea").length===0);await click("Try again");
-  check("retry restores file and its choices",()=>root.querySelectorAll("textarea").length===2&&button("Accept ours").getAttribute("aria-pressed")==="false");
+  check("retry restores file and its choices",()=>root.querySelectorAll(".custom-body textarea").length===2&&button("Accept ours").getAttribute("aria-pressed")==="false");
   let release;delayedRead=callback=>release=callback;await chooseFile("src/styles/theme.css");
   check("loading hides the previous file and disables saving",()=>root.textContent.includes("Loading conflicts")&&root.querySelectorAll("textarea").length===0&&button("Save & stage file").disabled);
   await chooseFile("src/lib/workspace.ts");release();await settle();
-  check("late read cannot replace the active file",()=>root.querySelectorAll("textarea").length===2);
+  check("late read cannot replace the active file",()=>root.querySelectorAll(".custom-body textarea").length===2);
   await chooseFile("src/styles/theme.css");docs["src/lib/workspace.ts"].segments[1].Conflict.theirs_content="EXTERNAL CHANGE";await chooseFile("src/lib/workspace.ts");
   check("changed source invalidates old choices and explains why",()=>root.textContent.includes("changed on disk")&&root.textContent.includes("0 / 2 resolved")&&root.textContent.includes("EXTERNAL CHANGE"));
   await click("Accept ours");await repoStore.openRepo("/fixture/other");await settle();
@@ -279,16 +286,16 @@ if(params.has("check")){
   check("bulk resolution preserves an existing choice",()=>button("Accept ours").getAttribute("aria-pressed")==="true"&&root.textContent.includes("2 / 2 resolved"));
   await click("Undo");check("bulk undo is one reversible step",()=>root.textContent.includes("1 / 2 resolved"));
   await click("Reset all choices");
-  const rapid=root.querySelector("textarea");for(let i=0;i<100;i++){rapid.value=`rapid ${i}`;rapid.dispatchEvent(new Event("input",{bubbles:true}));}
-  await chooseFile("src/styles/theme.css");await chooseFile("src/lib/workspace.ts");await waitFor(()=>root.querySelector(".result-code")?.textContent.includes("rapid 99"));
-  check("rapid typing survives a file switch before preview debounce",()=>root.querySelector("textarea").value==="rapid 99");
+  const rapid=root.querySelector(".custom-body textarea");for(let i=0;i<100;i++){rapid.value=`rapid ${i}`;rapid.dispatchEvent(new Event("input",{bubbles:true}));}
+  await chooseFile("src/styles/theme.css");await chooseFile("src/lib/workspace.ts");await waitFor(()=>root.querySelector(".result-editor")?.value.includes("rapid 99"));
+  check("rapid typing survives a file switch before preview debounce",()=>root.querySelector(".custom-body textarea").value==="rapid 99");
   check("the active draft can be exported before it is complete",()=>Boolean(button("Copy current draft")));
   const binary="assets/conflicted.bin";files.push(binary);snapshotOverrides.set(binary,{file_path:binary,revision:"binary-fixture",operation:"fixture-merge",document:null,reason:"This file is binary. Whole-file choices preserve its bytes.",worktree_mode:"100644",stages:[{stage:2,mode:"100644",oid:"binary-current",size:4,text:null},{stage:3,mode:"100644",oid:"binary-incoming",size:6,text:null}]});
   await repoStore.refresh();await chooseFile(binary);
   check("binary conflicts expose whole-file choices without text controls",()=>root.querySelector(".whole-file-actions details")?.open&&root.querySelectorAll("textarea").length===0&&button("Save & stage file").disabled);
   await click("Use the working file resolved externally");
   check("external binary resolution can be staged without rewriting",()=>button("Stage working file")&&!button("Stage working file").disabled);
-  root.querySelectorAll(".whole-choices button")[1].click();await settle();
+  root.querySelectorAll(".whole-choices button")[2].click();await settle();
   check("a binary whole-file choice can be saved",()=>!button("Save & stage file").disabled&&root.textContent.includes("binary-incoming"));
   await click("Save & stage file");await waitFor(()=>!files.includes(binary));
   const large="stress/2000-conflicts.txt";docs[large]=makeDoc(large,Array.from({length:2000},(_,i)=>makeChunk(i,`ours ${i}`,`theirs ${i}`)));files.push(large);
@@ -296,7 +303,7 @@ if(params.has("check")){
   check("2000 conflicts render in bounded complete pages",()=>root.querySelectorAll(".conflict-block").length===25);
   await click("Next blocks");check("pagination exposes the next complete block range",()=>root.textContent.includes("Showing conflicts 26–50 of 2000")&&root.querySelectorAll(".conflict-block").length===25);
   await click("Accept all current (ours)");
-  check("bulk choice resolves all 2000 blocks including unmounted pages",()=>root.textContent.includes("2000 / 2000 resolved")&&!button("Save & stage file").disabled&&root.querySelector(".result-code").textContent.includes("ours 1999"));
+  check("bulk choice resolves all 2000 blocks including unmounted pages",()=>root.textContent.includes("2000 / 2000 resolved")&&!button("Save & stage file").disabled&&root.querySelector(".result-editor").value.includes("ours 1999"));
   await click("Undo");check("large bulk resolution is reversible",()=>root.textContent.includes("0 / 2000 resolved")&&button("Save & stage file").disabled);
   await click("Redo");let finishPending;delayedWrite=callback=>finishPending=callback;await click("Save & stage file");
   await unmount(editor);editor=mount(ConflictEditor,{target:root});await settle();finishPending();await waitFor(()=>!files.includes(large));

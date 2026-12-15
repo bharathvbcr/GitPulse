@@ -4,7 +4,7 @@ import { clearEditorDraftRegistryForTests, unsavedEditorDrafts } from "../files/
 
 function snapshot(revision = "a", file = "file"): ConflictSnapshot {
   return { file_path: file, revision, operation: "merge-a", worktree_mode: "100644", stages: [], reason: null,
-    document: { file_path: file, diagnostics: [], marker_size: 7, total_conflicts: 1, crlf: false, trailing_newline: true, final_crlf: false, normal_crlf_flags: [], segments: [{ Conflict: { chunk_index: 0, start_line: 1, end_line: 5, ours_label: "main", theirs_label: "topic", ours_content: "ours", theirs_content: "theirs", base_content: null, resolution: "Unresolved", ours_crlf: [false], theirs_crlf: [false], base_crlf: null, local_crlf: false } }] } };
+    document: { file_path: file, diagnostics: [], marker_size: 7, total_conflicts: 1, crlf: false, trailing_newline: true, final_crlf: false, normal_crlf_flags: [], segments: [{ Conflict: { chunk_index: 0, start_line: 1, end_line: 5, ours_label: "main", theirs_label: "topic", ours_content: "ours", theirs_content: "theirs", base_content: null, resolution: "Unresolved", ours_crlf: [false], theirs_crlf: [false], base_crlf: null, local_crlf: false, ours_line_origins: [], base_line_origins: [], theirs_line_origins: [] } }] } };
 }
 function storage() {
   let value: string | null = null;
