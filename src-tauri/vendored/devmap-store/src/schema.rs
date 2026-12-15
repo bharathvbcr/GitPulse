@@ -1777,7 +1777,319 @@ pub const MIGRATION_V29_TO_V30: &str = r#"
 ALTER TABLE generations ADD COLUMN policy_rule_set TEXT;
 "#;
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 30;
+/// v31: two indexes on `unresolved_rows`.
+///
+/// `idx_unresolved_rows_live_source` on `source_file_id` so incremental writes
+/// scope their diff queries to changed files instead of scanning the entire
+/// table, and verify global row counts via the covering index.
+///
+/// Unfiltered (like `idx_edge_rows_source`), not `WHERE valid_to IS NULL`:
+/// with `idx_unresolved_rows_closed` already indexing `valid_to IS NOT NULL`,
+/// a partial index on `valid_to IS NULL` causes SQLite to plan `(valid_to IS
+/// NULL OR valid_to > ?)` in `keyed_ledger_sql` as a `MULTI-INDEX OR` over
+/// both indexes (the same regression documented on `idx_edge_rows_closed`).
+///
+/// `idx_unresolved_rows_source_symbol`, partial on `source_symbol WHERE
+/// valid_to IS NULL`, so `unattributed_sites_within` on the latest generation
+/// searches by `source_symbol` instead of full-scanning the ledger
+/// (`keyed_ledger_sql` filters the latest generation with `u.valid_to IS NULL`).
+pub const MIGRATION_V30_TO_V31: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_unresolved_rows_live_source
+    ON unresolved_rows(source_file_id);
+CREATE INDEX IF NOT EXISTS idx_unresolved_rows_source_symbol
+    ON unresolved_rows(source_symbol) WHERE valid_to IS NULL;
+"#;
+
+/// v32: add `ask_fts`, a pre-tokenized FTS5 virtual table over symbol `name`,
+/// `qualified_name`, and `docstring` (camelCase-split at write time, using
+/// `detail=column` to omit positional offset lists and bound DB growth).
+///
+/// Rowids follow the same `(payload_id << NODE_ORD_BITS) | ord_in_file`
+/// encoding as `nodes_fts`, so rows are written once per payload and joined
+/// to the active generation via `file_rows`. Adding a new virtual table does
+/// not alter any relation a v30 reader selects, so `MIN_READER_SCHEMA_VERSION`
+/// stays at 30.
+pub const MIGRATION_V31_TO_V32: &str = r#"
+CREATE VIRTUAL TABLE IF NOT EXISTS ask_fts USING fts5(
+    name,
+    qualified_name,
+    docstring,
+    tokenize='unicode61',
+    detail=column
+);
+"#;
+
+/// Exact `WHERE` predicate shared by `idx_file_payloads_unconverted` and
+/// `Store::payload_encoding_reason_cached` so SQLite answers the clean check
+/// in O(1) from the empty partial index on healthy stores.
+pub(crate) const UNCONVERTED_PAYLOAD_PREDICATE_SQL: &str =
+    "typeof(extraction_json) <> 'blob' OR entry_wiring_json IS NULL";
+
+/// Exact `WHERE` predicate shared by `idx_edge_rows_confidence_mismatch`,
+/// `Store::edge_confidence_mismatches`, and `Store::latest_edge_snapshot_uncached`
+/// so SQLite detects out-of-band `edge_rows` confidence/resolution mutations in O(1).
+pub(crate) const EDGE_CONFIDENCE_MISMATCH_PREDICATE_SQL: &str = "\
+valid_to IS NULL AND resolution IS NOT NULL \
+AND CAST(ROUND(confidence * 1000) AS INTEGER) != CASE resolution \
+WHEN 'SameFile' THEN 1000 \
+WHEN 'SamePackage' THEN 1000 \
+WHEN 'ImportScoped' THEN 1000 \
+WHEN 'ReceiverType' THEN 1000 \
+WHEN 'LanguageServer' THEN 900 \
+WHEN 'UniqueGlobal' THEN 900 \
+WHEN 'AmbiguousGlobal' THEN 200 \
+WHEN 'LanguageServerDispatch' THEN 200 \
+WHEN 'Dispatch' THEN 400 \
+WHEN 'Unresolved' THEN 200 \
+WHEN 'Structural' THEN 1000 \
+ELSE -1 END";
+
+/// Exact `WHERE` predicate shared by `idx_edge_rows_missing_resolution` and
+/// `Store::latest_edge_snapshot_uncached` so out-of-band `resolution = NULL`
+/// edits are detected in O(1).
+pub(crate) const EDGE_MISSING_RESOLUTION_PREDICATE_SQL: &str =
+    "valid_to IS NULL AND resolution IS NULL";
+
+/// v33: persist precomputed `GenerationEdges` binary snapshots and per-generation
+/// status summary counters inside `devmap.sqlite` so cold CLI graph queries and
+/// `devmap status` avoid full `generation_edges` / `generation_nodes` / `file_payloads`
+/// scans while remaining self-contained in one database file.
+pub const MIGRATION_V32_TO_V33: &str = r#"
+CREATE TABLE IF NOT EXISTS generation_edge_snapshots (
+    generation_id  INTEGER PRIMARY KEY,
+    format_version INTEGER NOT NULL,
+    edge_count     INTEGER NOT NULL,
+    snapshot_blob  BLOB NOT NULL
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS generation_status_summary (
+    generation_id              INTEGER PRIMARY KEY,
+    node_count                 INTEGER NOT NULL,
+    edge_count                 INTEGER NOT NULL,
+    edge_confidence_mismatches INTEGER NOT NULL,
+    payload_encoding_clean     INTEGER NOT NULL
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_file_payloads_unconverted
+    ON file_payloads(payload_id)
+ WHERE typeof(extraction_json) <> 'blob' OR entry_wiring_json IS NULL;
+
+CREATE INDEX IF NOT EXISTS idx_edge_rows_confidence_mismatch
+    ON edge_rows(valid_from)
+ WHERE valid_to IS NULL AND resolution IS NOT NULL
+   AND CAST(ROUND(confidence * 1000) AS INTEGER) != CASE resolution
+       WHEN 'SameFile' THEN 1000
+       WHEN 'SamePackage' THEN 1000
+       WHEN 'ImportScoped' THEN 1000
+       WHEN 'ReceiverType' THEN 1000
+       WHEN 'LanguageServer' THEN 900
+       WHEN 'UniqueGlobal' THEN 900
+       WHEN 'AmbiguousGlobal' THEN 200
+       WHEN 'LanguageServerDispatch' THEN 200
+       WHEN 'Dispatch' THEN 400
+       WHEN 'Unresolved' THEN 200
+       WHEN 'Structural' THEN 1000
+       ELSE -1 END;
+
+CREATE INDEX IF NOT EXISTS idx_edge_rows_missing_resolution
+    ON edge_rows(valid_from)
+ WHERE valid_to IS NULL AND resolution IS NULL;
+"#;
+
+/// v34: store extracted HTTP routes per payload so `cypher`, `routes`,
+/// `shape-check`, `api-impact`, `html`, and `export` can read route nodes
+/// directly from indexed SQLite tables without decoding `file_payloads`.
+pub const MIGRATION_V33_TO_V34: &str = r#"
+CREATE TABLE IF NOT EXISTS payload_routes (
+    payload_id      INTEGER NOT NULL REFERENCES file_payloads(payload_id),
+    ord_in_file     INTEGER NOT NULL CHECK (ord_in_file >= 0),
+    node_id         TEXT NOT NULL,
+    path_pattern    TEXT NOT NULL,
+    http_method     TEXT NOT NULL,
+    framework       TEXT NOT NULL,
+    span_start      INTEGER NOT NULL,
+    span_end        INTEGER NOT NULL,
+    middleware_json TEXT,
+    PRIMARY KEY (payload_id, ord_in_file)
+) WITHOUT ROWID;
+"#;
+
+/// v35: generation-keyed SQLite cache tables for shared breaking-change checks
+/// (`dc-breaking-check`).
+///
+/// Both tables are purely additive caches:
+/// - `breaking_file_decl_cache` caches per-file declaration hash snapshots
+///   keyed by `(file_path, content_sha256, extractor_mode)` so unchanged files
+///   across stacked or rebased PRs skip re-parsing.
+/// - `breaking_range_verdict_cache` caches evaluated commit-range verdicts
+///   keyed by `(base_sha, head_sha, generation_id, extractor_mode)` so
+///   overlapping PR checks reuse deterministic verdicts in O(1).
+pub const MIGRATION_V34_TO_V35: &str = r#"
+CREATE TABLE IF NOT EXISTS breaking_file_decl_cache (
+    file_path       TEXT NOT NULL,
+    content_sha256  TEXT NOT NULL,
+    extractor_mode  TEXT NOT NULL,
+    symbols_json    TEXT NOT NULL,
+    PRIMARY KEY (file_path, content_sha256, extractor_mode)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS breaking_range_verdict_cache (
+    base_sha        TEXT NOT NULL,
+    head_sha        TEXT NOT NULL,
+    generation_id   INTEGER NOT NULL,
+    extractor_mode  TEXT NOT NULL,
+    verdict_json    TEXT NOT NULL,
+    PRIMARY KEY (base_sha, head_sha, generation_id, extractor_mode)
+) WITHOUT ROWID;
+"#;
+
+/// v36: normalized architectural layers, subsystems, file-to-subsystem
+/// membership, and cross-subsystem edges per generation so live queries never
+/// scan `generations.analysis_json`.
+pub const MIGRATION_V35_TO_V36: &str = r#"
+CREATE TABLE IF NOT EXISTS generation_layers (
+    generation_id   INTEGER NOT NULL,
+    layer_name      TEXT NOT NULL,
+    rank            INTEGER NOT NULL,
+    subsystem_count INTEGER NOT NULL,
+    file_count      INTEGER NOT NULL,
+    PRIMARY KEY (generation_id, layer_name)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS generation_subsystems (
+    generation_id     INTEGER NOT NULL,
+    subsystem_id      TEXT NOT NULL,
+    name              TEXT NOT NULL,
+    layer_name        TEXT NOT NULL,
+    parent_id         TEXT,
+    depth             INTEGER NOT NULL,
+    summary           TEXT NOT NULL,
+    cohesion_score    REAL NOT NULL,
+    file_count        INTEGER NOT NULL,
+    symbol_count      INTEGER NOT NULL,
+    entry_points_json TEXT NOT NULL,
+    PRIMARY KEY (generation_id, subsystem_id)
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_generation_subsystems_layer
+    ON generation_subsystems(generation_id, layer_name);
+
+CREATE TABLE IF NOT EXISTS generation_file_subsystems (
+    generation_id  INTEGER NOT NULL,
+    file_id        INTEGER NOT NULL REFERENCES paths(id),
+    subsystem_id   TEXT NOT NULL,
+    layer_name     TEXT NOT NULL,
+    is_entry_point INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (generation_id, file_id)
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_generation_file_subsystems_sub
+    ON generation_file_subsystems(generation_id, subsystem_id);
+
+CREATE TABLE IF NOT EXISTS generation_subsystem_edges (
+    generation_id    INTEGER NOT NULL,
+    source_subsystem TEXT NOT NULL,
+    target_subsystem TEXT NOT NULL,
+    edge_count       INTEGER NOT NULL,
+    sample_edges_json TEXT NOT NULL,
+    PRIMARY KEY (generation_id, source_subsystem, target_subsystem)
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_generation_subsystem_edges_target
+    ON generation_subsystem_edges(generation_id, target_subsystem);
+"#;
+
+/// v37: add AST shingle MinHash sketches (`payload_nodes.body_sketch`) and a
+/// payload-scoped `payload_clone_blocks` table for compound sub-function AST
+/// blocks (`for`/`if`/`match`/`block` >= `MIN_SIGNATURE_NODES`).
+///
+/// Additive only (one nullable column on `payload_nodes` and one new table
+/// older readers never select), so `MIN_READER_SCHEMA_VERSION` remains 30.
+pub const MIGRATION_V36_TO_V37_TABLE: &str = r#"
+CREATE TABLE IF NOT EXISTS payload_clone_blocks (
+    payload_id           INTEGER NOT NULL REFERENCES file_payloads(payload_id),
+    ord_in_file          INTEGER NOT NULL CHECK (ord_in_file >= 0),
+    owner_name           TEXT NOT NULL,
+    owner_qualified_name TEXT NOT NULL,
+    block_kind           TEXT NOT NULL,
+    span_start           INTEGER NOT NULL,
+    span_end             INTEGER NOT NULL,
+    body_exact           INTEGER NOT NULL,
+    body_structural      INTEGER NOT NULL,
+    body_nodes           INTEGER NOT NULL,
+    body_sketch          BLOB,
+    PRIMARY KEY (payload_id, ord_in_file)
+) WITHOUT ROWID;
+"#;
+
+pub const MIGRATION_V36_TO_V37: &str = r#"
+ALTER TABLE payload_nodes ADD COLUMN body_sketch BLOB;
+CREATE TABLE IF NOT EXISTS payload_clone_blocks (
+    payload_id           INTEGER NOT NULL REFERENCES file_payloads(payload_id),
+    ord_in_file          INTEGER NOT NULL CHECK (ord_in_file >= 0),
+    owner_name           TEXT NOT NULL,
+    owner_qualified_name TEXT NOT NULL,
+    block_kind           TEXT NOT NULL,
+    span_start           INTEGER NOT NULL,
+    span_end             INTEGER NOT NULL,
+    body_exact           INTEGER NOT NULL,
+    body_structural      INTEGER NOT NULL,
+    body_nodes           INTEGER NOT NULL,
+    body_sketch          BLOB,
+    PRIMARY KEY (payload_id, ord_in_file)
+) WITHOUT ROWID;
+"#;
+
+/// v38: additive structural summary columns on `build_history` so longitudinal
+/// history tracks subsystem cycles, boundary violations, and cross-subsystem
+/// couplings across generations. Existing rows keep NULL (unrecorded); v30
+/// readers never select these columns so `MIN_READER_SCHEMA_VERSION` stays 30.
+pub const MIGRATION_V37_TO_V38: &str = r#"
+ALTER TABLE build_history ADD COLUMN subsystem_cycles INTEGER;
+ALTER TABLE build_history ADD COLUMN boundary_violations INTEGER;
+ALTER TABLE build_history ADD COLUMN cross_subsystem_edges INTEGER;
+"#;
+
+/// v39: persist normalized package boundaries, member path prefixes, and
+/// declared inter-package dependencies per generation. Additive tables only,
+/// and v30 readers never select them, so `MIN_READER_SCHEMA_VERSION` stays 30.
+pub const MIGRATION_V38_TO_V39: &str = r#"
+CREATE TABLE IF NOT EXISTS generation_packages (
+    generation_id INTEGER NOT NULL REFERENCES generations(id) ON DELETE CASCADE,
+    package_id    TEXT NOT NULL,
+    name          TEXT NOT NULL,
+    ecosystem     TEXT NOT NULL,
+    root_dir      TEXT NOT NULL,
+    manifest_path TEXT NOT NULL,
+    is_root       INTEGER NOT NULL CHECK (is_root IN (0, 1)),
+    PRIMARY KEY (generation_id, package_id)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS generation_package_members (
+    generation_id INTEGER NOT NULL REFERENCES generations(id) ON DELETE CASCADE,
+    package_id    TEXT NOT NULL,
+    member_prefix TEXT NOT NULL,
+    PRIMARY KEY (generation_id, package_id, member_prefix)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS generation_package_deps (
+    generation_id     INTEGER NOT NULL REFERENCES generations(id) ON DELETE CASCADE,
+    package_id        TEXT NOT NULL,
+    target_name       TEXT NOT NULL,
+    target_package_id TEXT,
+    dep_kind          TEXT NOT NULL,
+    PRIMARY KEY (generation_id, package_id, target_name, dep_kind)
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_generation_packages_root
+    ON generation_packages(generation_id, root_dir);
+CREATE INDEX IF NOT EXISTS idx_generation_package_members_prefix
+    ON generation_package_members(generation_id, member_prefix);
+CREATE INDEX IF NOT EXISTS idx_generation_package_deps_target
+    ON generation_package_deps(generation_id, target_package_id);
+"#;
+
+pub const CURRENT_SCHEMA_VERSION: i32 = 39;
 
 /// The oldest reader schema that can read a store this binary writes.
 ///
@@ -1815,7 +2127,22 @@ pub const MIN_READER_SCHEMA_VERSION: i32 = 30;
 /// first. The last row must be `(CURRENT_SCHEMA_VERSION,
 /// MIN_READER_SCHEMA_VERSION)`; a unit test holds that, so bumping the schema
 /// without deciding the new floor fails rather than silently inheriting one.
-pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[(26, 25), (27, 25), (28, 28), (29, 29), (30, 30)];
+pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[
+    (26, 25),
+    (27, 25),
+    (28, 28),
+    (29, 29),
+    (30, 30),
+    (31, 30),
+    (32, 30),
+    (33, 30),
+    (34, 30),
+    (35, 30),
+    (36, 30),
+    (37, 30),
+    (38, 30),
+    (39, 30),
+];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].
 ///
@@ -1894,6 +2221,25 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     MIGRATION_V28_TO_V29,
     // v30 adds `policy_rule_set` on `generations`.
     MIGRATION_V29_TO_V30,
+    // v31 adds the live-source index and the partial
+    // `idx_unresolved_rows_source_symbol` on `unresolved_rows`.
+    MIGRATION_V30_TO_V31,
+    // v32 adds `ask_fts` for query-time BM25 candidate seeding over names and docstrings.
+    MIGRATION_V31_TO_V32,
+    // v33 adds precomputed edge snapshots and generation status summaries.
+    MIGRATION_V32_TO_V33,
+    // v34 adds `payload_routes` for direct indexed route queries.
+    MIGRATION_V33_TO_V34,
+    // v35 adds breaking-change declaration and range verdict cache tables.
+    MIGRATION_V34_TO_V35,
+    // v36 adds normalized generation architecture tables.
+    MIGRATION_V35_TO_V36,
+    // v37 adds `payload_nodes.body_sketch` and `payload_clone_blocks`.
+    MIGRATION_V36_TO_V37,
+    // v38 adds structural summary columns on `build_history`.
+    MIGRATION_V37_TO_V38,
+    // v39 adds generation-scoped package boundary tables.
+    MIGRATION_V38_TO_V39,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,

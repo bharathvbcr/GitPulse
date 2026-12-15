@@ -121,6 +121,7 @@ fn extract_send(
             assigned_to: assigned_to.clone(),
             // The mirrored call already carries the receiver; repeating it here would be a second copy of one fact.
             receiver_expr: None,
+            access_mode: None,
         },
         None => ExtractedReference {
             name: callee_name.clone(),
@@ -130,12 +131,14 @@ fn extract_send(
             assigned_to: assigned_to.clone(),
             // The mirrored call already carries the receiver; repeating it here would be a second copy of one fact.
             receiver_expr: None,
+            access_mode: None,
         },
     });
     calls.push(ExtractedCall {
         caller_symbol,
         callee_name,
         receiver_expr,
+        receiver_chain: None,
         span: node_span(node),
     });
 }
@@ -203,7 +206,7 @@ fn ruby_assigned_binding(node: Node, source: &str) -> Option<String> {
         return None;
     }
     let left = parent.child_by_field_name("left")?;
-    if left.kind() != "identifier" {
+    if !matches!(left.kind(), "identifier" | "instance_variable") {
         return None;
     }
     let name = get_node_text(left, source);
@@ -308,11 +311,13 @@ fn extract_bare_sends(
             enclosing_symbol: caller_symbol.clone(),
             assigned_to,
             receiver_expr: None,
+            access_mode: None,
         });
         calls.push(ExtractedCall {
             caller_symbol,
             callee_name: name,
             receiver_expr: None,
+            receiver_chain: None,
             span: node_span(node),
         });
     }

@@ -24,47 +24,10 @@ use crate::cancel::{Cancel, QueryCancelled};
 
 /// Split an identifier into lowercase terms on camelCase and non-alphanumerics.
 ///
-/// `parseHTTPResponse` yields `parse`, `http`, `response`: the run of capitals
-/// is one term, not three, because `HTTP` is a word and `H`, `T`, `T`, `P` are
-/// not. Digits attach to the term they sit in, so `utf8` stays whole.
+/// Delegates to [`devmap_store::ask_fts::tokenize`] so index-time FTS5
+/// population and query-time tokenization share one implementation.
 pub fn tokenize(text: &str) -> Vec<String> {
-    let chars: Vec<char> = text.chars().collect();
-    let mut terms: Vec<String> = Vec::new();
-    let mut current = String::new();
-
-    for index in 0..chars.len() {
-        let ch = chars[index];
-        if !ch.is_alphanumeric() {
-            if !current.is_empty() {
-                terms.push(std::mem::take(&mut current));
-            }
-            continue;
-        }
-        let previous_was_upper = index > 0 && chars[index - 1].is_uppercase();
-        let next_is_lower = chars.get(index + 1).is_some_and(|next| next.is_lowercase());
-
-        // Two boundaries, and the second is the one that matters. A
-        // lower-to-upper transition ends a word (`computeFreshness`). Inside a
-        // run of capitals, the boundary is *before the last one* when a
-        // lowercase follows: `LLMCache` is `llm` + `cache`, and
-        // `parseHTTPResponse` is `parse` + `http` + `response`. Without that
-        // second rule an acronym swallows the word after it, which is how
-        // `LLMCache` became the single term `llmcache` and stopped matching a
-        // query for "llm cache".
-        let starts_new_word =
-            ch.is_uppercase() && !current.is_empty() && (!previous_was_upper || next_is_lower);
-        if starts_new_word {
-            terms.push(std::mem::take(&mut current));
-        }
-        current.extend(ch.to_lowercase());
-    }
-    if !current.is_empty() {
-        terms.push(current);
-    }
-    // Single characters are dropped: `a`, `x`, `i` appear everywhere and
-    // separate nothing.
-    terms.retain(|term| term.chars().count() > 1);
-    terms
+    devmap_store::ask_fts::tokenize(text)
 }
 
 /// Sub-linear term frequency: `1 + ln(count)`.
@@ -222,12 +185,7 @@ impl SemanticIndex {
     /// are in the query because it is a sentence, not because the asker wants a
     /// symbol named after them.
     pub fn coverage_note(&self, query: &str, hits: &[usize]) -> Option<String> {
-        let mut terms: Vec<String> = tokenize(query)
-            .into_iter()
-            .filter(|term| !STOPWORDS.contains(&term.as_str()))
-            .collect();
-        terms.sort_unstable();
-        terms.dedup();
+        let terms = coverage_note_terms(query);
         if terms.is_empty() {
             return None;
         }
@@ -245,37 +203,64 @@ impl SemanticIndex {
             })
             .max()
             .unwrap_or(0);
-        let weak = present.len() >= 2 && best <= 1;
-        // The note rides `walk_incomplete`, which the session ledger counts as
-        // an index-health signal. It must stay rare: a question with one
-        // unfamiliar word and a hit covering the rest is answered, and saying
-        // otherwise on every sentence-shaped query would drown the signal.
-        // Absent terms are named only when the answer is weak anyway, or when
-        // they are at least half of what was asked.
-        let mostly_absent = !absent.is_empty() && absent.len() * 2 >= terms.len();
-        let mut notes = Vec::new();
-        if !absent.is_empty() && (weak || mostly_absent) {
-            let listed: Vec<&str> = absent.iter().map(|term| term.as_str()).collect();
-            notes.push(format!(
-                "the index contains none of the terms {}; it holds names and \
-                 docstrings, not bodies, so a behaviour named only in code bodies \
-                 is not findable here",
-                listed.join(", ")
-            ));
-        }
-        if weak {
-            let listed: Vec<&str> = present.iter().map(|term| term.as_str()).collect();
-            notes.push(format!(
-                "weak match: no hit among the first {} matches more than one \
-                 of the terms {}; these are single-word coincidences, not \
-                 answers — narrow the question to a name, or read the code \
-                 the hits do not cover",
-                hits.len(),
-                listed.join(", ")
-            ));
-        }
-        (!notes.is_empty()).then(|| notes.join("; "))
+        coverage_note_from_parts(&terms, &present, &absent, best, hits.len())
     }
+}
+
+/// Sorted, deduplicated non-stopword terms of `query` used for coverage
+/// disclosures.
+pub fn coverage_note_terms(query: &str) -> Vec<String> {
+    let mut terms: Vec<String> = tokenize(query)
+        .into_iter()
+        .filter(|term| !STOPWORDS.contains(&term.as_str()))
+        .collect();
+    terms.sort_unstable();
+    terms.dedup();
+    terms
+}
+
+/// Format the absent-term and weak-match disclosure from precomputed term
+/// presence and best-hit coverage counts.
+pub fn coverage_note_from_parts(
+    terms: &[String],
+    present: &[&String],
+    absent: &[&String],
+    best: usize,
+    hit_count: usize,
+) -> Option<String> {
+    if terms.is_empty() {
+        return None;
+    }
+    let weak = present.len() >= 2 && best <= 1;
+    // The note rides `walk_incomplete`, which the session ledger counts as
+    // an index-health signal. It must stay rare: a question with one
+    // unfamiliar word and a hit covering the rest is answered, and saying
+    // otherwise on every sentence-shaped query would drown the signal.
+    // Absent terms are named only when the answer is weak anyway, or when
+    // they are at least half of what was asked.
+    let mostly_absent = !absent.is_empty() && absent.len() * 2 >= terms.len();
+    let mut notes = Vec::new();
+    if !absent.is_empty() && (weak || mostly_absent) {
+        let listed: Vec<&str> = absent.iter().map(|term| term.as_str()).collect();
+        notes.push(format!(
+            "the index contains none of the terms {}; it holds names and \
+             docstrings, not bodies, so a behaviour named only in code bodies \
+             is not findable here",
+            listed.join(", ")
+        ));
+    }
+    if weak {
+        let listed: Vec<&str> = present.iter().map(|term| term.as_str()).collect();
+        notes.push(format!(
+            "weak match: no hit among the first {} matches more than one \
+             of the terms {}; these are single-word coincidences, not \
+             answers — narrow the question to a name, or read the code \
+             the hits do not cover",
+            hit_count,
+            listed.join(", ")
+        ));
+    }
+    (!notes.is_empty()).then(|| notes.join("; "))
 }
 
 /// Words a plain-language question carries for grammar, never as the name of

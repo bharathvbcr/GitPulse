@@ -947,6 +947,10 @@ pub struct ExtractedSymbol {
     /// list of more than one type: `(T, error)` names no single value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub return_type: Option<String>,
+    /// Declared PHP namespace path enclosing this symbol (e.g. `"Acme\\Core"`),
+    /// or `None` for non-PHP symbols and global-namespace PHP symbols.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub php_namespace: Option<String>,
 }
 
 /// Later `#[cfg]` copy of `base`, spelled `base@<start_byte>`.
@@ -982,6 +986,17 @@ pub const SWIFT_COMPUTED_PROPERTY: &str = "computed property";
 /// See [`SWIFT_STORED_PROPERTY`].
 pub const SWIFT_PROPERTY_REQUIREMENT: &str = "property requirement";
 
+/// Structural field markers read by `devmap-analyze` liveness exemptions so
+/// fields read by derived traits, reflection/tags, embedding, or dataclass
+/// synthesis are not flagged as dead.
+pub const RUST_DERIVED_FIELD: &str = "rust derived field";
+/// See [`RUST_DERIVED_FIELD`].
+pub const GO_TAGGED_FIELD: &str = "go tagged field";
+/// See [`RUST_DERIVED_FIELD`].
+pub const GO_EMBEDDED_FIELD: &str = "go embedded field";
+/// See [`RUST_DERIVED_FIELD`].
+pub const PYTHON_DATACLASS_FIELD: &str = "python dataclass field";
+
 /// The `signature` of a JS/TS module-scope `Variable` whose initializer is a
 /// literal and nothing else — a number, a string, a regular expression, or an
 /// array or object of those. Nothing such a value holds can be called, so the
@@ -1000,6 +1015,13 @@ impl ExtractedSymbol {
     }
 }
 
+/// Number of MinHash values stored in a compact AST shingle sketch.
+///
+/// 32 `u32` values (128 bytes) partition into 8 LSH bands of 4 rows each,
+/// giving >98% recall at Jaccard >= 0.80 with <0.1% false candidate rate for
+/// unrelated bodies.
+pub const SHINGLE_SKETCH_LEN: usize = 32;
+
 /// Two hashes of one symbol body, from [`crate::clonesig`].
 ///
 /// Kept in the model rather than beside the walk that computes it so the query
@@ -1014,6 +1036,33 @@ pub struct BodySignature {
     /// Non-comment nodes hashed. The weight behind a match — a 500-node
     /// collision is evidence, a 24-node one is a coincidence waiting to happen.
     pub nodes: u32,
+    /// Compact AST shingle MinHash sketch for Type-3 near-clone LSH.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sketch: Option<[u32; SHINGLE_SKETCH_LEN]>,
+}
+
+/// An eligible compound sub-function AST block (loop, conditional, match arm,
+/// try/catch, or statement block) extracted from a `Function` or `Method` body
+/// for sub-function clone detection.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtractedCloneBlock {
+    /// Bare name of the owning function or method.
+    pub owner_name: String,
+    /// Qualified name of the owning function or method.
+    pub owner_qualified_name: String,
+    /// Grammar node kind of the compound block (e.g. `for_statement`, `if_statement`).
+    pub block_kind: String,
+    /// Byte span of the block in the source file.
+    pub span: Span,
+    /// Delimited exact hash (Type-1).
+    pub exact: u64,
+    /// Delimited structural hash (Type-2).
+    pub structural: u64,
+    /// Non-comment AST node count.
+    pub nodes: u32,
+    /// Compact AST shingle MinHash sketch for Type-3 near-clone LSH.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sketch: Option<[u32; SHINGLE_SKETCH_LEN]>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1137,11 +1186,94 @@ pub struct ScopeReceiver {
     pub receiver: String,
 }
 
+/// A Swift `typealias` declaration with its optional owning type and target type.
+///
+/// Replaces flat alias names so the resolver can resolve cross-file extension
+/// typealiases (`extension Depot { typealias Stock = Lot }`) inside their owning
+/// type while abstaining on ambiguous or unresolvable aliases.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct SwiftTypeAlias {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+}
+
+fn deserialize_swift_type_aliases<'de, D>(deserializer: D) -> Result<Vec<SwiftTypeAlias>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Entry {
+        Legacy(String),
+        Structured(SwiftTypeAlias),
+    }
+
+    let entries = Vec::<Entry>::deserialize(deserializer)?;
+    Ok(entries
+        .into_iter()
+        .map(|entry| match entry {
+            Entry::Legacy(name) => SwiftTypeAlias {
+                name,
+                owner: None,
+                target: None,
+            },
+            Entry::Structured(alias) => alias,
+        })
+        .collect())
+}
+
+/// Structured typing facts for a Kotlin function declaration: its type-parameter
+/// list, any `Class<T>` parameter binding a type parameter, and parameter types
+/// of its trailing function-type parameter.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct KotlinFnFact {
+    pub symbol: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub type_params: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub class_type_params: Vec<(usize, String)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lambda_param_types: Vec<Option<String>>,
+}
+
+/// Explicit type arguments (`fn<T>()`) and `T::class.java` / `T::class`
+/// arguments recorded at a Kotlin call site, keyed by the call's `start_byte`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct KotlinCallTypeArg {
+    pub start_byte: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub type_args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub class_arg_types: Vec<(usize, String)>,
+}
+
+/// Whether a dotted receiver chain represents a value/field traversal
+/// (`ctx.engine`) or a package/namespace type qualifier
+/// (`java.util.Collections`, `System.Console`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReceiverChainKind {
+    ValueChain,
+    TypeQualifier,
+}
+
+/// Structured segments of a dotted receiver expression, separating nested
+/// field chains from package or namespace qualifiers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReceiverChain {
+    pub kind: ReceiverChainKind,
+    pub segments: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtractedCall {
     pub caller_symbol: Option<String>,
     pub callee_name: String,
     pub receiver_expr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receiver_chain: Option<ReceiverChain>,
     pub span: Span,
 }
 
@@ -1259,6 +1391,41 @@ pub fn is_receiver_slot(reference: &ExtractedReference) -> bool {
 /// has the path's type and is held through the path's wrapper.
 pub const RUST_CLONE_OF: &str = ".clone()";
 
+/// How a value-position reference accesses its target symbol.
+///
+/// Stored as an optional field on [`ExtractedReference`] inside
+/// `file_payloads.extraction_json` and `delta_files.extraction_json`.
+/// Absence (`None`) means the access mode was not recorded (for example,
+/// in a pre-feature cached payload or a non-value reference) — never a
+/// default of `Read`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccessMode {
+    Read,
+    Write,
+    ReadWrite,
+}
+
+impl AccessMode {
+    /// Combine two observed access modes for the same `(source, target)` edge.
+    /// A read and a write to the same target aggregate to [`AccessMode::ReadWrite`].
+    pub const fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Read, Self::Read) => Self::Read,
+            (Self::Write, Self::Write) => Self::Write,
+            _ => Self::ReadWrite,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Write => "write",
+            Self::ReadWrite => "read_write",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtractedReference {
     pub name: String,
@@ -1287,6 +1454,11 @@ pub struct ExtractedReference {
     /// import.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receiver_expr: Option<String>,
+    /// Optional read/write access semantics for value-position references.
+    /// Omitted when `None` so pre-feature payloads and older v30 readers remain
+    /// fully compatible without bumping `EXTRACTION_SCHEMA_VERSION`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_mode: Option<AccessMode>,
 }
 
 impl ExtractedReference {
@@ -1791,6 +1963,18 @@ pub const JAVA_RECORD_SIGNATURE: &str = "record";
 /// parse-budget overrun. See [`Extraction::is_budget_refusal`].
 pub const BUDGET_REFUSAL_PREFIX: &str = "parse budget exceeded: ";
 
+/// The leading words of the `ParseOutcome::Skipped` reason a prose or data file
+/// (Markdown, JSON, YAML, config, HTML) reports: a format with no grammar and
+/// no declarations to find. See [`Extraction::is_declarationless_format`].
+///
+/// A reason prefix for the reason [`BUDGET_REFUSAL_PREFIX`] is one:
+/// `ParseOutcome` is a serialized shape and a new variant would be a schema
+/// change, and these files share their `Skipped` + `NotApplicable` pair with a
+/// deliberate decision not to parse a file (a minified bundle, an Android
+/// manifest), which *is* an inventory entry.
+pub const DECLARATIONLESS_FORMAT_PREFIX: &str =
+    "a prose/data format with no declarations to parse: ";
+
 /// Most call sites recorded for one file in a language that has no call
 /// extractor. Past this the list is a prefix and the file says how many were
 /// dropped, in [`CALLS_DROPPED_PREFIX`].
@@ -1925,7 +2109,11 @@ pub struct RustMacroFacts {
 /// v2 adds [`RustScopeFacts::method_impls`], [`RustScopeFacts::cfg_attr_spans`],
 /// and `cfg_spans` coverage for `struct_item` / `enum_item` / `trait_item` /
 /// `type_item`.
-pub const RUST_MACRO_FACTS_VERSION: u32 = 2;
+///
+/// v3 preserves full Rust path qualifiers on `impl path::Trait for Type`
+/// heritage references (`receiver_expr`) and emits full-path `TypeQualifier`
+/// records across parameter, field, return, and local type positions.
+pub const RUST_MACRO_FACTS_VERSION: u32 = 3;
 
 /// The module a Rust `mod` declaration names, read from the declaration's own
 /// text (`ExtractedImport::raw_import`, which for a `mod_item` is the whole item
@@ -2129,13 +2317,28 @@ pub struct Extraction {
     /// in scope — which the call alone cannot say.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scope_receivers: Vec<ScopeReceiver>,
-    /// Names a Swift file declares with `typealias`, anywhere in it, sorted. A
-    /// member alias (`extension Host { typealias Entry = Item }`) makes `Entry`
-    /// another spelling of `Item` inside `Host`, and a file that writes `Entry`
-    /// cannot tell that from a top-level `Entry` declared elsewhere; the
-    /// resolver, which sees every file, abstains on such a name.
+    /// Byte spans of every Kotlin `lambda_literal` in the file, sorted. Used to
+    /// refuse bare enclosing-class member fallback inside unmodelled DSL lambdas.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub swift_type_aliases: Vec<String>,
+    pub kotlin_lambda_spans: Vec<TextRange>,
+    /// Structured typing facts for Kotlin function declarations (type parameters,
+    /// `Class<T>` parameter bindings, and function-type parameter lists).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kotlin_fn_facts: Vec<KotlinFnFact>,
+    /// Explicit type arguments and `T::class.java` arguments at Kotlin call sites.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kotlin_call_type_args: Vec<KotlinCallTypeArg>,
+    /// Structured `typealias` records a Swift file declares, sorted. A member
+    /// alias (`extension Depot { typealias Stock = Lot }`) stores its owning
+    /// type (`Depot`) and target (`Lot`) so the resolver resolves it inside
+    /// `Depot` instead of abstaining, while still abstaining on ambiguous or
+    /// unresolvable aliases.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_swift_type_aliases"
+    )]
+    pub swift_type_aliases: Vec<SwiftTypeAlias>,
     /// Whether a Go file carries a build constraint — a `//go:build` or
     /// `// +build` directive, or an implicit `_GOOS`/`_GOARCH` filename suffix.
     /// Always false for non-Go files.
@@ -2418,6 +2621,113 @@ pub struct Extraction {
     /// assume the file has zero `using` directives.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub csharp_using_extracted: bool,
+    /// Typed Python side-table facts collected by `pyfacts::collect` (schema v113+).
+    ///
+    /// Presence of `Some(facts)` with `!facts.capped` proves Python fact
+    /// extraction ran to completion for this file; pre-v113 payloads
+    /// deserialize as `None` and fail closed. Empty (`None`) for all other
+    /// languages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub py_facts: Option<PythonFacts>,
+    /// Nearest enclosing `.csproj` root directory for this C# file (e.g. `"Api"`
+    /// for `Api/Api.csproj`, `""` for a repo-root `.csproj`, or `None` when no
+    /// `.csproj` has been associated).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub csharp_project_root: Option<String>,
+    /// PHP `use`, `use function`, and `use const` directives (including grouped
+    /// clauses and `as` aliases) extracted for this file.
+    ///
+    /// Sorted and capped at [`MAX_PHP_USES_PER_FILE`]; empty for non-PHP files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub php_uses: Vec<PhpUseFact>,
+    /// PHP `namespace` (`namespace_definition`, both statement and bracketed
+    /// forms) lexical spans and backslash-separated paths in this file.
+    ///
+    /// Sorted and capped at [`MAX_PHP_NAMESPACE_SCOPES_PER_FILE`]; empty for
+    /// non-PHP files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub php_namespace_scopes: Vec<PhpNamespaceScope>,
+    /// Eligible compound sub-function AST blocks extracted from `Function` and
+    /// `Method` bodies for sub-function clone detection.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clone_blocks: Vec<ExtractedCloneBlock>,
+    /// Static process-invocation sites (`exec.CommandContext`, `Command::new`,
+    /// `execFileSync`, `subprocess.run`) extracted for deterministic
+    /// cross-language seam resolution. Sorted and deduplicated.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub process_invocations: Vec<ProcessInvocationSite>,
+    /// Package-level Go binary identity constants and resolver literals
+    /// (`const identity = "dc-verify"`, `ResolveComponent("devmap", ...)`) used
+    /// to resolve indirect `exec.CommandContext(ctx, c.Binary, ...)` sites when
+    /// unique within a Go package. Sorted and deduplicated.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub go_binary_hints: Vec<GoBinaryHint>,
+    /// Compile-time embedded asset directives (`include_str!`, `include_bytes!`,
+    /// Go `//go:embed`) extracted for deterministic cross-language seam
+    /// resolution. Sorted and deduplicated.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub embedded_assets: Vec<EmbeddedAssetSite>,
+    /// Static HTTP client call sites (`fetch`, `axios`, `requests`, `httpx`,
+    /// HTTP client wrappers, Go `http.Get`/`NewRequest`) extracted for
+    /// deterministic client-to-route seam resolution. Sorted and deduplicated.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub http_client_calls: Vec<HttpClientCallSite>,
+}
+
+/// One static process-invocation call site extracted from source code.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ProcessInvocationSite {
+    /// Static binary name literal when written directly at the call site
+    /// (`exec.Command("devmap", ...)`). `None` when the command argument is an
+    /// expression such as `c.Binary`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_literal: Option<String>,
+    /// Non-literal command expression (e.g. `"c.Binary"` or `"binary"`), kept
+    /// only so the resolver can tell an indirect configured binary apart from a
+    /// direct literal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_expr: Option<String>,
+    /// Enclosing callable's qualified name, if inside a function or method.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enclosing_symbol: Option<String>,
+    /// 1-based line number of the invocation.
+    pub line: usize,
+}
+
+/// One package-level binary identity hint extracted from a Go file.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct GoBinaryHint {
+    /// The literal binary name (e.g. `"dc-verify"`, `"devmap"`).
+    pub value: String,
+    /// Where the hint came from (`"const"` or `"resolver_call"`).
+    pub source_kind: String,
+}
+
+/// One compile-time embedded asset directive (`include_str!`, `include_bytes!`,
+/// or Go `//go:embed`) with a static relative path.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct EmbeddedAssetSite {
+    /// Path written in the directive (relative to the embedding file's dir).
+    pub asset_path: String,
+    /// Enclosing callable's qualified name, if inside a function or method.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enclosing_symbol: Option<String>,
+    /// 1-based line number of the directive.
+    pub line: usize,
+}
+
+/// One static HTTP client call site extracted for build-time route matching.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct HttpClientCallSite {
+    /// Static URL or path pattern as written (e.g. `"/api/users/${id}"`).
+    pub url: String,
+    /// Uppercase HTTP verb (`"GET"`, `"POST"`, ..., or `"ANY"`).
+    pub verb: String,
+    /// Enclosing callable's qualified name, if inside a function or method.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enclosing_symbol: Option<String>,
+    /// 1-based line number of the call site.
+    pub line: usize,
 }
 
 /// Cap on each side-table vector in [`JavaFacts`], matching the per-file
@@ -2611,6 +2921,50 @@ pub struct CSharpNamespaceScope {
     pub path: String,
 }
 
+/// Maximum number of PHP `use` clauses retained per file.
+pub const MAX_PHP_USES_PER_FILE: usize = 4_096;
+
+/// Maximum number of PHP `namespace_definition` scopes retained per file.
+pub const MAX_PHP_NAMESPACE_SCOPES_PER_FILE: usize = 4_096;
+
+/// What kind of PHP `use` clause a [`PhpUseFact`] records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PhpUseKind {
+    /// `use Vendor\Domain\Order;` or `use Vendor\Domain\Order as DomainOrder;`
+    Class,
+    /// `use function Vendor\Domain\helper;`
+    Function,
+    /// `use const Vendor\Domain\VERSION;`
+    Const,
+}
+
+/// One PHP `use` clause extracted from a PHP file.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct PhpUseFact {
+    pub kind: PhpUseKind,
+    /// Enclosing lexical scope span (bracketed `namespace_definition` body,
+    /// statement-form namespace span, or file root) where this `use` applies.
+    pub scope_span: TextRange,
+    /// Normalized backslash-separated target FQN without leading `\`
+    /// (e.g. `"Billing\\Client"`).
+    pub target: String,
+    /// Local binding name introduced in scope: explicit `as Alias` or the
+    /// trailing segment of `target`.
+    pub alias: String,
+}
+
+/// One PHP `namespace_definition` (statement or bracketed form) lexical span
+/// and backslash-separated path.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct PhpNamespaceScope {
+    /// Byte span covered by this namespace declaration.
+    pub span: TextRange,
+    /// Normalized backslash-separated namespace path (e.g. `"Acme\\Core"`),
+    /// or `""` for a global bracketed `namespace { ... }`.
+    pub path: String,
+}
+
 /// What a [`JvmDeclFact`] declares. Not the symbol kind: a companion is a fact
 /// and never a symbol, and a type alias is a fact with no symbol row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -2768,6 +3122,117 @@ pub struct DynamicDispatch {
     pub name_is_literal: bool,
 }
 
+/// Hard cap on each Python side-table vector per file to bound memory and time.
+pub const MAX_PY_FACTS_PER_FILE: usize = 4096;
+
+/// One local name bound inside a Python callable scope.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct PyLocalRebind {
+    pub scope: String,
+    pub name: String,
+}
+
+/// One simple Python attribute-read assignment `target = receiver.attribute`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct PyAttrAssign {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    pub target: String,
+    pub receiver: String,
+    pub attribute: String,
+    pub start_byte: usize,
+}
+
+/// One `@pytest.fixture` declaration.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct PyFixtureFact {
+    pub function_qname: String,
+    pub fixture_name: String,
+    pub start_byte: usize,
+}
+
+/// One `@pytest.mark.parametrize` decorator on a test function or class.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct PyParametrizeFact {
+    pub target_qname: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_names: Vec<String>,
+    /// `true` when the parameter names argument was not a static string or
+    /// tuple/list of strings, so the resolver must abstain on every fixture
+    /// parameter of `target_qname`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub opaque: bool,
+    pub start_byte: usize,
+}
+
+/// One Python tuple-unpack assignment `a, b = callee(...)`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct PyTupleUnpack {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    pub targets: Vec<String>,
+    pub callee: String,
+    pub start_byte: usize,
+}
+
+/// One element of a Python `return` or `yield` expression.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PyReturnExpr {
+    /// A plain local variable name (`return table, other`).
+    Local(String),
+    /// A direct call expression (`return Engine(5)`, `return make_engine()`).
+    Call(String),
+    /// Anything else that cannot be statically typed.
+    Opaque,
+}
+
+/// One direct `return` or `yield` statement of a Python callable.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct PyReturnFact {
+    pub function_qname: String,
+    pub elements: Vec<PyReturnExpr>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_tuple: bool,
+    pub start_byte: usize,
+}
+
+/// Typed Python side-table facts collected by `pyfacts::collect` (schema v113+).
+///
+/// Every list is sorted and deduplicated before emission.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PythonFacts {
+    /// Non-import local bindings inside a Python callable scope: parameters,
+    /// assignments, annotated/augmented assignments, `for` targets,
+    /// `with ... as`, `except ... as`, walrus `:=`, `del`, nested `def`/`class`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_rebindings: Vec<PyLocalRebind>,
+    /// Local names with more than one binding site in a callable scope.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub multi_bound_locals: Vec<PyLocalRebind>,
+    /// Parameter names declared on each Python callable.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub callable_params: Vec<PyLocalRebind>,
+    /// Simple attribute-read assignments `target = receiver.attribute`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attr_assigns: Vec<PyAttrAssign>,
+    /// `@pytest.fixture` declarations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pytest_fixtures: Vec<PyFixtureFact>,
+    /// `@pytest.mark.parametrize` overrides on functions or classes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pytest_parametrize: Vec<PyParametrizeFact>,
+    /// Tuple-unpack assignments `a, b = callee(...)`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tuple_unpacks: Vec<PyTupleUnpack>,
+    /// Direct `return` / `yield` expression shapes of Python callables.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub return_shapes: Vec<PyReturnFact>,
+    /// `true` if extraction hit the per-file deadline or item cap.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub capped: bool,
+}
+
 /// One statement that decides what members a JS/TS module-scope object has.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JsObjectFact {
@@ -2856,9 +3321,24 @@ pub struct LocalBinding {
     /// wrapper's own methods (`deref::RUST_WRAPPER_OWN_METHODS`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held_by: Option<String>,
+    /// Swift: the collection initializer shape (`loadItems`) whose element this
+    /// closure binding (`$0` or single explicit parameter) iterates over when
+    /// the collection's type is not known in-file (`sw.O1c`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub element_of: Option<String>,
+    /// Kotlin: `(callee_shape, param_index)` when this local is a lambda
+    /// parameter typed by the callee's function-type parameter (`kg.Z2`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lambda_param_of: Option<(String, usize)>,
 }
 
 impl Extraction {
+    /// Whether `byte` falls inside any Kotlin `lambda_literal` span in this file.
+    pub fn in_kotlin_lambda(&self, byte: usize) -> bool {
+        self.kotlin_lambda_spans
+            .iter()
+            .any(|range| range.start_byte <= byte && byte < range.end_byte)
+    }
     /// The innermost C++ `namespace` block whose body contains `byte`, if any.
     pub fn cpp_namespace_at(&self, byte: usize) -> Option<&CppNamespaceScope> {
         self.cpp_namespace_scopes
@@ -2870,6 +3350,14 @@ impl Extraction {
     /// The innermost C# `namespace` scope containing `byte`, if any.
     pub fn csharp_namespace_at(&self, byte: usize) -> Option<&CSharpNamespaceScope> {
         self.csharp_namespace_scopes
+            .iter()
+            .filter(|scope| scope.span.start_byte <= byte && byte <= scope.span.end_byte)
+            .min_by_key(|scope| scope.span.end_byte - scope.span.start_byte)
+    }
+
+    /// The innermost PHP `namespace` scope containing `byte`, if any.
+    pub fn php_namespace_at(&self, byte: usize) -> Option<&PhpNamespaceScope> {
+        self.php_namespace_scopes
             .iter()
             .filter(|scope| scope.span.start_byte <= byte && byte <= scope.span.end_byte)
             .min_by_key(|scope| scope.span.end_byte - scope.span.start_byte)
@@ -2918,6 +3406,24 @@ impl Extraction {
     pub fn is_parse_failure(&self) -> bool {
         matches!(self.parse_outcome, ParseOutcome::Failed { .. })
             && !matches!(self.engine, ExtractionEngine::NotApplicable { .. })
+    }
+
+    /// Whether this is a prose or data file that no grammar was ever expected
+    /// to read — a file with no declarations to find, as opposed to a file
+    /// whose declarations nobody looked for.
+    ///
+    /// Such a file once reported `Failed` and is excluded from
+    /// [`Self::is_parse_failure`] by its `NotApplicable` engine. It now reports
+    /// `Skipped`, so the extraction cache admits it, and this is what keeps it
+    /// out of the coverage inventory's `not_parsed` entries, which a deliberate
+    /// decision not to parse a source file still lands in.
+    pub fn is_declarationless_format(&self) -> bool {
+        matches!(self.engine, ExtractionEngine::NotApplicable { .. })
+            && matches!(
+                &self.parse_outcome,
+                ParseOutcome::Skipped { reason }
+                    if reason.starts_with(DECLARATIONLESS_FORMAT_PREFIX)
+            )
     }
 
     /// Whether this file was refused because it ran out of parse budget, as
@@ -3001,51 +3507,7 @@ impl Extraction {
     /// entirely; reading either as a claim about the annotated file would
     /// exempt every module that lazily imports anything.
     pub fn file_liveness(&self) -> FileLiveness {
-        if let Some(reason) = crate::languages::non_code_path_reason(&self.file_path) {
-            return FileLiveness::NotCode { reason };
-        }
-        match crate::languages::liveness_unit_for_language(&self.language) {
-            crate::languages::LivenessUnit::Data => {
-                return FileLiveness::NotCode {
-                    // `expect` over a fallback string: `Data` is the one unit
-                    // that has a reason, and a silent default here would put a
-                    // blank cell in the published histogram.
-                    reason: crate::languages::LivenessUnit::Data
-                        .not_code_reason()
-                        .expect("the data unit declares a reason"),
-                };
-            }
-            crate::languages::LivenessUnit::Directory => {
-                return FileLiveness::Exempt {
-                    kind: WiringKind::DirectoryUnit,
-                    reason: format!(
-                        "`{}` is the unit of use for {}, and no statement names one file in it",
-                        self.file_path
-                            .replace('\\', "/")
-                            .rsplit_once('/')
-                            .map(|(directory, _)| directory.to_string())
-                            .unwrap_or_else(|| ".".to_string()),
-                        self.language
-                    ),
-                };
-            }
-            crate::languages::LivenessUnit::Module => {}
-        }
-        // By declared precedence, not by the order the rules happened to push.
-        // See [`FILE_SCOPED_EXEMPT_KINDS`].
-        for kind in FILE_SCOPED_EXEMPT_KINDS {
-            if let Some(annotation) = self
-                .wiring
-                .iter()
-                .find(|a| a.kind == *kind && a.target_symbol == self.file_path)
-            {
-                return FileLiveness::Exempt {
-                    kind: annotation.kind,
-                    reason: annotation.details.clone(),
-                };
-            }
-        }
-        FileLiveness::Candidate
+        file_liveness_of(&self.file_path, &self.language, &self.wiring)
     }
 
     /// What the extractor could observe **in this file**, as opposed to in a
@@ -3143,6 +3605,59 @@ impl Extraction {
         crate::secret::withhold_secret_values(&mut durable);
         durable
     }
+}
+
+/// The body of [`Extraction::file_liveness`], lifted out so a stored file
+/// row gets the same answer without deserializing the full [`Extraction`].
+pub fn file_liveness_of(
+    file_path: &str,
+    language: &str,
+    wiring: &[WiringAnnotation],
+) -> FileLiveness {
+    if let Some(reason) = crate::languages::non_code_path_reason(file_path) {
+        return FileLiveness::NotCode { reason };
+    }
+    match crate::languages::liveness_unit_for_language(language) {
+        crate::languages::LivenessUnit::Data => {
+            return FileLiveness::NotCode {
+                // `expect` over a fallback string: `Data` is the one unit
+                // that has a reason, and a silent default here would put a
+                // blank cell in the published histogram.
+                reason: crate::languages::LivenessUnit::Data
+                    .not_code_reason()
+                    .expect("the data unit declares a reason"),
+            };
+        }
+        crate::languages::LivenessUnit::Directory => {
+            return FileLiveness::Exempt {
+                kind: WiringKind::DirectoryUnit,
+                reason: format!(
+                    "`{}` is the unit of use for {}, and no statement names one file in it",
+                    file_path
+                        .replace('\\', "/")
+                        .rsplit_once('/')
+                        .map(|(directory, _)| directory.to_string())
+                        .unwrap_or_else(|| ".".to_string()),
+                    language
+                ),
+            };
+        }
+        crate::languages::LivenessUnit::Module => {}
+    }
+    // By declared precedence, not by the order the rules happened to push.
+    // See [`FILE_SCOPED_EXEMPT_KINDS`].
+    for kind in FILE_SCOPED_EXEMPT_KINDS {
+        if let Some(annotation) = wiring
+            .iter()
+            .find(|a| a.kind == *kind && a.target_symbol == file_path)
+        {
+            return FileLiveness::Exempt {
+                kind: annotation.kind,
+                reason: annotation.details.clone(),
+            };
+        }
+    }
+    FileLiveness::Candidate
 }
 
 /// What the extractor can observe in a file read by `engine` under
@@ -3506,6 +4021,7 @@ mod go_interface_exemption_tests {
             body_signature: None,
             declaration_hash: None,
             return_type: None,
+            php_namespace: None,
         }
     }
 
@@ -3665,6 +4181,7 @@ mod go_interface_exemption_tests {
             enclosing_symbol: None,
             assigned_to: None,
             receiver_expr: None,
+            access_mode: None,
         };
 
         let mut extraction = base_extraction();

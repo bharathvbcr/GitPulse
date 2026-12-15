@@ -910,6 +910,18 @@ pub fn strip_staged_literals(staged: &Path) -> Result<()> {
                 upd.execute(rusqlite::params![compressed, digest, payload_id])?;
             }
         }
+        let has_ask_fts: i64 = tx.query_row(
+            "SELECT COUNT(1) FROM sqlite_master WHERE type = 'table' AND name = 'ask_fts'",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_ask_fts > 0 {
+            tx.execute(
+                "UPDATE ask_fts SET docstring = '' WHERE docstring <> ''",
+                [],
+            )?;
+            tx.execute("INSERT INTO ask_fts(ask_fts) VALUES('optimize')", [])?;
+        }
         tx.commit()?;
 
         let target = vacuumed

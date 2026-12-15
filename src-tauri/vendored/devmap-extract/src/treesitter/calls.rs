@@ -469,6 +469,7 @@ pub(super) fn rust_collect_implicit_calls(
 ) -> Vec<ExtractedCall> {
     let mut calls = Vec::new();
     let mut stack = vec![root];
+    let mut cursor = root.walk();
     while let Some(node) = stack.pop() {
         if walk_deadline_passed() || calls.len() >= MAX_IMPLICIT_CALLS {
             break;
@@ -517,10 +518,11 @@ pub(super) fn rust_collect_implicit_calls(
                 caller_symbol: enclosing_callable_qualified(node, source, file_symbol_name),
                 callee_name: callee.to_string(),
                 receiver_expr: Some(receiver),
+                receiver_chain: None,
                 span: node_span(node),
             });
         }
-        push_named_children(node, &mut stack);
+        push_named_children(node, &mut cursor, &mut stack);
     }
     calls.sort_by_key(|call| call.span.start_byte);
     calls
@@ -613,6 +615,7 @@ pub(super) fn rust_collect_try_conversions(
     // types) is not one function and identifies nothing.
     let mut error_types: HashMap<String, Option<String>> = HashMap::new();
     let mut functions = Vec::new();
+    let mut cursor = root.walk();
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         if walk_deadline_passed() {
@@ -632,7 +635,7 @@ pub(super) fn rust_collect_try_conversions(
             }
             functions.push(node);
         }
-        push_named_children(node, &mut stack);
+        push_named_children(node, &mut cursor, &mut stack);
     }
 
     let mut calls = Vec::new();
@@ -667,13 +670,14 @@ pub(super) fn rust_collect_try_conversions(
                             ),
                             callee_name: "from".to_string(),
                             receiver_expr: Some(error.clone()),
+                            receiver_chain: None,
                             span: node_span(node),
                         });
                     }
                 }
                 _ => {}
             }
-            push_named_children(node, &mut stack);
+            push_named_children(node, &mut cursor, &mut stack);
         }
     }
     calls.sort_by_key(|call| call.span.start_byte);
@@ -738,6 +742,7 @@ pub(super) fn rust_calls_through_fn_pointer_items(
     calls: &mut Vec<ExtractedCall>,
 ) {
     let mut targets: HashMap<String, Option<(String, Option<String>)>> = HashMap::new();
+    let mut cursor = root.walk();
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         if walk_deadline_passed() {
@@ -770,7 +775,7 @@ pub(super) fn rust_calls_through_fn_pointer_items(
             }
             continue;
         }
-        push_named_children(node, &mut stack);
+        push_named_children(node, &mut cursor, &mut stack);
     }
     if targets.values().all(Option::is_none) {
         return;
@@ -784,6 +789,7 @@ pub(super) fn rust_calls_through_fn_pointer_items(
                 caller_symbol: call.caller_symbol.clone(),
                 callee_name,
                 receiver_expr,
+                receiver_chain: None,
                 span: call.span.clone(),
             })
         })
@@ -828,6 +834,7 @@ pub(super) fn rust_expand_local_macros(
 ) {
     let mut bodies: HashMap<String, Vec<(String, Option<String>)>> = HashMap::new();
     let mut invocations = Vec::new();
+    let mut walk_cursor = root.walk();
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         if walk_deadline_passed() {
@@ -861,6 +868,7 @@ pub(super) fn rust_expand_local_macros(
                             body_signature: None,
                             declaration_hash: None,
                             return_type: None,
+                            php_namespace: None,
                         });
                     }
                     let mut found = Vec::new();
@@ -893,7 +901,7 @@ pub(super) fn rust_expand_local_macros(
             "macro_invocation" => invocations.push(node),
             _ => {}
         }
-        push_named_children(node, &mut stack);
+        push_named_children(node, &mut walk_cursor, &mut stack);
     }
     let mut added = 0usize;
     for node in invocations {
@@ -938,6 +946,7 @@ pub(super) fn rust_expand_local_macros(
                 caller_symbol: caller.clone(),
                 callee_name: callee_name.clone(),
                 receiver_expr,
+                receiver_chain: None,
                 span,
             });
         }
@@ -1059,6 +1068,7 @@ pub(super) fn probe_macro_body(inner: &str) -> (Vec<(String, Option<String>)>, V
     let mut calls = Vec::new();
     let mut nested = Vec::new();
     let mut stack = vec![root];
+    let mut cursor = root.walk();
     while let Some(current) = stack.pop() {
         match current.kind() {
             "call_expression" => {
@@ -1085,7 +1095,7 @@ pub(super) fn probe_macro_body(inner: &str) -> (Vec<(String, Option<String>)>, V
             }
             _ => {}
         }
-        push_named_children(current, &mut stack);
+        push_named_children(current, &mut cursor, &mut stack);
     }
     (calls, nested)
 }

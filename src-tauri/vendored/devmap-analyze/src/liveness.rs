@@ -2,7 +2,7 @@ use crate::model::*;
 use devmap_extract::languages::{capabilities_for_language, Capability};
 use devmap_extract::model::*;
 use devmap_resolve::model::*;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 /// Symbol identity relative to its file, so that `file_path` + `symbol_name`
 /// reconstructs the graph id exactly. A method must report as `MyClass.execute`
@@ -2169,7 +2169,7 @@ fn is_namesake_veto_row(row: &UnresolvedReference) -> bool {
             | UnresolvedClass::UnresolvedMember
             | UnresolvedClass::Unresolved
             | UnresolvedClass::LocalBinding
-    ) && match &row.resolution {
+    ) && match row.resolution.as_ref() {
         Resolution::Unresolved { reason } => {
             reason != "implicit receiver method is overridden by an indexed subtype"
                 && !(row.class == UnresolvedClass::LocalBinding
@@ -2389,6 +2389,9 @@ fn module_private_proof<'a>(
             }
             "xcode"
         }
+        "python" => "python",
+        "c" | "cpp" => "cmake",
+        "csharp" => "csproj",
         _ => return None,
     };
     nearest_manifest_proof(scopes, family, &ext.file_path)
@@ -2579,6 +2582,17 @@ pub const CALL_BLIND_REASON: &str =
     "no inbound call edges, but this file's language has no call extractor in this build — \
      the absence is the extractor's, not the code's";
 
+/// Confidence ceiling for a symbol reached only by callers that are themselves
+/// confirmed dead (transitive dead-chain peeling).
+///
+/// Kept in the `inferred` band (below [`HIGHEST_DEGRADED_CONFIDENCE`]) because
+/// a transitive verdict depends on every upstream caller also being dead: one
+/// missed dynamic call into the chain head keeps the whole chain alive.
+pub const TRANSITIVE_DEAD_CONFIDENCE: f32 = 0.7;
+
+/// Reason carried by a symbol peeled because every deterministic caller is dead.
+pub const ONLY_DEAD_CALLERS_REASON: &str = "only_dead_callers";
+
 /// Whether a grammar actually read this file.
 ///
 /// The gate that keeps call-blindness from swallowing the tree. Prose and data
@@ -2634,6 +2648,12 @@ pub fn extraction_gaps(extractions: &[Extraction]) -> Vec<ExtractionGapEntry> {
             )
         } else if let ParseOutcome::Fallback { reason } = &ext.parse_outcome {
             (ExtractionGap::PatternRecovered, reason.clone())
+        } else if ext.is_declarationless_format() {
+            // Prose or data: a file with no declarations to find. It reports
+            // `Skipped` so the extraction cache admits it, but it is not a file
+            // whose declarations nobody looked for, and listing it would mark
+            // every repository's README as lost coverage.
+            continue;
         } else if let ParseOutcome::Skipped { reason } = &ext.parse_outcome {
             // Before the arm existed this file matched nothing here and fell to
             // the `else { continue }` below — indistinguishable from a `.md`,
@@ -3140,6 +3160,11 @@ pub struct LivenessOutcome {
     /// owned so the outcome carries no lifetime. Handed on for the same reason
     /// as [`Self::exempt_names`].
     pub unresolved_names: std::collections::BTreeSet<String>,
+    /// Qualified names of non-exempt dead symbols (both 1-hop and iteratively
+    /// peeled) outside call-blind files. Handed on to `dead_clusters` so the
+    /// component pass walks the residual unpeeled subgraph and computes
+    /// `unreachable_files` across dead chains, cycles, and cycle tails.
+    pub peeled_dead_names: std::collections::BTreeSet<String>,
 }
 
 /// The two symbol sets the whole liveness question turns on: what an edge
@@ -3194,7 +3219,7 @@ fn ambiguous_ledger_rows(
         if row.kind != UnresolvedKind::Call {
             return None;
         }
-        match &row.resolution {
+        match row.resolution.as_ref() {
             Resolution::AmbiguousGlobal { candidates, .. }
             | Resolution::CappedGlobal { candidates, .. } => Some((row, &candidates[..])),
             _ => None,
@@ -3251,7 +3276,7 @@ fn called_and_ambiguous_symbols(resolution: &ResolutionResult) -> CallIndex {
         if u.kind != UnresolvedKind::Call {
             continue;
         }
-        if let Resolution::Unresolved { ref reason } = u.resolution {
+        if let Resolution::Unresolved { ref reason } = *u.resolution {
             if reason == "implicit receiver method is overridden by an indexed subtype" {
                 if let Some(short_caller) = u.source_symbol.rsplit("::").next() {
                     if let Some((type_name, _)) = short_caller.rsplit_once('.') {
@@ -3354,6 +3379,18 @@ fn swift_types_with_supertypes(extractions: &[Extraction]) -> HashSet<String> {
         .collect()
 }
 
+/// Qualified names of Python classes that inherit from at least one base class.
+fn python_classes_with_bases(extractions: &[Extraction]) -> HashSet<String> {
+    extractions
+        .iter()
+        .filter(|ext| ext.language == "python")
+        .flat_map(|ext| ext.references.iter())
+        .filter(|reference| reference.kind == ReferenceKind::Heritage)
+        .filter_map(|reference| reference.enclosing_symbol.as_deref())
+        .map(str::to_string)
+        .collect()
+}
+
 fn symbol_exemption_index(
     extractions: &[Extraction],
     resolution: &ResolutionResult,
@@ -3372,6 +3409,7 @@ fn symbol_exemption_index(
     let go_type_mentions = go_type_mentions(extractions);
     let go_exported_specs = go_exported_interface_specs(extractions);
     let swift_conforming = swift_types_with_supertypes(extractions);
+    let python_inheriting = python_classes_with_bases(extractions);
 
     // The one annotation kind whose target lives in a *different* file from the
     // one that carries it: `[project.scripts] cli = "pkg.mod:func"` is written
@@ -3470,6 +3508,22 @@ fn symbol_exemption_index(
         } else {
             HashSet::new()
         };
+        let exported_type_owners: HashSet<&str> = ext
+            .symbols
+            .iter()
+            .filter(|sym| {
+                sym.is_exported
+                    && matches!(
+                        sym.kind,
+                        SymbolKind::Struct
+                            | SymbolKind::Class
+                            | SymbolKind::Enum
+                            | SymbolKind::Interface
+                            | SymbolKind::Trait
+                    )
+            })
+            .map(|sym| sym.qualified_name.as_str())
+            .collect();
 
         for sym in &ext.symbols {
             if is_never_dead_candidate(sym.kind) || sym.name.starts_with('_') {
@@ -3524,6 +3578,65 @@ fn symbol_exemption_index(
                         "Swift private stored property of a type with supertypes — a synthesized conformance reads every stored property"
                             .to_string()
                     })
+                })
+                // Targeted structural exemptions for struct/class fields in
+                // Rust, Go, TypeScript/TSX, and Python (mirroring Swift's
+                // stored-property conformance exemption above):
+                // - fields of exported types (public API / structural layout)
+                // - Rust fields on `#[derive(...)]` types
+                // - Go tag-bearing or embedded struct fields
+                // - Python `@dataclass` fields or fields of classes with bases
+                .or_else(|| {
+                    (sym.kind == SymbolKind::Field
+                        && matches!(
+                            ext.language.as_str(),
+                            "rust" | "go" | "typescript" | "tsx" | "python"
+                        ))
+                    .then(|| {
+                        if sym
+                            .parent_symbol
+                            .as_deref()
+                            .is_some_and(|parent| exported_type_owners.contains(parent))
+                        {
+                            Some("Field of an exported type — public interface".to_string())
+                        } else if ext.language == "rust"
+                            && sym.signature.as_deref()
+                                == Some(devmap_extract::model::RUST_DERIVED_FIELD)
+                        {
+                            Some(
+                                "Rust field of a #[derive(...)] type — derived traits read every field"
+                                    .to_string(),
+                            )
+                        } else if ext.language == "go"
+                            && matches!(
+                                sym.signature.as_deref(),
+                                Some(
+                                    devmap_extract::model::GO_TAGGED_FIELD
+                                        | devmap_extract::model::GO_EMBEDDED_FIELD
+                                )
+                            )
+                        {
+                            Some(
+                                "Go tagged or embedded struct field — read by reflection or promotion"
+                                    .to_string(),
+                            )
+                        } else if ext.language == "python"
+                            && (sym.signature.as_deref()
+                                == Some(devmap_extract::model::PYTHON_DATACLASS_FIELD)
+                                || sym
+                                    .parent_symbol
+                                    .as_deref()
+                                    .is_some_and(|parent| python_inheriting.contains(parent)))
+                        {
+                            Some(
+                                "Python @dataclass or inherited-class field — read by dataclass synthesis or base contract"
+                                    .to_string(),
+                            )
+                        } else {
+                            None
+                        }
+                    })
+                    .flatten()
                 })
                 .or_else(|| {
                     go_interface_exemptions
@@ -3698,6 +3811,238 @@ pub fn analyze_liveness(
     analyze_liveness_with_coverage(extractions, resolution, DiscoveryCoverage::none()).reports
 }
 
+/// Whether a file's parse outcome means no call extraction ran for it.
+///
+/// Shared by single-symbol liveness, dead-cluster eligibility, and
+/// `unreachable_files` so every pass agrees on which files lack call evidence.
+pub(crate) fn is_parse_failed_outcome(outcome: &ParseOutcome) -> bool {
+    matches!(
+        outcome,
+        ParseOutcome::Failed { .. } | ParseOutcome::Fallback { .. } | ParseOutcome::Skipped { .. }
+    )
+}
+
+/// File-level liveness guards shared between `analyze_liveness_with_coverage`
+/// and `dead_clusters_with`.
+///
+/// Owns parse-failure checks, call-blind checks, file-scoped `exempting_wiring`
+/// (including narrowed `ScriptEntry` rules), `script_callable_claim`, and
+/// `ParseOutcome::Partial` error-range overlap per `#[cfg]` canonical identity.
+pub(crate) struct FileLivenessGuards<'a> {
+    pub(crate) file_is_call_blind: bool,
+    pub(crate) is_file_exempt: bool,
+    pub(crate) script_callable_claim: Option<&'a WiringAnnotation>,
+    pub(crate) file_reason: Option<String>,
+    pub(crate) file_names: BTreeSet<&'a str>,
+    pub(crate) overlaps_by_identity: HashMap<&'a str, bool>,
+}
+
+impl<'a> FileLivenessGuards<'a> {
+    pub(crate) fn canonical_identity(&self, qualified_name: &'a str) -> &'a str {
+        cfg_canonical(qualified_name, &self.file_names)
+    }
+
+    pub(crate) fn overlaps_parse_error(&self, qualified_name: &'a str) -> bool {
+        let identity = self.canonical_identity(qualified_name);
+        self.overlaps_by_identity
+            .get(identity)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn script_spared(&self, kind: SymbolKind) -> bool {
+        self.script_callable_claim.is_some() && kind != SymbolKind::Variable
+    }
+}
+
+pub(crate) fn file_liveness_guards<'a>(ext: &'a Extraction) -> FileLivenessGuards<'a> {
+    let is_parse_failed = is_parse_failed_outcome(&ext.parse_outcome);
+    let file_is_call_blind = ext.is_call_blind();
+
+    let file_wiring: Vec<&'a WiringAnnotation> = ext
+        .wiring
+        .iter()
+        .filter(|w| w.target_symbol == ext.file_path)
+        .collect();
+
+    let exempting_wiring = file_wiring.iter().copied().find(|w| {
+        (w.kind == WiringKind::ScriptEntry
+            && script_entry_exempts_its_symbols(ext.language.as_str()))
+            || matches!(
+                w.kind,
+                WiringKind::Vendored
+                    | WiringKind::TestFile
+                    | WiringKind::Fixture
+                    | WiringKind::GeneratedFile
+                    | WiringKind::StructuralExempt
+                    | WiringKind::FrameworkDecorator
+                    | WiringKind::Launcher
+                    | WiringKind::ReExportPackage
+                    | WiringKind::AllowUnwired
+            )
+    });
+
+    let is_file_exempt = is_parse_failed
+        || matches!(ext.file_liveness(), FileLiveness::NotCode { .. })
+        || exempting_wiring.is_some();
+
+    let script_callable_claim = file_wiring.iter().copied().find(|w| {
+        w.kind == WiringKind::ScriptEntry && script_entry_exempts_callables(ext.language.as_str())
+    });
+
+    let file_reason = if matches!(ext.parse_outcome, ParseOutcome::Fallback { .. }) {
+        Some(
+            "Declarations recovered by pattern, no call extraction — \
+             excluded from dead code candidates"
+                .to_string(),
+        )
+    } else if let ParseOutcome::Skipped { reason } = &ext.parse_outcome {
+        Some(format!("{reason} — excluded from dead code candidates"))
+    } else if is_parse_failed {
+        Some("Parse failed — excluded from dead code candidates".to_string())
+    } else {
+        exempting_wiring.map(|w| w.details.clone())
+    };
+
+    let file_names: BTreeSet<&'a str> = ext
+        .symbols
+        .iter()
+        .map(|symbol| symbol.qualified_name.as_str())
+        .collect();
+    let mut overlaps_by_identity: HashMap<&'a str, bool> = HashMap::new();
+    for sym in &ext.symbols {
+        let overlaps = match &ext.parse_outcome {
+            ParseOutcome::Partial { error_ranges, .. } => error_ranges.iter().any(|range| {
+                sym.span.start_byte < range.end_byte && range.start_byte < sym.span.end_byte
+            }),
+            ParseOutcome::Clean
+            | ParseOutcome::Failed { .. }
+            | ParseOutcome::Fallback { .. }
+            | ParseOutcome::Skipped { .. } => false,
+        };
+        let identity = cfg_canonical(sym.qualified_name.as_str(), &file_names);
+        *overlaps_by_identity.entry(identity).or_default() |= overlaps;
+    }
+
+    FileLivenessGuards {
+        file_is_call_blind,
+        is_file_exempt,
+        script_callable_claim,
+        file_reason,
+        file_names,
+        overlaps_by_identity,
+    }
+}
+
+/// Shared eligibility summary for `dead_clusters_with`.
+///
+/// Mirrors every file-level, parse-level, symbol-level, and `module_private_proof`
+/// guard enforced by `analyze_liveness_with_coverage` so the two passes cannot
+/// drift.
+pub(crate) struct CorpusEligibility {
+    /// Symbols that must never be reported in a dead cluster (and keep any SCC
+    /// containing them live/excluded): exempt symbols, externally exported
+    /// symbols without a `module_private_proof`, symbols in parse-failed,
+    /// `NotCode`, or `call_blind` files, symbols overlapping a
+    /// `ParseOutcome::Partial` error range, `is_never_dead_candidate` kinds,
+    /// and `_`-prefixed symbols.
+    pub(crate) excluded: BTreeSet<String>,
+    /// Exported symbols proven module-private (e.g. Rust `pub(crate)`, Go
+    /// `internal/`). Eligible for cluster reporting, but capped at the
+    /// unconfirmed tier.
+    pub(crate) module_private: BTreeMap<String, String>,
+}
+
+pub(crate) fn corpus_symbol_eligibility(
+    extractions: &[Extraction],
+    resolution: &ResolutionResult,
+    exempt_names: &BTreeSet<String>,
+) -> CorpusEligibility {
+    let mut excluded = exempt_names.clone();
+    let mut module_private = BTreeMap::new();
+    if extractions.is_empty() {
+        return CorpusEligibility {
+            excluded,
+            module_private,
+        };
+    }
+
+    let scopes = manifest_scopes(extractions);
+    let supertypes = supertypes_by_type(resolution);
+    let external_bases = external_supertypes(extractions, &supertypes);
+
+    for ext in extractions {
+        let guards = file_liveness_guards(ext);
+        for sym in &ext.symbols {
+            let identity = guards.canonical_identity(sym.qualified_name.as_str());
+            if is_never_dead_candidate(sym.kind)
+                || sym.name.starts_with('_')
+                || guards.is_file_exempt
+                || guards.file_is_call_blind
+                || guards.script_spared(sym.kind)
+                || guards.overlaps_parse_error(sym.qualified_name.as_str())
+                || exempt_names.contains(sym.qualified_name.as_str())
+                || exempt_names.contains(identity)
+            {
+                excluded.insert(sym.qualified_name.clone());
+                continue;
+            }
+            if sym.is_exported {
+                if let Some(proof) =
+                    module_private_proof(ext, sym, &scopes, &external_bases, &supertypes)
+                {
+                    module_private.insert(sym.qualified_name.clone(), proof.to_string());
+                } else {
+                    excluded.insert(sym.qualified_name.clone());
+                }
+            }
+        }
+    }
+
+    CorpusEligibility {
+        excluded,
+        module_private,
+    }
+}
+
+/// Qualified names of non-exempt dead symbols (1-hop + iteratively peeled)
+/// outside call-blind files, derived standalone for callers of
+/// `dead_clusters` / `dead_clusters_with` that did not already run
+/// `analyze_liveness_with_coverage`.
+pub(crate) fn peeled_dead_symbol_names(
+    extractions: &[Extraction],
+    resolution: &ResolutionResult,
+) -> BTreeSet<String> {
+    if extractions.is_empty() {
+        return BTreeSet::new();
+    }
+    analyze_liveness_with_coverage(extractions, resolution, DiscoveryCoverage::none())
+        .peeled_dead_names
+}
+
+fn implicit_override_called_symbols(resolution: &ResolutionResult) -> HashSet<(String, String)> {
+    let mut called = HashSet::new();
+    for u in &resolution.unresolved {
+        if u.kind != UnresolvedKind::Call {
+            continue;
+        }
+        if let Resolution::Unresolved { ref reason } = *u.resolution {
+            if reason == "implicit receiver method is overridden by an indexed subtype" {
+                if let Some(short_caller) = u.source_symbol.rsplit("::").next() {
+                    if let Some((type_name, _)) = short_caller.rsplit_once('.') {
+                        called.insert((
+                            u.source_file.clone(),
+                            format!("{type_name}.{}", u.callee_name),
+                        ));
+                        called.insert((u.source_file.clone(), u.callee_name.clone()));
+                    }
+                }
+            }
+        }
+    }
+    called
+}
+
 pub fn analyze_liveness_with_coverage(
     extractions: &[Extraction],
     resolution: &ResolutionResult,
@@ -3749,192 +4094,46 @@ pub fn analyze_liveness_with_coverage(
     let supertypes = supertypes_by_type(resolution);
     let external_bases = external_supertypes(extractions, &supertypes);
 
-    for ext in extractions {
-        // X6: Parse-failed files must NEVER be reported as confirmed dead code
-        // candidates — and neither must pattern-recovered ones.
-        //
-        // A `Fallback` file had its declarations recovered by line pattern
-        // because no grammar exists for its language, and that tier extracts no
-        // calls at all. So *every* symbol in such a file is uncalled by
-        // construction, and reporting them would hand `devmap dead` one false
-        // candidate per declaration in every `.proto`, `.ps1` and `.vb` in the
-        // tree. "Nothing calls it" is only evidence when calls were looked for.
-        //
-        // `Skipped` joins them under the same sentence. Today its only symbol
-        // is the `File` node, which the loop below exempts anyway, so this
-        // changes no verdict — it is here because the rule is "nothing calls it
-        // is only evidence when calls were looked for", and a file nobody
-        // parsed is the clearest case of calls not being looked for. Leaving it
-        // out would make the guard depend on the `File`-node exemption holding
-        // somewhere else.
-        let is_parse_failed = matches!(
-            ext.parse_outcome,
-            ParseOutcome::Failed { .. }
-                | ParseOutcome::Fallback { .. }
-                | ParseOutcome::Skipped { .. }
-        );
+    // Non-exempt dead symbols (outside call-blind files) and their published
+    // confidence, used both to seed Kahn-style dead-chain peeling and to hand
+    // the peeled set to `dead_clusters`.
+    let mut dead_confidence: BTreeMap<String, f32> = BTreeMap::new();
+    // `#[cfg]` variant qualified names mapped by canonical qualified name so
+    // marking a canonical symbol dead also marks its variant copies dead.
+    let mut cfg_variants_by_canonical: HashMap<&str, Vec<&str>> = HashMap::new();
 
-        // The same sentence as `is_parse_failed`, one step further out: a file
-        // whose grammar succeeded but whose language has no call extractor also
-        // extracted no calls, so every symbol in it is uncalled by
-        // construction. `is_parse_failed` could not see this because the parse
-        // did not fail — that is exactly how CFML and Terraform symbols reached
-        // the `extracted` tier.
-        // `Extraction::is_call_blind` is the one predicate `impact` and
-        // `trace` refuse an empty answer with, so the two surfaces cannot
-        // disagree about which files were never looked at.
-        let file_is_call_blind = ext.is_call_blind();
-        // Once per file: a dead verdict for a symbol of a file that lost bytes to
-        // a parse says so on the row, whatever the corpus-wide reason is.
+    struct PeelCandidate<'a> {
+        ext: &'a Extraction,
+        sym: &'a ExtractedSymbol,
+        identity: String,
+        own_file_note: Option<String>,
+        is_ambiguously_called: bool,
+        module_private: Option<&'a str>,
+    }
+    let mut peel_candidates: Vec<PeelCandidate<'_>> = Vec::new();
+
+    for ext in extractions {
+        let guards = file_liveness_guards(ext);
         let own_file_note = charged_partial_note(ext);
 
-        // Every finding about a symbol in this file, priced against the
-        // blindness that actually bears on it.
-        //
-        // `file_is_call_blind` used to select only the *reason string*; the
-        // confidence still came from `coverage.cap`, which is a corpus-wide
-        // ratio. So in a 99-Python / 1-Terraform corpus a `.tf` symbol published
-        // at the top of `inferred` carrying "this language has no call extractor
-        // in this build" — a permanent property of the build, priced as a one
-        // percent transient. The reason and the number now agree.
         let cap = |confidence: f32| {
-            if file_is_call_blind {
+            if guards.file_is_call_blind {
                 coverage.cap_call_blind_file_for(ext.code_language(), confidence)
             } else {
                 coverage.cap_for(ext.code_language(), confidence)
             }
         };
 
-        // A wiring annotation is file-scoped only when it targets the file
-        // itself. Symbol-scoped annotations must never be read as file-scoped:
-        // one `#[test] fn` would otherwise exempt every symbol in the file,
-        // which is the same over-exemption the file-level decorator rule
-        // already suffers from.
-        // The symbol-scoped half now lives in `symbol_exemption_index`, which
-        // applies the same rule: an annotation is file-scoped only when it
-        // targets the file itself, or one `#[test] fn` would exempt every
-        // symbol in the file.
-        let file_wiring: Vec<_> = ext
-            .wiring
-            .iter()
-            .filter(|w| w.target_symbol == ext.file_path)
-            .collect();
-
-        // Deliberately **narrower** than `Extraction::file_liveness()`'s
-        // exempt set, and the difference is the same one `TargetRoot` was
-        // introduced for. A file-level exemption says nothing reaches the
-        // *file*; this list exempts every symbol *in* it. `TargetRoot`,
-        // `ToolConfig`, `PackageMarker`, `AmbientDeclaration` and
-        // `DirectoryUnit` are all claims about the file, and an unused helper
-        // somebody tucked inside a `src/bin/tool.rs` or a `noxfile.py` is
-        // exactly as dead as one anywhere else —
-        // `test_runtime_entry_points_are_exempt_without_exempting_their_file`
-        // exists to refuse that widening.
-        //
-        // What the canonical predicate *is* consulted for is `NotCode`. A
-        // Markdown or YAML file declares nothing, so today the branch is
-        // vacuous; it is here because the rule is "a file outside the liveness
-        // population is outside every liveness verdict", and leaving one
-        // surface to rediscover that the day a YAML grammar is linked is how
-        // the three surfaces disagreed in the first place.
-        let exempting_wiring = file_wiring.iter().copied().find(|w| {
-            // A Go `main.go` or a Rust `main.rs` is a binary's entry *file*,
-            // and the language's entry *function* is already exempt by
-            // name at symbol level (`go_runtime_entry_reason`, the Rust
-            // `main` attribute rule). Exempting the whole file on top of
-            // that spared every other function in it: an uncalled helper
-            // in `main.go` was never reported while the same helper in the
-            // package's next file was. The rule this list states — a
-            // file-level claim is not a claim about the symbols in it —
-            // applies, so for these two the annotation stays a claim about
-            // the file — and so for Python, JavaScript and TypeScript, whose
-            // entry is a call edge; see `script_entry_exempts_its_symbols`.
-            (w.kind == WiringKind::ScriptEntry
-                && script_entry_exempts_its_symbols(ext.language.as_str()))
-                || matches!(
-                    w.kind,
-                    WiringKind::Vendored
-                        | WiringKind::TestFile
-                        // Fixture data, golden output and examples are test
-                        // material under another name, and `is_test_path` does
-                        // not know those directories — it is pinned equal to
-                        // the Python rule. Same verdict as `TestFile`, for both
-                        // the file and its symbols.
-                        | WiringKind::Fixture
-                        | WiringKind::GeneratedFile
-                        | WiringKind::StructuralExempt
-                        | WiringKind::FrameworkDecorator
-                        | WiringKind::Launcher
-                        | WiringKind::ReExportPackage
-                        // An explicit author declaration. The Python side has
-                        // honoured this since it was introduced and the kernel
-                        // did not, so a file whose author had already answered
-                        // the question was reported as dead on every build.
-                        | WiringKind::AllowUnwired
-                )
-        });
-        let is_file_exempt = is_parse_failed
-            || matches!(ext.file_liveness(), FileLiveness::NotCode { .. })
-            || exempting_wiring.is_some();
-        // What survives of a script's file-level claim for Python, JavaScript
-        // and TypeScript: every symbol but module-level variables.
-        let script_callable_claim = file_wiring.iter().copied().find(|w| {
-            w.kind == WiringKind::ScriptEntry
-                && script_entry_exempts_callables(ext.language.as_str())
-        });
-
-        // Per-symbol exemptions: a runtime, framework, or harness reaches the
-        // symbol without an explicit call site, or the language forbids the
-        // symbol from ever being marked public. Keyed by `qualified_name`,
-        // which is what the extractor writes into `target_symbol`.
-        let file_reason = if matches!(ext.parse_outcome, ParseOutcome::Fallback { .. }) {
-            Some(
-                "Declarations recovered by pattern, no call extraction — \
-                 excluded from dead code candidates"
-                    .to_string(),
-            )
-        } else if let ParseOutcome::Skipped { reason } = &ext.parse_outcome {
-            // Ahead of the `is_parse_failed` arm, which now covers this outcome
-            // and would label it "Parse failed" — the exact sentence this
-            // outcome exists to stop the map from printing about a file that
-            // was never handed to a grammar.
-            Some(format!("{reason} — excluded from dead code candidates"))
-        } else if is_parse_failed {
-            Some("Parse failed — excluded from dead code candidates".to_string())
-        } else {
-            // From the annotation that exempted the file, never merely the
-            // first one it carries: a Go `main.go`'s `ScriptEntry` no longer
-            // exempts its symbols, and naming it as their reason would say it
-            // did.
-            exempting_wiring.map(|w| w.details.clone())
-        };
-
-        // One report per graph identity. Two `#[cfg]` variants of one method —
-        // `ShutdownSignals::recv` for unix and for windows — are two extracted
-        // symbols. The later copy's qualified name is `base@<start_byte>` so
-        // each body keeps its own calls; the row is still the base. Reporting
-        // the suffix as well listed the same finding twice. The parse-error
-        // overlap is a fact about one variant's span and is taken over all of
-        // them, so the row is exempt if any variant could hide a caller.
-        let file_names: BTreeSet<&str> = ext
-            .symbols
-            .iter()
-            .map(|symbol| symbol.qualified_name.as_str())
-            .collect();
-        let mut overlaps_by_identity: HashMap<&str, bool> = HashMap::new();
         for sym in &ext.symbols {
-            let overlaps = match &ext.parse_outcome {
-                ParseOutcome::Partial { error_ranges, .. } => error_ranges.iter().any(|range| {
-                    sym.span.start_byte < range.end_byte && range.start_byte < sym.span.end_byte
-                }),
-                ParseOutcome::Clean
-                | ParseOutcome::Failed { .. }
-                | ParseOutcome::Fallback { .. }
-                | ParseOutcome::Skipped { .. } => false,
-            };
-            let identity = cfg_canonical(sym.qualified_name.as_str(), &file_names);
-            *overlaps_by_identity.entry(identity).or_default() |= overlaps;
+            let canonical = guards.canonical_identity(sym.qualified_name.as_str());
+            if canonical != sym.qualified_name.as_str() {
+                cfg_variants_by_canonical
+                    .entry(canonical)
+                    .or_default()
+                    .push(sym.qualified_name.as_str());
+            }
         }
+
         let mut reported: HashSet<&str> = HashSet::new();
 
         for sym in &ext.symbols {
@@ -3943,11 +4142,11 @@ pub fn analyze_liveness_with_coverage(
             if is_never_dead_candidate(sym.kind) || sym.name.starts_with('_') {
                 continue; // See `is_never_dead_candidate`; plus underscore-private
             }
-            let identity = cfg_canonical(sym.qualified_name.as_str(), &file_names);
-            if identity != sym.qualified_name.as_str() {
+            let canonical = guards.canonical_identity(sym.qualified_name.as_str());
+            if canonical != sym.qualified_name.as_str() {
                 continue;
             }
-            if !reported.insert(identity) {
+            if !reported.insert(canonical) {
                 continue;
             }
 
@@ -3960,10 +4159,7 @@ pub fn analyze_liveness_with_coverage(
             // No grammar ran for `Failed`/`Fallback`/`Skipped`, so there are no
             // error ranges to overlap; the file is exempt wholesale via
             // `is_parse_failed` above.
-            let overlaps_parse_error = overlaps_by_identity
-                .get(sym.qualified_name.as_str())
-                .copied()
-                .unwrap_or(false);
+            let overlaps_parse_error = guards.overlaps_parse_error(sym.qualified_name.as_str());
 
             let is_exported = sym.is_exported;
             // One lookup where six `.or_else` arms used to sit. The arms moved
@@ -3978,21 +4174,43 @@ pub fn analyze_liveness_with_coverage(
             // Nothing else spares it: not its file, not a recorded exemption,
             // not a parse error over its span. Every report branch below
             // requires this; the exempt branch is what is left.
-            let script_spared = script_callable_claim.is_some() && sym.kind != SymbolKind::Variable;
-            let unspared = !is_file_exempt
+            let script_spared = guards.script_spared(sym.kind);
+            let unspared = !guards.is_file_exempt
                 && !script_spared
                 && symbol_exemption.is_none()
                 && !overlaps_parse_error;
             let identity = dead_symbol_identity(sym, &ext.file_path);
             let language = ext.code_language();
-            let dispatch_reason = (!is_called && !is_exported && unspared)
+            let module_private = (is_exported && unspared)
+                .then(|| module_private_proof(ext, sym, &scopes, &external_bases, &supertypes))
+                .flatten();
+
+            if is_called {
+                if unspared
+                    && !guards.file_is_call_blind
+                    && (!is_exported || module_private.is_some())
+                {
+                    peel_candidates.push(PeelCandidate {
+                        ext,
+                        sym,
+                        identity,
+                        own_file_note: own_file_note.clone(),
+                        is_ambiguously_called,
+                        module_private,
+                    });
+                }
+                continue;
+            }
+
+            let dispatch_reason = (!is_exported && unspared)
                 .then(|| {
                     unconfirmed_dispatch_reason(ext, sym, &identity, &supertypes, &external_bases)
                 })
                 .flatten();
 
-            if !is_called && is_ambiguously_called && !is_exported && unspared {
-                pending.push((reports.len(), ext.file_path.as_str(), sym));
+            let report_idx = reports.len();
+            if is_ambiguously_called && !is_exported && unspared {
+                pending.push((report_idx, ext.file_path.as_str(), sym));
                 reports.push(DeadSymbolReport {
                     symbol_name: identity,
                     file_path: ext.file_path.clone(),
@@ -4011,22 +4229,8 @@ pub fn analyze_liveness_with_coverage(
                     ),
                     evidence: Some(DeadEvidence::none()),
                 });
-            } else if !is_called
-                && !is_exported
-                && unspared
-                && unresolved_names.contains(sym.name.as_str())
-            {
-                // The defect ledger, read at last. Same tier as
-                // `only_ambiguous_callers` — both mean "there is evidence
-                // something reaches this and we could not prove which" — but a
-                // distinct reason, because the two are different evidence and
-                // `only_ambiguous_callers` is a machine token three tests match
-                // exactly.
-                //
-                // Placed after the ambiguity branch so a symbol with both keeps
-                // the older, more specific token rather than silently changing
-                // what those tests observe.
-                pending.push((reports.len(), ext.file_path.as_str(), sym));
+            } else if !is_exported && unspared && unresolved_names.contains(sym.name.as_str()) {
+                pending.push((report_idx, ext.file_path.as_str(), sym));
                 reports.push(DeadSymbolReport {
                     symbol_name: identity,
                     file_path: ext.file_path.clone(),
@@ -4036,10 +4240,7 @@ pub fn analyze_liveness_with_coverage(
                     evidence: Some(DeadEvidence::none()),
                 });
             } else if let Some(reason) = dispatch_reason {
-                // Something outside the graph dispatches to it by name — a
-                // library base class, or whatever an object literal is handed
-                // to. Same tier as the namesake veto, its own reason.
-                pending.push((reports.len(), ext.file_path.as_str(), sym));
+                pending.push((report_idx, ext.file_path.as_str(), sym));
                 reports.push(DeadSymbolReport {
                     symbol_name: identity,
                     file_path: ext.file_path.clone(),
@@ -4048,20 +4249,9 @@ pub fn analyze_liveness_with_coverage(
                     exemption_reason: Some(reason),
                     evidence: Some(DeadEvidence::none()),
                 });
-            } else if !is_called && !is_exported && unspared {
-                // The corpus-level half of X6. A confident finding here means
-                // "no edge in the whole generation names this symbol" — which
-                // is only evidence when every file got to contribute its edges.
-                // While it did not, the finding stays visible (hiding it would
-                // be its own lie) but must not reach the tier `CLAUDE.md` tells
-                // agents to act on.
+            } else if !is_exported && unspared {
                 let confidence = cap(0.9);
                 if confidence > HIGHEST_DEGRADED_CONFIDENCE && !confident_tier_eligible(language) {
-                    // The evidence earned the confident tier and the language
-                    // has not. Only a row that would otherwise publish there is
-                    // touched: a coverage-capped row already says why it is
-                    // unconfirmed, and its graded confidence is the ranking
-                    // the coverage curve exists to keep.
                     reports.push(DeadSymbolReport {
                         symbol_name: identity,
                         file_path: ext.file_path.clone(),
@@ -4079,13 +4269,7 @@ pub fn analyze_liveness_with_coverage(
                         file_path: ext.file_path.clone(),
                         confidence,
                         is_exempt: false,
-                        // Most specific reason wins, matching the exempt branch
-                        // below. A symbol in a call-blind file is not merely
-                        // downstream of somebody else's coverage hole — its own
-                        // file is the hole, and the reader's next move differs:
-                        // corpus loss invites a re-index, a missing extractor
-                        // does not.
-                        exemption_reason: if file_is_call_blind {
+                        exemption_reason: if guards.file_is_call_blind {
                             Some(CALL_BLIND_REASON.to_string())
                         } else if coverage.is_complete_for(language) {
                             None
@@ -4098,15 +4282,8 @@ pub fn analyze_liveness_with_coverage(
                         evidence: None,
                     });
                 }
-            } else if let Some(proof) = (!is_called && is_exported && unspared)
-                .then(|| module_private_proof(ext, sym, &scopes, &external_bases, &supertypes))
-                .flatten()
-            {
-                // An export the manifest proves module-private. The keyword
-                // that kept it off the list is not evidence of a caller, but
-                // the language's entry-point model is not proven either, so it
-                // enters at the unconfirmed tier and never above it.
-                pending.push((reports.len(), ext.file_path.as_str(), sym));
+            } else if let Some(proof) = module_private {
+                pending.push((report_idx, ext.file_path.as_str(), sym));
                 reports.push(DeadSymbolReport {
                     symbol_name: identity,
                     file_path: ext.file_path.clone(),
@@ -4115,22 +4292,21 @@ pub fn analyze_liveness_with_coverage(
                     exemption_reason: Some(exported_unreferenced_reason(proof)),
                     evidence: Some(DeadEvidence::none()),
                 });
-            } else if !is_called {
+            } else {
                 reports.push(DeadSymbolReport {
                     symbol_name: identity,
                     file_path: ext.file_path.clone(),
                     confidence: 0.3,
                     is_exempt: true,
-                    // Most specific reason wins, so the report names the check
-                    // that actually fired rather than a file-wide blanket.
                     exemption_reason: if overlaps_parse_error {
                         Some("Symbol overlaps a tree-sitter parse error".to_string())
                     } else {
                         symbol_exemption
                             .map(str::to_string)
-                            .or_else(|| file_reason.clone())
+                            .or_else(|| guards.file_reason.clone())
                             .or_else(|| {
-                                script_callable_claim
+                                guards
+                                    .script_callable_claim
                                     .filter(|_| script_spared)
                                     .map(|w| w.details.clone())
                             })
@@ -4145,10 +4321,229 @@ pub fn analyze_liveness_with_coverage(
                     evidence: None,
                 });
             }
+
+            if !guards.file_is_call_blind {
+                if let Some(report) = reports.get(report_idx) {
+                    if !report.is_exempt {
+                        dead_confidence.insert(sym.qualified_name.clone(), report.confidence);
+                        if let Some(variants) =
+                            cfg_variants_by_canonical.get(sym.qualified_name.as_str())
+                        {
+                            for variant in variants {
+                                dead_confidence.insert((*variant).to_string(), report.confidence);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Bounded Kahn-style worklist peeling over deterministic symbol edges.
+    // A peelable symbol whose only deterministic callers are already confirmed
+    // dead is peeled into `reports` with its confidence capped by both
+    // `TRANSITIVE_DEAD_CONFIDENCE` and the minimum confidence of its callers.
+    if !dead_confidence.is_empty()
+        && !peel_candidates.is_empty()
+        && peel_candidates.len() <= crate::dead_clusters::DEAD_CLUSTER_MAX_NODES
+    {
+        let implicit_override = implicit_override_called_symbols(resolution);
+        let mut by_qualified: HashMap<&str, usize> = HashMap::with_capacity(peel_candidates.len());
+        let mut by_file_name: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
+        for (idx, cand) in peel_candidates.iter().enumerate() {
+            by_qualified.insert(cand.sym.qualified_name.as_str(), idx);
+            by_file_name
+                .entry((cand.ext.file_path.as_str(), cand.sym.name.as_str()))
+                .or_default()
+                .push(idx);
+        }
+
+        let mut callers_of: Vec<HashSet<&str>> = vec![HashSet::new(); peel_candidates.len()];
+        for edge in &resolution.edges {
+            if matches!(
+                edge.edge_kind,
+                EdgeKind::Contains | EdgeKind::Defines | EdgeKind::MemberOf | EdgeKind::Imports
+            ) {
+                continue;
+            }
+            if is_ambiguous_edge(edge)
+                || matches!(
+                    edge.resolution.as_deref(),
+                    Some(Resolution::Unresolved { .. })
+                )
+            {
+                continue;
+            }
+            if let Some(&idx) = by_qualified.get(edge.target_symbol.as_str()) {
+                callers_of[idx].insert(edge.source_symbol.as_str());
+            }
+            if let Some(short_name) = edge.target_symbol.rsplit("::").next() {
+                if let Some(indices) = by_file_name.get(&(edge.target_file.as_str(), short_name)) {
+                    for &idx in indices {
+                        callers_of[idx].insert(edge.source_symbol.as_str());
+                    }
+                }
+            }
+        }
+
+        let mut remaining_callers: Vec<usize> = vec![0; peel_candidates.len()];
+        let mut non_peelable: Vec<bool> = vec![false; peel_candidates.len()];
+        let mut dependents_of: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (idx, cand) in peel_candidates.iter().enumerate() {
+            let kept_by_override = implicit_override
+                .contains(&(cand.ext.file_path.clone(), cand.sym.name.clone()))
+                || implicit_override
+                    .contains(&(cand.ext.file_path.clone(), cand.sym.qualified_name.clone()));
+            if kept_by_override || callers_of[idx].is_empty() {
+                non_peelable[idx] = true;
+                continue;
+            }
+            remaining_callers[idx] = callers_of[idx].len();
+            for &caller in &callers_of[idx] {
+                dependents_of.entry(caller).or_default().push(idx);
+            }
+        }
+        for deps in dependents_of.values_mut() {
+            deps.sort_unstable();
+        }
+
+        let mut worklist: VecDeque<String> = dead_confidence.keys().cloned().collect();
+        let mut min_caller_conf: Vec<f32> = vec![f32::INFINITY; peel_candidates.len()];
+        let mut peeled: Vec<bool> = vec![false; peel_candidates.len()];
+        let mut steps = 0usize;
+        let max_steps = crate::dead_clusters::DEAD_CLUSTER_MAX_NODES;
+
+        while let Some(dead_caller) = worklist.pop_front() {
+            if steps >= max_steps {
+                break;
+            }
+            steps += 1;
+            let caller_conf = dead_confidence
+                .get(&dead_caller)
+                .copied()
+                .unwrap_or(TRANSITIVE_DEAD_CONFIDENCE);
+            let Some(deps) = dependents_of.get(dead_caller.as_str()) else {
+                continue;
+            };
+            for &idx in deps {
+                if non_peelable[idx] || peeled[idx] {
+                    continue;
+                }
+                min_caller_conf[idx] = min_caller_conf[idx].min(caller_conf);
+                remaining_callers[idx] = remaining_callers[idx].saturating_sub(1);
+                if remaining_callers[idx] > 0 {
+                    continue;
+                }
+                peeled[idx] = true;
+
+                let cand = &peel_candidates[idx];
+                let language = cand.ext.code_language();
+                let cap = |confidence: f32| coverage.cap_for(language, confidence);
+                let upstream_cap = min_caller_conf[idx];
+                let dispatch_reason = (!cand.sym.is_exported)
+                    .then(|| {
+                        unconfirmed_dispatch_reason(
+                            cand.ext,
+                            cand.sym,
+                            &cand.identity,
+                            &supertypes,
+                            &external_bases,
+                        )
+                    })
+                    .flatten();
+
+                let report_idx = reports.len();
+                let report = if cand.is_ambiguously_called && !cand.sym.is_exported {
+                    pending.push((report_idx, cand.ext.file_path.as_str(), cand.sym));
+                    DeadSymbolReport {
+                        symbol_name: cand.identity.clone(),
+                        file_path: cand.ext.file_path.clone(),
+                        confidence: cap(0.4).min(upstream_cap),
+                        is_exempt: false,
+                        exemption_reason: Some(
+                            if dispatch_only.contains(&(
+                                cand.ext.file_path.clone(),
+                                cand.sym.qualified_name.clone(),
+                            )) || dispatch_only
+                                .contains(&(cand.ext.file_path.clone(), cand.sym.name.clone()))
+                            {
+                                REACHED_BY_DISPATCH
+                            } else {
+                                "only_ambiguous_callers"
+                            }
+                            .to_string(),
+                        ),
+                        evidence: Some(DeadEvidence::none()),
+                    }
+                } else if !cand.sym.is_exported && unresolved_names.contains(cand.sym.name.as_str())
+                {
+                    pending.push((report_idx, cand.ext.file_path.as_str(), cand.sym));
+                    DeadSymbolReport {
+                        symbol_name: cand.identity.clone(),
+                        file_path: cand.ext.file_path.clone(),
+                        confidence: cap(0.4).min(upstream_cap),
+                        is_exempt: false,
+                        exemption_reason: Some(UNRESOLVED_NAMESAKE_REASON.to_string()),
+                        evidence: Some(DeadEvidence::none()),
+                    }
+                } else if let Some(reason) = dispatch_reason {
+                    pending.push((report_idx, cand.ext.file_path.as_str(), cand.sym));
+                    DeadSymbolReport {
+                        symbol_name: cand.identity.clone(),
+                        file_path: cand.ext.file_path.clone(),
+                        confidence: cap(0.4).min(upstream_cap),
+                        is_exempt: false,
+                        exemption_reason: Some(reason),
+                        evidence: Some(DeadEvidence::none()),
+                    }
+                } else if let Some(proof) = cand.module_private {
+                    pending.push((report_idx, cand.ext.file_path.as_str(), cand.sym));
+                    DeadSymbolReport {
+                        symbol_name: cand.identity.clone(),
+                        file_path: cand.ext.file_path.clone(),
+                        confidence: cap(UNPROVEN_TIER_CONFIDENCE).min(upstream_cap),
+                        is_exempt: false,
+                        exemption_reason: Some(exported_unreferenced_reason(proof)),
+                        evidence: Some(DeadEvidence::none()),
+                    }
+                } else {
+                    let confidence = cap(TRANSITIVE_DEAD_CONFIDENCE).min(upstream_cap);
+                    let reason = if coverage.is_complete_for(language) {
+                        ONLY_DEAD_CALLERS_REASON.to_string()
+                    } else {
+                        with_file_note(COVERAGE_LOSS_REASON.to_string(), &cand.own_file_note)
+                    };
+                    pending.push((report_idx, cand.ext.file_path.as_str(), cand.sym));
+                    DeadSymbolReport {
+                        symbol_name: cand.identity.clone(),
+                        file_path: cand.ext.file_path.clone(),
+                        confidence,
+                        is_exempt: false,
+                        exemption_reason: Some(reason),
+                        evidence: Some(DeadEvidence::none()),
+                    }
+                };
+
+                let published_conf = report.confidence;
+                reports.push(report);
+
+                dead_confidence.insert(cand.sym.qualified_name.clone(), published_conf);
+                worklist.push_back(cand.sym.qualified_name.clone());
+                if let Some(variants) =
+                    cfg_variants_by_canonical.get(cand.sym.qualified_name.as_str())
+                {
+                    for variant in variants {
+                        dead_confidence.insert((*variant).to_string(), published_conf);
+                        worklist.push_back((*variant).to_string());
+                    }
+                }
+            }
         }
     }
 
     attach_site_evidence(extractions, resolution, &mut reports, &pending);
+
+    let peeled_dead_names: BTreeSet<String> = dead_confidence.into_keys().collect();
 
     LivenessOutcome {
         reports,
@@ -4158,6 +4553,7 @@ pub fn analyze_liveness_with_coverage(
             .iter()
             .map(|name| name.to_string())
             .collect(),
+        peeled_dead_names,
     }
 }
 
@@ -4211,6 +4607,7 @@ mod tests {
             body_signature: None,
             declaration_hash: None,
             return_type: None,
+            php_namespace: None,
         }
     }
 
@@ -4453,6 +4850,7 @@ mod tests {
             resolution: None,
             details: None,
             evidence: None,
+            access_mode: None,
         }
     }
 
@@ -4527,7 +4925,7 @@ mod tests {
             source_symbol: "g.py::caller".to_string(),
             callee_name: "helper".to_string(),
             kind: UnresolvedKind::Call,
-            resolution,
+            resolution: std::sync::Arc::new(resolution),
             class: devmap_resolve::model::UnresolvedClass::Unresolved,
             receiver: None,
             site: None,
@@ -4702,5 +5100,88 @@ mod tests {
             reason.contains("src/Cap.svelte is charged as partially parsed"),
             "{lonely:?}"
         );
+    }
+
+    #[test]
+    fn module_private_proof_covers_python_c_cpp_and_csharp_app_manifests() {
+        let check = |manifest_path: &str, manifest_src: &str, code_path: &str, code_src: &str| {
+            let exts = vec![
+                devmap_extract::extract_file(manifest_path, manifest_src),
+                devmap_extract::extract_file(code_path, code_src),
+            ];
+            let scopes = manifest_scopes(&exts);
+            let sym = exts[1]
+                .symbols
+                .iter()
+                .find(|s| s.name == "helper")
+                .expect("helper symbol extracted");
+            module_private_proof(&exts[1], sym, &scopes, &HashMap::new(), &HashMap::new()).is_some()
+        };
+
+        // Python
+        assert!(check(
+            "svc/pyproject.toml",
+            "[project]\nname = \"svc\"\nversion = \"0.1.0\"\n",
+            "svc/app.py",
+            "def helper():\n    return 1\n",
+        ));
+        assert!(!check(
+            "lib/pyproject.toml",
+            "[project]\nname = \"lib\"\n\n[build-system]\nrequires = [\"hatchling\"]\n",
+            "lib/app.py",
+            "def helper():\n    return 1\n",
+        ));
+        assert!(!check(
+            "bad/pyproject.toml",
+            "[project\nname = ",
+            "bad/app.py",
+            "def helper():\n    return 1\n",
+        ));
+
+        // C & C++
+        assert!(check(
+            "capp/CMakeLists.txt",
+            "cmake_minimum_required(VERSION 3.20)\nadd_executable(capp main.c)\n",
+            "capp/util.c",
+            "int helper(void) { return 1; }\n",
+        ));
+        assert!(check(
+            "cppapp/CMakeLists.txt",
+            "cmake_minimum_required(VERSION 3.20)\nadd_executable(cppapp main.cpp)\n",
+            "cppapp/util.cpp",
+            "int helper() { return 1; }\n",
+        ));
+        assert!(!check(
+            "clib/CMakeLists.txt",
+            "add_library(clib STATIC util.c)\n",
+            "clib/util.c",
+            "int helper(void) { return 1; }\n",
+        ));
+        assert!(!check(
+            "cbad/CMakeLists.txt",
+            "add_executable(cbad main.c\n",
+            "cbad/util.c",
+            "int helper(void) { return 1; }\n",
+        ));
+
+        // C#
+        assert!(check(
+            "csapp/App.csproj",
+            "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><OutputType>Exe</OutputType></PropertyGroup></Project>",
+            "csapp/Util.cs",
+            "public class Util { public static int helper() => 1; }\n",
+        ));
+        assert!(!check(
+            "cslib/Lib.csproj",
+            "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><OutputType>Library</OutputType></PropertyGroup></Project>",
+            "cslib/Util.cs",
+            "public class Util { public static int helper() => 1; }\n",
+        ));
+        assert!(!check(
+            "csbad/Bad.csproj",
+            "<Project><PropertyGroup><OutputType>Exe",
+            "csbad/Util.cs",
+            "public class Util { public static int helper() => 1; }\n",
+        ));
     }
 }

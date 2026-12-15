@@ -14,6 +14,7 @@
 
 use crate::model::*;
 use devmap_extract::model::*;
+use devmap_extract::{PackageBoundary, PackageManifestSet};
 use devmap_resolve::model::*;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -25,6 +26,20 @@ const MAX_LOCAL_ROUNDS: usize = 50;
 /// Modularity gains below this are treated as noise rather than improvements,
 /// so float jitter cannot flip a tie and break determinism.
 const MIN_GAIN: f64 = 1e-12;
+/// Bounded edge weight for edges touching a synthetic contract boundary node
+/// (`contract:<path>`). Strictly positive so shared contracts connect
+/// subsystems in the graph, yet small enough that internal subsystem edges
+/// (weight 1.0 each) keep unrelated modules from collapsing into one cluster.
+const CONTRACT_EDGE_WEIGHT: f64 = 0.25;
+
+fn is_contract_node(path: &str) -> bool {
+    path.starts_with(devmap_resolve::resolver::CONTRACT_NODE_PREFIX)
+}
+/// Minimum indexed file count inside one declared package before bounded
+/// internal Louvain sub-clustering is emitted on its [`CommunityReport`].
+const LARGE_PACKAGE_SUBCLUSTER_THRESHOLD: usize = 32;
+/// Maximum internal sub-clusters retained per large package.
+const SUB_CLUSTER_CAP: usize = 12;
 
 /// Undirected weighted graph over dense node indices.
 ///
@@ -64,12 +79,38 @@ pub fn detect_communities(
     extractions: &[Extraction],
     resolution: &ResolutionResult,
 ) -> CommunityDetection {
+    detect_communities_with_packages(extractions, resolution, None)
+}
+
+/// Detect communities anchored to declared non-root package boundaries when
+/// `packages` is supplied.
+///
+/// Every non-root package that owns at least one file becomes one primary
+/// community (preventing single-crate / single-module fragmentation across
+/// leaf directories). Packages at or above [`LARGE_PACKAGE_SUBCLUSTER_THRESHOLD`]
+/// files run bounded Louvain sub-clustering on their induced subgraph to expose
+/// internal structure without consuming extra top-level slots. Files outside
+/// any non-root package fall back to standard Louvain + connectivity
+/// partitioning on their induced subgraph.
+pub fn detect_communities_with_packages(
+    extractions: &[Extraction],
+    resolution: &ResolutionResult,
+    packages: Option<&PackageManifestSet>,
+) -> CommunityDetection {
     // Sorted node index; ordering is the determinism anchor for everything below.
     let mut names: BTreeSet<String> = BTreeSet::new();
     for ext in extractions {
-        names.insert(ext.file_path.clone());
+        if !devmap_extract::languages::is_test_path(&ext.file_path) {
+            names.insert(ext.file_path.clone());
+        }
     }
     for edge in &resolution.edges {
+        if devmap_extract::languages::is_test_path(&edge.source_file)
+            || devmap_extract::languages::is_test_path(&edge.target_file)
+            || (edge.source_file == edge.target_file && is_contract_node(&edge.source_file))
+        {
+            continue;
+        }
         names.insert(edge.source_file.clone());
         names.insert(edge.target_file.clone());
     }
@@ -89,7 +130,10 @@ pub fn detect_communities(
 
     // Edge weight is call multiplicity: every resolved edge between two files
     // adds one, so heavily-coupled file pairs resist being split apart.
+    // Directed inbound callers are tracked alongside so `emit` can rank
+    // cross-community boundary hubs independently of alphabetical member order.
     let mut weights: BTreeMap<(usize, usize), f64> = BTreeMap::new();
+    let mut inbound_callers: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); names.len()];
     for edge in &resolution.edges {
         let (Some(&s), Some(&t)) = (
             index.get(edge.source_file.as_str()),
@@ -100,8 +144,14 @@ pub fn detect_communities(
         if s == t {
             continue; // Self-calls carry no partitioning information.
         }
+        inbound_callers[t].insert(s);
         let key = if s < t { (s, t) } else { (t, s) };
-        *weights.entry(key).or_insert(0.0) += 1.0;
+        if is_contract_node(&edge.source_file) || is_contract_node(&edge.target_file) {
+            let entry = weights.entry(key).or_insert(0.0);
+            *entry = (*entry + CONTRACT_EDGE_WEIGHT).min(CONTRACT_EDGE_WEIGHT);
+        } else {
+            *weights.entry(key).or_insert(0.0) += 1.0;
+        }
     }
 
     let mut adj: Vec<BTreeMap<usize, f64>> = vec![BTreeMap::new(); names.len()];
@@ -111,11 +161,122 @@ pub fn detect_communities(
     }
     let base = Graph { adj };
 
-    let (partition, converged) = louvain(&base, MAX_PASSES, MAX_LOCAL_ROUNDS);
-    let partition = split_disconnected(&base, &partition);
+    let Some(pkg_set) = packages.filter(|set| set.has_non_root_packages()) else {
+        let (partition, converged) = louvain(&base, MAX_PASSES, MAX_LOCAL_ROUNDS);
+        let partition = split_disconnected(&base, &partition);
+        return CommunityDetection {
+            communities: emit(&names, &base, &inbound_callers, &partition),
+            degraded: (!converged).then(|| {
+                format!(
+                    "community detection stopped at its iteration ceiling \
+                     ({MAX_PASSES} passes / {MAX_LOCAL_ROUNDS} local rounds) before the \
+                     partition settled; communities are best-effort"
+                )
+            }),
+        };
+    };
+
+    let mut owned: BTreeMap<String, (&PackageBoundary, Vec<usize>)> = BTreeMap::new();
+    let mut unowned: Vec<usize> = Vec::new();
+    for (node_id, path) in names.iter().enumerate() {
+        if let Some(pkg) = pkg_set.owner_of(path) {
+            owned
+                .entry(pkg.package_id.clone())
+                .or_insert_with(|| (pkg, Vec::new()))
+                .1
+                .push(node_id);
+        } else {
+            unowned.push(node_id);
+        }
+    }
+
+    let mut all_converged = true;
+    let mut reports: Vec<CommunityReport> = Vec::new();
+
+    for (pkg, node_ids) in owned.into_values() {
+        let members: Vec<String> = node_ids.iter().map(|&id| names[id].clone()).collect();
+        let ids: BTreeSet<usize> = node_ids.iter().copied().collect();
+        let cohesion_score = compute_cohesion(&base, &ids);
+
+        let sub_clusters = if node_ids.len() >= LARGE_PACKAGE_SUBCLUSTER_THRESHOLD {
+            let sub_graph = induced_subgraph(&base, &node_ids);
+            let (sub_part, sub_converged) = louvain(&sub_graph, MAX_PASSES, MAX_LOCAL_ROUNDS);
+            all_converged &= sub_converged;
+            let sub_part = split_disconnected(&sub_graph, &sub_part);
+            build_sub_clusters(&names, &node_ids, &sub_graph, &sub_part)
+        } else {
+            Vec::new()
+        };
+
+        reports.push(CommunityReport {
+            community_id: 0,
+            name: pkg.name.clone(),
+            members,
+            cohesion_score,
+            package_root: Some(pkg.root_dir.clone()),
+            package_id: Some(pkg.package_id.clone()),
+            ecosystem: Some(pkg.ecosystem.clone()),
+            sub_clusters,
+            dominant_area: None,
+            member_centrality: Vec::new(),
+        });
+    }
+
+    if !unowned.is_empty() {
+        let sub_graph = induced_subgraph(&base, &unowned);
+        let (sub_part, sub_converged) = louvain(&sub_graph, MAX_PASSES, MAX_LOCAL_ROUNDS);
+        all_converged &= sub_converged;
+        let sub_part = split_disconnected(&sub_graph, &sub_part);
+
+        let mut grouped: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for (local_idx, &comm) in sub_part.iter().enumerate() {
+            grouped.entry(comm).or_default().push(unowned[local_idx]);
+        }
+        for group_nodes in grouped.into_values() {
+            let members: Vec<String> = group_nodes.iter().map(|&id| names[id].clone()).collect();
+            let ids: BTreeSet<usize> = group_nodes.iter().copied().collect();
+            let cohesion_score = compute_cohesion(&base, &ids);
+            reports.push(CommunityReport {
+                community_id: 0,
+                name: String::new(),
+                members,
+                cohesion_score,
+                package_root: None,
+                package_id: None,
+                ecosystem: None,
+                sub_clusters: Vec::new(),
+                dominant_area: None,
+                member_centrality: Vec::new(),
+            });
+        }
+    }
+
+    // Deterministic canonical ordering across all communities (R4).
+    reports.sort_by(|a, b| {
+        a.members
+            .cmp(&b.members)
+            .then_with(|| a.package_id.cmp(&b.package_id))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    for (i, report) in reports.iter_mut().enumerate() {
+        let id = (i + 1) as u32;
+        report.community_id = id;
+        if report.name.is_empty() {
+            report.name = format!("community-{id}");
+        }
+        let ids: BTreeSet<usize> = report
+            .members
+            .iter()
+            .filter_map(|m| index.get(m.as_str()).copied())
+            .collect();
+        report.dominant_area = dominant_directory_area(&report.members);
+        report.member_centrality =
+            rank_member_centrality(&report.members, &ids, &index, &base, &inbound_callers);
+    }
+
     CommunityDetection {
-        communities: emit(&names, &base, &partition),
-        degraded: (!converged).then(|| {
+        communities: reports,
+        degraded: (!all_converged).then(|| {
             format!(
                 "community detection stopped at its iteration ceiling \
                  ({MAX_PASSES} passes / {MAX_LOCAL_ROUNDS} local rounds) before the \
@@ -123,6 +284,125 @@ pub fn detect_communities(
             )
         }),
     }
+}
+
+fn induced_subgraph(base: &Graph, nodes: &[usize]) -> Graph {
+    let mut local_index: BTreeMap<usize, usize> = BTreeMap::new();
+    for (local, &global) in nodes.iter().enumerate() {
+        local_index.insert(global, local);
+    }
+    let mut adj: Vec<BTreeMap<usize, f64>> = vec![BTreeMap::new(); nodes.len()];
+    for (local_a, &global_a) in nodes.iter().enumerate() {
+        for (&global_b, &w) in &base.adj[global_a] {
+            if let Some(&local_b) = local_index.get(&global_b) {
+                if local_a != local_b {
+                    adj[local_a].insert(local_b, w);
+                }
+            }
+        }
+    }
+    Graph { adj }
+}
+
+fn compute_cohesion(graph: &Graph, ids: &BTreeSet<usize>) -> f32 {
+    let mut internal = 0.0f64;
+    let mut external = 0.0f64;
+    for &node in ids {
+        for (&other, &w) in &graph.adj[node] {
+            if other == node {
+                continue;
+            }
+            if ids.contains(&other) {
+                internal += w;
+            } else {
+                external += w;
+            }
+        }
+    }
+    internal /= 2.0;
+    let denominator = internal + external;
+    if denominator > 0.0 {
+        ((internal / denominator) as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+fn common_parent_area(members: &[String]) -> String {
+    let parents: Vec<Vec<&str>> = members
+        .iter()
+        .map(|path| {
+            let parent = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+            if parent.is_empty() {
+                Vec::new()
+            } else {
+                parent.split('/').collect()
+            }
+        })
+        .collect();
+    let Some(first) = parents.first() else {
+        return ".".to_string();
+    };
+    let mut shared = first.clone();
+    for parts in parents.iter().skip(1) {
+        let n = shared
+            .iter()
+            .zip(parts.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        shared.truncate(n);
+        if shared.is_empty() {
+            return ".".to_string();
+        }
+    }
+    if shared.is_empty() {
+        ".".to_string()
+    } else {
+        shared.join("/")
+    }
+}
+
+fn build_sub_clusters(
+    names: &[String],
+    node_ids: &[usize],
+    sub_graph: &Graph,
+    sub_part: &[usize],
+) -> Vec<SubClusterReport> {
+    let mut grouped: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (local_idx, &comm) in sub_part.iter().enumerate() {
+        grouped.entry(comm).or_default().push(local_idx);
+    }
+    let mut clusters: Vec<SubClusterReport> = grouped
+        .into_values()
+        .filter(|locals| locals.len() >= 2)
+        .map(|locals| {
+            let members: Vec<String> = locals
+                .iter()
+                .map(|&local| names[node_ids[local]].clone())
+                .collect();
+            let local_set: BTreeSet<usize> = locals.into_iter().collect();
+            let cohesion_score = compute_cohesion(sub_graph, &local_set);
+            let area = common_parent_area(&members);
+            SubClusterReport {
+                name: String::new(),
+                area,
+                members,
+                cohesion_score,
+            }
+        })
+        .collect();
+    clusters.sort_by(|a, b| {
+        b.members
+            .len()
+            .cmp(&a.members.len())
+            .then_with(|| a.area.cmp(&b.area))
+            .then_with(|| a.members.cmp(&b.members))
+    });
+    clusters.truncate(SUB_CLUSTER_CAP);
+    for (idx, cluster) in clusters.iter_mut().enumerate() {
+        cluster.name = format!("subcluster-{}", idx + 1);
+    }
+    clusters
 }
 
 /// Multi-level Louvain. Returns a community label per node of `graph`, and
@@ -316,8 +596,93 @@ fn split_disconnected(graph: &Graph, community: &[usize]) -> Vec<usize> {
     out
 }
 
+/// Parent directory of a repo-relative path, or `None` for repository-root files.
+fn member_directory(path: &str) -> Option<String> {
+    let normalized = path.replace('\\', "/");
+    let (dir, _) = normalized.rsplit_once('/')?;
+    if dir.is_empty() || dir == "." {
+        None
+    } else {
+        Some(dir.to_string())
+    }
+}
+
+/// Dominant directory area for a community, preferring production files over
+/// test files when any production files are present. Ties break lexicographically.
+fn dominant_directory_area(members: &[String]) -> Option<String> {
+    let prod: Vec<&String> = members
+        .iter()
+        .filter(|path| !devmap_extract::languages::is_test_path(path))
+        .collect();
+    let pool: Vec<&String> = if prod.is_empty() {
+        members.iter().collect()
+    } else {
+        prod
+    };
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for path in pool {
+        if let Some(dir) = member_directory(path) {
+            *counts.entry(dir).or_insert(0) += 1;
+        }
+    }
+    counts
+        .into_iter()
+        .max_by(|(dir_a, count_a), (dir_b, count_b)| {
+            count_a.cmp(count_b).then_with(|| dir_b.cmp(dir_a))
+        })
+        .map(|(dir, _)| dir)
+}
+
+/// Members ranked by architectural centrality: cross-community inbound degree
+/// descending, then internal degree descending, then path ascending, so a
+/// boundary hub ranks first however its name sorts.
+fn rank_member_centrality(
+    members: &[String],
+    ids: &BTreeSet<usize>,
+    index: &BTreeMap<&str, usize>,
+    graph: &Graph,
+    inbound_callers: &[BTreeSet<usize>],
+) -> Vec<CommunityMemberCentrality> {
+    let mut ranked: Vec<CommunityMemberCentrality> = Vec::with_capacity(members.len());
+    for path in members {
+        let Some(&node) = index.get(path.as_str()) else {
+            continue;
+        };
+        let internal_degree = graph.adj[node]
+            .keys()
+            .filter(|&&other| other != node && ids.contains(&other))
+            .count() as u32;
+        let cross_community_inbound_degree = inbound_callers
+            .get(node)
+            .map(|callers| {
+                callers
+                    .iter()
+                    .filter(|caller| !ids.contains(caller))
+                    .count() as u32
+            })
+            .unwrap_or(0);
+        ranked.push(CommunityMemberCentrality {
+            path: path.clone(),
+            internal_degree,
+            cross_community_inbound_degree,
+        });
+    }
+    ranked.sort_by(|a, b| {
+        b.cross_community_inbound_degree
+            .cmp(&a.cross_community_inbound_degree)
+            .then_with(|| b.internal_degree.cmp(&a.internal_degree))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    ranked
+}
+
 /// Build reports, ordered by first member path so ids are stable (R4).
-fn emit(names: &[String], graph: &Graph, community: &[usize]) -> Vec<CommunityReport> {
+fn emit(
+    names: &[String],
+    graph: &Graph,
+    inbound_callers: &[BTreeSet<usize>],
+    community: &[usize],
+) -> Vec<CommunityReport> {
     let mut grouped: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
     for (node, &c) in community.iter().enumerate() {
         grouped.entry(c).or_default().insert(names[node].clone());
@@ -350,7 +715,10 @@ fn emit(names: &[String], graph: &Graph, community: &[usize]) -> Vec<CommunityRe
             // flattering 1.0 — an unmeasurable value must not read as a perfect one.
             let mut internal = 0.0f64;
             let mut external = 0.0f64;
-            for &node in &ids {
+            for path in &members {
+                let Some(&node) = index.get(path.as_str()) else {
+                    continue;
+                };
                 for (&other, &w) in &graph.adj[node] {
                     if other == node {
                         continue;
@@ -362,6 +730,8 @@ fn emit(names: &[String], graph: &Graph, community: &[usize]) -> Vec<CommunityRe
                     }
                 }
             }
+            let member_centrality =
+                rank_member_centrality(&members, &ids, &index, graph, inbound_callers);
             internal /= 2.0;
             let denominator = internal + external;
             let cohesion_score = if denominator > 0.0 {
@@ -370,12 +740,19 @@ fn emit(names: &[String], graph: &Graph, community: &[usize]) -> Vec<CommunityRe
                 0.0
             };
 
+            let dominant_area = dominant_directory_area(&members);
             let id = (i + 1) as u32;
             CommunityReport {
                 community_id: id,
                 name: format!("community-{}", id),
                 members,
                 cohesion_score: cohesion_score.clamp(0.0, 1.0),
+                dominant_area,
+                member_centrality,
+                package_root: None,
+                package_id: None,
+                ecosystem: None,
+                sub_clusters: Vec::new(),
             }
         })
         .collect()
@@ -441,5 +818,260 @@ mod ceiling_tests {
         let (labels, converged) = louvain(&graph, MAX_PASSES, MAX_LOCAL_ROUNDS);
         assert_eq!(labels.len(), 3);
         assert!(converged, "nothing to optimise is a complete answer");
+    }
+
+    fn extraction_for(path: &str) -> Extraction {
+        serde_json::from_value(serde_json::json!({
+            "file_path": path,
+            "language": "rust",
+            "content_hash": 0,
+            "parse_outcome": "Clean",
+            "symbols": [],
+            "imports": [],
+            "calls": []
+        }))
+        .expect("minimal extraction")
+    }
+
+    fn call_edge(source: &str, target: &str) -> ResolvedEdge {
+        ResolvedEdge {
+            source_file: source.to_string(),
+            target_file: target.to_string(),
+            source_symbol: format!("{source}::f"),
+            target_symbol: format!("{target}::g"),
+            edge_kind: EdgeKind::Calls,
+            confidence: Confidence::DETERMINISTIC,
+            resolution: None,
+            details: None,
+            evidence: None,
+            access_mode: None,
+        }
+    }
+
+    fn resolution_with_edges(edges: Vec<ResolvedEdge>) -> ResolutionResult {
+        ResolutionResult {
+            edges,
+            receiver_types: BTreeMap::new(),
+            reexport_chains: BTreeMap::new(),
+            unresolved: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn detect_communities_excludes_canonical_and_plural_test_paths() {
+        let extractions = vec![
+            extraction_for("src/auth/login.rs"),
+            extraction_for("src/auth/session.rs"),
+            extraction_for("src/billing/invoice.rs"),
+            extraction_for("src/billing/ledger.rs"),
+            extraction_for("tests/integration.rs"),
+            extraction_for("src/auth/login_tests.rs"),
+            extraction_for("src/billing/invoice.tests.ts"),
+            extraction_for("src/billing/ledger-tests.js"),
+        ];
+        let resolution = resolution_with_edges(vec![
+            // Real production edges within two separate subsystems.
+            call_edge("src/auth/login.rs", "src/auth/session.rs"),
+            call_edge("src/billing/invoice.rs", "src/billing/ledger.rs"),
+            // Test files bridging both subsystems — must not enter the graph.
+            call_edge("tests/integration.rs", "src/auth/login.rs"),
+            call_edge("tests/integration.rs", "src/billing/invoice.rs"),
+            call_edge("src/auth/login_tests.rs", "src/auth/login.rs"),
+            call_edge("src/billing/invoice.tests.ts", "src/billing/invoice.rs"),
+            call_edge("src/billing/ledger-tests.js", "src/billing/ledger.rs"),
+        ]);
+
+        let result = detect_communities(&extractions, &resolution);
+        assert!(result.degraded.is_none());
+        let all_members: Vec<&str> = result
+            .communities
+            .iter()
+            .flat_map(|c| c.members.iter().map(String::as_str))
+            .collect();
+        assert!(
+            all_members
+                .iter()
+                .all(|m| !devmap_extract::languages::is_test_path(m)),
+            "test files leaked into communities: {all_members:?}"
+        );
+        assert_eq!(result.communities.len(), 2);
+        assert_eq!(
+            result.communities[0].members,
+            vec![
+                "src/auth/login.rs".to_string(),
+                "src/auth/session.rs".to_string()
+            ]
+        );
+        assert_eq!(
+            result.communities[1].members,
+            vec![
+                "src/billing/invoice.rs".to_string(),
+                "src/billing/ledger.rs".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn detect_communities_on_test_only_corpus_returns_empty() {
+        let extractions = vec![
+            extraction_for("tests/it.rs"),
+            extraction_for("src/foo_tests.rs"),
+        ];
+        let resolution = resolution_with_edges(vec![call_edge("tests/it.rs", "src/foo_tests.rs")]);
+        let result = detect_communities(&extractions, &resolution);
+        assert!(result.communities.is_empty());
+        assert!(result.degraded.is_none());
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn contract_edges_have_bounded_weight_and_preserve_distinct_subsystems() {
+        use std::sync::Arc;
+
+        let go_files = ["go/a.go", "go/b.go", "go/c.go", "go/d.go"];
+        let rust_files = ["rust/a.rs", "rust/b.rs", "rust/c.rs", "rust/d.rs"];
+        let extractions: Vec<Extraction> = go_files
+            .iter()
+            .map(|p| devmap_extract::extract_file(p, "package go_pkg\n"))
+            .chain(
+                rust_files
+                    .iter()
+                    .map(|p| devmap_extract::extract_file(p, "pub fn f() {}\n")),
+            )
+            .collect();
+
+        let mut edges = Vec::new();
+        for clique in [&go_files, &rust_files] {
+            for i in 0..clique.len() {
+                for j in (i + 1)..clique.len() {
+                    edges.push(ResolvedEdge::resolved(
+                        clique[i].to_string(),
+                        clique[j].to_string(),
+                        clique[i].to_string(),
+                        clique[j].to_string(),
+                        EdgeKind::Imports,
+                        Arc::new(Resolution::SamePackage {
+                            target_symbol: clique[j].to_string(),
+                            target_file: clique[j].to_string(),
+                            package_name: "pkg".to_string(),
+                        }),
+                        None,
+                    ));
+                }
+            }
+        }
+        let contract = "contract:protocols/example/wire.v1.json".to_string();
+        for consumer in ["go/a.go", "rust/a.rs"] {
+            edges.push(ResolvedEdge::resolved(
+                consumer.to_string(),
+                contract.clone(),
+                consumer.to_string(),
+                contract.clone(),
+                EdgeKind::DependsOn,
+                Arc::new(Resolution::Structural {
+                    target_symbol: contract.clone(),
+                    target_file: contract.clone(),
+                }),
+                None,
+            ));
+        }
+
+        let resolution = ResolutionResult {
+            edges,
+            receiver_types: BTreeMap::new(),
+            reexport_chains: BTreeMap::new(),
+            unresolved: Vec::new(),
+        };
+        let detected = detect_communities(&extractions, &resolution);
+        assert!(detected.degraded.is_none());
+        assert!(
+            detected.communities.len() >= 2,
+            "bounded contract edge weight should not collapse distinct cliques: {:?}",
+            detected.communities
+        );
+    }
+
+    #[test]
+    fn emit_ranks_cross_community_hubs_and_dominant_area_independently_of_alphabetical_order() {
+        // Community 0 has an alphabetically first test file (`a_tests/test_helper.rs`),
+        // a middle internal helper (`lib/src/alpha.rs`), and a late-alphabet boundary
+        // hub (`lib/src/zebra_api.rs`) called from two files in Community 1.
+        let names = vec![
+            "a_tests/test_helper.rs".to_string(),
+            "app/src/caller_one.rs".to_string(),
+            "app/src/caller_two.rs".to_string(),
+            "lib/src/alpha.rs".to_string(),
+            "lib/src/zebra_api.rs".to_string(),
+        ];
+        // Community 0: indices 0, 3, 4; Community 1: indices 1, 2.
+        let community = vec![0, 1, 1, 0, 0];
+        let mut adj: Vec<BTreeMap<usize, f64>> = vec![BTreeMap::new(); names.len()];
+        // Internal edges inside Community 0: alpha <-> zebra_api, test_helper <-> alpha.
+        adj[3].insert(4, 1.0);
+        adj[4].insert(3, 1.0);
+        adj[0].insert(3, 1.0);
+        adj[3].insert(0, 1.0);
+        // Internal edge inside Community 1: caller_one <-> caller_two.
+        adj[1].insert(2, 1.0);
+        adj[2].insert(1, 1.0);
+        // Cross-community edges: caller_one -> zebra_api, caller_two -> zebra_api.
+        adj[1].insert(4, 1.0);
+        adj[4].insert(1, 1.0);
+        adj[2].insert(4, 1.0);
+        adj[4].insert(2, 1.0);
+        let graph = Graph { adj };
+
+        let mut inbound_callers: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); names.len()];
+        inbound_callers[4].insert(1);
+        inbound_callers[4].insert(2);
+        inbound_callers[4].insert(3); // internal caller (must not count as cross-community)
+
+        let reports = emit(&names, &graph, &inbound_callers, &community);
+        assert_eq!(reports.len(), 2);
+
+        let lib_comm = reports
+            .iter()
+            .find(|c| c.members.iter().any(|m| m == "lib/src/zebra_api.rs"))
+            .expect("library community present");
+        // Alphabetical first member is a test file, but dominant_area picks production `lib/src`.
+        assert_eq!(lib_comm.members[0], "a_tests/test_helper.rs");
+        assert_eq!(lib_comm.dominant_area.as_deref(), Some("lib/src"));
+
+        // `zebra_api.rs` ranks first despite sorting last alphabetically because it has
+        // 2 cross-community inbound callers; `alpha.rs` ranks second by internal_degree (2 vs 1).
+        assert_eq!(
+            lib_comm.member_centrality,
+            vec![
+                CommunityMemberCentrality {
+                    path: "lib/src/zebra_api.rs".to_string(),
+                    internal_degree: 1,
+                    cross_community_inbound_degree: 2,
+                },
+                CommunityMemberCentrality {
+                    path: "lib/src/alpha.rs".to_string(),
+                    internal_degree: 2,
+                    cross_community_inbound_degree: 0,
+                },
+                CommunityMemberCentrality {
+                    path: "a_tests/test_helper.rs".to_string(),
+                    internal_degree: 1,
+                    cross_community_inbound_degree: 0,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn dominant_directory_area_breaks_ties_lexicographically() {
+        let members = vec![
+            "z_pkg/one.rs".to_string(),
+            "a_pkg/one.rs".to_string(),
+            "tests/t1.rs".to_string(),
+            "tests/t2.rs".to_string(),
+            "tests/t3.rs".to_string(),
+        ];
+        // Test directory has 3 files, but production directories win; tie between
+        // `a_pkg` and `z_pkg` breaks lexicographically to `a_pkg`.
+        assert_eq!(dominant_directory_area(&members).as_deref(), Some("a_pkg"));
     }
 }

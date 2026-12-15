@@ -12,6 +12,7 @@ use rusqlite::types::ToSql;
 use rusqlite::{params_from_iter, Connection, Result};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod breaking_cache;
 mod generation;
 pub use generation::{ResolverStamp, RESOLVER_NEWER_REASON};
 mod integrity;
@@ -113,6 +114,74 @@ fn fire_generation_read_pause() {
 #[inline(always)]
 fn fire_generation_read_pause() {}
 
+#[cfg(any(test, feature = "test-hooks"))]
+thread_local! {
+    static SQL_STMT_COUNTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SQL_STMT_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+unsafe extern "C" fn trace_sql_stmt_callback(
+    trace_event: std::os::raw::c_uint,
+    _ctx: *mut std::os::raw::c_void,
+    _p: *mut std::os::raw::c_void,
+    _x: *mut std::os::raw::c_void,
+) -> std::os::raw::c_int {
+    if trace_event == rusqlite::ffi::SQLITE_TRACE_STMT {
+        SQL_STMT_COUNTING.with(|active| {
+            if active.get() {
+                SQL_STMT_COUNT.with(|count| count.set(count.get().saturating_add(1)));
+            }
+        });
+    }
+    0
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+pub(super) fn install_sql_statement_tracer(conn: &Connection) {
+    // SAFETY: `conn.handle()` is a valid sqlite3* for the lifetime of `conn`,
+    // and `trace_sql_stmt_callback` is a stateless extern "C" function pointer
+    // that only touches thread-local cells.
+    unsafe {
+        rusqlite::ffi::sqlite3_trace_v2(
+            conn.handle(),
+            rusqlite::ffi::SQLITE_TRACE_STMT,
+            Some(trace_sql_stmt_callback),
+            std::ptr::null_mut(),
+        );
+    }
+}
+
+#[cfg(not(any(test, feature = "test-hooks")))]
+#[inline(always)]
+pub(super) fn install_sql_statement_tracer(_conn: &Connection) {}
+
+/// Runs `f` and returns `(output, sql_statement_count)` for every SQLite
+/// statement executed by any [`Store`] connection on the current thread.
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub fn count_sql_statements<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    struct ResetGuard {
+        prev_active: bool,
+        prev_count: usize,
+    }
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            SQL_STMT_COUNTING.with(|active| active.set(self.prev_active));
+            SQL_STMT_COUNT.with(|count| count.set(self.prev_count));
+        }
+    }
+    let prev_active = SQL_STMT_COUNTING.with(|active| active.replace(true));
+    let prev_count = SQL_STMT_COUNT.with(|count| count.replace(0));
+    let _guard = ResetGuard {
+        prev_active,
+        prev_count,
+    };
+    let output = f();
+    let executed = SQL_STMT_COUNT.with(|count| count.get());
+    (output, executed)
+}
+
 /// What a reader is told about a damaged full-text index, and what to do.
 ///
 /// Two causes produce the same symptom, and the remedy differs, so both are
@@ -180,36 +249,36 @@ impl std::error::Error for FtsDamage {
 /// Carried inside `rusqlite::Error::ToSqlConversionFailure` so existing
 /// `Result` signatures stay one type, but callers can downcast instead of
 /// matching substrings of the Display text.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct UnsupportedSchema {
     pub found: i32,
     pub expected: i32,
+    pub index_state: crate::IndexState,
+    pub recovery_action: crate::RecoveryAction,
     message: String,
 }
 
 impl UnsupportedSchema {
     fn new(store: &str, found: i32) -> Self {
         let expected = CURRENT_SCHEMA_VERSION;
-        let remedy = if found > expected {
-            "this devmap binary is older than the store; rebuild it with \
-             `cargo build --release -p devmap-cli` or set DEVMAP_BINARY to a newer build"
-                .to_string()
+        let recovery_action = if found > expected {
+            crate::RecoveryAction::upgrade_devmap(found, expected)
         } else if (1..=PYTHON_INDEX_SCHEMA_VERSION).contains(&found) {
-            format!(
-                "this is the Python engine's database (`.devcouncil/codeintel/index.sqlite`, \
-                 schema {PYTHON_INDEX_SCHEMA_VERSION}), not a devmap store, and this kernel \
-                 cannot convert it — point `--db` at `devmap.sqlite`"
-            )
+            crate::RecoveryAction::replace_legacy_python_store(found)
         } else {
-            "run `devmap build` to migrate the store".to_string()
+            crate::RecoveryAction::migrate_store(found, expected)
         };
+        let message = format!(
+            "devmap store {store}: schema version {found} is not supported by this binary \
+             (schema {expected}); {}",
+            recovery_action.summary
+        );
         Self {
             found,
             expected,
-            message: format!(
-                "devmap store {store}: schema version {found} is not supported by this binary \
-                 (schema {expected}); {remedy}"
-            ),
+            index_state: crate::IndexState::SchemaMismatch,
+            recovery_action,
+            message,
         }
     }
 }
@@ -224,6 +293,48 @@ impl std::error::Error for UnsupportedSchema {}
 
 fn unsupported_schema_error(store: &str, found: i32) -> rusqlite::Error {
     rusqlite::Error::ToSqlConversionFailure(Box::new(UnsupportedSchema::new(store, found)))
+}
+
+/// Typed refusal when one or more declared indexes are missing from a store.
+///
+/// Carried inside `rusqlite::Error::ToSqlConversionFailure` so existing
+/// `Result` signatures stay one type, while callers can downcast instead of
+/// matching substrings of the Display text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingDeclaredIndexes {
+    pub indexes: Vec<String>,
+    message: String,
+}
+
+impl MissingDeclaredIndexes {
+    fn new(indexes: Vec<String>) -> Self {
+        let message = if indexes.len() == 1 {
+            format!(
+                "required index {} is missing; the store would answer correctly and scan for \
+                 every answer — run `devmap build` to recreate missing indexes",
+                indexes[0]
+            )
+        } else {
+            format!(
+                "required indexes {} are missing; the store would answer correctly and scan for \
+                 every answer — run `devmap build` to recreate missing indexes",
+                indexes.join(", ")
+            )
+        };
+        Self { indexes, message }
+    }
+}
+
+impl std::fmt::Display for MissingDeclaredIndexes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for MissingDeclaredIndexes {}
+
+fn missing_declared_indexes_error(indexes: Vec<String>) -> rusqlite::Error {
+    rusqlite::Error::ToSqlConversionFailure(Box::new(MissingDeclaredIndexes::new(indexes)))
 }
 
 /// The head a build or drain stamps when `git rev-parse HEAD` cannot be read.
@@ -737,6 +848,11 @@ impl ReaderMemory {
     }
 }
 
+type CachedDocstrings = (
+    u32,
+    std::sync::Arc<std::collections::HashMap<String, String>>,
+);
+
 pub struct Store {
     conn: Mutex<Connection>,
     /// The file this store was opened from, when it has one.
@@ -765,6 +881,9 @@ pub struct Store {
     /// snapshot (`?immutable=1`, `chmod 0444`) opened on behalf of a linked
     /// worktree by `StackedStore`. `None` for every ordinary or seeded store.
     repo_root_override: Option<String>,
+    /// Number of [`Store::latest_extraction_for_path`] decodes performed on
+    /// this handle.
+    latest_extraction_for_path_calls: std::sync::atomic::AtomicU64,
     /// The latest generation's full edge set, kept for the life of that
     /// generation.
     ///
@@ -797,6 +916,14 @@ pub struct Store {
     /// The index is unfiltered; `min_confidence` is applied per request against
     /// the same rounding rule the SQL used, so the answer is unchanged.
     edge_index: Mutex<Option<(u32, std::sync::Arc<GenerationEdges>)>>,
+    /// The latest generation's trimmed non-empty docstrings keyed by symbol
+    /// qualified name, cached per generation id.
+    ///
+    /// Keyed by generation id and evicted on commit, so warm `ask` /
+    /// `ask_evidence` calls skip `file_payloads` decompression and JSON
+    /// decoding completely while bounding memory to one generation's
+    /// docstrings.
+    docstrings_cache: Mutex<Option<CachedDocstrings>>,
     /// `(generation, node_count, edge_count)` for the generation last asked
     /// about.
     ///
@@ -851,13 +978,13 @@ pub struct Store {
     /// surface that verifies; queries disclose the last known verdict for the
     /// generation they answered from, or an explicit unverified reason when
     /// nothing has been checked in this process.
-    source_freshness_cache: Mutex<Option<CachedSourceFreshness>>,
+    source_freshness_cache: std::sync::Arc<Mutex<Option<CachedSourceFreshness>>>,
     /// Whether a live file watcher is reporting this store's edits. Set by the
     /// daemon for as long as its watcher runs ([`Store::set_watcher_live`]);
     /// false for the CLI and for an MCP-only process, which nothing watches.
     /// A verdict remembered while it was true is not aged out (see
     /// [`SOURCE_FRESHNESS_MAX_AGE`]).
-    source_freshness_watcher_live: std::sync::atomic::AtomicBool,
+    source_freshness_watcher_live: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Whether a query that finds its unwatched verdict aged out (or absent)
     /// may re-run the read-only source-freshness walk itself. Set by long-lived
     /// readers ([`Store::enable_lazy_source_verification`], the MCP server's
@@ -1121,6 +1248,9 @@ struct GenerationChecks {
     /// No unconverted payload was found (a clean answer only; a fault is
     /// re-read, since another process's writer open can heal it).
     payload_encoding_clean: Option<Keyed<()>>,
+    /// Parsed `resolution_rate` from `generations.analysis_json`, populated
+    /// during single-pass `status` analysis parsing.
+    resolution_rate: Option<Keyed<Option<devmap_analyze::ResolutionRate>>>,
 }
 
 /// Process-local memo of the last [`Store::status`] source check.
@@ -1402,6 +1532,10 @@ pub struct DeadPage {
     /// `json_extract` rather than folded into `AnalysisDisclosure`, which is
     /// parsed on many query paths that have no use for it.
     pub dead_clusters: Option<DeadClusterScan>,
+    /// Unwired source files and exclusion coverage counts for the same
+    /// generation, or `None` when the generation predates the pass or its
+    /// analysis could not be read.
+    pub unwired: Option<devmap_analyze::UnwiredScan>,
     /// Non-exempt rows, ranked, at most the requested limit.
     pub rows: Vec<DeadSymbolReport>,
     /// Every non-exempt row in this generation, independent of the limit.
@@ -1419,6 +1553,25 @@ pub struct DeadPage {
     /// disclosure from one generation beside findings from another describes
     /// neither.
     pub excluded: devmap_analyze::model::ExcludedPopulation,
+}
+
+/// Optional filters applied inside SQL when querying dead symbols, and to
+/// `unreachable_files` / `unwired_candidates` (via `paths` and `languages`).
+#[derive(Debug, Clone, Default)]
+pub struct DeadFilter {
+    pub paths: Vec<String>,
+    pub languages: Vec<String>,
+    pub kinds: Vec<String>,
+    pub min_confidence: f32,
+}
+
+impl DeadFilter {
+    pub fn is_empty(&self) -> bool {
+        self.paths.is_empty()
+            && self.languages.is_empty()
+            && self.kinds.is_empty()
+            && self.min_confidence <= 0.0
+    }
 }
 
 /// One consistent snapshot of a search: the matching rows, the count they were
@@ -1538,6 +1691,20 @@ pub struct FileSymbolsPage {
     pub rows: Vec<StoredSymbol>,
 }
 
+/// Symbols declared across a batch of files in the latest generation, with
+/// that generation's identity so a caller can compare `head_sha` to the one
+/// they asked for.
+///
+/// Travels as one page for the same reason [`FileSymbolsPage`] does: every
+/// chunked query runs inside one `DEFERRED` snapshot, so every file's rows and
+/// the generation `head_sha` come from the same snapshot.
+#[derive(Debug, Clone)]
+pub struct MultiFileSymbolsPage {
+    pub generation: u32,
+    pub head_sha: String,
+    pub rows_by_path: BTreeMap<String, Vec<StoredSymbol>>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct StoredSymbol {
     pub name: String,
@@ -1549,6 +1716,18 @@ pub struct StoredSymbol {
     pub is_exported: bool,
     /// Source identity from the same generation as the symbol row.
     pub content_hash: u64,
+}
+
+/// Lightweight symbol definition row read directly from `payload_nodes`
+/// (prefiltered via `nodes_fts`), without decoding `file_payloads.extraction_json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredSymbolDefinition {
+    pub file_path: String,
+    pub language: String,
+    pub name: String,
+    pub qualified_name: String,
+    pub kind: String,
+    pub is_exported: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -2021,6 +2200,9 @@ pub struct GenerationWriteOpts {
     /// digests, and every row of the relation being replaced, there is nothing
     /// to scope by — so callers of that path need not also set it.
     pub verify_every_row: bool,
+    /// Normalized package boundaries, member prefixes, and declared inter-package
+    /// dependencies to persist for this generation.
+    pub package_manifests: Option<devmap_extract::PackageManifestSet>,
 }
 
 /// What one generation write spent, charged to the relation that spent it.
@@ -2261,6 +2443,9 @@ pub struct BuildHistoryRow {
     pub languages_covered: u64,
     pub build_ms: Option<u64>,
     pub db_bytes: u64,
+    pub subsystem_cycles: Option<u64>,
+    pub boundary_violations: Option<u64>,
+    pub cross_subsystem_edges: Option<u64>,
 }
 
 /// What [`Store::vacuum_if_needed`] did, and what it saw when it decided.
@@ -2489,6 +2674,46 @@ pub(crate) const FTS_PAYLOAD_SQL: &str = "(nodes_fts.rowid >> 24)";
 /// The symbol's place in its payload, as SQL: the other half of
 /// [`FTS_PAYLOAD_SQL`].
 pub(crate) const FTS_ORD_SQL: &str = "(nodes_fts.rowid & 16777215)";
+
+/// The payload an `ask_fts` rowid names, as SQL.
+pub(crate) const ASK_FTS_PAYLOAD_SQL: &str = "(ask_fts.rowid >> 24)";
+
+/// The symbol's place in its payload for `ask_fts`, as SQL.
+pub(crate) const ASK_FTS_ORD_SQL: &str = "(ask_fts.rowid & 16777215)";
+
+/// One candidate symbol returned by `ask_fts` BM25 seeding.
+#[derive(Debug, Clone)]
+pub struct AskFtsCandidate {
+    pub symbol: StoredSymbol,
+    /// Positive lexical relevance score (higher is better).
+    pub score: f32,
+    /// Pre-tokenized `name` terms from `ask_fts`.
+    pub name_tokens: String,
+    /// Pre-tokenized `qualified_name` terms from `ask_fts`.
+    pub qualified_name_tokens: String,
+    /// Pre-tokenized `docstring` terms from `ask_fts`.
+    pub docstring_tokens: String,
+}
+
+/// Candidate page and corpus-level term presence returned by `ask_fts`.
+#[derive(Debug, Clone)]
+pub struct AskFtsPage {
+    pub generation: u32,
+    pub total_matches: u32,
+    pub corpus_symbols: u32,
+    pub scoped_symbols: u32,
+    pub candidates: Vec<AskFtsCandidate>,
+    pub repo_root: Option<String>,
+    pub analysis: Option<AnalysisDisclosure>,
+    /// Subset of `coverage_probe_terms` present in at least one in-scope
+    /// symbol of the generation.
+    pub present_terms: BTreeSet<String>,
+    /// Document frequencies in the base generation for the queried terms,
+    /// together with total document count and average document length, used
+    /// when merging stacked worktree delta candidates on the same BM25 scale.
+    pub doc_freqs: std::collections::HashMap<String, f64>,
+    pub avg_doc_len: f64,
+}
 
 fn distinct_kinds(
     conn: &Connection,
@@ -2746,6 +2971,62 @@ struct StoredPayload<'a> {
 #[cfg(test)]
 pub(crate) const OPTIONAL_RELATIONS: &[&str] = &["reader_compat", "seed_rebind"];
 
+/// Serialise `ExtractedRoute::middleware` into the JSON array shape that
+/// `code_graph.rs` and `api_routes.rs` consume, or `None` when no middleware
+/// producer ran for this route (`None` vs `Some([])` is semantically distinct).
+pub(super) fn serialize_route_middleware(
+    middleware: Option<&[devmap_extract::model::ExtractedMiddleware]>,
+) -> Result<Option<String>> {
+    let Some(entries) = middleware else {
+        return Ok(None);
+    };
+    let arr: Vec<serde_json::Value> = entries
+        .iter()
+        .map(|entry| {
+            serde_json::json!({
+                "name": entry.name,
+                "qualifier": entry.qualifier,
+                "expression": entry.expression,
+                "scope": entry.scope.label(),
+            })
+        })
+        .collect();
+    serde_json::to_string(&arr)
+        .map(Some)
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
+}
+
+/// Compact node record read directly from `payload_nodes` + `file_rows` +
+/// `file_payloads` without decoding `extraction_json`.
+#[derive(Debug, Clone)]
+pub struct StoredGraphNode {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub kind: String,
+    pub language: String,
+    pub span_start: usize,
+    pub span_end: usize,
+    pub content_hash: u64,
+    pub is_exported: bool,
+}
+
+/// Compact route record read directly from `payload_routes` + `file_rows` +
+/// `file_payloads` without decoding `extraction_json`.
+#[derive(Debug, Clone)]
+pub struct StoredGraphRoute {
+    pub node_id: String,
+    pub path: String,
+    pub language: String,
+    pub content_hash: u64,
+    pub path_pattern: String,
+    pub http_method: String,
+    pub framework: String,
+    pub span_start: usize,
+    pub span_end: usize,
+    pub middleware_json: Option<String>,
+}
+
 const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
     ("paths", &["id", "path"]),
     (
@@ -2876,6 +3157,25 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
         "generation_coverage_gaps",
         &["generation_id", "gap", "path", "reason"],
     ),
+    (
+        "generation_edge_snapshots",
+        &[
+            "generation_id",
+            "format_version",
+            "edge_count",
+            "snapshot_blob",
+        ],
+    ),
+    (
+        "generation_status_summary",
+        &[
+            "generation_id",
+            "node_count",
+            "edge_count",
+            "edge_confidence_mismatches",
+            "payload_encoding_clean",
+        ],
+    ),
     // v19's digest cache. Listed for the same reason the two above are: nothing
     // reads it but the write path, so a migration that created it with the
     // wrong columns would be caught by nothing until a build tried to record a
@@ -2934,6 +3234,78 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "symbol_name",
         ],
     ),
+    (
+        "generation_layers",
+        &[
+            "generation_id",
+            "layer_name",
+            "rank",
+            "subsystem_count",
+            "file_count",
+        ],
+    ),
+    (
+        "generation_subsystems",
+        &[
+            "generation_id",
+            "subsystem_id",
+            "name",
+            "layer_name",
+            "parent_id",
+            "depth",
+            "summary",
+            "cohesion_score",
+            "file_count",
+            "symbol_count",
+            "entry_points_json",
+        ],
+    ),
+    (
+        "generation_file_subsystems",
+        &[
+            "generation_id",
+            "file_id",
+            "subsystem_id",
+            "layer_name",
+            "is_entry_point",
+        ],
+    ),
+    (
+        "generation_subsystem_edges",
+        &[
+            "generation_id",
+            "source_subsystem",
+            "target_subsystem",
+            "edge_count",
+            "sample_edges_json",
+        ],
+    ),
+    (
+        "generation_packages",
+        &[
+            "generation_id",
+            "package_id",
+            "name",
+            "ecosystem",
+            "root_dir",
+            "manifest_path",
+            "is_root",
+        ],
+    ),
+    (
+        "generation_package_members",
+        &["generation_id", "package_id", "member_prefix"],
+    ),
+    (
+        "generation_package_deps",
+        &[
+            "generation_id",
+            "package_id",
+            "target_name",
+            "target_package_id",
+            "dep_kind",
+        ],
+    ),
     // v28's base tables, listed for the reason `edge_rows` is: the views above
     // are checked through `PRAGMA table_info`, which says nothing about what
     // they are views over, and a store whose payload tables had lost a column
@@ -2952,6 +3324,23 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "body_exact",
             "body_structural",
             "body_nodes",
+            "body_sketch",
+        ],
+    ),
+    (
+        "payload_clone_blocks",
+        &[
+            "payload_id",
+            "ord_in_file",
+            "owner_name",
+            "owner_qualified_name",
+            "block_kind",
+            "span_start",
+            "span_end",
+            "body_exact",
+            "body_structural",
+            "body_nodes",
+            "body_sketch",
         ],
     ),
     (
@@ -2963,6 +3352,20 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "value",
             "qualified_name",
             "symbol_name",
+        ],
+    ),
+    (
+        "payload_routes",
+        &[
+            "payload_id",
+            "ord_in_file",
+            "node_id",
+            "path_pattern",
+            "http_method",
+            "framework",
+            "span_start",
+            "span_end",
+            "middleware_json",
         ],
     ),
     (
@@ -3013,8 +3416,28 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
         "pending_state",
         &["singleton", "epoch", "revision", "repo_root"],
     ),
+    (
+        "breaking_file_decl_cache",
+        &[
+            "file_path",
+            "content_sha256",
+            "extractor_mode",
+            "symbols_json",
+        ],
+    ),
+    (
+        "breaking_range_verdict_cache",
+        &[
+            "base_sha",
+            "head_sha",
+            "generation_id",
+            "extractor_mode",
+            "verdict_json",
+        ],
+    ),
     ("nodes_fts", &["name", "qualified_name", "path"]),
     ("nodes_fts_map", &["rowid_ref", "generation_id"]),
+    ("ask_fts", &["name", "qualified_name", "docstring"]),
     (
         "build_history",
         &[
@@ -3030,6 +3453,9 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "languages_covered",
             "build_ms",
             "db_bytes",
+            "subsystem_cycles",
+            "boundary_violations",
+            "cross_subsystem_edges",
         ],
     ),
 ];

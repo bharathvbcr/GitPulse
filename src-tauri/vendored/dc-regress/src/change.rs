@@ -211,6 +211,29 @@ pub struct FileChange {
     pub ranges: Vec<ChangedRange>,
 }
 
+/// Coverage metadata attached when a change set could not include every
+/// touched file within the diff byte or file-count budget, or was summarized
+/// against a merge commit's first parent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartialCoverage {
+    pub total_files: usize,
+    pub included_files: usize,
+    pub excluded_paths: Vec<String>,
+}
+
+/// How a merge commit is handled when reading a single commit's change.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeMode {
+    /// Refuse merge commits (default fail-closed behavior).
+    #[default]
+    Refuse,
+    /// Opt-in first-parent summary mode (`<commit>^1..<commit>`). Always
+    /// attaches [`PartialCoverage`] so any resulting report is marked
+    /// incomplete.
+    FirstParentSummary,
+}
+
 /// Everything a change touched.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChangeSet {
@@ -218,6 +241,11 @@ pub struct ChangeSet {
     /// True when [`MAX_CHANGED_FILES`] trimmed the list, so `files` is a
     /// prefix rather than the whole change.
     pub capped: bool,
+    /// Present when only a prioritized subset of changed files was read within
+    /// the diff byte or file budget, or when a merge commit was summarized
+    /// against its first parent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial_coverage: Option<PartialCoverage>,
 }
 
 impl ChangeSet {
@@ -259,6 +287,7 @@ impl ChangeSet {
                 }],
             }],
             capped: false,
+            partial_coverage: None,
         }
     }
 }
@@ -272,14 +301,79 @@ impl ChangeSet {
 ///
 /// Splits on the **last** colon: a path may contain one, a line range never
 /// does. A bare path means the whole file.
+fn is_windows_drive_colon(prefix: &str, suffix: &str) -> bool {
+    let prefix = prefix
+        .strip_prefix(r"\\?\")
+        .or_else(|| prefix.strip_prefix("//?/"))
+        .unwrap_or(prefix);
+    prefix.len() == 1
+        && prefix.as_bytes()[0].is_ascii_alphabetic()
+        && (suffix.is_empty() || suffix.starts_with(['/', '\\']))
+}
+
+fn normalize_location_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let folded = trimmed.replace('\\', "/");
+    let plain = match folded.strip_prefix("//?/") {
+        Some(rest)
+            if rest.len() >= 2
+                && rest.as_bytes()[0].is_ascii_alphabetic()
+                && rest.as_bytes()[1] == b':' =>
+        {
+            rest
+        }
+        _ => folded.as_str(),
+    };
+    let (prefix, rest) = if plain.len() >= 3
+        && plain.as_bytes()[0].is_ascii_alphabetic()
+        && plain.as_bytes()[1] == b':'
+        && plain.as_bytes()[2] == b'/'
+    {
+        (&plain[..3], &plain[3..])
+    } else if plain.len() >= 2
+        && plain.as_bytes()[0].is_ascii_alphabetic()
+        && plain.as_bytes()[1] == b':'
+    {
+        (&plain[..2], &plain[2..])
+    } else if let Some(rest) = plain.strip_prefix('/') {
+        ("/", rest)
+    } else {
+        ("", plain)
+    };
+    let segments: Vec<&str> = rest
+        .split('/')
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .collect();
+    if segments.is_empty() {
+        return prefix.to_string();
+    }
+    let joined = segments.join("/");
+    if prefix.is_empty() {
+        joined
+    } else {
+        format!("{prefix}{joined}")
+    }
+}
+
 pub fn parse_location(at: &str) -> Result<(String, u32, u32), String> {
     let at = at.trim();
     if at.is_empty() {
         return Err("a location needs a path, optionally followed by `:start-end`".to_string());
     }
     let Some((path, range)) = at.rsplit_once(':') else {
-        return Ok((at.to_string(), 1, WHOLE_FILE_END_LINE));
+        let normalized = normalize_location_path(at);
+        if normalized.is_empty() {
+            return Err("a location needs a path, optionally followed by `:start-end`".to_string());
+        }
+        return Ok((normalized, 1, WHOLE_FILE_END_LINE));
     };
+    if is_windows_drive_colon(path, range) {
+        let normalized = normalize_location_path(at);
+        return Ok((normalized, 1, WHOLE_FILE_END_LINE));
+    }
     let parse_line = |field: &str| -> Result<u32, String> {
         let value: u32 = field.trim().parse().map_err(|_| {
             format!(
@@ -305,10 +399,11 @@ pub fn parse_location(at: &str) -> Result<(String, u32, u32), String> {
              names no lines"
         ));
     }
-    if path.is_empty() {
+    let normalized = normalize_location_path(path);
+    if normalized.is_empty() {
         return Err("a location needs a path before the line range".to_string());
     }
-    Ok((path.to_string(), start, end))
+    Ok((normalized, start, end))
 }
 
 /// How many parents `commit` has.
@@ -339,6 +434,57 @@ pub fn parent_count(
 /// The lines `since..until` changed, as post-image ranges.
 pub fn changes_between(repo: &Path, since: &str, until: &str) -> Result<ChangeSet, ChangeRefusal> {
     changes_between_with_program(std::ffi::OsStr::new("git"), repo, since, until)
+}
+
+/// The lines a single commit changed, with explicit handling for merge commits.
+///
+/// With [`MergeMode::Refuse`] (the default), merge commits return
+/// [`ChangeRefusal::MergeCommit`]. With [`MergeMode::FirstParentSummary`], a
+/// merge commit is diffed against its first parent (`<commit>^1..<commit>`)
+/// and ALWAYS carries [`PartialCoverage`] so downstream reports are marked
+/// incomplete.
+pub fn changes_for_commit(
+    repo: &Path,
+    commit: &str,
+    merge_mode: MergeMode,
+) -> Result<ChangeSet, ChangeRefusal> {
+    changes_for_commit_with_options(std::ffi::OsStr::new("git"), repo, commit, merge_mode)
+}
+
+#[doc(hidden)]
+pub fn changes_for_commit_with_options(
+    program: &std::ffi::OsStr,
+    repo: &Path,
+    commit: &str,
+    merge_mode: MergeMode,
+) -> Result<ChangeSet, ChangeRefusal> {
+    let git_refusal = |refusal: HistoryRefusal| ChangeRefusal::Git {
+        reason: refusal.describe(),
+    };
+    let oid = commit_oid(program, repo, commit).map_err(git_refusal)?;
+    let parents = parent_count(program, repo, &oid).map_err(git_refusal)?;
+    if parents == 0 {
+        return Err(ChangeRefusal::Git {
+            reason: format!("{oid} is a root commit with no parent to diff against"),
+        });
+    }
+    if parents > 1 && merge_mode == MergeMode::Refuse {
+        return Err(ChangeRefusal::MergeCommit {
+            commit: oid,
+            parents,
+        });
+    }
+    let first_parent = format!("{oid}^1");
+    let mut set = changes_between_with_program(program, repo, &first_parent, &oid)?;
+    if parents > 1 && set.partial_coverage.is_none() {
+        let total = set.files.len();
+        set.partial_coverage = Some(PartialCoverage {
+            total_files: total,
+            included_files: total,
+            excluded_paths: Vec::new(),
+        });
+    }
+    Ok(set)
 }
 
 /// The options both reads of the diff carry, so they describe one set of file
@@ -395,8 +541,277 @@ pub fn changes_between_with_program(
     let mut patch_args = vec!["-c", "core.quotePath=false", "diff", "--unified=0"];
     patch_args.extend(DIFF_SHAPE);
     patch_args.extend([since.as_str(), until.as_str()]);
-    let patch = read(&patch_args, "git diff")?;
-    parse_changes(&raw.stdout, &patch.stdout_lossy())
+    match read(&patch_args, "git diff") {
+        Ok(patch) => parse_changes(&raw.stdout, &patch.stdout_lossy()),
+        Err(ChangeRefusal::DiffTooLarge { .. }) => {
+            budgeted_changes_between(program, repo, &since, &until, &raw.stdout)
+        }
+        Err(other) => Err(other),
+    }
+}
+
+/// Deterministic priority tier for budgeted diff selection.
+///
+/// - Tier 0: sensitive config/workflow files (`.github/workflows/*`, `.gitattributes`,
+///   `.devcouncil/*`, `.devmap/*`, etc.)
+/// - Tier 1: application source files
+/// - Tier 2: lockfiles, snapshots, generated/minified files, vendored/fixture assets
+pub fn classify_path_priority(path: &str) -> u8 {
+    let norm = path.replace('\\', "/");
+    let lower = norm.trim_start_matches("./").to_ascii_lowercase();
+    let base = lower.rsplit('/').next().unwrap_or(lower.as_str());
+
+    if lower.starts_with(".github/workflows/")
+        || lower.starts_with(".github/actions/")
+        || lower.starts_with(".devcouncil/")
+        || lower.starts_with(".devmap/")
+        || matches!(
+            base,
+            ".gitattributes"
+                | ".gitmodules"
+                | ".devmapignore"
+                | ".devcouncilignore"
+                | "action.yml"
+                | "action.yaml"
+        )
+    {
+        return 0;
+    }
+
+    let is_lockfile = matches!(
+        base,
+        "cargo.lock"
+            | "package-lock.json"
+            | "pnpm-lock.yaml"
+            | "yarn.lock"
+            | "bun.lock"
+            | "bun.lockb"
+            | "poetry.lock"
+            | "pipfile.lock"
+            | "gemfile.lock"
+            | "composer.lock"
+            | "go.sum"
+            | "flake.lock"
+            | "podfile.lock"
+            | "package.resolved"
+            | "uv.lock"
+            | "mix.lock"
+            | "pubspec.lock"
+    );
+    let is_snapshot = base.ends_with(".snap")
+        || base.ends_with(".snapshot")
+        || lower.contains("/__snapshots__/")
+        || lower.starts_with("__snapshots__/");
+    let is_generated = base.ends_with(".min.js")
+        || base.ends_with(".min.css")
+        || base.ends_with(".map")
+        || base.ends_with(".pb.go")
+        || base.ends_with("_pb2.py")
+        || base.ends_with(".g.dart")
+        || base.contains(".generated.")
+        || base.contains(".gen.");
+    let is_vendored_or_fixture = lower.starts_with("vendor/")
+        || lower.contains("/vendor/")
+        || lower.starts_with("vendored/")
+        || lower.contains("/vendored/")
+        || lower.starts_with("node_modules/")
+        || lower.contains("/node_modules/")
+        || lower.starts_with("dist/")
+        || lower.contains("/dist/")
+        || lower.starts_with("fixtures/")
+        || lower.contains("/fixtures/")
+        || lower.starts_with("__fixtures__/")
+        || lower.contains("/__fixtures__/")
+        || lower.starts_with("testdata/")
+        || lower.contains("/testdata/");
+
+    if is_lockfile || is_snapshot || is_generated || is_vendored_or_fixture {
+        2
+    } else {
+        1
+    }
+}
+
+/// Chunk size for batched `git diff -- <pathspecs>` invocations to stay well
+/// below OS argv limits while minimizing subprocess overhead.
+const BUDGETED_DIFF_BATCH_SIZE: usize = 128;
+
+struct BudgetedCandidate {
+    tier: u8,
+    post_path: String,
+    pathspecs: Vec<String>,
+}
+
+/// Prioritized budgeted fallback when the full `git diff --unified=0` exceeds
+/// [`DIFF_OUTPUT_CAP`]. Selects priority paths from `raw_stdout` that fit
+/// within `DIFF_OUTPUT_CAP` and `MAX_CHANGED_FILES`, recording all omitted
+/// paths in [`PartialCoverage`].
+fn budgeted_changes_between(
+    program: &std::ffi::OsStr,
+    repo: &Path,
+    since: &str,
+    until: &str,
+    raw_stdout: &[u8],
+) -> Result<ChangeSet, ChangeRefusal> {
+    let entries = parse_raw(raw_stdout)?;
+    let total_files = entries.len();
+
+    let mut candidates: Vec<BudgetedCandidate> = Vec::with_capacity(entries.len());
+    let mut excluded_paths: Vec<String> = Vec::new();
+
+    for entry in entries {
+        let post_bytes = entry.new.as_ref().unwrap_or(&entry.old);
+        let Ok(post_path) = String::from_utf8(post_bytes.clone()) else {
+            excluded_paths.push(String::from_utf8_lossy(post_bytes).into_owned());
+            continue;
+        };
+        let mut specs = Vec::with_capacity(2);
+        if let Some(new_bytes) = &entry.new {
+            let Ok(old_path) = String::from_utf8(entry.old.clone()) else {
+                excluded_paths.push(post_path);
+                continue;
+            };
+            if old_path != post_path {
+                specs.push(old_path);
+            }
+            let _ = new_bytes;
+        }
+        specs.push(post_path.clone());
+        let tier = classify_path_priority(&post_path);
+        candidates.push(BudgetedCandidate {
+            tier,
+            post_path,
+            pathspecs: specs,
+        });
+    }
+
+    candidates.sort_by(|a, b| {
+        a.tier
+            .cmp(&b.tier)
+            .then_with(|| a.post_path.cmp(&b.post_path))
+    });
+
+    let capped = total_files > MAX_CHANGED_FILES;
+    if candidates.len() > MAX_CHANGED_FILES {
+        for dropped in candidates.drain(MAX_CHANGED_FILES..) {
+            excluded_paths.push(dropped.post_path);
+        }
+    }
+
+    let mut included_files: Vec<FileChange> = Vec::new();
+    let mut remaining_bytes: usize = DIFF_OUTPUT_CAP;
+
+    for chunk in candidates.chunks(BUDGETED_DIFF_BATCH_SIZE) {
+        collect_budgeted_chunk(
+            program,
+            repo,
+            since,
+            until,
+            chunk,
+            &mut remaining_bytes,
+            &mut included_files,
+            &mut excluded_paths,
+        )?;
+    }
+
+    for file in &mut included_files {
+        file.ranges = merge_ranges(std::mem::take(&mut file.ranges));
+    }
+    excluded_paths.sort();
+    excluded_paths.dedup();
+
+    let included_count = included_files.len();
+    Ok(ChangeSet {
+        files: included_files,
+        capped,
+        partial_coverage: Some(PartialCoverage {
+            total_files,
+            included_files: included_count,
+            excluded_paths,
+        }),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_budgeted_chunk(
+    program: &std::ffi::OsStr,
+    repo: &Path,
+    since: &str,
+    until: &str,
+    chunk: &[BudgetedCandidate],
+    remaining_bytes: &mut usize,
+    included_files: &mut Vec<FileChange>,
+    excluded_paths: &mut Vec<String>,
+) -> Result<(), ChangeRefusal> {
+    if chunk.is_empty() {
+        return Ok(());
+    }
+    if *remaining_bytes == 0 {
+        for cand in chunk {
+            excluded_paths.push(cand.post_path.clone());
+        }
+        return Ok(());
+    }
+
+    let mut specs: Vec<&str> = Vec::new();
+    for cand in chunk {
+        for spec in &cand.pathspecs {
+            specs.push(spec.as_str());
+        }
+    }
+
+    let mut patch_args = vec!["-c", "core.quotePath=false", "diff", "--unified=0"];
+    patch_args.extend(DIFF_SHAPE);
+    patch_args.extend([since, until, "--"]);
+    patch_args.extend(specs.iter().copied());
+
+    match run_git(program, repo, &patch_args, "git diff", *remaining_bytes) {
+        Ok(patch) => {
+            let patch_len = patch.stdout.len();
+            let mut raw_args = vec!["diff", "--raw", "-z"];
+            raw_args.extend(DIFF_SHAPE);
+            raw_args.extend([since, until, "--"]);
+            raw_args.extend(specs.iter().copied());
+            let raw = run_git(program, repo, &raw_args, "git diff --raw", DIFF_OUTPUT_CAP)
+                .map_err(|refusal| ChangeRefusal::Git {
+                    reason: refusal.describe(),
+                })?;
+            let parsed = parse_changes(&raw.stdout, &patch.stdout_lossy())?;
+            *remaining_bytes = remaining_bytes.saturating_sub(patch_len);
+            included_files.extend(parsed.files);
+            Ok(())
+        }
+        Err(HistoryRefusal::OutputCapped { .. }) => {
+            if chunk.len() == 1 {
+                excluded_paths.push(chunk[0].post_path.clone());
+                return Ok(());
+            }
+            let mid = chunk.len() / 2;
+            collect_budgeted_chunk(
+                program,
+                repo,
+                since,
+                until,
+                &chunk[..mid],
+                remaining_bytes,
+                included_files,
+                excluded_paths,
+            )?;
+            collect_budgeted_chunk(
+                program,
+                repo,
+                since,
+                until,
+                &chunk[mid..],
+                remaining_bytes,
+                included_files,
+                excluded_paths,
+            )
+        }
+        Err(other) => Err(ChangeRefusal::Git {
+            reason: other.describe(),
+        }),
+    }
 }
 
 /// One name from a patch header: the path it states, `None` for `/dev/null`,
@@ -549,9 +964,30 @@ fn finish(mut files: Vec<FileChange>) -> ChangeSet {
     for file in &mut files {
         file.ranges = merge_ranges(std::mem::take(&mut file.ranges));
     }
-    let capped = files.len() > MAX_CHANGED_FILES;
-    files.truncate(MAX_CHANGED_FILES);
-    ChangeSet { files, capped }
+    let total_files = files.len();
+    let capped = total_files > MAX_CHANGED_FILES;
+    let partial_coverage = if capped {
+        files.sort_by(|a, b| {
+            classify_path_priority(&a.path)
+                .cmp(&classify_path_priority(&b.path))
+                .then_with(|| a.path.cmp(&b.path))
+        });
+        let mut excluded_paths: Vec<String> =
+            files.drain(MAX_CHANGED_FILES..).map(|f| f.path).collect();
+        excluded_paths.sort();
+        Some(PartialCoverage {
+            total_files,
+            included_files: files.len(),
+            excluded_paths,
+        })
+    } else {
+        None
+    };
+    ChangeSet {
+        files,
+        capped,
+        partial_coverage,
+    }
 }
 
 /// One entry of `git diff --raw -z`.
@@ -772,6 +1208,241 @@ fn parse_hunk(header: &str) -> Result<ChangedRange, ChangeRefusal> {
         end_line: start_line.saturating_add(count.saturating_sub(1)),
         deletion_only: false,
     })
+}
+
+/// A unified diff hunk extracted from `git diff --unified=3` with its
+/// post-image path, line bounds, header, and patch body.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffHunk {
+    pub file_path: String,
+    pub old_start: u32,
+    pub old_lines: u32,
+    pub new_start: u32,
+    pub new_lines: u32,
+    pub deletion_only: bool,
+    pub header: String,
+    pub patch: String,
+}
+
+/// Extract unified diff hunks between `since` and `until` using `git`.
+///
+/// Shares the same hardened git flags, `DIFF_OUTPUT_CAP`, `--raw -z` path
+/// authority, and refusal rules (`ChangeRefusal`) as [`changes_between`].
+pub fn diff_hunks_between(
+    repo: &Path,
+    since: &str,
+    until: &str,
+) -> Result<Vec<DiffHunk>, ChangeRefusal> {
+    diff_hunks_between_with_program(std::ffi::OsStr::new("git"), repo, since, until)
+}
+
+#[doc(hidden)]
+pub fn diff_hunks_between_with_program(
+    program: &std::ffi::OsStr,
+    repo: &Path,
+    since: &str,
+    until: &str,
+) -> Result<Vec<DiffHunk>, ChangeRefusal> {
+    let git_refusal = |refusal: HistoryRefusal| ChangeRefusal::Git {
+        reason: refusal.describe(),
+    };
+    let since = commit_oid(program, repo, since).map_err(git_refusal)?;
+    let until = commit_oid(program, repo, until).map_err(git_refusal)?;
+    let read = |args: &[&str], what: &str| {
+        run_git(program, repo, args, what, DIFF_OUTPUT_CAP).map_err(|refusal| match refusal {
+            HistoryRefusal::OutputCapped { cap, .. } => ChangeRefusal::DiffTooLarge { cap },
+            other => ChangeRefusal::Git {
+                reason: other.describe(),
+            },
+        })
+    };
+    let mut raw_args = vec!["diff", "--raw", "-z"];
+    raw_args.extend(DIFF_SHAPE);
+    raw_args.extend([since.as_str(), until.as_str()]);
+    let raw = read(&raw_args, "git diff --raw")?;
+    let mut patch_args = vec!["-c", "core.quotePath=false", "diff", "--unified=3"];
+    patch_args.extend(DIFF_SHAPE);
+    patch_args.extend([since.as_str(), until.as_str()]);
+    let patch = read(&patch_args, "git diff")?;
+    parse_diff_hunks(&raw.stdout, &patch.stdout_lossy())
+}
+
+#[derive(Default)]
+struct HunkBlock {
+    pre: Option<Side>,
+    post: Option<Side>,
+    binary: bool,
+    hunks: Vec<RawHunk>,
+}
+
+struct RawHunk {
+    old_start: u32,
+    old_lines: u32,
+    new_start: u32,
+    new_lines: u32,
+    deletion_only: bool,
+    header: String,
+    lines: Vec<String>,
+}
+
+fn parse_hunk_coords(header: &str) -> Result<(u32, u32, u32, u32, bool), ChangeRefusal> {
+    let unparsable = || ChangeRefusal::UnparsableHunk {
+        header: header.to_string(),
+    };
+    let body = header.strip_prefix("@@ ").ok_or_else(unparsable)?;
+    let body = body.split(" @@").next().ok_or_else(unparsable)?;
+    let mut old_part = None;
+    let mut new_part = None;
+    for field in body.split_whitespace() {
+        if let Some(rest) = field.strip_prefix('-') {
+            old_part = Some(rest);
+        } else if let Some(rest) = field.strip_prefix('+') {
+            new_part = Some(rest);
+        }
+    }
+    let parse_pair = |raw: &str| -> Result<(u32, u32), ChangeRefusal> {
+        let (start, count) = match raw.split_once(',') {
+            Some((s, c)) => (s, c),
+            None => (raw, "1"),
+        };
+        let start: u32 = start.parse().map_err(|_| unparsable())?;
+        let count: u32 = count.parse().map_err(|_| unparsable())?;
+        Ok((start, count))
+    };
+    let (old_start, old_lines) = parse_pair(old_part.ok_or_else(unparsable)?)?;
+    let (new_start, new_lines) = parse_pair(new_part.ok_or_else(unparsable)?)?;
+    Ok((old_start, old_lines, new_start, new_lines, new_lines == 0))
+}
+
+fn scan_hunk_blocks(diff: &str) -> Result<Vec<HunkBlock>, ChangeRefusal> {
+    let mut blocks: Vec<HunkBlock> = Vec::new();
+    let mut in_hunks = false;
+    for raw in diff.lines() {
+        if raw.starts_with("@@@") {
+            return Err(ChangeRefusal::CombinedDiff);
+        }
+        if raw.starts_with("diff --git ") {
+            blocks.push(HunkBlock::default());
+            in_hunks = false;
+            continue;
+        }
+        let Some(block) = blocks.last_mut() else {
+            continue;
+        };
+        if !in_hunks && (raw.starts_with("Binary files ") || raw.starts_with("GIT binary patch")) {
+            block.binary = true;
+            block.hunks.clear();
+            in_hunks = true;
+            continue;
+        }
+        if !in_hunks {
+            if let Some(rest) = raw.strip_prefix("--- ") {
+                block.pre = Some(side(rest));
+                continue;
+            }
+            if let Some(rest) = raw.strip_prefix("+++ ") {
+                block.post = Some(side(rest));
+                continue;
+            }
+        }
+        if raw.starts_with("@@ ") {
+            in_hunks = true;
+            let (old_start, old_lines, new_start, new_lines, deletion_only) =
+                parse_hunk_coords(raw)?;
+            block.hunks.push(RawHunk {
+                old_start,
+                old_lines,
+                new_start,
+                new_lines,
+                deletion_only,
+                header: raw.to_string(),
+                lines: Vec::new(),
+            });
+            continue;
+        }
+        if in_hunks && !block.binary {
+            if let Some(hunk) = block.hunks.last_mut() {
+                if raw.starts_with('+')
+                    || raw.starts_with('-')
+                    || raw.starts_with(' ')
+                    || raw.starts_with('\\')
+                {
+                    hunk.lines.push(raw.to_string());
+                }
+            }
+        }
+    }
+    Ok(blocks)
+}
+
+/// Parse `--raw -z` and unified patch output into structured [`DiffHunk`]s.
+pub fn parse_diff_hunks(raw: &[u8], patch: &str) -> Result<Vec<DiffHunk>, ChangeRefusal> {
+    let entries = parse_raw(raw)?;
+    let blocks = scan_hunk_blocks(patch)?;
+    let lost = |why: String| ChangeRefusal::Git {
+        reason: format!("the raw and patch forms of the diff do not line up: {why}"),
+    };
+    let expected: usize = entries
+        .iter()
+        .map(|entry| if entry.status == b'T' { 2 } else { 1 })
+        .sum();
+    if expected != blocks.len() {
+        return Err(lost(format!(
+            "{} raw entries expect {expected} patch blocks, the patch has {}",
+            entries.len(),
+            blocks.len()
+        )));
+    }
+    let mut blocks = blocks.into_iter();
+    let mut out = Vec::new();
+    for entry in entries.into_iter().take(MAX_CHANGED_FILES) {
+        let first = blocks.next().unwrap_or_default();
+        let block = if entry.status == b'T' {
+            blocks.next().unwrap_or_default()
+        } else {
+            first
+        };
+        if block.binary {
+            continue;
+        }
+        for header in [&block.pre, &block.post].into_iter().flatten() {
+            if let Ok(Some(stated)) = header {
+                let agrees = [Some(&entry.old), entry.new.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .any(|name| name == stated.as_bytes());
+                if !agrees {
+                    return Err(lost(format!(
+                        "a patch header names {stated:?}, which is none of this entry's paths"
+                    )));
+                }
+            }
+        }
+        let post = entry.new.as_ref().unwrap_or(&entry.old);
+        let Ok(file_path) = String::from_utf8(post.clone()) else {
+            continue;
+        };
+        for hunk in block.hunks {
+            let mut patch_body =
+                String::with_capacity(hunk.header.len() + 1 + hunk.lines.len() * 40);
+            patch_body.push_str(&hunk.header);
+            for line in &hunk.lines {
+                patch_body.push('\n');
+                patch_body.push_str(line);
+            }
+            out.push(DiffHunk {
+                file_path: file_path.clone(),
+                old_start: hunk.old_start,
+                old_lines: hunk.old_lines,
+                new_start: hunk.new_start,
+                new_lines: hunk.new_lines,
+                deletion_only: hunk.deletion_only,
+                header: hunk.header,
+                patch: patch_body,
+            });
+        }
+    }
+    Ok(out)
 }
 
 /// Merge overlapping and adjacent ranges, preserving order.
@@ -1309,6 +1980,26 @@ mod tests {
     }
 
     #[test]
+    fn location_normalizes_dot_slash_and_preserves_windows_drive_paths() {
+        assert_eq!(
+            parse_location("./src/lib.rs:10-20").expect("dot-slash range"),
+            ("src/lib.rs".to_string(), 10, 20)
+        );
+        assert_eq!(
+            parse_location(r"C:\repo\src\lib.rs").expect("bare windows drive path"),
+            ("C:/repo/src/lib.rs".to_string(), 1, WHOLE_FILE_END_LINE)
+        );
+        assert_eq!(
+            parse_location(r"C:\repo\src\lib.rs:10-20").expect("windows drive path with range"),
+            ("C:/repo/src/lib.rs".to_string(), 10, 20)
+        );
+        assert_eq!(
+            parse_location(r"\\?\C:\repo\.\src\\lib.rs").expect("verbatim windows drive path"),
+            ("C:/repo/src/lib.rs".to_string(), 1, WHOLE_FILE_END_LINE)
+        );
+    }
+
+    #[test]
     fn a_backwards_or_zero_location_is_refused() {
         assert!(parse_location("f.rs:9-2")
             .expect_err("refused")
@@ -1341,6 +2032,7 @@ mod tests {
                 ],
             }],
             capped: false,
+            partial_coverage: None,
         };
         assert_eq!(set.touched_lines(), 4);
     }

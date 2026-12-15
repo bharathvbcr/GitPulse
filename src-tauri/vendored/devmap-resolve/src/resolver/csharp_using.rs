@@ -28,24 +28,97 @@ use devmap_extract::model::CSharpUsingKind;
 
 type CSharpTarget = (String, String, SymbolKind);
 
+/// Global using directives and `.csproj` diagnostics belonging to a single C#
+/// project root (`""` for files with no enclosing `.csproj`).
+#[derive(Debug, Default)]
+struct CSharpProjectGlobalUsings {
+    /// Global `using Ns;` targets (`global using Ns;`, `.csproj` `<Using Include="Ns" />`,
+    /// and `<ImplicitUsings>` SDK namespaces).
+    namespaces: Vec<String>,
+    /// Global `using static Type;` targets (`global using static Type;`,
+    /// `.csproj` `<Using Include="Type" Static="true" />`).
+    statics: Vec<String>,
+    /// Global `using Alias = Target;` directives (`(alias, target)`).
+    aliases: Vec<(String, String)>,
+    /// Explicit fail-closed diagnostics from malformed/dynamic `.csproj` files.
+    unmodelled_reasons: Vec<String>,
+    /// True when `<ImplicitUsings>enable</ImplicitUsings>` is active.
+    implicit_usings: bool,
+}
+
+impl Fingerprint for CSharpProjectGlobalUsings {
+    fn fingerprint(&self, h: &mut deps::DetHasher) {
+        deps::fingerprint_debug(self, h);
+    }
+}
+
+impl CSharpProjectGlobalUsings {
+    fn add_namespace(&mut self, ns: String) {
+        if !ns.is_empty() && !self.namespaces.contains(&ns) {
+            self.namespaces.push(ns);
+        }
+    }
+
+    fn add_static(&mut self, target: String) {
+        if !target.is_empty() && !self.statics.contains(&target) {
+            self.statics.push(target);
+        }
+    }
+
+    fn add_alias(&mut self, alias: String, target: String) {
+        if !alias.is_empty() && !target.is_empty() {
+            let pair = (alias, target);
+            if !self.aliases.contains(&pair) {
+                self.aliases.push(pair);
+            }
+        }
+    }
+
+    fn add_fact(&mut self, fact: &devmap_extract::model::CSharpUsingFact) {
+        match fact.kind {
+            CSharpUsingKind::Namespace => self.add_namespace(fact.target.clone()),
+            CSharpUsingKind::Static => self.add_static(fact.target.clone()),
+            CSharpUsingKind::Alias => {
+                if let Some(alias) = &fact.alias {
+                    self.add_alias(alias.clone(), fact.target.clone());
+                }
+            }
+        }
+    }
+}
+
 /// Corpus-wide C# namespace, type, and member index built during
 /// [`Resolver::index_extractions`].
-#[derive(Default)]
 pub(super) struct CSharpIndex {
     /// Every dotted namespace path declared in any indexed C# file (plus all
     /// dotted prefixes: `"A.B"` inserts `"A"` and `"A.B"`).
-    known_namespaces: BTreeSet<String>,
+    known_namespaces: TrackedSet<String>,
     /// `(namespace_path, bare_type_name)` -> `(file, qualified_name, kind)`.
     /// `namespace_path` is `""` for global-namespace types.
-    ns_types: BTreeMap<(String, String), Vec<CSharpTarget>>,
+    ns_types: TrackedMap<(String, String), Vec<CSharpTarget>>,
     /// Full dotted type FQN (`"MyNs.Util"`, `"MyNs.Outer.Inner"`, `"GlobalType"`)
     /// -> `(file, qualified_name, kind)`.
-    type_by_fqn: BTreeMap<String, Vec<CSharpTarget>>,
+    type_by_fqn: TrackedMap<String, Vec<CSharpTarget>>,
     /// `(type_fqn, member_name)` -> `(file, qualified_name, kind)` for methods,
     /// functions, fields, and constants declared directly inside that type.
-    type_members: BTreeMap<(String, String), Vec<CSharpTarget>>,
-    /// True when any indexed C# file contains a `global using ...;` directive.
-    corpus_has_global_using: bool,
+    type_members: TrackedMap<(String, String), Vec<CSharpTarget>>,
+    /// `file_path` -> owning `.csproj` project root directory (`""` default bucket).
+    file_project_root: TrackedMap<String, String>,
+    /// Project-partitioned global using directives keyed by `.csproj` root ID.
+    project_global_usings: TrackedMap<String, CSharpProjectGlobalUsings>,
+}
+
+impl Default for CSharpIndex {
+    fn default() -> Self {
+        Self {
+            known_namespaces: TrackedSet::new(TableId::CSharpKnownNamespaces),
+            ns_types: TrackedMap::new(TableId::CSharpNsTypes),
+            type_by_fqn: TrackedMap::new(TableId::CSharpTypeByFqn),
+            type_members: TrackedMap::new(TableId::CSharpTypeMembers),
+            file_project_root: TrackedMap::new(TableId::CSharpFileProjectRoot),
+            project_global_usings: TrackedMap::new(TableId::CSharpProjectGlobalUsings),
+        }
+    }
 }
 
 impl CSharpIndex {
@@ -54,7 +127,17 @@ impl CSharpIndex {
         self.ns_types.clear();
         self.type_by_fqn.clear();
         self.type_members.clear();
-        self.corpus_has_global_using = false;
+        self.file_project_root.clear();
+        self.project_global_usings.clear();
+    }
+
+    pub(super) fn write_fingerprints(&self, out: &mut deps::BucketMap) {
+        self.known_namespaces.write_fingerprints(out);
+        self.ns_types.write_fingerprints(out);
+        self.type_by_fqn.write_fingerprints(out);
+        self.type_members.write_fingerprints(out);
+        self.file_project_root.write_fingerprints(out);
+        self.project_global_usings.write_fingerprints(out);
     }
 }
 
@@ -164,15 +247,65 @@ fn active_non_global_usings_at(
 }
 
 impl Resolver {
-    /// Populate [`Resolver::csharp_index`] from all indexed C# extractions.
+    /// Populate [`Resolver::csharp_index`] from all indexed C# extractions and
+    /// `.csproj` manifests.
     pub(super) fn index_csharp_extractions(&mut self, extractions: &[Extraction]) {
         self.csharp_index.clear();
+
+        // Seed project-scoped global usings from discovered `.csproj` manifests.
+        for proj in &self.csharp_projects {
+            let entry = self
+                .csharp_index
+                .project_global_usings
+                .entry(proj.dir.clone())
+                .or_default();
+            for diag in &proj.unmodelled_diagnostics {
+                if !entry.unmodelled_reasons.contains(diag) {
+                    entry.unmodelled_reasons.push(diag.clone());
+                }
+            }
+            if proj.implicit_usings {
+                entry.implicit_usings = true;
+                for ns in devmap_extract::csproj::implicit_usings_for_sdk(proj.sdk.as_deref()) {
+                    if !proj.removed_usings.iter().any(|r| r == ns) {
+                        entry.add_namespace(ns.to_string());
+                    }
+                }
+            }
+            for fact in &proj.usings {
+                if !proj.removed_usings.iter().any(|r| r == &fact.target) {
+                    entry.add_fact(fact);
+                }
+            }
+        }
+
         for ext in extractions {
             if LangFamily::from_lang(&ext.language) != LangFamily::CSharp {
                 continue;
             }
+            let project_root = ext
+                .csharp_project_root
+                .clone()
+                .or_else(|| {
+                    devmap_extract::nearest_csharp_project_dir(
+                        &ext.file_path,
+                        &self.csharp_projects,
+                    )
+                    .map(str::to_string)
+                })
+                .unwrap_or_default();
+            self.csharp_index
+                .file_project_root
+                .insert(ext.file_path.clone(), project_root.clone());
             if ext.csharp_usings.iter().any(|u| u.is_global) {
-                self.csharp_index.corpus_has_global_using = true;
+                let entry = self
+                    .csharp_index
+                    .project_global_usings
+                    .entry(project_root)
+                    .or_default();
+                for u in ext.csharp_usings.iter().filter(|u| u.is_global) {
+                    entry.add_fact(u);
+                }
             }
             for scope in &ext.csharp_namespace_scopes {
                 let mut cur = scope.path.as_str();
@@ -284,8 +417,32 @@ impl Resolver {
         }
     }
 
-    fn csharp_has_global_using(&self, ext: &Extraction) -> bool {
-        self.csharp_index.corpus_has_global_using || ext.csharp_usings.iter().any(|u| u.is_global)
+    fn csharp_project_globals(&self, ext: &Extraction) -> Option<&CSharpProjectGlobalUsings> {
+        let root = self
+            .csharp_index
+            .file_project_root
+            .get(&ext.file_path)
+            .map(String::as_str)
+            .or(ext.csharp_project_root.as_deref())
+            .unwrap_or("");
+        self.csharp_index.project_global_usings.get(root)
+    }
+
+    fn lookup_global_alias<'a>(
+        globals: &'a CSharpProjectGlobalUsings,
+        alias_name: &str,
+    ) -> Option<Result<&'a str, usize>> {
+        let matches: Vec<&str> = globals
+            .aliases
+            .iter()
+            .filter(|(a, _)| a == alias_name)
+            .map(|(_, t)| t.as_str())
+            .collect();
+        match matches.as_slice() {
+            [] => None,
+            [only] => Some(Ok(*only)),
+            many => Some(Err(many.len())),
+        }
     }
 
     fn resolve_csharp_type_fqn(&self, target: &str, ns_chain: &[String]) -> Option<String> {
@@ -449,13 +606,111 @@ impl Resolver {
             scope_idx = end_idx;
         }
 
-        // 4. `global using` present -> fail closed cleanly to Unmodelled.
-        if self.csharp_has_global_using(ext) {
-            return TypeLookup::GlobalUsingUnmodelled {
-                reason: format!(
-                    "C# `global using` directives are present; implicit global-using lookup for `{bare_name}` is unmodelled"
-                ),
-            };
+        // 4. Project-scoped global usings (only from `ext`'s owning `.csproj` project).
+        if let Some(globals) = self.csharp_project_globals(ext) {
+            if let Some(diag) = globals.unmodelled_reasons.first() {
+                return TypeLookup::GlobalUsingUnmodelled {
+                    reason: format!(
+                        "C# project configuration is unmodelled ({diag}); refusing global fallback for `{bare_name}`"
+                    ),
+                };
+            }
+
+            // 4a. Project global `using Alias = Target;`.
+            match Self::lookup_global_alias(globals, bare_name) {
+                Some(Ok(target)) => {
+                    if let Some(fqn) = self.resolve_csharp_type_fqn(target, &ns_chain) {
+                        let hits = self
+                            .csharp_index
+                            .type_by_fqn
+                            .get(&fqn)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]);
+                        if hits.len() == 1 {
+                            let (file, qname, _) = &hits[0];
+                            return TypeLookup::Bound {
+                                fqn,
+                                resolution: Resolution::ImportScoped {
+                                    target_symbol: qname.clone(),
+                                    target_file: file.clone(),
+                                    imported_from: format!("global {bare_name} = {target}"),
+                                },
+                            };
+                        }
+                        if hits.len() > 1 {
+                            return TypeLookup::Ambiguous {
+                                reason: format!(
+                                    "C# global alias `{bare_name} = {target}` matches {} declarations",
+                                    hits.len()
+                                ),
+                            };
+                        }
+                    }
+                    return TypeLookup::External {
+                        module: target.to_string(),
+                        reason: format!(
+                            "C# global alias `{bare_name} = {target}` targets an external type; refusing global fallback"
+                        ),
+                    };
+                }
+                Some(Err(count)) => {
+                    return TypeLookup::Ambiguous {
+                        reason: format!(
+                            "ambiguous C# global alias `{bare_name}` ({count} competing definitions)"
+                        ),
+                    };
+                }
+                None => {}
+            }
+
+            // 4b. Project global `using Namespace;` (including `.csproj` `<Using>` and `<ImplicitUsings>`).
+            let mut hits: Vec<(String, String, String, String)> = Vec::new();
+            let mut first_external_ns: Option<&str> = None;
+            for ns in &globals.namespaces {
+                if let Some(ns_hits) = self
+                    .csharp_index
+                    .ns_types
+                    .get(&(ns.clone(), bare_name.to_string()))
+                {
+                    for (file, qname, _) in ns_hits {
+                        let fqn = format!("{ns}.{bare_name}");
+                        if !hits.iter().any(|(f, q, _, _)| f == file && q == qname) {
+                            hits.push((file.clone(), qname.clone(), fqn, ns.clone()));
+                        }
+                    }
+                } else if first_external_ns.is_none()
+                    && !self.csharp_index.known_namespaces.contains(ns)
+                {
+                    first_external_ns = Some(ns.as_str());
+                }
+            }
+            if hits.len() == 1 {
+                let (file, qname, fqn, imported_from) = hits.remove(0);
+                return TypeLookup::Bound {
+                    fqn,
+                    resolution: Resolution::ImportScoped {
+                        target_symbol: qname,
+                        target_file: file,
+                        imported_from,
+                    },
+                };
+            }
+            if hits.len() > 1 {
+                return TypeLookup::Ambiguous {
+                    reason: format!(
+                        "ambiguous C# type `{bare_name}` across multiple project global `using` namespaces ({} candidates)",
+                        hits.len()
+                    ),
+                };
+            }
+            if let Some(ext_ns) = first_external_ns {
+                return TypeLookup::External {
+                    module: ext_ns.to_string(),
+                    reason: format!(
+                        "C# type `{bare_name}` may resolve via external project global using `{ext_ns}`; refusing global fallback"
+                    ),
+                };
+            }
         }
 
         TypeLookup::NotFound
@@ -623,15 +878,63 @@ impl Resolver {
             }
         }
 
-        // 3. `global using` present anywhere in the file or C# corpus -> fail
-        //    closed cleanly to `Unmodelled` instead of fabricating `UniqueGlobal`.
-        if self.csharp_has_global_using(ext) {
-            return CSharpBareVerdict::Unmodelled {
-                reason: format!(
-                    "C# `global using` directives are present; implicit global-using bare-call lookup for `{}` is unmodelled",
-                    call.callee_name
-                ),
-            };
+        // 3. Project-scoped global `using static Type;` directives (only from
+        //    `ext`'s owning `.csproj` project).
+        if let Some(globals) = self.csharp_project_globals(ext) {
+            if let Some(diag) = globals.unmodelled_reasons.first() {
+                return CSharpBareVerdict::Unmodelled {
+                    reason: format!(
+                        "C# project configuration is unmodelled ({diag}); refusing global fallback for `{}`",
+                        call.callee_name
+                    ),
+                };
+            }
+            let mut hits: Vec<(String, String, String)> = Vec::new();
+            let mut external_global_statics: Vec<String> = Vec::new();
+            for target in &globals.statics {
+                if let Some(type_fqn) = self.resolve_csharp_type_fqn(target, &ns_chain) {
+                    if let Some(members) = self
+                        .csharp_index
+                        .type_members
+                        .get(&(type_fqn.clone(), call.callee_name.clone()))
+                    {
+                        for (file, qname, _) in members {
+                            if !hits.iter().any(|(f, q, _)| f == file && q == qname) {
+                                hits.push((file.clone(), qname.clone(), type_fqn.clone()));
+                            }
+                        }
+                    }
+                } else if !external_global_statics.contains(target) {
+                    external_global_statics.push(target.clone());
+                }
+            }
+            if hits.len() == 1 {
+                let (file, qname, type_fqn) = hits.remove(0);
+                return CSharpBareVerdict::Bind(Resolution::ImportScoped {
+                    target_symbol: qname,
+                    target_file: file,
+                    imported_from: type_fqn,
+                });
+            }
+            if hits.len() > 1 {
+                return CSharpBareVerdict::Ambiguous {
+                    class: UnresolvedClass::Unresolved,
+                    reason: format!(
+                        "ambiguous C# project global `using static` call `{}` matched {} in-repo types",
+                        call.callee_name,
+                        hits.len()
+                    ),
+                };
+            }
+            if let Some(ext_target) = external_global_statics.first() {
+                return CSharpBareVerdict::External {
+                    module: ext_target.clone(),
+                    reason: format!(
+                        "bare call `{}` may resolve via external C# global `using static {ext_target}`; refusing global fallback",
+                        call.callee_name
+                    ),
+                };
+            }
         }
 
         CSharpBareVerdict::PassThrough
@@ -805,9 +1108,92 @@ impl Resolver {
             }
         }
 
-        // 4. Bare type receiver (`Target.Method()`): resolve `Target` via
-        //    enclosing namespace or active `using Ns;` directives so two
-        //    namespaces declaring `Target` disambiguate cleanly.
+        // 4. Project-scoped global `using Alias = Target;` prefix (`GlobalAlias.M()`,
+        //    `new GlobalNsAlias.Target()`, or external global alias blocking UniqueGlobal).
+        if let Some(globals) = self.csharp_project_globals(ext) {
+            if let Some(diag) = globals.unmodelled_reasons.first() {
+                return CSharpQualifiedVerdict::Unmodelled {
+                    reason: format!(
+                        "C# project configuration is unmodelled ({diag}); refusing global fallback for `{recv}.{}`",
+                        call.callee_name
+                    ),
+                };
+            }
+            match Self::lookup_global_alias(globals, head) {
+                Some(Ok(alias_target)) => {
+                    let expanded = match tail {
+                        Some(rest) => format!("{alias_target}.{rest}"),
+                        None => alias_target.to_string(),
+                    };
+                    let import_label = format!("global {head} = {alias_target}");
+                    if let Some(type_fqn) = self.resolve_csharp_type_fqn(&expanded, &ns_chain) {
+                        return match self.resolve_csharp_member_on_fqn(
+                            ext,
+                            &type_fqn,
+                            &call.callee_name,
+                            Some(import_label),
+                            None,
+                        ) {
+                            Some(Ok(res)) => CSharpQualifiedVerdict::Bind(res),
+                            Some(Err(reason)) => CSharpQualifiedVerdict::Ambiguous { reason },
+                            None => CSharpQualifiedVerdict::Unresolved {
+                                reason: format!(
+                                    "C# global alias `{head} = {alias_target}` resolves to indexed type `{type_fqn}` which declares no `{}`",
+                                    call.callee_name
+                                ),
+                            },
+                        };
+                    }
+                    if self.csharp_index.known_namespaces.contains(&expanded) {
+                        if let Some(hits) = self
+                            .csharp_index
+                            .ns_types
+                            .get(&(expanded.clone(), call.callee_name.clone()))
+                        {
+                            if hits.len() == 1 {
+                                let (file, qname, _) = &hits[0];
+                                return CSharpQualifiedVerdict::Bind(Resolution::ImportScoped {
+                                    target_symbol: qname.clone(),
+                                    target_file: file.clone(),
+                                    imported_from: import_label,
+                                });
+                            }
+                            if hits.len() > 1 {
+                                return CSharpQualifiedVerdict::Ambiguous {
+                                    reason: format!(
+                                        "ambiguous C# type `{expanded}.{}` via global alias `{head}`",
+                                        call.callee_name
+                                    ),
+                                };
+                            }
+                        }
+                        return CSharpQualifiedVerdict::Unresolved {
+                            reason: format!(
+                                "C# global namespace alias `{head} = {alias_target}` declares no `{}`",
+                                call.callee_name
+                            ),
+                        };
+                    }
+                    return CSharpQualifiedVerdict::External {
+                        module: alias_target.to_string(),
+                        reason: format!(
+                            "C# global alias `{head} = {alias_target}` targets an external namespace/type; refusing global fallback"
+                        ),
+                    };
+                }
+                Some(Err(count)) => {
+                    return CSharpQualifiedVerdict::Ambiguous {
+                        reason: format!(
+                            "ambiguous C# global alias `{head}` ({count} competing definitions)"
+                        ),
+                    };
+                }
+                None => {}
+            }
+        }
+
+        // 5. Bare type receiver (`Target.Method()`): resolve `Target` via
+        //    enclosing namespace, active `using Ns;`, or project global usings.
         if tail.is_none() {
             match self.lookup_csharp_type_in_scope(ext, byte, head) {
                 TypeLookup::Bound {
@@ -972,6 +1358,65 @@ impl Resolver {
                             reason: format!("ambiguous C# qualified type `{full}`"),
                         };
                     }
+                }
+            }
+
+            // Project-scoped global alias prefix on qualified type reference (`GlobalNsAlias.Target`).
+            if let Some(globals) = self.csharp_project_globals(ext) {
+                if let Some(diag) = globals.unmodelled_reasons.first() {
+                    return CSharpTypeRefVerdict::Unmodelled {
+                        reason: format!(
+                            "C# project configuration is unmodelled ({diag}); refusing global fallback for `{qual}.{name}`"
+                        ),
+                    };
+                }
+                match Self::lookup_global_alias(globals, head) {
+                    Some(Ok(alias_target)) => {
+                        let expanded_ns = match tail {
+                            Some(rest) => format!("{alias_target}.{rest}"),
+                            None => alias_target.to_string(),
+                        };
+                        let aliased_full = format!("{expanded_ns}.{name}");
+                        if let Some(fqn) = self.resolve_csharp_type_fqn(&aliased_full, &ns_chain) {
+                            if let Some(hits) = self.csharp_index.type_by_fqn.get(&fqn) {
+                                if hits.len() == 1 {
+                                    let (file, qname, _) = &hits[0];
+                                    return CSharpTypeRefVerdict::Bind(Resolution::ImportScoped {
+                                        target_symbol: qname.clone(),
+                                        target_file: file.clone(),
+                                        imported_from: format!("global {head} = {alias_target}"),
+                                    });
+                                }
+                                if hits.len() > 1 {
+                                    return CSharpTypeRefVerdict::Ambiguous {
+                                        reason: format!(
+                                            "ambiguous C# qualified type `{qual}.{name}` via global alias `{head}`"
+                                        ),
+                                    };
+                                }
+                            }
+                        }
+                        if !self.csharp_index.known_namespaces.contains(&expanded_ns)
+                            && self
+                                .resolve_csharp_type_fqn(&expanded_ns, &ns_chain)
+                                .is_none()
+                        {
+                            return CSharpTypeRefVerdict::External {
+                                module: alias_target.to_string(),
+                                reason: format!(
+                                    "C# global alias `{head} = {alias_target}` targets an external namespace/type; refusing global fallback"
+                                ),
+                            };
+                        }
+                    }
+                    Some(Err(count)) => {
+                        return CSharpTypeRefVerdict::Ambiguous {
+                            reason: format!(
+                                "ambiguous C# global alias `{head}` ({count} competing definitions)"
+                            ),
+                        };
+                    }
+                    None => {}
                 }
             }
             return CSharpTypeRefVerdict::PassThrough;

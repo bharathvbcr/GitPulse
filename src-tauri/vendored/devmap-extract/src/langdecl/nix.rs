@@ -85,7 +85,7 @@ pub(crate) fn declaration(node: Node, source: &str) -> Option<Declaration> {
 fn attrpath_name(attrpath: Node, source: &str) -> Option<String> {
     let mut segments = Vec::new();
     for index in 0..attrpath.named_child_count() {
-        let attr = attrpath.named_child(index)?;
+        let attr = attrpath.named_child(u32::try_from(index).ok()?)?;
         if attr.kind() != "identifier" {
             return None;
         }

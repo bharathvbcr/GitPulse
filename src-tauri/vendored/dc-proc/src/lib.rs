@@ -1345,6 +1345,11 @@ impl Session {
         &self.program
     }
 
+    /// The OS-assigned process identifier of the child process.
+    pub fn id(&self) -> u32 {
+        self.child.id()
+    }
+
     /// The last [`SESSION_STDERR_TAIL_BYTES`] bytes the child wrote to stderr,
     /// waiting at most `settle` for the child's end of the pipe to close.
     ///

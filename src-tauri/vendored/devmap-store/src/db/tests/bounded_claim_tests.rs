@@ -263,3 +263,128 @@ fn partial_parse_gaps_order_charged_rows_before_uncharged_rows_within_cap() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].path, "z_app/view.py");
 }
+
+#[cfg(feature = "parse")]
+#[test]
+fn visit_latest_extractions_until_streams_in_order_and_honors_stop() {
+    use devmap_analyze::analyze;
+    use devmap_extract::extract_file;
+    use devmap_resolve::Resolver;
+
+    let store = Store::open_in_memory().unwrap();
+    let extractions = vec![
+        extract_file("c.py", "def func_c():\n    return 3\n"),
+        extract_file("a.py", "def func_a():\n    return 1\n"),
+        extract_file("b.py", "def func_b():\n    return 2\n"),
+    ];
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&extractions);
+    let resolution = resolver.resolve_all(&extractions).unwrap();
+    let analysis = analyze(&extractions, &resolution);
+    store
+        .save_generation_with_opts(
+            &extractions,
+            &resolution,
+            &analysis,
+            GenerationWriteOpts::default(),
+        )
+        .unwrap();
+
+    // Full visit yields all extractions in path order.
+    let mut visited = Vec::new();
+    let completed = store
+        .visit_latest_extractions_until(&mut || false, |ext| visited.push(ext.file_path))
+        .unwrap();
+    assert!(completed);
+    assert_eq!(visited, vec!["a.py", "b.py", "c.py"]);
+
+    // Early stop after 1 row halts streaming and returns Ok(false).
+    let mut partial = Vec::new();
+    let seen = std::cell::Cell::new(0usize);
+    let completed = store
+        .visit_latest_extractions_until(&mut || seen.get() >= 1, |ext| {
+            seen.set(seen.get() + 1);
+            partial.push(ext.file_path);
+        })
+        .unwrap();
+    assert!(!completed);
+    assert_eq!(partial, vec!["a.py"]);
+}
+
+#[cfg(feature = "parse")]
+#[test]
+fn find_symbol_definitions_matching_and_latest_generation_counts() {
+    use devmap_analyze::analyze;
+    use devmap_extract::extract_file;
+    use devmap_resolve::Resolver;
+
+    let store = Store::open_in_memory().unwrap();
+    let extractions = vec![
+        extract_file(
+            "invoice.go",
+            "package billing\n\nfunc CalculateInvoiceTotal(cents int) int { return cents }\n",
+        ),
+        extract_file(
+            "helper.py",
+            "def shared_helper():\n    return 1\n\ndef _private():\n    return 2\n",
+        ),
+    ];
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&extractions);
+    let resolution = resolver.resolve_all(&extractions).unwrap();
+    let analysis = analyze(&extractions, &resolution);
+    let gen_id = store
+        .save_generation_with_opts(
+            &extractions,
+            &resolution,
+            &analysis,
+            GenerationWriteOpts::default(),
+        )
+        .unwrap();
+
+    // `latest_generation_counts` matches `status` node and edge counts, both via
+    // `build_history` and via the `generation_counts_locked` fallback.
+    let status = store.status(":memory:").unwrap();
+    let (nodes, edges) = store.latest_generation_counts(gen_id).unwrap();
+    assert_eq!((nodes, edges), (status.node_count, status.edge_count));
+
+    {
+        let conn = store.conn.lock().unwrap();
+        conn.execute(
+            "DELETE FROM build_history WHERE generation_id = ?1",
+            params![gen_id],
+        )
+        .unwrap();
+    }
+    let (fallback_nodes, fallback_edges) = store.latest_generation_counts(gen_id).unwrap();
+    assert_eq!(
+        (fallback_nodes, fallback_edges),
+        (status.node_count, status.edge_count)
+    );
+
+    // `find_symbol_definitions_matching` finds Go and Python symbols via nodes_fts + payload_nodes.
+    let go_defs = store
+        .find_symbol_definitions_matching("CalculateInvoiceTotal", "CalculateInvoiceTotal")
+        .unwrap();
+    assert_eq!(go_defs.len(), 1, "{go_defs:?}");
+    assert_eq!(go_defs[0].file_path, "invoice.go");
+    assert_eq!(go_defs[0].language, "go");
+    assert!(go_defs[0].is_exported);
+
+    let py_defs = store
+        .find_symbol_definitions_matching("shared_helper", "shared_helper")
+        .unwrap();
+    assert_eq!(py_defs.len(), 1, "{py_defs:?}");
+    assert_eq!(py_defs[0].file_path, "helper.py");
+    assert_eq!(py_defs[0].language, "python");
+
+    // Dropping `nodes_fts` exercises the `payload_nodes` fallback seamlessly.
+    {
+        let conn = store.conn.lock().unwrap();
+        conn.execute_batch("DROP TABLE nodes_fts;").unwrap();
+    }
+    let fallback_defs = store
+        .find_symbol_definitions_matching("CalculateInvoiceTotal", "CalculateInvoiceTotal")
+        .unwrap();
+    assert_eq!(fallback_defs, go_defs);
+}
