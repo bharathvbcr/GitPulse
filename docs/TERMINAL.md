@@ -328,7 +328,7 @@ message. Invalid Unicode is also refused before any portion is sent. Failed or
 timed-out writes are not retried, since part of a command may already have arrived;
 restart the session before entering more input.
 
-On Unix (`#[cfg(unix)]`), PTY sessions live in `waylode-ptyd` (protocol 5), survive a quit or a crash,
+On Unix (`#[cfg(unix)]`), PTY sessions live in `waylode-ptyd` (protocol 6), survive a quit or a crash,
 and a quit with sessions running asks whether to leave them or stop them. **Settings →
 Agents → Keep managed agent runs running when Waylode quits** (`keep_terminals_running`,
 on by default) governs the detached `manvi serve --listen` process that hosts managed

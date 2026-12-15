@@ -1,11 +1,11 @@
 # Running agents in Waylode
 
-[Documentation index](README.md) · [Getting started](GETTING_STARTED.md) · [Why Waylode](WHY_WAYLODE.md) · [Tasks and workspaces](TASKS_AND_WORKSPACES.md) · [MCP and Agents (wiki)](../wiki/MCP%20and%20Agents.md)
+[Documentation index](README.md) · [Getting started](GETTING_STARTED.md) · [Why Waylode](WHY_WAYLODE.md) · [Tasks and workspaces](TASKS_AND_WORKSPACES.md) · [MCP and Agents (wiki)](<../wiki/MCP and Agents.md>)
 
 Waylode (also called "Whale") launches coding agents, watches them, guards them and lands their work. It does not replace
 the agents: Claude Code, Codex, Antigravity, Grok and Manvi still run as their own CLIs, under their own
 permissions. This guide covers the parts that Waylode adds around them. The tool-by-tool MCP reference
-is the wiki page [MCP and Agents](../wiki/MCP%20and%20Agents.md).
+is the wiki page [MCP and Agents](<../wiki/MCP and Agents.md>).
 
 Contents: [Connect an agent](#connect-an-agent) · [Launch from the task board](#launch-from-the-task-board) ·
 [Guards and trust](#guards-and-trust) · [Isolation and Keep Awake](#isolation-and-keep-awake) · [Agent-to-agent messaging](#agent-to-agent-messaging) ·

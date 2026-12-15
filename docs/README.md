@@ -19,7 +19,7 @@ local-first desktop workspace with 11 specialized sections across 5 views. This 
 | Run agents on a task board, with guards and collision warnings | [Agents guide](AGENTS_GUIDE.md) |
 | Compare Waylode with other tools | [Why Waylode](WHY_WAYLODE.md) |
 | Design thesis, trade-offs & stack boundaries | [Philosophy](PHILOSOPHY.md) |
-| Find a command or keyboard shortcut | [Command palette](COMMAND_PALETTE.md) · [Keyboard shortcuts](../wiki/Keyboard%20Shortcuts.md) |
+| Find a command or keyboard shortcut | [Command palette](COMMAND_PALETTE.md) · [Keyboard shortcuts](<../wiki/Keyboard Shortcuts.md>) |
 | Explore topics, tags and SEO | [Topics and SEO](../README.md#topics-tags--discoverability) |
 
 ## Everyday workflows
@@ -48,11 +48,11 @@ local-first desktop workspace with 11 specialized sections across 5 views. This 
   (no analytics dependency added; full network audit pending), network egress inventory, on-device storage, and user controls.
 - [Legal & licensing checklist](LEGAL_CHECKLIST.md) · [Notices](../NOTICE) · [Trademarks](../TRADEMARKS.md):
   dual-license posture (`MIT OR Apache-2.0`), DCO 1.1, cryptography notices, and relay separation.
-- [MCP and agents](../wiki/MCP%20and%20Agents.md): installation, compatible hosts,
+- [MCP and agents](<../wiki/MCP and Agents.md>): installation, compatible hosts,
   repository context, and the read-only plus trust-gated MCP surface.
 - [Module integration](MODULE_INTEGRATION.md): Waylode as host, Manvi as wrapper,
   and DevCouncil as independently updatable components.
-- [Policy and AI](../wiki/Policy%20and%20AI.md): policy outcomes and the distinction
+- [Policy and AI](<../wiki/Policy and AI.md>): policy outcomes and the distinction
   between local assistance and explicitly launched agent sessions.
 
 ## Build and maintain
@@ -67,6 +67,7 @@ local-first desktop workspace with 11 specialized sections across 5 views. This 
 | [Zero-copy agentic worktrees](ZERO_COPY_AGENTIC_WORKTREES.md) | Sparse cones, DevMap overlays, `waylode-rustc` build cache, parallel agent radar |
 | [Overview hardening](OVERVIEW_HARDENING.md) | Worktree identity and incomplete-state contracts |
 | [Native notifications](NATIVE_NOTIFICATIONS_ADAPTER.md) | Adapter contract and platform qualification |
+| [Known gaps](gaps.md) | Generated inventory of open Primary gaps with verified `file:line` evidence (source: [`gaps.json`](gaps.json)) |
 | [Contracts](../contracts/README.md) | Cross-process lease and operation schemas |
 | [Specifications](../specs/README.md) | 7-layer Waylode specs (`001` ADE & worktrees, `002` host integration & seams, `003` Primary vs. Labs editions) |
 

@@ -51,8 +51,8 @@ const ALLOWED_HARNESS_PATHS: &[&str] = &[
     "/harness/html-preview.html",
     "/harness/svg-preview.html",
     "/harness/repo-tabs.html",
-    "/harness/agent-composer.html",
     "/harness/scroll-cue.html",
+    "/harness/agent-composer.html",
     "/harness/agents.html",
     "/harness/agent-capacity.html",
     "/harness/repo-churn.html",
@@ -71,6 +71,10 @@ const ALLOWED_HARNESS_PATHS: &[&str] = &[
     "/harness/appearance.html",
     "/harness/hidden-pane.html",
     "/harness/overview.html",
+    "/harness/mavi.html",
+    "/harness/workbench.html",
+    "/harness/pulse.html",
+    "/harness/storage.html",
 ];
 
 fn validate_harness_url(raw: &str) -> Result<(), String> {

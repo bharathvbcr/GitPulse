@@ -1,0 +1,305 @@
+{
+  "version": 1,
+  "harnesses": {
+    "diagnostics": {
+      "kind": "ci-regression",
+      "deadline_seconds": 60,
+      "components": ["src/lib/diagnostics/paneCrash.ts", "src/lib/codeintel/liveIndex.ts"]
+    },
+    "devmap": {
+      "kind": "ci-regression",
+      "deadline_seconds": 60,
+      "components": ["harness/DevmapHost.svelte"]
+    },
+    "pull-requests": {
+      "kind": "ci-regression",
+      "deadline_seconds": 60,
+      "components": ["harness/PullRequestHost.svelte"]
+    },
+    "search": {
+      "kind": "ci-regression",
+      "deadline_seconds": 60,
+      "components": ["harness/SearchHost.svelte", "src/lib/components/ContentSearch.svelte"]
+    },
+    "conflicts": {
+      "kind": "ci-regression",
+      "deadline_seconds": 60,
+      "components": ["src/lib/components/ConflictEditor.svelte", "src/lib/components/WorkOverviewPane.svelte"]
+    },
+    "uncommitted": {
+      "kind": "ci-regression",
+      "deadline_seconds": 60,
+      "components": ["src/lib/components/DiffViewer.svelte", "src/lib/components/PromptModal.svelte"]
+    },
+    "diff-history": {
+      "kind": "ci-regression",
+      "deadline_seconds": 60,
+      "components": ["src/lib/components/DiffViewer.svelte"]
+    },
+    "sidebar-graph": {
+      "kind": "ci-regression",
+      "deadline_seconds": 60,
+      "components": ["src/lib/components/Sidebar.svelte"]
+    },
+    "reflog": {
+      "kind": "ci-regression",
+      "deadline_seconds": 60,
+      "components": ["src/lib/components/HistoryView.svelte", "src/lib/components/ReflogViewer.svelte"]
+    },
+    "coverage": {
+      "kind": "ci-regression",
+      "deadline_seconds": 120,
+      "components": ["src/lib/components/CoverageViewer.svelte"]
+    },
+    "health": {
+      "kind": "ci-regression",
+      "deadline_seconds": 120,
+      "components": ["src/lib/components/HealthPanel.svelte"]
+    },
+    "blame": {
+      "kind": "ci-regression",
+      "deadline_seconds": 60,
+      "components": ["src/lib/components/BlameViewer.svelte"]
+    },
+    "branches": {
+      "kind": "ci-regression",
+      "deadline_seconds": 60,
+      "components": ["src/lib/components/BranchList.svelte", "src/lib/components/WorktreesPanel.svelte"]
+    },
+    "hygiene": {
+      "kind": "ci-regression",
+      "deadline_seconds": 60,
+      "components": ["src/lib/components/HygienePanel.svelte", "src/lib/components/GlobalCleaner.svelte", "src/lib/components/HygieneDefaultsPanel.svelte"]
+    },
+    "palette": {
+      "kind": "ci-regression",
+      "deadline_seconds": 60,
+      "components": ["src/lib/components/CommandPalette.svelte", "src/lib/components/PromptModal.svelte"]
+    },
+    "status": {
+      "kind": "ci-regression",
+      "deadline_seconds": 60,
+      "components": ["src/lib/components/StatusBar.svelte"]
+    },
+    "tasks": {
+      "kind": "ci-regression",
+      "deadline_seconds": 360,
+      "components": ["src/lib/components/TaskBoard.svelte", "harness/TasksHost.svelte"]
+    },
+    "task-materials": {
+      "kind": "ci-regression",
+      "deadline_seconds": 60,
+      "components": ["src/lib/components/TaskBoard.svelte"]
+    },
+    "task-runs": {
+      "kind": "ci-regression",
+      "deadline_seconds": 60,
+      "components": ["src/lib/workbench/taskOpen.ts"]
+    },
+    "onboarding": {
+      "kind": "ci-regression",
+      "deadline_seconds": 60,
+      "components": ["src/lib/components/NativeNotificationBridge.svelte"]
+    },
+    "firebase": {
+      "kind": "ci-regression",
+      "deadline_seconds": 60,
+      "components": ["src/lib/components/FirebasePanel.svelte"]
+    },
+    "delivery": {
+      "kind": "ci-regression",
+      "deadline_seconds": 60,
+      "components": ["src/lib/components/DeliveryTimeline.svelte"]
+    },
+    "terminal": {
+      "kind": "ci-regression",
+      "deadline_seconds": 300,
+      "components": ["src/lib/components/TerminalPanel.svelte", "src/lib/components/TerminalPill.svelte", "src/lib/components/Sidebar.svelte"]
+    },
+    "impact": {
+      "kind": "ci-regression",
+      "deadline_seconds": 60,
+      "components": ["harness/ImpactHost.svelte", "src/lib/codeintel/previewSummary.ts"]
+    },
+    "secrets": {
+      "kind": "ci-regression",
+      "deadline_seconds": 60,
+      "components": ["src/lib/components/health/SecretsSection.svelte"]
+    },
+    "markdown": {
+      "kind": "ci-regression",
+      "deadline_seconds": 60,
+      "components": ["harness/MarkdownHost.svelte", "src/lib/components/MarkdownContent.svelte"]
+    },
+    "html-preview": {
+      "kind": "ci-regression",
+      "deadline_seconds": 60,
+      "components": ["harness/HtmlPreviewHost.svelte"]
+    },
+    "svg-preview": {
+      "kind": "ci-regression",
+      "deadline_seconds": 60,
+      "components": ["harness/SvgPreviewHost.svelte"]
+    },
+    "repo-tabs": {
+      "kind": "ci-regression",
+      "deadline_seconds": 120,
+      "components": ["src/lib/components/RepoTabBar.svelte"]
+    },
+    "scroll-cue": {
+      "kind": "ci-regression",
+      "deadline_seconds": 60,
+      "components": ["src/lib/dom/overflowHint.ts"]
+    },
+    "agent-composer": {
+      "kind": "ci-regression",
+      "deadline_seconds": 60,
+      "components": ["src/lib/components/AgentComposer.svelte"]
+    },
+    "agents": {
+      "kind": "ci-regression",
+      "deadline_seconds": 60,
+      "components": ["src/lib/components/AgentsView.svelte", "src/lib/components/TaskRelations.svelte"]
+    },
+    "agent-capacity": {
+      "kind": "ci-regression",
+      "deadline_seconds": 60,
+      "components": ["src/lib/components/StatusBar.svelte"]
+    },
+    "repo-churn": {
+      "kind": "ci-regression",
+      "deadline_seconds": 60,
+      "components": ["src/lib/components/WorkView.svelte", "src/lib/components/DiffViewer.svelte", "src/lib/components/StoragePanel.svelte"]
+    },
+    "diff": {
+      "kind": "ci-regression",
+      "deadline_seconds": 60,
+      "components": ["src/lib/components/DiffViewer.svelte"]
+    },
+    "file-tree": {
+      "kind": "ci-regression",
+      "deadline_seconds": 60,
+      "components": ["src/lib/components/files/FileTreePanel.svelte"]
+    },
+    "file-viewer": {
+      "kind": "ci-regression",
+      "deadline_seconds": 60,
+      "components": ["src/lib/components/FileViewer.svelte", "src/lib/components/files/MediaViewer.svelte"]
+    },
+    "github-panel": {
+      "kind": "ci-regression",
+      "deadline_seconds": 60,
+      "components": ["src/lib/components/GitHubPanel.svelte"]
+    },
+    "fleet": {
+      "kind": "ci-regression",
+      "deadline_seconds": 60,
+      "components": ["src/lib/components/FleetView.svelte"]
+    },
+    "tab-switch": {
+      "kind": "ci-regression",
+      "deadline_seconds": 120,
+      "components": ["src/App.svelte", "src/lib/components/HistoryView.svelte"]
+    },
+    "send-to-agent": {
+      "kind": "ci-regression",
+      "deadline_seconds": 60,
+      "components": ["src/lib/workbench/sendToAgent.ts", "src/lib/terminal/taskLaunches.ts"]
+    },
+    "frame-rate": {
+      "kind": "ci-regression",
+      "deadline_seconds": 60,
+      "components": ["harness/FrameRate.ts"]
+    },
+    "mutation-routing": {
+      "kind": "ci-regression",
+      "deadline_seconds": 60,
+      "components": ["src/lib/components/WorktreesPanel.svelte", "src/lib/components/AttemptReview.svelte", "src/lib/components/BranchCleanupModal.svelte"]
+    },
+    "browser-session": {
+      "kind": "ci-regression",
+      "deadline_seconds": 60,
+      "components": ["src/lib/browser/browseRequests.ts", "src/lib/ui/uiScale.ts"]
+    },
+    "primitives": {
+      "kind": "ci-regression",
+      "deadline_seconds": 60,
+      "components": ["harness/Primitives.ts"]
+    },
+    "settings": {
+      "kind": "ci-regression",
+      "deadline_seconds": 60,
+      "components": ["harness/SettingsHost.svelte"]
+    },
+    "appearance": {
+      "kind": "ci-regression",
+      "deadline_seconds": 60,
+      "components": ["harness/AppearanceHost.svelte"]
+    },
+    "hidden-pane": {
+      "kind": "ci-regression",
+      "deadline_seconds": 60,
+      "components": ["src/lib/components/Skeleton.svelte"]
+    },
+    "overview": {
+      "kind": "ci-regression",
+      "deadline_seconds": 60,
+      "components": ["src/lib/components/WorkView.svelte"]
+    },
+    "mavi": {
+      "kind": "ci-regression",
+      "deadline_seconds": 60,
+      "components": ["src/lib/components/mavi/MaviView.svelte"]
+    },
+    "workbench": {
+      "kind": "ci-regression",
+      "deadline_seconds": 60,
+      "components": ["src/lib/components/TaskBoard.svelte", "src/lib/components/PromptModal.svelte", "src/lib/components/NativeNotificationBridge.svelte"]
+    },
+    "pulse": {
+      "kind": "ci-regression",
+      "deadline_seconds": 60,
+      "components": ["src/lib/components/pulse/PulseView.svelte"]
+    },
+    "storage": {
+      "kind": "ci-regression",
+      "deadline_seconds": 60,
+      "components": ["src/lib/components/StoragePanel.svelte", "src/lib/components/TurnCheckpointsPanel.svelte", "src/lib/components/LiveSpendHud.svelte"]
+    },
+    "churn-bench": {
+      "kind": "benchmark",
+      "deadline_seconds": 120,
+      "components": ["src/lib/terminal/gpuRenderer.ts", "src/lib/terminal/attendance.ts"]
+    },
+    "stress": {
+      "kind": "benchmark",
+      "deadline_seconds": 180,
+      "components": ["src/lib/components/pulse/PulseView.svelte", "src/lib/components/StoragePanel.svelte", "src/lib/components/TerminalPanel.svelte"]
+    },
+    "terminal-glass": {
+      "kind": "benchmark",
+      "deadline_seconds": 120,
+      "components": ["harness/glassGhost.ts"]
+    },
+    "terminal-scroll": {
+      "kind": "benchmark",
+      "deadline_seconds": 120,
+      "components": ["harness/scrollBench.ts"]
+    },
+    "terminal-switch": {
+      "kind": "benchmark",
+      "deadline_seconds": 120,
+      "components": ["harness/switchBench.ts"]
+    },
+    "model-picker": {
+      "kind": "manual-probe",
+      "deadline_seconds": 60,
+      "components": ["src/lib/components/HarnessBadge.svelte"]
+    },
+    "responsiveness": {
+      "kind": "manual-probe",
+      "deadline_seconds": 60,
+      "components": ["src/lib/diagnostics/responsiveness.ts"]
+    }
+  }
+}

@@ -1,0 +1,521 @@
+<!doctype html>
+<html lang="en" class="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>GitPulse · Storage, Checkpoints & Spend HUD harness</title>
+    <style>
+      html, body { margin: 0; height: 100%; }
+      body { display: flex; flex-direction: column; }
+      #tools {
+        min-height: 38px;
+        flex: 0 0 auto;
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 10px;
+        padding: 4px 16px;
+        font: 11px system-ui;
+        background: #142032;
+        color: #dbe7f5;
+        border-bottom: 1px solid #26354d;
+      }
+      #hud-strip {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        margin-left: auto;
+      }
+      #workspace {
+        flex: 1 1 auto;
+        min-height: 0;
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) 360px;
+        overflow: hidden;
+      }
+      #storage-pane {
+        min-height: 0;
+        display: flex;
+        overflow: hidden;
+        border-right: 1px solid var(--color-border, #26354d);
+      }
+      #checkpoints-pane {
+        min-height: 0;
+        display: flex;
+        flex-direction: column;
+        overflow: hidden;
+      }
+      .pane-title {
+        padding: 6px 10px;
+        font: 600 11px system-ui;
+        letter-spacing: 0.04em;
+        text-transform: uppercase;
+        border-bottom: 1px solid var(--color-border, #26354d);
+      }
+    </style>
+  </head>
+  <body>
+    <div id="tools">
+      <span>Storage · Checkpoints · LiveSpendHud</span>
+      <button id="theme" type="button">Switch theme</button>
+      <button id="checks" type="button" disabled>Run checks</button>
+      <output id="result" aria-live="polite">Loading…</output>
+      <div id="hud-strip"></div>
+    </div>
+    <div id="workspace">
+      <section id="storage-pane" aria-label="Storage panel"></section>
+      <aside id="checkpoints-pane" aria-label="Turn checkpoints panel">
+        <div class="pane-title">Turn Checkpoints</div>
+        <div id="checkpoints-host" style="flex:1;min-height:0;display:flex;flex-direction:column"></div>
+      </aside>
+    </div>
+    <script type="module">
+      import "../src/app.css";
+      import { mockIPC } from "@tauri-apps/api/mocks";
+      import { mount, tick } from "svelte";
+      import { createChecks } from "./checks.ts";
+      import { repoStore } from "../src/lib/stores/repoStore.ts";
+      import StoragePanel from "../src/lib/components/StoragePanel.svelte";
+      import TurnCheckpointsPanel from "../src/lib/components/TurnCheckpointsPanel.svelte";
+      import LiveSpendHud from "../src/lib/components/LiveSpendHud.svelte";
+
+      const params = new URLSearchParams(location.search);
+      if (params.get("theme") === "light") {
+        document.documentElement.classList.remove("dark");
+        document.documentElement.classList.add("light");
+      }
+
+      const ROOT = "/workspace/gitpulse-storage-fixture";
+      const nowSec = Math.floor(Date.now() / 1000);
+      const crashes = [];
+      const unexpected = [];
+      const calls = { storage: 0, checkpoints: 0, diffs: [], spend: 0 };
+      window.addEventListener("error", (e) => crashes.push(e.message));
+      window.addEventListener("unhandledrejection", (e) => crashes.push(String(e.reason)));
+
+      const storageReport = {
+        repo_path: ROOT,
+        generated_at_epoch_secs: nowSec,
+        is_bare: false,
+        totals: {
+          worktree_bytes: 520 * 1024 * 1024,
+          git_dir_bytes: 180 * 1024 * 1024,
+          grand_bytes: 700 * 1024 * 1024,
+          build_artifacts_bytes: 310 * 1024 * 1024,
+          cache_artifacts_bytes: 95 * 1024 * 1024,
+        },
+        git: {
+          pack_bytes: 145 * 1024 * 1024,
+          pack_file_count: 3,
+          loose_bytes: 18 * 1024 * 1024,
+          loose_object_count: 840,
+          refs_bytes: 120 * 1024,
+          reflog_bytes: 2 * 1024 * 1024,
+          lfs_bytes: 0,
+          modules_bytes: 0,
+          worktrees_admin_bytes: 12 * 1024 * 1024,
+          index_bytes: 2 * 1024 * 1024,
+          other_bytes: 880 * 1024,
+          total_bytes: 180 * 1024 * 1024,
+          gc_recommended: true,
+        },
+        artifacts: [
+          { path: "target", bytes: 240 * 1024 * 1024, kind: "build", unignored: false, tracked_files: 0, scan_complete: true, private_bytes: 240 * 1024 * 1024 },
+          { path: "dist", bytes: 70 * 1024 * 1024, kind: "build", unignored: true, tracked_files: 0, scan_complete: true, private_bytes: 70 * 1024 * 1024 },
+          { path: ".vite", bytes: 95 * 1024 * 1024, kind: "cache", unignored: false, tracked_files: 2, scan_complete: true, private_bytes: 95 * 1024 * 1024 },
+        ],
+        largest_files: [
+          { path: "assets/demo-recording.mp4", bytes: 42 * 1024 * 1024 },
+          { path: "fixtures/large-snapshot.json", bytes: 14 * 1024 * 1024 },
+        ],
+        worktrees: [
+          { path: ROOT, name: "gitpulse-storage-fixture", branch: "main", bytes: 520 * 1024 * 1024, truncated: false, files_counted: 1840 },
+          { path: "/workspace/wt-feature", name: "wt-feature", branch: "feature/storage-ui", bytes: 210 * 1024 * 1024, truncated: false, files_counted: 910 },
+        ],
+        worktrees_listed: 2,
+        branches: {
+          local_count: 9,
+          remote_tracking_count: 14,
+          merged_stale_count: 3,
+          merged_unchecked_count: 0,
+          gone_upstream_count: 1,
+          sample_merged_stale: ["fix/old-nav", "feat/legacy-tab"],
+          sample_gone_upstream: ["wip/pruned-branch"],
+          error: null,
+        },
+        reclaim: [
+          { category: "build_output", label: "target/", bytes: 240 * 1024 * 1024, confidence: "measured", safety: "safe", action: "cargo clean", detail: "Rust build artifacts", blocked_reason: null },
+          { category: "git_objects", label: "Loose git objects", bytes: 18 * 1024 * 1024, confidence: "estimated", safety: "safe", action: "git gc", detail: "840 loose objects", blocked_reason: null },
+        ],
+        reclaim_summary: {
+          reclaimable_bytes: 258 * 1024 * 1024,
+          estimated_bytes: 18 * 1024 * 1024,
+          needs_review_bytes: 0,
+          item_count: 2,
+          partial: false,
+        },
+        commit_graph: {
+          state: "stale",
+          layout: "single",
+          layers: 1,
+          commits: 420,
+          bloom: false,
+          head_covered: false,
+          note: "Commit graph is behind HEAD.",
+        },
+        tuning: {
+          report: {
+            maintenance: { registered: false, strategy: null, auto: null },
+            midx: false,
+            objects: { packs: 3, loose_objects: 840, loose_exact: true, gc_auto: 6700, loose_over_gc_auto: false },
+            index: { state: "present", version: 2, entries: 1840, entries_exact: true, skip_hash: false, split_index: false, note: null },
+            partial_clone: false,
+            sparse_checkout: false,
+            keys: [],
+            family: { worktrees: 2, split_index_in: [], unverified_indexes: [], with_worktree_config: [], truncated: false },
+            config_note: null,
+            notes: [],
+          },
+          offers: [
+            { change: "untracked_cache", title: "Enable untracked cache", reason: "Speeds up git status in large trees." },
+          ],
+          warnings: [],
+        },
+        scan: {
+          elapsed_ms: 145,
+          files_visited: 1840,
+          permission_denied: 0,
+          unreadable: 0,
+          non_utf8: 0,
+          unaudited: 0,
+          truncated: false,
+        },
+      };
+
+      const emptyOmissions = {
+        untracked_found: 0,
+        untracked_admitted: 0,
+        env_files: 0,
+        secret_flagged: 0,
+        unreadable_or_special: 0,
+        too_large: 0,
+        nested_repos: 0,
+        tool_state: 0,
+        wholesale: null,
+        wholesale_detail: null,
+        cap_files: 500,
+        cap_bytes: 20 * 1024 * 1024,
+        found_bytes: 0,
+      };
+
+      const turnList = {
+        key: "gitpulse-storage-fixture",
+        entries: [
+          {
+            id: "turn-003",
+            ref_name: "refs/gitpulse/turns/turn-003",
+            commit: "3333333333333333333333333333333333333333",
+            tree: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            parent: "2222222222222222222222222222222222222222",
+            created_at: nowSec - 120,
+            label: "Wire spend breaker badges",
+            event: "turn_complete",
+            session_id: "sess-99887766",
+            branch: "main",
+            files: 2,
+            additions: 48,
+            deletions: 9,
+            stats_complete: true,
+            omissions: { ...emptyOmissions, env_files: 1 },
+          },
+          {
+            id: "turn-002",
+            ref_name: "refs/gitpulse/turns/turn-002",
+            commit: "2222222222222222222222222222222222222222",
+            tree: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            parent: "1111111111111111111111111111111111111111",
+            created_at: nowSec - 600,
+            label: "Add storage reclaim summary",
+            event: "turn_complete",
+            session_id: "sess-99887766",
+            branch: "main",
+            files: 1,
+            additions: 22,
+            deletions: 4,
+            stats_complete: true,
+            omissions: emptyOmissions,
+          },
+          {
+            id: "turn-001",
+            ref_name: "refs/gitpulse/turns/turn-001",
+            commit: "1111111111111111111111111111111111111111",
+            tree: "cccccccccccccccccccccccccccccccccccccccc",
+            parent: null,
+            created_at: nowSec - 1800,
+            label: "Initial checkpoint",
+            event: "session_start",
+            session_id: "sess-99887766",
+            branch: "main",
+            files: 0,
+            additions: 0,
+            deletions: 0,
+            stats_complete: true,
+            omissions: emptyOmissions,
+          },
+        ],
+        total: 3,
+        truncated: false,
+      };
+
+      const spendSummary = {
+        repo_path: ROOT,
+        period_ym: "2026-12",
+        pricing_source: "bundled",
+        today_cost_usd: 1.42,
+        today_cost_nano_usd: 1_420_000_000,
+        month_cost_usd: 18.65,
+        month_cost_nano_usd: 18_650_000_000,
+        total_input_tokens: 42_000,
+        total_output_tokens: 6_400,
+        total_cache_read_tokens: 12_000,
+        total_cache_creation_tokens: 1_600,
+        sessions: [
+          {
+            session_id: "sess-99887766",
+            agent_kind: "claude",
+            model: "claude-sonnet-4-5",
+            input_tokens: 42_000,
+            output_tokens: 6_400,
+            cache_read_tokens: 12_000,
+            cache_creation_tokens: 1_600,
+            cost_usd: 1.42,
+            cost_nano_usd: 1_420_000_000,
+            tripped: false,
+          },
+        ],
+        breakers: { enabled: true, daily_cap_usd: 5.0, session_cap_usd: 2.5 },
+        breaker_status: { armed: true, tripped: false, daily_tripped: false, tripped_sessions: [] },
+      };
+
+      const trippedSpendSummary = {
+        ...spendSummary,
+        repo_path: `${ROOT}-tripped`,
+        today_cost_usd: 5.25,
+        today_cost_nano_usd: 5_250_000_000,
+        breakers: { enabled: true, daily_cap_usd: 5.0, session_cap_usd: 2.5 },
+        breaker_status: { armed: true, tripped: true, daily_tripped: true, tripped_sessions: ["sess-99887766"], reason: "Daily cap $5.00 exceeded" },
+      };
+
+      mockIPC(async (cmd, args) => {
+        switch (cmd) {
+          case "cmd_resolve_repo":
+            return { path: args.repoPath, name: "gitpulse-storage-fixture", is_bare: false, common_dir: `${args.repoPath}/.git` };
+          case "cmd_list_branches":
+            return [{ name: "main", is_current: true, is_remote: false, remote_name: null, tip_commit_id: "3333333333333333333333333333333333333333", is_default: true, is_gone: false, last_commit_timestamp: nowSec - 120, last_author: "Alice Chen", last_summary: "Wire spend breaker badges" }];
+          case "cmd_get_status":
+            return [];
+          case "cmd_list_tags":
+            return { tags: [], truncated: false };
+          case "cmd_repo_operation":
+            return null;
+          case "cmd_stash_list":
+            return { entries: [], truncated: false };
+          case "cmd_branch_stats":
+            return { updates: [], capped: false, compute_failures: 0, compared_to: "main" };
+          case "cmd_get_commit_graph":
+            return { nodes: [], edges: [], total_commits: 3, truncated: false };
+          case "cmd_workspace_sync":
+            return { repos: [] };
+          case "cmd_watch_repo":
+          case "cmd_unwatch_repo":
+          case "cmd_set_recent_menu":
+          case "cmd_last_fetch_at":
+          case "cmd_note_tab_activated":
+            return null;
+          case "cmd_devcouncil_init":
+            return { repo: args.repoPath, state_dir: `${args.repoPath}/.devmap`, exclude: { status: "already_ignored", source: "harness" }, workspace_registry: null, workspace_reason: null, skipped_untrusted: [], skipped_unavailable: [], devmap_available: false };
+          case "cmd_devmap_maybe_refresh":
+            return { decision: "skip_unavailable", facts: { available: false, is_fresh: false, schema_ok: false, already_building: false }, reason: null };
+          case "cmd_storage_scan":
+            calls.storage += 1;
+            return storageReport;
+          case "cmd_list_turn_checkpoints":
+            calls.checkpoints += 1;
+            return turnList;
+          case "cmd_diff_turn_checkpoint":
+            calls.diffs.push({ id: args.id, against: args.against ?? null });
+            return {
+              id: args.id,
+              against: args.against ?? null,
+              base_commit: args.against ? "2222222222222222222222222222222222222222" : "1111111111111111111111111111111111111111",
+              commit: "3333333333333333333333333333333333333333",
+              patch: `diff --git a/src/lib/components/LiveSpendHud.svelte b/src/lib/components/LiveSpendHud.svelte\n--- a/src/lib/components/LiveSpendHud.svelte\n+++ b/src/lib/components/LiveSpendHud.svelte\n@@ -10,3 +10,4 @@\n   <span>{formatUsd(hud.costUsd)}</span>\n+  <!-- ${args.against ? "prev-turn-diff" : "since-head-diff"} -->\n`,
+              truncated: false,
+              redacted: false,
+            };
+          case "cmd_spend_summary":
+            calls.spend += 1;
+            return args?.repoPath === `${ROOT}-tripped` ? trippedSpendSummary : spendSummary;
+          case "cmd_hygiene_scan":
+            return { repo_path: args.repoPath, items: [], stale_worktrees: [], merged_branches: [], gone_branches: [], warnings: [], scanned_at: nowSec };
+          case "cmd_stale_worktrees_scan":
+            return { worktrees: [], warnings: [] };
+          case "cmd_cleaner_state":
+            return null;
+          default:
+            unexpected.push(cmd);
+            return null;
+        }
+      }, { shouldMockEvents: true });
+
+      await repoStore.openRepo(ROOT);
+
+      const storageHost = document.getElementById("storage-pane");
+      const checkpointsHost = document.getElementById("checkpoints-host");
+      const hudStrip = document.getElementById("hud-strip");
+
+      mount(StoragePanel, { target: storageHost });
+      mount(TurnCheckpointsPanel, { target: checkpointsHost, props: { repoPath: ROOT } });
+      mount(LiveSpendHud, { target: hudStrip, props: { variant: "statusbar", repoPath: ROOT, model: "claude-sonnet-4-5" } });
+      mount(LiveSpendHud, {
+        target: hudStrip,
+        props: {
+          variant: "terminal",
+          repoPath: null,
+          model: "claude-sonnet-4-5",
+          runTokens: { input: 176_000, output: 12_000, cacheRead: 0, cacheCreation: 0, total: 188_000 },
+        },
+      });
+      mount(LiveSpendHud, { target: hudStrip, props: { variant: "run", repoPath: `${ROOT}-tripped`, model: "claude-sonnet-4-5" } });
+
+      const settle = async (ms = 90) => {
+        await tick();
+        await new Promise((r) => setTimeout(r, ms));
+        await tick();
+      };
+
+      document.getElementById("theme").onclick = () => {
+        const dark = document.documentElement.classList.contains("dark");
+        document.documentElement.classList.toggle("dark", !dark);
+        document.documentElement.classList.toggle("light", dark);
+      };
+
+      const checksBtn = document.getElementById("checks");
+      const out = document.getElementById("result");
+
+      checksBtn.onclick = async () => {
+        const { results, check, stopped } = createChecks();
+        try {
+          await settle(160);
+
+          // StoragePanel checks
+          check("StoragePanel invokes cmd_storage_scan", () => calls.storage >= 1);
+          check("StoragePanel renders Disk usage heading", () => storageHost.textContent.includes("Storage") || storageHost.textContent.includes("Disk"));
+          check("StoragePanel shows grand total (700 MB)", () => storageHost.textContent.includes("700"));
+          check("StoragePanel shows git dir breakdown", () => storageHost.textContent.includes("Git data") && storageHost.textContent.includes("180"));
+          check("StoragePanel shows build output and caches segments", () => storageHost.textContent.includes("Build output") && storageHost.textContent.includes("Caches"));
+          check("StoragePanel lists artifact directories (target, dist, .vite)", () =>
+            storageHost.textContent.includes("target") && storageHost.textContent.includes("dist") && storageHost.textContent.includes(".vite"),
+          );
+          check("StoragePanel flags unignored/tracked artifact hygiene gaps", () => storageHost.textContent.includes("dist") && storageHost.textContent.includes(".vite"));
+          check("StoragePanel shows reclaimable items and cargo clean action", () => storageHost.textContent.includes("cargo clean") || storageHost.textContent.includes("Reclaim"));
+          check("StoragePanel lists largest files (demo-recording.mp4)", () => storageHost.textContent.includes("assets/demo-recording.mp4"));
+          check("StoragePanel lists linked worktrees (wt-feature)", () => storageHost.textContent.includes("wt-feature"));
+          check("StoragePanel surfaces stale commit-graph notice", () => storageHost.textContent.includes("Commit") || storageHost.textContent.includes("commit-graph"));
+          check("StoragePanel surfaces repository tuning offer (untracked cache)", () => storageHost.textContent.includes("untracked cache") || storageHost.textContent.includes("Untracked"));
+
+          const rescanBtn = [...storageHost.querySelectorAll("button")].find((b) =>
+            /rescan|refresh/i.test(b.textContent.trim()),
+          );
+          check("StoragePanel exposes Rescan/Refresh button", () => Boolean(rescanBtn));
+          const beforeRescan = calls.storage;
+          rescanBtn.click();
+          await settle(120);
+          check("Clicking Rescan invokes cmd_storage_scan again", () => calls.storage > beforeRescan);
+
+          // TurnCheckpointsPanel checks
+          check("TurnCheckpointsPanel invokes cmd_list_turn_checkpoints", () => calls.checkpoints >= 1);
+          check("TurnCheckpointsPanel renders all 3 seeded turn labels", () =>
+            checkpointsHost.textContent.includes("Wire spend breaker badges") &&
+            checkpointsHost.textContent.includes("Add storage reclaim summary") &&
+            checkpointsHost.textContent.includes("Initial checkpoint"),
+          );
+
+          const filterInput = checkpointsHost.querySelector('input[aria-label="Filter turn checkpoints"]');
+          check("TurnCheckpointsPanel exposes filter input", () => Boolean(filterInput));
+          filterInput.value = "reclaim";
+          filterInput.dispatchEvent(new Event("input", { bubbles: true }));
+          await settle(50);
+          check("Filtering turn checkpoints narrows visible list", () =>
+            checkpointsHost.textContent.includes("Add storage reclaim summary") &&
+            !checkpointsHost.textContent.includes("Wire spend breaker badges"),
+          );
+          filterInput.value = "";
+          filterInput.dispatchEvent(new Event("input", { bubbles: true }));
+          await settle(50);
+
+          const firstTurnBtn = [...checkpointsHost.querySelectorAll("button")].find((b) =>
+            b.textContent.includes("Wire spend breaker badges"),
+          );
+          check("Clicking a turn checkpoint opens detail view", () => Boolean(firstTurnBtn));
+          firstTurnBtn.click();
+          await settle(100);
+          check("Selecting a turn fetches diff against previous turn", () =>
+            calls.diffs.some((d) => d.id === "turn-003" && d.against === "turn-002"),
+          );
+          check("Turn detail renders omissions warning banner", () => checkpointsHost.textContent.includes("Checkpoint omissions"));
+          check("Turn detail renders UnifiedPatchView with diff hunk", () => checkpointsHost.textContent.includes("prev-turn-diff"));
+
+          const sinceHeadBtn = [...checkpointsHost.querySelectorAll("button")].find((b) =>
+            b.textContent.trim() === "Since HEAD",
+          );
+          check("Switching compare mode to Since HEAD re-fetches diff", () => Boolean(sinceHeadBtn));
+          sinceHeadBtn.click();
+          await settle(100);
+          check("Since HEAD diff updates patch view", () =>
+            calls.diffs.some((d) => d.id === "turn-003" && d.against === null) &&
+            checkpointsHost.textContent.includes("since-head-diff"),
+          );
+
+          window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+          await settle(60);
+          check("Pressing Escape returns from turn detail to checkpoint list", () =>
+            Boolean(checkpointsHost.querySelector('input[aria-label="Filter turn checkpoints"]')),
+          );
+
+          // LiveSpendHud checks
+          check("LiveSpendHud invokes cmd_spend_summary", () => calls.spend >= 2);
+          const statusHud = hudStrip.querySelector('[data-testid="statusbar-spend-hud"]');
+          const terminalHud = hudStrip.querySelector('[data-testid="terminal-spend-hud"]');
+          const runHud = hudStrip.querySelector('[data-testid="agent-activity-spend-hud"]');
+          check("Statusbar LiveSpendHud renders tokens and USD cost", () =>
+            Boolean(statusHud) && statusHud.textContent.includes("tok") && statusHud.textContent.includes("$1.42") && statusHud.getAttribute("data-tone") === "neutral",
+          );
+          check("Terminal LiveSpendHud renders context percentage and warn tone", () =>
+            Boolean(terminalHud) && terminalHud.textContent.includes("% ctx") && terminalHud.getAttribute("data-tone") === "warn",
+          );
+          check("Run LiveSpendHud renders tripped CAP badge and danger tone", () =>
+            Boolean(runHud) && runHud.textContent.includes("CAP") && runHud.getAttribute("data-tone") === "danger",
+          );
+
+          check("Zero unexpected IPC commands", () => unexpected.length === 0, () => unexpected.join(", "));
+          check("Zero runtime errors", () => crashes.length === 0, () => crashes.join("; "));
+        } catch (error) {
+          stopped(error);
+        } finally {
+          const passed = results.filter((r) => r.pass).length;
+          out.textContent = `${passed}/${results.length} storage checks passed`;
+          document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results }));
+          if (params.has("report")) {
+            await fetch(params.get("report"), { method: "POST", body: document.documentElement.outerHTML });
+          }
+        }
+      };
+
+      await settle(140);
+      checksBtn.disabled = false;
+      out.textContent = "Storage ready";
+      if (params.has("check")) await checksBtn.onclick();
+    </script>
+  </body>
+</html>

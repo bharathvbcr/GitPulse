@@ -1,12 +1,18 @@
 <!doctype html>
-<!-- Not in BROWSER_HARNESSES on purpose: it needs a real dcstore and Manvi, so run it with `node scripts/run-workbench-enhancement-checks.mjs` (9 checks); it has no mocked transport for the registered runner. -->
+<!-- Supports both real dcstore/Manvi runs via `node scripts/run-workbench-enhancement-checks.mjs` (when `/__workbench` is served) and mocked-transport CI regression runs via `bun run test:browser -- --harness workbench`. -->
 <html class="dark"><head><meta charset="utf-8" /><title>GitPulse workbench — disposable fixture</title><style>html,body{margin:0;height:100%}#app{height:100vh;display:flex;flex-direction:column}#fixture{padding:5px 12px;font:11px system-ui;background:#26354d;color:#dbe7f5}#errors{color:#ff8484}</style></head>
-<body><div id="app"><div id="fixture">Disposable test profile · Real Manvi storage · Browser transport adapter <span id="errors" role="status">Runtime errors: 0</span> <button id="lose-reply" type="button">Lose next acceptance reply</button> <span id="fault" role="status">No injected failure</span></div><div id="board" style="flex:1;display:flex;min-height:0"></div></div>
+<body><div id="app"><div id="fixture"><span id="fixture-mode">Disposable test profile · Real Manvi storage · Browser transport adapter</span> <span id="errors" role="status">Runtime errors: 0</span> <button id="lose-reply" type="button">Lose next acceptance reply</button> <span id="fault" role="status">No injected failure</span></div><div id="board" style="flex:1;display:flex;min-height:0"></div></div>
 <script src="./hostOverrides.js"></script>
 <script type="module">
   await import("../src/app.css");
+  const { createChecks } = await import("./checks.ts");
+  const params = new URLSearchParams(location.search);
   let errors = 0;
-  const report = () => { document.getElementById("errors").textContent = `Runtime errors: ${++errors}`; };
+  const errorMessages = [];
+  const report = (event) => {
+    errorMessages.push(event?.message ?? String(event?.reason ?? "error"));
+    document.getElementById("errors").textContent = `Runtime errors: ${++errors}`;
+  };
   window.addEventListener("error", report); window.addEventListener("unhandledrejection", report);
   const capture = document.createElement("button");
   capture.textContent = "Capture copies in fixture";
@@ -28,9 +34,218 @@
     loseReply = true;
     document.getElementById("fault").textContent = "Next successful acceptance reply will be lost";
   };
+
+  // Detect whether `scripts/workbench-preview.mjs` is serving `/__workbench`.
+  // When running under `bun run test:browser -- --harness workbench`, Vite does not mount
+  // `/__workbench`, so we switch to the deterministic in-page mocked workbench transport.
+  async function probeRealWorkbench() {
+    if (params.get("mock") === "1") return false;
+    try {
+      const res = await fetch("/__workbench", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ method: "workspaces.list", input: "{}" }),
+      });
+      if (!res.ok) return false;
+      const contentType = res.headers.get("content-type") ?? "";
+      if (!contentType.includes("application/json")) return false;
+      const data = await res.json();
+      return data && typeof data === "object" && "ok" in data;
+    } catch {
+      return false;
+    }
+  }
+
+  const hasRealWorkbench = await probeRealWorkbench();
+  const mockMode = !hasRealWorkbench;
+  if (mockMode) {
+    document.getElementById("fixture-mode").textContent = "Disposable test profile · Mocked CI workbench transport";
+  }
+
+  // ---- Deterministic in-page workbench store for CI regression mode ----
+  const mockCalls = [];
+  const mockRepos = [
+    { id: "repo-0", name: "GitPulse", revision: 1, updated_at: 1, identity_key: "local:/fixture/GitPulse/.git", remote_url: null },
+    { id: "repo-1", name: "Manvi", revision: 1, updated_at: 1, identity_key: "local:/fixture/Manvi/.git", remote_url: null },
+  ];
+  const mockWorkspaces = [
+    { id: "ws-1", name: "Developer tools", revision: 1, updated_at: 1, icon: "", color: "", pinned: false, archived: false, position: 1, description: "", repository_ids: ["repo-0", "repo-1"], repository_count: 2 },
+  ];
+  const makeTask = (id, title, status, priority = 2, extra = {}) => ({
+    id,
+    title,
+    kind: "feature",
+    status,
+    priority,
+    severity: null,
+    owner: null,
+    due_at: null,
+    labels: [],
+    repository_ids: ["repo-0"],
+    primary_repository_id: "repo-0",
+    home_workspace_id: "ws-1",
+    position: Number(id.replace(/\D/g, "")) || 1,
+    revision: 1,
+    updated_at: Math.floor(Date.now() / 1000),
+    description: "Keep changes focused and verify the result.",
+    acceptance_criteria: ["All checks pass cleanly"],
+    locked_fields: [],
+    checklist: [],
+    links: [],
+    archived: status === "done",
+    completed_at: status === "done" ? 1000 : null,
+    ...extra,
+  });
+  let mockTasks = [
+    makeTask("task-1", "Keep repository tasks in sync", "in_progress", 1, { owner: "Alice", labels: ["sync", "core"] }),
+    makeTask("task-2", "Make task sheets easier to scan", "review", 2, { labels: ["ux"] }),
+    makeTask("task-3", "Review agent handoff protocol", "ready", 2),
+    makeTask("task-4", "Audit docs drift gate", "backlog", 3),
+    makeTask("task-5", "Ship initial harness manifest", "done", 2),
+  ];
+  let nextTaskSeq = 20;
+  let nextProposalSeq = 1;
+  const mockProposals = new Map();
+  let autoSettings = { enabled: false, mode: "off", debounce_seconds: 5, revision: 1 };
+  const page = (items) => ({ ok: true, items, total: items.length, shown: items.length, has_more: false, next_cursor: null });
+
+  function handleMockWorkbench(method, rawInput) {
+    mockCalls.push(method);
+    const input = rawInput ? JSON.parse(rawInput) : {};
+    switch (method) {
+      case "workspaces.list":
+        return page(mockWorkspaces);
+      case "workspaces.get":
+        return { ok: true, item: mockWorkspaces.find((w) => w.id === input.id) ?? mockWorkspaces[0] };
+      case "repositories.list":
+        return page(mockRepos);
+      case "repositories.get":
+        return { ok: true, item: mockRepos.find((r) => r.id === input.id) ?? mockRepos[0] };
+      case "items.list": {
+        let items = [...mockTasks];
+        if (input.archived === true) items = items.filter((t) => t.archived);
+        else if (input.archived === false) items = items.filter((t) => !t.archived);
+        return page(items);
+      }
+      case "items.get": {
+        const found = mockTasks.find((t) => t.id === input.id);
+        return { ok: true, item: found ? { logs: "", ...found } : null };
+      }
+      case "items.brief.get": {
+        const found = mockTasks.find((t) => t.id === input.id);
+        return { ok: true, brief: found ? `# ${found.title}\n\n${found.description}` : "" };
+      }
+      case "items.put": {
+        const { expected_revision, request_id, ...draft } = input;
+        const existingIdx = draft.id ? mockTasks.findIndex((t) => t.id === draft.id) : -1;
+        if (existingIdx >= 0) {
+          const prev = mockTasks[existingIdx];
+          const updated = {
+            ...prev,
+            ...draft,
+            revision: prev.revision + 1,
+            updated_at: Math.floor(Date.now() / 1000),
+          };
+          mockTasks[existingIdx] = updated;
+          return { ok: true, item: updated };
+        }
+        const created = makeTask(
+          draft.id || `task-${++nextTaskSeq}`,
+          draft.title || "Untitled task",
+          draft.status || "ready",
+          draft.priority ?? 2,
+          {
+            ...draft,
+            description: draft.description ?? "",
+            acceptance_criteria: draft.acceptance_criteria ?? [],
+            repository_ids: draft.repository_ids ?? ["repo-0"],
+            primary_repository_id: draft.primary_repository_id ?? (draft.repository_ids?.[0] ?? "repo-0"),
+            locked_fields: draft.locked_fields ?? [],
+            labels: draft.labels ?? [],
+            revision: (expected_revision ?? 0) + 1,
+          },
+        );
+        mockTasks = [created, ...mockTasks];
+        return { ok: true, item: created };
+      }
+      case "items.delete":
+        mockTasks = mockTasks.filter((t) => t.id !== input.id);
+        return { ok: true, deleted: true };
+      case "items.lineage":
+        return { ok: true, items: [] };
+      case "items.readiness":
+        return { ok: true, ready: true, reasons: [] };
+      case "items.history":
+      case "events.list":
+      case "runs.list":
+      case "decisions.list":
+      case "attention.list":
+      case "notifications.activations.list":
+        return page([]);
+      case "notifications.settings.get":
+        return { ok: true, settings: { enabled: false, sound: false, desktop: false } };
+      case "notifications.delivery.get":
+        return { ok: true, delivered: 0, pending: 0 };
+      case "verifications.board":
+        return { ok: true, items: [] };
+      case "verifications.status":
+        return { ok: true, state: "none", stale: false, record: null };
+      case "enhancements.configuration":
+        return { ok: true, configured: true, provider: "fixture", model: "fixture-model", endpoint: "http://127.0.0.1:11434/v1" };
+      case "enhancements.wake":
+      case "enhancements.worker":
+        return { ok: true, state: "idle", reason: "", task_id: "", proposal_id: "", next_check_at: 0 };
+      case "enhancements.list": {
+        const list = [...mockProposals.values()].filter((p) => !input.item_id || p.item_id === input.item_id);
+        return page(list);
+      }
+      case "enhancements.get":
+        return { ok: true, item: mockProposals.get(input.id) ?? null };
+      case "enhancements.create":
+      case "enhancements.generate": {
+        const task = mockTasks.find((t) => t.id === input.item_id) ?? mockTasks[0];
+        const id = `prop-${nextProposalSeq++}`;
+        const proposal = {
+          id,
+          item_id: task.id,
+          source_revision: task.revision,
+          status: "ready",
+          trigger: "manual",
+          proposed_title: `${task.title} (clarified)`,
+          proposed_description: `${task.description} Verified with deterministic fixture.`,
+          edited_title: null,
+          edited_description: null,
+          accepted_fields: [],
+          created_at: Math.floor(Date.now() / 1000),
+          updated_at: Math.floor(Date.now() / 1000),
+        };
+        mockProposals.set(id, proposal);
+        return { ok: true, item: proposal };
+      }
+      case "enhancements.dismiss": {
+        const p = mockProposals.get(input.id);
+        if (p) p.status = "dismissed";
+        return { ok: true, item: p ?? null };
+      }
+      case "automation.get":
+        return { ok: true, settings: autoSettings };
+      case "automation.put":
+        autoSettings = { ...autoSettings, ...input, revision: autoSettings.revision + 1 };
+        return { ok: true, settings: autoSettings };
+      case "automation.list":
+        return page([]);
+      default:
+        return { ok: true };
+    }
+  }
+
   window.__TAURI_INTERNALS__ = {
     invoke: async (cmd, args) => {
+      if (cmd.startsWith("plugin:event|")) return 1;
       if (cmd === "cmd_pick_folder") return null;
+      if (cmd === "cmd_verify_status_enabled") return false;
+      if (cmd === "cmd_resolve_repo") return { path: args?.repoPath ?? "/fixture/GitPulse", name: "GitPulse", is_bare: false };
+      if (cmd === "cmd_resolve_git_root") return args?.path ?? "/fixture/GitPulse";
       if (cmd === "cmd_ai_status") {
         return {
           harness: { available: false, binary: "", protocol: 0, posture: "", ops: [], error: "", error_code: "" },
@@ -44,7 +259,19 @@
       }
       if (cmd === "cmd_workbench_request" && ["notifications.native.status", "notifications.native.authorize"].includes(args.method)) return JSON.stringify({ available: false, authorization: "unavailable", error: "This browser fixture cannot request OS permission or display native notifications." });
       if (cmd === "cmd_workbench_request" && args.method === "notifications.native.pending") args = { method: "notifications.activations.list", input: JSON.stringify({ limit: 1 }) };
-      if (cmd !== "cmd_workbench_request") throw new Error(`Unconfigured fixture command: ${cmd}`);
+      if (cmd !== "cmd_workbench_request") {
+        if (mockMode) return null;
+        throw new Error(`Unconfigured fixture command: ${cmd}`);
+      }
+      if (mockMode) {
+        const result = handleMockWorkbench(args.method, args.input);
+        if (loseReply && args.method === "enhancements.accept") {
+          loseReply = false;
+          document.getElementById("fault").textContent = "Acceptance committed; reply deliberately lost";
+          throw { code: "transport_error", message: "Fixture lost the acceptance reply after storage committed it." };
+        }
+        return JSON.stringify(result);
+      }
       const result = await fetch("/__workbench", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(args) }).then((r) => r.json());
       if (result.ok !== true) throw { code: result.code, message: result.error };
       if (loseReply && args.method === "enhancements.accept") {
@@ -54,20 +281,156 @@
       }
       return JSON.stringify(result);
     },
+    transformCallback: (cb) => cb,
   };
-  const { mount } = await import("svelte");
+
+  const { mount, tick } = await import("svelte");
   const TaskBoard = (await import("../src/lib/components/TaskBoard.svelte")).default;
   mount(TaskBoard, { target: document.getElementById("board") });
   mount((await import("../src/lib/components/PromptModal.svelte")).default, {target:document.getElementById("board")});
   const NativeNotificationBridge = (await import("../src/lib/components/NativeNotificationBridge.svelte")).default;
   mount(NativeNotificationBridge, { target: document.getElementById("board") });
   const run = document.createElement("button");
-  run.textContent = "Run enhancement checks";
+  run.textContent = mockMode ? "Run mocked workbench checks" : "Run enhancement checks";
   const verdict = document.createElement("pre");
   verdict.setAttribute("role", "status");
   document.getElementById("fixture").append(run, verdict);
+
+  const settle = async (ms = 80) => {
+    await tick();
+    await new Promise((r) => setTimeout(r, ms));
+    await tick();
+  };
+
+  async function runMockedWorkbenchChecks() {
+    const { results, check, stopped } = createChecks();
+    const board = document.getElementById("board");
+    const button = (name, root = document) =>
+      [...root.querySelectorAll("button")].find((b) => b.textContent?.trim() === name || b.getAttribute("aria-label") === name);
+    const editor = () => document.querySelector('aside[aria-label="Task details"], aside[aria-label="New task"]');
+    const field = (name, selector, root = editor()) => {
+      const label = [...root.querySelectorAll("label")].find((l) =>
+        (l.textContent?.trim() === name || l.querySelector(selector)?.getAttribute("aria-label") === name) && l.querySelector(selector),
+      );
+      return label?.querySelector(selector) ?? null;
+    };
+    const wait = async (cond, timeoutMs = 5000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (cond()) return true;
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      return cond();
+    };
+
+    try {
+      await wait(() => mockCalls.includes("items.list") && board.textContent.includes("Keep repository tasks in sync"), 5000);
+      await settle(80);
+      check("Mocked CI transport mode activated", () => mockMode === true);
+      check("Fixture banner identifies mocked CI workbench transport", () => document.getElementById("fixture-mode")?.textContent?.includes("Mocked CI workbench transport"));
+      check("TaskBoard invoked repositories.list and workspaces.list", () => mockCalls.includes("repositories.list") && mockCalls.includes("workspaces.list"));
+      check("TaskBoard invoked items.list", () => mockCalls.includes("items.list"));
+      check("Seeded in_progress task renders on the board", () => board.textContent.includes("Keep repository tasks in sync"));
+      check("Seeded review task renders on the board", () => board.textContent.includes("Make task sheets easier to scan"));
+      check("Seeded ready task renders on the board", () => board.textContent.includes("Review agent handoff protocol"));
+      check("Seeded backlog task renders on the board", () => board.textContent.includes("Audit docs drift gate"));
+      check("Capture copies fixture control installs clipboard stub", () => {
+        capture.click();
+        return capture.disabled === true && copied.textContent.includes("OS clipboard is unchanged");
+      });
+      check("Lose next acceptance reply control arms fault indicator", () => {
+        document.getElementById("lose-reply").click();
+        return document.getElementById("fault")?.textContent?.includes("will be lost") && loseReply === true;
+      });
+      loseReply = false;
+
+      const taskCard = [...board.querySelectorAll("button, [role='button'], article")].find((el) =>
+        el.textContent?.includes("Keep repository tasks in sync"),
+      );
+      check("Clicking a task card opens Task details drawer", () => Boolean(taskCard));
+      taskCard.click();
+      await wait(() => Boolean(document.querySelector('aside[aria-label="Task details"]')));
+      check("Task details drawer renders for selected task", () => Boolean(document.querySelector('aside[aria-label="Task details"]')));
+      check("Task details displays seeded title in input", () => field("Title", "input")?.value === "Keep repository tasks in sync");
+      check("Task details displays seeded description in textarea", () => field("Description", "textarea")?.value.includes("Keep changes focused"));
+      check("Task details exposes Close task details button", () => Boolean(button("Close task details")));
+
+      const titleInput = field("Title", "input");
+      titleInput.value = "Keep repository tasks in sync (edited)";
+      titleInput.dispatchEvent(new Event("input", { bubbles: true }));
+      await settle(60);
+      check("Editing task title marks drawer dirty (Unsaved)", () => editor()?.textContent?.includes("Unsaved"));
+
+      button("Close task details").click();
+      await wait(() => Boolean(document.querySelector('[role="dialog"][aria-modal="true"]')));
+      const dialog = document.querySelector('[role="dialog"][aria-modal="true"]');
+      check("Closing dirty task drawer opens PromptModal confirmation dialog", () => Boolean(dialog));
+      const keepBtn = [...dialog.querySelectorAll("button")].find((b) => /keep editing|cancel|stay/i.test(b.textContent?.trim() ?? ""));
+      check("PromptModal offers Keep editing / cancel action", () => Boolean(keepBtn));
+      keepBtn.click();
+      await wait(() => !document.querySelector('[role="dialog"][aria-modal="true"]'));
+      check("Dismissing PromptModal keeps the task drawer open", () => Boolean(editor()));
+
+      const saveBtn = button("Save task", editor());
+      check("Save task button is enabled for dirty task", () => Boolean(saveBtn) && !saveBtn.disabled);
+      saveBtn.click();
+      await wait(() => editor()?.dataset.taskRevision === "2");
+      check("Saving task invokes items.put and increments revision to 2", () => editor()?.dataset.taskRevision === "2" && mockCalls.includes("items.put"));
+
+      button("Close task details").click();
+      await wait(() => !editor());
+      check("Closing clean task drawer dismisses it without modal", () => !editor());
+
+      const newTaskBtn = button("New task");
+      check("New task button opens New task drawer", () => Boolean(newTaskBtn));
+      newTaskBtn.click();
+      await wait(() => Boolean(document.querySelector('aside[aria-label="New task"]')));
+      const newTitle = field("Title", "input");
+      newTitle.value = "Verify mocked CI workbench flow";
+      newTitle.dispatchEvent(new Event("input", { bubbles: true }));
+      const newDesc = field("Description", "textarea");
+      newDesc.value = "Created inside mocked workbench harness.";
+      newDesc.dispatchEvent(new Event("input", { bubbles: true }));
+      await settle(60);
+      const repoSummary = editor().querySelector('[data-testid="task-repo-summary"]');
+      if (repoSummary) {
+        repoSummary.click();
+        await wait(() => Boolean(document.querySelector('[data-testid="task-repo-popup"]')));
+        const popup = document.querySelector('[data-testid="task-repo-popup"]');
+        const cb = popup?.querySelector('input[type="checkbox"]');
+        if (cb && !cb.checked) cb.click();
+        repoSummary.click();
+        await wait(() => !document.querySelector('[data-testid="task-repo-popup"]'));
+      }
+      await wait(() => Boolean(button("Save task", editor())) && !button("Save task", editor()).disabled);
+      button("Save task", editor()).click();
+      await wait(() => board.textContent.includes("Verify mocked CI workbench flow"), 5000);
+      check(
+        "New task saves cleanly and appears on the board",
+        () => mockTasks.some((t) => t.title === "Verify mocked CI workbench flow") && board.textContent.includes("Verify mocked CI workbench flow"),
+        () => `tasks=${mockTasks.map(t => t.title).join("|")}`,
+      );
+
+      check("Zero runtime errors reported", () => errors === 0, () => errorMessages.join("; "));
+    } catch (error) {
+      stopped(error);
+    } finally {
+      const passed = results.filter((r) => r.pass).length;
+      verdict.textContent = `${passed}/${results.length} mocked workbench checks passed`;
+      document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results }));
+      if (params.has("report")) await fetch(params.get("report"), { method: "POST", body: document.documentElement.outerHTML });
+    }
+  }
+
   run.onclick = async () => {
-    run.disabled = true; verdict.textContent = "Running real-store enhancement checks…";
+    run.disabled = true;
+    if (mockMode) {
+      verdict.textContent = "Running mocked CI workbench checks…";
+      try { await runMockedWorkbenchChecks(); }
+      finally { run.disabled = false; }
+      return;
+    }
+    verdict.textContent = "Running real-store enhancement checks…";
     try {
       const { runWorkbenchChecks } = await import("./workbenchChecks.ts");
       const checks = await runWorkbenchChecks();
@@ -83,6 +446,5 @@
     }
     finally { run.disabled = false; }
   };
-  const params = new URLSearchParams(location.search);
   if (params.has("check")) await run.onclick();
 </script></body></html>

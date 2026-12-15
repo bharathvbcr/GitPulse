@@ -125,6 +125,10 @@ jobs:
         if: ${{ !cancelled() }}
         run: bun run check:brand-assets
 
+      - name: Docs Drift & Harness Manifest Gate
+        if: ${{ !cancelled() }}
+        run: bun run check:docs-drift
+
       - name: Frontend Svelte Check
         if: ${{ !cancelled() }}
         # V8 sizes its default heap from physical memory: ~4 GB on the Linux

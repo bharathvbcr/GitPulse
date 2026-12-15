@@ -288,8 +288,9 @@ CI runs no sshd.
 
 ## Not yet
 
-Codex (`codex app-server`), image attachments, restoring files to a turn,
+Codex (`codex app-server`), restoring files to a turn,
 and a remote daemon that keeps the agent alive across disconnects.
+(Files, directories, and image attachments are supported via `MaviAttachmentBar.svelte`.)
 
 ## Design sources
 

@@ -3,8 +3,7 @@
 [Documentation index](README.md) · [Getting started](GETTING_STARTED.md) · [Onboarding & permissions](ONBOARDING.md) · [Installation](INSTALLATION.md) · [Why Waylode](WHY_WAYLODE.md) · [Agents guide](AGENTS_GUIDE.md) · [View reference](VIEW_REFERENCE.md)
 
 This page lists what Waylode (also called "Whale") does, by area. Everything outside the [Coming](#coming) section is in the
-code on `main` today, with one exception: the Land Queue's batch UI and MCP tool are coming in 0.2.0 (the engine,
-desktop command and CLI are on `main`). Some features were added after `v0.2.0-beta.1` (which installed as `GitPulse.app` with `gitpulse-*` binaries); those are marked "on `main`, not in beta.1". `v0.2.0-beta.2` was cut from `main` after them, but this page has not been rechecked feature by feature against that tag. For controls, prerequisites and limits of each view, see the
+code on `main` today (including the Land Queue's engine, WorktreesPanel batch UI, `cmd_worktree_merge_batch`, `waylode_worktree_merge_batch` MCP tool, and `waylode-worktree land-batch` CLI). Some features were added after `v0.2.0-beta.1` (which installed as `GitPulse.app` with `gitpulse-*` binaries); those are marked "on `main`, not in beta.1". `v0.2.0-beta.2` was cut from `main` after them, but this page has not been rechecked feature by feature against that tag. For controls, prerequisites and limits of each view, see the
 [view reference](VIEW_REFERENCE.md). Waylode is hand-tested on macOS. beta.1 was macOS only; beta.2 also publishes Windows and Linux installers that CI builds and tests but nobody has hand-tested, so some features below may behave differently or be missing there.
 
 On `main` Waylode has 5 views (4 in beta.1, which has no Mavi) and 11 sections at HEAD: **Work** (Overview, Remote, Tasks), **Mavi** (on `main`, not in beta.1: a single pane of agent conversations and their changes), **Code** (Explorer, Map),
@@ -20,13 +19,13 @@ Contents: [1. One workspace](#1-one-workspace-for-every-project) · [2. Agent co
 
 ## Signature Differentiators
 
-Jump straight to the six capabilities that, combined, distinguish Waylode from the ADEs, editors, terminals, Git clients and agent tools checked on `2026-11-27` and `2026-11-28` (see [Why Waylode](WHY_WAYLODE.md)). The merge train's engine and CLI are on `main`; its batch UI and MCP tool are coming in 0.2.0:
+Jump straight to the six capabilities that, combined, distinguish Waylode from the ADEs, editors, terminals, Git clients and agent tools checked on `2026-11-27` and `2026-11-28` (see [Why Waylode](WHY_WAYLODE.md)). The merge train's engine, batch UI, MCP tool, and CLI are all on `main`:
 
 | Differentiator | Core Shipped Mechanisms | Section |
 | --- | --- | --- |
 | **Code Index Integration (*Whale Sonic*)** | `StackedStore` (`stack_lease.json` + sealed `0444` `base.sqlite` + lazy Tree-sitter `delta.sqlite`), layered blast radius that flags unattributed calls (`walk_incomplete`), regression suspects, `0.9`/`0.4` dead symbols, affected tests + scoped `CI:local` | [4. Code intelligence](#4-devcouncil-and-devmap-code-intelligence-whale-sonic) |
 | **Cross-Vendor A2A & 3-Layer Radar (*Whale Song* / *Whale Pod*)** | Discovery of live sessions Waylode did not launch (Claude Code, Codex, Antigravity, DevCouncil, Manvi), peer bus for Claude Code, Antigravity, Codex, Cursor and Manvi-managed runs (`waylode_agent_*`), structured asks for any MCP client (`waylode_inbox_*`), lane bus, **Send to agent** (live Claude Code or Antigravity session, or a Manvi managed run), 3-layer CSR/ODB collision radar (on demand) + a Claude Code `PreToolUse` edit hook (Claude Code only) | [2. Agent control plane](#2-agent-control-plane) |
-| **Pure-ODB Merge Train & `git replay` Stacks** | AIMD batched Land Queue (`merge-tree --stdin`; lands several branches in one atomic update; CLI on `main`, batch UI and MCP tool coming in 0.2.0; the combined result is not re-tested), `git replay` stack restacking with disjoint-dirty fast path (on `main`, from the Work view's stack viewer); no shipped path creates a conflict proposal yet (the CLI lists and sweeps `refs/gitpulse/proposals/`) | [7. Git client](#7-git-client) |
+| **Pure-ODB Merge Train & `git replay` Stacks** | AIMD batched Land Queue (`merge-tree --stdin`; lands several branches in one atomic update; WorktreesPanel batch UI, `waylode_worktree_merge_batch` MCP tool, and `waylode-worktree land-batch` CLI on `main`; optional `verify_in_scratch` checks the combined candidate in scratch), `git replay` stack restacking with disjoint-dirty fast path (on `main`, from the Work view's stack viewer); no shipped path creates a conflict proposal yet (the CLI lists and sweeps `refs/gitpulse/proposals/`) | [7. Git client](#7-git-client) |
 | **Load & Agent Scheduler** | Agent launches refused (not queued) under memory pressure, swap, compressor or low disk by default, with a human-only **Admit anyway** (two minutes, after a system dialog); heavy cargo/go builds queue for build slots (sessions Waylode launched and Claude Code sessions with Waylode's hook; Unix), one-click idle session parking (Claude Code and Antigravity sessions Waylode launched), pressure relief for running agents (on `main`, not in beta.1), macOS QoS isolation + shared git spawn gate, live host-load strip + APFS CoW caches | [10. Load scheduler](#10-load-scheduler) |
 | **Verification-Gated Task Board** | Five-column cross-repo Kanban (up to 2,000 cards per fill), launch-from-card tracking, `waylode_add_task` dup-gated + `expected_revision`, `Done` gated on passed `HEAD` verification | [5. Task board](#5-task-board) |
 | **Manvi Guards, Provenance & Native Git GUI** | command gate (eight statuses) (Claude Code only), `HostScope` fences, person-granted `.git` inode-bound trust, `dc-redact`, best-effort CAS pre-op undo (Claude Code's gated git commands and Waylode's own git operations; macOS), opt-in Turn Checkpoints (macOS; hand-enabled in `tools.json`; in-app list and diff on `main`, not in beta.1), WAL provenance, persistent `waylode-ptyd` + Browser pane (macOS), `~41 ms` lane solve of a synthetic linear 100k-row history | [3. Agent guards](#3-agent-guards-with-manvi) · [7. Git client](#7-git-client)
@@ -129,7 +128,7 @@ Jump straight to the six capabilities that, combined, distinguish Waylode from t
 - **Commit graph** with a lane solver, avatars and hover cards. A synthetic 100,000-row history takes about
   41 ms to lane-solve and about 58 ms to assemble (minimum timings; [performance notes](PERFORMANCE.md)).
 - **Branch stack tree**: stacked branches as a tree, with `git replay` ODB stack restacking (parent-before-child with disjoint-dirty fast path and rollback), on `main`, from the Work view's stack viewer.
-- **AIMD batched Land Queue / Merge Train**: lands several branches in one atomic update. The engine, the desktop command `cmd_worktree_merge_batch` and the `waylode-worktree land-batch` CLI are on `main` (not in beta.1); they use `ObjectQuarantine` `git merge-tree --stdin`, SQLite WAL FIFO tickets and green-ref hooks. With `verify_in_scratch`, the combined candidate is checked out in scratch and the repository's CI steps run against it; a failing or step-less check refuses the landing. The desktop batch merge turns it on; the MCP tool defaults it off. The batch UI and the MCP tool are coming in 0.2.0.
+- **AIMD batched Land Queue / Merge Train**: lands several branches in one atomic update. The engine, the WorktreesPanel batch UI (`cmd_worktree_merge_batch`), the `waylode_worktree_merge_batch` MCP tool, and the `waylode-worktree land-batch` CLI are all on `main` (not in beta.1); they use `ObjectQuarantine` `git merge-tree --stdin`, SQLite WAL FIFO tickets and green-ref hooks. With `verify_in_scratch`, the combined candidate is checked out in scratch and the repository's CI steps run against it; a failing or step-less check refuses the landing. The desktop batch merge turns it on by default; the MCP tool defaults it off.
 - **Conflict proposals**: the plumbing under `refs/gitpulse/proposals/` (`ProposalSweeper`, `decide_land` safety gating, `cmd_load_conflict_proposal` / `cmd_build_resolved_proposal_tree` / `waylode-worktree proposals`) lists and sweeps proposals, but no shipped path creates one yet.
 - **Diff**: split or unified, word diff, image diff, a History rail, and Shift-click range compare.
 - **Hunk and line staging**, a commit composer, and Apple Intelligence commit drafting on macOS 26 or later.
@@ -176,7 +175,7 @@ Jump straight to the six capabilities that, combined, distinguish Waylode from t
 - Tabs, **nested splits** (rows and columns, up to 8 panes) and split groups, tab and session search, Find
   and text size.
 - Sessions grouped by repository in the session list.
-- **Sessions that survive reload and app quit** (`waylode-ptyd`, protocol 5 on `main`, 4 in beta.1), with transcript recovery, hooked/screen permission prompt detection (`needs_input`), and resume, on Unix.
+- **Sessions that survive reload and app quit** (`waylode-ptyd`, protocol 6 on `main`, 4 in beta.1), with transcript recovery, hooked/screen permission prompt detection (`needs_input`), and resume, on Unix.
 - **Agent child spawn flags & shell-scoped port probe**: `waylode_terminal_spawn` (macOS only) accepts `model`, `mode` (`inspect`/`ask`/`edit`/`auto_review`/`preapproved`), and repo-relative `settings` (claude or agy only) for agent children; dev servers launched through an agent's shell remain visible in port probing while agent CLI listeners stay excluded.
 - WebGL rendering, synchronized output and Unicode 11. Command blocks (OSC 133).
 - **Browser pane** for localhost dev servers, which agents can open (macOS).
@@ -217,7 +216,7 @@ Customizations are at the heart of Waylode, adapting the workspace from a full m
 
 These are not in the app today.
 
-- The Land Queue's batch-landing UI and MCP tool (the engine, desktop command and CLI are on `main`).
+- Automatic conflict-proposal generation (listing, loading, and sweeping `refs/gitpulse/proposals/` are on `main`; no shipped path creates one yet).
 - Two-way GitHub issue sync with an opt-in, confirmed outbox (the engine is in beta.1 and `main`; nothing in the app calls it yet).
 - A cross-repository execution queue and DAG task planning.
 - Notifications on Windows and Linux, and CI and due-date reminders.

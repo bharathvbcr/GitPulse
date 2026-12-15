@@ -121,31 +121,98 @@ One canonical package: [`plugins/waylode/`](https://github.com/bharathvbcr/GitPu
 
 Pass an **absolute** `repo_path` on every call. `waylode-mcp` exposes **86 tools** on `main` (`74 waylode_*` + `12 devmap_*`, or 74 with `WAYLODE_MCP_NO_DEVMAP=1`); all 74 `waylode_*` tools also accept legacy `gitpulse_*` names (and `WAYLODE_MCP_EXPOSE_LEGACY=1` advertises the deprecated aliases in `tools/list`).
 
-| Tool | When |
-| --- | --- |
-| `waylode_insights` | First look at a repo (includes `agents.live` per-worktree running sessions and `served_by` when answered from the running app's shared reads) |
-| `waylode_sessions` | Who is running here, which session is me (`is_caller`), `run_id`, and live `state` (`working`/`blocked`/`done`/`idle`/`unknown`) without spawning `git` |
-| `waylode_status` | Narrower: ledger + worktrees + codeintel |
-| `waylode_change_context` | About to edit one worktree |
-| `waylode_collision_risk` | Parallel agents or several worktrees |
-| `waylode_active_changes` | File list, not just counts |
-| `waylode_merge_conflicts` | Whether the worktrees' committed work would merge, pair by pair (`clean`, `conflict` with paths, `unknown` with a reason; detached worktrees included). Read-only: the merge runs in an object quarantine deleted afterwards. `ok: false` with `truncated` above 64 pairs: the counts are a floor |
-| `waylode_ledger_events` | Policy verdicts and recorded mutations |
-| `waylode_task_view` | DevCouncil tasks/leases, when a store exists |
-| `waylode_codeintel_search` / `_impact` / `_dependencies` / `_trace` / `_dead_symbols` / `_suspects` | In-process DevMap code graph (vendored store schema 30, including `StackedStore` zero-copy worktree readers via `stack_lease.json`, sealed `0444` `base.sqlite`, and lazy `delta.sqlite`; legacy `base_store_ref.json` is retired and refused). The same graph is also served by the 12 `devmap_*` tools on this server (`status`, `search`, `dependencies`, `impact`, `trace`, `neighbors`, `dead_symbols`, `clones`, `preview`, `explore`, `affected_tests`, `ask_evidence`). `devmap_preview` intentionally returns `available: false` in `waylode-mcp` (*"preview requires the parse frontend; gitpulse-mcp is parser-free. Use `devmap preview` or the global `devmap mcp` server"*). |
-| `waylode_worktree_inbox` / `_radar` | Read-only (`readOnlyHint: true`) parallel-agent coordination: read direct/broadcast messages from `<git-common-dir>/gitpulse/lanes/messages.json` since `since_seq`, or run the 3-layer collision radar (file/symbol claims + 1-hop CSR call-graph neighbor hazards + quarantined `git merge-tree`) |
-| `waylode_worktree_create` / `_switch` / `_isolate` / `_overlay_sync` | Trust- and harness-gated worktree lifecycle: create full, `--zero-copy` (`StackedStore`), or DevMap-expanded `--cone` sparse worktrees; locate or create branch checkouts; provision CoW dependency caches and DevMap state (results report what happened: `cache_shared`, `devmap_outcome`, `overlay_error` and `problems` name any part that failed, and a failing `execute_command` still returns the worktree it ran in); synchronize uncommitted files into per-worktree `StackedStore` `delta.sqlite` overlays via Tree-sitter extraction (`_overlay_sync`) |
-| `waylode_worktree_claim` / `_release` / `_send_message` | Trust-gated `<git-common-dir>/gitpulse/lanes/` coordination: atomically claim/release files and symbols (`.bus.lock`) and send bounded (16 KiB) direct or broadcast handoff/interface-change messages |
-| `waylode_worktree_merge` / `_prune` | Destructive (`destructiveHint: true`), trust- and harness-gated integration and cleanup: ODB-quarantined squash (the default) or merge-commit pipeline. By default (`remove_worktree: true`) merge then tears down the source worktree and branch, if the branch has not moved and the worktree is still clean. That teardown terminates any process still running inside the worktree, with no opt-in, and a failed termination is not reported; pass `remove_worktree: false` to keep the worktree. Prune removes worktrees and deletes branches that the 6-point check verifies as integrated (a worktree with a live process inside is skipped with the reason unless `reap_processes: true` opts in to terminating them; every worktree gets its own outcome, so one failure never hides the rest) |
-| `waylode_list_tasks` / `_get_task` | Read the Waylode task board and a task's brief |
-| `waylode_add_task` / `_import_tasks` / `_complete_task` | Trust-gated task-board writes: file a task, import a `tasks/` folder, mark the launched task done |
-| `waylode_delete_task` / `_merge_tasks` | Destructive board writes (both end in the store's soft delete) and annotated `destructiveHint: true` |
-| `waylode_provenance` | Verification freshness for a commit, and where it sits relative to the base (`landed_on_base`, `ahead`, `behind`). `verified` is true only when the commit's verification note records a pass of the whole suite; `confidence` is null (and `verified` false) when there is no note or the note records a failure, an affected-tests-only pass (`passed-affected`) or an unrecognised verdict, which `verification.verdict` names. A verification is keyed to the commit's sha and does not survive a rewrite: a rebased, amended or squashed commit is a new commit with none, even when `waylode_landed` finds its work on the base |
-| `waylode_landed` | Whether a commit's work reached a base, and how (`ff`, `merge`, `squash`, `rebase`, `tree`). `landed: false` only when absence is provable; otherwise null with a `reason` (`partial_clone_fetch_required`, `search_depth_exceeded`, `content_not_provable`, ...). `reverted` is true only when a revert commit is found by ancestry; `landed_at` comes from the base branch's own reflog (never `HEAD`'s). Never writes to the repository: the content comparison (`git merge-tree --write-tree`) runs in a quarantined object directory deleted afterwards |
-| `waylode_browser_open` | Ask the running desktop app over the single-instance mailbox to open a loopback URL in a supervised Browser session (refuses untrusted repos and non-loopback URLs) |
-| `waylode_terminal_spawn` / `_open_file` / `_list` / `_wait` / `_read` / `_send` / `_close` | Supervised PTY sessions inside Waylode's terminal dock: spawn shells (`model`, `mode`, `settings` options for agent children) or open files (`_open_file`), list, wait on output/exit, read bounded buffers, send input, and close |
-| `waylode_kickoff_agent` / `waylode_agent_register` / `_peers` / `_send` / `_inbox` / `_wait` | Orchestrate supervised agent sessions (`_kickoff_agent`) and bounded peer-to-peer A2A messaging across worktrees |
-| `waylode_campaign_audit` | Inspect cross-worktree campaign readiness, active sessions, and lane state |
+<!-- generated:mcp-tools:start -->
+<!-- Generated from src-tauri/src/mcp/tool_input_schemas.snapshot.json (86 tools: 74 waylode_* + 12 devmap_*). Run `bun run check:docs-drift -- --write` to update. -->
+
+| Tool | Required parameters | Optional parameters |
+| --- | --- | --- |
+| `devmap_affected_tests` | `repo_path`, `targets` | `budget`, `depth`, `min_confidence` |
+| `devmap_ask_evidence` | `query`, `repo_path` | `budget`, `languages`, `min_confidence`, `paths` |
+| `devmap_clones` | `repo_path` | `budget` |
+| `devmap_dead_symbols` | `repo_path` | `budget` |
+| `devmap_dependencies` | `repo_path`, `target` | `budget`, `min_confidence`, `min_rung` |
+| `devmap_explore` | `query`, `repo_path` | `budget`, `depth`, `kind`, `kinds`, `language`, `languages`, `limit`, `min_confidence`, `path`, `paths` |
+| `devmap_impact` | `repo_path`, `target` | `budget`, `depth`, `min_confidence`, `min_rung` |
+| `devmap_neighbors` | `repo_path`, `targets` | `budget`, `depth`, `min_confidence` |
+| `devmap_preview` | `content`, `file`, `repo_path` | `budget` |
+| `devmap_search` | `query`, `repo_path` | `budget`, `kind`, `kinds`, `language`, `languages`, `path`, `paths` |
+| `devmap_status` | `repo_path` | — |
+| `devmap_trace` | `from`, `repo_path`, `to` | `budget`, `depth`, `min_confidence`, `min_rung` |
+| `waylode_active_changes` | `repo_path` | `limit`, `worktree_path` |
+| `waylode_add_task` | `repo_path`, `title` | `acceptance_criteria`, `description`, `due`, `expected_revision`, `kind`, `labels`, `logs`, `overwrite`, `owner`, `parent_task_id`, `planned_files`, `priority`, `repositories`, `reviewed_related`, `severity`, `status`, `subtasks`, `task_id` |
+| `waylode_agent_deregister` | `peer_id`, `repo_path` | `release_lane` |
+| `waylode_agent_handoff` | `repo_path` | `acceptance`, `acceptance_criteria`, `action`, `actor_peer`, `base_commit`, `branch`, `evidence`, `files`, `force_ignored`, `from_peer`, `handoff_id`, `head_commit`, `include_uncommitted`, `notes`, `peer`, `result_summary`, `status`, `steps`, `summary`, `symbols`, `task_id`, `title`, `to_peer`, `transfer_claims`, `verification_commands`, `worktree_path` |
+| `waylode_agent_inbox` | `for_peer`, `repo_path` | `ack`, `include_broadcasts`, `limit`, `provider_session_id`, `since_mailbox_ms`, `since_seq`, `thread_key` |
+| `waylode_agent_peek` | `for_peer`, `repo_path` | `include_broadcasts`, `limit`, `provider_session_id`, `since_mailbox_ms`, `since_seq`, `thread_key` |
+| `waylode_agent_peers` | `repo_path` | `include_exited`, `provider`, `skill`, `split` |
+| `waylode_agent_register` | `repo_path` | `availability`, `branch`, `capabilities`, `claimed_files`, `claimed_symbols`, `current_task_id`, `current_task_summary`, `model`, `peer_id`, `pid`, `provider`, `provider_session_id`, `role`, `run_id`, `skills`, `status_note`, `surface`, `terminal_session_id`, `wake_mode`, `workspace_paths` |
+| `waylode_agent_result` | `from_peer`, `handoff_id`, `repo_path`, `status`, `summary` | `branch`, `evidence`, `head_oid` |
+| `waylode_agent_send` | `body`, `from_peer`, `repo_path` | `handoff_id`, `hop`, `in_reply_to`, `kind`, `max_hops`, `msg_id`, `thread_key`, `to_peer`, `to_peers` |
+| `waylode_agent_status` | `repo_path` | `for_peer`, `msg_id`, `thread_key` |
+| `waylode_agent_wait` | `for_peer`, `repo_path` | `ack`, `from_peer`, `include_broadcasts`, `kinds`, `limit`, `provider_session_id`, `reply_to`, `since_mailbox_ms`, `since_seq`, `thread_key`, `timeout_ms` |
+| `waylode_awake_session` | `action` | `auto_agents`, `duration_secs`, `repo_path`, `screen_awake` |
+| `waylode_awake_status` | — | `repo_path` |
+| `waylode_browser_open` | `repo_path`, `url` | — |
+| `waylode_campaign_audit` | `repo_path` | `limit`, `since_seq` |
+| `waylode_change_context` | `repo_path` | `worktree_path` |
+| `waylode_checkpoint_restore` | `repo_path` | `checkpoint_ref`, `force`, `list_op_snapshots`, `op_snapshot_ref`, `worktree_path` |
+| `waylode_claim_transfer` | `from_peer`, `repo_path`, `to_peer` | `files`, `symbols`, `worktree_path` |
+| `waylode_codeintel_blast` | `repo_path` | `at`, `depth`, `since` |
+| `waylode_codeintel_dead_symbols` | `repo_path` | `budget` |
+| `waylode_codeintel_dependencies` | `file_path`, `repo_path` | `budget` |
+| `waylode_codeintel_impact` | `repo_path`, `target` | `budget` |
+| `waylode_codeintel_search` | `query`, `repo_path` | `budget` |
+| `waylode_codeintel_suspects` | `repo_path`, `since`, `symptom` | `depth` |
+| `waylode_codeintel_trace` | `from`, `repo_path`, `to` | `budget` |
+| `waylode_collision_risk` | `repo_path` | `path` |
+| `waylode_complete_task` | `repo_path`, `task_id` | `expected_revision`, `request_id`, `status`, `summary` |
+| `waylode_delete_task` | `reason`, `repo_path`, `task_id` | `even_if_running`, `expected_revision`, `request_id` |
+| `waylode_get_task` | `repo_path`, `task_id` | — |
+| `waylode_host_load` | — | `repo_path` |
+| `waylode_import_tasks` | `repo_path` | `replace`, `tasks_dir` |
+| `waylode_inbox_answer` | `body`, `from_agent`, `repo_path`, `thread_key` | — |
+| `waylode_inbox_post` | `body`, `from_agent`, `repo_path`, `thread_key` | `branch`, `kind`, `title`, `to_agent` |
+| `waylode_inbox_read` | `repo_path` | `agent_id`, `include_messages`, `kind`, `limit`, `peer`, `status`, `thread_key`, `unread_only` |
+| `waylode_inbox_withdraw` | `from_agent`, `reason`, `repo_path`, `thread_key` | — |
+| `waylode_insights` | `repo_path` | — |
+| `waylode_kickoff_agent` | `from_agent`, `repo_path`, `task_id`, `to_agent` | `branch`, `claimed_files`, `claimed_symbols`, `instructions`, `isolate_worktree`, `permission_mode`, `provider`, `spawn` |
+| `waylode_land_proposals` | `action`, `repo_path` | `branch`, `candidate_tree_oid`, `held`, `include_blobs`, `origin`, `policy_allows_auto_land`, `ref_name`, `source_oid`, `verified_tree_oid` |
+| `waylode_landed` | `commit`, `repo_path` | `base` |
+| `waylode_ledger_events` | `repo_path` | `action`, `after_ref`, `cursor`, `limit`, `object`, `order`, `session_id`, `since_ts`, `task_id`, `worktree_path` |
+| `waylode_list_tasks` | `repo_path` | `archived`, `cursor`, `limit`, `status` |
+| `waylode_merge_conflicts` | `repo_path` | — |
+| `waylode_merge_tasks` | `into_task_id`, `reason`, `repo_path`, `sources` | `even_if_running`, `into_expected_revision` |
+| `waylode_provenance` | `commit_sha`, `repo_path` | `base_branch` |
+| `waylode_session_teardown` | `repo_path` | `caller_session_id`, `caller_token`, `dry_run`, `force_busy`, `mode`, `peer_id`, `release_lane`, `run_id`, `terminal_session_id` |
+| `waylode_sessions` | `repo_path` | `limit` |
+| `waylode_stack_info` | `repo_path` | `branch` |
+| `waylode_stack_restack` | `branch`, `onto`, `repo_path` | `fork_point` |
+| `waylode_status` | `repo_path` | — |
+| `waylode_task_view` | `repo_path` | `task_id` |
+| `waylode_terminal_adopt_pool` | `pool_id`, `pool_token`, `repo_path` | `caller_session_id`, `caller_token` |
+| `waylode_terminal_close` | `child_session_id`, `repo_path` | `allow_repo_session`, `caller_session_id`, `caller_token`, `force_busy` |
+| `waylode_terminal_exec` | `command`, `repo_path` | `caller_session_id`, `caller_token`, `child_session_id`, `cwd`, `keep_open`, `max_lines`, `pattern`, `split`, `timeout_ms`, `title` |
+| `waylode_terminal_list` | `repo_path` | `caller_session_id`, `caller_token`, `include_repo_shells`, `label` |
+| `waylode_terminal_open_file` | `path`, `repo_path` | `caller_session_id`, `caller_token`, `column`, `line` |
+| `waylode_terminal_read` | `child_session_id`, `repo_path` | `caller_session_id`, `caller_token`, `grep`, `last_command_only`, `max_lines`, `offset_lines` |
+| `waylode_terminal_send` | `child_session_id`, `repo_path` | `allow_raw_multiline`, `append_newline`, `caller_session_id`, `caller_token`, `if_idle`, `input`, `key`, `submit` |
+| `waylode_terminal_spawn` | `repo_path` | `caller_session_id`, `caller_token`, `cols`, `command`, `cwd`, `isolate_worktree`, `labels`, `launcher`, `mode`, `model`, `name`, `outlive_parent`, `pool_id`, `prompt`, `resume_conversation_id`, `resume_row_id`, `rows`, `settings`, `split`, `title`, `worktree_branch` |
+| `waylode_terminal_wait` | `repo_path` | `caller_session_id`, `caller_token`, `child_session_id`, `child_session_ids`, `mode`, `pattern`, `quiesce_ms`, `since_seq`, `timeout_ms`, `wait_for_idle`, `wait_for_ready` |
+| `waylode_turn_checkpoints` | `repo_path` | `against`, `id`, `limit` |
+| `waylode_worktree_claim` | `agent_id`, `branch`, `repo_path` | `claimed_files`, `claimed_symbols`, `sparse_cone`, `worktree_path` |
+| `waylode_worktree_commit` | `message`, `repo_path` | `allow_secrets`, `amend`, `paths`, `stage_all`, `worktree_path` |
+| `waylode_worktree_create` | `branch`, `repo_path` | `base`, `execute_command`, `layout`, `share_cache`, `sparse_paths`, `zero_copy` |
+| `waylode_worktree_inbox` | `repo_path` | `agent_id`, `limit`, `since_seq`, `thread_key` |
+| `waylode_worktree_isolate` | `repo_path`, `worktree_path` | `cache_directories`, `zero_copy` |
+| `waylode_worktree_merge` | `repo_path`, `source_branch` | `commit_message`, `remove_worktree`, `squash`, `target_branch` |
+| `waylode_worktree_merge_batch` | `lanes`, `repo_path` | `remove_worktrees`, `target_branch` |
+| `waylode_worktree_overlay_sync` | `repo_path` | `worktree_path` |
+| `waylode_worktree_prune` | `repo_path` | `branch`, `dry_run`, `force`, `reap_processes` |
+| `waylode_worktree_radar` | `repo_path` | — |
+| `waylode_worktree_release` | `agent_id`, `repo_path` | — |
+| `waylode_worktree_send_message` | `body`, `from_agent`, `repo_path` | `branch`, `kind`, `thread_key`, `to_agent` |
+| `waylode_worktree_switch` | `branch`, `repo_path` | `base`, `create_if_missing` |
+<!-- generated:mcp-tools:end -->
 
 Prompts: `waylode_preflight`, `waylode_collision_triage`, `waylode_handoff`, `waylode_session_brief` (legacy `gitpulse_*` prompt names also resolve).
 

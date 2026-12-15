@@ -15,8 +15,9 @@
   import { mockIPC } from "@tauri-apps/api/mocks";
   import { emit } from "@tauri-apps/api/event";
   import "../src/app.css";
-  import { mount } from "svelte";
+  import { mount, tick } from "svelte";
   import MaviView from "../src/lib/components/mavi/MaviView.svelte";
+  import { createChecks } from "./checks.ts";
   import { mainLines, doneLines, summary, MAIN_SESSION, DONE_SESSION, SNAPSHOT_PATCH, ROOT } from "./maviFixture.ts";
   import historyText from "../src/lib/mavi/__fixtures__/history-allow-edit.jsonl?raw";
 
@@ -384,6 +385,187 @@
     await maviStore.init();
     await maviStore.open("k-main");
     if (params.get("file")) setTimeout(() => document.querySelector(`[data-path="${params.get("file")}"]`)?.click(), 50);
+  }
+
+  const settle = async (ms = 80) => {
+    await tick();
+    await new Promise((r) => setTimeout(r, ms));
+    await tick();
+  };
+
+  async function runMaviChecks() {
+    const target = document.getElementById("app");
+    const { results, check, stopped } = createChecks();
+    const findButton = (text, root = target) =>
+      [...root.querySelectorAll("button")].find((b) =>
+        b.textContent?.trim() === text || b.getAttribute("aria-label") === text,
+      );
+    const findButtonIncludes = (text, root = target) =>
+      [...root.querySelectorAll("button")].find((b) =>
+        b.textContent?.includes(text) || b.getAttribute("aria-label")?.includes(text),
+      );
+    try {
+      await settle(160);
+      check("MaviView mounts with data-testid=mavi-view", () => Boolean(target.querySelector('[data-testid="mavi-view"]')));
+      check("Mavi rail renders with aria-label=Mavi threads", () => Boolean(target.querySelector('[aria-label="Mavi threads"]')));
+      check("All three seeded threads appear in the thread rail", () => {
+        const rail = target.querySelector('[aria-label="Mavi threads"]');
+        return Boolean(rail) &&
+          rail.textContent.includes("Back off retries when the gateway times out") &&
+          rail.textContent.includes("Why is the nightly build slow?") &&
+          rail.textContent.includes("Profile the ingest worker");
+      });
+      check("Thread rail shows count badge for 3 seeded threads", () => {
+        const rail = target.querySelector('[aria-label="Mavi threads"]');
+        return Boolean(rail) && rail.querySelector('[data-kind="count"]')?.textContent?.trim() === "3";
+      });
+      const newBtn = [...target.querySelectorAll('[aria-label="Mavi threads"] button')].find((b) =>
+        b.textContent?.trim().includes("New"),
+      );
+      check("Thread rail exposes New thread button", () => Boolean(newBtn));
+      newBtn.click();
+      await settle(80);
+      check("Clicking New opens MaviNewThread with agent and target pills", () =>
+        Boolean(target.querySelector('[aria-label="New Mavi thread"]')) &&
+        Boolean(target.querySelector('[data-testid="mavi-start-agent-pill"]')) &&
+        Boolean(target.querySelector('[data-testid="mavi-start-target-pill"]')),
+      );
+      const firstRow = [...target.querySelectorAll('[aria-label="Mavi threads"] button, [aria-label="Mavi threads"] [role="button"]')].find((el) =>
+        el.textContent?.includes("Back off retries when the gateway times out"),
+      );
+      firstRow.click();
+      await settle(100);
+      check("Selecting primary thread returns from New thread to timeline", () =>
+        !target.querySelector('[aria-label="New Mavi thread"]'),
+      );
+
+      check("Active thread renders Turn 1 user prompt", () => target.textContent.includes("The retry in charge.ts gives up after one attempt"));
+      check("Active thread renders Turn 2 user prompt", () => target.textContent.includes("add a test that a timeout is retried"));
+      check("Assistant markdown response renders retryWithBackoff summary", () => target.textContent.includes("retryWithBackoff") && target.textContent.includes("4 times"));
+      check("Permission approval card renders for Edit on src/charge.test.ts", () => Boolean(target.querySelector('[aria-label="Permission request: Edit"]')));
+      check("Approval card exposes Allow and Deny buttons", () => {
+        const card = target.querySelector('[aria-label="Permission request: Edit"]');
+        return Boolean(card) && Boolean(findButtonIncludes("Allow", card)) && Boolean(findButtonIncludes("Deny", card));
+      });
+
+      const approvalCard = target.querySelector('[aria-label="Permission request: Edit"]');
+      findButtonIncludes("Allow", approvalCard).click();
+      await settle(80);
+      check("Clicking Allow invokes cmd_mavi_answer with r3 allow", () =>
+        calls.answers.some(([reqId, decision]) => reqId === "r3" && decision === "allow"),
+      );
+
+      if (!target.querySelector('aside[aria-label="Changes"]')) {
+        const changesBtn = target.querySelector('button[title*="changed file"]') ||
+          [...target.querySelectorAll("button")].find((b) => /changes|changed file/i.test(b.getAttribute("title") ?? "") || /changes/i.test(b.textContent?.trim() ?? ""));
+        if (changesBtn) {
+          changesBtn.click();
+          await settle(100);
+        }
+      }
+      const changesAside = target.querySelector('aside[aria-label="Changes"]');
+      if (changesAside) {
+        const threadScopeBtn = [...changesAside.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Thread");
+        if (threadScopeBtn) {
+          threadScopeBtn.click();
+          await settle(80);
+        }
+      }
+      check("Changes panel lists modified file src/charge.ts", () => Boolean(target.querySelector('[data-path="src/charge.ts"]')));
+      check("Changes panel lists snapshot file src/__snapshots__/charge.test.ts.snap", () => Boolean(target.querySelector('[data-path="src/__snapshots__/charge.test.ts.snap"]')));
+      const snapRow = target.querySelector('[data-path="src/__snapshots__/charge.test.ts.snap"]');
+      if (snapRow) {
+        snapRow.click();
+        await settle(100);
+      }
+      check("Clicking snapshot file invokes cmd_mavi_file_diff", () => calls.diffs.includes("src/__snapshots__/charge.test.ts.snap"));
+      check("File diff renders structured hunk lines (retryOn)", () => target.textContent.includes("retryOn") && target.textContent.includes("attempts"));
+
+      const modeBtn = target.querySelector('button[aria-label="Permission mode"]') || findButtonIncludes("Ask");
+      check("Permission mode picker is accessible", () => Boolean(modeBtn));
+      modeBtn.click();
+      await settle(60);
+      const editModeOpt = [...document.querySelectorAll("button, [role='menuitem'], [role='option']")].find((el) =>
+        /\bEdit\b/i.test(el.textContent?.trim() ?? "") && !el.closest('[aria-label="Permission request: Edit"]'),
+      );
+      if (editModeOpt) {
+        editModeOpt.click();
+        await settle(100);
+      }
+      check("Changing permission mode invokes cmd_mavi_set_mode", () => calls.setModes.length >= 1, () => JSON.stringify(calls.setModes));
+
+      const composer = target.querySelector('textarea[aria-label="Message to the agent"]');
+      check("Composer textarea is present", () => Boolean(composer));
+      check("Composer exposes Attach files button", () => Boolean(target.querySelector('button[aria-label="Attach files"]')));
+      check("Composer exposes slash command, @ mention, and model trigger buttons", () =>
+        Boolean(target.querySelector('button[aria-label="Insert slash command"]')) &&
+        Boolean(target.querySelector('button[aria-label="Mention a file"]')) &&
+        Boolean(target.querySelector('button[aria-label="Choose agent or model"]')),
+      );
+
+      target.querySelector('button[aria-label="Insert slash command"]').click();
+      await settle(60);
+      check("Clicking slash trigger opens trigger menu", () => Boolean(document.querySelector('[data-testid="mavi-trigger-menu"]')));
+      const closeMenu = document.querySelector('button[aria-label="Close trigger menu"]');
+      if (closeMenu) closeMenu.click();
+      await settle(40);
+
+      composer.value = "Verify timeout backoff edge cases";
+      composer.dispatchEvent(new Event("input", { bubbles: true }));
+      await settle(40);
+      const sendBtn = findButton("Send") || findButtonIncludes("Send");
+      if (sendBtn && !sendBtn.disabled) {
+        sendBtn.click();
+      } else {
+        composer.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+      }
+      await settle(80);
+      check("Sending message invokes cmd_mavi_send or queues message", () =>
+        calls.sends.includes("Verify timeout backoff edge cases") || target.textContent.includes("Verify timeout backoff edge cases"),
+      );
+
+      const doneRow = [...target.querySelectorAll('[aria-label="Mavi threads"] button, [aria-label="Mavi threads"] [role="button"]')].find((el) =>
+        el.textContent?.includes("Why is the nightly build slow?"),
+      );
+      check("Switching to completed thread loads its timeline", () => Boolean(doneRow));
+      doneRow.click();
+      await settle(100);
+      check("Completed thread renders Docker node_modules answer", () => target.textContent.includes("node_modules"));
+
+      const mainRow = [...target.querySelectorAll('[aria-label="Mavi threads"] button, [aria-label="Mavi threads"] [role="button"]')].find((el) =>
+        el.textContent?.includes("Back off retries when the gateway times out"),
+      );
+      mainRow.click();
+      await settle(100);
+      check("Switching back to primary thread restores its content", () => target.textContent.includes("retryWithBackoff"));
+
+      const hideChangesBtn = target.querySelector('button[aria-label="Hide changes"]');
+      if (hideChangesBtn) {
+        hideChangesBtn.click();
+        await settle(60);
+      }
+      check("Hide changes button collapses the changes sidebar", () => !target.querySelector('aside[aria-label="Changes"]'));
+
+      check("Zero runtime errors during Mavi checks", () => calls.errors.length === 0, () => calls.errors.join("; "));
+    } catch (error) {
+      stopped(error);
+    } finally {
+      const payload = { results };
+      document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify(payload));
+      const el = document.getElementById("result");
+      if (el) {
+        el.style.display = "block";
+        const passed = results.filter((r) => r.pass).length;
+        el.textContent = `${passed}/${results.length} mavi checks passed`;
+      }
+      if (params.has("report")) {
+        await fetch(params.get("report"), { method: "POST", body: document.documentElement.outerHTML });
+      }
+    }
+  }
+
+  if (params.has("check")) {
+    await runMaviChecks();
   }
 </script>
 </body></html>

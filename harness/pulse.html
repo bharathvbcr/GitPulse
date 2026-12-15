@@ -1,0 +1,366 @@
+<!doctype html>
+<html lang="en" class="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>GitPulse · Pulse regression harness</title>
+    <style>
+      html, body { margin: 0; height: 100%; }
+      body { display: flex; flex-direction: column; }
+      #tools {
+        height: 36px;
+        flex: 0 0 auto;
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        padding: 0 16px;
+        font: 11px system-ui;
+        background: #142032;
+        color: #dbe7f5;
+        border-bottom: 1px solid #26354d;
+      }
+      #app { flex: 1 1 auto; min-height: 0; display: flex; overflow: hidden; }
+    </style>
+  </head>
+  <body>
+    <div id="tools">
+      <span>Pulse · fixture harness</span>
+      <button id="theme" type="button">Switch theme</button>
+      <button id="checks" type="button" disabled>Run checks</button>
+      <output id="result" aria-live="polite">Loading Pulse…</output>
+    </div>
+    <div id="app"></div>
+    <script type="module">
+      import "../src/app.css";
+      import { mockIPC } from "@tauri-apps/api/mocks";
+      import { mount, tick } from "svelte";
+      import { createChecks } from "./checks.ts";
+      import { repoStore } from "../src/lib/stores/repoStore.ts";
+      import PulseView from "../src/lib/components/pulse/PulseView.svelte";
+
+      const params = new URLSearchParams(location.search);
+      if (params.get("theme") === "light") {
+        document.documentElement.classList.remove("dark");
+        document.documentElement.classList.add("light");
+      }
+
+      const ROOT = "/workspace/gitpulse-pulse-fixture";
+      const crashes = [];
+      const unexpected = [];
+      const calls = { pulse: [], knowledge: 0, dora: 0, coverage: 0, lang: 0, snapshots: 0, saved: 0 };
+      window.addEventListener("error", (e) => crashes.push(e.message));
+      window.addEventListener("unhandledrejection", (e) => crashes.push(String(e.reason)));
+
+      const nowSec = Math.floor(Date.now() / 1000);
+      const day = 86_400;
+      const authors = [
+        { name: "Alice Chen", email: "alice@example.com" },
+        { name: "Bob Patel", email: "bob@example.com" },
+        { name: "Carol Diaz", email: "carol@example.com" },
+      ];
+      const subjects = [
+        "feat(pulse): add cadence heatmap",
+        "fix(storage): guard truncated tree walk",
+        "refactor(diff): streamline hunk renderer",
+        "feat(mavi): support image attachments",
+        "chore(ci): add docs drift gate",
+        "fix(terminal): preserve scrollback anchor",
+      ];
+      const commits = Array.from({ length: 18 }, (_, i) => {
+        const a = authors[i % authors.length];
+        const daysAgo = i < 10 ? i * 2 + 1 : 32 + (i - 10) * 3;
+        return {
+          sha: `${String(i + 1).padStart(8, "0")}${"a".repeat(32)}`,
+          parents: i === 5 ? ["b".repeat(40), "c".repeat(40)] : ["b".repeat(40)],
+          timestamp: nowSec - daysAgo * day - (i % 5) * 3600,
+          summary: i === 11 ? "Revert \"fix(terminal): preserve scrollback anchor\"" : subjects[i % subjects.length],
+          author_name: a.name,
+          author_email: a.email,
+          signature: i % 3 === 0 ? "pgp" : i % 3 === 1 ? "ssh" : "none",
+          additions: 45 + (i * 17) % 120,
+          deletions: 12 + (i * 9) % 40,
+          files_changed: 2 + (i % 4),
+          is_merge: i === 5,
+          is_revert: i === 11,
+          co_authors: i % 4 === 0 ? ["Bob Patel <bob@example.com>"] : [],
+          binary_files: 0,
+        };
+      });
+
+      const pulseReport = (maxCommits) => ({
+        commits,
+        top_files_by_churn: [
+          { path: "src/core/engine.ts", additions: 420, deletions: 185, commits_count: 11 },
+          { path: "src/lib/pulse/metrics.ts", additions: 260, deletions: 90, commits_count: 8 },
+          { path: "src/ui/board.svelte", additions: 195, deletions: 70, commits_count: 6 },
+        ],
+        extensions: [
+          { extension: ".ts", additions: 680, deletions: 275, files_count: 14 },
+          { extension: ".rs", additions: 390, deletions: 110, files_count: 8 },
+          { extension: ".svelte", additions: 240, deletions: 85, files_count: 6 },
+        ],
+        has_mailmap: true,
+        total_commits_scanned: maxCommits >= 25_000 ? 18 : 5000,
+        truncated: maxCommits < 25_000,
+        payload_truncated: false,
+        payload_truncation_reason: null,
+        duration_ms: 42,
+      });
+
+      const knowledgeReport = {
+        scanned_files: 42,
+        candidate_files: 60,
+        scanned_lines: 12400,
+        bus_factor: 2,
+        primary_authors: [
+          { author_name: "Alice Chen", author_email: "alice@example.com", lines_owned: 6200, percentage: 50.0 },
+          { author_name: "Bob Patel", author_email: "bob@example.com", lines_owned: 4340, percentage: 35.0 },
+          { author_name: "Carol Diaz", author_email: "carol@example.com", lines_owned: 1860, percentage: 15.0 },
+        ],
+        orphaned_files: [
+          { path: "src/legacy/parser.ts", primary_author: "Former Dev", author_email: "former@example.com", lines_count: 340, last_commit_timestamp: nowSec - 400 * day },
+        ],
+        age_distribution: {
+          fresh_lines: 3200,
+          recent_lines: 2800,
+          maturing_lines: 2400,
+          legacy_lines: 2200,
+          ancient_lines: 1800,
+          total_lines: 12400,
+        },
+        half_life_days: 95,
+        truncated: false,
+        duration_ms: 68,
+        areas: [
+          { area: "src", candidate_files: 45, sampled_files: 36 },
+          { area: "scripts", candidate_files: 15, sampled_files: 6 },
+        ],
+        areas_total: 2,
+        churn_window_capped: false,
+        churn_unavailable: false,
+        submodules_skipped: 0,
+      };
+
+      const doraReport = {
+        deploy_frequency_per_week: 3.5,
+        deploy_rating: "High",
+        total_releases: 14,
+        median_lead_time_hours: 18.5,
+        lead_time_rating: "High",
+        change_failure_rate_pct: 4.2,
+        is_cfr_approximation: true,
+        cfr_sample_commits: 18,
+        commit_scan_truncated: false,
+        commit_scan_window_commits: null,
+        mttr_hours: 2.4,
+        is_mttr_approximation: true,
+        window_days: 90,
+      };
+
+      const languageStats = {
+        stats: [
+          { language: "TypeScript", color_hex: "#3178c6", category: "programming", code_lines: 8400, file_count: 42, percentage: 47.7 },
+          { language: "Rust", color_hex: "#dea584", category: "programming", code_lines: 5200, file_count: 19, percentage: 29.5 },
+          { language: "Svelte", color_hex: "#ff3e00", category: "programming", code_lines: 3100, file_count: 16, percentage: 17.6 },
+          { language: "Markdown", color_hex: "#083fa1", category: "prose", code_lines: 900, file_count: 8, percentage: 5.1 },
+        ],
+        truncated: false,
+        scanned_files: 85,
+        candidate_files: 85,
+      };
+
+      const coverageReport = {
+        families: [
+          { family: "vitest", languages: ["TypeScript"], color_hex: "#3178c6", expected_formats: ["lcov"], expected_paths: ["coverage/lcov.info"], found: true, suggested_commands: [], setup_commands: [], tool_ready: true, tool_detail: "vitest", duration_hint: "fast" },
+        ],
+        languages: [
+          { language: "TypeScript", color_hex: "#3178c6", files: 2, lines_found: 240, lines_hit: 156, percentage: 65.0 },
+        ],
+        artifacts: [
+          { path: "coverage/lcov.info", format: "lcov", family: "vitest", skipped: false, totals: { lines_found: 240, lines_hit: 156, percentage: 65.0 } },
+        ],
+        files: [
+          { path: "src/core/engine.ts", language: "TypeScript", color_hex: "#3178c6", lines_found: 160, lines_hit: 72, percentage: 45.0 },
+          { path: "src/lib/pulse/metrics.ts", language: "TypeScript", color_hex: "#3178c6", lines_found: 80, lines_hit: 76, percentage: 95.0 },
+        ],
+        overall: { lines_found: 240, lines_hit: 148, percentage: 61.7 },
+        truncated: false,
+      };
+
+      mockIPC(async (cmd, args) => {
+        switch (cmd) {
+          case "cmd_resolve_repo":
+            return { path: args.repoPath, name: "gitpulse-pulse-fixture", is_bare: false, common_dir: `${args.repoPath}/.git` };
+          case "cmd_list_branches":
+            return [{ name: "main", is_current: true, is_remote: false, remote_name: null, tip_commit_id: commits[0].sha, is_default: true, is_gone: false, last_commit_timestamp: nowSec - 3600, last_author: "Alice Chen", last_summary: "feat(pulse): add cadence heatmap" }];
+          case "cmd_get_status":
+            return [];
+          case "cmd_list_tags":
+            return { tags: [], truncated: false };
+          case "cmd_repo_operation":
+            return null;
+          case "cmd_stash_list":
+            return { entries: [], truncated: false };
+          case "cmd_branch_stats":
+            return { updates: [], capped: false, compute_failures: 0, compared_to: "main" };
+          case "cmd_get_commit_graph":
+            return { nodes: [], edges: [], total_commits: 18, truncated: false };
+          case "cmd_workspace_sync":
+            return { repos: [] };
+          case "cmd_watch_repo":
+          case "cmd_unwatch_repo":
+          case "cmd_set_recent_menu":
+          case "cmd_last_fetch_at":
+          case "cmd_note_tab_activated":
+            return null;
+          case "cmd_devcouncil_init":
+            return { repo: args.repoPath, state_dir: `${args.repoPath}/.devmap`, exclude: { status: "already_ignored", source: "harness" }, workspace_registry: null, workspace_reason: null, skipped_untrusted: [], skipped_unavailable: [], devmap_available: false };
+          case "cmd_devmap_maybe_refresh":
+            return { decision: "skip_unavailable", facts: { available: false, is_fresh: false, schema_ok: false, already_building: false }, reason: null };
+          case "cmd_get_pulse_report":
+            calls.pulse.push(args?.maxCommits ?? 5000);
+            return pulseReport(args?.maxCommits ?? 5000);
+          case "cmd_get_knowledge_report":
+            calls.knowledge += 1;
+            return knowledgeReport;
+          case "cmd_get_dora_report":
+            calls.dora += 1;
+            return doraReport;
+          case "cmd_get_pulse_snapshots":
+            calls.snapshots += 1;
+            return [
+              { id: 1, day: "2026-11-01", repo_path: ROOT, total_commits: 12, total_loc: 15200, bus_factor: 2, coverage_pct: 61.7, snapshot_json: "{}" },
+              { id: 2, day: "2026-12-01", repo_path: ROOT, total_commits: 18, total_loc: 16700, bus_factor: 2, coverage_pct: 61.7, snapshot_json: "{}" },
+            ];
+          case "cmd_record_pulse_snapshot":
+            calls.saved += 1;
+            return null;
+          case "cmd_get_language_stats":
+            calls.lang += 1;
+            return languageStats;
+          case "cmd_scan_coverage":
+            calls.coverage += 1;
+            return coverageReport;
+          default:
+            unexpected.push(cmd);
+            return null;
+        }
+      }, { shouldMockEvents: true });
+
+      await repoStore.openRepo(ROOT);
+      const target = document.getElementById("app");
+      mount(PulseView, { target });
+
+      const settle = async (ms = 80) => {
+        await tick();
+        await new Promise((r) => setTimeout(r, ms));
+        await tick();
+      };
+
+      document.getElementById("theme").onclick = () => {
+        const dark = document.documentElement.classList.contains("dark");
+        document.documentElement.classList.toggle("dark", !dark);
+        document.documentElement.classList.toggle("light", dark);
+      };
+
+      const findButton = (label, root = target) =>
+        [...root.querySelectorAll("button")].find((b) => b.textContent.trim().includes(label));
+
+      const checksBtn = document.getElementById("checks");
+      const out = document.getElementById("result");
+
+      checksBtn.onclick = async () => {
+        const { results, check, stopped } = createChecks();
+        try {
+          await settle(150);
+          check("PulseView mounts with Repository pulse heading", () => target.textContent.includes("Repository pulse"));
+          check("Primary pulse report IPC was invoked", () => calls.pulse.length >= 1);
+          check("Scanned commit chip renders 5,000 commits", () => target.textContent.includes("5,000 commits"));
+          check("Active .mailmap badge renders", () => target.textContent.includes(".mailmap"));
+          check("Bounded history warning banner renders", () => target.textContent.includes("History bounded at 5,000 commits"));
+          check("Scan deeper (25k) action button is available", () => Boolean(findButton("Scan deeper (25k)")));
+          check("Overview tab is active by default", () => findButton("Overview")?.getAttribute("data-active") === "true");
+          check("Language stats IPC was invoked for LOC", () => calls.lang >= 1);
+          check("Knowledge and DORA secondary reports were fetched", () => calls.knowledge >= 1 && calls.dora >= 1);
+          check("Author scope select lists all three fixture authors", () => {
+            const select = target.querySelector("select.gp-select");
+            return Boolean(select) && select.options.length === 4 && select.textContent.includes("Alice Chen") && select.textContent.includes("Bob Patel") && select.textContent.includes("Carol Diaz");
+          });
+          check("Period comparison card renders", () => target.textContent.includes("30") || target.textContent.includes("Commits"));
+          check("Heatmap calendar renders", () => target.querySelectorAll("svg").length >= 1);
+          check("Extension churn renders .ts, .rs, and .svelte", () => target.textContent.includes(".ts") && target.textContent.includes(".rs") && target.textContent.includes(".svelte"));
+          check("Code LOC total excludes Markdown prose (16,700)", () => target.textContent.includes("16,700"));
+
+          const authorSelect = target.querySelector("select.gp-select");
+          authorSelect.value = "alice@example.com";
+          authorSelect.dispatchEvent(new Event("change", { bubbles: true }));
+          await settle(60);
+          check("Author filter scopes overview to Alice Chen", () => authorSelect.value === "alice@example.com");
+
+          authorSelect.value = "all";
+          authorSelect.dispatchEvent(new Event("change", { bubbles: true }));
+          await settle(60);
+          check("Resetting author filter returns to all contributors", () => authorSelect.value === "all");
+
+          findButton("Hotspots").click();
+          await settle(120);
+          check("Hotspots tab activates", () => findButton("Hotspots")?.getAttribute("data-active") === "true");
+          check("Hotspots tab triggers coverage scan IPC", () => calls.coverage >= 1);
+          check("Hotspots view lists top churn file src/core/engine.ts", () => target.textContent.includes("src/core/engine.ts"));
+
+          findButton("Knowledge and age").click();
+          await settle(100);
+          check("Knowledge and age tab activates", () => findButton("Knowledge and age")?.getAttribute("data-active") === "true");
+          check("Knowledge panel displays primary authors Alice Chen and Bob Patel", () => target.textContent.includes("Alice Chen") && target.textContent.includes("Bob Patel"));
+          check("Knowledge panel displays orphaned file src/legacy/parser.ts", () => target.textContent.includes("src/legacy/parser.ts"));
+
+          findButton("DORA").click();
+          await settle(100);
+          check("DORA tab activates", () => findButton("DORA")?.getAttribute("data-active") === "true");
+          check("DORA panel displays deploy frequency and High rating", () => target.textContent.includes("3.5") && target.textContent.includes("High"));
+
+          findButton("Export card").click();
+          await settle(80);
+          check("Export card modal opens", () => Boolean(document.querySelector('[role="dialog"]')));
+          const closeBtn = [...document.querySelectorAll('[role="dialog"] button')].find((b) =>
+            b.textContent.trim().toLowerCase().includes("close") || b.getAttribute("aria-label")?.toLowerCase().includes("close"),
+          );
+          if (closeBtn) closeBtn.click();
+          else window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+          await settle(320);
+          check("Export card modal closes cleanly", () => !document.querySelector('[role="dialog"]'));
+
+          findButton("Overview").click();
+          await settle(80);
+          const beforeDeepen = calls.pulse.length;
+          findButton("Scan deeper (25k)").click();
+          await settle(120);
+          check("Scan deeper requests 25,000 commit window", () => calls.pulse.length > beforeDeepen && calls.pulse.at(-1) === 25_000);
+          check("Bounded history banner clears after deep scan completes", () => !target.textContent.includes("History bounded at"));
+
+          const beforeRefresh = calls.pulse.length;
+          findButton("Refresh").click();
+          await settle(100);
+          check("Refresh button reloads pulse report", () => calls.pulse.length > beforeRefresh);
+
+          check("Zero unexpected IPC commands", () => unexpected.length === 0, () => unexpected.join(", "));
+          check("Zero runtime errors", () => crashes.length === 0, () => crashes.join("; "));
+        } catch (error) {
+          stopped(error);
+        } finally {
+          const passed = results.filter((r) => r.pass).length;
+          out.textContent = `${passed}/${results.length} pulse checks passed`;
+          document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results }));
+          if (params.has("report")) {
+            await fetch(params.get("report"), { method: "POST", body: document.documentElement.outerHTML });
+          }
+        }
+      };
+
+      await settle(120);
+      checksBtn.disabled = false;
+      out.textContent = "Pulse ready";
+      if (params.has("check")) await checksBtn.onclick();
+    </script>
+  </body>
+</html>

@@ -1,6 +1,6 @@
 import { execFile, spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { constants, tmpdir } from "node:os";
 import path from "node:path";
@@ -10,41 +10,32 @@ import { createServer } from "vite";
 
 const run = promisify(execFile);
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-export const BROWSER_HARNESSES = Object.freeze(["diagnostics", "devmap", "pull-requests", "search", "conflicts", "uncommitted", "diff-history", "sidebar-graph", "reflog", "coverage", "health", "blame", "branches", "hygiene", "palette", "status", "tasks", "task-materials", "task-runs", "onboarding", "firebase", "delivery", "terminal", "impact", "secrets", "markdown", "html-preview", "svg-preview", "repo-tabs", "scroll-cue", "agent-composer", "agents", "agent-capacity", "repo-churn", "diff", "file-tree", "file-viewer", "github-panel", "fleet", "tab-switch", "send-to-agent", "frame-rate", "mutation-routing", "browser-session", "primitives", "settings", "appearance", "hidden-pane", "overview"]);
+const HARNESS_MANIFEST_PATH = path.join(REPO_ROOT, "harness", "manifest.json");
+const HARNESS_MANIFEST = JSON.parse(readFileSync(HARNESS_MANIFEST_PATH, "utf8"));
+
+export const DEFAULT_DEADLINE_SECONDS = 60;
+export const BROWSER_HARNESSES = Object.freeze(
+  Object.entries(HARNESS_MANIFEST.harnesses)
+    .filter(([, entry]) => entry.kind === "ci-regression")
+    .map(([name]) => name),
+);
 
 /**
  * How long one page may take, from server start to verdict.
  *
- * The cap is a hang detector, not a speed target. Every page fits a minute
- * except `tasks`, which drives the whole board — each editor, sheet, view and
- * route guard — through real waits, and already used ~56 of its 60 seconds on
- * an idle host. `tab-switch` mounts the whole App and makes ~80 settled waits,
- * which the WebKit runner's clamped timers stretch past a minute. `terminal`
- * runs the dock through its input, fit, renderer and synchronized-output
- * phases in one page, each with settled waits; the fit phase alone took ~72 s
- * and the synchronized-output phase (two seconds of frames in each of four
- * arms plus the real session) ~59 s cold. `coverage` took 48-53 s of its 60 on
- * the Linux runner (cold dependency optimisation, 163 checks) and timed out once
- * in three; it passed six of six with the cap lifted. `health` spends about 30
- * of its seconds in the auto-scan lifecycle checks, which wait out the product's
- * real 1.5 s settle a dozen times on purpose: 53 s on the development Mac, 57 s
- * and 61-69 s on the macOS CI runner with window focus on and off (probe runs
- * 44370388488: verdicts at 56.8, 56.7, 69.2 and 60.5 s), which a minute cannot
- * hold. `tasks` was 688 sequential checks, each behind real settled waits: 141 s
- * on the development Mac and 168 s (focus on) and 194 s (focus off) on the CI
- * runner, with every section within the same ratio of its local time. The 27
- * checks that watch the board for flicker (`harness/tasksChecks.js`, "A change
- * must not make the board blink") wait out refusals and the product's own
- * 1.5 s spacing on purpose and add about 45-60 s: 200 s of the old 300 on a
- * loaded development Mac, so `tasks` has 360. `repo-tabs`
- * runs 191 sequential checks plus a 12-phase rAF measurement loop (~45-62 s on
- * headless software WebKitGTK), and `terminal` reaches ~188-206 s under software
- * WebKitGTK. A page that is long by design gets
- * its own number here; the rest keep the minute, so a hang anywhere else is
- * still caught as fast.
+ * Deadlines are declared per-harness in `harness/manifest.json`. Any
+ * `ci-regression` page whose deadline exceeds `DEFAULT_DEADLINE_SECONDS`
+ * appears here; the rest keep the default 60 s hang detector.
  */
-export const DEFAULT_DEADLINE_SECONDS = 60;
-export const HARNESS_DEADLINE_SECONDS = Object.freeze(/** @type {Record<string, number>} */ ({ tasks: 360, health: 120, "tab-switch": 120, terminal: 300, coverage: 120, "repo-tabs": 120 }));
+export const HARNESS_DEADLINE_SECONDS = Object.freeze(
+  /** @type {Record<string, number>} */ (
+    Object.fromEntries(
+      Object.entries(HARNESS_MANIFEST.harnesses)
+        .filter(([, entry]) => entry.kind === "ci-regression" && entry.deadline_seconds !== DEFAULT_DEADLINE_SECONDS)
+        .map(([name, entry]) => [name, entry.deadline_seconds]),
+    )
+  ),
+);
 
 /**
  * @param {string} harness
