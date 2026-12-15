@@ -1,4 +1,4 @@
-import type { RebaseStep } from "../rebase/planner";
+import type { RebaseOutcome, RebasePlanRange, RebaseStep } from "../rebase/planner";
 import { derived, get, readable, writable, type Readable } from "svelte/store";
 import { invoke, ipcErrorKind } from "../ipc/invoke";
 import { interfaceStore } from "./interfaceStore";
@@ -1235,9 +1235,24 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       runMutating(`operation-${action}`, action, (path) =>
         invokeFn("cmd_repo_operation_action", { repoPath: path, action }),
       ),
+    rebasePlanRange: async (onto: string): Promise<RebasePlanRange> => {
+      const session = activeSession();
+      if (!session) throw new Error("No repository is open.");
+      return invokeFn<RebasePlanRange>("cmd_rebase_plan_range", {
+        repoPath: session.path,
+        onto,
+      });
+    },
     rebaseInteractive: (ontoCommit: string, steps: RebaseStep[]) =>
-      runMutating("rebase", ontoCommit, (path) =>
+      runMutating<RebaseOutcome>("rebase", ontoCommit, (path) =>
         invokeFn("cmd_rebase_interactive", { repoPath: path, ontoCommit, steps }),
+      ),
+    bisectStart: (bad: string, good: string, target?: MutationTarget | null) =>
+      runMutating<string>(
+        "bisect-start",
+        `${bad}..${good}`,
+        (path) => invokeFn("cmd_bisect_start", { repoPath: path, bad, good }),
+        { target },
       ),
     mergeBranch: async (branchName: string, mode: MergeMode = "default") =>
       runMutating(mode === "squash" ? "merge-squash" : "merge", branchName, (path) =>

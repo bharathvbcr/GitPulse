@@ -141,6 +141,18 @@ pub struct BranchStatsReport {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RebasePlanCommit {
+    pub id: String,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RebasePlanRange {
+    pub onto_oid: String,
+    pub commits: Vec<RebasePlanCommit>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TagInfo {
     pub name: String,
     /// The COMMIT this tag names. An annotated tag's own object id is not a
@@ -2271,6 +2283,85 @@ impl GitReader {
     /// that did not happen and is an error, never reported as detached.
     pub fn current_branch(repo_path: &str) -> Result<Option<String>, CommandError> {
         head_branch(&validate_repo_git_safe(repo_path)?)
+    }
+
+    /// Lists the commits in `onto..HEAD` oldest first for interactive rebase
+    /// planning.
+    ///
+    /// Fails closed before returning a plan if `onto` does not resolve to a
+    /// commit, another repository operation is already parked, the working
+    /// tree is dirty, `onto..HEAD` contains a merge commit, or the range
+    /// exceeds `MAX_REPLAY_COMMITS` (200).
+    pub fn rebase_plan_range(repo_path: &str, onto: &str) -> Result<RebasePlanRange, CommandError> {
+        let repo = validate_repo_git_safe(repo_path)?;
+        crate::engine::git_writer::validate_oid_or_revision(onto)?;
+
+        let spec = format!("{onto}^{{commit}}");
+        let onto_oid = git_text(&repo, &["rev-parse", "--verify", "--quiet", spec.as_str()])
+            .map_err(|_| CommandError::from(format!("'{onto}' does not name a commit")))?
+            .trim()
+            .to_string();
+        validate_oid(&onto_oid)
+            .map_err(|_| CommandError::from(format!("'{onto}' does not name a commit")))?;
+
+        if let Some(parked) = crate::engine::repo_op::detect(&repo)? {
+            return Err(format!(
+                "A {} is already in progress in this repository; finish or abort it before rebasing",
+                parked.kind.label()
+            )
+            .into());
+        }
+
+        let dirty = git_text(&repo, &["status", "--porcelain"])?;
+        if !dirty.trim().is_empty() {
+            return Err(
+                "Working tree has uncommitted changes; commit or stash before rebasing".into(),
+            );
+        }
+
+        let max_commits = crate::engine::git_writer::MAX_REPLAY_COMMITS;
+        let max_flag = format!("--max-count={}", max_commits + 1);
+        let range_spec = format!("{onto_oid}..HEAD");
+        let listing = git_text(
+            &repo,
+            &[
+                "log",
+                "--reverse",
+                "--format=%H%x1f%P%x1f%s",
+                &max_flag,
+                &range_spec,
+            ],
+        )?;
+
+        let mut commits = Vec::new();
+        for line in listing.lines() {
+            if line.is_empty() {
+                continue;
+            }
+            let mut parts = line.splitn(3, '\x1f');
+            let Some(oid) = parts.next() else { continue };
+            let parents = parts.next().unwrap_or("");
+            let summary = parts.next().unwrap_or("");
+            if parents.split_whitespace().count() > 1 {
+                return Err(format!(
+                    "Rebase refused: {onto}..HEAD contains the merge commit {oid}, which a replay cannot carry"
+                )
+                .into());
+            }
+            commits.push(RebasePlanCommit {
+                id: oid.to_string(),
+                summary: summary.to_string(),
+            });
+        }
+
+        if commits.len() > max_commits {
+            return Err(format!(
+                "Rebase refused: {onto}..HEAD holds more than {max_commits} commits"
+            )
+            .into());
+        }
+
+        Ok(RebasePlanRange { onto_oid, commits })
     }
 
     /// Reads what a reset of HEAD's branch to `target` would take off it.

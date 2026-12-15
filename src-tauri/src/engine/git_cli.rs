@@ -1114,6 +1114,33 @@ pub(crate) fn git_captured_with_stdin_timeout(
     )
 }
 
+/// Runs `git` in `repo` with caller-supplied environment overrides applied on
+/// top of [`pin_git_environment`] for this single subprocess only.
+///
+/// Used by interactive rebase so `GIT_SEQUENCE_EDITOR` and `GIT_EDITOR` point
+/// to scoped helper executables without relaxing `pin_git_environment` for any
+/// other git command.
+pub(crate) fn git_captured_with_env_overrides(
+    repo: &Path,
+    args: &[&str],
+    env_overrides: &[(&str, &std::ffi::OsStr)],
+) -> Result<BoundedRun, CommandError> {
+    crate::repository_trust::require_git_safe(repo)?;
+    let sub = subcommand(args);
+    let label = format!("git {sub}");
+    let mut cmd = git_command(Some(repo), args);
+    for (key, value) in env_overrides {
+        cmd.env(key, value);
+    }
+    run_bounded_capped(
+        cmd,
+        &label,
+        hooks::default_timeout_for(sub),
+        None,
+        MAX_OUTPUT_BYTES,
+    )
+}
+
 /// What a [`read_objects_batch`] caller expects to find at each id: the object
 /// type git must report, and the noun its error messages use for it.
 #[derive(Debug, Clone, Copy)]

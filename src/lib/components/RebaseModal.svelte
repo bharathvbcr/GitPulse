@@ -2,7 +2,6 @@
   import { untrack } from "svelte";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { guardedDismiss } from "./modalGuard";
-  import { graphStore } from "../stores/graphStore";
   import { fade, scale } from "svelte/transition";
   import {
     backdropFade,
@@ -10,7 +9,10 @@
     cardScale,
     cardScaleOut,
   } from "../ui/transitions";
-  import { rebasePlanProblem, moveRebaseItem, seedRebasePlan, shouldReseed, type RebaseStep } from "../rebase/planner";
+  import { rebasePlanProblem, moveRebaseItem, seedRebasePlan, shouldReseed, type PlannerAction, type RebasePlanRange, type RebaseStep } from "../rebase/planner";
+  import { invoke } from "../ipc/invoke";
+  import type { BranchInfo } from "../branches/types";
+  import { openConflicts } from "../ui/workConflicts";
   import { trapFocus } from "../ui/focusTrap";
   import { LAYERS } from "../ui/layers";
   import { scrollEdgeFade } from "../ui/scrollEdgeFade";
@@ -28,12 +30,14 @@
 
   interface EditableRebaseItem {
     id: string;
-    action: "Pick" | "Squash" | "Fixup" | "Drop" | "Reword";
+    action: PlannerAction;
     summary: string;
   }
 
   let items = $state<EditableRebaseItem[]>([]);
   let ontoBranch = $state("main");
+  let baseRefs = $state<string[]>([]);
+  let isLoadingRange = $state(false);
   let isExecuting = $state(false);
   let errorMsg = $state<string | null>(null);
 
@@ -46,27 +50,107 @@
   let wasOpen = false;
   let planDirty = $state(false);
   let seededSignature = "";
-  const planSignature = (commits: typeof $graphStore.commits) =>
-    commits
-      .slice(0, 12)
-      .map((c) => c.id)
-      .join(",");
+  let rangeLoadSeq = 0;
 
   const repoGeneration = $derived($repoStore.generation);
   const defaultBranch = $derived($repoStore.defaultBranch);
-  $effect(() => {
-    const current = planSignature($graphStore.commits);
-    // Rebuild the plan only when it cannot destroy user work: on opening, or
-    // while pristine and the underlying history actually moved.
-    if ((!wasOpen || planCurrent) && shouldReseed({ isOpen, wasOpen, dirty: planDirty, currentSignature: current, seededSignature })) {
-      untrack(() => {
-        planRepoPath = $currentRepoPath;
-        planGeneration = repoGeneration;
-        errorMsg = null;
-        ontoBranch = defaultBranch || "main";
-        items = seedRebasePlan($graphStore.commits);
-        seededSignature = current;
+  const currentBranch = $derived($repoStore.currentBranch);
+
+  async function loadBaseRefs(repoPath: string, preferred: string): Promise<string> {
+    try {
+      const branches = await invoke<BranchInfo[]>("cmd_list_branches", { repoPath });
+      const names = branches
+        .map((b) => b.name)
+        .filter((name) => name && name !== currentBranch);
+      const unique = Array.from(new Set(names));
+      baseRefs = unique;
+      if (preferred && unique.includes(preferred)) return preferred;
+      if (defaultBranch && unique.includes(defaultBranch)) return defaultBranch;
+      return unique[0] ?? preferred;
+    } catch {
+      const fallback = $repoStore.branches
+        .map((b) => b.name)
+        .filter((name) => name && name !== currentBranch);
+      baseRefs = Array.from(new Set(fallback));
+      return preferred || defaultBranch || baseRefs[0] || "main";
+    }
+  }
+
+  async function loadPlanRange(
+    repoPath: string,
+    onto: string,
+    options: { force: boolean; generation: number },
+  ) {
+    const seq = ++rangeLoadSeq;
+    isLoadingRange = true;
+    errorMsg = null;
+    try {
+      const range: RebasePlanRange = await repoStore.rebasePlanRange(onto);
+      if (seq !== rangeLoadSeq || $currentRepoPath !== repoPath) return;
+      const signature = `${onto}:${range.onto_oid}:${range.commits.map((c) => c.id).join(",")}`;
+      if (
+        options.force ||
+        shouldReseed({
+          isOpen,
+          wasOpen: true,
+          dirty: planDirty,
+          currentSignature: signature,
+          seededSignature,
+        })
+      ) {
+        planRepoPath = repoPath;
+        planGeneration = options.generation;
+        items = seedRebasePlan(range.commits);
+        seededSignature = signature;
         planDirty = false;
+      }
+    } catch (err: unknown) {
+      if (seq !== rangeLoadSeq) return;
+      const reported = reportPanelError("rebase", err);
+      errorMsg = `${describeFailure({ verb: "load", object: "the rebase plan" }, err).headline} ${reported}`;
+      items = [];
+    } finally {
+      if (seq === rangeLoadSeq) isLoadingRange = false;
+    }
+  }
+
+  function handleOntoChange(nextOnto: string) {
+    ontoBranch = nextOnto;
+    planDirty = false;
+    const repoPath = $currentRepoPath;
+    if (repoPath && nextOnto.trim()) {
+      void loadPlanRange(repoPath, nextOnto.trim(), { force: true, generation: repoGeneration });
+    }
+  }
+
+  $effect(() => {
+    const repoPath = $currentRepoPath;
+    const gen = repoGeneration;
+    const opening = shouldReseed({
+      isOpen,
+      wasOpen,
+      dirty: planDirty,
+      currentSignature: `${repoPath ?? ""}:${gen}:${ontoBranch}`,
+      seededSignature,
+    });
+    if ((!wasOpen || planCurrent) && opening && repoPath) {
+      const isInitialOpen = !wasOpen;
+      untrack(() => {
+        planRepoPath = repoPath;
+        planGeneration = gen;
+        errorMsg = null;
+        if (isInitialOpen) {
+          const initialOnto = defaultBranch || "main";
+          ontoBranch = initialOnto;
+          planDirty = false;
+          void loadBaseRefs(repoPath, initialOnto).then((resolvedOnto) => {
+            if (!isOpen || $currentRepoPath !== repoPath) return;
+            ontoBranch = resolvedOnto;
+            void loadPlanRange(repoPath, resolvedOnto, { force: true, generation: gen });
+          });
+        } else {
+          void loadPlanRange(repoPath, ontoBranch, { force: false, generation: gen });
+        }
       });
     }
     wasOpen = isOpen;
@@ -98,6 +182,9 @@
         return;
       }
       onClose?.();
+      if (result.data === "PausedForConflict") {
+        openConflicts();
+      }
     } catch (err: unknown) {
       const reported = reportPanelError("rebase", err);
       errorMsg = `${describeFailure({ verb: "complete", object: "the rebase" }, err).headline} ${reported}`;
@@ -156,12 +243,31 @@
         </h2>
         <div class="flex items-center gap-2">
           <label for="rebase-onto" class="gp-label font-mono">Onto</label>
-          <input
-            id="rebase-onto"
-            type="text"
-            bind:value={ontoBranch}
-            class="gp-field w-28! font-mono"
-          />
+          {#if baseRefs.length > 0}
+            <select
+              id="rebase-onto"
+              value={ontoBranch}
+              onchange={(e) => handleOntoChange((e.currentTarget as HTMLSelectElement).value)}
+              disabled={isExecuting}
+              class="gp-select w-36 font-mono"
+            >
+              {#if ontoBranch && !baseRefs.includes(ontoBranch)}
+                <option value={ontoBranch}>{ontoBranch}</option>
+              {/if}
+              {#each baseRefs as refName (refName)}
+                <option value={refName}>{refName}</option>
+              {/each}
+            </select>
+          {:else}
+            <input
+              id="rebase-onto"
+              type="text"
+              value={ontoBranch}
+              onchange={(e) => handleOntoChange((e.currentTarget as HTMLInputElement).value)}
+              disabled={isExecuting}
+              class="gp-field w-32! font-mono"
+            />
+          {/if}
         </div>
       </div>
 
@@ -239,6 +345,7 @@
               <option value="Squash">squash</option>
               <option value="Fixup">fixup</option>
               <option value="Reword">reword</option>
+              <option value="Edit">edit</option>
               <option value="Drop">drop</option>
             </select>
             <input
@@ -258,12 +365,12 @@
         <button
           type="button"
           onclick={executeRebase}
-          disabled={isExecuting || items.length === 0 || !planCurrent || planProblem !== null}
+          disabled={isExecuting || isLoadingRange || items.length === 0 || !planCurrent || planProblem !== null}
           class="gp-btn"
           data-variant="primary"
         >
           <Check size={14} />
-          <span>{isExecuting ? "Rebasing…" : "Start rebase"}</span>
+          <span>{isExecuting ? "Rebasing…" : isLoadingRange ? "Loading…" : "Start rebase"}</span>
         </button>
       </div>
     </div>

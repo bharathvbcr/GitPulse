@@ -45,3 +45,23 @@ describe("RebaseModal scroll edge", () => {
     expect(source).toMatch(/overflow-y-auto scroll-py-8" data-dialog-body use:scrollEdgeFade>\s*\{#each items as commit\}/);
   });
 });
+
+describe("RebaseModal native sequencer wiring", () => {
+  it("loads onto..HEAD from cmd_rebase_plan_range without a 12-row graph slice", () => {
+    expect(source).toContain("repoStore.rebasePlanRange(");
+    expect(source).not.toContain(".slice(0, 12)");
+    expect(source).toContain('invoke<BranchInfo[]>("cmd_list_branches"');
+  });
+
+  it("exposes Edit action without enabling arbitrary Exec", () => {
+    expect(source).toContain('<option value="Edit">edit</option>');
+    expect(source).not.toContain('<option value="Exec">');
+  });
+
+  it("routes PausedForConflict to ConflictEditor via openConflicts after closing", () => {
+    expect(source).toContain('import { openConflicts } from "../ui/workConflicts";');
+    expect(source).toMatch(
+      /onClose\?\.\(\);\s*if \(result\.data === "PausedForConflict"\) \{\s*openConflicts\(\);\s*\}/,
+    );
+  });
+});

@@ -1,11 +1,21 @@
-import type { VisualCommitRow } from "../canvas/GraphRenderer";
-
-export type PlannerAction = "Pick" | "Squash" | "Fixup" | "Drop" | "Reword";
+export type PlannerAction = "Pick" | "Squash" | "Fixup" | "Drop" | "Reword" | "Edit";
 
 export interface RebaseStep {
   commit_id: string;
-  action: "Pick" | "Squash" | "Fixup" | "Drop" | { Reword: string };
+  action: "Pick" | "Squash" | "Fixup" | "Drop" | "Edit" | { Reword: string };
 }
+
+export interface RebasePlanCommit {
+  id: string;
+  summary: string;
+}
+
+export interface RebasePlanRange {
+  onto_oid: string;
+  commits: RebasePlanCommit[];
+}
+
+export type RebaseOutcome = "Completed" | "PausedForConflict" | "PausedForEdit";
 
 export interface PlannerItem {
   id: string;
@@ -14,13 +24,13 @@ export interface PlannerItem {
 }
 
 /**
- * Seeds the interactive rebase plan from the loaded history: newest first in
- * the graph, oldest first in the plan, capped at the modal's window.
+ * Seeds the interactive rebase plan from the backend `onto..HEAD` range,
+ * which is already ordered oldest first with no 12-row UI window cap.
  */
-export function seedRebasePlan(commits: VisualCommitRow[], window = 12): PlannerItem[] {
-  const newestFirst = commits.slice(0, window);
-  const oldestFirst = [...newestFirst].reverse();
-  return oldestFirst.map((c) => ({ id: c.id, action: "Pick", summary: c.summary }));
+export function seedRebasePlan(
+  commits: ReadonlyArray<Pick<RebasePlanCommit, "id" | "summary">>,
+): PlannerItem[] {
+  return commits.map((c) => ({ id: c.id, action: "Pick", summary: c.summary }));
 }
 
 /**
@@ -28,13 +38,13 @@ export function seedRebasePlan(commits: VisualCommitRow[], window = 12): Planner
  * nearest kept commit before it; a dropped commit is not one. With only drops
  * ahead of it there is nothing to fold into but the onto commit itself, which
  * git refuses ("cannot 'squash' without a previous commit") and which the
- * backend rejects with the same rule, so the dialog stops it first. Pick and
- * reword keep a commit.
+ * backend rejects with the same rule, so the dialog stops it first. Pick,
+ * reword, and edit keep a commit.
  */
 export function rebasePlanProblem(items: ReadonlyArray<Pick<PlannerItem, "id" | "action">>): string | null {
   let hasKeptCommit = false;
   for (const item of items) {
-    if (item.action === "Pick" || item.action === "Reword") {
+    if (item.action === "Pick" || item.action === "Reword" || item.action === "Edit") {
       hasKeptCommit = true;
     } else if ((item.action === "Squash" || item.action === "Fixup") && !hasKeptCommit) {
       return `Can't ${item.action.toLowerCase()} ${item.id.slice(0, 8)}: no kept commit before it to combine into.`;

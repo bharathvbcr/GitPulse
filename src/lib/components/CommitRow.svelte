@@ -29,6 +29,7 @@
   import { repoStore } from "../stores/repoStore";
   import { filterStore } from "../stores/filterStore";
   import { createBranchAt, resetKeepTo } from "../branches/commitActions";
+  import { askText } from "../stores/modalStore";
   import { shortRefLabel } from "../graph/refScope";
   import { portal } from "../dom/portal";
   import { LAYERS } from "../ui/layers";
@@ -504,6 +505,25 @@
     >
       <Undo2 size={12} class="text-textMuted" />
       <span>Revert this commit</span>
+    </button>
+    <button
+      role="menuitem"
+      class="gp-menu-item"
+      onclick={async () => {
+        closeMenu();
+        const good = await askText({
+          title: "Start git bisect",
+          message: `Mark ${row.id.substring(0, 8)} as bad and choose a known good commit or ref`,
+          placeholder: "e.g. main or commit SHA",
+          confirmLabel: "Start bisect",
+        });
+        if (!good?.trim()) return;
+        const outcome = await repoStore.bisectStart(row.id, good.trim());
+        reportFailure(outcome, { verb: "start", object: "git bisect" });
+      }}
+    >
+      <Compass size={12} class="text-textMuted" />
+      <span>Start bisect (mark bad)…</span>
     </button>
     <button
       role="menuitem"
