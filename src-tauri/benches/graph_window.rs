@@ -41,9 +41,12 @@
 mod common;
 
 use common::{interleave, Case, Report, Sample};
+use std::collections::HashSet;
 use waylode_lib::analyzer::CommitFilter;
 use waylode_lib::commands::{assemble_commit_graph, CommitGraphPayload, GraphNotes};
-use waylode_lib::graph::RawCommitNode;
+use waylode_lib::graph::{
+    collapse_linear_runs, simplify_history_reporting, LaneSolver, RawCommitNode, UNKNOWN_PARENT,
+};
 
 const SIZES: [(&str, usize); 3] = [("5k", 5_000), ("30k", 30_000), ("100k", 100_000)];
 
@@ -88,6 +91,91 @@ fn history(count: usize) -> Vec<RawCommitNode> {
     }
     commits.truncate(count);
     commits
+}
+
+/// Repeated criss-cross merges: every 6th commit pair forms an X-shaped
+/// merge `(a, b)` / `(b, a)` over a shared base.
+fn crisscross_history(pairs: usize) -> Vec<RawCommitNode> {
+    let mut commits = Vec::with_capacity(pairs * 5 + 1);
+    let mut id = pairs * 5 + 1;
+    for _ in 0..pairs {
+        let m1 = id;
+        let m2 = id - 1;
+        let a = id - 2;
+        let b = id - 3;
+        let base = id - 4;
+        commits.push(node(m1, vec![format!("{a:040x}"), format!("{b:040x}")]));
+        commits.push(node(m2, vec![format!("{b:040x}"), format!("{a:040x}")]));
+        commits.push(node(a, vec![format!("{base:040x}")]));
+        commits.push(node(b, vec![format!("{base:040x}")]));
+        commits.push(node(
+            base,
+            if base > 1 {
+                vec![format!("{:040x}", base - 1)]
+            } else {
+                Vec::new()
+            },
+        ));
+        id -= 5;
+    }
+    commits
+}
+
+/// Kept 40-parent octopus merges interleaved with dropped side commits.
+fn octopus_filtered_fixture(groups: usize) -> (Vec<RawCommitNode>, Vec<bool>) {
+    let mut commits = Vec::new();
+    let mut keep = Vec::new();
+    let mut id = groups * 45 + 1;
+    for _ in 0..groups {
+        let octo = id;
+        let dropped = id - 1;
+        let parents: Vec<String> = (0..40).map(|k| format!("{:040x}", id - 2 - k)).collect();
+        commits.push(node(octo, parents.clone()));
+        keep.push(true);
+        commits.push(node(dropped, vec![parents[0].clone()]));
+        keep.push(false);
+        let tail = id - 42;
+        for (k, p) in parents.iter().enumerate() {
+            let p_id = id - 2 - k;
+            let next_p = if tail > 1 {
+                vec![format!("{tail:040x}")]
+            } else {
+                Vec::new()
+            };
+            let _ = p;
+            commits.push(node(p_id, next_p));
+            keep.push(true);
+        }
+        commits.push(node(
+            tail,
+            if tail > 1 {
+                vec![format!("{:040x}", tail - 1)]
+            } else {
+                Vec::new()
+            },
+        ));
+        keep.push(true);
+        id -= 43;
+    }
+    (commits, keep)
+}
+
+/// Filtered shallow history whose shallow boundary commits are dropped.
+fn filtered_shallow_fixture(count: usize) -> (Vec<RawCommitNode>, Vec<bool>) {
+    let mut commits = history(count);
+    let mut keep = vec![true; commits.len()];
+    if let Some(last) = commits.last_mut() {
+        last.parent_ids = vec![UNKNOWN_PARENT.to_string()];
+    }
+    for (idx, flag) in keep.iter_mut().enumerate() {
+        if idx % 3 == 2 {
+            *flag = false;
+        }
+    }
+    if let Some(last_keep) = keep.last_mut() {
+        *last_keep = false;
+    }
+    (commits, keep)
 }
 
 fn assemble(commits: &[RawCommitNode]) -> CommitGraphPayload {
@@ -158,6 +246,51 @@ fn main() {
         let out = serde_json::to_vec(&unchanged).expect("serialize");
         std::hint::black_box(&out);
         Sample::default().counter("payload_bytes", out.len() as u64)
+    }));
+
+    let crisscross = crisscross_history(1_000);
+    cases.push(Case::new("criss-cross 5k", move || {
+        let rows = LaneSolver::new(12).solve(&crisscross);
+        let connections: usize = rows.iter().map(|r| r.connections.len()).sum();
+        std::hint::black_box(&rows);
+        Sample::default()
+            .counter("rows", rows.len() as u64)
+            .counter("connections", connections as u64)
+    }));
+
+    let (octo_commits, octo_keep) = octopus_filtered_fixture(50);
+    cases.push(Case::new("octopus 40p filtered", move || {
+        let simplified = simplify_history_reporting(&octo_commits, &octo_keep);
+        let rows = LaneSolver::new(12).solve(&simplified.commits);
+        let connections: usize = rows.iter().map(|r| r.connections.len()).sum();
+        std::hint::black_box(&rows);
+        Sample::default()
+            .counter("rows", rows.len() as u64)
+            .counter("connections", connections as u64)
+    }));
+
+    let (shallow_commits, shallow_keep) = filtered_shallow_fixture(5_000);
+    cases.push(Case::new("filtered-shallow 5k", move || {
+        let simplified = simplify_history_reporting(&shallow_commits, &shallow_keep);
+        let rows = LaneSolver::new(12).solve(&simplified.commits);
+        let dangling = rows
+            .iter()
+            .filter(|r| r.connections.iter().any(|c| c.is_dangling))
+            .count();
+        std::hint::black_box(&rows);
+        Sample::default()
+            .counter("rows", rows.len() as u64)
+            .counter("dangling_rows", dangling as u64)
+    }));
+
+    let linear_fixture = history(5_000);
+    cases.push(Case::new("linear-run-collapse 5k", move || {
+        let collapsed = collapse_linear_runs(&linear_fixture, &HashSet::new(), 2);
+        let rows = LaneSolver::new(12).solve(&collapsed.commits);
+        std::hint::black_box(&rows);
+        Sample::default()
+            .counter("rows", rows.len() as u64)
+            .counter("runs_collapsed", collapsed.runs.len() as u64)
     }));
 
     let rows = interleave(cases, opts.samples(7), opts.warmup(1));

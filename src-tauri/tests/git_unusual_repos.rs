@@ -5,9 +5,14 @@
 
 mod common;
 use common::{run_git, trust_repo};
+use std::collections::HashSet;
 use std::path::Path;
 use waylode_lib::engine::{remotes, GitReader};
-use waylode_lib::graph::{list_ref_decorations, LaneSolver, RefKind, RefScope};
+use waylode_lib::graph::{
+    collapse_linear_runs, list_ref_decorations, simplify_history_reporting, LaneSolver, RefKind,
+    RefScope, UNKNOWN_PARENT,
+};
+use waylode_lib::storage::commit_graph::{inspect, CommitGraphState};
 
 fn repo() -> tempfile::TempDir {
     common::unmetered_spawns();
@@ -203,5 +208,250 @@ fn a_shallow_boundary_is_dangling_not_root() {
     )
     .expect("full history");
     let rows = LaneSolver::new(12).solve(&full);
+    assert!(rows.last().unwrap().is_root);
+}
+
+/// Filtering out the shallow boundary commit itself must propagate
+/// `UNKNOWN_PARENT` so the surviving descendant remains a dangling stub rather
+/// than turning into a fake root.
+#[test]
+fn filtered_shallow_clone_preserves_dangling_stub_when_boundary_is_dropped() {
+    let source = repo();
+    run_git(
+        source.path(),
+        &["commit", "-q", "--allow-empty", "-m", "boundary"],
+    );
+    run_git(
+        source.path(),
+        &["commit", "-q", "--allow-empty", "-m", "keep-me"],
+    );
+    let clone = tempfile::tempdir().expect("tempdir");
+    let url = format!("file://{}", source.path().display());
+    run_git(
+        clone.path(),
+        &["clone", "-q", "--depth", "2", &url, "shallow"],
+    );
+    let shallow = clone.path().join("shallow");
+    trust_repo(&shallow);
+
+    let commits =
+        GitReader::read_commit_history_paged(path(&shallow), 0, 50, None, None, RefScope::Named)
+            .expect("history");
+    assert_eq!(commits.len(), 2);
+    // Drop the shallow boundary commit (row 1), keep its child (row 0).
+    let simplified = simplify_history_reporting(&commits, &[true, false]);
+    assert_eq!(simplified.commits.len(), 1);
+    assert_eq!(simplified.commits[0].parent_ids, [UNKNOWN_PARENT]);
+    let rows = LaneSolver::new(12).solve(&simplified.commits);
+    assert!(
+        !rows[0].is_root,
+        "filtered shallow descendant became a fake root"
+    );
+    assert!(rows[0].connections.iter().any(|c| c.is_dangling));
+}
+
+/// Real Git criss-cross merge: two branches each merge the other's earlier
+/// commit, producing crossing parent edges that must keep distinct cells and
+/// valid target lanes.
+#[test]
+fn criss_cross_merge_solves_without_cell_collisions() {
+    let dir = repo();
+    run_git(dir.path(), &["checkout", "-q", "-b", "a"]);
+    std::fs::write(dir.path().join("a1.txt"), "a1\n").unwrap();
+    run_git(dir.path(), &["add", "-A"]);
+    run_git(dir.path(), &["commit", "-q", "-m", "a1"]);
+    let a1 = GitReader::head_id(path(dir.path())).expect("a1 head");
+
+    run_git(dir.path(), &["checkout", "-q", "-b", "b", "main"]);
+    std::fs::write(dir.path().join("b1.txt"), "b1\n").unwrap();
+    run_git(dir.path(), &["add", "-A"]);
+    run_git(dir.path(), &["commit", "-q", "-m", "b1"]);
+    let b1 = GitReader::head_id(path(dir.path())).expect("b1 head");
+
+    // Branch a merges b1
+    run_git(dir.path(), &["checkout", "-q", "a"]);
+    run_git(
+        dir.path(),
+        &["merge", "-q", "--no-ff", "-m", "merge b1 into a", &b1],
+    );
+    // Branch b merges a1
+    run_git(dir.path(), &["checkout", "-q", "b"]);
+    run_git(
+        dir.path(),
+        &["merge", "-q", "--no-ff", "-m", "merge a1 into b", &a1],
+    );
+
+    let commits =
+        GitReader::read_commit_history_paged(path(dir.path()), 0, 50, None, None, RefScope::Named)
+            .expect("history");
+    let rows = LaneSolver::new(12).solve(&commits);
+    let mut cells = HashSet::new();
+    for (i, row) in rows.iter().enumerate() {
+        assert!(cells.insert((i, row.lane)));
+        assert_eq!(row.connections.len(), row.parent_ids.len());
+        for conn in &row.connections {
+            if !conn.is_dangling {
+                let target = i + conn.to_row_offset as usize;
+                assert_eq!(conn.to_lane, rows[target].lane);
+            }
+        }
+    }
+}
+
+/// `.git/info/grafts` rewrites commit parents under the commit-graph, so the
+/// storage detector must report `Unknown` rather than offering a graph write.
+#[test]
+fn grafts_file_turns_commit_graph_detection_unknown() {
+    let dir = repo();
+    run_git(dir.path(), &["commit", "-q", "--allow-empty", "-m", "two"]);
+    let tip = GitReader::head_id(path(dir.path())).expect("tip head");
+    let git_dir = dir.path().join(".git");
+    std::fs::write(git_dir.join("info").join("grafts"), format!("{tip}\n")).unwrap();
+
+    let report = inspect(dir.path(), &git_dir, &git_dir);
+    assert_eq!(report.state, CommitGraphState::Unknown, "{report:?}");
+    assert!(
+        report.note.as_deref().unwrap_or("").contains("grafts"),
+        "{report:?}"
+    );
+}
+
+/// Both loose and packed `refs/replace/*` disable git's commit-graph, and an
+/// unreadable `packed-refs` must fail closed to `Unknown`.
+#[test]
+fn loose_and_packed_replace_refs_turn_commit_graph_detection_unknown() {
+    let dir = repo();
+    run_git(dir.path(), &["commit", "-q", "--allow-empty", "-m", "two"]);
+    run_git(
+        dir.path(),
+        &["commit", "-q", "--allow-empty", "-m", "three"],
+    );
+    run_git(dir.path(), &["replace", "HEAD", "HEAD~1"]);
+
+    let git_dir = dir.path().join(".git");
+    // Loose replace ref -> Unknown
+    let loose_report = inspect(dir.path(), &git_dir, &git_dir);
+    assert_eq!(
+        loose_report.state,
+        CommitGraphState::Unknown,
+        "{loose_report:?}"
+    );
+
+    // Pack all refs (including refs/replace/*) and prune loose files -> still Unknown
+    run_git(dir.path(), &["pack-refs", "--all", "--prune"]);
+    let replace_dir = git_dir.join("refs").join("replace");
+    let loose_remaining = std::fs::read_dir(&replace_dir)
+        .map(|mut it| it.next().is_some())
+        .unwrap_or(false);
+    assert!(
+        !loose_remaining,
+        "pack-refs --all --prune should have packed refs/replace/*"
+    );
+    let packed_report = inspect(dir.path(), &git_dir, &git_dir);
+    assert_eq!(
+        packed_report.state,
+        CommitGraphState::Unknown,
+        "{packed_report:?}"
+    );
+    assert!(
+        packed_report
+            .note
+            .as_deref()
+            .unwrap_or("")
+            .contains("replace"),
+        "{packed_report:?}"
+    );
+}
+
+/// `git checkout --orphan` on a repository that already has commits on `main`
+/// must NOT be misclassified as `NoHistory` ("the repository has no commits
+/// yet"), while a truly empty repository still returns `NoHistory`.
+#[test]
+fn unborn_orphan_branch_on_non_empty_repo_is_not_no_history() {
+    // Truly empty repository -> NoHistory
+    let empty = tempfile::tempdir().expect("tempdir");
+    run_git(empty.path(), &["init", "-q", "-b", "main"]);
+    trust_repo(empty.path());
+    let empty_git = empty.path().join(".git");
+    let empty_report = inspect(empty.path(), &empty_git, &empty_git);
+    assert_eq!(
+        empty_report.state,
+        CommitGraphState::NoHistory,
+        "{empty_report:?}"
+    );
+
+    // Non-empty repository checked out onto an unborn orphan branch -> Missing
+    let dir = repo();
+    run_git(dir.path(), &["commit", "-q", "--allow-empty", "-m", "two"]);
+    run_git(dir.path(), &["checkout", "-q", "--orphan", "fresh-orphan"]);
+    let git_dir = dir.path().join(".git");
+    let without_graph = inspect(dir.path(), &git_dir, &git_dir);
+    assert_eq!(
+        without_graph.state,
+        CommitGraphState::Missing,
+        "{without_graph:?}"
+    );
+    assert!(
+        without_graph
+            .note
+            .as_deref()
+            .unwrap_or("")
+            .contains("unborn"),
+        "{without_graph:?}"
+    );
+
+    // Once a commit-graph exists (e.g. written for `main`), an unborn orphan
+    // branch still evaluates the graph instead of claiming NoHistory.
+    run_git(
+        dir.path(),
+        &["commit-graph", "write", "--reachable", "--changed-paths"],
+    );
+    let with_graph = inspect(dir.path(), &git_dir, &git_dir);
+    assert_eq!(
+        with_graph.state,
+        CommitGraphState::Present,
+        "{with_graph:?}"
+    );
+    assert!(
+        with_graph.note.as_deref().unwrap_or("").contains("unborn"),
+        "{with_graph:?}"
+    );
+}
+
+/// Detached `HEAD` emits a `RefKind::Head` decoration pointing at the checked-out
+/// commit, and linear-run collapsing preserves connectivity when opted in.
+#[test]
+fn detached_head_decoration_and_opt_in_linear_collapse() {
+    let dir = repo();
+    run_git(dir.path(), &["commit", "-q", "--allow-empty", "-m", "two"]);
+    run_git(
+        dir.path(),
+        &["commit", "-q", "--allow-empty", "-m", "three"],
+    );
+    run_git(dir.path(), &["commit", "-q", "--allow-empty", "-m", "four"]);
+    run_git(dir.path(), &["checkout", "-q", "--detach", "HEAD"]);
+    let head_sha = GitReader::head_id(path(dir.path())).expect("detached head");
+
+    let listing = list_ref_decorations(path(dir.path()), RefScope::Named).expect("decorations");
+    assert!(
+        listing
+            .decorations
+            .iter()
+            .any(|d| d.kind == RefKind::Head && d.is_head && d.commit_id == head_sha),
+        "{:?}",
+        listing.decorations
+    );
+
+    let commits =
+        GitReader::read_commit_history_paged(path(dir.path()), 0, 50, None, None, RefScope::Named)
+            .expect("history");
+    assert_eq!(commits.len(), 4);
+    let mut labelled = HashSet::new();
+    labelled.insert(head_sha.as_str());
+    let collapsed = collapse_linear_runs(&commits, &labelled, 2);
+    assert_eq!(collapsed.runs.len(), 1);
+    assert_eq!(collapsed.runs[0].commit_ids.len(), 2);
+    let rows = LaneSolver::new(12).solve(&collapsed.commits);
+    assert_eq!(rows.len(), 3);
     assert!(rows.last().unwrap().is_root);
 }

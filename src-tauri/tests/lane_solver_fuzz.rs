@@ -726,9 +726,10 @@ fn simplified_histories_stay_connected_and_keep_the_mainline_straight() {
         for (pos, commit) in simplified.iter().enumerate() {
             let orig = kept_rows[pos];
             let id = &commit.id;
-            // (2) parents: kept ancestors, ancestry past the window, or
-            // the survivor's own empty/malformed stubs — never a dropped
-            // row, never an inherited empty or malformed id.
+            // (2) parents: kept ancestors, ancestry past the window,
+            // `UNKNOWN_PARENT` shallow sentinels, or the survivor's own
+            // malformed back-edge stubs — never a dropped row, never an
+            // inherited malformed back-edge.
             assert!(
                 commit.parent_ids.len() <= MAX_REWRITTEN_PARENTS,
                 "seed={seed}: {id} has {} rewritten parents",
@@ -741,15 +742,21 @@ fn simplified_histories_stay_connected_and_keep_the_mainline_straight() {
                 "seed={seed}: {id} lists a parent twice"
             );
             for parent in &commit.parent_ids {
+                if parent.is_empty() {
+                    // Shallow boundary sentinel (`UNKNOWN_PARENT`) travels
+                    // through dropped commits so filtered shallow descendants
+                    // stay dangling stubs.
+                    continue;
+                }
                 match index.get(parent.as_str()) {
-                    Some(&row) if !parent.is_empty() && row > orig => assert!(
+                    Some(&row) if row > orig => assert!(
                         keep[row],
                         "seed={seed}: {id} names dropped ancestor {parent}"
                     ),
-                    None if !parent.is_empty() => {} // past the window: travels
+                    None => {} // past the window: travels
                     _ => assert!(
                         commits[orig].parent_ids.iter().any(|own| own == parent),
-                        "seed={seed}: {id} inherited empty/malformed id {parent:?}"
+                        "seed={seed}: {id} inherited malformed back-edge {parent:?}"
                     ),
                 }
             }

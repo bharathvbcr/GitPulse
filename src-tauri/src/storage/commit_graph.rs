@@ -479,7 +479,7 @@ fn resolve_head(git_dir: &Path, common_dir: &Path) -> Head {
     Head::Unresolved("HEAD's symbolic ref chain is too long".to_string())
 }
 
-fn packed_ref(common_dir: &Path, name: &str) -> Result<Option<Vec<u8>>, String> {
+fn open_packed_refs(common_dir: &Path) -> Result<Option<BufReader<File>>, String> {
     let path = common_dir.join("packed-refs");
     let meta = match fs::symlink_metadata(&path) {
         Ok(m) => m,
@@ -489,7 +489,14 @@ fn packed_ref(common_dir: &Path, name: &str) -> Result<Option<Vec<u8>>, String> 
     if !meta.is_file() || meta.len() > MAX_PACKED_REFS_BYTES {
         return Err("packed-refs is not a scannable regular file".to_string());
     }
-    let reader = BufReader::new(File::open(&path).map_err(|e| format!("packed-refs: {e}"))?);
+    let file = File::open(&path).map_err(|e| format!("packed-refs: {e}"))?;
+    Ok(Some(BufReader::new(file)))
+}
+
+fn packed_ref(common_dir: &Path, name: &str) -> Result<Option<Vec<u8>>, String> {
+    let Some(reader) = open_packed_refs(common_dir)? else {
+        return Ok(None);
+    };
     for line in reader.lines() {
         let line = line.map_err(|e| format!("packed-refs: {e}"))?;
         if let Some((oid, refname)) = line.split_once(' ') {
@@ -499,6 +506,68 @@ fn packed_ref(common_dir: &Path, name: &str) -> Result<Option<Vec<u8>>, String> 
         }
     }
     Ok(None)
+}
+
+/// Scans `common_dir/packed-refs` for any valid ref entry whose name starts
+/// with one of `prefixes`. Returns `Err` when `packed-refs` exists but cannot
+/// be read or validated.
+fn packed_refs_has_prefix(common_dir: &Path, prefixes: &[&str]) -> Result<bool, String> {
+    let Some(reader) = open_packed_refs(common_dir)? else {
+        return Ok(false);
+    };
+    for line in reader.lines() {
+        let line = line.map_err(|e| format!("packed-refs: {e}"))?;
+        if line.starts_with('#') || line.starts_with('^') {
+            continue;
+        }
+        if let Some((oid, refname)) = line.split_once(' ') {
+            if is_hex_hash(oid) && prefixes.iter().any(|prefix| refname.starts_with(prefix)) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Returns true if any regular file exists anywhere beneath `root` (bounded so
+/// a pathological directory tree cannot stall inspection).
+fn dir_has_any_file(root: &Path) -> bool {
+    let mut stack = vec![root.to_path_buf()];
+    let mut visited = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            visited += 1;
+            if visited > 4096 {
+                return true;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_file() {
+                return true;
+            }
+            if ft.is_dir() {
+                stack.push(entry.path());
+            }
+        }
+    }
+    false
+}
+
+/// Whether any branch, remote-tracking ref, or tag exists in loose refs or
+/// `packed-refs`. Used to tell an unborn orphan branch on a non-empty
+/// repository apart from a truly empty repository with no commits at all.
+fn repo_has_other_refs(common_dir: &Path) -> Result<bool, String> {
+    let refs = common_dir.join("refs");
+    for ns in ["heads", "remotes", "tags"] {
+        if dir_has_any_file(&refs.join(ns)) {
+            return Ok(true);
+        }
+    }
+    packed_refs_has_prefix(common_dir, &["refs/heads/", "refs/remotes/", "refs/tags/"])
 }
 
 /// Layout, the files to read in chain order, and the chain's own checksums
@@ -651,12 +720,25 @@ pub fn inspect(repo: &Path, git_dir: &Path, common_dir: &Path) -> CommitGraphRep
             "this is a shallow repository; git does not use a commit-graph there",
         );
     }
-    // Grafts and replace refs rewrite history under the graph, so git turns it
-    // off rather than serve a parent list that no longer matches.
-    let has_replace_refs = fs::read_dir(common_dir.join("refs").join("replace"))
+    // Grafts and replace refs (loose or packed) rewrite history under the
+    // graph, so git turns it off rather than serve a parent list that no
+    // longer matches.
+    let has_loose_replace_refs = fs::read_dir(common_dir.join("refs").join("replace"))
         .map(|mut entries| entries.next().is_some())
         .unwrap_or(false);
-    if common_dir.join("info").join("grafts").exists() || has_replace_refs {
+    let has_packed_replace_refs = match packed_refs_has_prefix(common_dir, &["refs/replace/"]) {
+        Ok(found) => found,
+        Err(why) => {
+            return CommitGraphReport::unknown(
+                CommitGraphLayout::None,
+                format!("could not check packed-refs for replace refs: {why}"),
+            );
+        }
+    };
+    if common_dir.join("info").join("grafts").exists()
+        || has_loose_replace_refs
+        || has_packed_replace_refs
+    {
         return CommitGraphReport::unknown(
             CommitGraphLayout::None,
             "this repository has grafts or replace refs; git does not use a commit-graph there",
@@ -708,10 +790,24 @@ pub fn inspect(repo: &Path, git_dir: &Path, common_dir: &Path) -> CommitGraphRep
                 );
             }
             return match resolve_head(git_dir, common_dir) {
-                Head::Unborn => CommitGraphReport {
-                    state: CommitGraphState::NoHistory,
-                    note: Some("the repository has no commits yet".to_string()),
-                    ..CommitGraphReport::default()
+                Head::Unborn => match repo_has_other_refs(common_dir) {
+                    Ok(false) => CommitGraphReport {
+                        state: CommitGraphState::NoHistory,
+                        note: Some("the repository has no commits yet".to_string()),
+                        ..CommitGraphReport::default()
+                    },
+                    Ok(true) => CommitGraphReport {
+                        state: CommitGraphState::Missing,
+                        note: Some(
+                            "HEAD is on an unborn branch, but other branches or tags exist and no commit-graph was found"
+                                .to_string(),
+                        ),
+                        ..CommitGraphReport::default()
+                    },
+                    Err(why) => CommitGraphReport::unknown(
+                        CommitGraphLayout::None,
+                        format!("HEAD is unborn and other refs could not be checked: {why}"),
+                    ),
                 },
                 _ => CommitGraphReport {
                     state: CommitGraphState::Missing,
@@ -780,11 +876,36 @@ pub fn inspect(repo: &Path, git_dir: &Path, common_dir: &Path) -> CommitGraphRep
             }
             Some(covered)
         }
-        Head::Unborn => {
-            report.state = CommitGraphState::NoHistory;
-            report.note = Some("the repository has no commits yet".to_string());
-            return report;
-        }
+        Head::Unborn => match repo_has_other_refs(common_dir) {
+            Ok(false) => {
+                report.state = CommitGraphState::NoHistory;
+                report.note = Some("the repository has no commits yet".to_string());
+                return report;
+            }
+            Ok(true) => {
+                report.head_covered = None;
+                if bloom {
+                    report.state = CommitGraphState::Present;
+                    report.note = Some(
+                        "the commit-graph has changed-path Bloom filters; HEAD is on an unborn branch"
+                            .to_string(),
+                    );
+                } else {
+                    report.state = CommitGraphState::NoBloom;
+                    report.note = Some(
+                        "the commit-graph has no changed-path Bloom filters; HEAD is on an unborn branch"
+                            .to_string(),
+                    );
+                }
+                return report;
+            }
+            Err(why) => {
+                return CommitGraphReport::unknown(
+                    layout,
+                    format!("HEAD is unborn and other refs could not be checked: {why}"),
+                );
+            }
+        },
         Head::Unresolved(_) => None,
     };
     report.head_covered = head_covered;
@@ -838,6 +959,22 @@ mod tests {
         assert_eq!(
             tidy_note("ref refs/heads/a\u{202e}gnp.exe\u{200b} is odd\n"),
             "ref refs/heads/agnp.exe is odd"
+        );
+    }
+
+    #[test]
+    fn unreadable_packed_refs_fails_closed_to_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let git_dir = dir.path().join(".git");
+        std::fs::create_dir_all(git_dir.join("objects/info")).unwrap();
+        // A directory at `packed-refs` is not a scannable regular file.
+        std::fs::create_dir_all(git_dir.join("packed-refs")).unwrap();
+
+        let report = super::inspect(dir.path(), &git_dir, &git_dir);
+        assert_eq!(report.state, super::CommitGraphState::Unknown, "{report:?}");
+        assert!(
+            report.note.as_deref().unwrap_or("").contains("packed-refs"),
+            "{report:?}"
         );
     }
 }

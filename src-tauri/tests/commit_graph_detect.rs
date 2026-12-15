@@ -1070,13 +1070,14 @@ fn a_loose_ref_wins_over_packed_refs_and_packed_refs_is_not_opened_for_it() {
     // is present.
     add_commit(dir.path(), "newer.txt");
     assert_state(&detect(dir.path()), CommitGraphState::Stale);
-    // With the branch loose, an unreadable packed-refs must not be touched.
+    // An unreadable packed-refs cannot be checked for packed `refs/replace/*`
+    // entries, so inspection fails closed to Unknown rather than guessing.
     use std::os::unix::fs::PermissionsExt;
     let packed = git_dir.join("packed-refs");
     std::fs::set_permissions(&packed, std::fs::Permissions::from_mode(0o000)).unwrap();
     let report = detect(dir.path());
     std::fs::set_permissions(&packed, std::fs::Permissions::from_mode(0o644)).unwrap();
-    assert_state(&report, CommitGraphState::Stale);
+    assert_state(&report, CommitGraphState::Unknown);
 }
 
 #[test]

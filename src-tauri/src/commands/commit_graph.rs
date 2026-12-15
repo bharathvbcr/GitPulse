@@ -95,6 +95,9 @@ use crate::engine::git_reader::head_is_unborn;
 pub(super) const UNBORN_HEAD_NOTICE: &str =
     "This repository has no commits yet, so the graph has no HEAD marker.";
 
+pub(super) const UNBORN_BRANCH_NOTICE: &str =
+    "The checked-out branch has no commits yet, so the graph has no HEAD marker.";
+
 /// The refs that anchor the straight mainline column, resolved once per
 /// graph load from the decoration list already in hand.
 pub struct ResolvedMainline {
@@ -642,28 +645,9 @@ pub(super) fn commit_graph_page(
         // A failed HEAD or decoration probe degrades exactly one facet of an
         // otherwise-good payload; record it instead of rendering a fallback
         // indistinguishable from an honest empty set (ai's warnings pattern).
-        let head_id = match head {
-            Ok(Ok(id)) => Some(id),
-            Ok(Err(err)) => {
-                if head_is_unborn(Path::new(&repo_path), err.message()) {
-                    notes.notices.push(UNBORN_HEAD_NOTICE.into());
-                } else {
-                    notes.warnings.push(format!(
-                        "HEAD unavailable ({err}); commit graph may lack the HEAD marker",
-                        err = err.message()
-                    ));
-                }
-                None
-            }
-            Err(_) => {
-                notes.warnings.push(
-                    "background task failed (thread panic): HEAD probe died; commit graph may \
-                     lack the HEAD marker"
-                        .into(),
-                );
-                None
-            }
-        };
+        // Unwrap `refs` first so an unborn HEAD on a repository that already
+        // has other branches or tags explains that only the checked-out branch
+        // is unborn rather than claiming the repository has no commits.
         let refs = match refs {
             Ok(Ok(listing)) => {
                 // A capped label set must not pass for a complete one: the
@@ -690,6 +674,33 @@ pub(super) fn commit_graph_page(
                         .into(),
                 );
                 Vec::new()
+            }
+        };
+        let head_id = match head {
+            Ok(Ok(id)) => Some(id),
+            Ok(Err(err)) => {
+                if head_is_unborn(Path::new(&repo_path), err.message()) {
+                    let notice = if refs.is_empty() {
+                        UNBORN_HEAD_NOTICE
+                    } else {
+                        UNBORN_BRANCH_NOTICE
+                    };
+                    notes.notices.push(notice.into());
+                } else {
+                    notes.warnings.push(format!(
+                        "HEAD unavailable ({err}); commit graph may lack the HEAD marker",
+                        err = err.message()
+                    ));
+                }
+                None
+            }
+            Err(_) => {
+                notes.warnings.push(
+                    "background task failed (thread panic): HEAD probe died; commit graph may \
+                     lack the HEAD marker"
+                        .into(),
+                );
+                None
             }
         };
         // The default-branch probe only picks WHICH branch is kept straight;

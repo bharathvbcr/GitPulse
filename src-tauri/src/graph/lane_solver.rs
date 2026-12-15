@@ -430,6 +430,13 @@ impl LaneSolver {
                     }
                     continues_below = true;
                 } else if let Some(&owner) = pending.get(parent_id.as_str()) {
+                    // A `k > 0` merge edge peels horizontally at row `i` onto
+                    // `owner`'s column (`to_lane`) and descends there to
+                    // `parent_row`. Because `owner` is already in `pending`,
+                    // its interval spans `[owner.alloc_from ..= >= parent_row]`
+                    // (covering `[i ..= parent_row]`), so this connector never
+                    // occupies `seg_id`'s column below row `i` and cannot
+                    // collide with a recycled lane even in criss-cross merges.
                     specs.push(ConnSpec::Edge {
                         segment: owner,
                         target_row: parent_row,
@@ -1393,5 +1400,154 @@ mod tests {
         assert_eq!(lane_of(&rows, "f2"), 1);
         assert_eq!(lane_of(&rows, "f1"), 1);
         assert_eq!(lane_of(&rows, "g1"), 2);
+    }
+
+    #[test]
+    fn test_criss_cross_merge_keeps_distinct_cells_and_connectors() {
+        // Classic criss-cross merge followed by a new branch that can recycle
+        // freed columns only after closing connectors finish.
+        let commits = vec![
+            make_commit("m1", vec!["a", "b"]),
+            make_commit("m2", vec!["b", "a"]),
+            make_commit("a", vec!["base"]),
+            make_commit("b", vec!["base"]),
+            make_commit("side", vec!["base"]),
+            make_commit("base", vec![]),
+        ];
+        let rows = LaneSolver::new(12).solve_with_mainline(&commits, &hint(&["m1"], None));
+        assert_eq!(rows.len(), commits.len());
+        assert_eq!(lane_of(&rows, "m1"), MAINLINE_COLUMN);
+        assert_eq!(lane_of(&rows, "a"), MAINLINE_COLUMN);
+        assert_eq!(lane_of(&rows, "base"), MAINLINE_COLUMN);
+        assert_ne!(lane_of(&rows, "m2"), lane_of(&rows, "m1"));
+        assert_ne!(lane_of(&rows, "m2"), lane_of(&rows, "b"));
+
+        let mut cells = HashSet::new();
+        for (i, row) in rows.iter().enumerate() {
+            assert!(
+                cells.insert((i, row.lane)),
+                "duplicate cell ({i}, {})",
+                row.lane
+            );
+            assert_eq!(row.connections.len(), row.parent_ids.len());
+            for conn in &row.connections {
+                assert!(!conn.is_dangling);
+                let target = i + conn.to_row_offset as usize;
+                assert_eq!(conn.to_lane, rows[target].lane);
+            }
+        }
+    }
+
+    mod prop_invariants {
+        use super::*;
+        use proptest::prelude::*;
+
+        /// Generates a valid topologically sorted DAG of 1..=32 commits where
+        /// every parent sits strictly below its child (or is an out-of-window
+        /// ghost / shallow sentinel).
+        fn arb_dag() -> impl Strategy<Value = Vec<RawCommitNode>> {
+            (1usize..=32).prop_flat_map(|n| {
+                let per_node: Vec<_> = (0..n)
+                    .map(|i| {
+                        let later = n - i - 1;
+                        if later == 0 {
+                            prop::collection::vec(prop::bool::ANY, 0..=1)
+                                .prop_map(|flags| {
+                                    if flags.first().copied().unwrap_or(false) {
+                                        vec![UNKNOWN_PARENT.to_string()]
+                                    } else {
+                                        Vec::new()
+                                    }
+                                })
+                                .boxed()
+                        } else {
+                            prop::collection::vec((i + 1)..n, 0..=4)
+                                .prop_map(|mut ps| {
+                                    let mut seen = HashSet::new();
+                                    ps.retain(|p| seen.insert(*p));
+                                    ps.into_iter().map(|p| format!("c{p}")).collect()
+                                })
+                                .boxed()
+                        }
+                    })
+                    .collect();
+                per_node.prop_map(move |parent_lists| {
+                    parent_lists
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, parent_ids)| RawCommitNode {
+                            id: format!("c{i}"),
+                            parent_ids,
+                            timestamp: 10_000 - i as i64,
+                            author_name: "Prop".to_string(),
+                            author_email: "prop@example.com".to_string(),
+                            summary: format!("commit c{i}"),
+                        })
+                        .collect()
+                })
+            })
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(128))]
+
+            #[test]
+            fn every_parent_edge_drawn_no_shared_cells_trunk_lane_zero_and_deterministic(
+                commits in arb_dag()
+            ) {
+                let first_run = LaneSolver::new(12).solve(&commits);
+                let second_run = LaneSolver::new(12).solve(&commits);
+                // Determinism: identical input produces identical output.
+                prop_assert_eq!(&first_run, &second_run);
+                prop_assert_eq!(first_run.len(), commits.len());
+
+                let mut row_of: HashMap<&str, usize> = HashMap::new();
+                for (i, c) in commits.iter().enumerate() {
+                    row_of.insert(c.id.as_str(), i);
+                }
+
+                // No two nodes share a (row, lane) cell, and every parent edge is drawn.
+                let mut cells: HashSet<(usize, u32)> = HashSet::new();
+                for (i, (commit, row)) in commits.iter().zip(first_run.iter()).enumerate() {
+                    prop_assert!(cells.insert((i, row.lane)));
+                    prop_assert!(row.active_lanes.contains(&row.lane));
+                    prop_assert_eq!(row.connections.len(), commit.parent_ids.len());
+                    if row.is_mainline {
+                        prop_assert_eq!(row.lane, MAINLINE_COLUMN);
+                        prop_assert_eq!(row.color_index, MAINLINE_COLOR);
+                    }
+                    for (parent_id, conn) in commit.parent_ids.iter().zip(row.connections.iter()) {
+                        prop_assert_eq!(conn.from_lane, row.lane);
+                        if parent_id.is_empty() {
+                            prop_assert!(conn.is_dangling);
+                        } else if let Some(&target) = row_of.get(parent_id.as_str()) {
+                            if target > i {
+                                prop_assert!(!conn.is_dangling);
+                                prop_assert_eq!(i + conn.to_row_offset as usize, target);
+                                prop_assert_eq!(conn.to_lane, first_run[target].lane);
+                            } else {
+                                prop_assert!(conn.is_dangling);
+                            }
+                        } else {
+                            prop_assert!(conn.is_dangling);
+                        }
+                    }
+                }
+
+                // Trunk (first-parent chain from row 0) stays in lane 0.
+                let mut curr = 0usize;
+                loop {
+                    prop_assert!(first_run[curr].is_mainline);
+                    prop_assert_eq!(first_run[curr].lane, MAINLINE_COLUMN);
+                    match commits[curr].parent_ids.first() {
+                        Some(p) if !p.is_empty() => match row_of.get(p.as_str()) {
+                            Some(&next) if next > curr => curr = next,
+                            _ => break,
+                        },
+                        _ => break,
+                    }
+                }
+            }
+        }
     }
 }

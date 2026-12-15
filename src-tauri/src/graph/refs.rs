@@ -278,11 +278,18 @@ pub fn list_ref_decorations(repo_path: &str, scope: RefScope) -> Result<RefListi
     decorations.extend(others.into_iter().map(|(d, _)| d));
 
     // A detached HEAD points at a commit no branch names; without this the
-    // graph shows no "you are here" at all.
+    // graph shows no "you are here" at all. A refused lookup is not an unborn
+    // branch — propagate the spawn failure just like the current-branch check.
     if current_branch.is_empty() {
-        if let Ok(head) = with_spawn_source("graph.refs.detached_head", || {
+        let failures = crate::engine::process::process_failures();
+        let head = with_spawn_source("graph.refs.detached_head", || {
             git_text(&repo, &["rev-parse", "HEAD"])
-        }) {
+        });
+        if crate::engine::process::process_failures() != failures {
+            return Err(crate::engine::process::last_process_failure()
+                .unwrap_or_else(|| "the detached-HEAD lookup produced no answer".into()));
+        }
+        if let Ok(head) = head {
             let head = head.trim().to_string();
             if !head.is_empty() {
                 decorations.push(RefDecoration {
@@ -492,5 +499,35 @@ mod tests {
             .decorations
             .iter()
             .any(|d| d.is_head && d.name == "main"));
+    }
+
+    /// A detached HEAD whose `rev-parse HEAD` spawn fails must propagate the
+    /// failure instead of silently dropping the HEAD decoration.
+    #[test]
+    fn a_refused_detached_head_lookup_fails_the_listing() {
+        let dir = init_repo();
+        let out = Command::new("git")
+            .args(["checkout", "-q", "--detach", "HEAD"])
+            .current_dir(dir.path())
+            .output_locked()
+            .expect("detach HEAD");
+        assert!(out.status.success());
+
+        let path = dir.path().to_str().unwrap();
+        let refused = crate::engine::process::with_forced_spawn_failure_of("rev-parse", || {
+            list_ref_decorations(path, RefScope::Named)
+        });
+        let error = refused.expect_err("detached HEAD spawn failure must propagate");
+        assert!(
+            error.contains("forced by test"),
+            "{error}",
+            error = error.message()
+        );
+
+        let listing = list_ref_decorations(path, RefScope::Named).unwrap();
+        assert!(listing
+            .decorations
+            .iter()
+            .any(|d| d.kind == RefKind::Head && d.is_head && d.name == "HEAD"));
     }
 }
