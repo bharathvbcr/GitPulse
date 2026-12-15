@@ -17,17 +17,28 @@
   import { verdictLabel } from "../../stores/harnessStore";
   import {
     checkoutPullRequestInPlace,
+    confirmAndReplyReviewThread,
+    confirmAndResolveReviewThread,
     confirmAndRunPrAction,
+    confirmAndSubmitReviewBatch,
     describePrWorktree,
+    loadPrReviewState,
     openPullRequestWorktree,
     withVerdict,
   } from "../../github/prActions";
-  import type { PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff } from "../../github/types";
+  import type {
+    PrMergeMethod,
+    PrReviewVerdict,
+    PullRequestDetail,
+    PullRequestDiff,
+    PullRequestReviewState,
+  } from "../../github/types";
   import { shortHash } from "../../format";
   import UnifiedPatchView from "../UnifiedPatchView.svelte";
   import {
     dispatchReviewCommentsToAgent,
     reviewCommentsStore,
+    toDraftReviewCommentInput,
     type AddReviewCommentInput,
   } from "../../diff/reviewComments";
   import { sendToAgentFromPage } from "../../terminal/sendFromPage";
@@ -161,6 +172,10 @@
   }
 
   function review(verdict: PrReviewVerdict) {
+    if (githubDrafts.length > 0 || reviewState?.pending_review) {
+      void submitReviewBatch(verdict);
+      return;
+    }
     void run({ kind: "review", number, verdict, body: reviewBody }, "Review submitted.");
   }
 
@@ -179,8 +194,21 @@
   let loadedDiffKey = "";
   let sendingComments = $state(false);
 
+  let reviewState = $state<PullRequestReviewState | null>(null);
+  let reviewLoading = $state(false);
+  let reviewError = $state<string | null>(null);
+  let reviewGuard: AsyncGuard | null = null;
+  let loadedReviewKey = "";
+  let busyThreadIds = $state<Set<string>>(new Set());
+
   const reviewScopeKey = $derived(`pr:${repoPath}:${number}:${detail?.head_oid ?? ""}`);
-  const prComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
+  const allPrComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
+  const prComments = $derived(allPrComments.filter((c) => c.target === "agent"));
+  const githubDrafts = $derived(allPrComments.filter((c) => c.target === "github"));
+  const pendingReview = $derived(reviewState?.pending_review ?? null);
+  const canSubmitCommentReview = $derived(
+    Boolean(reviewBody.trim()) || githubDrafts.length > 0 || pendingReview !== null,
+  );
 
   function addPrComment(input: Omit<AddReviewCommentInput, "scopeKey">) {
     reviewCommentsStore.add({ ...input, scopeKey: reviewScopeKey });
@@ -214,6 +242,125 @@
     }
   }
 
+  async function loadReviewState(force = false): Promise<PullRequestReviewState | null> {
+    const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
+    if (!force && loadedReviewKey === key && reviewState !== null) return reviewState;
+    reviewGuard?.cancel();
+    const guard = createAsyncGuard();
+    reviewGuard = guard;
+    reviewLoading = true;
+    reviewError = null;
+    try {
+      const next = await loadPrReviewState(repoPath, number);
+      if (guard.isLive()) {
+        reviewState = next;
+        loadedReviewKey = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
+      }
+      return next;
+    } catch (error) {
+      if (guard.isLive()) reviewError = failure("load", `#${number} review threads`, error);
+      return null;
+    } finally {
+      if (guard.isLive()) reviewLoading = false;
+    }
+  }
+
+  async function submitReviewBatch(verdict: PrReviewVerdict, discardPending = false) {
+    if (busy || !detail) return;
+    busy = true;
+    actionError = null;
+    try {
+      const state = reviewState ?? (await loadReviewState(true));
+      if (!state) {
+        actionError = "Couldn't load pull request review state before submitting; your local drafts were preserved.";
+        return;
+      }
+      const headOid = detail.head_oid || state.head_oid;
+      const result = await confirmAndSubmitReviewBatch(
+        repoPath,
+        {
+          number,
+          pull_request_id: state.pull_request_id,
+          head_oid: headOid,
+          verdict,
+          body: discardPending ? "" : reviewBody,
+          comments: discardPending ? [] : githubDrafts.map(toDraftReviewCommentInput),
+          pending_review_id: state.pending_review?.id ?? null,
+          discard_pending: discardPending,
+        },
+        slug,
+        { pr: detail, existingPendingCount: state.pending_review?.comment_count ?? 0 },
+      );
+      if (!result) return;
+      if (!discardPending) {
+        reviewBody = "";
+        reviewCommentsStore.clearTarget(reviewScopeKey, "github");
+      }
+      const doneMessage = discardPending
+        ? "Discarded pending GitHub review."
+        : `Submitted review (${result.output.submitted_comments} inline draft${result.output.submitted_comments === 1 ? "" : "s"}).`;
+      onChanged(withVerdict(doneMessage, result.policy));
+      await Promise.all([load(), loadReviewState(true)]);
+    } catch (error) {
+      actionError = failure(discardPending ? "discard" : "submit", "the review", error);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function handleReplyThread(threadId: string, body: string) {
+    if (busyThreadIds.has(threadId)) return;
+    busyThreadIds = new Set([...busyThreadIds, threadId]);
+    actionError = null;
+    try {
+      const result = await confirmAndReplyReviewThread(
+        repoPath,
+        {
+          number,
+          threadId,
+          body,
+          pendingReviewId: pendingReview?.id ?? null,
+        },
+        slug,
+        { pr: detail },
+      );
+      if (!result) return;
+      toastStore.success(withVerdict("Posted review thread reply.", result.policy));
+      await loadReviewState(true);
+    } catch (error) {
+      actionError = failure("reply to", "the review thread", error);
+    } finally {
+      const next = new Set(busyThreadIds);
+      next.delete(threadId);
+      busyThreadIds = next;
+    }
+  }
+
+  async function handleToggleResolveThread(threadId: string, resolved: boolean) {
+    if (busyThreadIds.has(threadId)) return;
+    busyThreadIds = new Set([...busyThreadIds, threadId]);
+    actionError = null;
+    try {
+      const result = await confirmAndResolveReviewThread(
+        repoPath,
+        { number, threadId, resolved },
+        slug,
+        { pr: detail },
+      );
+      if (!result) return;
+      toastStore.success(
+        withVerdict(resolved ? "Resolved review thread." : "Reopened review thread.", result.policy),
+      );
+      await loadReviewState(true);
+    } catch (error) {
+      actionError = failure(resolved ? "resolve" : "unresolve", "the review thread", error);
+    } finally {
+      const next = new Set(busyThreadIds);
+      next.delete(threadId);
+      busyThreadIds = next;
+    }
+  }
+
   async function loadDiff(force = false) {
     const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
     if (!force && loadedDiffKey === key && diff !== null) return;
@@ -235,21 +382,36 @@
     }
   }
 
+  function refreshFilesAndThreads() {
+    void loadDiff(true);
+    void loadReviewState(true);
+  }
+
   function selectTab(tab: "overview" | "files") {
     activeTab = tab;
-    if (tab === "files") void loadDiff();
+    if (tab === "files") {
+      void loadDiff();
+      void loadReviewState();
+    }
   }
 
   $effect(() => {
     void `${repoPath}:${number}`;
     diffGuard?.cancel();
+    reviewGuard?.cancel();
     activeTab = "overview";
     diff = null;
     diffLoading = false;
     diffError = null;
     loadedDiffKey = "";
+    reviewState = null;
+    reviewLoading = false;
+    reviewError = null;
+    loadedReviewKey = "";
+    busyThreadIds = new Set();
     return () => {
       diffGuard?.cancel();
+      reviewGuard?.cancel();
     };
   });
 
@@ -257,6 +419,7 @@
     const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
     if (activeTab === "files" && detail && loadedDiffKey !== "" && loadedDiffKey !== key && !diffLoading && !diffError) {
       void loadDiff();
+      void loadReviewState();
     }
   });
 </script>
@@ -326,10 +489,130 @@
           <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadDiff(true)}>Try again</button>
         </div>
       {:else if diff}
+        {#if reviewError}
+          <div class="gp-notice flex items-center justify-between gap-2" data-tone="warn" role="alert" data-testid="pr-review-state-error">
+            <span>{reviewError}</span>
+            <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadReviewState(true)}>Try again</button>
+          </div>
+        {/if}
+
+        {#if pendingReview}
+          <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warn/35 bg-warn/10 px-2.5 py-1.5 text-micro" data-testid="pr-pending-review-banner">
+            <div class="flex flex-wrap items-center gap-1.5">
+              <span class="gp-chip" data-tone="warn">Pending GitHub review</span>
+              <span class="text-textPrimary">
+                {pendingReview.comment_count} pending comment{pendingReview.comment_count === 1 ? "" : "s"} on GitHub
+              </span>
+            </div>
+            <button
+              type="button"
+              class="gp-btn"
+              data-variant="danger"
+              data-size="sm"
+              disabled={busy || locked}
+              data-testid="pr-discard-pending-review"
+              onclick={() => void submitReviewBatch("comment", true)}
+            >
+              Discard pending review…
+            </button>
+          </div>
+        {/if}
+
+        {#if open}
+          <div class="rounded-lg border border-border bg-surface/60 p-2.5 space-y-2" data-testid="pr-github-review-bar">
+            <div class="flex flex-wrap items-center justify-between gap-2 text-micro">
+              <div class="flex flex-wrap items-center gap-1.5">
+                <span class="font-medium text-textPrimary">GitHub review</span>
+                <span class="gp-chip" data-tone={githubDrafts.length > 0 ? "warn" : "neutral"} data-testid="pr-github-drafts-count">
+                  {githubDrafts.length} inline draft{githubDrafts.length === 1 ? "" : "s"}
+                </span>
+                {#if reviewState}
+                  <span class="gp-chip" data-tone="neutral" data-testid="pr-remote-threads-count">
+                    {reviewState.threads.length} thread{reviewState.threads.length === 1 ? "" : "s"}
+                  </span>
+                  {#if reviewState.threads_truncated}
+                    <span class="text-meta text-warn">Showing first {reviewState.threads.length} threads</span>
+                  {/if}
+                {/if}
+              </div>
+              <div class="flex items-center gap-1.5">
+                {#if githubDrafts.length > 0}
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-variant="ghost"
+                    data-size="sm"
+                    disabled={busy || locked}
+                    onclick={() => reviewCommentsStore.clearTarget(reviewScopeKey, "github")}
+                  >
+                    Clear drafts
+                  </button>
+                {/if}
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-variant="ghost"
+                  data-size="sm"
+                  disabled={diffLoading || reviewLoading}
+                  data-testid="pr-refresh-review-state"
+                  onclick={refreshFilesAndThreads}
+                >
+                  {reviewLoading ? "Refreshing…" : "Refresh"}
+                </button>
+              </div>
+            </div>
+            <textarea
+              class="gp-field-multi w-full min-h-14 font-sans"
+              placeholder={githubDrafts.length > 0 || pendingReview
+                ? "Optional review summary for this batch…"
+                : "Review summary (required to comment or request changes without inline drafts)"}
+              aria-label="Batched review summary for #{number}"
+              bind:value={reviewBody}
+              disabled={busy || locked}
+            ></textarea>
+            <div class="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                class="gp-btn"
+                data-size="sm"
+                data-variant="primary"
+                disabled={busy || locked}
+                data-testid="pr-submit-review-batch-approve"
+                onclick={() => review("approve")}
+              >
+                Approve…
+              </button>
+              <button
+                type="button"
+                class="gp-btn"
+                data-size="sm"
+                disabled={busy || locked || !canSubmitCommentReview}
+                data-testid="pr-submit-review-batch-comment"
+                onclick={() => review("comment")}
+              >
+                Comment…
+              </button>
+              <button
+                type="button"
+                class="gp-btn"
+                data-size="sm"
+                disabled={busy || locked || !canSubmitCommentReview}
+                data-testid="pr-submit-review-batch-request-changes"
+                onclick={() => review("request_changes")}
+              >
+                Request changes…
+              </button>
+              <span class="ml-auto font-mono text-meta text-textMuted">
+                pinned @ {shortHash(detail.head_oid)}
+              </span>
+            </div>
+          </div>
+        {/if}
+
         {#if prComments.length > 0}
           <div class="flex flex-wrap items-center gap-2 rounded-lg border border-accent/35 bg-accent/10 px-2.5 py-1.5 text-micro" data-testid="pr-review-comments-bar">
             <span class="gp-chip" data-tone="accent" data-testid="pr-review-comments-count">
-              {prComments.length} comment{prComments.length === 1 ? "" : "s"} anchored
+              {prComments.length} agent comment{prComments.length === 1 ? "" : "s"} anchored
             </span>
             <button
               type="button"
@@ -357,7 +640,7 @@
               class="gp-btn ml-auto"
               data-variant="ghost"
               data-size="sm"
-              onclick={() => reviewCommentsStore.clearScope(reviewScopeKey)}
+              onclick={() => reviewCommentsStore.clearTarget(reviewScopeKey, "agent")}
             >
               Clear
             </button>
@@ -368,9 +651,15 @@
           truncated={diff.truncated}
           totalBytes={diff.total_bytes}
           emptyMessage="No textual file changes in this pull request."
-          comments={prComments}
+          comments={allPrComments}
           onAddComment={addPrComment}
           onRemoveComment={removePrComment}
+          allowGitHubTarget={open}
+          defaultCommentTarget={open ? "github" : "agent"}
+          remoteThreads={reviewState?.threads ?? []}
+          {busyThreadIds}
+          onReplyThread={open ? handleReplyThread : undefined}
+          onToggleResolveThread={open ? handleToggleResolveThread : undefined}
         />
       {/if}
     {:else}
@@ -411,8 +700,8 @@
         ></textarea>
         <div class="flex flex-wrap gap-1.5">
           <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked} onclick={() => review("approve")}>Approve…</button>
-          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked || !reviewBody.trim()} onclick={() => review("comment")}>Comment…</button>
-          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked || !reviewBody.trim()} onclick={() => review("request_changes")}>Request changes…</button>
+          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked || !canSubmitCommentReview} onclick={() => review("comment")}>Comment…</button>
+          <button type="button" class="gp-btn" data-size="sm" disabled={busy || locked || !canSubmitCommentReview} onclick={() => review("request_changes")}>Request changes…</button>
         </div>
       </div>
       <div class="flex flex-wrap items-center gap-2 pt-3">

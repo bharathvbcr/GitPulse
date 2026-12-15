@@ -235,6 +235,91 @@ export interface PullRequestDiff {
   total_bytes: number;
 }
 
+/** Mirrors `PullRequestReviewComment` in src-tauri/src/github/review_session.rs. */
+export interface PullRequestReviewComment {
+  id: string;
+  author: string;
+  avatar_url: string;
+  body: string;
+  created_at: string;
+  url: string;
+  is_pending: boolean;
+}
+
+/** Mirrors `PullRequestReviewThread` in src-tauri/src/github/review_session.rs. */
+export interface PullRequestReviewThread {
+  id: string;
+  path: string;
+  line: number | null;
+  start_line: number | null;
+  diff_side: string;
+  start_diff_side: string | null;
+  is_resolved: boolean;
+  is_outdated: boolean;
+  comments: PullRequestReviewComment[];
+}
+
+/** Mirrors `PendingPullRequestReview` in src-tauri/src/github/review_session.rs. */
+export interface PendingPullRequestReview {
+  id: string;
+  body: string;
+  commit_oid: string;
+  comment_count: number;
+  url: string;
+}
+
+/** Mirrors `PullRequestReviewState` in src-tauri/src/github/review_session.rs. */
+export interface PullRequestReviewState {
+  pull_request_id: string;
+  head_oid: string;
+  viewer_login: string;
+  threads: PullRequestReviewThread[];
+  threads_truncated: boolean;
+  pending_review: PendingPullRequestReview | null;
+}
+
+/** Mirrors `DraftReviewCommentInput` in src-tauri/src/github/review_session.rs. */
+export interface DraftReviewCommentInput {
+  path: string;
+  line: number;
+  start_line: number | null;
+  side: string;
+  start_side: string | null;
+  body: string;
+}
+
+/** Mirrors `ReviewBatchRequest` in src-tauri/src/github/review_session.rs. */
+export interface ReviewBatchRequest {
+  number: number;
+  pull_request_id: string;
+  head_oid: string;
+  verdict: string;
+  body: string;
+  comments: DraftReviewCommentInput[];
+  pending_review_id: string | null;
+  discard_pending: boolean;
+}
+
+/** Mirrors `ReviewBatchResult` in src-tauri/src/github/review_session.rs. */
+export interface ReviewBatchResult {
+  review_id: string;
+  state: string;
+  url: string;
+  submitted_comments: number;
+}
+
+/** Mirrors `ThreadReplyResult` in src-tauri/src/github/review_session.rs. */
+export interface ThreadReplyResult {
+  comment_id: string;
+  url: string;
+}
+
+/** Mirrors `ThreadResolveResult` in src-tauri/src/github/review_session.rs. */
+export interface ThreadResolveResult {
+  thread_id: string;
+  is_resolved: boolean;
+}
+
 export type PrReviewVerdict = "approve" | "request_changes" | "comment";
 export type PrMergeMethod = "merge" | "squash" | "rebase";
 

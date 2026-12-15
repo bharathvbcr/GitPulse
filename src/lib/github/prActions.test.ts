@@ -1,15 +1,24 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   checkoutPullRequestInPlace,
+  confirmAndReplyReviewThread,
+  confirmAndResolveReviewThread,
+  confirmAndSubmitReviewBatch,
   describePrAction,
   describePrWorktree,
+  describeReviewBatch,
+  describeThreadReply,
+  describeThreadResolve,
+  loadPrReviewState,
   openPullRequestWorktree,
   type PrWorktreeOpened,
 } from "./prActions";
 import type { PullRequestDetail } from "./types";
 
 const invoke = vi.hoisted(() => vi.fn());
+const askConfirm = vi.hoisted(() => vi.fn(async () => true));
 vi.mock("../ipc/invoke", () => ({ invoke: (...args: unknown[]) => invoke(...args) }));
+vi.mock("../stores/modalStore", () => ({ askConfirm: (...args: unknown[]) => askConfirm(...args) }));
 
 const pr: PullRequestDetail = {
   number: 7,
@@ -159,5 +168,136 @@ describe("opening a pull request", () => {
   it("rejects with the backend's refusal and records nothing", async () => {
     invoke.mockRejectedValue(new Error("Worktree path already exists: /x"));
     await expect(openPullRequestWorktree("/repo", 7)).rejects.toThrow("already exists");
+  });
+});
+
+describe("GraphQL review batching and thread mutations", () => {
+  beforeEach(() => {
+    invoke.mockReset();
+    askConfirm.mockReset();
+    askConfirm.mockResolvedValue(true);
+  });
+
+  it("describes batched review submission with verdict, draft count, summary, and pinned head", () => {
+    const confirmation = describeReviewBatch(
+      {
+        number: 7,
+        pull_request_id: "PR_1",
+        head_oid: pr.head_oid,
+        verdict: "request_changes",
+        body: "Please address these two items.",
+        comments: [
+          { path: "src/a.ts", line: 10, start_line: null, side: "RIGHT", start_side: null, body: "Fix 1" },
+          { path: "src/b.ts", line: 22, start_line: 18, side: "RIGHT", start_side: "RIGHT", body: "Fix 2" },
+        ],
+        pending_review_id: null,
+        discard_pending: false,
+      },
+      "acme/gitpulse",
+      { pr },
+    );
+    expect(confirmation.destructive).toBe(false);
+    expect(confirmation.message).toContain("Request changes on #7 Add search?");
+    expect(confirmation.message).toContain("2 inline draft comments will be submitted in one batch.");
+    expect(confirmation.message).toContain("Please address these two items.");
+    expect(confirmation.message).toContain("Pinned to head commit ccccccc");
+  });
+
+  it("marks discarding a pending review as destructive", () => {
+    const confirmation = describeReviewBatch(
+      {
+        number: 7,
+        pull_request_id: "PR_1",
+        head_oid: pr.head_oid,
+        verdict: "comment",
+        body: "",
+        comments: [],
+        pending_review_id: "PRR_1",
+        discard_pending: true,
+      },
+      "acme/gitpulse",
+      { pr, existingPendingCount: 3 },
+    );
+    expect(confirmation.destructive).toBe(true);
+    expect(confirmation.message).toContain("3 pending inline comments");
+  });
+
+  it("confirms and invokes GraphQL review state, batch submit, thread reply, and thread resolve", async () => {
+    invoke.mockResolvedValueOnce({
+      pull_request_id: "PR_1",
+      head_oid: pr.head_oid,
+      viewer_login: "ada",
+      threads: [],
+      threads_truncated: false,
+      pending_review: null,
+    });
+    const state = await loadPrReviewState("/repo", 7);
+    expect(state.pull_request_id).toBe("PR_1");
+    expect(invoke).toHaveBeenCalledWith("cmd_github_pr_review_state", { repoPath: "/repo", number: 7 });
+
+    invoke.mockResolvedValueOnce({
+      policy: null,
+      output: { review_id: "PRR_2", state: "CHANGES_REQUESTED", url: "https://github.com/x", submitted_comments: 1 },
+    });
+    const batch = await confirmAndSubmitReviewBatch(
+      "/repo",
+      {
+        number: 7,
+        pull_request_id: "PR_1",
+        head_oid: pr.head_oid,
+        verdict: "request_changes",
+        body: "Summary",
+        comments: [{ path: "src/a.ts", line: 10, start_line: null, side: "RIGHT", start_side: null, body: "Fix" }],
+        pending_review_id: null,
+        discard_pending: false,
+      },
+      "acme/gitpulse",
+      { pr },
+    );
+    expect(batch?.output.submitted_comments).toBe(1);
+    expect(askConfirm).toHaveBeenCalledTimes(1);
+
+    invoke.mockResolvedValueOnce({ policy: null, output: { comment_id: "PRRC_9", url: "https://github.com/y" } });
+    expect(describeThreadReply({ number: 7, body: "Done" }, "acme/gitpulse", { pr }).message).toContain("Done");
+    await confirmAndReplyReviewThread(
+      "/repo",
+      { number: 7, threadId: "PRRT_1", body: "Done", pendingReviewId: null },
+      "acme/gitpulse",
+      { pr },
+    );
+    expect(invoke).toHaveBeenCalledWith("cmd_github_pr_reply_thread", {
+      repoPath: "/repo",
+      threadId: "PRRT_1",
+      body: "Done",
+      pendingReviewId: null,
+    });
+
+    invoke.mockResolvedValueOnce({ policy: null, output: { thread_id: "PRRT_1", is_resolved: true } });
+    expect(describeThreadResolve({ number: 7, resolved: true }, "acme/gitpulse", { pr }).title).toBe(
+      "Resolve Review Thread",
+    );
+    await confirmAndResolveReviewThread(
+      "/repo",
+      { number: 7, threadId: "PRRT_1", resolved: true },
+      "acme/gitpulse",
+      { pr },
+    );
+    expect(invoke).toHaveBeenCalledWith("cmd_github_pr_resolve_thread", {
+      repoPath: "/repo",
+      threadId: "PRRT_1",
+      resolved: true,
+    });
+  });
+
+  it("cancels outward review mutation without invoking backend when user declines confirmation", async () => {
+    askConfirm.mockResolvedValueOnce(false);
+    const res = await confirmAndResolveReviewThread(
+      "/repo",
+      { number: 7, threadId: "PRRT_1", resolved: true },
+      "acme/gitpulse",
+      { pr },
+    );
+    expect(res).toBeNull();
+    expect(invoke).not.toHaveBeenCalled();
   });
 });

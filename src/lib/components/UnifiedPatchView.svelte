@@ -1,7 +1,13 @@
 <script lang="ts">
-  import { ChevronDown, ChevronRight, FileDiff, Filter, MessageSquarePlus, Trash2 } from "@lucide/svelte";
-  import { splitUnifiedPatch, type UnifiedFileStatus } from "../diff/unifiedPatch";
-  import type { AddReviewCommentInput, ReviewComment, ReviewCommentSide } from "../diff/reviewComments";
+  import { CheckCircle2, ChevronDown, ChevronRight, FileDiff, Filter, MessageSquare, MessageSquarePlus, Reply, RotateCcw, Trash2 } from "@lucide/svelte";
+  import { splitUnifiedPatch, type UnifiedFileStatus, type UnifiedPatchFile } from "../diff/unifiedPatch";
+  import type {
+    AddReviewCommentInput,
+    ReviewComment,
+    ReviewCommentSide,
+    ReviewCommentTarget,
+  } from "../diff/reviewComments";
+  import type { PullRequestReviewThread } from "../github/types";
 
   interface Props {
     patch: string;
@@ -13,6 +19,12 @@
     comments?: readonly ReviewComment[];
     onAddComment?: (input: Omit<AddReviewCommentInput, "scopeKey">) => void;
     onRemoveComment?: (id: string) => void;
+    allowGitHubTarget?: boolean;
+    defaultCommentTarget?: ReviewCommentTarget;
+    remoteThreads?: readonly PullRequestReviewThread[];
+    busyThreadIds?: ReadonlySet<string>;
+    onReplyThread?: (threadId: string, body: string) => void | Promise<void>;
+    onToggleResolveThread?: (threadId: string, resolved: boolean) => void | Promise<void>;
   }
 
   let {
@@ -25,6 +37,12 @@
     comments = [],
     onAddComment,
     onRemoveComment,
+    allowGitHubTarget = false,
+    defaultCommentTarget = "agent",
+    remoteThreads = [],
+    busyThreadIds,
+    onReplyThread,
+    onToggleResolveThread,
   }: Props = $props();
 
   let draftAnchor = $state<{
@@ -34,20 +52,35 @@
     snippet: string;
     rowKey: string;
   } | null>(null);
+  let draftEndLine = $state<number>(1);
+  let draftTarget = $state<ReviewCommentTarget>("agent");
   let draftNote = $state("");
+
+  let activeReplyThreadId = $state<string | null>(null);
+  let replyDraftBody = $state("");
 
   function submitDraftComment() {
     if (!draftAnchor || !onAddComment || !draftNote.trim()) return;
+    const endLine = Math.max(draftAnchor.lineNumber, Math.floor(draftEndLine || draftAnchor.lineNumber));
     onAddComment({
       filePath: draftAnchor.filePath,
       startLine: draftAnchor.lineNumber,
-      endLine: draftAnchor.lineNumber,
+      endLine,
       side: draftAnchor.side,
+      target: allowGitHubTarget ? draftTarget : "agent",
       snippet: draftAnchor.snippet,
       note: draftNote.trim(),
     });
     draftAnchor = null;
     draftNote = "";
+  }
+
+  async function submitThreadReply(threadId: string) {
+    const trimmed = replyDraftBody.trim();
+    if (!trimmed || !onReplyThread) return;
+    await onReplyThread(threadId, trimmed);
+    activeReplyThreadId = null;
+    replyDraftBody = "";
   }
 
   function commentsForLine(filePath: string, lineNumber: number, side: ReviewCommentSide): ReviewComment[] {
@@ -56,8 +89,60 @@
     );
   }
 
+  function threadSideMatches(thread: PullRequestReviewThread, side: ReviewCommentSide): boolean {
+    if (thread.diff_side.toUpperCase() === "LEFT") return side === "old";
+    return side !== "old";
+  }
+
+  function threadsForLine(
+    filePath: string,
+    lineNumber: number,
+    side: ReviewCommentSide,
+  ): PullRequestReviewThread[] {
+    if (remoteThreads.length === 0) return [];
+    return remoteThreads.filter(
+      (t) =>
+        t.path === filePath &&
+        !t.is_outdated &&
+        t.line === lineNumber &&
+        threadSideMatches(t, side),
+    );
+  }
+
+  function unmatchedThreadsForFile(file: UnifiedPatchFile): PullRequestReviewThread[] {
+    if (remoteThreads.length === 0) return [];
+    const fileThreads = remoteThreads.filter((t) => t.path === file.path);
+    if (fileThreads.length === 0) return [];
+    const shownKeys = new Set<string>();
+    for (const hunk of file.hunks) {
+      for (const line of hunk.lines) {
+        if (line.kind === "meta") continue;
+        const side: ReviewCommentSide = line.kind === "del" ? "old" : line.kind === "add" ? "new" : "ctx";
+        const num = side === "old" ? (line.oldLine ?? 0) : (line.newLine ?? line.oldLine ?? 0);
+        if (num > 0) shownKeys.add(`${side === "old" ? "LEFT" : "RIGHT"}:${num}`);
+      }
+    }
+    return fileThreads.filter((t) => {
+      if (t.is_outdated || t.line === null) return true;
+      const sideKey = t.diff_side.toUpperCase() === "LEFT" ? "LEFT" : "RIGHT";
+      return !shownKeys.has(`${sideKey}:${t.line}`);
+    });
+  }
+
   function fileCommentCount(filePath: string): number {
     return comments.filter((c) => c.filePath === filePath).length;
+  }
+
+  function fileThreadCount(filePath: string): number {
+    return remoteThreads.filter((t) => t.path === filePath).length;
+  }
+
+  function threadLineLabel(thread: PullRequestReviewThread): string {
+    if (thread.line === null) return thread.path;
+    if (thread.start_line && thread.start_line < thread.line) {
+      return `L${thread.start_line}-L${thread.line}`;
+    }
+    return `L${thread.line}`;
   }
 
   const files = $derived(splitUnifiedPatch(patch));
@@ -223,6 +308,11 @@
               </span>
             </span>
             <span class="flex items-center gap-2 shrink-0 font-mono text-micro">
+              {#if fileThreadCount(file.path) > 0}
+                <span class="gp-chip" data-tone="neutral" data-testid="unified-file-thread-count">
+                  {fileThreadCount(file.path)} thread{fileThreadCount(file.path) === 1 ? "" : "s"}
+                </span>
+              {/if}
               {#if fileCommentCount(file.path) > 0}
                 <span class="gp-chip" data-tone="accent" data-testid="unified-file-comment-count">
                   {fileCommentCount(file.path)} note{fileCommentCount(file.path) === 1 ? "" : "s"}
@@ -238,7 +328,150 @@
             </span>
           </button>
 
+          {#snippet threadCard(thread: PullRequestReviewThread)}
+            {@const threadBusy = busyThreadIds?.has(thread.id) ?? false}
+            {@const hasPending = thread.comments.some((c) => c.is_pending)}
+            <div
+              class="mx-4 my-1.5 rounded border {thread.is_resolved
+                ? 'border-border/65 bg-background/70 opacity-80'
+                : hasPending
+                  ? 'border-warn/35 bg-warn/10'
+                  : 'border-border bg-surface/90'} px-2.5 py-2 font-sans text-micro text-textPrimary space-y-1.5"
+              data-testid="unified-remote-thread"
+              data-thread-id={thread.id}
+            >
+              <div class="flex flex-wrap items-center justify-between gap-1.5">
+                <div class="flex flex-wrap items-center gap-1.5 font-mono text-meta text-textMuted">
+                  <MessageSquare size={11} class="shrink-0" />
+                  <span>{threadLineLabel(thread)}</span>
+                  {#if hasPending}
+                    <span class="gp-chip" data-tone="warn" data-testid="unified-thread-pending-badge">Pending</span>
+                  {/if}
+                  {#if thread.is_outdated}
+                    <span class="gp-chip" data-tone="neutral" data-testid="unified-thread-outdated-badge">Outdated</span>
+                  {/if}
+                  {#if thread.is_resolved}
+                    <span class="gp-chip" data-tone="ok" data-testid="unified-thread-resolved-badge">Resolved</span>
+                  {/if}
+                </div>
+                <div class="flex items-center gap-1">
+                  {#if onReplyThread}
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-size="sm"
+                      data-variant="ghost"
+                      disabled={threadBusy}
+                      data-testid="unified-thread-reply-btn"
+                      onclick={() => {
+                        if (activeReplyThreadId === thread.id) {
+                          activeReplyThreadId = null;
+                          replyDraftBody = "";
+                        } else {
+                          activeReplyThreadId = thread.id;
+                          replyDraftBody = "";
+                        }
+                      }}
+                    >
+                      <Reply size={11} />
+                      <span>Reply</span>
+                    </button>
+                  {/if}
+                  {#if onToggleResolveThread}
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-size="sm"
+                      data-variant="ghost"
+                      disabled={threadBusy}
+                      data-testid="unified-thread-resolve-btn"
+                      onclick={() => void onToggleResolveThread?.(thread.id, !thread.is_resolved)}
+                    >
+                      {#if thread.is_resolved}
+                        <RotateCcw size={11} />
+                        <span>Unresolve</span>
+                      {:else}
+                        <CheckCircle2 size={11} />
+                        <span>Resolve</span>
+                      {/if}
+                    </button>
+                  {/if}
+                </div>
+              </div>
+              <div class="space-y-1.5">
+                {#each thread.comments as comment (comment.id)}
+                  <div class="rounded border border-border/35 bg-background/60 px-2 py-1.5">
+                    <div class="flex items-center justify-between gap-2 text-meta text-textMuted font-mono">
+                      <span class="font-medium text-textPrimary">{comment.author}</span>
+                      {#if comment.is_pending}
+                        <span class="gp-chip" data-tone="warn">Pending draft</span>
+                      {/if}
+                    </div>
+                    <p class="mt-0.5 whitespace-pre-wrap break-words text-textPrimary">{comment.body}</p>
+                  </div>
+                {/each}
+              </div>
+              {#if activeReplyThreadId === thread.id && onReplyThread}
+                <div class="space-y-1.5 pt-1" data-testid="unified-thread-reply-composer">
+                  <textarea
+                    class="gp-field-multi w-full min-h-12 text-xs"
+                    placeholder="Write a reply to this thread…"
+                    aria-label={`Reply to thread ${thread.id}`}
+                    bind:value={replyDraftBody}
+                    disabled={threadBusy}
+                    onkeydown={(e) => {
+                      if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                        e.preventDefault();
+                        void submitThreadReply(thread.id);
+                      } else if (e.key === "Escape") {
+                        e.preventDefault();
+                        activeReplyThreadId = null;
+                        replyDraftBody = "";
+                      }
+                    }}
+                  ></textarea>
+                  <div class="flex items-center justify-end gap-1.5">
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-size="sm"
+                      data-variant="ghost"
+                      disabled={threadBusy}
+                      onclick={() => {
+                        activeReplyThreadId = null;
+                        replyDraftBody = "";
+                      }}
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-size="sm"
+                      data-variant="primary"
+                      disabled={threadBusy || !replyDraftBody.trim()}
+                      onclick={() => void submitThreadReply(thread.id)}
+                    >
+                      Reply…
+                    </button>
+                  </div>
+                </div>
+              {/if}
+            </div>
+          {/snippet}
+
           {#if open}
+            {@const fileUnmatchedThreads = unmatchedThreadsForFile(file)}
+            {#if fileUnmatchedThreads.length > 0}
+              <div class="mb-1 bg-background/40 py-1.5" data-testid="unified-outdated-threads">
+                <div class="px-4 pb-1 font-sans text-micro text-textMuted">
+                  Outdated or off-hunk review threads ({fileUnmatchedThreads.length})
+                </div>
+                {#each fileUnmatchedThreads as thread (thread.id)}
+                  {@render threadCard(thread)}
+                {/each}
+              </div>
+            {/if}
             {#if file.binary}
               <div class="px-3 py-2 text-micro font-mono text-textMuted">
                 Binary file differs.
@@ -267,6 +500,7 @@
                       {@const lineNum = side === "old" ? (line.oldLine ?? 0) : (line.newLine ?? line.oldLine ?? 0)}
                       {@const rowKey = `${key}:${hunkIdx}:${lineIdx}`}
                       {@const lineComments = lineNum > 0 ? commentsForLine(file.path, lineNum, side) : []}
+                      {@const lineThreads = lineNum > 0 ? threadsForLine(file.path, lineNum, side) : []}
                       <div
                         class="group flex items-stretch whitespace-pre {line.kind === 'add'
                           ? 'bg-ok/10 text-text'
@@ -291,6 +525,8 @@
                                 snippet: `${line.kind === "add" ? "+" : line.kind === "del" ? "-" : " "} ${line.text}`,
                                 rowKey,
                               };
+                              draftEndLine = lineNum;
+                              draftTarget = allowGitHubTarget ? defaultCommentTarget : "agent";
                               draftNote = "";
                             }}
                           >
@@ -302,10 +538,24 @@
                         <span class="w-5 shrink-0 text-center select-none">{line.kind === "add" ? "+" : line.kind === "del" ? "-" : line.kind === "meta" ? "\\" : " "}</span>
                         <span class="px-1.5 flex-1">{line.text}</span>
                       </div>
+                      {#each lineThreads as thread (thread.id)}
+                        {@render threadCard(thread)}
+                      {/each}
                       {#each lineComments as c (c.id)}
-                        <div class="mx-4 my-1 flex items-start justify-between gap-2 rounded border border-accent/35 bg-accent/10 px-2.5 py-1.5 font-sans text-micro text-textPrimary" data-testid="unified-inline-comment">
+                        <div class="mx-4 my-1 flex items-start justify-between gap-2 rounded border {c.target === 'github' ? 'border-warn/35 bg-warn/10' : 'border-accent/35 bg-accent/10'} px-2.5 py-1.5 font-sans text-micro text-textPrimary" data-testid="unified-inline-comment">
                           <div class="min-w-0 flex-1">
-                            <span class="font-mono text-accent">{c.filePath}:{c.startLine}{c.endLine > c.startLine ? `-${c.endLine}` : ""}</span>
+                            <div class="flex flex-wrap items-center gap-1.5">
+                              <span class="font-mono text-accent">{c.filePath}:{c.startLine}{c.endLine > c.startLine ? `-${c.endLine}` : ""}</span>
+                              {#if allowGitHubTarget}
+                                <span
+                                  class="gp-chip"
+                                  data-tone={c.target === "github" ? "warn" : "accent"}
+                                  data-testid="unified-comment-target"
+                                >
+                                  {c.target === "github" ? "GitHub draft" : "Agent"}
+                                </span>
+                              {/if}
+                            </div>
                             <p class="mt-0.5 whitespace-pre-wrap break-words">{c.note}</p>
                           </div>
                           {#if onRemoveComment}
@@ -323,12 +573,50 @@
                       {/each}
                       {#if draftAnchor?.rowKey === rowKey}
                         <div class="mx-4 my-1 rounded border border-accent/35 bg-surface p-2 font-sans space-y-1.5" data-testid="unified-comment-composer">
-                          <div class="text-micro font-mono text-textMuted">
-                            Comment on {draftAnchor.filePath}:{draftAnchor.lineNumber}
+                          <div class="flex flex-wrap items-center justify-between gap-2 text-micro font-mono text-textMuted">
+                            <span>
+                              Comment on {draftAnchor.filePath}:{draftAnchor.lineNumber}{draftEndLine > draftAnchor.lineNumber ? `-${draftEndLine}` : ""}
+                            </span>
+                            {#if allowGitHubTarget}
+                              <div class="flex items-center gap-2 font-sans">
+                                <label class="flex items-center gap-1 text-meta">
+                                  <span>End line</span>
+                                  <input
+                                    type="number"
+                                    min={draftAnchor.lineNumber}
+                                    bind:value={draftEndLine}
+                                    aria-label="End line for review comment"
+                                    class="w-16 rounded border border-border bg-background px-1.5 py-0.5 font-mono text-micro text-textPrimary"
+                                  />
+                                </label>
+                                <div class="gp-segmented inline-flex p-0.5!" role="group" aria-label="Comment destination">
+                                  <button
+                                    type="button"
+                                    class="gp-seg-btn px-2! text-micro"
+                                    data-active={draftTarget === "github" ? "true" : "false"}
+                                    data-testid="unified-target-github"
+                                    onclick={() => (draftTarget = "github")}
+                                  >
+                                    GitHub
+                                  </button>
+                                  <button
+                                    type="button"
+                                    class="gp-seg-btn px-2! text-micro"
+                                    data-active={draftTarget === "agent" ? "true" : "false"}
+                                    data-testid="unified-target-agent"
+                                    onclick={() => (draftTarget = "agent")}
+                                  >
+                                    Agent
+                                  </button>
+                                </div>
+                              </div>
+                            {/if}
                           </div>
                           <textarea
                             class="gp-field-multi w-full min-h-12 text-xs"
-                            placeholder="Write review note for the agent…"
+                            placeholder={allowGitHubTarget && draftTarget === "github"
+                              ? "Write inline comment for GitHub review batch…"
+                              : "Write review note for the agent…"}
                             aria-label={`Review note for ${draftAnchor.filePath}:${draftAnchor.lineNumber}`}
                             bind:value={draftNote}
                             onkeydown={(e) => {
@@ -343,7 +631,9 @@
                           ></textarea>
                           <div class="flex items-center justify-end gap-1.5">
                             <button type="button" class="gp-btn" data-size="sm" data-variant="ghost" onclick={() => (draftAnchor = null)}>Cancel</button>
-                            <button type="button" class="gp-btn" data-size="sm" data-variant="primary" disabled={!draftNote.trim()} onclick={submitDraftComment}>Add comment</button>
+                            <button type="button" class="gp-btn" data-size="sm" data-variant="primary" disabled={!draftNote.trim()} onclick={submitDraftComment}>
+                              {allowGitHubTarget && draftTarget === "github" ? "Queue for GitHub" : "Add comment"}
+                            </button>
                           </div>
                         </div>
                       {/if}

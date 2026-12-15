@@ -222,6 +222,97 @@ pub async fn cmd_github_pr_action(
     .await
 }
 
+/// Fetches a pull request's inline review threads and viewer `PENDING` review
+/// in one GraphQL round trip. Read-only and ungated, invoked only on demand.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_review_state(
+    repo_path: String,
+    number: u64,
+) -> Result<crate::github::review_session::PullRequestReviewState, IpcError> {
+    off_thread(move || crate::github::review_session::load_pr_review_state(&repo_path, number))
+        .await
+}
+
+/// Submits a batched pull request review (or discards an existing viewer
+/// `PENDING` review) through GraphQL, pinned to `request.head_oid`. Builds the
+/// exact `gh api graphql` argv once, passes it to `guard`, and executes it.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_submit_review_batch(
+    repo_path: String,
+    request: crate::github::review_session::ReviewBatchRequest,
+) -> Result<Guarded<crate::github::review_session::ReviewBatchResult>, IpcError> {
+    off_thread(move || {
+        let remote = discover_github_remote(&repo_path)?
+            .ok_or_else(|| "No GitHub remote configured".to_string())?;
+        let argv = crate::github::review_session::submit_review_batch_argv(&remote, &request)?;
+        if !request.discard_pending {
+            crate::github::review_session::verify_pr_head_oid(
+                &repo_path,
+                &remote,
+                request.number,
+                &request.head_oid,
+            )?;
+        }
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let policy = guard(&repo_path, &refs)?;
+        let submitted_comments = u32::try_from(request.comments.len()).unwrap_or(u32::MAX);
+        let output = crate::github::review_session::run_submit_review_batch(
+            &repo_path,
+            &argv,
+            submitted_comments,
+        )?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
+/// Replies to an existing pull request review thread through GraphQL. Builds
+/// the exact `gh api graphql` argv once, passes it to `guard`, and executes it.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_reply_thread(
+    repo_path: String,
+    thread_id: String,
+    body: String,
+    pending_review_id: Option<String>,
+) -> Result<Guarded<crate::github::review_session::ThreadReplyResult>, IpcError> {
+    off_thread(move || {
+        let remote = discover_github_remote(&repo_path)?
+            .ok_or_else(|| "No GitHub remote configured".to_string())?;
+        let argv = crate::github::review_session::reply_thread_argv(
+            &remote,
+            &thread_id,
+            &body,
+            pending_review_id.as_deref(),
+        )?;
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let policy = guard(&repo_path, &refs)?;
+        let output = crate::github::review_session::run_reply_thread(&repo_path, &argv)?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
+/// Resolves or unresolves a pull request review thread through GraphQL. Builds
+/// the exact `gh api graphql` argv once, passes it to `guard`, and executes it.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_resolve_thread(
+    repo_path: String,
+    thread_id: String,
+    resolved: bool,
+) -> Result<Guarded<crate::github::review_session::ThreadResolveResult>, IpcError> {
+    off_thread(move || {
+        let remote = discover_github_remote(&repo_path)?
+            .ok_or_else(|| "No GitHub remote configured".to_string())?;
+        let argv =
+            crate::github::review_session::resolve_thread_argv(&remote, &thread_id, resolved)?;
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let policy = guard(&repo_path, &refs)?;
+        let output = crate::github::review_session::run_resolve_thread(&repo_path, &argv)?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
 /// The repository's Actions workflows (`gh workflow list`). A separate,
 /// lazily-loaded command rather than another section of
 /// [`cmd_github_context`]: that call already serializes four gh round trips,

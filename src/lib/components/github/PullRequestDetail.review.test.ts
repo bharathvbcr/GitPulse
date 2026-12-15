@@ -83,5 +83,12 @@ describe("PullRequestDetail & UnifiedPatchView inline review comments", () => {
     expect(prSource).toContain('data-testid="pr-send-review-comments"');
     expect(prSource).toContain('data-testid="pr-send-review-comments-mavi"');
     expect(prSource).toContain("Send {prComments.length} review comment");
+    expect(prSource).toContain('data-testid="pr-github-review-bar"');
+    expect(prSource).toContain('data-testid="pr-pending-review-banner"');
+    expect(prSource).toContain('data-testid="pr-discard-pending-review"');
+    expect(prSource).toContain('data-testid="pr-refresh-review-state"');
+    expect(prSource).toContain('data-testid="pr-submit-review-batch-request-changes"');
+    // Never poll review state on a background interval.
+    expect(prSource).not.toContain("setInterval");
   });
 });

@@ -1,4 +1,13 @@
-import type { PrAction, PullRequestDetail } from "./types";
+import type {
+  PrAction,
+  PrReviewVerdict,
+  PullRequestDetail,
+  PullRequestReviewState,
+  ReviewBatchRequest,
+  ReviewBatchResult,
+  ThreadReplyResult,
+  ThreadResolveResult,
+} from "./types";
 import { shortHash } from "../format";
 import { invoke } from "../ipc/invoke";
 import { invalidateGitHubContext } from "../ipc/githubContext";
@@ -195,5 +204,197 @@ export function describePrAction(
         destructive: true,
       };
     }
+  }
+}
+
+/**
+ * Fetches inline review threads and any active viewer `PENDING` review for a
+ * pull request in one GraphQL round trip. Call only on demand.
+ */
+export async function loadPrReviewState(
+  repoPath: string,
+  number: number,
+): Promise<PullRequestReviewState> {
+  return invoke<PullRequestReviewState>("cmd_github_pr_review_state", { repoPath, number });
+}
+
+export function describeReviewBatch(
+  request: ReviewBatchRequest,
+  slug: string,
+  context: { pr?: PullRequestDetail | null; existingPendingCount?: number },
+): PrActionConfirmation {
+  const subject = context.pr ? `#${request.number} ${context.pr.title}` : `#${request.number}`;
+  const published = `This is published on GitHub (${slug}) under your account.`;
+  if (request.discard_pending) {
+    const existing = context.existingPendingCount ?? 0;
+    return {
+      title: "Discard Pending Review",
+      message: [
+        `Discard your pending GitHub review on ${subject}?`,
+        existing > 0
+          ? `This deletes ${existing} pending inline comment${existing === 1 ? "" : "s"} saved on GitHub.`
+          : "This deletes your pending review draft on GitHub.",
+        `${published} Discarding a pending review cannot be undone.`,
+      ].join("\n\n"),
+      confirmLabel: "Discard Pending Review",
+      destructive: true,
+    };
+  }
+
+  const verdict = request.verdict as PrReviewVerdict;
+  const verdictLabelText = VERDICT_LABEL[verdict] ?? "Review";
+  const draftCount = request.comments.length;
+  const existingPending = context.existingPendingCount ?? 0;
+  const lines = [
+    `${verdictLabelText} ${subject}?`,
+    draftCount > 0 || existingPending > 0
+      ? [
+          draftCount > 0
+            ? `${draftCount} inline draft comment${draftCount === 1 ? "" : "s"} will be submitted in one batch.`
+            : null,
+          existingPending > 0
+            ? `Includes ${existingPending} existing pending review comment${existingPending === 1 ? "" : "s"} on GitHub.`
+            : null,
+        ]
+          .filter(Boolean)
+          .join(" ")
+      : "No inline draft comments attached.",
+    request.body.trim() ? `Review summary:\n${request.body.trim()}` : "No review summary text.",
+    `Pinned to head commit ${shortHash(request.head_oid)} — if a newer commit was pushed, submission fails safely and keeps your drafts.`,
+    published,
+  ];
+  return {
+    title: verdict === "approve" ? "Approve Pull Request" : "Submit Batched Review",
+    message: lines.join("\n\n"),
+    confirmLabel: verdict === "approve" ? "Approve" : "Submit Review",
+    destructive: false,
+  };
+}
+
+/**
+ * Confirms, submits (or discards) a batched GraphQL pull request review, and
+ * journals the policy verdict and action in `harnessStore`.
+ */
+export async function confirmAndSubmitReviewBatch(
+  repoPath: string,
+  request: ReviewBatchRequest,
+  slug: string,
+  context: { pr?: PullRequestDetail | null; existingPendingCount?: number },
+): Promise<Guarded<ReviewBatchResult> | null> {
+  const confirmation = describeReviewBatch(request, slug, context);
+  const confirmed = await askConfirm(confirmation);
+  if (!confirmed) return null;
+  const label = request.discard_pending
+    ? `pr review discard #${request.number}`
+    : `pr review ${request.verdict} #${request.number}`;
+  try {
+    const result = await invoke<Guarded<ReviewBatchResult>>("cmd_github_pr_submit_review_batch", {
+      repoPath,
+      request,
+    });
+    harnessStore.recordVerdict(result.policy, repoPath);
+    harnessStore.recordAction({ repoPath, kind: "pr-review-batch", label, ok: true });
+    return result;
+  } catch (error) {
+    harnessStore.recordAction({ repoPath, kind: "pr-review-batch", label, ok: false });
+    throw error;
+  } finally {
+    invalidateGitHubContext(repoPath);
+  }
+}
+
+export function describeThreadReply(
+  params: { number: number; body: string; pendingReviewId?: string | null },
+  slug: string,
+  context: { pr?: PullRequestDetail | null },
+): PrActionConfirmation {
+  const subject = context.pr ? `#${params.number} ${context.pr.title}` : `#${params.number}`;
+  const published = `This is published on GitHub (${slug}) under your account.`;
+  return {
+    title: "Reply to Review Thread",
+    message: [
+      params.pendingReviewId
+        ? `Add this reply to your pending review on ${subject}?`
+        : `Post this reply to the review thread on ${subject}?`,
+      `Reply text:\n${params.body.trim()}`,
+      published,
+    ].join("\n\n"),
+    confirmLabel: "Post Reply",
+    destructive: false,
+  };
+}
+
+/**
+ * Confirms and posts a reply to an existing GitHub review thread.
+ */
+export async function confirmAndReplyReviewThread(
+  repoPath: string,
+  params: { number: number; threadId: string; body: string; pendingReviewId?: string | null },
+  slug: string,
+  context: { pr?: PullRequestDetail | null },
+): Promise<Guarded<ThreadReplyResult> | null> {
+  const confirmation = describeThreadReply(params, slug, context);
+  const confirmed = await askConfirm(confirmation);
+  if (!confirmed) return null;
+  const label = `pr reply #${params.number}`;
+  try {
+    const result = await invoke<Guarded<ThreadReplyResult>>("cmd_github_pr_reply_thread", {
+      repoPath,
+      threadId: params.threadId,
+      body: params.body,
+      pendingReviewId: params.pendingReviewId ?? null,
+    });
+    harnessStore.recordVerdict(result.policy, repoPath);
+    harnessStore.recordAction({ repoPath, kind: "pr-review-reply", label, ok: true });
+    return result;
+  } catch (error) {
+    harnessStore.recordAction({ repoPath, kind: "pr-review-reply", label, ok: false });
+    throw error;
+  }
+}
+
+export function describeThreadResolve(
+  params: { number: number; resolved: boolean },
+  slug: string,
+  context: { pr?: PullRequestDetail | null },
+): PrActionConfirmation {
+  const subject = context.pr ? `#${params.number} ${context.pr.title}` : `#${params.number}`;
+  const published = `This is published on GitHub (${slug}) under your account.`;
+  return {
+    title: params.resolved ? "Resolve Review Thread" : "Unresolve Review Thread",
+    message: [
+      `${params.resolved ? "Resolve" : "Reopen"} this review thread on ${subject}?`,
+      published,
+    ].join("\n\n"),
+    confirmLabel: params.resolved ? "Resolve Thread" : "Unresolve Thread",
+    destructive: false,
+  };
+}
+
+/**
+ * Confirms and resolves or unresolves an existing GitHub review thread.
+ */
+export async function confirmAndResolveReviewThread(
+  repoPath: string,
+  params: { number: number; threadId: string; resolved: boolean },
+  slug: string,
+  context: { pr?: PullRequestDetail | null },
+): Promise<Guarded<ThreadResolveResult> | null> {
+  const confirmation = describeThreadResolve(params, slug, context);
+  const confirmed = await askConfirm(confirmation);
+  if (!confirmed) return null;
+  const label = `pr ${params.resolved ? "resolve" : "unresolve"} #${params.number}`;
+  try {
+    const result = await invoke<Guarded<ThreadResolveResult>>("cmd_github_pr_resolve_thread", {
+      repoPath,
+      threadId: params.threadId,
+      resolved: params.resolved,
+    });
+    harnessStore.recordVerdict(result.policy, repoPath);
+    harnessStore.recordAction({ repoPath, kind: "pr-review-resolve", label, ok: true });
+    return result;
+  } catch (error) {
+    harnessStore.recordAction({ repoPath, kind: "pr-review-resolve", label, ok: false });
+    throw error;
   }
 }

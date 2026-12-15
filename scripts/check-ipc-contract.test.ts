@@ -414,8 +414,19 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // cmd_workspace_import_preview. 416 + 49 = 465.
     // 473 with the crash dialog's eight commands: pending, resolve, preflight,
     // post, comment, bundle, and the two safe-mode ones.
+    // 477 with the four GitHub PR GraphQL review session commands:
+    // cmd_github_pr_review_state, cmd_github_pr_submit_review_batch,
+    // cmd_github_pr_reply_thread, and cmd_github_pr_resolve_thread.
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(473);
+    expect(found.size).toBe(477);
+    for (const prReviewCmd of [
+      "cmd_github_pr_review_state",
+      "cmd_github_pr_submit_review_batch",
+      "cmd_github_pr_reply_thread",
+      "cmd_github_pr_resolve_thread",
+    ]) {
+      expect(found.has(prReviewCmd)).toBe(true);
+    }
     for (const isoCmd of [
       "cmd_isolation_probe_backends",
       "cmd_isolation_audit_devcontainer",

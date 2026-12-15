@@ -3,6 +3,7 @@ import {
   dispatchReviewCommentsToAgent,
   formatReviewCommentsForAgent,
   reviewCommentsStore,
+  toDraftReviewCommentInput,
 } from "./reviewComments";
 
 describe("reviewCommentsStore and agent dispatch", () => {
@@ -62,6 +63,7 @@ describe("reviewCommentsStore and agent dispatch", () => {
         startLine: 7,
         endLine: 7,
         side: "new" as const,
+        target: "agent" as const,
         snippet: "+ return null;",
         note: "Should throw instead.",
         createdAt: 1,
@@ -83,5 +85,48 @@ describe("reviewCommentsStore and agent dispatch", () => {
     );
     expect(resMavi.sent).toBe(true);
     expect(sendToMavi).toHaveBeenCalledWith(expect.stringContaining("src/app.ts:7"));
+  });
+
+  it("tracks agent vs github targets, clears by target, and maps multi-line ranges to GraphQL drafts", () => {
+    const scope = "pr:/repo:1884:head";
+    reviewCommentsStore.clearScope(scope);
+
+    const agentComment = reviewCommentsStore.add({
+      scopeKey: scope,
+      filePath: "src/a.ts",
+      startLine: 10,
+      note: "Ask Mavi to refactor this.",
+    });
+    const githubComment = reviewCommentsStore.add({
+      scopeKey: scope,
+      filePath: "src/b.ts",
+      startLine: 15,
+      endLine: 20,
+      side: "old",
+      target: "github",
+      note: "Please restore this guard.",
+    });
+
+    expect(agentComment?.target).toBe("agent");
+    expect(githubComment?.target).toBe("github");
+
+    const draft = toDraftReviewCommentInput(githubComment!);
+    expect(draft).toEqual({
+      path: "src/b.ts",
+      line: 20,
+      start_line: 15,
+      side: "LEFT",
+      start_side: "LEFT",
+      body: "Please restore this guard.",
+    });
+
+    reviewCommentsStore.setTarget(scope, agentComment!.id, "github");
+    expect(reviewCommentsStore.forScope(scope).every((c) => c.target === "github")).toBe(true);
+
+    reviewCommentsStore.setTarget(scope, agentComment!.id, "agent");
+    reviewCommentsStore.clearTarget(scope, "github");
+    expect(reviewCommentsStore.forScope(scope)).toHaveLength(1);
+    expect(reviewCommentsStore.forScope(scope)[0].target).toBe("agent");
+    reviewCommentsStore.clearScope(scope);
   });
 });

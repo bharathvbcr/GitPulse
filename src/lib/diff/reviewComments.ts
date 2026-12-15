@@ -12,6 +12,7 @@ import { safeText } from "../terminal/agentPromptText";
 import { AGENT_MESSAGE_MAX_BYTES } from "../workbench/sendToAgent";
 
 export type ReviewCommentSide = "old" | "new" | "ctx";
+export type ReviewCommentTarget = "agent" | "github";
 
 export interface ReviewComment {
   readonly id: string;
@@ -20,6 +21,7 @@ export interface ReviewComment {
   readonly startLine: number;
   readonly endLine: number;
   readonly side: ReviewCommentSide;
+  readonly target: ReviewCommentTarget;
   readonly snippet: string;
   readonly note: string;
   readonly createdAt: number;
@@ -31,6 +33,7 @@ export interface AddReviewCommentInput {
   startLine: number;
   endLine?: number;
   side?: ReviewCommentSide;
+  target?: ReviewCommentTarget;
   snippet?: string;
   note: string;
 }
@@ -72,6 +75,7 @@ function createReviewCommentsStore() {
         startLine: start,
         endLine: end,
         side: input.side ?? "new",
+        target: input.target ?? "agent",
         snippet: (input.snippet ?? "").trim(),
         note,
         createdAt: Date.now(),
@@ -95,10 +99,27 @@ function createReviewCommentsStore() {
       );
       publish();
     },
+    setTarget(scopeKey: string, id: string, target: ReviewCommentTarget): void {
+      const list = byScope.get(scopeKey);
+      if (!list) return;
+      byScope.set(
+        scopeKey,
+        list.map((c) => (c.id === id ? { ...c, target } : c)),
+      );
+      publish();
+    },
     remove(scopeKey: string, id: string): void {
       const list = byScope.get(scopeKey);
       if (!list) return;
       const next = list.filter((c) => c.id !== id);
+      if (next.length === 0) byScope.delete(scopeKey);
+      else byScope.set(scopeKey, next);
+      publish();
+    },
+    clearTarget(scopeKey: string, target: ReviewCommentTarget): void {
+      const list = byScope.get(scopeKey);
+      if (!list) return;
+      const next = list.filter((c) => c.target !== target);
       if (next.length === 0) byScope.delete(scopeKey);
       else byScope.set(scopeKey, next);
       publish();
@@ -112,6 +133,30 @@ function createReviewCommentsStore() {
 }
 
 export const reviewCommentsStore = createReviewCommentsStore();
+
+/**
+ * Converts a GitHub-targeted local `ReviewComment` into the GraphQL batch
+ * draft wire shape (`DraftReviewCommentInput`).
+ */
+export function toDraftReviewCommentInput(comment: ReviewComment): {
+  path: string;
+  line: number;
+  start_line: number | null;
+  side: "LEFT" | "RIGHT";
+  start_side: "LEFT" | "RIGHT" | null;
+  body: string;
+} {
+  const side: "LEFT" | "RIGHT" = comment.side === "old" ? "LEFT" : "RIGHT";
+  const isRange = comment.endLine > comment.startLine;
+  return {
+    path: comment.filePath,
+    line: comment.endLine,
+    start_line: isRange ? comment.startLine : null,
+    side,
+    start_side: isRange ? side : null,
+    body: comment.note,
+  };
+}
 
 function formatLineAnchor(comment: ReviewComment): string {
   const safePath = safeText(comment.filePath);
