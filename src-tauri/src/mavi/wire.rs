@@ -899,6 +899,132 @@ pub(crate) fn user_message_with_attachments(
     Ok((wire_line, timeline))
 }
 
+/// Formats a user turn and optional local file attachments for text-only
+/// backends (`codex` and `acp`).
+///
+/// Enforces repository trust and strict canonical path containment inside
+/// `local_root`, translating local files/directories into bounded
+/// workspace-relative path references and rejecting inline binary blobs
+/// (such as pasted clipboard images without a workspace file path).
+pub(crate) fn backend_turn_with_attachments(
+    text: &str,
+    attachments: &[MaviAttachmentInput],
+    local_root: Option<&str>,
+) -> Result<(String, Vec<MaviAttachmentInfo>), String> {
+    let text = text.trim_end();
+    if text.trim().is_empty() && attachments.is_empty() {
+        return Err("Write a message first.".into());
+    }
+    if text.len() > MAX_TEXT_BYTES {
+        return Err("The message is longer than 256 KiB.".into());
+    }
+    if attachments.len() > MAX_ATTACHMENTS {
+        return Err(format!(
+            "Attach at most {MAX_ATTACHMENTS} items per message."
+        ));
+    }
+    if attachments.is_empty() {
+        return Ok((text.to_owned(), Vec::new()));
+    }
+
+    let root_str = local_root.ok_or_else(|| {
+        "Attachments for Codex and ACP threads require a local workspace root.".to_string()
+    })?;
+    let root_path = Path::new(root_str);
+    crate::repository_trust::require(root_path).map_err(|e| e.message().to_string())?;
+    let canonical_root = std::fs::canonicalize(root_path)
+        .map_err(|e| format!("Could not resolve workspace root: {e}"))?;
+    let canonical_root_text =
+        crate::engine::process::plain_path_text(&canonical_root.to_string_lossy());
+
+    let mut ref_lines: Vec<String> = Vec::with_capacity(attachments.len());
+    let mut timeline: Vec<MaviAttachmentInfo> = Vec::with_capacity(attachments.len());
+
+    for att in attachments {
+        if att.name.trim().is_empty() || att.name.chars().any(char::is_control) {
+            return Err("Attachment name is empty or contains invalid characters.".into());
+        }
+        let Some(raw_path) = att.path.as_deref() else {
+            return Err(format!(
+                "Attachment '{}' is an inline binary blob without a workspace file path. Save it inside the workspace and attach the file path instead.",
+                att.name
+            ));
+        };
+        validate_attachment_path(raw_path)?;
+        let candidate = Path::new(raw_path);
+        let resolved = if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else {
+            canonical_root.join(candidate)
+        };
+        let canonical = std::fs::canonicalize(&resolved).map_err(|_| {
+            format!(
+                "Attached path '{}' does not exist or cannot be accessed inside this workspace.",
+                att.name
+            )
+        })?;
+        if !canonical.starts_with(&canonical_root) {
+            return Err(format!(
+                "Attached path '{}' is outside the trusted workspace root and cannot be shared with this agent.",
+                att.name
+            ));
+        }
+        let canonical_text = crate::engine::process::plain_path_text(&canonical.to_string_lossy());
+        let rel = super::worktree::relative_text(&canonical_root_text, &canonical_text)
+            .ok_or_else(|| {
+                format!(
+                    "Attached path '{}' could not be mapped relative to the workspace root.",
+                    att.name
+                )
+            })?;
+
+        let (kind_label, warning) = match att.kind.as_str() {
+            "directory" => {
+                let clean = rel.trim_end_matches(['/', '\\']);
+                if clean.is_empty() {
+                    ref_lines.push("- ./ (directory)".into());
+                } else {
+                    ref_lines.push(format!("- {clean}/ (directory)"));
+                }
+                ("directory", None)
+            }
+            "file" => {
+                ref_lines.push(format!("- {rel} (file)"));
+                ("file", None)
+            }
+            "image" => {
+                ref_lines.push(format!("- {rel} (image path reference)"));
+                (
+                    "image",
+                    Some("Shared as a workspace-relative path reference.".into()),
+                )
+            }
+            other => return Err(format!("Unsupported attachment kind: {other}")),
+        };
+
+        timeline.push(MaviAttachmentInfo {
+            path: Some(canonical_text),
+            name: att.name.clone(),
+            kind: kind_label.to_owned(),
+            mime_type: att.mime_type.clone(),
+            size_bytes: att.size_bytes,
+            preview_data_url: None,
+            warning,
+        });
+    }
+
+    let refs_block = format!("Attached workspace files:\n{}", ref_lines.join("\n"));
+    let prompt_text = if text.trim().is_empty() {
+        refs_block
+    } else {
+        format!("{text}\n\n{refs_block}")
+    };
+    if prompt_text.len() > MAX_TEXT_BYTES {
+        return Err("The message and attachment references exceed 256 KiB.".into());
+    }
+    Ok((prompt_text, timeline))
+}
+
 /// A user turn.
 #[allow(dead_code)]
 pub(crate) fn user_message(text: &str) -> Result<String, String> {
@@ -1995,6 +2121,88 @@ mod tests {
         assert_eq!(
             classify(r#"{"type":"control_response","response":{"subtype":"success"}}"#).0,
             Signal::None
+        );
+    }
+
+    #[test]
+    fn backend_turn_attachments_format_workspace_relative_and_reject_escapes_or_blobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let _ = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&root)
+            .status()
+            .unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let inside = root.join("src/main.rs");
+        std::fs::write(&inside, "fn main() {}\n").unwrap();
+
+        let outside_dir = tempfile::tempdir().unwrap();
+        let outside = outside_dir.path().join("secret.txt");
+        std::fs::write(&outside, "secret").unwrap();
+
+        let root_str = root.to_string_lossy().into_owned();
+
+        // Untrusted repository root must be rejected before exposing paths.
+        let att_inside = MaviAttachmentInput {
+            path: Some(inside.to_string_lossy().into_owned()),
+            name: "main.rs".into(),
+            kind: "file".into(),
+            mime_type: None,
+            size_bytes: Some(13),
+            data_base64: None,
+        };
+        let untrusted_err =
+            backend_turn_with_attachments("check this", &[att_inside.clone()], Some(&root_str))
+                .unwrap_err();
+        assert!(
+            untrusted_err.to_lowercase().contains("trust")
+                || untrusted_err.to_lowercase().contains("approv"),
+            "expected trust error, got: {untrusted_err}"
+        );
+
+        // Trust the root and verify workspace-relative formatting.
+        let preview = crate::repository_trust::inspect(&root_str).unwrap();
+        crate::repository_trust::grant(&root_str, &preview.identity, false).unwrap();
+        let (prompt, timeline) =
+            backend_turn_with_attachments("check this", &[att_inside], Some(&root_str)).unwrap();
+        assert!(prompt.contains("check this"));
+        assert!(prompt.contains("Attached workspace files:"));
+        assert!(prompt.contains("- src/main.rs (file)"));
+        assert_eq!(timeline.len(), 1);
+        assert_eq!(timeline[0].name, "main.rs");
+
+        // Reject inline binary blobs without a workspace file path.
+        let blob = MaviAttachmentInput {
+            path: None,
+            name: "clipboard.png".into(),
+            kind: "image".into(),
+            mime_type: Some("image/png".into()),
+            size_bytes: Some(42),
+            data_base64: Some("AAAA".into()),
+        };
+        let blob_err =
+            backend_turn_with_attachments("see image", &[blob], Some(&root_str)).unwrap_err();
+        assert!(
+            blob_err.contains("inline binary blob"),
+            "expected binary blob refusal, got: {blob_err}"
+        );
+
+        // Reject paths escaping the workspace root.
+        let att_outside = MaviAttachmentInput {
+            path: Some(outside.to_string_lossy().into_owned()),
+            name: "secret.txt".into(),
+            kind: "file".into(),
+            mime_type: None,
+            size_bytes: Some(6),
+            data_base64: None,
+        };
+        let escape_err =
+            backend_turn_with_attachments("read outside", &[att_outside], Some(&root_str))
+                .unwrap_err();
+        assert!(
+            escape_err.contains("outside the trusted workspace root"),
+            "expected containment error, got: {escape_err}"
         );
     }
 }

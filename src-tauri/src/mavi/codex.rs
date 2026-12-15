@@ -534,6 +534,9 @@ pub(crate) enum BackendControl {
     },
     Interrupt,
     Stop,
+    /// Stops the current backend process so the host can spawn a replacement
+    /// with updated policy/mode without ending the `Session` timeline.
+    StopForRestart(std::sync::mpsc::SyncSender<()>),
 }
 
 /// Spawns a background driver thread running a `CodexAppServerClient` session
@@ -634,6 +637,7 @@ pub(crate) fn spawn_codex_driver(
             });
 
             let mut stopped = false;
+            let mut restarting: Option<std::sync::mpsc::SyncSender<()>> = None;
             while let Some(cmd) = ctrl_rx.recv().await {
                 match cmd {
                     BackendControl::SendTurn { text } => {
@@ -683,16 +687,24 @@ pub(crate) fn spawn_codex_driver(
                         stopped = true;
                         break;
                     }
+                    BackendControl::StopForRestart(done_tx) => {
+                        restarting = Some(done_tx);
+                        break;
+                    }
                 }
             }
 
             notif_task.abort();
             appr_task.abort();
             client.shutdown().await;
-            let _ = msg_tx.send(super::session::Msg::Exit((
-                if stopped { "stopped" } else { "ended" }.to_string(),
-                stopped,
-            )));
+            if let Some(done_tx) = restarting {
+                let _ = done_tx.send(());
+            } else {
+                let _ = msg_tx.send(super::session::Msg::Exit((
+                    if stopped { "stopped" } else { "ended" }.to_string(),
+                    stopped,
+                )));
+            }
         });
     })
     .map_err(|e| e.to_string())?;
@@ -782,6 +794,7 @@ pub(crate) fn spawn_acp_driver(
             });
 
             let mut stopped = false;
+            let mut restarting: Option<std::sync::mpsc::SyncSender<()>> = None;
             while let Some(cmd) = ctrl_rx.recv().await {
                 match cmd {
                     BackendControl::SendTurn { text } => {
@@ -862,15 +875,23 @@ pub(crate) fn spawn_acp_driver(
                         stopped = true;
                         break;
                     }
+                    BackendControl::StopForRestart(done_tx) => {
+                        restarting = Some(done_tx);
+                        break;
+                    }
                 }
             }
 
             ev_task.abort();
             client.shutdown().await;
-            let _ = msg_tx.send(super::session::Msg::Exit((
-                if stopped { "stopped" } else { "ended" }.to_string(),
-                stopped,
-            )));
+            if let Some(done_tx) = restarting {
+                let _ = done_tx.send(());
+            } else {
+                let _ = msg_tx.send(super::session::Msg::Exit((
+                    if stopped { "stopped" } else { "ended" }.to_string(),
+                    stopped,
+                )));
+            }
         });
     })
     .map_err(|e| e.to_string())?;

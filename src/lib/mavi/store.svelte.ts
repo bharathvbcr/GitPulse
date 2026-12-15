@@ -32,6 +32,7 @@ import {
 } from "./threads";
 import type {
   MaviAttachmentDraft,
+  MaviBackend,
   MaviEntry,
   MaviSummary,
   MaviSummaryEngine,
@@ -190,8 +191,20 @@ export interface NewThreadOptions {
   mode: MaviModeId;
   acknowledged?: boolean;
   model?: string;
+  /** Backend runtime (`claude`, `codex`, or `acp`). Defaults to `"claude"`. */
+  backend?: MaviBackend;
+  /** Custom launcher profile id when `backend === "acp"`. */
+  launcherId?: string | null;
+  /** Parent thread key when created via a cross-backend forked handoff. */
+  parentThreadKey?: string | null;
+  /** Explicit thread title (falls back to `firstMessage` / attachments). */
+  title?: string;
   firstMessage: string;
   attachments?: readonly MaviAttachmentDraft[];
+  /** Shared context chips (such as a handoff brief) staged on the new thread. */
+  initialSharedContext?: readonly SharedContext[];
+  /** When false, stages `firstMessage` and `attachments` as composer drafts instead of sending immediately. */
+  sendFirstMessage?: boolean;
   /** The pane the thread opens in; the focused one when absent. */
   paneId?: string;
 }
@@ -580,16 +593,19 @@ class MaviStore {
         : { host: options.target.host, dir: options.target.dir, mode: options.mode };
     if (options.acknowledged) request.acknowledged = true;
     if (options.model) request.model = options.model;
+    if (options.backend && options.backend !== "claude") request.backend = options.backend;
+    if (options.backend === "acp" && options.launcherId) request.launcherId = options.launcherId;
     // The key exists before the agent does: the host names the agent's tabs by it.
     const threadKey = newKey();
     request.threadKey = threadKey;
     const summary = await maviClient.start(request);
     const target: MaviTarget = summary.target;
+    const backend: MaviBackend = options.backend ?? summary.backend ?? "claude";
     const now = Date.now();
     const record: ThreadRecord = {
       key: threadKey,
       sessionId: summary.id,
-      title: titleFrom(options.firstMessage || fallbackTitleForAttachments(options.attachments)),
+      title: options.title?.trim() || titleFrom(options.firstMessage || fallbackTitleForAttachments(options.attachments)),
       target,
       mode: options.mode,
       model: options.model ?? null,
@@ -598,14 +614,29 @@ class MaviStore {
       lastActivityAt: now,
       seenAt: now,
       movedToTerminalAt: null,
+      backend,
+      ...(backend === "acp" && options.launcherId ? { launcherId: options.launcherId } : {}),
+      ...(options.parentThreadKey ? { parentThreadKey: options.parentThreadKey } : {}),
     };
     this.records = [record, ...this.records];
     this.summaries[summary.id] = summary;
     this.timelines[record.key] = emptyThread();
+    if (options.initialSharedContext?.length) {
+      this.sharedContext[record.key] = options.initialSharedContext.map((c) => ({
+        ...c,
+        text: clipSharedText(c.text),
+      }));
+    }
     this.#persist();
     this.#place(record.key, paneId);
     // Anything the agent printed before the record existed (a startup hook).
     await this.#load(record);
+    if (options.sendFirstMessage === false) {
+      if (options.firstMessage) this.drafts[record.key] = options.firstMessage;
+      if (options.attachments?.length) this.draftAttachments[record.key] = [...options.attachments];
+      this.#saveUnsent();
+      return record.key;
+    }
     try {
       await this.send(record.key, options.firstMessage, options.attachments);
     } catch (error) {
@@ -630,13 +661,15 @@ class MaviStore {
         : { host: record.target.host, dir: record.target.dir, mode: record.mode as MaviModeId };
     if (record.conversationId) base.resume = record.conversationId;
     if (record.model) base.model = record.model;
+    if (record.backend && record.backend !== "claude") base.backend = record.backend;
+    if (record.backend === "acp" && record.launcherId) base.launcherId = record.launcherId;
     if (acknowledged) base.acknowledged = true;
     base.threadKey = key;
     delete this.errors[key];
     const summary = await maviClient.start(base);
     record.sessionId = summary.id;
     this.summaries[summary.id] = summary;
-    if (record.conversationId) {
+    if (record.conversationId && (record.backend ?? "claude") === "claude") {
       // The host seeds the conversation's earlier turns from Claude Code's
       // transcript into the new session, so the timeline is rebuilt from that
       // replay instead of keeping this run's partial copy beside it.
@@ -821,6 +854,32 @@ class MaviStore {
     const left = (this.sharedContext[key] ?? []).filter((c) => c.id !== id);
     if (left.length > 0) this.sharedContext[key] = left;
     else delete this.sharedContext[key];
+  }
+
+  /** Updates the text of a staged shared context chip (e.g. an edited handoff brief). */
+  updateSharedContext(key: string, id: string, text: string): void {
+    const current = this.sharedContext[key];
+    if (!current) return;
+    const clipped = clipSharedText(text);
+    this.sharedContext[key] = current.map((c) => (c.id === id ? { ...c, text: clipped } : c));
+  }
+
+  /** Stages a pre-built shared context packet (such as a host handoff brief) on a thread. */
+  stageSharedContext(
+    toKey: string,
+    packet: Omit<SharedContext, "id" | "createdAt">,
+  ): SharedContext {
+    const context: SharedContext = {
+      id: newKey(),
+      fromKey: packet.fromKey,
+      fromTitle: packet.fromTitle,
+      kind: packet.kind,
+      text: clipSharedText(packet.text),
+      createdAt: Date.now(),
+    };
+    const others = (this.sharedContext[toKey] ?? []).filter((c) => c.fromKey !== packet.fromKey);
+    this.sharedContext[toKey] = [...others.slice(-(MAX_SHARED_CONTEXTS - 1)), context];
+    return context;
   }
 
   unqueue(key: string, index: number): void {

@@ -27,7 +27,7 @@ export type MaviDensity = "compact" | "comfortable" | "spacious";
 export type MaviTextSize = "sm" | "md" | "lg";
 export type MaviSendKey = "enter" | "mod_enter";
 export type MaviMessageStyle = "bubbles" | "editorial";
-export type MaviDefaultAgent = "claude" | "agy";
+export type MaviDefaultAgent = "claude" | "codex" | "acp" | "agy";
 export type MaviSummaryEngine = "claude" | "ai";
 
 export interface MaviPrefs {
@@ -44,6 +44,7 @@ export interface MaviPrefs {
   sendKey: MaviSendKey;
   messageStyle: MaviMessageStyle;
   defaultAgent: MaviDefaultAgent;
+  defaultAcpLauncherId?: string | null;
   summarizeOnEnd: boolean;
   summaryEngine: MaviSummaryEngine;
   summaryModel: string;
@@ -134,7 +135,7 @@ function isMessageStyle(value: unknown): value is MaviMessageStyle {
 }
 
 function isDefaultAgent(value: unknown): value is MaviDefaultAgent {
-  return value === "claude" || value === "agy";
+  return value === "claude" || value === "codex" || value === "acp" || value === "agy";
 }
 
 function isSummaryEngine(value: unknown): value is MaviSummaryEngine {
@@ -174,6 +175,9 @@ export function parseMaviPrefs(raw: unknown): MaviPrefs {
     sendKey: isSendKey(obj.sendKey) ? obj.sendKey : MAVI_PREF_DEFAULTS.sendKey,
     messageStyle: isMessageStyle(obj.messageStyle) ? obj.messageStyle : MAVI_PREF_DEFAULTS.messageStyle,
     defaultAgent: isDefaultAgent(obj.defaultAgent) ? obj.defaultAgent : MAVI_PREF_DEFAULTS.defaultAgent,
+    ...(typeof obj.defaultAcpLauncherId === "string" && obj.defaultAcpLauncherId.trim().length > 0
+      ? { defaultAcpLauncherId: obj.defaultAcpLauncherId.trim().slice(0, 128) }
+      : {}),
     summarizeOnEnd: parseBool(obj.summarizeOnEnd, MAVI_PREF_DEFAULTS.summarizeOnEnd),
     summaryEngine: isSummaryEngine(obj.summaryEngine) ? obj.summaryEngine : MAVI_PREF_DEFAULTS.summaryEngine,
     summaryModel: isValidSummaryModel(obj.summaryModel) ? obj.summaryModel : MAVI_PREF_DEFAULTS.summaryModel,
@@ -312,6 +316,16 @@ export class MaviPrefsStore {
   }
   set defaultAgent(value: MaviDefaultAgent) {
     this.#state.defaultAgent = isDefaultAgent(value) ? value : MAVI_PREF_DEFAULTS.defaultAgent;
+    this.#persist();
+  }
+
+  get defaultAcpLauncherId(): string | null {
+    return this.#state.defaultAcpLauncherId ?? null;
+  }
+  set defaultAcpLauncherId(value: string | null) {
+    const trimmed = value?.trim() || null;
+    if (trimmed) this.#state.defaultAcpLauncherId = trimmed.slice(0, 128);
+    else delete this.#state.defaultAcpLauncherId;
     this.#persist();
   }
 

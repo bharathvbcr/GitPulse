@@ -26,7 +26,7 @@ export const MAX_SHARED_CONTEXTS = 3;
  */
 export const MAX_SHARED_BYTES = 160 * 1024;
 
-export type SharedContextKind = "summary" | "transcript";
+export type SharedContextKind = "summary" | "transcript" | "handoff";
 
 export interface SharedContext {
   readonly id: string;
@@ -45,7 +45,7 @@ export interface ParsedSharedContext {
 }
 
 const TAG = "shared-context";
-const BLOCK = new RegExp(`^\\s*<${TAG} from="([^"\\n]*)" kind="(summary|transcript)">\\n([\\s\\S]*?)\\n</${TAG}>`);
+const BLOCK = new RegExp(`^\\s*<${TAG} from="([^"\\n]*)" kind="(summary|transcript|handoff)">\\n([\\s\\S]*?)\\n</${TAG}>`);
 
 /** A title as an attribute value: one line, no quote or angle bracket, bounded. */
 function attribute(value: string): string {
@@ -97,5 +97,6 @@ export function sharedContextBytes(contexts: readonly SharedContext[]): number {
 }
 
 export function sharedContextLabel(kind: SharedContextKind): string {
+  if (kind === "handoff") return "handoff brief";
   return kind === "summary" ? "work summary" : "conversation";
 }

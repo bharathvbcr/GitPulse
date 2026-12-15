@@ -206,6 +206,17 @@ pub(crate) struct ReconnectPolicy {
     pub factory: ReconnectFactory,
 }
 
+#[derive(Clone)]
+pub(crate) enum BackendRestartConfig {
+    Codex {
+        config: crate::remote::codex_app_server::CodexLaunchConfig,
+    },
+    Acp {
+        config: crate::acp::AcpLaunchConfig,
+        cwd: String,
+    },
+}
+
 pub(crate) struct Session {
     pub id: String,
     pub backend: MaviBackend,
@@ -229,6 +240,7 @@ pub(crate) struct Session {
     events: Mutex<Option<mpsc::Sender<Msg>>>,
     stdin: Arc<Mutex<Option<mpsc::Sender<String>>>>,
     backend_ctrl: Mutex<Option<tokio::sync::mpsc::UnboundedSender<super::codex::BackendControl>>>,
+    backend_restart: Option<BackendRestartConfig>,
     core: Mutex<Core>,
     /// What this thread last told the notification hub it stands asking for
     /// (`super::alerts`). Its own lock, taken before `core` and held while
@@ -329,6 +341,7 @@ impl Session {
             events: Mutex::new(None),
             stdin: Arc::new(Mutex::new(Some(stdin_tx))),
             backend_ctrl: Mutex::new(None),
+            backend_restart: None,
             core: Mutex::new(Core {
                 mode,
                 ring: VecDeque::new(),
@@ -413,6 +426,9 @@ impl Session {
             emit,
             resumed.clone(),
             ctrl_tx,
+            Some(BackendRestartConfig::Codex {
+                config: config.clone(),
+            }),
         )?;
         super::codex::spawn_codex_driver(config, model, resumed, msg_tx, ctrl_rx)?;
         Ok(session)
@@ -439,6 +455,10 @@ impl Session {
             emit,
             None,
             ctrl_tx,
+            Some(BackendRestartConfig::Acp {
+                config: config.clone(),
+                cwd: cwd.clone(),
+            }),
         )?;
         super::codex::spawn_acp_driver(config, cwd, model, msg_tx, ctrl_rx)?;
         Ok(session)
@@ -454,6 +474,7 @@ impl Session {
         emit: Emit,
         resumed: Option<String>,
         ctrl_tx: tokio::sync::mpsc::UnboundedSender<super::codex::BackendControl>,
+        backend_restart: Option<BackendRestartConfig>,
     ) -> Result<(Arc<Session>, mpsc::Sender<Msg>), String> {
         let now = now_ms();
         let session = Arc::new(Session {
@@ -470,6 +491,7 @@ impl Session {
             events: Mutex::new(None),
             stdin: Arc::new(Mutex::new(None)),
             backend_ctrl: Mutex::new(Some(ctrl_tx)),
+            backend_restart,
             core: Mutex::new(Core {
                 mode,
                 ring: VecDeque::new(),
@@ -861,20 +883,19 @@ impl Session {
         text: &str,
         attachments: &[wire::MaviAttachmentInput],
     ) -> Result<u64, String> {
-        // A Codex or ACP backend takes a turn as text only: refuse attachments
-        // rather than send the turn without them.
-        if self.has_backend_ctrl() && !attachments.is_empty() {
-            return Err(
-                "Attachments reach only Claude threads; this thread's agent cannot receive them."
-                    .into(),
-            );
-        }
         let local_root = match &self.target {
             MaviTarget::Local { root } => Some(root.as_str()),
             MaviTarget::Ssh { .. } => None,
         };
-        let (line, timeline_attachments) =
-            wire::user_message_with_attachments(text, attachments, local_root)?;
+        let (claude_line, backend_text, timeline_attachments) = if self.has_backend_ctrl() {
+            let (prompt, timeline) =
+                wire::backend_turn_with_attachments(text, attachments, local_root)?;
+            (None, Some(prompt), timeline)
+        } else {
+            let (line, timeline) =
+                wire::user_message_with_attachments(text, attachments, local_root)?;
+            (Some(line), None, timeline)
+        };
         let started = std::time::Instant::now();
         loop {
             let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
@@ -928,10 +949,10 @@ impl Session {
         self.note("mavi_user", note);
         let deliver = if self.has_backend_ctrl() {
             self.send_backend(super::codex::BackendControl::SendTurn {
-                text: text.trim_end().to_owned(),
+                text: backend_text.unwrap_or_else(|| text.trim_end().to_owned()),
             })
         } else {
-            self.write(line)
+            self.write(claude_line.expect("claude line built"))
         };
         if let Err(e) = deliver {
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
@@ -1028,30 +1049,154 @@ impl Session {
         Ok(())
     }
 
-    /// Changes the running agent's permission mode via `control_request`
-    /// `set_permission_mode`, waiting for the processor thread to apply Claude
-    /// Code's `control_response` before returning the updated `MaviSummary`.
+    /// Changes the running agent's permission mode.
+    ///
+    /// For Claude Code, sends a live `set_permission_mode` control request.
+    /// For Codex and ACP, performs a host-coordinated restart between turns
+    /// (allowed only while `ready` or `idle`, never during `working` or
+    /// `approval`), preserving the visible timeline ring and emitting
+    /// `mavi_mode`.
     pub(crate) fn set_mode(
         &self,
         mavi_mode: String,
         wire_mode: &'static str,
     ) -> Result<MaviSummary, String> {
-        self.set_mode_with_timeout(mavi_mode, wire_mode, CONTROL_TIMEOUT)
+        self.set_mode_acknowledged(mavi_mode, wire_mode, false)
     }
 
+    pub(crate) fn set_mode_acknowledged(
+        &self,
+        mavi_mode: String,
+        wire_mode: &'static str,
+        acknowledged: bool,
+    ) -> Result<MaviSummary, String> {
+        self.set_mode_with_timeout_acknowledged(mavi_mode, wire_mode, acknowledged, CONTROL_TIMEOUT)
+    }
+
+    fn restart_backend_for_mode(
+        &self,
+        mavi_mode: String,
+        acknowledged: bool,
+        timeout: Duration,
+    ) -> Result<MaviSummary, String> {
+        let (approval_policy, sandbox_mode) =
+            super::codex::codex_policy_for_mode(&mavi_mode, acknowledged)?;
+        let restart_cfg = self.backend_restart.clone().ok_or_else(|| {
+            "This thread's backend cannot restart to apply a new permission mode.".to_string()
+        })?;
+        let resume_id = {
+            let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            match core.phase {
+                MaviPhase::Ended => {
+                    return Err("The agent has ended. Choose the mode and resume.".into());
+                }
+                MaviPhase::Working => {
+                    return Err(
+                        "Wait for the current turn to finish before changing permission mode."
+                            .into(),
+                    );
+                }
+                MaviPhase::Approval => {
+                    return Err(
+                        "Answer the open permission request before changing permission mode."
+                            .into(),
+                    );
+                }
+                MaviPhase::Ready | MaviPhase::Idle => {}
+            }
+            if core.finishing || core.pending.len() > 0 {
+                return Err(
+                    "Wait for the current turn to finish before changing permission mode.".into(),
+                );
+            }
+            if core.mode == mavi_mode {
+                return Ok(self.summary_of(&core));
+            }
+            core.conversation_id
+                .clone()
+                .or_else(|| self.resumed.clone())
+        };
+
+        let msg_tx = self
+            .events
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .ok_or_else(|| "The agent has ended. Choose the mode and resume.".to_string())?;
+
+        // Ask the existing backend driver to shut down cleanly without
+        // emitting `Msg::Exit` so the Session timeline stays intact.
+        let old_ctrl = self
+            .backend_ctrl
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some(tx) = old_ctrl {
+            let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
+            if tx
+                .send(super::codex::BackendControl::StopForRestart(done_tx))
+                .is_ok()
+            {
+                let _ = done_rx.recv_timeout(timeout);
+            }
+        }
+
+        let (ctrl_tx, ctrl_rx) =
+            tokio::sync::mpsc::unbounded_channel::<super::codex::BackendControl>();
+        match restart_cfg {
+            BackendRestartConfig::Codex { mut config } => {
+                config.approval_policy = approval_policy;
+                config.sandbox_mode = sandbox_mode;
+                super::codex::spawn_codex_driver(
+                    config,
+                    self.model.clone(),
+                    resume_id,
+                    msg_tx,
+                    ctrl_rx,
+                )?;
+            }
+            BackendRestartConfig::Acp { config, cwd } => {
+                super::codex::spawn_acp_driver(config, cwd, self.model.clone(), msg_tx, ctrl_rx)?;
+            }
+        }
+
+        *self.backend_ctrl.lock().unwrap_or_else(|p| p.into_inner()) = Some(ctrl_tx);
+        let summary = {
+            let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+            core.mode = mavi_mode.clone();
+            core.last_activity_ms = now_ms();
+            self.summary_of(&core)
+        };
+        self.note(
+            "mavi_mode",
+            json!({
+                "mode": mavi_mode,
+                "restarted": true,
+            }),
+        );
+        self.emit_status();
+        Ok(summary)
+    }
+
+    #[cfg(test)]
     fn set_mode_with_timeout(
         &self,
         mavi_mode: String,
         wire_mode: &'static str,
         timeout: Duration,
     ) -> Result<MaviSummary, String> {
-        // `set_permission_mode` is a Claude Code control request; a Codex or
-        // ACP backend has no live switch, so its mode is chosen at start.
+        self.set_mode_with_timeout_acknowledged(mavi_mode, wire_mode, false, timeout)
+    }
+
+    fn set_mode_with_timeout_acknowledged(
+        &self,
+        mavi_mode: String,
+        wire_mode: &'static str,
+        acknowledged: bool,
+        timeout: Duration,
+    ) -> Result<MaviSummary, String> {
         if self.has_backend_ctrl() {
-            return Err(
-                "This thread's agent cannot change mode while running. Stop it and resume in the new mode."
-                    .into(),
-            );
+            return self.restart_backend_for_mode(mavi_mode, acknowledged, timeout);
         }
         let (request_id, rx) = {
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
@@ -3320,6 +3465,175 @@ done
                 })
         });
         assert!(has_turn_files);
+
+        session.stop();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || { session.summary().phase == MaviPhase::Ended }
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_live_mode_switch_restarts_between_turns_and_preserves_timeline() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use crate::remote::codex_app_server::{
+            CodexApprovalPolicy, CodexLaunchConfig, CodexSandboxMode,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let launches_file = root.join("launches.jsonl");
+        let script = root.join("fake-codex-mode.py");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/usr/bin/env python3
+import json, sys
+launches_path = {launches_path:?}
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":req_id,"result":{{"userAgent":"fake-codex"}}}}) + "\n")
+        sys.stdout.flush()
+    elif method in ("thread/start", "thread/resume"):
+        with open(launches_path, "a") as fh:
+            fh.write(json.dumps({{"method": method, "params": msg.get("params")}}) + "\n")
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":req_id,"result":{{"thread":{{"id":"thr-codex-mode-1"}}}}}}) + "\n")
+        sys.stdout.flush()
+    elif method == "turn/start":
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":req_id,"result":{{"turn":{{"id":"turn-1"}}}}}}) + "\n")
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","method":"turn/started","params":{{"turn":{{"id":"turn-1"}}}}}}) + "\n")
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","id":88,"method":"item/commandExecution/requestApproval","params":{{"itemId":"cmd-88","command":"echo hi","cwd":"."}}}}) + "\n")
+        sys.stdout.flush()
+    elif req_id == 88 and "result" in msg:
+        sys.stdout.write(json.dumps({{"jsonrpc":"2.0","method":"turn/completed","params":{{"turn":{{"id":"turn-1","status":"completed"}}}}}}) + "\n")
+        sys.stdout.flush()
+"#,
+                launches_path = launches_file.to_string_lossy().as_ref()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cfg = CodexLaunchConfig {
+            program: script,
+            args: vec![],
+            cwd: root.clone(),
+            approval_policy: CodexApprovalPolicy::OnRequest,
+            sandbox_mode: CodexSandboxMode::WorkspaceWrite,
+            rpc_timeout: Duration::from_secs(5),
+        };
+        let (emit, seen) = collector();
+        let session = Session::spawn_codex(
+            "mavi-codex-mode".into(),
+            MaviTarget::Local {
+                root: root.to_string_lossy().into_owned(),
+            },
+            "ask".into(),
+            Some("gpt-5-codex".into()),
+            cfg,
+            emit,
+            None,
+        )
+        .unwrap();
+
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || {
+                let s = session.summary();
+                s.conversation_id.as_deref() == Some("thr-codex-mode-1")
+                    && s.phase == MaviPhase::Ready
+            }
+        ));
+
+        // Bypass without acknowledgement is rejected.
+        let err = session
+            .set_mode_acknowledged("bypass".to_string(), "bypassPermissions", false)
+            .unwrap_err();
+        assert!(err.to_lowercase().contains("acknowledge"));
+
+        // Live mode switch while Ready restarts with resume_id and updates summary + emits mavi_mode.
+        let updated = session
+            .set_mode_acknowledged("edit".to_string(), "acceptEdits", false)
+            .unwrap();
+        assert_eq!(updated.mode, "edit");
+        assert_eq!(session.summary().mode, "edit");
+        assert_eq!(session.summary().phase, MaviPhase::Ready);
+
+        // Start a turn that pauses for approval; mode switching must be refused during Approval.
+        session.send("Run check").unwrap();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || { session.summary().phase == MaviPhase::Approval }
+        ));
+        let busy_err = session
+            .set_mode_acknowledged("plan".to_string(), "plan", false)
+            .unwrap_err();
+        assert!(busy_err.contains("Answer the open permission request"));
+
+        // Finish turn, then switch to bypass with acknowledgement.
+        session
+            .answer("cmd-88", wire::Decision::Allow, None)
+            .unwrap();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || { session.summary().phase == MaviPhase::Idle }
+        ));
+        let bypass_summary = session
+            .set_mode_acknowledged("bypass".to_string(), "bypassPermissions", true)
+            .unwrap();
+        assert_eq!(bypass_summary.mode, "bypass");
+
+        // Timeline kept the turn and emitted mavi_mode entries.
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || {
+                let (replay, _) = session.replay(0);
+                replay
+                    .iter()
+                    .any(|e| e.line.contains("\"mavi_mode\"") && e.line.contains("\"edit\""))
+                    && replay
+                        .iter()
+                        .any(|e| e.line.contains("\"mavi_mode\"") && e.line.contains("\"bypass\""))
+            }
+        ));
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || {
+                seen.lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(n, v)| *n == EVENT && v["entries"].to_string().contains("mavi_mode"))
+            }
+        ));
+
+        // Verify launches recorded thread/resume with bypass policies.
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || {
+                std::fs::read_to_string(&launches_file)
+                    .map(|s| s.lines().count() >= 3)
+                    .unwrap_or(false)
+            }
+        ));
+        let launches: Vec<Value> = std::fs::read_to_string(&launches_file)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(launches.len() >= 3);
+        let last = launches.last().unwrap();
+        assert_eq!(last["method"], "thread/resume");
+        assert_eq!(last["params"]["threadId"], "thr-codex-mode-1");
+        assert_eq!(last["params"]["approvalPolicy"], "never");
+        assert_eq!(last["params"]["sandbox"], "danger-full-access");
 
         session.stop();
         assert!(crate::test_support::wait_until(

@@ -248,6 +248,7 @@ describe("buildAgentModelOptions & filterAgentModels", () => {
     const defaults = options.filter((o) => o.isAgentDefault);
     expect(defaults.map((d) => ({ agent: d.agent, label: d.label, model: d.model }))).toEqual([
       { agent: "claude", label: "Claude Code", model: null },
+      { agent: "codex", label: "Codex", model: null },
       { agent: "agy", label: "Antigravity", model: null },
     ]);
 
@@ -258,6 +259,31 @@ describe("buildAgentModelOptions & filterAgentModels", () => {
     const agyModels = options.filter((o) => o.agent === "agy" && !o.isAgentDefault);
     expect(agyModels.map((o) => o.model)).toEqual(["gemini-2.5-pro", "claude-sonnet-4-thinking"]);
     expect(agyModels[1]?.label).toBe("claude-sonnet-4-thinking");
+  });
+
+  it("includes Codex catalog models and ACP custom launcher profiles", () => {
+    const options = buildAgentModelOptions({
+      codex: [
+        { id: "o3", label: "OpenAI o3" },
+        { id: "o3", label: "Duplicate" },
+      ],
+      acp: [
+        { id: "acp-zed", name: "Zed ACP", binary: "zed-acp" },
+        { id: "acp-goose", name: "Goose", binary: "goose-acp" },
+      ],
+    });
+
+    const codexModels = options.filter((o) => o.agent === "codex" && !o.isAgentDefault);
+    expect(codexModels.map((o) => ({ id: o.id, model: o.model, label: o.label }))).toEqual([
+      { id: "codex:o3", model: "o3", label: "OpenAI o3" },
+    ]);
+
+    const acpOpts = options.filter((o) => o.agent === "acp");
+    expect(acpOpts.map((o) => ({ id: o.id, launcherId: o.launcherId, label: o.label, detail: o.detail }))).toEqual([
+      { id: "acp:acp-zed", launcherId: "acp-zed", label: "Zed ACP", detail: "ACP profile (zed-acp)" },
+      { id: "acp:acp-goose", launcherId: "acp-goose", label: "Goose", detail: "ACP profile (goose-acp)" },
+    ]);
+    expect(filterAgentModels(options, "zed").map((o) => o.id)).toEqual(["acp:acp-zed"]);
   });
 
   it("still provides Claude fallback aliases and Antigravity default when catalogs are empty", () => {

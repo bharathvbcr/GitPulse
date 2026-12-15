@@ -8,11 +8,18 @@
    * title) and removed after a confirmation that says what removal ends.
    */
   import { tick } from "svelte";
-  import { Columns2, Plus, Server, Laptop, Trash2, Pencil, Search, X, MessagesSquare } from "@lucide/svelte";
+  import { Columns2, GitFork, Plus, Server, Laptop, Trash2, Pencil, Search, X, MessagesSquare } from "@lucide/svelte";
   import { askConfirm } from "../../stores/modalStore";
   import { maviStore } from "../../mavi/store.svelte";
   import { stepRailThreadKey } from "../../mavi/triageJump";
-  import { STATUS_LABEL, STATUS_PRIORITY, statusTone, targetLabel, type ThreadRecord } from "../../mavi/threads";
+  import {
+    STATUS_LABEL,
+    STATUS_PRIORITY,
+    backendBadgeLabel,
+    statusTone,
+    targetLabel,
+    type ThreadRecord,
+  } from "../../mavi/threads";
   import { formatAge } from "../../storage/format";
   import { createAdaptiveTimer } from "../../runtime/adaptiveTimer";
 
@@ -35,7 +42,8 @@
       const label = targetLabel(record.target);
       if (tokens.length > 0) {
         const statusText = STATUS_LABEL[maviStore.status(record)].toLowerCase();
-        const haystack = `${record.title.toLowerCase()} ${label.toLowerCase()} ${statusText}`;
+        const backendText = backendBadgeLabel(record.backend, record.launcherId).toLowerCase();
+        const haystack = `${record.title.toLowerCase()} ${label.toLowerCase()} ${statusText} ${backendText}`;
         if (!tokens.every((token) => haystack.includes(token))) continue;
       }
       const key = `${record.target.kind}:${label}`;
@@ -116,13 +124,16 @@
   async function remove(record: ThreadRecord) {
     const summary = maviStore.summaryOf(record);
     const live = !!summary && summary.phase !== "ended";
+    const isClaude = (record.backend ?? "claude") === "claude";
     const ok = await askConfirm({
       title: "Remove this thread",
       message:
         `Removes “${record.title}” from Mavi's list` +
         (live ? " and ends its agent" : "") +
-        ". Claude Code keeps the conversation's transcript" +
-        (record.conversationId ? `, so it can still be resumed in a terminal with its id ${record.conversationId}.` : "."),
+        (isClaude
+          ? ". Claude Code keeps the conversation's transcript" +
+            (record.conversationId ? `, so it can still be resumed in a terminal with its id ${record.conversationId}.` : ".")
+          : "."),
       confirmLabel: "Remove",
     });
     if (ok) maviStore.forget(record.key);
@@ -248,9 +259,35 @@
               >
                 <span class="mavi-dot mt-1.5" class:animate-pulse={tone === "accent"} data-tone={tone} aria-hidden="true"></span>
                 <span class="min-w-0 flex-1">
-                  <span class="block truncate text-xs text-textPrimary">{record.title}</span>
-                  <span class="block text-micro" class:text-warn={tone === "warn"} class:text-danger={tone === "danger"} class:text-textMuted={tone !== "warn" && tone !== "danger"}>
-                    {STATUS_LABEL[status]}{record.lastActivityAt ? ` · ${age(record.lastActivityAt)}` : ""}
+                  <span class="flex items-center gap-1.5 min-w-0">
+                    <span class="truncate text-xs text-textPrimary flex-1 min-w-0">{record.title}</span>
+                    {#if (record.backend ?? "claude") !== "claude"}
+                      <span
+                        class="gp-chip shrink-0"
+                        data-kind="label"
+                        data-tone={record.backend === "codex" ? "accent" : "info"}
+                        data-testid="mavi-rail-backend-badge"
+                      >
+                        {backendBadgeLabel(record.backend, record.launcherId)}
+                      </span>
+                    {/if}
+                  </span>
+                  <span class="flex items-center gap-1 text-micro min-w-0" class:text-warn={tone === "warn"} class:text-danger={tone === "danger"} class:text-textMuted={tone !== "warn" && tone !== "danger"}>
+                    <span class="truncate">
+                      {STATUS_LABEL[status]}{record.lastActivityAt ? ` · ${age(record.lastActivityAt)}` : ""}
+                    </span>
+                    {#if record.parentThreadKey}
+                      {@const parent = maviStore.record(record.parentThreadKey)}
+                      {#if parent}
+                        <span
+                          class="inline-flex items-center gap-0.5 text-textMuted shrink-0"
+                          title={`Forked from ${parent.title}`}
+                          data-testid="mavi-rail-parent-fork"
+                        >
+                          <GitFork size={10} aria-hidden="true" />
+                        </span>
+                      {/if}
+                    {/if}
                   </span>
                 </span>
               </button>

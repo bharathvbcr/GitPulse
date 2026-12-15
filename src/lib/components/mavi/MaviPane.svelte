@@ -23,6 +23,7 @@
   import {
     ArrowRightLeft,
     Columns2,
+    GitFork,
     Laptop,
     MessagesSquare,
     PanelLeftClose,
@@ -42,8 +43,10 @@
   import { terminalDropZones } from "../../terminal/dropZoneRegistry";
   import { askConfirm } from "../../stores/modalStore";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
+  import { reportFailure } from "../../stores/mutationOutcome";
   import { toastStore } from "../../stores/toastStore";
-  import { MAX_MAVI_PANES, maviStore } from "../../mavi/store.svelte";
+  import { worktreeSetupNotices } from "../../branches/types";
+  import { MAX_MAVI_PANES, buildClientTranscript, maviStore } from "../../mavi/store.svelte";
   import { maviClient, type MaviModeId } from "../../mavi/client";
   import {
     MAX_MAVI_ATTACHMENTS,
@@ -52,10 +55,12 @@
     planPathAttachments,
     readBrowserFiles,
   } from "../../mavi/attachments";
-  import type { MaviAttachmentDraft } from "../../mavi/types";
+  import type { MaviAttachmentDraft, MaviBackend } from "../../mavi/types";
+  import type { MaviComposerAgent } from "../../mavi/composerTriggers";
   import { openApprovals } from "../../mavi/reduce";
   import { collectChanges, hasAnyChange } from "../../mavi/changes";
-  import { STATUS_LABEL, statusTone, targetLabel } from "../../mavi/threads";
+  import { STATUS_LABEL, backendBadgeLabel, statusTone, targetLabel } from "../../mavi/threads";
+  import { planWorktree, slugFromMessage } from "../../mavi/worktreeStart";
   import { maviPrefs } from "../../mavi/prefs.svelte";
   import { LAYERS } from "../../ui/layers";
   import MaviTimeline from "./MaviTimeline.svelte";
@@ -116,7 +121,13 @@
   let resumeAck = $state(false);
   let resumeError = $state<string | null>(null);
   let resuming = $state(false);
-  let pendingHandoff = $state<{ agent: "claude" | "agy"; model: string | null } | null>(null);
+  let pendingHandoff = $state<{
+    agent: MaviComposerAgent;
+    model: string | null;
+    launcherId?: string | null;
+    agentLabel?: string;
+  } | null>(null);
+  let handoffBusy = $state(false);
 
   let paneEl: HTMLElement | undefined = $state();
   let newThreadRef: ReturnType<typeof MaviNewThread> | undefined = $state();
@@ -144,7 +155,8 @@
   // thread from the rail, or a hand-off to another agent.
   let prefill = $state("");
   let preferWorktree = $state(false);
-  let initialAgent = $state<"claude" | "agy" | undefined>(undefined);
+  let initialAgent = $state<MaviComposerAgent | undefined>(undefined);
+  let initialLauncherId = $state<string | undefined>(undefined);
   let initialModel = $state<string | undefined>(undefined);
   let handoffAttachments = $state<readonly MaviAttachmentDraft[] | undefined>(undefined);
   let composeId = $state(0);
@@ -155,6 +167,7 @@
     prefill = request.message;
     preferWorktree = request.newWorktree;
     initialAgent = undefined;
+    initialLauncherId = undefined;
     initialModel = undefined;
     handoffAttachments = undefined;
     pendingHandoff = null;
@@ -166,6 +179,7 @@
     prefill = "";
     preferWorktree = false;
     initialAgent = undefined;
+    initialLauncherId = undefined;
     initialModel = undefined;
     handoffAttachments = undefined;
     pendingHandoff = null;
@@ -281,22 +295,167 @@
     }
   }
 
-  function handlePickAgentModel(nextAgent: "claude" | "agy", nextModel: string | null) {
-    pendingHandoff = { agent: nextAgent, model: nextModel };
+  function handlePickAgentModel(
+    nextAgent: MaviComposerAgent,
+    nextModel: string | null,
+    nextLauncherId?: string | null,
+    nextAgentLabel?: string,
+  ) {
+    pendingHandoff = {
+      agent: nextAgent,
+      model: nextModel,
+      launcherId: nextLauncherId ?? null,
+      agentLabel: nextAgentLabel,
+    };
   }
 
-  function confirmHandoff() {
-    if (!pendingHandoff) return;
+  async function waitForThreadEnded(key: string, timeoutMs = 5_000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const rec = maviStore.record(key);
+      const sum = rec ? maviStore.summaryOf(rec) : null;
+      if (!sum || sum.phase === "ended") return;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+  }
+
+  async function confirmHandoff(worktreeMode: "current" | "sibling" = "current") {
+    if (!pendingHandoff || handoffBusy) return;
     const chosen = pendingHandoff;
     const draft = record ? (maviStore.drafts[record.key] ?? "").trim() : "";
-    composeId += 1;
-    prefill = draft;
-    preferWorktree = false;
-    initialAgent = chosen.agent;
-    initialModel = chosen.model ?? "";
-    handoffAttachments = record ? maviStore.draftAttachments[record.key] : undefined;
-    pendingHandoff = null;
-    composing = true;
+
+    // Antigravity remains terminal-routed via the new-thread form.
+    if (chosen.agent === "agy" || !record) {
+      composeId += 1;
+      prefill = draft;
+      preferWorktree = worktreeMode === "sibling";
+      initialAgent = chosen.agent;
+      initialLauncherId = chosen.launcherId ?? undefined;
+      initialModel = chosen.model ?? "";
+      handoffAttachments = record ? maviStore.draftAttachments[record.key] : undefined;
+      pendingHandoff = null;
+      composing = true;
+      return;
+    }
+
+    if (record.target.kind === "ssh" && chosen.agent !== "claude") {
+      toastStore.warning("Codex and ACP threads run only in local worktrees (SSH is available for Claude Code).");
+      return;
+    }
+    if (chosen.agent === "acp" && !chosen.launcherId) {
+      toastStore.warning("Select a configured ACP profile before forking.");
+      return;
+    }
+
+    handoffBusy = true;
+    try {
+      const sourceRecord = record;
+      const sourceThread = thread;
+      const sourceSummary = summary;
+      const sourceRoot = root;
+      const draftAtts = [...(maviStore.draftAttachments[sourceRecord.key] ?? [])];
+      const clientTranscript = sourceThread ? buildClientTranscript(sourceThread) : "";
+
+      let briefText = "";
+      try {
+        const brief = await maviClient.handoffBrief({
+          sessionId: sourceRecord.sessionId ?? undefined,
+          title: sourceRecord.title,
+          transcript: clientTranscript,
+          touched: sourceSummary?.touched ?? [],
+          repoPath: sourceRoot ?? undefined,
+          sourceBackend: sourceRecord.backend ?? "claude",
+          targetBackend: chosen.agent as MaviBackend,
+        });
+        briefText = brief.text.trim();
+      } catch {
+        briefText = clientTranscript.slice(0, 6_000).trim();
+      }
+
+      let nextTarget: { kind: "local"; repoPath: string } | { kind: "ssh"; host: string; dir: string } =
+        sourceRecord.target.kind === "local"
+          ? { kind: "local", repoPath: sourceRecord.target.root }
+          : { kind: "ssh", host: sourceRecord.target.host, dir: sourceRecord.target.dir };
+      let targetPaneId = paneId;
+
+      if (worktreeMode === "sibling" && sourceRoot) {
+        const plan = planWorktree(sourceRoot, slugFromMessage(draft || sourceRecord.title));
+        if (!plan) {
+          toastStore.warning("Couldn't work out where to put a sibling worktree for this repository.");
+          return;
+        }
+        const outcome = await repoStore.addWorktree(
+          {
+            targetPath: plan.path,
+            newBranch: plan.branch,
+            startPoint: null,
+            detach: false,
+            cowCaches: true,
+            runHooks: false,
+            zeroCopyDevmap: false,
+            seedDevmap: true,
+            sparsePaths: null,
+          },
+          repoStore.captureTarget() ?? undefined,
+          true,
+        );
+        if (!outcome.ok) {
+          if (outcome.refused) reportFailure(outcome, "Creating sibling worktree");
+          else toastStore.warning(`Creating sibling worktree failed: ${outcome.error ?? "it did not complete."}`);
+          return;
+        }
+        for (const notice of worktreeSetupNotices(outcome.output ?? {}, "create")) {
+          toastStore.warning(notice);
+        }
+        nextTarget = { kind: "local", repoPath: outcome.output?.path ?? plan.path };
+        const splitPaneId = await maviStore.split(null);
+        if (splitPaneId) targetPaneId = splitPaneId;
+      } else if (running) {
+        await maviStore.stop(sourceRecord.key);
+        await waitForThreadEnded(sourceRecord.key);
+      }
+
+      // Never silently carry over bypass mode without explicit acknowledgement.
+      const nextMode: MaviModeId = sourceRecord.mode === "bypass" ? "ask" : (sourceRecord.mode as MaviModeId);
+      const initialSharedContext = briefText
+        ? [
+            {
+              id: `handoff-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+              fromKey: sourceRecord.key,
+              fromTitle: sourceRecord.title,
+              kind: "handoff" as const,
+              text: briefText,
+              createdAt: Date.now(),
+            },
+          ]
+        : [];
+
+      const newKey = await maviStore.create({
+        target: nextTarget,
+        mode: nextMode,
+        backend: chosen.agent as MaviBackend,
+        launcherId: chosen.launcherId ?? undefined,
+        model: chosen.model ?? undefined,
+        parentThreadKey: sourceRecord.key,
+        title: sourceRecord.title,
+        firstMessage: draft,
+        attachments: draftAtts,
+        initialSharedContext,
+        sendFirstMessage: false,
+        paneId: targetPaneId,
+      });
+
+      if (draft) maviStore.setDraft(sourceRecord.key, "");
+      if (draftAtts.length > 0) maviStore.setDraftAttachments(sourceRecord.key, []);
+      pendingHandoff = null;
+      if (targetPaneId === paneId) {
+        await open(newKey);
+      }
+    } catch (e) {
+      toastStore.warning(`Couldn't hand off thread: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      handoffBusy = false;
+    }
   }
 
   function mergeDraftAttachments(key: string, incoming: readonly MaviAttachmentDraft[], preSkipped = 0) {
@@ -444,6 +603,8 @@
   }
 
   let record = $derived(threadKey ? maviStore.record(threadKey) : undefined);
+  let parentRecord = $derived(record?.parentThreadKey ? maviStore.record(record.parentThreadKey) : undefined);
+  let backendBadge = $derived(record ? backendBadgeLabel(record.backend, record.launcherId) : null);
   let summary = $derived(record ? maviStore.summaryOf(record) : null);
   let thread = $derived(record ? maviStore.timelines[record.key] : undefined);
   let root = $derived(record?.target.kind === "local" ? record.target.root : null);
@@ -607,6 +768,11 @@
         <div class="min-w-0 flex-1">
           <div class="flex items-center gap-2 min-w-0">
             <span class="text-xs font-medium text-textPrimary truncate">{record.title}</span>
+            {#if backendBadge}
+              <span class="gp-chip shrink-0" data-tone="neutral" data-testid="mavi-pane-backend-badge">
+                {backendBadge}
+              </span>
+            {/if}
             {#if status}
               {@const tone = statusTone(status)}
               <span class="gp-chip shrink-0" data-tone={tone === "muted" ? "neutral" : tone}>
@@ -617,6 +783,18 @@
           <div class="mavi-meta flex items-center gap-1.5 text-micro text-textMuted min-w-0 whitespace-nowrap overflow-hidden">
             {#if record.target.kind === "ssh"}<Server size={10} aria-hidden="true" />{:else}<Laptop size={10} aria-hidden="true" />{/if}
             <span class="truncate font-mono min-w-0" title={record.target.kind === "ssh" ? `${record.target.host}:${record.target.dir}` : record.target.root}>{targetLabel(record.target)}</span>
+            {#if parentRecord}
+              <button
+                type="button"
+                class="inline-flex items-center gap-1 text-accent hover:underline truncate max-w-44"
+                data-testid="mavi-pane-parent-link"
+                title={`Open parent thread: ${parentRecord.title}`}
+                onclick={() => void open(parentRecord.key)}
+              >
+                <GitFork size={10} aria-hidden="true" />
+                <span class="truncate">Forked from {parentRecord.title}</span>
+              </button>
+            {/if}
             {#if thread?.model}<span>· {thread.model}</span>{/if}
             {#if summary && summary.cost_usd > 0}<span>· ${summary.cost_usd.toFixed(2)}</span>{/if}
           </div>
@@ -715,7 +893,7 @@
               </div>
               <h1 class="text-base font-semibold text-textPrimary">Work with an agent in a conversation</h1>
               <p class="text-xs text-textMuted mt-1.5 leading-relaxed">
-                Start with Claude Code or Antigravity as a live timeline — file reads, commands, edits, and inline permission requests alongside every changed file.
+                Start with Claude Code, Codex, an ACP agent, or Antigravity as a live timeline — file reads, commands, edits, and inline permission requests alongside every changed file.
               </p>
             </div>
           {:else}
@@ -727,6 +905,7 @@
               {prefill}
               {preferWorktree}
               {initialAgent}
+              {initialLauncherId}
               {initialModel}
               initialAttachments={handoffAttachments}
               dropActive={osDropActive || inAppDropActive}
@@ -792,13 +971,15 @@
             onDropFiles={(files) => attachBrowserFilesToThread(record.key, files)}
             mode={record.mode as MaviModeId}
             remote={record.target.kind === "ssh"}
+            modeDisabled={(record.backend ?? "claude") !== "claude" && (working || approvals.length > 0)}
             onChangeMode={(next, ack) => maviStore.setMode(record.key, next, ack)}
             sendKey={maviPrefs.sendKey}
             textSize={maviPrefs.textSize}
             repoPath={root ?? $currentRepoPath}
             touchedFiles={summary?.touched ?? []}
             {pendingHandoff}
-            onConfirmHandoff={confirmHandoff}
+            {handoffBusy}
+            onConfirmHandoff={(worktreeMode) => void confirmHandoff(worktreeMode)}
             onDismissHandoff={() => (pendingHandoff = null)}
             onSlashAction={handleSlashAction}
             onPickAgentModel={handlePickAgentModel}

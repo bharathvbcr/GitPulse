@@ -59,6 +59,44 @@ pub struct MaviWorkSummary {
     pub warnings: Vec<String>,
 }
 
+const MAX_HANDOFF_BRIEF_BYTES: usize = 12_000;
+const MAX_HANDOFF_STATUS_BYTES: usize = 16 * 1024;
+const MAX_HANDOFF_DIFFSTAT_BYTES: usize = 8 * 1024;
+const DEFAULT_HANDOFF_MAX_TURNS: usize = 8;
+const MAX_HANDOFF_MAX_TURNS: usize = 30;
+const HANDOFF_GIT_DEADLINE: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct HandoffBriefRequest {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub transcript: Option<String>,
+    #[serde(default)]
+    pub touched: Vec<String>,
+    #[serde(default)]
+    pub repo_path: Option<String>,
+    #[serde(default)]
+    pub source_backend: Option<String>,
+    #[serde(default)]
+    pub target_backend: Option<String>,
+    #[serde(default)]
+    pub max_turns: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MaviHandoffBrief {
+    pub text: String,
+    pub turns: usize,
+    pub touched_files: Vec<String>,
+    pub git_status: Option<String>,
+    pub truncated: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SessionDigest {
     pub text: String,
@@ -567,6 +605,211 @@ pub(crate) fn summarize(
     }
 }
 
+fn collect_git_status_summary(root: &std::path::Path) -> Option<String> {
+    if crate::repository_trust::require(root).is_err() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if let Ok((true, bytes, cut)) = super::worktree::run_capped(
+        "git",
+        &[
+            "--no-optional-locks",
+            "status",
+            "--short",
+            "--untracked-files=normal",
+        ],
+        Some(root),
+        HANDOFF_GIT_DEADLINE,
+        MAX_HANDOFF_STATUS_BYTES,
+    ) {
+        let status = String::from_utf8_lossy(&bytes).trim().to_owned();
+        if !status.is_empty() {
+            let mut block = format!("git status --short:\n{status}");
+            if cut {
+                block.push_str("\n(truncated)");
+            }
+            parts.push(block);
+        }
+    }
+    if let Ok((true, bytes, cut)) = super::worktree::run_capped(
+        "git",
+        &["--no-optional-locks", "diff", "--stat"],
+        Some(root),
+        HANDOFF_GIT_DEADLINE,
+        MAX_HANDOFF_DIFFSTAT_BYTES,
+    ) {
+        let diff_stat = String::from_utf8_lossy(&bytes).trim().to_owned();
+        if !diff_stat.is_empty() {
+            let mut block = format!("git diff --stat:\n{diff_stat}");
+            if cut {
+                block.push_str("\n(truncated)");
+            }
+            parts.push(block);
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(dc_redact::redact_secrets(&parts.join("\n\n")))
+    }
+}
+
+pub(crate) fn build_handoff_brief(
+    title: Option<&str>,
+    source_backend: Option<&str>,
+    target_backend: Option<&str>,
+    session_entries: Option<&[session::MaviEntry]>,
+    session_touched: &[String],
+    request_touched: &[String],
+    fallback_transcript: Option<&str>,
+    git_status: Option<&str>,
+    max_turns: usize,
+) -> MaviHandoffBrief {
+    let max_turns = max_turns.clamp(1, MAX_HANDOFF_MAX_TURNS);
+    let (touched_files, omitted_touched) = dedupe_touched(session_touched, request_touched);
+    let all_activity = session_entries
+        .map(extract_activity_lines)
+        .unwrap_or_default();
+
+    // Group activity into turn slices starting at each "User:" line, keeping the
+    // most recent `max_turns` turns.
+    let mut turn_slices: Vec<Vec<String>> = Vec::new();
+    for line in all_activity {
+        if line.starts_with("User:") || turn_slices.is_empty() {
+            turn_slices.push(vec![line]);
+        } else if let Some(last) = turn_slices.last_mut() {
+            last.push(line);
+        }
+    }
+    let total_turns = turn_slices.len();
+    let skipped_turns = total_turns.saturating_sub(max_turns);
+    let recent_lines: Vec<String> = turn_slices
+        .into_iter()
+        .skip(skipped_turns)
+        .flatten()
+        .collect();
+
+    let mut sections = Vec::new();
+    let mut header = String::from("Handoff brief");
+    match (
+        source_backend.map(str::trim).filter(|s| !s.is_empty()),
+        target_backend.map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (Some(src), Some(dst)) => header.push_str(&format!(" ({src} -> {dst})")),
+        (Some(src), None) => header.push_str(&format!(" (from {src})")),
+        (None, Some(dst)) => header.push_str(&format!(" (to {dst})")),
+        (None, None) => {}
+    }
+    if let Some(t) = title.map(str::trim).filter(|s| !s.is_empty()) {
+        header.push_str(&format!(": {}", single_line_preview(t, 180)));
+    }
+    sections.push(header);
+
+    if !touched_files.is_empty() {
+        let mut block = String::from("Touched files:\n");
+        for path in &touched_files {
+            block.push_str("- ");
+            block.push_str(path);
+            block.push('\n');
+        }
+        if omitted_touched > 0 {
+            block.push_str(&format!("- ({omitted_touched} more file(s) omitted)\n"));
+        }
+        sections.push(block.trim_end().to_owned());
+    }
+
+    if let Some(status) = git_status.map(str::trim).filter(|s| !s.is_empty()) {
+        sections.push(format!("Uncommitted git status:\n{status}"));
+    }
+
+    if !recent_lines.is_empty() {
+        let mut block = String::from("Recent turns:\n");
+        if skipped_turns > 0 {
+            block.push_str(&format!("({skipped_turns} earlier turn(s) omitted)\n"));
+        }
+        block.push_str(&recent_lines.join("\n"));
+        sections.push(block);
+    } else if let Some(transcript) = fallback_transcript.map(str::trim).filter(|s| !s.is_empty()) {
+        sections.push(format!("Recent transcript:\n{transcript}"));
+    }
+
+    let raw = sections.join("\n\n");
+    let redacted = dc_redact::redact_secrets(&raw);
+    let (text, truncated) = if redacted.len() <= MAX_HANDOFF_BRIEF_BYTES {
+        (redacted, skipped_turns > 0 || omitted_touched > 0)
+    } else {
+        let budgeted = budget_text(&redacted, MAX_HANDOFF_BRIEF_BYTES.saturating_sub(96));
+        (budgeted.text, true)
+    };
+
+    MaviHandoffBrief {
+        text,
+        turns: total_turns,
+        touched_files,
+        git_status: git_status
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        truncated,
+    }
+}
+
+pub(crate) fn handoff_brief(
+    state: &MaviState,
+    request: HandoffBriefRequest,
+) -> Result<MaviHandoffBrief, CommandError> {
+    let session = request
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|id| state.get(id).ok());
+
+    let (session_entries, session_touched, session_root, session_backend) = match &session {
+        Some(sess) => {
+            let (entries, _) = sess.replay(0);
+            let summary = sess.summary();
+            let root = match &summary.target {
+                session::MaviTarget::Local { root } => Some(std::path::PathBuf::from(root)),
+                session::MaviTarget::Ssh { .. } => None,
+            };
+            let backend_str = match summary.backend {
+                session::MaviBackend::Claude => "claude",
+                session::MaviBackend::Codex => "codex",
+                session::MaviBackend::Acp => "acp",
+            };
+            (Some(entries), summary.touched, root, Some(backend_str))
+        }
+        None => (None, Vec::new(), None, None),
+    };
+
+    let local_root = session_root.or_else(|| {
+        request
+            .repo_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|p| super::worktree_root(p).ok())
+    });
+
+    let git_status = local_root.as_deref().and_then(collect_git_status_summary);
+
+    let max_turns = request.max_turns.unwrap_or(DEFAULT_HANDOFF_MAX_TURNS);
+    let source_backend = request.source_backend.as_deref().or(session_backend);
+
+    Ok(build_handoff_brief(
+        request.title.as_deref(),
+        source_backend,
+        request.target_backend.as_deref(),
+        session_entries.as_deref(),
+        &session_touched,
+        &request.touched,
+        request.transcript.as_deref(),
+        git_status.as_deref(),
+        max_turns,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -718,5 +961,62 @@ mod tests {
             ]
         );
         assert!(claude_summary_args("--bad", "SYS").is_err());
+    }
+
+    #[test]
+    fn builds_bounded_redacted_handoff_brief_with_turns_files_and_git_status() {
+        let token = format!("ghp_{}", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8");
+        let entries = vec![
+            entry(1, json!({"type": "mavi_user", "text": "Turn one prompt"})),
+            entry(
+                2,
+                json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "Turn one reply"}]}}),
+            ),
+            entry(
+                3,
+                json!({"type": "mavi_user", "text": format!("Turn two with {token}")}),
+            ),
+            entry(
+                4,
+                json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "Turn two reply"}]}}),
+            ),
+            entry(5, json!({"type": "mavi_user", "text": "Turn three prompt"})),
+            entry(
+                6,
+                json!({"type": "assistant", "message": {"content": [{"type": "text", "text": "Turn three reply"}]}}),
+            ),
+        ];
+
+        let brief = build_handoff_brief(
+            Some("Refactor auth"),
+            Some("claude"),
+            Some("codex"),
+            Some(&entries),
+            &["src/auth.rs".into()],
+            &["src/auth.rs".into(), "src/main.rs".into()],
+            None,
+            Some("git status --short:\n M src/auth.rs"),
+            2,
+        );
+
+        assert_eq!(brief.turns, 3);
+        assert_eq!(brief.touched_files, vec!["src/auth.rs", "src/main.rs"]);
+        assert!(
+            brief.truncated,
+            "expected truncation when max_turns < total_turns"
+        );
+        assert!(brief
+            .text
+            .contains("Handoff brief (claude -> codex): Refactor auth"));
+        assert!(brief.text.contains("Touched files:"));
+        assert!(brief.text.contains("- src/auth.rs"));
+        assert!(brief.text.contains("Uncommitted git status:"));
+        assert!(brief.text.contains("1 earlier turn(s) omitted"));
+        assert!(!brief.text.contains("Turn one prompt"));
+        assert!(brief.text.contains("Turn three prompt"));
+        assert!(
+            !brief.text.contains(&token),
+            "secret leaked into handoff brief"
+        );
     }
 }

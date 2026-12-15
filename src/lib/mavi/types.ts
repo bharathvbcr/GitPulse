@@ -312,3 +312,22 @@ export interface ThreadWorkSummary {
   readonly truncated?: boolean;
   readonly warnings?: readonly string[];
 }
+
+export interface HandoffBriefRequest {
+  readonly sessionId?: string;
+  readonly title?: string;
+  readonly transcript?: string;
+  readonly touched?: readonly string[];
+  readonly repoPath?: string;
+  readonly sourceBackend?: MaviBackend;
+  readonly targetBackend?: MaviBackend;
+  readonly maxTurns?: number;
+}
+
+export interface MaviHandoffBrief {
+  readonly text: string;
+  readonly turns: number;
+  readonly touchedFiles: string[];
+  readonly gitStatus: string | null;
+  readonly truncated: boolean;
+}

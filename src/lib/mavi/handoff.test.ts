@@ -51,6 +51,8 @@ describe("canContinueInTerminal", () => {
     expect(canContinueInTerminal(record({ target: { kind: "ssh", host: "h", dir: "~" } })).ok).toBe(false);
     expect(canContinueInTerminal(record({ conversationId: null })).ok).toBe(false);
     expect(canContinueInTerminal(record({ movedToTerminalAt: 1 })).ok).toBe(false);
+    expect(canContinueInTerminal(record({ backend: "codex" })).ok).toBe(false);
+    expect(canContinueInTerminal(record({ backend: "acp", launcherId: "acp-zed" })).ok).toBe(false);
   });
 });
 

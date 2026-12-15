@@ -62,4 +62,16 @@ describe("shared context", () => {
     expect(clipped.endsWith("…")).toBe(true);
     expect(formatSharedContext(share({ text: "y".repeat(SHARED_CONTEXT_MAX_CHARS * 2) })).length).toBeLessThan(SHARED_CONTEXT_MAX_CHARS + 200);
   });
+
+  it("round-trips handoff briefs through composeWithSharedContext and splitSharedContext", async () => {
+    const { sharedContextLabel } = await import("./sharedContext");
+    expect(sharedContextLabel("handoff")).toBe("handoff brief");
+    const text = composeWithSharedContext("Continue refactor", [
+      share({ id: "h1", fromTitle: "API cleanup", kind: "handoff", text: "# Handoff Brief\nTouched: src/api.ts" }),
+    ]);
+    expect(splitSharedContext(text)).toEqual({
+      contexts: [{ fromTitle: "API cleanup", kind: "handoff", text: "# Handoff Brief\nTouched: src/api.ts" }],
+      body: "Continue refactor",
+    });
+  });
 });

@@ -105,4 +105,68 @@ describe("labels", () => {
       "muted",
     ]);
   });
+
+  it("persists backend, launcherId, parentThreadKey, and non-UUID conversationIds for codex/acp", async () => {
+    const { backendBadgeLabel } = await import("./threads");
+    const store = new Map<string, string>();
+    const storage = {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => void store.set(k, v),
+    };
+    storage.setItem(
+      "gitpulse.mavi.threads.v1",
+      JSON.stringify([
+        {
+          key: "fork-1",
+          sessionId: null,
+          title: "Forked Codex thread",
+          target: { kind: "local", root: "/code/app" },
+          mode: "edit",
+          model: "o3",
+          conversationId: "thread_abc123",
+          backend: "codex",
+          parentThreadKey: "parent-1",
+          createdAt: 10,
+          lastActivityAt: 20,
+          seenAt: 15,
+          movedToTerminalAt: null,
+        },
+        {
+          key: "fork-2",
+          sessionId: null,
+          title: "Forked ACP thread",
+          target: { kind: "local", root: "/code/app" },
+          mode: "ask",
+          model: null,
+          conversationId: "acp_sess_9",
+          backend: "acp",
+          launcherId: "acp-zed",
+          parentThreadKey: "parent-1",
+          createdAt: 11,
+          lastActivityAt: 21,
+          seenAt: 16,
+          movedToTerminalAt: null,
+        },
+      ]),
+    );
+    const loaded = readThreadRecords(storage);
+    expect(loaded).toHaveLength(2);
+    expect(loaded[0]).toMatchObject({
+      key: "fork-1",
+      backend: "codex",
+      conversationId: "thread_abc123",
+      parentThreadKey: "parent-1",
+    });
+    expect(loaded[1]).toMatchObject({
+      key: "fork-2",
+      backend: "acp",
+      launcherId: "acp-zed",
+      conversationId: "acp_sess_9",
+      parentThreadKey: "parent-1",
+    });
+    expect(backendBadgeLabel("claude")).toBe("Claude");
+    expect(backendBadgeLabel("codex")).toBe("Codex");
+    expect(backendBadgeLabel("acp")).toBe("ACP");
+    expect(backendBadgeLabel("acp", "acp-zed")).toBe("ACP · acp-zed");
+  });
 });

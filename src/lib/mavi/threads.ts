@@ -9,7 +9,7 @@
  * transcript. A resumed thread says so instead of pretending to remember.
  */
 import { isPermissionMode } from "../terminal/agentDefaults";
-import type { MaviPhase, MaviSummary, MaviTarget, ThreadState, ThreadWorkSummary, TimelineItem } from "./types";
+import type { MaviBackend, MaviPhase, MaviSummary, MaviTarget, ThreadState, ThreadWorkSummary, TimelineItem } from "./types";
 
 export const THREADS_STORAGE_KEY = "gitpulse.mavi.threads.v1";
 export const MAX_THREAD_RECORDS = 60;
@@ -34,6 +34,39 @@ export interface ThreadRecord {
    */
   movedToTerminalAt: number | null;
   workSummary?: ThreadWorkSummary | null;
+  /** Backend agent runtime (`claude`, `codex`, or `acp`). Defaults to `"claude"`. */
+  backend?: MaviBackend;
+  /** Custom launcher profile id when `backend === "acp"`. */
+  launcherId?: string | null;
+  /** Parent thread key when this thread was forked via a cross-backend handoff. */
+  parentThreadKey?: string | null;
+}
+
+function isMaviBackend(value: unknown): value is MaviBackend {
+  return value === "claude" || value === "codex" || value === "acp";
+}
+
+function parseConversationId(value: unknown, backend: MaviBackend): string | null {
+  if (typeof value !== "string") return null;
+  if (backend === "claude") {
+    return /^[0-9a-f-]{36}$/i.test(value) ? value : null;
+  }
+  return value.length > 0 && value.length <= 128 && /^[A-Za-z0-9._:-]+$/.test(value) ? value : null;
+}
+
+/** Human-readable badge label for a thread's backend. */
+export function backendBadgeLabel(
+  backend: MaviBackend | undefined,
+  launcherId?: string | null,
+  acpProfileNames?: Readonly<Record<string, string>>,
+): string {
+  const effective = backend ?? "claude";
+  if (effective === "codex") return "Codex";
+  if (effective === "acp") {
+    const profileName = launcherId ? acpProfileNames?.[launcherId] : undefined;
+    return profileName ? `ACP · ${profileName}` : launcherId ? `ACP · ${launcherId}` : "ACP";
+  }
+  return "Claude";
 }
 
 function parseWorkSummary(value: unknown): ThreadWorkSummary | undefined {
@@ -81,6 +114,16 @@ export function readThreadRecords(storage: StorageLike | null): ThreadRecord[] {
       const r = item as Record<string, unknown>;
       if (typeof r.key !== "string" || !isTarget(r.target)) continue;
       const workSummary = parseWorkSummary(r.workSummary);
+      const explicitBackend = isMaviBackend(r.backend) ? r.backend : null;
+      const backend: MaviBackend = explicitBackend ?? "claude";
+      const launcherId =
+        backend === "acp" && typeof r.launcherId === "string" && r.launcherId.trim().length > 0
+          ? r.launcherId.trim().slice(0, 128)
+          : null;
+      const parentThreadKey =
+        typeof r.parentThreadKey === "string" && r.parentThreadKey.trim().length > 0
+          ? r.parentThreadKey.trim().slice(0, 128)
+          : null;
       out.push({
         key: r.key,
         // Kept so a reloaded page reattaches to an agent that is still running;
@@ -91,11 +134,14 @@ export function readThreadRecords(storage: StorageLike | null): ThreadRecord[] {
         target: r.target,
         mode: typeof r.mode === "string" && isPermissionMode(r.mode) ? r.mode : "ask",
         model: typeof r.model === "string" ? r.model : null,
-        conversationId: typeof r.conversationId === "string" && /^[0-9a-f-]{36}$/i.test(r.conversationId) ? r.conversationId : null,
+        conversationId: parseConversationId(r.conversationId, backend),
         createdAt: typeof r.createdAt === "number" ? r.createdAt : 0,
         lastActivityAt: typeof r.lastActivityAt === "number" ? r.lastActivityAt : 0,
         seenAt: typeof r.seenAt === "number" ? r.seenAt : 0,
         movedToTerminalAt: typeof r.movedToTerminalAt === "number" ? r.movedToTerminalAt : null,
+        ...(explicitBackend ? { backend: explicitBackend } : {}),
+        ...(launcherId ? { launcherId } : {}),
+        ...(parentThreadKey ? { parentThreadKey } : {}),
         ...(workSummary ? { workSummary } : {}),
       });
       if (out.length >= MAX_THREAD_RECORDS) break;

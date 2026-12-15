@@ -5,12 +5,15 @@
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { invoke } from "../ipc/invoke";
 import type {
+  HandoffBriefRequest,
   MaviAttachmentInfo,
   MaviAttachmentInput,
+  MaviBackend,
   MaviConversationCheck,
   MaviEntry,
   MaviEventPayload,
   MaviFileDiff,
+  MaviHandoffBrief,
   MaviProbe,
   MaviReplay,
   MaviSummary,
@@ -59,6 +62,10 @@ export interface StartRequest {
   resume?: string;
   /** The page's `ThreadRecord.key`: names the thread that owns terminal tabs its agent starts. */
   threadKey?: string;
+  /** Backend agent runtime powering this thread (`claude`, `codex`, or `acp`). */
+  backend?: MaviBackend;
+  /** Custom launcher profile id when `backend === "acp"`. */
+  launcherId?: string;
 }
 
 export type Probe = MaviProbe;
@@ -85,6 +92,8 @@ export const maviClient = {
   conversationCheck: (repoPath: string, conversationId: string) =>
     invoke<MaviConversationCheck>("cmd_mavi_conversation_check", { repoPath, conversationId }),
   summarize: (request: SummarizeRequest) => invoke<MaviWorkSummary>("cmd_mavi_summarize", { request }),
+  handoffBrief: (request: HandoffBriefRequest) =>
+    invoke<MaviHandoffBrief>("cmd_mavi_handoff_brief", { request }),
 };
 
 export function onMaviEvents(handler: (id: string, entries: MaviEntry[]) => void): Promise<UnlistenFn> {

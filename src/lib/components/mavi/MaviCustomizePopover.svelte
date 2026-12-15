@@ -66,6 +66,7 @@
 
   const DEFAULT_AGENT_OPTIONS: readonly { value: MaviDefaultAgent; label: string }[] = [
     { value: "claude", label: "Claude Code" },
+    { value: "codex", label: "Codex" },
     { value: "agy", label: "Antigravity" },
   ];
 

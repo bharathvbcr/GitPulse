@@ -44,7 +44,16 @@
               <X size={11} aria-hidden="true" />
             </button>
           </summary>
-          <pre class="mavi-share-body text-micro text-textMuted whitespace-pre-wrap select-text">{share.text}</pre>
+          <textarea
+            class="mavi-share-body w-full text-micro text-textPrimary bg-background/65 rounded p-2 resize-y"
+            rows="6"
+            aria-label="Edit {sharedContextLabel(share.kind)} from {share.fromTitle}"
+            data-testid="mavi-shared-context-editor"
+            value={share.text}
+            oninput={(event) => {
+              maviStore.updateSharedContext(threadKey, share.id, event.currentTarget.value);
+            }}
+          ></textarea>
         </details>
       {/each}
     </div>

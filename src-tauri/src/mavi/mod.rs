@@ -772,11 +772,12 @@ pub async fn cmd_mavi_set_mode(
         let trimmed = mode.trim().to_owned();
         let session = state.get(&id)?;
         check_mode_for(&session.target, &trimmed)?;
+        let acknowledged = acknowledged.unwrap_or(false);
         let wire_mode = crate::workbench::terminal_command::claude_control_permission_mode(
             &trimmed,
-            acknowledged.unwrap_or(false),
+            acknowledged,
         )?;
-        Ok(session.set_mode(trimmed, wire_mode)?)
+        Ok(session.set_mode_acknowledged(trimmed, wire_mode, acknowledged)?)
     })
     .await
 }
@@ -934,6 +935,18 @@ pub async fn cmd_mavi_summarize(
     let state = state.inner().clone();
     let workbench = workbench.inner().clone();
     off_thread(move || summary::summarize(&state, &workbench, request)).await
+}
+
+/// Builds a bounded, structured handoff brief (recent turns, touched files,
+/// and uncommitted git diff status) for forking a Mavi thread to another
+/// backend.
+#[tauri::command(async)]
+pub async fn cmd_mavi_handoff_brief(
+    state: State<'_, MaviState>,
+    request: summary::HandoffBriefRequest,
+) -> Result<summary::MaviHandoffBrief, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || summary::handoff_brief(&state, request)).await
 }
 
 #[cfg(test)]
