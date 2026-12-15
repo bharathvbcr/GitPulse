@@ -29,10 +29,10 @@ const perf = readFileSync(join(root, "docs", "PERFORMANCE.md"), "utf8");
 const workflow = readFileSync(join(root, ".github", "workflows", "benches.yml"), "utf8");
 
 describe("docs/PERFORMANCE.md says what benches.yml does", () => {
-  it("does not say the scheduled job fails on a runner with no committed baseline", () => {
-    // The compare step prints a notice and exits 0 when the file is absent (4797eb40).
-    expect(workflow).toMatch(/Bench baseline not committed[\s\S]*?exit 0/);
-    expect(perf).not.toMatch(/scheduled job fails loudly on those classes/);
+  it("fails closed on missing baselines and drives all benches via waylode-bench", () => {
+    expect(workflow).not.toMatch(/Bench baseline not committed[\s\S]*?exit 0/);
+    expect(workflow).toContain("node scripts/bench-compare.mjs --results bench-results --baseline");
+    expect(workflow).toContain('"$WAYLODE_BENCH_BIN" rust --smoke');
   });
 
   it("gives the notify bench the card its own section is filed under", () => {

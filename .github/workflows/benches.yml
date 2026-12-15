@@ -1,24 +1,16 @@
 name: Benchmarks
 
-# Runs the benches in src-tauri/benches in smoke mode (3 samples per row) on
-# each runner class, uploads their JSON reports, and fails when a work counter
-# changes or a row's min-of-N time regresses past the ratio documented in
+# Runs every [[bench]] target in src-tauri/Cargo.toml (discovered dynamically by
+# `waylode-bench rust --smoke`, 3 samples per row) on each runner class, uploads
+# their JSON reports, and fails closed when a baseline is absent, a work counter
+# changes, or a row's min-of-N time regresses past the ratio documented in
 # docs/PERFORMANCE.md ("Benchmark harness"), against the committed baseline for
 # that runner class (src-tauri/benches/baselines/<runner>.json).
 #
-# Scheduled and manual only, never on a pull request: a wall-clock comparison on
-# a shared runner is a trend, not a gate for a change that did not touch the
-# measured code, and a flaky required check is worse than none. A separate
-# workflow so a red result here is its own check, as deep-checks.yml is.
-#
-# Seeding a baseline: a runner class with no committed baseline does not fail
-# the job and does not compare. Smoke still has to pass. The `bench-<runner>`
-# artifact is that run's measurements. Commit one with:
-#   node scripts/bench-compare.mjs --results <unzipped dir> \
-#        --write-baseline src-tauri/benches/baselines/<runner>.json
-# After that file exists, this job fails on a work-counter change or a
-# regression. Invoking bench-compare without a baseline still exits 2; only
-# this workflow treats "no file yet" as bootstrap.
+# Also runs a dedicated self-hosted macOS Apple Silicon lab job (strictly gated
+# to `schedule` and `workflow_dispatch` on `refs/heads/main`, never untrusted
+# pull requests) that executes interleaved cross-client comparisons on all three
+# pinned repository scales and publishes schema-1 reports to `docs/perf-data/`.
 on:
   schedule:
     # Nightly, off the hour and off the other scheduled runs (03:17, 04:41).
@@ -92,31 +84,27 @@ jobs:
 
       # terminal_pty and idle_wakeups spawn the real PTY daemon next to the
       # bench binary's release target directory; `cargo bench` does not
-      # build crate `[[bin]]` targets on its own.
-      - name: Build PTY helper binary
+      # build crate `[[bin]]` targets on its own. Build `waylode-bench` at the
+      # same time so it drives all 24 [[bench]] targets dynamically.
+      - name: Build PTY helper and bench orchestrator binaries
         run: |
-          cargo build --release --manifest-path src-tauri/Cargo.toml --locked --bin waylode-ptyd
+          cargo build --release --manifest-path src-tauri/Cargo.toml --locked --bin waylode-ptyd --bin waylode-bench
           ptyd="$PWD/src-tauri/target/release/waylode-ptyd"
+          bench_bin="$PWD/src-tauri/target/release/waylode-bench"
           test -x "$ptyd" || { echo "::error::missing $ptyd"; exit 1; }
+          test -x "$bench_bin" || { echo "::error::missing $bench_bin"; exit 1; }
           echo "GITPULSE_PTYD=$ptyd" >> "$GITHUB_ENV"
+          echo "WAYLODE_BENCH_BIN=$bench_bin" >> "$GITHUB_ENV"
 
-      # Every bench runs even if one fails (the loop collects the failures), so
-      # a bench that never ran cannot read like one that passed: the compare
-      # step below refuses a baselined bench with no report.
-      - name: Run benches (smoke)
+      # Dynamically discovers and runs every [[bench]] target declared in
+      # src-tauri/Cargo.toml, collecting failures without stopping early so a
+      # skipped target can never look like a pass.
+      - name: Run all Rust benches (smoke)
         shell: bash
         run: |
-          set -uo pipefail
+          set -euo pipefail
           mkdir -p "$GITPULSE_BENCH_JSON_DIR"
-          failed=0
-          for bench in $BENCHES; do
-            echo "::group::cargo bench --bench $bench"
-            cargo bench --manifest-path src-tauri/Cargo.toml --locked --bench "$bench" -- --smoke || failed=1
-            echo "::endgroup::"
-          done
-          exit "$failed"
-        env:
-          BENCHES: graph_diff watcher repo_read command_timings mcp_protocol terminal_pty idle_wakeups live_index worktree_teardown alerts_worker_throughput notify_stdin_bench leak_scan
+          "$WAYLODE_BENCH_BIN" rust --smoke --json-dir "$GITPULSE_BENCH_JSON_DIR"
 
       - name: Upload bench reports
         if: always()
@@ -126,17 +114,56 @@ jobs:
           path: bench-results/*.json
           if-no-files-found: error
 
-      # No committed baseline yet: the artifact from the step above is the
-      # measurement. Comparing would exit 2 (bench-compare refuses to call a
-      # missing file a pass). Say so and let smoke stand. A committed baseline
-      # is compared, and a regression fails the job.
+      # Fail closed: a missing baseline exits 2 (never 0), a work-counter change
+      # or timing regression exits 1.
       - name: Compare against the committed baseline
         shell: bash
         run: |
           set -euo pipefail
           baseline="src-tauri/benches/baselines/${{ matrix.os }}.json"
-          if [[ ! -f "$baseline" ]]; then
-            echo "::notice title=Bench baseline not committed::No ${baseline} in the tree. Smoke passed and the bench-${{ matrix.os }} artifact holds this run's measurements. Nothing was compared. Commit a baseline with: node scripts/bench-compare.mjs --results <unzipped artifact> --write-baseline ${baseline}"
-            exit 0
-          fi
           node scripts/bench-compare.mjs --results bench-results --baseline "$baseline"
+
+  cross-client-lab:
+    name: Cross-client desktop lab (self-hosted macOS ARM64)
+    # Strictly isolated from untrusted pull requests: runs only on scheduled or
+    # manual dispatches targeting the protected main branch.
+    if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, macOS, ARM64, waylode-bench-lab]
+    timeout-minutes: 120
+    env:
+      GITPULSE_BENCH_RUNNER_CLASS: self-hosted-macos-arm64-lab
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Build bench orchestrator
+        run: |
+          cargo build --release --manifest-path src-tauri/Cargo.toml --locked --no-default-features --bin waylode-bench
+          echo "WAYLODE_BENCH_BIN=$PWD/src-tauri/target/release/waylode-bench" >> "$GITHUB_ENV"
+
+      - name: Sync and verify pinned repository fixtures
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$WAYLODE_BENCH_BIN" fixtures
+
+      - name: Run interleaved cross-client benchmark suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p docs/perf-data/cross-client
+          "$WAYLODE_BENCH_BIN" cross-client \
+            --rounds 5 \
+            --warmup 1 \
+            --verify-probe-parity \
+            --out-dir docs/perf-data/cross-client
+
+      - name: Upload cross-client trend artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cross-client-lab-macos-arm64
+          path: docs/perf-data/cross-client/*.json
+          if-no-files-found: error

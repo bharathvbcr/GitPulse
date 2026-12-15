@@ -1,4 +1,5 @@
 import { diagnostics } from "../diagnostics/diagnostics";
+import { markStatusRefresh } from "../diagnostics/benchProbe";
 import type { InvokeFn } from "../stores/graphStore";
 import { createForegroundBinding, readBackgroundDocument } from "../runtime/foreground";
 import { decideCadence, readEventLoopDelay, type CadenceDecision } from "../runtime/loadCadence";
@@ -207,6 +208,7 @@ export function createStatusPoller(deps: StatusPollerDeps) {
         if (deps.getPollRun(sessionId) !== currentRun) return;
         if (deps.snapshotRunOf(sessionId) !== snapshotRunAtStart) return;
         deps.notePollApplied(sessionId);
+        markStatusRefresh(lastDurationMs, statuses.length);
         deps.applyToSession(sessionId, generation, (live) =>
           live.statusPollFailures === 0 && live.statusUnavailableSince === null
             ? {}

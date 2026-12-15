@@ -1177,12 +1177,31 @@ report prints the host-load ratio next to every bench; **a time failure on a hos
 the JSON shows loaded (ratio above 1) is a reason to re-run, not a finding**.
 Counter failures are not load-dependent.
 
-Committed baselines: `local-macos-aarch64` (below, re-seeded after the lag-audit Waves 1 and 2). `ubuntu-latest` and
-`macos-latest` have **no committed baseline yet**; until the first
-`workflow_dispatch` seeds them, the scheduled job runs every bench in smoke mode
-(which has to pass), prints a notice that no baseline is committed, and compares
-nothing (`benches.yml`, `4797eb40`). The `bench-<runner>` artifact is that run's
-measurement.
+Committed baselines: `local-macos-aarch64`, `ubuntu-latest`, and `macos-latest`.
+`.github/workflows/benches.yml` discovers and runs all 24 `[[bench]]` targets
+dynamically through `waylode-bench rust --smoke` and fails closed (exit 2 from
+`scripts/bench-compare.mjs`) if a runner class's baseline file is absent.
+
+A dedicated self-hosted macOS ARM64 lab job (`cross-client-lab` in
+`benches.yml`, strictly gated to `schedule` and `workflow_dispatch` on
+`refs/heads/main`) runs `waylode-bench fixtures` against the three pinned public
+repositories in `src-tauri/benches/fixtures.json` (`small`, `kernel`,
+`monorepo`), executes interleaved cross-client comparisons via
+`waylode-bench cross-client --verify-probe-parity`, and publishes schema-1 JSON
+reports (including `min_ns`, `p50_ns`, `p95_ns`, `max_ns`, and `iqr_ns`) under
+`docs/perf-data/cross-client/`.
+
+**Cross-client measurement asymmetry and parity:** Waylode supports an opt-in
+`--bench-probe` flag (disabled by default, zero production overhead) that
+emits exact monotonic timestamps for cold start, commit-graph first paint,
+scroll rAF cadence, and working-tree status refresh. Competitors are measured
+with external macOS OS window/input probes. To keep comparisons honest,
+`--verify-probe-parity` runs both `--bench-probe` and the external OS window
+probe simultaneously on Waylode and fails if their delta exceeds 150 ms. Memory
+attribution for both Waylode (including launchd-owned WKWebView XPC helpers via
+`launchctl` + `footprint -v` parsed by `scripts/footprint-summary.mjs`) and
+Electron competitors is collected through the shared `scripts/native-sample.mjs`
+collector; missing WKWebView attribution is reported as `unavailable`, never `0`.
 
 ### What each bench measures, and the audit card it is the baseline for
 

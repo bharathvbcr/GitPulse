@@ -30,6 +30,7 @@
   import { formatTimestamp } from "../ui/timestampStyle";
   import { acquireGpu2dContext } from "../canvas/gpuContext";
   import { diagnostics } from "../diagnostics/diagnostics";
+  import { markGraphFirstPaint, recordScrollRafFrame } from "../diagnostics/benchProbe";
   import {
     createGraphStaticCache,
     createOffscreenSurface,
@@ -512,6 +513,10 @@
     });
     paintState = next;
     paintNow();
+    if (filteredRows.length > 0) {
+      markGraphFirstPaint(filteredRows.length);
+    }
+    recordScrollRafFrame(now);
     if (animating) scheduler.schedule(onFrame);
   }
 

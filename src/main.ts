@@ -11,6 +11,7 @@ import { installGlobalDiagnostics, diagnostics } from "./lib/diagnostics/diagnos
 import { installLogForwarding } from "./lib/diagnostics/forward";
 import { installResponsivenessDiagnostics } from "./lib/diagnostics/responsiveness";
 import { installNavigationDiagnostics } from "./lib/diagnostics/navigation";
+import { markColdStartMounted } from "./lib/diagnostics/benchProbe";
 import { get } from "svelte/store";
 import { interfaceStore } from "./lib/stores/interfaceStore";
 import { repoStore } from "./lib/stores/repoStore";
@@ -98,6 +99,7 @@ import.meta.hot?.dispose(() => {
 const app = mount(App, {
   target: document.getElementById("app")!,
 });
+markColdStartMounted();
 
 // Browser sessions an agent asks for (`gitpulse_browser_open`), heard from the
 // start so a request does not wait for a dock to be opened first.

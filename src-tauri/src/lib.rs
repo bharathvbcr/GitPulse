@@ -19,6 +19,8 @@ mod agent_mailbox;
 pub mod ai;
 pub mod alerts;
 pub mod analyzer;
+pub mod bench_harness;
+pub mod bench_probe;
 pub mod browser;
 pub mod campaigns;
 pub mod ci_local;
@@ -672,6 +674,7 @@ pub fn run() {
         .on_page_load(desktop::handle_page_load)
         .invoke_handler(tauri::generate_handler![
             mavi::cmd_mavi_start,
+            bench_probe::cmd_bench_probe_event,
             mavi::cmd_mavi_send,
             mavi::cmd_mavi_pick_files,
             mavi::cmd_mavi_inspect_attachments,

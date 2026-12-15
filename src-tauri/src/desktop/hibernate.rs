@@ -720,7 +720,14 @@ pub fn build_main_window_with_visibility<R: Runtime>(
         Ok(builder)
     };
 
-    let built = builder_result.and_then(|builder| builder.build());
+    let built = builder_result.and_then(|builder| {
+        let builder = if crate::bench_probe::is_enabled() {
+            builder.initialization_script("window.__WAYLODE_BENCH_PROBE__ = true;")
+        } else {
+            builder
+        };
+        builder.build()
+    });
     let window = match built {
         Ok(window) => window,
         Err(err) => {
@@ -732,6 +739,7 @@ pub fn build_main_window_with_visibility<R: Runtime>(
             return Err(err.to_string());
         }
     };
+    crate::bench_probe::record("cold_start_window_ready", None, None);
 
     if let Some(geom) = app
         .try_state::<super::DesktopState>()

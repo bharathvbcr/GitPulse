@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "description": "Pinned public repository fixtures across three scales (small, kernel, monorepo) for cross-client desktop benchmarks. `waylode-bench fixtures` fetches each repository into the lab cache and verifies that HEAD matches the pinned commit SHA.",
+  "repositories": [
+    {
+      "scale": "small",
+      "name": "ripgrep",
+      "url": "https://github.com/BurntSushi/ripgrep.git",
+      "branch": "master",
+      "commit": "cb6672947f717315382c017a0e2929758d015b02",
+      "approx_commits": 3200,
+      "description": "Small/medium Rust repository (~3k commits, ~150 tracked files) representing everyday single-package workspaces."
+    },
+    {
+      "scale": "kernel",
+      "name": "linux",
+      "url": "https://github.com/torvalds/linux.git",
+      "branch": "master",
+      "commit": "adc218676eef25575469234709c2d87185ca223a",
+      "approx_commits": 1300000,
+      "description": "Linux kernel v6.12 (~1.3M commits, ~85k tracked files) stressing commit-graph traversal, lane solving, and deep history scrolling."
+    },
+    {
+      "scale": "monorepo",
+      "name": "llvm-project",
+      "url": "https://github.com/llvm/llvm-project.git",
+      "branch": "main",
+      "commit": "f4c8c6509320a0d0f3a4f78c5d91d7d76867f66a",
+      "approx_commits": 520000,
+      "description": "LLVM monorepo (~520k commits, ~140k tracked files) stressing working-tree status refresh, file watchers, and wide directory trees."
+    }
+  ]
+}
