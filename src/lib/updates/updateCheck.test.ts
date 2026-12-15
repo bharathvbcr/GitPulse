@@ -7,17 +7,24 @@ import {
   AUTO_CHECK_INTERVAL_MS,
   RELEASES_URL,
   checkForAppUpdate,
+  checkForInAppUpdate,
   UPDATE_RECHECK_MS,
   createRecheckGate,
   describeInstallGuidance,
   describeUpdateCheck,
   formatChecksumsCommand,
+  getUpdaterChannelStatus,
+  getUpdaterRollbackStatus,
+  installInAppUpdate,
   isBetaVersion,
   isDismissed,
   lastUpdateCheck,
   maybeNotifyUpdate,
+  parseReleaseChannel,
   resetUpdateCheckStateForTests,
+  setUpdaterChannel,
   shouldAutoCheck,
+  supportsInAppInstall,
   updateCheckInFlight,
   type UpdateCheck,
 } from "./updateCheck";
@@ -488,5 +495,45 @@ describe("createRecheckGate (the hourly gate on the App update timer)", () => {
     const app = readFileSync(new URL("../../App.svelte", import.meta.url), "utf8");
     expect(app).toMatch(/createRecheckGate\(Date\.now\)/);
     expect(app).toMatch(/!updateRecheckDue\(\)\) return;\s+runBackgroundUpdateCheck\(\)/);
+  });
+});
+
+describe("unified release channels and in-app updater IPC wrappers", () => {
+  it("parses stable and labs and migrates legacy beta/preview aliases", () => {
+    expect(parseReleaseChannel("stable")).toEqual({ channel: "stable", migratedFrom: null });
+    expect(parseReleaseChannel("labs")).toEqual({ channel: "labs", migratedFrom: null });
+    expect(parseReleaseChannel("beta")).toEqual({ channel: "labs", migratedFrom: "beta" });
+    expect(parseReleaseChannel("preview")).toEqual({ channel: "labs", migratedFrom: "preview" });
+    expect(parseReleaseChannel("nightly")).toBeNull();
+  });
+
+  it("enables in-app install only for macos_app, windows_installer, and linux_appimage", () => {
+    expect(supportsInAppInstall("macos_app")).toBe(true);
+    expect(supportsInAppInstall("windows_installer")).toBe(true);
+    expect(supportsInAppInstall("linux_appimage")).toBe(true);
+    expect(supportsInAppInstall("linux_deb")).toBe(false);
+    expect(supportsInAppInstall("linux_rpm")).toBe(false);
+    expect(supportsInAppInstall("macos_translocated")).toBe(false);
+  });
+
+  it("invokes all five cmd_updater_* IPC commands with expected arguments", async () => {
+    const spy = vi.spyOn(invokeModule, "invoke").mockResolvedValue({});
+    await getUpdaterChannelStatus();
+    await setUpdaterChannel("labs");
+    await checkForInAppUpdate({ channel: "stable", manual: true });
+    await installInAppUpdate("1.3.0", true);
+    await getUpdaterRollbackStatus();
+
+    expect(spy).toHaveBeenNthCalledWith(1, "cmd_updater_channel_status");
+    expect(spy).toHaveBeenNthCalledWith(2, "cmd_updater_set_channel", { channel: "labs" });
+    expect(spy).toHaveBeenNthCalledWith(3, "cmd_updater_check", {
+      channel: "stable",
+      manual: true,
+    });
+    expect(spy).toHaveBeenNthCalledWith(4, "cmd_updater_install", {
+      version: "1.3.0",
+      deferIfBusy: true,
+    });
+    expect(spy).toHaveBeenNthCalledWith(5, "cmd_updater_rollback_status");
   });
 });

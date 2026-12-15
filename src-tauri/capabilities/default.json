@@ -24,6 +24,7 @@
     "opener:allow-open-url",
     "opener:allow-default-urls",
     "autostart:default",
+    "updater:default",
     "allow-cmd-add-worktree",
     "allow-cmd-agent-connect-apply",
     "allow-cmd-agent-connect-plan",
@@ -496,6 +497,11 @@
     "allow-cmd-transcript-fts-search",
     "allow-cmd-mcp-inspector-recent",
     "allow-cmd-workspace-import-preview",
-    "allow-cmd-export-diagnostics-bundle"
+    "allow-cmd-export-diagnostics-bundle",
+    "allow-cmd-updater-channel-status",
+    "allow-cmd-updater-set-channel",
+    "allow-cmd-updater-check",
+    "allow-cmd-updater-install",
+    "allow-cmd-updater-rollback-status"
   ]
 }

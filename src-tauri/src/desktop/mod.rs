@@ -22,6 +22,7 @@ pub mod state;
 #[cfg(target_os = "macos")]
 pub mod terminate;
 mod tray;
+pub mod updater;
 #[cfg(target_os = "macos")]
 pub mod webcrash;
 pub mod webview_perf;

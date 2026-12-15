@@ -20,6 +20,113 @@ export const REPOSITORY_URL = "https://github.com/bharathvbcr/GitPulse";
 /** Generic GitHub Releases page offered even when a check fails. */
 export const RELEASES_URL = `${REPOSITORY_URL}/releases`;
 
+/** Unified release channel (`stable` or `labs`). */
+export type ReleaseChannel = "stable" | "labs";
+
+/** Mirrors `crate::desktop::updater::DeltaFormat` (serde `snake_case`). */
+export type DeltaFormat = "nsis_differential" | "binary_block_delta";
+
+/**
+ * Parses a release channel name, accepting legacy `beta` and `preview` aliases
+ * as read-only migration inputs mapping to `labs`.
+ */
+export function parseReleaseChannel(raw: string): {
+  channel: ReleaseChannel;
+  migratedFrom: "beta" | "preview" | null;
+} | null {
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === "stable") return { channel: "stable", migratedFrom: null };
+  if (normalized === "labs") return { channel: "labs", migratedFrom: null };
+  if (normalized === "beta") return { channel: "labs", migratedFrom: "beta" };
+  if (normalized === "preview") return { channel: "labs", migratedFrom: "preview" };
+  return null;
+}
+
+/** Mirrors `crate::desktop::updater::RollbackRecoveryEvent` (serde `camelCase`). */
+export interface RollbackRecoveryEvent {
+  rolledBackFrom: string;
+  restoredVersion: string;
+  failedAttempts: number;
+  recoveredAtEpochSecs: number;
+  reason: string;
+}
+
+/** Mirrors `crate::desktop::updater::UpdaterChannelStatus` (serde `camelCase`). */
+export interface UpdaterChannelStatus {
+  currentVersion: string;
+  channel: string;
+  configPath: string;
+  ptydPreservesTerminals: boolean;
+  policyLocked: boolean;
+  updatesDisabled: boolean;
+  eligibilityNote: string | null;
+  installMethod: string;
+  inAppSupported: boolean;
+}
+
+/** Mirrors `crate::desktop::updater::UpdaterCheckResult` (serde `camelCase`). */
+export interface UpdaterCheckResult {
+  currentVersion: string;
+  latestVersion: string;
+  updateAvailable: boolean;
+  checked: boolean;
+  channel: string;
+  installMethod: string;
+  inAppSupported: boolean;
+  critical: boolean;
+  deltaAvailable: boolean;
+  halted: boolean;
+  rolloutDeferred: boolean;
+  releaseUrl: string;
+  notes: string | null;
+  pubDate: string | null;
+  error: string | null;
+}
+
+/** Mirrors `crate::desktop::updater::UpdaterInstallResult` (serde `camelCase`). */
+export interface UpdaterInstallResult {
+  version: string;
+  status: string;
+  usedDelta: boolean;
+  readyToRestart: boolean;
+  deferReasons: string[];
+  ptydNote: string;
+  fallbackReason: string | null;
+  error: string | null;
+}
+
+/** Mirrors `crate::desktop::updater::UpdaterRollbackStatus` (serde `camelCase`). */
+export interface UpdaterRollbackStatus {
+  currentVersion: string;
+  highestVerifiedVersion: string | null;
+  pendingTargetVersion: string | null;
+  pendingFailedLaunches: number;
+  skippedVersions: string[];
+  lastRecoveryEvent: RollbackRecoveryEvent | null;
+  stabilityThresholdSecs: number;
+}
+
+/** Download progress event payload emitted by `cmd_updater_install`. */
+export interface UpdaterProgressEvent {
+  version: string;
+  stage: string;
+  downloadedBytes: number;
+  totalBytes: number | null;
+  percent: number | null;
+}
+
+/** Event channel name for in-app update download progress. */
+export const UPDATER_PROGRESS_EVENT = "waylode-updater-progress";
+
+/** Returns whether an install method supports in-app replacement via `tauri-plugin-updater`. */
+export function supportsInAppInstall(installMethod: string): boolean {
+  return (
+    installMethod === "macos_app" ||
+    installMethod === "windows_installer" ||
+    installMethod === "linux_appimage"
+  );
+}
+
 /** Mirrors `crate::updates::UpdateCheck` (serde `camelCase`). */
 export interface UpdateCheck {
   currentVersion: string;
@@ -424,4 +531,47 @@ export async function maybeNotifyUpdate(
   if (isDismissed(result, deps.prefs.dismissedUpdateVersion)) return "current";
   deps.notify(result);
   return "notified";
+}
+
+const UPDATER_CHANNEL_STATUS_COMMAND = "cmd_updater_channel_status";
+const UPDATER_SET_CHANNEL_COMMAND = "cmd_updater_set_channel";
+const UPDATER_CHECK_COMMAND = "cmd_updater_check";
+const UPDATER_INSTALL_COMMAND = "cmd_updater_install";
+const UPDATER_ROLLBACK_STATUS_COMMAND = "cmd_updater_rollback_status";
+
+/** Queries the persisted updater channel, policy lock state, and in-app support. */
+export function getUpdaterChannelStatus(): Promise<UpdaterChannelStatus> {
+  return invoke<UpdaterChannelStatus>(UPDATER_CHANNEL_STATUS_COMMAND);
+}
+
+/** Switches the persisted release channel (`stable` or `labs`). */
+export function setUpdaterChannel(channel: ReleaseChannel | string): Promise<UpdaterChannelStatus> {
+  return invoke<UpdaterChannelStatus>(UPDATER_SET_CHANNEL_COMMAND, { channel });
+}
+
+/** Runs a signed channel-manifest update check via `desktop::updater`. */
+export function checkForInAppUpdate(options?: {
+  channel?: ReleaseChannel;
+  manual?: boolean;
+}): Promise<UpdaterCheckResult> {
+  return invoke<UpdaterCheckResult>(UPDATER_CHECK_COMMAND, {
+    channel: options?.channel ?? null,
+    manual: options?.manual === true,
+  });
+}
+
+/** Downloads, verifies, snapshots rollback state, and installs an update via `tauri-plugin-updater`. */
+export function installInAppUpdate(
+  version: string,
+  deferIfBusy: boolean = true,
+): Promise<UpdaterInstallResult> {
+  return invoke<UpdaterInstallResult>(UPDATER_INSTALL_COMMAND, {
+    version,
+    deferIfBusy,
+  });
+}
+
+/** Queries launch-health and automatic rollback status (pending update, skip list, recovery event). */
+export function getUpdaterRollbackStatus(): Promise<UpdaterRollbackStatus> {
+  return invoke<UpdaterRollbackStatus>(UPDATER_ROLLBACK_STATUS_COMMAND);
 }

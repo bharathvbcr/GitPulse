@@ -110,6 +110,81 @@ export function isPrerelease(version) {
   return parseReleaseVersion(version)?.beta != null;
 }
 
+/** Unified release channels emitted by Waylode. */
+export const CHANNELS = Object.freeze(["stable", "labs"]);
+
+/**
+ * Which channel manifests each release kind updates:
+ * - `stable` releases update both `stable` and `labs` (carrying labs users onto stable).
+ * - `labs` prereleases update `labs` only.
+ */
+export const CHANNELS_WRITTEN = Object.freeze({
+  stable: Object.freeze(["stable", "labs"]),
+  labs: Object.freeze(["labs"]),
+});
+
+/**
+ * Maps a parsed release version to its unified channel (`"stable"` or `"labs"`).
+ *
+ * @param {string} version
+ * @returns {"stable" | "labs" | null}
+ */
+export function channelOf(version) {
+  const parsed = parseReleaseVersion(version);
+  if (!parsed) return null;
+  return parsed.beta !== null ? "labs" : "stable";
+}
+
+/**
+ * Normalizes a channel CLI/workflow input to `"stable"` or `"labs"`.
+ * Accepts legacy `"beta"` and `"preview"` as read-only migration inputs
+ * with a deprecation warning; rejects `"nightly"` and unknown channels.
+ *
+ * @param {unknown} raw
+ * @param {(msg: string) => void} [warn]
+ * @returns {{ channel: "stable" | "labs", migratedFrom: "beta" | "preview" | null }}
+ */
+export function normalizeChannelInput(raw, warn = (msg) => console.warn(msg)) {
+  const value = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  if (value === "stable") return { channel: "stable", migratedFrom: null };
+  if (value === "labs") return { channel: "labs", migratedFrom: null };
+  if (value === "beta" || value === "preview") {
+    warn(`deprecated release channel '${value}' migrated to 'labs'`);
+    return { channel: "labs", migratedFrom: value };
+  }
+  throw new Error(`unknown release channel ${JSON.stringify(raw)} (expected stable or labs)`);
+}
+
+/**
+ * Strict SemVer comparison between two release versions (`-1`, `0`, `1`).
+ *
+ * @param {string} a
+ * @param {string} b
+ * @returns {number}
+ */
+export function compareReleaseVersions(a, b) {
+  const pa = parseReleaseVersion(a);
+  const pb = parseReleaseVersion(b);
+  if (!pa || !pb) throw new Error(`cannot compare non-release versions: ${JSON.stringify(a)} vs ${JSON.stringify(b)}`);
+  if (pa.major !== pb.major) return pa.major < pb.major ? -1 : 1;
+  if (pa.minor !== pb.minor) return pa.minor < pb.minor ? -1 : 1;
+  if (pa.patch !== pb.patch) return pa.patch < pb.patch ? -1 : 1;
+  if (pa.beta === pb.beta) return 0;
+  if (pa.beta === null) return 1;
+  if (pb.beta === null) return -1;
+  return pa.beta < pb.beta ? -1 : 1;
+}
+
+/**
+ * Canonical GitHub release tag for a release version (`v<version>`).
+ *
+ * @param {string} version
+ * @returns {string | null}
+ */
+export function tagForVersion(version) {
+  return parseReleaseVersion(version) ? `v${version}` : null;
+}
+
 /**
  * The MSI installer version a beta must carry in tauri.conf.json's
  * `bundle.windows.wix.version`, or null for a stable release, which needs none.

@@ -342,6 +342,7 @@ pub fn run() {
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec!["--background"]),
         ))
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(crate::watcher::WatcherState::default())
         .manage(desktop::DesktopState::default())
         .manage(workbench::WorkbenchState::default())
@@ -349,6 +350,11 @@ pub fn run() {
         .manage(mods::ModsState::load_default())
         .setup(|app| {
             use tauri::Manager as _;
+            if let Ok(state_path) = desktop::updater::default_updater_state_path() {
+                if let Err(err) = desktop::updater::check_launch_health_on_startup(&state_path) {
+                    log::warn!(target: "updater", "launch-health startup check failed: {err}");
+                }
+            }
             // On Windows/Linux, `tauri_plugin_single_instance` establishes
             // single-instance ownership before `setup` runs. Migrate legacy
             // profile data here (gated on the shipped bundle identifier) before
@@ -1146,6 +1152,11 @@ pub fn run() {
             desktop::awake::commands::cmd_awake_hotspot_secret_save,
             desktop::awake::commands::cmd_awake_hotspot_secret_delete,
             desktop::awake::commands::cmd_awake_running_apps,
+            cmd_updater_channel_status,
+            cmd_updater_set_channel,
+            cmd_updater_check,
+            cmd_updater_install,
+            cmd_updater_rollback_status,
         ])
         .build(context())
         .expect("error while building Waylode")

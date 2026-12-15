@@ -150,6 +150,54 @@ export function expectedAssetNames(version) {
   return [...expectedInstallerNames(version), ...Object.values(supplementNames(version))].sort();
 }
 
+/**
+ * Platform keys the Tauri 2 updater looks up, mapped to each release's
+ * updater-installable artifact filename.
+ *
+ * @param {string} version
+ * @returns {Record<string, string>}
+ */
+export function platformAssets(version) {
+  return {
+    "darwin-aarch64-app": `Waylode_${version}_universal.app.tar.gz`,
+    "darwin-x86_64-app": `Waylode_${version}_universal.app.tar.gz`,
+    "windows-x86_64-nsis": `Waylode_${version}_x64-setup.exe`,
+    "windows-aarch64-nsis": `Waylode_${version}_arm64-setup.exe`,
+    "linux-x86_64-appimage": `Waylode_${version}_amd64.AppImage`,
+    "linux-aarch64-appimage": `Waylode_${version}_aarch64.AppImage`,
+  };
+}
+
+/** @param {string} version */
+export function signedInstallerNames(version) {
+  return [...new Set(Object.values(platformAssets(version)))];
+}
+
+/** @param {string} version */
+export function updateMetaName(version) {
+  return `Waylode_${version}_update-meta.json`;
+}
+
+/** @param {string} version */
+export function expectedSignatureNames(version) {
+  return [
+    ...signedInstallerNames(version).map((name) => `${name}.sig`),
+    `${updateMetaName(version)}.sig`,
+  ];
+}
+
+/** @param {string} version */
+export function expectedGpgSignatureNames(version) {
+  return expectedInstallerNames(version)
+    .filter((name) => name.endsWith(".deb") || name.endsWith(".rpm") || name.endsWith(".AppImage"))
+    .map((name) => `${name}.asc`);
+}
+
+/** @param {string} version */
+export function expectedStagedNames(version) {
+  return [...new Set([...expectedInstallerNames(version), ...signedInstallerNames(version)])];
+}
+
 /** @param {unknown} error */
 function errorMessage(error) {
   return error instanceof Error ? error.message : String(error);

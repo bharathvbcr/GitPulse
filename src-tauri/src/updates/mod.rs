@@ -92,7 +92,7 @@ pub struct UpdateCheck {
     pub checked: bool,
     /// Why the check could not run, when `checked` is false.
     pub error: Option<String>,
-    /// Channel checked (`"stable"` or `"beta"`).
+    /// Channel checked (`"stable"` or `"labs"`).
     pub channel: String,
     /// Host CPU architecture (`std::env::consts::ARCH`).
     pub arch: String,
@@ -423,20 +423,46 @@ pub fn parse_release_tag(tag: &str) -> Option<Version> {
 /// request), so the upstream learns nothing about it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Channel {
-    /// Stable releases only. The default: nobody is offered a beta unasked.
+    /// Stable releases only. The default: nobody is offered a prerelease unasked.
     #[default]
     Stable,
-    /// Stable releases and betas, whichever is newest.
-    Beta,
+    /// Labs channel: stable releases and prereleases, whichever is newest.
+    Labs,
 }
 
 impl Channel {
-    /// The channel for the frontend's "include betas" preference.
+    /// The channel for the frontend's labs/prerelease preference.
     pub fn from_include_betas(include_betas: bool) -> Self {
         if include_betas {
-            Self::Beta
+            Self::Labs
         } else {
             Self::Stable
+        }
+    }
+
+    /// Parses a channel name, accepting legacy `beta` and `preview` aliases as
+    /// read-only migration inputs mapping to `Labs` with a deprecation warning.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "stable" => Ok(Self::Stable),
+            "labs" => Ok(Self::Labs),
+            "beta" => {
+                log::warn!(
+                    target: "updates",
+                    "deprecated update channel 'beta' migrated to 'labs'"
+                );
+                Ok(Self::Labs)
+            }
+            "preview" => {
+                log::warn!(
+                    target: "updates",
+                    "deprecated update channel 'preview' migrated to 'labs'"
+                );
+                Ok(Self::Labs)
+            }
+            other => Err(format!(
+                "invalid release channel '{other}' (expected stable or labs)"
+            )),
         }
     }
 
@@ -444,14 +470,14 @@ impl Channel {
     pub fn admits(self, version: Version) -> bool {
         match self {
             Self::Stable => !version.is_beta(),
-            Self::Beta => true,
+            Self::Labs => true,
         }
     }
 
     fn label(self) -> &'static str {
         match self {
             Self::Stable => "stable",
-            Self::Beta => "beta",
+            Self::Labs => "labs",
         }
     }
 }
@@ -709,7 +735,7 @@ fn evaluate_detailed(
         // offer. A listing with no release tag at all still fails, since it is
         // as likely to be a wrong or empty answer as a real one.
         if channel == Channel::Stable
-            && release_tags(ls_remote_output, Channel::Beta).is_ok_and(|betas| !betas.is_empty())
+            && release_tags(ls_remote_output, Channel::Labs).is_ok_and(|betas| !betas.is_empty())
         {
             return plain(up_to_date(current));
         }
@@ -1609,7 +1635,7 @@ mod tests {
     #[test]
     #[ignore = "requires network access to the upstream repository"]
     fn live_check_reaches_the_upstream_repository() {
-        let result = check_for_update(Channel::Beta);
+        let result = check_for_update(Channel::Labs);
         assert!(result.checked, "live check failed: {:?}", result.error);
         assert!(
             parse_version(&result.latest_version).is_some(),
@@ -2087,7 +2113,7 @@ mod tests {
             .map(|(tag, _)| tag)
             .collect();
         assert_eq!(stable, ["v0.1.0"]);
-        let all: Vec<String> = release_tags(&output, Channel::Beta)
+        let all: Vec<String> = release_tags(&output, Channel::Labs)
             .unwrap()
             .into_iter()
             .map(|(tag, _)| tag)
@@ -2101,7 +2127,7 @@ mod tests {
         let stable = evaluate_on(Channel::Stable, "0.2.0", &output, &|_, _| Ok(true));
         assert!(stable.checked && !stable.update_available, "{stable:?}");
         assert_eq!(stable.latest_version, "0.2.0");
-        let betas = evaluate_on(Channel::Beta, "0.2.0", &output, &|_, _| Ok(true));
+        let betas = evaluate_on(Channel::Labs, "0.2.0", &output, &|_, _| Ok(true));
         assert!(betas.update_available, "{betas:?}");
         assert_eq!(betas.latest_version, "0.3.0-beta.1");
         assert!(
@@ -2123,7 +2149,7 @@ mod tests {
     fn a_beta_build_on_the_beta_channel_moves_to_the_next_beta() {
         let output = format!("{}{}", line("v0.2.0-beta.1"), line("v0.2.0-beta.2"));
         let asked = std::cell::RefCell::new(Vec::new());
-        let result = evaluate_on(Channel::Beta, "0.2.0-beta.1", &output, &|tag, version| {
+        let result = evaluate_on(Channel::Labs, "0.2.0-beta.1", &output, &|tag, version| {
             asked.borrow_mut().push(release_marker_asset(version));
             Ok(tag == "v0.2.0-beta.2")
         });
@@ -2156,7 +2182,7 @@ mod tests {
         let listing = exhausted_listing("1");
         assert_ne!(
             tip_fingerprint(&listing, "1.4.0", Channel::Stable).unwrap(),
-            tip_fingerprint(&listing, "1.4.0", Channel::Beta).unwrap()
+            tip_fingerprint(&listing, "1.4.0", Channel::Labs).unwrap()
         );
         // A beta newer than the build moves only the beta channel's tip.
         let with_beta = format!("{listing}{}", line("v1.9.0-beta.1"));
@@ -2165,15 +2191,15 @@ mod tests {
             tip_fingerprint(&with_beta, "1.4.0", Channel::Stable).unwrap()
         );
         assert_ne!(
-            tip_fingerprint(&listing, "1.4.0", Channel::Beta).unwrap(),
-            tip_fingerprint(&with_beta, "1.4.0", Channel::Beta).unwrap()
+            tip_fingerprint(&listing, "1.4.0", Channel::Labs).unwrap(),
+            tip_fingerprint(&with_beta, "1.4.0", Channel::Labs).unwrap()
         );
     }
 
     #[test]
     fn the_include_betas_preference_maps_to_a_channel() {
         assert_eq!(Channel::from_include_betas(false), Channel::Stable);
-        assert_eq!(Channel::from_include_betas(true), Channel::Beta);
+        assert_eq!(Channel::from_include_betas(true), Channel::Labs);
         assert_eq!(Channel::default(), Channel::Stable);
     }
 
@@ -2525,8 +2551,8 @@ mod tests {
     #[test]
     fn update_check_carries_channel_and_checksums_url_when_available() {
         let output = format!("{}{}", line("v1.2.0"), line("v1.3.0-beta.1"));
-        let available = evaluate_on(Channel::Beta, "1.2.0", &output, &|_, _| Ok(true));
-        assert_eq!(available.channel, "beta");
+        let available = evaluate_on(Channel::Labs, "1.2.0", &output, &|_, _| Ok(true));
+        assert_eq!(available.channel, "labs");
         assert!(available.update_available);
         assert_eq!(
             available.checksums_url.as_deref(),

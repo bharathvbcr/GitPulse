@@ -54,15 +54,25 @@
   import { APP_VERSION } from "../diagnostics/diagnostics";
   import {
     checkForAppUpdate,
+    checkForInAppUpdate,
     describeInstallGuidance,
     describeUpdateCheck,
     formatChecksumsCommand,
+    getUpdaterChannelStatus,
+    getUpdaterRollbackStatus,
+    installInAppUpdate,
     isBetaVersion,
     isDismissed,
     lastUpdateCheck,
+    setUpdaterChannel,
+    supportsInAppInstall,
     updateCheckInFlight,
     type UpdateCheck,
     type UpdateStatus,
+    type UpdaterChannelStatus,
+    type UpdaterCheckResult,
+    type UpdaterInstallResult,
+    type UpdaterRollbackStatus,
   } from "../updates/updateCheck";
   import { openExternal } from "../desktop/openExternal";
   import { formatError } from "../ui/formatError";
@@ -656,10 +666,15 @@
 
   /** Result of the most recent manual check; null until one is pressed or synced. */
   let manualUpdateResult = $state<UpdateCheck | null>(null);
+  let inAppUpdateCheck = $state<UpdaterCheckResult | null>(null);
+  let updaterChannelStatus = $state<UpdaterChannelStatus | null>(null);
+  let updaterRollbackStatus = $state<UpdaterRollbackStatus | null>(null);
+  let inAppInstallResult = $state<UpdaterInstallResult | null>(null);
+  let installingUpdate = $state(false);
   let updateOpenError = $state<string | null>(null);
   let checkingUpdate = $state(false);
   let updateBusy = $derived(checkingUpdate || $updateCheckInFlight);
-  let activeUpdateChannel = $derived($interfaceStore.includeBetaUpdates ? "beta" : "stable");
+  let activeUpdateChannel = $derived($interfaceStore.includeBetaUpdates ? "labs" : "stable");
   let displayedUpdate = $derived.by(() => {
     const candidate = manualUpdateResult ?? $lastUpdateCheck;
     if (!candidate) return null;
@@ -710,6 +725,7 @@
   $effect(() => {
     if (!isOpen) return;
     void loadMcpInfo();
+    void loadUpdaterMeta();
     // Only where the answer could be anything but "wrong OS"; elsewhere the row
     // is not rendered and the probe would be a call with nowhere to land.
     if ($hostPlatform.os === "macos") void loadApple();
@@ -746,21 +762,69 @@
     return `${JSON.stringify({ mcpServers: { waylode: { type: "stdio", command: binaryPath } } }, null, 2)}\n`;
   }
 
+  async function loadUpdaterMeta() {
+    try {
+      const [status, rollback] = await Promise.all([
+        getUpdaterChannelStatus(),
+        getUpdaterRollbackStatus(),
+      ]);
+      updaterChannelStatus = status;
+      updaterRollbackStatus = rollback;
+    } catch {
+      // Non-fatal in headless or dev environments.
+    }
+  }
+
+  async function toggleLabsChannel(next: boolean) {
+    interfaceStore.setIncludeBetaUpdates(next);
+    try {
+      updaterChannelStatus = await setUpdaterChannel(next ? "labs" : "stable");
+    } catch (error) {
+      updateOpenError = formatError(error);
+    }
+  }
+
   async function runManualUpdateCheck() {
     if (updateBusy) return;
     const expectedChannel = activeUpdateChannel;
     checkingUpdate = true;
     manualUpdateResult = null;
+    inAppUpdateCheck = null;
+    inAppInstallResult = null;
     updateOpenError = null;
     try {
-      const result = await checkForAppUpdate({ manual: true });
+      const [result, signedCheck] = await Promise.all([
+        checkForAppUpdate({ manual: true }),
+        checkForInAppUpdate({
+          channel: expectedChannel === "labs" ? "labs" : "stable",
+          manual: true,
+        }).catch(() => null),
+      ]);
       if (activeUpdateChannel !== expectedChannel) return;
       manualUpdateResult = result;
+      inAppUpdateCheck = signedCheck;
       if (result.checked) {
         interfaceStore.markUpdateChecked(Date.now());
       }
     } finally {
       checkingUpdate = false;
+    }
+  }
+
+  async function runInAppInstall() {
+    const targetVersion =
+      inAppUpdateCheck?.updateAvailable
+        ? inAppUpdateCheck.latestVersion
+        : displayedUpdate?.latestVersion;
+    if (!targetVersion || installingUpdate) return;
+    installingUpdate = true;
+    updateOpenError = null;
+    try {
+      inAppInstallResult = await installInAppUpdate(targetVersion, true);
+    } catch (error) {
+      updateOpenError = formatError(error);
+    } finally {
+      installingUpdate = false;
     }
   }
 
@@ -2168,12 +2232,15 @@
 
                   <div data-setting="update-betas" hidden={!shown("update-betas")}>
                     <SettingToggle
-                      label="Include beta releases"
-                      description="Off by default. When on, a check also tells you about betas, which come before each stable release and get less testing. Applies to automatic checks and Check now."
-                      ariaLabel="Include beta releases in update checks"
+                      label="Use Labs release channel"
+                      description="Off by default (stable channel). When on, checks include signed Labs prereleases (legacy beta/preview channels migrate here automatically)."
+                      ariaLabel="Use Labs release channel in update checks"
                       checked={$interfaceStore.includeBetaUpdates}
-                      onchange={(next) => interfaceStore.setIncludeBetaUpdates(next)}
+                      onchange={toggleLabsChannel}
                     />
+                    {#if updaterChannelStatus?.eligibilityNote}
+                      <p class="text-micro text-textMuted mt-1">{updaterChannelStatus.eligibilityNote}</p>
+                    {/if}
                   </div>
 
                   <div
@@ -2237,6 +2304,42 @@
                   {#if updateOpenError}
                     <div class="text-micro text-danger" role="alert">
                       {updateOpenError}
+                    </div>
+                  {/if}
+
+                  {#if updaterRollbackStatus?.lastRecoveryEvent}
+                    <div class="mt-1 rounded-lg border border-warn/40 bg-warn/10 p-2.5 text-micro text-textPrimary" role="status">
+                      Automatic rollback restored v{updaterRollbackStatus.lastRecoveryEvent.restoredVersion} after
+                      v{updaterRollbackStatus.lastRecoveryEvent.rolledBackFrom} failed to start
+                      ({updaterRollbackStatus.lastRecoveryEvent.failedAttempts} consecutive attempts).
+                    </div>
+                  {/if}
+
+                  {#if displayedUpdate?.updateAvailable && supportsInAppInstall(displayedUpdate.installMethod)}
+                    <div class="mt-1 flex items-center gap-2">
+                      <button
+                        type="button"
+                        onclick={runInAppInstall}
+                        disabled={installingUpdate}
+                        class="gp-btn"
+                        data-variant="primary"
+                        data-size="sm"
+                      >
+                        {installingUpdate ? "Installing update…" : `Install v${displayedUpdate.latestVersion}`}
+                      </button>
+                      {#if inAppInstallResult}
+                        <span class="text-micro text-textMuted">
+                          {#if inAppInstallResult.status === "deferred_busy"}
+                            Restart deferred: {inAppInstallResult.deferReasons.join(", ")}. {inAppInstallResult.ptydNote}
+                          {:else if inAppInstallResult.status === "installed_restart_required"}
+                            Update installed — restart Waylode to apply. {inAppInstallResult.ptydNote}
+                          {:else if inAppInstallResult.fallbackReason}
+                            {inAppInstallResult.fallbackReason}
+                          {:else}
+                            Status: {inAppInstallResult.status}
+                          {/if}
+                        </span>
+                      {/if}
                     </div>
                   {/if}
 
