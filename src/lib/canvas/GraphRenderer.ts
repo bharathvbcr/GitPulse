@@ -10,7 +10,67 @@ import {
   isLongConnection,
   connectionTargetIndex,
 } from "./graphEdges";
-import { collectLiveLanes, liveLanesByRow, maxOccupiedLane } from "./laneDisplay";
+import {
+  collectLiveLanes,
+  liveLanesByRow,
+  maxOccupiedLane,
+  type LaneSpan,
+} from "./laneDisplay";
+
+export type { LaneSpan } from "./laneDisplay";
+
+/**
+ * Horizontal overscan added to each side of the visible graph viewport when
+ * virtualizing wide (>4,096px) commit-graph topologies onto a bounded canvas
+ * backing store.
+ */
+export const HORIZONTAL_CANVAS_OVERSCAN_PX = 256;
+
+export interface HorizontalCanvasWindow {
+  /** Content-space CSS X where the virtualized `<canvas>` starts. */
+  offsetX: number;
+  /** Bounded CSS width of the `<canvas>` backing store. */
+  canvasWidth: number;
+}
+
+/**
+ * Computes the bounded horizontal canvas window covering `[scrollLeft,
+ * scrollLeft + viewportWidth]` plus overscan so GPU backing-store memory stays
+ * bounded even when `contentWidth` exceeds 4,096 px.
+ *
+ * When the entire graph fits inside `viewportWidth + 2 * overscanPx` (or
+ * `viewportWidth <= 0`), returns `{ offsetX: 0, canvasWidth: contentWidth }` so
+ * ordinary repositories keep a single zero-offset surface.
+ */
+export function computeHorizontalCanvasWindow(
+  contentWidth: number,
+  viewportWidth: number,
+  scrollLeft: number,
+  overscanPx: number = HORIZONTAL_CANVAS_OVERSCAN_PX,
+): HorizontalCanvasWindow {
+  const safeContent = Number.isFinite(contentWidth) && contentWidth > 0 ? contentWidth : 0;
+  const safeViewport = Number.isFinite(viewportWidth) && viewportWidth > 0 ? viewportWidth : 0;
+  const safeOverscan = Number.isFinite(overscanPx) && overscanPx >= 0 ? overscanPx : 0;
+  if (safeContent === 0 || safeViewport === 0) {
+    return { offsetX: 0, canvasWidth: safeContent };
+  }
+  const maxSurface = Math.ceil(safeViewport + 2 * safeOverscan);
+  if (safeContent <= maxSurface) {
+    return { offsetX: 0, canvasWidth: safeContent };
+  }
+  const safeScroll = Number.isFinite(scrollLeft) ? Math.max(0, scrollLeft) : 0;
+  const maxOffset = Math.max(0, safeContent - maxSurface);
+  const rawOffset = Math.min(maxOffset, Math.max(0, safeScroll - safeOverscan));
+  // Quantize offset to half-overscan steps so small horizontal pans stay inside
+  // the overscan buffer without re-rasterizing strips on every pixel.
+  const step = Math.max(1, Math.floor(safeOverscan / 2));
+  const offsetX =
+    rawOffset >= maxOffset ? maxOffset : Math.floor(rawOffset / step) * step;
+  return {
+    offsetX,
+    canvasWidth: Math.min(maxSurface, safeContent - offsetX),
+  };
+}
 
 export interface LaneConnection {
   from_lane: number;
@@ -31,8 +91,8 @@ export interface VisualCommitRow {
   timestamp: number;
   lane: number;
   color_index: number;
-  active_lanes: number[];
-  active_lane_colors: number[];
+  active_lanes?: number[];
+  active_lane_colors?: number[];
   connections: LaneConnection[];
   is_merge: boolean;
   is_root: boolean;
@@ -208,6 +268,20 @@ export interface RenderOptions {
    * Default false — direct renders draw every edge themselves.
    */
   skipLongConnectors?: boolean;
+  /**
+   * Compact vertical lane intervals emitted by Pass 3. When present, pass-through
+   * verticals are drawn directly from these spans instead of per-row
+   * `active_lanes` / `active_lane_colors` arrays.
+   */
+  laneSpans?: readonly LaneSpan[];
+  /**
+   * Horizontal content-space offset (CSS px) where this canvas surface begins.
+   * Non-zero when a wide topology (>4,096px) is virtualized onto a viewport-sized
+   * canvas; draws are translated by `-scrollLeft` and culled horizontally.
+   */
+  scrollLeft?: number;
+  /** CSS-pixel width of the canvas surface, used for horizontal culling. */
+  viewportWidth?: number;
 }
 
 /** Outer radius of the hover/selection ring at a given animation strength. */
@@ -569,10 +643,19 @@ export class GraphRenderer {
     endIndex: number,
     scrollOffset: number = 0,
     avatarX: number | null = null,
+    laneSpans?: readonly LaneSpan[],
   ): VisualCommitRow | null {
     return (
-      this.getGraphHitAtPoint(x, y, rows, startIndex, endIndex, scrollOffset, avatarX)?.row ??
-      null
+      this.getGraphHitAtPoint(
+        x,
+        y,
+        rows,
+        startIndex,
+        endIndex,
+        scrollOffset,
+        avatarX,
+        laneSpans,
+      )?.row ?? null
     );
   }
 
@@ -597,6 +680,7 @@ export class GraphRenderer {
     endIndex: number,
     scrollOffset: number = 0,
     avatarX: number | null = null,
+    laneSpans?: readonly LaneSpan[],
   ): GraphHit | null {
     const { nodeRadius, mergeNodeRadius, rowHeight, lineWidth, originX, laneWidth } =
       this.config;
@@ -611,7 +695,8 @@ export class GraphRenderer {
     if (!Number.isFinite(idx) || idx < lo || idx >= limit) return null;
 
     const row = rows[idx];
-    const live = liveLanesByRow(rows)[idx] ?? collectLiveLanes(row);
+    const live =
+      liveLanesByRow(rows, laneSpans)[idx] ?? collectLiveLanes(row, idx, laneSpans);
     const slop = Math.max(
       (row.is_merge ? mergeNodeRadius : nodeRadius) + 4,
       lineWidth / 2 + 4,
@@ -668,9 +753,9 @@ export class GraphRenderer {
    * allocation keeps that equal to peak concurrent occupancy, so transient
    * holes never cost extra width beyond what the history genuinely needs.
    */
-  public measureWidth(rows: VisualCommitRow[]): number {
+  public measureWidth(rows: VisualCommitRow[], laneSpans?: readonly LaneSpan[]): number {
     const { originX, laneWidth, nodeRadius } = this.config;
-    const maxLane = maxOccupiedLane(rows);
+    const maxLane = maxOccupiedLane(rows, laneSpans);
     return originX + maxLane * laneWidth + nodeRadius + originX;
   }
 
@@ -703,6 +788,22 @@ export class GraphRenderer {
 
     ctx.save();
     try {
+      const scrollLeft =
+        typeof options.scrollLeft === "number" &&
+        Number.isFinite(options.scrollLeft) &&
+        options.scrollLeft > 0
+          ? options.scrollLeft
+          : 0;
+      if (scrollLeft > 0) {
+        ctx.translate(-scrollLeft, 0);
+      }
+      const horizCull =
+        typeof options.viewportWidth === "number" &&
+        Number.isFinite(options.viewportWidth) &&
+        options.viewportWidth > 0;
+      const cullMinX = scrollLeft - this.config.laneWidth * 2;
+      const cullMaxX = scrollLeft + (options.viewportWidth ?? 0) + this.config.laneWidth * 2;
+
       ctx.lineWidth = lineWidth;
     ctx.lineCap = "round";
     ctx.lineJoin = "round";
@@ -756,43 +857,82 @@ export class GraphRenderer {
     // extends downward at one x; it breaks when the lane's colour changes (a
     // recycled column's next occupant) or its rows stop being contiguous.
     if (!options.emphasisOnly) {
-      for (let i = startIndex; i < renderEnd && i < rows.length; i++) {
-        const row = rows[i];
-        const yCenter = calcY(i);
-        const yTop = yCenter - rowHeight / 2;
-        const yBottom = yCenter + rowHeight / 2;
-        scratchSeenLanes.length = 0;
+      const spans = options.laneSpans;
+      const windowLastRow = Math.min(rows.length, renderEnd) - 1;
+      if (spans && spans.length > 0 && windowLastRow >= startIndex) {
+        for (const span of spans) {
+          if (span.end_row < startIndex || span.start_row > windowLastRow) continue;
+          const x = this.getLaneX(span.column);
+          if (horizCull && (x < cullMinX || x > cullMaxX)) continue;
+          const lo = Math.max(startIndex, span.start_row);
+          const hi = Math.min(windowLastRow, span.end_row);
+          let runTop: number | null = null;
+          let runBottom = 0;
+          for (let i = lo; i <= hi; i++) {
+            if (rows[i].lane === span.column) {
+              if (runTop !== null) {
+                scratchRuns.push(acquireRun(span.color_index, x, runTop, runBottom));
+                runTop = null;
+              }
+              continue;
+            }
+            const yCenter = calcY(i);
+            const yTop = yCenter - rowHeight / 2;
+            const yBottom = yCenter + rowHeight / 2;
+            if (runTop === null) {
+              runTop = yTop;
+              runBottom = yBottom;
+            } else {
+              runBottom = yBottom;
+            }
+          }
+          if (runTop !== null) {
+            scratchRuns.push(acquireRun(span.color_index, x, runTop, runBottom));
+          }
+        }
+      } else {
+        for (let i = startIndex; i < renderEnd && i < rows.length; i++) {
+          const row = rows[i];
+          const activeLanes = row.active_lanes ?? [];
+          const activeColors = row.active_lane_colors ?? [];
+          const yCenter = calcY(i);
+          const yTop = yCenter - rowHeight / 2;
+          const yBottom = yCenter + rowHeight / 2;
+          scratchSeenLanes.length = 0;
 
-        for (let l = 0; l < row.active_lanes.length; l++) {
-          const lane = row.active_lanes[l];
-          if (lane === row.lane) continue;
-          if (!scratchSeenLanes.includes(lane)) scratchSeenLanes.push(lane);
-          const colorIndex = row.active_lane_colors[l] ?? lane;
-          const open = scratchOpenRuns.get(lane);
-          if (
-            open &&
-            open.colorIndex === colorIndex &&
-            Math.abs(open.yBottom - yTop) < 0.5
-          ) {
-            open.yBottom = yBottom;
-          } else {
-            if (open) scratchRuns.push(open);
-            scratchOpenRuns.set(lane, acquireRun(colorIndex, this.getLaneX(lane), yTop, yBottom));
+          for (let l = 0; l < activeLanes.length; l++) {
+            const lane = activeLanes[l];
+            if (lane === row.lane) continue;
+            const x = this.getLaneX(lane);
+            if (horizCull && (x < cullMinX || x > cullMaxX)) continue;
+            if (!scratchSeenLanes.includes(lane)) scratchSeenLanes.push(lane);
+            const colorIndex = activeColors[l] ?? lane;
+            const open = scratchOpenRuns.get(lane);
+            if (
+              open &&
+              open.colorIndex === colorIndex &&
+              Math.abs(open.yBottom - yTop) < 0.5
+            ) {
+              open.yBottom = yBottom;
+            } else {
+              if (open) scratchRuns.push(open);
+              scratchOpenRuns.set(lane, acquireRun(colorIndex, x, yTop, yBottom));
+            }
+          }
+          for (const [lane, run] of scratchOpenRuns) {
+            if (!scratchSeenLanes.includes(lane)) {
+              scratchRuns.push(run);
+              scratchOpenRuns.delete(lane);
+            }
           }
         }
+        // Flush surviving runs and drain the map in the same pass: leaving
+        // entries here made releaseLaneScratch pool each of them twice, which
+        // aliased two lanes onto one recycled object on the next paint.
         for (const [lane, run] of scratchOpenRuns) {
-          if (!scratchSeenLanes.includes(lane)) {
-            scratchRuns.push(run);
-            scratchOpenRuns.delete(lane);
-          }
+          scratchRuns.push(run);
+          scratchOpenRuns.delete(lane);
         }
-      }
-      // Flush surviving runs and drain the map in the same pass: leaving
-      // entries here made releaseLaneScratch pool each of them twice, which
-      // aliased two lanes onto one recycled object on the next paint.
-      for (const [lane, run] of scratchOpenRuns) {
-        scratchRuns.push(run);
-        scratchOpenRuns.delete(lane);
       }
 
       const appearance = theme.appearance ?? "dark";
@@ -840,13 +980,19 @@ export class GraphRenderer {
             continue;
           }
 
+          const xFrom = this.getLaneX(fromLane);
+          const xTo = this.getLaneX(conn.to_lane);
+          if (horizCull && (Math.max(xFrom, xTo) < cullMinX || Math.min(xFrom, xTo) > cullMaxX)) {
+            continue;
+          }
+
           ctx.strokeStyle = getBranchColor(conn.color_index, theme.appearance ?? "dark");
           ctx.beginPath();
           this.strokeConnector(
             ctx,
-            this.getLaneX(fromLane),
+            xFrom,
             yFrom,
-            this.getLaneX(conn.to_lane),
+            xTo,
             yTo,
             conn.is_merge,
           );
@@ -864,6 +1010,7 @@ export class GraphRenderer {
       const isHovered = options.hoveredCommitId === row.id;
       if (options.emphasisOnly && !isSelected && !isHead && !isHovered) continue;
       const x = this.getLaneX(row.lane);
+      if (horizCull && (x < cullMinX || x > cullMaxX)) continue;
       const color = getBranchColor(row.color_index, theme.appearance ?? "dark");
       const r = row.is_merge ? mergeNodeRadius : nodeRadius;
       const hoverStrength = clamp01(options.hoverStrength ?? 1);
@@ -945,6 +1092,7 @@ export class GraphRenderer {
     endIndex: number,
     scrollOffset: number = 0,
     viewportHeight?: number,
+    scrollLeft: number = 0,
   ): void {
     if (!rows || rows.length === 0) return;
     const { rowHeight } = this.config;
@@ -952,6 +1100,9 @@ export class GraphRenderer {
     const calcY = this.yForRow(scrollOffset);
 
     ctx.save();
+    if (Number.isFinite(scrollLeft) && scrollLeft > 0) {
+      ctx.translate(-scrollLeft, 0);
+    }
     ctx.lineWidth = this.config.lineWidth;
     ctx.lineCap = "round";
     ctx.lineJoin = "round";
@@ -1230,6 +1381,15 @@ export class GraphRenderer {
 
     ctx.save();
     try {
+      const scrollLeft =
+        typeof options?.scrollLeft === "number" &&
+        Number.isFinite(options.scrollLeft) &&
+        options.scrollLeft > 0
+          ? options.scrollLeft
+          : 0;
+      if (scrollLeft > 0) {
+        ctx.translate(-scrollLeft, 0);
+      }
       ctx.lineWidth = lineWidth;
       ctx.lineCap = "round";
       ctx.lineJoin = "round";

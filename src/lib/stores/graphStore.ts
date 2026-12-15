@@ -2,7 +2,7 @@ import { get, writable } from "svelte/store";
 import { invoke } from "../ipc/invoke";
 import { formatError, formatErrorRaw } from "../ui/formatError";
 import { diagnostics, type DiagnosticsStore } from "../diagnostics/diagnostics";
-import type { VisualCommitRow, LaneConnection } from "../canvas/GraphRenderer";
+import type { VisualCommitRow, LaneConnection, LaneSpan } from "../canvas/GraphRenderer";
 import {
   DEFAULT_MAX_COMMITS,
   GRAPH_CACHE_LIMIT,
@@ -231,6 +231,16 @@ export interface CommitGraphPayload {
    * `rows` is empty. The window is recognised as identical, never patched.
    */
   window_unchanged?: boolean;
+  /**
+   * Compact vertical pass-through intervals emitted by Pass 3 in place of
+   * per-row `active_lanes` / `active_lane_colors` vectors.
+   */
+  lane_spans?: LaneSpan[];
+  /**
+   * True when this payload is an incremental `skip > 0` slice solved from a
+   * matching continuation state and should be appended to the held rows.
+   */
+  appended?: boolean;
 }
 
 /**
@@ -253,6 +263,7 @@ export interface GraphErrorRequest {
 export interface GraphState {
   rows: VisualCommitRow[];
   commits: VisualCommitRow[];
+  laneSpans: LaneSpan[];
   refs: RefDecoration[];
   headId: string | null;
   selectedCommit: VisualCommitRow | null;
@@ -302,6 +313,7 @@ interface ShedView {
 interface CachedGraph {
   rows: VisualCommitRow[];
   commits: VisualCommitRow[];
+  laneSpans: LaneSpan[];
   refs: RefDecoration[];
   headId: string | null;
   selectedCommit: VisualCommitRow | null;
@@ -370,6 +382,7 @@ function emptyVisible(
   return {
     rows: [],
     commits: [],
+    laneSpans: [],
     refs: [],
     headId: null,
     selectedCommit: null,
@@ -790,6 +803,7 @@ export function createGraphStore(
           ...s,
           rows: cached.rows,
           commits: cached.commits,
+          laneSpans: cached.laneSpans,
           refs: cached.refs,
           headId: cached.headId,
           selectedCommit: cached.selectedCommit,
@@ -878,20 +892,38 @@ export function createGraphStore(
       }
     },
     /**
-     * Requests one page of history. The per-repository page size persists in
-     * the cache, so "load more" raises it and reloads rather than stitching
-     * two independently-solved lane graphs together.
+     * Requests one page of history. Page 0 loads `max` rows; "load more"
+     * passes `skip` equal to the loaded row count and appends the returned
+     * slice when the backend's continuation stamp still matches (falling back
+     * seamlessly to a full page-0 replacement when refs moved).
      */
     loadGraph: async (
       repoPath: string,
       query = "",
       revision: string | null = null,
-      opts: { forceLimit?: number; refScope?: RefScope; withoutToken?: boolean } = {}
+      opts: {
+        forceLimit?: number;
+        refScope?: RefScope;
+        withoutToken?: boolean;
+        skip?: number;
+        pageSize?: number;
+      } = {}
     ): Promise<void> => {
       if (!repoPath) return;
       query = normalizeGraphQuery(query);
       const token = bump(repoPath);
       const max = opts.forceLimit ?? limitFor(repoPath);
+      const requestedSkip =
+        typeof opts.skip === "number" && Number.isFinite(opts.skip) && opts.skip > 0
+          ? Math.floor(opts.skip)
+          : 0;
+      const requestLimit =
+        requestedSkip > 0 &&
+        typeof opts.pageSize === "number" &&
+        Number.isFinite(opts.pageSize) &&
+        opts.pageSize > 0
+          ? Math.floor(opts.pageSize)
+          : max;
       // Stale-while-revalidate: a background reload of the SAME view must
       // not flash the progress bar over the cached rows. A blank slate, or
       // rows that answer a different query or branch than the one asked
@@ -916,30 +948,34 @@ export function createGraphStore(
       const controller = new AbortController();
       const olderLoad = loads.get(repoPath);
       loads.set(repoPath, controller);
-      // The token vouches for the page held, so it is offered only for a
-      // reload of that very page: same query, branch, scope and window. A
-      // "load more" raises the window and so never sends one.
+      // The token vouches for the page held: offered for a reload of the same
+      // window, OR on an incremental `skip > 0` loadMore so the backend can
+      // verify that refs did not move since page 0.
       const knownToken =
         !opts.withoutToken &&
         cached !== undefined &&
         !refining &&
-        cached.maxCommits === max &&
-        !revision
+        !revision &&
+        (cached.maxCommits === max || (requestedSkip > 0 && cached.rows.length === requestedSkip))
           ? cached.graphToken
           : null;
       try {
         let pending: Promise<CommitGraphPayload>;
         try {
+          const invokeArgs: Record<string, unknown> = {
+            repoPath,
+            maxCommits: requestLimit,
+            query: query || null,
+            revision: revision || null,
+            refScope,
+            knownToken,
+          };
+          if (requestedSkip > 0) {
+            invokeArgs.skip = requestedSkip;
+          }
           pending = invokeFn<CommitGraphPayload>(
             "cmd_get_commit_graph",
-            {
-              repoPath,
-              maxCommits: max,
-              query: query || null,
-              revision: revision || null,
-              refScope,
-              knownToken,
-            },
+            invokeArgs,
             { signal: controller.signal },
           );
         } finally {
@@ -1072,11 +1108,30 @@ export function createGraphStore(
           }
           return api.loadGraph(repoPath, query, revision, { ...opts, withoutToken: true });
         }
+        const canAppend =
+          requestedSkip > 0 &&
+          payload.appended === true &&
+          previous !== undefined &&
+          previous.query === query &&
+          previous.revision === revision &&
+          previous.refScope === refScope &&
+          previous.rows.length === requestedSkip;
+
+        const effectiveRows = canAppend
+          ? [...previous.rows, ...payload.rows]
+          : payload.rows;
+        const effectiveLaneSpans = canAppend
+          ? [...previous.laneSpans, ...(payload.lane_spans ?? [])]
+          : (payload.lane_spans ?? []);
+
         // One walk over the payload per reload: the cached side was hashed
         // when it was stored, and the new entry keeps this one.
-        const rowsSignature = graphRowsSignature(payload.rows);
+        const rowsSignature = canAppend
+          ? `${previous.rowsSignature};${graphRowsSignature(payload.rows)}`
+          : graphRowsSignature(effectiveRows);
         const signature = graphSignatureFrom(payload, rowsSignature);
         if (
+          !canAppend &&
           previous &&
           previous.query === query &&
           previous.revision === revision &&
@@ -1093,7 +1148,7 @@ export function createGraphStore(
         }
 
         const keepId = previous?.selectedCommit?.id ?? shed.get(repoPath)?.selectedCommitId ?? undefined;
-        const kept = keepId ? payload.rows.find((row) => row.id === keepId) : undefined;
+        const kept = keepId ? effectiveRows.find((row) => row.id === keepId) : undefined;
         // A selection the previous rows did not draw either was chosen by id
         // (a reflog entry a reset orphaned): the walk was never going to hold
         // it, so a reload keeps it rather than swapping in the newest row. A
@@ -1107,7 +1162,7 @@ export function createGraphStore(
             ? previous.selectedCommit
             : undefined;
         const selectedCommit =
-          kept ?? offGraph ?? (payload.rows.length > 0 ? (payload.rows[0] ?? null) : null);
+          kept ?? offGraph ?? (effectiveRows.length > 0 ? (effectiveRows[0] ?? null) : null);
         if (selectedCommit?.id !== pinned.get(repoPath)) pinned.delete(repoPath);
         const keepDetails =
           previous &&
@@ -1116,10 +1171,11 @@ export function createGraphStore(
             ? previous.selectedCommitDetails
             : null;
         const next: CachedGraph = {
-          rows: payload.rows,
-          commits: payload.rows,
-          refs: payload.refs ?? [],
-          headId: payload.head_id,
+          rows: effectiveRows,
+          commits: effectiveRows,
+          laneSpans: effectiveLaneSpans,
+          refs: payload.refs ?? (canAppend ? previous.refs : []),
+          headId: payload.head_id ?? (canAppend ? previous.headId : null),
           selectedCommit,
           selectedCommitDetails: keepDetails,
           selectedCommitDetailsStatus: keepDetails ? "ready" : "idle",
@@ -1130,9 +1186,9 @@ export function createGraphStore(
           maxCommits: max,
           hasMore: payload.has_more === true,
           warnings: payload.warnings ?? [],
-          notices: payload.notices ?? [],
-          mainlineId: payload.mainline_id ?? null,
-          mainlineName: payload.mainline_name ?? null,
+          notices: canAppend && (payload.notices?.length ?? 0) === 0 ? previous.notices : (payload.notices ?? []),
+          mainlineId: payload.mainline_id ?? (canAppend ? previous.mainlineId : null),
+          mainlineName: payload.mainline_name ?? (canAppend ? previous.mainlineName : null),
           signature,
           rowsSignature,
           graphToken: payload.graph_token ?? null,
@@ -1145,6 +1201,7 @@ export function createGraphStore(
             ...s,
             rows: next.rows,
             commits: next.commits,
+            laneSpans: next.laneSpans,
             refs: next.refs,
             headId: next.headId,
             selectedCommit: next.selectedCommit,
@@ -1206,12 +1263,27 @@ export function createGraphStore(
         }
       }
     },
-    /** Raises the page ceiling for a repository and reloads. */
+    /** Raises the page ceiling for a repository and loads the next incremental slice. */
     loadMore: async (repoPath: string, query = "", revision: string | null = null) => {
       const current = limitFor(repoPath);
       const next = nextLoadLimit(current);
       if (next === null || !repoPath) return false;
-      await api.loadGraph(repoPath, query, revision, { forceLimit: next });
+      const normalizedQuery = normalizeGraphQuery(query);
+      const refScope = refScopeOf();
+      const cached = cache.get(repoPath);
+      const canPage =
+        cached !== undefined &&
+        cached.rows.length > 0 &&
+        cached.query === normalizedQuery &&
+        cached.revision === revision &&
+        cached.refScope === refScope;
+      const skip = canPage ? cached.rows.length : 0;
+      const pageSize = canPage ? Math.max(1, next - current) : next;
+      await api.loadGraph(repoPath, query, revision, {
+        forceLimit: next,
+        skip,
+        pageSize,
+      });
       return true;
     },
     /** Selects a drawn row, as a click on the graph does. Clears any pin. */

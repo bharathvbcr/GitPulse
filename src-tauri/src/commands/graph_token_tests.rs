@@ -35,7 +35,7 @@ fn page(root: &str, max: usize, known: Option<&str>) -> Result<CommitGraphPayloa
 fn history_walks(root: &std::path::Path) -> usize {
     crate::engine::process::spawn_log::spawns_in(root)
         .iter()
-        .filter(|argv| argv.iter().any(|a| a == "--topo-order"))
+        .filter(|argv| argv.iter().any(|a| a.starts_with("--skip=")))
         .count()
 }
 
@@ -631,5 +631,45 @@ fn a_token_in_the_old_48_character_format_is_refused() {
         let answer = page(&root, 100, Some(&old)).unwrap();
         assert!(!answer.unchanged && !answer.window_unchanged);
         assert!(!answer.rows.is_empty());
+    });
+}
+
+#[test]
+fn incremental_skip_paging_appends_and_falls_back_when_refs_move() {
+    crate::engine::ref_cache::eager(|| {
+        let repo = window_repo(12);
+        let root = repo.path().to_string_lossy().into_owned();
+
+        let page0 = commit_graph_page(root.clone(), 4, 0, None, None, None, None).unwrap();
+        assert_eq!(page0.rows.len(), 4);
+        assert!(!page0.appended);
+        assert!(page0.has_more);
+        assert!(!page0.lane_spans.is_empty());
+        let token = page0.graph_token.clone().expect("page 0 is tokened");
+
+        // Page 1 with matching skip and unchanged refs appends cleanly.
+        let page1 =
+            commit_graph_page(root.clone(), 4, 4, None, None, None, Some(token.clone())).unwrap();
+        assert!(page1.appended, "matching continuation must append");
+        assert_eq!(page1.rows.len(), 4);
+        assert_ne!(page1.rows[0].id, page0.rows[0].id);
+        assert!(
+            page1.lane_spans.iter().all(|s| s.start_row >= 4),
+            "appended lane_spans must be offset by skip"
+        );
+
+        // Move HEAD by adding a commit; requesting skip=8 must fall back to full page-0 reload.
+        std::fs::write(repo.path().join("moved.txt"), "new commit\n").unwrap();
+        crate::test_support::git_in(repo.path(), &["add", "moved.txt"]);
+        crate::test_support::git_in(repo.path(), &["commit", "-m", "move head"]);
+
+        let fallback =
+            commit_graph_page(root.clone(), 4, 8, None, None, None, Some(token)).unwrap();
+        assert!(
+            !fallback.appended,
+            "ref movement between pages must trigger a full page-0 reload"
+        );
+        assert_eq!(fallback.rows.len(), 12);
+        assert_eq!(fallback.rows[0].summary, "move head");
     });
 }

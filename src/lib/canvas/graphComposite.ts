@@ -1,4 +1,4 @@
-import type { GraphRenderer, GraphTheme, VisualCommitRow } from "./GraphRenderer";
+import type { GraphRenderer, GraphTheme, LaneSpan, VisualCommitRow } from "./GraphRenderer";
 import { themeSignatureOf, type GraphStaticCache } from "./graphCache";
 import { resetGraphSurface, syncCanvasBackingStore } from "./gpuContext";
 
@@ -14,11 +14,15 @@ import { resetGraphSurface, syncCanvasBackingStore } from "./gpuContext";
 
 export interface GraphFrameRequest {
   rows: VisualCommitRow[];
+  /** Compact pass-through lane spans from Pass 3 (optional for legacy fixtures). */
+  laneSpans?: readonly LaneSpan[];
   /** Bumped when the row array identity changed (payload, filter, repo). */
   dataVersion: number;
   widthCss: number;
   heightCss: number;
   dpr: number;
+  /** Horizontal content-space offset (CSS px) when virtualized past viewport width. */
+  offsetX?: number;
   /** Density mode signature ("spacious" / "compact"). */
   densitySignature: string;
   /** Resolved palette; also keys the strip cache via its signature. */
@@ -55,6 +59,7 @@ export function paintGraphFrame(
   req: GraphFrameRequest,
 ): boolean {
   const { rowHeight } = renderer.getConfig();
+  const offsetX = req.offsetX ?? 0;
   syncCanvasBackingStore(canvas, ctx, req.widthCss, req.heightCss, req.dpr);
   resetGraphSurface(ctx, req.widthCss, req.heightCss, req.theme.background);
 
@@ -68,6 +73,7 @@ export function paintGraphFrame(
       dpr: req.dpr,
       backgroundCssColor: req.theme.background,
       showAvatars: req.showAvatars === true,
+      offsetX,
     },
     { rowHeight, totalRows: req.rows.length },
   );
@@ -88,6 +94,7 @@ export function paintGraphFrame(
     req.endIndex,
     req.scrollTop,
     req.heightCss,
+    offsetX,
   );
 
   // Long connectors are likewise overlay-owned: a span beyond LOOKBACK_ROWS
@@ -102,7 +109,7 @@ export function paintGraphFrame(
       req.endIndex,
       req.scrollTop,
       req.heightCss,
-      { theme: req.theme },
+      { theme: req.theme, scrollLeft: offsetX, viewportWidth: req.widthCss },
     );
   }
 
@@ -120,6 +127,9 @@ export function paintGraphFrame(
       hoverStrength: req.hoverStrength,
       selectionStrength: req.selectionStrength,
       viewportHeight: req.heightCss,
+      viewportWidth: req.widthCss,
+      scrollLeft: offsetX,
+      laneSpans: req.laneSpans,
       emphasisOnly: staticBlitted,
       showAvatars: req.showAvatars === true,
       avatarX: req.showAvatars ? (req.avatarX ?? null) : null,

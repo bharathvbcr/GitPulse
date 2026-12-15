@@ -960,3 +960,94 @@ describe("graphStore signature label when the details never load", () => {
     expect(signatureLabel(details?.signature_check).text).not.toBe("Checking signature…");
   });
 });
+
+describe("graphStore incremental skip pagination", () => {
+  it("passes skip equal to loaded row count on loadMore and appends rows + laneSpans when appended is true", async () => {
+    const calls: Array<{ skip?: number; maxCommits?: number }> = [];
+    const invoke: InvokeFn = async (cmd, args) => {
+      if (cmd === "cmd_get_commit_graph") {
+        const skip = typeof args?.skip === "number" ? args.skip : undefined;
+        const maxCommits = typeof args?.maxCommits === "number" ? args.maxCommits : undefined;
+        calls.push({ skip, maxCommits });
+        if (!skip) {
+          return {
+            rows: [grow("c0", { lane: 0 }), grow("c1", { lane: 0 })],
+            lane_spans: [{ column: 0, color_index: 0, start_row: 0, end_row: 1 }],
+            head_id: "c0",
+            has_more: true,
+            appended: false,
+          } as never;
+        }
+        return {
+          rows: [grow("c2", { lane: 1 }), grow("c3", { lane: 1 })],
+          lane_spans: [{ column: 1, color_index: 2, start_row: 2, end_row: 3 }],
+          head_id: "c0",
+          has_more: false,
+          appended: true,
+        } as never;
+      }
+      if (cmd === "cmd_get_commit_details") {
+        return { id: args?.commitId, summary: "d", changed_files: [] } as never;
+      }
+      if (cmd === "cmd_verify_commit_signature") return NO_SIGNATURE as never;
+      throw new Error(cmd);
+    };
+
+    const store = createGraphStore({ invoke });
+    store.showRepo("/r/paged");
+    await store.loadGraph("/r/paged");
+    expect(get(store).rows.map((r) => r.id)).toEqual(["c0", "c1"]);
+    expect(get(store).laneSpans).toEqual([{ column: 0, color_index: 0, start_row: 0, end_row: 1 }]);
+
+    await store.loadMore("/r/paged");
+    expect(calls).toHaveLength(2);
+    expect(calls[0]?.skip).toBeUndefined();
+    expect(calls[1]?.skip).toBe(2);
+    expect(get(store).rows.map((r) => r.id)).toEqual(["c0", "c1", "c2", "c3"]);
+    expect(get(store).laneSpans).toEqual([
+      { column: 0, color_index: 0, start_row: 0, end_row: 1 },
+      { column: 1, color_index: 2, start_row: 2, end_row: 3 },
+    ]);
+    expect(get(store).hasMore).toBe(false);
+  });
+
+  it("replaces rows and laneSpans cleanly when backend falls back with appended: false", async () => {
+    let callCount = 0;
+    const invoke: InvokeFn = async (cmd, args) => {
+      if (cmd === "cmd_get_commit_graph") {
+        callCount += 1;
+        if (callCount === 1) {
+          return {
+            rows: [grow("old0"), grow("old1")],
+            lane_spans: [{ column: 0, color_index: 0, start_row: 0, end_row: 1 }],
+            head_id: "old0",
+            has_more: true,
+            appended: false,
+          } as never;
+        }
+        // Refs moved between pages: backend returns full fresh page-0 reload with appended: false.
+        return {
+          rows: [grow("new0"), grow("old0"), grow("old1")],
+          lane_spans: [{ column: 0, color_index: 1, start_row: 0, end_row: 2 }],
+          head_id: "new0",
+          has_more: false,
+          appended: false,
+        } as never;
+      }
+      if (cmd === "cmd_get_commit_details") {
+        return { id: args?.commitId, summary: "d", changed_files: [] } as never;
+      }
+      if (cmd === "cmd_verify_commit_signature") return NO_SIGNATURE as never;
+      throw new Error(cmd);
+    };
+
+    const store = createGraphStore({ invoke });
+    store.showRepo("/r/fallback");
+    await store.loadGraph("/r/fallback");
+    await store.loadMore("/r/fallback");
+    expect(get(store).rows.map((r) => r.id)).toEqual(["new0", "old0", "old1"]);
+    expect(get(store).laneSpans).toEqual([{ column: 0, color_index: 1, start_row: 0, end_row: 2 }]);
+    expect(get(store).headId).toBe("new0");
+  });
+});
+

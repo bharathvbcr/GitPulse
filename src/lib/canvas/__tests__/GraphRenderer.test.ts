@@ -3,8 +3,11 @@ import {
   DENSITY_CONFIGS,
   GraphRenderer,
   DEFAULT_CONFIG,
+  HORIZONTAL_CANVAS_OVERSCAN_PX,
+  computeHorizontalCanvasWindow,
   emphasisRingRadius,
   type LaneConnection,
+  type LaneSpan,
   type VisualCommitRow,
 } from "../GraphRenderer";
 import { getBranchColor, BRANCH_PALETTE } from "../Palette";
@@ -14,6 +17,7 @@ function createMockContext(): CanvasRenderingContext2D {
   return {
     save: vi.fn(),
     restore: vi.fn(),
+    translate: vi.fn(),
     beginPath: vi.fn(),
     moveTo: vi.fn(),
     lineTo: vi.fn(),
@@ -949,3 +953,108 @@ describe("long connectors: strip/overlay ownership split", () => {
     expect(bezierEndYs.some((y) => Math.abs(y - parentY) < 0.5)).toBe(true);
   });
 });
+
+describe("LaneSpan rendering and horizontal canvas virtualization", () => {
+  it("renders pass-through verticals from compact laneSpans without active_lanes and skips the row's own lane", () => {
+    const renderer = new GraphRenderer({ rowHeight: 36, laneWidth: 30, originX: 20 });
+    const rows: VisualCommitRow[] = [
+      {
+        id: "r0",
+        parent_ids: ["r1"],
+        summary: "r0",
+        author_name: "Dev",
+        author_email: "dev@example.com",
+        timestamp: 3,
+        lane: 0,
+        color_index: 0,
+        connections: [],
+        is_merge: false,
+        is_root: false,
+      },
+      {
+        id: "r1",
+        parent_ids: ["r2"],
+        summary: "r1",
+        author_name: "Dev",
+        author_email: "dev@example.com",
+        timestamp: 2,
+        lane: 2,
+        color_index: 1,
+        connections: [],
+        is_merge: false,
+        is_root: false,
+      },
+      {
+        id: "r2",
+        parent_ids: [],
+        summary: "r2",
+        author_name: "Dev",
+        author_email: "dev@example.com",
+        timestamp: 1,
+        lane: 0,
+        color_index: 0,
+        connections: [],
+        is_merge: false,
+        is_root: true,
+      },
+    ];
+    const laneSpans: LaneSpan[] = [
+      { column: 0, color_index: 0, start_row: 0, end_row: 2 },
+      { column: 2, color_index: 1, start_row: 0, end_row: 2 },
+    ];
+    const moveTos: Array<[number, number]> = [];
+    const ctx = createMockContext();
+    (ctx.moveTo as ReturnType<typeof vi.fn>).mockImplementation((x: number, y: number) => {
+      moveTos.push([x, y]);
+    });
+    renderer.render(ctx, rows, 0, 3, 0, 200, { laneSpans });
+    // Lane 0 passes through row 1 (y = 36..72), lane 2 passes through rows 0 and 2.
+    const lane0X = renderer.getLaneX(0);
+    const lane2X = renderer.getLaneX(2);
+    expect(moveTos.some(([x, y]) => x === lane0X && y === 36)).toBe(true);
+    expect(moveTos.some(([x, y]) => x === lane2X && y === 0)).toBe(true);
+    expect(moveTos.some(([x, y]) => x === lane2X && y === 72)).toBe(true);
+    // Row 0's own lane (0) must not get a pass-through vertical across row 0.
+    expect(moveTos.some(([x, y]) => x === lane0X && y === 0)).toBe(false);
+  });
+
+  it("virtualizes canvas width past 4,096px and translates draws by scrollLeft", () => {
+    const win = computeHorizontalCanvasWindow(8_000, 440, 5_000);
+    expect(win.offsetX).toBeGreaterThan(0);
+    expect(win.offsetX).toBeLessThanOrEqual(5_000);
+    expect(win.offsetX + win.canvasWidth).toBeGreaterThanOrEqual(5_000 + 440);
+    expect(win.canvasWidth).toBe(440 + HORIZONTAL_CANVAS_OVERSCAN_PX * 2);
+    expect(win.canvasWidth).toBeLessThan(8_000);
+
+    const renderer = new GraphRenderer({ rowHeight: 36, laneWidth: 30, originX: 20 });
+    // Lane 200 sits at x = 20 + 200*30 = 6020px (well past 4,096px).
+    const rows: VisualCommitRow[] = [
+      {
+        id: "far",
+        parent_ids: [],
+        summary: "far lane",
+        author_name: "Dev",
+        author_email: "dev@example.com",
+        timestamp: 1,
+        lane: 200,
+        color_index: 3,
+        connections: [],
+        is_merge: false,
+        is_root: true,
+      },
+    ];
+    const arcXs: number[] = [];
+    const ctx = createMockContext();
+    (ctx.arc as ReturnType<typeof vi.fn>).mockImplementation((x: number) => {
+      arcXs.push(x);
+    });
+    const scrollLeft = 5_800;
+    renderer.render(ctx, rows, 0, 1, 0, 200, {
+      scrollLeft,
+      viewportWidth: 600,
+    });
+    expect(ctx.translate).toHaveBeenCalledWith(-scrollLeft, 0);
+    expect(arcXs).toContain(renderer.getLaneX(200));
+  });
+});
+

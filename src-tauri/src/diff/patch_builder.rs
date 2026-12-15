@@ -216,6 +216,72 @@ impl PatchBuilder {
 
         patch_buffer
     }
+
+    /// Builds a unified diff patch suitable for `git apply --reverse` against
+    /// the working tree, discarding ONLY the selected lines in each hunk.
+    ///
+    /// `git apply --reverse` matches the patch's new side (` ` and `+`) against
+    /// the current working tree and transforms it into the old side (` ` and
+    /// `-`):
+    /// - Selected additions become `+` so `--reverse` removes them.
+    /// - Unselected additions become ` ` (context) because they are present in
+    ///   the working tree and must remain there.
+    /// - Selected deletions become `-` so `--reverse` restores them.
+    /// - Unselected deletions are omitted because they are absent from the
+    ///   working tree and must stay deleted.
+    ///
+    /// Callers reachable from the UI must pass the patch through
+    /// [`PatchBuilder::validate_file_patch`] first.
+    pub fn build_discard_patch(file_patch: &FilePatch) -> String {
+        let mut patch_buffer = String::new();
+
+        patch_buffer.push_str(&unified_path_header("---", "a", &file_patch.old_path));
+        patch_buffer.push_str(&unified_path_header("+++", "b", &file_patch.new_path));
+
+        for hunk in &file_patch.hunks {
+            let mut rows: Vec<(char, &UnifiedDiffLine)> = Vec::new();
+            let mut old_count = 0;
+            let mut new_count = 0;
+
+            for line in &hunk.lines {
+                match line.line_type {
+                    DiffLineType::Context => {
+                        rows.push((' ', line));
+                        old_count += 1;
+                        new_count += 1;
+                    }
+                    DiffLineType::Addition => {
+                        if line.is_selected {
+                            rows.push(('+', line));
+                            new_count += 1;
+                        } else {
+                            rows.push((' ', line));
+                            old_count += 1;
+                            new_count += 1;
+                        }
+                    }
+                    DiffLineType::Deletion => {
+                        if line.is_selected {
+                            rows.push(('-', line));
+                            old_count += 1;
+                        }
+                    }
+                }
+            }
+
+            if !rows.is_empty() {
+                let start_old = hunk.old_start;
+                let start_new = hunk.new_start;
+                patch_buffer.push_str(&format!(
+                    "@@ -{},{} +{},{} @@\n",
+                    start_old, old_count, start_new, new_count
+                ));
+                render_rows(&rows, &mut patch_buffer);
+            }
+        }
+
+        patch_buffer
+    }
 }
 
 const NO_NEWLINE_MARKER: &str = "\\ No newline at end of file";
@@ -850,5 +916,69 @@ mod tests {
         );
         let blob = git_in(p, &["show", ":ctx.txt"], None).stdout;
         assert_eq!(blob, b"ONE\ntwo\nthree");
+    }
+
+    #[test]
+    fn build_discard_patch_reverses_hunk_and_partial_lines_without_touching_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        git_in(p, &["init", "-q", "-b", "main"], None);
+        git_in(p, &["config", "user.name", "Test"], None);
+        git_in(p, &["config", "user.email", "test@example.com"], None);
+        git_in(p, &["config", "core.autocrlf", "false"], None);
+
+        std::fs::write(p.join("f.txt"), "a\nb\nc\nd\n").unwrap();
+        git_in(p, &["add", "--", "f.txt"], None);
+        git_in(p, &["commit", "-q", "-m", "init"], None);
+
+        // Stage one change into the index so we can prove the index stays untouched.
+        std::fs::write(p.join("f.txt"), "a\nB_STAGED\nc\nd\n").unwrap();
+        git_in(p, &["add", "--", "f.txt"], None);
+
+        // Now make two unstaged edits in the working tree:
+        // replace `B_STAGED` with `B_WT_1` + `B_WT_2`, and delete `c`.
+        std::fs::write(p.join("f.txt"), "a\nB_WT_1\nB_WT_2\nd\n").unwrap();
+
+        // Discard ONLY `B_WT_2` (selected addition) and restore `c` (selected deletion),
+        // keeping `B_WT_1` (unselected addition) and not restoring `B_STAGED` (unselected deletion).
+        let partial = FilePatch {
+            old_path: "f.txt".to_string(),
+            new_path: "f.txt".to_string(),
+            hunks: vec![UnifiedDiffHunk {
+                old_start: 1,
+                old_lines: 4,
+                new_start: 1,
+                new_lines: 4,
+                header: "@@ -1,4 +1,4 @@".to_string(),
+                lines: vec![
+                    line(DiffLineType::Context, "a", false),
+                    line(DiffLineType::Deletion, "B_STAGED", false),
+                    line(DiffLineType::Addition, "B_WT_1", false),
+                    line(DiffLineType::Addition, "B_WT_2", true),
+                    line(DiffLineType::Deletion, "c", true),
+                    line(DiffLineType::Context, "d", false),
+                ],
+            }],
+        };
+
+        let patch = PatchBuilder::build_discard_patch(&partial);
+        let root = p.to_string_lossy().into_owned();
+        crate::engine::git_writer::GitWriter::apply_patch_to_worktree_reverse(&root, &patch)
+            .expect("partial reverse-apply discard should succeed");
+
+        let wt = std::fs::read_to_string(p.join("f.txt")).unwrap();
+        assert_eq!(wt, "a\nB_WT_1\nc\nd\n");
+
+        // Index must still hold the staged version untouched.
+        let index_blob = String::from_utf8(git_in(p, &["show", ":f.txt"], None).stdout).unwrap();
+        assert_eq!(index_blob, "a\nB_STAGED\nc\nd\n");
+
+        // Re-applying the same discard patch against the mutated working tree must fail cleanly.
+        let err =
+            crate::engine::git_writer::GitWriter::apply_patch_to_worktree_reverse(&root, &patch);
+        assert!(
+            err.is_err(),
+            "stale discard patch must surface a conflict error"
+        );
     }
 }

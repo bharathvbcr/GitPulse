@@ -38,6 +38,54 @@ pub struct LaneConnection {
     pub is_dangling: bool,
 }
 
+/// Compact vertical pass-through interval for a solved lane segment.
+///
+/// Replaces dense per-row `active_lanes` / `active_lane_colors` vectors on
+/// the wire: a segment spanning thousands of rows serializes as one 4-field
+/// record instead of cloning its column and color into every row.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LaneSpan {
+    pub column: u32,
+    pub color_index: u32,
+    pub start_row: usize,
+    pub end_row: usize,
+}
+
+/// A lane that remained open past the bottom of a solved page because its
+/// target parent commit lies in a deeper page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingLane {
+    pub column: u32,
+    pub color_index: u32,
+    pub is_mainline: bool,
+}
+
+/// State carried across incremental `skip` pages so deeper pages solve only
+/// their own slice while preserving unbroken column and color continuity.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LaneContinuation {
+    /// Global row index of row 0 in the next page.
+    pub next_row_offset: usize,
+    /// Parent commit ids expected below the previous page, mapped to their
+    /// fixed `(column, color_index, is_mainline)` assignment.
+    pub pending: HashMap<String, PendingLane>,
+    /// Next palette cursor for newly allocated segments.
+    pub next_color_cursor: usize,
+    /// Highest column count allocated so far.
+    pub width: u32,
+    /// Whether the pinned mainline rail continues into deeper pages.
+    pub mainline_open: bool,
+}
+
+/// Output of solving one commit-graph page with compact lane spans and
+/// continuation state for subsequent `skip` pages.
+#[derive(Debug, Clone)]
+pub struct SolvedGraphPage {
+    pub rows: Vec<VisualCommitRow>,
+    pub lane_spans: Vec<LaneSpan>,
+    pub continuation: LaneContinuation,
+}
+
 /// Calculated visual representation of a single commit row in the graph.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct VisualCommitRow {
@@ -49,7 +97,9 @@ pub struct VisualCommitRow {
     pub timestamp: i64,
     pub lane: u32,
     pub color_index: u32,
-    pub active_lanes: Vec<u32>,       // All lanes passing through this row
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_lanes: Vec<u32>, // All lanes passing through this row (legacy / non-compact)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub active_lane_colors: Vec<u32>, // Matching color indices for active lanes
     pub connections: Vec<LaneConnection>, // Outgoing connections to parents
     pub is_merge: bool,
@@ -165,6 +215,12 @@ struct Segment {
     /// other branch is ever drawn on it — above the mainline's tip, below
     /// its root, or in any hole between its commits.
     pinned: bool,
+    /// True when this segment represents the pinned mainline rail.
+    is_mainline: bool,
+    /// Fixed column inherited from a prior page's [`LaneContinuation`].
+    fixed_column: Option<u32>,
+    /// Fixed color inherited from a prior page's [`LaneContinuation`].
+    fixed_color: Option<u32>,
     column: u32,
     color: u32,
 }
@@ -178,6 +234,9 @@ impl Segment {
             close_target: None,
             dangling_tail: false,
             pinned: false,
+            is_mainline: false,
+            fixed_column: None,
+            fixed_color: None,
             column: 0,
             color: 0,
         }
@@ -667,6 +726,453 @@ impl LaneSolver {
         }
 
         visual_rows
+    }
+
+    /// Solves one page of commits with compact [`LaneSpan`] intervals instead
+    /// of cloning `active_lanes` / `active_lane_colors` into every row, and
+    /// returns a [`LaneContinuation`] so subsequent `skip` pages keep unbroken
+    /// column and color continuity across page seams.
+    pub fn solve_page_with_continuation(
+        &mut self,
+        commits: &[RawCommitNode],
+        hint: &MainlineHint,
+        continuation: Option<&LaneContinuation>,
+    ) -> SolvedGraphPage {
+        let row_offset = continuation.map_or(0, |c| c.next_row_offset);
+        let n = commits.len();
+        if n == 0 {
+            return SolvedGraphPage {
+                rows: Vec::new(),
+                lane_spans: Vec::new(),
+                continuation: continuation.cloned().unwrap_or_default(),
+            };
+        }
+        let window_end = n - 1;
+        let palette = self.palette_size as usize;
+
+        let mut row_of: HashMap<&str, usize> = HashMap::with_capacity(n);
+        for (idx, commit) in commits.iter().enumerate() {
+            if commit.id.is_empty() {
+                continue;
+            }
+            row_of.entry(commit.id.as_str()).or_insert(idx);
+        }
+
+        let mut segments: Vec<Segment> = Vec::new();
+        let mut pending: HashMap<&str, usize> = HashMap::new();
+        // Carried-over pending parents from earlier pages that still do not
+        // appear in this page are forwarded unchanged to the next page.
+        let mut carried_unseen: HashMap<String, PendingLane> = HashMap::new();
+        let mut mainline_seg_idx: Option<usize> = None;
+
+        // ---- Pass 0: seed mainline and any carried-over lanes. ----------
+        if let Some(cont) = continuation {
+            let mut entries: Vec<(&String, &PendingLane)> = cont.pending.iter().collect();
+            entries.sort_by(|(id_a, lane_a), (id_b, lane_b)| {
+                lane_b
+                    .is_mainline
+                    .cmp(&lane_a.is_mainline)
+                    .then_with(|| lane_a.column.cmp(&lane_b.column))
+                    .then_with(|| id_a.cmp(id_b))
+            });
+
+            let mut saw_mainline_entry = false;
+            for (parent_id, lane) in entries {
+                if lane.is_mainline {
+                    saw_mainline_entry = true;
+                    if let Some(&anchor) = row_of.get(parent_id.as_str()) {
+                        let chain = first_parent_chain(commits, &row_of, anchor);
+                        let last = *chain.last().unwrap_or(&anchor);
+                        let mut seg = Segment::new(0, 0, last);
+                        seg.pinned = true;
+                        seg.is_mainline = true;
+                        seg.fixed_column = Some(MAINLINE_COLUMN);
+                        seg.fixed_color = Some(MAINLINE_COLOR % self.palette_size);
+                        let seg_id = segments.len();
+                        segments.push(seg);
+                        mainline_seg_idx = Some(seg_id);
+                        for &row in &chain {
+                            pending.insert(commits[row].id.as_str(), seg_id);
+                        }
+                    } else {
+                        let mut seg = Segment::new(0, 0, window_end);
+                        seg.pinned = true;
+                        seg.is_mainline = true;
+                        seg.fixed_column = Some(MAINLINE_COLUMN);
+                        seg.fixed_color = Some(MAINLINE_COLOR % self.palette_size);
+                        let seg_id = segments.len();
+                        segments.push(seg);
+                        mainline_seg_idx = Some(seg_id);
+                        carried_unseen.insert(parent_id.clone(), lane.clone());
+                    }
+                } else if let Some(&target_row) = row_of.get(parent_id.as_str()) {
+                    if !pending.contains_key(parent_id.as_str()) {
+                        let mut seg = Segment::new(0, 0, target_row);
+                        seg.fixed_column = Some(lane.column);
+                        seg.fixed_color = Some(lane.color_index % self.palette_size);
+                        let seg_id = segments.len();
+                        segments.push(seg);
+                        pending.insert(commits[target_row].id.as_str(), seg_id);
+                    }
+                } else {
+                    let mut seg = Segment::new(0, 0, window_end);
+                    seg.fixed_column = Some(lane.column);
+                    seg.fixed_color = Some(lane.color_index % self.palette_size);
+                    segments.push(seg);
+                    carried_unseen.insert(parent_id.clone(), lane.clone());
+                }
+            }
+            if cont.mainline_open && !saw_mainline_entry {
+                // Keep column 0 reserved even if mainline had no explicit parent id.
+                let mut seg = Segment::new(0, 0, window_end);
+                seg.pinned = true;
+                seg.is_mainline = true;
+                seg.fixed_column = Some(MAINLINE_COLUMN);
+                seg.fixed_color = Some(MAINLINE_COLOR % self.palette_size);
+                let seg_id = segments.len();
+                segments.push(seg);
+                mainline_seg_idx = Some(seg_id);
+            }
+        } else {
+            let chain = mainline_chain(commits, &row_of, hint);
+            let tip = chain[0];
+            let mut mainline = Segment::new(0, tip, tip);
+            mainline.pinned = true;
+            mainline.is_mainline = true;
+            mainline.fixed_column = Some(MAINLINE_COLUMN);
+            mainline.fixed_color = Some(MAINLINE_COLOR % self.palette_size);
+            segments.push(mainline);
+            mainline_seg_idx = Some(MAINLINE_SEGMENT);
+            for &row in &chain {
+                pending.insert(commits[row].id.as_str(), MAINLINE_SEGMENT);
+            }
+        }
+
+        // ---- Pass 1: build segments and per-row connection specs. -------
+        let mut seg_of_row: Vec<usize> = vec![0; n];
+        let mut conn_specs: Vec<Vec<ConnSpec>> = Vec::with_capacity(n);
+        // Out-of-window parents: `(row_idx, parent_idx, parent_id)` where
+        // `parent_id` is non-empty and absent from `row_of`.
+        let mut out_of_window: Vec<(usize, usize, String)> = Vec::new();
+
+        for (i, commit) in commits.iter().enumerate() {
+            let seg_id = match pending.remove(commit.id.as_str()) {
+                Some(seg) => seg,
+                None => {
+                    segments.push(Segment::new(i, i, i));
+                    segments.len() - 1
+                }
+            };
+            seg_of_row[i] = seg_id;
+            segments[seg_id].last_row = segments[seg_id].last_row.max(i);
+
+            let is_mainline_seg = mainline_seg_idx == Some(seg_id);
+            let mut continues_below = false;
+            let mut specs = Vec::with_capacity(commit.parent_ids.len());
+
+            for (k, parent_id) in commit.parent_ids.iter().enumerate() {
+                let target_row = if parent_id.is_empty() {
+                    None
+                } else {
+                    match row_of.get(parent_id.as_str()).copied() {
+                        Some(r) if r > i => Some(r),
+                        Some(_) => None, // malformed / clock-skew parent at or above i
+                        None => {
+                            out_of_window.push((i, k, parent_id.clone()));
+                            None
+                        }
+                    }
+                };
+                let Some(parent_row) = target_row else {
+                    specs.push(ConnSpec::Dangling);
+                    continue;
+                };
+
+                if k == 0 {
+                    match pending.get(parent_id.as_str()) {
+                        Some(&owner) if owner != seg_id => {
+                            specs.push(ConnSpec::Edge {
+                                segment: owner,
+                                target_row: parent_row,
+                            });
+                            let seg = &mut segments[seg_id];
+                            seg.close_target =
+                                Some(seg.close_target.map_or(parent_row, |existing: usize| {
+                                    existing.max(parent_row)
+                                }));
+                        }
+                        Some(_) => {
+                            specs.push(ConnSpec::Edge {
+                                segment: seg_id,
+                                target_row: parent_row,
+                            });
+                        }
+                        None => {
+                            pending.insert(parent_id.as_str(), seg_id);
+                            specs.push(ConnSpec::Edge {
+                                segment: seg_id,
+                                target_row: parent_row,
+                            });
+                        }
+                    }
+                    continues_below = true;
+                } else if let Some(&owner) = pending.get(parent_id.as_str()) {
+                    specs.push(ConnSpec::Edge {
+                        segment: owner,
+                        target_row: parent_row,
+                    });
+                } else if !continues_below && !is_mainline_seg {
+                    pending.insert(parent_id.as_str(), seg_id);
+                    specs.push(ConnSpec::Edge {
+                        segment: seg_id,
+                        target_row: parent_row,
+                    });
+                    continues_below = true;
+                } else {
+                    segments.push(Segment::new(i, i + 1, parent_row));
+                    let spawned = segments.len() - 1;
+                    pending.insert(parent_id.as_str(), spawned);
+                    specs.push(ConnSpec::Edge {
+                        segment: spawned,
+                        target_row: parent_row,
+                    });
+                }
+            }
+            conn_specs.push(specs);
+        }
+        debug_assert!(
+            pending.is_empty(),
+            "every reservation targets an in-window row and must be consumed"
+        );
+
+        for (i, specs) in conn_specs.iter().enumerate() {
+            if specs.iter().any(|s| matches!(s, ConnSpec::Dangling)) {
+                let seg = &mut segments[seg_of_row[i]];
+                if seg.last_row == i {
+                    seg.dangling_tail = true;
+                }
+            }
+        }
+
+        // ---- Pass 2: interval column allocation + colors. ---------------
+        let mut width: u32 = continuation.map_or(0, |c| c.width);
+        {
+            let mut free: BTreeSet<u32> = BTreeSet::new();
+            let mut busy: BinaryHeap<Reverse<(usize, u32)>> = BinaryHeap::new();
+            let mut busy_at_zero: BTreeSet<u32> = BTreeSet::new();
+
+            for seg in segments.iter_mut() {
+                if let Some(col) = seg.fixed_column {
+                    seg.column = col;
+                    width = width.max(col + 1);
+                    busy.push(Reverse((seg.alloc_until(window_end), col)));
+                    busy_at_zero.insert(col);
+                }
+            }
+            for col in 0..width {
+                if !busy_at_zero.contains(&col) {
+                    free.insert(col);
+                }
+            }
+
+            for seg in segments.iter_mut() {
+                if seg.fixed_column.is_some() {
+                    continue;
+                }
+                let start = seg.alloc_from;
+                while let Some(&Reverse((until, column))) = busy.peek() {
+                    if until < start {
+                        busy.pop();
+                        free.insert(column);
+                    } else {
+                        break;
+                    }
+                }
+                let column = match free.iter().next().copied() {
+                    Some(c) => {
+                        free.remove(&c);
+                        c
+                    }
+                    None => {
+                        width += 1;
+                        width - 1
+                    }
+                };
+                seg.column = column;
+                busy.push(Reverse((seg.alloc_until(window_end), column)));
+            }
+        }
+
+        let next_color_cursor = {
+            const ADJACENT_REUSE_ROWS: usize = 2;
+            let mut in_use = vec![0u32; palette];
+            let mut expiry: BinaryHeap<Reverse<(usize, u32)>> = BinaryHeap::new();
+            let mut cursor: usize =
+                continuation.map_or(MAINLINE_COLOR as usize, |c| c.next_color_cursor % palette);
+            let mut column_history: Vec<Option<(usize, u32)>> = vec![None; width as usize];
+
+            for seg in segments.iter_mut() {
+                if let Some(fixed_color) = seg.fixed_color {
+                    let chosen = fixed_color % self.palette_size;
+                    seg.color = chosen;
+                    in_use[chosen as usize] += 1;
+                    let until = seg.alloc_until(window_end);
+                    expiry.push(Reverse((until, chosen)));
+                    column_history[seg.column as usize] = Some((until, chosen));
+                    if continuation.is_none() && seg.is_mainline {
+                        cursor = (chosen as usize + 1) % palette;
+                    }
+                }
+            }
+
+            for seg in segments.iter_mut() {
+                if seg.fixed_color.is_some() {
+                    continue;
+                }
+                let start = seg.alloc_from;
+                while let Some(&Reverse((until, color))) = expiry.peek() {
+                    if until < start {
+                        expiry.pop();
+                        in_use[color as usize] = in_use[color as usize].saturating_sub(1);
+                    } else {
+                        break;
+                    }
+                }
+                let avoid = column_history[seg.column as usize].and_then(|(until, color)| {
+                    (start <= until.saturating_add(ADJACENT_REUSE_ROWS)).then_some(color)
+                });
+                let mut chosen = (cursor % palette) as u32;
+                let mut found = false;
+                for step in 0..palette {
+                    let candidate = (cursor + step) % palette;
+                    if in_use[candidate] == 0 && avoid != Some(candidate as u32) {
+                        chosen = candidate as u32;
+                        found = true;
+                        break;
+                    }
+                }
+                if !found {
+                    for step in 0..palette {
+                        let candidate = (cursor + step) % palette;
+                        if in_use[candidate] == 0 {
+                            chosen = candidate as u32;
+                            break;
+                        }
+                    }
+                }
+                seg.color = chosen;
+                cursor = (chosen as usize + 1) % palette;
+                in_use[chosen as usize] += 1;
+                let until = seg.alloc_until(window_end);
+                expiry.push(Reverse((until, chosen)));
+                column_history[seg.column as usize] = Some((until, chosen));
+            }
+            cursor
+        };
+
+        // ---- Build continuation for the next page. ----------------------
+        let mut next_pending = carried_unseen;
+        let mut mainline_open = next_pending.values().any(|lane| lane.is_mainline);
+        for (row_idx, k, parent_id) in out_of_window {
+            let seg = &segments[seg_of_row[row_idx]];
+            if k == 0 && seg.last_row == row_idx {
+                if seg.is_mainline {
+                    mainline_open = true;
+                    next_pending.insert(
+                        parent_id,
+                        PendingLane {
+                            column: MAINLINE_COLUMN,
+                            color_index: MAINLINE_COLOR % self.palette_size,
+                            is_mainline: true,
+                        },
+                    );
+                } else {
+                    next_pending.entry(parent_id).or_insert(PendingLane {
+                        column: seg.column,
+                        color_index: seg.color,
+                        is_mainline: false,
+                    });
+                }
+            }
+        }
+
+        // ---- Pass 3: emit compact lane spans + lean rows. ---------------
+        let mut lane_spans = Vec::with_capacity(segments.len());
+        for seg in &segments {
+            if seg.visual_from <= seg.last_row {
+                lane_spans.push(LaneSpan {
+                    column: seg.column,
+                    color_index: seg.color,
+                    start_row: row_offset + seg.visual_from,
+                    end_row: row_offset + seg.last_row,
+                });
+            }
+        }
+
+        let mut visual_rows = Vec::with_capacity(n);
+        for (i, commit) in commits.iter().enumerate() {
+            let seg = &segments[seg_of_row[i]];
+            let lane = seg.column;
+            let color = seg.color;
+            let connections = conn_specs[i]
+                .iter()
+                .enumerate()
+                .map(|(k, spec)| match spec {
+                    ConnSpec::Dangling => LaneConnection {
+                        from_lane: lane,
+                        to_lane: lane,
+                        to_row_offset: 1,
+                        is_merge: k > 0,
+                        color_index: color,
+                        is_dangling: true,
+                    },
+                    ConnSpec::Edge {
+                        segment,
+                        target_row,
+                    } => LaneConnection {
+                        from_lane: lane,
+                        to_lane: segments[*segment].column,
+                        to_row_offset: (target_row - i) as u32,
+                        is_merge: k > 0,
+                        color_index: if k == 0 {
+                            color
+                        } else {
+                            segments[*segment].color
+                        },
+                        is_dangling: false,
+                    },
+                })
+                .collect();
+
+            visual_rows.push(VisualCommitRow {
+                id: commit.id.clone(),
+                parent_ids: commit.parent_ids.clone(),
+                summary: commit.summary.clone(),
+                author_name: commit.author_name.clone(),
+                author_email: commit.author_email.clone(),
+                timestamp: commit.timestamp,
+                lane,
+                color_index: color,
+                active_lanes: Vec::new(),
+                active_lane_colors: Vec::new(),
+                connections,
+                is_merge: commit.parent_ids.len() > 1,
+                is_root: commit.parent_ids.is_empty(),
+                is_mainline: seg.is_mainline,
+            });
+        }
+
+        SolvedGraphPage {
+            rows: visual_rows,
+            lane_spans,
+            continuation: LaneContinuation {
+                next_row_offset: row_offset + n,
+                pending: next_pending,
+                next_color_cursor,
+                width,
+                mainline_open,
+            },
+        }
     }
 }
 
@@ -1393,5 +1899,108 @@ mod tests {
         assert_eq!(lane_of(&rows, "f2"), 1);
         assert_eq!(lane_of(&rows, "f1"), 1);
         assert_eq!(lane_of(&rows, "g1"), 2);
+    }
+
+    #[test]
+    fn test_paged_continuation_preserves_columns_across_multiple_pages() {
+        // Mainline m5..m0 with side branch f2->f1->m0 spanning across 3 pages of size 3.
+        let commits = vec![
+            make_commit("m5", vec!["m4", "f2"]),
+            make_commit("m4", vec!["m3"]),
+            make_commit("f2", vec!["f1"]),
+            make_commit("m3", vec!["m2"]),
+            make_commit("f1", vec!["m0"]),
+            make_commit("m2", vec!["m1"]),
+            make_commit("m1", vec!["m0"]),
+            make_commit("m0", vec![]),
+        ];
+        let solver = LaneSolver::new(12);
+        let h = hint(&["m5"], None);
+
+        let page0 = solver.solve_page_with_continuation(&commits[0..3], &h, None);
+        let page1 =
+            solver.solve_page_with_continuation(&commits[3..6], &h, Some(&page0.continuation));
+        let page2 =
+            solver.solve_page_with_continuation(&commits[6..8], &h, Some(&page1.continuation));
+
+        let combined_rows: Vec<VisualCommitRow> = page0
+            .rows
+            .into_iter()
+            .chain(page1.rows)
+            .chain(page2.rows)
+            .collect();
+        assert_eq!(combined_rows.len(), commits.len());
+        // Mainline stays pinned to column 0 across every page.
+        for id in ["m5", "m4", "m3", "m2", "m1", "m0"] {
+            assert_eq!(lane_of(&combined_rows, id), MAINLINE_COLUMN, "{id}");
+        }
+        // Side branch f2 -> f1 keeps its exact column across the page 0 -> page 1 boundary.
+        assert_eq!(
+            lane_of(&combined_rows, "f2"),
+            lane_of(&combined_rows, "f1"),
+            "side branch column must remain continuous across page boundaries"
+        );
+        assert_ne!(lane_of(&combined_rows, "f2"), MAINLINE_COLUMN);
+    }
+
+    #[test]
+    fn test_out_of_order_parent_timestamps_clock_skew() {
+        // Without --topo-order, clock skew can place a parent above its child in the stream.
+        let mut child = make_commit("child", vec!["parent"]);
+        child.timestamp = 100;
+        let mut parent = make_commit("parent", vec!["root"]);
+        parent.timestamp = 500;
+        let mut root = make_commit("root", vec![]);
+        root.timestamp = 50;
+
+        let commits = vec![parent, child, root];
+        let solved = LaneSolver::new(12).solve_page_with_continuation(
+            &commits,
+            &MainlineHint::default(),
+            None,
+        );
+        assert_eq!(solved.rows.len(), 3);
+        assert!(!solved.lane_spans.is_empty());
+    }
+
+    #[test]
+    fn test_lane_spans_match_active_lanes_for_every_row() {
+        let commits = vec![
+            make_commit("m3", vec!["m2", "f2"]),
+            make_commit("f2", vec!["f1"]),
+            make_commit("m2", vec!["m1", "g1"]),
+            make_commit("g1", vec!["m1"]),
+            make_commit("f1", vec!["m1"]),
+            make_commit("m1", vec!["m0"]),
+            make_commit("m0", vec![]),
+        ];
+        let solver = LaneSolver::new(12);
+        let h = hint(&["m3"], None);
+        let legacy = solver.solve_with_mainline(&commits, &h);
+        let paged = solver.solve_page_with_continuation(&commits, &h, None);
+
+        for (row_idx, legacy_row) in legacy.iter().enumerate() {
+            let mut from_spans: Vec<(u32, u32)> = paged
+                .lane_spans
+                .iter()
+                .filter(|s| s.start_row <= row_idx && row_idx <= s.end_row)
+                .map(|s| (s.column, s.color_index))
+                .collect();
+            from_spans.sort_by_key(|&(col, _)| col);
+            from_spans.dedup_by_key(|(col, _)| *col);
+
+            let mut from_legacy: Vec<(u32, u32)> = legacy_row
+                .active_lanes
+                .iter()
+                .copied()
+                .zip(legacy_row.active_lane_colors.iter().copied())
+                .collect();
+            from_legacy.sort_by_key(|&(col, _)| col);
+
+            assert_eq!(
+                from_spans, from_legacy,
+                "lane_spans must match active_lanes/colors at row {row_idx}"
+            );
+        }
     }
 }

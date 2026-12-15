@@ -2,9 +2,11 @@
 
 use super::*;
 use crate::engine::git_reader::FirstParentChain;
+use crate::graph::{LaneContinuation, LaneSpan};
 use crate::ipc_error::CommandError;
 use crate::stack::StackedBranchNode;
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommitGraphPayload {
@@ -59,6 +61,97 @@ pub struct CommitGraphPayload {
     /// Any difference in what the walk returned is a full page instead.
     #[serde(default)]
     pub window_unchanged: bool,
+    /// Compact vertical pass-through intervals emitted by Pass 3 in place of
+    /// dense per-row `active_lanes` / `active_lane_colors` vectors.
+    #[serde(default)]
+    pub lane_spans: Vec<LaneSpan>,
+    /// True when this payload is an incremental `skip > 0` slice solved from
+    /// a matching per-view continuation state and should be appended to the
+    /// client's existing rows. False on page 0 or when a ref-stamp mismatch
+    /// triggered an automatic full page-0 reload.
+    #[serde(default)]
+    pub appended: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ContinuationKey {
+    repo_path: String,
+    query: Option<String>,
+    revision: Option<String>,
+    ref_scope_all: bool,
+}
+
+#[derive(Debug, Clone)]
+struct CachedContinuation {
+    stamp: Option<u64>,
+    next_skip: usize,
+    continuation: LaneContinuation,
+    mainline_id: Option<String>,
+    mainline_name: Option<String>,
+    last_used_seq: u64,
+}
+
+const MAX_CACHED_CONTINUATIONS: usize = 16;
+
+struct ContinuationStore {
+    entries: HashMap<ContinuationKey, CachedContinuation>,
+    seq: u64,
+}
+
+fn continuation_store() -> &'static Mutex<ContinuationStore> {
+    static STORE: OnceLock<Mutex<ContinuationStore>> = OnceLock::new();
+    STORE.get_or_init(|| {
+        Mutex::new(ContinuationStore {
+            entries: HashMap::new(),
+            seq: 0,
+        })
+    })
+}
+
+fn save_continuation(key: ContinuationKey, mut entry: CachedContinuation) {
+    let mut store = continuation_store()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    store.seq = store.seq.wrapping_add(1);
+    entry.last_used_seq = store.seq;
+    store.entries.insert(key, entry);
+    if store.entries.len() > MAX_CACHED_CONTINUATIONS {
+        if let Some(oldest_key) = store
+            .entries
+            .iter()
+            .min_by_key(|(_, v)| v.last_used_seq)
+            .map(|(k, _)| k.clone())
+        {
+            store.entries.remove(&oldest_key);
+        }
+    }
+}
+
+fn take_matching_continuation(
+    key: &ContinuationKey,
+    expected_skip: usize,
+    current_stamp: Option<u64>,
+) -> Option<CachedContinuation> {
+    let mut store = continuation_store()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entry = store.entries.get(key)?;
+    if entry.next_skip != expected_skip {
+        return None;
+    }
+    // When stamps are available (plain non-revision views), require exact match
+    // so a ref move between page 0 and loadMore triggers a full reload instead
+    // of mixing two graph snapshots.
+    if entry.stamp != current_stamp {
+        return None;
+    }
+    let mut cloned = entry.clone();
+    store.seq = store.seq.wrapping_add(1);
+    cloned.last_used_seq = store.seq;
+    if let Some(slot) = store.entries.get_mut(key) {
+        slot.last_used_seq = store.seq;
+    }
+    Some(cloned)
 }
 
 /// What a graph load has to say about itself, in the two kinds that must not
@@ -224,6 +317,30 @@ pub fn assemble_commit_graph(
     head_id: Option<String>,
     mut notes: GraphNotes,
 ) -> CommitGraphPayload {
+    let (payload, _) = assemble_commit_graph_with_continuation(
+        raw_commits,
+        max_commits,
+        filter,
+        refs,
+        default_branch,
+        head_id,
+        notes,
+        None,
+    );
+    payload
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_commit_graph_with_continuation(
+    mut raw_commits: Vec<RawCommitNode>,
+    max_commits: usize,
+    filter: &CommitFilter,
+    refs: Vec<RefDecoration>,
+    default_branch: Option<&str>,
+    head_id: Option<String>,
+    mut notes: GraphNotes,
+    continuation: Option<&LaneContinuation>,
+) -> (CommitGraphPayload, LaneContinuation) {
     let has_more = raw_commits.len() > max_commits;
     if has_more {
         raw_commits.truncate(max_commits);
@@ -234,7 +351,7 @@ pub fn assemble_commit_graph(
     // The tip whose ref labels the rail once the filter has moved the
     // anchor down the chain; None when nothing on the chain survived.
     let mut label_tip: Option<String> = None;
-    if !filter.is_empty() {
+    if !filter.is_empty() && continuation.is_none() {
         let keep: Vec<bool> = raw_commits
             .iter()
             .map(|c| filter.matches_commit(c))
@@ -260,10 +377,15 @@ pub fn assemble_commit_graph(
         }
     }
 
-    let rows = LaneSolver::new(12).solve_with_mainline(&raw_commits, &hint);
+    let solved =
+        LaneSolver::new(12).solve_page_with_continuation(&raw_commits, &hint, continuation);
     // The solver owns which chain was pinned; the payload only reports it,
     // so the two can never disagree.
-    let mainline_id = rows.iter().find(|r| r.is_mainline).map(|r| r.id.clone());
+    let mainline_id = solved
+        .rows
+        .iter()
+        .find(|r| r.is_mainline)
+        .map(|r| r.id.clone());
     let mainline_name = mainline_id.as_deref().and_then(|id| {
         mainline.name_for(id, &refs).or_else(|| {
             label_tip
@@ -271,8 +393,8 @@ pub fn assemble_commit_graph(
                 .and_then(|tip| mainline.name_for(tip, &refs))
         })
     });
-    CommitGraphPayload {
-        rows,
+    let payload = CommitGraphPayload {
+        rows: solved.rows,
         head_id,
         refs,
         has_more,
@@ -283,7 +405,10 @@ pub fn assemble_commit_graph(
         graph_token: None,
         unchanged: false,
         window_unchanged: false,
-    }
+        lane_spans: solved.lane_spans,
+        appended: continuation.is_some(),
+    };
+    (payload, solved.continuation)
 }
 
 /// One page of solved graph rows, with the refs that decorate them.
@@ -533,60 +658,65 @@ pub(super) fn commit_graph_page(
     known_token: Option<String>,
 ) -> Result<CommitGraphPayload, CommandError> {
     {
-        // One row over the cap: the extra row is the has_more probe and is
-        // dropped before lanes are solved. This arithmetic and the reader's
-        // page_count_limit clamp must stay in lockstep — if the clamp swallows
-        // the extra row, has_more dies at exactly MAX_HISTORY_COMMITS and a
-        // ceiling-scale repository truncates silently (both helpers carry
-        // tests pinning their side of the contract).
-        let fetch_limit = graph_fetch_limit(max_commits);
-        // Absent, or from a client built before the field existed: the named
-        // set. A MALFORMED value never reaches here — serde refuses the whole
-        // argument struct, which is the right answer at an IPC boundary and is
-        // why the frontend normalizes the persisted preference before sending
-        // it. Widening the graph beyond the refs it can label stays opt-in.
+        let requested_skip = skip.unwrap_or(0);
         let ref_scope = ref_scope.unwrap_or_default();
-        // Two lists, not one: see [`GraphNotes`]. `warnings` is what someone
-        // has to fix; `notices` is what this graph is honestly not drawing.
         let mut notes = GraphNotes::default();
-        // Parsing is pure string work, so it happens BEFORE the walk: a `path:`
-        // token has to reach git itself. Narrowing a full walk afterwards left
-        // every survivor naming parents that had been filtered out, and the
-        // lane solver drew the result as disconnected stubs; git's own
-        // path-limited log rewrites those parents to the nearest surviving
-        // ancestors and keeps the history connected.
         let filter = query
             .as_deref()
             .map(CommitFilter::parse)
             .unwrap_or_default();
         let path_filter = filter.path.clone();
-        // History is the long pole; HEAD and ref decorations are independent of
-        // it, so they run concurrently instead of serializing three walks behind
-        // one another on a large repository.
-        // A named-scope walk deliberately leaves some refs out. Probing what
-        // it left out only makes sense when the scope is what chose the tips:
-        // an explicit `revision` already narrows the walk on the caller's
-        // orders, and RefScope::All leaves nothing out to report.
-        //
-        // Paging is excluded too. What a scope hides is a property of the
-        // repository's refs, not of the page being read, so re-probing on
-        // every "load more" would spend a subprocess to recompute a warning
-        // the first page already carries.
-        let probe_hidden =
-            revision.is_none() && ref_scope == RefScope::Named && skip.unwrap_or(0) == 0;
-        // A token is only vouched for on the plain first page of a view: a
-        // named revision may start anywhere in the ref store, and a paged read
-        // is a different window. The stamp is read BEFORE anything is walked,
-        // so a ref that moves during this load makes the token it issues stale
-        // on arrival instead of naming a state newer than the rows.
-        let tokenable = revision.is_none() && skip.unwrap_or(0) == 0;
+
+        let cont_key = ContinuationKey {
+            repo_path: repo_path.clone(),
+            query: query.clone(),
+            revision: revision.clone(),
+            ref_scope_all: ref_scope == RefScope::All,
+        };
         let issued = issue_seconds();
-        let stamp_before = if tokenable {
+        let current_stamp = if revision.is_none() {
             graph_stamp(&repo_path, ref_scope)
         } else {
             None
         };
-        let view = view_key(&repo_path, max_commits, query.as_deref(), ref_scope);
+
+        // For paged requests (`skip > 0`), validate that we have a matching
+        // continuation state and that refs have not moved since page 0. If the
+        // stamp moved, the token's stamp disagrees, a non-path filter is active
+        // (which rewrites parent edges across the whole window), or the cache
+        // missed, fall back to a full page-0 reload covering `skip + max_commits`
+        // so appended rows never mix two graph snapshots.
+        let token_stamp_matches = match (known_token.as_deref(), current_stamp) {
+            (Some(known), Some(stamp)) => {
+                split_token(known).is_some_and(|parts| parts.stamp == hex(stamp))
+            }
+            (Some(_), None) => false,
+            (None, _) => true,
+        };
+        let active_continuation = if requested_skip > 0 && filter.is_empty() && token_stamp_matches
+        {
+            take_matching_continuation(&cont_key, requested_skip, current_stamp)
+        } else {
+            None
+        };
+        let (effective_skip, effective_max_commits) =
+            if requested_skip > 0 && active_continuation.is_none() {
+                (0, requested_skip.saturating_add(max_commits))
+            } else {
+                (requested_skip, max_commits)
+            };
+
+        let fetch_limit = graph_fetch_limit(effective_max_commits);
+        let probe_hidden =
+            revision.is_none() && ref_scope == RefScope::Named && effective_skip == 0;
+        let tokenable = revision.is_none() && effective_skip == 0;
+        let stamp_before = if tokenable { current_stamp } else { None };
+        let view = view_key(
+            &repo_path,
+            effective_max_commits,
+            query.as_deref(),
+            ref_scope,
+        );
         // The probes run before the walk only for a token that can still hold
         // (same view, same stamp, unexpired): then the likeliest answer is
         // `unchanged` and a walk started beside the probes would be wasted. Any
@@ -610,7 +740,7 @@ pub(super) fn commit_graph_page(
             let _cancellable = crate::engine::process::read_cancel::enter(walk_cancel.as_ref());
             GitReader::read_commit_history_paged(
                 &repo_path,
-                skip.unwrap_or(0),
+                effective_skip,
                 fetch_limit,
                 revision.as_deref(),
                 path_filter.as_deref(),
@@ -765,6 +895,8 @@ pub(super) fn commit_graph_page(
                     graph_token: Some(known.to_string()),
                     unchanged: true,
                     window_unchanged: false,
+                    lane_spans: Vec::new(),
+                    appended: false,
                 });
             }
         }
@@ -822,27 +954,60 @@ pub(super) fn commit_graph_page(
                     graph_token: token,
                     unchanged: false,
                     window_unchanged: true,
+                    lane_spans: Vec::new(),
+                    appended: false,
                 });
             }
         }
-        let mut payload = assemble_commit_graph(
+        let (mut payload, next_continuation) = assemble_commit_graph_with_continuation(
             raw_commits,
-            max_commits,
+            effective_max_commits,
             &filter,
             refs,
             default_branch.as_deref(),
             head_id,
             notes,
+            active_continuation.as_ref().map(|c| &c.continuation),
         );
+        if let Some(prev) = &active_continuation {
+            if payload.mainline_id.is_none() {
+                payload.mainline_id = prev.mainline_id.clone();
+            }
+            if payload.mainline_name.is_none() {
+                payload.mainline_name = prev.mainline_name.clone();
+            }
+        }
+        let stamp_after = if revision.is_none() {
+            graph_stamp(&repo_path, ref_scope)
+        } else {
+            None
+        };
+        let stamp_stable = current_stamp.is_some() && stamp_after == current_stamp;
+        if filter.is_empty() && (revision.is_some() || stamp_stable) {
+            save_continuation(
+                cont_key,
+                CachedContinuation {
+                    stamp: current_stamp,
+                    next_skip: effective_skip + payload.rows.len(),
+                    continuation: next_continuation,
+                    mainline_id: payload.mainline_id.clone(),
+                    mainline_name: payload.mainline_name.clone(),
+                    last_used_seq: 0,
+                },
+            );
+        }
         // Vouched for only if no ref, config or history-rewriting file moved
         // while the page was being drawn: the rows were read after the stamp
         // and the decorations in the same window, so an unchanged stamp ties
         // them to one state.
-        if tokenable && stamp_before.is_some() && graph_stamp(&repo_path, ref_scope) == stamp_before
-        {
+        if tokenable && stamp_before.is_some() && stamp_after == stamp_before {
             payload.graph_token = current.map(|(stamp, content)| {
                 issued_token(view, stamp, content, window.unwrap_or(0), issued)
             });
+        } else if payload.appended && stamp_stable {
+            // Preserve the stamp-bearing token on a successful append so
+            // subsequent `loadMore` clicks can continue validating the stamp.
+            payload.graph_token = known_token;
         }
         Ok(payload)
     }

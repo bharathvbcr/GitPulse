@@ -80,7 +80,8 @@ describe("resolveGraphLayout", () => {
 
     expect(nonFinite.contentWidth).toBe(220);
     expect(Number.isFinite(nonFinite.viewportWidth)).toBe(true);
-    expect(extreme.contentWidth).toBe(MAX_GRAPH_CONTENT_WIDTH);
+    expect(Number.isFinite(extreme.contentWidth)).toBe(true);
+    expect(extreme.clippedWidth).toBe(0);
     expect(extreme.viewportWidth).toBeLessThan(extreme.availableWidth);
 
     const invalidMode = resolveGraphLayout({
@@ -152,15 +153,16 @@ describe("graph viewport overflow geometry", () => {
 });
 
 describe("lanes past the canvas ceiling", () => {
-  it("reports how much of the topology the canvas cannot draw", () => {
+  it("keeps full logical contentWidth past 4,096px with zero clippedWidth via horizontal canvas virtualization", () => {
     const wide = resolveGraphLayout({
       measuredLaneWidth: MAX_GRAPH_CONTENT_WIDTH + 600,
       avatarSlotWidth: 0,
       availableWidth: 1_840,
       widthMode: "full",
     });
-    expect(wide.contentWidth).toBe(MAX_GRAPH_CONTENT_WIDTH);
-    expect(wide.clippedWidth).toBe(600);
+    expect(wide.contentWidth).toBe(MAX_GRAPH_CONTENT_WIDTH + 600);
+    expect(wide.clippedWidth).toBe(0);
+    expect(wide.isHorizontallyScrollable).toBe(true);
 
     const fits = resolveGraphLayout({
       measuredLaneWidth: 300,
@@ -169,9 +171,17 @@ describe("lanes past the canvas ceiling", () => {
       widthMode: "balanced",
     });
     expect(fits.clippedWidth).toBe(0);
-    expect(resolveGraphLayout({ measuredLaneWidth: 9_000, avatarSlotWidth: 0, availableWidth: 0, widthMode: "full" }).clippedWidth).toBe(
-      9_000 - MAX_GRAPH_CONTENT_WIDTH,
-    );
+    expect(
+      resolveGraphLayout({
+        measuredLaneWidth: 9_000,
+        avatarSlotWidth: 0,
+        availableWidth: 0,
+        widthMode: "full",
+      }),
+    ).toMatchObject({
+      contentWidth: 9_000,
+      clippedWidth: 0,
+    });
   });
 
   it("words the cut in lanes, and says nothing when nothing is cut", () => {

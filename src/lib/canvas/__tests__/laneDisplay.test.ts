@@ -177,4 +177,24 @@ describe("liveLanesByRow", () => {
     expect(first[1]).toEqual([8]);
     expect(liveLanesByRow(rows)).toBe(first);
   });
+
+  it("matches legacy active_lanes when driven by compact laneSpans", () => {
+    const legacyRows = [
+      row({ id: "c0", lane: 0, active_lanes: [0, 3] }),
+      row({ id: "c1", lane: 3, active_lanes: [0, 3, 5] }),
+      row({ id: "c2", lane: 0, active_lanes: [0, 5] }),
+    ];
+    const spanRows = legacyRows.map((r) => ({
+      ...r,
+      active_lanes: undefined,
+      active_lane_colors: undefined,
+    }));
+    const laneSpans = [
+      { column: 0, color_index: 0, start_row: 0, end_row: 2 },
+      { column: 3, color_index: 1, start_row: 0, end_row: 1 },
+      { column: 5, color_index: 2, start_row: 1, end_row: 2 },
+    ];
+    expect(maxOccupiedLane(spanRows, laneSpans)).toBe(maxOccupiedLane(legacyRows));
+    expect(liveLanesByRow(spanRows, laneSpans)).toEqual(liveLanesByRow(legacyRows));
+  });
 });

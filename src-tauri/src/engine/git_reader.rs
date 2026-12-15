@@ -2503,7 +2503,6 @@ impl GitReader {
         let mut args = vec![
             "log",
             count_arg.as_str(),
-            "--topo-order",
             "--numstat",
             // `%b` is required: Co-authored-by trailers live in the body, never
             // in `%s`. A metric that can only ever be zero is not a metric.
@@ -2522,7 +2521,7 @@ impl GitReader {
         // whole extra process on the critical path). No `%G` placeholder can
         // say "signed" without running the verifier, and `--pretty=raw` skips
         // `--use-mailmap`, so the log keeps its own format.
-        let mut header_args = vec!["rev-list", count_arg.as_str(), "--topo-order", "--header"];
+        let mut header_args = vec!["rev-list", count_arg.as_str(), "--header"];
         header_args.extend_from_slice(crate::graph::history_rev_args(RefScope::Named));
         let admission = process::current_admission();
         let (log, signatures) = std::thread::scope(|scope| {
@@ -5631,11 +5630,15 @@ fn history_log_args(
         // pathspec we hand back to git.
         args.extend(["-c", "core.quotepath=off"].map(String::from));
     }
+    // Omit `--topo-order`: topological sorting forces Git to buffer the entire
+    // reachable commit graph before emitting row 0. Default chronological
+    // priority-queue order streams the first commit immediately on large
+    // repositories, and `LaneSolver` pins `MAINLINE_SEGMENT` and guards against
+    // out-of-order parent timestamps.
     args.extend([
         "log".to_string(),
         format!("-n{count}"),
         format!("--skip={skip}"),
-        "--topo-order".to_string(),
     ]);
     if spec.is_some() {
         // Parent rewriting only. `--parents` prepends parent oids to the
@@ -20398,5 +20401,16 @@ mod relocated_cli_cycle_tests {
     ] {
         assert!(!head_is_unborn(dir.path(), err), "{err}");
     }
+    }
+
+    #[test]
+    fn history_log_args_omits_topo_order() {
+        let args = history_log_args(100, 0, "%H", None, None, RefScope::Named);
+        assert!(
+            !args.iter().any(|a| a == "--topo-order"),
+            "history_log_args must not emit --topo-order so Git streams row 0 immediately: {args:?}"
+        );
+        assert!(args.iter().any(|a| a == "--skip=0"));
+        assert!(args.iter().any(|a| a == "-n100"));
     }
 }

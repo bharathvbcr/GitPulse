@@ -41,6 +41,8 @@ export interface GraphCacheInputs {
    * already wider than the avatar slot would not change size).
    */
   showAvatars?: boolean;
+  /** Horizontal content-space offset (CSS px) for virtualized wide canvases. */
+  offsetX?: number;
 }
 
 /** Structural equality; a changed field means "drop every strip". */
@@ -55,7 +57,8 @@ export function sameCacheInputs(a: GraphCacheInputs | null, b: GraphCacheInputs)
     a.backgroundCssColor === b.backgroundCssColor &&
     // Normalized so optional-boolean call sites (absent = off) compare equal
     // to explicit `false`; only an actual toggle may drop strips.
-    (a.showAvatars ?? false) === (b.showAvatars ?? false)
+    (a.showAvatars ?? false) === (b.showAvatars ?? false) &&
+    (a.offsetX ?? 0) === (b.offsetX ?? 0)
   );
 }
 
@@ -64,7 +67,10 @@ export function computeCacheKey(inputs: GraphCacheInputs): string {
   const dpr = Number(inputs.dpr.toFixed(4));
   const bg = inputs.backgroundCssColor ?? "none";
   const av = inputs.showAvatars ? "avatars" : "noav";
-  return `${inputs.dataVersion}:${inputs.cssWidth}:${inputs.densitySignature}:${inputs.themeSignature}:${dpr}:${bg}:${av}`;
+  const ox = inputs.offsetX ?? 0;
+  return ox === 0
+    ? `${inputs.dataVersion}:${inputs.cssWidth}:${inputs.densitySignature}:${inputs.themeSignature}:${dpr}:${bg}:${av}`
+    : `${inputs.dataVersion}:${inputs.cssWidth}:${inputs.densitySignature}:${inputs.themeSignature}:${dpr}:${bg}:${av}:x${ox}`;
 }
 
 /** One stable signature string for a resolved theme. */

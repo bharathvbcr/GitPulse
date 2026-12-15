@@ -88,8 +88,12 @@ export function resolveGraphLayout(input: GraphLayoutInput): GraphLayout {
   );
   const avatarSlotWidth = finiteNonNegative(input.avatarSlotWidth, 0);
   const naturalWidth = measuredLaneWidth + avatarSlotWidth;
-  const contentWidth = Math.min(MAX_GRAPH_CONTENT_WIDTH, naturalWidth);
-  const clippedWidth = Math.max(0, naturalWidth - contentWidth);
+  // Logical width is uncapped: the horizontal canvas surface is virtualized
+  // to the visible viewport + overscan in GraphRenderer/CommitTable so GPU
+  // backing-store memory stays bounded while wide topologies remain fully
+  // scrollable past 4,096 px.
+  const contentWidth = naturalWidth;
+  const clippedWidth = 0;
 
   if (availableWidth === 0) {
     return {

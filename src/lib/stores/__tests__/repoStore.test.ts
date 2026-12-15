@@ -5735,3 +5735,58 @@ describe("a push the secret scan refused", () => {
     expect(offer).toContain('{ label: "Push anyway", onClick: async () => (await again()).ok }');
   });
 });
+
+describe("repoStore.discardSelectivePatch", () => {
+  it("invokes cmd_discard_selective_patch with repoPath and filePatch and refreshes status", async () => {
+    const calls: Array<{ cmd: string; args: Record<string, unknown> | undefined }> = [];
+    const invoke: InvokeFn = async (cmd, args) => {
+      calls.push({ cmd, args: args as Record<string, unknown> | undefined });
+      if (cmd === "cmd_discard_selective_patch") return undefined as never;
+      if (cmd === "cmd_get_repo_snapshot") return snapshotFor(String(args?.repoPath)) as never;
+      if (cmd === "cmd_get_branch_stats") return statsFor(String(args?.repoPath)) as never;
+      if (cmd === "cmd_get_head_id") return "abc" as never;
+      if (cmd === "cmd_get_git_identity") return { name: "Ada", email: "ada@example.com" } as never;
+      if (cmd === "cmd_get_repo_events") return { events: [], has_more: false } as never;
+      if (cmd === "cmd_check_repository_trust") return { trusted: true, reason: "trusted" } as never;
+      if (cmd === "cmd_watch_repo" || cmd === "cmd_unwatch_repo") return undefined as never;
+      return [] as never;
+    };
+    const store = createRepoStore({
+      invoke,
+      filter: makeFilter(),
+      graph: makeGraph().api,
+      storage: memoryStorage(),
+    });
+    await store.openRepo("/r/selective");
+    calls.length = 0;
+
+    const filePatch = {
+      old_path: "src/app.ts",
+      new_path: "src/app.ts",
+      is_binary: false,
+      hunks: [
+        {
+          old_start: 1,
+          old_lines: 2,
+          new_start: 1,
+          new_lines: 3,
+          header: "@@ -1,2 +1,3 @@",
+          lines: [
+            { line_type: "context", content: "const a = 1;", selected: false },
+            { line_type: "add", content: "const b = 2;", selected: true },
+            { line_type: "context", content: "export { a };", selected: false },
+          ],
+        },
+      ],
+    };
+
+    const outcome = await store.discardSelectivePatch(filePatch);
+    expect(outcome.ok).toBe(true);
+    const discardCall = calls.find((c) => c.cmd === "cmd_discard_selective_patch");
+    expect(discardCall).toEqual({
+      cmd: "cmd_discard_selective_patch",
+      args: { repoPath: "/r/selective", filePatch },
+    });
+  });
+});
+

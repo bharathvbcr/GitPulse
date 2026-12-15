@@ -14,6 +14,7 @@
     AVATAR_STYLES,
     GRAPH_DENSITY_CONFIGS,
     GraphRenderer,
+    computeHorizontalCanvasWindow,
     primedRowRange,
     themeFromCss,
     type DensityMode,
@@ -204,7 +205,8 @@
   // stable columns (the solver's interval allocation keeps width equal to
   // peak concurrent occupancy), so the gutter genuinely reaches every
   // branch — transient holes included — and never shifts under a hover.
-  let laneAreaWidth = $derived(renderer.measureWidth(filteredRows));
+  let laneSpans = $derived($graphStore.laneSpans);
+  let laneAreaWidth = $derived(renderer.measureWidth(filteredRows, laneSpans));
   let graphLayout = $derived(
     resolveGraphLayout({
       measuredLaneWidth: laneAreaWidth,
@@ -216,6 +218,13 @@
   let graphContentWidth = $derived(graphLayout.contentWidth);
   let graphViewportWidth = $derived(graphLayout.viewportWidth);
   let graphScrollLeft = $state(0);
+  let horizontalWindow = $derived(
+    computeHorizontalCanvasWindow(
+      graphContentWidth,
+      graphViewportWidth,
+      graphScrollLeft,
+    ),
+  );
   let graphOverflow = $derived(
     resolveGraphOverflow(graphScrollLeft, graphViewportWidth, graphContentWidth),
   );
@@ -401,6 +410,9 @@
         {
           theme: currentTheme(),
           viewportHeight: req.viewportCssHeight,
+          viewportWidth: horizontalWindow.canvasWidth,
+          scrollLeft: horizontalWindow.offsetX,
+          laneSpans,
           skipLongConnectors: true,
           showAvatars,
           avatarX: avatarCenterX,
@@ -470,9 +482,11 @@
     // lives in paintGraphFrame; see graphComposite.ts.
     paintGraphFrame(ctx, canvas, renderer, graphCache, {
       rows: filteredRows,
+      laneSpans,
       dataVersion: currentRowsVersion(),
-      widthCss: graphContentWidth,
+      widthCss: horizontalWindow.canvasWidth,
       heightCss: containerHeight,
+      offsetX: horizontalWindow.offsetX,
       dpr: window.devicePixelRatio || 1,
       densitySignature: $densityStore,
       theme: currentTheme(),
@@ -556,14 +570,24 @@
       endIndex,
       scrollTop,
       showAvatars ? avatarCenterX : null,
+      laneSpans,
     );
   }
 
   function handleGraphScroll() {
     // Re-hit under the parked pointer so a newly revealed branch node gets
     // its tooltip instead of keeping a miss from the previous content offset.
+    const prevOffsetX = horizontalWindow.offsetX;
     gutterRect = null;
     if (graphViewport) graphScrollLeft = graphViewport.scrollLeft;
+    const nextWindow = computeHorizontalCanvasWindow(
+      graphContentWidth,
+      graphViewportWidth,
+      graphScrollLeft,
+    );
+    if (nextWindow.offsetX !== prevOffsetX) {
+      schedulePaint();
+    }
     if (lastPointer && !gutterPan?.moved) {
       pendingPointer = lastPointer;
       schedulePaint();
@@ -1000,8 +1024,12 @@
       onscroll={handleGraphScroll}
       role="presentation"
     >
-      <div style={graphContentBoxStyle(graphContentWidth)}>
-        <canvas bind:this={canvas} class="gp-gpu w-full h-full block"></canvas>
+      <div class="relative" style={graphContentBoxStyle(graphContentWidth)}>
+        <canvas
+          bind:this={canvas}
+          class="gp-gpu block h-full"
+          style="position: absolute; top: 0; left: 0; width: {horizontalWindow.canvasWidth}px; transform: translate3d({horizontalWindow.offsetX}px, 0, 0);"
+        ></canvas>
       </div>
     </div>
     <ScrollCue target={graphViewport} axis="x" hint={graphOverflow} />
