@@ -198,6 +198,57 @@ pub async fn cmd_github_pr_diff(
     off_thread(move || crate::github::fetch_pull_request_diff(&repo_path, number)).await
 }
 
+/// Runs `devcouncil pr-gate --base <base_sha> --head <head_sha> --repo <path> --format json`
+/// read-only against the local repository with strict SHA validation and outside-repo binary lookup.
+#[tauri::command(async)]
+pub async fn cmd_pr_gate_local(
+    repo_path: String,
+    base_sha: String,
+    head_sha: String,
+) -> Result<crate::github::pr_gate::PrGateLocalReport, IpcError> {
+    off_thread(move || crate::github::pr_gate::run_pr_gate_local(&repo_path, &base_sha, &head_sha))
+        .await
+}
+
+/// Runs opt-in Tier 2 multi-persona Manvi `work.review.pr` pre-review with an
+/// explicit positive `max_spend_nano_usd` budget cap and Ed25519 attestation
+/// verification.
+#[allow(clippy::too_many_arguments)]
+#[tauri::command(async)]
+pub async fn cmd_manvi_pr_review(
+    repo_path: String,
+    base_sha: String,
+    head_sha: String,
+    max_spend_nano_usd: i64,
+    branch: Option<String>,
+    repository: Option<String>,
+    pull_number: Option<u64>,
+    title: Option<String>,
+    description: Option<String>,
+    last_reviewed_sha: Option<String>,
+    workbench: State<'_, crate::workbench::WorkbenchState>,
+) -> Result<crate::github::manvi_pr_review::ManviPrReviewReport, IpcError> {
+    let workbench = workbench.inner().clone();
+    off_thread(move || {
+        crate::github::manvi_pr_review::run_manvi_pr_review(
+            &workbench,
+            &crate::github::manvi_pr_review::ManviPrReviewParamsInput {
+                repo_path: &repo_path,
+                base_sha: &base_sha,
+                head_sha: &head_sha,
+                max_spend_nano_usd,
+                branch: branch.as_deref(),
+                repository: repository.as_deref(),
+                pull_number,
+                title: title.as_deref(),
+                description: description.as_deref(),
+                last_reviewed_sha: last_reviewed_sha.as_deref(),
+            },
+        )
+    })
+    .await
+}
+
 /// Creates, reviews or merges a pull request through gh. Each is published
 /// on GitHub, so the frontend confirms first. The argv is built once, judged,
 /// and that same argv is what runs.

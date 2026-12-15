@@ -294,11 +294,15 @@ pub struct AttemptReview {
 }
 
 /// Reads one attempt's review — and, with `decision`, records the person's
-/// decision on its current range first.
+/// decision on its current range first. When `pre_review` is supplied, the
+/// report is attached to the `change_review` payload and `approve` is refused
+/// fail-closed (`pre_review_blocked`) if `Critical` or `Security` `Error`
+/// findings exist.
 pub(crate) fn attempt_review(
     state: &WorkbenchState,
     run_id: &str,
     decision: Option<(&str, Option<&str>)>,
+    pre_review: Option<&super::pre_review::PreReviewReport>,
 ) -> Result<AttemptReview, CommandError> {
     let run = state
         .request("runs.get", &json!({"id": run_id}).to_string())
@@ -336,7 +340,14 @@ pub(crate) fn attempt_review(
                 "this attempt has not ended; its commits can be reviewed once it has".into(),
             );
         }
-        record(state, &run, &payload, decision, note).map_err(|e| e.message)?;
+        if let Some(report) = pre_review {
+            super::pre_review::record_pre_review_in_change_review(
+                state, &run, &payload, report, decision, note,
+            )
+            .map_err(|e| format!("{}: {}", e.code, e.message))?;
+        } else {
+            record(state, &run, &payload, decision, note).map_err(|e| e.message)?;
+        }
     }
     let review = review_of(state, run_id, &tip).map_err(|e| e.message)?;
     let gate = crate::harness::review::common_dir(repo)

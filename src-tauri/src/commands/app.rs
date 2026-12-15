@@ -563,17 +563,21 @@ pub async fn cmd_attempt_review(
     workbench: State<'_, crate::workbench::WorkbenchState>,
 ) -> Result<crate::workbench::review::AttemptReview, IpcError> {
     let workbench = workbench.inner().clone();
-    off_thread(move || crate::workbench::review::attempt_review(&workbench, &run_id, None)).await
+    off_thread(move || crate::workbench::review::attempt_review(&workbench, &run_id, None, None))
+        .await
 }
 
 /// Records a person's decision on an ended attempt's current commit range:
 /// `approve`, `request_changes`, `deny`, or `merge_unreviewed` (which needs a
-/// note saying why).
+/// note saying why). When `pre_review` is attached, `approve` is refused
+/// fail-closed (`pre_review_blocked`) if `Critical` or `Security` `Error`
+/// findings are present.
 #[tauri::command(async)]
 pub async fn cmd_attempt_review_record(
     run_id: String,
     decision: String,
     note: Option<String>,
+    pre_review: Option<crate::workbench::pre_review::PreReviewReport>,
     workbench: State<'_, crate::workbench::WorkbenchState>,
 ) -> Result<crate::workbench::review::AttemptReview, IpcError> {
     let workbench = workbench.inner().clone();
@@ -582,7 +586,31 @@ pub async fn cmd_attempt_review_record(
             &workbench,
             &run_id,
             Some((&decision, note.as_deref())),
+            pre_review.as_ref(),
         )
+    })
+    .await
+}
+
+/// Runs deterministic local pre-review verification (`devcouncil pr-gate` when
+/// available, falling back to `run_static_inspect_diff` with `degraded = true`
+/// when the binary is absent or fails).
+#[tauri::command(async)]
+pub async fn cmd_pre_review_scan(
+    branch: String,
+    base_oid: String,
+    head_oid: String,
+    diff_text: String,
+    repo_path: Option<String>,
+) -> Result<crate::workbench::pre_review::PreReviewReport, IpcError> {
+    off_thread(move || {
+        Ok(crate::workbench::pre_review::run_pre_review_scan_for_repo(
+            &branch,
+            &base_oid,
+            &head_oid,
+            &diff_text,
+            repo_path.as_deref(),
+        ))
     })
     .await
 }

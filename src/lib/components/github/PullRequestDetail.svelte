@@ -25,6 +25,7 @@
   import type { PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff } from "../../github/types";
   import { shortHash } from "../../format";
   import UnifiedPatchView from "../UnifiedPatchView.svelte";
+  import PreReviewPanel from "../PreReviewPanel.svelte";
   import {
     dispatchReviewCommentsToAgent,
     reviewCommentsStore,
@@ -171,7 +172,7 @@
       `Merged #${number}.`,
     );
   }
-  let activeTab = $state<"overview" | "files">("overview");
+  let activeTab = $state<"overview" | "files" | "pre-review">("overview");
   let diff = $state<PullRequestDiff | null>(null);
   let diffLoading = $state(false);
   let diffError = $state<string | null>(null);
@@ -235,9 +236,9 @@
     }
   }
 
-  function selectTab(tab: "overview" | "files") {
+  function selectTab(tab: "overview" | "files" | "pre-review") {
     activeTab = tab;
-    if (tab === "files") void loadDiff();
+    if (tab === "files" || tab === "pre-review") void loadDiff();
   }
 
   $effect(() => {
@@ -255,7 +256,14 @@
 
   $effect(() => {
     const key = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
-    if (activeTab === "files" && detail && loadedDiffKey !== "" && loadedDiffKey !== key && !diffLoading && !diffError) {
+    if (
+      (activeTab === "files" || activeTab === "pre-review") &&
+      detail &&
+      loadedDiffKey !== "" &&
+      loadedDiffKey !== key &&
+      !diffLoading &&
+      !diffError
+    ) {
       void loadDiff();
     }
   });
@@ -316,6 +324,25 @@
         {/if}
         <span>Files ({detail.changed_files})</span>
       </button>
+      <button
+        type="button"
+        role="tab"
+        class="gp-seg-btn px-2! text-micro"
+        aria-selected={activeTab === "pre-review"}
+        data-active={activeTab === "pre-review" ? "true" : "false"}
+        data-testid="pr-tab-pre-review"
+        onclick={() => selectTab("pre-review")}
+      >
+        {#if macos && activeTab === "pre-review"}
+          <span
+            class="gp-liquid-selection gp-gpu"
+            aria-hidden="true"
+            in:receiveSelection={{ key: "pr-detail-view" }}
+            out:sendSelection={{ key: "pr-detail-view" }}
+          ></span>
+        {/if}
+        <span>Pre-Review</span>
+      </button>
     </div>
     {#if activeTab === "files"}
       {#if diffLoading && !diff}
@@ -373,6 +400,22 @@
           onRemoveComment={removePrComment}
         />
       {/if}
+    {:else if activeTab === "pre-review"}
+      <PreReviewPanel
+        {repoPath}
+        baseOid={detail.base_oid || detail.base_ref}
+        headOid={detail.head_oid}
+        branch={detail.head_ref}
+        diffText={diff?.patch ?? ""}
+        repository={slug}
+        pullNumber={number}
+        title={detail.title}
+        description={detail.body}
+        commentsCount={prComments.length}
+        {sendingComments}
+        onAddComment={addPrComment}
+        onSendComments={(target) => void sendPrCommentsToAgent(target)}
+      />
     {:else}
       {#if detail.body.trim()}
       <div class="max-h-48 overflow-auto whitespace-pre-wrap text-textPrimary/90 font-sans leading-relaxed">{detail.body}</div>

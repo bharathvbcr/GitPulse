@@ -8,7 +8,9 @@ pub mod actions;
 pub mod avatars;
 pub mod ci_watch_playbook;
 pub mod forge;
+pub mod manvi_pr_review;
 pub mod outcome;
+pub mod pr_gate;
 pub mod pr_worktree;
 /// Used by the crash report's commands, which only the app registers.
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
@@ -2811,6 +2813,9 @@ pub struct PullRequestDetail {
     /// `--match-head-commit`, so a push after the reader looked refuses the
     /// merge instead of merging commits nobody reviewed here.
     pub head_oid: String,
+    /// The base commit as gh saw it (`baseRefOid`), used by local `pr-gate`
+    /// and Manvi `work.review.pr`.
+    pub base_oid: String,
     pub body: String,
     /// True when `body` was cut at [`PR_BODY_DISPLAY_BYTES`].
     pub body_truncated: bool,
@@ -2843,6 +2848,8 @@ struct GhPullRequestDetail {
     base_ref_name: String,
     #[serde(rename = "headRefOid", default)]
     head_ref_oid: String,
+    #[serde(rename = "baseRefOid", default)]
+    base_ref_oid: String,
     #[serde(default)]
     body: String,
     #[serde(default)]
@@ -2870,7 +2877,7 @@ fn pr_view_leading_args(number: &str) -> Vec<&str> {
         "view",
         number,
         "--json",
-        "number,title,state,url,isDraft,author,headRefName,baseRefName,headRefOid,body,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup",
+        "number,title,state,url,isDraft,author,headRefName,baseRefName,headRefOid,baseRefOid,body,additions,deletions,changedFiles,mergeable,mergeStateStatus,reviewDecision,statusCheckRollup",
     ]
 }
 
@@ -2898,6 +2905,7 @@ fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
         head_ref: pr.head_ref_name,
         base_ref: pr.base_ref_name,
         head_oid: pr.head_ref_oid,
+        base_oid: pr.base_ref_oid,
         body,
         body_truncated,
         additions: pr.additions,

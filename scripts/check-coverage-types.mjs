@@ -13,8 +13,8 @@
  *   (c) a shared field whose normalized wire type or backend-required
  *       presence no longer agrees.
  *
- * SCOPE: see CONTRACTS below for exactly what is checked — 178 contracts over
- * 460 structs, spanning both wire surfaces: command returns and event payloads.
+ * SCOPE: see CONTRACTS below for exactly what is checked — 181 contracts over
+ * 476 structs, spanning both wire surfaces: command returns and event payloads.
  * Enums are still skipped here and covered separately, by
  * scripts/enum-variant-contract.test.ts. That is most, not all, of the named types crossing the IPC
  * boundary: the ones still missing declare their TypeScript interface inside a
@@ -436,6 +436,11 @@ export const CONTRACTS = Object.freeze([
   { label: "mcp-inspector", rustPath: rust("mcp", "inspector.rs"), tsPath: ts("insights", "searchInspector.ts"), structs: ["McpInspectorSnapshot"] },
   // The live spend HUD and its breakers: a renamed cap would read as no limit.
   { label: "spend", rustPath: rust("insights", "spend.rs"), tsPath: ts("insights", "spendHud.ts"), structs: ["SpendBreakerConfig", "SpendSummary"] },
+  // Two-tier PR gate & opt-in Manvi agentic pre-review: a dropped degraded or
+  // attestation_verified field would falsely render a passing verdict.
+  { label: "pr-gate-local", rustPath: rust("github", "pr_gate.rs"), tsPath: ts("workbench", "preReview.ts"), structs: ["PrGateSummaryCounts", "PrGateCoverageSummary", "PrGateDegradedItem", "PrGateNoticeItem", "PrGateBlastQualification", "PrGateFindingItem", "PrGateStubAllowedItem", "PrGateLocalReport"] },
+  { label: "pre-review", rustPath: rust("workbench", "pre_review.rs"), tsPath: ts("workbench", "preReview.ts"), structs: ["PreReviewFinding", "PreReviewReport"] },
+  { label: "manvi-pr-review", rustPath: rust("github", "manvi_pr_review.rs"), tsPath: ts("workbench", "preReview.ts"), structs: ["ManviPrInlineComment", "ManviPrFileOmission", "ManviPrVerdict", "ManviPrBudgetSummary", "ManviPrReviewFindingRecord", "ManviPrReviewReport"] },
 ]);
 
 /**

@@ -38,6 +38,7 @@ pub(crate) mod notifications;
 #[path = "workbench/notifications_headless.rs"]
 pub(crate) mod notifications;
 mod organize;
+pub mod pre_review;
 pub(crate) mod process_birth;
 mod queue_driver;
 pub(crate) mod rate_governor;
@@ -1109,6 +1110,11 @@ impl WorkbenchState {
     fn worker_call_current(&self, method: &str, params: Value) -> Result<Value, WorkbenchError> {
         let worker = self.current_worker()?;
         self.call_worker(worker, method, params)
+    }
+
+    /// Invokes Manvi's `work.review.pr` op on the active profile worker.
+    pub(crate) fn run_manvi_pr_review(&self, params: Value) -> Result<Value, WorkbenchError> {
+        self.worker_call_current("work.review.pr", params)
     }
 
     fn current_worker(

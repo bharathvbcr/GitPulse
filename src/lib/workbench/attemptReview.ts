@@ -8,6 +8,7 @@
  * merge or cherry-pick, so the attempt's Merge button meets it like any other.
  */
 import { invoke } from "../ipc/invoke";
+import type { PreReviewReport } from "./preReview";
 
 export type ReviewDecision = "approve" | "request_changes" | "deny" | "merge_unreviewed";
 
@@ -37,9 +38,22 @@ export function readAttemptReview(runId: string): Promise<AttemptReview> {
 }
 
 /** `merge_unreviewed` needs a note: the store refuses an override without one. */
-export function recordAttemptReview(runId: string, decision: ReviewDecision, note: string): Promise<AttemptReview> {
+export function recordAttemptReview(
+  runId: string,
+  decision: ReviewDecision,
+  note: string,
+  preReview?: PreReviewReport | null,
+): Promise<AttemptReview> {
   const trimmed = note.trim();
-  return invoke<AttemptReview>("cmd_attempt_review_record", { runId, decision, note: trimmed ? trimmed : null });
+  const payload: Record<string, unknown> = {
+    runId,
+    decision,
+    note: trimmed ? trimmed : null,
+  };
+  if (preReview) {
+    payload.preReview = preReview;
+  }
+  return invoke<AttemptReview>("cmd_attempt_review_record", payload);
 }
 
 export function setReviewGate(repoPath: string, enabled: boolean): Promise<void> {

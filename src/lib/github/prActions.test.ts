@@ -20,6 +20,7 @@ const pr: PullRequestDetail = {
   author: "ada",
   head_ref: "feat/search",
   base_ref: "main",
+  base_oid: "b".repeat(40),
   head_oid: "c".repeat(40),
   body: "",
   body_truncated: false,

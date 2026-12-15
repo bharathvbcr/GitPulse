@@ -65,6 +65,9 @@ pub const ASSIST_TIMEOUT: Duration = Duration::from_secs(180);
 /// on after the answer; this covers git, the index status and the lane's own
 /// minute, which is Manvi's deadline for the request.
 pub const SCAN_START_TIMEOUT: Duration = Duration::from_secs(65);
+/// How long `work.review.pr` may take: matches Manvi's `defaultPRReviewTimeout`
+/// (`20 * time.Minute` in `Manvi/manvi/serve/pr_review.go`).
+pub const PR_REVIEW_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 
 /// The built-in deadline for one profile-worker operation, used only when the
 /// sidecar's `hello` does not advertise one for it (see [`advertised_timeout`]).
@@ -78,6 +81,7 @@ pub(crate) fn op_deadline(op: &str) -> Duration {
         "work.enhancements.refine" => REFINE_TIMEOUT,
         "work.assist.complete" => ASSIST_TIMEOUT,
         "work.scan.gaps" => SCAN_START_TIMEOUT,
+        "work.review.pr" => PR_REVIEW_TIMEOUT,
         _ => DEFAULT_CALL_TIMEOUT,
     }
 }
@@ -99,7 +103,7 @@ const SLOT_PEEK: Duration = Duration::from_millis(200);
 pub(crate) const ADVERTISED_DEADLINE_MARGIN: Duration = Duration::from_secs(5);
 /// Upper bound on a timeout taken from the server, so a bad advertisement can
 /// never park a caller for longer than this.
-pub(crate) const MAX_ADVERTISED_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+pub(crate) const MAX_ADVERTISED_TIMEOUT: Duration = Duration::from_secs(25 * 60);
 
 /// The client timeout for `op` from what the running Manvi advertised in
 /// `hello`: its deadline plus [`ADVERTISED_DEADLINE_MARGIN`], clamped to
@@ -2227,10 +2231,11 @@ const HOSTED_OPS: [&str; 2] = [OP_SERVE_STATUS, OP_SERVE_STOP_ALL];
 
 /// Ops whose answer depends on the model the server was started with.
 #[cfg(unix)]
-const MODEL_BOUND_OPS: [&str; 3] = [
+const MODEL_BOUND_OPS: [&str; 4] = [
     "work.enhancements.generate",
     "work.enhancements.refine",
     "work.assist.complete",
+    "work.review.pr",
 ];
 
 /// How the profile worker came to ask for a hosted server.
@@ -3054,6 +3059,7 @@ fn missing_op_message(op: &str) -> String {
         }
         "work.runs.managed.continue" => "follow-ups to a managed run",
         "work.assist.complete" => "GitPulse's AI features through Manvi",
+        "work.review.pr" => "agentic PR pre-review",
         _ => "task enhancements",
     };
     format!("This Manvi binary does not advertise {op}. Update Manvi to use {feature}.")
@@ -3354,6 +3360,7 @@ impl ProfileConnection {
                 | "work.scan.cancel"
                 | "work.tasks.suggest"
                 | "work.tasks.organize"
+                | "work.review.pr"
         ) {
             return Err(HarnessError::Protocol(
                 "unsupported profile worker operation".into(),

@@ -83,5 +83,27 @@ describe("PullRequestDetail & UnifiedPatchView inline review comments", () => {
     expect(prSource).toContain('data-testid="pr-send-review-comments"');
     expect(prSource).toContain('data-testid="pr-send-review-comments-mavi"');
     expect(prSource).toContain("Send {prComments.length} review comment");
+    expect(prSource).toContain('data-testid="pr-tab-pre-review"');
+    expect(prSource).toContain("<PreReviewPanel");
+  });
+
+  it("renders PreReviewPanel with Tier 1 gate trigger and opt-in Tier 2 Manvi review button", async () => {
+    const { default: PreReviewPanel } = await import("../PreReviewPanel.svelte");
+    const { body } = render(PreReviewPanel, {
+      props: {
+        repoPath: "/repo",
+        baseOid: "1111111111111111111111111111111111111111",
+        headOid: "2222222222222222222222222222222222222222",
+        branch: "feat/test",
+        diffText: SAMPLE_PATCH,
+        repository: "owner/repo",
+        pullNumber: 42,
+        commentsCount: 0,
+        onAddComment: () => {},
+      },
+    });
+    expect(body).toContain('data-testid="pre-review-panel"');
+    expect(body).toContain('data-testid="run-pr-gate-btn"');
+    expect(body).toContain('data-testid="run-agent-pre-review-btn"');
   });
 });

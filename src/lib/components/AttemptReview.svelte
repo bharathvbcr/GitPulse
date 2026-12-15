@@ -3,8 +3,18 @@
   import type { TaskRun } from "../workbench/client";
   import { describeFailure } from "../ui/copy/describeFailure";
   import Toggle from "./Toggle.svelte";
+  import PreReviewPanel from "./PreReviewPanel.svelte";
   import { readAttemptReview, recordAttemptReview, reviewSummary, setReviewGate, type AttemptReview, type ReviewDecision } from "../workbench/attemptReview";
+  import type { PreReviewReport } from "../workbench/preReview";
   import { attemptDirtyFiles, mergeAttemptWorktree, openAttemptDiff, reviewAttemptUncommitted, type AttemptDiffOpening } from "../workbench/attemptWorktree";
+  import {
+    dispatchReviewCommentsToAgent,
+    reviewCommentsStore,
+    type AddReviewCommentInput,
+  } from "../diff/reviewComments";
+  import { sendToAgentFromPage } from "../terminal/sendFromPage";
+  import { composeMaviThread } from "../mavi/navigate";
+  import { toastStore } from "../stores/toastStore";
   import { plural } from "../format";
   import { diagnostics, formatDiagnosticFailure } from "../diagnostics/diagnostics";
   /** `onlanded` is told once the worktree is gone, so the page around this can stop offering it. */
@@ -13,8 +23,41 @@
   /** Files the checkout holds uncommitted: null when they could not be counted, which is not "none". */
   let dirty = $state<number | null>(null);
   let opening = $state<AttemptDiffOpening | null>(null);
+  let preReviewReport = $state<PreReviewReport | null>(null);
+  let sendingComments = $state(false);
   let landed = $state("");
   let disposed = false;
+
+  const reviewScopeKey = $derived(`attempt:${run.id}:${view?.head_oid ?? ""}`);
+  const attemptComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
+
+  function addAttemptComment(input: Omit<AddReviewCommentInput, "scopeKey">) {
+    reviewCommentsStore.add({ ...input, scopeKey: reviewScopeKey });
+  }
+
+  async function sendAttemptCommentsToAgent(target: "terminal" | "mavi") {
+    if (attemptComments.length === 0 || sendingComments) return;
+    sendingComments = true;
+    try {
+      const res = await dispatchReviewCommentsToAgent(
+        attemptComments,
+        { target, checkout: run.cwd },
+        {
+          sendToTerminal: (text, checkout) => sendToAgentFromPage(text, checkout),
+          sendToMavi: (text) => composeMaviThread(text),
+        },
+      );
+      if (res.sent) {
+        toastStore.success(
+          target === "mavi"
+            ? `Opened Mavi composer with ${attemptComments.length} review comment${attemptComments.length === 1 ? "" : "s"}.`
+            : `Sent ${attemptComments.length} review comment${attemptComments.length === 1 ? "" : "s"} to agent.`,
+        );
+      }
+    } finally {
+      sendingComments = false;
+    }
+  }
   /** "Couldn't <verb> <object>. <Reason>." for an error line. */
   function failure(verb: string, object: string, cause: unknown): string {
     const copy = describeFailure({ verb, object }, cause);
@@ -39,7 +82,7 @@
   }
   const load = () => step(read, { verb: "read", object: "the merge review" });
   function decide(decision: ReviewDecision) {
-    return step(async () => { const next = await recordAttemptReview(run.id, decision, note); note = ""; return next; }, { verb: "record", object: "the review decision" });
+    return step(async () => { const next = await recordAttemptReview(run.id, decision, note, preReviewReport); note = ""; return next; }, { verb: "record", object: "the review decision" });
   }
   function toggle(enabled: boolean) {
     return step(async () => { await setReviewGate(run.cwd, enabled); return readAttemptReview(run.id); }, { verb: "change", object: "the review requirement" });
@@ -90,6 +133,21 @@
       {/if}
     </div>
     {#each notices as notice}<div class="gp-notice" data-tone="warn" role="alert" data-testid="attempt-diff-notice">{notice}</div>{/each}
+    {#if hasCommits}
+      <div class="w-full" data-testid="attempt-pre-review">
+        <PreReviewPanel
+          repoPath={run.cwd}
+          baseOid={view.base_oid}
+          headOid={view.head_oid}
+          branch={view.branch}
+          commentsCount={attemptComments.length}
+          {sendingComments}
+          onAddComment={addAttemptComment}
+          onSendComments={(target) => void sendAttemptCommentsToAgent(target)}
+          onReportChange={(report) => (preReviewReport = report)}
+        />
+      </div>
+    {/if}
     <Toggle checked={view.gate_on === true} disabled={busy || view.gate_on === null} label="Require a review before agent runs are merged in this repository" onchange={(next) => void toggle(next)} />
     {#if view.gate_error}<div class="gp-notice" data-tone="unknown" role="alert">Couldn't check whether reviews are required, so merges of agent runs are refused. {view.gate_error}</div>{/if}
     {#if undecided}

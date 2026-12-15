@@ -216,6 +216,8 @@ export interface PullRequestDetail {
   base_ref: string;
   /** The head a merge is pinned to with `--match-head-commit`. */
   head_oid: string;
+  /** The base commit (`baseRefOid`) used by local `pr-gate` and Manvi pre-review. */
+  base_oid: string;
   body: string;
   body_truncated: boolean;
   additions: number;
