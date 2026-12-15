@@ -443,6 +443,7 @@ jobs:
           fi
           # A native spelling, so the PowerShell and cmd steps after this read it too.
           if command -v cygpath >/dev/null 2>&1; then cygpath -w "$root/bin"; else echo "$root/bin"; fi >> "$GITHUB_PATH"
+          echo "GITPULSE_DEVMAP_BIN=$root/bin/$exe" >> "$GITHUB_ENV"
           "$root/bin/$exe" --version
 
       - name: Installed devmap matches the vendored schema
@@ -453,6 +454,56 @@ jobs:
         with:
           path: ~/.cache/gitpulse-ci/devmap
           key: devmap-${{ runner.os }}-${{ runner.arch }}-${{ env.DEVMAP_REV }}
+
+      - name: Build CodeIntel test fixture store
+        shell: bash
+        run: |
+          set -euo pipefail
+          fixture="$RUNNER_TEMP/codeintel-test-repo"
+          rm -rf "$fixture"
+          mkdir -p "$fixture/src" "$fixture/tests"
+          git -C "$fixture" init -q -b main
+          git -C "$fixture" config user.name "CI Fixture"
+          git -C "$fixture" config user.email "ci@example.com"
+          git -C "$fixture" config commit.gpgsign false
+          cat > "$fixture/Cargo.toml" <<'EOF'
+          [package]
+          name = "codeintel-fixture"
+          version = "0.1.0"
+          edition = "2021"
+          EOF
+          cat > "$fixture/src/lib.rs" <<'EOF'
+          pub struct StoreQueryEngine;
+          impl StoreQueryEngine {
+              pub fn query(&self) -> usize { 1 }
+          }
+          pub fn run_query() -> usize {
+              let engine = StoreQueryEngine;
+              engine.query()
+          }
+          EOF
+          cat > "$fixture/tests/query_test.rs" <<'EOF'
+          #[test]
+          fn test_store_query_engine() {
+              assert_eq!(codeintel_fixture::run_query(), 1);
+          }
+          EOF
+          git -C "$fixture" add -A
+          git -C "$fixture" commit -q -m "chore: initial fixture"
+          cat > "$fixture/src/lib.rs" <<'EOF'
+          pub struct StoreQueryEngine;
+          impl StoreQueryEngine {
+              pub fn query(&self) -> usize { 2 }
+          }
+          pub fn run_query() -> usize {
+              let engine = StoreQueryEngine;
+              engine.query()
+          }
+          EOF
+          git -C "$fixture" add -A
+          git -C "$fixture" commit -q -m "feat: update query result"
+          (cd "$fixture" && "$GITPULSE_DEVMAP_BIN" build --manifest)
+          echo "GITPULSE_CODEINTEL_TEST_REPO=$fixture" >> "$GITHUB_ENV"
 
       # Two tests drive a real `manvi` under its default gate, built from
       # Manvi at MANVI_REV with CGO_ENABLED=0 and cached on that SHA.
@@ -586,6 +637,7 @@ jobs:
             cargo install --git https://github.com/bharathvbcr/DevCouncil --rev "$DEVMAP_REV" devmap-cli --locked --root "$root"
           fi
           echo "$root/bin" >> "$GITHUB_PATH"
+          echo "GITPULSE_DEVMAP_BIN=$root/bin/devmap" >> "$GITHUB_ENV"
           "$root/bin/devmap" --version
 
       - name: Installed devmap matches the vendored schema
@@ -706,6 +758,7 @@ jobs:
           fi
           bin_dir="$(cygpath -w "$root/bin")"
           echo "$bin_dir" >> "$GITHUB_PATH"
+          echo "GITPULSE_DEVMAP_BIN=$(cygpath -w "$root/bin/devmap.exe")" >> "$GITHUB_ENV"
           "$root/bin/devmap.exe" --version
 
       - name: Installed devmap matches the vendored schema
@@ -716,6 +769,56 @@ jobs:
         with:
           path: ~/.cache/gitpulse-ci/devmap
           key: devmap-${{ runner.os }}-${{ runner.arch }}-${{ env.DEVMAP_REV }}
+
+      - name: Build CodeIntel test fixture store
+        shell: bash
+        run: |
+          set -euo pipefail
+          fixture="$RUNNER_TEMP/codeintel-test-repo"
+          rm -rf "$fixture"
+          mkdir -p "$fixture/src" "$fixture/tests"
+          git -C "$fixture" init -q -b main
+          git -C "$fixture" config user.name "CI Fixture"
+          git -C "$fixture" config user.email "ci@example.com"
+          git -C "$fixture" config commit.gpgsign false
+          cat > "$fixture/Cargo.toml" <<'EOF'
+          [package]
+          name = "codeintel-fixture"
+          version = "0.1.0"
+          edition = "2021"
+          EOF
+          cat > "$fixture/src/lib.rs" <<'EOF'
+          pub struct StoreQueryEngine;
+          impl StoreQueryEngine {
+              pub fn query(&self) -> usize { 1 }
+          }
+          pub fn run_query() -> usize {
+              let engine = StoreQueryEngine;
+              engine.query()
+          }
+          EOF
+          cat > "$fixture/tests/query_test.rs" <<'EOF'
+          #[test]
+          fn test_store_query_engine() {
+              assert_eq!(codeintel_fixture::run_query(), 1);
+          }
+          EOF
+          git -C "$fixture" add -A
+          git -C "$fixture" commit -q -m "chore: initial fixture"
+          cat > "$fixture/src/lib.rs" <<'EOF'
+          pub struct StoreQueryEngine;
+          impl StoreQueryEngine {
+              pub fn query(&self) -> usize { 2 }
+          }
+          pub fn run_query() -> usize {
+              let engine = StoreQueryEngine;
+              engine.query()
+          }
+          EOF
+          git -C "$fixture" add -A
+          git -C "$fixture" commit -q -m "feat: update query result"
+          (cd "$fixture" && "$GITPULSE_DEVMAP_BIN" build --manifest)
+          echo "GITPULSE_CODEINTEL_TEST_REPO=$(cygpath -w "$fixture")" >> "$GITHUB_ENV"
 
       - name: Check out Manvi at MANVI_REV
         if: ${{ !cancelled() }}
@@ -1043,6 +1146,7 @@ jobs:
             cargo install --git https://github.com/bharathvbcr/DevCouncil --rev "$DEVMAP_REV" devmap-cli --locked --root "$root"
           fi
           echo "$root/bin" >> "$GITHUB_PATH"
+          echo "GITPULSE_DEVMAP_BIN=$root/bin/devmap" >> "$GITHUB_ENV"
           "$root/bin/devmap" --version
 
       - name: Installed devmap matches the vendored schema
@@ -1053,6 +1157,56 @@ jobs:
         with:
           path: ~/.cache/gitpulse-ci/devmap
           key: devmap-${{ runner.os }}-${{ runner.arch }}-${{ env.DEVMAP_REV }}
+
+      - name: Build CodeIntel test fixture store
+        shell: bash
+        run: |
+          set -euo pipefail
+          fixture="$RUNNER_TEMP/codeintel-test-repo"
+          rm -rf "$fixture"
+          mkdir -p "$fixture/src" "$fixture/tests"
+          git -C "$fixture" init -q -b main
+          git -C "$fixture" config user.name "CI Fixture"
+          git -C "$fixture" config user.email "ci@example.com"
+          git -C "$fixture" config commit.gpgsign false
+          cat > "$fixture/Cargo.toml" <<'EOF'
+          [package]
+          name = "codeintel-fixture"
+          version = "0.1.0"
+          edition = "2021"
+          EOF
+          cat > "$fixture/src/lib.rs" <<'EOF'
+          pub struct StoreQueryEngine;
+          impl StoreQueryEngine {
+              pub fn query(&self) -> usize { 1 }
+          }
+          pub fn run_query() -> usize {
+              let engine = StoreQueryEngine;
+              engine.query()
+          }
+          EOF
+          cat > "$fixture/tests/query_test.rs" <<'EOF'
+          #[test]
+          fn test_store_query_engine() {
+              assert_eq!(codeintel_fixture::run_query(), 1);
+          }
+          EOF
+          git -C "$fixture" add -A
+          git -C "$fixture" commit -q -m "chore: initial fixture"
+          cat > "$fixture/src/lib.rs" <<'EOF'
+          pub struct StoreQueryEngine;
+          impl StoreQueryEngine {
+              pub fn query(&self) -> usize { 2 }
+          }
+          pub fn run_query() -> usize {
+              let engine = StoreQueryEngine;
+              engine.query()
+          }
+          EOF
+          git -C "$fixture" add -A
+          git -C "$fixture" commit -q -m "feat: update query result"
+          (cd "$fixture" && "$GITPULSE_DEVMAP_BIN" build --manifest)
+          echo "GITPULSE_CODEINTEL_TEST_REPO=$fixture" >> "$GITHUB_ENV"
 
       # Two tests drive a real `manvi` under its default gate, which no runner
       # has: mcp::tests::worktree_create_default_lane_is_writable_under_default_manvi_gate
@@ -1219,6 +1373,7 @@ jobs:
             cargo install --git https://github.com/bharathvbcr/DevCouncil --rev "$DEVMAP_REV" devmap-cli --locked --root "$root"
           fi
           echo "$root/bin" >> "$GITHUB_PATH"
+          echo "GITPULSE_DEVMAP_BIN=$root/bin/devmap" >> "$GITHUB_ENV"
           "$root/bin/devmap" --version
 
       - name: Installed devmap matches the vendored schema

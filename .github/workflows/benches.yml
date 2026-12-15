@@ -34,6 +34,10 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  # Same pinned DevCouncil commit as ci.yml and src-tauri/vendored/VENDOR.json.
+  DEVMAP_REV: 50c59247868fa3ffa0a9958ffefe97ce8e29e918
+
 jobs:
   benches:
     name: Benches, smoke (${{ matrix.os }})
@@ -90,6 +94,36 @@ jobs:
       - name: Frontend Vite Build
         run: bun run build
 
+      # mcp_protocol and worktree_create build real DevMap stores with the
+      # pinned `devmap` CLI, cached on DEVMAP_REV and verified against the
+      # vendored store schema.
+      - name: Cache devmap
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/gitpulse-ci/devmap
+          key: devmap-${{ runner.os }}-${{ runner.arch }}-${{ env.DEVMAP_REV }}
+
+      - name: Install devmap
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$HOME/.cache/gitpulse-ci/devmap"
+          if [ ! -x "$root/bin/devmap" ]; then
+            cargo install --git https://github.com/bharathvbcr/DevCouncil --rev "$DEVMAP_REV" devmap-cli --locked --root "$root"
+          fi
+          echo "$root/bin" >> "$GITHUB_PATH"
+          echo "GITPULSE_DEVMAP_BIN=$root/bin/devmap" >> "$GITHUB_ENV"
+          "$root/bin/devmap" --version
+
+      - name: Installed devmap matches the vendored schema
+        run: bun run check:vendor-schema
+
+      - name: Keep the verified devmap build
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/gitpulse-ci/devmap
+          key: devmap-${{ runner.os }}-${{ runner.arch }}-${{ env.DEVMAP_REV }}
+
       # terminal_pty and idle_wakeups spawn the real PTY daemon next to the
       # bench binary's release target directory; `cargo bench` does not
       # build crate `[[bin]]` targets on its own.
@@ -116,7 +150,7 @@ jobs:
           done
           exit "$failed"
         env:
-          BENCHES: graph_diff watcher repo_read command_timings mcp_protocol terminal_pty idle_wakeups live_index worktree_teardown alerts_worker_throughput notify_stdin_bench leak_scan
+          BENCHES: graph_diff watcher repo_read command_timings mcp_protocol worktree_create terminal_pty idle_wakeups live_index worktree_teardown alerts_worker_throughput notify_stdin_bench leak_scan
 
       - name: Upload bench reports
         if: always()
@@ -139,4 +173,4 @@ jobs:
             echo "::notice title=Bench baseline not committed::No ${baseline} in the tree. Smoke passed and the bench-${{ matrix.os }} artifact holds this run's measurements. Nothing was compared. Commit a baseline with: node scripts/bench-compare.mjs --results <unzipped artifact> --write-baseline ${baseline}"
             exit 0
           fi
-          node scripts/bench-compare.mjs --results bench-results --baseline "$baseline"
+          node scripts/bench-compare.mjs --results bench-results --baseline "$baseline" --strict-new

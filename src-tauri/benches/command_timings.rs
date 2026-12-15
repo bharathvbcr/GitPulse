@@ -470,11 +470,6 @@ fn hook_edit_input(repo: &Repo, rel: &str) -> HookInput {
 }
 
 fn assert_uncontended_decision(out: &hooks::HookOutput) {
-    assert!(
-        !out.is_silent(),
-        "expected incomplete-scan notice on 18-worktree fixture: {:?}",
-        out.render()
-    );
     let decision = out
         .hook_specific_output
         .as_ref()

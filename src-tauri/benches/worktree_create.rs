@@ -40,7 +40,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use waylode_lib::engine::cow_clone::{clone_ignored_caches, CacheSelection};
-use waylode_lib::engine::worktree::{add_worktree, add_worktree_with_devmap, DevmapMode};
+use waylode_lib::engine::worktree::{
+    add_worktree, add_worktree_with_devmap, DevmapMode, DevmapOutcome,
+};
 use waylode_lib::procguard::LockedSpawn;
 
 const SPEC: Spec = Spec {
@@ -130,18 +132,30 @@ fn build_fixture(root: &Path) -> Repo {
 }
 
 /// Phases watched in the new worktree, in the order they are reported.
-fn phases(wt: &Path, shape: &Shape) -> Vec<(&'static str, PathBuf)> {
+fn phases(wt: &Path, shape: &Shape, mode: DevmapMode) -> Vec<(&'static str, PathBuf)> {
     let store = devmap_query::paths::store_path(wt);
     let codeintel = store.parent().expect("store has a parent").to_path_buf();
-    vec![
-        ("checkout", wt.join(&shape.last_tracked)),
-        ("store", store.clone()),
-        ("csr", PathBuf::from(format!("{}.csr", store.display()))),
-        ("cas", codeintel.join("cas")),
-        ("overlay", codeintel.join("overlay.json")),
-        ("node_modules", wt.join("node_modules")),
-        ("nested_target", wt.join(&shape.nested_target)),
-    ]
+    let mut watched = vec![("checkout", wt.join(&shape.last_tracked))];
+    match mode {
+        DevmapMode::Stacked => {
+            watched.push((
+                "lease",
+                devmap_query::paths::state_dir(wt).join("codeintel/stack_lease.json"),
+            ));
+            watched.push(("overlay", codeintel.join("overlay.json")));
+        }
+        _ => {
+            watched.push(("store", store.clone()));
+            watched.push(("csr", PathBuf::from(format!("{}.csr", store.display()))));
+            if shape.has_cas {
+                watched.push(("cas", codeintel.join("cas")));
+            }
+            watched.push(("overlay", codeintel.join("overlay.json")));
+        }
+    }
+    watched.push(("node_modules", wt.join("node_modules")));
+    watched.push(("nested_target", wt.join(&shape.nested_target)));
+    watched
 }
 
 /// What the poller and the assertions need to know about the repository.
@@ -161,11 +175,14 @@ struct Timeline {
 }
 
 /// Polls the worktree until `stop`, recording when each phase first exists.
-fn poll(wt: PathBuf, shape: Shape, stop: Arc<AtomicBool>, out: Arc<Mutex<Timeline>>) {
-    let mut watched = phases(&wt, &shape);
-    if !shape.has_cas {
-        watched.retain(|(name, _)| *name != "cas");
-    }
+fn poll(
+    wt: PathBuf,
+    shape: Shape,
+    mode: DevmapMode,
+    stop: Arc<AtomicBool>,
+    out: Arc<Mutex<Timeline>>,
+) {
+    let watched = phases(&wt, &shape, mode);
     let git_dir = wt.join(".git");
     let mut origin: Option<Instant> = None;
     let mut seen = vec![false; watched.len()];
@@ -277,8 +294,8 @@ fn main() {
     std::fs::create_dir_all(&lanes).expect("mkdir lanes");
     let selection = CacheSelection::default();
 
-    let create_e2e = || {
-        let name = next("e2e");
+    let create_e2e_mode = |mode: DevmapMode, prefix: &str| {
+        let name = next(prefix);
         let lane = lanes.join(&name);
         let branch = format!("bench/{name}");
         let stop = Arc::new(AtomicBool::new(false));
@@ -290,7 +307,7 @@ fn main() {
                 Arc::clone(&stop),
                 Arc::clone(&timeline),
             );
-            std::thread::spawn(move || poll(lane, shape, stop, timeline))
+            std::thread::spawn(move || poll(lane, shape, mode, stop, timeline))
         };
         let started = Instant::now();
         let created = add_worktree_with_devmap(
@@ -301,24 +318,53 @@ fn main() {
             false,
             Some(&selection),
             true,
-            DevmapMode::Copy,
+            mode,
         )
         .expect("add_worktree_with_devmap");
         let elapsed = started.elapsed();
         stop.store(true, Ordering::Release);
         poller.join().expect("poller");
-        // A degraded create is not timed as if it were whole.
-        assert_eq!(created.cache_error, None, "cache clone degraded");
+        // A degraded create is not timed as if it were whole. On non-macOS
+        // filesystems without CoW reflink (e.g. Linux ext4/overlayfs),
+        // `clone_ignored_caches` intentionally skips Cargo `target/` rather
+        // than byte-copying build artifacts.
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(created.cache_error, None, "cache clone degraded");
+            assert!(
+                lane.join(&shape.nested_target).is_dir(),
+                "nested {} was not cloned, and the result did not say so",
+                shape.nested_target
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            if let Some(err) = created.cache_error.as_deref() {
+                assert!(
+                    err.contains("this filesystem could not clone it"),
+                    "unexpected cache clone error: {err}"
+                );
+            }
+        }
         assert!(created.low_disk.is_none(), "cache clone skipped for disk");
         assert!(
             lane.join("node_modules").is_dir(),
             "node_modules was not cloned"
         );
-        assert!(
-            lane.join(&shape.nested_target).is_dir(),
-            "nested {} was not cloned, and the result did not say so",
-            shape.nested_target
-        );
+        if mode == DevmapMode::Stacked {
+            assert_eq!(
+                created.devmap,
+                DevmapOutcome::Provisioned { zero_copy: true },
+                "stacked DevMap mode fell back instead of provisioning a zero-copy lease"
+            );
+            let lease_path =
+                devmap_query::paths::state_dir(&lane).join("codeintel/stack_lease.json");
+            assert!(
+                lease_path.is_file(),
+                "expected stack_lease.json at {}",
+                lease_path.display()
+            );
+        }
         let seen = timeline.lock().expect("timeline lock");
         let mut sample = Sample::default()
             .counter("phases_seen", seen.seen.len() as u64)
@@ -326,6 +372,7 @@ fn main() {
         for (phase, ms) in &seen.seen {
             let key: &'static str = match *phase {
                 "checkout" => "t_checkout_ms",
+                "lease" => "t_lease_ms",
                 "store" => "t_store_ms",
                 "csr" => "t_csr_ms",
                 "cas" => "t_cas_ms",
@@ -340,18 +387,25 @@ fn main() {
         sample
     };
 
+    let create_e2e = || create_e2e_mode(DevmapMode::Copy, "e2e");
+    let create_e2e_stacked = || create_e2e_mode(DevmapMode::Stacked, "stk");
+
     let cp_baseline = || {
         let dst = lanes.join(next("cp"));
         std::fs::create_dir_all(&dst).expect("mkdir cp dst");
         let started = Instant::now();
-        let status = std::process::Command::new("/bin/cp")
-            .args(["-c", "-R"])
+        let mut cmd = std::process::Command::new("/bin/cp");
+        #[cfg(target_os = "macos")]
+        cmd.args(["-c", "-R"]);
+        #[cfg(not(target_os = "macos"))]
+        cmd.args(["--reflink=auto", "-R"]);
+        let status = cmd
             .arg(repo.main.join("node_modules"))
             .arg(dst.join("node_modules"))
             .status_locked()
             .expect("spawn cp");
         let elapsed = started.elapsed();
-        assert!(status.success(), "cp -c -R failed");
+        assert!(status.success(), "cp baseline failed");
         std::fs::remove_dir_all(&dst).expect("remove cp dst");
         Sample::default().elapsed(elapsed)
     };
@@ -364,7 +418,15 @@ fn main() {
         let started = Instant::now();
         let report = clone_ignored_caches(&repo.main, &lane, &selection).expect("clone caches");
         let elapsed = started.elapsed();
+        #[cfg(target_os = "macos")]
         assert!(report.error().is_none(), "cache clone failed");
+        #[cfg(not(target_os = "macos"))]
+        if let Some(err) = report.error() {
+            assert!(
+                err.contains("this filesystem could not clone it"),
+                "unexpected cache clone error: {err}"
+            );
+        }
         let copied = report.copied.len() as u64;
         remove_lane(&repo, &lane, &branch);
         Sample::default().counter("caches", copied).elapsed(elapsed)
@@ -394,6 +456,7 @@ fn main() {
 
     let cases = vec![
         Case::new("create e2e (share_cache)", create_e2e).ungated(),
+        Case::new("create e2e (stacked)", create_e2e_stacked).ungated(),
         Case::new("cp -c -R node_modules (baseline)", cp_baseline).ungated(),
         Case::new("clone_ignored_caches (all caches)", cache_only).ungated(),
         Case::new("overlay sync (provisioned worktree)", overlay_only).ungated(),

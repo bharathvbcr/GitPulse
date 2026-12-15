@@ -49,10 +49,14 @@
 
 mod common;
 
-use common::fixture::{build_repo, count_git_processes, Spec};
+use common::fixture::{build_repo, count_git_processes, git, Spec};
 use common::{interleave, Case, Report, Sample};
 use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+use waylode_lib::engine::worktree::{add_worktree_with_devmap, DevmapMode, DevmapOutcome};
 use waylode_lib::mcp::{self, Era, JsonRpcRequest};
+use waylode_lib::procguard::LockedSpawn;
 
 /// Rounds for the cheap protocol rows and for the git-spawning rows.
 const PROTOCOL_ROUNDS: usize = 200;
@@ -108,8 +112,8 @@ impl waylode_lib::alerts::Host for BenchSnapshotHost {
     }
 }
 
-fn checked_tool_call(tool: &str, repo: &str) -> Sample {
-    let params = json!({ "name": tool, "arguments": { "repo_path": repo } });
+fn checked_tool_call_with_args(tool: &str, arguments: Value) -> (Value, Sample) {
+    let params = json!({ "name": tool, "arguments": arguments });
     let (response, bytes) = call("tools/call", &params);
     let result = &response["result"];
     if !response["error"].is_null() || result.is_null() {
@@ -124,11 +128,175 @@ fn checked_tool_call(tool: &str, repo: &str) -> Sample {
             result["content"][0]["text"]
         );
     }
-    let payload = &result["structuredContent"];
-    let passed = common::require_no_failed_facets(tool, payload);
-    Sample::default()
+    let payload = result["structuredContent"].clone();
+    let passed = common::require_no_failed_facets(tool, &payload);
+    let sample = Sample::default()
         .counter("facets_ok", passed)
-        .metric("bytes", bytes as f64)
+        .metric("bytes", bytes as f64);
+    (payload, sample)
+}
+
+fn checked_tool_call(tool: &str, repo: &str) -> Sample {
+    checked_tool_call_with_args(tool, json!({ "repo_path": repo })).1
+}
+
+fn checked_codeintel_call(tool: &str, arguments: Value) -> Sample {
+    let (payload, sample) = checked_tool_call_with_args(tool, arguments);
+    let available = payload
+        .get("available")
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            payload
+                .get("response")
+                .and_then(|r| r.get("available"))
+                .and_then(Value::as_bool)
+        })
+        .unwrap_or(false);
+    assert!(
+        available,
+        "{tool}: codeintel response was unavailable, so this run would time a fallback instead of the store: {payload}"
+    );
+    sample
+}
+
+fn seed_devmap_and_stacked_fixture(main: &Path, stacked_wt: &Path) -> String {
+    std::fs::create_dir_all(main.join("src")).expect("mkdir src");
+    std::fs::create_dir_all(main.join("tests")).expect("mkdir tests");
+    std::fs::write(
+        main.join("Cargo.toml"),
+        "[package]\nname = \"bench-fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .expect("write Cargo.toml");
+    std::fs::write(
+        main.join("src/core.rs"),
+        "pub struct CoreEngine;\nimpl CoreEngine {\n    pub fn compute(&self, x: u32) -> u32 { x + 1 }\n}\npub fn core_helper(x: u32) -> u32 {\n    let engine = CoreEngine;\n    engine.compute(x)\n}\n",
+    )
+    .expect("write src/core.rs");
+    std::fs::write(
+        main.join("src/lib.rs"),
+        "pub mod core;\npub fn run_service(x: u32) -> u32 {\n    core::core_helper(x) * 2\n}\n",
+    )
+    .expect("write src/lib.rs");
+    std::fs::write(
+        main.join("tests/service_test.rs"),
+        "#[test]\nfn test_run_service() {\n    assert_eq!(bench_fixture::run_service(2), 6);\n}\n",
+    )
+    .expect("write tests/service_test.rs");
+    git(main, &["add", "-A"]);
+    git(
+        main,
+        &["commit", "-q", "-m", "feat: add rust fixture symbols"],
+    );
+
+    // Second commit on src/core.rs so `waylode_codeintel_suspects` with `HEAD~1`
+    // has a real commit in the blame window.
+    std::fs::write(
+        main.join("src/core.rs"),
+        "pub struct CoreEngine;\nimpl CoreEngine {\n    pub fn compute(&self, x: u32) -> u32 { x + 2 }\n}\npub fn core_helper(x: u32) -> u32 {\n    let engine = CoreEngine;\n    engine.compute(x)\n}\n",
+    )
+    .expect("update src/core.rs");
+    git(main, &["add", "src/core.rs"]);
+    git(
+        main,
+        &["commit", "-q", "-m", "fix: bump CoreEngine::compute"],
+    );
+
+    let devmap = std::env::var("GITPULSE_DEVMAP_BIN").unwrap_or_else(|_| "devmap".to_string());
+    let built = std::process::Command::new(&devmap)
+        .args(["build", "--manifest"])
+        .current_dir(main)
+        .output_locked()
+        .unwrap_or_else(|e| panic!("cannot run `{devmap} build --manifest`: {e}"));
+    assert!(
+        built.status.success(),
+        "`{devmap} build --manifest` failed ({}): {}",
+        built.status,
+        String::from_utf8_lossy(&built.stderr)
+    );
+    assert!(
+        devmap_query::paths::store_path(main).is_file(),
+        "devmap build left no store in {}",
+        main.display()
+    );
+
+    let main_str = main.to_str().expect("main path UTF-8");
+    let wt_str = stacked_wt.to_str().expect("stacked worktree path UTF-8");
+    let created = add_worktree_with_devmap(
+        main_str,
+        wt_str,
+        Some("bench/stacked"),
+        None,
+        false,
+        None,
+        false,
+        DevmapMode::Stacked,
+    )
+    .expect("add_worktree_with_devmap Stacked");
+    assert_eq!(
+        created.devmap,
+        DevmapOutcome::Provisioned { zero_copy: true },
+        "expected Stacked zero-copy DevMap lease on benchmark worktree"
+    );
+    let lease = devmap_query::paths::state_dir(stacked_wt).join("codeintel/stack_lease.json");
+    assert!(
+        lease.is_file(),
+        "expected stack_lease.json at {}",
+        lease.display()
+    );
+
+    // Dirty a file in the stacked worktree and sync its overlay so Layer 2 radar
+    // and StackedStore codeintel queries exercise live overlay + base reads.
+    std::fs::write(
+        stacked_wt.join("src/lib.rs"),
+        "pub mod core;\npub fn run_service(x: u32) -> u32 {\n    core::core_helper(x) * 3\n}\n",
+    )
+    .expect("dirty stacked worktree");
+    waylode_lib::codeintel::sync_worktree_overlay(wt_str).expect("sync stacked overlay");
+
+    // Seed Layer 1 file claims and A2A peers so radar and A2A tools run real work.
+    let pid = std::process::id();
+    checked_tool_call_with_args(
+        "waylode_agent_register",
+        json!({
+            "repo_path": main_str,
+            "peer_id": "bench-sender",
+            "provider": "claude",
+            "surface": "external_cli",
+            "branch": "main",
+            "pid": pid
+        }),
+    );
+    checked_tool_call_with_args(
+        "waylode_agent_register",
+        json!({
+            "repo_path": main_str,
+            "peer_id": "bench-receiver",
+            "provider": "codex",
+            "surface": "external_cli",
+            "branch": "bench/stacked",
+            "pid": pid
+        }),
+    );
+    let _ = waylode_lib::engine::agent_bus::register_or_update_lane(
+        main_str,
+        "bench-sender",
+        "main",
+        Some(main_str),
+        &[],
+        &["src/core.rs".to_string()],
+        &[],
+    );
+    let _ = waylode_lib::engine::agent_bus::register_or_update_lane(
+        main_str,
+        "bench-receiver",
+        "bench/stacked",
+        Some(wt_str),
+        &[],
+        &["src/core.rs".to_string()],
+        &[],
+    );
+
+    wt_str.to_string()
 }
 
 fn protocol_case(name: &'static str, method: &'static str, params: Value) -> Case<'static> {
@@ -158,24 +326,26 @@ fn main() {
         touch: 4,
         linked_worktrees: 3,
     };
-    let (repo, _fixture) = match &explicit {
+    let (repo, stacked_wt, _fixture) = match &explicit {
         Some(path) => {
-            common::fixture::trust_repo(std::path::Path::new(path));
+            common::fixture::trust_repo(Path::new(path));
             report.note(format!(
                 "repository rows run on GITPULSE_BENCH_REPO={path} (explicit; not comparable across machines)"
             ));
-            (path.clone(), None)
+            (path.clone(), path.clone(), None)
         }
         None => {
             let built = build_repo(temp.path(), &spec);
+            let stacked_dir = temp.path().join("wt_stacked");
+            let stacked_path = seed_devmap_and_stacked_fixture(&built.main, &stacked_dir);
             report.note(format!(
-                "repository rows run on a generated fixture: {} files in {} dirs, {} commits, {} linked worktrees, hermetic HOME",
+                "repository rows run on a generated fixture: {} files in {} dirs, {} commits, {} linked worktrees + 1 DevmapMode::Stacked worktree, real devmap build --manifest store, hermetic HOME",
                 spec.files,
                 spec.dirs,
-                spec.extra_commits + 1,
+                spec.extra_commits + 3,
                 spec.linked_worktrees
             ));
-            (built.path().to_string(), Some(built))
+            (built.path().to_string(), stacked_path, Some(built))
         }
     };
     report.note(format!("protocol: {}", mcp::PROTOCOL_VERSION));
@@ -184,8 +354,8 @@ fn main() {
     // capability work added, and it has to stay invisible next to a git spawn.
     let trace = mcp::tools()
         .into_iter()
-        .find(|t| t["name"] == "gitpulse_codeintel_trace")
-        .expect("tool");
+        .find(|t| t["name"] == "waylode_codeintel_trace")
+        .expect("waylode_codeintel_trace tool");
     let schema = trace["inputSchema"].clone();
     let good = json!({ "repo_path": "/tmp/x", "from": "a", "to": "b", "budget": 2000 });
     let bad = json!({ "repo_path": "", "from": 7, "to": "b", "budget": -1, "nope": 1 });
@@ -252,6 +422,15 @@ fn main() {
     );
 
     // ---- Real work. These dominate; the rows above exist to show by how much.
+    let send_seq = std::cell::Cell::new(0u64);
+    let merge_seq = std::cell::Cell::new(0u64);
+    let main_dir = PathBuf::from(&repo);
+    let merge_target_base = git(&main_dir, &["rev-parse", "HEAD"]).trim().to_string();
+    git(
+        &main_dir,
+        &["branch", "-f", "bench/land-target", &merge_target_base],
+    );
+
     let work = vec![
         Case::new("codeintel status", || {
             checked_tool_call("gitpulse_status", &repo)
@@ -264,6 +443,135 @@ fn main() {
         }),
         Case::new("tools/call insights", || {
             checked_tool_call("gitpulse_insights", &repo)
+        }),
+        Case::new("tools/call waylode_agent_send", || {
+            let n = send_seq.get() + 1;
+            send_seq.set(n);
+            checked_tool_call_with_args(
+                "waylode_agent_send",
+                json!({
+                    "repo_path": repo,
+                    "from_peer": "bench-sender",
+                    "to_peer": "bench-receiver",
+                    "body": format!("bench ping {n}"),
+                    "kind": "note"
+                }),
+            )
+            .1
+        }),
+        Case::new("tools/call waylode_agent_inbox", || {
+            checked_tool_call_with_args(
+                "waylode_agent_inbox",
+                json!({
+                    "repo_path": repo,
+                    "for_peer": "bench-receiver",
+                    "limit": 20
+                }),
+            )
+            .1
+        }),
+        Case::new("tools/call waylode_worktree_merge_batch", || {
+            let n = merge_seq.get() + 1;
+            merge_seq.set(n);
+            // Reset the dedicated landing target and create a fresh clean lane
+            // commit outside the timed window so every sample lands real work.
+            git(
+                &main_dir,
+                &["branch", "-f", "bench/land-target", &merge_target_base],
+            );
+            let branch = format!("bench/land-lane-{n}");
+            let lane_wt = temp.path().join(format!("land_wt_{n}"));
+            let lane_wt_str = lane_wt.to_str().expect("lane wt UTF-8");
+            git(
+                &main_dir,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    &branch,
+                    lane_wt_str,
+                    &merge_target_base,
+                ],
+            );
+            std::fs::write(
+                lane_wt.join(format!("bench_land_{n}.txt")),
+                format!("land payload {n}\n"),
+            )
+            .expect("write land file");
+            git(&lane_wt, &["add", "."]);
+            git(
+                &lane_wt,
+                &["commit", "-q", "-m", &format!("feat: land {n}")],
+            );
+
+            let started = Instant::now();
+            let (payload, sample) = checked_tool_call_with_args(
+                "waylode_worktree_merge_batch",
+                json!({
+                    "repo_path": repo,
+                    "target_branch": "bench/land-target",
+                    "lanes": [{ "branch": branch }]
+                }),
+            );
+            let elapsed = started.elapsed();
+            let landed_count = payload["outcomes"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter(|o| o["status"].as_str() == Some("landed"))
+                        .count() as u64
+                })
+                .unwrap_or(0);
+            assert_eq!(
+                landed_count, 1,
+                "waylode_worktree_merge_batch did not land lane: {payload}"
+            );
+
+            git(&main_dir, &["worktree", "remove", "--force", lane_wt_str]);
+            let _ = std::fs::remove_dir_all(&lane_wt);
+            git(&main_dir, &["branch", "-q", "-D", &branch]);
+            sample.counter("landed", landed_count).elapsed(elapsed)
+        }),
+        Case::new("tools/call waylode_worktree_radar", || {
+            let (payload, sample) =
+                checked_tool_call_with_args("waylode_worktree_radar", json!({ "repo_path": repo }));
+            assert!(
+                payload["csr_graph_available"].as_bool() == Some(true),
+                "waylode_worktree_radar ran without CSR graph: {payload}"
+            );
+            sample
+        }),
+        Case::new("tools/call waylode_codeintel_impact_layered", || {
+            checked_codeintel_call(
+                "devmap_explore",
+                json!({
+                    "repo_path": stacked_wt,
+                    "query": "core_helper",
+                    "budget": 2000
+                }),
+            )
+        }),
+        Case::new("tools/call waylode_codeintel_affected_tests", || {
+            checked_codeintel_call(
+                "devmap_affected_tests",
+                json!({
+                    "repo_path": stacked_wt,
+                    "targets": ["core_helper"],
+                    "budget": 2000
+                }),
+            )
+        }),
+        Case::new("tools/call waylode_codeintel_suspects", || {
+            checked_codeintel_call(
+                "waylode_codeintel_suspects",
+                json!({
+                    "repo_path": stacked_wt,
+                    "symptom": "run_service",
+                    "since": "HEAD~1",
+                    "depth": 3
+                }),
+            )
         }),
     ];
     rows.extend(interleave(work, work_rounds, report.opts.warmup(3)));

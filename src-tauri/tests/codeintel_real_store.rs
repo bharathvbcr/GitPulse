@@ -40,16 +40,27 @@ fn is_schema_mismatch(reason: Option<&str>) -> bool {
     })
 }
 
+fn is_ci() -> bool {
+    std::env::var("CI")
+        .ok()
+        .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1")
+}
+
 #[test]
 fn answers_impact_from_the_real_map_in_process() {
     // A candidate schema can be tested against an isolated source checkout
     // without migrating the developer's live store and its installed readers.
+    let ci = is_ci();
     let selected_repo = std::env::var_os("GITPULSE_CODEINTEL_TEST_REPO");
     let sibling = real_repo();
     let repo = match (selected_repo.as_deref(), sibling.as_deref()) {
         (Some(path), _) => path.to_str().expect("test repository path must be UTF-8"),
         (None, Some(sibling)) => sibling,
         (None, None) => {
+            assert!(
+                !ci,
+                "CI=true requires GITPULSE_CODEINTEL_TEST_REPO to point to a repository with a built DevMap store"
+            );
             eprintln!(
                 "SKIPPED: no DevCouncil checkout beside this repository \
                  (set GITPULSE_CODEINTEL_TEST_REPO to a repository with a map)"
@@ -59,8 +70,10 @@ fn answers_impact_from_the_real_map_in_process() {
     };
     if !have_real_store(repo) {
         assert!(
-            selected_repo.is_none(),
-            "GITPULSE_CODEINTEL_TEST_REPO has no map: {repo}"
+            !ci && selected_repo.is_none(),
+            "missing DevMap store at {} (CI={ci}, GITPULSE_CODEINTEL_TEST_REPO={:?})",
+            codeintel::devmap_db_path(repo).display(),
+            selected_repo
         );
         eprintln!(
             "SKIPPED: no devmap store at {}",
@@ -75,12 +88,12 @@ fn answers_impact_from_the_real_map_in_process() {
     // regression: the store refuses it by design and only `devmap build` (which
     // rewrites a checkout this test does not own) can fix it. Say so as loudly
     // as the missing-map skip does and return, instead of failing the suite on
-    // a stale index. A GITPULSE_CODEINTEL_TEST_REPO named by the caller is held
-    // to the stricter rule: they asked for this map to be exercised.
+    // a stale index. A GITPULSE_CODEINTEL_TEST_REPO named by the caller (or any
+    // CI run) is held to the stricter rule: they asked for this map to be exercised.
     if !status.available && is_schema_mismatch(status.reason.as_deref()) {
         assert!(
-            selected_repo.is_none(),
-            "GITPULSE_CODEINTEL_TEST_REPO has a map this binary cannot read: {:?}",
+            !ci && selected_repo.is_none(),
+            "DevMap store at {repo} has a schema this binary cannot read: {:?}",
             status.reason
         );
         eprintln!(
@@ -137,6 +150,61 @@ fn answers_impact_from_the_real_map_in_process() {
         impact.reason
     );
     eprintln!("impact(StoreQueryEngine): {} edges", impact.items.len());
+
+    let layered = codeintel::impact_layered(repo, "StoreQueryEngine", Some(2000));
+    assert!(
+        layered.available,
+        "impact_layered reported unavailable: {:?}",
+        layered.reason
+    );
+    assert!(
+        layered.edges.available,
+        "impact_layered edges reported unavailable: {:?}",
+        layered.edges.reason
+    );
+    assert!(
+        layered.blast_radius.layers.available,
+        "impact_layered blast_radius layers reported unavailable: {:?}",
+        layered.blast_radius.layers.reason
+    );
+    eprintln!(
+        "impact_layered(StoreQueryEngine): {} edges, {} total_impacted",
+        layered.edges.items.len(),
+        layered.blast_radius.total_impacted
+    );
+
+    let affected = codeintel::affected_tests(
+        repo,
+        &["StoreQueryEngine".to_string()],
+        Some(2000),
+        codeintel::WalkBounds::default(),
+    );
+    assert!(
+        affected.available,
+        "affected_tests reported unavailable: {:?}",
+        affected.reason
+    );
+    assert!(
+        affected.tests.available,
+        "affected_tests items reported unavailable: {:?}",
+        affected.tests.reason
+    );
+    eprintln!(
+        "affected_tests(StoreQueryEngine): {} tests (fail_closed={})",
+        affected.tests.items.len(),
+        affected.fail_closed
+    );
+
+    let suspects = codeintel::suspects(repo, "StoreQueryEngine", "HEAD~1", Some(3));
+    assert!(
+        suspects.response.available,
+        "suspects reported unavailable: {:?}",
+        suspects.response.reason
+    );
+    eprintln!(
+        "suspects(StoreQueryEngine, HEAD~1): {} items",
+        suspects.response.items.len()
+    );
 }
 
 #[test]

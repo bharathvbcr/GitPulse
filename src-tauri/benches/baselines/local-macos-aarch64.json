@@ -311,7 +311,7 @@
       }
     },
     "command_timings": {
-      "commit": "43f54d7fe82964f23ce45ac8e63e8cbf0770b240",
+      "commit": "583b6408a6785992cfdc8dc9ef07a7d54250b389",
       "smoke": false,
       "cpu_count": 18,
       "load1": 8.94482421875,
@@ -322,7 +322,7 @@
           "min_ns": 61033250,
           "counters": {
             "recorded": 485,
-            "reflog_entries": 5,
+            "reflog_entries": 10,
             "skipped_lines": 0,
             "transcripts": 60
           }
@@ -355,13 +355,31 @@
             "notes": 75
           }
         },
+        "hook collision guard contended": {
+          "n": 15,
+          "time_gated": true,
+          "min_ns": 84337418,
+          "counters": {
+            "asked": 1,
+            "git_processes": 23
+          }
+        },
+        "hook collision guard uncontended": {
+          "n": 15,
+          "time_gated": true,
+          "min_ns": 71508582,
+          "counters": {
+            "asked": 0,
+            "git_processes": 19
+          }
+        },
         "insights snapshot": {
           "n": 15,
           "time_gated": true,
           "min_ns": 164950792,
           "counters": {
-            "facets_ok": 7,
-            "git_processes": 21,
+            "facets_ok": 11,
+            "git_processes": 6,
             "worktrees": 18
           }
         },
@@ -376,12 +394,32 @@
             "scanned_files": 600
           }
         },
+        "list_branches cold": {
+          "n": 15,
+          "time_gated": true,
+          "min_ns": 34875083,
+          "counters": {
+            "git_processes": 7,
+            "listing_processes": 2,
+            "rows": 229
+          }
+        },
+        "list_tags cold": {
+          "n": 15,
+          "time_gated": true,
+          "min_ns": 2143131,
+          "counters": {
+            "git_processes": 6,
+            "listing_processes": 2,
+            "rows": 60
+          }
+        },
         "list_worktrees full": {
           "n": 15,
           "time_gated": true,
           "min_ns": 349134500,
           "counters": {
-            "git_processes": 42,
+            "git_processes": 24,
             "worktrees": 18
           }
         },
@@ -392,6 +430,20 @@
           "counters": {
             "git_processes": 1,
             "worktrees": 18
+          }
+        },
+        "ownership cold": {
+          "n": 15,
+          "time_gated": true,
+          "min_ns": 306586608,
+          "counters": {}
+        },
+        "ownership warm": {
+          "n": 15,
+          "time_gated": true,
+          "min_ns": 10037782,
+          "counters": {
+            "scanned_files": 128
           }
         },
         "pulse signed 0": {
@@ -449,6 +501,24 @@
           "counters": {
             "commits": 5000,
             "git_processes": 2
+          }
+        },
+        "tip counts cold 2000 refs": {
+          "n": 15,
+          "time_gated": true,
+          "min_ns": 109988614,
+          "counters": {
+            "tips": 41
+          }
+        },
+        "worktree divergence cold": {
+          "n": 15,
+          "time_gated": true,
+          "min_ns": 68943898,
+          "counters": {
+            "git_processes": 14,
+            "listing_processes": 2,
+            "worktrees": 8
           }
         }
       }
@@ -694,7 +764,7 @@
           "time_gated": true,
           "min_ns": 29263250,
           "counters": {
-            "facets_ok": 7,
+            "facets_ok": 11,
             "git_processes": 6
           }
         },
@@ -703,6 +773,72 @@
           "time_gated": true,
           "min_ns": 2625,
           "counters": {}
+        },
+        "tools/call sessions": {
+          "n": 30,
+          "time_gated": true,
+          "min_ns": 3448019,
+          "counters": {
+            "facets_ok": 8,
+            "git_processes": 0
+          }
+        },
+        "tools/call waylode_agent_inbox": {
+          "n": 30,
+          "time_gated": true,
+          "min_ns": 18884018,
+          "counters": {
+            "facets_ok": 1
+          }
+        },
+        "tools/call waylode_agent_send": {
+          "n": 30,
+          "time_gated": true,
+          "min_ns": 53727279,
+          "counters": {
+            "facets_ok": 1
+          }
+        },
+        "tools/call waylode_codeintel_affected_tests": {
+          "n": 30,
+          "time_gated": true,
+          "min_ns": 171499152,
+          "counters": {
+            "facets_ok": 0
+          }
+        },
+        "tools/call waylode_codeintel_impact_layered": {
+          "n": 30,
+          "time_gated": true,
+          "min_ns": 161338165,
+          "counters": {
+            "facets_ok": 0
+          }
+        },
+        "tools/call waylode_codeintel_suspects": {
+          "n": 30,
+          "time_gated": true,
+          "min_ns": 84943449,
+          "counters": {
+            "facets_ok": 0
+          }
+        },
+        "tools/call waylode_worktree_merge_batch": {
+          "n": 30,
+          "time_gated": true,
+          "min_ns": 123946601,
+          "counters": {
+            "facets_ok": 1,
+            "landed": 1
+          }
+        },
+        "tools/call waylode_worktree_radar": {
+          "n": 30,
+          "time_gated": true,
+          "min_ns": 208123736,
+          "counters": {
+            "facets_ok": 1
+          }
         },
         "tools/list": {
           "n": 200,
@@ -909,6 +1045,50 @@
             "paths_recorded": 64,
             "truncated": 1
           }
+        }
+      }
+    },
+    "worktree_create": {
+      "commit": "583b6408a6785992cfdc8dc9ef07a7d54250b389",
+      "smoke": false,
+      "cpu_count": 18,
+      "load1": 5.64208984375,
+      "rows": {
+        "clone_ignored_caches (all caches)": {
+          "n": 5,
+          "time_gated": false,
+          "min_ns": 2894169412,
+          "counters": {
+            "caches": 2
+          }
+        },
+        "cp -c -R node_modules (baseline)": {
+          "n": 5,
+          "time_gated": false,
+          "min_ns": 1536121594,
+          "counters": {}
+        },
+        "create e2e (share_cache)": {
+          "n": 5,
+          "time_gated": false,
+          "min_ns": 24349624389,
+          "counters": {
+            "phases_seen": 4
+          }
+        },
+        "create e2e (stacked)": {
+          "n": 5,
+          "time_gated": false,
+          "min_ns": 26379453624,
+          "counters": {
+            "phases_seen": 3
+          }
+        },
+        "overlay sync (provisioned worktree)": {
+          "n": 5,
+          "time_gated": false,
+          "min_ns": 129037370,
+          "counters": {}
         }
       }
     },
