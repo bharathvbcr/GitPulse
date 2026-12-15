@@ -1,6 +1,8 @@
 import { HANDOFF_MODEL_CHOICES } from "../terminal/agentDefaults";
+import type { MaviCapabilities } from "./types";
 
 export type TriggerKind = "/" | "@" | "&";
+export type ComposerAgent = "claude" | "codex" | "acp" | "agy";
 
 export interface ActiveTrigger {
   readonly kind: TriggerKind;
@@ -23,12 +25,15 @@ export interface SlashCommandItem {
 
 export interface AgentModelOption {
   readonly id: string;
-  readonly agent: "claude" | "agy";
+  readonly agent: ComposerAgent;
   readonly agentLabel: string;
   readonly model: string | null;
   readonly label: string;
   readonly detail: string;
   readonly isAgentDefault?: boolean;
+  readonly launcherId?: string;
+  readonly available?: boolean;
+  readonly reason?: string | null;
 }
 
 const TRIGGER_CHARS = new Set<TriggerKind>(["/", "@", "&"]);
@@ -373,12 +378,16 @@ export function filterRepoFiles(
 
 /**
  * Builds the combined agent and model list for `&` completion from Claude Code
- * aliases/catalog and Antigravity's loaded catalog.
+ * aliases/catalog, Antigravity's loaded catalog, and host backend capabilities
+ * (Codex + configured ACP profiles).
  */
 export function buildAgentModelOptions(catalogs: {
   claude?: readonly { id: string; label: string | null }[];
+  codex?: readonly { id: string; label: string | null }[];
   agy?: readonly { id: string; label: string | null }[];
+  capabilities?: MaviCapabilities | null;
 }): AgentModelOption[] {
+  const caps = catalogs.capabilities ?? null;
   const options: AgentModelOption[] = [
     {
       id: "claude",
@@ -386,19 +395,57 @@ export function buildAgentModelOptions(catalogs: {
       agentLabel: "Claude Code",
       model: null,
       label: "Claude Code",
-      detail: "Use Claude Code's default model",
+      detail:
+        caps && !caps.claude.available
+          ? (caps.claude.reason ?? "Claude Code is not available")
+          : "Use Claude Code's default model",
       isAgentDefault: true,
-    },
-    {
-      id: "agy",
-      agent: "agy",
-      agentLabel: "Antigravity",
-      model: null,
-      label: "Antigravity",
-      detail: "Use Antigravity's default model",
-      isAgentDefault: true,
+      ...(caps ? { available: caps.claude.available, reason: caps.claude.reason } : {}),
     },
   ];
+
+  if (caps || (catalogs.codex && catalogs.codex.length > 0)) {
+    const codexAvailable = caps ? caps.codex.available : true;
+    const codexReason = caps ? caps.codex.reason : null;
+    options.push({
+      id: "codex",
+      agent: "codex",
+      agentLabel: "Codex",
+      model: null,
+      label: "Codex",
+      detail: codexAvailable ? "Use Codex's default model" : (codexReason ?? "Codex CLI not installed"),
+      isAgentDefault: true,
+      available: codexAvailable,
+      reason: codexReason,
+    });
+  }
+
+  if (caps) {
+    for (const profile of caps.acpProfiles) {
+      options.push({
+        id: `acp:${profile.id}`,
+        agent: "acp",
+        agentLabel: "ACP",
+        model: null,
+        label: profile.label,
+        detail: profile.available ? profile.command : (profile.reason ?? "ACP launcher unavailable"),
+        isAgentDefault: true,
+        launcherId: profile.id,
+        available: profile.available,
+        reason: profile.reason,
+      });
+    }
+  }
+
+  options.push({
+    id: "agy",
+    agent: "agy",
+    agentLabel: "Antigravity",
+    model: null,
+    label: "Antigravity",
+    detail: "Use Antigravity's default model",
+    isAgentDefault: true,
+  });
 
   const claudeLabels = new Map<string, string | null>();
   for (const entry of catalogs.claude ?? []) {
@@ -427,6 +474,22 @@ export function buildAgentModelOptions(catalogs: {
       model: entry.id,
       label: cleanLabel ?? entry.id,
       detail: cleanLabel && cleanLabel !== entry.id ? entry.id : "Claude Code model",
+    });
+  }
+
+  const seenCodex = new Set<string>();
+  for (const entry of catalogs.codex ?? []) {
+    if (seenCodex.has(entry.id)) continue;
+    seenCodex.add(entry.id);
+    const cleanLabel = entry.label?.trim() || null;
+    options.push({
+      id: `codex:${entry.id}`,
+      agent: "codex",
+      agentLabel: "Codex",
+      model: entry.id,
+      label: cleanLabel ?? entry.id,
+      detail: cleanLabel && cleanLabel !== entry.id ? entry.id : "Codex model",
+      ...(caps ? { available: caps.codex.available, reason: caps.codex.reason } : {}),
     });
   }
 

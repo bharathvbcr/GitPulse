@@ -7,6 +7,8 @@ import { invoke } from "../ipc/invoke";
 import type {
   MaviAttachmentInfo,
   MaviAttachmentInput,
+  MaviBackend,
+  MaviCapabilities,
   MaviConversationCheck,
   MaviEntry,
   MaviEventPayload,
@@ -59,6 +61,10 @@ export interface StartRequest {
   resume?: string;
   /** The page's `ThreadRecord.key`: names the thread that owns terminal tabs its agent starts. */
   threadKey?: string;
+  /** Backend agent runtime (`claude`, `codex`, or `acp`). Defaults to `claude` on the host. */
+  backend?: MaviBackend;
+  /** Custom ACP launcher id when `backend === "acp"`. */
+  launcherId?: string;
 }
 
 export type Probe = MaviProbe;
@@ -85,6 +91,7 @@ export const maviClient = {
   conversationCheck: (repoPath: string, conversationId: string) =>
     invoke<MaviConversationCheck>("cmd_mavi_conversation_check", { repoPath, conversationId }),
   summarize: (request: SummarizeRequest) => invoke<MaviWorkSummary>("cmd_mavi_summarize", { request }),
+  capabilities: () => invoke<MaviCapabilities>("cmd_mavi_capabilities"),
 };
 
 export function onMaviEvents(handler: (id: string, entries: MaviEntry[]) => void): Promise<UnlistenFn> {

@@ -38,7 +38,7 @@ import { liveRunIn } from "./liveRun";
 import { readAttemptReview, type AttemptReview } from "./attemptReview";
 import { toastStore } from "../stores/toastStore";
 import type { ProvenanceFreshness } from "../provenance/types";
-import { ATTEMPT_BRANCH_PREFIX, squashesByDefault } from "./attemptBranch";
+import { isAttemptBranch, squashesByDefault } from "./attemptBranch";
 
 type AttemptRef = Pick<TaskRun, "id" | "cwd" | "state" | "expires_at">;
 
@@ -674,7 +674,7 @@ export async function discardAttemptWorktree(run: AttemptRef): Promise<WorktreeA
   const parts = ["The worktree was removed."];
   if (removed.output?.cleanup_error) parts.push(removed.output.cleanup_error);
   if (removed.output?.sweep_problems?.length) parts.push(`Leftovers of earlier removals were not cleared: ${removed.output.sweep_problems.join("; ")}`);
-  if (own.branch?.startsWith(ATTEMPT_BRANCH_PREFIX)) {
+  if (isAttemptBranch(own.branch)) {
     const deleted = await repoStore.deleteBranch(own.branch, false, mutationTarget, true);
     parts.push(deleted.ok ? `Its branch ${own.branch} was deleted.` : `Its branch ${own.branch} was kept: ${deleted.error ?? "it did not complete."}`);
   } else if (own.branch) {

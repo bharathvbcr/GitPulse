@@ -846,8 +846,14 @@ pub fn hook_refusal_in_dir(
     if !breakers.enabled {
         return None;
     }
-    let Ok(summary) = spend_summary_in_dir(&repo_root, config_dir, None, None) else {
-        return None;
+    let summary = match spend_summary_in_dir(&repo_root, config_dir, None, None) {
+        Ok(summary) => summary,
+        Err(err) => {
+            return Some(format!(
+                "spend_breaker_unreadable: Could not evaluate AI spend ledger while spend circuit breaker is enabled ({}). Repair the ledger or disable the solo spend circuit breaker in Settings to resume.",
+                err.message()
+            ));
+        }
     };
     if summary.breaker_status.daily_tripped {
         let detail = summary
@@ -1168,5 +1174,43 @@ mod tests {
         ] {
             assert!(validate_breaker_config(&bad).is_err());
         }
+    }
+
+    #[test]
+    fn hook_refusal_fails_closed_when_ledger_unreadable_and_breakers_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        crate::test_support::git_in(repo.path(), &["init", "-q"]);
+        crate::test_support::trust_repo(repo.path());
+        let repo_str = repo
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        save_breaker_config_in_dir(
+            dir.path(),
+            &SpendBreakerConfig {
+                enabled: true,
+                daily_cap_usd: Some(5.0),
+                session_cap_usd: None,
+            },
+        )
+        .unwrap();
+
+        // Corrupt the repo ledger sqlite file so spend_summary_in_dir returns Err.
+        let ledger_path = crate::ledger::ledger_path(&repo_str);
+        if let Some(parent) = ledger_path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&ledger_path, b"not a valid sqlite database").unwrap();
+
+        let refusal = hook_refusal_in_dir(&repo_str, "sess-corrupt", Some(dir.path()))
+            .expect("enabled spend breaker must fail closed when ledger is unreadable");
+        assert!(
+            refusal.contains("spend_breaker_unreadable"),
+            "expected spend_breaker_unreadable refusal, got: {refusal}"
+        );
     }
 }

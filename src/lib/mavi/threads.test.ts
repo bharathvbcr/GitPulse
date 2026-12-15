@@ -78,6 +78,25 @@ describe("thread records in storage", () => {
     writeThreadRecords(null, [record("a")]);
     writeThreadRecords({ getItem: () => null, setItem: () => { throw new Error("full"); } }, [record("a")]);
   });
+
+  it("persists backend and launcherId defensively across launches", () => {
+    const storage = new MemoryStorage();
+    const codexRec = { ...record("codex-1"), backend: "codex" as const };
+    const acpRec = { ...record("acp-1"), backend: "acp" as const, launcherId: "gemini-acp" };
+    writeThreadRecords(storage, [codexRec, acpRec]);
+    const loaded = readThreadRecords(storage);
+    expect(loaded.find((r) => r.key === "codex-1")).toMatchObject({ backend: "codex" });
+    expect(loaded.find((r) => r.key === "acp-1")).toMatchObject({ backend: "acp", launcherId: "gemini-acp" });
+
+    // Invalid backend values are dropped instead of crashing or corrupting the record.
+    storage.setItem(
+      THREADS_STORAGE_KEY,
+      JSON.stringify([{ ...record("bad-1"), backend: "unknown", launcherId: "   " }]),
+    );
+    const cleaned = readThreadRecords(storage);
+    expect(cleaned[0]?.backend).toBeUndefined();
+    expect(cleaned[0]?.launcherId).toBeUndefined();
+  });
 });
 
 describe("labels", () => {

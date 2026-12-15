@@ -149,6 +149,10 @@ struct LineOutcome {
     dirty: bool,
     turn_ended: Option<(Option<Fingerprint>, u32)>,
     mode_reply: Option<(SummaryReply, Result<MaviSummary, String>)>,
+    usage: Option<super::guardrails::UsageSnapshot>,
+    edited_paths: Vec<String>,
+    conversation_id: Option<String>,
+    turn: u32,
 }
 
 struct Core {
@@ -234,6 +238,7 @@ pub(crate) struct Session {
     /// (`super::alerts`). Its own lock, taken before `core` and held while
     /// offering, so the hub hears status changes in the order they happened.
     alert: Mutex<super::alerts::Tracker>,
+    guardrails: Arc<dyn super::guardrails::MaviGuardrailCoordinator>,
     emit: Emit,
 }
 
@@ -290,10 +295,35 @@ impl Session {
         target: MaviTarget,
         mode: String,
         model: Option<String>,
+        command: Command,
+        emit: Emit,
+        history: super::history::History,
+        reconnect: Option<ReconnectPolicy>,
+    ) -> Result<Arc<Session>, String> {
+        Self::spawn_with_reconnect_and_guardrails(
+            id,
+            target,
+            mode,
+            model,
+            command,
+            emit,
+            history,
+            reconnect,
+            super::guardrails::DefaultMaviGuardrailCoordinator::shared(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_with_reconnect_and_guardrails(
+        id: String,
+        target: MaviTarget,
+        mode: String,
+        model: Option<String>,
         mut command: Command,
         emit: Emit,
         history: super::history::History,
         reconnect: Option<ReconnectPolicy>,
+        guardrails: Arc<dyn super::guardrails::MaviGuardrailCoordinator>,
     ) -> Result<Arc<Session>, String> {
         let resumed = history.resumed.clone();
         command
@@ -358,6 +388,7 @@ impl Session {
                 turn_ends: 0,
             }),
             alert: Mutex::new(super::alerts::Tracker::default()),
+            guardrails,
             emit,
         });
         // Earlier turns of a resumed conversation go first in the ring, so a
@@ -499,6 +530,7 @@ impl Session {
                 turn_ends: 0,
             }),
             alert: Mutex::new(super::alerts::Tracker::default()),
+            guardrails: super::guardrails::DefaultMaviGuardrailCoordinator::shared(),
             emit,
         });
         let (tx, rx) = mpsc::channel::<Msg>();
@@ -855,6 +887,17 @@ impl Session {
         self.send_with_attachments(text, &[])
     }
 
+    fn local_root(&self) -> Option<&str> {
+        match &self.target {
+            MaviTarget::Local { root } => Some(root.as_str()),
+            MaviTarget::Ssh { .. } => None,
+        }
+    }
+
+    fn emit_guardrail_refusal(&self, refusal: &super::guardrails::GuardrailRefusal) {
+        self.note("mavi_guardrail_refusal", refusal.to_event_payload());
+    }
+
     /// Sends one user turn with optional file/image attachments.
     pub(crate) fn send_with_attachments(
         &self,
@@ -869,10 +912,7 @@ impl Session {
                     .into(),
             );
         }
-        let local_root = match &self.target {
-            MaviTarget::Local { root } => Some(root.as_str()),
-            MaviTarget::Ssh { .. } => None,
-        };
+        let local_root = self.local_root();
         let (line, timeline_attachments) =
             wire::user_message_with_attachments(text, attachments, local_root)?;
         let started = std::time::Instant::now();
@@ -899,8 +939,26 @@ impl Session {
             drop(core);
             std::thread::sleep(Duration::from_millis(50));
         }
+        if let Some(root) = local_root {
+            let (conversation_id, next_turn) = {
+                let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+                (core.conversation_id.clone(), core.turns + 1)
+            };
+            let ctx = super::guardrails::TurnContext {
+                session_id: &self.id,
+                conversation_id: conversation_id.as_deref(),
+                backend: self.backend,
+                root,
+                turn: next_turn,
+                model: self.model.as_deref(),
+            };
+            if let Some(refusal) = self.guardrails.check_before_turn(&ctx) {
+                self.emit_guardrail_refusal(&refusal);
+                return Err(refusal.reason);
+            }
+        }
         let (baseline, baseline_note) = turn_baseline(take_fingerprint(&self.target));
-        let turn = {
+        let (turn, conversation_id) = {
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
             if matches!(
                 core.phase,
@@ -914,8 +972,22 @@ impl Session {
             core.no_repo = baseline_note == Some("no_repo");
             core.interrupting = false;
             core.last_activity_ms = now_ms();
-            core.turns
+            (core.turns, core.conversation_id.clone())
         };
+        if let Some(root) = local_root {
+            let ctx = super::guardrails::TurnContext {
+                session_id: &self.id,
+                conversation_id: conversation_id.as_deref(),
+                backend: self.backend,
+                root,
+                turn,
+                model: self.model.as_deref(),
+            };
+            self.guardrails.capture_turn_checkpoint(
+                &ctx,
+                crate::engine::turn_checkpoint::TurnEvent::TurnStart,
+            );
+        }
         let mut note = json!({
             "text": text.trim_end(),
             "turn": turn,
@@ -955,6 +1027,33 @@ impl Session {
         decision: wire::Decision,
         message: Option<&str>,
     ) -> Result<(), String> {
+        if decision == wire::Decision::Allow {
+            if let Some(root) = self.local_root() {
+                let (tool, input, conversation_id, turn) = {
+                    let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+                    let (tool, input) = core
+                        .pending
+                        .peek(request_id)
+                        .ok_or("That request is no longer waiting for an answer.")?;
+                    (tool, input, core.conversation_id.clone(), core.turns)
+                };
+                let ctx = super::guardrails::TurnContext {
+                    session_id: &self.id,
+                    conversation_id: conversation_id.as_deref(),
+                    backend: self.backend,
+                    root,
+                    turn,
+                    model: self.model.as_deref(),
+                };
+                if let Some(refusal) = self
+                    .guardrails
+                    .check_before_tool_approval(&ctx, &tool, &input)
+                {
+                    self.emit_guardrail_refusal(&refusal);
+                    return Err(refusal.reason);
+                }
+            }
+        }
         let (line, tool, input) = {
             let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
             let (tool, input) = core
@@ -1194,6 +1293,24 @@ impl Session {
             match msg {
                 Some(Msg::Line(line)) => {
                     let outcome = self.take_line(line);
+                    if let Some(root) = self.local_root() {
+                        let ctx = super::guardrails::TurnContext {
+                            session_id: &self.id,
+                            conversation_id: outcome.conversation_id.as_deref(),
+                            backend: self.backend,
+                            root,
+                            turn: outcome.turn,
+                            model: self.model.as_deref(),
+                        };
+                        if let Some(usage) = outcome.usage.as_ref() {
+                            self.guardrails.record_usage(&ctx, usage);
+                        }
+                        for path in &outcome.edited_paths {
+                            if let Some(refusal) = self.guardrails.on_file_edit(&ctx, path) {
+                                self.emit_guardrail_refusal(&refusal);
+                            }
+                        }
+                    }
                     batch.push(outcome.entry);
                     let flush_now = outcome.mode_entry.is_some() || outcome.mode_reply.is_some();
                     if let Some(mode_entry) = outcome.mode_entry {
@@ -1310,7 +1427,7 @@ impl Session {
                     if let Some((baseline, turn)) = unfinished {
                         self.finish_turn(baseline, turn);
                     }
-                    let entry = {
+                    let (entry, conv_for_release, touched_for_release) = {
                         let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
                         core.phase = MaviPhase::Ended;
                         core.pending.clear();
@@ -1323,6 +1440,8 @@ impl Session {
                         core.exit = Some(exit.clone());
                         core.exit_ok = success || core.stopped;
                         let ok = core.exit_ok;
+                        let conv_id = core.conversation_id.clone();
+                        let touched = core.touched.clone();
                         let tail: Vec<String> = core
                             .stderr_tail
                             .iter()
@@ -1331,15 +1450,24 @@ impl Session {
                             .rev()
                             .cloned()
                             .collect();
-                        Self::push(
+                        let entry = Self::push(
                             &mut core,
                             wire::synthetic(
                                 "mavi_exit",
                                 json!({"exit": exit, "ok": ok, "stderr": tail}),
                             ),
                             true,
-                        )
+                        );
+                        (entry, conv_id, touched)
                     };
+                    if let Some(root) = self.local_root() {
+                        self.guardrails.release_claims(
+                            root,
+                            &self.id,
+                            conv_for_release.as_deref(),
+                            &touched_for_release,
+                        );
+                    }
                     self.exited.store(true, std::sync::atomic::Ordering::SeqCst);
                     batch.push(entry);
                     status_dirty = true;
@@ -1419,6 +1547,8 @@ impl Session {
         let mut confirmed_mode: Option<String> = None;
         let mut pending_reply: Option<(SummaryReply, Result<(), String>)> = None;
         let mut mode_reply = None;
+        let mut usage = None;
+        let mut edited_paths = Vec::new();
         match &prepared.signal {
             Signal::PermissionRequest { request_id } => {
                 // The input is recorded as the agent sent it, before the page
@@ -1468,6 +1598,9 @@ impl Session {
                     .and_then(Value::as_f64)
                 {
                     core.cost_usd = cost;
+                }
+                if let Some(value) = prepared.value.as_ref() {
+                    usage = super::guardrails::usage_from_turn_result(value);
                 }
                 dirty = true;
             }
@@ -1548,8 +1681,14 @@ impl Session {
             Signal::None => {}
         }
         if let Some(value) = &prepared.value {
-            dirty |= self.track(&mut core, value);
+            let (track_dirty, track_usage) = self.track(&mut core, value, &mut edited_paths);
+            dirty |= track_dirty;
+            if usage.is_none() {
+                usage = track_usage;
+            }
         }
+        let conversation_id = core.conversation_id.clone();
+        let turn = core.turns;
         let entry = Self::push(&mut core, prepared.text, prepared.keep);
         let mode_entry = confirmed_mode
             .as_deref()
@@ -1567,12 +1706,22 @@ impl Session {
             dirty,
             turn_ended,
             mode_reply,
+            usage,
+            edited_paths,
+            conversation_id,
+            turn,
         }
     }
 
     /// Updates touched files and background tasks from one line.
-    fn track(&self, core: &mut Core, value: &Value) -> bool {
+    fn track(
+        &self,
+        core: &mut Core,
+        value: &Value,
+        edited_paths: &mut Vec<String>,
+    ) -> (bool, Option<super::guardrails::UsageSnapshot>) {
         let mut dirty = false;
+        let mut usage = None;
         match value.get("type").and_then(Value::as_str) {
             Some("assistant") => {
                 let blocks = value.pointer("/message/content").and_then(Value::as_array);
@@ -1593,6 +1742,7 @@ impl Session {
                         .and_then(Value::as_str);
                     if let Some(path) = path {
                         let shown = self.relative(path);
+                        edited_paths.push(shown.clone());
                         if !core.touched.contains(&shown) && core.touched.len() < MAX_TOUCHED {
                             core.touched.push(shown);
                             dirty = true;
@@ -1629,6 +1779,7 @@ impl Session {
                     .filter_map(Value::as_str)
                 {
                     let shown = self.relative(path);
+                    edited_paths.push(shown.clone());
                     if !core.touched.contains(&shown) && core.touched.len() < MAX_TOUCHED {
                         core.touched.push(shown);
                         dirty = true;
@@ -1640,10 +1791,11 @@ impl Session {
                     core.cost_usd = cost;
                     dirty = true;
                 }
+                usage = super::guardrails::usage_from_codex_line(value);
             }
             _ => {}
         }
-        dirty
+        (dirty, usage)
     }
 
     /// A path relative to the local worktree root when it lies inside it.
@@ -1685,6 +1837,26 @@ impl Session {
                         json!({"turn": turn, "available": false, "reason": reason}),
                     );
                 }
+            }
+            if let Some(root) = me.local_root() {
+                let conv_id = me
+                    .core
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .conversation_id
+                    .clone();
+                let ctx = super::guardrails::TurnContext {
+                    session_id: &me.id,
+                    conversation_id: conv_id.as_deref(),
+                    backend: me.backend,
+                    root,
+                    turn,
+                    model: me.model.as_deref(),
+                };
+                me.guardrails.capture_turn_checkpoint(
+                    &ctx,
+                    crate::engine::turn_checkpoint::TurnEvent::TurnEnd,
+                );
             }
             me.core.lock().unwrap_or_else(|p| p.into_inner()).finishing = false;
         });
@@ -3326,5 +3498,221 @@ done
             Duration::from_secs(5),
             || { session.summary().phase == MaviPhase::Ended }
         ));
+    }
+
+    #[derive(Default)]
+    struct MockGuardrails {
+        refuse_turn: Mutex<Option<super::super::guardrails::GuardrailRefusal>>,
+        refuse_approval: Mutex<Option<super::super::guardrails::GuardrailRefusal>>,
+        checkpoints: Mutex<Vec<(u32, crate::engine::turn_checkpoint::TurnEvent)>>,
+        usages: Mutex<Vec<super::super::guardrails::UsageSnapshot>>,
+        edits: Mutex<Vec<String>>,
+        released: Mutex<Vec<String>>,
+    }
+
+    impl super::super::guardrails::MaviGuardrailCoordinator for MockGuardrails {
+        fn check_before_turn(
+            &self,
+            _ctx: &super::super::guardrails::TurnContext<'_>,
+        ) -> Option<super::super::guardrails::GuardrailRefusal> {
+            self.refuse_turn.lock().unwrap().clone()
+        }
+
+        fn check_before_tool_approval(
+            &self,
+            _ctx: &super::super::guardrails::TurnContext<'_>,
+            _tool: &str,
+            _input: &Value,
+        ) -> Option<super::super::guardrails::GuardrailRefusal> {
+            self.refuse_approval.lock().unwrap().clone()
+        }
+
+        fn capture_turn_checkpoint(
+            &self,
+            ctx: &super::super::guardrails::TurnContext<'_>,
+            event: crate::engine::turn_checkpoint::TurnEvent,
+        ) {
+            self.checkpoints.lock().unwrap().push((ctx.turn, event));
+        }
+
+        fn record_usage(
+            &self,
+            _ctx: &super::super::guardrails::TurnContext<'_>,
+            usage: &super::super::guardrails::UsageSnapshot,
+        ) {
+            self.usages.lock().unwrap().push(usage.clone());
+        }
+
+        fn on_file_edit(
+            &self,
+            _ctx: &super::super::guardrails::TurnContext<'_>,
+            path: &str,
+        ) -> Option<super::super::guardrails::GuardrailRefusal> {
+            self.edits.lock().unwrap().push(path.to_owned());
+            None
+        }
+
+        fn release_claims(
+            &self,
+            _root: &str,
+            session_id: &str,
+            _conversation_id: Option<&str>,
+            _touched: &[String],
+        ) {
+            self.released.lock().unwrap().push(session_id.to_owned());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn guardrails_block_turn_and_tool_approval_and_record_lifecycle_events() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        crate::test_support::git_in(&root, &["init", "-q"]);
+        crate::test_support::git_in(&root, &["config", "user.email", "test@example.com"]);
+        crate::test_support::git_in(&root, &["config", "user.name", "Test User"]);
+        std::fs::write(root.join("README.md"), "seed\n").unwrap();
+        crate::test_support::git_in(&root, &["add", "README.md"]);
+        crate::test_support::git_in(&root, &["commit", "-q", "-m", "init"]);
+        crate::test_support::trust_repo(&root);
+        let script = r#"
+printf '{"type":"system","subtype":"init","session_id":"0d235a3d-03cf-44a9-ad04-effb59321456","model":"claude-sonnet-4-5"}\n'
+while IFS= read -r line; do
+  printf '{"type":"control_request","request_id":"req-guard-1","request":{"subtype":"can_use_tool","tool_name":"Edit","input":{"file_path":"src/main.rs"}}}\n'
+  IFS= read -r resp
+  printf '{"type":"assistant","message":{"id":"m1","content":[{"type":"tool_use","id":"tu1","name":"Edit","input":{"file_path":"src/main.rs"}}]}}\n'
+  printf '{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.12,"usage":{"input_tokens":100,"output_tokens":40}}\n'
+done
+"#;
+
+        let guardrails = Arc::new(MockGuardrails::default());
+        *guardrails.refuse_turn.lock().unwrap() =
+            Some(super::super::guardrails::GuardrailRefusal {
+                kind: "spend_breaker",
+                reason: "session spend limit reached".into(),
+                path: None,
+                tool: None,
+                advisory: false,
+            });
+
+        let (emit, seen) = collector();
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", script]).current_dir(&root);
+        let session = Session::spawn_with_reconnect_and_guardrails(
+            "mavi-guard-test".into(),
+            MaviTarget::Local {
+                root: root.to_string_lossy().into_owned(),
+            },
+            "ask".into(),
+            Some("claude-sonnet-4-5".into()),
+            cmd,
+            emit,
+            super::super::history::History::default(),
+            None,
+            guardrails.clone(),
+        )
+        .unwrap();
+
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || {
+                session.summary().conversation_id.as_deref()
+                    == Some("0d235a3d-03cf-44a9-ad04-effb59321456")
+            }
+        ));
+
+        // 1. Blocked turn returns Err and emits mavi_guardrail_refusal
+        let err = session.send("do work").unwrap_err();
+        assert!(err.contains("session spend limit reached"), "{err}");
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || {
+                seen.lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(n, _)| *n == EVENT)
+                    .flat_map(|(_, v)| v["entries"].as_array().cloned().unwrap_or_default())
+                    .any(|e| {
+                        e["line"].as_str().is_some_and(|l| {
+                            l.contains("mavi_guardrail_refusal") && l.contains("spend_breaker")
+                        })
+                    })
+            }
+        ));
+
+        // 2. Allow turn, block first tool approval, then allow it and finish turn
+        *guardrails.refuse_turn.lock().unwrap() = None;
+        *guardrails.refuse_approval.lock().unwrap() =
+            Some(super::super::guardrails::GuardrailRefusal {
+                kind: "collision",
+                reason: "File `src/main.rs` is locked by another agent".into(),
+                path: Some("src/main.rs".into()),
+                tool: Some("Edit".into()),
+                advisory: false,
+            });
+
+        session.send("edit main.rs").unwrap();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || { session.summary().phase == MaviPhase::Approval }
+        ));
+
+        let approval_err = session
+            .answer("req-guard-1", wire::Decision::Allow, None)
+            .unwrap_err();
+        assert!(
+            approval_err.contains("locked by another agent"),
+            "{approval_err}"
+        );
+        // Request remains open so user can deny or retry once cleared
+        assert_eq!(session.summary().phase, MaviPhase::Approval);
+
+        *guardrails.refuse_approval.lock().unwrap() = None;
+        session
+            .answer("req-guard-1", wire::Decision::Allow, None)
+            .unwrap();
+
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || {
+                let s = session.summary();
+                s.phase == MaviPhase::Idle && s.turns == 1
+            }
+        ));
+
+        // Wait briefly for finish_turn & usage callbacks
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || {
+                guardrails.checkpoints.lock().unwrap().len() >= 2
+                    && !guardrails.usages.lock().unwrap().is_empty()
+            }
+        ));
+        let checkpoints = guardrails.checkpoints.lock().unwrap().clone();
+        assert_eq!(
+            checkpoints[0],
+            (1, crate::engine::turn_checkpoint::TurnEvent::TurnStart)
+        );
+        assert_eq!(
+            checkpoints[1],
+            (1, crate::engine::turn_checkpoint::TurnEvent::TurnEnd)
+        );
+        assert_eq!(guardrails.usages.lock().unwrap()[0].input_tokens, 100);
+        assert_eq!(guardrails.usages.lock().unwrap()[0].output_tokens, 40);
+        assert!(guardrails
+            .edits
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p == "src/main.rs"));
+
+        session.stop();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || { !guardrails.released.lock().unwrap().is_empty() }
+        ));
+        assert_eq!(guardrails.released.lock().unwrap()[0], "mavi-guard-test");
     }
 }

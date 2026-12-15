@@ -655,6 +655,14 @@ function onMavi(state: ThreadState, line: Json): void {
     case "mavi_redacted":
       push(state, { kind: "notice", id: `n${uid(state)}`, turn: state.turn, tone: "info", text: "A line held a credential and was withheld." });
       break;
+    case "mavi_guardrail_refusal": {
+      const reason = str(line.reason)?.trim();
+      const guard = str(line.kind)?.trim() ?? str(line.guard)?.trim();
+      const text = reason || (guard ? `Blocked by ${guard} guardrail.` : "Blocked by a host guardrail.");
+      const tone = line.advisory === true ? "warn" : "error";
+      push(state, { kind: "notice", id: `guard:${uid(state)}`, turn: state.turn, tone, text });
+      break;
+    }
     default:
       break;
   }

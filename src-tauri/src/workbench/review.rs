@@ -307,7 +307,7 @@ pub(crate) fn attempt_review(
     let branch = run["head_ref"]
         .as_str()
         .and_then(|r| r.strip_prefix("refs/heads/"))
-        .filter(|b| b.starts_with(crate::harness::review::ATTEMPT_BRANCH_PREFIX))
+        .filter(|b| crate::harness::review::is_attempt_branch(b))
         .ok_or("this attempt did not run on its own attempt branch, so it has no range to review")?
         .to_string();
     let base = run["head_oid"]

@@ -11,6 +11,35 @@ export type MaviTarget =
 /** Backend agent runtime powering a Mavi thread (`MaviBackend` in session.rs). */
 export type MaviBackend = "claude" | "codex" | "acp";
 
+/** Host capability status for a built-in Mavi backend (`MaviBackendCapability` in mod.rs). */
+export interface MaviBackendCapability {
+  readonly backend?: MaviBackend;
+  readonly available: boolean;
+  readonly path?: string | null;
+  readonly reason?: string | null;
+  readonly supportsSsh: boolean;
+  readonly supportsAttachments: boolean;
+}
+
+/** Host capability status for one configured ACP launcher (`MaviAcpProfileCapability` in mod.rs). */
+export interface MaviAcpProfileCapability {
+  readonly id: string;
+  readonly label: string;
+  readonly command: string;
+  readonly available: boolean;
+  readonly path?: string | null;
+  readonly reason?: string | null;
+  readonly supportsSsh: boolean;
+  readonly supportsAttachments: boolean;
+}
+
+/** `MaviCapabilities` in src-tauri/src/mavi/mod.rs (`cmd_mavi_capabilities`). */
+export interface MaviCapabilities {
+  readonly claude: MaviBackendCapability;
+  readonly codex: MaviBackendCapability;
+  readonly acpProfiles: readonly MaviAcpProfileCapability[];
+}
+
 /** The host's phase for a thread (`Phase` in session.rs). */
 export type MaviPhase = "ready" | "idle" | "working" | "approval" | "ended";
 

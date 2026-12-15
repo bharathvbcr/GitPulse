@@ -116,7 +116,7 @@
   let resumeAck = $state(false);
   let resumeError = $state<string | null>(null);
   let resuming = $state(false);
-  let pendingHandoff = $state<{ agent: "claude" | "agy"; model: string | null } | null>(null);
+  let pendingHandoff = $state<{ agent: "claude" | "codex" | "acp" | "agy"; model: string | null; launcherId?: string } | null>(null);
 
   let paneEl: HTMLElement | undefined = $state();
   let newThreadRef: ReturnType<typeof MaviNewThread> | undefined = $state();
@@ -144,7 +144,8 @@
   // thread from the rail, or a hand-off to another agent.
   let prefill = $state("");
   let preferWorktree = $state(false);
-  let initialAgent = $state<"claude" | "agy" | undefined>(undefined);
+  let initialAgent = $state<"claude" | "codex" | "acp" | "agy" | undefined>(undefined);
+  let initialLauncherId = $state<string | undefined>(undefined);
   let initialModel = $state<string | undefined>(undefined);
   let handoffAttachments = $state<readonly MaviAttachmentDraft[] | undefined>(undefined);
   let composeId = $state(0);
@@ -155,6 +156,7 @@
     prefill = request.message;
     preferWorktree = request.newWorktree;
     initialAgent = undefined;
+    initialLauncherId = undefined;
     initialModel = undefined;
     handoffAttachments = undefined;
     pendingHandoff = null;
@@ -166,6 +168,7 @@
     prefill = "";
     preferWorktree = false;
     initialAgent = undefined;
+    initialLauncherId = undefined;
     initialModel = undefined;
     handoffAttachments = undefined;
     pendingHandoff = null;
@@ -281,8 +284,8 @@
     }
   }
 
-  function handlePickAgentModel(nextAgent: "claude" | "agy", nextModel: string | null) {
-    pendingHandoff = { agent: nextAgent, model: nextModel };
+  function handlePickAgentModel(nextAgent: "claude" | "codex" | "acp" | "agy", nextModel: string | null, nextLauncherId?: string) {
+    pendingHandoff = { agent: nextAgent, model: nextModel, launcherId: nextLauncherId };
   }
 
   function confirmHandoff() {
@@ -293,6 +296,7 @@
     prefill = draft;
     preferWorktree = false;
     initialAgent = chosen.agent;
+    initialLauncherId = chosen.launcherId;
     initialModel = chosen.model ?? "";
     handoffAttachments = record ? maviStore.draftAttachments[record.key] : undefined;
     pendingHandoff = null;
@@ -727,6 +731,7 @@
               {prefill}
               {preferWorktree}
               {initialAgent}
+              {initialLauncherId}
               {initialModel}
               initialAttachments={handoffAttachments}
               dropActive={osDropActive || inAppDropActive}

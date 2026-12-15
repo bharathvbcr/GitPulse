@@ -463,3 +463,39 @@ describe("mavi_mode", () => {
     expect(state.items).toHaveLength(countBefore);
   });
 });
+
+describe("mavi_guardrail_refusal", () => {
+  it("renders the exact guardrail refusal reason as an error notice", () => {
+    const state = emptyThread();
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "mavi_guardrail_refusal",
+        guard: "spend_breaker",
+        reason: "Session spend cap ($5.00) reached",
+        turn: 2,
+      }),
+    );
+    expect(state.items.at(-1)).toMatchObject({
+      kind: "notice",
+      tone: "error",
+      text: "Session spend cap ($5.00) reached",
+    });
+
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "mavi_guardrail_refusal",
+        guard: "collision_radar",
+        reason: "File `src/main.rs` is locked by another agent",
+        path: "src/main.rs",
+        tool: "Edit",
+      }),
+    );
+    expect(state.items.at(-1)).toMatchObject({
+      kind: "notice",
+      tone: "error",
+      text: "File `src/main.rs` is locked by another agent",
+    });
+  });
+});

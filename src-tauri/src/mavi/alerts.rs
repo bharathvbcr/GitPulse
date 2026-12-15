@@ -159,6 +159,60 @@ pub(crate) fn offer(summary: &MaviSummary, event: &'static str) {
     }
 }
 
+/// Builds a Mavi notification notice for a settled CI run on a `mavi/<slug>` branch.
+pub(crate) fn ci_notice(
+    session_id: &str,
+    worktree: &str,
+    branch: &str,
+    workflow: &str,
+    outcome: crate::github::outcome::RunOutcome,
+) -> Option<crate::alerts::Notice> {
+    if !crate::alerts::bridge::valid_key(session_id) {
+        return None;
+    }
+    let (event, verb) = match outcome {
+        crate::github::outcome::RunOutcome::Passed => ("agent_completed", "passed"),
+        crate::github::outcome::RunOutcome::Failed => ("error", "failed"),
+        crate::github::outcome::RunOutcome::Cancelled => ("turn_finished", "was cancelled"),
+        _ => return None,
+    };
+    let wf = if workflow.trim().is_empty() {
+        "CI"
+    } else {
+        workflow.trim()
+    };
+    Some(crate::alerts::Notice {
+        key: session_id.to_owned(),
+        origin: crate::alerts::Origin::Terminal,
+        label: LABEL.to_owned(),
+        place: place(&MaviTarget::Local {
+            root: worktree.to_owned(),
+        }),
+        event: Some(event),
+        detail: Some(format!("{wf} {verb} on {branch}")),
+        is_agent: true,
+        channel: CHANNEL,
+        subject: None,
+        subagent: false,
+        agent_id: None,
+        fully_idle: None,
+        provider_session_id: None,
+    })
+}
+
+/// Delivers a settled CI outcome on a Mavi worktree branch through the alert hub.
+pub(crate) fn offer_ci(
+    session_id: &str,
+    worktree: &str,
+    branch: &str,
+    workflow: &str,
+    outcome: crate::github::outcome::RunOutcome,
+) {
+    if let Some(notice) = ci_notice(session_id, worktree, branch, workflow, outcome) {
+        crate::alerts::offer(notice);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

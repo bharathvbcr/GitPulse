@@ -65,8 +65,10 @@
   ];
 
   const DEFAULT_AGENT_OPTIONS: readonly { value: MaviDefaultAgent; label: string }[] = [
-    { value: "claude", label: "Claude Code" },
-    { value: "agy", label: "Antigravity" },
+    { value: "claude", label: "Claude" },
+    { value: "codex", label: "Codex" },
+    { value: "acp", label: "ACP" },
+    { value: "agy", label: "Agy" },
   ];
 
   let sendKeyOptions: readonly { value: MaviSendKey; label: string }[] = $derived([

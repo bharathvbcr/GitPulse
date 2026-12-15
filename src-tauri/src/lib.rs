@@ -446,6 +446,7 @@ pub fn run() {
                 // inbox; delivery is the notification coordinator above.
                 workbench::ci_watch::install(
                     app.state::<workbench::WorkbenchState>().inner().clone(),
+                    app.state::<mavi::MaviState>().inner().clone(),
                 );
             }
             // A crash or force-quit leaves its task runs holding their
@@ -672,6 +673,7 @@ pub fn run() {
         .on_page_load(desktop::handle_page_load)
         .invoke_handler(tauri::generate_handler![
             mavi::cmd_mavi_start,
+            mavi::cmd_mavi_capabilities,
             mavi::cmd_mavi_send,
             mavi::cmd_mavi_pick_files,
             mavi::cmd_mavi_inspect_attachments,

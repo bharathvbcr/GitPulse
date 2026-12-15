@@ -85,6 +85,8 @@ struct Fake {
     clock: Cell<Duration>,
     epoch: Instant,
     cancelled: Cell<bool>,
+    mavi: RefCell<Vec<crate::mavi::MaviBranchSnapshot>>,
+    mavi_notified: RefCell<Vec<(String, String, String, String)>>,
 }
 
 impl Fake {
@@ -102,6 +104,8 @@ impl Fake {
             clock: Cell::new(Duration::ZERO),
             epoch: Instant::now(),
             cancelled: Cell::new(false),
+            mavi: RefCell::new(Vec::new()),
+            mavi_notified: RefCell::new(Vec::new()),
         }
     }
     fn say(&self, report: GitHubRunsReport) {
@@ -156,6 +160,23 @@ impl Backend for Fake {
     }
     fn cancelled(&self) -> bool {
         self.cancelled.get()
+    }
+    fn mavi_snapshots(&self) -> Vec<crate::mavi::MaviBranchSnapshot> {
+        self.mavi.borrow().clone()
+    }
+    fn notify_mavi_ci(
+        &self,
+        session_id: &str,
+        _worktree: &str,
+        branch: &str,
+        run: &WorkflowRunInfo,
+    ) {
+        self.mavi_notified.borrow_mut().push((
+            session_id.to_owned(),
+            branch.to_owned(),
+            run.name.clone(),
+            run.conclusion.clone(),
+        ));
     }
 }
 
@@ -1128,4 +1149,130 @@ fn an_enabled_watcher_still_sweeps() {
     assert!(watcher
         .sweep_if_enabled(true, &world.store, &fake)
         .is_some());
+}
+
+// --- dual-prefix mavi/ CI watch -------------------------------------------
+
+#[test]
+fn a_mavi_attempt_branch_is_matched_alongside_gitpulse_branches() {
+    let mavi_branch = "mavi/fix-login-race";
+    let found = candidate_of(
+        &run_row(json!({
+            "id": "r-mavi",
+            "head_ref": format!("refs/heads/{mavi_branch}")
+        })),
+        1_000,
+    )
+    .unwrap();
+    assert!(found.attempt);
+    assert_eq!(found.branch.as_deref(), Some(mavi_branch));
+
+    let run = ci_run(901, "completed", "failure", mavi_branch);
+    let candidates = [found];
+    let matched = matching(&candidates, &run).expect("mavi/ branch should match");
+    assert_eq!(matched.run_id, "r-mavi");
+}
+
+#[test]
+fn mavi_branch_snapshots_are_watched_when_live_or_recently_ended_and_route_to_mavi_alerts() {
+    let checkout_dir = tempfile::tempdir().unwrap();
+    let checkout = checkout_dir.path().to_string_lossy().into_owned();
+    let now = intake::now_millis() / 1000;
+    let mavi_branch = "mavi/add-guardrails";
+    let live_snap = crate::mavi::MaviBranchSnapshot {
+        session_id: "mavi-1".into(),
+        checkout: checkout.clone(),
+        worktree: format!("{checkout}/.worktrees/mavi-1"),
+        branch: mavi_branch.into(),
+        live: true,
+        last_activity_secs: now,
+    };
+    let recent_snap = crate::mavi::MaviBranchSnapshot {
+        session_id: "mavi-2".into(),
+        checkout: checkout.clone(),
+        worktree: format!("{checkout}/.worktrees/mavi-2"),
+        branch: "mavi/recent-end".into(),
+        live: false,
+        last_activity_secs: now - FINISHED_WINDOW_SECS + 10,
+    };
+    let expired_snap = crate::mavi::MaviBranchSnapshot {
+        session_id: "mavi-3".into(),
+        checkout: checkout.clone(),
+        worktree: format!("{checkout}/.worktrees/mavi-3"),
+        branch: "mavi/old-end".into(),
+        live: false,
+        last_activity_secs: now - FINISHED_WINDOW_SECS - 10,
+    };
+    let main_snap = crate::mavi::MaviBranchSnapshot {
+        session_id: "mavi-4".into(),
+        checkout: checkout.clone(),
+        worktree: format!("{checkout}/.worktrees/mavi-4"),
+        branch: "main".into(),
+        live: true,
+        last_activity_secs: now,
+    };
+
+    assert!(mavi_candidate_of(&live_snap, now).is_some());
+    assert!(mavi_candidate_of(&recent_snap, now).is_some());
+    assert!(mavi_candidate_of(&expired_snap, now).is_none());
+    assert!(mavi_candidate_of(&main_snap, now).is_none());
+
+    let fake = Fake::new();
+    fake.mavi.borrow_mut().push(live_snap);
+    let mut watcher = Watcher::default();
+
+    // Even with no workbench profile open, Mavi branches are watched and routed to Mavi alerts.
+    fake.say(listing(vec![ci_run(501, "in_progress", "", mavi_branch)]));
+    let first = watcher.tick(true, None, &fake).expect("watcher sweeps");
+    assert_eq!(first.polled, 1, "{first:?}");
+    fake.advance(IDLE_POLL + Duration::from_secs(1));
+
+    let failed = ci_run(501, "completed", "failure", mavi_branch);
+    fake.say(listing(vec![failed.clone()]));
+    let second = watcher.tick(true, None, &fake).expect("watcher sweeps");
+    assert_eq!(second.recorded, 1, "{second:?}");
+    assert_eq!(
+        *fake.mavi_notified.borrow(),
+        vec![(
+            "mavi-1".to_string(),
+            mavi_branch.to_string(),
+            "CI".to_string(),
+            "failure".to_string()
+        )]
+    );
+
+    // Replaying the same finished run does not double-notify.
+    fake.replay.borrow_mut().push(Finished {
+        repository: outcome::repository_key("acme", "app"),
+        run: failed,
+    });
+    fake.advance(IDLE_POLL + Duration::from_secs(1));
+    let third = watcher.tick(true, None, &fake).expect("watcher sweeps");
+    assert_eq!(third.recorded, 0, "{third:?}");
+    assert_eq!(fake.mavi_notified.borrow().len(), 1);
+}
+
+#[test]
+fn mavi_ci_notice_formats_settled_outcome() {
+    let fail = crate::mavi::alerts::ci_notice(
+        "mavi-1",
+        "/work/app",
+        "mavi/demo",
+        "CI",
+        crate::github::outcome::RunOutcome::Failed,
+    )
+    .expect("failed notice");
+    assert_eq!(fail.event, Some("error"));
+    assert_eq!(fail.detail.as_deref(), Some("CI failed on mavi/demo"));
+
+    let pass = crate::mavi::alerts::ci_notice(
+        "mavi-1",
+        "/work/app",
+        "mavi/demo",
+        "CI",
+        crate::github::outcome::RunOutcome::Passed,
+    )
+    .expect("passed notice");
+    assert_eq!(pass.event, Some("agent_completed"));
+    assert_eq!(pass.detail.as_deref(), Some("CI passed on mavi/demo"));
 }

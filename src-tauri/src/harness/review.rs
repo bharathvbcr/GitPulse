@@ -20,9 +20,16 @@ use serde_json::{json, Value};
 
 use crate::engine::git_cli;
 
-/// The branch prefix GitPulse gives a new attempt worktree
-/// (`workbench::agent_worktree`).
-pub(crate) const ATTEMPT_BRANCH_PREFIX: &str = "gitpulse/";
+/// The branch prefixes GitPulse gives new attempt worktrees
+/// (`workbench::agent_worktree` uses `gitpulse/`, Mavi uses `mavi/`).
+pub(crate) const ATTEMPT_BRANCH_PREFIXES: &[&str] = &["gitpulse/", "mavi/"];
+
+/// Returns true when `branch` (without `refs/heads/`) is an agent attempt branch.
+pub(crate) fn is_attempt_branch(branch: &str) -> bool {
+    ATTEMPT_BRANCH_PREFIXES
+        .iter()
+        .any(|prefix| branch.starts_with(prefix))
+}
 
 /// Upper bound on the attempt branches one gate decision considers. A
 /// repository with more is refused rather than judged on a prefix of them.
@@ -105,14 +112,13 @@ pub(crate) fn attempts_landed(
     repo: &Path,
     revisions: &[String],
 ) -> Result<Vec<Landed>, CommandError> {
-    let listing = git_cli::git_text(
-        repo,
-        &[
-            "for-each-ref",
-            "--format=%(refname:short) %(objectname)",
-            &format!("refs/heads/{ATTEMPT_BRANCH_PREFIX}"),
-        ],
-    )?;
+    let ref_patterns: Vec<String> = ATTEMPT_BRANCH_PREFIXES
+        .iter()
+        .map(|prefix| format!("refs/heads/{prefix}"))
+        .collect();
+    let mut args: Vec<&str> = vec!["for-each-ref", "--format=%(refname:short) %(objectname)"];
+    args.extend(ref_patterns.iter().map(String::as_str));
+    let listing = git_cli::git_text(repo, &args)?;
     let attempts: Vec<Landed> = listing
         .lines()
         .filter_map(|line| line.split_once(' '))

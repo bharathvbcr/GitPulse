@@ -281,4 +281,44 @@ describe("buildAgentModelOptions & filterAgentModels", () => {
     expect(filterAgentModels(options, "opus").map((o) => o.id)).toEqual(["claude:opus"]);
     expect(filterAgentModels(options, "agy-model-12").map((o) => o.model)).toEqual(["agy-model-12"]);
   });
+
+  it("includes Codex and configured ACP profiles driven by host capabilities", () => {
+    const options = buildAgentModelOptions({
+      capabilities: {
+        claude: { available: true, reason: null, supportsSsh: true, supportsAttachments: true },
+        codex: {
+          available: false,
+          reason: "Codex CLI not found on PATH",
+          supportsSsh: false,
+          supportsAttachments: false,
+        },
+        acpProfiles: [
+          {
+            id: "goose-acp",
+            label: "Goose ACP",
+            command: "goose acp",
+            available: true,
+            reason: null,
+            supportsSsh: false,
+            supportsAttachments: false,
+          },
+        ],
+      },
+    });
+
+    const codex = options.find((o) => o.id === "codex");
+    expect(codex).toMatchObject({
+      agent: "codex",
+      available: false,
+      detail: "Codex CLI not found on PATH",
+    });
+
+    const acp = options.find((o) => o.id === "acp:goose-acp");
+    expect(acp).toMatchObject({
+      agent: "acp",
+      launcherId: "goose-acp",
+      label: "Goose ACP",
+      available: true,
+    });
+  });
 });

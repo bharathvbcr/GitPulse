@@ -6,8 +6,17 @@
  * module, and the task board's `taskSessions.ts` behind it, in the entry chunk.
  */
 
-/** Branches the host cuts for an agent attempt. */
-export const ATTEMPT_BRANCH_PREFIX = "gitpulse/";
+/** Branches the host cuts for an agent attempt (Workbench and Mavi). */
+export const ATTEMPT_BRANCH_PREFIXES = ["gitpulse/", "mavi/"] as const;
+
+/** Primary workbench attempt branch prefix. */
+export const ATTEMPT_BRANCH_PREFIX = ATTEMPT_BRANCH_PREFIXES[0];
+
+/** True when `branch` is a host-managed attempt branch (`gitpulse/` or `mavi/`). */
+export function isAttemptBranch(branch: string | null | undefined): branch is string {
+  if (!branch) return false;
+  return ATTEMPT_BRANCH_PREFIXES.some((prefix) => branch.startsWith(prefix));
+}
 
 /**
  * An attempt's branch is a scratch lane: its commits are the agent's working
@@ -15,5 +24,5 @@ export const ATTEMPT_BRANCH_PREFIX = "gitpulse/";
  * the history it has unless the reader asks otherwise.
  */
 export function squashesByDefault(branch: string | null | undefined): boolean {
-  return branch?.startsWith(ATTEMPT_BRANCH_PREFIX) ?? false;
+  return isAttemptBranch(branch);
 }

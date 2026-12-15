@@ -27,6 +27,7 @@
 
 pub(crate) mod alerts;
 pub mod codex;
+pub(crate) mod guardrails;
 pub mod history;
 pub mod session;
 pub mod ssh;
@@ -118,6 +119,63 @@ impl MaviState {
             .cloned()
             .collect()
     }
+
+    /// Read-only snapshot of active and recently ended local Mavi sessions on
+    /// attempt branches (`mavi/<slug>` or `gitpulse/<slug>`), consumed by
+    /// `workbench::ci_watch`.
+    pub(crate) fn branch_snapshots(&self) -> Vec<MaviBranchSnapshot> {
+        let mut out = Vec::new();
+        for session in self.all() {
+            let MaviTarget::Local { root } = &session.target else {
+                continue;
+            };
+            let worktree_path = Path::new(root);
+            if !worktree_path.is_dir() {
+                continue;
+            }
+            let Ok(branch) = crate::engine::git_cli::git_text(
+                worktree_path,
+                &["symbolic-ref", "--short", "-q", "HEAD"],
+            ) else {
+                continue;
+            };
+            let branch = branch.trim().to_owned();
+            if branch.is_empty()
+                || !crate::workbench::ci_watch::is_attempt_ref(&format!("refs/heads/{branch}"))
+            {
+                continue;
+            }
+            let checkout = match crate::engine::git_cli::resolve_git_common_dir(worktree_path) {
+                Ok(common) if common.file_name().and_then(|n| n.to_str()) == Some(".git") => common
+                    .parent()
+                    .and_then(|p| p.to_str())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| root.clone()),
+                _ => root.clone(),
+            };
+            let summary = session.summary();
+            out.push(MaviBranchSnapshot {
+                session_id: summary.id,
+                checkout,
+                worktree: root.clone(),
+                branch,
+                live: session.is_live(),
+                last_activity_secs: (summary.last_activity_ms / 1000) as i64,
+            });
+        }
+        out
+    }
+}
+
+/// Read-only snapshot of a local Mavi worktree branch for CI Watch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MaviBranchSnapshot {
+    pub session_id: String,
+    pub checkout: String,
+    pub worktree: String,
+    pub branch: String,
+    pub live: bool,
+    pub last_activity_secs: i64,
 }
 
 /// Stops every agent. Called when the app exits, so no agent outlives it:
@@ -922,6 +980,115 @@ pub async fn cmd_mavi_ssh_hosts() -> Result<Vec<String>, IpcError> {
 #[tauri::command(async)]
 pub async fn cmd_mavi_ssh_probe(host: String, dir: String) -> Result<ssh::MaviProbe, IpcError> {
     off_thread(move || Ok(ssh::probe(&host, &dir))).await
+}
+
+/// Availability and feature support for one built-in Mavi backend.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MaviBackendCapability {
+    pub backend: MaviBackend,
+    pub available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub supports_ssh: bool,
+    pub supports_attachments: bool,
+}
+
+/// Availability and feature support for one configured BYO ACP launcher profile.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MaviAcpProfileCapability {
+    pub id: String,
+    pub label: String,
+    pub command: String,
+    pub available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub supports_ssh: bool,
+    pub supports_attachments: bool,
+}
+
+/// Host capability probe returned by `cmd_mavi_capabilities`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MaviCapabilities {
+    pub claude: MaviBackendCapability,
+    pub codex: MaviBackendCapability,
+    pub acp_profiles: Vec<MaviAcpProfileCapability>,
+}
+
+fn probe_binary(program: &str) -> (bool, Option<String>, Option<String>) {
+    let trimmed = program.trim();
+    if trimmed.is_empty() {
+        return (false, None, Some("No binary configured.".into()));
+    }
+    let direct = Path::new(trimmed);
+    if direct.is_absolute() {
+        if direct.is_file() {
+            return (true, Some(trimmed.to_owned()), None);
+        }
+        return (
+            false,
+            None,
+            Some(format!("Binary '{trimmed}' was not found.")),
+        );
+    }
+    match resolve(trimmed) {
+        Ok((resolved, _)) => (true, Some(resolved), None),
+        Err(reason) => (false, None, Some(reason)),
+    }
+}
+
+/// Probes host availability of Claude, Codex, and configured ACP launcher profiles.
+pub fn probe_capabilities() -> MaviCapabilities {
+    let (claude_ok, claude_path, claude_reason) = probe_binary("claude");
+    let (codex_ok, codex_path, codex_reason) = probe_binary("codex");
+    let acp_profiles = crate::tool_config::custom_launchers()
+        .into_iter()
+        .filter(|profile| profile.mode == crate::tool_config::CustomLauncherMode::Acp)
+        .map(|profile| {
+            let (available, path, reason) = probe_binary(&profile.binary);
+            MaviAcpProfileCapability {
+                id: profile.id,
+                label: profile.label,
+                command: profile.binary,
+                available,
+                path,
+                reason,
+                supports_ssh: false,
+                supports_attachments: false,
+            }
+        })
+        .collect();
+    MaviCapabilities {
+        claude: MaviBackendCapability {
+            backend: MaviBackend::Claude,
+            available: claude_ok,
+            path: claude_path,
+            reason: claude_reason,
+            supports_ssh: true,
+            supports_attachments: true,
+        },
+        codex: MaviBackendCapability {
+            backend: MaviBackend::Codex,
+            available: codex_ok,
+            path: codex_path,
+            reason: codex_reason,
+            supports_ssh: false,
+            supports_attachments: false,
+        },
+        acp_profiles,
+    }
+}
+
+/// Probes available Mavi backends (Claude, Codex, and configured ACP profiles).
+#[tauri::command(async)]
+pub async fn cmd_mavi_capabilities() -> Result<MaviCapabilities, IpcError> {
+    off_thread(move || Ok(probe_capabilities())).await
 }
 
 /// Summarizes a Mavi thread's session work with a small model.

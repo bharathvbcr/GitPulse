@@ -50,7 +50,7 @@ use crate::github::GitHubRunsReport;
 use dc_store::Store;
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -77,7 +77,24 @@ const MAX_ATTEMPTS: u8 = 3;
 /// Run pages read per sweep, 200 runs each, newest first.
 const MAX_PAGES: usize = 3;
 const SWEEP_PERIOD: Duration = Duration::from_secs(5);
-const ATTEMPT_PREFIX: &str = "refs/heads/gitpulse/";
+pub(crate) const ATTEMPT_PREFIXES: &[&str] = &["refs/heads/gitpulse/", "refs/heads/mavi/"];
+
+/// Returns true when `head_ref` names an attempt branch (`gitpulse/` or `mavi/`).
+pub(crate) fn is_attempt_ref(head_ref: &str) -> bool {
+    ATTEMPT_PREFIXES
+        .iter()
+        .any(|prefix| head_ref.starts_with(prefix))
+}
+
+/// Where a watched candidate came from: a workbench task run or a Mavi session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CandidateSource {
+    Workbench,
+    Mavi {
+        session_id: String,
+        worktree: String,
+    },
+}
 
 /// A run the watcher is following: where it works and what CI should say about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,6 +108,8 @@ pub(crate) struct Candidate {
     pub attempt: bool,
     /// The repository's main checkout, which outlives the attempt's worktree.
     pub checkout: String,
+    /// Origin of this candidate (workbench `dc_store` run vs. `MaviState` snapshot).
+    pub source: CandidateSource,
 }
 
 /// Whether a run still deserves watching, and what it is, from a `runs.list` item.
@@ -128,31 +147,69 @@ pub(crate) fn candidate_of(run: &Value, now: i64) -> Option<Candidate> {
     Some(Candidate {
         run_id: run["id"].as_str()?.to_owned(),
         task_id: run["task_id"].as_str()?.to_owned(),
-        attempt: head_ref.is_some_and(|name| name.starts_with(ATTEMPT_PREFIX)),
+        attempt: head_ref.is_some_and(is_attempt_ref),
         branch,
         checkout,
+        source: CandidateSource::Workbench,
+    })
+}
+
+/// Converts a read-only [`crate::mavi::MaviBranchSnapshot`] into a watched
+/// candidate when the session is live or ended within [`FINISHED_WINDOW_SECS`].
+pub(crate) fn mavi_candidate_of(
+    snapshot: &crate::mavi::MaviBranchSnapshot,
+    now: i64,
+) -> Option<Candidate> {
+    if !snapshot.live && now.saturating_sub(snapshot.last_activity_secs) > FINISHED_WINDOW_SECS {
+        return None;
+    }
+    let head_ref = format!("refs/heads/{}", snapshot.branch);
+    if !is_attempt_ref(&head_ref) {
+        return None;
+    }
+    Some(Candidate {
+        run_id: snapshot.session_id.clone(),
+        task_id: String::new(),
+        branch: Some(snapshot.branch.clone()),
+        attempt: true,
+        checkout: snapshot.checkout.clone(),
+        source: CandidateSource::Mavi {
+            session_id: snapshot.session_id.clone(),
+            worktree: snapshot.worktree.clone(),
+        },
     })
 }
 
 /// The runs worth watching, newest first, and whether more were left unread.
-fn watch_set(store: &Store, now: i64) -> Result<(Vec<Candidate>, bool), WorkbenchError> {
+fn watch_set(
+    store: Option<&Store>,
+    mavi_snapshots: &[crate::mavi::MaviBranchSnapshot],
+    now: i64,
+) -> Result<(Vec<Candidate>, bool), WorkbenchError> {
     let mut found = Vec::new();
-    let mut cursor: Option<String> = None;
     let mut more = false;
-    for page_number in 0..MAX_PAGES {
-        let mut input = json!({"newest": true, "limit": 200});
-        if let Some(cursor) = &cursor {
-            input["cursor"] = json!(cursor);
+    if let Some(store) = store {
+        let mut cursor: Option<String> = None;
+        for page_number in 0..MAX_PAGES {
+            let mut input = json!({"newest": true, "limit": 200});
+            if let Some(cursor) = &cursor {
+                input["cursor"] = json!(cursor);
+            }
+            let page = query(store, "runs.list", &input.to_string())?;
+            let items = page["items"]
+                .as_array()
+                .ok_or_else(|| WorkbenchError::new("protocol_error", "Invalid run page."))?;
+            found.extend(items.iter().filter_map(|run| candidate_of(run, now)));
+            more = page["has_more"] == true;
+            match page["next_cursor"].as_str() {
+                Some(next) if more && page_number + 1 < MAX_PAGES => cursor = Some(next.into()),
+                _ => break,
+            }
         }
-        let page = query(store, "runs.list", &input.to_string())?;
-        let items = page["items"]
-            .as_array()
-            .ok_or_else(|| WorkbenchError::new("protocol_error", "Invalid run page."))?;
-        found.extend(items.iter().filter_map(|run| candidate_of(run, now)));
-        more = page["has_more"] == true;
-        match page["next_cursor"].as_str() {
-            Some(next) if more && page_number + 1 < MAX_PAGES => cursor = Some(next.into()),
-            _ => break,
+    }
+    for snapshot in mavi_snapshots {
+        if let Some(candidate) = mavi_candidate_of(snapshot, now) {
+            found.push(candidate);
         }
     }
     Ok((found, more))
@@ -204,6 +261,19 @@ pub(crate) trait Backend {
     fn now(&self) -> Instant;
     fn unix_now(&self) -> i64;
     fn cancelled(&self) -> bool;
+    /// Read-only snapshot of active and recently ended Mavi worktree branches.
+    fn mavi_snapshots(&self) -> Vec<crate::mavi::MaviBranchSnapshot> {
+        Vec::new()
+    }
+    /// Delivers a settled CI outcome on a Mavi worktree branch via `mavi::alerts`.
+    fn notify_mavi_ci(
+        &self,
+        _session_id: &str,
+        _worktree: &str,
+        _branch: &str,
+        _run: &crate::github::WorkflowRunInfo,
+    ) {
+    }
 }
 
 /// Why a repository is in the state it is in.
@@ -296,6 +366,8 @@ pub(crate) struct Watcher {
     /// health that has not changed is not re-recorded on every wake: each
     /// `note_degraded` logs an error and counts one more failure.
     reported: Option<Option<String>>,
+    /// Deduplicates settled CI alerts delivered for Mavi sessions.
+    mavi_seen: HashSet<(String, u64, String)>,
 }
 
 /// The subsystem name Diagnostics lists while CI cannot be read.
@@ -366,7 +438,11 @@ impl Watcher {
         store: Option<&Store>,
         backend: &dyn Backend,
     ) -> Option<Report> {
-        let report = store.and_then(|open| self.sweep_if_enabled(enabled, open, backend));
+        let report = if enabled && (store.is_some() || !backend.mavi_snapshots().is_empty()) {
+            Some(self.sweep_optional(store, backend))
+        } else {
+            None
+        };
         self.report_health(enabled);
         report
     }
@@ -386,6 +462,10 @@ impl Watcher {
     /// on what finished. Never panics on a bad run: each result's failure is
     /// that result's only.
     pub(crate) fn sweep(&mut self, store: &Store, backend: &dyn Backend) -> Report {
+        self.sweep_optional(Some(store), backend)
+    }
+
+    fn sweep_optional(&mut self, store: Option<&Store>, backend: &dyn Backend) -> Report {
         let mut report = Report::default();
         if backend.cancelled() {
             return report;
@@ -393,17 +473,20 @@ impl Watcher {
         let now = backend.now();
         let set = match self.watch.take() {
             Some(set) if now.saturating_duration_since(set.read_at) < ACTIVE_POLL => set,
-            _ => match watch_set(store, backend.unix_now()) {
-                Ok((candidates, capped)) => WatchSet {
-                    read_at: now,
-                    candidates,
-                    capped,
-                },
-                Err(error) => {
-                    log::warn!(target: "workbench", "ci watch could not list runs: {}", error.message);
-                    return report;
+            _ => {
+                let mavi_snapshots = backend.mavi_snapshots();
+                match watch_set(store, &mavi_snapshots, backend.unix_now()) {
+                    Ok((candidates, capped)) => WatchSet {
+                        read_at: now,
+                        candidates,
+                        capped,
+                    },
+                    Err(error) => {
+                        log::warn!(target: "workbench", "ci watch could not list runs: {}", error.message);
+                        return report;
+                    }
                 }
-            },
+            }
         };
         let (candidates, capped) = (&set.candidates, set.capped);
         if capped != self.watch_capped {
@@ -615,7 +698,7 @@ impl Watcher {
     /// Record what finished and attribute it to the attempt it belongs to.
     fn act(
         &mut self,
-        store: &Store,
+        store: Option<&Store>,
         backend: &dyn Backend,
         candidates: &[Candidate],
         report: &mut Report,
@@ -659,23 +742,52 @@ impl Watcher {
                 report.unmatched += 1;
                 continue;
             };
-            match record(store, candidate, &item.finished.run) {
-                Ok(Recorded::New) => {
-                    report.recorded += 1;
-                    woke = true;
-                }
-                Ok(Recorded::Repeat) => report.already_recorded += 1,
-                Ok(Recorded::Unrecordable(why)) => {
-                    report.failed += 1;
-                    log::warn!(target: "workbench", "ci watch could not record run {} for task {}: {why}", item.finished.run.id, candidate.task_id);
-                }
-                Err(error) => {
-                    item.attempts += 1;
-                    if item.attempts < MAX_ATTEMPTS && self.retry.len() < MAX_RETRY {
-                        self.retry.push_back(item);
+            match &candidate.source {
+                CandidateSource::Mavi {
+                    session_id,
+                    worktree,
+                } => {
+                    let conclusion = item.finished.run.conclusion.trim().to_ascii_lowercase();
+                    let dedup_key = (session_id.clone(), item.finished.run.id, conclusion);
+                    if self.mavi_seen.contains(&dedup_key) {
+                        report.already_recorded += 1;
                     } else {
-                        report.failed += 1;
-                        log::warn!(target: "workbench", "ci watch gave up recording run {} for task {}: {}: {}", item.finished.run.id, candidate.task_id, error.code, error.message);
+                        if self.mavi_seen.len() >= 512 {
+                            self.mavi_seen.clear();
+                        }
+                        self.mavi_seen.insert(dedup_key);
+                        let branch = candidate
+                            .branch
+                            .as_deref()
+                            .unwrap_or(item.finished.run.head_branch.as_str());
+                        backend.notify_mavi_ci(session_id, worktree, branch, &item.finished.run);
+                        report.recorded += 1;
+                    }
+                }
+                CandidateSource::Workbench => {
+                    let Some(store) = store else {
+                        report.unmatched += 1;
+                        continue;
+                    };
+                    match record(store, candidate, &item.finished.run) {
+                        Ok(Recorded::New) => {
+                            report.recorded += 1;
+                            woke = true;
+                        }
+                        Ok(Recorded::Repeat) => report.already_recorded += 1,
+                        Ok(Recorded::Unrecordable(why)) => {
+                            report.failed += 1;
+                            log::warn!(target: "workbench", "ci watch could not record run {} for task {}: {why}", item.finished.run.id, candidate.task_id);
+                        }
+                        Err(error) => {
+                            item.attempts += 1;
+                            if item.attempts < MAX_ATTEMPTS && self.retry.len() < MAX_RETRY {
+                                self.retry.push_back(item);
+                            } else {
+                                report.failed += 1;
+                                log::warn!(target: "workbench", "ci watch gave up recording run {} for task {}: {}: {}", item.finished.run.id, candidate.task_id, error.code, error.message);
+                            }
+                        }
                     }
                 }
             }
@@ -781,7 +893,7 @@ pub(crate) fn attempt_in(
     branch: &str,
 ) -> Result<Option<Attempt>, WorkbenchError> {
     let head_ref = format!("refs/heads/{branch}");
-    if !head_ref.starts_with(ATTEMPT_PREFIX) {
+    if !is_attempt_ref(&head_ref) {
         return Ok(None);
     }
     let root = checkout
@@ -971,8 +1083,12 @@ fn leave_block(store: &Store, task_id: &str, block: &str) -> Result<(), Workbenc
 }
 
 /// The live backend: GitHub through the existing loader, trust through the
-/// repository trust gate, the clock, and the host's notification coordinator.
-pub(crate) struct HostBackend(pub WorkbenchState);
+/// repository trust gate, the clock, Mavi worktree snapshots, and the host's
+/// notification coordinator.
+pub(crate) struct HostBackend {
+    pub workbench: WorkbenchState,
+    pub mavi: crate::mavi::MaviState,
+}
 
 impl Backend for HostBackend {
     fn trusted(&self, checkout: &str) -> Result<bool, String> {
@@ -1000,7 +1116,7 @@ impl Backend for HostBackend {
         crate::github::outcome::with_observer(|observer| observer.dropped())
     }
     fn wake(&self) {
-        self.0.wake_notifications();
+        self.workbench.wake_notifications();
     }
     fn now(&self) -> Instant {
         Instant::now()
@@ -1009,7 +1125,19 @@ impl Backend for HostBackend {
         intake::now_millis() / 1000
     }
     fn cancelled(&self) -> bool {
-        self.0.check_open().is_err()
+        self.workbench.check_open().is_err()
+    }
+    fn mavi_snapshots(&self) -> Vec<crate::mavi::MaviBranchSnapshot> {
+        self.mavi.branch_snapshots()
+    }
+    fn notify_mavi_ci(
+        &self,
+        session_id: &str,
+        worktree: &str,
+        branch: &str,
+        run: &crate::github::WorkflowRunInfo,
+    ) {
+        crate::mavi::alerts::offer_ci(session_id, worktree, branch, &run.name, run.outcome);
     }
 }
 
@@ -1053,9 +1181,12 @@ pub(crate) fn watcher_store<'a>(
 
 /// Start the watcher thread. A thread that fails to start costs automatic CI
 /// news only: the Remote panel still shows runs.
-pub(crate) fn install(host: WorkbenchState) {
+pub(crate) fn install(host: WorkbenchState, mavi: crate::mavi::MaviState) {
     if let Err(error) = crate::supervisor::spawn_service("workbench-ci-watch", move || {
-        let backend = HostBackend(host.clone());
+        let backend = HostBackend {
+            workbench: host.clone(),
+            mavi: mavi.clone(),
+        };
         let mut watcher = Watcher::default();
         // Its own connection, like the verification driver's: a sweep waits on
         // `gh`, and the board's reads must not queue behind that.
