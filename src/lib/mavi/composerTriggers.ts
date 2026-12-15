@@ -9,16 +9,26 @@ export interface ActiveTrigger {
   readonly end: number;
 }
 
+export type SlashCommandGroup = "action" | "skill" | "cli";
+
 export interface SlashCommandItem {
   readonly id: string;
   readonly command: string;
   readonly label: string;
   readonly description: string;
   readonly kind: "action" | "prompt";
+  readonly group?: SlashCommandGroup;
+  readonly sourceLabel?: string;
   readonly insertText?: string;
   readonly requiresThread?: boolean;
   readonly requiresWorking?: boolean;
   readonly requiresStartPage?: boolean;
+}
+
+export interface SlashCommandSection {
+  readonly group: SlashCommandGroup;
+  readonly title: string;
+  readonly items: readonly { readonly item: SlashCommandItem; readonly index: number }[];
 }
 
 export interface AgentModelOption {
@@ -233,29 +243,24 @@ export function applyTriggerReplacement(
   };
 }
 
-/**
- * Filters slash commands by thread/working context and ranks matches against
- * the command name, label, and description.
- */
-export function filterSlashCommands(
-  query: string,
-  context: { inThread: boolean; working: boolean },
-): SlashCommandItem[] {
-  const eligible = SLASH_COMMANDS.filter((item) => {
-    if (item.requiresThread && !context.inThread) return false;
-    if (item.requiresWorking && !context.working) return false;
-    if (item.requiresStartPage && context.inThread) return false;
-    return true;
-  });
+function formatCapabilityLabel(raw: string): string {
+  const clean = raw.replace(/^\/+/, "").trim();
+  if (!clean) return "";
+  return clean
+    .split(/[-_:]+/)
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(" ");
+}
 
-  const needle = query.trim().toLowerCase();
-  if (!needle) return eligible;
+function rankCommands(items: readonly SlashCommandItem[], needle: string): SlashCommandItem[] {
+  if (!needle) return [...items];
 
   const prefixCmd: SlashCommandItem[] = [];
   const nameOrLabel: SlashCommandItem[] = [];
   const descriptionOnly: SlashCommandItem[] = [];
 
-  for (const item of eligible) {
+  for (const item of items) {
     const cmdName = item.command.slice(1).toLowerCase();
     const label = item.label.toLowerCase();
     const desc = item.description.toLowerCase();
@@ -270,6 +275,107 @@ export function filterSlashCommands(
   }
 
   return [...prefixCmd, ...nameOrLabel, ...descriptionOnly];
+}
+
+/**
+ * Filters slash commands by thread/working context and ranks matches against
+ * the command name, label, and description. Dynamic thread skills and CLI
+ * slash commands are appended in their own groups so flat keyboard navigation
+ * matches the grouped section order.
+ */
+export function filterSlashCommands(
+  query: string,
+  context: {
+    inThread: boolean;
+    working: boolean;
+    skills?: readonly string[];
+    cliCommands?: readonly string[];
+  },
+): SlashCommandItem[] {
+  const eligibleBuiltins = SLASH_COMMANDS.filter((item) => {
+    if (item.requiresThread && !context.inThread) return false;
+    if (item.requiresWorking && !context.working) return false;
+    if (item.requiresStartPage && context.inThread) return false;
+    return true;
+  });
+
+  const skillNames = new Set<string>();
+  const skillItems: SlashCommandItem[] = [];
+  for (const raw of context.skills ?? []) {
+    const clean = raw.replace(/^\/+/, "").trim();
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (skillNames.has(key)) continue;
+    skillNames.add(key);
+    skillItems.push({
+      id: `skill:${clean}`,
+      command: `/${clean}`,
+      label: formatCapabilityLabel(clean) || clean,
+      description: "Run thread skill",
+      kind: "prompt",
+      group: "skill",
+      sourceLabel: "Skill",
+      insertText: `/${clean} `,
+    });
+  }
+
+  const cliNames = new Set<string>();
+  const cliItems: SlashCommandItem[] = [];
+  for (const raw of context.cliCommands ?? []) {
+    const clean = raw.replace(/^\/+/, "").trim();
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (skillNames.has(key) || cliNames.has(key)) continue;
+    cliNames.add(key);
+    cliItems.push({
+      id: `cli:${clean}`,
+      command: `/${clean}`,
+      label: formatCapabilityLabel(clean) || clean,
+      description: "Claude Code CLI slash command",
+      kind: "prompt",
+      group: "cli",
+      sourceLabel: "CLI",
+      insertText: `/${clean} `,
+    });
+  }
+
+  const needle = query.trim().toLowerCase();
+  return [
+    ...rankCommands(eligibleBuiltins, needle),
+    ...rankCommands(skillItems, needle),
+    ...rankCommands(cliItems, needle),
+  ];
+}
+
+const GROUP_TITLES: Record<SlashCommandGroup, string> = {
+  action: "Mavi Actions",
+  skill: "Thread Skills",
+  cli: "CLI Commands",
+};
+
+/**
+ * Groups a flat `filterSlashCommands()` array into ordered sections while
+ * retaining each item's flat index for keyboard navigation.
+ */
+export function groupSlashCommands(commands: readonly SlashCommandItem[]): SlashCommandSection[] {
+  const buckets: Record<SlashCommandGroup, { item: SlashCommandItem; index: number }[]> = {
+    action: [],
+    skill: [],
+    cli: [],
+  };
+  for (let index = 0; index < commands.length; index += 1) {
+    const item = commands[index]!;
+    const group: SlashCommandGroup = item.group ?? "action";
+    buckets[group].push({ item, index });
+  }
+  const order: readonly SlashCommandGroup[] = ["action", "skill", "cli"];
+  return order
+    .filter((group) => buckets[group].length > 0)
+    .map((group) => ({
+      group,
+      title: GROUP_TITLES[group],
+      items: buckets[group],
+    }));
 }
 
 /**

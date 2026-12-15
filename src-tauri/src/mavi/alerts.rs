@@ -199,6 +199,10 @@ mod tests {
             exit: None,
             exit_ok,
             last_turn: last_turn.map(str::to_owned),
+            command_count: 0,
+            skill_count: 0,
+            mcp_connected_count: 0,
+            mcp_unhealthy_count: 0,
         }
     }
 

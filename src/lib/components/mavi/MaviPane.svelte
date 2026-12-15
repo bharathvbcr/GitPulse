@@ -21,7 +21,9 @@
    */
   import { onMount, tick, type Snippet } from "svelte";
   import {
+    AlertTriangle,
     ArrowRightLeft,
+    CheckCircle2,
     Columns2,
     Laptop,
     MessagesSquare,
@@ -30,6 +32,8 @@
     PanelRightOpen,
     Paperclip,
     Play,
+    Plug,
+    RefreshCw,
     RotateCcw,
     Server,
     Sparkles,
@@ -53,6 +57,12 @@
     readBrowserFiles,
   } from "../../mavi/attachments";
   import type { MaviAttachmentDraft } from "../../mavi/types";
+  import { readCachedCapabilities } from "../../mavi/capabilityCache";
+  import {
+    formatPayloadBytes,
+    getMcpInspectorRecent,
+    type McpInspectorSnapshot,
+  } from "../../insights/searchInspector";
   import { openApprovals } from "../../mavi/reduce";
   import { collectChanges, hasAnyChange } from "../../mavi/changes";
   import { STATUS_LABEL, statusTone, targetLabel } from "../../mavi/threads";
@@ -76,6 +86,7 @@
     showRailToggle = false,
     railOpen = true,
     changesOpen = false,
+    scrollToTurn = null,
     headerExtra,
     onFocus,
     onToggleRail,
@@ -96,6 +107,7 @@
     showRailToggle?: boolean;
     railOpen?: boolean;
     changesOpen?: boolean;
+    scrollToTurn?: { readonly turn: number; readonly nonce: number } | null;
     /** Header controls the page renders once, in the rightmost pane (the customize popover). */
     headerExtra?: Snippet;
     onFocus: () => void;
@@ -117,6 +129,11 @@
   let resumeError = $state<string | null>(null);
   let resuming = $state(false);
   let pendingHandoff = $state<{ agent: "claude" | "agy"; model: string | null } | null>(null);
+  let mcpDrawerOpen = $state(false);
+  let mcpInspector = $state<McpInspectorSnapshot | null>(null);
+  let mcpLoading = $state(false);
+  let mcpError = $state<string | null>(null);
+  let mcpServerFilter = $state<string | null>(null);
 
   let paneEl: HTMLElement | undefined = $state();
   let newThreadRef: ReturnType<typeof MaviNewThread> | undefined = $state();
@@ -178,6 +195,8 @@
     pendingHandoff = null;
     resumeAck = false;
     resumeError = null;
+    mcpDrawerOpen = false;
+    mcpServerFilter = null;
   }
 
   // A different thread in this pane (the rail, a toast's "Open") starts clean.
@@ -455,6 +474,55 @@
   let status = $derived(record ? maviStore.status(record) : null);
   let hasChanges = $derived(thread ? hasAnyChange(thread) : false);
   let changedFileCount = $derived(thread ? collectChanges(thread, root, { kind: "thread" }).length : 0);
+  let cachedCapabilities = $derived(readCachedCapabilities(root ?? $currentRepoPath));
+  let composerSkills = $derived(
+    thread && thread.skills.length > 0 ? thread.skills : (cachedCapabilities?.skills ?? []),
+  );
+  let composerCliCommands = $derived(
+    thread && thread.slashCommands.length > 0 ? thread.slashCommands : (cachedCapabilities?.slashCommands ?? []),
+  );
+  let mcpServers = $derived(thread?.mcpServers ?? []);
+  let mcpConnectedCount = $derived(
+    mcpServers.length > 0
+      ? mcpServers.filter((s) => s.status.toLowerCase() === "connected").length
+      : (summary?.mcp_connected_count ?? 0),
+  );
+  let mcpUnhealthyCount = $derived(
+    mcpServers.length > 0
+      ? mcpServers.filter((s) => s.status.toLowerCase() !== "connected").length
+      : (summary?.mcp_unhealthy_count ?? 0),
+  );
+  let mcpTotalCount = $derived(mcpConnectedCount + mcpUnhealthyCount);
+  let mcpFilteredEntries = $derived.by(() => {
+    const entries = mcpInspector?.entries ?? [];
+    const normRoot = root ? root.replace(/[\\/]+$/, "") : null;
+    const filter = mcpServerFilter?.trim().toLowerCase() ?? "";
+    return entries.filter((entry) => {
+      if (normRoot && entry.repo_path) {
+        const normEntry = entry.repo_path.replace(/[\\/]+$/, "");
+        if (normEntry !== normRoot) return false;
+      }
+      if (filter && !entry.tool_name.toLowerCase().includes(filter)) return false;
+      return true;
+    });
+  });
+
+  async function refreshMcpDiagnostics() {
+    mcpLoading = true;
+    mcpError = null;
+    try {
+      mcpInspector = await getMcpInspectorRecent(null, 50);
+    } catch (e) {
+      mcpError = e instanceof Error ? e.message : String(e);
+    } finally {
+      mcpLoading = false;
+    }
+  }
+
+  function toggleMcpDrawer() {
+    mcpDrawerOpen = !mcpDrawerOpen;
+    if (mcpDrawerOpen) void refreshMcpDiagnostics();
+  }
   let canSummarizeEnded = $derived(
     !!record &&
       !record.workSummary &&
@@ -622,6 +690,35 @@
           </div>
         </div>
         <div class="flex items-center gap-1.5 shrink-0">
+          {#if mcpTotalCount > 0 || running}
+            <button
+              type="button"
+              class="gp-btn"
+              data-variant="ghost"
+              data-size="sm"
+              data-testid="mavi-mcp-pill"
+              aria-expanded={mcpDrawerOpen}
+              aria-label="Toggle MCP diagnostics drawer"
+              title={mcpUnhealthyCount > 0
+                ? `${mcpConnectedCount} connected, ${mcpUnhealthyCount} unhealthy MCP servers`
+                : mcpTotalCount > 0
+                  ? `${mcpConnectedCount} connected MCP ${mcpConnectedCount === 1 ? "server" : "servers"}`
+                  : "Inspect recent MCP tool calls"}
+              onclick={toggleMcpDrawer}
+            >
+              <Plug size={12} aria-hidden="true" />
+              <span class="mavi-head-label">MCP</span>
+              {#if mcpTotalCount > 0}
+                <span
+                  class="gp-chip"
+                  data-kind="count"
+                  data-tone={mcpUnhealthyCount > 0 ? "warn" : "ok"}
+                >
+                  {mcpConnectedCount}/{mcpTotalCount}
+                </span>
+              {/if}
+            </button>
+          {/if}
           {#if record.target.kind === "local"}
             <button class="gp-icon-btn" aria-label="Open a terminal here" title="Open a shell in this thread's worktree, in the terminal dock" onclick={shellHere}>
               <SquareTerminal size={14} aria-hidden="true" />
@@ -705,6 +802,121 @@
       </div>
     </header>
 
+    {#if mcpDrawerOpen && record && !showNew}
+      <div class="mavi-mcp-drawer" data-testid="mavi-mcp-drawer" role="region" aria-label="MCP diagnostics">
+        <div class="flex items-center justify-between gap-2 mb-2">
+          <div class="flex items-center gap-2 min-w-0">
+            <Plug size={13} class="text-accent shrink-0" aria-hidden="true" />
+            <span class="text-xs font-semibold text-textPrimary">MCP diagnostics</span>
+            {#if mcpTotalCount > 0}
+              <span class="gp-chip" data-kind="count" data-tone={mcpUnhealthyCount > 0 ? "warn" : "ok"}>
+                {mcpConnectedCount} connected{mcpUnhealthyCount > 0 ? ` · ${mcpUnhealthyCount} unhealthy` : ""}
+              </span>
+            {/if}
+            {#if mcpInspector}
+              <span class="text-micro text-textMuted">
+                {mcpInspector.total_recorded} calls{mcpInspector.error_count > 0 ? ` · ${mcpInspector.error_count} errors` : ""}
+              </span>
+            {/if}
+          </div>
+          <div class="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              class="gp-icon-btn"
+              data-size="sm"
+              aria-label="Refresh MCP diagnostics"
+              title="Refresh recent MCP calls"
+              disabled={mcpLoading}
+              onclick={() => void refreshMcpDiagnostics()}
+            >
+              <RefreshCw size={12} class={mcpLoading ? "animate-spin" : ""} aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              class="gp-icon-btn"
+              data-size="sm"
+              aria-label="Close MCP diagnostics"
+              title="Close drawer"
+              onclick={() => (mcpDrawerOpen = false)}
+            >
+              <X size={12} aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+
+        {#if mcpServers.length > 0}
+          <div class="flex flex-wrap items-center gap-1.5 mb-2.5">
+            {#if mcpServerFilter}
+              <button
+                type="button"
+                class="gp-chip"
+                data-kind="label"
+                data-tone="neutral"
+                onclick={() => (mcpServerFilter = null)}
+              >
+                All servers
+              </button>
+            {/if}
+            {#each mcpServers as srv (srv.name)}
+              {@const healthy = srv.status.toLowerCase() === "connected"}
+              <button
+                type="button"
+                class="gp-chip"
+                data-kind="label"
+                data-tone={healthy ? "ok" : "warn"}
+                data-active={mcpServerFilter === srv.name ? "true" : undefined}
+                title={srv.source ? `${srv.name} (${srv.status} · ${srv.source})` : `${srv.name} (${srv.status})`}
+                onclick={() => (mcpServerFilter = mcpServerFilter === srv.name ? null : srv.name)}
+              >
+                {#if healthy}
+                  <CheckCircle2 size={10} aria-hidden="true" />
+                {:else}
+                  <AlertTriangle size={10} aria-hidden="true" />
+                {/if}
+                <span>{srv.name}</span>
+                {#if !healthy}
+                  <span class="opacity-65">· {srv.status}</span>
+                {/if}
+              </button>
+            {/each}
+          </div>
+        {/if}
+
+        {#if mcpError}
+          <p class="text-meta text-danger" role="alert">{mcpError}</p>
+        {:else if mcpLoading && !mcpInspector}
+          <p class="text-meta text-textMuted">Loading recent MCP calls…</p>
+        {:else if mcpFilteredEntries.length === 0}
+          <p class="text-meta text-textMuted">
+            {mcpServerFilter ? `No recent MCP calls matching “${mcpServerFilter}”.` : "No recent MCP tool calls recorded yet."}
+          </p>
+        {:else}
+          <div class="mavi-mcp-list">
+            {#each mcpFilteredEntries.slice(0, 20) as entry (entry.seq)}
+              <div class="mavi-mcp-row flex items-center gap-2 text-micro">
+                <span class="font-mono text-textPrimary truncate flex-1 min-w-0" title={entry.tool_name}>
+                  {entry.tool_name}
+                </span>
+                <span class="font-mono text-textMuted shrink-0">{entry.latency_ms} ms</span>
+                <span class="font-mono text-textMuted shrink-0">{formatPayloadBytes(entry.payload_bytes)}</span>
+                {#if !entry.ok}
+                  <span class="gp-chip shrink-0" data-kind="label" data-tone="danger" title={entry.error ?? "Tool call failed"}>
+                    Error
+                  </span>
+                {:else if entry.deadline_expired}
+                  <span class="gp-chip shrink-0" data-kind="label" data-tone="warn">Deadline</span>
+                {:else if entry.truncated}
+                  <span class="gp-chip shrink-0" data-kind="label" data-tone="warn">Truncated</span>
+                {:else}
+                  <span class="gp-chip shrink-0" data-kind="label" data-tone="ok">OK</span>
+                {/if}
+              </div>
+            {/each}
+          </div>
+        {/if}
+      </div>
+    {/if}
+
     {#if showNew}
       <div class="flex-1 overflow-y-auto flex justify-center items-start mavi-new-wrap">
         <div class="mavi-new-inner w-full flex flex-col items-center gap-6">
@@ -754,6 +966,7 @@
           workSummary={record.workSummary ?? null}
           summarizing={!!maviStore.summarizing[record.key]}
           summaryError={maviStore.summaryErrors[record.key] ?? null}
+          {scrollToTurn}
           onRegenerateSummary={() =>
             void maviStore.summarize(record.key, {
               engine: maviPrefs.summaryEngine,
@@ -797,6 +1010,8 @@
             textSize={maviPrefs.textSize}
             repoPath={root ?? $currentRepoPath}
             touchedFiles={summary?.touched ?? []}
+            skills={composerSkills}
+            cliCommands={composerCliCommands}
             {pendingHandoff}
             onConfirmHandoff={confirmHandoff}
             onDismissHandoff={() => (pendingHandoff = null)}
@@ -943,5 +1158,22 @@
   .mavi-drop-overlay {
     border: 2px dashed rgb(var(--c-accent) / 0.65);
     background: rgb(var(--c-accent) / 0.08);
+  }
+  .mavi-mcp-drawer {
+    padding: 10px 14px;
+    background: rgb(var(--c-surface) / 0.9);
+    border-bottom: 1px solid var(--gp-edge-soft);
+  }
+  .mavi-mcp-list {
+    max-height: 11rem;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .mavi-mcp-row {
+    padding: 4px 6px;
+    border-radius: var(--gp-r-sm);
+    background: rgb(var(--c-background) / 0.65);
   }
 </style>

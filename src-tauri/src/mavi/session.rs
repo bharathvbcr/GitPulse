@@ -121,6 +121,18 @@ pub struct MaviSummary {
     /// How the last turn ended: `ok`, `failed`, or `interrupted` (by the
     /// person). Lets the rail say "Failed" for a thread no page has replayed.
     pub last_turn: Option<String>,
+    /// Number of CLI slash commands reported in the latest `system/init`.
+    #[serde(default)]
+    pub command_count: usize,
+    /// Number of skills reported in the latest `system/init`.
+    #[serde(default)]
+    pub skill_count: usize,
+    /// Number of connected MCP servers reported in the latest `system/init`.
+    #[serde(default)]
+    pub mcp_connected_count: usize,
+    /// Number of non-connected (failed / needs-auth / error) MCP servers in `system/init`.
+    #[serde(default)]
+    pub mcp_unhealthy_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -148,6 +160,7 @@ struct LineOutcome {
     mode_entry: Option<MaviEntry>,
     dirty: bool,
     turn_ended: Option<(Option<Fingerprint>, u32)>,
+    turn_fts_doc: Option<crate::ledger::transcript_fts::ProvenanceDoc>,
     mode_reply: Option<(SummaryReply, Result<MaviSummary, String>)>,
 }
 
@@ -189,6 +202,18 @@ struct Core {
     /// started itself (a background task reporting back), which never pass
     /// through `Working`. The notifier counts them (`super::alerts::step`).
     turn_ends: u64,
+    command_count: usize,
+    skill_count: usize,
+    mcp_connected_count: usize,
+    mcp_unhealthy_count: usize,
+    /// Hash of the last `system/init` capability payload stored in the replay
+    /// ring; identical subsequent `system/init` frames strip capability arrays.
+    last_capability_hash: Option<u64>,
+    /// Redacted user prompt for the currently active turn (indexed at turn end).
+    current_turn_user: String,
+    /// Finalized, redacted assistant text blocks for the active turn.
+    current_turn_assistant: Vec<String>,
+    current_turn_assistant_bytes: usize,
 }
 
 /// Builds a fresh `Command` to re-establish a dropped SSH session, passing the
@@ -234,6 +259,10 @@ pub(crate) struct Session {
     /// (`super::alerts`). Its own lock, taken before `core` and held while
     /// offering, so the hub hears status changes in the order they happened.
     alert: Mutex<super::alerts::Tracker>,
+    /// Repository root whose `.devcouncil/transcript_fts.sqlite` receives
+    /// turn-end FTS documents (`Local { root }` for local sessions, or the
+    /// active workspace repo path for SSH sessions).
+    fts_repo_path: Mutex<Option<String>>,
     emit: Emit,
 }
 
@@ -315,6 +344,10 @@ impl Session {
         let now = now_ms();
         let (stdin_tx, stdin_rx) = mpsc::channel::<String>();
         let reg_arc = Arc::new(registration);
+        let default_fts_repo = match &target {
+            MaviTarget::Local { root } => Some(root.clone()),
+            MaviTarget::Ssh { .. } => None,
+        };
         let session = Arc::new(Session {
             id,
             backend: MaviBackend::Claude,
@@ -356,8 +389,17 @@ impl Session {
                 reconnecting: false,
                 last_turn: None,
                 turn_ends: 0,
+                command_count: 0,
+                skill_count: 0,
+                mcp_connected_count: 0,
+                mcp_unhealthy_count: 0,
+                last_capability_hash: None,
+                current_turn_user: String::new(),
+                current_turn_assistant: Vec::new(),
+                current_turn_assistant_bytes: 0,
             }),
             alert: Mutex::new(super::alerts::Tracker::default()),
+            fts_repo_path: Mutex::new(default_fts_repo),
             emit,
         });
         // Earlier turns of a resumed conversation go first in the ring, so a
@@ -456,6 +498,10 @@ impl Session {
         ctrl_tx: tokio::sync::mpsc::UnboundedSender<super::codex::BackendControl>,
     ) -> Result<(Arc<Session>, mpsc::Sender<Msg>), String> {
         let now = now_ms();
+        let default_fts_repo = match &target {
+            MaviTarget::Local { root } => Some(root.clone()),
+            MaviTarget::Ssh { .. } => None,
+        };
         let session = Arc::new(Session {
             id,
             backend,
@@ -497,8 +543,17 @@ impl Session {
                 reconnecting: false,
                 last_turn: None,
                 turn_ends: 0,
+                command_count: 0,
+                skill_count: 0,
+                mcp_connected_count: 0,
+                mcp_unhealthy_count: 0,
+                last_capability_hash: None,
+                current_turn_user: String::new(),
+                current_turn_assistant: Vec::new(),
+                current_turn_assistant_bytes: 0,
             }),
             alert: Mutex::new(super::alerts::Tracker::default()),
+            fts_repo_path: Mutex::new(default_fts_repo),
             emit,
         });
         let (tx, rx) = mpsc::channel::<Msg>();
@@ -705,6 +760,23 @@ impl Session {
         }
     }
 
+    /// Sets the local workspace repository path whose FTS5 store receives
+    /// turn-end documents for this session (used for SSH sessions).
+    pub(crate) fn set_fts_repo_path(&self, repo_path: Option<String>) {
+        *self.fts_repo_path.lock().unwrap_or_else(|p| p.into_inner()) = repo_path;
+    }
+
+    fn enqueue_turn_fts(&self, doc: crate::ledger::transcript_fts::ProvenanceDoc) {
+        let repo_path = self
+            .fts_repo_path
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(repo) = repo_path {
+            crate::ledger::transcript_fts::enqueue_mavi_turn_doc(&repo, doc);
+        }
+    }
+
     pub(crate) fn summary(&self) -> MaviSummary {
         let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
         self.summary_of(&core)
@@ -729,6 +801,10 @@ impl Session {
             exit: core.exit.clone(),
             exit_ok: core.exit_ok,
             last_turn: core.last_turn.clone(),
+            command_count: core.command_count,
+            skill_count: core.skill_count,
+            mcp_connected_count: core.mcp_connected_count,
+            mcp_unhealthy_count: core.mcp_unhealthy_count,
         }
     }
 
@@ -914,6 +990,9 @@ impl Session {
             core.no_repo = baseline_note == Some("no_repo");
             core.interrupting = false;
             core.last_activity_ms = now_ms();
+            core.current_turn_user = dc_redact::redact_secrets(text.trim_end());
+            core.current_turn_assistant.clear();
+            core.current_turn_assistant_bytes = 0;
             core.turns
         };
         let mut note = json!({
@@ -1200,6 +1279,9 @@ impl Session {
                         batch.push(mode_entry);
                     }
                     status_dirty |= outcome.dirty;
+                    if let Some(doc) = outcome.turn_fts_doc {
+                        self.enqueue_turn_fts(doc);
+                    }
                     if let Some((baseline, turn)) = outcome.turn_ended {
                         self.flush(&mut batch, &mut status_dirty);
                         self.finish_turn(baseline, turn);
@@ -1410,12 +1492,13 @@ impl Session {
     /// `mavi_mode` entry produced on the processor thread, whether the summary
     /// changed, whether a turn just ended, and any pending mode-switch reply.
     fn take_line(&self, line: String) -> LineOutcome {
-        let prepared = wire::prepare(line);
+        let mut prepared = wire::prepare(line);
         let mut core = self.core.lock().unwrap_or_else(|p| p.into_inner());
         core.last_activity_ms = now_ms();
         core.reconnecting = false;
         let mut dirty = false;
         let mut turn_ended = None;
+        let mut turn_fts_doc = None;
         let mut confirmed_mode: Option<String> = None;
         let mut pending_reply: Option<(SummaryReply, Result<(), String>)> = None;
         let mut mode_reply = None;
@@ -1461,6 +1544,43 @@ impl Session {
                 let baseline = core.baseline.take();
                 core.finishing = baseline.is_some();
                 turn_ended = Some((baseline, core.turns));
+                let turn_user = std::mem::take(&mut core.current_turn_user);
+                let turn_assistant = std::mem::take(&mut core.current_turn_assistant);
+                core.current_turn_assistant_bytes = 0;
+                if core.turns > 0 && (!turn_user.trim().is_empty() || !turn_assistant.is_empty()) {
+                    let mut body = String::new();
+                    if !turn_user.trim().is_empty() {
+                        body.push_str("User: ");
+                        body.push_str(turn_user.trim());
+                    }
+                    if !turn_assistant.is_empty() {
+                        if !body.is_empty() {
+                            body.push('\n');
+                        }
+                        body.push_str("Assistant: ");
+                        body.push_str(&turn_assistant.join("\n"));
+                    }
+                    let max_bytes = crate::ledger::transcript_fts::MAX_TURN_BODY_BYTES;
+                    if body.len() > max_bytes {
+                        let mut end = max_bytes;
+                        while end > 0 && !body.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        body.truncate(end);
+                    }
+                    let session_id = core
+                        .conversation_id
+                        .clone()
+                        .unwrap_or_else(|| self.id.clone());
+                    turn_fts_doc = Some(crate::ledger::transcript_fts::ProvenanceDoc {
+                        doc_id: format!("mavi:{session_id}:t{}", core.turns),
+                        source_kind: "mavi_transcript".to_owned(),
+                        session_id,
+                        file_path: Some(format!("turn:{}", core.turns)),
+                        timestamp: crate::ledger::ids::iso8601_utc(core.last_activity_ms),
+                        body,
+                    });
+                }
                 if let Some(cost) = prepared
                     .value
                     .as_ref()
@@ -1475,6 +1595,30 @@ impl Session {
                 if core.conversation_id.as_deref() != Some(session_id) {
                     core.conversation_id = Some(session_id.clone());
                     dirty = true;
+                }
+                if let Some(value) = prepared.value.as_mut() {
+                    if let Some(counts) = wire::init_capability_counts(value) {
+                        if core.command_count != counts.command_count
+                            || core.skill_count != counts.skill_count
+                            || core.mcp_connected_count != counts.mcp_connected_count
+                            || core.mcp_unhealthy_count != counts.mcp_unhealthy_count
+                        {
+                            core.command_count = counts.command_count;
+                            core.skill_count = counts.skill_count;
+                            core.mcp_connected_count = counts.mcp_connected_count;
+                            core.mcp_unhealthy_count = counts.mcp_unhealthy_count;
+                            dirty = true;
+                        }
+                    }
+                    if let Some(hash) = wire::init_capability_hash(value) {
+                        if core.last_capability_hash == Some(hash) {
+                            if wire::strip_init_capabilities(value) {
+                                prepared.text = value.to_string();
+                            }
+                        } else {
+                            core.last_capability_hash = Some(hash);
+                        }
+                    }
                 }
             }
             Signal::ControlResponse {
@@ -1566,6 +1710,7 @@ impl Session {
             mode_entry,
             dirty,
             turn_ended,
+            turn_fts_doc,
             mode_reply,
         }
     }
@@ -1577,6 +1722,18 @@ impl Session {
             Some("assistant") => {
                 let blocks = value.pointer("/message/content").and_then(Value::as_array);
                 for block in blocks.into_iter().flatten() {
+                    if block.get("type").and_then(Value::as_str) == Some("text") {
+                        if let Some(text) = block.get("text").and_then(Value::as_str) {
+                            let clean = text.trim();
+                            let max_bytes = crate::ledger::transcript_fts::MAX_TURN_BODY_BYTES;
+                            if !clean.is_empty() && core.current_turn_assistant_bytes < max_bytes {
+                                let redacted = dc_redact::redact_secrets(clean);
+                                core.current_turn_assistant_bytes += redacted.len();
+                                core.current_turn_assistant.push(redacted);
+                            }
+                        }
+                        continue;
+                    }
                     if block.get("type").and_then(Value::as_str) != Some("tool_use") {
                         continue;
                     }
@@ -3325,6 +3482,211 @@ done
         assert!(crate::test_support::wait_until(
             Duration::from_secs(5),
             || { session.summary().phase == MaviPhase::Ended }
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn init_capabilities_deduplicate_in_replay_and_update_summary_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut git = Command::new("git");
+        assert!(crate::test_support::pin_git(&mut git)
+            .args(["init", "-q"])
+            .current_dir(root)
+            .status_locked()
+            .unwrap()
+            .success());
+        crate::test_support::trust_repo(root);
+        let root_text = root.to_string_lossy().into_owned();
+
+        let script = r#"read turn1
+echo '{"type":"system","subtype":"init","session_id":"11111111-1111-1111-1111-111111111111","slash_commands":["compact","review"],"skills":["deep-research"],"mcp_servers":[{"name":"devmap","status":"connected","source":"project"},{"name":"sentry","status":"failed","source":"user"}],"plugins":[{"name":"superpowers","path":"/Users/alice/secret","version":"1.0"}]}'
+echo '{"type":"result","subtype":"success","total_cost_usd":0.01}'
+read turn2
+echo '{"type":"system","subtype":"init","session_id":"11111111-1111-1111-1111-111111111111","slash_commands":["compact","review"],"skills":["deep-research"],"mcp_servers":[{"name":"devmap","status":"connected","source":"project"},{"name":"sentry","status":"failed","source":"user"}],"plugins":[{"name":"superpowers","path":"/Users/alice/secret","version":"1.0"}]}'
+echo '{"type":"result","subtype":"success","total_cost_usd":0.02}'
+read turn3
+echo '{"type":"system","subtype":"init","session_id":"11111111-1111-1111-1111-111111111111","slash_commands":["compact","review","plan"],"skills":["deep-research"],"mcp_servers":[{"name":"devmap","status":"connected","source":"project"},{"name":"sentry","status":"connected","source":"user"}]}'
+echo '{"type":"result","subtype":"success","total_cost_usd":0.03}'
+read never
+"#;
+        let mut command = Command::new("sh");
+        command.args(["-c", script]).current_dir(root);
+        let (emit, _seen) = collector();
+        let session = Session::spawn(
+            "cap-test".into(),
+            MaviTarget::Local { root: root_text },
+            "ask".into(),
+            None,
+            command,
+            emit,
+            super::super::history::History::default(),
+        )
+        .unwrap();
+
+        session.send("first").unwrap();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || session.summary().phase == MaviPhase::Idle && session.summary().turns == 1
+        ));
+        let s1 = session.summary();
+        assert_eq!(s1.command_count, 2);
+        assert_eq!(s1.skill_count, 1);
+        assert_eq!(s1.mcp_connected_count, 1);
+        assert_eq!(s1.mcp_unhealthy_count, 1);
+
+        session.send("second").unwrap();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || session.summary().phase == MaviPhase::Idle && session.summary().turns == 2
+        ));
+
+        session.send("third").unwrap();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || session.summary().phase == MaviPhase::Idle && session.summary().turns == 3
+        ));
+        let s3 = session.summary();
+        assert_eq!(s3.command_count, 3);
+        assert_eq!(s3.skill_count, 1);
+        assert_eq!(s3.mcp_connected_count, 2);
+        assert_eq!(s3.mcp_unhealthy_count, 0);
+
+        let (entries, _) = session.replay(0);
+        let init_frames: Vec<Value> = entries
+            .iter()
+            .filter_map(|e| serde_json::from_str::<Value>(&e.line).ok())
+            .filter(|v| v["type"] == "system" && v["subtype"] == "init")
+            .collect();
+        assert_eq!(init_frames.len(), 3);
+        // First init retains sanitized capabilities and strips plugin path.
+        assert!(init_frames[0].get("slash_commands").is_some());
+        assert!(init_frames[0]["plugins"][0].get("path").is_none());
+        // Second identical init strips capability arrays from replay ring.
+        assert!(init_frames[1].get("slash_commands").is_none());
+        assert!(init_frames[1].get("skills").is_none());
+        assert!(init_frames[1].get("mcp_servers").is_none());
+        assert!(init_frames[1].get("plugins").is_none());
+        // Third changed init re-emits updated capability arrays.
+        assert_eq!(
+            init_frames[2]["slash_commands"].as_array().map(Vec::len),
+            Some(3)
+        );
+
+        session.stop();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || session.summary().phase == MaviPhase::Ended
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn turn_end_fts_ingestion_indexes_local_and_ssh_turns_with_redaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let mut git = Command::new("git");
+        assert!(crate::test_support::pin_git(&mut git)
+            .args(["init", "-q"])
+            .current_dir(&root)
+            .status_locked()
+            .unwrap()
+            .success());
+        crate::test_support::trust_repo(&root);
+        let root_text = root.to_string_lossy().into_owned();
+        let secret = format!("{}_{}", "ghp", "1234567890abcdefghijklmnopqrstuvwxyz");
+
+        let script = r#"read turn1
+echo '{"type":"system","subtype":"init","session_id":"22222222-2222-2222-2222-222222222222"}'
+echo '{"type":"assistant","message":{"id":"m1","content":[{"type":"text","text":"Resolved the oauth_pkce_verifier mismatch in auth.rs."}]}}'
+echo '{"type":"result","subtype":"success","total_cost_usd":0.01}'
+read never
+"#;
+        let mut command = Command::new("sh");
+        command.args(["-c", script]).current_dir(&root);
+        let (emit, _seen) = collector();
+        let local_session = Session::spawn(
+            "fts-local".into(),
+            MaviTarget::Local {
+                root: root_text.clone(),
+            },
+            "ask".into(),
+            None,
+            command,
+            emit,
+            super::super::history::History::default(),
+        )
+        .unwrap();
+
+        local_session
+            .send(&format!("Please debug auth with token={secret}"))
+            .unwrap();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || local_session.summary().phase == MaviPhase::Idle
+                && local_session.summary().turns == 1
+        ));
+
+        // Also verify SSH target indexing when workspace repo path is configured.
+        let ssh_script = r#"read turn1
+echo '{"type":"system","subtype":"init","session_id":"33333333-3333-3333-3333-333333333333"}'
+echo '{"type":"assistant","message":{"id":"m2","content":[{"type":"text","text":"Restarted remote_worker_supervisor daemon."}]}}'
+echo '{"type":"result","subtype":"success","total_cost_usd":0.01}'
+read never
+"#;
+        let mut ssh_cmd = Command::new("sh");
+        ssh_cmd.args(["-c", ssh_script]).current_dir(&root);
+        let (emit_ssh, _seen_ssh) = collector();
+        let ssh_session = Session::spawn(
+            "fts-ssh".into(),
+            MaviTarget::Ssh {
+                host: "devbox".into(),
+                dir: "/srv/app".into(),
+            },
+            "ask".into(),
+            None,
+            ssh_cmd,
+            emit_ssh,
+            super::super::history::History::default(),
+        )
+        .unwrap();
+        ssh_session.set_fts_repo_path(Some(root_text.clone()));
+        ssh_session.send("Check remote worker").unwrap();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || ssh_session.summary().phase == MaviPhase::Idle && ssh_session.summary().turns == 1
+        ));
+
+        crate::ledger::transcript_fts::flush_fts_writer_for_test(&root_text);
+        let db = crate::ledger::transcript_fts::fts_db_path(&root_text);
+        let store = crate::ledger::transcript_fts::TranscriptFtsStore::open(&db).unwrap();
+
+        let local_hits = store.search("oauth_pkce_verifier", 10).unwrap();
+        assert_eq!(local_hits.len(), 1);
+        assert_eq!(local_hits[0].source_kind, "mavi_transcript");
+        assert_eq!(
+            local_hits[0].session_id,
+            "22222222-2222-2222-2222-222222222222"
+        );
+        assert_eq!(local_hits[0].file_path.as_deref(), Some("turn:1"));
+        assert!(!local_hits[0].snippet.contains(&secret));
+
+        let ssh_hits = store.search("remote_worker_supervisor", 10).unwrap();
+        assert_eq!(ssh_hits.len(), 1);
+        assert_eq!(ssh_hits[0].source_kind, "mavi_transcript");
+        assert_eq!(
+            ssh_hits[0].session_id,
+            "33333333-3333-3333-3333-333333333333"
+        );
+        assert_eq!(ssh_hits[0].file_path.as_deref(), Some("turn:1"));
+
+        local_session.stop();
+        ssh_session.stop();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || local_session.summary().phase == MaviPhase::Ended
+                && ssh_session.summary().phase == MaviPhase::Ended
         ));
     }
 }

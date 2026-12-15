@@ -35,6 +35,10 @@ export interface MaviSummary {
   readonly exit_ok: boolean;
   /** How the last turn ended: "ok", "failed" or "interrupted"; null before any. */
   readonly last_turn: string | null;
+  readonly command_count: number;
+  readonly skill_count: number;
+  readonly mcp_connected_count: number;
+  readonly mcp_unhealthy_count: number;
 }
 
 export interface MaviEntry {
@@ -259,6 +263,26 @@ export interface TurnFiles {
   readonly reason: string | null;
 }
 
+export interface MaviMcpServer {
+  readonly name: string;
+  readonly status: string;
+  readonly source?: string;
+}
+
+export interface MaviPluginInfo {
+  readonly name: string;
+  readonly source?: string;
+  readonly version?: string;
+}
+
+export interface CachedRepoCapabilities {
+  readonly slashCommands: string[];
+  readonly skills: string[];
+  readonly mcpServers: MaviMcpServer[];
+  readonly plugins: MaviPluginInfo[];
+  readonly updatedAt: number;
+}
+
 export interface ThreadState {
   items: TimelineItem[];
   /** The newest turn number seen. */
@@ -268,6 +292,14 @@ export interface ThreadState {
   permissionMode: string | null;
   cwd: string | null;
   agentVersion: string | null;
+  /** Live CLI slash commands reported by `system/init`. */
+  slashCommands: string[];
+  /** Live thread skills reported by `system/init`. */
+  skills: string[];
+  /** Live MCP server statuses reported by `system/init`. */
+  mcpServers: MaviMcpServer[];
+  /** Live sanitized plugin descriptors reported by `system/init`. */
+  plugins: MaviPluginInfo[];
   /** The agent's one-line account of what it is doing now. */
   activity: string | null;
   /** Cumulative cost the agent last reported. */

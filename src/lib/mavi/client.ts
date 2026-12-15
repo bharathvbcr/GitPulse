@@ -59,6 +59,8 @@ export interface StartRequest {
   resume?: string;
   /** The page's `ThreadRecord.key`: names the thread that owns terminal tabs its agent starts. */
   threadKey?: string;
+  /** Local workspace repo path for indexing SSH session turns into the workspace FTS5 store. */
+  workspaceRepoPath?: string;
 }
 
 export type Probe = MaviProbe;

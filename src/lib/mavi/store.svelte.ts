@@ -7,7 +7,10 @@
  * summary (`mavi-status`), so the rail never has to replay a thread it is not
  * showing.
  */
+import { get } from "svelte/store";
+import { currentRepoPath } from "../stores/repoStore";
 import { applyLine, continueInNewSession, emptyThread } from "./reduce";
+import { writeCachedCapabilities } from "./capabilityCache";
 import { fallbackTitleForAttachments, mergeAttachments, toAttachmentInputs } from "./attachments";
 import { changedPaths } from "./files";
 import {
@@ -509,7 +512,27 @@ class MaviStore {
     }
     const timeline = this.timelines[record.key];
     if (!timeline) return;
-    for (const entry of entries) applyLine(timeline, entry.line, entry.seq, entry.at_ms ?? null);
+    let sawInit = false;
+    for (const entry of entries) {
+      if (!sawInit && entry.line.includes('"init"')) sawInit = true;
+      applyLine(timeline, entry.line, entry.seq, entry.at_ms ?? null);
+    }
+    if (sawInit) this.#cacheCapabilities(record, timeline);
+  }
+
+  #cacheCapabilities(record: ThreadRecord, timeline: ThreadState): void {
+    if (
+      timeline.slashCommands.length === 0 &&
+      timeline.skills.length === 0 &&
+      timeline.mcpServers.length === 0 &&
+      timeline.plugins.length === 0
+    ) {
+      return;
+    }
+    const repoPath = record.target.kind === "local" ? record.target.root : get(currentRepoPath);
+    if (repoPath) {
+      writeCachedCapabilities(repoPath, timeline);
+    }
   }
 
   /**
@@ -567,17 +590,26 @@ class MaviStore {
       const buffered = this.#buffer.get(record.key) ?? [];
       this.#buffer.delete(record.key);
       const live = this.timelines[record.key];
-      if (live) for (const entry of buffered) applyLine(live, entry.line, entry.seq, entry.at_ms ?? null);
+      if (live) {
+        for (const entry of buffered) applyLine(live, entry.line, entry.seq, entry.at_ms ?? null);
+        this.#cacheCapabilities(record, live);
+      }
     }
   }
 
   async create(options: NewThreadOptions): Promise<string> {
     // Bound before the first await: focus may move to another pane while the agent starts.
     const paneId = options.paneId ?? this.focusedPaneId;
+    const activeWorkspace = get(currentRepoPath)?.trim() || undefined;
     const request: StartRequest =
       options.target.kind === "local"
         ? { repoPath: options.target.repoPath, mode: options.mode }
-        : { host: options.target.host, dir: options.target.dir, mode: options.mode };
+        : {
+            host: options.target.host,
+            dir: options.target.dir,
+            mode: options.mode,
+            ...(activeWorkspace ? { workspaceRepoPath: activeWorkspace } : {}),
+          };
     if (options.acknowledged) request.acknowledged = true;
     if (options.model) request.model = options.model;
     // The key exists before the agent does: the host names the agent's tabs by it.
@@ -624,10 +656,16 @@ class MaviStore {
   async resume(key: string, acknowledged = false): Promise<void> {
     const record = this.record(key);
     if (!record) return;
+    const activeWorkspace = get(currentRepoPath)?.trim() || undefined;
     const base: StartRequest =
       record.target.kind === "local"
         ? { repoPath: record.target.root, mode: record.mode as MaviModeId }
-        : { host: record.target.host, dir: record.target.dir, mode: record.mode as MaviModeId };
+        : {
+            host: record.target.host,
+            dir: record.target.dir,
+            mode: record.mode as MaviModeId,
+            ...(activeWorkspace ? { workspaceRepoPath: activeWorkspace } : {}),
+          };
     if (record.conversationId) base.resume = record.conversationId;
     if (record.model) base.model = record.model;
     if (acknowledged) base.acknowledged = true;

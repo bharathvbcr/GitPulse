@@ -21,6 +21,7 @@
     TriangleAlert,
   } from "@lucide/svelte";
   import { MAVI_SSH_MODES, maviClient, type MaviModeId, type Probe } from "../../mavi/client";
+  import { readCachedCapabilities } from "../../mavi/capabilityCache";
   import { maviStore } from "../../mavi/store.svelte";
   import { maviPrefs } from "../../mavi/prefs.svelte";
   import {
@@ -262,8 +263,17 @@
     else if (activeTrigger.kind === "&") ensureAgentCatalogs();
   });
 
+  let cachedCapabilities = $derived(readCachedCapabilities($currentRepoPath));
+
   let slashCommands = $derived(
-    activeTrigger?.kind === "/" ? filterSlashCommands(activeTrigger.query, { inThread: false, working: false }) : [],
+    activeTrigger?.kind === "/"
+      ? filterSlashCommands(activeTrigger.query, {
+          inThread: false,
+          working: false,
+          skills: cachedCapabilities?.skills,
+          cliCommands: cachedCapabilities?.slashCommands,
+        })
+      : [],
   );
   let matchedFiles = $derived(
     activeTrigger?.kind === "@" ? filterRepoFiles(repoFiles, activeTrigger.query) : [],

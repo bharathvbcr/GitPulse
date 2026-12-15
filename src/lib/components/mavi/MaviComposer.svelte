@@ -58,6 +58,8 @@
     textSize = "md",
     repoPath = null,
     touchedFiles = [],
+    skills = [],
+    cliCommands = [],
     pendingHandoff = null,
     onSend,
     onStop,
@@ -91,6 +93,8 @@
     textSize?: "sm" | "md" | "lg";
     repoPath?: string | null;
     touchedFiles?: readonly string[];
+    skills?: readonly string[];
+    cliCommands?: readonly string[];
     pendingHandoff?: { agent: "claude" | "agy"; model: string | null } | null;
     onSend: (text: string, attachments?: readonly MaviAttachmentDraft[]) => Promise<void>;
     onStop: () => Promise<void>;
@@ -158,7 +162,14 @@
   });
 
   let slashCommands = $derived(
-    activeTrigger?.kind === "/" ? filterSlashCommands(activeTrigger.query, { inThread: true, working }) : [],
+    activeTrigger?.kind === "/"
+      ? filterSlashCommands(activeTrigger.query, {
+          inThread: true,
+          working,
+          skills,
+          cliCommands,
+        })
+      : [],
   );
   let matchedFiles = $derived(
     activeTrigger?.kind === "@" ? filterRepoFiles(repoFiles, activeTrigger.query, touchedFiles) : [],

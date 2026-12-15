@@ -426,8 +426,13 @@ pub fn initialize(repo_path: &str, open_repos: &[String]) -> Result<InitReport, 
         }
     }
 
+    let repo_str = repo.to_string_lossy().into_owned();
+    // Bounded background backfill of historical Claude JSONL transcripts,
+    // ledger events, and turn checkpoints on workspace open.
+    crate::ledger::transcript_fts::enqueue_repo_backfill(&repo_str);
+
     Ok(InitReport {
-        repo: repo.to_string_lossy().into_owned(),
+        repo: repo_str,
         state_dir: state_dir.to_string_lossy().into_owned(),
         exclude,
         workspace_registry,

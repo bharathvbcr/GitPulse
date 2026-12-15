@@ -59,6 +59,7 @@
   let customizeOpen = $state(false);
   let focusPath = $state<string | null>(null);
   let focusTurn = $state<number | null>(null);
+  let turnJump = $state<{ key: string; turn: number; nonce: number } | null>(null);
   let initError = $state<string | null>(null);
   let endDialogOpen = $state(false);
   let endDialogTarget = $state<EndRequest | null>(null);
@@ -205,11 +206,16 @@
     paneRefs[maviStore.focusedPaneId]?.startFreshThread();
   }
 
-  async function open(key: string) {
+  async function open(key: string, turn?: number | null) {
     focusPath = null;
     focusTurn = null;
     await maviStore.open(key);
     paneRefs[maviStore.focusedPaneId]?.resetView();
+    if (typeof turn === "number" && turn > 0) {
+      turnJump = { key, turn, nonce: (turnJump?.nonce ?? 0) + 1 };
+    } else {
+      turnJump = null;
+    }
   }
 
   async function openInSplit(key: string | null = null) {
@@ -354,6 +360,7 @@
           showRailToggle={index === 0}
           {railOpen}
           {changesOpen}
+          scrollToTurn={turnJump && pane.key === turnJump.key ? { turn: turnJump.turn, nonce: turnJump.nonce } : null}
           headerExtra={index === maviStore.panes.length - 1 ? customize : undefined}
           onFocus={() => maviStore.focusPane(pane.id)}
           onToggleRail={() => (railOpen = !railOpen)}

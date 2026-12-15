@@ -170,6 +170,10 @@ pub struct StartRequest {
     /// Custom BYO ACP launcher profile id in `tools.json` when `backend == Acp`.
     #[serde(default)]
     launcher_id: Option<String>,
+    /// Optional local workspace repository path for indexing SSH session turns
+    /// into that repository's FTS5 transcript store.
+    #[serde(default)]
+    workspace_repo_path: Option<String>,
 }
 
 /// The owner key a local agent orchestrates as, from the page's thread key:
@@ -541,7 +545,7 @@ fn start(
                     })
                 }
             };
-            Session::spawn_with_reconnect(
+            let session = Session::spawn_with_reconnect(
                 id.clone(),
                 target,
                 mode,
@@ -550,7 +554,18 @@ fn start(
                 emit,
                 history,
                 reconnect,
-            )?
+            )?;
+            if let Some(ws_repo) = request
+                .workspace_repo_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if matches!(session.target, MaviTarget::Ssh { .. }) && Path::new(ws_repo).is_dir() {
+                    session.set_fts_repo_path(Some(ws_repo.to_owned()));
+                }
+            }
+            session
         }
         MaviBackend::Codex => {
             let (approval_policy, sandbox_mode) =

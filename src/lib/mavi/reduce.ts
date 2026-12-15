@@ -22,6 +22,8 @@ import type {
   MaviAttachmentInfo,
   MaviAttachmentKind,
   MaviHunk,
+  MaviMcpServer,
+  MaviPluginInfo,
   ThinkingItem,
   ThreadState,
   TimelineItem,
@@ -43,6 +45,10 @@ export function emptyThread(): ThreadState {
     permissionMode: null,
     cwd: null,
     agentVersion: null,
+    slashCommands: [],
+    skills: [],
+    mcpServers: [],
+    plugins: [],
     activity: null,
     costUsd: 0,
     backgroundTasks: [],
@@ -459,6 +465,18 @@ function onSystem(state: ThreadState, line: Json, s: Scratch): void {
       state.permissionMode = str(line.permissionMode) ?? state.permissionMode;
       state.cwd = str(line.cwd) ?? state.cwd;
       state.agentVersion = str(line.claude_code_version) ?? state.agentVersion;
+      if (Array.isArray(line.slash_commands)) {
+        state.slashCommands = parseNameList(line.slash_commands);
+      }
+      if (Array.isArray(line.skills)) {
+        state.skills = parseNameList(line.skills);
+      }
+      if (Array.isArray(line.mcp_servers)) {
+        state.mcpServers = parseMcpServers(line.mcp_servers);
+      }
+      if (Array.isArray(line.plugins)) {
+        state.plugins = parsePlugins(line.plugins);
+      }
       break;
     case "task_summary":
       state.activity = str(line.detail);
@@ -495,6 +513,50 @@ function onSystem(state: ThreadState, line: Json, s: Scratch): void {
     default:
       break;
   }
+}
+
+function parseNameList(raw: readonly unknown[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    const clean = str(item)?.trim();
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+  }
+  return out;
+}
+
+function parseMcpServers(raw: readonly unknown[]): MaviMcpServer[] {
+  const out: MaviMcpServer[] = [];
+  for (const item of raw) {
+    const rec = obj(item);
+    if (!rec) continue;
+    const name = str(rec.name)?.trim();
+    if (!name) continue;
+    const status = str(rec.status)?.trim() || "unknown";
+    const source = str(rec.source)?.trim();
+    out.push(source ? { name, status, source } : { name, status });
+  }
+  return out;
+}
+
+function parsePlugins(raw: readonly unknown[]): MaviPluginInfo[] {
+  const out: MaviPluginInfo[] = [];
+  for (const item of raw) {
+    const rec = obj(item);
+    if (!rec) continue;
+    const name = str(rec.name)?.trim();
+    if (!name) continue;
+    const source = str(rec.source)?.trim();
+    const version = str(rec.version)?.trim();
+    out.push({
+      name,
+      ...(source ? { source } : {}),
+      ...(version ? { version } : {}),
+    });
+  }
+  return out;
 }
 
 function parseUserAttachments(raw: unknown): MaviAttachmentInfo[] {

@@ -25,6 +25,10 @@ function mavi(overrides: Partial<MaviSummary>): MaviSummary {
     exit: null,
     exit_ok: false,
     last_turn: null,
+    command_count: 0,
+    skill_count: 0,
+    mcp_connected_count: 0,
+    mcp_unhealthy_count: 0,
     ...overrides,
   };
 }

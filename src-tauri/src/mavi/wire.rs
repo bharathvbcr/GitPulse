@@ -1200,13 +1200,228 @@ fn cut_text(text: &str, max: usize) -> Option<String> {
     ))
 }
 
+/// Maximum number of slash commands or skills kept from `system/init`.
+const MAX_INIT_COMMAND_ITEMS: usize = 200;
+/// Maximum character length of a single slash command or skill name.
+const MAX_INIT_NAME_CHARS: usize = 120;
+/// Maximum number of MCP servers or plugins kept from `system/init`.
+const MAX_INIT_OBJECT_ITEMS: usize = 64;
+/// Maximum character length of MCP server / plugin metadata fields.
+const MAX_INIT_META_CHARS: usize = 160;
+
+/// Compact capability summary extracted from a slimmed `system/init` payload.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct InitCapabilityCounts {
+    pub command_count: usize,
+    pub skill_count: usize,
+    pub mcp_connected_count: usize,
+    pub mcp_unhealthy_count: usize,
+}
+
+fn sanitize_init_string(raw: &str, max_chars: usize) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let clean: String = trimmed
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(max_chars)
+        .collect();
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean)
+    }
+}
+
+fn slim_init_string_list(value: Option<&Value>) -> Option<Vec<Value>> {
+    let items = value?.as_array()?;
+    let mut out = Vec::with_capacity(items.len().min(MAX_INIT_COMMAND_ITEMS));
+    for item in items {
+        if out.len() >= MAX_INIT_COMMAND_ITEMS {
+            break;
+        }
+        if let Some(clean) = item
+            .as_str()
+            .and_then(|s| sanitize_init_string(s, MAX_INIT_NAME_CHARS))
+        {
+            out.push(Value::String(clean));
+        }
+    }
+    Some(out)
+}
+
+fn slim_init_mcp_servers(value: Option<&Value>) -> Option<Vec<Value>> {
+    let items = value?.as_array()?;
+    let mut out = Vec::with_capacity(items.len().min(MAX_INIT_OBJECT_ITEMS));
+    for item in items {
+        if out.len() >= MAX_INIT_OBJECT_ITEMS {
+            break;
+        }
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let Some(name) = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .and_then(|s| sanitize_init_string(s, MAX_INIT_META_CHARS))
+        else {
+            continue;
+        };
+        let status = obj
+            .get("status")
+            .and_then(Value::as_str)
+            .and_then(|s| sanitize_init_string(s, 64))
+            .unwrap_or_else(|| "unknown".to_owned());
+        let mut entry = serde_json::Map::new();
+        entry.insert("name".into(), Value::String(name));
+        entry.insert("status".into(), Value::String(status));
+        if let Some(source) = obj
+            .get("source")
+            .and_then(Value::as_str)
+            .and_then(|s| sanitize_init_string(s, 64))
+        {
+            entry.insert("source".into(), Value::String(source));
+        }
+        out.push(Value::Object(entry));
+    }
+    Some(out)
+}
+
+fn slim_init_plugins(value: Option<&Value>) -> Option<Vec<Value>> {
+    let items = value?.as_array()?;
+    let mut out = Vec::with_capacity(items.len().min(MAX_INIT_OBJECT_ITEMS));
+    for item in items {
+        if out.len() >= MAX_INIT_OBJECT_ITEMS {
+            break;
+        }
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let Some(name) = obj
+            .get("name")
+            .and_then(Value::as_str)
+            .and_then(|s| sanitize_init_string(s, MAX_INIT_META_CHARS))
+        else {
+            continue;
+        };
+        // Local filesystem `path` is intentionally stripped to avoid leaking
+        // host paths or bloating the replay ring.
+        let mut entry = serde_json::Map::new();
+        entry.insert("name".into(), Value::String(name));
+        if let Some(source) = obj
+            .get("source")
+            .and_then(Value::as_str)
+            .and_then(|s| sanitize_init_string(s, MAX_INIT_META_CHARS))
+        {
+            entry.insert("source".into(), Value::String(source));
+        }
+        if let Some(version) = obj
+            .get("version")
+            .and_then(Value::as_str)
+            .and_then(|s| sanitize_init_string(s, 64))
+        {
+            entry.insert("version".into(), Value::String(version));
+        }
+        out.push(Value::Object(entry));
+    }
+    Some(out)
+}
+
+/// Extracts compact capability counts from a slimmed `system/init` object.
+pub(crate) fn init_capability_counts(value: &Value) -> Option<InitCapabilityCounts> {
+    let obj = value.as_object()?;
+    let has_any = obj.contains_key("slash_commands")
+        || obj.contains_key("skills")
+        || obj.contains_key("mcp_servers")
+        || obj.contains_key("plugins");
+    if !has_any {
+        return None;
+    }
+    let command_count = obj
+        .get("slash_commands")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let skill_count = obj
+        .get("skills")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let mut mcp_connected_count = 0usize;
+    let mut mcp_unhealthy_count = 0usize;
+    if let Some(servers) = obj.get("mcp_servers").and_then(Value::as_array) {
+        for server in servers {
+            let status = server
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if status.eq_ignore_ascii_case("connected") {
+                mcp_connected_count += 1;
+            } else {
+                mcp_unhealthy_count += 1;
+            }
+        }
+    }
+    Some(InitCapabilityCounts {
+        command_count,
+        skill_count,
+        mcp_connected_count,
+        mcp_unhealthy_count,
+    })
+}
+
+/// Deterministic FNV-1a 64-bit hash over the capability arrays of a `system/init`
+/// frame, or `None` when the frame carries no capability fields.
+pub(crate) fn init_capability_hash(value: &Value) -> Option<u64> {
+    let obj = value.as_object()?;
+    let keys = ["slash_commands", "skills", "mcp_servers", "plugins"];
+    if !keys.iter().any(|k| obj.contains_key(*k)) {
+        return None;
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for key in keys {
+        for byte in key.as_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        hash ^= u64::from(b'=');
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+        if let Some(field) = obj.get(key) {
+            let encoded = field.to_string();
+            for byte in encoded.as_bytes() {
+                hash ^= u64::from(*byte);
+                hash = hash.wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+        hash ^= u64::from(b';');
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    Some(hash)
+}
+
+/// Removes capability arrays from a `system/init` value when an identical
+/// snapshot was already recorded earlier in the session's replay ring.
+pub(crate) fn strip_init_capabilities(value: &mut Value) -> bool {
+    let Some(obj) = value.as_object_mut() else {
+        return false;
+    };
+    let mut removed = false;
+    for key in ["slash_commands", "skills", "mcp_servers", "plugins"] {
+        if obj.remove(key).is_some() {
+            removed = true;
+        }
+    }
+    removed
+}
+
 /// Removes what the page never reads and what would make one line enormous,
 /// in place. The agent's own record of a turn is in its transcript; this is
 /// the timeline's copy.
 ///
 /// - `system/init` repeats every turn with the whole tool, skill and plugin
-///   catalogue (~35 KB). The page needs the model, mode, cwd, version and
-///   conversation id.
+///   catalogue (~35 KB). The page needs the model, mode, cwd, version,
+///   conversation id, and bounded, sanitized capability metadata
+///   (`slash_commands`, `skills`, `mcp_servers`, `plugins` without `path`).
 /// - An edit's `tool_use_result` carries `originalFile` (the whole file before
 ///   the edit); the exact hunks are in `structuredPatch`, which is kept.
 /// - A `Read` result carries the file's content twice (in `tool_result` and in
@@ -1225,9 +1440,25 @@ pub(crate) fn slim(value: &mut Value) {
             ];
             if let Some(object) = value.as_object_mut() {
                 let tools = object.get("tools").and_then(Value::as_array).map(Vec::len);
+                let slash_commands = slim_init_string_list(object.get("slash_commands"));
+                let skills = slim_init_string_list(object.get("skills"));
+                let mcp_servers = slim_init_mcp_servers(object.get("mcp_servers"));
+                let plugins = slim_init_plugins(object.get("plugins"));
                 object.retain(|key, _| key == "type" || keep.contains(&key.as_str()));
                 if let Some(count) = tools {
                     object.insert("tool_count".into(), json!(count));
+                }
+                if let Some(cmds) = slash_commands {
+                    object.insert("slash_commands".into(), Value::Array(cmds));
+                }
+                if let Some(skills) = skills {
+                    object.insert("skills".into(), Value::Array(skills));
+                }
+                if let Some(servers) = mcp_servers {
+                    object.insert("mcp_servers".into(), Value::Array(servers));
+                }
+                if let Some(plugins) = plugins {
+                    object.insert("plugins".into(), Value::Array(plugins));
                 }
             }
         }
@@ -1561,11 +1792,11 @@ mod tests {
 
     #[test]
     fn slim_keeps_what_the_page_reads_and_drops_the_bulk() {
-        let mut init = json!({"type":"system","subtype":"init","session_id":"s","model":"m","tools":["a","b"],"skills":["x"],"cwd":"/r"});
+        let mut init = json!({"type":"system","subtype":"init","session_id":"s","model":"m","tools":["a","b"],"skills":["x"],"agents":["drop-me"],"cwd":"/r"});
         slim(&mut init);
         assert_eq!(
             init,
-            json!({"type":"system","subtype":"init","session_id":"s","model":"m","cwd":"/r","tool_count":2})
+            json!({"type":"system","subtype":"init","session_id":"s","model":"m","cwd":"/r","tool_count":2,"skills":["x"]})
         );
 
         let big = "x".repeat(MAX_RESULT_TEXT * 2);
@@ -1578,6 +1809,85 @@ mod tests {
         assert_eq!(result["structuredPatch"][0]["lines"][1], "+b");
         let text = edit["message"]["content"][0]["content"].as_str().unwrap();
         assert!(text.len() < MAX_RESULT_TEXT + 100 && text.ends_with("more bytes not shown]"));
+    }
+
+    #[test]
+    fn slim_retains_bounded_capabilities_and_strips_plugin_paths() {
+        let many_cmds: Vec<String> = (0..(MAX_INIT_COMMAND_ITEMS + 25))
+            .map(|i| format!("cmd-{i}"))
+            .collect();
+        let many_servers: Vec<Value> = (0..(MAX_INIT_OBJECT_ITEMS + 10))
+            .map(|i| {
+                json!({
+                    "name": format!("srv-{i}"),
+                    "status": if i % 2 == 0 { "connected" } else { "failed" },
+                    "source": "plugin",
+                    "env": { "SECRET": "should-be-dropped" }
+                })
+            })
+            .collect();
+        let mut init = json!({
+            "type": "system",
+            "subtype": "init",
+            "session_id": "0d235a3d-03cf-44a9-ad04-effb59321456",
+            "cwd": "/repo",
+            "slash_commands": many_cmds,
+            "skills": ["  deep-research\n", "", "session-report:report"],
+            "mcp_servers": many_servers,
+            "plugins": [
+                {
+                    "name": "rust-analyzer-lsp",
+                    "path": "/Users/secret/.claude/plugins/rust-analyzer",
+                    "source": "rust-analyzer-lsp@synced",
+                    "version": "1.0.0",
+                    "extra": "drop-me"
+                }
+            ],
+            "capabilities": ["drop-me"],
+            "scratchpad_path": "/tmp/x"
+        });
+        slim(&mut init);
+
+        let cmds = init["slash_commands"].as_array().unwrap();
+        assert_eq!(cmds.len(), MAX_INIT_COMMAND_ITEMS);
+        let skills = init["skills"].as_array().unwrap();
+        assert_eq!(
+            skills,
+            &vec![json!("deep-research"), json!("session-report:report")]
+        );
+
+        let servers = init["mcp_servers"].as_array().unwrap();
+        assert_eq!(servers.len(), MAX_INIT_OBJECT_ITEMS);
+        assert!(servers[0].get("env").is_none());
+        assert_eq!(servers[0]["name"], "srv-0");
+        assert_eq!(servers[0]["status"], "connected");
+        assert_eq!(servers[0]["source"], "plugin");
+
+        let plugins = init["plugins"].as_array().unwrap();
+        assert_eq!(plugins.len(), 1);
+        assert!(
+            plugins[0].get("path").is_none(),
+            "plugin path must be stripped"
+        );
+        assert!(plugins[0].get("extra").is_none());
+        assert_eq!(plugins[0]["name"], "rust-analyzer-lsp");
+        assert_eq!(plugins[0]["source"], "rust-analyzer-lsp@synced");
+        assert_eq!(plugins[0]["version"], "1.0.0");
+
+        let counts = init_capability_counts(&init).unwrap();
+        assert_eq!(counts.command_count, MAX_INIT_COMMAND_ITEMS);
+        assert_eq!(counts.skill_count, 2);
+        assert_eq!(counts.mcp_connected_count, MAX_INIT_OBJECT_ITEMS / 2);
+        assert_eq!(counts.mcp_unhealthy_count, MAX_INIT_OBJECT_ITEMS / 2);
+
+        let h1 = init_capability_hash(&init).unwrap();
+        assert_eq!(init_capability_hash(&init), Some(h1));
+        assert!(strip_init_capabilities(&mut init));
+        assert!(init.get("slash_commands").is_none());
+        assert!(init.get("skills").is_none());
+        assert!(init.get("mcp_servers").is_none());
+        assert!(init.get("plugins").is_none());
+        assert_eq!(init_capability_hash(&init), None);
     }
 
     #[test]

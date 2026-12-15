@@ -6,6 +6,7 @@ import {
   filterAgentModels,
   filterRepoFiles,
   filterSlashCommands,
+  groupSlashCommands,
 } from "./composerTriggers";
 
 describe("detectTrigger", () => {
@@ -189,6 +190,31 @@ describe("filterSlashCommands", () => {
 
   it("returns empty for non-matching queries like a double slash", () => {
     expect(filterSlashCommands("/", { inThread: true, working: true })).toEqual([]);
+  });
+
+  it("groups dynamic skills and CLI commands, deduplicating skills out of CLI commands and preserving flat indices", () => {
+    const items = filterSlashCommands("", {
+      inThread: true,
+      working: false,
+      skills: ["deep-research", "session-start-hook"],
+      cliCommands: ["session-start-hook", "compact", "doctor"],
+    });
+    const sections = groupSlashCommands(items);
+    expect(sections.map((s) => s.title)).toEqual(["Mavi Actions", "Thread Skills", "CLI Commands"]);
+
+    const skillSection = sections.find((s) => s.group === "skill")!;
+    expect(skillSection.items.map((e) => e.item.command)).toEqual(["/deep-research", "/session-start-hook"]);
+    expect(skillSection.items[0]?.item.sourceLabel).toBe("Skill");
+    expect(skillSection.items[0]?.item.insertText).toBe("/deep-research ");
+
+    const cliSection = sections.find((s) => s.group === "cli")!;
+    // session-start-hook is deduplicated out of CLI Commands because it is already in Thread Skills
+    expect(cliSection.items.map((e) => e.item.command)).toEqual(["/compact", "/doctor"]);
+    expect(cliSection.items[0]?.item.sourceLabel).toBe("CLI");
+
+    // Flat indices across sections are strictly sequential 0..N-1 for keyboard navigation
+    const flatIndices = sections.flatMap((s) => s.items.map((e) => e.index));
+    expect(flatIndices).toEqual(items.map((_, i) => i));
   });
 });
 

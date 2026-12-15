@@ -463,3 +463,49 @@ describe("mavi_mode", () => {
     expect(state.items).toHaveLength(countBefore);
   });
 });
+
+describe("system/init capabilities", () => {
+  it("populates capabilities on init, strips plugin paths, and preserves state across deduplicated init frames", () => {
+    const state = emptyThread();
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "system",
+        subtype: "init",
+        session_id: "sess-cap-1",
+        slash_commands: ["compact", "review", "compact"],
+        skills: ["deep-research"],
+        mcp_servers: [
+          { name: "devmap", status: "connected", source: "project" },
+          { name: "sentry", status: "failed" },
+        ],
+        plugins: [{ name: "superpowers", path: "/Users/alice/secret", version: "1.0" }],
+      }),
+    );
+
+    expect(state.slashCommands).toEqual(["compact", "review"]);
+    expect(state.skills).toEqual(["deep-research"]);
+    expect(state.mcpServers).toEqual([
+      { name: "devmap", status: "connected", source: "project" },
+      { name: "sentry", status: "failed" },
+    ]);
+    expect(state.plugins).toEqual([{ name: "superpowers", version: "1.0" }]);
+    expect("path" in (state.plugins[0] as unknown as Record<string, unknown>)).toBe(false);
+
+    // Subsequent deduplicated init omits capability arrays; reducer preserves existing values.
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "system",
+        subtype: "init",
+        session_id: "sess-cap-1",
+        model: "claude-opus-4-6",
+      }),
+    );
+    expect(state.model).toBe("claude-opus-4-6");
+    expect(state.slashCommands).toEqual(["compact", "review"]);
+    expect(state.skills).toEqual(["deep-research"]);
+    expect(state.mcpServers).toHaveLength(2);
+    expect(state.plugins).toHaveLength(1);
+  });
+});

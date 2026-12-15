@@ -65,6 +65,7 @@
     workSummary = null,
     summarizing = false,
     summaryError = null,
+    scrollToTurn = null,
     onAnswer,
     onShowTurn,
     onOpenFile,
@@ -84,6 +85,7 @@
     workSummary?: ThreadWorkSummary | null;
     summarizing?: boolean;
     summaryError?: string | null;
+    scrollToTurn?: { readonly turn: number; readonly nonce: number } | null;
     onAnswer: (requestId: string, decision: "allow" | "deny", message?: string) => Promise<void>;
     onShowTurn: (turn: number) => void;
     onOpenFile: (path: string) => void;
@@ -247,6 +249,22 @@
     return () => observer.disconnect();
   });
 
+  let lastScrolledTurnNonce = 0;
+  $effect(() => {
+    const target = scrollToTurn;
+    void rows.length;
+    if (!target || target.nonce === lastScrolledTurnNonce || !lane) return;
+    const wanted = target.turn;
+    const nonce = target.nonce;
+    void tick().then(() => {
+      if (!lane) return;
+      const el = lane.querySelector<HTMLElement>(`[data-turn="${wanted}"]`);
+      if (!el) return;
+      lastScrolledTurnNonce = nonce;
+      el.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+  });
+
   /**
    * The one thing a screen reader hears unprompted: the thread's state when it
    * changes (working, waiting for an answer, done), never each tool or token,
@@ -357,7 +375,7 @@
             {/each}
           {/snippet}
           {#if messageStyle === "editorial"}
-            <div class="mavi-row mavi-user-editorial flex flex-col gap-2 {textClass} text-textPrimary">
+            <div class="mavi-row mavi-user-editorial flex flex-col gap-2 {textClass} text-textPrimary" data-turn={row.item.turn}>
               {#if row.item.attachments?.length}
                 <MaviAttachmentBar attachments={row.item.attachments} readonly {root} onOpenFile={onOpenAttachment ?? onOpenFile} />
               {/if}
@@ -367,7 +385,7 @@
               {/if}
             </div>
           {:else}
-            <div class="mavi-row mavi-user-row">
+            <div class="mavi-row mavi-user-row" data-turn={row.item.turn}>
               <div class="mavi-user flex flex-col gap-2 {textClass} text-textPrimary">
                 {#if row.item.attachments?.length}
                   <MaviAttachmentBar attachments={row.item.attachments} readonly {root} onOpenFile={onOpenAttachment ?? onOpenFile} />
@@ -380,7 +398,7 @@
             </div>
           {/if}
         {:else if row.item.kind === "assistant"}
-          <div class="mavi-row {textClass} text-textPrimary">
+          <div class="mavi-row {textClass} text-textPrimary" data-turn={row.item.turn}>
             {#if row.item.final && !row.item.streaming}
               <MarkdownBody source={row.item.text} class="{textClass} text-textPrimary select-text" />
             {:else}

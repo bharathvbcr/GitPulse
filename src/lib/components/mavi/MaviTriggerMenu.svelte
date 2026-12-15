@@ -23,7 +23,12 @@
   } from "@lucide/svelte";
   import { LAYERS } from "../../ui/layers";
   import LauncherIcon from "../LauncherIcon.svelte";
-  import type { ActiveTrigger, AgentModelOption, SlashCommandItem } from "../../mavi/composerTriggers";
+  import {
+    groupSlashCommands,
+    type ActiveTrigger,
+    type AgentModelOption,
+    type SlashCommandItem,
+  } from "../../mavi/composerTriggers";
 
   let {
     trigger,
@@ -76,6 +81,18 @@
   let categoryTitle = $derived(
     trigger?.kind === "/" ? "Commands" : trigger?.kind === "@" ? "Files" : "Agents & models",
   );
+  let commandSections = $derived(trigger?.kind === "/" ? groupSlashCommands(commands) : []);
+
+  function commandBadgeText(cmd: SlashCommandItem): string {
+    if (cmd.sourceLabel) return cmd.sourceLabel;
+    return cmd.kind === "action" ? "Action" : "Prompt";
+  }
+
+  function commandBadgeTone(cmd: SlashCommandItem): "neutral" | "accent" | "info" {
+    if (cmd.group === "skill") return "info";
+    if (cmd.group === "cli") return "accent";
+    return cmd.kind === "action" ? "neutral" : "accent";
+  }
 
   function splitPath(path: string): { dir: string; name: string } {
     const slash = path.lastIndexOf("/");
@@ -130,31 +147,41 @@
         {#if commands.length === 0}
           <div class="px-2.5 py-2 text-meta text-textMuted">No matching commands</div>
         {:else}
-          {#each commands as cmd, i (cmd.id)}
-            {@const Icon = COMMAND_ICONS[cmd.id] ?? Sparkles}
-            <button
-              type="button"
-              role="option"
-              aria-selected={i === selectedIndex}
-              data-trigger-index={i}
-              class="gp-menu-item"
-              class:bg-surfaceHover={i === selectedIndex}
-              onmousedown={(e) => e.preventDefault()}
-              onmouseenter={() => onHoverIndex(i)}
-              onclick={() => onSelectCommand(cmd)}
+          {#each commandSections as section (section.group)}
+            <div
+              class="px-2.5 pt-1.5 pb-0.5 gp-label"
+              data-trigger-section={section.group}
             >
-              <Icon size={13} class="text-textMuted shrink-0" aria-hidden="true" />
-              <span class="font-mono text-xs font-medium text-accent shrink-0">{cmd.command}</span>
-              <span class="text-xs font-medium text-textPrimary shrink-0">{cmd.label}</span>
-              <span class="text-meta text-textMuted truncate flex-1 min-w-0">{cmd.description}</span>
-              <span
-                class="gp-chip shrink-0"
-                data-kind="label"
-                data-tone={cmd.kind === "action" ? "neutral" : "accent"}
+              {section.title}
+            </div>
+            {#each section.items as entry (entry.item.id)}
+              {@const cmd = entry.item}
+              {@const i = entry.index}
+              {@const Icon = COMMAND_ICONS[cmd.id] ?? (cmd.group === "cli" ? Terminal : Sparkles)}
+              <button
+                type="button"
+                role="option"
+                aria-selected={i === selectedIndex}
+                data-trigger-index={i}
+                class="gp-menu-item"
+                class:bg-surfaceHover={i === selectedIndex}
+                onmousedown={(e) => e.preventDefault()}
+                onmouseenter={() => onHoverIndex(i)}
+                onclick={() => onSelectCommand(cmd)}
               >
-                {cmd.kind === "action" ? "Action" : "Prompt"}
-              </span>
-            </button>
+                <Icon size={13} class="text-textMuted shrink-0" aria-hidden="true" />
+                <span class="font-mono text-xs font-medium text-accent shrink-0">{cmd.command}</span>
+                <span class="text-xs font-medium text-textPrimary shrink-0">{cmd.label}</span>
+                <span class="text-meta text-textMuted truncate flex-1 min-w-0">{cmd.description}</span>
+                <span
+                  class="gp-chip shrink-0"
+                  data-kind="label"
+                  data-tone={commandBadgeTone(cmd)}
+                >
+                  {commandBadgeText(cmd)}
+                </span>
+              </button>
+            {/each}
           {/each}
         {/if}
       {:else if trigger.kind === "@"}
