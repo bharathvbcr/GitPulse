@@ -48,12 +48,17 @@ export function eligibleLandWorktrees(worktrees: readonly WorktreeInfo[]): Workt
 export function buildBatchMergeLanes(
   worktrees: readonly WorktreeInfo[],
   selectedPaths: ReadonlySet<string>,
-  options: { squashOverride?: boolean | null; verifyInScratch?: boolean } = {},
+  options: {
+    squashOverride?: boolean | null;
+    verifyInScratch?: boolean;
+    unverifiedOverrideReason?: string | null;
+  } = {},
 ): WorktreeMergeBatchLane[] {
   const out: WorktreeMergeBatchLane[] = [];
+  const overrideReason = options.unverifiedOverrideReason?.trim() || null;
   for (const wt of worktrees) {
     if (!selectedPaths.has(wt.path) || !wt.branch || wt.is_main) continue;
-    out.push({
+    const lane: WorktreeMergeBatchLane = {
       worktree_path: wt.path,
       branch: wt.branch,
       source_oid: wt.head || null,
@@ -63,8 +68,12 @@ export function buildBatchMergeLanes(
           : squashesByDefault(wt.branch),
       commit_message: null,
       hot_files: null,
-      verify_in_scratch: options.verifyInScratch ?? false,
-    });
+      verify_in_scratch: options.verifyInScratch ?? true,
+    };
+    if (overrideReason) {
+      lane.unverified_override_reason = overrideReason;
+    }
+    out.push(lane);
   }
   return out;
 }

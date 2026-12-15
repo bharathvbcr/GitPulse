@@ -2032,8 +2032,77 @@ pub(crate) fn compute_worktree_dirty_nodes_readonly(
     })
 }
 
+/// Computes read-only [`RoaringBitmap`] CSR `dirty_nodes` for a branch commit
+/// (`head_oid`) relative to `target_branch` (using `merge-base` against
+/// `refs/heads/<target_branch>`), mapping changed files and their indexed
+/// symbols to CSR node IDs in memory.
+pub(crate) fn compute_commit_dirty_nodes_readonly(
+    anchor: &Path,
+    target_branch: &str,
+    head_oid: &str,
+) -> Result<DirtyNodeScan, CommandError> {
+    let Some(store) = super::open_local_indexed_store(anchor).ok() else {
+        return Ok(DirtyNodeScan::default());
+    };
+    let Some(csr_reader) = store.open_latest_csr_sidecar().ok().flatten() else {
+        return Ok(DirtyNodeScan::default());
+    };
+
+    let target_ref = format!("refs/heads/{target_branch}");
+    let range = format!("{target_ref}...{head_oid}");
+    let run = git_captured(anchor, &["diff", "--name-status", "-z", &range])?;
+    if run.status_code != 0 || run.incomplete.is_some() {
+        return Err(CommandError::plain(format!(
+            "semantic conflict check could not diff {range}: {}",
+            String::from_utf8_lossy(&run.stderr).trim()
+        )));
+    }
+
+    let mut deltas = parse_nul_diff_name_status(&run.stdout);
+    deltas.retain(|(path, _)| {
+        !devmap_query::paths::STATE_DIR_NAMES
+            .iter()
+            .any(|dir| path == *dir || path.starts_with(&format!("{dir}/")))
+            && path != ".gitpulse"
+            && !path.starts_with(".gitpulse/")
+    });
+    deltas.sort_by(|a, b| a.0.cmp(&b.0));
+    deltas.dedup_by(|a, b| a.0 == b.0);
+    let truncated = deltas.len() > MAX_OVERLAY_DIRTY_FILES;
+    if truncated {
+        deltas.truncate(MAX_OVERLAY_DIRTY_FILES);
+    }
+
+    let csr_lookup = CsrDigestLookup::from_reader(&csr_reader);
+    let mut dirty = devmap_query::RoaringBitmap::new();
+    for (rel_path, _kind) in deltas {
+        let indexed_symbols: Vec<String> = store
+            .latest_symbols_for_file(&rel_path)
+            .ok()
+            .flatten()
+            .map(|page| {
+                let mut names = Vec::with_capacity(page.rows.len() * 2);
+                for r in page.rows {
+                    if r.qualified_name != r.name {
+                        names.push(r.qualified_name);
+                    }
+                    names.push(r.name);
+                }
+                names
+            })
+            .unwrap_or_default();
+        for nid in csr_lookup.matching_nodes(&rel_path, &indexed_symbols) {
+            dirty.insert(nid);
+        }
+    }
+    Ok(DirtyNodeScan {
+        dirty_nodes: dirty,
+        truncated,
+    })
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::procguard::LockedSpawn;
     use rusqlite::Connection;
@@ -2066,7 +2135,7 @@ mod tests {
         );
     }
 
-    fn seed_fresh_anchor_for_zero_copy() -> (tempfile::TempDir, String) {
+    pub(crate) fn seed_fresh_anchor_for_zero_copy() -> (tempfile::TempDir, String) {
         let dir = tempfile::tempdir().unwrap();
         let anchor = dir.path();
         git(anchor, &["init", "-q", "-b", "main"]);

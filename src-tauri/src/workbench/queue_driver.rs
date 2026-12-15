@@ -274,8 +274,9 @@ pub(super) fn enqueue_host(
 /// Host coordinator for `queue.verify_combined`.
 ///
 /// Enforces `publication: "manual_per_repository"`, enriches missing commit
-/// heads from verified checkouts or run working trees, and evaluates Manvi
-/// `verification_gate` verdicts automatically when `results` is omitted.
+/// heads from verified checkouts or run working trees, and always evaluates
+/// Manvi `verification_gate` verdicts on the host (caller-supplied `results`
+/// are rejected).
 pub(super) fn verify_combined(
     state: &WorkbenchState,
     raw_input: &str,
@@ -289,7 +290,6 @@ pub(super) fn verify_combined(
             "expected_revision",
             "publication",
             "checkouts",
-            "results",
         ],
         "queue.verify_combined",
     )?;
@@ -357,136 +357,83 @@ pub(super) fn verify_combined(
         );
     }
 
-    let verified_results = match top.get("results").filter(|v| !v.is_null()) {
-        Some(raw_results) => {
-            let entries = raw_results
-                .as_array()
-                .filter(|arr| !arr.is_empty())
-                .ok_or_else(|| invalid("results must be a non-empty array"))?;
-            let mut out = Vec::with_capacity(entries.len());
-            for entry in entries {
-                let row = entry
-                    .as_object()
-                    .ok_or_else(|| invalid("each verification result must be a JSON object"))?;
-                check_allowed_keys(
-                    row,
-                    &[
-                        "member_id",
-                        "ok",
-                        "head_oid",
-                        "command",
-                        "exit_code",
-                        "summary",
-                    ],
-                    "verification result",
-                )?;
-                let member_id = required_string(row, "member_id")?;
-                let member = by_member
-                    .get(member_id)
-                    .ok_or_else(|| invalid(format!("unknown queue member {member_id}")))?;
-                let head_oid = match row.get("head_oid").and_then(Value::as_str) {
-                    Some(explicit) => Some(explicit.to_owned()),
-                    None => checkout_heads
-                        .get(member_id)
-                        .and_then(|o| o.clone())
-                        .or_else(|| {
-                            let run_id = member["run_id"].as_str()?;
-                            state
-                                .with_store(|store| Ok(resolve_run_checkout_head(store, run_id)))
-                                .ok()
-                                .flatten()
-                        }),
-                };
-                let mut forwarded = row.clone();
-                if let Some(oid) = head_oid {
-                    forwarded.insert("head_oid".into(), json!(oid));
-                }
-                out.push(Value::Object(forwarded));
-            }
-            out
-        }
-        None => {
-            let mut out = Vec::with_capacity(members.len());
-            for member in members {
-                let member_id = member["member_id"].as_str().unwrap_or_default();
-                let repository_id = member["repository_id"].as_str().unwrap_or_default();
-                let member_state = member["state"].as_str().unwrap_or_default();
-                let checkout_head = checkout_heads
-                    .get(member_id)
-                    .and_then(|o| o.clone())
-                    .or_else(|| {
-                        let run_id = member["run_id"].as_str()?;
-                        state
-                            .with_store(|store| Ok(resolve_run_checkout_head(store, run_id)))
-                            .ok()
-                            .flatten()
-                    });
+    let mut verified_results = Vec::with_capacity(members.len());
+    for member in members {
+        let member_id = member["member_id"].as_str().unwrap_or_default();
+        let repository_id = member["repository_id"].as_str().unwrap_or_default();
+        let member_state = member["state"].as_str().unwrap_or_default();
+        let checkout_head = checkout_heads
+            .get(member_id)
+            .and_then(|o| o.clone())
+            .or_else(|| {
+                let run_id = member["run_id"].as_str()?;
+                state
+                    .with_store(|store| Ok(resolve_run_checkout_head(store, run_id)))
+                    .ok()
+                    .flatten()
+            });
 
-                let (ok, summary, head_oid) = if member_state != "passed" {
-                    (
+        let (ok, summary, head_oid) = if member_state != "passed" {
+            (
+                false,
+                format!("member did not pass execution (state: {member_state})"),
+                checkout_head,
+            )
+        } else if let Some(task_id) = member["task_id"].as_str() {
+            let repo_identity = state.with_store(|store| {
+                lookup_repository_identity(store, repository_id, &mut repo_cache)
+            })?;
+            let (gate, latest_head) = state.with_store(|store| {
+                let memo = verification_gate::Memo::shared();
+                let gate = verification_gate::check(
+                    memo,
+                    store,
+                    task_id,
+                    &repo_identity,
+                    checkout_head.as_deref(),
+                );
+                let latest_head = memo
+                    .latest(store, task_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|rec| optional_hex_oid(Some(&rec.head)));
+                Ok((gate, latest_head))
+            })?;
+            match gate {
+                Gate::Passed(reason) => match (&checkout_head, &latest_head) {
+                    (Some(current), Some(verified)) if current != verified => (
                         false,
-                        format!("member did not pass execution (state: {member_state})"),
-                        checkout_head,
-                    )
-                } else if let Some(task_id) = member["task_id"].as_str() {
-                    let repo_identity = state.with_store(|store| {
-                        lookup_repository_identity(store, repository_id, &mut repo_cache)
-                    })?;
-                    let (gate, latest_head) = state.with_store(|store| {
-                        let memo = verification_gate::Memo::shared();
-                        let gate = verification_gate::check(
-                            memo,
-                            store,
-                            task_id,
-                            &repo_identity,
-                            checkout_head.as_deref(),
-                        );
-                        let latest_head = memo
-                            .latest(store, task_id)
-                            .ok()
-                            .flatten()
-                            .and_then(|rec| optional_hex_oid(Some(&rec.head)));
-                        Ok((gate, latest_head))
-                    })?;
-                    match gate {
-                        Gate::Passed(reason) => match (&checkout_head, &latest_head) {
-                            (Some(current), Some(verified)) if current != verified => (
-                                false,
-                                format!(
-                                    "verification recorded for {verified} does not match checkout HEAD {current}"
-                                ),
-                                Some(current.clone()),
-                            ),
-                            (None, _) | (_, None) => (
-                                false,
-                                "verification passed but the checkout HEAD or the verified head could not be read, so the verdict cannot be tied to the work".to_owned(),
-                                checkout_head.or(latest_head),
-                            ),
-                            _ => (true, reason, checkout_head.or(latest_head)),
-                        },
-                        Gate::Held(reason) => (false, reason, checkout_head.or(latest_head)),
-                    }
-                } else {
-                    (
+                        format!(
+                            "verification recorded for {verified} does not match checkout HEAD {current}"
+                        ),
+                        Some(current.clone()),
+                    ),
+                    (None, _) | (_, None) => (
                         false,
-                        "member has no linked task for automatic verification gate check"
-                            .to_owned(),
-                        checkout_head,
-                    )
-                };
-
-                let mut row = Map::new();
-                row.insert("member_id".into(), json!(member_id));
-                row.insert("ok".into(), json!(ok));
-                row.insert("summary".into(), json!(summary));
-                if let Some(oid) = head_oid {
-                    row.insert("head_oid".into(), json!(oid));
-                }
-                out.push(Value::Object(row));
+                        "verification passed but the checkout HEAD or the verified head could not be read, so the verdict cannot be tied to the work".to_owned(),
+                        checkout_head.or(latest_head),
+                    ),
+                    _ => (true, reason, checkout_head.or(latest_head)),
+                },
+                Gate::Held(reason) => (false, reason, checkout_head.or(latest_head)),
             }
-            out
+        } else {
+            (
+                false,
+                "member has no linked task for automatic verification gate check".to_owned(),
+                checkout_head,
+            )
+        };
+
+        let mut row = Map::new();
+        row.insert("member_id".into(), json!(member_id));
+        row.insert("ok".into(), json!(ok));
+        row.insert("summary".into(), json!(summary));
+        if let Some(oid) = head_oid {
+            row.insert("head_oid".into(), json!(oid));
         }
-    };
+        verified_results.push(Value::Object(row));
+    }
 
     let verify_payload = json!({
         "id": queue_id,
@@ -956,6 +903,87 @@ mod tests {
             .unwrap();
         assert_eq!(verdict["item"]["state"], "failed", "{verdict}");
         assert_eq!(verdict["item"]["verification"]["ok"], false, "{verdict}");
+    }
+
+    #[test]
+    fn verify_combined_rejects_caller_supplied_results_payload() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_a = dir.path().join("repo-a");
+        git_init(&repo_a);
+        git_commit(&repo_a, "a.txt");
+        let state = host_state(&dir.path().join("profile.sqlite"));
+        register_repo(&state, "repo-a", &repo_a);
+        create_task(&state, "task-a", "repo-a");
+        let queued = state
+            .request(
+                "queue.enqueue_host",
+                &json!({
+                    "id": "q-forged",
+                    "request_id": "req-forged",
+                    "expected_revision": 0,
+                    "title": "Forged results must fail",
+                    "concurrency_limit": 2,
+                    "members": [{
+                        "member_id": "m-a",
+                        "repository_id": "repo-a",
+                        "repo_path": repo_a,
+                        "task_id": "task-a",
+                    }]
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let acquired = state
+            .request(
+                "queue.acquire",
+                &json!({
+                    "id": "q-forged",
+                    "request_id": "req-acq-forged",
+                    "expected_revision": queued["item"]["revision"],
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let updated = state
+            .request(
+                "queue.member.update",
+                &json!({
+                    "id": "q-forged",
+                    "request_id": "t1",
+                    "expected_revision": acquired["item"]["revision"],
+                    "member_id": "m-a",
+                    "state": "passed",
+                })
+                .to_string(),
+            )
+            .unwrap();
+
+        let err = state
+            .request(
+                "queue.verify_combined",
+                &json!({
+                    "id": "q-forged",
+                    "request_id": "verify-forged",
+                    "expected_revision": updated["item"]["revision"],
+                    "results": [{"member_id": "m-a", "ok": true}],
+                })
+                .to_string(),
+            )
+            .expect_err("caller-supplied results must be rejected");
+        assert_eq!(err.code, "invalid_input", "{err:?}");
+        assert!(
+            err.message.contains("results"),
+            "error should name unexpected results field: {}",
+            err.message
+        );
+
+        let after = state
+            .request("queue.get", &json!({ "id": "q-forged" }).to_string())
+            .unwrap();
+        assert_ne!(
+            after["item"]["state"], "passed",
+            "forged results must never transition queue to passed: {after}"
+        );
     }
 
     #[test]

@@ -203,14 +203,6 @@ export async function verifyWorkQueueCombined(input: {
   request_id?: string;
   expected_revision: number;
   checkouts?: Record<string, string>;
-  results?: readonly {
-    member_id: string;
-    ok: boolean;
-    head_oid?: string;
-    command?: string;
-    exit_code?: number;
-    summary?: string;
-  }[];
 }): Promise<WorkQueueEntry> {
   const payload: Record<string, unknown> = {
     id: input.id,
@@ -219,7 +211,6 @@ export async function verifyWorkQueueCombined(input: {
     publication: "manual_per_repository",
   };
   if (input.checkouts !== undefined) payload.checkouts = input.checkouts;
-  if (input.results !== undefined) payload.results = input.results.map((r) => ({ ...r }));
   return expectItem(
     await hostRequest("queue.verify_combined", payload),
     "queue.verify_combined",

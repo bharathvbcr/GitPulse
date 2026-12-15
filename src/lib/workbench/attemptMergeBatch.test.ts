@@ -170,6 +170,7 @@ describe("mergeVerifiedAttemptBatch", () => {
           commit_message: null,
           hot_files: null,
           verify_in_scratch: true,
+          task_id: "t1",
         },
         {
           worktree_path: WT_B,
@@ -179,6 +180,7 @@ describe("mergeVerifiedAttemptBatch", () => {
           commit_message: null,
           hot_files: null,
           verify_in_scratch: true,
+          task_id: "t2",
         },
       ],
       removeWorktrees: true,

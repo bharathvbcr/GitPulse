@@ -108,13 +108,24 @@ pub struct LandRequest {
     pub hot_files: Vec<String>,
     /// When `true`, acquire a branch-wide FIFO ticket (`\x00branch_wide`).
     pub branch_wide_ticket: bool,
-    /// When `true`, check the landed candidate out in pooled scratch before CAS
-    /// and run the scratch verifier against it (`run_ci_local_verifier` by
-    /// default), failing closed: a candidate the verifier rejects, or a repo
-    /// with no CI steps to run, does not land. A passing candidate advances
-    /// `refs/gitpulse/green/<target_branch>`; the result's `green_ref_note`
-    /// names any cold-scratch fallback.
+    /// When `true` (the default), check the landed candidate out in pooled
+    /// scratch before CAS and run the scratch verifier against it
+    /// (`run_ci_local_verifier` by default), failing closed: a candidate the
+    /// verifier rejects, or a repo with no CI steps to run, does not land. A
+    /// passing candidate advances `refs/gitpulse/green/<target_branch>`; the
+    /// result's `green_ref_note` names any cold-scratch fallback.
     pub verify_in_scratch: bool,
+    /// Explicit operator override reason required to land when
+    /// `verify_in_scratch` is `false`. Recorded in [`LandOutcome`] and the
+    /// ledger (`land.unverified_override`). Empty/whitespace-only reasons are
+    /// treated as absent and refused fail-closed.
+    pub unverified_override_reason: Option<String>,
+    /// Optional linked workbench task ID that must pass
+    /// `verification_gate::check` before landing.
+    pub task_id: Option<String>,
+    /// Internal marker set when a caller with an explicit `WorkbenchState`
+    /// (such as `cmd_worktree_merge_batch`) already ran `verification_gate::check`.
+    pub(crate) task_gate_verified: bool,
     /// Optional cooperative cancellation token checked while queued/waiting.
     pub cancel: Option<Arc<AtomicBool>>,
 }
@@ -136,7 +147,10 @@ impl LandRequest {
             allow_solo_hook_fallback: true,
             hot_files: Vec::new(),
             branch_wide_ticket: false,
-            verify_in_scratch: false,
+            verify_in_scratch: true,
+            unverified_override_reason: None,
+            task_id: None,
+            task_gate_verified: false,
             cancel: None,
         }
     }
@@ -166,10 +180,12 @@ pub struct LandOutcome {
     pub checkout_advanced: bool,
     pub checkout_note: Option<String>,
     pub green_ref_note: Option<String>,
-    /// Set when this landing would be refused once landing fails closed: no
-    /// verification command ran for it (`<code>: <reason>`). Phase A records
-    /// it and refuses nothing.
+    /// Legacy field kept for schema compatibility; always `None` now that
+    /// unverified landings fail closed unless an explicit override is recorded.
     pub would_refuse: Option<String>,
+    /// Explicit override reason recorded when the operator bypassed scratch
+    /// verification.
+    pub unverified_override_reason: Option<String>,
     pub telemetry: LandTelemetry,
 }
 
@@ -634,6 +650,95 @@ impl LandQueueRegistry {
         let mut cas_attempts = 0usize;
         let mut rebuilds = 0usize;
 
+        // Pre-land verification_gate::check for any lane linked to a workbench task
+        // that was not already checked by a caller holding an explicit WorkbenchState.
+        let repo_str = repo.to_string_lossy().into_owned();
+        remaining.retain(|&idx| {
+            let req = &batch[idx].req;
+            if let Some(task_id) = req
+                .task_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if !req.task_gate_verified {
+                    if let Err(reason) =
+                        crate::workbench::verification_gate::check_task_in_default_profile(
+                            &repo_str,
+                            task_id,
+                            &req.source_oid,
+                        )
+                    {
+                        final_outcomes[idx] = Some(Err(LandError::Rejected { message: reason }));
+                        return false;
+                    }
+                }
+            }
+            true
+        });
+
+        // Pre-land semantic conflict gate (direct & 1-hop CSR overlaps) across
+        // multi-lane batches: refuse conflicting lanes before landing while
+        // allowing non-conflicting lanes to proceed.
+        if remaining.len() >= 2 {
+            let lane_specs: Vec<(Option<&str>, &str, &str)> = remaining
+                .iter()
+                .map(|&idx| {
+                    let req = &batch[idx].req;
+                    (None, req.branch.as_str(), req.source_oid.as_str())
+                })
+                .collect();
+            match crate::engine::agent_bus::detect_batch_semantic_conflicts(
+                &repo,
+                &key.target_branch,
+                &lane_specs,
+            ) {
+                Ok(conflicts) if !conflicts.is_empty() => {
+                    let mut conflict_reasons: HashMap<String, Vec<String>> = HashMap::new();
+                    for c in conflicts {
+                        let br_a = c.branch_a.unwrap_or_else(|| c.worktree_a.clone());
+                        let br_b = c.branch_b.unwrap_or_else(|| c.worktree_b.clone());
+                        let detail_a = format!(
+                            "{} with {br_b} (direct={}, 1hop={})",
+                            c.relation, c.direct_dirty_node_overlap, c.caller_callee_linked_nodes
+                        );
+                        let detail_b = format!(
+                            "{} with {br_a} (direct={}, 1hop={})",
+                            c.relation, c.direct_dirty_node_overlap, c.caller_callee_linked_nodes
+                        );
+                        conflict_reasons.entry(br_a).or_default().push(detail_a);
+                        conflict_reasons.entry(br_b).or_default().push(detail_b);
+                    }
+                    remaining.retain(|&idx| {
+                        let branch = &batch[idx].req.branch;
+                        if let Some(reasons) = conflict_reasons.get(branch) {
+                            final_outcomes[idx] = Some(Err(LandError::Rejected {
+                                message: format!(
+                                    "semantic_conflict: refusing batch landing for {branch}: {}",
+                                    reasons.join("; ")
+                                ),
+                            }));
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    let msg = format!(
+                        "semantic_conflict: pre-land semantic conflict check could not run: {}",
+                        err.message()
+                    );
+                    for idx in remaining.drain(..) {
+                        final_outcomes[idx] = Some(Err(LandError::Rejected {
+                            message: msg.clone(),
+                        }));
+                    }
+                }
+            }
+        }
+
         loop {
             remaining.retain(|&idx| {
                 if batch[idx].is_canceled() {
@@ -811,6 +916,29 @@ impl LandQueueRegistry {
                 }
             }
 
+            // Fail closed: any landing that moves the target branch without
+            // passing scratch verification MUST carry an explicit non-empty
+            // override reason.
+            if verified_tip.is_none() && attempt.cur_tip != tip {
+                let missing_override: HashSet<usize> = attempt
+                    .members
+                    .iter()
+                    .copied()
+                    .filter(|&idx| normalized_override_reason(&batch[idx].req).is_none())
+                    .collect();
+                if !missing_override.is_empty() {
+                    drop(ticket_guard);
+                    for &idx in &missing_override {
+                        if !finalized_set.contains(&idx) {
+                            final_outcomes[idx] = Some(Err(unverified_refusal_error()));
+                            finalized_set.insert(idx);
+                        }
+                    }
+                    remaining.retain(|idx| !finalized_set.contains(idx));
+                    continue;
+                }
+            }
+
             cas_attempts += 1;
             let publish = self.publish_attempt(
                 &repo,
@@ -854,9 +982,10 @@ impl LandQueueRegistry {
                             } else {
                                 green_ref_note.clone()
                             };
-                            flag_unverified(
+                            record_override_if_unverified(
                                 &repo,
                                 ok,
+                                &batch[orig_idx].req,
                                 verified_tip.is_some(),
                                 attempt.cur_tip != tip,
                             );
@@ -1055,6 +1184,15 @@ impl LandQueueRegistry {
                 scratch_note = scratch_report_note(report);
             }
 
+            // Solo fallback obeys the exact same fail-closed verification and
+            // explicit override rules as the batch path.
+            if verified_tip.is_none() && attempt.cur_tip != tip {
+                if normalized_override_reason(req).is_none() {
+                    drop(ticket_guard);
+                    return Err(unverified_refusal_error());
+                }
+            }
+
             *cas_attempts += 1;
             let publish = self.publish_attempt(
                 &req.repo,
@@ -1090,9 +1228,10 @@ impl LandQueueRegistry {
                         ok.checkout_advanced = checkout_advanced;
                         ok.checkout_note = checkout_note;
                         ok.green_ref_note = join_notes(green_ref_note, scratch_note);
-                        flag_unverified(
+                        record_override_if_unverified(
                             &req.repo,
                             ok,
+                            req,
                             verified_tip.is_some(),
                             attempt.cur_tip != tip,
                         );
@@ -1508,6 +1647,7 @@ impl StepResult {
                 checkout_note: None,
                 green_ref_note: None,
                 would_refuse: None,
+                unverified_override_reason: None,
                 telemetry,
             }),
             Self::AlreadyLanded {
@@ -1525,6 +1665,7 @@ impl StepResult {
                 checkout_note: None,
                 green_ref_note: None,
                 would_refuse: None,
+                unverified_override_reason: None,
                 telemetry,
             }),
             Self::Conflict {
@@ -1642,57 +1783,53 @@ fn scratch_report_note(report: ScratchReport) -> Option<String> {
         .map(crate::engine::merge_tree::ScratchFallback::note)
 }
 
-/// Why a landing would be refused once landing fails closed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct WouldRefuse {
-    code: &'static str,
-    reason: &'static str,
+/// Returns the trimmed explicit override reason when non-empty.
+fn normalized_override_reason(req: &LandRequest) -> Option<&str> {
+    req.unverified_override_reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
 }
 
-/// `None` only for a landing a verification command passed (the scratch
-/// verifier, when `verify_in_scratch` was requested). A landing that asked for
-/// verification and was not verified never gets here: verify_in_scratch fails
-/// closed, so the only unverified landing is one that did not ask.
-fn would_refuse_reason(verified: bool) -> Option<WouldRefuse> {
-    if verified {
-        return None;
+/// Fail-closed refusal returned when a landing that moves the target branch
+/// lacks passing scratch verification and carries no explicit override reason.
+fn unverified_refusal_error() -> LandError {
+    LandError::Rejected {
+        message: "not_verified: scratch verification is required unless an explicit unverified_override_reason is recorded".to_string(),
     }
-    Some(WouldRefuse {
-        code: "not_verified",
-        reason: "no verification ran: verify_in_scratch was not requested",
-    })
 }
 
-/// A landing that asked for no verification, really moved the target and so
-/// ran none says so in its result, in the log and in the ledger; it is still
-/// allowed. A landing that asked for `verify_in_scratch` is refused unless the
-/// scratch verifier passed it, and one it passed (`verified`) is not flagged.
-fn flag_unverified(repo: &Path, landed: &mut LandOutcome, verified: bool, moved: bool) {
-    // Nothing to verify when nothing landed: an already-landed lane, or a
-    // candidate that is the target's own tip.
-    if landed.already_landed || !moved {
+/// Records an explicit unverified landing override in the outcome, log, and
+/// ledger when a landing moved the target branch without passing scratch
+/// verification. Callers must already have refused requests lacking an
+/// explicit override reason before advancing the target ref.
+fn record_override_if_unverified(
+    repo: &Path,
+    landed: &mut LandOutcome,
+    req: &LandRequest,
+    verified: bool,
+    moved: bool,
+) {
+    if landed.already_landed || !moved || verified {
         return;
     }
-    let Some(why) = would_refuse_reason(verified) else {
+    let Some(reason) = normalized_override_reason(req) else {
         return;
     };
-    landed.would_refuse = Some(format!("{}: {}", why.code, why.reason));
+    landed.unverified_override_reason = Some(reason.to_string());
     log::warn!(
         target: "land_queue",
-        "landed {} on {} without verification; it would be refused under fail-closed landing ({}: {})",
+        "landed {} on {} without scratch verification under explicit override ({reason})",
         landed.branch,
         landed.target_branch,
-        why.code,
-        why.reason
     );
-    crate::ledger::record_land_would_refuse(
+    crate::ledger::record_land_unverified_override(
         &repo.to_string_lossy(),
         &landed.target_branch,
         &landed.branch,
         &landed.source_oid,
         &landed.landed_oid,
-        why.code,
-        why.reason,
+        reason,
         crate::ledger::ids::now_millis(),
     );
 }
@@ -3298,6 +3435,18 @@ mod tests {
         dir
     }
 
+    fn unverified_test_req(
+        repo: impl Into<PathBuf>,
+        source_branch: impl Into<String>,
+        target_branch: impl Into<String>,
+        source_oid: impl Into<String>,
+    ) -> LandRequest {
+        let mut req = LandRequest::new(repo, source_branch, target_branch, source_oid);
+        req.verify_in_scratch = false;
+        req.unverified_override_reason = Some("test fixture without CI manifest".to_string());
+        req
+    }
+
     fn make_branch_commit(
         repo: &Path,
         branch: &str,
@@ -3425,24 +3574,104 @@ mod tests {
         assert!(would_refuse_events(repo).is_empty());
     }
 
+    fn unverified_override_events(repo: &Path) -> Vec<String> {
+        let events = crate::ledger::query_readonly_page(
+            &repo.to_string_lossy(),
+            &crate::ledger::EventQuery {
+                descending: true,
+                limit: 50,
+                ..Default::default()
+            },
+            64 * 1024,
+        )
+        .expect("query ledger")
+        .map_or_else(Vec::new, |page| page.events);
+        events
+            .iter()
+            .filter(|row| row.action == "land.unverified_override")
+            .map(|row| row.detail_json.clone().unwrap_or_default())
+            .collect()
+    }
+
+    /// Shipping test 1: A default `LandRequest::new` batch without CI
+    /// verification is refused fail-closed instead of advancing the target ref
+    /// with a shadow `would_refuse` warning. Disabling `verify_in_scratch`
+    /// without an explicit override reason is also refused. Supplying an
+    /// explicit override reason allows landing and records a ledger event.
     #[test]
-    fn a_landing_that_asked_for_no_verification_would_also_be_refused() {
+    fn default_land_request_fails_closed_without_ci_and_requires_explicit_override() {
         let dir = init_repo();
         let repo = dir.path();
         let base = git(repo, &["rev-parse", "refs/heads/main"]);
         let oid = make_branch_commit(repo, "lane-n", "n.txt", "n\n", &base);
 
         let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
+
+        // 1. Default LandRequest::new has verify_in_scratch = true and fails
+        //    closed when no CI commands exist, leaving refs/heads/main unchanged.
+        let default_req = LandRequest::new(repo.to_path_buf(), "lane-n", "main", oid.clone());
+        assert!(
+            default_req.verify_in_scratch,
+            "LandRequest::new must default verify_in_scratch to true"
+        );
+        let err = registry
+            .submit(default_req)
+            .expect_err("default LandRequest::new without CI verification must be refused");
+        assert!(
+            matches!(err, LandError::Failed { .. }),
+            "expected verification failure, got {err:?}"
+        );
+        assert_eq!(
+            git(repo, &["rev-parse", "refs/heads/main"]),
+            base,
+            "refused default landing must not advance refs/heads/main"
+        );
+        assert!(would_refuse_events(repo).is_empty());
+
+        // 2. Setting verify_in_scratch = false without an explicit override
+        //    reason (or with whitespace-only reason) is refused fail-closed.
+        let mut no_reason = LandRequest::new(repo.to_path_buf(), "lane-n", "main", oid.clone());
+        no_reason.verify_in_scratch = false;
+        no_reason.unverified_override_reason = Some("   ".to_string());
+        let err = registry
+            .submit(no_reason)
+            .expect_err("unverified landing without override reason must be refused");
+        let LandError::Rejected { message } = &err else {
+            panic!("expected LandError::Rejected, got {err:?}");
+        };
+        assert!(message.contains("not_verified"), "{message}");
+        assert_eq!(
+            git(repo, &["rev-parse", "refs/heads/main"]),
+            base,
+            "refused unverified landing must not advance refs/heads/main"
+        );
+        assert!(unverified_override_events(repo).is_empty());
+
+        // 3. Explicit override reason lands and records ledger + outcome.
+        let mut override_req = LandRequest::new(repo.to_path_buf(), "lane-n", "main", oid);
+        override_req.verify_in_scratch = false;
+        override_req.unverified_override_reason =
+            Some("emergency hotfix on repo without local CI".to_string());
         let outcome = registry
-            .submit(LandRequest::new(repo.to_path_buf(), "lane-n", "main", oid))
-            .expect("lands");
-        let reason = outcome.would_refuse.expect("no verification ran");
-        assert!(reason.starts_with("not_verified:"), "{reason}");
-        assert_eq!(would_refuse_events(repo).len(), 1);
+            .submit(override_req)
+            .expect("explicit override reason allows landing");
+        assert_ne!(git(repo, &["rev-parse", "refs/heads/main"]), base);
+        assert_eq!(outcome.would_refuse, None);
+        assert_eq!(
+            outcome.unverified_override_reason.as_deref(),
+            Some("emergency hotfix on repo without local CI")
+        );
+        let events = unverified_override_events(repo);
+        assert_eq!(events.len(), 1, "override must be recorded in ledger");
+        assert!(
+            events[0].contains("emergency hotfix on repo without local CI"),
+            "{events:?}"
+        );
     }
 
     /// A landing that moved nothing (the branch is the target's tip) has
-    /// nothing to verify, so it is not flagged.
+    /// nothing to verify, so it succeeds as a no-op without recording any
+    /// override or refusal.
     #[test]
     fn a_landing_that_moved_nothing_is_not_flagged() {
         let dir = init_repo();
@@ -3465,13 +3694,78 @@ mod tests {
             "nothing moved"
         );
         assert_eq!(outcome.would_refuse, None, "{outcome:?}");
+        assert_eq!(outcome.unverified_override_reason, None, "{outcome:?}");
         assert!(would_refuse_events(repo).is_empty());
+        assert!(unverified_override_events(repo).is_empty());
     }
 
     #[test]
-    fn a_verified_landing_would_not_be_refused() {
-        assert_eq!(would_refuse_reason(true), None);
-        assert!(would_refuse_reason(false).is_some_and(|r| r.code == "not_verified"));
+    fn solo_fallback_enforces_fail_closed_verification_and_explicit_override() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let oid_a = make_branch_commit(repo, "solo-a", "solo_a.txt", "a\n", &base);
+        let oid_b = make_branch_commit(repo, "solo-b", "solo_b.txt", "b\n", &base);
+        let oid_c = make_branch_commit(repo, "solo-c", "solo_c.txt", "c\n", &base);
+
+        // Reject combined batch (>1 member) to force solo fallback.
+        let gate: BatchUpdateGate = Arc::new(|ctx| {
+            if !ctx.is_solo_fallback && ctx.member_count > 1 {
+                BatchUpdateDecision::RejectHook("force solo fallback".into())
+            } else {
+                BatchUpdateDecision::Allow
+            }
+        });
+        // Combined batch verification (call 1) passes so the batch reaches `gate` and triggers
+        // `execute_solo_fallback`; solo re-verification for `solo-a` (call 2+) fails closed.
+        let verify_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let verify_calls_clone = Arc::clone(&verify_calls);
+        let verifier: ScratchVerifier = Arc::new(move |_repo, _oid| {
+            if verify_calls_clone.fetch_add(1, Ordering::SeqCst) == 0 {
+                Ok(())
+            } else {
+                Err("solo scratch check failed".to_string())
+            }
+        });
+        let registry = Arc::new(LandQueueRegistry::with_batch_gate_and_verifier(
+            LandQueueConfig::default(),
+            gate,
+            verifier,
+        ));
+
+        // Lane A: verify_in_scratch = true (passes batch, fails solo re-verification).
+        let req_a = LandRequest::new(repo.to_path_buf(), "solo-a", "main", oid_a);
+
+        // Lane B: verify_in_scratch = false with explicit override -> lands in solo fallback.
+        let mut req_b = LandRequest::new(repo.to_path_buf(), "solo-b", "main", oid_b);
+        req_b.verify_in_scratch = false;
+        req_b.unverified_override_reason = Some("solo emergency override".to_string());
+
+        // Lane C: verify_in_scratch = false WITHOUT override -> refused fail-closed.
+        let mut req_c = LandRequest::new(repo.to_path_buf(), "solo-c", "main", oid_c);
+        req_c.verify_in_scratch = false;
+        req_c.unverified_override_reason = None;
+
+        let results = registry.submit_batch(vec![req_a, req_b, req_c]);
+        assert!(
+            matches!(&results[0], Err(LandError::Failed { message }) if message.contains("solo scratch check failed")),
+            "solo fallback failing scratch verification must be refused: {:?}",
+            results[0]
+        );
+        let ok_b = results[1]
+            .as_ref()
+            .expect("solo fallback with explicit override should land");
+        assert!(ok_b.telemetry.solo_fallback);
+        assert_eq!(
+            ok_b.unverified_override_reason.as_deref(),
+            Some("solo emergency override")
+        );
+        assert!(
+            matches!(&results[2], Err(LandError::Rejected { message }) if message.contains("not_verified")),
+            "unverified lane without override must be refused: {:?}",
+            results[2]
+        );
+        assert_eq!(unverified_override_events(repo).len(), 1);
     }
 
     /// Required Test 1:
@@ -3523,7 +3817,7 @@ mod tests {
                 b.wait();
                 // Tiny deterministic stagger so queue order is 1, 2, 3, 4, 5 inside the 250ms window.
                 std::thread::sleep(Duration::from_millis((idx as u64) * 10));
-                let mut req = LandRequest::new(repo_path, branch, "main", oid);
+                let mut req = unverified_test_req(repo_path, branch, "main", oid);
                 req.squash = true;
                 reg.submit(req)
             }));
@@ -3601,7 +3895,7 @@ mod tests {
         let source_oid = make_branch_commit(repo, "lane-r", "feature.txt", "feature\n", &base);
 
         let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
-        let mut req = LandRequest::new(repo, "lane-r", "main", &source_oid);
+        let mut req = unverified_test_req(repo, "lane-r", "main", &source_oid);
         req.squash = true;
         let first = registry.submit(req.clone()).unwrap();
         assert!(!first.already_landed);
@@ -3799,13 +4093,13 @@ mod tests {
         let r1 = repo.to_path_buf();
         let r2 = repo.to_path_buf();
         let h1 = std::thread::spawn(move || {
-            let mut req = LandRequest::new(r1, "l1", "main", oid1);
+            let mut req = unverified_test_req(r1, "l1", "main", oid1);
             req.squash = true;
             reg1.submit(req)
         });
         let h2 = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(10));
-            let mut req = LandRequest::new(r2, "l2", "main", oid2);
+            let mut req = unverified_test_req(r2, "l2", "main", oid2);
             req.squash = true;
             reg2.submit(req)
         });
@@ -3845,10 +4139,11 @@ mod tests {
         let reg2 = Arc::clone(&registry);
         let r1 = repo.to_path_buf();
         let r2 = repo.to_path_buf();
-        let h1 = std::thread::spawn(move || reg1.submit(LandRequest::new(r1, "s1", "main", oid1)));
+        let h1 =
+            std::thread::spawn(move || reg1.submit(unverified_test_req(r1, "s1", "main", oid1)));
         let h2 = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(10));
-            reg2.submit(LandRequest::new(r2, "s2", "main", oid2))
+            reg2.submit(unverified_test_req(r2, "s2", "main", oid2))
         });
 
         let out1 = h1.join().unwrap().unwrap();
@@ -3901,10 +4196,11 @@ mod tests {
         let reg2 = Arc::clone(&registry);
         let r1 = repo.to_path_buf();
         let r2 = repo.to_path_buf();
-        let h1 = std::thread::spawn(move || reg1.submit(LandRequest::new(r1, "d1", "main", oid1)));
+        let h1 =
+            std::thread::spawn(move || reg1.submit(unverified_test_req(r1, "d1", "main", oid1)));
         let h2 = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(10));
-            reg2.submit(LandRequest::new(r2, "d2", "main", oid2))
+            reg2.submit(unverified_test_req(r2, "d2", "main", oid2))
         });
 
         assert!(matches!(h1.join().unwrap(), Err(LandError::Failed { .. })));
@@ -4058,7 +4354,7 @@ mod tests {
             let b = Arc::clone(&barrier);
             handles.push(std::thread::spawn(move || {
                 b.wait();
-                let mut req = LandRequest::new(repo_p, format!("c-{}", i + 1), "main", oid);
+                let mut req = unverified_test_req(repo_p, format!("c-{}", i + 1), "main", oid);
                 req.cancel = Some(flag);
                 reg.submit(req)
             }));
@@ -4109,9 +4405,9 @@ mod tests {
 
         let registry = global_land_queue();
         let outcomes = registry.submit_batch_static(vec![
-            LandRequest::new(repo, "batch-a", "main", oid_a),
-            LandRequest::new(repo, "batch-conflict", "main", oid_conflict),
-            LandRequest::new(repo, "batch-b", "main", oid_b),
+            unverified_test_req(repo, "batch-a", "main", oid_a),
+            unverified_test_req(repo, "batch-conflict", "main", oid_conflict),
+            unverified_test_req(repo, "batch-b", "main", oid_b),
         ]);
         assert_eq!(outcomes.len(), 3);
         assert!(
@@ -4143,7 +4439,7 @@ mod tests {
         let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
         let err = submit_inner_with_spawner(
             RegistryRef::Arc(Arc::clone(&registry)),
-            LandRequest::new(repo, "spawn-fail", "main", &oid),
+            unverified_test_req(repo, "spawn-fail", "main", &oid),
             |_name, _body| Err(std::io::Error::other("simulated thread spawn failure")),
         )
         .expect_err("spawn failure must surface an error");
@@ -4161,7 +4457,7 @@ mod tests {
         );
 
         let recovered = registry
-            .submit(LandRequest::new(repo, "spawn-fail", "main", oid))
+            .submit(unverified_test_req(repo, "spawn-fail", "main", oid))
             .expect("subsequent submit must spawn a fresh worker and succeed");
         assert!(!recovered.already_landed);
         assert_eq!(git(repo, &["show", "main:sf.txt"]), "ok");
@@ -4221,11 +4517,11 @@ mod tests {
         }));
 
         let cancel_flag = Arc::new(AtomicBool::new(false));
-        let mut req_canceled = LandRequest::new(repo, "c-hot", "main", oid_canceled);
+        let mut req_canceled = unverified_test_req(repo, "c-hot", "main", oid_canceled);
         req_canceled.hot_files = vec!["hot.txt".into()];
         req_canceled.cancel = Some(Arc::clone(&cancel_flag));
 
-        let req_clean = LandRequest::new(repo, "ok-lane", "main", oid_clean);
+        let req_clean = unverified_test_req(repo, "ok-lane", "main", oid_clean);
 
         let reg1 = Arc::clone(&registry);
         let reg2 = Arc::clone(&registry);
@@ -4262,11 +4558,16 @@ mod tests {
 
         let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
         registry
-            .submit(LandRequest::new(repo, "ours-lane", "main", oid_ours))
+            .submit(unverified_test_req(repo, "ours-lane", "main", oid_ours))
             .expect("first lane lands cleanly");
 
         let conflict_res = registry
-            .submit(LandRequest::new(repo, "theirs-lane", "main", &oid_theirs))
+            .submit(unverified_test_req(
+                repo,
+                "theirs-lane",
+                "main",
+                &oid_theirs,
+            ))
             .expect_err("conflicting lane must return Conflict");
         assert!(matches!(conflict_res, LandError::Conflict { .. }));
 
@@ -4283,7 +4584,12 @@ mod tests {
         // and verify landing drops the proposal ref for oid_theirs.
         git(repo, &["reset", "--hard", &base]);
         let landed = registry
-            .submit(LandRequest::new(repo, "theirs-lane", "main", &oid_theirs))
+            .submit(unverified_test_req(
+                repo,
+                "theirs-lane",
+                "main",
+                &oid_theirs,
+            ))
             .expect("clean re-submit lands");
         assert!(!landed.already_landed);
 

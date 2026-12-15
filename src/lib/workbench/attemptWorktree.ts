@@ -385,6 +385,8 @@ export interface WorktreeMergeBatchLane {
   commit_message: string | null;
   hot_files: string[] | null;
   verify_in_scratch: boolean | null;
+  unverified_override_reason?: string | null;
+  task_id?: string | null;
 }
 
 export interface WorktreeMergeBatchOutcome {
@@ -399,12 +401,15 @@ export interface WorktreeMergeBatchOutcome {
   checkout_advanced: boolean;
   checkout_note: string | null;
   green_ref_note: string | null;
-  /** Set when the landing ran no verification and would be refused once landing fails closed. */
+  /** Legacy field kept for schema compatibility; always null under fail-closed landing. */
   would_refuse?: string | null;
+  /** Explicit override reason recorded when scratch verification was bypassed. */
+  unverified_override_reason?: string | null;
   worktree_removed: boolean;
   removal_error: string | null;
   branch_deleted: boolean;
   branch_error: string | null;
+  backup_ref?: string | null;
   error_code: string | null;
   error: string | null;
   conflict_paths: string[];
@@ -558,6 +563,7 @@ export async function mergeVerifiedAttemptBatch(
         commit_message: null,
         hot_files: null,
         verify_in_scratch: options.verifyInScratch ?? true,
+        ...(item.taskId ? { task_id: item.taskId } : {}),
       });
     } catch (cause) {
       preflightErrors.set(idx, cause);

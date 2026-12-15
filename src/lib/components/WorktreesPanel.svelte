@@ -171,6 +171,7 @@
   let batchSelected = $state<Set<string>>(new Set());
   let batchRemoveWorktrees = $state(true);
   let batchVerifyInScratch = $state(true);
+  let batchOverrideReason = $state("");
   let batchBusy = $state(false);
   let batchConfirm = $state(false);
   let batchResult = $state<WorktreeMergeBatchResult | null>(null);
@@ -882,7 +883,11 @@
     error = null;
     batchResult = null;
     try {
-      const lanes = buildBatchMergeLanes(worktrees, batchSelected, { verifyInScratch: batchVerifyInScratch });
+      const baseLanes = buildBatchMergeLanes(worktrees, batchSelected, { verifyInScratch: batchVerifyInScratch });
+      const overrideReason = !batchVerifyInScratch ? batchOverrideReason.trim() || null : null;
+      const lanes = overrideReason
+        ? baseLanes.map((lane) => ({ ...lane, unverified_override_reason: overrideReason }))
+        : baseLanes;
       if (lanes.length === 0) return;
       for (const lane of lanes) {
         if (!lane.worktree_path) continue;
@@ -1184,6 +1189,15 @@
             onchange={(next) => (batchRemoveWorktrees = next)}
           />
         </div>
+        {#if !batchVerifyInScratch}
+          <input
+            type="text"
+            class="w-full rounded border border-border bg-bg px-2 py-1 text-micro text-text placeholder:text-textMuted"
+            placeholder="Override reason required to land without scratch verification"
+            data-testid="worktrees-land-queue-override-reason"
+            bind:value={batchOverrideReason}
+          />
+        {/if}
         {#if batchConfirm}
           <p class="text-warn" role="status">
             Click Confirm Land once more to batch-merge {batchSelected.size} selected branch{batchSelected.size === 1 ? "" : "es"}.
@@ -1193,11 +1207,16 @@
       {#if batchResult}
         <div class="space-y-0.5 mt-1 pt-1" data-testid="worktrees-land-queue-result">
           {#each batchResult.outcomes as out (out.branch)}
-            <div class="flex items-center justify-between gap-1 font-mono">
-              <span class="truncate">{out.branch}</span>
-              <span class={out.ok ? "text-ok" : "text-danger"}>
-                {out.ok ? (out.already_landed ? "already landed" : "landed") : out.error_code ?? "held"}
-              </span>
+            <div class="space-y-0.5 font-mono">
+              <div class="flex items-center justify-between gap-1">
+                <span class="truncate">{out.branch}</span>
+                <span class={out.ok ? "text-ok" : "text-danger"}>
+                  {out.ok ? (out.already_landed ? "already landed" : "landed") : out.error_code ?? "held"}
+                </span>
+              </div>
+              {#if !out.ok && out.error}
+                <p class="text-micro text-danger break-words">{out.error}</p>
+              {/if}
             </div>
           {/each}
         </div>

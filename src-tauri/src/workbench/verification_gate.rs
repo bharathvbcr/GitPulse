@@ -184,6 +184,55 @@ pub(crate) fn check(
     }
 }
 
+/// Evaluates [`check`] for a linked board task against `workbench` before
+/// landing `claimant_head` in `repo_path`. Fails closed if repository identity
+/// or the workbench store cannot be read, or if the gate is `Gate::Held`.
+pub(crate) fn check_task_for_repo(
+    workbench: &super::WorkbenchState,
+    repo_path: &str,
+    task_id: &str,
+    claimant_head: &str,
+) -> Result<(), String> {
+    let local = resolve(repo_path).map_err(|e| {
+        format!(
+            "verification gate could not resolve repository identity for {repo_path}: {}",
+            e.message
+        )
+    })?;
+    let gate = workbench
+        .with_store(|store| {
+            Ok(check(
+                Memo::shared(),
+                store,
+                task_id,
+                &local.identity,
+                Some(claimant_head),
+            ))
+        })
+        .map_err(|e| {
+            format!(
+                "verification gate could not read workbench store for task {task_id}: {}",
+                e.message
+            )
+        })?;
+    match gate {
+        Gate::Passed(_) => Ok(()),
+        Gate::Held(reason) => Err(format!("verification gate held task {task_id}: {reason}")),
+    }
+}
+
+/// Evaluates [`check`] for a linked board task using the default profile
+/// workbench store when no explicit [`super::WorkbenchState`] is in scope
+/// (e.g. direct `land_queue` submissions from MCP/CLI).
+pub(crate) fn check_task_in_default_profile(
+    repo_path: &str,
+    task_id: &str,
+    claimant_head: &str,
+) -> Result<(), String> {
+    let workbench = super::WorkbenchState::default();
+    check_task_for_repo(&workbench, repo_path, task_id, claimant_head)
+}
+
 /// What the spawn-gate report calls the launches [`current_head`] makes.
 pub(crate) const CURRENT_HEAD_SOURCE: &str = "verification_gate.current_head";
 

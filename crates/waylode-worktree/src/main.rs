@@ -355,6 +355,7 @@ enum Subcommand {
         squash: bool,
         message: Option<String>,
         verify_in_scratch: bool,
+        unverified_override_reason: Option<String>,
     },
     Proposals {
         repo: String,
@@ -1029,7 +1030,8 @@ fn parse_cli(argv: &[String]) -> Result<Invocation, (bool, String)> {
             let mut target = None;
             let mut squash = false;
             let mut message = None;
-            let mut verify_in_scratch = false;
+            let mut verify_in_scratch = true;
+            let mut unverified_override_reason = None;
             let mut i = 0;
             while i < rest.len() {
                 match rest[i].as_str() {
@@ -1049,6 +1051,14 @@ fn parse_cli(argv: &[String]) -> Result<Invocation, (bool, String)> {
                         message = Some(take_val(rest, &mut i, "--message").map_err(map_err)?)
                     }
                     "--verify-in-scratch" => verify_in_scratch = true,
+                    "--no-verify-in-scratch" => verify_in_scratch = false,
+                    "--unverified-override-reason" => {
+                        unverified_override_reason = Some(
+                            take_val(rest, &mut i, "--unverified-override-reason")
+                                .map_err(map_err)?,
+                        );
+                        verify_in_scratch = false;
+                    }
                     other => {
                         return Err((json_mode, format!("unknown flag for land-batch: {other}")))
                     }
@@ -1068,6 +1078,7 @@ fn parse_cli(argv: &[String]) -> Result<Invocation, (bool, String)> {
                 squash,
                 message,
                 verify_in_scratch,
+                unverified_override_reason,
             }
         }
         "proposals" => {
@@ -2193,6 +2204,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             squash,
             message,
             verify_in_scratch,
+            unverified_override_reason,
         } => {
             waylode_lib::repository_trust::require(Path::new(&repo))
                 .map_err(CommandError::into_message)?;
@@ -2277,6 +2289,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                 req.squash = squash;
                 req.commit_message = message.clone();
                 req.verify_in_scratch = verify_in_scratch;
+                req.unverified_override_reason = unverified_override_reason.clone();
                 queued_indices.push(idx);
                 requests.push(req);
             }
@@ -2315,6 +2328,7 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                             "checkout_note": landed.checkout_note,
                             "green_ref_note": landed.green_ref_note,
                             "would_refuse": landed.would_refuse,
+                            "unverified_override_reason": landed.unverified_override_reason,
                         }),
                         Err(err) => {
                             let (code, paths) = match &err {
@@ -3060,6 +3074,7 @@ mod tests {
                     squash: true,
                     message: None,
                     verify_in_scratch: true,
+                    unverified_override_reason: None,
                 },
             }
         );
@@ -3321,6 +3336,9 @@ mod tests {
             squash: true,
             message: None,
             verify_in_scratch: false,
+            unverified_override_reason: Some(
+                "cli integration test without ci manifests".to_string(),
+            ),
         })
         .expect("land-batch");
         assert_eq!(batch["ok"], json!(false), "batch={batch:#}");

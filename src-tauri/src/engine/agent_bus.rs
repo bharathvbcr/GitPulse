@@ -6950,7 +6950,7 @@ fn compute_claim_conflicts(lanes: &[AgentLaneClaim]) -> Vec<ClaimConflict> {
     out
 }
 
-fn compute_semantic_conflicts(
+pub(crate) fn compute_semantic_conflicts(
     overlays: &[(String, Option<String>, RoaringBitmap)],
     csr: &devmap_store::CsrGraphReader,
 ) -> Vec<SemanticLaneConflict> {
@@ -7005,6 +7005,65 @@ fn compute_semantic_conflicts(
         }
     }
     conflicts
+}
+
+/// Evaluates direct and 1-hop caller/callee CSR semantic conflicts across a
+/// batch of candidate lanes `(worktree_path, branch, source_oid)` before
+/// landing onto `target_branch`.
+///
+/// Returns `Ok(Vec::new())` when fewer than 2 lanes are present or when the
+/// repository has no DevMap CSR graph built. When a CSR graph exists, any
+/// unreadable or truncated lane overlay fails closed as `Err`.
+pub(crate) fn detect_batch_semantic_conflicts(
+    repo: &Path,
+    target_branch: &str,
+    lanes: &[(Option<&str>, &str, &str)],
+) -> Result<Vec<SemanticLaneConflict>, CommandError> {
+    if lanes.len() < 2 {
+        return Ok(Vec::new());
+    }
+    let Some((csr, _)) = open_worktree_or_anchor_csr(repo) else {
+        return Ok(Vec::new());
+    };
+
+    let mut overlays: Vec<(String, Option<String>, RoaringBitmap)> =
+        Vec::with_capacity(lanes.len());
+    for &(wt_path, branch, source_oid) in lanes {
+        let mut bits = RoaringBitmap::new();
+        let commit_scan = crate::codeintel::worktree_overlay::compute_commit_dirty_nodes_readonly(
+            repo,
+            target_branch,
+            source_oid,
+        )?;
+        if commit_scan.truncated {
+            return Err(CommandError::plain(format!(
+                "semantic conflict scan truncated for branch {branch}; refusing batch landing fail-closed"
+            )));
+        }
+        for nid in commit_scan.dirty_nodes.to_vec() {
+            bits.insert(nid);
+        }
+        if let Some(wt) = wt_path.map(str::trim).filter(|s| !s.is_empty()) {
+            if Path::new(wt).is_dir() {
+                let wt_scan = compute_worktree_dirty_nodes_readonly(wt, Some(repo))?;
+                if wt_scan.truncated {
+                    return Err(CommandError::plain(format!(
+                        "semantic conflict overlay scan truncated for worktree {wt}; refusing batch landing fail-closed"
+                    )));
+                }
+                for nid in wt_scan.dirty_nodes.to_vec() {
+                    bits.insert(nid);
+                }
+            }
+        }
+        overlays.push((
+            wt_path.unwrap_or(branch).to_string(),
+            Some(branch.to_string()),
+            bits,
+        ));
+    }
+
+    Ok(compute_semantic_conflicts(&overlays, &csr))
 }
 
 fn merge_file_claims_into_radar_holders(

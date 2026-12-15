@@ -48,6 +48,22 @@ describe("worktree reviewQueue and batch land helpers", () => {
     const eligible = eligibleLandWorktrees(list);
     expect(eligible.map((w) => w.name)).toEqual(["b"]);
 
+    const defaultLanes = buildBatchMergeLanes(
+      list,
+      new Set(["/repo/.gitpulse/worktrees/b"]),
+    );
+    expect(defaultLanes).toEqual([
+      {
+        worktree_path: "/repo/.gitpulse/worktrees/b",
+        branch: "feat/b",
+        source_oid: "abc1234",
+        squash: false,
+        commit_message: null,
+        hot_files: null,
+        verify_in_scratch: true,
+      },
+    ]);
+
     const lanes = buildBatchMergeLanes(
       [...list, wt({ path: "/repo/.gitpulse/worktrees/e", name: "e", branch: "gitpulse/task-e", head: "deadbeef", dirty_files: 0 })],
       new Set(["/repo/.gitpulse/worktrees/b", "/repo/.gitpulse/worktrees/e"]),
