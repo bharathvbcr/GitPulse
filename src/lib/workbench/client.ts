@@ -7,6 +7,7 @@ import { decideCadence, readEventLoopDelay } from "../runtime/loadCadence";
 import { selectionWire, type ModelSelection } from "./taskModel";
 import type { ProposalMethod } from "./proposals";
 import { isSessionId } from "../terminal/tabs";
+import { canonicalWorkbenchCode } from "./errorCodes";
 import type { ModelChoice as LaunchModelChoice } from "../terminal/agentDefaults";
 import { PERMISSION_MODES, asAgentProvider, asTaskStatus, supportsManaged, type AgentProvider, type ManagedProvider, type PermissionMode, type RunKind, type TaskStatus } from "./vocabulary";
 
@@ -126,11 +127,6 @@ export type Scope = { kind: "global" } | { kind: "workspace" | "repository"; id:
  * result is the host's observation of GitHub or of a local run and a renderer must not be able to write one.
  */
 export type WorkbenchMethod ="decisions.get" | "decisions.list" | "decisions.decide" | "notifications.settings.get" | "notifications.settings.put" | "notifications.delivery.get" | "notifications.ack" | "notifications.native.pending" | "notifications.native.status" | "notifications.native.authorize" | "attention.list" | "attention.get" | "attention.update" | "signals.record" | EnhancementMutation | "runs.prepare_managed" | "runs.launch_managed" | "runs.stop_managed" | "runs.prepare_terminal" | "runs.bind_thread" | "runs.bind_terminal_thread" | "runs.get" | "runs.list" | "runs.cancel" | "runs.release" | "runs.conversation" | "runs.send_to_agent" | "runs.checkout_identity" | "workspaces.list" | "workspaces.get" | "workspaces.put" | "workspaces.delete" | "repositories.list" | "repositories.get" | "repositories.put" | "items.list" | "items.get" | "items.brief.get" | "items.put" | "items.delete" | "items.restore" | "items.merge" | "items.lineage" | "items.history" | "events.list" | "enhancements.complete" | "verifications.status" | "verifications.run" | "verifications.board" | "enhancements.get" | "enhancements.list" | "enhancements.configuration" | "enhancements.wake" | "enhancements.worker" | "automation.get" | "automation.put" | "automation.list" | "tasks.suggest" | "tasks.organize";
-
-export interface WorkbenchError {
-  readonly code: string;
-  message: string;
-}
 
 export const ATTENTION_TITLES = {
   run_exited: "Coding agent exited", run_failed: "Coding agent couldn't start",
@@ -403,7 +399,12 @@ export async function acknowledgeNotification(id: string): Promise<void> {
 }
 
 export class WorkbenchError extends Error {
-  constructor(readonly code: string, message: string) { super(message); }
+  /** The refusal's code in the one spelling call sites compare against: Manvi's `E_*` serve codes are folded onto their lowercase originals (`errorCodes.ts`). */
+  readonly code: string;
+  constructor(code: string, message: string) {
+    super(message);
+    this.code = canonicalWorkbenchCode(code);
+  }
 }
 function invalid(): never { throw new WorkbenchError("protocol_error", "Task storage returned an invalid response."); }
 function object(value: unknown): Record<string, unknown> {
