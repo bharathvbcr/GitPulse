@@ -111,7 +111,7 @@ import {
   type EditorChoice,
 } from "../desktop/editorChoice";
 
-export type GlobalSurface = "repository" | "fleet" | "tasks" | "agents";
+export type GlobalSurface = "repository" | "inbox" | "fleet" | "tasks" | "agents";
 
 /**
  * How much of a worktree the macOS FSEvents stream covers. "narrow" leaves out
@@ -1271,6 +1271,8 @@ function createInterfaceStore() {
     setAutoScanGithubAlerts: (enabled: boolean) =>
       patch({ autoScanGithubAlerts: enabled }),
     setGlobalSurface: (globalSurface: GlobalSurface) => patch({ globalSurface }),
+    setInboxOpen: (open: boolean) => patch({ globalSurface: open ? "inbox" : "repository" }),
+    toggleInbox: () => patch((prefs) => ({ globalSurface: prefs.globalSurface === "inbox" ? "repository" : "inbox" })),
     setFleetOpen: (open: boolean) => patch({ globalSurface: open ? "fleet" : "repository" }),
     toggleFleet: () => patch((prefs) => ({ globalSurface: prefs.globalSurface === "fleet" ? "repository" : "fleet" })),
     setTasksOpen: (open: boolean) => patch({ globalSurface: open ? "tasks" : "repository" }),

@@ -200,6 +200,40 @@ pub async fn cmd_push(
     .await
 }
 
+/// Pushes one stacked branch with an explicit pinned `--force-with-lease=refs/heads/<branch>:<oid>`
+/// after human confirmation, policy gating (`guard`), and secret scanning (`crate::leak_scan::range`).
+#[tauri::command(async)]
+pub async fn cmd_push_stack_lease(
+    repo_path: String,
+    remote: String,
+    branch: String,
+    expected_remote_oid: Option<String>,
+    allow_secrets: Option<bool>,
+) -> Result<Guarded<String>, IpcError> {
+    off_thread(move || {
+        crate::engine::process::mark_user_action(&repo_path);
+        let args = GitWriter::plan_pinned_lease_push(
+            &repo_path,
+            &remote,
+            &branch,
+            expected_remote_oid.as_deref(),
+        )?;
+        let argv: Vec<&str> = std::iter::once("git")
+            .chain(args.iter().map(String::as_str))
+            .collect();
+        let policy = guard(&repo_path, &argv)?;
+        let output = GitWriter::push_pinned_lease_with_policy(
+            &repo_path,
+            &remote,
+            &branch,
+            expected_remote_oid.as_deref(),
+            super::staging::secret_policy(allow_secrets),
+        )?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
 // --- remotes -----------------------------------------------------------
 
 /// Lists configured remotes with their fetch/push URLs. Read-only and ungated.

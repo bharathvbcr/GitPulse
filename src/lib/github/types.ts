@@ -242,7 +242,105 @@ export type PrMergeMethod = "merge" | "squash" | "rebase";
 export type PrAction =
   | { kind: "create"; title: string; body: string; base: string; draft: boolean }
   | { kind: "review"; number: number; verdict: PrReviewVerdict; body: string }
-  | { kind: "merge"; number: number; method: PrMergeMethod; delete_branch: boolean; head_oid: string };
+  | { kind: "merge"; number: number; method: PrMergeMethod; delete_branch: boolean; head_oid: string }
+  | { kind: "edit_base"; number: number; base: string }
+  | { kind: "edit_body"; number: number; body: string };
+
+/** Mirrors `InboxPullRequest` in src-tauri/src/github/inbox_cache.rs. */
+export interface InboxPullRequest {
+  repo_path: string;
+  repo_slug: string;
+  number: number;
+  title: string;
+  state: string;
+  author: string;
+  requested_reviewers: string[];
+  assignees: string[];
+  mentions_me: boolean;
+  base_ref: string;
+  head_ref: string;
+  head_oid: string;
+  url: string;
+  is_draft: boolean;
+  review_decision: string;
+  ci_status: string;
+  additions: number;
+  deletions: number;
+  changed_files: number;
+  created_at: string;
+  updated_at: string;
+  synced_at_ms: number;
+}
+
+/** Mirrors `InboxRepoSyncState` in src-tauri/src/github/inbox_cache.rs. */
+export interface InboxRepoSyncState {
+  repo_path: string;
+  repo_slug: string;
+  viewer_login: string;
+  last_synced_at_ms: number;
+  rate_limit_remaining: number | null;
+  rate_limit_reset_at: string | null;
+  last_error: string | null;
+}
+
+/** Mirrors `PersistedStackLink` in src-tauri/src/github/inbox_cache.rs. */
+export interface PersistedStackLink {
+  repo_path: string;
+  branch: string;
+  parent_branch: string;
+  base_oid: string | null;
+  pr_number: number | null;
+  updated_at_ms: number;
+}
+
+/** Mirrors `PrInboxSnapshot` in src-tauri/src/github/inbox_cache.rs. */
+export interface PrInboxSnapshot {
+  viewer_login: string;
+  pull_requests: InboxPullRequest[];
+  repos: InboxRepoSyncState[];
+  stack_links: PersistedStackLink[];
+  stale: boolean;
+  last_synced_at_ms: number | null;
+  warning: string | null;
+}
+
+/** Mirrors `ForceLeasePushStep` in src-tauri/src/engine/stacked_pr.rs. */
+export type StackPrState = "not_created" | "draft" | "open" | "merged" | "closed";
+
+export interface ForceLeasePushStep {
+  remote: string;
+  branch: string;
+  expected_remote_oid: string | null;
+  git_args: string[];
+}
+
+/** Mirrors `StackRetargetAction` in src-tauri/src/engine/stacked_pr.rs. */
+export interface StackRetargetAction {
+  pr_number: number | null;
+  branch: string;
+  old_base: string;
+  new_base: string;
+  reason: string;
+}
+
+/** Mirrors `StackRestackStep` in src-tauri/src/engine/stacked_pr.rs. */
+export interface StackRestackStep {
+  branch: string;
+  onto: string;
+  fork_point: string | null;
+}
+
+/** Mirrors `StackRecoveryPlan` in src-tauri/src/engine/stacked_pr.rs. */
+export interface StackRecoveryPlan {
+  repo_path: string;
+  remote: string;
+  root_base: string;
+  merged_parent_branch: string;
+  merged_parent_pr: number | null;
+  restack_steps: StackRestackStep[];
+  push_plan: ForceLeasePushStep[];
+  retarget_actions: StackRetargetAction[];
+}
 
 /**
  * The full context payload. Declared inside GitHubPanel until `check:types`

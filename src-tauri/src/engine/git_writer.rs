@@ -2521,7 +2521,9 @@ Unset the local override with `git config --local --unset-all user.name` and \
         Self::mutate_stacks_file(repo, |data| {
             data.branches.insert(branch_key, entry);
             Ok(())
-        })
+        })?;
+        crate::github::inbox_cache::mirror_stack_parent_best_effort(repo, branch, parent, base_oid);
+        Ok(())
     }
 
     /// Removes persisted stack metadata for `branch` from
@@ -2531,7 +2533,9 @@ Unset the local override with `git config --local --unset-all user.name` and \
         Self::mutate_stacks_file(repo, |data| {
             data.branches.remove(branch);
             Ok(())
-        })
+        })?;
+        crate::github::inbox_cache::mirror_stack_delete_best_effort(repo, branch);
+        Ok(())
     }
 
     /// Reads all persisted `(parent_branch, base_oid)` edges from
@@ -3360,6 +3364,56 @@ Unset the local override with `git config --local --unset-all user.name` and \
             crate::engine::remotes::require_configured(&repo, repository)?;
         }
         guard_pushed_secrets(&repo, repository, PushRefs::Branch(branch), secrets)?;
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        git_text_network(&repo, &refs)
+    }
+
+    /// Plans a pinned `--force-with-lease=refs/heads/<branch>:<expected_oid>` push argv
+    /// for stacked PR synchronization. Never emits bare `--force` or `-f`.
+    pub fn plan_pinned_lease_push(
+        repo_path: &str,
+        remote: &str,
+        branch: &str,
+        expected_remote_oid: Option<&str>,
+    ) -> Result<Vec<String>, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        validate_ref_name(remote)?;
+        validate_push_branch(branch)?;
+        crate::engine::remotes::require_configured(&repo, remote)?;
+        let lease_flag = match expected_remote_oid {
+            Some(oid) if !oid.trim().is_empty() => {
+                let trimmed = oid.trim();
+                validate_oid(trimmed)?;
+                format!("--force-with-lease=refs/heads/{branch}:{trimmed}")
+            }
+            _ => format!("--force-with-lease=refs/heads/{branch}:"),
+        };
+        Ok(vec![
+            "push".to_string(),
+            lease_flag,
+            "--set-upstream".to_string(),
+            remote.to_string(),
+            format!("refs/heads/{branch}:refs/heads/{branch}"),
+        ])
+    }
+
+    /// Executes a pinned `--force-with-lease` push under the repository lock after
+    /// running [`crate::leak_scan::range::guard_push`] on the outgoing commits.
+    pub fn push_pinned_lease_with_policy(
+        repo_path: &str,
+        remote: &str,
+        branch: &str,
+        expected_remote_oid: Option<&str>,
+        secrets: SecretPolicy,
+    ) -> Result<String, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let args = Self::plan_pinned_lease_push(repo_path, remote, branch, expected_remote_oid)?;
+        let _repo_lock = repo_mutation_lock(&repo);
+        let _guard = _repo_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::engine::remotes::require_configured(&repo, remote)?;
+        guard_pushed_secrets(&repo, Some(remote), PushRefs::Branch(Some(branch)), secrets)?;
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         git_text_network(&repo, &refs)
     }

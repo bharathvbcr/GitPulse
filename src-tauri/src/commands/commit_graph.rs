@@ -924,6 +924,8 @@ pub(super) fn stack_hierarchy(
     if let Ok(json_meta) = crate::engine::GitWriter::read_stack_metadata(Path::new(repo_path)) {
         persisted_meta.extend(json_meta);
     }
+    let sqlite_meta = crate::github::inbox_cache::read_stack_meta_best_effort(Path::new(repo_path));
+    persisted_meta.extend(sqlite_meta);
 
     let mut nodes = StackTreeEngine::build_stack_hierarchy_with_metadata(
         &branch_tips,

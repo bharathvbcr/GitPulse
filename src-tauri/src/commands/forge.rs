@@ -222,6 +222,55 @@ pub async fn cmd_github_pr_action(
     .await
 }
 
+/// Loads the warm cached cross-repo PR Inbox snapshot from local SQLite without
+/// touching the network. Read-only and ungated.
+#[tauri::command(async)]
+pub async fn cmd_github_inbox_cached(
+    repo_paths: Vec<String>,
+) -> Result<crate::github::inbox_cache::PrInboxSnapshot, IpcError> {
+    off_thread(move || crate::github::inbox_sync::load_cached_inbox(&repo_paths)).await
+}
+
+/// Synchronizes configured repositories via host-pinned cursor-paginated `gh api graphql`
+/// and `gh search prs`, updating the local SQLite cache. Strictly read-only.
+#[tauri::command(async)]
+pub async fn cmd_github_inbox_sync(
+    repo_paths: Vec<String>,
+) -> Result<crate::github::inbox_cache::PrInboxSnapshot, IpcError> {
+    off_thread(move || crate::github::inbox_sync::sync_inbox_workspaces(&repo_paths)).await
+}
+
+/// Computes a confirmed recovery plan (local restack steps, pinned `--force-with-lease`
+/// push steps, and `PrAction::EditBase` retarget actions) for a stack whose parent merged
+/// or squashed upstream. Read-only and ungated.
+#[tauri::command(async)]
+pub async fn cmd_stack_recovery_plan(
+    repo_path: String,
+    merged_branch: String,
+    remote: Option<String>,
+    root_base: Option<String>,
+) -> Result<crate::engine::stacked_pr::StackRecoveryPlan, IpcError> {
+    off_thread(move || {
+        let repo = crate::engine::git_cli::validate_repo(&repo_path)?;
+        let remote_name = remote.unwrap_or_else(|| "origin".to_string());
+        let base_name = root_base.unwrap_or_else(|| "main".to_string());
+        let cache = crate::github::inbox_cache::PrInboxCache::open_default()?;
+        let links = cache.list_stack_links(Some(&repo_path))?;
+        let snap = cache.load_snapshot(&[repo_path.clone()])?;
+        let remote_oids = crate::engine::stacked_pr::collect_remote_oids(&repo, &remote_name);
+        crate::engine::stacked_pr::plan_drifted_stack_recovery(
+            &repo_path,
+            &remote_name,
+            &base_name,
+            &merged_branch,
+            &links,
+            &snap.pull_requests,
+            &remote_oids,
+        )
+    })
+    .await
+}
+
 /// The repository's Actions workflows (`gh workflow list`). A separate,
 /// lazily-loaded command rather than another section of
 /// [`cmd_github_context`]: that call already serializes four gh round trips,

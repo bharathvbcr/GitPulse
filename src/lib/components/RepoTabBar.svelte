@@ -26,6 +26,7 @@
     FolderOpen,
     Layers,
     Bot,
+    Inbox,
     LayoutGrid,
     ListChecks,
     SquareTerminal,
@@ -63,6 +64,8 @@
   import { activationStops, jumpDigitFor, planDrop, unitForTab, unitGroup, unitIds, type StripUnit } from "../repos/stripNav";
   import { checkoutName } from "../repos/repoFamily";
   import { expandedStacks, lastUsedCheckouts, setStackExpanded } from "../repos/stackState";
+  import { prInboxStore } from "../stores/prInboxStore";
+  import { inboxQueueCounts } from "../github/inboxModel";
   import {
     collapsedInactiveGroups,
     explicitlyExpandedGroups,
@@ -313,6 +316,10 @@
       (path) => !isPathAmong(path, $repoStore.openTabs.map((tab) => tab.path), pathOpts),
     ),
   );
+  const inboxOpen = $derived($interfaceStore.globalSurface === "inbox");
+  const inboxReviewCount = $derived(
+    inboxQueueCounts($prInboxStore.pullRequests, $prInboxStore.viewerLogin).review,
+  );
   const tasksOpen = $derived($interfaceStore.globalSurface === "tasks");
   const agentsOpen = $derived($interfaceStore.globalSurface === "agents");
   const fleetOpen = $derived($interfaceStore.globalSurface === "fleet");
@@ -348,8 +355,8 @@
 
   /** The tab that is the one roving stop: the selected one, never two. */
   const rovingTabId = $derived(viewingRepo ? $repoStore.activeTabId : null);
-  const surfaceStop = $derived<"fleet" | "agents" | "tasks" | null>(
-    fleetOpen ? "fleet" : agentsOpen ? "agents" : tasksOpen ? "tasks" : null,
+  const surfaceStop = $derived<"inbox" | "fleet" | "agents" | "tasks" | null>(
+    inboxOpen ? "inbox" : fleetOpen ? "fleet" : agentsOpen ? "agents" : tasksOpen ? "tasks" : null,
   );
   /** With nothing selected (no repository, none active), Fleet is the way in. */
   const fallbackStop = $derived(surfaceStop === null && rovingTabId === null ? "fleet" : null);
@@ -1291,7 +1298,7 @@
 </script>
 
 {#snippet surfaceTab(spec: {
-  id: "fleet" | "agents" | "tasks";
+  id: "inbox" | "fleet" | "agents" | "tasks";
   open: boolean;
   label: string;
   title: string;
@@ -1765,8 +1772,23 @@
       class="flex min-w-0 shrink items-center gap-1.5 self-stretch"
       onkeydown={onTablistKeydown}
     >
-      <!-- Fleet, Agents and Tasks are peers of a repository tab, not of a
+      <!-- PR Inbox, Fleet, Agents and Tasks are peers of a repository tab, not of a
            view: one surface for the whole workspace, not another repository. -->
+      {#if !surfaceDisabled("inbox", $featureStore.disabled) && (inboxOpen || !$interfaceStore.hiddenSurfaces.includes("inbox"))}
+      {@render surfaceTab({
+        id: "inbox",
+        open: inboxOpen,
+        label: "PR Inbox",
+        title: "PR Inbox — cross-repository review queues, cached pull requests, and stacked PR recovery.",
+        icon: Inbox,
+        onselect: () => interfaceStore.toggleInbox(),
+        onclose: () => interfaceStore.setInboxOpen(false),
+        count: inboxReviewCount,
+        countTitle: `${inboxReviewCount} pull ${inboxReviewCount === 1 ? "request" : "requests"} needing your review`,
+        countNoun: "review",
+        tour: "inbox",
+      })}
+      {/if}
       {#if !surfaceDisabled("fleet", $featureStore.disabled) && (fleetOpen || !$interfaceStore.hiddenSurfaces.includes("fleet"))}
       {@render surfaceTab({
         id: "fleet",

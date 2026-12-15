@@ -27,7 +27,7 @@ export interface NamedFeature {
 
 export type BackgroundFeature = NamedFeature;
 
-export type GlobalSurfaceName = "fleet" | "tasks" | "agents";
+export type GlobalSurfaceName = "inbox" | "fleet" | "tasks" | "agents";
 export type HideName = "terminal" | "manvi" | "host-load";
 
 export const BACKGROUND_FEATURES: readonly BackgroundFeature[] = [
@@ -49,6 +49,11 @@ export const BACKGROUND_FEATURES: readonly BackgroundFeature[] = [
  * plane (header tab, palette, menu, shortcut), like a view.
  */
 export const SURFACE_FEATURES: readonly NamedFeature[] = [
+  {
+    id: "surface:inbox",
+    label: "PR Inbox",
+    summary: "Cross-repository pull request review queues, SQLite cache, and stacked PR recovery.",
+  },
   {
     id: "surface:fleet",
     label: "Fleet",

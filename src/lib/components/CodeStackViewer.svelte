@@ -48,6 +48,8 @@
     type StackPrPlan,
   } from "../stack/submitStack";
   import { invalidateGitHubContext, readGitHubContext } from "../ipc/githubContext";
+  import { confirmAndRunPrAction } from "../github/prActions";
+  import { prInboxStore } from "../stores/prInboxStore";
   import type { GitHubContext, PrAction } from "../github/types";
   import { copyText } from "../desktop/clipboard";
   import { toastStore } from "../stores/toastStore";
@@ -176,7 +178,14 @@
     submitNotice = null;
     let createdCount = 0;
     let pushedCount = 0;
-    const manualBaseUpdates: string[] = [];
+    let retargetedCount = 0;
+    let repoSlug = "";
+    try {
+      const ctx = await readGitHubContext<GitHubContext>(repoPath);
+      if (ctx.owner && ctx.repo) repoSlug = `${ctx.owner}/${ctx.repo}`;
+    } catch {
+      // Fallback to empty slug if offline; confirmation copy still shows PR number.
+    }
 
     try {
       for (const item of plan.items) {
@@ -215,20 +224,24 @@
           });
           createdCount += 1;
         } else if (item.action === "update_base" && item.existingPr) {
-          manualBaseUpdates.push(
-            `gh pr edit ${item.existingPr.number} --base ${item.baseBranch}`,
+          submitProgress = `Retargeting #${item.existingPr.number} → ${item.baseBranch}…`;
+          const res = await confirmAndRunPrAction(
+            repoPath,
+            { kind: "edit_base", number: item.existingPr.number, base: item.baseBranch },
+            repoSlug || repoPath,
+            {},
           );
+          if (res) retargetedCount += 1;
         }
       }
       invalidateGitHubContext(repoPath);
       await repoStore.refresh();
       await loadStack(repoPath);
+      void prInboxStore.hydrate([repoPath]);
       const summary = [
         pushedCount > 0 ? `Pushed ${pushedCount} branch(es)` : null,
         createdCount > 0 ? `Created ${createdCount} chained PR(s)` : null,
-        manualBaseUpdates.length > 0
-          ? `Retarget existing PR bases with: ${manualBaseUpdates.join(" && ")}`
-          : null,
+        retargetedCount > 0 ? `Retargeted ${retargetedCount} PR base(s)` : null,
       ]
         .filter(Boolean)
         .join(" · ");

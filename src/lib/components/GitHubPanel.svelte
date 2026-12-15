@@ -25,6 +25,7 @@
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { graphStore } from "../stores/graphStore";
   import { interfaceStore } from "../stores/interfaceStore";
+  import { prInboxStore } from "../stores/prInboxStore";
   import { filterStore } from "../stores/filterStore";
   import { invoke } from "../ipc/invoke";
   import { readGitHubContext } from "../ipc/githubContext";
@@ -1287,6 +1288,11 @@
                         {#if pr.is_draft}
                           <span class="gp-chip" data-tone="neutral">draft</span>
                         {/if}
+                        {#each $prInboxStore.stackLinks.filter((l) => l.repo_path === $repoStore.currentPath && l.branch === pr.head_ref) as link (link.branch)}
+                          <span class="gp-chip font-mono" data-tone="accent" title="Persisted stack parent in SQLite cache">
+                            stacked on {link.parent_branch}
+                          </span>
+                        {/each}
                       </div>
                       <div class="mt-1 text-meta text-textMuted font-mono">
                         {pr.head_ref} → {pr.base_ref}

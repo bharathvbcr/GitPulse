@@ -149,6 +149,7 @@
   const loadConflictEditor = () => import("./lib/components/ConflictEditor.svelte");
   const loadPulseView = () => import("./lib/components/pulse/PulseView.svelte");
   const loadFleetView = () => import("./lib/components/FleetView.svelte");
+  const loadPrInboxView = () => import("./lib/components/PrInboxView.svelte");
   const loadAgentsView = () => import("./lib/components/AgentsView.svelte");
   const loadTaskBoard = () => import("./lib/components/TaskBoard.svelte");
   const loadCodeView = () => import("./lib/components/CodeView.svelte");
@@ -343,10 +344,12 @@
   // repository surface on every toggle, which kills the live terminal
   // PTY it contains and re-hydrates every open tab on the way back.
   const fleetOpen = $derived($interfaceStore.globalSurface === "fleet");
+  const inboxOpen = $derived($interfaceStore.globalSurface === "inbox");
   const shouldShedInactiveSurfaces = $derived(
     ($idleStage === "deep_shed" || $idleStage === "hibernating") && !isPromptOpen(),
   );
   let fleetMounted = $state(false);
+  let inboxMounted = $state(false);
   let tasksMounted = $state(false);
   // A surface turned off in Settings → Features cannot stay the one on screen.
   $effect(() => {
@@ -357,8 +360,27 @@
   });
   let agentsMounted = $state(false);
   let fleetShed = $state(false);
+  let inboxShed = $state(false);
   let tasksShed = $state(false);
   let agentsShed = $state(false);
+  $effect(() => {
+    const open = inboxOpen;
+    const shedNow = shouldShedInactiveSurfaces;
+    return untrack(() => {
+      if (open) {
+        inboxMounted = true;
+        if (!inboxShed) return;
+        const frame = requestAnimationFrame(() => {
+          inboxShed = false;
+        });
+        return () => cancelAnimationFrame(frame);
+      }
+      if (shedNow && inboxMounted) {
+        inboxMounted = false;
+        inboxShed = true;
+      }
+    });
+  });
   // Each surface's mounted/shed flags are its effect's own output, so they are
   // read and written under untrack: the effect re-runs on the surface and the
   // idle stage only, never on a flag it just wrote.
@@ -2089,6 +2111,18 @@
           <Skeleton variant="pane-shell" />
         {:else}
           <LazyView load={loadTaskBoard} name="Tasks" props={{ active: $interfaceStore.globalSurface === "tasks", acceptsOpenRequests: true }} />
+        {/if}
+      </div>
+    </svelte:boundary>
+  {/if}
+
+  {#if inboxMounted && !surfaceDisabled("inbox", $featureStore.disabled)}
+    <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("inbox", error)}>
+      <div class="gp-workspace flex-1 flex flex-col min-h-0 min-w-0 bg-background gp-pane" class:hidden={!inboxOpen} data-waylode-moddable="true" data-waylode-region="surface-inbox">
+        {#if inboxShed}
+          <Skeleton variant="pane-shell" />
+        {:else}
+          <LazyView load={loadPrInboxView} name="PR Inbox" props={{ active: inboxOpen }} />
         {/if}
       </div>
     </svelte:boundary>

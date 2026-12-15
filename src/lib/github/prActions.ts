@@ -195,5 +195,29 @@ export function describePrAction(
         destructive: true,
       };
     }
+    case "edit_base": {
+      const subject = context.pr ? `#${action.number} ${context.pr.title}` : `#${action.number}`;
+      return {
+        title: "Retarget Pull Request Base",
+        message: [
+          `Change the base branch of ${subject} to ${action.base}?`,
+          published,
+        ].join("\n\n"),
+        confirmLabel: "Retarget Base",
+        destructive: false,
+      };
+    }
+    case "edit_body": {
+      const subject = context.pr ? `#${action.number} ${context.pr.title}` : `#${action.number}`;
+      return {
+        title: "Update Pull Request Description",
+        message: [
+          `Update the description of ${subject}?`,
+          published,
+        ].join("\n\n"),
+        confirmLabel: "Update Description",
+        destructive: false,
+      };
+    }
   }
 }

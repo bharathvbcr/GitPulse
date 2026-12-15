@@ -8,6 +8,8 @@ pub mod actions;
 pub mod avatars;
 pub mod ci_watch_playbook;
 pub mod forge;
+pub mod inbox_cache;
+pub mod inbox_sync;
 pub mod outcome;
 pub mod pr_worktree;
 /// Used by the crash report's commands, which only the app registers.
@@ -1748,7 +1750,10 @@ fn capture_gh_graphql(
     capture_gh_args(&gh_graphql_args(remote, query), timeout)
 }
 
-fn capture_gh_args(args: &[String], timeout: Duration) -> Result<CapturedOutput, CommandError> {
+pub(crate) fn capture_gh_args(
+    args: &[String],
+    timeout: Duration,
+) -> Result<CapturedOutput, CommandError> {
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     capture_command("gh", &refs, None, timeout, &[])
 }
@@ -1927,7 +1932,7 @@ pub(crate) fn classify_github_unavailable(
 /// (missing permission, alerts disabled), while gh's stderr often only names
 /// the HTTP status. Both channels are tail-capped so a chatty failure cannot
 /// ship megabytes of stderr into a report.
-fn gh_api_error_message(output: &CapturedOutput) -> String {
+pub(crate) fn gh_api_error_message(output: &CapturedOutput) -> String {
     let parsed = serde_json::from_str::<Value>(output.stdout_text().trim());
     let http = http_status_from_gh_output(output)
         .or_else(|| parsed.as_ref().ok().and_then(json_http_status));
@@ -2217,7 +2222,7 @@ fn is_unsafe_gh_control_or_bidi(c: char, preserve_body_whitespace: bool) -> bool
 
 /// Strips Unicode bidirectional-override/hidden format characters and control
 /// characters from inbound GitHub issue/PR titles.
-fn sanitize_gh_title(title: &str) -> String {
+pub(crate) fn sanitize_gh_title(title: &str) -> String {
     title
         .chars()
         .filter(|&c| !is_unsafe_gh_control_or_bidi(c, false))
@@ -3040,6 +3045,10 @@ pub enum PrAction {
         delete_branch: bool,
         head_oid: String,
     },
+    /// Retargets an existing pull request to a new base branch (`gh pr edit <n> --base <base>`).
+    EditBase { number: u64, base: String },
+    /// Updates an existing pull request's description body (`gh pr edit <n> --body <body>`).
+    EditBody { number: u64, body: String },
 }
 
 /// The exact argv a [`PrAction`] runs, program name included — the single
@@ -3142,6 +3151,31 @@ pub fn pr_action_argv(
             if *delete_branch {
                 args.push("--delete-branch".into());
             }
+        }
+        PrAction::EditBase { number, base } => {
+            if *number == 0 {
+                return Err("Invalid pull request number".into());
+            }
+            crate::engine::git_writer::validate_ref_name(base)
+                .map_err(|e| e.wrap(|e| format!("Base branch: {e}")))?;
+            args.extend([
+                "edit".to_string(),
+                number.to_string(),
+                "--base".to_string(),
+                base.clone(),
+            ]);
+        }
+        PrAction::EditBody { number, body } => {
+            if *number == 0 {
+                return Err("Invalid pull request number".into());
+            }
+            validate_gh_body("Pull request", body)?;
+            args.extend([
+                "edit".to_string(),
+                number.to_string(),
+                "--body".to_string(),
+                body.clone(),
+            ]);
         }
     }
     args.extend(gh_repo_flags(remote));
@@ -6430,5 +6464,78 @@ mod non_ascii_tail_tests {
         assert_eq!(capped.total_bytes, huge.len());
         assert!(capped.patch.len() <= MAX_PR_DIFF_BYTES);
         assert!(capped.patch.ends_with('é'));
+    }
+
+    #[test]
+    fn pr_action_edit_base_and_edit_body_build_expected_argv() {
+        let remote = GitHubRepoRef {
+            host: "github.com".into(),
+            owner: "org".into(),
+            name: "waylode-core".into(),
+        };
+        let base_argv = pr_action_argv(
+            &remote,
+            &PrAction::EditBase {
+                number: 413,
+                base: "main".into(),
+            },
+            None,
+        )
+        .expect("EditBase argv");
+        assert_eq!(
+            base_argv,
+            vec![
+                "gh",
+                "pr",
+                "edit",
+                "413",
+                "--base",
+                "main",
+                "--repo",
+                "org/waylode-core"
+            ]
+        );
+
+        let body_argv = pr_action_argv(
+            &remote,
+            &PrAction::EditBody {
+                number: 413,
+                body: "Updated stack table".into(),
+            },
+            None,
+        )
+        .expect("EditBody argv");
+        assert_eq!(
+            body_argv,
+            vec![
+                "gh",
+                "pr",
+                "edit",
+                "413",
+                "--body",
+                "Updated stack table",
+                "--repo",
+                "org/waylode-core"
+            ]
+        );
+
+        assert!(pr_action_argv(
+            &remote,
+            &PrAction::EditBase {
+                number: 0,
+                base: "main".into(),
+            },
+            None,
+        )
+        .is_err());
+        assert!(pr_action_argv(
+            &remote,
+            &PrAction::EditBase {
+                number: 413,
+                base: "--flag".into(),
+            },
+            None,
+        )
+        .is_err());
     }
 }
