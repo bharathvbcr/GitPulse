@@ -14,12 +14,13 @@ use waylode_protocol::canonical::{
     steering_text_sha256_hex,
 };
 use waylode_protocol::crypto::{
-    ed25519_public_from_secret, issue_device_certificate, issue_revocation_list, open_preview,
-    relay_signing_message, revocation_signing_bytes, seal_preview_with_ephemeral,
-    sign_approval_decision_software, sign_relay_request, sign_steering_confirm_software,
-    verify_approval_decision, verify_device_certificate, verify_relay_request,
-    verify_revocation_list, verify_steering_confirm, x25519_public_from_secret,
-    EpochHandshakeReplayGuard, NoiseHandshake, RevocationPolicy, REPLAY_WINDOW_SIZE,
+    derive_pairing_safety_code, ed25519_public_from_secret, issue_device_certificate,
+    issue_revocation_list, open_preview, relay_signing_message, revocation_signing_bytes,
+    seal_preview_with_ephemeral, sign_approval_decision_software, sign_relay_request,
+    sign_steering_confirm_software, verify_approval_decision, verify_device_certificate,
+    verify_relay_request, verify_revocation_list, verify_steering_confirm,
+    x25519_public_from_secret, EpochHandshakeReplayGuard, NoiseHandshake, RevocationPolicy,
+    REPLAY_WINDOW_SIZE,
 };
 use waylode_protocol::uniffi_api;
 use waylode_protocol::wire::{
@@ -1431,4 +1432,112 @@ fn kat_cross_language_vector_files_match_byte_for_byte() {
     )
     .unwrap();
     assert_eq!(re_signed, signed_steer);
+}
+
+#[test]
+fn kat_pairing_safety_code_is_deterministic_bound_to_both_keys_and_matches_uniffi() {
+    let host_x_pub = STANDARD.encode(x25519_public_from_secret(&HOST_X_SECRET));
+    let mobile_x_pub = STANDARD.encode(x25519_public_from_secret(&MOBILE_X_SECRET));
+    let token = "tok_test_pairing_0123456789abcdef";
+
+    let code =
+        derive_pairing_safety_code(&host_x_pub, &mobile_x_pub, token).expect("derive safety code");
+    assert_eq!(code.len(), 7, "safety code must be formatted as DDD-DDD");
+    assert_eq!(&code[3..4], "-");
+    assert!(code[..3].chars().all(|c| c.is_ascii_digit()));
+    assert!(code[4..].chars().all(|c| c.is_ascii_digit()));
+
+    // UniFFI surface must return the exact same code.
+    let ffi_code = uniffi_api::derive_pairing_safety_code(&host_x_pub, &mobile_x_pub, token)
+        .expect("ffi derive safety code");
+    assert_eq!(code, ffi_code);
+
+    // Changing any input (host key, mobile key, or pairing token) changes the derived code.
+    let other_mobile_x = STANDARD.encode(x25519_public_from_secret(&EPHEMERAL_X_SECRET));
+    assert_ne!(
+        code,
+        derive_pairing_safety_code(&host_x_pub, &other_mobile_x, token).unwrap()
+    );
+    assert_ne!(
+        code,
+        derive_pairing_safety_code(
+            &host_x_pub,
+            &mobile_x_pub,
+            "tok_other_pairing_0123456789abcdef"
+        )
+        .unwrap()
+    );
+    assert_ne!(
+        code,
+        derive_pairing_safety_code(&mobile_x_pub, &host_x_pub, token).unwrap(),
+        "host and mobile roles must be domain-separated"
+    );
+
+    // Malformed keys or empty/short tokens fail closed.
+    assert!(derive_pairing_safety_code("not-base64!!!", &mobile_x_pub, token).is_err());
+    assert!(derive_pairing_safety_code(&host_x_pub, "AAAA", token).is_err());
+    assert!(derive_pairing_safety_code(&host_x_pub, &mobile_x_pub, "").is_err());
+    assert!(derive_pairing_safety_code(&host_x_pub, &mobile_x_pub, "tok_short").is_err());
+}
+
+#[test]
+fn kat_inbox_snapshot_chunk_and_snapshot_error_wire_roundtrip() {
+    let chunk = ControlPlaneEvent::InboxSnapshotChunk {
+        snapshot_id: "snap-1-42".to_string(),
+        host_id: "dev_host_01".to_string(),
+        host_epoch: 1,
+        seq: 42,
+        chunk_index: 0,
+        total_chunks: 2,
+        sessions: vec![SessionSnapshot {
+            session_key: "sess-1".to_string(),
+            repo_path: "/repo".to_string(),
+            repo_label: "repo".to_string(),
+            worktree_path: "/repo".to_string(),
+            branch: Some("main".to_string()),
+            harness: "claude".to_string(),
+            title: "Fix bug".to_string(),
+            presence: "live".to_string(),
+            fully_idle: false,
+            provider_session_id: None,
+            attention: None,
+            attention_detail: None,
+            capabilities: CapabilitySet {
+                harness: "claude".to_string(),
+                approval_channel: ApprovalChannel::PresenceGatedHook,
+                supports_remote_approval: true,
+                supports_active_steering: true,
+                supports_idle_wake: false,
+                ungated: false,
+                queued_steering_ttl_sec: None,
+                pty_input_enabled: false,
+            },
+            active_subagents: vec![],
+            pending_approval_ids: vec![],
+            dirty_files: None,
+            updated_at_ms: 1_800_000_000_000,
+        }],
+        open_approvals: vec![],
+        generated_at_ms: 1_800_000_000_000,
+    };
+
+    let encoded = serde_json::to_string(&chunk).expect("encode chunk");
+    assert!(encoded.contains(r#""type":"inbox_snapshot_chunk""#));
+    assert!(encoded.contains(r#""open_approvals":[]"#));
+    let decoded: ControlPlaneEvent = serde_json::from_str(&encoded).expect("decode chunk");
+    assert_eq!(decoded, chunk);
+
+    let err_evt = ControlPlaneEvent::SnapshotError {
+        host_id: "dev_host_01".to_string(),
+        host_epoch: 1,
+        seq: 43,
+        code: "oversized_approval_ticket".to_string(),
+        message: "approval ticket exceeds chunk budget".to_string(),
+        ticket_id: Some("tkt_big".to_string()),
+    };
+    let err_json = serde_json::to_string(&err_evt).expect("encode snapshot error");
+    assert!(err_json.contains(r#""type":"snapshot_error""#));
+    let decoded_err: ControlPlaneEvent =
+        serde_json::from_str(&err_json).expect("decode snapshot error");
+    assert_eq!(decoded_err, err_evt);
 }

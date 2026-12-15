@@ -30,6 +30,11 @@ pub const CLOCK_SKEW_SECS: i64 = 300;
 /// Maximum `GPTF` outer frame ciphertext payload for `control` and `approval` frames (64 KiB).
 pub const MAX_CONTROL_FRAME_BYTES: usize = 64 * 1024;
 
+/// Maximum plaintext JSON size for a single [`ControlPlaneEvent::InboxSnapshotChunk`]
+/// frame (48 KiB), leaving ample headroom for Noise `IK` encryption overhead and
+/// base64 framing under [`MAX_CONTROL_FRAME_BYTES`].
+pub const MAX_SNAPSHOT_CHUNK_PLAINTEXT_BYTES: usize = 48 * 1024;
+
 /// Maximum `GPTF` outer frame ciphertext payload for `pty` frames (16 KiB).
 pub const MAX_PTY_FRAME_BYTES: usize = 16 * 1024;
 
@@ -564,6 +569,46 @@ pub enum ControlPlaneEvent {
         open_approvals: Vec<ApprovalTicket>,
         /// Unix epoch milliseconds when generated.
         generated_at_ms: i64,
+    },
+    /// Ordered chunk of an [`ControlPlaneEvent::InboxSnapshot`] split to keep plaintext at or
+    /// below [`MAX_SNAPSHOT_CHUNK_PLAINTEXT_BYTES`] (48 KiB) so encrypted frames stay under
+    /// [`MAX_CONTROL_FRAME_BYTES`].
+    InboxSnapshotChunk {
+        /// Unique identifier correlating all chunks of one snapshot emission.
+        snapshot_id: String,
+        /// Host device identifier.
+        host_id: String,
+        /// Monotonic host epoch.
+        host_epoch: u64,
+        /// Sequence number of this snapshot on `host_epoch`.
+        seq: u64,
+        /// Zero-based index of this chunk (`0..total_chunks`).
+        chunk_index: u32,
+        /// Total number of chunks in this snapshot (`>= 1`).
+        total_chunks: u32,
+        /// Subset of visible sessions carried in this chunk.
+        sessions: Vec<SessionSnapshot>,
+        /// Subset of currently open approval tickets carried in this chunk.
+        open_approvals: Vec<ApprovalTicket>,
+        /// Unix epoch milliseconds when generated.
+        generated_at_ms: i64,
+    },
+    /// Explicit fail-closed error emitted when a snapshot cannot be serialized within protocol bounds
+    /// (for example, a single `ApprovalTicket` whose serialized size exceeds 48 KiB).
+    SnapshotError {
+        /// Host device identifier.
+        host_id: String,
+        /// Monotonic host epoch.
+        host_epoch: u64,
+        /// Sequence number of the failed snapshot attempt.
+        seq: u64,
+        /// Stable machine-readable error code (e.g. `"oversized_approval_ticket"`).
+        code: String,
+        /// Optional offending ticket identifier when applicable.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ticket_id: Option<String>,
+        /// Human-readable actionable error message.
+        message: String,
     },
     /// Incremental session update.
     SessionDelta {

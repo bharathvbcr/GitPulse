@@ -2,29 +2,59 @@ import { useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from "react-native";
 import { CameraView, useCameraPermissions } from "expo-camera";
 import {
-  parsePairingQrPayload,
-  type PairingQrPayload,
-} from "@/protocol/types";
+  confirmPairingEnrollment,
+  preparePairingFromQr,
+  type VerifiedPendingPairing,
+} from "@/client/pairingFlow";
 import { useControlPlane } from "@/state/ControlPlaneContext";
 import { colors, radii, spacing } from "@/theme/tokens";
 
 export default function PairAndDevicesScreen() {
-  const { state, deviceKeys, revokeDevice } = useControlPlane();
+  const { state, deviceKeys, pairedHost, completePairing, revokeDevice } = useControlPlane();
   const [permission, requestPermission] = useCameraPermissions();
   const [scannerOpen, setScannerOpen] = useState(false);
   const [manualInput, setManualInput] = useState("");
-  const [pendingPair, setPendingPair] = useState<PairingQrPayload | null>(null);
+  const [enrollmentInput, setEnrollmentInput] = useState("");
+  const [pendingPair, setPendingPair] = useState<VerifiedPendingPairing | null>(null);
+  const [enrolling, setEnrolling] = useState(false);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const handleParsedQr = (raw: string) => {
+  const handleParsedQr = async (raw: string) => {
     setError(null);
+    setStatusMessage(null);
+    if (!deviceKeys) {
+      setError("Device hardware keys are still initializing; wait a moment and try again.");
+      return;
+    }
     try {
-      const parsed = parsePairingQrPayload(raw);
-      setPendingPair(parsed);
+      const verified = await preparePairingFromQr(raw, deviceKeys);
+      setPendingPair(verified);
       setScannerOpen(false);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const handleConfirmPairing = async () => {
+    if (!pendingPair) return;
+    setError(null);
+    setEnrolling(true);
+    try {
+      const saved = await confirmPairingEnrollment(
+        pendingPair,
+        enrollmentInput,
+        completePairing,
+      );
+      setStatusMessage(
+        `Safety code ${pendingPair.derivedSafetyCode} verified. Paired with host ${saved.hostId} and persisted DeviceCertificate v2 in Keychain/Keystore.`,
+      );
+      setPendingPair(null);
+      setEnrollmentInput("");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setEnrolling(false);
     }
   };
 
@@ -95,28 +125,39 @@ export default function PairAndDevicesScreen() {
         />
         <Pressable
           style={styles.secondaryBtn}
-          onPress={() => handleParsedQr(manualInput)}
+          onPress={() => void handleParsedQr(manualInput)}
           disabled={!manualInput.trim()}
         >
           <Text style={styles.btnText}>Verify Pairing Payload</Text>
         </Pressable>
 
+        {pairedHost && (
+          <Text style={styles.hint}>
+            Currently paired host: {pairedHost.hostId} ({pairedHost.relayUrl ?? "default relay"})
+          </Text>
+        )}
+
         {pendingPair && (
           <View style={styles.safetyBox}>
             <Text style={styles.safetyTitle}>Confirm Safety Code Matches Desktop</Text>
-            <Text style={styles.safetyCode}>{pendingPair.safety_code}</Text>
-            <Text style={styles.mono}>Host: {pendingPair.host_id}</Text>
-            <Text style={styles.mono}>Relay: {pendingPair.relay_url}</Text>
+            <Text style={styles.safetyCode}>{pendingPair.derivedSafetyCode}</Text>
+            <Text style={styles.mono}>Host: {pendingPair.qr.host_id}</Text>
+            <Text style={styles.mono}>Relay: {pendingPair.qr.relay_url}</Text>
+            <TextInput
+              style={styles.input}
+              value={enrollmentInput}
+              onChangeText={setEnrollmentInput}
+              placeholder="Paste desktop DeviceCertificate v2 enrollment JSON..."
+              placeholderTextColor={colors.textDim}
+            />
             <Pressable
               style={styles.confirmBtn}
-              onPress={() => {
-                setStatusMessage(
-                  `Safety code ${pendingPair.safety_code} confirmed for host ${pendingPair.host_id}. DeviceCertificate v2 enrollment queued.`,
-                );
-                setPendingPair(null);
-              }}
+              disabled={enrolling || !enrollmentInput.trim()}
+              onPress={() => void handleConfirmPairing()}
             >
-              <Text style={styles.btnText}>Safety Code Matches — Complete Pairing</Text>
+              <Text style={styles.btnText}>
+                {enrolling ? "Completing Pairing…" : "Safety Code Matches — Complete Pairing"}
+              </Text>
             </Pressable>
           </View>
         )}

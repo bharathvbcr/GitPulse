@@ -46,6 +46,47 @@ class WaylodeCryptoModule : Module() {
             ensureOrCreateDeviceKeys()
         }
 
+        AsyncFunction("derivePairingSafetyCode") { hostX25519PubB64: String, mobileX25519PubB64: String, pairingToken: String ->
+            WaylodeRustBridge.nativeDerivePairingSafetyCode(
+                hostX25519PubB64,
+                mobileX25519PubB64,
+                pairingToken,
+            )
+        }
+
+        AsyncFunction("loadPairedHost") {
+            val raw = WaylodeRustBridge.loadPairedHostJson(reactContext) ?: return@AsyncFunction null
+            val obj = JSONObject(raw)
+            val result = mutableMapOf<String, Any>(
+                "hostId" to obj.optString("hostId"),
+                "remoteCertJson" to obj.optString("remoteCertJson"),
+            )
+            if (obj.has("hostLabel") && !obj.isNull("hostLabel")) {
+                result["hostLabel"] = obj.optString("hostLabel")
+            }
+            if (obj.has("relayUrl") && !obj.isNull("relayUrl")) {
+                result["relayUrl"] = obj.optString("relayUrl")
+            }
+            if (obj.has("deviceCertJson") && !obj.isNull("deviceCertJson")) {
+                result["deviceCertJson"] = obj.optString("deviceCertJson")
+            }
+            result
+        }
+
+        AsyncFunction("savePairedHost") { host: Map<String, Any?> ->
+            val obj = JSONObject()
+            obj.put("hostId", host["hostId"] as? String ?: "")
+            obj.put("remoteCertJson", host["remoteCertJson"] as? String ?: "")
+            (host["hostLabel"] as? String)?.let { obj.put("hostLabel", it) }
+            (host["relayUrl"] as? String)?.let { obj.put("relayUrl", it) }
+            (host["deviceCertJson"] as? String)?.let { obj.put("deviceCertJson", it) }
+            WaylodeRustBridge.savePairedHostJson(reactContext, obj.toString())
+        }
+
+        AsyncFunction("clearPairedHost") {
+            WaylodeRustBridge.clearPairedHostJson(reactContext)
+        }
+
         AsyncFunction("hashCanonical") { toolName: String, toolInputJson: String, cwd: String ->
             WaylodeRustBridge.nativeHashCanonical(toolName, toolInputJson, cwd)
         }

@@ -37,6 +37,9 @@ pub const DEFAULT_REVOCATION_STALE_TTL: Duration = Duration::from_secs(15 * 60);
 pub const TRUST_ANCHOR_SERVICE: &str = "com.gitpulse.desktop.remote-trust";
 /// Keychain account name storing the 32-byte pinned Account IdentityKey Ed25519 pubkey.
 pub const IDENTITY_PUB_ACCOUNT: &str = "account-identity-ed25519-pub";
+/// Keychain account name storing the 32-byte Account IdentityKey Ed25519 signing seed
+/// used exclusively for minting `DeviceCertificate` v2 and `SignedRevocationList` payloads.
+pub const IDENTITY_SEED_ACCOUNT: &str = "account-identity-ed25519-seed";
 /// Keychain account name storing the 32-byte host device Ed25519 signing seed.
 pub const HOST_ED25519_SEED_ACCOUNT: &str = "host-device-ed25519-seed";
 /// Keychain account name storing the 32-byte host static X25519 Noise IK secret.
@@ -70,6 +73,14 @@ pub trait TrustAnchorProvider: Send + Sync {
     /// Pinned Account `IdentityKey` Ed25519 public key (32 bytes) to which all
     /// `DeviceCertificate`s and `SignedRevocationList`s chain.
     fn pinned_identity_key_ed25519(&self) -> Result<[u8; 32], TrustAnchorError>;
+    /// Account `IdentityKey` Ed25519 signing seed (32 bytes) stored in the OS
+    /// Keychain / Secret Service for issuing `DeviceCertificate` v2 and
+    /// `SignedRevocationList` payloads during pairing and revocation.
+    fn account_identity_ed25519_seed(&self) -> Result<Zeroizing<[u8; 32]>, TrustAnchorError> {
+        Err(TrustAnchorError::Unavailable(
+            "account identity signing seed is not provisioned in this trust anchor".into(),
+        ))
+    }
     /// This host device's Ed25519 signing seed (32 bytes) for relay WS auth.
     fn host_device_ed25519_seed(&self) -> Result<Zeroizing<[u8; 32]>, TrustAnchorError>;
     /// This host device's static X25519 secret key (32 bytes) for Noise `IK`.
@@ -154,6 +165,10 @@ impl TrustAnchorProvider for PlatformTrustAnchor {
     fn pinned_identity_key_ed25519(&self) -> Result<[u8; 32], TrustAnchorError> {
         let bytes = self.read_fixed_32(IDENTITY_PUB_ACCOUNT)?;
         Ok(*bytes)
+    }
+
+    fn account_identity_ed25519_seed(&self) -> Result<Zeroizing<[u8; 32]>, TrustAnchorError> {
+        self.read_fixed_32(IDENTITY_SEED_ACCOUNT)
     }
 
     fn host_device_ed25519_seed(&self) -> Result<Zeroizing<[u8; 32]>, TrustAnchorError> {
@@ -359,6 +374,7 @@ mod macos_data_protection {
 pub struct InMemoryTrustAnchor {
     pub status: KeychainStatus,
     pub identity_pub_ed25519: [u8; 32],
+    pub identity_ed25519_seed: Option<Zeroizing<[u8; 32]>>,
     pub host_ed25519_seed: Zeroizing<[u8; 32]>,
     pub host_noise_static_x25519: Zeroizing<[u8; 32]>,
 }
@@ -375,6 +391,25 @@ impl InMemoryTrustAnchor {
                 access_group: crate::remote::config::DEFAULT_KEYCHAIN_ACCESS_GROUP.to_string(),
             },
             identity_pub_ed25519,
+            identity_ed25519_seed: None,
+            host_ed25519_seed: Zeroizing::new(host_ed25519_seed),
+            host_noise_static_x25519: Zeroizing::new(host_noise_static_x25519),
+        }
+    }
+
+    pub fn unlocked_with_identity_seed(
+        identity_ed25519_seed: [u8; 32],
+        host_ed25519_seed: [u8; 32],
+        host_noise_static_x25519: [u8; 32],
+    ) -> Self {
+        let identity_pub_ed25519 =
+            waylode_protocol::crypto::ed25519_public_from_secret(&identity_ed25519_seed);
+        Self {
+            status: KeychainStatus::Unlocked {
+                access_group: crate::remote::config::DEFAULT_KEYCHAIN_ACCESS_GROUP.to_string(),
+            },
+            identity_pub_ed25519,
+            identity_ed25519_seed: Some(Zeroizing::new(identity_ed25519_seed)),
             host_ed25519_seed: Zeroizing::new(host_ed25519_seed),
             host_noise_static_x25519: Zeroizing::new(host_noise_static_x25519),
         }
@@ -386,6 +421,7 @@ impl InMemoryTrustAnchor {
                 reason: reason.into(),
             },
             identity_pub_ed25519: [0u8; 32],
+            identity_ed25519_seed: None,
             host_ed25519_seed: Zeroizing::new([0u8; 32]),
             host_noise_static_x25519: Zeroizing::new([0u8; 32]),
         }
@@ -401,6 +437,25 @@ impl TrustAnchorProvider for InMemoryTrustAnchor {
     fn pinned_identity_key_ed25519(&self) -> Result<[u8; 32], TrustAnchorError> {
         match &self.status {
             KeychainStatus::Unlocked { .. } => Ok(self.identity_pub_ed25519),
+            KeychainStatus::KeychainLocked { reason } => {
+                Err(TrustAnchorError::KeychainLocked(reason.clone()))
+            }
+            KeychainStatus::Unavailable { reason } => {
+                Err(TrustAnchorError::Unavailable(reason.clone()))
+            }
+        }
+    }
+
+    fn account_identity_ed25519_seed(&self) -> Result<Zeroizing<[u8; 32]>, TrustAnchorError> {
+        match &self.status {
+            KeychainStatus::Unlocked { .. } => {
+                self.identity_ed25519_seed.clone().ok_or_else(|| {
+                    TrustAnchorError::Unavailable(
+                        "account identity signing seed not configured in InMemoryTrustAnchor"
+                            .into(),
+                    )
+                })
+            }
             KeychainStatus::KeychainLocked { reason } => {
                 Err(TrustAnchorError::KeychainLocked(reason.clone()))
             }

@@ -29,7 +29,7 @@ pub use waylode_protocol::wire::{
     ApprovalChannel, ApprovalDecisionKind, ApprovalOutcome, ApprovalResolvedEvent, ApprovalTicket,
     CapabilitySet, ControlPlaneEvent, DeviceCertificate, FrameClass, OuterFrame, SessionSnapshot,
     SignedApprovalDecision, SignedSteeringConfirm, SubagentSummary, WakePushFrame, GPTF_VERSION,
-    MAX_CONTROL_FRAME_BYTES, MAX_PTY_FRAME_BYTES,
+    MAX_CONTROL_FRAME_BYTES, MAX_PTY_FRAME_BYTES, MAX_SNAPSHOT_CHUNK_PLAINTEXT_BYTES,
 };
 use waylode_protocol::ProtocolError;
 
@@ -922,7 +922,186 @@ pub async fn run_host_tunnel_once(
     }
 }
 
-async fn emit_inbox_snapshot<S, E>(
+/// Fail-closed error returned when an `InboxSnapshot` cannot be packed into
+/// `<= MAX_SNAPSHOT_CHUNK_PLAINTEXT_BYTES` chunks without dropping data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SnapshotChunkError {
+    /// A single `ApprovalTicket` alone exceeds the 48 KiB chunk budget.
+    OversizedApprovalTicket {
+        ticket_id: String,
+        serialized_bytes: usize,
+        max_bytes: usize,
+    },
+    /// A single `SessionSnapshot` alone exceeds the 48 KiB chunk budget.
+    OversizedSession {
+        session_key: String,
+        serialized_bytes: usize,
+        max_bytes: usize,
+    },
+    /// JSON serialization failed unexpectedly.
+    Serialization(String),
+}
+
+impl SnapshotChunkError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            SnapshotChunkError::OversizedApprovalTicket { .. } => "oversized_approval_ticket",
+            SnapshotChunkError::OversizedSession { .. } => "oversized_session_snapshot",
+            SnapshotChunkError::Serialization(_) => "snapshot_serialization_error",
+        }
+    }
+
+    pub fn ticket_id(&self) -> Option<&str> {
+        match self {
+            SnapshotChunkError::OversizedApprovalTicket { ticket_id, .. } => {
+                Some(ticket_id.as_str())
+            }
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for SnapshotChunkError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SnapshotChunkError::OversizedApprovalTicket {
+                ticket_id,
+                serialized_bytes,
+                max_bytes,
+            } => write!(
+                f,
+                "approval ticket '{ticket_id}' serialized to {serialized_bytes} bytes, exceeding the {max_bytes}-byte chunk budget; refusing to truncate inbox"
+            ),
+            SnapshotChunkError::OversizedSession {
+                session_key,
+                serialized_bytes,
+                max_bytes,
+            } => write!(
+                f,
+                "session snapshot '{session_key}' serialized to {serialized_bytes} bytes, exceeding the {max_bytes}-byte chunk budget; refusing to truncate inbox"
+            ),
+            SnapshotChunkError::Serialization(msg) => {
+                write!(f, "failed to serialize inbox snapshot chunk: {msg}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for SnapshotChunkError {}
+
+/// Splits `sessions` and `open_approvals` into ordered
+/// [`ControlPlaneEvent::InboxSnapshotChunk`] events whose serialized JSON
+/// plaintext is guaranteed to be `<= max_plaintext_bytes` (48 KiB by default).
+///
+/// Fails closed with [`SnapshotChunkError::OversizedApprovalTicket`] or
+/// [`SnapshotChunkError::OversizedSession`] if any single item cannot fit in
+/// its own chunk rather than silently dropping or truncating items.
+#[allow(clippy::too_many_arguments)]
+pub fn build_inbox_snapshot_chunks(
+    snapshot_id: &str,
+    host_id: &str,
+    host_epoch: u64,
+    seq: u64,
+    sessions: Vec<SessionSnapshot>,
+    open_approvals: Vec<ApprovalTicket>,
+    generated_at_ms: i64,
+    max_plaintext_bytes: usize,
+) -> Result<Vec<ControlPlaneEvent>, SnapshotChunkError> {
+    let measure = |chunk_sessions: &[SessionSnapshot],
+                   chunk_approvals: &[ApprovalTicket]|
+     -> Result<usize, SnapshotChunkError> {
+        // Measure using `u32::MAX` for chunk_index/total_chunks so the final
+        // serialized length with real indices is guaranteed <= measured length.
+        let probe = ControlPlaneEvent::InboxSnapshotChunk {
+            snapshot_id: snapshot_id.to_string(),
+            host_id: host_id.to_string(),
+            host_epoch,
+            seq,
+            chunk_index: u32::MAX,
+            total_chunks: u32::MAX,
+            sessions: chunk_sessions.to_vec(),
+            open_approvals: chunk_approvals.to_vec(),
+            generated_at_ms,
+        };
+        serde_json::to_vec(&probe)
+            .map(|v| v.len())
+            .map_err(|e| SnapshotChunkError::Serialization(e.to_string()))
+    };
+
+    let mut raw_chunks: Vec<(Vec<SessionSnapshot>, Vec<ApprovalTicket>)> = Vec::new();
+    let mut cur_sessions: Vec<SessionSnapshot> = Vec::new();
+    let mut cur_approvals: Vec<ApprovalTicket> = Vec::new();
+
+    for session in sessions {
+        cur_sessions.push(session);
+        let size = measure(&cur_sessions, &cur_approvals)?;
+        if size > max_plaintext_bytes {
+            let popped = cur_sessions.pop().expect("just pushed");
+            if !cur_sessions.is_empty() || !cur_approvals.is_empty() {
+                raw_chunks.push((
+                    std::mem::take(&mut cur_sessions),
+                    std::mem::take(&mut cur_approvals),
+                ));
+            }
+            let solo_size = measure(std::slice::from_ref(&popped), &[])?;
+            if solo_size > max_plaintext_bytes {
+                return Err(SnapshotChunkError::OversizedSession {
+                    session_key: popped.session_key,
+                    serialized_bytes: solo_size,
+                    max_bytes: max_plaintext_bytes,
+                });
+            }
+            cur_sessions.push(popped);
+        }
+    }
+
+    for ticket in open_approvals {
+        cur_approvals.push(ticket);
+        let size = measure(&cur_sessions, &cur_approvals)?;
+        if size > max_plaintext_bytes {
+            let popped = cur_approvals.pop().expect("just pushed");
+            if !cur_sessions.is_empty() || !cur_approvals.is_empty() {
+                raw_chunks.push((
+                    std::mem::take(&mut cur_sessions),
+                    std::mem::take(&mut cur_approvals),
+                ));
+            }
+            let solo_size = measure(&[], std::slice::from_ref(&popped))?;
+            if solo_size > max_plaintext_bytes {
+                return Err(SnapshotChunkError::OversizedApprovalTicket {
+                    ticket_id: popped.ticket_id,
+                    serialized_bytes: solo_size,
+                    max_bytes: max_plaintext_bytes,
+                });
+            }
+            cur_approvals.push(popped);
+        }
+    }
+
+    if !cur_sessions.is_empty() || !cur_approvals.is_empty() || raw_chunks.is_empty() {
+        raw_chunks.push((cur_sessions, cur_approvals));
+    }
+
+    let total_chunks = u32::try_from(raw_chunks.len())
+        .map_err(|_| SnapshotChunkError::Serialization("chunk count overflowed u32".into()))?;
+    let mut events = Vec::with_capacity(raw_chunks.len());
+    for (idx, (chunk_sessions, chunk_approvals)) in raw_chunks.into_iter().enumerate() {
+        events.push(ControlPlaneEvent::InboxSnapshotChunk {
+            snapshot_id: snapshot_id.to_string(),
+            host_id: host_id.to_string(),
+            host_epoch,
+            seq,
+            chunk_index: idx as u32,
+            total_chunks,
+            sessions: chunk_sessions,
+            open_approvals: chunk_approvals,
+            generated_at_ms,
+        });
+    }
+    Ok(events)
+}
+
+pub(crate) async fn emit_inbox_snapshot<S, E>(
     ws_sink: &mut S,
     host_device_id: &str,
     seq: u64,
@@ -935,20 +1114,91 @@ where
 {
     let open_approvals = snapshot_provider.open_approvals();
     let sessions = snapshot_provider.sessions();
+    let generated_at_ms = now_unix_ms();
+    let host_epoch = {
+        let mgr = noise_mgr
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        mgr.host_epoch()
+    };
+    let snapshot_id = format!("{host_device_id}:{host_epoch}:{seq}");
+
+    let chunks = match build_inbox_snapshot_chunks(
+        &snapshot_id,
+        host_device_id,
+        host_epoch,
+        seq,
+        sessions,
+        open_approvals,
+        generated_at_ms,
+        MAX_SNAPSHOT_CHUNK_PLAINTEXT_BYTES,
+    ) {
+        Ok(chunks) => chunks,
+        Err(chunk_err) => {
+            let error_event = ControlPlaneEvent::SnapshotError {
+                host_id: host_device_id.to_string(),
+                host_epoch,
+                seq,
+                code: chunk_err.code().to_string(),
+                ticket_id: chunk_err.ticket_id().map(str::to_string),
+                message: chunk_err.to_string(),
+            };
+            let err_frames = {
+                let mut mgr = noise_mgr
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                mgr.broadcast_event(FrameClass::Control, 300, &error_event)
+                    .unwrap_or_default()
+            };
+            for frame in err_frames {
+                if let Ok(text) = serde_json::to_string(&frame) {
+                    let _ = ws_sink.send(Message::Text(text.into())).await;
+                }
+            }
+            return Err(chunk_err.to_string());
+        }
+    };
+
+    // Backwards-compatible fast path: if the entire snapshot fits within a single
+    // <= 48 KiB chunk, emit a plain `InboxSnapshot` so legacy clients and single-frame
+    // consumers work unchanged. Larger snapshots emit ordered `InboxSnapshotChunk`s.
+    let events_to_send: Vec<ControlPlaneEvent> = if chunks.len() == 1 {
+        let Some(ControlPlaneEvent::InboxSnapshotChunk {
+            host_id,
+            host_epoch,
+            seq,
+            sessions,
+            open_approvals,
+            generated_at_ms,
+            ..
+        }) = chunks.into_iter().next()
+        else {
+            unreachable!("build_inbox_snapshot_chunks always yields InboxSnapshotChunk");
+        };
+        vec![ControlPlaneEvent::InboxSnapshot {
+            host_id,
+            host_epoch,
+            seq,
+            sessions,
+            open_approvals,
+            generated_at_ms,
+        }]
+    } else {
+        chunks
+    };
+
     let frames = {
         let mut mgr = noise_mgr
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let snapshot = ControlPlaneEvent::InboxSnapshot {
-            host_id: host_device_id.to_string(),
-            host_epoch: mgr.host_epoch(),
-            seq,
-            sessions,
-            open_approvals,
-            generated_at_ms: now_unix_ms(),
-        };
-        mgr.broadcast_event(FrameClass::Control, 300, &snapshot)
-            .map_err(|e| e.to_string())?
+        let mut all_frames = Vec::new();
+        for event in &events_to_send {
+            let chunk_frames = mgr
+                .broadcast_event(FrameClass::Control, 300, event)
+                .map_err(|e| e.to_string())?;
+            all_frames.extend(chunk_frames);
+        }
+        all_frames
     };
 
     for frame in frames {
@@ -956,7 +1206,7 @@ where
         ws_sink
             .send(Message::Text(text.into()))
             .await
-            .map_err(|e| format!("send inbox_snapshot: {e}"))?;
+            .map_err(|e| format!("send inbox_snapshot_chunk: {e}"))?;
     }
     Ok(())
 }

@@ -27,6 +27,22 @@ final class WaylodeRustBridge {
     private var pendingHandshakes: [String: AnyObject] = [:]
     private var tunnelHandles: [String: AnyObject] = [:]
 
+    func derivePairingSafetyCode(
+        hostX25519PubB64: String,
+        mobileX25519PubB64: String,
+        pairingToken: String
+    ) throws -> String {
+        #if canImport(WaylodeProtocol)
+        return try WaylodeProtocol.derivePairingSafetyCode(
+            hostX25519PubB64: hostX25519PubB64,
+            mobileX25519PubB64: mobileX25519PubB64,
+            pairingToken: pairingToken
+        )
+        #else
+        throw BridgeError.frameworkUnavailable("derive_pairing_safety_code")
+        #endif
+    }
+
     func hashCanonical(toolName: String, toolInputJson: String, cwd: String) throws -> String {
         #if canImport(WaylodeProtocol)
         return try WaylodeProtocol.hashCanonical(

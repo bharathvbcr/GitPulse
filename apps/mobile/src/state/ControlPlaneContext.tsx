@@ -33,7 +33,10 @@ import {
 export interface ControlPlaneContextValue {
   readonly state: ControlPlaneState;
   readonly deviceKeys: DevicePublicKeys | null;
+  readonly pairedHost: PairedRelayHost | null;
   readonly client: ControlPlaneClient;
+  readonly completePairing: (host: PairedRelayHost) => Promise<void>;
+  readonly unpairHost: () => Promise<void>;
   readonly launchNativeApprovalSheet: (
     ticket: ApprovalTicket,
   ) => Promise<NativeApprovalSheetOutcome>;
@@ -71,31 +74,63 @@ export function ControlPlaneProvider({
   assertSecureRelayUrl(relayWsBaseUrl);
 
   const [deviceKeys, setDeviceKeys] = useState<DevicePublicKeys | null>(null);
+  const [activePairedHost, setActivePairedHost] = useState<PairedRelayHost | null>(pairedHost);
   const deviceIdRef = useRef("mobile-pending");
   const pairedHostRef = useRef<PairedRelayHost | null>(pairedHost);
   const hostEpochRef = useRef(0);
 
-  pairedHostRef.current = pairedHost;
+  useEffect(() => {
+    if (pairedHost) {
+      pairedHostRef.current = pairedHost;
+      setActivePairedHost(pairedHost);
+    }
+  }, [pairedHost]);
+
+  // Hydrate persisted PairedRelayHost from native Keychain / Keystore on launch.
+  useEffect(() => {
+    if (pairedHost) {
+      return;
+    }
+    let active = true;
+    WaylodeCrypto.loadPairedHost()
+      .then((persisted) => {
+        if (active && persisted?.remoteCertJson) {
+          pairedHostRef.current = persisted;
+          setActivePairedHost(persisted);
+        }
+      })
+      .catch(() => {
+        // Native module unavailable in preview/non-dev-client environments; stay unpaired.
+      });
+    return () => {
+      active = false;
+    };
+  }, [pairedHost]);
+
+  pairedHostRef.current = activePairedHost;
+
+  const effectiveRelayWsBaseUrl = activePairedHost?.relayUrl ?? relayWsBaseUrl;
+  assertSecureRelayUrl(effectiveRelayWsBaseUrl);
 
   const relayTransport = useMemo(
     () =>
       createNoiseRelayTransport({
-        relayBaseUrl: relayWsBaseUrl,
+        relayBaseUrl: effectiveRelayWsBaseUrl,
         getDeviceId: () => deviceIdRef.current,
         getPairedHost: () => pairedHostRef.current,
         getHostEpoch: () => hostEpochRef.current,
       }),
-    [relayWsBaseUrl],
+    [effectiveRelayWsBaseUrl],
   );
 
   const client = useMemo(
     () =>
       new ControlPlaneClient({
-        relayWsBaseUrl,
+        relayWsBaseUrl: effectiveRelayWsBaseUrl,
         deviceId: deviceKeys?.device_id ?? "mobile-pending",
         transport: relayTransport,
       }),
-    [relayWsBaseUrl, deviceKeys?.device_id, relayTransport],
+    [effectiveRelayWsBaseUrl, deviceKeys?.device_id, relayTransport],
   );
 
   const [state, setState] = useState<ControlPlaneState>(() => client.getState());
@@ -108,6 +143,13 @@ export function ControlPlaneProvider({
     });
     return unsub;
   }, [client]);
+
+  // Automatically open the Noise IK tunnel once both hardware deviceKeys and pairedHost are hydrated.
+  useEffect(() => {
+    if (deviceKeys && activePairedHost?.remoteCertJson) {
+      client.connect();
+    }
+  }, [client, deviceKeys, activePairedHost]);
 
   // Initialize hardware P-256 + Keychain/Keystore identity public keys (NEVER private bytes)
   useEffect(() => {
@@ -190,7 +232,25 @@ export function ControlPlaneProvider({
     () => ({
       state,
       deviceKeys,
+      pairedHost: activePairedHost,
       client,
+      async completePairing(host: PairedRelayHost): Promise<void> {
+        if (host.relayUrl) {
+          assertSecureRelayUrl(host.relayUrl);
+        }
+        await WaylodeCrypto.savePairedHost(host);
+        pairedHostRef.current = host;
+        setActivePairedHost(host);
+        if (deviceIdRef.current && deviceIdRef.current !== "mobile-pending") {
+          client.connect();
+        }
+      },
+      async unpairHost(): Promise<void> {
+        await WaylodeCrypto.clearPairedHost();
+        pairedHostRef.current = null;
+        setActivePairedHost(null);
+        client.disconnect();
+      },
       async launchNativeApprovalSheet(ticket: ApprovalTicket): Promise<NativeApprovalSheetOutcome> {
         const outcome = await WaylodeCrypto.presentApprovalSheet({
           host_id: ticket.host_id,
@@ -248,7 +308,7 @@ export function ControlPlaneProvider({
       dismissBanner: (bannerId) => client.dismissBanner(bannerId),
       resyncNow: () => client.requestInboxSnapshot(),
     }),
-    [state, deviceKeys, client],
+    [state, deviceKeys, activePairedHost, client],
   );
 
   return <ControlPlaneContext.Provider value={value}>{children}</ControlPlaneContext.Provider>;

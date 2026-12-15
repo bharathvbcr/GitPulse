@@ -253,7 +253,8 @@ export interface PairingQrPayload {
   readonly relay_url: string;
   readonly host_x25519_pub_b64: string;
   readonly pairing_token: string;
-  readonly safety_code: string;
+  /** Deprecated/untrusted if present in legacy QRs; mobile MUST derive safety code locally via WaylodeCrypto. */
+  readonly safety_code?: string;
   readonly expires_at_ms: number;
 }
 
@@ -286,13 +287,39 @@ export interface WakePushFrame {
 export type ControlPlaneEvent =
   | {
       readonly type: "inbox_snapshot";
+      readonly host_id?: string;
       readonly host_epoch: number;
       readonly seq: number;
       readonly sessions: readonly SessionSnapshot[];
-      readonly open_tickets: readonly ApprovalTicket[];
-      readonly probe_gaps: readonly ProbeGap[];
+      /** Canonical Rust wire field name (`waylode-protocol::wire::ControlPlaneEvent::InboxSnapshot`). */
+      readonly open_approvals?: readonly ApprovalTicket[];
+      /** Legacy alias kept for backwards compatibility with existing unit tests. */
+      readonly open_tickets?: readonly ApprovalTicket[];
+      readonly probe_gaps?: readonly ProbeGap[];
       readonly pty_grants?: readonly PtyConsentGrant[];
       readonly paired_devices?: readonly PairedDeviceInfo[];
+      readonly generated_at_ms?: number;
+    }
+  | {
+      readonly type: "inbox_snapshot_chunk";
+      readonly snapshot_id: string;
+      readonly host_id: string;
+      readonly host_epoch: number;
+      readonly seq: number;
+      readonly chunk_index: number;
+      readonly total_chunks: number;
+      readonly sessions: readonly SessionSnapshot[];
+      readonly open_approvals: readonly ApprovalTicket[];
+      readonly generated_at_ms: number;
+    }
+  | {
+      readonly type: "snapshot_error";
+      readonly host_id: string;
+      readonly host_epoch: number;
+      readonly seq: number;
+      readonly code: string;
+      readonly ticket_id?: string;
+      readonly message: string;
     }
   | {
       readonly type: "session_delta";
@@ -378,7 +405,8 @@ export interface BannerAlert {
     | "steering_expired"
     | "cursor_gap"
     | "revoked"
-    | "pty_locked";
+    | "pty_locked"
+    | "snapshot_error";
   readonly title: string;
   readonly message: string;
   readonly created_at_ms: number;
@@ -479,9 +507,9 @@ const SAFETY_CODE_RE = /^\d{3}-\d{3}$/;
 /**
  * Validates and parses a QR pairing payload scanned on Pair screen.
  *
- * SECURITY: pairing must not be wired to enrollment until the phone derives the
- * safety code itself from the host key (host_x25519_pub_b64). Today safety_code
- * is read from the same untrusted payload, so showing it proves nothing.
+ * Mobile MUST derive the 6-digit safety code locally from `host_x25519_pub_b64`,
+ * the mobile X25519 public key, and `pairing_token` via `WaylodeCrypto.derivePairingSafetyCode`.
+ * Any `safety_code` field present in the untrusted QR JSON is stripped and ignored.
  * `nowMs` is injectable for tests.
  */
 export function parsePairingQrPayload(raw: string, nowMs: number = Date.now()): PairingQrPayload {
@@ -503,7 +531,6 @@ export function parsePairingQrPayload(raw: string, nowMs: number = Date.now()): 
     "relay_url",
     "host_x25519_pub_b64",
     "pairing_token",
-    "safety_code",
   ] as const;
   for (const field of required) {
     if (typeof obj[field] !== "string" || (obj[field] as string).length === 0) {
@@ -530,7 +557,7 @@ export function parsePairingQrPayload(raw: string, nowMs: number = Date.now()): 
   if (!PAIRING_TOKEN_RE.test(obj.pairing_token as string)) {
     throw invalid("pairing_token", "must be base64url, 22 to 128 characters");
   }
-  if (!SAFETY_CODE_RE.test(obj.safety_code as string)) {
+  if (obj.safety_code !== undefined && (typeof obj.safety_code !== "string" || !SAFETY_CODE_RE.test(obj.safety_code))) {
     throw invalid("safety_code", "must look like 123-456");
   }
   const exp = obj.expires_at_ms;
@@ -543,5 +570,13 @@ export function parsePairingQrPayload(raw: string, nowMs: number = Date.now()): 
   if (exp > nowMs + PAIRING_QR_MAX_TTL_MS) {
     throw invalid("expires_at_ms", "is more than 10 minutes in the future");
   }
-  return obj as unknown as PairingQrPayload;
+  return {
+    v: 1,
+    host_id: obj.host_id as string,
+    relay_url: obj.relay_url as string,
+    host_x25519_pub_b64: obj.host_x25519_pub_b64 as string,
+    pairing_token: obj.pairing_token as string,
+    ...(typeof obj.safety_code === "string" ? { safety_code: obj.safety_code } : {}),
+    expires_at_ms: exp,
+  };
 }

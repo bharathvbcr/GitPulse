@@ -162,8 +162,28 @@ export interface BiometricStepUpResult {
   readonly error_message?: string;
 }
 
+/**
+ * Persisted paired desktop host metadata stored in native Keychain / Keystore.
+ * Contains ONLY public certificates and routing metadata — never raw private keys.
+ */
+export interface PairedRelayHostRecord {
+  readonly hostId: string;
+  readonly hostLabel?: string;
+  readonly relayUrl?: string;
+  readonly remoteCertJson: string;
+  readonly deviceCertJson?: string;
+}
+
 export interface NativeWaylodeCryptoBinding {
   ensureDeviceKeys(): Promise<DevicePublicKeys>;
+  derivePairingSafetyCode?(
+    hostX25519PubB64: string,
+    mobileX25519PubB64: string,
+    pairingToken: string,
+  ): Promise<string>;
+  loadPairedHost?(): Promise<PairedRelayHostRecord | null>;
+  savePairedHost?(host: PairedRelayHostRecord): Promise<void>;
+  clearPairedHost?(): Promise<void>;
   hashCanonical(toolName: string, toolInputJson: string, cwd: string): Promise<string>;
   renderCanonicalToolInput(toolName: string, toolInputJson: string, cwd: string): Promise<string>;
   signRelayRequest(

@@ -26,6 +26,19 @@ use crate::wire::{
     SignedSteeringConfirm,
 };
 
+/// Derives the canonical 6-digit (`DDD-DDD`) pairing safety code from the host's X25519
+/// public key, the mobile device's X25519 public key, and the single-use `pairing_token`.
+///
+/// Exposed over UniFFI so mobile derives the safety code locally and never trusts a
+/// QR-supplied `safety_code`.
+pub fn derive_pairing_safety_code(
+    host_x25519_pub_b64: &str,
+    mobile_x25519_pub_b64: &str,
+    pairing_token: &str,
+) -> Result<String> {
+    crypto::derive_pairing_safety_code(host_x25519_pub_b64, mobile_x25519_pub_b64, pairing_token)
+}
+
 /// Computes lowercase hex `input_sha256` from `tool_name`, JSON-encoded `tool_input_json`,
 /// and `cwd`. Fails closed with [`ProtocolError::NonCanonicalNumber`] if `tool_input_json`
 /// contains a number that cannot be represented losslessly.

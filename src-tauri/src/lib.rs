@@ -671,6 +671,10 @@ pub fn run() {
         // page's script runs, so nothing it spawns is caught up in it.
         .on_page_load(desktop::handle_page_load)
         .invoke_handler(tauri::generate_handler![
+            remote::pairing::cmd_remote_start_pairing,
+            remote::pairing::cmd_remote_complete_pairing,
+            remote::pairing::cmd_remote_list_paired_devices,
+            remote::pairing::cmd_remote_revoke_device,
             mavi::cmd_mavi_start,
             mavi::cmd_mavi_send,
             mavi::cmd_mavi_pick_files,

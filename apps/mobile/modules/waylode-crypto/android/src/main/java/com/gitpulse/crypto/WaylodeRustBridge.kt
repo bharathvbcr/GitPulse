@@ -40,6 +40,11 @@ object WaylodeRustBridge {
         }
     }
 
+    external fun nativeDerivePairingSafetyCode(
+        hostX25519PubB64: String,
+        mobileX25519PubB64: String,
+        pairingToken: String,
+    ): String
     external fun nativeHashCanonical(toolName: String, toolInputJson: String, cwd: String): String
     external fun nativeRenderCanonicalToolInput(toolName: String, toolInputJson: String, cwd: String): String
 
@@ -217,6 +222,20 @@ object WaylodeRustBridge {
         pendingHandshakes.remove(sessionId)?.let { nativeTunnelHandshakeFree(it) }
         val handle = tunnelHandles.remove(sessionId) ?: return
         nativeTunnelFree(handle)
+    }
+
+    fun loadPairedHostJson(context: Context): String? {
+        val bytes = unwrapIdentitySecret(context, "paired_relay_host_v1") ?: return null
+        return String(bytes, Charsets.UTF_8)
+    }
+
+    fun savePairedHostJson(context: Context, hostJson: String) {
+        wrapIdentitySecret(context, "paired_relay_host_v1", hostJson.toByteArray(Charsets.UTF_8))
+    }
+
+    fun clearPairedHostJson(context: Context) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().remove("paired_relay_host_v1").apply()
     }
 
     fun ensureWrappedIdentitySecret(context: Context, keyName: String): ByteArray {

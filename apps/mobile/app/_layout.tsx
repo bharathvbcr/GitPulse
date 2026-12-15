@@ -1,13 +1,34 @@
+import { useEffect, useState } from "react";
 import { Stack } from "expo-router";
 import { StatusBar } from "expo-status-bar";
 import { SafeAreaProvider } from "react-native-safe-area-context";
+import { WaylodeCrypto } from "@waylode/crypto";
+import type { PairedRelayHost } from "@/client/noiseRelayTransport";
 import { ControlPlaneProvider } from "@/state/ControlPlaneContext";
 import { colors } from "@/theme/tokens";
 
 export default function RootLayout() {
+  const [pairedHost, setPairedHost] = useState<PairedRelayHost | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    WaylodeCrypto.loadPairedHost()
+      .then((persisted) => {
+        if (active && persisted?.remoteCertJson) {
+          setPairedHost(persisted);
+        }
+      })
+      .catch(() => {
+        // Native module unavailable in preview/non-dev-client environments.
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
   return (
     <SafeAreaProvider>
-      <ControlPlaneProvider>
+      <ControlPlaneProvider pairedHost={pairedHost}>
         <StatusBar style="light" />
         <Stack
           screenOptions={{

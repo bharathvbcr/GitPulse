@@ -25,12 +25,59 @@ public final class WaylodeCryptoModule: Module {
     static let x25519KeyAccount = "gitpulse.identity.x25519.v1"
     static let pinnedAccountIdentityPubAccount = "gitpulse.account.identity_pub_ed25519.v1"
     static let deviceIdAccount = "gitpulse.device.id.v1"
+    static let pairedHostAccount = "gitpulse.paired.host.v1"
 
     public func definition() -> ModuleDefinition {
         Name("WaylodeCrypto")
 
         AsyncFunction("ensureDeviceKeys") { () throws -> [String: Any] in
             return try self.ensureOrCreateDeviceKeys()
+        }
+
+        AsyncFunction("derivePairingSafetyCode") { (hostX25519PubB64: String, mobileX25519PubB64: String, pairingToken: String) throws -> String in
+            return try WaylodeRustBridge.shared.derivePairingSafetyCode(
+                hostX25519PubB64: hostX25519PubB64,
+                mobileX25519PubB64: mobileX25519PubB64,
+                pairingToken: pairingToken
+            )
+        }
+
+        AsyncFunction("loadPairedHost") { () throws -> [String: Any]? in
+            guard let data = try? self.loadSharedKeychainSecret(account: Self.pairedHostAccount) else {
+                return nil
+            }
+            guard let parsed = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                return nil
+            }
+            return parsed
+        }
+
+        AsyncFunction("savePairedHost") { (host: [String: Any]) throws in
+            let data = try JSONSerialization.data(withJSONObject: host, options: [])
+            let query: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrAccount as String: Self.pairedHostAccount,
+                kSecAttrAccessGroup as String: Self.appGroup,
+            ]
+            SecItemDelete(query as CFDictionary)
+            var attrs = query
+            attrs[kSecValueData as String] = data
+            attrs[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            let status = SecItemAdd(attrs as CFDictionary, nil)
+            guard status == errSecSuccess else {
+                throw NSError(domain: "WaylodeCrypto", code: Int(status), userInfo: [
+                    NSLocalizedDescriptionKey: "Failed to save paired host in Keychain (OSStatus \(status))",
+                ])
+            }
+        }
+
+        AsyncFunction("clearPairedHost") { () in
+            let query: [String: Any] = [
+                kSecClass as String: kSecClassGenericPassword,
+                kSecAttrAccount as String: Self.pairedHostAccount,
+                kSecAttrAccessGroup as String: Self.appGroup,
+            ]
+            SecItemDelete(query as CFDictionary)
         }
 
         AsyncFunction("hashCanonical") { (toolName: String, toolInputJson: String, cwd: String) throws -> String in

@@ -575,4 +575,137 @@ describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcemen
     expect(rawSocketOpened).toBe(false);
     expect(closeReasons[0]).toBe("relay_auth_sign_failed");
   });
+
+  it("reassembles multi-chunk inbox_snapshot_chunk atomically and discards stale chunks on epoch change", () => {
+    const { client } = createHarness();
+
+    // Seed initial state on epoch 1
+    client.applyEvent({
+      type: "inbox_snapshot",
+      host_epoch: 1,
+      seq: 10,
+      sessions: [makeAntigravityIdleSession()],
+      open_approvals: [makeTicket("tkt-epoch-1")],
+    });
+    expect(client.getState().openTickets.map((t) => t.ticket_id)).toEqual(["tkt-epoch-1"]);
+
+    // Partial chunk 0/2 on epoch 2 arrives -> MUST NOT commit partial state yet
+    client.applyEvent({
+      type: "inbox_snapshot_chunk",
+      snapshot_id: "host-1:2:20",
+      host_id: "host-1",
+      host_epoch: 2,
+      seq: 20,
+      chunk_index: 0,
+      total_chunks: 2,
+      sessions: [makeAntigravityIdleSession()],
+      open_approvals: [makeTicket("tkt-e2-part0")],
+      generated_at_ms: 1_700_000_001_000,
+    });
+    expect(client.getState().hostEpoch).toBe(1);
+    expect(client.getState().openTickets.map((t) => t.ticket_id)).toEqual(["tkt-epoch-1"]);
+
+    // Epoch advances to 3 before epoch 2's second chunk arrives -> epoch 2 buffer MUST be discarded!
+    const sessionB: SessionSnapshot = {
+      ...makeAntigravityIdleSession(),
+      session_key: "claude:repo:2",
+      title: "Epoch 3 Session",
+    };
+    // Deliver epoch 3 chunks out of order (chunk 1/2 then chunk 0/2)
+    client.applyEvent({
+      type: "inbox_snapshot_chunk",
+      snapshot_id: "host-1:3:30",
+      host_id: "host-1",
+      host_epoch: 3,
+      seq: 30,
+      chunk_index: 1,
+      total_chunks: 2,
+      sessions: [sessionB],
+      open_approvals: [makeTicket("tkt-e3-part1")],
+      generated_at_ms: 1_700_000_002_000,
+    });
+    // Still not committed until chunk 0/2 arrives
+    expect(client.getState().hostEpoch).toBe(1);
+    expect(client.getState().openTickets.map((t) => t.ticket_id)).toEqual(["tkt-epoch-1"]);
+
+    // Now stale chunk 1/2 from epoch 2 arrives -> must NOT resurrect epoch 2!
+    client.applyEvent({
+      type: "inbox_snapshot_chunk",
+      snapshot_id: "host-1:2:20",
+      host_id: "host-1",
+      host_epoch: 2,
+      seq: 20,
+      chunk_index: 1,
+      total_chunks: 2,
+      sessions: [],
+      open_approvals: [makeTicket("tkt-e2-part1")],
+      generated_at_ms: 1_700_000_001_500,
+    });
+    // Still waiting for epoch 3 chunk 0/2
+    expect(client.getState().openTickets.map((t) => t.ticket_id)).toEqual(["tkt-epoch-1"]);
+
+    // Final chunk 0/2 of epoch 3 arrives -> commits atomically in chunk_index order (0 then 1)!
+    client.applyEvent({
+      type: "inbox_snapshot_chunk",
+      snapshot_id: "host-1:3:30",
+      host_id: "host-1",
+      host_epoch: 3,
+      seq: 30,
+      chunk_index: 0,
+      total_chunks: 2,
+      sessions: [makeAntigravityIdleSession()],
+      open_approvals: [makeTicket("tkt-e3-part0")],
+      generated_at_ms: 1_700_000_002_000,
+    });
+
+    expect(client.getState().hostEpoch).toBe(3);
+    expect(client.getState().lastSeq).toBe(30);
+    expect(client.getState().resyncing).toBe(false);
+    expect(client.getState().sessions.map((s) => s.session_key)).toEqual([
+      "agy:repo:1",
+      "claude:repo:2",
+    ]);
+    expect(client.getState().openTickets.map((t) => t.ticket_id)).toEqual([
+      "tkt-e3-part0",
+      "tkt-e3-part1",
+    ]);
+
+    // Late chunk from an older epoch (< 3) is ignored.
+    client.applyEvent({
+      type: "inbox_snapshot_chunk",
+      snapshot_id: "host-1:1:99",
+      host_id: "host-1",
+      host_epoch: 1,
+      seq: 99,
+      chunk_index: 0,
+      total_chunks: 1,
+      sessions: [],
+      open_approvals: [],
+      generated_at_ms: 1_700_000_003_000,
+    });
+    expect(client.getState().hostEpoch).toBe(3);
+    expect(client.getState().openTickets.map((t) => t.ticket_id)).toEqual([
+      "tkt-e3-part0",
+      "tkt-e3-part1",
+    ]);
+  });
+
+  it("surfaces a loud error banner when host emits snapshot_error for an oversized approval ticket", () => {
+    const { client } = createHarness();
+    client.applyEvent({
+      type: "snapshot_error",
+      host_id: "host-1",
+      host_epoch: 4,
+      seq: 12,
+      code: "oversized_approval_ticket",
+      ticket_id: "tkt-giant-1",
+      message: "approval ticket 'tkt-giant-1' exceeded 49152-byte chunk budget; refusing to truncate inbox",
+    });
+
+    const banner = client.getState().banners[0];
+    expect(banner?.severity).toBe("error");
+    expect(banner?.kind).toBe("snapshot_error");
+    expect(banner?.ticket_id).toBe("tkt-giant-1");
+    expect(banner?.message).toContain("refusing to truncate");
+  });
 });

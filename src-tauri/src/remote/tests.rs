@@ -1891,3 +1891,475 @@ fn approval_state_write_does_not_follow_a_planted_temp_symlink_and_is_private() 
     assert_eq!(mode(dir.path()), 0o700);
     assert!(!tmp.exists(), "the temp name is gone after the rename");
 }
+
+#[tokio::test]
+async fn emit_inbox_snapshot_chunks_payloads_exceeding_64kib_under_max_control_frame_bytes() {
+    use super::tunnel::{
+        emit_inbox_snapshot, CapabilitySet, InboxSnapshotProvider, SessionSnapshot,
+        MAX_CONTROL_FRAME_BYTES, MAX_SNAPSHOT_CHUNK_PLAINTEXT_BYTES,
+    };
+
+    let now = now_secs();
+    let (identity_seed, _identity_pub, _p256_secret, mobile_x_secret, mobile_cert, rev_cache) =
+        build_verified_mobile_fixture(now, vec![]);
+    let host_x_secret = [0x44u8; 32];
+    let host_x_pub = x25519_public_from_secret(&host_x_secret);
+    let host_ed_pub = ed25519_public_from_secret(&[0x55u8; 32]);
+    let _host_cert = issue_device_certificate(
+        &identity_seed,
+        "host-chunk-1",
+        DeviceKind::Desktop,
+        "Mac Studio",
+        &host_ed_pub,
+        &host_x_pub,
+        None,
+        now - 60,
+        now + 7 * 24 * 3600,
+    )
+    .unwrap();
+
+    // Establish a real Noise IK session between host and mobile.
+    let mut host_mgr = HostNoiseManager::new("host-chunk-1", 7);
+    let stream_id = host_mgr.stream_id();
+    let mut init_hs =
+        NoiseHandshake::new_initiator_pinned(&mobile_x_secret, &host_x_pub, &stream_id, 7).unwrap();
+    let msg1 = init_hs.write_message(&[]).unwrap();
+    let msg2 = host_mgr
+        .accept_mobile(&host_x_secret, &mobile_cert, &rev_cache, &msg1, now)
+        .unwrap();
+    let _ = init_hs.read_message(&msg2).unwrap();
+    let mut mobile_session = init_hs.into_transport().unwrap();
+
+    // Build > 80 KiB of sessions + open approvals (exceeds 64 KiB MAX_CONTROL_FRAME_BYTES).
+    let sessions: Vec<SessionSnapshot> = (0..12)
+        .map(|i| SessionSnapshot {
+            session_key: format!("cc:repo:{i}"),
+            repo_path: format!("/Users/dev/workspace/repo-{i}"),
+            repo_label: format!("repo-{i}"),
+            worktree_path: format!("/Users/dev/workspace/repo-{i}"),
+            branch: Some("main".to_string()),
+            harness: "claude".to_string(),
+            title: format!("Session {i}: {}", "x".repeat(2048)),
+            presence: "live".to_string(),
+            fully_idle: false,
+            provider_session_id: Some(format!("prov-{i}")),
+            attention: None,
+            attention_detail: None,
+            capabilities: CapabilitySet {
+                harness: "claude".to_string(),
+                approval_channel: ApprovalChannel::PresenceGatedHook,
+                supports_remote_approval: true,
+                supports_active_steering: true,
+                supports_idle_wake: false,
+                ungated: false,
+                queued_steering_ttl_sec: None,
+                pty_input_enabled: false,
+            },
+            active_subagents: vec![],
+            pending_approval_ids: vec![],
+            dirty_files: Some(3),
+            updated_at_ms: now * 1000,
+        })
+        .collect();
+
+    let open_approvals: Vec<ApprovalTicket> = (0..12)
+        .map(|i| ApprovalTicket {
+            ticket_id: format!("tkt-large-{i}"),
+            host_id: "host-chunk-1".to_string(),
+            session_id: format!("cc:repo:{i}"),
+            dedup_key: format!("cc:repo:{i}:{}", "a".repeat(64)),
+            harness: "claude".to_string(),
+            channel: ApprovalChannel::PresenceGatedHook,
+            tool_name: "Bash".to_string(),
+            tool_input: json!({ "command": format!("echo {}", "z".repeat(4096)) }),
+            cwd: format!("/Users/dev/workspace/repo-{i}"),
+            input_sha256: "a".repeat(64),
+            summary: Some(format!("Run command {i}")),
+            repo_label: Some(format!("repo-{i}")),
+            issued_at: now,
+            expires_at: now + 600,
+        })
+        .collect();
+
+    // Confirm unchunked InboxSnapshot would exceed MAX_CONTROL_FRAME_BYTES.
+    let unchunked = ControlPlaneEvent::InboxSnapshot {
+        host_id: "host-chunk-1".to_string(),
+        host_epoch: 7,
+        seq: 1,
+        sessions: sessions.clone(),
+        open_approvals: open_approvals.clone(),
+        generated_at_ms: now * 1000,
+    };
+    let unchunked_len = serde_json::to_vec(&unchunked).unwrap().len();
+    assert!(
+        unchunked_len > MAX_CONTROL_FRAME_BYTES,
+        "test fixture must exceed 64 KiB (got {unchunked_len} bytes)"
+    );
+
+    struct TestFullSnapshotProvider {
+        sessions: Vec<SessionSnapshot>,
+        tickets: Vec<ApprovalTicket>,
+    }
+    impl InboxSnapshotProvider for TestFullSnapshotProvider {
+        fn open_approvals(&self) -> Vec<ApprovalTicket> {
+            self.tickets.clone()
+        }
+        fn sessions(&self) -> Vec<SessionSnapshot> {
+            self.sessions.clone()
+        }
+    }
+
+    let provider = TestFullSnapshotProvider {
+        sessions: sessions.clone(),
+        tickets: open_approvals.clone(),
+    };
+    let noise_mgr = Arc::new(Mutex::new(host_mgr));
+
+    // Capture outbound WS messages via an in-memory Vec sink.
+    let mut sent_messages: Vec<Message> = Vec::new();
+    let mut sink = Box::pin(futures_util::sink::unfold(
+        &mut sent_messages,
+        |buf: &mut Vec<Message>, msg: Message| async move {
+            buf.push(msg);
+            Ok::<_, std::io::Error>(buf)
+        },
+    ));
+
+    emit_inbox_snapshot(&mut sink, "host-chunk-1", 1, &noise_mgr, &provider)
+        .await
+        .expect("chunked emit_inbox_snapshot must succeed without ProtocolError::TooLarge");
+    drop(sink);
+
+    assert!(
+        sent_messages.len() >= 2,
+        "expected multiple chunks, got {}",
+        sent_messages.len()
+    );
+
+    let mut reassembled_sessions = Vec::new();
+    let mut reassembled_approvals = Vec::new();
+    let mut expected_total: Option<u32> = None;
+
+    for (expected_idx, msg) in sent_messages.iter().enumerate() {
+        let Message::Text(text) = msg else {
+            panic!("expected text OuterFrame");
+        };
+        let outer: OuterFrame = serde_json::from_str(text).expect("valid OuterFrame JSON");
+        let wire_ct = base64::engine::general_purpose::STANDARD
+            .decode(&outer.ciphertext_b64)
+            .expect("valid base64 ciphertext");
+        assert!(
+            wire_ct.len() <= MAX_CONTROL_FRAME_BYTES,
+            "encrypted chunk {} bytes exceeded MAX_CONTROL_FRAME_BYTES ({MAX_CONTROL_FRAME_BYTES})",
+            wire_ct.len()
+        );
+        let plain = mobile_session
+            .decrypt(&wire_ct)
+            .expect("mobile decrypts chunk");
+        assert!(
+            plain.len() <= MAX_SNAPSHOT_CHUNK_PLAINTEXT_BYTES,
+            "chunk plaintext {} bytes exceeded 48 KiB budget",
+            plain.len()
+        );
+        let event: ControlPlaneEvent = serde_json::from_slice(&plain).expect("valid event");
+        match event {
+            ControlPlaneEvent::InboxSnapshotChunk {
+                host_id,
+                host_epoch,
+                seq,
+                chunk_index,
+                total_chunks,
+                sessions: chunk_sessions,
+                open_approvals: chunk_approvals,
+                ..
+            } => {
+                assert_eq!(host_id, "host-chunk-1");
+                assert_eq!(host_epoch, 7);
+                assert_eq!(seq, 1);
+                assert_eq!(chunk_index, expected_idx as u32);
+                assert_eq!(total_chunks, sent_messages.len() as u32);
+                expected_total = Some(total_chunks);
+                reassembled_sessions.extend(chunk_sessions);
+                reassembled_approvals.extend(chunk_approvals);
+            }
+            other => panic!("expected InboxSnapshotChunk, got {other:?}"),
+        }
+    }
+
+    assert_eq!(expected_total, Some(sent_messages.len() as u32));
+    assert_eq!(reassembled_sessions.len(), sessions.len());
+    assert_eq!(reassembled_approvals.len(), open_approvals.len());
+    assert_eq!(reassembled_sessions, sessions);
+    assert_eq!(reassembled_approvals, open_approvals);
+}
+
+#[tokio::test]
+async fn emit_inbox_snapshot_fails_loudly_on_single_oversized_approval_ticket() {
+    use super::tunnel::emit_inbox_snapshot;
+
+    let now = now_secs();
+    let (_identity_seed, _identity_pub, _p256_secret, mobile_x_secret, mobile_cert, rev_cache) =
+        build_verified_mobile_fixture(now, vec![]);
+    let host_x_secret = [0x45u8; 32];
+    let host_x_pub = x25519_public_from_secret(&host_x_secret);
+
+    let mut host_mgr = HostNoiseManager::new("host-oversized-1", 3);
+    let stream_id = host_mgr.stream_id();
+    let mut init_hs =
+        NoiseHandshake::new_initiator_pinned(&mobile_x_secret, &host_x_pub, &stream_id, 3).unwrap();
+    let msg1 = init_hs.write_message(&[]).unwrap();
+    let msg2 = host_mgr
+        .accept_mobile(&host_x_secret, &mobile_cert, &rev_cache, &msg1, now)
+        .unwrap();
+    let _ = init_hs.read_message(&msg2).unwrap();
+    let mut mobile_session = init_hs.into_transport().unwrap();
+
+    // A single ApprovalTicket exceeding 48 KiB MUST NOT be silently truncated.
+    let giant_ticket = ApprovalTicket {
+        ticket_id: "tkt-giant-1".to_string(),
+        host_id: "host-oversized-1".to_string(),
+        session_id: "cc:repo:0".to_string(),
+        dedup_key: format!("cc:repo:0:{}", "b".repeat(64)),
+        harness: "claude".to_string(),
+        channel: ApprovalChannel::PresenceGatedHook,
+        tool_name: "Bash".to_string(),
+        tool_input: json!({ "command": "x".repeat(52 * 1024) }),
+        cwd: "/Users/dev/workspace".to_string(),
+        input_sha256: "b".repeat(64),
+        summary: Some("Oversized ticket".to_string()),
+        repo_label: Some("repo".to_string()),
+        issued_at: now,
+        expires_at: now + 600,
+    };
+
+    let provider = StaticInboxSnapshotProvider::new(vec![giant_ticket]);
+    let noise_mgr = Arc::new(Mutex::new(host_mgr));
+
+    let mut sent_messages: Vec<Message> = Vec::new();
+    let mut sink = Box::pin(futures_util::sink::unfold(
+        &mut sent_messages,
+        |buf: &mut Vec<Message>, msg: Message| async move {
+            buf.push(msg);
+            Ok::<_, std::io::Error>(buf)
+        },
+    ));
+
+    let err = emit_inbox_snapshot(&mut sink, "host-oversized-1", 9, &noise_mgr, &provider)
+        .await
+        .expect_err("single oversized ApprovalTicket must fail loudly");
+    drop(sink);
+    assert!(
+        err.contains("tkt-giant-1") && err.contains("chunk budget"),
+        "unexpected error: {err}"
+    );
+
+    // Must have emitted an explicit loud SnapshotError event to the connected mobile peer.
+    assert_eq!(sent_messages.len(), 1);
+    let Message::Text(text) = &sent_messages[0] else {
+        panic!("expected text OuterFrame");
+    };
+    let outer: OuterFrame = serde_json::from_str(text).unwrap();
+    let wire_ct = base64::engine::general_purpose::STANDARD
+        .decode(&outer.ciphertext_b64)
+        .unwrap();
+    let plain = mobile_session.decrypt(&wire_ct).unwrap();
+    let event: ControlPlaneEvent = serde_json::from_slice(&plain).unwrap();
+    match event {
+        ControlPlaneEvent::SnapshotError {
+            code,
+            ticket_id,
+            message,
+            ..
+        } => {
+            assert_eq!(code, "oversized_approval_ticket");
+            assert_eq!(ticket_id.as_deref(), Some("tkt-giant-1"));
+            assert!(message.contains("refusing to truncate"));
+        }
+        other => panic!("expected SnapshotError event, got {other:?}"),
+    }
+}
+
+#[test]
+fn desktop_pairing_fails_closed_on_free_tier_and_locked_keychain_and_mints_v2_cert_on_match() {
+    use super::pairing::{CompletePairingRequest, PairingError, PairingService};
+    use waylode_protocol::crypto::{derive_pairing_safety_code, verify_device_certificate};
+
+    let now = now_secs();
+    let now_ms = now * 1000;
+    let identity_seed = [0xA9u8; 32];
+    let identity_pub = ed25519_public_from_secret(&identity_seed);
+    let host_ed_seed = [0xB9u8; 32];
+    let host_x_secret = [0xC9u8; 32];
+
+    let unlocked_anchor = InMemoryTrustAnchor::unlocked_with_identity_seed(
+        identity_seed,
+        host_ed_seed,
+        host_x_secret,
+    );
+    let locked_anchor = InMemoryTrustAnchor::locked("login Keychain is locked");
+
+    let free_cfg = RemoteControlConfig {
+        tier: Tier::Free,
+        remote_control_enabled: true,
+        ..RemoteControlConfig::default()
+    };
+    let pro_cfg = RemoteControlConfig {
+        tier: Tier::Pro,
+        remote_control_enabled: true,
+        ..RemoteControlConfig::default()
+    };
+
+    let mut svc = PairingService::new();
+
+    // 1. Free tier fails closed with EXIT_CODE_FREE_OR_DISABLED (4).
+    let free_err = svc
+        .start_pairing(&free_cfg, None, &unlocked_anchor, now, now_ms)
+        .expect_err("Tier::Free must refuse pairing");
+    assert!(matches!(free_err, PairingError::FreeOrDisabled(_)));
+    assert_eq!(free_err.exit_code(), Some(EXIT_CODE_FREE_OR_DISABLED));
+
+    // 2. Locked Keychain fails closed with EXIT_CODE_FREE_OR_DISABLED (4).
+    let locked_err = svc
+        .start_pairing(&pro_cfg, None, &locked_anchor, now, now_ms)
+        .expect_err("locked Keychain must refuse pairing");
+    assert!(matches!(locked_err, PairingError::KeychainLocked(_)));
+    assert_eq!(locked_err.exit_code(), Some(EXIT_CODE_FREE_OR_DISABLED));
+
+    // 3. Entitled Pro host with unlocked Keychain starts pairing.
+    let started = svc
+        .start_pairing(&pro_cfg, None, &unlocked_anchor, now, now_ms)
+        .expect("entitled host starts pairing");
+    assert_eq!(started.v, 1);
+    assert_eq!(started.relay_url, DEFAULT_CLOUD_RELAY_URL);
+    assert!(started.expires_at_ms > now_ms);
+
+    let mobile_ed_pub = ed25519_public_from_secret(&[0xD1u8; 32]);
+    let mobile_x_pub = x25519_public_from_secret(&[0xD2u8; 32]);
+    let (_p256_sk, mobile_p256_sec1) = kat_p256_keypair();
+    let mobile_ed_pub_b64 = base64::engine::general_purpose::STANDARD.encode(mobile_ed_pub);
+    let mobile_x_pub_b64 = base64::engine::general_purpose::STANDARD.encode(mobile_x_pub);
+    let mobile_p256_b64 = base64::engine::general_purpose::STANDARD.encode(&mobile_p256_sec1);
+
+    let derived_code = derive_pairing_safety_code(
+        &started.host_x25519_pub_b64,
+        &mobile_x_pub_b64,
+        &started.pairing_token,
+    )
+    .expect("derive safety code");
+    let wrong_code = if derived_code == "000-000" {
+        "999-999".to_string()
+    } else {
+        "000-000".to_string()
+    };
+
+    // 4. Mismatched safety code is rejected fail-closed.
+    let mismatch_err = svc
+        .complete_pairing(
+            &pro_cfg,
+            None,
+            &unlocked_anchor,
+            CompletePairingRequest {
+                pairing_token: started.pairing_token.clone(),
+                mobile_device_id: "ios-iphone-16".to_string(),
+                mobile_device_name: "iPhone 16 Pro".to_string(),
+                mobile_ed25519_pub_b64: mobile_ed_pub_b64.clone(),
+                mobile_x25519_pub_b64: mobile_x_pub_b64.clone(),
+                mobile_approval_pub_p256_b64: mobile_p256_b64.clone(),
+                confirmed_safety_code: wrong_code,
+                ttl_secs: None,
+            },
+            now,
+            now_ms,
+        )
+        .expect_err("mismatched safety code must be rejected");
+    assert_eq!(mismatch_err, PairingError::SafetyCodeMismatch);
+
+    // 5. Matching safety code mints a valid <= 30-day DeviceCertificate v2.
+    let completed = svc
+        .complete_pairing(
+            &pro_cfg,
+            None,
+            &unlocked_anchor,
+            CompletePairingRequest {
+                pairing_token: started.pairing_token.clone(),
+                mobile_device_id: "ios-iphone-16".to_string(),
+                mobile_device_name: "iPhone 16 Pro".to_string(),
+                mobile_ed25519_pub_b64: mobile_ed_pub_b64.clone(),
+                mobile_x25519_pub_b64: mobile_x_pub_b64.clone(),
+                mobile_approval_pub_p256_b64: mobile_p256_b64.clone(),
+                confirmed_safety_code: derived_code.clone(),
+                ttl_secs: Some(MAX_CERT_TTL_SECS),
+            },
+            now,
+            now_ms,
+        )
+        .expect("matching safety code mints DeviceCertificate v2");
+
+    assert_eq!(completed.device_cert.version, 2);
+    assert_eq!(completed.device_cert.kind, DeviceKind::Mobile);
+    assert_eq!(completed.device_cert.device_id, "ios-iphone-16");
+    assert_eq!(
+        completed.device_cert.approval_pub_p256_b64.as_deref(),
+        Some(mobile_p256_b64.as_str())
+    );
+    assert!(
+        completed.device_cert.expires_at - completed.device_cert.created_at <= MAX_CERT_TTL_SECS
+    );
+    verify_device_certificate(
+        &completed.device_cert,
+        &identity_pub,
+        RevocationPolicy::NeverIssued { min_version: 0 },
+        now,
+    )
+    .expect("issued mobile DeviceCertificate v2 verifies against pinned IdentityKey");
+    verify_device_certificate(
+        &completed.host_cert,
+        &identity_pub,
+        RevocationPolicy::NeverIssued { min_version: 0 },
+        now,
+    )
+    .expect("issued host DeviceCertificate v2 verifies against pinned IdentityKey");
+
+    // 6. Replaying the consumed single-use token fails closed.
+    let replay_err = svc
+        .complete_pairing(
+            &pro_cfg,
+            None,
+            &unlocked_anchor,
+            CompletePairingRequest {
+                pairing_token: started.pairing_token,
+                mobile_device_id: "ios-iphone-16".to_string(),
+                mobile_device_name: "iPhone 16 Pro".to_string(),
+                mobile_ed25519_pub_b64: mobile_ed_pub_b64,
+                mobile_x25519_pub_b64: mobile_x_pub_b64,
+                mobile_approval_pub_p256_b64: mobile_p256_b64,
+                confirmed_safety_code: derived_code,
+                ttl_secs: None,
+            },
+            now,
+            now_ms,
+        )
+        .expect_err("replayed single-use pairing token must fail");
+    assert!(matches!(replay_err, PairingError::TokenInvalidOrExpired(_)));
+
+    // 7. Listing and revoking the paired device produces a monotonic SignedRevocationList.
+    let listed = svc
+        .list_paired_devices(&pro_cfg, None, &unlocked_anchor, now)
+        .expect("list paired devices");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].device_id, "ios-iphone-16");
+    assert!(!listed[0].revoked);
+
+    let revoked = svc
+        .revoke_device(&pro_cfg, None, &unlocked_anchor, "ios-iphone-16", now)
+        .expect("revoke device");
+    assert_eq!(revoked.revocation_list.version, 1);
+    assert_eq!(
+        revoked.revocation_list.revoked_device_ids,
+        vec!["ios-iphone-16".to_string()]
+    );
+    let listed_after = svc
+        .list_paired_devices(&pro_cfg, None, &unlocked_anchor, now)
+        .expect("list paired devices after revoke");
+    assert!(listed_after[0].revoked);
+}

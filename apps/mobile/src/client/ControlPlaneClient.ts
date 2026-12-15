@@ -147,6 +147,22 @@ export class ControlPlaneClient {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private closedByUser = false;
   private bannerCounter = 0;
+  private pendingSnapshotChunks = new Map<
+    string,
+    {
+      hostEpoch: number;
+      snapshotId: string;
+      totalChunks: number;
+      seq: number;
+      chunks: Map<
+        number,
+        {
+          sessions: readonly SessionSnapshot[];
+          open_approvals: readonly ApprovalTicket[];
+        }
+      >;
+    }
+  >();
 
   private readonly now: () => number;
   private readonly random: () => number;
@@ -414,23 +430,110 @@ export class ControlPlaneClient {
     });
   }
 
+  private discardSnapshotChunksOlderThan(minEpoch: number): void {
+    for (const [key, entry] of this.pendingSnapshotChunks.entries()) {
+      if (entry.hostEpoch < minEpoch) {
+        this.pendingSnapshotChunks.delete(key);
+      }
+    }
+  }
+
   /** Exposed for deterministic unit tests and inbound decrypted event dispatch. */
   applyEvent(event: ControlPlaneEvent): void {
     switch (event.type) {
       case "inbox_snapshot": {
+        this.discardSnapshotChunksOlderThan(event.host_epoch + 1);
+        const openApprovals = event.open_approvals ?? event.open_tickets ?? [];
         this.setState({
           hostEpoch: event.host_epoch,
           lastSeq: event.seq,
           resyncing: false,
           sessions: [...event.sessions],
-          openTickets: [...event.open_tickets],
-          probeGaps: [...event.probe_gaps],
+          openTickets: [...openApprovals],
+          probeGaps: event.probe_gaps ? [...event.probe_gaps] : this.state.probeGaps,
           ptyGrants: event.pty_grants
             ? Object.fromEntries(event.pty_grants.map((g) => [g.session_key, g]))
             : this.state.ptyGrants,
           pairedDevices: event.paired_devices
             ? [...event.paired_devices]
             : this.state.pairedDevices,
+        });
+        break;
+      }
+
+      case "inbox_snapshot_chunk": {
+        if (
+          !Number.isInteger(event.total_chunks) ||
+          event.total_chunks < 1 ||
+          !Number.isInteger(event.chunk_index) ||
+          event.chunk_index < 0 ||
+          event.chunk_index >= event.total_chunks
+        ) {
+          break;
+        }
+        // Discard stale chunks from an older epoch.
+        if (event.host_epoch < this.state.hostEpoch) {
+          break;
+        }
+        // Discard any buffered partial snapshots from older epochs.
+        this.discardSnapshotChunksOlderThan(event.host_epoch);
+
+        const bufferKey = `${event.host_epoch}:${event.snapshot_id}`;
+        let pending = this.pendingSnapshotChunks.get(bufferKey);
+        if (!pending || pending.totalChunks !== event.total_chunks) {
+          pending = {
+            hostEpoch: event.host_epoch,
+            snapshotId: event.snapshot_id,
+            totalChunks: event.total_chunks,
+            seq: event.seq,
+            chunks: new Map(),
+          };
+          this.pendingSnapshotChunks.set(bufferKey, pending);
+        } else {
+          pending.seq = Math.max(pending.seq, event.seq);
+        }
+
+        pending.chunks.set(event.chunk_index, {
+          sessions: event.sessions,
+          open_approvals: event.open_approvals,
+        });
+
+        if (pending.chunks.size === pending.totalChunks) {
+          const assembledSessions: SessionSnapshot[] = [];
+          const assembledApprovals: ApprovalTicket[] = [];
+          for (let idx = 0; idx < pending.totalChunks; idx += 1) {
+            const part = pending.chunks.get(idx);
+            if (!part) {
+              return;
+            }
+            assembledSessions.push(...part.sessions);
+            assembledApprovals.push(...part.open_approvals);
+          }
+          this.pendingSnapshotChunks.delete(bufferKey);
+          this.discardSnapshotChunksOlderThan(event.host_epoch + 1);
+          this.setState({
+            hostEpoch: event.host_epoch,
+            lastSeq: pending.seq,
+            resyncing: false,
+            sessions: assembledSessions,
+            openTickets: assembledApprovals,
+          });
+        }
+        break;
+      }
+
+      case "snapshot_error": {
+        this.setState({
+          hostEpoch: Math.max(this.state.hostEpoch, event.host_epoch),
+          lastSeq: Math.max(this.state.lastSeq, event.seq),
+          resyncing: false,
+        });
+        this.pushBanner({
+          severity: "error",
+          kind: "snapshot_error",
+          title: "Inbox Snapshot Failed",
+          message: event.message,
+          ticket_id: event.ticket_id,
         });
         break;
       }
@@ -539,7 +642,8 @@ export class ControlPlaneClient {
       }
 
       case "cursor_gap": {
-        // Opus R6: Relay ring dropped frames; immediately request authoritative inbox_snapshot from host.
+        // Opus R6: Relay ring dropped frames; discard stale chunks and request authoritative snapshot.
+        this.discardSnapshotChunksOlderThan(event.current_epoch);
         this.setState({
           hostEpoch: event.current_epoch,
           resyncing: true,

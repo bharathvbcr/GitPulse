@@ -12,6 +12,7 @@ import {
   type NativeWaylodeCryptoBinding,
   type NativeSteeringSheetOutcome,
   type NativeSteeringSheetRequest,
+  type PairedRelayHostRecord,
   type RelayAuthHeaders,
   type SignedApprovalDecision,
   type TunnelInitiatorParams,
@@ -59,6 +60,81 @@ export const WaylodeCrypto = {
     const result = await resolveNativeBinding().ensureDeviceKeys();
     assertNoRawKeyMaterial(result, "ensureDeviceKeys");
     return result;
+  },
+
+  /**
+   * Derives the canonical 6-digit (`DDD-DDD`) pairing safety code inside Rust `waylode-protocol`
+   * from `(hostX25519PubB64, mobileX25519PubB64, pairingToken)`.
+   * Mobile MUST derive this locally and never trust a QR-supplied `safety_code`.
+   */
+  async derivePairingSafetyCode(
+    hostX25519PubB64: string,
+    mobileX25519PubB64: string,
+    pairingToken: string,
+  ): Promise<string> {
+    if (!hostX25519PubB64.trim() || !mobileX25519PubB64.trim() || !pairingToken.trim()) {
+      throw new Error(
+        "derivePairingSafetyCode requires non-empty hostX25519PubB64, mobileX25519PubB64, and pairingToken.",
+      );
+    }
+    const binding = resolveNativeBinding();
+    if (typeof binding.derivePairingSafetyCode !== "function") {
+      throw new Error(
+        "Fail-closed: Native derivePairingSafetyCode unavailable in this build.",
+      );
+    }
+    const code = await binding.derivePairingSafetyCode(
+      hostX25519PubB64.trim(),
+      mobileX25519PubB64.trim(),
+      pairingToken.trim(),
+    );
+    if (!/^\d{3}-\d{3}$/.test(code)) {
+      throw new Error(`Invalid safety code returned by native module: "${code}"`);
+    }
+    return code;
+  },
+
+  /**
+   * Loads the persisted `PairedRelayHostRecord` from native Keychain / Keystore.
+   * Returns `null` when unpaired.
+   */
+  async loadPairedHost(): Promise<PairedRelayHostRecord | null> {
+    const binding = resolveNativeBinding();
+    if (typeof binding.loadPairedHost !== "function") {
+      return null;
+    }
+    const host = await binding.loadPairedHost();
+    if (host === null || host === undefined) {
+      return null;
+    }
+    assertNoRawKeyMaterial(host, "loadPairedHost");
+    return host;
+  },
+
+  /**
+   * Persists the enrolled `PairedRelayHostRecord` inside native Keychain / Keystore.
+   */
+  async savePairedHost(host: PairedRelayHostRecord): Promise<void> {
+    if (!host.hostId?.trim() || !host.remoteCertJson?.trim()) {
+      throw new Error("savePairedHost requires non-empty hostId and remoteCertJson.");
+    }
+    assertNoRawKeyMaterial(host, "savePairedHost");
+    const binding = resolveNativeBinding();
+    if (typeof binding.savePairedHost !== "function") {
+      throw new Error("Fail-closed: Native savePairedHost unavailable in this build.");
+    }
+    await binding.savePairedHost(host);
+  },
+
+  /**
+   * Clears the persisted `PairedRelayHostRecord` from native Keychain / Keystore.
+   */
+  async clearPairedHost(): Promise<void> {
+    const binding = resolveNativeBinding();
+    if (typeof binding.clearPairedHost !== "function") {
+      return;
+    }
+    await binding.clearPairedHost();
   },
 
   async hashCanonical(toolName: string, toolInputJson: string, cwd: string): Promise<string> {

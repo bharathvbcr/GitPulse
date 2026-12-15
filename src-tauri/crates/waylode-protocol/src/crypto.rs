@@ -1508,6 +1508,60 @@ impl TunnelSession {
     }
 }
 
+/// Domain prefix for 6-digit pairing safety-code derivation.
+const DOMAIN_PAIRING_SAFETY_CODE: &[u8] = b"gitpulse-pairing-safety-code/v1\0";
+
+/// Derives the canonical 6-digit (`DDD-DDD`) pairing safety code from the host's
+/// static X25519 public key, the mobile device's static X25519 public key, and the
+/// single-use `pairing_token`.
+///
+/// Both desktop and mobile MUST derive this value locally so mobile never trusts a
+/// QR-supplied `safety_code`. Rejects invalid base64, all-zero X25519 keys, or
+/// malformed/empty pairing tokens.
+pub fn derive_pairing_safety_code(
+    host_x25519_pub_b64: &str,
+    mobile_x25519_pub_b64: &str,
+    pairing_token: &str,
+) -> Result<String> {
+    let host_pub = decode_fixed_b64::<32>(host_x25519_pub_b64.trim(), "host_x25519_pub_b64")?;
+    let mobile_pub = decode_fixed_b64::<32>(mobile_x25519_pub_b64.trim(), "mobile_x25519_pub_b64")?;
+    if host_pub.iter().all(|&b| b == 0) {
+        return Err(ProtocolError::InvalidInput(
+            "host_x25519_pub_b64 must not be all-zero".to_string(),
+        ));
+    }
+    if mobile_pub.iter().all(|&b| b == 0) {
+        return Err(ProtocolError::InvalidInput(
+            "mobile_x25519_pub_b64 must not be all-zero".to_string(),
+        ));
+    }
+    let token = pairing_token.trim();
+    if token.len() < 22
+        || token.len() > 128
+        || !token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(ProtocolError::InvalidInput(
+            "pairing_token must be 22..=128 base64url characters".to_string(),
+        ));
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(DOMAIN_PAIRING_SAFETY_CODE);
+    hasher.update(host_pub);
+    hasher.update(mobile_pub);
+    let token_len = u16::try_from(token.len())
+        .map_err(|_| ProtocolError::InvalidInput("pairing_token too long".to_string()))?;
+    hasher.update(token_len.to_be_bytes());
+    hasher.update(token.as_bytes());
+    let digest = hasher.finalize();
+
+    let raw = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]);
+    let code = raw % 1_000_000;
+    Ok(format!("{:03}-{:03}", code / 1000, code % 1000))
+}
+
 /// Helper to derive an X25519 public key from a 32-byte secret seed.
 pub fn x25519_public_from_secret(secret: &[u8; 32]) -> [u8; 32] {
     x25519(*secret, X25519_BASEPOINT_BYTES)
