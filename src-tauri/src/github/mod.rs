@@ -7,6 +7,7 @@ use crate::ipc_error::CommandError;
 pub mod actions;
 pub mod avatars;
 pub mod ci_watch_playbook;
+pub mod diff_highlight;
 pub mod forge;
 pub mod outcome;
 pub mod pr_worktree;
@@ -144,6 +145,10 @@ pub struct GitHubContext {
     /// True when more open pull requests exist than the display cap kept.
     #[serde(default)]
     pub prs_truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prs_total: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prs_next_cursor: Option<String>,
     /// Set when the `gh pr list` listing could not run or be parsed, while the
     /// rest of the context is still usable. An empty `pull_requests` with this
     /// set is "could not check", not "no open pull requests".
@@ -151,6 +156,10 @@ pub struct GitHubContext {
     pub prs_error: Option<String>,
     pub issues: Vec<IssueInfo>,
     pub issues_truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issues_total: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issues_next_cursor: Option<String>,
     pub issues_error: Option<String>,
     pub workflow_runs: Vec<WorkflowRunInfo>,
     /// Set when the `gh` workflow-run listing could not run or be parsed,
@@ -160,12 +169,26 @@ pub struct GitHubContext {
     /// True when more workflow runs exist than the display cap kept.
     #[serde(default)]
     pub runs_truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runs_total: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runs_next_cursor: Option<String>,
     #[serde(default)]
     pub releases: Vec<ReleaseInfo>,
     #[serde(default)]
     pub releases_truncated: bool,
     #[serde(default)]
     pub releases_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub branches: Vec<forge::ForgeBranch>,
+    #[serde(default)]
+    pub branches_truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branches_total: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branches_next_cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branches_error: Option<String>,
     pub error: Option<String>,
     /// Degradations that did not fail the whole context: a section that could
     /// not be fetched or parsed keeps going with an empty list plus a reason
@@ -2934,13 +2957,15 @@ pub fn view_pull_request(repo_path: &str, number: u64) -> Result<PullRequestDeta
 /// Cap on inline pull request unified-diff payloads returned to the WebView.
 pub const MAX_PR_DIFF_BYTES: usize = 512 * 1024;
 
-/// Unified diff payload for one pull request (`gh pr diff`).
+/// Unified diff payload for one pull request with backend-pretokenized syntax spans.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PullRequestDiff {
     pub number: u64,
     pub patch: String,
     pub truncated: bool,
     pub total_bytes: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<diff_highlight::HighlightedDiffFile>,
 }
 
 /// Pure argv builder for `gh pr diff <number> --color=never`.
@@ -2948,15 +2973,18 @@ pub fn pr_diff_leading_args(number: &str) -> [&str; 4] {
     ["pr", "diff", number, "--color=never"]
 }
 
-/// Parses and safely bounds raw `gh pr diff` output on a UTF-8 line boundary.
+/// Parses and safely bounds raw pull-request unified diff output on a UTF-8 line boundary,
+/// attaching Rust-computed syntax highlight spans per file hunk.
 pub fn parse_pr_diff(number: u64, raw: &str) -> PullRequestDiff {
     let total_bytes = raw.len();
     if total_bytes <= MAX_PR_DIFF_BYTES {
+        let files = diff_highlight::highlight_unified_patch(raw);
         return PullRequestDiff {
             number,
             patch: raw.to_string(),
             truncated: false,
             total_bytes,
+            files,
         };
     }
     let mut end = MAX_PR_DIFF_BYTES;
@@ -2964,15 +2992,19 @@ pub fn parse_pr_diff(number: u64, raw: &str) -> PullRequestDiff {
         end -= 1;
     }
     let line_cut = raw[..end].rfind('\n').filter(|pos| *pos > 0).unwrap_or(end);
+    let bounded = &raw[..line_cut];
+    let files = diff_highlight::highlight_unified_patch(bounded);
     PullRequestDiff {
         number,
-        patch: raw[..line_cut].to_string(),
+        patch: bounded.to_string(),
         truncated: true,
         total_bytes,
+        files,
     }
 }
 
-/// Fetches the unified diff for one pull request via `gh pr diff`. Read-only.
+/// Fetches the unified diff for one pull request, preferring direct HTTPS
+/// (`GitHubHttpsProvider`) and falling back to `gh pr diff` when no token is configured.
 pub fn fetch_pull_request_diff(
     repo_path: &str,
     number: u64,
@@ -2981,11 +3013,26 @@ pub fn fetch_pull_request_diff(
         return Err("Invalid pull request number".into());
     }
     let repo = validate_repo(repo_path)?;
+    let remote = discover_github_remote(repo_path)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+
+    let forge_ref = forge::ForgeRepoRef {
+        kind: forge::ForgeKind::GitHub,
+        host: remote.host.clone(),
+        owner: remote.owner.clone(),
+        name: remote.name.clone(),
+        full_path: remote.slug(),
+    };
+    if forge::github_https::GitHubHttpsProvider::resolve_token(&forge_ref.host).is_some() {
+        let provider = forge::github_https::GitHubHttpsProvider::new();
+        if let Ok(patch) = provider.fetch_pr_diff_https(&forge_ref, number, None) {
+            return Ok(parse_pr_diff(number, &patch));
+        }
+    }
+
     if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
         return Err(reason.into());
     }
-    let remote = discover_github_remote(repo_path)?
-        .ok_or_else(|| "No GitHub remote configured".to_string())?;
     let num_str = number.to_string();
     let stdout = run_gh(
         &remote,
@@ -3181,16 +3228,27 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
                 html_url: String::new(),
                 pull_requests: Vec::new(),
                 prs_truncated: false,
+                prs_total: None,
+                prs_next_cursor: None,
                 prs_error: None,
                 issues: Vec::new(),
                 issues_truncated: false,
+                issues_total: None,
+                issues_next_cursor: None,
                 runs_error: None,
                 issues_error: None,
                 workflow_runs: Vec::new(),
                 runs_truncated: false,
+                runs_total: None,
+                runs_next_cursor: None,
                 releases: Vec::new(),
                 releases_truncated: false,
                 releases_error: None,
+                branches: Vec::new(),
+                branches_truncated: false,
+                branches_total: None,
+                branches_next_cursor: None,
+                branches_error: None,
                 error: Some("No GitHub remote configured".into()),
                 warnings: Vec::new(),
             };
@@ -3205,16 +3263,27 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
                 html_url: String::new(),
                 pull_requests: Vec::new(),
                 prs_truncated: false,
+                prs_total: None,
+                prs_next_cursor: None,
                 prs_error: None,
                 issues: Vec::new(),
                 issues_truncated: false,
+                issues_total: None,
+                issues_next_cursor: None,
                 runs_error: None,
                 issues_error: None,
                 workflow_runs: Vec::new(),
                 runs_truncated: false,
+                runs_total: None,
+                runs_next_cursor: None,
                 releases: Vec::new(),
                 releases_truncated: false,
                 releases_error: None,
+                branches: Vec::new(),
+                branches_truncated: false,
+                branches_total: None,
+                branches_next_cursor: None,
+                branches_error: None,
                 error: Some(e.into_message()),
                 warnings: Vec::new(),
             };
@@ -3231,16 +3300,27 @@ pub fn load_github_context(repo_path: &str) -> GitHubContext {
             html_url: remote.html_url(),
             pull_requests: Vec::new(),
             prs_truncated: false,
+            prs_total: None,
+            prs_next_cursor: None,
             prs_error: None,
             issues: Vec::new(),
             issues_truncated: false,
+            issues_total: None,
+            issues_next_cursor: None,
             runs_error: None,
             issues_error: None,
             workflow_runs: Vec::new(),
             runs_truncated: false,
+            runs_total: None,
+            runs_next_cursor: None,
             releases: Vec::new(),
             releases_truncated: false,
             releases_error: None,
+            branches: Vec::new(),
+            branches_truncated: false,
+            branches_total: None,
+            branches_next_cursor: None,
+            branches_error: None,
             error: Some(reason),
             warnings: Vec::new(),
         };
@@ -3371,16 +3451,27 @@ fn assemble_github_context(
         html_url,
         pull_requests,
         prs_truncated,
+        prs_total: None,
+        prs_next_cursor: None,
         prs_error: pr_error.map(CommandError::into_message),
         issues,
         issues_truncated,
+        issues_total: None,
+        issues_next_cursor: None,
         issues_error: issues_error.map(CommandError::into_message),
         workflow_runs,
         runs_error: runs_error.map(CommandError::into_message),
         runs_truncated,
+        runs_total: None,
+        runs_next_cursor: None,
         releases,
         releases_truncated,
         releases_error: releases_error.map(CommandError::into_message),
+        branches: Vec::new(),
+        branches_truncated: false,
+        branches_total: None,
+        branches_next_cursor: None,
+        branches_error: None,
         error: error.map(CommandError::into_message),
         warnings,
     }

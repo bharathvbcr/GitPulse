@@ -8,6 +8,7 @@
     importJiraIssues,
     importLinearIssues,
     importTasksToWorkbench,
+    listForgePage,
     loadForgeContext,
     postForgeNote,
     type ForgeKind,
@@ -102,10 +103,8 @@
         manualKind = found.kind;
         manualHost = found.host;
         manualFullPath = found.full_path;
-        if (found.kind !== "git_hub") {
-          forgeContext = await loadForgeContext(found);
-          selectedPrNumber = forgeContext.pull_requests[0]?.number ?? null;
-        }
+        forgeContext = await loadForgeContext(found);
+        selectedPrNumber = forgeContext.pull_requests[0]?.number ?? null;
       }
     } catch (err) {
       error = formatError(err);
@@ -126,7 +125,34 @@
     try {
       forgeContext = await loadForgeContext(ref);
       selectedPrNumber = forgeContext.pull_requests[0]?.number ?? null;
-      notice = `Loaded ${forgeContext.pull_requests.length} ${forgePrNoun(ref.kind)}(s) and ${forgeContext.workflow_runs.length} pipeline(s) from ${forgeKindLabel(ref.kind)}.`;
+      const prCountLabel = forgeContext.prs_total ?? forgeContext.pull_requests.length;
+      const runCountLabel = forgeContext.runs_total ?? forgeContext.workflow_runs.length;
+      notice = `Loaded ${forgeContext.pull_requests.length} of ${prCountLabel} ${forgePrNoun(ref.kind)}(s) and ${forgeContext.workflow_runs.length} of ${runCountLabel} pipeline(s) from ${forgeKindLabel(ref.kind)}.`;
+    } catch (err) {
+      error = formatError(err);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function handleLoadMorePrs() {
+    const ref = currentForgeRef();
+    if (!ref || !forgeContext?.prs_next_cursor || busy) return;
+    busy = true;
+    error = null;
+    try {
+      const page = await listForgePage(ref, "pull_requests", forgeContext.prs_next_cursor, 50);
+      const seen = new Set(forgeContext.pull_requests.map((p) => p.number));
+      forgeContext = {
+        ...forgeContext,
+        pull_requests: [
+          ...forgeContext.pull_requests,
+          ...page.pull_requests.filter((p) => !seen.has(p.number)),
+        ],
+        prs_total: page.total_count ?? forgeContext.prs_total,
+        prs_next_cursor: page.next_cursor ?? undefined,
+        prs_truncated: page.has_more,
+      };
     } catch (err) {
       error = formatError(err);
     } finally {
@@ -314,7 +340,7 @@
           {#if forgeContext}
             <div class="flex flex-col gap-3" data-testid="forge-context-view">
               <div class="text-meta text-textMuted">
-                {forgeContext.owner}/{forgeContext.repo} · {forgeContext.pull_requests.length} open · {forgeContext.issues.length} issue(s) · {forgeContext.workflow_runs.length} pipeline(s)
+                {forgeContext.owner}/{forgeContext.repo} · {forgeContext.prs_total ?? forgeContext.pull_requests.length} open · {forgeContext.issues_total ?? forgeContext.issues.length} issue(s) · {forgeContext.runs_total ?? forgeContext.workflow_runs.length} pipeline(s){(forgeContext.branches_total ?? forgeContext.branches?.length ?? 0) > 0 ? ` · ${forgeContext.branches_total ?? forgeContext.branches?.length} branches` : ""}
               </div>
 
               {#if forgeContext.pull_requests.length > 0}
@@ -327,7 +353,7 @@
                         onclick={() => (selectedPrNumber = pr.number)}
                       >
                         <div class="text-xs font-medium text-textPrimary truncate">
-                          !{pr.number} {pr.title}
+                          {manualKind === "git_lab" ? "!" : "#"}{pr.number} {pr.title}
                         </div>
                         <div class="text-micro text-textMuted font-mono truncate">
                           {pr.head_ref} → {pr.base_ref} · {pr.state} · CI: {pr.ci_status || "unknown"}
@@ -341,6 +367,21 @@
                     </li>
                   {/each}
                 </ul>
+                {#if forgeContext.prs_next_cursor}
+                  <div class="flex items-center justify-between gap-2 text-micro text-textMuted">
+                    <span>Showing {forgeContext.pull_requests.length} of {forgeContext.prs_total ?? forgeContext.pull_requests.length}</span>
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-size="sm"
+                      disabled={busy}
+                      data-testid="forge-modal-load-more-prs"
+                      onclick={() => void handleLoadMorePrs()}
+                    >
+                      Load more
+                    </button>
+                  </div>
+                {/if}
               {/if}
 
               <form class="gp-card p-3 bg-background/60 flex flex-col gap-2" onsubmit={handlePostNote}>

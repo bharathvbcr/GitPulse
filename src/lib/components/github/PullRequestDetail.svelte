@@ -24,7 +24,17 @@
   } from "../../github/prActions";
   import type { PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff } from "../../github/types";
   import { shortHash } from "../../format";
-  import UnifiedPatchView from "../UnifiedPatchView.svelte";
+  import UnifiedPatchView, { type AddForgeDraftInput } from "../UnifiedPatchView.svelte";
+  import {
+    deleteForgeReviewDraft,
+    listForgeReviewDrafts,
+    listForgeReviewThreads,
+    saveForgeReviewDraft,
+    submitForgeBatchedReview,
+    type ForgeRepoRef,
+    type ForgeReviewThread,
+    type PrReviewDraft,
+  } from "../../forge/client";
   import {
     dispatchReviewCommentsToAgent,
     reviewCommentsStore,
@@ -44,6 +54,7 @@
     repoPath,
     number,
     slug,
+    forgeRepo = null,
     locked = false,
     onChanged,
     onCheckedOut,
@@ -53,6 +64,8 @@
     repoPath: string;
     number: number;
     slug: string;
+    /** Optional forge repository reference; defaults to GitHub from `slug`. */
+    forgeRepo?: ForgeRepoRef | null;
     /** A list-row checkout or worktree open is already in flight. */
     locked?: boolean;
     /**
@@ -182,6 +195,135 @@
   const reviewScopeKey = $derived(`pr:${repoPath}:${number}:${detail?.head_oid ?? ""}`);
   const prComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
 
+  const resolvedForgeRepo = $derived.by((): ForgeRepoRef | null => {
+    if (forgeRepo) return forgeRepo;
+    const parts = slug.split("/").filter(Boolean);
+    if (parts.length < 2) return null;
+    const name = parts[parts.length - 1];
+    const owner = parts.slice(0, -1).join("/");
+    return {
+      kind: "git_hub",
+      host: "github.com",
+      owner,
+      name,
+      full_path: slug,
+    };
+  });
+
+  let forgeDrafts = $state<PrReviewDraft[]>([]);
+  let staleDraftCount = $state(0);
+  let forgeThreads = $state<ForgeReviewThread[]>([]);
+  let batchedVerdict = $state<PrReviewVerdict>("comment");
+  let batchedSummary = $state("");
+  let allowStaleSubmit = $state(false);
+  let submittingBatched = $state(false);
+  let draftsGuard: AsyncGuard | null = null;
+
+  async function refreshForgeDrafts() {
+    const repo = resolvedForgeRepo;
+    if (!repo || !repoPath) return;
+    draftsGuard?.cancel();
+    const guard = createAsyncGuard();
+    draftsGuard = guard;
+    try {
+      const list = await listForgeReviewDrafts(repoPath, repo.kind, number, detail?.head_oid ?? null);
+      if (guard.isLive()) {
+        forgeDrafts = list.drafts;
+        staleDraftCount = list.stale_count;
+      }
+    } catch {
+      // Non-fatal: keep any existing drafts on screen.
+    }
+  }
+
+  async function refreshForgeThreads() {
+    const repo = resolvedForgeRepo;
+    if (!repo) return;
+    try {
+      forgeThreads = await listForgeReviewThreads(repo, number);
+    } catch {
+      // Non-fatal: threads remain optional when offline or unauthenticated.
+    }
+  }
+
+  async function addForgeDraft(input: AddForgeDraftInput) {
+    const repo = resolvedForgeRepo;
+    if (!repo || !repoPath) return;
+    try {
+      await saveForgeReviewDraft({
+        id: null,
+        repo_path: repoPath,
+        forge_kind: repo.kind,
+        pr_number: number,
+        head_oid: detail?.head_oid ?? "",
+        file_path: input.filePath,
+        start_line: input.startLine,
+        end_line: input.endLine,
+        side: input.side,
+        body: input.body,
+      });
+      await refreshForgeDrafts();
+    } catch (error) {
+      actionError = failure("save", "the review draft", error);
+    }
+  }
+
+  async function removeForgeDraft(id: number) {
+    try {
+      await deleteForgeReviewDraft(id);
+      await refreshForgeDrafts();
+    } catch (error) {
+      actionError = failure("delete", "the review draft", error);
+    }
+  }
+
+  async function submitBatchedReview() {
+    const repo = resolvedForgeRepo;
+    if (!repo || !repoPath || submittingBatched) return;
+    if (forgeDrafts.length === 0 && !batchedSummary.trim()) return;
+    submittingBatched = true;
+    actionError = null;
+    try {
+      const guarded = await submitForgeBatchedReview(
+        repoPath,
+        repo,
+        {
+          pr_number: number,
+          head_oid: detail?.head_oid ?? "",
+          verdict: batchedVerdict,
+          body: batchedSummary.trim(),
+          comments: forgeDrafts.map((d) => ({
+            file_path: d.file_path,
+            start_line: d.start_line,
+            end_line: d.end_line,
+            side: d.side,
+            body: d.body,
+          })),
+        },
+        allowStaleSubmit,
+      );
+      batchedSummary = "";
+      allowStaleSubmit = false;
+      forgeDrafts = [];
+      staleDraftCount = 0;
+      const count = guarded.output.submitted_comments;
+      onChanged(
+        `Submitted review (${count} inline comment${count === 1 ? "" : "s"})${guarded.policy ? ` — ${verdictLabel(guarded.policy)}` : ""}`,
+      );
+      await Promise.all([load(), refreshForgeThreads()]);
+    } catch (error) {
+      actionError = failure("submit", "the batched review", error);
+    } finally {
+      submittingBatched = false;
+    }
+  }
+
+  $effect(() => {
+    void `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
+    void refreshForgeDrafts();
+    return () => draftsGuard?.cancel();
+  });
+
   function addPrComment(input: Omit<AddReviewCommentInput, "scopeKey">) {
     reviewCommentsStore.add({ ...input, scopeKey: reviewScopeKey });
   }
@@ -237,7 +379,10 @@
 
   function selectTab(tab: "overview" | "files") {
     activeTab = tab;
-    if (tab === "files") void loadDiff();
+    if (tab === "files") {
+      void loadDiff();
+      void refreshForgeThreads();
+    }
   }
 
   $effect(() => {
@@ -326,6 +471,57 @@
           <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => void loadDiff(true)}>Try again</button>
         </div>
       {:else if diff}
+        {#if staleDraftCount > 0}
+          <div class="gp-notice flex flex-wrap items-center justify-between gap-2" data-tone="warn" role="status" data-testid="pr-stale-drafts-banner">
+            <span>
+              {staleDraftCount} draft comment{staleDraftCount === 1 ? "" : "s"} pinned to an older commit. Review or discard before submitting.
+            </span>
+            <label class="flex items-center gap-1.5 text-micro cursor-pointer">
+              <Checkbox ariaLabel="Allow submitting stale drafts" checked={allowStaleSubmit} onchange={(next) => (allowStaleSubmit = next)} />
+              <span>Submit anyway</span>
+            </label>
+          </div>
+        {/if}
+        {#if forgeDrafts.length > 0}
+          <div class="rounded-lg border border-warn/35 bg-warn/10 p-2.5 space-y-2 text-micro" data-testid="pr-forge-drafts-bar">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span class="gp-chip" data-tone="warn" data-testid="pr-forge-drafts-count">
+                {forgeDrafts.length} persisted review draft{forgeDrafts.length === 1 ? "" : "s"}
+              </span>
+              <select
+                class="gp-select"
+                bind:value={batchedVerdict}
+                disabled={submittingBatched || locked}
+                aria-label="Review verdict"
+              >
+                <option value="comment">Comment</option>
+                <option value="approve">Approve</option>
+                <option value="request_changes">Request changes</option>
+              </select>
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+              <input
+                type="text"
+                class="gp-field flex-1 min-w-44"
+                placeholder="Optional review summary…"
+                aria-label="Batched review summary"
+                bind:value={batchedSummary}
+                disabled={submittingBatched || locked}
+              />
+              <button
+                type="button"
+                class="gp-btn"
+                data-variant="primary"
+                data-size="sm"
+                disabled={submittingBatched || locked || (staleDraftCount > 0 && !allowStaleSubmit)}
+                data-testid="pr-submit-batched-review"
+                onclick={() => void submitBatchedReview()}
+              >
+                {submittingBatched ? "Submitting…" : `Submit review (${forgeDrafts.length})`}
+              </button>
+            </div>
+          </div>
+        {/if}
         {#if prComments.length > 0}
           <div class="flex flex-wrap items-center gap-2 rounded-lg border border-accent/35 bg-accent/10 px-2.5 py-1.5 text-micro" data-testid="pr-review-comments-bar">
             <span class="gp-chip" data-tone="accent" data-testid="pr-review-comments-count">
@@ -367,10 +563,15 @@
           patch={diff.patch}
           truncated={diff.truncated}
           totalBytes={diff.total_bytes}
+          highlightedFiles={diff.files ?? []}
           emptyMessage="No textual file changes in this pull request."
           comments={prComments}
           onAddComment={addPrComment}
           onRemoveComment={removePrComment}
+          forgeDrafts={forgeDrafts}
+          forgeThreads={forgeThreads}
+          onAddForgeDraft={(input) => void addForgeDraft(input)}
+          onDeleteForgeDraft={(id) => void removeForgeDraft(id)}
         />
       {/if}
     {:else}

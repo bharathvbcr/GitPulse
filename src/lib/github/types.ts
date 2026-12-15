@@ -1,4 +1,5 @@
 import type { IssueInfo, ReleaseInfo } from "../ops/model";
+import type { ForgeBranch } from "../forge/client";
 
 export type { ReleaseInfo };
 
@@ -227,12 +228,39 @@ export interface PullRequestDetail {
   ci_status: string;
 }
 
-/** Mirrors `PullRequestDiff` in src-tauri/src/github/mod.rs (`gh pr diff`). */
+/** Mirrors `DiffHighlightSpan` in src-tauri/src/github/diff_highlight.rs. */
+export interface DiffHighlightSpan {
+  start: number;
+  end: number;
+  kind: string;
+}
+
+/** Mirrors `HighlightedDiffLine` in src-tauri/src/github/diff_highlight.rs. */
+export interface HighlightedDiffLine {
+  spans: DiffHighlightSpan[];
+}
+
+/** Mirrors `HighlightedDiffHunk` in src-tauri/src/github/diff_highlight.rs. */
+export interface HighlightedDiffHunk {
+  header: string;
+  lines: HighlightedDiffLine[];
+}
+
+/** Mirrors `HighlightedDiffFile` in src-tauri/src/github/diff_highlight.rs. */
+export interface HighlightedDiffFile {
+  path: string;
+  language: string;
+  hunks: HighlightedDiffHunk[];
+  highlight_skipped: boolean;
+}
+
+/** Mirrors `PullRequestDiff` in src-tauri/src/github/mod.rs. */
 export interface PullRequestDiff {
   number: number;
   patch: string;
   truncated: boolean;
   total_bytes: number;
+  files?: HighlightedDiffFile[];
 }
 
 export type PrReviewVerdict = "approve" | "request_changes" | "comment";
@@ -256,10 +284,32 @@ export interface GitHubContext extends GitHubContextBase {
   pull_requests: PullRequestInfo[];
   /** True when more open PRs exist than the display cap kept. */
   prs_truncated?: boolean;
+  /** Authoritative total count of open PRs when reported by the forge. */
+  prs_total?: number;
+  /** Opaque cursor for loading the next page of open PRs. */
+  prs_next_cursor?: string;
   /** Set when the pull-request listing could not run or be parsed. */
   prs_error?: string | null;
   issues: IssueInfo[];
   /** True when more open issues exist than the display cap kept. */
   issues_truncated: boolean;
+  /** Authoritative total count of open issues when reported by the forge. */
+  issues_total?: number;
+  /** Opaque cursor for loading the next page of open issues. */
+  issues_next_cursor?: string;
   issues_error?: string | null;
+  /** Authoritative total count of workflow runs / pipelines when reported. */
+  runs_total?: number;
+  /** Opaque cursor for loading the next page of workflow runs / pipelines. */
+  runs_next_cursor?: string;
+  /** Remote branches loaded from the forge (50-row initial page). */
+  branches?: ForgeBranch[];
+  /** True when more remote branches exist than the current page loaded. */
+  branches_truncated?: boolean;
+  /** Authoritative total remote branch count (e.g. 533). */
+  branches_total?: number;
+  /** Opaque cursor for loading the next page of remote branches. */
+  branches_next_cursor?: string;
+  /** Error message when remote branch listing failed. */
+  branches_error?: string;
 }

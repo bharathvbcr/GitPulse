@@ -7,14 +7,20 @@ vi.mock("../ipc/invoke", () => ({
 
 import {
   buildWorkbenchTaskFromImport,
+  deleteForgeReviewDraft,
   discoverForgeRemote,
   forgeKindLabel,
   forgePrNoun,
   importJiraIssues,
   importLinearIssues,
   importTasksToWorkbench,
+  listForgePage,
+  listForgeReviewDrafts,
+  listForgeReviewThreads,
   loadForgeContext,
   postForgeNote,
+  saveForgeReviewDraft,
+  submitForgeBatchedReview,
   type ForgeRepoRef,
   type WorkbenchImportedTask,
 } from "./client";
@@ -113,5 +119,92 @@ describe("forge/client — all 5 Wave-2 multi-forge & tracker IPCs", () => {
     const res = await importTasksToWorkbench([imported], "repo-1", putTaskFn, () => "req-1");
     expect(res.imported).toHaveLength(1);
     expect(res.failed).toEqual([]);
+  });
+
+  it("invokes paginated listing, review threads, persistent drafts, and batched review with exact Rust arg names", async () => {
+    const repo: ForgeRepoRef = {
+      kind: "git_hub",
+      host: "github.com",
+      owner: "bharathvbcr",
+      name: "GitPulse",
+      full_path: "bharathvbcr/GitPulse",
+    };
+
+    invokeMock.mockResolvedValueOnce({
+      resource: "branches",
+      total_count: 533,
+      next_cursor: "cursor-50",
+      has_more: true,
+      pull_requests: [],
+      issues: [],
+      pipelines: [],
+      branches: [{ name: "main", head_oid: "abc1234", is_default: true, updated_at: "" }],
+    });
+    const page = await listForgePage(repo, "branches", null, 50);
+    expect(page.total_count).toBe(533);
+    expect(page.has_more).toBe(true);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_list_page", {
+      repo,
+      resource: "branches",
+      cursor: null,
+      perPage: 50,
+    });
+
+    invokeMock.mockResolvedValueOnce([]);
+    await listForgeReviewThreads(repo, 99);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_review_threads", {
+      repo,
+      prNumber: 99,
+    });
+
+    invokeMock.mockResolvedValueOnce({ drafts: [], stale_count: 0, current_head_oid: "deadbeef" });
+    await listForgeReviewDrafts("/repo", "git_hub", 99, "deadbeef");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_review_drafts_list", {
+      repoPath: "/repo",
+      forgeKind: "git_hub",
+      prNumber: 99,
+      currentHeadOid: "deadbeef",
+    });
+
+    const draftInput = {
+      id: null,
+      repo_path: "/repo",
+      forge_kind: "git_hub" as const,
+      pr_number: 99,
+      head_oid: "deadbeef",
+      file_path: "src/lib.rs",
+      start_line: null,
+      end_line: 12,
+      side: "right" as const,
+      body: "Use saturating_add here.",
+    };
+    invokeMock.mockResolvedValueOnce({ ...draftInput, id: 7, created_at: "", updated_at: "", is_stale: false });
+    const saved = await saveForgeReviewDraft(draftInput);
+    expect(saved.id).toBe(7);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_review_draft_save", { input: draftInput });
+
+    invokeMock.mockResolvedValueOnce(true);
+    expect(await deleteForgeReviewDraft(7)).toBe(true);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_review_draft_delete", { id: 7 });
+
+    const review = {
+      pr_number: 99,
+      head_oid: "deadbeef",
+      verdict: "comment" as const,
+      body: "Summary",
+      comments: [{ file_path: "src/lib.rs", start_line: null, end_line: 12, side: "right" as const, body: "Nit" }],
+    };
+    invokeMock.mockResolvedValueOnce({
+      output: { review_id: "rev-1", url: null, submitted_comments: 1, state: "COMMENTED" },
+      policy: null,
+    });
+    const receipt = await submitForgeBatchedReview("/repo", repo, review, false);
+    expect(receipt.output.submitted_comments).toBe(1);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_forge_submit_review", {
+      repoPath: "/repo",
+      repo,
+      review,
+      allowStale: false,
+    });
   });
 });

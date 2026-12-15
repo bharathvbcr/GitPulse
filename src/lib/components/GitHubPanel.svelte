@@ -113,12 +113,29 @@
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import type { GitHubRunsReport } from "../github/types";
   import LazyMount from "./LazyMount.svelte";
-  import { discoverForgeRemote, forgeKindLabel, type ForgeRepoRef } from "../forge/client";
+  import {
+    discoverForgeRemote,
+    forgeKindLabel,
+    forgePrNoun,
+    listForgePage,
+    loadForgeContext,
+    type ForgeBranch,
+    type ForgeRepoRef,
+    type ForgeResourceKind,
+  } from "../forge/client";
 
   const loadForgeImportModal = () => import("./forge/ForgeImportModal.svelte");
   let forgeModalOpen = $state(false);
   let forgeModalMounted = $state(false);
   let discoveredForge = $state<ForgeRepoRef | null>(null);
+  let loadingMore = $state<Record<ForgeResourceKind, boolean>>({
+    pull_requests: false,
+    issues: false,
+    pipelines: false,
+    branches: false,
+  });
+  let branchesExpanded = $state(false);
+  const BRANCH_PREVIEW_COUNT = 50;
   $effect(() => {
     if (forgeModalOpen) forgeModalMounted = true;
   });
@@ -130,7 +147,13 @@
     }
     void discoverForgeRemote(repo).then(
       (ref) => {
-        if ($currentRepoPath === repo) discoveredForge = ref;
+        if ($currentRepoPath === repo) {
+          const prevKind = untrack(() => discoveredForge?.kind ?? null);
+          discoveredForge = ref;
+          if (ref && ref.kind !== "git_hub" && prevKind !== ref.kind) {
+            void loadFor(repo, true);
+          }
+        }
       },
       () => {},
     );
@@ -240,6 +263,23 @@
   /** Collapses the CI:local report without discarding it. */
   let ciReportOpen = $state(true);
 
+  const activeForgeRef = $derived.by((): ForgeRepoRef | null => {
+    if (discoveredForge) return discoveredForge;
+    if (ctx?.owner && ctx?.repo) {
+      return {
+        kind: "git_hub",
+        host: ctx.host || "github.com",
+        owner: ctx.owner,
+        name: ctx.repo,
+        full_path: `${ctx.owner}/${ctx.repo}`,
+      };
+    }
+    return null;
+  });
+  const remoteBranches = $derived<ForgeBranch[]>(ctx?.branches ?? []);
+  const previewedBranches = $derived(
+    branchesExpanded ? remoteBranches : remoteBranches.slice(0, BRANCH_PREVIEW_COUNT),
+  );
   const prCounts = $derived(prFacetCounts(ctx?.pull_requests ?? []));
   const visiblePrs = $derived(filterPullRequests(ctx?.pull_requests ?? [], prFacet, prQuery));
   const visibleIssues = $derived(filterIssues(ctx?.issues ?? [], issueQuery));
@@ -461,7 +501,10 @@
     inflight = guard;
     loading = true;
     try {
-      const next = await readGitHubContext<GitHubContext>(repo, { force });
+      const next =
+        discoveredForge && discoveredForge.kind !== "git_hub"
+          ? await loadForgeContext(discoveredForge)
+          : await readGitHubContext<GitHubContext>(repo, { force });
       // Row 2's glance reads the branch's pull request from here; a failed
       // read is not recorded (pullRequestReads.ts).
       notePullRequests(repo, next);
@@ -494,6 +537,76 @@
       else ctx = emptyContext(formatError(err));
     } finally {
       if (guard.isLive()) loading = false;
+    }
+  }
+
+  async function loadMoreResource(resource: ForgeResourceKind) {
+    const ref = activeForgeRef;
+    if (!ref || !ctx || loadingMore[resource]) return;
+    const cursor =
+      resource === "pull_requests"
+        ? ctx.prs_next_cursor ?? null
+        : resource === "issues"
+          ? ctx.issues_next_cursor ?? null
+          : resource === "pipelines"
+            ? ctx.runs_next_cursor ?? null
+            : ctx.branches_next_cursor ?? null;
+    if (!cursor) return;
+    loadingMore = { ...loadingMore, [resource]: true };
+    actionError = null;
+    try {
+      const page = await listForgePage(ref, resource, cursor, 50);
+      if (!ctx) return;
+      let updated: GitHubContext;
+      if (resource === "pull_requests") {
+        const seen = new Set(ctx.pull_requests.map((p) => p.number));
+        const merged = [...ctx.pull_requests, ...page.pull_requests.filter((p) => !seen.has(p.number))];
+        updated = {
+          ...ctx,
+          pull_requests: merged,
+          prs_total: page.total_count ?? ctx.prs_total,
+          prs_next_cursor: page.next_cursor ?? undefined,
+          prs_truncated: page.has_more,
+        };
+      } else if (resource === "issues") {
+        const seen = new Set(ctx.issues.map((i) => i.number));
+        const merged = [...ctx.issues, ...page.issues.filter((i) => !seen.has(i.number))];
+        updated = {
+          ...ctx,
+          issues: merged,
+          issues_total: page.total_count ?? ctx.issues_total,
+          issues_next_cursor: page.next_cursor ?? undefined,
+          issues_truncated: page.has_more,
+        };
+      } else if (resource === "pipelines") {
+        const seen = new Set(ctx.workflow_runs.map((r) => r.id));
+        const merged = [...ctx.workflow_runs, ...page.pipelines.filter((r) => !seen.has(r.id))];
+        updated = {
+          ...ctx,
+          workflow_runs: merged,
+          runs_total: page.total_count ?? ctx.runs_total,
+          runs_next_cursor: page.next_cursor ?? undefined,
+          runs_truncated: page.has_more,
+        };
+      } else {
+        const existing = ctx.branches ?? [];
+        const seen = new Set(existing.map((b) => b.name));
+        const merged = [...existing, ...page.branches.filter((b) => !seen.has(b.name))];
+        branchesExpanded = true;
+        updated = {
+          ...ctx,
+          branches: merged,
+          branches_total: page.total_count ?? ctx.branches_total,
+          branches_next_cursor: page.next_cursor ?? undefined,
+          branches_truncated: page.has_more,
+        };
+      }
+      ctx = updated;
+      if ($repoStore.currentPath) ctxCache.set($repoStore.currentPath, updated);
+    } catch (err) {
+      actionError = failure("load more", resource.replace("_", " "), err);
+    } finally {
+      loadingMore = { ...loadingMore, [resource]: false };
     }
   }
 
@@ -1171,7 +1284,18 @@
       <div class="@4xl:col-span-2 space-y-5 min-w-0">
         <section>
           <div class="flex items-center justify-between gap-3 mb-2">
-            <h3 class="gp-label">Open pull requests</h3>
+            <div class="flex items-center gap-2">
+              <h3 class="gp-label">
+                {activeForgeRef && activeForgeRef.kind !== "git_hub"
+                  ? `Open ${forgePrNoun(activeForgeRef.kind)}s`
+                  : "Open pull requests"}
+              </h3>
+              {#if (ctx.prs_total ?? ctx.pull_requests.length) > 0}
+                <span class="gp-chip" data-kind="count" data-tone="neutral" data-testid="remote-prs-total">
+                  {ctx.prs_total ?? ctx.pull_requests.length}
+                </span>
+              {/if}
+            </div>
             <div class="flex items-center gap-2">
               {#if prFilterOn}
                 <span class="text-meta text-textMuted font-mono">
@@ -1350,6 +1474,7 @@
                       repoPath={$repoStore.currentPath}
                       number={pr.number}
                       slug="{ctx.owner}/{ctx.repo}"
+                      forgeRepo={activeForgeRef}
                       locked={prActionsLocked}
                       onChanged={(message) => void reloadThenNotice(message)}
                       onCheckedOut={(message) => void checkedOutInPlace(message)}
@@ -1361,15 +1486,38 @@
                 {/each}
               </div>
             {/if}
-            {#if ctx.prs_truncated}
-              <div class="mt-2 text-warn text-meta">Showing {ctx.pull_requests.length} pull requests; more open PRs exist. This is not complete coverage.</div>
+            {#if ctx.prs_truncated || ctx.prs_next_cursor}
+              <div class="mt-2 flex flex-wrap items-center justify-between gap-2 text-meta text-textMuted" data-testid="remote-prs-pagination">
+                <span class={ctx.prs_next_cursor ? "text-textMuted" : "text-warn"}>
+                  Showing {ctx.pull_requests.length}{ctx.prs_total != null ? ` of ${ctx.prs_total}` : ""} pull requests{ctx.prs_next_cursor ? "." : "; more open PRs exist. This is not complete coverage."}
+                </span>
+                {#if ctx.prs_next_cursor && activeForgeRef}
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-size="sm"
+                    disabled={loadingMore.pull_requests}
+                    data-testid="remote-prs-load-more"
+                    onclick={() => void loadMoreResource("pull_requests")}
+                  >
+                    {loadingMore.pull_requests ? "Loading…" : "Load more"}
+                  </button>
+                {/if}
+              </div>
             {/if}
           {/if}
         </section>
 
         <section>
           <div class="flex items-center justify-between gap-3 mb-2">
-            <h3 class="gp-label">Open issues</h3>
+            <div class="flex items-center gap-2">
+              <h3 class="gp-label">Open issues</h3>
+              {#if (ctx.issues_total ?? ctx.issues.length) > 0}
+                <span class="gp-chip" data-kind="count" data-tone="neutral" data-testid="remote-issues-total">
+                  {ctx.issues_total ?? ctx.issues.length}
+                </span>
+              {/if}
+            </div>
             {#if ctx.issues.length > 3}
               <label class="relative w-48">
                 <Search size={12} class="absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted pointer-events-none" />
@@ -1436,12 +1584,94 @@
               {/each}
             </div>
           {/if}
-          {#if c.issues_truncated}
-            <div class="mt-2 text-warn text-meta">Showing {c.issues.length} issues; more open issues exist. This is not complete coverage.</div>
+          {#if c.issues_truncated || c.issues_next_cursor}
+            <div class="mt-2 flex flex-wrap items-center justify-between gap-2 text-meta text-textMuted" data-testid="remote-issues-pagination">
+              <span class={c.issues_next_cursor ? "text-textMuted" : "text-warn"}>
+                Showing {c.issues.length}{c.issues_total != null ? ` of ${c.issues_total}` : ""} issues{c.issues_next_cursor ? "." : "; more open issues exist. This is not complete coverage."}
+              </span>
+              {#if c.issues_next_cursor && activeForgeRef}
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-size="sm"
+                  disabled={loadingMore.issues}
+                  data-testid="remote-issues-load-more"
+                  onclick={() => void loadMoreResource("issues")}
+                >
+                  {loadingMore.issues ? "Loading…" : "Load more"}
+                </button>
+              {/if}
+            </div>
           {/if}
             {/snippet}
           </IssueTaskActions>
         </section>
+
+        {#if remoteBranches.length > 0 || (c.branches_total ?? 0) > 0 || c.branches_error}
+          <section data-testid="remote-branches-section">
+            <div class="flex items-center justify-between gap-3 mb-2">
+              <div class="flex items-center gap-2">
+                <h3 class="gp-label">Remote branches</h3>
+                <span class="gp-chip" data-kind="count" data-tone="neutral" data-testid="remote-branches-total">
+                  {c.branches_total ?? remoteBranches.length}
+                </span>
+              </div>
+              {#if remoteBranches.length > BRANCH_PREVIEW_COUNT}
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-size="sm"
+                  onclick={() => (branchesExpanded = !branchesExpanded)}
+                >
+                  {branchesExpanded ? `Show first ${BRANCH_PREVIEW_COUNT}` : `Show all ${remoteBranches.length} loaded`}
+                </button>
+              {/if}
+            </div>
+            {#if c.branches_error && remoteBranches.length === 0}
+              <div class="gp-notice" data-tone="unknown" role="status">
+                Remote branch listing unavailable: {c.branches_error}
+              </div>
+            {:else}
+              <div class="grid gap-1.5 @2xl:grid-cols-2">
+                {#each previewedBranches as branch (branch.name)}
+                  <div class="gp-card px-3 py-2 flex items-center justify-between gap-2 text-meta">
+                    <span class="flex items-center gap-1.5 min-w-0 font-mono text-textPrimary">
+                      <GitBranch size={13} class="text-accent shrink-0" />
+                      <span class="truncate">{branch.name}</span>
+                    </span>
+                    <span class="flex items-center gap-1.5 shrink-0 font-mono text-micro text-textMuted">
+                      {#if branch.is_default}
+                        <span class="gp-chip" data-tone="ok">default</span>
+                      {/if}
+                      {#if branch.head_oid}
+                        <span>{branch.head_oid.slice(0, 7)}</span>
+                      {/if}
+                    </span>
+                  </div>
+                {/each}
+              </div>
+              {#if c.branches_truncated || c.branches_next_cursor || (c.branches_total != null && c.branches_total > remoteBranches.length)}
+                <div class="mt-2 flex flex-wrap items-center justify-between gap-2 text-meta text-textMuted" data-testid="remote-branches-pagination">
+                  <span>
+                    Showing {previewedBranches.length} of {c.branches_total ?? remoteBranches.length} remote branches
+                  </span>
+                  {#if c.branches_next_cursor && activeForgeRef}
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-size="sm"
+                      disabled={loadingMore.branches}
+                      data-testid="remote-branches-load-more"
+                      onclick={() => void loadMoreResource("branches")}
+                    >
+                      {loadingMore.branches ? "Loading…" : "Load more branches"}
+                    </button>
+                  {/if}
+                </div>
+              {/if}
+            {/if}
+          </section>
+        {/if}
       </div>
 
       <!-- The CI rail: what can be dispatched, what it produced, and what was
@@ -1681,8 +1911,24 @@
               bind:expanded={runsExpanded}
             />
           {/if}
-          {#if runsTruncated}
-            <div class="mt-2 text-warn text-meta">Showing the {runs.length} most recent runs; older runs exist.</div>
+          {#if runsTruncated || ctx.runs_next_cursor}
+            <div class="mt-2 flex flex-wrap items-center justify-between gap-2 text-meta">
+              <span class={ctx.runs_next_cursor ? "text-textMuted" : "text-warn"}>
+                Showing the {runs.length}{ctx.runs_total != null ? ` of ${ctx.runs_total}` : ""} most recent runs{ctx.runs_next_cursor ? "." : "; older runs exist."}
+              </span>
+              {#if ctx.runs_next_cursor && activeForgeRef}
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-size="sm"
+                    disabled={loadingMore.pipelines}
+                    data-testid="remote-runs-load-more"
+                    onclick={() => void loadMoreResource("pipelines")}
+                  >
+                    {loadingMore.pipelines ? "Loading…" : "Load more"}
+                  </button>
+              {/if}
+            </div>
           {/if}
         </section>
 

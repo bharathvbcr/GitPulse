@@ -20,17 +20,28 @@ pub async fn cmd_github_context(repo_path: String) -> GitHubContext {
             html_url: String::new(),
             pull_requests: Vec::new(),
             prs_truncated: false,
+            prs_total: None,
+            prs_next_cursor: None,
             prs_error: None,
             workflow_runs: Vec::new(),
             runs_error: None,
             runs_truncated: false,
+            runs_total: None,
+            runs_next_cursor: None,
             error: Some(e),
             issues: Vec::new(),
             issues_error: None,
             issues_truncated: false,
+            issues_total: None,
+            issues_next_cursor: None,
             releases: Vec::new(),
             releases_error: None,
             releases_truncated: false,
+            branches: Vec::new(),
+            branches_truncated: false,
+            branches_total: None,
+            branches_next_cursor: None,
+            branches_error: None,
             warnings: Vec::new(),
         })
 }
@@ -491,6 +502,124 @@ pub async fn cmd_ci_local(
             }
         }
         Ok::<_, CommandError>(report)
+    })
+    .await
+}
+
+/// Lists one paginated slice of pull/merge requests, issues, CI pipelines, or remote branches
+/// from any supported forge (GitHub, GitLab, or Bitbucket) over direct HTTPS.
+#[tauri::command(async)]
+pub async fn cmd_forge_list_page(
+    repo: crate::github::forge::ForgeRepoRef,
+    resource: crate::github::forge::ForgeResourceKind,
+    cursor: Option<String>,
+    per_page: Option<usize>,
+) -> Result<crate::github::forge::ForgePageResult, IpcError> {
+    off_thread(move || {
+        crate::github::forge::list_forge_page(
+            &repo,
+            resource,
+            cursor.as_deref(),
+            per_page.unwrap_or(crate::github::forge::DEFAULT_FORGE_PAGE_SIZE),
+        )
+    })
+    .await
+}
+
+/// Lists inline review threads on a pull request / merge request over direct HTTPS.
+#[tauri::command(async)]
+pub async fn cmd_forge_review_threads(
+    repo: crate::github::forge::ForgeRepoRef,
+    pr_number: u64,
+) -> Result<Vec<crate::github::forge::ForgeReviewThread>, IpcError> {
+    off_thread(move || {
+        let provider = crate::github::forge::provider_for(repo.kind);
+        provider.list_review_threads(&repo, pr_number)
+    })
+    .await
+}
+
+/// Lists persisted SQLite inline review drafts for a PR/MR, flagging drafts whose pinned
+/// `head_oid` no longer matches `current_head_oid`.
+#[tauri::command(async)]
+pub async fn cmd_forge_review_drafts_list(
+    repo_path: String,
+    forge_kind: crate::github::forge::ForgeKind,
+    pr_number: u64,
+    current_head_oid: Option<String>,
+) -> Result<crate::github::forge::drafts::PrReviewDraftList, IpcError> {
+    off_thread(move || {
+        let store = crate::github::forge::drafts::ReviewDraftStore::open_default()?;
+        store.list_drafts(
+            &repo_path,
+            forge_kind,
+            pr_number,
+            current_head_oid.as_deref(),
+        )
+    })
+    .await
+}
+
+/// Creates or updates a persisted SQLite inline review draft for a PR/MR.
+#[tauri::command(async)]
+pub async fn cmd_forge_review_draft_save(
+    input: crate::github::forge::drafts::SavePrReviewDraftInput,
+) -> Result<crate::github::forge::drafts::PrReviewDraft, IpcError> {
+    off_thread(move || {
+        let store = crate::github::forge::drafts::ReviewDraftStore::open_default()?;
+        store.save_draft(&input)
+    })
+    .await
+}
+
+/// Deletes one persisted SQLite inline review draft by ID.
+#[tauri::command(async)]
+pub async fn cmd_forge_review_draft_delete(id: i64) -> Result<bool, IpcError> {
+    off_thread(move || {
+        let store = crate::github::forge::drafts::ReviewDraftStore::open_default()?;
+        store.delete_draft(id)
+    })
+    .await
+}
+
+/// Submits an atomic batched PR/MR review over direct HTTPS through [`ForgeProvider`].
+///
+/// Policy-gated with `Guarded<ForgeReviewReceipt>`: builds a canonical policy descriptor
+/// via `forge_review_policy_argv` and calls `guard(&repo_path, &refs)?` before any
+/// HTTPS mutation leaves the process. Rejects stale drafts pinned to an older `head_oid`
+/// unless `allow_stale` is explicitly `true`, and clears submitted drafts from SQLite on success.
+#[tauri::command(async)]
+pub async fn cmd_forge_submit_review(
+    repo_path: String,
+    repo: crate::github::forge::ForgeRepoRef,
+    review: crate::github::forge::BatchedReviewRequest,
+    allow_stale: Option<bool>,
+) -> Result<Guarded<crate::github::forge::ForgeReviewReceipt>, IpcError> {
+    off_thread(move || {
+        let store = crate::github::forge::drafts::ReviewDraftStore::open_default()?;
+        if !allow_stale.unwrap_or(false) && !review.head_oid.trim().is_empty() {
+            let pending = store.list_drafts(
+                &repo_path,
+                repo.kind,
+                review.pr_number,
+                Some(&review.head_oid),
+            )?;
+            if pending.stale_count > 0 {
+                return Err(CommandError::from(format!(
+                    "{} pending review draft(s) are pinned to an older commit. Review or discard stale drafts before submitting.",
+                    pending.stale_count
+                )));
+            }
+        }
+
+        let argv_owned = crate::github::forge::forge_review_policy_argv(&repo, &review);
+        let refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
+        let policy = guard(&repo_path, &refs)?;
+
+        let provider = crate::github::forge::provider_for(repo.kind);
+        let output = provider.submit_batched_review(&repo, &review)?;
+        let _ = store.clear_pr_drafts(&repo_path, repo.kind, review.pr_number);
+        Ok(Guarded { policy, output })
     })
     .await
 }

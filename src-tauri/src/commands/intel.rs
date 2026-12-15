@@ -563,15 +563,15 @@ pub async fn cmd_forge_discover(
     off_thread(move || crate::github::forge::discover_forge_remote(&repo_path)).await
 }
 
-/// Load pull/merge requests, issues, and CI pipelines from GitLab or Bitbucket.
+/// Load pull/merge requests, issues, CI pipelines, and remote branches from GitHub, GitLab, or Bitbucket.
 #[tauri::command(async)]
 pub async fn cmd_forge_load_context(
     repo: crate::github::forge::ForgeRepoRef,
 ) -> Result<crate::github::GitHubContext, IpcError> {
-    off_thread(move || Ok(crate::github::forge::load_non_github_forge_context(&repo))).await
+    off_thread(move || Ok(crate::github::forge::load_forge_context(&repo))).await
 }
 
-/// Post a note/comment on a GitLab MR or Bitbucket PR.
+/// Post a note/comment on a GitHub PR, GitLab MR, or Bitbucket PR over direct HTTPS.
 #[tauri::command(async)]
 pub async fn cmd_forge_post_note(
     repo: crate::github::forge::ForgeRepoRef,
@@ -579,16 +579,8 @@ pub async fn cmd_forge_post_note(
     body: String,
 ) -> Result<crate::github::forge::ForgeNoteReceipt, IpcError> {
     off_thread(move || {
-        use crate::github::forge::{
-            bitbucket::BitbucketProvider, gitlab::GitLabProvider, ForgeKind, ForgeProvider,
-        };
-        match repo.kind {
-            ForgeKind::GitLab => GitLabProvider::new().post_note(&repo, pr_number, &body),
-            ForgeKind::Bitbucket => BitbucketProvider::new().post_note(&repo, pr_number, &body),
-            ForgeKind::GitHub => Err(CommandError::plain(
-                "Use GitHub CLI actions for GitHub pull requests.",
-            )),
-        }
+        let provider = crate::github::forge::provider_for(repo.kind);
+        provider.post_note(&repo, pr_number, &body)
     })
     .await
 }

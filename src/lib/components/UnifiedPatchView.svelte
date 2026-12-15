@@ -1,7 +1,19 @@
 <script lang="ts">
   import { ChevronDown, ChevronRight, FileDiff, Filter, MessageSquarePlus, Trash2 } from "@lucide/svelte";
   import { splitUnifiedPatch, type UnifiedFileStatus } from "../diff/unifiedPatch";
+  import { tokensFromSpans } from "../diff/highlight";
+  import type { SyntaxToken, TokenType } from "../files/syntaxHighlight";
   import type { AddReviewCommentInput, ReviewComment, ReviewCommentSide } from "../diff/reviewComments";
+  import type { DiffHighlightSpan, HighlightedDiffFile } from "../github/types";
+  import type { ForgeReviewSide, ForgeReviewThread, PrReviewDraft } from "../forge/client";
+
+  export interface AddForgeDraftInput {
+    filePath: string;
+    startLine: number | null;
+    endLine: number;
+    side: ForgeReviewSide;
+    body: string;
+  }
 
   interface Props {
     patch: string;
@@ -10,9 +22,18 @@
     totalBytes?: number;
     emptyMessage?: string;
     defaultExpandLimit?: number;
+    /** Pre-tokenized diff files returned by Rust (`cmd_github_pr_diff`). */
+    highlightedFiles?: readonly HighlightedDiffFile[];
+    /** Local agent review notes (`src/lib/diff/reviewComments.ts`). */
     comments?: readonly ReviewComment[];
     onAddComment?: (input: Omit<AddReviewCommentInput, "scopeKey">) => void;
     onRemoveComment?: (id: string) => void;
+    /** Persisted SQLite forge review drafts for batched PR/MR review submission. */
+    forgeDrafts?: readonly PrReviewDraft[];
+    /** Existing review threads fetched from the forge. */
+    forgeThreads?: readonly ForgeReviewThread[];
+    onAddForgeDraft?: (input: AddForgeDraftInput) => void;
+    onDeleteForgeDraft?: (id: number) => void;
   }
 
   let {
@@ -22,30 +43,47 @@
     totalBytes,
     emptyMessage = "No textual changes in this diff.",
     defaultExpandLimit = 6,
+    highlightedFiles = [],
     comments = [],
     onAddComment,
     onRemoveComment,
+    forgeDrafts = [],
+    forgeThreads = [],
+    onAddForgeDraft,
+    onDeleteForgeDraft,
   }: Props = $props();
 
   let draftAnchor = $state<{
     filePath: string;
     lineNumber: number;
     side: ReviewCommentSide;
+    forgeSide: ForgeReviewSide;
     snippet: string;
     rowKey: string;
+    target: "forge" | "agent";
   } | null>(null);
   let draftNote = $state("");
 
   function submitDraftComment() {
-    if (!draftAnchor || !onAddComment || !draftNote.trim()) return;
-    onAddComment({
-      filePath: draftAnchor.filePath,
-      startLine: draftAnchor.lineNumber,
-      endLine: draftAnchor.lineNumber,
-      side: draftAnchor.side,
-      snippet: draftAnchor.snippet,
-      note: draftNote.trim(),
-    });
+    if (!draftAnchor || !draftNote.trim()) return;
+    if (draftAnchor.target === "forge" && onAddForgeDraft) {
+      onAddForgeDraft({
+        filePath: draftAnchor.filePath,
+        startLine: null,
+        endLine: draftAnchor.lineNumber,
+        side: draftAnchor.forgeSide,
+        body: draftNote.trim(),
+      });
+    } else if (onAddComment) {
+      onAddComment({
+        filePath: draftAnchor.filePath,
+        startLine: draftAnchor.lineNumber,
+        endLine: draftAnchor.lineNumber,
+        side: draftAnchor.side,
+        snippet: draftAnchor.snippet,
+        note: draftNote.trim(),
+      });
+    }
     draftAnchor = null;
     draftNote = "";
   }
@@ -56,8 +94,93 @@
     );
   }
 
+  function draftsForLine(filePath: string, lineNumber: number, forgeSide: ForgeReviewSide): PrReviewDraft[] {
+    return forgeDrafts.filter(
+      (d) => d.file_path === filePath && d.side === forgeSide && d.end_line === lineNumber,
+    );
+  }
+
+  function threadsForLine(filePath: string, lineNumber: number, forgeSide: ForgeReviewSide): ForgeReviewThread[] {
+    return forgeThreads.filter(
+      (t) =>
+        t.file_path === filePath &&
+        t.line === lineNumber &&
+        (t.side === forgeSide || (t.side === "right" && forgeSide === "right")),
+    );
+  }
+
   function fileCommentCount(filePath: string): number {
     return comments.filter((c) => c.filePath === filePath).length;
+  }
+
+  function fileForgeDraftCount(filePath: string): number {
+    return forgeDrafts.filter((d) => d.file_path === filePath).length;
+  }
+
+  function fileThreadCount(filePath: string): number {
+    return forgeThreads.filter((t) => t.file_path === filePath).length;
+  }
+
+  const highlightedByPath = $derived.by(() => {
+    const map = new Map<string, HighlightedDiffFile>();
+    for (const f of highlightedFiles) {
+      map.set(f.path, f);
+    }
+    return map;
+  });
+
+  function spansForLine(
+    filePath: string,
+    hunkIdx: number,
+    lineIdx: number,
+  ): readonly DiffHighlightSpan[] | null {
+    const hf = highlightedByPath.get(filePath);
+    if (!hf || hf.highlight_skipped) return null;
+    const hLine = hf.hunks[hunkIdx]?.lines[lineIdx];
+    if (!hLine || hLine.spans.length === 0) return null;
+    return hLine.spans;
+  }
+
+  function lineTokens(
+    text: string,
+    filePath: string,
+    hunkIdx: number,
+    lineIdx: number,
+  ): SyntaxToken[] | null {
+    const spans = spansForLine(filePath, hunkIdx, lineIdx);
+    if (!spans) return null;
+    return tokensFromSpans(text, spans);
+  }
+
+  function tokenClass(type: TokenType): string {
+    switch (type) {
+      case "keyword":
+        return "text-syntax-keyword";
+      case "type":
+        return "text-syntax-type";
+      case "string":
+        return "text-syntax-string";
+      case "number":
+        return "text-syntax-number";
+      case "comment":
+        return "text-textMuted italic";
+      case "function":
+        return "text-syntax-function";
+      case "operator":
+        return "text-syntax-operator";
+      case "attribute":
+        return "text-syntax-attribute";
+      case "property":
+        return "text-syntax-property";
+      case "regex":
+        return "text-syntax-regex";
+      case "variable":
+        return "text-syntax-variable";
+      case "punctuation":
+        return "text-syntax-punctuation";
+      default:
+        return "";
+    }
   }
 
   const files = $derived(splitUnifiedPatch(patch));
@@ -223,6 +346,19 @@
               </span>
             </span>
             <span class="flex items-center gap-2 shrink-0 font-mono text-micro">
+              {#if highlightedByPath.get(file.path)?.highlight_skipped}
+                <span class="gp-chip" data-tone="neutral" data-testid="unified-highlight-skipped">plain</span>
+              {/if}
+              {#if fileForgeDraftCount(file.path) > 0}
+                <span class="gp-chip" data-tone="warn" data-testid="unified-file-draft-count">
+                  {fileForgeDraftCount(file.path)} draft{fileForgeDraftCount(file.path) === 1 ? "" : "s"}
+                </span>
+              {/if}
+              {#if fileThreadCount(file.path) > 0}
+                <span class="gp-chip" data-tone="neutral" data-testid="unified-file-thread-count">
+                  {fileThreadCount(file.path)} thread{fileThreadCount(file.path) === 1 ? "" : "s"}
+                </span>
+              {/if}
               {#if fileCommentCount(file.path) > 0}
                 <span class="gp-chip" data-tone="accent" data-testid="unified-file-comment-count">
                   {fileCommentCount(file.path)} note{fileCommentCount(file.path) === 1 ? "" : "s"}
@@ -264,9 +400,13 @@
                     </div>
                     {#each hunk.lines.slice(0, Math.max(0, limit - priorLines)) as line, lineIdx (lineIdx)}
                       {@const side = line.kind === "del" ? "old" : line.kind === "add" ? "new" : "ctx"}
+                      {@const forgeSide: ForgeReviewSide = line.kind === "del" ? "left" : "right"}
                       {@const lineNum = side === "old" ? (line.oldLine ?? 0) : (line.newLine ?? line.oldLine ?? 0)}
                       {@const rowKey = `${key}:${hunkIdx}:${lineIdx}`}
                       {@const lineComments = lineNum > 0 ? commentsForLine(file.path, lineNum, side) : []}
+                      {@const lineDrafts = lineNum > 0 ? draftsForLine(file.path, lineNum, forgeSide) : []}
+                      {@const lineThreads = lineNum > 0 ? threadsForLine(file.path, lineNum, forgeSide) : []}
+                      {@const tokens = line.kind !== "meta" ? lineTokens(line.text, file.path, hunkIdx, lineIdx) : null}
                       <div
                         class="group flex items-stretch whitespace-pre {line.kind === 'add'
                           ? 'bg-ok/10 text-text'
@@ -276,7 +416,7 @@
                               ? 'text-textMuted italic'
                               : 'text-textMuted'}"
                       >
-                        {#if onAddComment && lineNum > 0 && line.kind !== "meta"}
+                        {#if (onAddComment || onAddForgeDraft) && lineNum > 0 && line.kind !== "meta"}
                           <button
                             type="button"
                             class="w-5 shrink-0 flex items-center justify-center opacity-0 group-hover:opacity-100 focus:opacity-100 text-accent hover:bg-accent/15"
@@ -288,8 +428,10 @@
                                 filePath: file.path,
                                 lineNumber: lineNum,
                                 side,
+                                forgeSide,
                                 snippet: `${line.kind === "add" ? "+" : line.kind === "del" ? "-" : " "} ${line.text}`,
                                 rowKey,
+                                target: onAddForgeDraft ? "forge" : "agent",
                               };
                               draftNote = "";
                             }}
@@ -300,8 +442,62 @@
                         <span class="w-10 shrink-0 px-1.5 text-right select-none opacity-60">{line.oldLine ?? ""}</span>
                         <span class="w-10 shrink-0 pr-2 pl-1.5 text-right select-none opacity-60">{line.newLine ?? ""}</span>
                         <span class="w-5 shrink-0 text-center select-none">{line.kind === "add" ? "+" : line.kind === "del" ? "-" : line.kind === "meta" ? "\\" : " "}</span>
-                        <span class="px-1.5 flex-1">{line.text}</span>
+                        <span class="px-1.5 flex-1" data-highlighted={tokens ? "true" : "false"}>
+                          {#if tokens}
+                            {#each tokens as tok, tokIdx (tokIdx)}
+                              {@const cls = tokenClass(tok.type)}
+                              {#if !cls}{tok.text}{:else}<span class={cls}>{tok.text}</span>{/if}
+                            {/each}
+                          {:else}
+                            {line.text}
+                          {/if}
+                        </span>
                       </div>
+                      {#each lineThreads as thread (thread.id)}
+                        <div class="mx-4 my-1 rounded border border-border bg-surface px-2.5 py-1.5 font-sans text-micro text-textPrimary space-y-1" data-testid="unified-inline-forge-thread">
+                          <div class="flex items-center justify-between gap-2">
+                            <span class="font-mono text-textMuted">
+                              {thread.file_path}:{thread.line ?? lineNum}
+                            </span>
+                            {#if thread.is_resolved}
+                              <span class="gp-chip" data-tone="ok">resolved</span>
+                            {:else}
+                              <span class="gp-chip" data-tone="neutral">review thread</span>
+                            {/if}
+                          </div>
+                          {#each thread.comments as tc (tc.id)}
+                            <div class="space-y-0.5">
+                              <div class="font-mono text-textMuted">{tc.author || "reviewer"}</div>
+                              <p class="whitespace-pre-wrap break-words">{tc.body}</p>
+                            </div>
+                          {/each}
+                        </div>
+                      {/each}
+                      {#each lineDrafts as d (d.id)}
+                        <div class="mx-4 my-1 flex items-start justify-between gap-2 rounded border border-warn/35 bg-warn/10 px-2.5 py-1.5 font-sans text-micro text-textPrimary" data-testid="unified-inline-forge-draft">
+                          <div class="min-w-0 flex-1">
+                            <div class="flex flex-wrap items-center gap-1.5">
+                              <span class="font-mono text-warn">{d.file_path}:{d.start_line && d.start_line !== d.end_line ? `${d.start_line}-${d.end_line}` : d.end_line}</span>
+                              <span class="gp-chip" data-tone="warn">pending review draft</span>
+                              {#if d.is_stale}
+                                <span class="gp-chip" data-tone="danger" data-testid="unified-draft-stale-badge">stale commit</span>
+                              {/if}
+                            </div>
+                            <p class="mt-0.5 whitespace-pre-wrap break-words">{d.body}</p>
+                          </div>
+                          {#if onDeleteForgeDraft}
+                            <button
+                              type="button"
+                              class="gp-icon-btn text-textMuted hover:text-danger shrink-0"
+                              data-size="sm"
+                              aria-label="Delete review draft"
+                              onclick={() => onDeleteForgeDraft?.(d.id)}
+                            >
+                              <Trash2 size={11} />
+                            </button>
+                          {/if}
+                        </div>
+                      {/each}
                       {#each lineComments as c (c.id)}
                         <div class="mx-4 my-1 flex items-start justify-between gap-2 rounded border border-accent/35 bg-accent/10 px-2.5 py-1.5 font-sans text-micro text-textPrimary" data-testid="unified-inline-comment">
                           <div class="min-w-0 flex-1">
@@ -323,12 +519,34 @@
                       {/each}
                       {#if draftAnchor?.rowKey === rowKey}
                         <div class="mx-4 my-1 rounded border border-accent/35 bg-surface p-2 font-sans space-y-1.5" data-testid="unified-comment-composer">
-                          <div class="text-micro font-mono text-textMuted">
-                            Comment on {draftAnchor.filePath}:{draftAnchor.lineNumber}
+                          <div class="flex flex-wrap items-center justify-between gap-2 text-micro font-mono text-textMuted">
+                            <span>Comment on {draftAnchor.filePath}:{draftAnchor.lineNumber}</span>
+                            {#if onAddForgeDraft && onAddComment}
+                              <div class="gp-segmented" role="group" aria-label="Comment destination">
+                                <button
+                                  type="button"
+                                  class="gp-seg-btn px-2! text-micro"
+                                  aria-pressed={draftAnchor.target === "forge"}
+                                  data-active={draftAnchor.target === "forge" ? "true" : "false"}
+                                  onclick={() => { if (draftAnchor) draftAnchor = { ...draftAnchor, target: "forge" }; }}
+                                >
+                                  Forge draft
+                                </button>
+                                <button
+                                  type="button"
+                                  class="gp-seg-btn px-2! text-micro"
+                                  aria-pressed={draftAnchor.target === "agent"}
+                                  data-active={draftAnchor.target === "agent" ? "true" : "false"}
+                                  onclick={() => { if (draftAnchor) draftAnchor = { ...draftAnchor, target: "agent" }; }}
+                                >
+                                  Agent note
+                                </button>
+                              </div>
+                            {/if}
                           </div>
                           <textarea
                             class="gp-field-multi w-full min-h-12 text-xs"
-                            placeholder="Write review note for the agent…"
+                            placeholder={draftAnchor.target === "forge" ? "Write PR review draft (saved locally until submitted)…" : "Write review note for the agent…"}
                             aria-label={`Review note for ${draftAnchor.filePath}:${draftAnchor.lineNumber}`}
                             bind:value={draftNote}
                             onkeydown={(e) => {
@@ -343,7 +561,9 @@
                           ></textarea>
                           <div class="flex items-center justify-end gap-1.5">
                             <button type="button" class="gp-btn" data-size="sm" data-variant="ghost" onclick={() => (draftAnchor = null)}>Cancel</button>
-                            <button type="button" class="gp-btn" data-size="sm" data-variant="primary" disabled={!draftNote.trim()} onclick={submitDraftComment}>Add comment</button>
+                            <button type="button" class="gp-btn" data-size="sm" data-variant="primary" disabled={!draftNote.trim()} onclick={submitDraftComment}>
+                              {draftAnchor.target === "forge" ? "Save review draft" : "Add comment"}
+                            </button>
                           </div>
                         </div>
                       {/if}
