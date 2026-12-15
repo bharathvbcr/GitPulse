@@ -1,0 +1,30 @@
+# Isolated Stage 1 GPUI evaluation workspace.
+#
+# Kept strictly outside `src-tauri/Cargo.toml` so the shipping Tauri app,
+# headless binaries (`wayloded`, `waylode-mcp`, `waylode-hook`, `waylode-ptyd`),
+# `rust-toolchain.toml`, and `src-tauri/deny.toml` remain untouched.
+#
+# Edition 2024 is required by `gpui = "=0.3.0"` (crates.io); `src-tauri` stays
+# on edition 2021.
+
+[workspace]
+resolver = "3"
+members = [
+    "crates/waylode-gpui-facade",
+    "crates/waylode-gpui-terminal",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+# Exact-pinned per crates.io gpui 0.3.0 recommendation: pre-1.0 breaking API
+# changes and no MSRV guarantee. Only `waylode-gpui-facade` may depend on this.
+gpui = "=0.3.0"
+waylode-vt = { path = "../src-tauri/crates/waylode-vt" }
+log = "0.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"

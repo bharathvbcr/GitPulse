@@ -1,0 +1,58 @@
+# Stage 1 cargo-deny policy for the isolated `gpui-stage1/` evaluation workspace.
+#
+# Mirrors the strict advisory, license, and source rules in `src-tauri/deny.toml`
+# (lines 13-28 and 51-82) without relaxing `src-tauri/deny.toml` for shipping
+# builds. Run locally:
+#   cargo deny --manifest-path gpui-stage1/Cargo.toml check
+#
+# Before admitting any temporary git patch for a blocking GPUI defect
+# (e.g. gpui#274, #200, #201, #109, #67), an engineer must:
+#   1. Record the patch in `gpui-stage1/PATCHES.json` with upstream commit,
+#      file SHA-256 hashes, blocking issue URL, and retirement criteria.
+#   2. Verify advisories and licenses across all 6 desktop targets below.
+#   3. Only then add the exact git repository URL to `[sources].allow-git`
+#      in THIS file (never in `src-tauri/deny.toml`).
+
+[graph]
+targets = [
+  "aarch64-apple-darwin",
+  "x86_64-apple-darwin",
+  "x86_64-unknown-linux-gnu",
+  "aarch64-unknown-linux-gnu",
+  "x86_64-pc-windows-msvc",
+  "aarch64-pc-windows-msvc",
+]
+all-features = true
+
+[advisories]
+unmaintained = "all"
+yanked = "deny"
+ignore = []
+
+[licenses]
+allow = [
+  "0BSD",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "CC0-1.0",
+  "ISC",
+  "MIT",
+  "MIT-0",
+  "MPL-2.0",
+  "Unicode-3.0",
+  "Unlicense",
+  "Zlib",
+]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "warn"
+wildcards = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

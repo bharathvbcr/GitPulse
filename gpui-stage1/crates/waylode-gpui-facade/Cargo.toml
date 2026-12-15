@@ -1,0 +1,20 @@
+[package]
+name = "waylode-gpui-facade"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Thin Stage 1 internal facade encapsulating gpui =0.3.0 input, focus, and accessibility primitives"
+
+[features]
+# Stage 1 baseline evaluates macOS only. Windows UIA and Linux AT-SPI
+# screen-reader parity are explicitly deferred behind opt-in feature gates
+# until upstream fixes land for gpui#224, gpui#223, and gpui#274.
+default = []
+windows-uia-parity = []
+linux-atspi-parity = []
+
+[dependencies]
+gpui = { workspace = true }
+log = { workspace = true }
+serde = { workspace = true }

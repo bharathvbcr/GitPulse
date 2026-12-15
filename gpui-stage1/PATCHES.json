@@ -1,0 +1,120 @@
+{
+  "note": "Stage 1 GPUI provenance and upstream-patch manifest modeled on src-tauri/framework/PATCHES.json. Confined strictly to gpui-stage1/; shipping src-tauri/ builds remain untouched. See docs/GPUI_STAGE1_PATCH_POLICY.md for admission, rebase, cargo-deny, and retirement rules.",
+  "policy_doc": "docs/GPUI_STAGE1_PATCH_POLICY.md",
+  "deny_config": "gpui-stage1/deny.toml",
+  "baseline": {
+    "crate": "gpui",
+    "version": "=0.3.0",
+    "source": "crates.io",
+    "edition": "2024",
+    "license": "Apache-2.0",
+    "msrv": null,
+    "upstream_repo": "https://github.com/zed-industries/gpui",
+    "stability": "pre-1.0 (breaking API changes expected across minor releases)"
+  },
+  "feature_gates": {
+    "macos_baseline": {
+      "feature": "default",
+      "enabled_by_default": true,
+      "status": "baseline_evaluation",
+      "notes": "Stage 1 baseline target. Still tracks gpui#274, gpui#200, gpui#201, gpui#109, and gpui#73."
+    },
+    "windows_uia_parity": {
+      "feature": "windows-uia-parity",
+      "enabled_by_default": false,
+      "status": "deferred_risk",
+      "blocking_issues": [274],
+      "notes": "Explicitly deferred behind opt-in feature gate until upstream editable-text AccessKit parity lands."
+    },
+    "linux_atspi_parity": {
+      "feature": "linux-atspi-parity",
+      "enabled_by_default": false,
+      "status": "deferred_risk",
+      "blocking_issues": [224, 223, 274],
+      "notes": "Explicitly deferred behind opt-in feature gate until AT-SPI Text interface, window bounds, and editable-text parity land."
+    }
+  },
+  "tracked_upstream_issues": [
+    {
+      "issue": 274,
+      "url": "https://github.com/zed-industries/gpui/issues/274",
+      "area": "accessibility",
+      "platforms": ["macos", "windows", "linux"],
+      "summary": "Editable text fields do not expose value, selection, or caret bounds to AccessKit",
+      "stage1_disposition": "logged_fail_and_blocks_parity",
+      "patch_eligible": true
+    },
+    {
+      "issue": 200,
+      "url": "https://github.com/zed-industries/gpui/issues/200",
+      "area": "accessibility",
+      "platforms": ["macos", "windows", "linux"],
+      "summary": "Cached views drop accessibility nodes and reset focus to the window",
+      "stage1_disposition": "mitigated_via_uncached_view_policy",
+      "patch_eligible": true
+    },
+    {
+      "issue": 201,
+      "url": "https://github.com/zed-industries/gpui/issues/201",
+      "area": "accessibility",
+      "platforms": ["macos"],
+      "summary": "gpui_macos reports AXWindow as the focused accessibility element instead of the focused control",
+      "stage1_disposition": "logged_fail_macos_focus_audit",
+      "patch_eligible": true
+    },
+    {
+      "issue": 224,
+      "url": "https://github.com/zed-industries/gpui/issues/224",
+      "area": "accessibility",
+      "platforms": ["linux"],
+      "summary": "gpui_linux static text exposes no AT-SPI Text interface, breaking screen-reader browse mode",
+      "stage1_disposition": "deferred_behind_linux_atspi_parity",
+      "patch_eligible": false
+    },
+    {
+      "issue": 223,
+      "url": "https://github.com/zed-industries/gpui/issues/223",
+      "area": "accessibility",
+      "platforms": ["linux"],
+      "summary": "gpui_linux accessible window frame lacks bounds and X11 screen coordinates ignore window position",
+      "stage1_disposition": "deferred_behind_linux_atspi_parity",
+      "patch_eligible": false
+    },
+    {
+      "issue": 109,
+      "url": "https://github.com/zed-industries/gpui/issues/109",
+      "area": "ime",
+      "platforms": ["macos"],
+      "summary": "macOS menu bar items flicker or fail to stay open with Japanese and CJK IMEs",
+      "stage1_disposition": "logged_fail_guarded_in_facade",
+      "patch_eligible": true
+    },
+    {
+      "issue": 73,
+      "url": "https://github.com/zed-industries/gpui/issues/73",
+      "area": "ime",
+      "platforms": ["macos"],
+      "summary": "macOS keyboard input source HUD does not display outside text inputs",
+      "stage1_disposition": "logged_fail_platform_gap",
+      "patch_eligible": false
+    },
+    {
+      "issue": 67,
+      "url": "https://github.com/zed-industries/gpui/issues/67",
+      "area": "ime",
+      "platforms": ["linux"],
+      "summary": "Linux X11 dead-key sequences produce wrong characters such as ć instead of ç",
+      "stage1_disposition": "logged_fail_tracked_dead_key_probe",
+      "patch_eligible": true
+    }
+  ],
+  "patch_admission_requirements": {
+    "require_blocking_upstream_issue": true,
+    "require_cargo_deny_advisories_and_licenses": true,
+    "require_exact_commit_or_archive_sha256": true,
+    "require_per_file_sha256_manifest": true,
+    "require_retirement_criteria": true,
+    "allow_in_shipping_src_tauri": false
+  },
+  "patches": []
+}

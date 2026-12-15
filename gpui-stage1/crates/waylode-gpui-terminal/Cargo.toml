@@ -1,0 +1,16 @@
+[package]
+name = "waylode-gpui-terminal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Stage 1 terminal pane prototype over waylode-gpui-facade, waylode-vt, and headless waylode-ptyd"
+
+[dependencies]
+# Stage 1 invariant: this crate NEVER depends on `gpui` directly. All input,
+# focus, and accessibility interactions go through `waylode-gpui-facade`.
+waylode-gpui-facade = { path = "../waylode-gpui-facade" }
+waylode-vt = { workspace = true }
+log = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
