@@ -1,12 +1,16 @@
 import { describe, expect, it } from "vitest";
 import {
+  applyCascadeOffset,
+  CASCADE_STEP_PX,
   clampToMonitors,
   MIN_WINDOW_HEIGHT,
   MIN_WINDOW_WIDTH,
+  parsePopoutCascadeIndex,
   parseWindowState,
   readWindowState,
   shouldPersist,
   stampFullscreen,
+  windowStateStorageKey,
   writeWindowState,
   type MonitorArea,
   type WindowRect,
@@ -197,5 +201,101 @@ describe("stampFullscreen", () => {
 
   it("does nothing without a document", () => {
     expect(() => stampFullscreen(true, null)).not.toThrow();
+  });
+});
+
+describe("windowStateStorageKey", () => {
+  it("keeps main on the legacy key and isolates diff and terminal", () => {
+    expect(windowStateStorageKey()).toBe("gitpulse_window_state");
+    expect(windowStateStorageKey("main")).toBe("gitpulse_window_state");
+    expect(windowStateStorageKey("diff")).toBe("gitpulse_window_state_diff");
+    expect(windowStateStorageKey("terminal")).toBe("gitpulse_window_state_terminal");
+  });
+});
+
+describe("parsePopoutCascadeIndex", () => {
+  it("maps 1-based pop-out labels to 0-based cascade indices", () => {
+    expect(parsePopoutCascadeIndex("waylode-popout-diff-1")).toBe(0);
+    expect(parsePopoutCascadeIndex("waylode-popout-diff-2")).toBe(1);
+    expect(parsePopoutCascadeIndex("waylode-popout-terminal-4")).toBe(3);
+  });
+
+  it("returns 0 for main, missing, zero, or malformed labels", () => {
+    expect(parsePopoutCascadeIndex("main")).toBe(0);
+    expect(parsePopoutCascadeIndex("")).toBe(0);
+    expect(parsePopoutCascadeIndex(null)).toBe(0);
+    expect(parsePopoutCascadeIndex(undefined)).toBe(0);
+    expect(parsePopoutCascadeIndex("waylode-popout-diff-0")).toBe(0);
+    expect(parsePopoutCascadeIndex("waylode-popout-diff-abc")).toBe(0);
+    expect(parsePopoutCascadeIndex("waylode-popout-other-3")).toBe(0);
+  });
+});
+
+describe("applyCascadeOffset", () => {
+  it("shifts x and y diagonally by cascadeIndex * CASCADE_STEP_PX", () => {
+    expect(CASCADE_STEP_PX).toBe(28);
+    const base = rect({ x: 100, y: 120, width: 1180, height: 820 });
+    expect(applyCascadeOffset(base, 1)).toEqual({
+      ...base,
+      x: 128,
+      y: 148,
+    });
+    expect(applyCascadeOffset(base, 3)).toEqual({
+      ...base,
+      x: 184,
+      y: 204,
+    });
+    expect(applyCascadeOffset(base, 2, 20)).toEqual({
+      ...base,
+      x: 140,
+      y: 160,
+    });
+  });
+
+  it("returns null for null input and leaves rect unchanged for non-positive or invalid values", () => {
+    const base = rect();
+    expect(applyCascadeOffset(null, 2)).toBeNull();
+    expect(applyCascadeOffset(base, 0)).toBe(base);
+    expect(applyCascadeOffset(base, -2)).toBe(base);
+    expect(applyCascadeOffset(base, Number.NaN)).toBe(base);
+    expect(applyCascadeOffset(base, 2, 0)).toBe(base);
+    expect(applyCascadeOffset(base, 0.5)).toBe(base);
+  });
+});
+
+describe("isolated storage keys", () => {
+  it("reads and writes per-kind keys without overwriting main", () => {
+    const mainRect = rect({ x: 50, y: 60, width: 1400, height: 900 });
+    const diffRect = rect({ x: 200, y: 180, width: 1180, height: 820 });
+    const termRect = rect({ x: 300, y: 240, width: 960, height: 620 });
+
+    const storage = fakeStorage();
+    writeWindowState(storage, mainRect, windowStateStorageKey("main"));
+    writeWindowState(storage, diffRect, windowStateStorageKey("diff"));
+    writeWindowState(storage, termRect, windowStateStorageKey("terminal"));
+
+    expect(readWindowState(storage, windowStateStorageKey("main"))).toEqual(mainRect);
+    expect(readWindowState(storage, windowStateStorageKey("diff"))).toEqual(diffRect);
+    expect(readWindowState(storage, windowStateStorageKey("terminal"))).toEqual(termRect);
+  });
+
+  it("preserves a pop-out's own prior normal geometry when maximized", () => {
+    const mainRect = rect({ x: 50, y: 60, width: 1400, height: 900 });
+    const diffRect = rect({ x: 200, y: 180, width: 1180, height: 820 });
+    const storage = fakeStorage();
+    writeWindowState(storage, mainRect, windowStateStorageKey("main"));
+    writeWindowState(storage, diffRect, windowStateStorageKey("diff"));
+
+    writeWindowState(
+      storage,
+      rect({ x: 0, y: 0, width: 3840, height: 2160, maximized: true }),
+      windowStateStorageKey("diff"),
+    );
+
+    expect(readWindowState(storage, windowStateStorageKey("diff"))).toEqual({
+      ...diffRect,
+      maximized: true,
+    });
+    expect(readWindowState(storage, windowStateStorageKey("main"))).toEqual(mainRect);
   });
 });

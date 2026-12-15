@@ -1202,10 +1202,13 @@
     // Window geometry is remembered like everything else about a session.
     // Detached from runBootSequence: a slow monitor enumeration must not delay
     // the workspace restoring, and a refusal here is never fatal.
-    void installWindowStatePersistence(isTauri()).then(
-      (dispose) => track(dispose),
-      (error) => diagnostics.warn("boot:window-state", error),
-    );
+    // Detached pop-outs wire their own per-kind persistence in PopoutShell.
+    if (!isPopoutMode) {
+      void installWindowStatePersistence(isTauri(), undefined, undefined, { kind: "main" }).then(
+        (dispose) => track(dispose),
+        (error) => diagnostics.warn("boot:window-state", error),
+      );
+    }
 
     if (isTauri()) {
       loadModsBoot()

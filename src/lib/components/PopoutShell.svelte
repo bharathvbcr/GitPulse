@@ -4,6 +4,9 @@
   import LazyView, { type ViewLoader } from "./LazyView.svelte";
   import { repoStore } from "../stores/repoStore";
   import { parsePopoutQuery } from "../windowing/popout";
+  import { isTauri } from "../platform";
+  import { installWindowStatePersistence } from "../desktop/windowState";
+  import { diagnostics } from "../diagnostics/diagnostics";
 
   const loadDiffViewer: ViewLoader = () => import("./DiffViewer.svelte");
   const loadTerminalPanel: ViewLoader = () => import("./TerminalPanel.svelte");
@@ -17,6 +20,29 @@
     if (repoPath && $repoStore.currentPath !== repoPath) {
       void repoStore.openRepo(repoPath);
     }
+
+    if (!target) return;
+
+    let disposed = false;
+    let disposeWindowState: (() => void) | null = null;
+    void installWindowStatePersistence(isTauri(), undefined, undefined, {
+      kind: target.kind,
+    }).then(
+      (dispose) => {
+        if (disposed) {
+          dispose();
+        } else {
+          disposeWindowState = dispose;
+        }
+      },
+      (error) => diagnostics.warn("popout:window-state", error),
+    );
+
+    return () => {
+      disposed = true;
+      disposeWindowState?.();
+      disposeWindowState = null;
+    };
   });
 </script>
 
