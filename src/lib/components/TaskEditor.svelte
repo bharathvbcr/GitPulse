@@ -14,6 +14,7 @@
   import TaskDuePicker from "./TaskDuePicker.svelte";
   import LabelInput from "./LabelInput.svelte";
   import TaskRelations from "./TaskRelations.svelte";
+  import TaskGitHubSyncPanel from "./TaskGitHubSyncPanel.svelte";
   import { isCaseInsensitiveFs } from "../repos/paths";
   import { askConfirm } from "../stores/modalStore";
   import { deleteTask, explainError, freshTaskFields, getTask, getTaskBrief, getWorkspace, newID, putTask, registerRepository, STATUSES, STATUS_LABELS, taskDraft, taskWrite, WorkbenchError, type EnhancementField, type Repository, type Task, type TaskDraft, type TaskStatus, type WorkspaceCard } from "../workbench/client";
@@ -1149,6 +1150,14 @@
                     disabled={enhancementBusy}
                     onchange={() => { dirty = true; }}
                   />
+                  {#if current}
+                    <TaskGitHubSyncPanel
+                      task={current}
+                      repositoryPath={$repoStore.currentPath ?? ""}
+                      disabled={enhancementBusy || saving || reloading}
+                      onTaskUpdated={() => void reload()}
+                    />
+                  {/if}
                 </fieldset>
               {/if}
             </section>

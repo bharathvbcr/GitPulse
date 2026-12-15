@@ -1489,6 +1489,9 @@ pub async fn cmd_workbench_launch_terminal(
     let output = crate::terminal::OutputSink::channel(on_output);
     tauri::async_runtime::spawn_blocking(move || {
         let _reservation = reservation;
+        if let Some(reason) = terminal_run::spend_refusal(&state, &launch) {
+            return Err(WorkbenchError::new("spend_breaker_tripped", reason));
+        }
         terminal_run::spawn(&app, &terminals, &state, launch, output)
     })
     .await

@@ -1,6 +1,7 @@
 <script lang="ts">
-  import { ArrowLeft, Filter, History, RefreshCw, ShieldAlert } from "@lucide/svelte";
+  import { ArrowLeft, CheckCircle2, Filter, History, RefreshCw, RotateCcw, ShieldAlert } from "@lucide/svelte";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
+  import { askConfirm } from "../stores/modalStore";
   import { describeError } from "../ui/copy/describeFailure";
   import { shortHash } from "../format";
   import UnifiedPatchView from "./UnifiedPatchView.svelte";
@@ -10,9 +11,11 @@
     formatOmissionSummary,
     formatRelativeTurnTime,
     listTurnCheckpoints,
+    restoreTurnCheckpoint,
     totalOmittedFiles,
     type TurnCheckpointDiff,
     type TurnCheckpointList,
+    type TurnCheckpointRestore,
     type TurnCheckpointSummary,
   } from "../diff/turnCheckpoints";
 
@@ -32,6 +35,9 @@
   let diffData = $state<TurnCheckpointDiff | null>(null);
   let diffLoading = $state(false);
   let diffError = $state<string | null>(null);
+  let restoring = $state(false);
+  let restoreError = $state<string | null>(null);
+  let restoreResult = $state<TurnCheckpointRestore | null>(null);
 
   let listGuard: AsyncGuard | null = null;
   let diffGuard: AsyncGuard | null = null;
@@ -104,6 +110,8 @@
     againstPrevious = hasPrev;
     diffData = null;
     diffError = null;
+    restoreError = null;
+    restoreResult = null;
     if (!hasPrev && entry.parent === null) {
       diffLoading = false;
       return;
@@ -116,6 +124,72 @@
     selected = null;
     diffData = null;
     diffError = null;
+    restoreError = null;
+    restoreResult = null;
+  }
+
+  function rawErrorText(err: unknown): string {
+    if (typeof err === "string") return err;
+    if (err && typeof err === "object" && "message" in err && typeof err.message === "string") {
+      return err.message;
+    }
+    return describeError(err, "history");
+  }
+
+  function isDirtyWorktreeError(message: string): boolean {
+    const lower = message.toLowerCase();
+    return (
+      lower.includes("uncommitted changes") ||
+      lower.includes("became dirty") ||
+      lower.includes("force=true")
+    );
+  }
+
+  async function handleRestore() {
+    if (!repoPath || !selected || restoring) return;
+    const targetRepo = repoPath;
+    const targetTurn = selected;
+    const confirmed = await askConfirm({
+      title: "Restore turn checkpoint?",
+      message: `Roll back the worktree to "${targetTurn.label || targetTurn.id}" (${shortHash(targetTurn.commit)})? Waylode records an undo snapshot under refs/gitpulse/ops/ before overwriting tracked files.`,
+      confirmLabel: "Restore",
+      destructive: true,
+    });
+    if (!confirmed) return;
+
+    restoring = true;
+    restoreError = null;
+    restoreResult = null;
+    try {
+      const outcome = await restoreTurnCheckpoint(targetRepo, targetTurn.ref_name, { force: false });
+      restoreResult = outcome;
+      void refresh();
+    } catch (err) {
+      const reason = rawErrorText(err);
+      restoreError = reason;
+      if (isDirtyWorktreeError(reason)) {
+        const forceConfirmed = await askConfirm({
+          title: "Overwrite uncommitted changes?",
+          message: `${reason}\n\nForcing restore will overwrite uncommitted changes in this worktree after recording an undo snapshot.`,
+          confirmLabel: "Force restore",
+          destructive: true,
+        });
+        if (forceConfirmed) {
+          restoreError = null;
+          try {
+            const forcedOutcome = await restoreTurnCheckpoint(targetRepo, targetTurn.ref_name, {
+              force: true,
+            });
+            restoreResult = forcedOutcome;
+            void refresh();
+          } catch (forceErr) {
+            restoreError = rawErrorText(forceErr);
+          }
+        }
+      }
+    } finally {
+      restoring = false;
+    }
   }
 
   function setCompareMode(comparePrev: boolean) {
@@ -164,9 +238,36 @@
           {shortHash(selected.commit)}
         {/if}
       </span>
+      <button
+        type="button"
+        class="gp-btn text-micro! shrink-0"
+        data-size="sm"
+        disabled={restoring}
+        onclick={() => void handleRestore()}
+        data-testid="turn-checkpoint-restore-btn"
+      >
+        <RotateCcw size={11} />
+        <span>{restoring ? "Restoring…" : "Restore"}</span>
+      </button>
     </div>
 
     <div class="flex-1 min-h-0 overflow-y-auto p-2 space-y-2">
+      {#if restoreResult}
+        <div class="gp-notice space-y-0.5" data-tone="ok" role="status" data-testid="turn-checkpoint-restore-notice">
+          <div class="flex items-center gap-1 font-medium">
+            <CheckCircle2 size={12} class="shrink-0" />
+            <span>Worktree restored to {shortHash(restoreResult.commit)}{restoreResult.forced ? " (forced)" : ""}.</span>
+          </div>
+          <div class="text-micro font-mono break-all">
+            Undo snapshot: <code>{restoreResult.op_snapshot_ref}</code>
+          </div>
+        </div>
+      {/if}
+      {#if restoreError}
+        <div class="gp-notice" data-tone="danger" role="alert" data-testid="turn-checkpoint-restore-error">
+          <div>{restoreError}</div>
+        </div>
+      {/if}
       <div class="space-y-1">
         <div class="font-medium text-text break-words">{selected.label || selected.id}</div>
         <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-micro font-mono text-textMuted">

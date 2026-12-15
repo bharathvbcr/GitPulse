@@ -21,6 +21,7 @@
     listAllRepositoryTasks,
     TASK_CATALOG_UNREAD_MESSAGE,
   } from "../workbench/issueTask";
+  import { listGitHubIssueSync, type IssueSyncLink } from "../workbench/githubSync";
 
   /**
    * The issue-to-task half of the Remote pane's Open issues block: report an
@@ -66,8 +67,18 @@
   /** The task catalog as read; `null` while loading or after a failed read, never "empty". */
   let repoTasks = $state<TaskCard[] | null>(null);
   let repoTasksError = $state<string | null>(null);
+  let pendingSyncLinks = $state<IssueSyncLink[]>([]);
   let taskAddingNumber = $state<number | null>(null);
   let batchAdding = $state(false);
+
+  const pendingSyncByIssue = $derived(
+    new Map(
+      pendingSyncLinks
+        .filter((item) => item.pending_proposal !== null)
+        .map((item) => [item.issue_number, item] as const),
+    ),
+  );
+  const pendingSyncCount = $derived(pendingSyncByIssue.size);
 
   const unimportedIssues = $derived(issues.filter((issue) => !findTaskForIssue(repoTasks, issue.number)));
   // Unknown, not zero: with no catalog every issue would look new.
@@ -145,8 +156,15 @@
       const registered = await registerRepository(repoPath);
       if ($repoStore.currentPath !== repoPath || !registered?.id || currentGen !== repoTasksGeneration) return;
       const tasks = await listAllRepositoryTasks(registered.id);
+      const syncPage = await listGitHubIssueSync({ only_pending: true, limit: 100 }).catch(() => ({
+        items: [] as IssueSyncLink[],
+        total: 0,
+        has_more: false,
+        next_cursor: null,
+      }));
       if ($repoStore.currentPath === repoPath && currentGen === repoTasksGeneration) {
         repoTasks = tasks;
+        pendingSyncLinks = syncPage.items;
         repoTasksError = null;
       }
     } catch (err) {
@@ -291,17 +309,30 @@
 
 {#snippet rowAction(issue: IssueInfo)}
   {@const inTask = findTaskForIssue(repoTasks, issue.number)}
+  {@const pendingSync = pendingSyncByIssue.get(issue.number)}
   {#if inTask}
-    <button
-      type="button"
-      class="gp-chip cursor-pointer gap-1"
-      data-tone="accent"
-      onclick={openTasksView}
-      title={`Issue #${issue.number} is in tasks. Open the Tasks board.`}
-    >
-      <CheckCircle2 size={11} class="text-ok" />
-      <span>In tasks</span>
-    </button>
+    <div class="inline-flex items-center gap-1">
+      {#if pendingSync}
+        <span
+          class="gp-chip"
+          data-tone="warn"
+          data-testid="issue-pending-sync-badge"
+          title={`Pending GitHub sync proposal (${pendingSync.pending_proposal?.changed_fields.join(", ") ?? "changes"})`}
+        >
+          Sync pending
+        </span>
+      {/if}
+      <button
+        type="button"
+        class="gp-chip cursor-pointer gap-1"
+        data-tone="accent"
+        onclick={openTasksView}
+        title={`Issue #${issue.number} is in tasks. Open the Tasks board.`}
+      >
+        <CheckCircle2 size={11} class="text-ok" />
+        <span>In tasks</span>
+      </button>
+    </div>
   {:else}
     <button
       type="button"
@@ -333,6 +364,18 @@
     >
       <Bug size={13} /> Report issue…
     </button>
+    {#if pendingSyncCount > 0}
+      <button
+        type="button"
+        class="gp-chip cursor-pointer"
+        data-tone="warn"
+        data-testid="issue-pending-sync-summary"
+        onclick={openTasksView}
+        title="Open the Tasks board to review pending inbound GitHub sync proposals"
+      >
+        {pendingSyncCount} sync {pendingSyncCount === 1 ? "proposal" : "proposals"} pending
+      </button>
+    {/if}
     {#if importPaused}
       <button
         type="button"

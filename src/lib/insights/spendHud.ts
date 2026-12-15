@@ -86,6 +86,8 @@ export function inferContextWindowTokens(model: string | null | undefined): numb
   return 200_000;
 }
 
+export const SPEND_BREAKERS_UPDATED_EVENT = "waylode:spend-breakers-updated";
+
 export const spendApi = {
   summary: async (repoPath: string): Promise<SpendSummary> =>
     invoke<SpendSummary>("cmd_spend_summary", { repoPath }),

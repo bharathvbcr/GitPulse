@@ -592,6 +592,12 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     keywords: "isolation sandbox posture native contained container seatbelt bwrap docker podman orbstack apple microvm devcontainer enterprise floor egress",
   },
   {
+    id: "spend-breakers",
+    section: "agents",
+    label: "Spend circuit breakers",
+    keywords: "spend budget cost usd cap daily session circuit breaker runaway limit tokens",
+  },
+  {
     id: "trusted-folders",
     section: "agents",
     label: "Trusted folders",

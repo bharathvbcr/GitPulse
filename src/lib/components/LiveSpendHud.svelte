@@ -5,6 +5,7 @@
     computeLiveSpendHud,
     formatCompactTokens,
     formatUsd,
+    SPEND_BREAKERS_UPDATED_EVENT,
     spendApi,
     type SpendSummary,
   } from "../insights/spendHud";
@@ -18,11 +19,13 @@
     repoPath = null,
     runTokens = null,
     model = null,
+    onOpenSettings,
   }: {
     variant?: "statusbar" | "terminal" | "run";
     repoPath?: string | null;
     runTokens?: TokenTotals | null;
     model?: string | null;
+    onOpenSettings?: () => void;
   } = $props();
 
   let summary = $state<SpendSummary | null>(null);
@@ -40,6 +43,15 @@
     }
   }
 
+  function openSpendSettings() {
+    onOpenSettings?.();
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(
+        new CustomEvent("waylode:open-settings", { detail: { section: "agents" } }),
+      );
+    }
+  }
+
   $effect(() => {
     const repo = repoPath;
     if (!repo) {
@@ -49,6 +61,14 @@
     untrack(() => {
       void refreshSpend(repo);
     });
+    if (typeof window === "undefined") return;
+    const onBreakersUpdated = () => {
+      void refreshSpend(repo);
+    };
+    window.addEventListener(SPEND_BREAKERS_UPDATED_EVENT, onBreakersUpdated);
+    return () => {
+      window.removeEventListener(SPEND_BREAKERS_UPDATED_EVENT, onBreakersUpdated);
+    };
   });
 
   const maviSummaries = $derived(
@@ -79,16 +99,19 @@
   );
 </script>
 
-<span
-  class="inline-flex items-center gap-1.5 font-mono text-micro tabular-nums shrink-0 rounded px-1.5 py-0.5 {hud.alertLevel === 'tripped'
+<button
+  type="button"
+  class="inline-flex items-center gap-1.5 font-mono text-micro tabular-nums shrink-0 rounded px-1.5 py-0.5 cursor-pointer hover:bg-surfaceHover transition-colors {hud.alertLevel === 'tripped'
     ? 'bg-danger/15 text-danger border border-danger/35'
     : hud.alertLevel === 'warn'
       ? 'bg-warn/15 text-warn border border-warn/35'
       : 'text-textMuted bg-surfaceHover/60'}"
   data-testid={testId}
   data-tone={tone}
+  onclick={openSpendSettings}
+  aria-label="Open spend circuit breaker settings"
   title={hud.alertReason ??
-    `Live AI spend ${formatUsd(hud.costUsd)} · ${formatCompactTokens(hud.totalTokens)} tokens${hud.contextPercent !== null ? ` · ${hud.contextPercent}% context` : ""}`}
+    `Live AI spend ${formatUsd(hud.costUsd)} · ${formatCompactTokens(hud.totalTokens)} tokens${hud.contextPercent !== null ? ` · ${hud.contextPercent}% context` : ""} · Click to edit spend caps`}
 >
   {#if hud.alertLevel !== "ok"}
     <AlertTriangle size={10} class="shrink-0" />
@@ -107,4 +130,4 @@
   {:else if hud.alertLevel === "warn"}
     <span class="font-sans font-semibold">!</span>
   {/if}
-</span>
+</button>

@@ -121,6 +121,19 @@ pub(super) fn launch(state: &WorkbenchState, input: &str) -> Result<Value, Workb
     // provider's whole startup, and the caller can retry.
     let (id, _) = parse_launch(input)?;
     let _launch = state.0.managed_launches.try_enter(&id)?;
+    if let Ok(row) = saved(state, &id) {
+        if matches!(row["item"]["state"].as_str(), Some("prepared" | "starting")) {
+            if let Some(cwd) = row["item"]["cwd"].as_str().filter(|s| !s.is_empty()) {
+                if let Some(reason) = crate::insights::spend::hook_refusal(cwd, &id) {
+                    return Err(release_unclaimed(
+                        state,
+                        &id,
+                        WorkbenchError::new("spend_breaker_tripped", reason),
+                    ));
+                }
+            }
+        }
+    }
     launch_with(
         state,
         input,

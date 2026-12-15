@@ -281,6 +281,14 @@ fn prepare_brief_markdown(state: &WorkbenchState, task_id: &str, markdown: &str)
     }
 }
 
+pub(super) fn spend_refusal(state: &WorkbenchState, launch: &Launch) -> Option<String> {
+    let response = state
+        .with_store(|store| query(store, "runs.get", &json!({"id": launch.id}).to_string()))
+        .ok()?;
+    let cwd = response["item"]["cwd"].as_str().filter(|s| !s.is_empty())?;
+    crate::insights::spend::hook_refusal(cwd, &launch.id)
+}
+
 pub(super) fn spawn<R: tauri::Runtime>(
     app: &AppHandle<R>,
     terminals: &TerminalSessions,

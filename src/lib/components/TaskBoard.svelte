@@ -55,6 +55,7 @@
   import TaskOrganizePanel from "./TaskOrganizePanel.svelte";
   import { createSuggestWatch, suggestSignature } from "../workbench/suggestFreshness";
   import WavePanel from "./WavePanel.svelte";
+  import WorkQueuePanel from "./WorkQueuePanel.svelte";
   import { consumeTaskOpen, taskOpenRequest } from "../workbench/taskOpen";
   import { parseQuickAddDue, quickAddDraft, type QuickAddMode, type QuickAddResult } from "../workbench/taskQuickAdd";
   import { removeFromColumns, restoreSummary, restoreTasks } from "../workbench/taskDelete";
@@ -110,6 +111,7 @@
   const loadCampaignsMatrixPanel: ViewLoader = () => import("./campaigns/CampaignsMatrixPanel.svelte");
   const loadForgeImportModal = () => import("./forge/ForgeImportModal.svelte");
   let showCampaigns = $state(false);
+  let showQueue = $state(false);
   let forgeImportOpen = $state(false);
   let forgeImportMounted = $state(false);
   $effect(() => {
@@ -3102,6 +3104,7 @@
         <div class="tool-group tool-group-end" role="group" aria-label="Manvi">
           <button type="button" class="gp-btn" data-testid="task-import-issues-btn" disabled={!initialized} title="Import Linear or Jira issues onto the Task Board" onclick={() => { forgeImportOpen = true; }}><Import size={12} />Import issues</button>
           <button type="button" class="gp-btn" data-testid="task-campaigns-toggle" aria-pressed={showCampaigns} disabled={!initialized} title="Campaign DAGs and Best-of-N Worktree Races" onclick={() => { showCampaigns = !showCampaigns; }}>Campaigns &amp; Races</button>
+          <button type="button" class="gp-btn" data-testid="task-queue-toggle" aria-pressed={showQueue} disabled={!initialized} title="Coordinate cross-repository work queues, leases, and combined verification" onclick={() => { showQueue = !showQueue; }}>Work queue</button>
           <button type="button" class="gp-btn" data-testid="task-suggest-toggle" aria-pressed={showSuggest} aria-controls="task-suggest" disabled={!initialized} title="Ask Manvi which tasks to start next, ranked by priority, severity, due date and blockers" onclick={toggleSuggest}><Sparkles size={12} />Suggest next</button>
           <button type="button" class="gp-btn" data-testid="task-organize-toggle" aria-pressed={showOrganize} aria-controls="task-organize" disabled={!initialized} title="Ask Manvi for a reviewable priority proposal. Nothing changes until you accept a row." onclick={toggleOrganize}><ArrowDownWideNarrow size={12} />Organize</button>
           {#if initialized}<AutomaticEnhancements {active} compact />{/if}
@@ -3175,6 +3178,15 @@
         onOpen={(id) => void openTask(id)} onRefresh={() => void askSuggest()} onClose={() => { showSuggest = false; }}
       />
       <WavePanel repositoryId={scope.kind === "repository" ? scope.id : null} maxPriority={suggestPriority} />
+    {/if}
+    {#if initialized && showQueue}
+      <div class="px-3.5 pt-2">
+        <WorkQueuePanel
+          {repositories}
+          active={active && showQueue}
+          onClose={() => { showQueue = false; }}
+        />
+      </div>
     {/if}
     {#if initialized && showCampaigns}
       <div class="px-3.5 pt-2">

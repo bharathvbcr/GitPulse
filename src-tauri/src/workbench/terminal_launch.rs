@@ -394,6 +394,9 @@ fn prepare_kind(state: &WorkbenchState, input: &str, kind: &str) -> Result<Value
         return Ok(prepared);
     }
     check_task_readiness(state, &input.task_id, input.require_subtasks_done)?;
+    if let Some(reason) = crate::insights::spend::hook_refusal(&input.repo_path, &input.id) {
+        return Err(WorkbenchError::new("spend_breaker_tripped", reason));
+    }
     if kind == "managed" {
         managed_adapter_gate(state, &input.provider)?;
     }
@@ -2825,5 +2828,72 @@ mod tests {
             .request("queue.get", &json!({"id": "q-1"}).to_string())
             .unwrap();
         assert_eq!(queue["item"]["members"][0]["run_id"], "run-leased");
+    }
+
+    #[test]
+    fn prepare_kind_refuses_when_spend_breaker_is_tripped() {
+        let serial = crate::test_support::env::env_serial();
+        let config_dir = tempfile::tempdir().unwrap();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(
+                crate::tool_config::TOOL_CONFIG_ENV,
+                config_dir.path().join("tools.json"),
+            )
+            .invalidating(crate::tool_config::invalidate_cache);
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        init(&root);
+        commit(&root);
+        crate::test_support::trust_repo(&root);
+        let root_str = root.canonicalize().unwrap().to_string_lossy().into_owned();
+
+        crate::insights::spend::save_breaker_config_in_dir(
+            config_dir.path(),
+            &crate::insights::spend::SpendBreakerConfig {
+                enabled: true,
+                daily_cap_usd: Some(1.0),
+                session_cap_usd: Some(0.5),
+            },
+        )
+        .unwrap();
+
+        crate::ledger::append(crate::ledger::Draft {
+            repo_path: root_str.clone(),
+            action: "session.usage".into(),
+            actor_kind: Some(crate::ledger::ActorKind::Agent),
+            actor_id: Some("claude".into()),
+            session_id: Some("sess-tripped".into()),
+            outcome: Some(crate::ledger::Outcome::Ok),
+            detail_json: Some(
+                json!({
+                    "model": "claude-sonnet-4-6",
+                    "usage": {
+                        "input": 200_000,
+                        "output": 50_000,
+                        "cache_read": 0,
+                        "cache_creation": 0
+                    }
+                })
+                .to_string(),
+            ),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let state = host(&dir.path().join("profile.sqlite"));
+        seed(&state, &root);
+        let mut req = prepare(&root);
+        req["id"] = json!("run-spend-refused");
+        req["request_id"] = json!("prepare-spend-refused");
+        let err = state
+            .request("runs.prepare_terminal", &req.to_string())
+            .unwrap_err();
+        assert_eq!(err.code, "spend_breaker_tripped", "{}", err.message);
+        assert!(
+            err.message.contains("spend_breaker_tripped"),
+            "{}",
+            err.message
+        );
     }
 }

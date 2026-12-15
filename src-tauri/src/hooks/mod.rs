@@ -1604,7 +1604,21 @@ pub fn collision_facts(
 /// one [`BUDGET`]: the host discards the output of a hook that outlives its own
 /// timeout, so two checks each given the full budget could add up to a silent
 /// skip.
+fn spend_breaker_deny(reason: String) -> HookOutput {
+    HookOutput {
+        hook_specific_output: Some(decision(PRE_TOOL_USE, PermissionDecision::Deny, reason)),
+        system_message: None,
+    }
+}
+
 pub fn run_collision_guard(input: &HookInput) -> HookOutput {
+    if let Some(reason) = crate::insights::spend::hook_refusal_for_target(
+        &input.cwd,
+        &input.file_path,
+        &input.session_id,
+    ) {
+        return spend_breaker_deny(reason);
+    }
     collision_guard_with(input, BUDGET, |job| within_budget(BUDGET, job))
 }
 
@@ -2602,6 +2616,9 @@ fn gate_decision(judged: &ScopedVerdict, what: Judged) -> HookOutput {
 /// answer. Bypass mode waives both, and says what each found
 /// ([`under_bypass`]).
 pub fn run_command_gate(input: &HookInput) -> HookOutput {
+    if let Some(reason) = crate::insights::spend::hook_refusal(&input.cwd, &input.session_id) {
+        return spend_breaker_deny(reason);
+    }
     command_gate_call(input, |job| within_budget(BUDGET, job))
 }
 
@@ -16739,6 +16756,107 @@ done
             1,
             "{ctx}"
         );
+    }
+
+    #[test]
+    fn tripped_spend_breaker_refuses_collision_guard_and_command_gate_even_under_bypass() {
+        let serial = crate::test_support::env::env_serial();
+        let config_dir = tempfile::tempdir().unwrap();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(
+                crate::tool_config::TOOL_CONFIG_ENV,
+                config_dir.path().join("tools.json"),
+            )
+            .invalidating(crate::tool_config::invalidate_cache);
+
+        let repo = tempfile::tempdir().unwrap();
+        crate::test_support::git_in(repo.path(), &["init", "-q"]);
+        crate::test_support::trust_repo(repo.path());
+        let repo_str = repo
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        crate::insights::spend::save_breaker_config_in_dir(
+            config_dir.path(),
+            &crate::insights::spend::SpendBreakerConfig {
+                enabled: true,
+                daily_cap_usd: Some(1.0),
+                session_cap_usd: Some(0.5),
+            },
+        )
+        .unwrap();
+
+        crate::ledger::append(crate::ledger::Draft {
+            repo_path: repo_str.clone(),
+            action: "session.usage".into(),
+            actor_kind: Some(crate::ledger::ActorKind::Agent),
+            actor_id: Some("claude".into()),
+            session_id: Some("sess-bypass-tripped".into()),
+            outcome: Some(crate::ledger::Outcome::Ok),
+            detail_json: Some(
+                serde_json::json!({
+                    "model": "claude-sonnet-4-6",
+                    "usage": {
+                        "input": 200_000,
+                        "output": 50_000,
+                        "cache_read": 0,
+                        "cache_creation": 0
+                    }
+                })
+                .to_string(),
+            ),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let write_input = HookInput {
+            hook_event_name: PRE_TOOL_USE.to_string(),
+            cwd: repo_str.clone(),
+            file_path: "src/main.rs".to_string(),
+            session_id: "sess-bypass-tripped".to_string(),
+            tool_name: "Edit".to_string(),
+            permission_mode: BYPASS_PERMISSIONS.to_string(),
+            ..Default::default()
+        };
+        let collision_out = run_collision_guard(&write_input);
+        let collision_specific = collision_out
+            .hook_specific_output
+            .expect("spend breaker must deny collision guard even in bypassPermissions");
+        assert_eq!(
+            collision_specific.permission_decision,
+            Some(PermissionDecision::Deny)
+        );
+        assert!(collision_specific
+            .permission_decision_reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("spend_breaker_tripped"));
+
+        let cmd_input = HookInput {
+            hook_event_name: PRE_TOOL_USE.to_string(),
+            cwd: repo_str,
+            command: "echo hello".to_string(),
+            session_id: "sess-bypass-tripped".to_string(),
+            tool_name: "Bash".to_string(),
+            permission_mode: BYPASS_PERMISSIONS.to_string(),
+            ..Default::default()
+        };
+        let cmd_out = run_command_gate(&cmd_input);
+        let cmd_specific = cmd_out
+            .hook_specific_output
+            .expect("spend breaker must deny command gate even in bypassPermissions");
+        assert_eq!(
+            cmd_specific.permission_decision,
+            Some(PermissionDecision::Deny)
+        );
+        assert!(cmd_specific
+            .permission_decision_reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("spend_breaker_tripped"));
     }
 }
 
