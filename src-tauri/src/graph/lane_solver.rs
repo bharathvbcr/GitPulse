@@ -136,6 +136,7 @@ pub struct MainlineHint {
 /// column: no repacking layer is needed or wanted.
 pub struct LaneSolver {
     palette_size: u32,
+    sifting: bool,
 }
 
 /// Index of the mainline segment; it is always created first.
@@ -299,11 +300,498 @@ pub fn mainline_chain_ids(commits: &[RawCommitNode], hint: &MainlineHint) -> Vec
         .collect()
 }
 
+/// One horizontal connector leg incident to a column, used by Pass 2b
+/// column sifting.
+///
+/// Mirrors `GraphRenderer.ts::strokeConnector`: merge edges (`is_merge = true`)
+/// draw their horizontal leg on the child's row, while closing edges
+/// (`is_merge = false`) draw their horizontal leg on the parent's row.
+#[derive(Clone, Copy)]
+struct HorizontalEdge {
+    row: u32,
+    other_col: u32,
+}
+
+/// Compact per-column metadata for Pass 2b sifting, laid out for cache-local
+/// adjacent-swap delta evaluation.
+#[derive(Clone, Copy)]
+struct ColumnSiftMeta {
+    e_start: u32,
+    e_end: u32,
+    e_min: u32,
+    e_max: u32,
+    iv_start: u32,
+    iv_end: u32,
+    iv_min: u32,
+    iv_max: u32,
+    occ: i64,
+}
+
+/// Flattened CSR representation of per-column horizontal edges and active
+/// vertical intervals for Pass 2b column sifting.
+struct SiftGraph {
+    n: usize,
+    meta: Vec<ColumnSiftMeta>,
+    e_data: Vec<HorizontalEdge>,
+    iv_data: Vec<(u32, u32)>,
+}
+
+/// Evaluates one side of an adjacent-column swap `(a at p, b at p + 1)`:
+/// counts how `am`'s horizontal edges change crossings against `bm`'s vertical
+/// intervals and how their horizontal span changes. `sign` is `+1` for the
+/// left column (`a`) and `-1` for the right column (`b`).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn side_swap_delta(
+    am: &ColumnSiftMeta,
+    bm: &ColumnSiftMeta,
+    other_col: u32,
+    p: u32,
+    sign: i64,
+    pos: &[u32],
+    e_data: &[HorizontalEdge],
+    iv_data: &[(u32, u32)],
+) -> (i64, i64) {
+    if am.e_start == am.e_end {
+        return (0, 0);
+    }
+    let edges = &e_data[am.e_start as usize..am.e_end as usize];
+    let p1 = p + 1;
+    let mut d_cross: i64 = 0;
+    let mut d_hspan: i64 = 0;
+
+    if am.e_min > bm.iv_max || am.e_max < bm.iv_min {
+        for &e in edges {
+            if e.other_col == other_col {
+                continue;
+            }
+            let ox = pos[e.other_col as usize];
+            if ox < p {
+                d_hspan += sign;
+            } else if ox > p1 {
+                d_hspan -= sign;
+            }
+        }
+        return (0, d_hspan);
+    }
+
+    let iv_len = (bm.iv_end - bm.iv_start) as usize;
+    if iv_len == 1 {
+        let iv_min = bm.iv_min;
+        let iv_max = bm.iv_max;
+        for &e in edges {
+            if e.other_col == other_col {
+                continue;
+            }
+            let ox = pos[e.other_col as usize];
+            let dir = if ox < p {
+                sign
+            } else if ox > p1 {
+                -sign
+            } else {
+                0
+            };
+            if dir == 0 {
+                continue;
+            }
+            d_hspan += dir;
+            if e.row >= iv_min && e.row <= iv_max {
+                d_cross += dir;
+            }
+        }
+        return (d_cross, d_hspan);
+    }
+
+    let other_iv = &iv_data[bm.iv_start as usize..bm.iv_end as usize];
+    if iv_len <= edges.len() * 4 + 8 {
+        let mut iv_idx = 0usize;
+        for &e in edges {
+            if e.other_col == other_col {
+                continue;
+            }
+            let ox = pos[e.other_col as usize];
+            let dir = if ox < p {
+                sign
+            } else if ox > p1 {
+                -sign
+            } else {
+                0
+            };
+            if dir == 0 {
+                continue;
+            }
+            d_hspan += dir;
+            while iv_idx < iv_len && other_iv[iv_idx].1 < e.row {
+                iv_idx += 1;
+            }
+            if iv_idx < iv_len && other_iv[iv_idx].0 <= e.row {
+                d_cross += dir;
+            }
+        }
+    } else {
+        for &e in edges {
+            if e.other_col == other_col {
+                continue;
+            }
+            let ox = pos[e.other_col as usize];
+            let dir = if ox < p {
+                sign
+            } else if ox > p1 {
+                -sign
+            } else {
+                0
+            };
+            if dir == 0 {
+                continue;
+            }
+            d_hspan += dir;
+            if e.row >= bm.iv_min && e.row <= bm.iv_max {
+                let idx = other_iv.partition_point(|&(start, _)| start <= e.row);
+                if idx > 0 && e.row <= other_iv[idx - 1].1 {
+                    d_cross += dir;
+                }
+            }
+        }
+    }
+    (d_cross, d_hspan)
+}
+
+/// Computes exact `(delta_cross, delta_hspan)` for swapping adjacent visual
+/// columns `a` (at position `p`) and `b` (at position `p + 1`).
+#[inline]
+fn swap_delta(a: usize, b: usize, p: u32, pos: &[u32], graph: &SiftGraph) -> (i64, i64) {
+    let am = &graph.meta[a];
+    let bm = &graph.meta[b];
+    let (dc1, dh1) = side_swap_delta(am, bm, b as u32, p, 1, pos, &graph.e_data, &graph.iv_data);
+    let (dc2, dh2) = side_swap_delta(bm, am, a as u32, p, -1, pos, &graph.e_data, &graph.iv_data);
+    (dc1 + dc2, dh1 + dh2)
+}
+
+/// Pass 2b: width-bounded Sugiyama column sifting over non-mainline columns
+/// `1..width`.
+///
+/// Permutes whole columns via a bijection `pos` with `pos[0] = 0`, so interval
+/// exclusivity and `peak_w` are preserved identically while minimizing
+/// horizontal-vs-vertical crossings (primary), horizontal span (secondary),
+/// and leftward-packing inflation (`mean_w`).
+fn sift_columns(
+    segments: &mut [Segment],
+    seg_of_row: &[usize],
+    conn_specs: &[Vec<ConnSpec>],
+    n: usize,
+    width: usize,
+) {
+    if width <= 2 || n == 0 {
+        return;
+    }
+
+    // Build per-column active vertical intervals directly from segments
+    // (O(|segments|) instead of O(n * width)). Segments were created in
+    // nondecreasing `alloc_from` order and are mutually disjoint on each
+    // column, so `visual_from` is already ascending per column.
+    let mut iv_buckets: Vec<Vec<(u32, u32)>> = vec![Vec::new(); width];
+    let mut occ: Vec<i64> = vec![0; width];
+    for seg in segments.iter() {
+        if seg.visual_from > seg.last_row || seg.visual_from >= n {
+            continue;
+        }
+        let col = seg.column as usize;
+        let start = seg.visual_from as u32;
+        let end = seg.last_row.min(n - 1) as u32;
+        occ[col] += i64::from(end - start + 1);
+        if let Some(last) = iv_buckets[col].last_mut() {
+            if last.1.saturating_add(1) >= start {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        iv_buckets[col].push((start, end));
+    }
+
+    // Build per-column horizontal legs mirroring GraphRenderer.ts geometry:
+    // merge edges (`k > 0`) run horizontally on child row `r`, closing edges
+    // (`k == 0`) run horizontally on parent row `target_row`.
+    let mut edge_buckets: Vec<Vec<HorizontalEdge>> = vec![Vec::new(); width];
+    let mut total_edge_endpoints: usize = 0;
+    for (r, specs) in conn_specs.iter().enumerate() {
+        let from_col = segments[seg_of_row[r]].column;
+        for (k, spec) in specs.iter().enumerate() {
+            let ConnSpec::Edge {
+                segment,
+                target_row,
+            } = *spec
+            else {
+                continue;
+            };
+            let to_col = segments[segment].column;
+            if from_col == to_col {
+                continue;
+            }
+            let horiz_row = if k > 0 { r } else { target_row };
+            if horiz_row >= n {
+                continue;
+            }
+            let h32 = horiz_row as u32;
+            edge_buckets[from_col as usize].push(HorizontalEdge {
+                row: h32,
+                other_col: to_col,
+            });
+            edge_buckets[to_col as usize].push(HorizontalEdge {
+                row: h32,
+                other_col: from_col,
+            });
+            total_edge_endpoints += 2;
+        }
+    }
+    if total_edge_endpoints == 0 {
+        return;
+    }
+
+    let mut meta = Vec::with_capacity(width);
+    let mut e_data = Vec::with_capacity(total_edge_endpoints);
+    let mut iv_data = Vec::with_capacity(segments.len());
+    for u in 0..width {
+        let es = &mut edge_buckets[u];
+        es.sort_unstable_by_key(|e| e.row);
+        let e_start = e_data.len() as u32;
+        let (e_min, e_max) = if let (Some(first), Some(last)) = (es.first(), es.last()) {
+            (first.row, last.row)
+        } else {
+            (u32::MAX, 0)
+        };
+        e_data.extend_from_slice(es);
+        let e_end = e_data.len() as u32;
+
+        let ivs = &iv_buckets[u];
+        let iv_start = iv_data.len() as u32;
+        let (iv_min, iv_max) = if let (Some(&(s, _)), Some(&(_, e))) = (ivs.first(), ivs.last()) {
+            (s, e)
+        } else {
+            (u32::MAX, 0)
+        };
+        iv_data.extend_from_slice(ivs);
+        let iv_end = iv_data.len() as u32;
+
+        meta.push(ColumnSiftMeta {
+            e_start,
+            e_end,
+            e_min,
+            e_max,
+            iv_start,
+            iv_end,
+            iv_min,
+            iv_max,
+            occ: occ[u],
+        });
+    }
+
+    let graph = SiftGraph {
+        n,
+        meta,
+        e_data,
+        iv_data,
+    };
+
+    let n_i64 = graph.n.max(1) as i64;
+    let avg_deg = (total_edge_endpoints / width.max(1)) as i64;
+    // Scale the leftward-packing penalty with average column degree so narrow
+    // deep histories (e.g. 100k commits on ~13 lanes) keep `mean_w` tight
+    // while wide histories (5k commits on 180-1,800 lanes) retain full
+    // crossing-reduction headroom.
+    const CROSS_WEIGHT: i64 = 1000;
+    const HSPAN_WEIGHT: i64 = 8;
+    const BASE_PACK_WEIGHT: i64 = 6000;
+    let k_pack = BASE_PACK_WEIGHT * (avg_deg / 24).max(1);
+
+    let score = |dc: i64, dh: i64, dp: i64| -> i64 {
+        dc * CROSS_WEIGHT + dh * HSPAN_WEIGHT + (dp * k_pack) / n_i64
+    };
+
+    let mut order: Vec<usize> = (0..width).collect();
+    let mut pos: Vec<u32> = (0..width as u32).collect();
+
+    // Phase 1: fast adjacent-column transpositions (left-to-right & right-to-left).
+    const ADJACENT_PRE_PASSES: usize = 2;
+    for _ in 0..ADJACENT_PRE_PASSES {
+        let mut changed = false;
+        for p in 1..(width - 1) {
+            let a = order[p];
+            let b = order[p + 1];
+            let (dc, dh) = swap_delta(a, b, p as u32, &pos, &graph);
+            let dp = graph.meta[a].occ - graph.meta[b].occ;
+            if score(dc, dh, dp) < 0 {
+                order.swap(p, p + 1);
+                pos[a] = (p + 1) as u32;
+                pos[b] = p as u32;
+                changed = true;
+            }
+        }
+        for p in (1..(width - 1)).rev() {
+            let a = order[p];
+            let b = order[p + 1];
+            let (dc, dh) = swap_delta(a, b, p as u32, &pos, &graph);
+            let dp = graph.meta[a].occ - graph.meta[b].occ;
+            if score(dc, dh, dp) < 0 {
+                order.swap(p, p + 1);
+                pos[a] = (p + 1) as u32;
+                pos[b] = p as u32;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // Phase 2: tapered bounded-radius sifting sweeps over edged non-mainline
+    // columns, ordered by descending incident edge count (deterministic tie
+    // break by original column index).
+    let mut candidates: Vec<usize> = (1..width)
+        .filter(|&u| graph.meta[u].e_start < graph.meta[u].e_end)
+        .collect();
+    candidates.sort_by(|&a, &b| {
+        let da = graph.meta[a].e_end - graph.meta[a].e_start;
+        let db = graph.meta[b].e_end - graph.meta[b].e_start;
+        db.cmp(&da).then_with(|| a.cmp(&b))
+    });
+
+    const SIFT_SCHEDULE: [(usize, usize); 2] = [(24, 128), (10, 64)];
+    for &(base_radius, max_radius) in &SIFT_SCHEDULE {
+        let mut improved = false;
+        for &u in &candidates {
+            let p0 = pos[u] as usize;
+            let mut cur_p = p0;
+            let mut best_p = p0;
+            let mut best_score = 0i64;
+            let mut best_dc = 0i64;
+            let mut best_dh = 0i64;
+
+            // Sweep left from `p0` with bounded extension if the best
+            // position sits near the window boundary.
+            {
+                let mut cur_dc: i64 = 0;
+                let mut cur_dh: i64 = 0;
+                let mut cur_dp: i64 = 0;
+                let hard_lo = p0.saturating_sub(max_radius).max(1);
+                let mut target_lo = p0.saturating_sub(base_radius).max(1);
+                while cur_p > target_lo {
+                    let left_col = order[cur_p - 1];
+                    let (dc, dh) = swap_delta(left_col, u, (cur_p - 1) as u32, &pos, &graph);
+                    let dp = graph.meta[left_col].occ - graph.meta[u].occ;
+                    order.swap(cur_p - 1, cur_p);
+                    pos[u] = (cur_p - 1) as u32;
+                    pos[left_col] = cur_p as u32;
+                    cur_p -= 1;
+                    cur_dc += dc;
+                    cur_dh += dh;
+                    cur_dp += dp;
+                    let s = score(cur_dc, cur_dh, cur_dp);
+                    if s < best_score || (s == best_score && (cur_dc, cur_dh) < (best_dc, best_dh))
+                    {
+                        best_score = s;
+                        best_dc = cur_dc;
+                        best_dh = cur_dh;
+                        best_p = cur_p;
+                    }
+                    if cur_p == target_lo && target_lo > hard_lo && best_p <= target_lo + 2 {
+                        target_lo = target_lo.saturating_sub(base_radius).max(hard_lo);
+                    }
+                }
+            }
+
+            // Restore from left back to `p0` without re-evaluating deltas.
+            while cur_p < p0 {
+                let right_col = order[cur_p + 1];
+                order.swap(cur_p, cur_p + 1);
+                pos[u] = (cur_p + 1) as u32;
+                pos[right_col] = cur_p as u32;
+                cur_p += 1;
+            }
+
+            // Sweep right from `p0` with bounded extension.
+            {
+                let mut cur_dc: i64 = 0;
+                let mut cur_dh: i64 = 0;
+                let mut cur_dp: i64 = 0;
+                let hard_hi = (p0 + max_radius).min(width - 1);
+                let mut target_hi = (p0 + base_radius).min(width - 1);
+                while cur_p < target_hi {
+                    let right_col = order[cur_p + 1];
+                    let (dc, dh) = swap_delta(u, right_col, cur_p as u32, &pos, &graph);
+                    let dp = graph.meta[u].occ - graph.meta[right_col].occ;
+                    order.swap(cur_p, cur_p + 1);
+                    pos[u] = (cur_p + 1) as u32;
+                    pos[right_col] = cur_p as u32;
+                    cur_p += 1;
+                    cur_dc += dc;
+                    cur_dh += dh;
+                    cur_dp += dp;
+                    let s = score(cur_dc, cur_dh, cur_dp);
+                    if s < best_score || (s == best_score && (cur_dc, cur_dh) < (best_dc, best_dh))
+                    {
+                        best_score = s;
+                        best_dc = cur_dc;
+                        best_dh = cur_dh;
+                        best_p = cur_p;
+                    }
+                    if cur_p == target_hi && target_hi < hard_hi && best_p + 2 >= target_hi {
+                        target_hi = (target_hi + base_radius).min(hard_hi);
+                    }
+                }
+            }
+
+            // Move from right back to `best_p`.
+            while cur_p > best_p {
+                let left_col = order[cur_p - 1];
+                order.swap(cur_p - 1, cur_p);
+                pos[u] = (cur_p - 1) as u32;
+                pos[left_col] = cur_p as u32;
+                cur_p -= 1;
+            }
+            if best_p != p0 {
+                improved = true;
+            }
+        }
+        if !improved {
+            break;
+        }
+    }
+
+    // Phase 3: one fast adjacent-transposition polish pass.
+    for p in 1..(width - 1) {
+        let a = order[p];
+        let b = order[p + 1];
+        let (dc, dh) = swap_delta(a, b, p as u32, &pos, &graph);
+        let dp = graph.meta[a].occ - graph.meta[b].occ;
+        if score(dc, dh, dp) < 0 {
+            order.swap(p, p + 1);
+            pos[a] = (p + 1) as u32;
+            pos[b] = p as u32;
+        }
+    }
+
+    debug_assert_eq!(pos[MAINLINE_COLUMN as usize], MAINLINE_COLUMN);
+    for seg in segments.iter_mut() {
+        seg.column = pos[seg.column as usize];
+    }
+}
+
 impl LaneSolver {
     pub fn new(palette_size: u32) -> Self {
         Self {
             palette_size: if palette_size > 0 { palette_size } else { 12 },
+            sifting: true,
         }
+    }
+
+    /// Enables or disables Pass 2b width-bounded Sugiyama column sifting.
+    ///
+    /// Sifting is enabled by default in [`LaneSolver::new`]; disabling it
+    /// returns the pure Pass 2 greedy interval allocation so benchmarks and
+    /// regression tests can measure baseline vs. sifted layouts directly.
+    pub fn with_sifting(mut self, enabled: bool) -> Self {
+        self.sifting = enabled;
+        self
     }
 
     /// Solves the visual DAG layout for a topologically sorted list of
@@ -511,6 +999,15 @@ impl LaneSolver {
             }
         }
         debug_assert_eq!(segments[MAINLINE_SEGMENT].column, MAINLINE_COLUMN);
+
+        // ---- Pass 2b: width-bounded Sugiyama column sifting. ------------
+        // Permutes whole non-mainline columns `1..width` to minimize
+        // horizontal-vs-vertical crossings before color assignment, so
+        // `column_history` and `ADJACENT_REUSE_ROWS` reflect final columns.
+        if self.sifting {
+            sift_columns(&mut segments, &seg_of_row, &conn_specs, n, width as usize);
+            debug_assert_eq!(segments[MAINLINE_SEGMENT].column, MAINLINE_COLUMN);
+        }
 
         // Colors rotate through the palette, never handing a live neighbour's
         // color to a new segment while a free one remains: two same-colored
@@ -1393,5 +1890,182 @@ mod tests {
         assert_eq!(lane_of(&rows, "f2"), 1);
         assert_eq!(lane_of(&rows, "f1"), 1);
         assert_eq!(lane_of(&rows, "g1"), 2);
+    }
+
+    mod proptest_invariants {
+        use super::*;
+        use proptest::prelude::*;
+
+        /// Generates a randomized topological DAG covering normal branches,
+        /// octopus merges (up to 6 parents), criss-cross merges, orphan roots,
+        /// and shallow clone boundaries (`UNKNOWN_PARENT`).
+        fn arb_commit_dag() -> impl Strategy<Value = (Vec<RawCommitNode>, MainlineHint)> {
+            (2usize..=48).prop_flat_map(|n| {
+                // Per-node parent choices: each node `i` chooses 0..=6 parent
+                // descriptors resolved to indices `> i` or `UNKNOWN_PARENT` /
+                // out-of-window ghost ids.
+                let node_specs =
+                    proptest::collection::vec(proptest::collection::vec(0u8..100, 0..=6), n..=n);
+                // Hint selection: 0 = default, 1 = branch tip, 2 = fallback tip.
+                let hint_spec = (0u8..3, 0usize..n);
+                (Just(n), node_specs, hint_spec).prop_map(|(n, specs, (hint_kind, hint_idx))| {
+                    let mut commits = Vec::with_capacity(n);
+                    for (i, raw_parents) in specs.into_iter().enumerate() {
+                        let remaining = n - 1 - i;
+                        let mut parent_ids = Vec::new();
+                        // Keep realistic parent-count distribution while still
+                        // hitting roots (0), linear (1), merges (2), octopus
+                        // (3..=6), and shallow/ghost boundaries.
+                        let desired_len = match raw_parents.first().copied() {
+                            None => 0,
+                            Some(b) if b < 12 => 0, // orphan root
+                            Some(b) if b < 68 => 1, // single parent
+                            Some(b) if b < 90 => 2, // 2-parent / criss-cross
+                            Some(_) => raw_parents.len().max(3), // octopus merge
+                        };
+                        let mut seen = HashSet::new();
+                        for &byte in raw_parents.iter().take(desired_len) {
+                            if byte == 99 {
+                                // Shallow boundary (`UNKNOWN_PARENT`).
+                                parent_ids.push(UNKNOWN_PARENT.to_string());
+                            } else if byte == 98 || remaining == 0 {
+                                // Out-of-window ghost parent.
+                                parent_ids.push(format!("ghost_{i}_{byte}"));
+                            } else {
+                                let offset = 1 + (usize::from(byte) % remaining);
+                                let target = i + offset;
+                                if seen.insert(target) {
+                                    parent_ids.push(format!("c{target}"));
+                                }
+                            }
+                        }
+                        commits.push(make_commit(&format!("c{i}"), Vec::new()));
+                        commits[i].parent_ids = parent_ids;
+                    }
+                    let hint = match hint_kind {
+                        1 => MainlineHint {
+                            branch_tips: vec![format!("c{hint_idx}")],
+                            fallback_tip: None,
+                        },
+                        2 => MainlineHint {
+                            branch_tips: Vec::new(),
+                            fallback_tip: Some(format!("c{hint_idx}")),
+                        },
+                        _ => MainlineHint::default(),
+                    };
+                    (commits, hint)
+                })
+            })
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                cases: 128,
+                ..ProptestConfig::default()
+            })]
+
+            #[test]
+            fn prop_sifted_layout_preserves_all_graph_invariants(
+                (commits, hint) in arb_commit_dag()
+            ) {
+                let rows = LaneSolver::new(12).solve_with_mainline(&commits, &hint);
+                let baseline = LaneSolver::new(12)
+                    .with_sifting(false)
+                    .solve_with_mainline(&commits, &hint);
+
+                // Determinism: identical input produces byte-for-byte identical layout.
+                let repeat = LaneSolver::new(12).solve_with_mainline(&commits, &hint);
+                prop_assert_eq!(&rows, &repeat, "solver output must be deterministic");
+
+                prop_assert_eq!(rows.len(), commits.len());
+
+                // Build id -> row map for edge endpoint verification.
+                let mut row_of: HashMap<&str, usize> = HashMap::with_capacity(commits.len());
+                for (i, c) in commits.iter().enumerate() {
+                    row_of.entry(c.id.as_str()).or_insert(i);
+                }
+
+                // Invariant 1 & 2: every parent edge is drawn accurately, and
+                // no two active rails or nodes collide in the same (row, lane) cell.
+                for (i, (commit, row)) in commits.iter().zip(rows.iter()).enumerate() {
+                    prop_assert_eq!(row.connections.len(), commit.parent_ids.len());
+                    prop_assert!(
+                        row.active_lanes.contains(&row.lane),
+                        "row {i} node lane {} missing from active_lanes",
+                        row.lane
+                    );
+                    prop_assert!(
+                        row.active_lanes.windows(2).all(|w| w[0] < w[1]),
+                        "row {i} active_lanes must be strictly ascending (no duplicate cells)"
+                    );
+                    prop_assert_eq!(row.active_lanes.len(), row.active_lane_colors.len());
+
+                    for (k, (pid, conn)) in commit
+                        .parent_ids
+                        .iter()
+                        .zip(row.connections.iter())
+                        .enumerate()
+                    {
+                        prop_assert_eq!(conn.from_lane, row.lane);
+                        prop_assert_eq!(conn.is_merge, k > 0);
+                        let expected_target = if pid.is_empty() {
+                            None
+                        } else {
+                            row_of.get(pid.as_str()).copied().filter(|&r| r > i)
+                        };
+                        match expected_target {
+                            None => {
+                                prop_assert!(conn.is_dangling);
+                                prop_assert_eq!(conn.to_lane, row.lane);
+                            }
+                            Some(target_row) => {
+                                prop_assert!(!conn.is_dangling);
+                                prop_assert_eq!(i + conn.to_row_offset as usize, target_row);
+                                prop_assert_eq!(conn.to_lane, rows[target_row].lane);
+                            }
+                        }
+                    }
+                }
+
+                // No closing connector descends through an active node/rail on
+                // the same column (hard interval-exclusivity check).
+                for (i, row) in rows.iter().enumerate() {
+                    for conn in &row.connections {
+                        if conn.is_dangling || conn.is_merge || conn.from_lane == conn.to_lane {
+                            continue;
+                        }
+                        let target = i + conn.to_row_offset as usize;
+                        for mid in (i + 1)..target {
+                            prop_assert!(
+                                !rows[mid].active_lanes.contains(&conn.from_lane),
+                                "closing edge from row {i} collided with active lane {} at row {mid}",
+                                conn.from_lane
+                            );
+                        }
+                    }
+                }
+
+                // Invariant 3: trunk (mainline) stays pinned in column 0 and color 0.
+                let expected_mainline: HashSet<String> =
+                    mainline_chain_ids(&commits, &hint).into_iter().collect();
+                for row in &rows {
+                    let on_main = expected_mainline.contains(&row.id);
+                    prop_assert_eq!(row.is_mainline, on_main);
+                    if on_main {
+                        prop_assert_eq!(row.lane, MAINLINE_COLUMN);
+                        prop_assert_eq!(row.color_index, MAINLINE_COLOR);
+                    } else {
+                        prop_assert_ne!(row.lane, MAINLINE_COLUMN);
+                    }
+                }
+
+                // Hard width invariant: sifting never increases peak_w above Pass 2.
+                prop_assert_eq!(
+                    max_lane_used(&rows),
+                    max_lane_used(&baseline),
+                    "Pass 2b sifting must preserve Pass 2 optimal peak_w"
+                );
+            }
+        }
     }
 }
