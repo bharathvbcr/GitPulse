@@ -62,7 +62,7 @@ describe("the store the record describes", () => {
 
   it("filters and orders a list the way the record says", () => {
     const fields = acceptedFields(store, "list_items");
-    expect(fields).toEqual(["limit", "cursor", "workspace_id", "repository_id", "status", "query", "archived", "order", "deleted"]);
+    expect(fields).toEqual(["limit", "cursor", "workspace_id", "repository_id", "status", "query", "archived", "order", "deleted", "label", "updated_since"]);
     for (const order of ["board", "completed", "updated"]) {
       expect(store).toContain(`Some("${order}")`);
       expect(record).toContain(`\`${order}\``);

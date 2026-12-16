@@ -20,7 +20,7 @@ cannot leave this record naming a commit that is no longer the vendored one). Th
 (below), and re-vendored with
 `node scripts/vendor-crates.mjs --crate=dc-store`, never edited here.
 
-Schema version is **17**. The 11 → 12 rung only adds refinement proposals
+Schema version is **19**. The 11 → 12 rung only adds refinement proposals
 (`kind`, and an `acceptance_criteria` lock) and moves the version; the 12 → 13
 rung only moves it too, fencing the short request receipts (a retry rebuilds its
 response from the event, which a schema 12 host would not do); the 13 → 14 rung
@@ -30,7 +30,12 @@ task's scope; the 14 → 15 rung moves it once more, because CI results arrive a
 `run_ci_*` attention rows a schema 14 host cannot read (no table changes); the
 15 → 16 rung (`workbench/status_merge.sql`) merges the Inbox status into Backlog,
 rewriting `inbox` to `backlog` in every task body and stored copy of one without
-spending a revision, and leaves `archived` alone. The archive behaviour below is
+spending a revision, and leaves `archived` alone; the 16 → 17 rung
+(`workbench/queue_outbox.sql`) adds the cross-repository execution queue,
+two-way GitHub issue sync, and durable outbox tables; the 17 → 18 rung adds
+optional structured assignee identity (`owner_account_id`, no table changes);
+and the 18 → 19 rung adds store-native agent workbench RPCs (`agent.propose_item`,
+`agent.update_item`, no table changes). The archive behaviour below is
 unchanged by any of them. The 10 → 11 rung (`workbench/items.sql`):
 
 - adds `archived` and `completed_at` to `work_items` as **VIRTUAL** generated
