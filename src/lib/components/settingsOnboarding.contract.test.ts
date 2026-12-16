@@ -10,7 +10,7 @@ import { describe, expect, it } from "vitest";
 const read = (name: string) => readFileSync(new URL(`./${name}`, import.meta.url), "utf8");
 
 describe("Settings panels load once (SO-1)", () => {
-  for (const name of ["LappiSettings.svelte", "HostLoadSetting.svelte", "SessionAlertSettings.svelte"]) {
+  for (const name of ["HostLoadSetting.svelte", "SessionAlertSettings.svelte"]) {
     const source = read(name);
     it(`${name} gates its load effect on one recorded attempt, not on success`, () => {
       // `!loaded && !busy` re-fires as `busy` settles after every rejection.
@@ -19,10 +19,8 @@ describe("Settings panels load once (SO-1)", () => {
     });
   }
 
-  it("the Lappi and host-load panels offer Retry beside their error", () => {
-    for (const name of ["LappiSettings.svelte", "HostLoadSetting.svelte"]) {
-      expect(read(name)).toContain("loader.retry()");
-    }
+  it("the host-load panel offers Retry beside its error", () => {
+    expect(read("HostLoadSetting.svelte")).toContain("loader.retry()");
   });
 
   it("the host-load toggles and the profile select stay disabled until a read has succeeded, so defaults are never saved over real settings", () => {

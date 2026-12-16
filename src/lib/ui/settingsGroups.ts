@@ -108,7 +108,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   { section: "agents", label: "Custom launchers", settings: ["custom-launchers"] },
   { section: "agents", label: "Import and support", settings: ["workspace-importer", "diagnostics-bundle", "crash-reports"] },
   { section: "agents", label: "Manvi", settings: ["manvi-policy", "local-model-servers", "manvi-steward"] },
-  { section: "agents", label: "On-device models", settings: ["apple-intelligence", "lappi"] },
+  { section: "agents", label: "On-device models", settings: ["apple-intelligence"] },
   {
     section: "agents",
     label: "Host load",

@@ -1,0 +1,106 @@
+{
+  "view": "LappiSettingsView",
+  "gpui_version": "0.3.0",
+  "platform": "linux-x86_64",
+  "runs": 7,
+  "updates_per_run": 25,
+  "idle_window_ms": 80,
+  "initial_render_ms": {
+    "min": 0.4293,
+    "p25": 0.4452,
+    "median": 0.4819,
+    "p50": 0.4819,
+    "p75": 0.6116,
+    "iqr": 0.1664,
+    "p95": 0.7086,
+    "max": 0.7489
+  },
+  "state_update_frame_ms": {
+    "min": 0.0837,
+    "p25": 0.0877,
+    "median": 0.0935,
+    "p50": 0.0935,
+    "p75": 0.1045,
+    "iqr": 0.0168,
+    "p95": 0.1601,
+    "max": 0.2754
+  },
+  "rss_mib": {
+    "min": 5.2852,
+    "p25": 5.5117,
+    "median": 5.5313,
+    "p50": 5.5313,
+    "p75": 5.541,
+    "iqr": 0.0293,
+    "p95": 5.5539,
+    "max": 5.5586
+  },
+  "idle_cpu_pct": {
+    "min": 0.0835,
+    "p25": 0.0897,
+    "median": 0.0947,
+    "p50": 0.0947,
+    "p75": 0.1383,
+    "iqr": 0.0485,
+    "p95": 0.1747,
+    "max": 0.1753
+  },
+  "samples": [
+    {
+      "run": 1,
+      "initial_render_ms": 0.7489,
+      "state_update_frame_p50_ms": 0.0932,
+      "state_update_frame_p95_ms": 0.1567,
+      "rss_mib": 5.2852,
+      "idle_cpu_pct": 0.0885
+    },
+    {
+      "run": 2,
+      "initial_render_ms": 0.458,
+      "state_update_frame_p50_ms": 0.0937,
+      "state_update_frame_p95_ms": 0.1668,
+      "rss_mib": 5.5,
+      "idle_cpu_pct": 0.091
+    },
+    {
+      "run": 3,
+      "initial_render_ms": 0.4819,
+      "state_update_frame_p50_ms": 0.0941,
+      "state_update_frame_p95_ms": 0.1646,
+      "rss_mib": 5.5234,
+      "idle_cpu_pct": 0.0835
+    },
+    {
+      "run": 4,
+      "initial_render_ms": 0.6146,
+      "state_update_frame_p50_ms": 0.0947,
+      "state_update_frame_p95_ms": 0.1548,
+      "rss_mib": 5.5313,
+      "idle_cpu_pct": 0.1034
+    },
+    {
+      "run": 5,
+      "initial_render_ms": 0.6085,
+      "state_update_frame_p50_ms": 0.0953,
+      "state_update_frame_p95_ms": 0.1363,
+      "rss_mib": 5.5391,
+      "idle_cpu_pct": 0.1731
+    },
+    {
+      "run": 6,
+      "initial_render_ms": 0.4323,
+      "state_update_frame_p50_ms": 0.0934,
+      "state_update_frame_p95_ms": 0.1463,
+      "rss_mib": 5.543,
+      "idle_cpu_pct": 0.1753
+    },
+    {
+      "run": 7,
+      "initial_render_ms": 0.4293,
+      "state_update_frame_p50_ms": 0.0926,
+      "state_update_frame_p95_ms": 0.1516,
+      "rss_mib": 5.5586,
+      "idle_cpu_pct": 0.0947
+    }
+  ]
+}
