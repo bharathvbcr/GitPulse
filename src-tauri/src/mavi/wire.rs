@@ -94,7 +94,7 @@ pub(crate) enum Signal {
 const MAX_CONTROL_ERROR_CHARS: usize = 500;
 
 fn sanitize_control_error(raw: &str) -> Option<String> {
-    let redacted = dc_redact::redact_secrets(raw);
+    let redacted = crate::ledger::redact::text(raw);
     let trimmed = redacted.trim();
     if trimmed.is_empty() {
         return None;
@@ -1315,7 +1315,7 @@ fn request_without_input(value: &Value, why: &str, bytes: usize) -> String {
             json!({"mavi_input_hidden": why, "bytes": bytes}),
         );
     }
-    dc_redact::redact_secrets(&copy.to_string())
+    crate::ledger::redact::text(&copy.to_string())
 }
 
 /// Classifies, slims and redacts one line. Credential shapes are redacted with
@@ -1329,7 +1329,7 @@ pub(crate) fn prepare(line: String) -> Prepared {
         // Plain text (a banner, a hook's output) is redacted like the rest.
         return Prepared {
             signal,
-            text: capped(dc_redact::redact_secrets(&line)),
+            text: capped(crate::ledger::redact::text(&line)),
             keep: true,
             value: None,
             raw: None,
@@ -1358,7 +1358,7 @@ pub(crate) fn prepare(line: String) -> Prepared {
             raw,
         };
     }
-    let redacted = dc_redact::redact_secrets(&text);
+    let redacted = crate::ledger::redact::text(&text);
     let (text, value) = if redacted == text {
         (text, value)
     } else {

@@ -67,6 +67,7 @@ fn cancel_automatic(input: &Input<'_>, now: i64) -> Result<()> {
         return Err(Error {
             code: "store_error",
             message: "multiple active profile enhancements violate the worker invariant".into(),
+            cap: None,
         });
     }
     for (id, revision) in jobs {
@@ -115,12 +116,14 @@ pub(super) fn check_selection(
         return Err(Error {
             code: "revision_conflict",
             message: "automation settings changed before execution".into(),
+            cap: None,
         });
     }
     if !settings.boolean("enabled", false)? {
         return Err(Error {
             code: "automation_disabled",
             message: "automatic enhancements are disabled".into(),
+            cap: None,
         });
     }
     if settings
@@ -209,12 +212,14 @@ pub(super) fn prepare(
         return Err(Error {
             code: "revision_conflict",
             message: "the queued task changed before preparation".into(),
+            cap: None,
         });
     }
     if now_ms < due {
         return Err(Error {
             code: "not_ready",
             message: "the task is still within its enhancement debounce".into(),
+            cap: None,
         });
     }
     let locked = enhancements::locks(&task, "locked_fields")?;
@@ -222,6 +227,7 @@ pub(super) fn prepare(
         return Err(Error {
             code: "field_locked",
             message: "all enhancement fields are locked".into(),
+            cap: None,
         });
     }
     let create: String = input.conn.query_row("SELECT json_object('id',?1,'request_id',?2,'expected_revision',?3,'task_id',?4,'source_revision',?5,'fields',json((SELECT json_group_array(value) FROM json_each('[\"title\",\"description\"]') f WHERE NOT EXISTS(SELECT 1 FROM json_each(?6,'$.locked_fields') l WHERE l.value=f.value))),'provider',?7,'model',?8,'automatic',json('true'))", params![id,input.id("request_id")?,revision-1,task_id,task_revision,source,provider,model], |r|r.get(0))?;

@@ -1455,7 +1455,7 @@ pub fn diff_turn_checkpoint(
         MAX_DIFF_BYTES,
     )
     .map_err(|e| e.message().to_string())?;
-    let redacted_patch = dc_redact::redact_secrets(&patch);
+    let redacted_patch = crate::ledger::redact::text(&patch);
     Ok(TurnCheckpointDiff {
         id: id.to_string(),
         against: against.map(str::to_string),

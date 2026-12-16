@@ -390,7 +390,7 @@ fn looks_like_secret(line: &str) -> bool {
     if line.is_empty() {
         return false;
     }
-    if dc_redact::redact_secrets(line) != line {
+    if crate::ledger::redact::carries_secret(line) {
         return true;
     }
     // PEM private key header fallback.

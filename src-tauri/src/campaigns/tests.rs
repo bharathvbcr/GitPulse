@@ -365,3 +365,38 @@ fn replay_bundle_is_deterministic_and_scrubs_secrets_with_dc_redact() {
     );
     assert!(!dc_redact::contains_secret(&serialized));
 }
+
+#[test]
+fn replay_bundle_scrubs_full_multiline_pem_private_key_body() {
+    let pem = concat!(
+        "-----BEGIN RSA PRIVATE KEY-----\n",
+        "MIIE_DUMMY_KEY_LINE_1\n",
+        "MIIE_DUMMY_KEY_LINE_2\n",
+        "-----END RSA PRIVATE KEY-----"
+    );
+    let req = ReplayBundleRequest {
+        campaign_id: "camp-pem-1".to_string(),
+        node_id: "node-pem-1".to_string(),
+        task_id: "task-pem-1".to_string(),
+        prompt_spec: format!("deploy key:\n{pem}"),
+        base_commit_sha: "abc123def456".to_string(),
+        diff_patch: format!("+{pem}"),
+        verification_stdout: String::new(),
+        verification_stderr: String::new(),
+        policy_verdicts: Vec::new(),
+        tool_trace: vec![ToolTraceEntry {
+            seq: 1,
+            tool: "shell".to_string(),
+            args_summary: pem.to_string(),
+            outcome: "ok".to_string(),
+            latency_ms: 5,
+        }],
+        created_at_utc: "2026-12-15T00:00:00Z".to_string(),
+    };
+    let bundle = export_replay_bundle(req);
+    assert!(bundle.redaction_hits >= 1);
+    let serialized = serde_json::to_string(&bundle).unwrap();
+    for leaked in ["MIIE_DUMMY_KEY_LINE_1", "MIIE_DUMMY_KEY_LINE_2"] {
+        assert!(!serialized.contains(leaked), "PEM body `{leaked}` leaked!");
+    }
+}

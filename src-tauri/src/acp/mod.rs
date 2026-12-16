@@ -258,7 +258,10 @@ impl AcpShared {
     }
 
     fn push_stderr(&self, line: &str) {
-        let redacted: String = dc_redact::redact_secrets(line).chars().take(2000).collect();
+        let redacted: String = crate::ledger::redact::text(line)
+            .chars()
+            .take(2000)
+            .collect();
         let mut tail = self
             .stderr_tail
             .lock()
@@ -279,7 +282,7 @@ impl AcpShared {
         let frame = match parse_incoming_frame(trimmed) {
             Ok(frame) => frame,
             Err(_) => {
-                let redacted = dc_redact::redact_secrets(trimmed);
+                let redacted = crate::ledger::redact::text(trimmed);
                 let _ = self.events_tx.try_send(AcpEvent::DiagnosticLine(redacted));
                 return;
             }

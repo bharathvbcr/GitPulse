@@ -80,10 +80,9 @@ pub fn fts_db_path(repo_path: &str) -> PathBuf {
     canonical.join(".devcouncil").join("transcript_fts.sqlite")
 }
 
-/// Scrubs text through `dc_redact` + `ledger::redact` before disk persistence.
+/// Scrubs text through `ledger::redact::text` before disk persistence.
 fn scrub_for_index(raw: &str) -> String {
-    let stage1 = dc_redact::redact_secrets(raw);
-    crate::ledger::redact::text(&stage1)
+    crate::ledger::redact::text(raw)
 }
 
 /// Handle wrapping a WAL-mode SQLite FTS5 provenance store.
@@ -571,5 +570,22 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].session_id, "sess-ledger-1");
         assert_eq!(hits[0].file_path.as_deref(), Some("src/auth.rs"));
+    }
+
+    #[test]
+    fn scrub_for_index_removes_full_multiline_pem_private_key_body() {
+        let pem = concat!(
+            "-----BEGIN RSA PRIVATE KEY-----\n",
+            "MIIE_DUMMY_KEY_LINE_1\n",
+            "MIIE_DUMMY_KEY_LINE_2\n",
+            "-----END RSA PRIVATE KEY-----"
+        );
+        let scrubbed = scrub_for_index(&format!("key dump:\n{pem}\ndone"));
+        for leaked in ["MIIE_DUMMY_KEY_LINE_1", "MIIE_DUMMY_KEY_LINE_2"] {
+            assert!(
+                !scrubbed.contains(leaked),
+                "PEM body `{leaked}` leaked in:\n{scrubbed}"
+            );
+        }
     }
 }

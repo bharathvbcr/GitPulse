@@ -129,8 +129,8 @@ impl McpCallInspector {
     ) -> McpCallRecord {
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
         let timestamp = ids::iso8601_utc(ids::now_millis());
-        let sanitized_error = error.map(dc_redact::redact_secrets);
-        let sanitized_repo = repo_path.map(|r| dc_redact::redact_secrets(&r));
+        let sanitized_error = error.map(crate::ledger::redact::text);
+        let sanitized_repo = repo_path.map(|r| crate::ledger::redact::text(&r));
         let record = McpCallRecord {
             seq,
             timestamp,
@@ -479,5 +479,28 @@ mod tests {
             false,
         );
         assert!(!rec.error.unwrap().contains(&secret));
+
+        let jwe = concat!(
+            "eyJhbGciOiJkaXIifQ..DUMMY_IV1234.",
+            "DUMMY_CIPHER.DUMMY_TAG123"
+        );
+        let jwe_rec = insp.record(
+            "waylode_status",
+            None,
+            Duration::from_millis(5),
+            42,
+            false,
+            Some(&format!("upstream JWE error {jwe}")),
+            false,
+            false,
+            false,
+        );
+        let err_msg = jwe_rec.error.unwrap();
+        for leaked in ["DUMMY_IV1234", "DUMMY_CIPHER", "DUMMY_TAG123"] {
+            assert!(
+                !err_msg.contains(leaked),
+                "JWE segment `{leaked}` leaked in: {err_msg}"
+            );
+        }
     }
 }

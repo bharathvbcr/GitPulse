@@ -339,7 +339,10 @@ fn redact_userinfo_tokens(value: Cow<'_, str>) -> String {
     out.into_owned()
 }
 
-fn redact_vendor_tokens(value: Cow<'_, str>) -> Cow<'_, str> {
+fn redact_vendor_tokens<'a>(
+    value: Cow<'a, str>,
+    mut report: Option<&mut ReportAcc>,
+) -> Cow<'a, str> {
     // dc-redact defines a token boundary as whitespace, quote, or comma, but
     // its public helper returns only the first distinct value for one vendor
     // on a line. Apply that same owner independently to every such segment so
@@ -364,12 +367,12 @@ fn redact_vendor_tokens(value: Cow<'_, str>) -> Cow<'_, str> {
             continue;
         }
         if start < index {
-            rewritten.segment(text, start, index);
+            rewritten.segment(text, start, index, report.as_deref_mut());
         }
         start = index + ch.len_utf8();
     }
     if start < text.len() {
-        rewritten.segment(text, start, text.len());
+        rewritten.segment(text, start, text.len(), report);
     }
     match rewritten.out {
         None => value,
@@ -389,7 +392,8 @@ struct VendorRewrite {
 }
 
 impl VendorRewrite {
-    fn segment(&mut self, text: &str, from: usize, to: usize) {
+    #[allow(clippy::disallowed_methods)]
+    fn segment(&mut self, text: &str, from: usize, to: usize, report: Option<&mut ReportAcc>) {
         let segment = &text[from..to];
         if !dc_redact::contains_secret(segment) {
             return;
@@ -398,7 +402,16 @@ impl VendorRewrite {
             .out
             .get_or_insert_with(|| String::with_capacity(text.len()));
         out.push_str(&text[self.copied..from]);
-        out.push_str(&dc_redact::redact_secrets(segment));
+        if let Some(acc) = report {
+            let dc_report = dc_redact::redact_secrets_report(segment);
+            acc.spans += dc_report.spans.max(usize::from(dc_report.text != segment));
+            for kind in dc_report.kinds {
+                acc.record_kind(kind);
+            }
+            out.push_str(&dc_report.text);
+        } else {
+            out.push_str(&dc_redact::redact_secrets(segment));
+        }
         self.copied = to;
     }
 }
@@ -425,7 +438,7 @@ fn normalized_cli_flag(value: &str) -> Option<String> {
 /// Mirrored by `SECRET_FIELD_NAMES` in `src/lib/diagnostics/diagnostics.ts`,
 /// and bound to it by `scripts/diagnostics-contract.test.ts` so the two cannot
 /// drift apart unnoticed.
-pub(crate) const SECRET_FIELD_NAMES: [&str; 19] = [
+pub(crate) const SECRET_FIELD_NAMES: [&str; 20] = [
     "password",
     "passwd",
     "api_key",
@@ -445,6 +458,7 @@ pub(crate) const SECRET_FIELD_NAMES: [&str; 19] = [
     "cookie",
     "set_cookie",
     "private_key",
+    "private_token",
 ];
 
 /// Trailing words that make a compound name a credential name.
@@ -627,7 +641,11 @@ fn redact_object_keys(
     true
 }
 
-fn redact_cli_json_value(value: &mut serde_json::Value, depth: usize) -> bool {
+fn redact_cli_json_value(
+    value: &mut serde_json::Value,
+    depth: usize,
+    mut report: Option<&mut ReportAcc>,
+) -> bool {
     if depth >= MAX_SERIALIZED_NESTING {
         // The remaining subtree was not inspected, so it cannot be treated as
         // safe. Replace it inside the parsed value to preserve every enclosing
@@ -636,18 +654,31 @@ fn redact_cli_json_value(value: &mut serde_json::Value, depth: usize) -> bool {
             return false;
         }
         *value = serde_json::Value::String("<redacted>".to_string());
+        if let Some(acc) = report {
+            acc.record_stage("contextual", 1);
+        }
         return true;
     }
     match value {
         serde_json::Value::Array(values) => {
             let mut changed = redact_cli_array(values);
+            if changed {
+                if let Some(acc) = report.as_deref_mut() {
+                    acc.record_stage("contextual", 1);
+                }
+            }
             for value in values {
-                changed |= redact_cli_json_value(value, depth + 1);
+                changed |= redact_cli_json_value(value, depth + 1, report.as_deref_mut());
             }
             changed
         }
         serde_json::Value::Object(values) => {
             let mut changed = redact_object_keys(values, depth);
+            if changed {
+                if let Some(acc) = report.as_deref_mut() {
+                    acc.record_stage("contextual", 1);
+                }
+            }
             for (key, value) in values.iter_mut() {
                 // A key that names a credential says what its value is, and it
                 // says so for every shape the value can take. Recursing instead
@@ -660,15 +691,18 @@ fn redact_cli_json_value(value: &mut serde_json::Value, depth: usize) -> bool {
                     if value.as_str() != Some("<redacted>") {
                         *value = serde_json::Value::String("<redacted>".to_string());
                         changed = true;
+                        if let Some(acc) = report.as_deref_mut() {
+                            acc.record_stage("secret_field", 1);
+                        }
                     }
                     continue;
                 }
-                changed |= redact_cli_json_value(value, depth + 1);
+                changed |= redact_cli_json_value(value, depth + 1, report.as_deref_mut());
             }
             changed
         }
         serde_json::Value::String(value) => {
-            let redacted = redact_value_at_depth(value, depth + 1);
+            let redacted = redact_value_at_depth_inner(value, depth + 1, report);
             if redacted == *value {
                 false
             } else {
@@ -683,21 +717,30 @@ fn redact_cli_json_value(value: &mut serde_json::Value, depth: usize) -> bool {
 /// Redacts an already-parsed JSON document, handing back `value` itself (the
 /// text it was parsed from) when nothing in it needed to change, so an
 /// unchanged document is never re-serialized.
-fn redact_parsed_json(value: &str, mut parsed: serde_json::Value, depth: usize) -> String {
-    if !redact_cli_json_value(&mut parsed, depth) {
+fn redact_parsed_json(
+    value: &str,
+    mut parsed: serde_json::Value,
+    depth: usize,
+    report: Option<&mut ReportAcc>,
+) -> String {
+    if !redact_cli_json_value(&mut parsed, depth, report) {
         return value.to_string();
     }
     serde_json::to_string(&parsed).unwrap_or_else(|_| value.to_string())
 }
 
-fn redact_serialized_cli_values_at_depth(value: &str, depth: usize) -> String {
+fn redact_serialized_cli_values_at_depth(
+    value: &str,
+    depth: usize,
+    report: Option<&mut ReportAcc>,
+) -> String {
     if depth >= MAX_SERIALIZED_NESTING {
         return value.to_string();
     }
     let Ok(parsed) = serde_json::from_str::<serde_json::Value>(value) else {
         return value.to_string();
     };
-    redact_parsed_json(value, parsed, depth)
+    redact_parsed_json(value, parsed, depth, report)
 }
 
 fn json_array_end(value: &str, start: usize) -> Option<usize> {
@@ -731,7 +774,11 @@ fn json_array_end(value: &str, start: usize) -> Option<usize> {
     None
 }
 
-fn redact_embedded_cli_arrays_at_depth(value: &str, depth: usize) -> Cow<'_, str> {
+fn redact_embedded_cli_arrays_at_depth<'a>(
+    value: &'a str,
+    depth: usize,
+    mut report: Option<&mut ReportAcc>,
+) -> Cow<'a, str> {
     // No bracket, no array: the scan below would copy the value unchanged.
     if !value.contains('[') {
         return Cow::Borrowed(value);
@@ -751,6 +798,7 @@ fn redact_embedded_cli_arrays_at_depth(value: &str, depth: usize) -> Cow<'_, str
         out.push_str(&redact_serialized_cli_values_at_depth(
             &value[start..end],
             depth,
+            report.as_deref_mut(),
         ));
         cursor = end;
     }
@@ -762,7 +810,48 @@ fn redact_embedded_cli_arrays_at_depth(value: &str, depth: usize) -> Cow<'_, str
     }
 }
 
+/// Summary returned by [`text_with_report`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RedactionReport {
+    /// The redacted text (identical to [`text`]).
+    pub text: String,
+    /// Number of redaction spans/rewrites applied across contextual and vendor
+    /// stages. Guaranteed `> 0` whenever `text != input`.
+    pub spans: usize,
+    /// Distinct rule/stage identifiers that fired.
+    pub kinds: Vec<String>,
+}
+
+#[derive(Default)]
+struct ReportAcc {
+    spans: usize,
+    kinds: Vec<String>,
+}
+
+impl ReportAcc {
+    fn record_kind(&mut self, kind: &str) {
+        if !self.kinds.iter().any(|existing| existing == kind) {
+            self.kinds.push(kind.to_string());
+        }
+    }
+
+    fn record_stage(&mut self, kind: &str, count: usize) {
+        if count > 0 {
+            self.spans += count;
+            self.record_kind(kind);
+        }
+    }
+}
+
 fn redact_value_at_depth(value: &str, depth: usize) -> String {
+    redact_value_at_depth_inner(value, depth, None)
+}
+
+fn redact_value_at_depth_inner(
+    value: &str,
+    depth: usize,
+    mut report: Option<&mut ReportAcc>,
+) -> String {
     // One parse per string. A JSON value was traversed structurally, including
     // recursively encoded strings, and is returned as that pass left it:
     // regexing its escaped serialization again can consume an inner closing
@@ -770,11 +859,26 @@ fn redact_value_at_depth(value: &str, depth: usize) -> String {
     // nesting cap is never parsed, and is treated as plain text.
     if depth < MAX_SERIALIZED_NESTING {
         if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(value) {
-            return redact_parsed_json(value, parsed, depth);
+            return redact_parsed_json(value, parsed, depth, report);
         }
     }
-    let arrays = redact_embedded_cli_arrays_at_depth(value, depth);
-    redact_userinfo_tokens(redact_vendor_tokens(redact_contextual(arrays)))
+    let arrays = redact_embedded_cli_arrays_at_depth(value, depth, report.as_deref_mut());
+    if let Some(acc) = report {
+        let before_ctx = arrays.into_owned();
+        let after_ctx = redact_contextual(Cow::Borrowed(&before_ctx));
+        if after_ctx.as_ref() != before_ctx.as_str() {
+            acc.record_stage("contextual", 1);
+        }
+        let after_vendor = redact_vendor_tokens(after_ctx, Some(acc));
+        let before_userinfo = after_vendor.into_owned();
+        let after_userinfo = redact_userinfo_tokens(Cow::Borrowed(&before_userinfo));
+        if after_userinfo != before_userinfo {
+            acc.record_stage("url_userinfo", 1);
+        }
+        after_userinfo
+    } else {
+        redact_userinfo_tokens(redact_vendor_tokens(redact_contextual(arrays), None))
+    }
 }
 
 /// Redacts every credential-shaped token or contextual secret in `text`.
@@ -784,7 +888,22 @@ fn redact_value_at_depth(value: &str, depth: usize) -> String {
 /// that a GitHub token was involved — while the secret itself does not reach
 /// the disk.
 pub fn text(value: &str) -> String {
-    redact_value_at_depth(value, 0)
+    redact_value_at_depth_inner(value, 0, None)
+}
+
+/// Redacts `value` through the same canonical contextual-first pipeline as
+/// [`text`] and returns a [`RedactionReport`] with span counts and rule kinds.
+pub fn text_with_report(value: &str) -> RedactionReport {
+    let mut acc = ReportAcc::default();
+    let redacted = redact_value_at_depth_inner(value, 0, Some(&mut acc));
+    if redacted != value && acc.spans == 0 {
+        acc.record_stage("contextual", 1);
+    }
+    RedactionReport {
+        text: redacted,
+        spans: acc.spans,
+        kinds: acc.kinds,
+    }
 }
 
 /// Whether `text` carries anything the secret gate would stop.
@@ -1094,6 +1213,7 @@ mod reference {
             .into_owned()
     }
 
+    #[allow(clippy::disallowed_methods)]
     fn redact_vendor_tokens(value: &str) -> String {
         // dc-redact defines a token boundary as whitespace, quote, or comma, but
         // its public helper returns only the first distinct value for one vendor
@@ -2331,6 +2451,7 @@ mod equivalence_tests {
         /// when dc-redact's detector finds nothing in it, its redactor
         /// returns it unchanged.
         #[test]
+        #[allow(clippy::disallowed_methods)]
         fn a_segment_dc_redact_does_not_detect_is_returned_unchanged(input in candidate()) {
             for segment in input.split(|ch: char| ch.is_whitespace() || matches!(ch, '"' | '\'' | ',')) {
                 if segment.is_empty() {
@@ -2733,6 +2854,67 @@ mod gate_tests {
             }
             assert_eq!(text(scalar), super::reference::text(scalar), "{scalar:?}");
         }
+    }
+
+    #[test]
+    fn redacts_jwe_tab_bearer_and_gitlab_private_token_with_report() {
+        let jwe = concat!(
+            "eyJhbGciOiJkaXIifQ..DUMMY_IV1234.",
+            "DUMMY_CIPHER.DUMMY_TAG123"
+        );
+        let jwe_report = text_with_report(&format!("token={jwe}"));
+        assert_eq!(jwe_report.text, text(&format!("token={jwe}")));
+        assert!(jwe_report.spans >= 1);
+        for leaked in ["DUMMY_IV1234", "DUMMY_CIPHER", "DUMMY_TAG123"] {
+            assert!(
+                !jwe_report.text.contains(leaked),
+                "leaked {leaked}: {}",
+                jwe_report.text
+            );
+        }
+
+        // Bare 5-segment JWE without a contextual prefix must also be scrubbed by dc-redact.
+        let bare_jwe_report = text_with_report(jwe);
+        assert_eq!(bare_jwe_report.text, text(jwe));
+        assert!(bare_jwe_report.spans >= 1);
+        for leaked in ["DUMMY_IV1234", "DUMMY_CIPHER", "DUMMY_TAG123"] {
+            assert!(
+                !bare_jwe_report.text.contains(leaked),
+                "leaked {leaked}: {}",
+                bare_jwe_report.text
+            );
+        }
+
+        // Tab-separated Authorization Bearer header.
+        let tab_header = "Authorization:\tBearer\tdummy_secret_token_value_123456";
+        let tab_report = text_with_report(tab_header);
+        assert_eq!(tab_report.text, text(tab_header));
+        assert!(tab_report.spans >= 1);
+        assert!(!tab_report.text.contains("dummy_secret_token_value_123456"));
+
+        // GitLab PRIVATE-TOKEN header (prefixed and unprefixed).
+        let gl_prefixed = "PRIVATE-TOKEN: glpat-DUMMY_TEST_TOKEN_123456";
+        let gl_prefixed_report = text_with_report(gl_prefixed);
+        assert_eq!(gl_prefixed_report.text, text(gl_prefixed));
+        assert!(gl_prefixed_report.spans >= 1);
+        assert!(!gl_prefixed_report.text.contains("DUMMY_TEST_TOKEN_123456"));
+
+        let gl_unprefixed = "PRIVATE-TOKEN: dummy_unprefixed_token_987654";
+        let gl_unprefixed_report = text_with_report(gl_unprefixed);
+        assert_eq!(gl_unprefixed_report.text, text(gl_unprefixed));
+        assert!(gl_unprefixed_report.spans >= 1);
+        assert!(!gl_unprefixed_report
+            .text
+            .contains("dummy_unprefixed_token_987654"));
+
+        // JSON field form for PRIVATE-TOKEN.
+        let gl_json = r#"{"PRIVATE-TOKEN":"dummy_unprefixed_token_987654"}"#;
+        let gl_json_report = text_with_report(gl_json);
+        assert_eq!(gl_json_report.text, text(gl_json));
+        assert!(gl_json_report.spans >= 1);
+        assert!(!gl_json_report
+            .text
+            .contains("dummy_unprefixed_token_987654"));
     }
 }
 

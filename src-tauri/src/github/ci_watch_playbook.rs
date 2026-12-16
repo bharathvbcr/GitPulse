@@ -327,7 +327,7 @@ fn pattern_matches(pattern: &str, value: &str) -> bool {
 /// Sanitizes an inline label (strips hidden/bidi chars and control chars).
 fn sanitize_inline_label(raw: &str) -> String {
     let (cleaned, _) = strip_bidi_and_control(raw, false);
-    dc_redact::redact_secrets(cleaned.trim())
+    crate::ledger::redact::text(cleaned.trim())
 }
 
 /// Strips bidi overrides/isolates (`Cf`/`Co`), ANSI CSI escapes, and unsafe
@@ -377,14 +377,13 @@ fn is_bidi_or_unsafe_format(c: char) -> bool {
 }
 
 /// Extracts high-signal failing lines from `raw_log`, strips bidi/control
-/// characters, scrubs secrets via `dc_redact`, bounds to `max_bytes`, and wraps
-/// in untrusted-content delimiters.
+/// characters, scrubs secrets via `ledger::redact::text_with_report`, bounds to
+/// `max_bytes`, and wraps in untrusted-content delimiters.
 pub fn extract_framed_log_snippet(raw_log: &str, max_bytes: usize) -> FramedCiLogSnippet {
     let (clean, stripped_bidi_and_control) = strip_bidi_and_control(raw_log, true);
-    let report = dc_redact::redact_secrets_report(&clean);
-    let contextual = crate::ledger::redact::text(&report.text);
-    let extra_redacted = usize::from(contextual != report.text);
-    let redacted_secrets = report.spans + extra_redacted;
+    let report = crate::ledger::redact::text_with_report(&clean);
+    let contextual = report.text;
+    let redacted_secrets = report.spans;
 
     // Prevent spoofed delimiter injection inside untrusted logs.
     let neutralized = contextual
@@ -604,5 +603,26 @@ mod tests {
             engine.evaluate(&wrong_branch),
             PlaybookEvaluation::Skip(PlaybookSkipReason::NoMatchingPlaybook)
         ));
+    }
+
+    #[test]
+    fn extract_framed_log_snippet_scrubs_multiline_pem_private_key_body() {
+        let raw_log = concat!(
+            "error: deployment failed while loading signing key\n",
+            "-----BEGIN RSA PRIVATE KEY-----\n",
+            "MIIE_DUMMY_KEY_LINE_1\n",
+            "MIIE_DUMMY_KEY_LINE_2\n",
+            "-----END RSA PRIVATE KEY-----\n",
+            "exit code 1\n"
+        );
+        let snippet = extract_framed_log_snippet(raw_log, 4096);
+        assert!(snippet.redacted_secrets >= 1);
+        for leaked in ["MIIE_DUMMY_KEY_LINE_1", "MIIE_DUMMY_KEY_LINE_2"] {
+            assert!(
+                !snippet.framed_text.contains(leaked),
+                "PEM body `{leaked}` leaked in:\n{}",
+                snippet.framed_text
+            );
+        }
     }
 }

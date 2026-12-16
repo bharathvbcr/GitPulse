@@ -150,6 +150,7 @@ fn refuse(id: &str, detail: impl std::fmt::Display) -> Error {
         message: format!(
             "legacy task {id} cannot become a workbench item: {detail}; the store was left as it was found"
         ),
+        cap: None,
     }
 }
 
@@ -265,6 +266,7 @@ pub(crate) fn retire(
             return Err(Error {
                 code: "store_error",
                 message: "foreign key enforcement is unavailable".into(),
+                cap: None,
             });
         }
         // A profile that does not exist yet is created and committed here. It
@@ -310,6 +312,7 @@ pub(crate) fn retire(
                 message: format!(
                     "the legacy tasks table was not retired because the schema could not be brought to version {known}: {detail}; the store was left as it was found"
                 ),
+                cap: None,
             })
     });
     match outcome {
@@ -346,6 +349,7 @@ fn archive(store: &Store, workbench_ready: bool) -> Result<Retired> {
             message: "rows were added to the legacy tasks table while it was being retired; \
                       the store was left as it was found, and the next open retires them"
                 .to_string(),
+            cap: None,
         });
     }
     if !rows.is_empty() {

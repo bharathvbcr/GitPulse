@@ -1446,3 +1446,42 @@ fn restore_turn_checkpoint_works_for_linked_worktree_without_detaching_head() {
         "refs/heads/other"
     );
 }
+
+#[test]
+fn diff_turn_checkpoint_scrubs_multiline_pem_and_five_segment_jwe() {
+    let dir = init();
+    let root = dir.path();
+    let pem = concat!(
+        "-----BEGIN RSA PRIVATE KEY-----\n",
+        "MIIE_DUMMY_KEY_LINE_1\n",
+        "MIIE_DUMMY_KEY_LINE_2\n",
+        "-----END RSA PRIVATE KEY-----\n"
+    );
+    let jwe = concat!(
+        "eyJhbGciOiJkaXIifQ..DUMMY_IV1234.",
+        "DUMMY_CIPHER.DUMMY_TAG123"
+    );
+    // Write into an already-tracked file so the diff includes both secrets.
+    std::fs::write(root.join("tracked.txt"), format!("{pem}jwe={jwe}\n")).unwrap();
+
+    let rig = rig(1_000_000);
+    let captured = take(&dir, &rig.cfg);
+    assert_eq!(captured.outcome, CaptureOutcome::Captured, "{captured:?}");
+    let id = captured.id.expect("checkpoint id");
+
+    let diff = diff_turn_checkpoint(&root.to_string_lossy(), &id, None).unwrap();
+    assert!(diff.redacted, "expected diff to report redaction");
+    for leaked in [
+        "MIIE_DUMMY_KEY_LINE_1",
+        "MIIE_DUMMY_KEY_LINE_2",
+        "DUMMY_IV1234",
+        "DUMMY_CIPHER",
+        "DUMMY_TAG123",
+    ] {
+        assert!(
+            !diff.patch.contains(leaked),
+            "secret `{leaked}` leaked in turn checkpoint diff:\n{}",
+            diff.patch
+        );
+    }
+}

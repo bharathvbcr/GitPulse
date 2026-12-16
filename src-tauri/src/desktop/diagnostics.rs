@@ -470,7 +470,7 @@ fn scrub_json_value(val: &mut Value, ctx: &RedactionContext, tally: &mut ScrubTa
 }
 
 /// Scrubs a single text string through home-path/username stripping, HTTP auth /
-/// URL-credential / query-token regexes, and `dc_redact::redact_secrets_report`.
+/// URL-credential / query-token regexes, and `ledger::redact::text_with_report`.
 pub fn scrub_diagnostics_text(input: &str, ctx: &RedactionContext) -> (String, usize, Vec<String>) {
     static PEM_BLOCK_RE: OnceLock<Regex> = OnceLock::new();
     static BEARER_RE: OnceLock<Regex> = OnceLock::new();
@@ -489,7 +489,7 @@ pub fn scrub_diagnostics_text(input: &str, ctx: &RedactionContext) -> (String, u
     });
     let auth_header_re = AUTH_HEADER_RE.get_or_init(|| {
         Regex::new(
-            r"(?i)\b(x-api-key|x-auth-token|x-access-token|authorization)\s*([:=])\s*[^\s,;]+",
+            r"(?i)\b(x-api-key|x-auth-token|x-access-token|private-token|authorization)\s*([:=])\s*[^\s,;]+",
         )
         .expect("valid header regex")
     });
@@ -592,14 +592,14 @@ pub fn scrub_diagnostics_text(input: &str, ctx: &RedactionContext) -> (String, u
         kinds.push("query_token".to_owned());
     }
 
-    // 5. Canonical dc-redact pass over every line.
-    let dc_report = dc_redact::redact_secrets_report(&text);
-    redactions += dc_report.spans;
-    for kind in dc_report.kinds {
-        kinds.push(kind.to_owned());
+    // 5. Canonical ledger::redact pass (contextual-first + dc-redact vendor tokens).
+    let report = crate::ledger::redact::text_with_report(&text);
+    redactions += report.spans;
+    for kind in report.kinds {
+        kinds.push(kind);
     }
 
-    (dc_report.text, redactions, kinds)
+    (report.text, redactions, kinds)
 }
 
 fn utc_now_iso8601() -> String {
@@ -937,5 +937,27 @@ mod tests {
             &RedactionContext::default(),
         );
         assert!(export_bundle_with_target(&bundle, Some("../escape.json")).is_err());
+    }
+
+    #[test]
+    fn scrubs_tab_separated_bearer_and_gitlab_private_token_headers() {
+        let ctx = RedactionContext::default();
+        let input = concat!(
+            "Authorization:\tBearer\tdummy_secret_token_value_123456\n",
+            "PRIVATE-TOKEN: glpat-DUMMY_TEST_TOKEN_123456\n",
+            "PRIVATE-TOKEN: dummy_unprefixed_token_987654\n",
+        );
+        let (scrubbed, count, _kinds) = scrub_diagnostics_text(input, &ctx);
+        assert!(count >= 3, "expected at least 3 redactions, got {count}");
+        for leaked in [
+            "dummy_secret_token_value_123456",
+            "DUMMY_TEST_TOKEN_123456",
+            "dummy_unprefixed_token_987654",
+        ] {
+            assert!(
+                !scrubbed.contains(leaked),
+                "leaked `{leaked}` in:\n{scrubbed}"
+            );
+        }
     }
 }

@@ -172,6 +172,7 @@ export const SECRET_FIELD_NAMES: readonly string[] = [
   "cookie",
   "set_cookie",
   "private_key",
+  "private_token",
 ];
 
 /**

@@ -259,7 +259,7 @@ pub fn sanitize_external_text(raw: &str, allow_newlines: bool, max_chars: usize)
         }
         cleaned.push(ch);
     }
-    let redacted = dc_redact::redact_secrets(cleaned.trim());
+    let redacted = crate::ledger::redact::text(cleaned.trim());
     redacted
         .chars()
         .take(max_chars)
@@ -475,5 +475,20 @@ mod tests {
         )
         .unwrap();
         assert!(has_configured_external_source(Some(dir.path())));
+    }
+
+    #[test]
+    fn sanitize_external_text_scrubs_five_segment_jwe() {
+        let jwe = concat!(
+            "eyJhbGciOiJkaXIifQ..DUMMY_IV1234.",
+            "DUMMY_CIPHER.DUMMY_TAG123"
+        );
+        let scrubbed = sanitize_external_text(&format!("Failed auth with {jwe}"), false, 512);
+        for leaked in ["DUMMY_IV1234", "DUMMY_CIPHER", "DUMMY_TAG123"] {
+            assert!(
+                !scrubbed.contains(leaked),
+                "JWE segment `{leaked}` leaked in: {scrubbed}"
+            );
+        }
     }
 }

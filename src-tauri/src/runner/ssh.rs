@@ -536,7 +536,7 @@ pub fn stderr_tail(stderr: &[u8]) -> String {
         .chars()
         .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
         .collect();
-    dc_redact::redact_secrets(clean.trim())
+    crate::ledger::redact::text(clean.trim())
 }
 
 /// What `ssh -G` printed: the first value of each option. `ssh -G` prints one
@@ -1178,5 +1178,21 @@ mod target_hash_tests {
         assert!(resolved_target_hash(b"user fake\nport 22\n").is_err());
         assert!(resolved_target_hash(b"").is_err());
         assert!(resolved_target_hash(b"hostname \nport 22\n").is_err());
+    }
+
+    #[test]
+    fn stderr_tail_scrubs_five_segment_jwe() {
+        let jwe = concat!(
+            "eyJhbGciOiJkaXIifQ..DUMMY_IV1234.",
+            "DUMMY_CIPHER.DUMMY_TAG123"
+        );
+        let stderr = format!("ssh: auth failed token={jwe}\n");
+        let scrubbed = stderr_tail(stderr.as_bytes());
+        for leaked in ["DUMMY_IV1234", "DUMMY_CIPHER", "DUMMY_TAG123"] {
+            assert!(
+                !scrubbed.contains(leaked),
+                "JWE segment `{leaked}` leaked in: {scrubbed}"
+            );
+        }
     }
 }
