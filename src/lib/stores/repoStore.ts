@@ -1006,6 +1006,45 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         (path) => invokeFn("cmd_delete_tag", { repoPath: path, tagName }),
         { target },
       ),
+    pushTag: async (
+      tagName: string,
+      remote?: string,
+      target?: MutationTarget | null,
+    ): Promise<MutationOutcome> => {
+      const session = target === undefined ? activeSession() : undefined;
+      const refused: MutationTarget | null =
+        target !== undefined ? target : session ? { tabId: session.id, path: session.path } : null;
+      const run = (allowSecrets: boolean, at: MutationTarget | null | undefined) =>
+        runMutating(
+          "tag-push",
+          [remote, tagName].filter(Boolean).join(" "),
+          (path) =>
+            invokeFn("cmd_push_tag", {
+              repoPath: path,
+              tagName,
+              ...(remote ? { remote } : {}),
+              ...(allowSecrets ? { allowSecrets } : {}),
+            }),
+          { target: at, expected: allowSecrets ? undefined : secretScanRefused },
+        );
+      return offerPushPastSecretScan(await run(false, target), () => run(true, refused));
+    },
+    deleteRemoteTag: async (
+      tagName: string,
+      remote?: string,
+      target?: MutationTarget | null,
+    ): Promise<MutationOutcome> =>
+      runMutating(
+        "tag-delete-remote",
+        [remote, tagName].filter(Boolean).join(" "),
+        (path) =>
+          invokeFn("cmd_delete_remote_tag", {
+            repoPath: path,
+            tagName,
+            ...(remote ? { remote } : {}),
+          }),
+        { target },
+      ),
     createFile: async (filePath: string, target?: MutationTarget | null) =>
       runMutating(
         "create",

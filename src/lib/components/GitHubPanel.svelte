@@ -207,7 +207,15 @@
   /** The pull request whose detail (view, review, merge) is open, if any. */
   let expandedPr = $state<number | null>(null);
   let creatingPr = $state(false);
-  const currentBranch = $derived($repoStore.branches.find((b) => b.is_current)?.name ?? null);
+  const currentBranchInfo = $derived(
+    $repoStore.branches.find((b) => !b.is_remote && b.is_current) ??
+      $repoStore.branches.find((b) => b.is_current) ??
+      null,
+  );
+  const currentBranch = $derived(currentBranchInfo?.name ?? null);
+  const currentBranchHasUpstream = $derived(
+    Boolean(currentBranchInfo?.upstream && !currentBranchInfo.is_gone),
+  );
   let actionError = $state<string | null>(null);
 
   /* --- narrowing ----------------------------------------------------------
@@ -1192,6 +1200,7 @@
               repoPath={$repoStore.currentPath}
               slug="{ctx.owner}/{ctx.repo}"
               headBranch={currentBranch}
+              hasUpstream={currentBranchHasUpstream}
               defaultBase={$repoStore.defaultBranch ?? "main"}
               onCreated={(message) => { creatingPr = false; void reloadThenNotice(message); }}
               onCancel={() => (creatingPr = false)}

@@ -316,6 +316,18 @@ fn every_judged_writer_runs_the_line_its_command_judged() {
     result.expect("delete tag");
     seen.assert_run_as_judged("delete tag", 1);
 
+    let (result, seen) = fx.observe(cmd_push_tag(repo.clone(), "annotated".into(), None, None));
+    result.expect("push tag");
+    seen.assert_run_as_judged("push tag", 1);
+
+    let (result, seen) = fx.observe(cmd_delete_remote_tag(
+        repo.clone(),
+        "annotated".into(),
+        None,
+    ));
+    result.expect("delete remote tag");
+    seen.assert_run_as_judged("delete remote tag", 1);
+
     let (result, seen) = fx.observe(cmd_publish_release(
         repo.clone(),
         "v1.0.0".into(),
@@ -371,6 +383,14 @@ fn a_blocked_ref_command_starts_no_mutating_child() {
     let (result, seen) = fx.observe(cmd_delete_tag(repo.clone(), "keep-tag".into()));
     assert_blocked(result);
     seen.assert_nothing_mutated("delete tag");
+
+    let (result, seen) = fx.observe(cmd_push_tag(repo.clone(), "keep-tag".into(), None, None));
+    assert_blocked(result);
+    seen.assert_nothing_mutated("push tag");
+
+    let (result, seen) = fx.observe(cmd_delete_remote_tag(repo.clone(), "keep-tag".into(), None));
+    assert_blocked(result);
+    seen.assert_nothing_mutated("delete remote tag");
 
     let (result, seen) = fx.observe(cmd_publish_release(
         repo.clone(),

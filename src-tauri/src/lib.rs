@@ -877,6 +877,8 @@ pub fn run() {
             cmd_claim_transfer,
             cmd_create_tag,
             cmd_delete_tag,
+            cmd_push_tag,
+            cmd_delete_remote_tag,
             cmd_publish_release,
             cmd_list_op_snapshots,
             cmd_undo_op_snapshot,

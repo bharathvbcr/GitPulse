@@ -2253,6 +2253,21 @@ Unset the local override with `git config --local --unset-all user.name` and \
         ])
     }
 
+    /// Git's argv for deleting exactly one tag on a remote, by its
+    /// fully-qualified ref so an ambiguous branch/tag name cannot delete a
+    /// remote branch. Names the remote, never its URL.
+    pub fn delete_remote_tag_argv(remote: &str, tag: &str) -> Result<Vec<String>, CommandError> {
+        validate_agent_ref_name(remote)?;
+        validate_short_ref_name(tag)?;
+        Ok(vec![
+            "git".into(),
+            "push".into(),
+            remote.into(),
+            "--delete".into(),
+            format!("refs/tags/{tag}"),
+        ])
+    }
+
     const STACKS_FILE_NAME: &'static str = "stacks.json";
     const STACKS_LOCK_NAME: &'static str = "stacks.lock";
     const STACKS_FILE_CAP: usize = 4 * 1024 * 1024;
@@ -3386,6 +3401,57 @@ Unset the local override with `git config --local --unset-all user.name` and \
         crate::engine::remotes::require_configured(&repo, remote)?;
         let argv = Self::push_tag_argv(remote, tag)?;
         guard_pushed_secrets(&repo, Some(remote), PushRefs::Tag(tag), secrets)?;
+        git_text_network(&repo, &Self::argv_refs(&argv)[1..])
+    }
+
+    /// Resolves the remote for a tag operation: the caller's explicit remote
+    /// when provided, or the repository's default remote (`checkout.defaultRemote`
+    /// if configured, `origin` if present, else the sole configured remote).
+    pub fn resolve_tag_remote(
+        repo_path: &str,
+        remote: Option<&str>,
+    ) -> Result<String, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        if let Some(name) = remote.map(str::trim).filter(|r| !r.is_empty()) {
+            validate_agent_ref_name(name)?;
+            crate::engine::remotes::require_configured(&repo, name)?;
+            return Ok(name.to_string());
+        }
+        let remotes = crate::engine::remotes::list_names(&repo)?;
+        if remotes.is_empty() {
+            return Err(PUSH_NO_REMOTES.into());
+        }
+        if let Some(configured) = config_get_exact(&repo, "checkout.defaultRemote")? {
+            if remotes.contains(&configured) {
+                return Ok(configured);
+            }
+        }
+        if remotes.iter().any(|r| r == "origin") {
+            return Ok("origin".into());
+        }
+        if let [only] = remotes.as_slice() {
+            return Ok(only.clone());
+        }
+        Err(format!(
+            "Waylode cannot choose among remotes {} — specify one for this tag action.",
+            remotes.join(", ")
+        )
+        .into())
+    }
+
+    /// Deletes exactly one tag ref on `remote`, leaving any local tag untouched.
+    pub fn delete_remote_tag(
+        repo_path: &str,
+        remote: &str,
+        tag: &str,
+    ) -> Result<String, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let _repo_lock = repo_mutation_lock(&repo);
+        let _guard = _repo_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::engine::remotes::require_configured(&repo, remote)?;
+        let argv = Self::delete_remote_tag_argv(remote, tag)?;
         git_text_network(&repo, &Self::argv_refs(&argv)[1..])
     }
 
@@ -9696,6 +9762,12 @@ mod tests {
                     "push_tag",
                     forced("push", &|| GitWriter::push_tag(&path, target, "v1")),
                 ),
+                (
+                    "delete_remote_tag",
+                    forced("push", &|| {
+                        GitWriter::delete_remote_tag(&path, target, "v1")
+                    }),
+                ),
             ];
             for (what, result) in results {
                 let err = result.expect_err(what);
@@ -9710,6 +9782,85 @@ mod tests {
         }
         assert_eq!(refs_snapshot(repo.path()), before);
         assert_eq!(refs_snapshot(other.path()), other_before);
+    }
+
+    #[test]
+    fn delete_remote_tag_argv_validates_remote_and_tag() {
+        assert_eq!(
+            GitWriter::delete_remote_tag_argv("origin", "v1.2.3").unwrap(),
+            vec!["git", "push", "origin", "--delete", "refs/tags/v1.2.3"]
+        );
+        assert!(GitWriter::delete_remote_tag_argv("origin", "refs/heads/v1").is_err());
+        assert!(GitWriter::delete_remote_tag_argv("origin", "-f").is_err());
+        assert!(GitWriter::delete_remote_tag_argv("-origin", "v1").is_err());
+        assert!(GitWriter::delete_remote_tag_argv("origin", "").is_err());
+    }
+
+    #[test]
+    fn delete_remote_tag_deletes_remote_ref_without_touching_local_tag() {
+        let origin = init_bare();
+        let repo = init_repo_with_commit();
+        git_in(
+            repo.path(),
+            &["remote", "add", "origin", origin.path().to_str().unwrap()],
+        );
+        git_in(repo.path(), &["tag", "v1.0.0"]);
+        GitWriter::push_tag(&repo_path(&repo), "origin", "v1.0.0").expect("push tag");
+        assert!(refs_snapshot(origin.path())
+            .iter()
+            .any(|(r, _)| r == "refs/tags/v1.0.0"));
+
+        GitWriter::delete_remote_tag(&repo_path(&repo), "origin", "v1.0.0")
+            .expect("delete remote tag");
+
+        assert!(!refs_snapshot(origin.path())
+            .iter()
+            .any(|(r, _)| r == "refs/tags/v1.0.0"));
+        assert!(
+            refs_snapshot(repo.path())
+                .iter()
+                .any(|(r, _)| r == "refs/tags/v1.0.0"),
+            "local tag must remain intact after deleting the remote tag"
+        );
+    }
+
+    #[test]
+    fn resolve_tag_remote_prefers_explicit_then_default_remote() {
+        let origin = init_bare();
+        let beta = init_bare();
+        let repo = init_repo_with_commit();
+        let path = repo_path(&repo);
+
+        // No remotes configured.
+        assert!(GitWriter::resolve_tag_remote(&path, None).is_err());
+
+        // Sole remote is chosen automatically.
+        git_in(
+            repo.path(),
+            &["remote", "add", "beta", beta.path().to_str().unwrap()],
+        );
+        assert_eq!(GitWriter::resolve_tag_remote(&path, None).unwrap(), "beta");
+
+        // Adding origin makes origin the default when checkout.defaultRemote is unset.
+        git_in(
+            repo.path(),
+            &["remote", "add", "origin", origin.path().to_str().unwrap()],
+        );
+        assert_eq!(
+            GitWriter::resolve_tag_remote(&path, None).unwrap(),
+            "origin"
+        );
+
+        // checkout.defaultRemote overrides origin.
+        git_in(repo.path(), &["config", "checkout.defaultRemote", "beta"]);
+        assert_eq!(GitWriter::resolve_tag_remote(&path, None).unwrap(), "beta");
+
+        // Explicit remote overrides config.
+        assert_eq!(
+            GitWriter::resolve_tag_remote(&path, Some("origin")).unwrap(),
+            "origin"
+        );
+        assert!(GitWriter::resolve_tag_remote(&path, Some("missing")).is_err());
     }
 
     #[test]

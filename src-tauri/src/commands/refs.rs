@@ -220,6 +220,52 @@ pub async fn cmd_delete_tag(repo_path: String, tag_name: String) -> Result<Guard
     .await
 }
 
+/// Pushes a single local tag ref (`refs/tags/<tag>`) to the specified or
+/// default remote after command-gate approval and secret-scan checks.
+/// `allow_secrets` is the user's explicit "Push anyway" override after a
+/// secret-scan refusal.
+#[tauri::command(async)]
+pub async fn cmd_push_tag(
+    repo_path: String,
+    tag_name: String,
+    remote: Option<String>,
+    allow_secrets: Option<bool>,
+) -> Result<Guarded<String>, IpcError> {
+    off_thread(move || {
+        crate::engine::process::mark_user_action(&repo_path);
+        let remote = GitWriter::resolve_tag_remote(&repo_path, remote.as_deref())?;
+        let argv = GitWriter::push_tag_argv(&remote, &tag_name)?;
+        let policy = guard(&repo_path, &GitWriter::argv_refs(&argv))?;
+        let output = GitWriter::push_tag_with_policy(
+            &repo_path,
+            &remote,
+            &tag_name,
+            super::staging::secret_policy(allow_secrets),
+        )?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
+/// Deletes a single tag ref (`refs/tags/<tag>`) on the specified or default
+/// remote after command-gate approval. Leaves any local tag untouched.
+#[tauri::command(async)]
+pub async fn cmd_delete_remote_tag(
+    repo_path: String,
+    tag_name: String,
+    remote: Option<String>,
+) -> Result<Guarded<String>, IpcError> {
+    off_thread(move || {
+        crate::engine::process::mark_user_action(&repo_path);
+        let remote = GitWriter::resolve_tag_remote(&repo_path, remote.as_deref())?;
+        let argv = GitWriter::delete_remote_tag_argv(&remote, &tag_name)?;
+        let policy = guard(&repo_path, &GitWriter::argv_refs(&argv))?;
+        let output = GitWriter::delete_remote_tag(&repo_path, &remote, &tag_name)?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
 /// Creates (or resumes) an annotated release tag and pushes exactly that tag.
 /// Both commands are policy-checked before the first mutation, so a refusal
 /// cannot strand a tag created by a previously unchecked second step.

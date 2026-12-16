@@ -273,6 +273,28 @@ describe("BranchList tags", () => {
     expect(source).toContain("repoStore.createTag");
     expect(source).toContain('aria-label="Create tag"');
   });
+
+  it("offers Push tag and Delete remote tag in the tag context menu", () => {
+    const tagMenuStart = source.indexOf("{:else if menu.tag}");
+    expect(tagMenuStart).toBeGreaterThan(-1);
+    const tagMenu = source.slice(tagMenuStart, source.indexOf("{/if}", tagMenuStart));
+
+    expect(tagMenu).toContain("Push tag");
+    expect(tagMenu).toContain("runPushTag(t)");
+    expect(tagMenu).toContain("Delete remote tag…");
+    expect(tagMenu).toContain("runDeleteRemoteTag(t)");
+
+    const deleteRemoteBody = functionBody(source, "runDeleteRemoteTag");
+    expect(deleteRemoteBody).toContain("askConfirm(");
+    expect(deleteRemoteBody).toContain("tag.name");
+    expect(deleteRemoteBody).toContain("${remote}");
+    expect(deleteRemoteBody).toContain("local tag will not be deleted");
+    expect(deleteRemoteBody).toContain("repoStore.deleteRemoteTag(tag.name, remote, target)");
+
+    const pushTagBody = functionBody(source, "runPushTag");
+    expect(pushTagBody).toContain("repoStore.pushTag(tag.name, undefined, target)");
+    expect(pushTagBody).toContain("reportFailure(");
+  });
 });
 
 describe("BranchList pin persistence via branches/pins", () => {
@@ -673,6 +695,7 @@ describe("BranchList mutation contract", () => {
   it.each([
     ["runCreateTag", "repoStore.createTag(trimmed, at?.commitId, undefined, target)"],
     ["runDeleteTag", "repoStore.deleteTag(tag.name, target)"],
+    ["runDeleteRemoteTag", "repoStore.deleteRemoteTag(tag.name, remote, target)"],
     ["runRename", "repoStore.renameBranch(branch.name, trimmed, target)"],
     ["runDelete", "repoStore.deleteBranch(branch.name, false, target)"],
   ])("%s names its repository before the prompt and keeps the outcome", (name, call) => {

@@ -4043,6 +4043,54 @@ describe("repoStore tag actions", () => {
     expect(outcome.ok).toBe(true);
     expect(calls[0]).toEqual({ repoPath: "/r/a", tagName: "v1.0.0" });
   });
+
+  it("pushes a tag through cmd_push_tag and offers secret-scan override", async () => {
+    toastStore.clear();
+    const calls: Record<string, unknown>[] = [];
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_push_tag: async (_cmd, args) => {
+          calls.push(args ?? {});
+          if (!args?.allowSecrets) {
+            throw { kind: "secret_scan_blocked", message: "Push blocked: secret found in config.ts:4" };
+          }
+          return { policy: null, output: "pushed" } as never;
+        },
+      }),
+    );
+    await store.openRepo("/r/a");
+    const first = await store.pushTag("v1.0.0", "origin");
+    expect(first.ok).toBe(false);
+    expect(first.surfaced).toBe(true);
+    expect(calls[0]).toEqual({ repoPath: "/r/a", tagName: "v1.0.0", remote: "origin" });
+
+    const toast = get(toastStore).find((t) => t.action?.label === "Push anyway");
+    expect(toast).toBeDefined();
+    await toast!.action!.onClick();
+    expect(calls[1]).toEqual({
+      repoPath: "/r/a",
+      tagName: "v1.0.0",
+      remote: "origin",
+      allowSecrets: true,
+    });
+    toastStore.clear();
+  });
+
+  it("deletes a remote tag through cmd_delete_remote_tag", async () => {
+    const calls: Record<string, unknown>[] = [];
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_delete_remote_tag: async (_cmd, args) => {
+          calls.push(args ?? {});
+          return { policy: null, output: "deleted" } as never;
+        },
+      }),
+    );
+    await store.openRepo("/r/a");
+    const outcome = await store.deleteRemoteTag("v1.0.0", "origin");
+    expect(outcome.ok).toBe(true);
+    expect(calls[0]).toEqual({ repoPath: "/r/a", tagName: "v1.0.0", remote: "origin" });
+  });
 });
 
 describe("repoStore stash actions", () => {

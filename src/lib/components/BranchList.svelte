@@ -703,6 +703,47 @@
     reportFailure(outcome, "Couldn't delete the tag");
   }
 
+  async function runPushTag(tag: TagInfo) {
+    closeMenu();
+    const target = repoStore.captureTarget();
+    const outcome = await repoStore.pushTag(tag.name, undefined, target);
+    if (!reportFailure(outcome, "Couldn't push the tag")) return;
+    toastStore.success(`Pushed tag ${tag.name}.`);
+  }
+
+  async function runDeleteRemoteTag(tag: TagInfo) {
+    closeMenu();
+    const target = repoStore.captureTarget();
+    let remote: string | null = null;
+    try {
+      const { remotes } = await repoStore.listRemotes();
+      if (remotes.length === 0) {
+        toastStore.error("No remote is configured for this repository.");
+        return;
+      }
+      remote = remotes.find((r) => r.is_default)?.name ?? (remotes.length === 1 ? remotes[0].name : null);
+      if (!remote) {
+        toastStore.error(
+          `Cannot choose a default remote among ${remotes.map((r) => r.name).join(", ")}.`,
+        );
+        return;
+      }
+    } catch (err) {
+      toastStore.error(describeError(err, "repo"));
+      return;
+    }
+    const ok = await askConfirm({
+      title: "Delete remote tag",
+      message: `Delete tag ${tag.name} on remote ${remote}? The local tag will not be deleted.`,
+      confirmLabel: "Delete remote tag",
+      destructive: true,
+    });
+    if (!ok) return;
+    const outcome = await repoStore.deleteRemoteTag(tag.name, remote, target);
+    if (!reportFailure(outcome, "Couldn't delete the remote tag")) return;
+    toastStore.success(`Deleted remote tag ${tag.name} from ${remote}.`);
+  }
+
   async function runRename(branch: BranchInfo) {
     closeMenu();
     const target = repoStore.captureTarget();
@@ -1627,12 +1668,22 @@
       <button role="menuitem" class="gp-menu-item" onclick={() => void copyText(t.name)}>
         <Copy size={12} /> Copy name
       </button>
+      <button role="menuitem" class="gp-menu-item" onclick={() => void runPushTag(t)}>
+        <Upload size={12} /> Push tag
+      </button>
       <button
         role="menuitem"
         class="gp-menu-item text-danger"
         onclick={() => void runDeleteTag(t)}
       >
         <Trash2 size={12} /> Delete…
+      </button>
+      <button
+        role="menuitem"
+        class="gp-menu-item text-danger"
+        onclick={() => void runDeleteRemoteTag(t)}
+      >
+        <Trash2 size={12} /> Delete remote tag…
       </button>
     {/if}
   </div>
