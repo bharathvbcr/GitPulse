@@ -76,8 +76,8 @@ pub(crate) struct FileIdentity {
 /// it: its callers (ref listings, signing fingerprints) are bounded by a TTL
 /// and rely on an in-place rewrite with a restored mtime being a hit, which a
 /// ctime would turn into a miss.
-// Stamped only by the shortstat stamp (unix); elsewhere nothing builds one.
-#[cfg_attr(not(unix), allow(dead_code))]
+// Stamped by the shortstat stamp (unix and windows); elsewhere nothing builds one.
+#[cfg_attr(not(any(unix, windows)), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct ChangeStamp {
     identity: FileIdentity,
@@ -96,18 +96,33 @@ impl ChangeStamp {
         }
     }
 
+    #[cfg(windows)]
+    pub(crate) fn of(meta: &std::fs::Metadata) -> Self {
+        Self {
+            identity: FileIdentity::of(meta),
+            device: 0,
+            changed: None,
+        }
+    }
+
     /// Stamp of `path`, following symlinks; `None` when it cannot be read.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) fn at(path: &Path) -> Option<Self> {
         std::fs::metadata(path).ok().map(|meta| Self::of(&meta))
     }
 
     /// The newest timestamp the stamp carries: what a racy-window check
-    /// compares against "now". `None` unless it carries both of them, because
-    /// a stamp without a change time cannot prove "unchanged".
+    /// compares against "now". On unix, `None` unless it carries both mtime
+    /// and ctime; on Windows, uses `FileIdentity`'s mtime (bounded by
+    /// `DIFF_STAMP_TTL`).
     #[cfg(unix)]
     pub(crate) fn newest_timestamp(&self) -> Option<SystemTime> {
         Some(self.identity.modified?.max(self.changed?))
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn newest_timestamp(&self) -> Option<SystemTime> {
+        self.identity.modified
     }
 }
 
@@ -163,6 +178,14 @@ pub(crate) fn user_config_paths() -> Vec<PathBuf> {
         paths.push(home.join(".gitconfig"));
         paths.push(home.join(".config").join("git").join("config"));
     }
+    #[cfg(windows)]
+    if let Some(profile) = std::env::var_os("USERPROFILE")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+    {
+        paths.push(profile.join(".gitconfig"));
+        paths.push(profile.join(".config").join("git").join("config"));
+    }
     if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from) {
         paths.push(xdg.join("git").join("config"));
     }
@@ -170,6 +193,13 @@ pub(crate) fn user_config_paths() -> Vec<PathBuf> {
         if let Some(path) = std::env::var_os(var).filter(|value| !value.is_empty()) {
             paths.push(PathBuf::from(path));
         }
+    }
+    #[cfg(windows)]
+    if let Some(program_data) = std::env::var_os("PROGRAMDATA")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+    {
+        paths.push(program_data.join("Git").join("config"));
     }
     for system in [
         "/etc/gitconfig",

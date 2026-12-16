@@ -3549,5 +3549,59 @@ Ref/HEAD/graph-read shapes: **201 processes (58.1% of count, 625.0 ms = 31.3% of
 - `rev-parse HEAD`: **0** idle and active.
 - `worktree --porcelain -z`: **36 -> 0** idle, **36 -> 0** active.
 - Total spawns over 12 refreshes: **715 -> 174** idle (-75.7%), **1,073 -> 346** active (-67.8%).
-- Remaining active ref/metadata spawns are dominated by `for-each-ref` (93 spawns, 313.0 ms across both format shapes), `remote` (60 spawns, 68.5 ms), and `config --list -z` (36 spawns, 36.9 ms), while `diff --shortstat` remains the single largest wall-time contributor (85 spawns, 1,166.3 ms = 58.5% of active git wall). This baseline clarifies that `for-each-ref` and `remote` remain deliberately on `ref_cache::git_text` for now and are the next candidates if active ref-spawn reduction is revisited.
+- Remaining active ref/metadata spawns are dominated by `for-each-ref` (93 spawns, 313.0 ms across both format shapes), `remote` (60 spawns, 68.5 ms), and `config --list -z` (36 spawns, 36.9 ms), while `diff --shortstat` remains the single largest wall-time contributor (85 spawns, 1,166.3 ms = 58.5% of active git wall). Note: `for-each-ref` was on `ref_cache::git_text`, whereas `remote` in `default_remote_from` was calling uncached `git_text(repo, &["remote"])` whenever `configured.is_empty()` even with no legacy `.git/remotes` or `.git/branches` entries.
+
+## 2026-12-16: shortstat diffs, ref listings, and cached config reads moved to `gix_pool`
+
+Benches:
+- `cargo bench --manifest-path src-tauri/Cargo.toml --bench git_inprocess_reads` (release/bench profile, Linux 4-CPU host, load avg 1.9 on 4 CPUs = 0.5x; same 600-file, 61-commit, 18-worktree, 120-branch, 30-tag fixture; 12 refreshes per scenario after warm-up).
+- `cargo bench --manifest-path src-tauri/Cargo.toml --bench churn_spawns` (release/bench profile, Linux 4-CPU host, load avg 3.8 on 4 CPUs = 1.0x; 32 branches, 1 commit ahead each, unrelated empty commit on `main`).
+
+What changed since the 2026-12-10 baseline:
+- `default_remote_from` skips `git remote` unless `has_legacy_remotes(repo)` is true, and routes legacy-remote lookups through `ref_cache::git_text` on `Reads::Cached`.
+- `DiffStamp::capture` is enabled on Windows using `FileIdentity` (creation time, size, mtime), Windows user config/attributes paths, and `DIFF_STAMP_TTL` (60 s).
+- `MAX_POOLED_REPOS` raised from 32 to 64 in `engine::gix_pool` to match `MAX_DIRTY_SCANS` (64) and `MAX_DIFF_STAMPS` (64).
+- Added warm `gix_pool` in-process readers (with exact `git_cli` fallbacks) for `branch_stats_within` ref enumeration (`list_refs_for_prefixes`), cached `config_snapshot_with` (`config_snapshot`, keeping `Reads::Fresh` on `git config --list -z`), `measure_diff_stat` (`measure_worktree_shortstat`), and `compute_branch_churn` (`measure_branch_churn_shortstat`).
+
+### `git_inprocess_reads` — Idle (45 processes, 3.8 per refresh, 233.5 ms git wall over 12 refreshes, 0 nested)
+
+| rank | by count | n | total wall | each |
+| --- | --- | --- | --- | --- |
+| 1 | `for-each-ref --format=%(refname)%00%(objectname)` | 25 | 37.0 ms | 1.48 ms |
+| 2 | `for-each-ref --format=%(HEAD)%00%(refname)%00%(objectname)%00...` | 5 | 93.8 ms | 18.77 ms |
+| 3 | `for-each-ref --format=%(refname)%00%(ahead-behind:...)` | 5 | 24.1 ms | 4.83 ms |
+| 4 | `log ... --all` | 5 | 40.4 ms | 8.07 ms |
+| 5 | `tag -l --sort=-creatordate ...` | 5 | 38.2 ms | 7.63 ms |
+
+Ref/HEAD/graph-read shapes: **35 processes (77.8% of count, 155.0 ms = 66.4% of wall)**.
+
+### `git_inprocess_reads` — Active (153 processes, 12.8 per refresh, 825.0 ms git wall over 12 refreshes, 0 nested)
+
+| rank | by count | n | total wall | each |
+| --- | --- | --- | --- | --- |
+| 1 | `for-each-ref --format=%(refname)%00%(objectname)` | 69 | 101.2 ms | 1.47 ms |
+| 2 | `for-each-ref --format=%(HEAD)%00%(refname)%00%(objectname)%00...` | 12 | 237.8 ms | 19.81 ms |
+| 3 | `log ... --all` | 12 | 101.6 ms | 8.47 ms |
+| 4 | `merge-base --is-ancestor` | 12 | 45.1 ms | 3.76 ms |
+| 5 | `rev-list --left-right --count` | 12 | 48.0 ms | 4.00 ms |
+
+By total wall time: `for-each-ref --format=%(HEAD)...` (12 x 237.8 ms), `log ... --all` (12 x 101.6 ms), `for-each-ref --format=%(refname)%00%(objectname)` (69 x 101.2 ms), `tag -l --sort=-creatordate ...` (12 x 96.6 ms), `rev-list --left-right --count` (12 x 48.0 ms).
+
+Ref/HEAD/graph-read shapes: **129 processes (84.3% of count, 626.8 ms = 76.0% of wall)**.
+
+### Delta vs 2026-12-10 baseline (`git_inprocess_reads`)
+
+- `diff --no-ext-diff --no-textconv --shortstat`: **72 -> 0** idle (-984.8 ms), **85 -> 0** active (-1,166.3 ms).
+- `remote`: **20 -> 0** idle (-21.9 ms), **60 -> 0** active (-68.5 ms).
+- `config --list -z`: **32 -> 0** idle (-33.1 ms), **36 -> 0** active (-36.9 ms).
+- `for-each-ref --format=%(refname)%00%(objectname)`: **30 -> 25** idle (-6.9 ms), **81 -> 69** active (-18.4 ms).
+- Total spawns over 12 refreshes: **174 -> 45** idle (-74.1%), **346 -> 153** active (-55.8%).
+- Total git wall over 12 refreshes: **1,252.0 ms -> 233.5 ms** idle (-81.3%), **1,995.1 ms -> 825.0 ms** active (-58.6%).
+
+### `churn_spawns`
+
+| row | n | min | p50 | p95 | max | counters |
+| --- | --- | --- | --- | --- | --- | --- |
+| `branch_stats after a default-branch advance unrelated to 32 branches` | 9 | 23.48 ms | 23.90 ms | 24.55 ms | 24.55 ms | `branches=32`, `shortstat=0`, `merge_base=1`, `ahead_behind=1`, `git_processes=4` (down from 13) |
+
 

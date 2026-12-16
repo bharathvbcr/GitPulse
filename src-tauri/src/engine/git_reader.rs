@@ -838,16 +838,22 @@ impl GitReader {
         // Cheap listing only: refnames and tips, no history walks here.
         // Refnames and object ids cannot contain NULs, so %00 fields stay
         // aligned where \x01 could be split by hostile ref-adjacent content.
-        let stdout = ref_cache::git_text(
+        let stdout = match crate::engine::gix_pool::list_refs_for_prefixes(
             &repo,
-            BRANCH_NAMESPACES,
-            &[
-                "for-each-ref",
-                "--format=%(refname)%00%(objectname)",
-                "refs/heads/",
-                "refs/remotes/",
-            ],
-        )?;
+            &["refs/heads/", "refs/remotes/"],
+        )? {
+            Some(listing) => listing,
+            None => ref_cache::git_text(
+                &repo,
+                BRANCH_NAMESPACES,
+                &[
+                    "for-each-ref",
+                    "--format=%(refname)%00%(objectname)",
+                    "refs/heads/",
+                    "refs/remotes/",
+                ],
+            )?,
+        };
 
         let mut local_names: Vec<String> = Vec::new();
         let mut targets: Vec<BranchStatTarget> = Vec::new();
@@ -3924,7 +3930,7 @@ fn default_remote_from(
     let configured = configured_remotes(&config);
     if let Some(named) = config.get("checkout.defaultremote") {
         let trimmed = named.trim();
-        if names_a_remote(repo, &configured, trimmed, &mut unread) {
+        if names_a_remote(repo, reads, &configured, trimmed, &mut unread) {
             return (trimmed.to_string(), unread);
         }
     }
@@ -3938,15 +3944,19 @@ fn default_remote_from(
     if let Some(branch) = branch.filter(|branch| !branch.is_empty()) {
         if let Some(upstream) = config.get(&format!("branch.{branch}.remote")) {
             let trimmed = upstream.trim();
-            if names_a_remote(repo, &configured, trimmed, &mut unread) {
+            if names_a_remote(repo, reads, &configured, trimmed, &mut unread) {
                 return (trimmed.to_string(), unread);
             }
         }
     }
-    let names: Vec<String> = if configured.is_empty() || has_legacy_remotes(repo) {
+    let names: Vec<String> = if has_legacy_remotes(repo) {
         // `git remote` also lists `.git/remotes` and `.git/branches` entries,
         // which no config key names; only it can count those.
-        match git_text(repo, &["remote"]) {
+        let remotes_res = match reads {
+            Reads::Cached => ref_cache::git_text(repo, &[], &["remote"]),
+            Reads::Fresh => git_text(repo, &["remote"]),
+        };
+        match remotes_res {
             Ok(remotes) => remotes
                 .lines()
                 .map(str::trim)
@@ -3974,6 +3984,7 @@ fn default_remote_from(
 /// entries, is checked against `git remote`, which alone counts those.
 fn names_a_remote(
     repo: &Path,
+    reads: Reads,
     configured: &[String],
     name: &str,
     unread: &mut Option<CommandError>,
@@ -3987,7 +3998,11 @@ fn names_a_remote(
     if !has_legacy_remotes(repo) {
         return false;
     }
-    match git_text(repo, &["remote"]) {
+    let remotes_res = match reads {
+        Reads::Cached => ref_cache::git_text(repo, &[], &["remote"]),
+        Reads::Fresh => git_text(repo, &["remote"]),
+    };
+    match remotes_res {
         Ok(remotes) => remotes.lines().any(|remote| remote.trim() == name),
         Err(error) => {
             unread.get_or_insert(error);
@@ -4039,6 +4054,11 @@ fn config_snapshot_with(
     repo: &Path,
     reads: Reads,
 ) -> Result<HashMap<String, String>, CommandError> {
+    if reads == Reads::Cached {
+        if let Some(snapshot) = crate::engine::gix_pool::config_snapshot(repo)? {
+            return Ok(snapshot);
+        }
+    }
     let args = ["config", "--list", "-z"];
     let text = match reads {
         Reads::Cached => ref_cache::git_text(repo, &[], &args)?,
@@ -5323,10 +5343,20 @@ fn compute_branch_churn(
         return Some(ZERO_CHURN);
     }
     let spec = format!("{}...{}", base, branch);
-    let mut args: Vec<&str> = pin.into_iter().collect();
-    args.extend(["diff", "--shortstat", spec.as_str()]);
-    let shortstat = git_text(repo, &args).ok()?;
-    let churn = DiffChurn::parse_shortstat(&shortstat);
+    let churn = match crate::engine::gix_pool::measure_branch_churn_shortstat(repo, base, branch) {
+        Ok(Some((files_changed, additions, deletions))) => DiffChurn {
+            additions,
+            deletions,
+            files_changed,
+        },
+        Ok(None) => {
+            let mut args: Vec<&str> = pin.into_iter().collect();
+            args.extend(["diff", "--shortstat", spec.as_str()]);
+            let shortstat = git_text(repo, &args).ok()?;
+            DiffChurn::parse_shortstat(&shortstat)
+        }
+        Err(_) => return None,
+    };
     let (ahead, behind) = match counts {
         Some(known) => known,
         None => {
@@ -16564,8 +16594,8 @@ __GP_PULSE__\0def456\0abc123\x001700000100\0second\0Ada\0ada@example.com\0\0\
         assert_eq!(resolve_default_remote(&repo), "upstream");
         assert_eq!(
             config_reads() - before,
-            1,
-            "one config listing, no `git remote`"
+            0,
+            "in-process config read, no `git config` or `git remote` spawn"
         );
 
         git_in(&repo, &["config", "branch.Feature.remote", "fork.example"]);

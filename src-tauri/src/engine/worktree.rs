@@ -2317,8 +2317,49 @@ pub enum ScanDepth {
 
 /// Measures uncommitted line insertions/deletions in a worktree.
 pub fn measure_diff_stat(dir: &Path) -> Option<WorktreeDiffStat> {
-    let stdout = git_text(dir, &["diff", "HEAD", "--shortstat"]).ok()?;
-    parse_shortstat(&stdout)
+    match crate::engine::gix_pool::measure_worktree_shortstat(dir) {
+        Ok(Some((files_changed, insertions, deletions))) => {
+            #[cfg(test)]
+            shortstat_reads::record(dir);
+            Some(WorktreeDiffStat {
+                files_changed,
+                insertions,
+                deletions,
+            })
+        }
+        Ok(None) => {
+            let stdout = git_text(dir, &["diff", "HEAD", "--shortstat"]).ok()?;
+            parse_shortstat(&stdout)
+        }
+        Err(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod shortstat_reads {
+    use crate::engine::process::canonicalize_plain;
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, OnceLock, PoisonError};
+
+    fn log() -> &'static Mutex<HashMap<PathBuf, usize>> {
+        static LOG: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
+        LOG.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn key(dir: &Path) -> PathBuf {
+        canonicalize_plain(dir).unwrap_or_else(|_| dir.to_path_buf())
+    }
+
+    pub(super) fn record(dir: &Path) {
+        let mut guard = log().lock().unwrap_or_else(PoisonError::into_inner);
+        *guard.entry(key(dir)).or_default() += 1;
+    }
+
+    pub(super) fn count(dir: &Path) -> usize {
+        let guard = log().lock().unwrap_or_else(PoisonError::into_inner);
+        guard.get(&key(dir)).copied().unwrap_or(0)
+    }
 }
 
 pub fn parse_shortstat(text: &str) -> Option<WorktreeDiffStat> {
@@ -3530,10 +3571,10 @@ struct ScanPass {
     /// the question.
     not_before: Instant,
     mono: Instant,
-    /// Read only by the shortstat stamp, which exists on unix alone.
-    #[cfg(unix)]
+    /// Read by the shortstat stamp on unix and windows.
+    #[cfg(any(unix, windows))]
     wall: std::time::SystemTime,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     racy: Duration,
     real: Instant,
 }
@@ -3543,9 +3584,9 @@ impl ScanPass {
         Self {
             not_before,
             mono: crate::engine::ref_cache::mono_now(),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             wall: crate::engine::ref_cache::wall_now(),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             racy: crate::engine::ref_cache::racy_window(),
             real: Instant::now(),
         }
@@ -3559,7 +3600,7 @@ impl ScanPass {
         self.mono + self.real.elapsed()
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn wall_now(&self) -> std::time::SystemTime {
         self.wall + self.real.elapsed()
     }
@@ -3594,7 +3635,7 @@ impl ScanPass {
 ///   successes are kept, and at most [`MAX_DIFF_STAMPS`] at once.
 mod diff_stamp {
     use super::{ScanPass, WorktreeDiffStat};
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     use crate::engine::ref_cache::user_config_paths;
     use crate::engine::ref_cache::ChangeStamp;
     use std::collections::HashMap;
@@ -3604,11 +3645,11 @@ mod diff_stamp {
 
     pub(super) const DIFF_STAMP_TTL: Duration = Duration::from_secs(60);
     pub(super) const MAX_DIFF_STAMPS: usize = 64;
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     const MAX_STAMPED_PATHS: usize = 1024;
 
-    // Built only by the unix `capture`; elsewhere `capture` yields `None`.
-    #[cfg_attr(not(unix), allow(dead_code))]
+    // Built by `capture` on unix and windows; elsewhere `capture` yields `None`.
+    #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
     #[derive(Debug, PartialEq, Eq)]
     pub(super) struct DiffStamp {
         head: String,
@@ -3693,12 +3734,12 @@ mod diff_stamp {
     }
 
     impl DiffStamp {
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         pub(super) fn capture(_dir: &Path, _status: &Arc<str>, _pass: &ScanPass) -> Option<Self> {
             None
         }
 
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         pub(super) fn capture(dir: &Path, status: &Arc<str>, pass: &ScanPass) -> Option<Self> {
             let (private, common) = crate::repository_trust::git_directories(dir).ok()?;
             let head = head_oid(&private, &common)?;
@@ -3731,6 +3772,15 @@ mod diff_stamp {
             if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
                 config_paths.push(
                     PathBuf::from(home)
+                        .join(".config")
+                        .join("git")
+                        .join("attributes"),
+                );
+            }
+            #[cfg(windows)]
+            if let Some(profile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+                config_paths.push(
+                    PathBuf::from(profile)
                         .join(".config")
                         .join("git")
                         .join("attributes"),
@@ -3774,7 +3824,7 @@ mod diff_stamp {
     /// read here with doubt: no `=`, a relative path, or a value carrying a
     /// quote, escape or comment character. A config that cannot be read is
     /// also unprovable; one that is absent has no key.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn named_attributes_files(configs: &[PathBuf]) -> Option<Vec<PathBuf>> {
         let mut named = Vec::new();
         for config in configs {
@@ -3798,7 +3848,13 @@ mod diff_stamp {
                     return None;
                 }
                 let path = match value.strip_prefix("~/") {
-                    Some(tail) => PathBuf::from(std::env::var_os("HOME")?).join(tail),
+                    Some(tail) => {
+                        let home = std::env::var_os("HOME").filter(|v| !v.is_empty());
+                        #[cfg(windows)]
+                        let home = home
+                            .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()));
+                        PathBuf::from(home?).join(tail)
+                    }
                     None => PathBuf::from(value),
                 };
                 if !path.is_absolute() {
@@ -3815,7 +3871,7 @@ mod diff_stamp {
     /// Untracked and ignored rows are not in a diff of HEAD (their appearance
     /// changes the status bytes, which are in the stamp). `None` is
     /// unprovable.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn changed_rows(bytes: &[u8]) -> Option<Vec<(String, bool)>> {
         let mut rows = Vec::new();
         let mut i = 0usize;
@@ -3855,7 +3911,7 @@ mod diff_stamp {
     /// HEAD's commit read from files, without a process: a detached oid, or a
     /// branch's loose or packed ref. `None` for anything else (an unborn
     /// branch, a symbolic ref chain, a reftable store).
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn head_oid(private: &Path, common: &Path) -> Option<String> {
         let head = std::fs::read_to_string(private.join("HEAD")).ok()?;
         let head = head.trim();
@@ -3882,7 +3938,7 @@ mod diff_stamp {
         })
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn is_oid(text: &str) -> bool {
         matches!(text.len(), 40 | 64) && text.bytes().all(|b| b.is_ascii_hexdigit())
     }
@@ -19258,6 +19314,14 @@ mod scan_once_tests {
             .count()
     }
 
+    fn shortstat_measurements(cwds: &[PathBuf]) -> usize {
+        spawned(cwds, "--shortstat")
+            + cwds
+                .iter()
+                .map(|cwd| shortstat_reads::count(cwd))
+                .sum::<usize>()
+    }
+
     /// The snapshot's main-checkout status, its rows and its collision scan are
     /// one read of each worktree: N worktrees, N statuses (it was N + 1, the
     /// main checkout twice).
@@ -19339,18 +19403,19 @@ mod scan_once_tests {
         let root = plain(main.path());
         change_every_worktree(&linked);
         let first = list_worktrees(root.to_str().unwrap()).expect("first");
-        assert_eq!(spawned(&linked, "--shortstat"), linked.len());
+        assert_eq!(shortstat_measurements(&linked), linked.len());
         clock.advance(crate::engine::ref_cache::racy_window() + Duration::from_secs(1));
         let second = list_worktrees(root.to_str().unwrap()).expect("second");
-        // Only unix can prove a stamp (`diff_stamp`); elsewhere every listing
-        // measures, which is the honest answer to a stamp that cannot be proven.
-        let expected = if cfg!(unix) {
+        // Unix and Windows can prove a stamp (`diff_stamp`); elsewhere every
+        // listing measures, which is the honest answer to a stamp that cannot
+        // be proven.
+        let expected = if cfg!(any(unix, windows)) {
             linked.len()
         } else {
             linked.len() * 2
         };
         assert_eq!(
-            spawned(&linked, "--shortstat"),
+            shortstat_measurements(&linked),
             expected,
             "the second listing diffed again"
         );
@@ -19426,9 +19491,9 @@ mod scan_once_tests {
         let mut trace = Vec::new();
         for (label, step) in steps {
             step();
-            let before = spawned(std::slice::from_ref(&dir), "--shortstat");
+            let before = shortstat_measurements(std::slice::from_ref(&dir));
             let listed = list_worktrees(root.to_str().unwrap()).expect("list");
-            let measured_by_listing = spawned(std::slice::from_ref(&dir), "--shortstat") - before;
+            let measured_by_listing = shortstat_measurements(std::slice::from_ref(&dir)) - before;
             let wt = listed
                 .iter()
                 .find(|w| Path::new(&w.path) == dir)
@@ -19444,14 +19509,15 @@ mod scan_once_tests {
                 skipped += 1;
             }
         }
-        if cfg!(unix) {
+        if cfg!(any(unix, windows)) {
             assert!(
                 skipped >= 1,
                 "the stamp never skipped: the test proves nothing ({trace:?})"
             );
         } else {
-            // No stamp can be proven off unix, so no step may be skipped; the
-            // agreement with a fresh measurement above is the whole claim.
+            // No stamp can be proven off unix/windows, so no step may be
+            // skipped; the agreement with a fresh measurement above is the
+            // whole claim.
             assert_eq!(
                 skipped, 0,
                 "a stamp skipped where none can exist ({trace:?})"
@@ -19487,7 +19553,7 @@ mod scan_once_tests {
         {
             let clock = ManualClock::install();
             let _ = clock.now();
-            let control = if cfg!(unix) { 1 } else { 2 };
+            let control = if cfg!(any(unix, windows)) { 1 } else { 2 };
             assert_eq!(measures(&status, &dir, 2), control, "control");
         }
         // Racy: a file written inside the window cannot be told from a later
@@ -19536,7 +19602,7 @@ mod scan_once_tests {
         // A deletion explains an absent path; nothing else does.
         std::fs::remove_file(dir.join("sub").join("f.txt")).unwrap();
         let deleted: Arc<str> = Arc::from(" D sub/f.txt\0");
-        let provable = if cfg!(unix) { 1 } else { 2 };
+        let provable = if cfg!(any(unix, windows)) { 1 } else { 2 };
         assert_eq!(
             measures(&deleted, &dir, 2),
             provable,
@@ -19563,7 +19629,7 @@ mod scan_once_tests {
         let status: Arc<str> = Arc::from(" M seed.txt\0");
         let capture = || diff_stamp::DiffStamp::capture(&dir, &status, &ScanPass::now());
 
-        if !cfg!(unix) {
+        if !cfg!(any(unix, windows)) {
             assert_eq!(
                 capture(),
                 None,
@@ -19574,16 +19640,25 @@ mod scan_once_tests {
         let base = capture().expect("a provable stamp");
         assert_eq!(capture().as_ref(), Some(&base), "stable while untouched");
 
-        let mtime = std::fs::metadata(&seed).unwrap().modified().unwrap();
-        std::fs::write(&seed, "seed\nCHANGED\n").unwrap();
-        std::fs::File::options()
-            .write(true)
-            .open(&seed)
-            .unwrap()
-            .set_modified(mtime)
-            .unwrap();
-        let edited = capture().expect("a provable stamp");
-        assert_ne!(edited, base, "same size and mtime, new ctime");
+        // Windows lacks POSIX ctime (it relies on `DIFF_STAMP_TTL` for
+        // same-size/same-mtime edits), so only unix distinguishes a
+        // same-size/same-mtime overwrite immediately.
+        #[cfg(unix)]
+        let edited = {
+            let mtime = std::fs::metadata(&seed).unwrap().modified().unwrap();
+            std::fs::write(&seed, "seed\nCHANGED\n").unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&seed)
+                .unwrap()
+                .set_modified(mtime)
+                .unwrap();
+            let edited = capture().expect("a provable stamp");
+            assert_ne!(edited, base, "same size and mtime, new ctime");
+            edited
+        };
+        #[cfg(not(unix))]
+        let edited = base;
 
         // A new commit on the checked-out branch by plumbing: neither the
         // index nor a file moves, only the branch under HEAD.
@@ -19998,6 +20073,45 @@ mod scan_once_adversarial_tests {
         });
         assert_eq!(runs, 2, "the attributes file changed, the stamp did not");
         assert!(!stale, "a stale shortstat was served");
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn diff_stamp_captures_settled_dirty_worktree_and_reuses_cached_stat() {
+        let clock = ManualClock::install();
+        let (_main, _parent, linked) = repo_with_worktrees(1);
+        let dir = linked[0].clone();
+        std::fs::write(dir.join("seed.txt"), "seed\nsettled-edit\n").unwrap();
+        clock.advance(crate::engine::ref_cache::racy_window() + Duration::from_secs(1));
+
+        let status: Arc<str> = Arc::from(" M seed.txt\0");
+        let pass = ScanPass::now();
+        assert!(
+            diff_stamp::DiffStamp::capture(&dir, &status, &pass).is_some(),
+            "settled dirty worktree must produce a DiffStamp"
+        );
+
+        let calls = std::cell::Cell::new(0usize);
+        let expected = WorktreeDiffStat {
+            files_changed: 1,
+            insertions: 1,
+            deletions: 0,
+        };
+        let first = diff_stamp::through(&dir, &status, &pass, || {
+            calls.set(calls.get() + 1);
+            Some(expected.clone())
+        });
+        let second = diff_stamp::through(&dir, &status, &pass, || {
+            calls.set(calls.get() + 1);
+            Some(expected.clone())
+        });
+        assert_eq!(first, Some(expected.clone()));
+        assert_eq!(second, Some(expected));
+        assert_eq!(
+            calls.get(),
+            1,
+            "second diff_stamp::through call must reuse cached WorktreeDiffStat without invoking measure"
+        );
     }
 
     /// Same, through `core.attributesFile`: the config that names the file is
