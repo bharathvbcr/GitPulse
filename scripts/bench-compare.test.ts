@@ -9,9 +9,13 @@ import { afterAll, describe, expect, it } from "vitest";
 import {
   DEFAULT_FLOOR_US,
   DEFAULT_RATIO,
+  PERF_RECEIPTS_SCHEMA,
   buildBaseline,
+  buildPerfReceipts,
   compare,
   loadResults,
+  parseCargoBenches,
+  validatePerfReceipts,
   validateReport,
 } from "./bench-compare.mjs";
 
@@ -252,5 +256,78 @@ describe("committed baselines", () => {
         expect(row.counters, `${bench}/${name}`).toBeTypeOf("object");
       }
     }
+  });
+});
+
+describe("perf-receipts.json generation and validation", () => {
+  const existingReceiptsPath = fileURLToPath(
+    new URL("../docs/benchmarks/perf-receipts.json", import.meta.url),
+  );
+
+  it("parses all 24 live [[bench]] targets from src-tauri/Cargo.toml", () => {
+    const targets = parseCargoBenches();
+    expect(targets.length).toBe(24);
+    expect(targets).toContain("graph_diff");
+    expect(targets).toContain("host_load");
+    expect(targets).not.toContain("merge_train");
+    expect(targets).not.toContain("governor_load");
+  });
+
+  it("validates the committed docs/benchmarks/perf-receipts.json manifest", () => {
+    const manifest = JSON.parse(readFileSync(existingReceiptsPath, "utf8"));
+    expect(validatePerfReceipts(manifest, { verifyPaths: true })).toEqual([]);
+    expect(manifest.schema_version).toBe(PERF_RECEIPTS_SCHEMA);
+    expect(manifest.bench_targets).toEqual(parseCargoBenches());
+    expect(manifest.falsification.passed).toBe(false);
+  });
+
+  it("builds a valid perf-receipts.json from bench results and fails closed on missing rows or runner-class mismatches", async () => {
+    const existingReceipts = JSON.parse(readFileSync(existingReceiptsPath, "utf8"));
+    const run = runOf(
+      report("graph_diff", { "solve 10k": { min_ns: 10_000_000 } }, { commit: "deadbeef1234", runner_class: "ubuntu-latest", os: "linux", arch: "x86_64", cpu_count: 4 }),
+      report("watcher", { "watch 24": { min_ns: 2_000_000 } }, { commit: "deadbeef1234", runner_class: "ubuntu-latest", os: "linux", arch: "x86_64", cpu_count: 4 }),
+    );
+    const baseline = buildBaseline(run);
+    const built = buildPerfReceipts(run, { baseline, existingReceipts });
+    expect(built.schema_version).toBe(PERF_RECEIPTS_SCHEMA);
+    expect(built.commit_sha).toBe("deadbeef1234");
+    expect(built.runner_class).toBe("ubuntu-latest");
+    expect(built.smoke_benches).toEqual(["graph_diff", "watcher"]);
+    expect(validatePerfReceipts(built, { verifyPaths: true })).toEqual([]);
+
+    // Missing baselined row fails closed
+    const missingRowRun = runOf(
+      report("graph_diff", { "solve 10k": { min_ns: 10_000_000 } }, { commit: "deadbeef1234", runner_class: "ubuntu-latest", os: "linux", arch: "x86_64", cpu_count: 4 }),
+    );
+    expect(() => buildPerfReceipts(missingRowRun, { baseline, existingReceipts })).toThrow(/missing baselined rows/);
+
+    // Runner-class mismatch fails closed
+    const wrongClassRun = runOf(
+      report("graph_diff", { "solve 10k": { min_ns: 10_000_000 } }, { commit: "deadbeef1234", runner_class: "macos-latest", os: "macos", arch: "aarch64", cpu_count: 8 }),
+      report("watcher", { "watch 24": { min_ns: 2_000_000 } }, { commit: "deadbeef1234", runner_class: "macos-latest", os: "macos", arch: "aarch64", cpu_count: 8 }),
+    );
+    expect(() => buildPerfReceipts(wrongClassRun, { baseline, existingReceipts })).toThrow(/runner class mismatch/);
+
+    // CLI --write-receipts round-trip
+    const dir = await mkdtemp(path.join(tmpdir(), "bench-receipts-"));
+    tempDirs.push(dir);
+    const resultsDir = path.join(dir, "results");
+    await mkdir(resultsDir);
+    for (const r of Object.values(run)) {
+      await writeFile(path.join(resultsDir, `${r.bench}.json`), JSON.stringify(r));
+    }
+    const outPath = path.join(dir, "perf-receipts.json");
+    const { stdout } = await execFileAsync(process.execPath, [
+      scriptPath,
+      "--results",
+      resultsDir,
+      "--write-receipts",
+      outPath,
+      "--existing-receipts",
+      existingReceiptsPath,
+    ]);
+    expect(stdout).toMatch(/wrote .*perf-receipts\.json/);
+    const written = JSON.parse(readFileSync(outPath, "utf8"));
+    expect(validatePerfReceipts(written, { verifyPaths: true })).toEqual([]);
   });
 });

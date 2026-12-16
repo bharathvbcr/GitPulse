@@ -30,9 +30,10 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-# Fail closed: this job only checks out, builds and measures.
+# Fail closed: this job only checks out, builds, measures, and uploads artifacts.
 permissions:
   contents: read
+  actions: read
 
 jobs:
   benches:
@@ -118,12 +119,36 @@ jobs:
         env:
           BENCHES: graph_diff watcher repo_read command_timings mcp_protocol terminal_pty idle_wakeups live_index worktree_teardown alerts_worker_throughput notify_stdin_bench leak_scan
 
+      - name: Build perf-receipts.json manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p perf-receipts-out
+          baseline="src-tauri/benches/baselines/${{ matrix.os }}.json"
+          args=(
+            --results bench-results
+            --write-receipts perf-receipts-out/perf-receipts.json
+            --existing-receipts docs/benchmarks/perf-receipts.json
+            --commit "${{ github.sha }}"
+          )
+          if [[ -f "$baseline" ]]; then
+            args+=(--baseline "$baseline")
+          fi
+          node scripts/bench-compare.mjs "${args[@]}"
+
       - name: Upload bench reports
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bench-${{ matrix.os }}
           path: bench-results/*.json
+          if-no-files-found: error
+
+      - name: Upload perf-receipts manifest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: perf-receipts-${{ matrix.os }}
+          path: perf-receipts-out/perf-receipts.json
           if-no-files-found: error
 
       # No committed baseline yet: the artifact from the step above is the

@@ -36,6 +36,249 @@ import { fileURLToPath } from "node:url";
 export const DEFAULT_RATIO = 1.5;
 export const DEFAULT_FLOOR_US = 50;
 export const SCHEMA = 1;
+export const PERF_RECEIPTS_SCHEMA = 1;
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const DEFAULT_CARGO_TOML = path.join(REPO_ROOT, "src-tauri", "Cargo.toml");
+const DEFAULT_BASELINES_DIR = path.join(REPO_ROOT, "src-tauri", "benches", "baselines");
+const DEFAULT_WORKFLOWS_DIR = path.join(REPO_ROOT, ".github", "workflows");
+const ALLOWED_COW_STATUSES = new Set(["measured", "baseline_only", "unmeasured", "high_load", "failed"]);
+const FORBIDDEN_WORKFLOW_PATTERNS = [
+  "cow-benchmarks.yml",
+  "perf-release-gate.yml",
+  "stress-soak.yml",
+];
+
+/**
+ * Parse live `[[bench]]` target names from `src-tauri/Cargo.toml`.
+ * @param {string} [cargoTomlPath]
+ * @returns {string[]}
+ */
+export function parseCargoBenches(cargoTomlPath = DEFAULT_CARGO_TOML) {
+  if (!existsSync(cargoTomlPath)) {
+    throw new Error(`Cargo.toml not found at ${cargoTomlPath}`);
+  }
+  const text = readFileSync(cargoTomlPath, "utf8");
+  /** @type {string[]} */
+  const targets = [];
+  const blocks = text.split(/^\[\[bench\]\]\s*$/m).slice(1);
+  for (const block of blocks) {
+    const nextSection = block.search(/^\[/m);
+    const body = nextSection === -1 ? block : block.slice(0, nextSection);
+    const nameMatch = body.match(/^\s*name\s*=\s*"([^"]+)"/m);
+    if (nameMatch) targets.push(nameMatch[1]);
+  }
+  return [...new Set(targets)].sort();
+}
+
+/**
+ * List committed baseline JSON paths relative to `repoRoot`.
+ * @param {string} [baselinesDir]
+ * @param {string} [repoRoot]
+ * @returns {string[]}
+ */
+export function listCommittedBaselines(baselinesDir = DEFAULT_BASELINES_DIR, repoRoot = REPO_ROOT) {
+  if (!existsSync(baselinesDir)) return [];
+  return readdirSync(baselinesDir)
+    .filter((name) => name.endsWith(".json"))
+    .sort()
+    .map((name) => path.relative(repoRoot, path.join(baselinesDir, name)).split(path.sep).join("/"));
+}
+
+/**
+ * List existing workflow files relative to `repoRoot`.
+ * @param {string} [workflowsDir]
+ * @param {string} [repoRoot]
+ * @returns {string[]}
+ */
+export function listExistingWorkflows(workflowsDir = DEFAULT_WORKFLOWS_DIR, repoRoot = REPO_ROOT) {
+  if (!existsSync(workflowsDir)) return [];
+  return readdirSync(workflowsDir)
+    .filter((name) => name.endsWith(".yml") || name.endsWith(".yaml"))
+    .sort()
+    .map((name) => path.relative(repoRoot, path.join(workflowsDir, name)).split(path.sep).join("/"));
+}
+
+/**
+ * Validate a `perf-receipts.json` manifest object.
+ * Returns an array of error strings (empty when valid).
+ * @param {any} manifest
+ * @param {{ repoRoot?: string, verifyPaths?: boolean }} [options]
+ * @returns {string[]}
+ */
+export function validatePerfReceipts(manifest, options = {}) {
+  const errors = [];
+  if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) {
+    return ["perf-receipts manifest must be a JSON object"];
+  }
+  if (manifest.schema_version !== PERF_RECEIPTS_SCHEMA) {
+    errors.push(`expected schema_version ${PERF_RECEIPTS_SCHEMA}, got ${JSON.stringify(manifest.schema_version)}`);
+  }
+  if (typeof manifest.generated_at !== "string" || !manifest.generated_at.trim()) {
+    errors.push("generated_at must be a non-empty ISO timestamp string");
+  }
+  if (typeof manifest.commit_sha !== "string" || !/^[0-9a-f]{7,40}$/i.test(manifest.commit_sha)) {
+    errors.push(`commit_sha must be a 7-40 char hex string, got ${JSON.stringify(manifest.commit_sha)}`);
+  }
+  for (const field of ["runner_class", "os", "arch", "host_label"]) {
+    if (typeof manifest[field] !== "string" || !manifest[field].trim()) {
+      errors.push(`${field} must be a non-empty string`);
+    }
+  }
+  if (!Number.isInteger(manifest.cpu_count) || manifest.cpu_count < 1) {
+    errors.push("cpu_count must be a positive integer");
+  }
+  if (!Array.isArray(manifest.bench_targets) || manifest.bench_targets.length === 0) {
+    errors.push("bench_targets must be a non-empty array of [[bench]] names");
+  }
+  if (!Array.isArray(manifest.baselines)) {
+    errors.push("baselines must be an array");
+  }
+  if (!Array.isArray(manifest.workflows) || manifest.workflows.length === 0) {
+    errors.push("workflows must be a non-empty array");
+  }
+  const repoRoot = options.repoRoot ?? REPO_ROOT;
+  if (options.verifyPaths) {
+    for (const rel of manifest.baselines ?? []) {
+      if (typeof rel !== "string" || !existsSync(path.join(repoRoot, rel))) {
+        errors.push(`baseline path does not exist: ${rel}`);
+      }
+    }
+    for (const rel of manifest.workflows ?? []) {
+      if (typeof rel !== "string" || !existsSync(path.join(repoRoot, rel))) {
+        errors.push(`workflow path does not exist: ${rel}`);
+      }
+    }
+  }
+  const cg = manifest.commit_graph;
+  if (!cg || typeof cg !== "object") {
+    errors.push("commit_graph must be an object");
+  } else {
+    for (const key of ["syntheticLaneSolveLinearMs", "assemblyMs", "totalEndToEndWarmMs", "rustE2eWarmMs"]) {
+      if (typeof cg[key] !== "number" || !Number.isFinite(cg[key]) || cg[key] <= 0) {
+        errors.push(`commit_graph.${key} must be a positive finite number`);
+      }
+    }
+  }
+  if (!manifest.falsification || typeof manifest.falsification.passed !== "boolean" || !Array.isArray(manifest.falsification.checks)) {
+    errors.push("falsification must include boolean passed and checks array");
+  }
+  const cow = manifest.cow;
+  if (!cow || typeof cow !== "object" || !Array.isArray(cow.filesystems) || cow.filesystems.length === 0) {
+    errors.push("cow.filesystems must be a non-empty array");
+  } else {
+    for (const entry of cow.filesystems) {
+      if (!ALLOWED_COW_STATUSES.has(entry.status)) {
+        errors.push(`cow.${entry.id}: invalid status ${JSON.stringify(entry.status)}`);
+      }
+      if (typeof entry.notes === "string") {
+        for (const forbidden of FORBIDDEN_WORKFLOW_PATTERNS) {
+          if (entry.notes.includes(forbidden)) {
+            errors.push(`cow.${entry.id}: notes must not reference missing workflow ${forbidden}`);
+          }
+        }
+      }
+      if (entry.status === "measured" && entry.cow_capable && (entry.pre_build_private_bytes === null || entry.cold_build_bytes === null)) {
+        errors.push(`cow.${entry.id}: measured CoW entry must have non-null metrics`);
+      }
+    }
+  }
+  const serialized = JSON.stringify(manifest);
+  for (const forbidden of FORBIDDEN_WORKFLOW_PATTERNS) {
+    if (serialized.includes(forbidden)) {
+      errors.push(`manifest references non-existent workflow ${forbidden}`);
+    }
+  }
+  return errors;
+}
+
+/**
+ * Build a versioned `perf-receipts.json` manifest from `bench-results/*.json`.
+ * Fails closed on runner-class mismatches or missing baselined rows.
+ * @param {Record<string, any>} results
+ * @param {{
+ *   baseline?: any,
+ *   existingReceipts?: any,
+ *   cargoTomlPath?: string,
+ *   baselinesDir?: string,
+ *   workflowsDir?: string,
+ *   repoRoot?: string,
+ *   commitSha?: string,
+ *   generatedAt?: string,
+ * }} [options]
+ */
+export function buildPerfReceipts(results, options = {}) {
+  const baselineFromRun = buildBaseline(results);
+  const reports = Object.values(results);
+  const sample = reports[0];
+
+  if (options.baseline) {
+    const verdict = compare(options.baseline, results);
+    if (verdict.code === 2) {
+      throw new Error(verdict.failures.join("; "));
+    }
+    const missingFailures = verdict.failures.filter(
+      (f) => f.includes("produced no report") || f.includes("baselined row is missing"),
+    );
+    if (missingFailures.length > 0) {
+      throw new Error(`missing baselined rows: ${missingFailures.join("; ")}`);
+    }
+  }
+
+  const repoRoot = options.repoRoot ?? REPO_ROOT;
+  const cargoTomlPath = options.cargoTomlPath ?? DEFAULT_CARGO_TOML;
+  const baselinesDir = options.baselinesDir ?? DEFAULT_BASELINES_DIR;
+  const workflowsDir = options.workflowsDir ?? DEFAULT_WORKFLOWS_DIR;
+  const existing = options.existingReceipts ?? {};
+
+  const commitSha =
+    (options.commitSha && options.commitSha.trim()) ||
+    reports.find((r) => typeof r.commit === "string" && /^[0-9a-f]{7,40}$/i.test(r.commit))?.commit ||
+    existing.commit_sha;
+  if (!commitSha || !/^[0-9a-f]{7,40}$/i.test(commitSha)) {
+    throw new Error("unable to determine a valid commit_sha for perf-receipts.json");
+  }
+
+  const load1 = sample.host?.start?.load?.value?.[0];
+  const hostLoadRatio =
+    typeof load1 === "number" && sample.cpu_count > 0
+      ? Math.round((load1 / sample.cpu_count) * 100) / 100
+      : existing.host_load_ratio ?? null;
+  const hostQuiet =
+    typeof hostLoadRatio === "number" ? hostLoadRatio <= 0.5 : Boolean(existing.host_quiet);
+
+  const workflows = listExistingWorkflows(workflowsDir, repoRoot).filter((rel) =>
+    rel.endsWith("/benches.yml"),
+  );
+
+  const manifest = {
+    schema_version: PERF_RECEIPTS_SCHEMA,
+    generated_at: options.generatedAt ?? new Date().toISOString(),
+    commit_sha: commitSha,
+    runner_class: baselineFromRun.runner_class,
+    os: baselineFromRun.os,
+    arch: baselineFromRun.arch,
+    cpu_count: sample.cpu_count,
+    host_label: `${baselineFromRun.runner_class} (${baselineFromRun.os}/${baselineFromRun.arch}, ${sample.cpu_count} vCPU)`,
+    host_load_ratio: hostLoadRatio,
+    host_quiet: hostQuiet,
+    bench_targets: parseCargoBenches(cargoTomlPath),
+    smoke_benches: Object.keys(baselineFromRun.benches).sort(),
+    baselines: listCommittedBaselines(baselinesDir, repoRoot),
+    workflows: workflows.length > 0 ? workflows : [".github/workflows/benches.yml"],
+    commit_graph: existing.commit_graph,
+    watch_pool: existing.watch_pool,
+    falsification: existing.falsification,
+    cow: existing.cow,
+    benches: baselineFromRun.benches,
+  };
+
+  const errors = validatePerfReceipts(manifest, { repoRoot, verifyPaths: true });
+  if (errors.length > 0) {
+    throw new Error(`invalid perf-receipts manifest:\n- ${errors.join("\n- ")}`);
+  }
+  return manifest;
+}
 
 /** @param {unknown} error */
 const messageOf = (error) => (error instanceof Error ? error.message : String(error));
@@ -227,7 +470,7 @@ function fmt(ns) {
 
 /** @param {string[]} argv */
 export function parseArgs(argv) {
-  /** @type {{ results?: string, baseline?: string, writeBaseline?: string, ratio?: number, floorUs?: number, strictNew: boolean }} */
+  /** @type {{ results?: string, baseline?: string, writeBaseline?: string, writeReceipts?: string, existingReceipts?: string, cargoToml?: string, baselinesDir?: string, workflowsDir?: string, commit?: string, ratio?: number, floorUs?: number, strictNew: boolean }} */
   const out = { strictNew: false };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -239,14 +482,24 @@ export function parseArgs(argv) {
     if (arg === "--results") out.results = value();
     else if (arg === "--baseline") out.baseline = value();
     else if (arg === "--write-baseline") out.writeBaseline = value();
+    else if (arg === "--write-receipts") out.writeReceipts = value();
+    else if (arg === "--existing-receipts") out.existingReceipts = value();
+    else if (arg === "--cargo-toml") out.cargoToml = value();
+    else if (arg === "--baselines-dir") out.baselinesDir = value();
+    else if (arg === "--workflows-dir") out.workflowsDir = value();
+    else if (arg === "--commit") out.commit = value();
     else if (arg === "--ratio") out.ratio = Number(value());
     else if (arg === "--floor-us") out.floorUs = Number(value());
     else if (arg === "--strict-new") out.strictNew = true;
     else throw new Error(`unknown argument ${arg}`);
   }
   if (!out.results) throw new Error("--results <dir> is required");
-  if (Boolean(out.baseline) === Boolean(out.writeBaseline)) {
-    throw new Error("exactly one of --baseline <file> or --write-baseline <file> is required");
+  if (out.writeReceipts) {
+    if (out.writeBaseline) {
+      throw new Error("--write-receipts cannot be combined with --write-baseline");
+    }
+  } else if (Boolean(out.baseline) === Boolean(out.writeBaseline)) {
+    throw new Error("exactly one of --baseline <file>, --write-baseline <file>, or --write-receipts <file> is required");
   }
   for (const key of /** @type {const} */ (["ratio", "floorUs"])) {
     if (out[key] !== undefined && !(out[key] > 0)) throw new Error(`--${key === "ratio" ? "ratio" : "floor-us"} must be positive`);
@@ -269,6 +522,37 @@ export function main(argv) {
   } catch (error) {
     console.error(`bench-compare: ${messageOf(error)}`);
     return 2;
+  }
+  if (args.writeReceipts) {
+    try {
+      const existingReceipts = args.existingReceipts
+        ? JSON.parse(readFileSync(args.existingReceipts, "utf8"))
+        : undefined;
+      let baseline;
+      if (args.baseline) {
+        if (!existsSync(args.baseline)) {
+          throw new Error(`baseline file ${args.baseline} does not exist`);
+        }
+        baseline = JSON.parse(readFileSync(args.baseline, "utf8"));
+      }
+      const receipts = buildPerfReceipts(results, {
+        baseline,
+        existingReceipts,
+        cargoTomlPath: args.cargoToml,
+        baselinesDir: args.baselinesDir,
+        workflowsDir: args.workflowsDir,
+        commitSha: args.commit,
+      });
+      mkdirSync(path.dirname(args.writeReceipts), { recursive: true });
+      writeFileSync(args.writeReceipts, `${JSON.stringify(receipts, null, 2)}\n`);
+      console.log(
+        `bench-compare: wrote ${args.writeReceipts} (${receipts.bench_targets.length} [[bench]] targets, ${receipts.smoke_benches.length} smoke benches, class ${receipts.runner_class})`,
+      );
+      return 0;
+    } catch (error) {
+      console.error(`bench-compare: ${messageOf(error)}`);
+      return 2;
+    }
   }
   if (args.writeBaseline) {
     try {
