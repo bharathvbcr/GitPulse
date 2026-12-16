@@ -408,12 +408,8 @@ pub fn build_native_menu<R: Runtime>(
         Some("CmdOrCtrl+F"),
     )?;
     let palette_item = item(app, actions::PALETTE, "Command Palette…", None)?;
-    let refresh_item = item(
-        app,
-        actions::REFRESH,
-        "Refresh",
-        default_accelerator(actions::REFRESH),
-    )?;
+    let refresh_accel = default_accelerator(actions::REFRESH);
+    let refresh_item = item(app, actions::REFRESH, "Refresh", refresh_accel)?;
     let sep_three = PredefinedMenuItem::separator(app)?;
     let theme_system = item(app, actions::THEME_SYSTEM, "Use System Appearance", None)?;
     let theme_light = item(app, actions::THEME_LIGHT, "Light Appearance", None)?;
@@ -494,23 +490,16 @@ pub fn build_native_menu<R: Runtime>(
     #[cfg(not(target_os = "macos"))]
     let push_item = item(app, actions::PUSH, "Push", Some(PUSH_ACCEL_OTHER))?;
 
+    let fetch_accel = default_accelerator(actions::FETCH);
+    let pull_accel = default_accelerator(actions::PULL);
+
     let repo_menu = Submenu::with_items(
         app,
         "Repository",
         true,
         &[
-            &item(
-                app,
-                actions::FETCH,
-                "Fetch",
-                default_accelerator(actions::FETCH),
-            )?,
-            &item(
-                app,
-                actions::PULL,
-                "Pull",
-                default_accelerator(actions::PULL),
-            )?,
+            &item(app, actions::FETCH, "Fetch", fetch_accel)?,
+            &item(app, actions::PULL, "Pull", pull_accel)?,
             &push_item,
             &PredefinedMenuItem::separator(app)?,
             &item(app, actions::STASH, "Stash Working Tree", None)?,
