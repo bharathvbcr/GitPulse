@@ -13,6 +13,12 @@ describe("Settings Wave-3 Platform Ops & Custom Launchers UI", () => {
     expect(body).toContain('data-testid="workspace-import-modal"');
     expect(body).toContain("Import from Cursor / VS Code / GitKraken");
     expect(body).toContain('data-testid="workspace-import-scan-btn"');
+    expect(body).toContain('value="gitkraken"');
+    expect(body).toContain('value="fork"');
+    expect(body).toContain('value="sublime_merge"');
+    expect(body).toContain('value="lazygit"');
+    expect(body).toContain('value="tower"');
+    expect(body).toContain('value="github_desktop"');
   });
 
   it("renders CustomLaunchersEditor for tools.json profiles", () => {

@@ -6,6 +6,7 @@ vi.mock("../ipc/invoke", () => ({
 }));
 
 import {
+  applyImportedMcpServers,
   exportDiagnosticsBundle,
   listCustomLaunchers,
   previewWorkspaceImport,
@@ -69,6 +70,13 @@ describe("settings/platformOps & windowing/popout", () => {
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_workspace_import_preview", {
       sourceKind: "cursor",
       customPath: "/tmp/ws.code-workspace",
+    });
+
+    await applyImportedMcpServers([
+      { name: "waylode", command: "waylode-mcp", args: ["--stdio"], source: "cursor" },
+    ]);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_workspace_import_apply_mcp", {
+      servers: [{ name: "waylode", command: "waylode-mcp", args: ["--stdio"], source: "cursor" }],
     });
 
     await exportDiagnosticsBundle("/repo", null);

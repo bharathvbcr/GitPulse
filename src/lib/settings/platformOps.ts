@@ -27,10 +27,36 @@ export interface ImportedMcpEntry {
   source: string;
 }
 
+export interface GitKrakenProfileSummary {
+  profile_name: string;
+  source: string;
+  git_user_name: string | null;
+  git_user_email: string | null;
+  ssh_key_path: string | null;
+  use_local_ssh_agent: boolean | null;
+  workspace_names: string[];
+}
+
+export interface AppliedMcpServerOutcome {
+  original_name: string;
+  saved_name: string;
+  source: string;
+  status: string;
+}
+
+export interface ApplyMcpServersResult {
+  config_path: string;
+  applied_count: number;
+  skipped_count: number;
+  renamed_count: number;
+  outcomes: AppliedMcpServerOutcome[];
+}
+
 export interface WorkspaceImportPreview {
   scanned_sources: string[];
   repositories: ImportedRepoEntry[];
   mcp_servers: ImportedMcpEntry[];
+  gitkraken_profiles: GitKrakenProfileSummary[];
   warnings: string[];
 }
 
@@ -79,6 +105,14 @@ export function previewWorkspaceImport(
   return invoke<WorkspaceImportPreview>("cmd_workspace_import_preview", {
     sourceKind: sourceKind?.trim() ? sourceKind.trim() : null,
     customPath: customPath?.trim() ? customPath.trim() : null,
+  });
+}
+
+export function applyImportedMcpServers(
+  servers: ImportedMcpEntry[],
+): Promise<ApplyMcpServersResult> {
+  return invoke<ApplyMcpServersResult>("cmd_workspace_import_apply_mcp", {
+    servers,
   });
 }
 
