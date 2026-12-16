@@ -1778,6 +1778,19 @@ pub fn verify_human_issuance_via_socket(
         == IssuanceAnswer::Verified
 }
 
+/// [`query_human_issuance_via_default_socket`] as a fail-closed verdict:
+/// returns `true` only when a listening broker explicitly verified the
+/// issuance, so callers cannot treat [`IssuanceAnswer::NoBroker`] as verified.
+#[cfg(unix)]
+pub fn verify_human_issuance_via_default_socket(
+    session_id: &str,
+    request_id: &str,
+    text_sha256: &str,
+) -> bool {
+    query_human_issuance_via_default_socket(session_id, request_id, text_sha256)
+        == IssuanceAnswer::Verified
+}
+
 /// [`query_human_issuance_via_socket`] against the default broker socket.
 #[cfg(unix)]
 pub fn query_human_issuance_via_default_socket(
