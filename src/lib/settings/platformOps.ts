@@ -84,10 +84,13 @@ export function previewWorkspaceImport(
 
 export function exportDiagnosticsBundle(
   repoPath?: string | null,
-  outputPath?: string | null,
+  saveToDisk?: boolean,
 ): Promise<DiagnosticsBundleReceipt> {
-  return invoke<DiagnosticsBundleReceipt>("cmd_export_diagnostics_bundle", {
+  const args: { repoPath: string | null; saveToDisk?: boolean } = {
     repoPath: repoPath?.trim() ? repoPath.trim() : null,
-    outputPath: outputPath?.trim() ? outputPath.trim() : null,
-  });
+  };
+  if (saveToDisk !== undefined) {
+    args.saveToDisk = saveToDisk;
+  }
+  return invoke<DiagnosticsBundleReceipt>("cmd_export_diagnostics_bundle", args);
 }

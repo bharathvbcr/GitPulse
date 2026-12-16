@@ -71,10 +71,16 @@ describe("settings/platformOps & windowing/popout", () => {
       customPath: "/tmp/ws.code-workspace",
     });
 
-    await exportDiagnosticsBundle("/repo", null);
+    await exportDiagnosticsBundle("/repo");
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_export_diagnostics_bundle", {
       repoPath: "/repo",
-      outputPath: null,
+    });
+    expect(invokeMock.mock.calls.at(-1)?.[1]).not.toHaveProperty("outputPath");
+
+    await exportDiagnosticsBundle("/repo", true);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_export_diagnostics_bundle", {
+      repoPath: "/repo",
+      saveToDisk: true,
     });
   });
 

@@ -164,18 +164,52 @@ impl RedactionContext {
 }
 
 /// Wave-3 IPC entry point (registered in `lib.rs` at Wave-3 integration).
+///
+/// The webview never supplies a filesystem path. In-memory export is the
+/// default (`save_to_disk` omitted or `false`). When `save_to_disk` is `true`,
+/// the native save dialog picks the target path and writes only to that
+/// user-selected handle without creating parent directories.
 #[tauri::command(async)]
 pub async fn cmd_export_diagnostics_bundle(
     repo_path: Option<String>,
-    output_path: Option<String>,
+    save_to_disk: Option<bool>,
 ) -> Result<DiagnosticsBundleReceipt, IpcError> {
-    tokio::task::spawn_blocking(move || {
+    let (bundle, receipt) = tokio::task::spawn_blocking(move || {
         crate::ipc_error::run_command_as(Some("cmd_export_diagnostics_bundle"), move || {
-            export_diagnostics_bundle(repo_path.as_deref(), output_path.as_deref())
+            let bundle = build_diagnostics_bundle(repo_path.as_deref());
+            let receipt = export_bundle_in_memory(&bundle)?;
+            Ok::<_, CommandError>((bundle, receipt))
         })
     })
     .await
-    .map_err(|e| IpcError::from(format!("diagnostics export task failed: {e}")))?
+    .map_err(|e| IpcError::from(format!("diagnostics export task failed: {e}")))??;
+
+    if !save_to_disk.unwrap_or(false) {
+        return Ok(receipt);
+    }
+
+    validate_export_size(receipt.bundle_json.len()).map_err(IpcError::from)?;
+    let default_name = sanitized_diagnostics_file_name(&bundle.generated_at);
+    let Some(handle) = rfd::AsyncFileDialog::new()
+        .set_title("Export diagnostics bundle")
+        .set_file_name(&default_name)
+        .add_filter("Diagnostics bundle (JSON)", &["json"])
+        .add_filter("Diagnostics archive (ZIP)", &["zip"])
+        .save_file()
+        .await
+    else {
+        return Ok(receipt);
+    };
+
+    let selected_path = handle.path().to_path_buf();
+    let bundle_json = receipt.bundle_json;
+    tokio::task::spawn_blocking(move || {
+        crate::ipc_error::run_command_as(Some("cmd_export_diagnostics_bundle"), move || {
+            write_bundle_to_selected_path(&bundle, &bundle_json, &selected_path)
+        })
+    })
+    .await
+    .map_err(|e| IpcError::from(format!("diagnostics save task failed: {e}")))?
 }
 
 /// Collects and redacts a full support diagnostics bundle in memory.
@@ -185,9 +219,10 @@ pub fn build_diagnostics_bundle(repo_path: Option<&str>) -> DiagnosticsBundle {
     build_diagnostics_bundle_from_inputs(inputs, &ctx)
 }
 
-/// Collects, redacts, and optionally writes the bundle to `output_path`
-/// (`.zip` writes a valid PKZIP archive; any other path writes UTF-8 JSON).
-pub fn export_diagnostics_bundle(
+/// Internal helper for trusted Rust callers (such as `cmd_crash_report_bundle`)
+/// that write a redacted diagnostics bundle directly to an app-owned path.
+/// Never exposed over IPC.
+pub(crate) fn export_diagnostics_bundle(
     repo_path: Option<&str>,
     output_path: Option<&str>,
 ) -> Result<DiagnosticsBundleReceipt, CommandError> {
@@ -195,23 +230,134 @@ pub fn export_diagnostics_bundle(
     export_bundle_with_target(&bundle, output_path)
 }
 
-fn export_bundle_with_target(
+fn validate_export_size(len: usize) -> Result<(), String> {
+    if len > crate::commands::MAX_EXPORT_BYTES {
+        return Err(format!(
+            "Diagnostics bundle exceeds the {} MiB export size limit.",
+            crate::commands::MAX_EXPORT_BYTES / (1024 * 1024)
+        ));
+    }
+    Ok(())
+}
+
+fn sanitized_diagnostics_file_name(generated_at: &str) -> String {
+    let cleaned: String = generated_at
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '.' => '-',
+            c if c.is_ascii_alphanumeric() || c == '-' || c == '_' => c,
+            _ => '-',
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('-');
+    let suffix: String = trimmed.chars().take(64).collect();
+    if suffix.is_empty() {
+        "waylode-diagnostics.json".to_owned()
+    } else {
+        format!("waylode-diagnostics-{suffix}.json")
+    }
+}
+
+fn build_diagnostics_zip(
     bundle: &DiagnosticsBundle,
-    output_path: Option<&str>,
+    bundle_json: &str,
+    redacted_count: usize,
+) -> Vec<u8> {
+    let log_txt = bundle.log_tail.join("\n");
+    let readme = format!(
+        "Waylode Diagnostics Support Bundle\nGenerated: {}\nRedactions Applied: {}\nFiles: diagnostics.json, log-tail.txt\n",
+        bundle.generated_at, redacted_count
+    );
+    build_zip_archive(&[
+        ("diagnostics.json", bundle_json.as_bytes()),
+        ("log-tail.txt", log_txt.as_bytes()),
+        ("README.txt", readme.as_bytes()),
+    ])
+}
+
+fn export_bundle_in_memory(
+    bundle: &DiagnosticsBundle,
 ) -> Result<DiagnosticsBundleReceipt, CommandError> {
     let bundle_json = serde_json::to_string_pretty(bundle)
         .map_err(|e| CommandError::plain(format!("serialize diagnostics bundle: {e}")))?;
     let redacted_count = bundle.redaction_summary.total_redactions;
+    Ok(DiagnosticsBundleReceipt {
+        generated_at: bundle.generated_at.clone(),
+        output_path: None,
+        redacted_count,
+        size_bytes: bundle_json.len(),
+        bundle_json,
+    })
+}
 
-    let Some(raw_out) = output_path.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(DiagnosticsBundleReceipt {
-            generated_at: bundle.generated_at.clone(),
-            output_path: None,
-            redacted_count,
-            size_bytes: bundle_json.len(),
-            bundle_json,
-        });
+fn write_bundle_to_selected_path(
+    bundle: &DiagnosticsBundle,
+    bundle_json: &str,
+    selected_path: &Path,
+) -> Result<DiagnosticsBundleReceipt, CommandError> {
+    if selected_path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(CommandError::plain(
+            "Diagnostics output path must not contain '..' segments",
+        ));
+    }
+
+    let redacted_count = bundle.redaction_summary.total_redactions;
+    let is_zip = selected_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"));
+
+    let written_bytes = if is_zip {
+        let archive = build_diagnostics_zip(bundle, bundle_json, redacted_count);
+        validate_export_size(archive.len()).map_err(CommandError::plain)?;
+        crate::commands::write_export(selected_path, &archive).map_err(CommandError::plain)?;
+        archive.len()
+    } else {
+        validate_export_size(bundle_json.len()).map_err(CommandError::plain)?;
+        crate::commands::write_export(selected_path, bundle_json.as_bytes())
+            .map_err(CommandError::plain)?;
+        bundle_json.len()
     };
+
+    Ok(DiagnosticsBundleReceipt {
+        generated_at: bundle.generated_at.clone(),
+        output_path: Some(selected_path.to_string_lossy().into_owned()),
+        redacted_count,
+        size_bytes: written_bytes,
+        bundle_json: bundle_json.to_owned(),
+    })
+}
+
+#[cfg(test)]
+fn finalize_ipc_export(
+    bundle: &DiagnosticsBundle,
+    save_to_disk: bool,
+    selected_path: Option<&Path>,
+) -> Result<DiagnosticsBundleReceipt, CommandError> {
+    let receipt = export_bundle_in_memory(bundle)?;
+    if !save_to_disk {
+        return Ok(receipt);
+    }
+    validate_export_size(receipt.bundle_json.len()).map_err(CommandError::plain)?;
+    let Some(path) = selected_path else {
+        return Ok(receipt);
+    };
+    write_bundle_to_selected_path(bundle, &receipt.bundle_json, path)
+}
+
+fn export_bundle_with_target(
+    bundle: &DiagnosticsBundle,
+    output_path: Option<&str>,
+) -> Result<DiagnosticsBundleReceipt, CommandError> {
+    let receipt = export_bundle_in_memory(bundle)?;
+    let Some(raw_out) = output_path.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(receipt);
+    };
+    let bundle_json = receipt.bundle_json;
+    let redacted_count = receipt.redacted_count;
 
     let out = PathBuf::from(raw_out);
     if out
@@ -237,16 +383,7 @@ fn export_bundle_with_target(
         .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"));
 
     let written_bytes = if is_zip {
-        let log_txt = bundle.log_tail.join("\n");
-        let readme = format!(
-            "Waylode Diagnostics Support Bundle\nGenerated: {}\nRedactions Applied: {}\nFiles: diagnostics.json, log-tail.txt\n",
-            bundle.generated_at, redacted_count
-        );
-        let archive = build_zip_archive(&[
-            ("diagnostics.json", bundle_json.as_bytes()),
-            ("log-tail.txt", log_txt.as_bytes()),
-            ("README.txt", readme.as_bytes()),
-        ]);
+        let archive = build_diagnostics_zip(bundle, &bundle_json, redacted_count);
         std::fs::write(&out, &archive).map_err(|e| {
             CommandError::plain(format!(
                 "Could not write diagnostics zip '{}': {e}",
@@ -937,5 +1074,151 @@ mod tests {
             &RedactionContext::default(),
         );
         assert!(export_bundle_with_target(&bundle, Some("../escape.json")).is_err());
+    }
+
+    fn minimal_test_bundle() -> DiagnosticsBundle {
+        build_diagnostics_bundle_from_inputs(
+            DiagnosticsBundle {
+                schema_version: 1,
+                generated_at: "2026-11-28T00:00:00Z".to_owned(),
+                platform: PlatformInfo {
+                    os: "macos".to_owned(),
+                    arch: "aarch64".to_owned(),
+                    family: "unix".to_owned(),
+                    app_version: "0.2.0".to_owned(),
+                    cow_capability: CowCapabilityReport {
+                        backend: crate::engine::cow_clone::CowBackend::ApfsClonefile,
+                        supported: true,
+                        filesystem: Some("APFS".to_owned()),
+                        fallback_reason: None,
+                    },
+                },
+                binaries: BinariesSummary {
+                    waylode_version: "0.2.0".to_owned(),
+                    devmap: BinaryVersionInfo {
+                        name: "devmap".to_owned(),
+                        installed: false,
+                        version: None,
+                        path: None,
+                        detail: None,
+                    },
+                    manvi: BinaryVersionInfo {
+                        name: "manvi".to_owned(),
+                        installed: false,
+                        version: None,
+                        path: None,
+                        detail: None,
+                    },
+                },
+                host_load: HostLoadSummary {
+                    platform: "governed".to_owned(),
+                    role: "not_sampling".to_owned(),
+                    sensor_state: "dead".to_owned(),
+                    pressure: "unavailable".to_owned(),
+                    level: None,
+                    governor_tier: "clear".to_owned(),
+                    governor_reason: "not_governed".to_owned(),
+                    problems: Vec::new(),
+                },
+                worktrees: WorktreeSummary {
+                    repo_path: None,
+                    active_count: 0,
+                    branch_names: Vec::new(),
+                    error: None,
+                },
+                storage_hygiene: StorageHygieneSummary {
+                    cleaner_enabled: false,
+                    max_target_clones: 2,
+                    cache_entries_count: 0,
+                    cache_total_bytes: 0,
+                    cache_error: None,
+                },
+                mcp_health: McpHealthSummary {
+                    protocol_version: "2024-11-05".to_owned(),
+                    server_name: "waylode".to_owned(),
+                    server_version: "0.2.0".to_owned(),
+                    binary_found: false,
+                    binary_on_path: false,
+                    hook_found: false,
+                    plugin_found: false,
+                    tool_count: 0,
+                    binary_error: String::new(),
+                    hook_error: String::new(),
+                    plugin_error: String::new(),
+                },
+                log_tail: Vec::new(),
+                persisted_log_degraded: None,
+                redaction_summary: RedactionSummary {
+                    total_redactions: 0,
+                    secret_kinds: Vec::new(),
+                },
+            },
+            &RedactionContext::default(),
+        )
+    }
+
+    #[test]
+    fn ipc_export_helper_never_writes_when_save_to_disk_is_false_or_cancelled() {
+        let bundle = minimal_test_bundle();
+        let dir = tempfile::tempdir().unwrap();
+        let unrequested_path = dir.path().join("must-not-be-written.json");
+
+        let in_memory = finalize_ipc_export(&bundle, false, Some(&unrequested_path)).unwrap();
+        assert_eq!(in_memory.output_path, None);
+        assert!(!unrequested_path.exists());
+
+        let cancelled = finalize_ipc_export(&bundle, true, None).unwrap();
+        assert_eq!(cancelled.output_path, None);
+        assert!(!unrequested_path.exists());
+    }
+
+    #[test]
+    fn ipc_save_helper_rejects_missing_parent_without_create_dir_all_and_rejects_parent_dir() {
+        let bundle = minimal_test_bundle();
+        let dir = tempfile::tempdir().unwrap();
+        let missing_parent = dir.path().join("nonexistent-subdir");
+        let target = missing_parent.join("diagnostics.json");
+
+        let err = finalize_ipc_export(&bundle, true, Some(&target)).unwrap_err();
+        assert!(
+            err.message().contains("no longer exists"),
+            "expected missing folder error, got: {}",
+            err.message()
+        );
+        assert!(
+            !missing_parent.exists(),
+            "IPC save helper must not create missing parent directories"
+        );
+        assert!(!target.exists());
+
+        let traversal = dir.path().join("..").join("escape.json");
+        let traversal_err = finalize_ipc_export(&bundle, true, Some(&traversal)).unwrap_err();
+        assert!(traversal_err.message().contains("'..'"));
+    }
+
+    #[test]
+    fn ipc_save_helper_enforces_size_limit_and_writes_selected_file() {
+        let bundle = minimal_test_bundle();
+        let dir = tempfile::tempdir().unwrap();
+        let json_path = dir.path().join("selected.json");
+
+        let receipt = finalize_ipc_export(&bundle, true, Some(&json_path)).unwrap();
+        assert_eq!(
+            receipt.output_path.as_deref(),
+            Some(json_path.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            std::fs::read_to_string(&json_path).unwrap(),
+            receipt.bundle_json
+        );
+
+        let oversized_err =
+            validate_export_size(crate::commands::MAX_EXPORT_BYTES + 1).unwrap_err();
+        assert!(oversized_err.contains("16 MiB"));
+
+        assert_eq!(
+            sanitized_diagnostics_file_name("../2026:11:28T00:00:00Z\\evil"),
+            "waylode-diagnostics-2026-11-28T00-00-00Z-evil.json"
+        );
     }
 }

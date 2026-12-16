@@ -625,4 +625,24 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     expect(text).toContain("orphaned workbench methods:");
     expect(text).toContain("unimplemented workbench methods:");
   });
+
+  it("excludes allow-cmd-export-diagnostics-bundle from popout capabilities while keeping it on default", async () => {
+    const repoRoot = path.resolve(path.dirname(scriptPath), "..");
+    const defaultCaps = JSON.parse(
+      await readFile(path.join(repoRoot, "src-tauri/capabilities/default.json"), "utf8"),
+    ) as { permissions: Array<string | { identifier?: string }> };
+    const popoutCaps = JSON.parse(
+      await readFile(path.join(repoRoot, "src-tauri/capabilities/popout.json"), "utf8"),
+    ) as { permissions: Array<string | { identifier?: string }> };
+
+    const permissionNames = (perms: Array<string | { identifier?: string }>) =>
+      perms.map((p) => (typeof p === "string" ? p : (p.identifier ?? "")));
+
+    expect(permissionNames(defaultCaps.permissions)).toContain(
+      "allow-cmd-export-diagnostics-bundle",
+    );
+    expect(permissionNames(popoutCaps.permissions)).not.toContain(
+      "allow-cmd-export-diagnostics-bundle",
+    );
+  });
 });

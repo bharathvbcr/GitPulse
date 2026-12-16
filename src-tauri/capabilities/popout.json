@@ -423,7 +423,6 @@
     "allow-cmd-campaign-export-replay",
     "allow-cmd-transcript-fts-search",
     "allow-cmd-mcp-inspector-recent",
-    "allow-cmd-workspace-import-preview",
-    "allow-cmd-export-diagnostics-bundle"
+    "allow-cmd-workspace-import-preview"
   ]
 }
