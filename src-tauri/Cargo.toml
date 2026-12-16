@@ -27,6 +27,10 @@ gui = [
     "dep:rfd",
     "dep:wry",
 ]
+# Opt-in Study 003 prototype: DevMap pre-dispatch blast feature extraction,
+# cheap-first verifier-gated cascade, and selective N=2..3 Best-of-N gating.
+# Excluded from `default` and adds zero new Cargo dependencies.
+research-task-router = []
 
 [lib]
 name = "waylode_lib"
@@ -596,6 +600,14 @@ tauri-runtime-wry = { path = "framework/tauri-runtime-wry" }
 name = "worktree_create"
 harness = false
 test = false
+
+[[example]]
+name = "research_task_router_bench"
+required-features = ["research-task-router"]
+
+[[test]]
+name = "research_task_router"
+required-features = ["research-task-router"]
 
 # Linked against the Tauri shell (`gui`): skipped by `--no-default-features`.
 [[test]]

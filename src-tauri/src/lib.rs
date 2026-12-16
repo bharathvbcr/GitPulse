@@ -86,6 +86,8 @@ mod private_group_live_tests;
 pub mod procguard;
 pub mod remote;
 pub mod repository_trust;
+#[cfg(feature = "research-task-router")]
+pub mod research_task_router;
 pub(crate) mod rt;
 pub mod runner;
 pub(crate) mod secitem;
