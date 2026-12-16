@@ -190,11 +190,13 @@ pub async fn cmd_export_diagnostics_bundle(
 
     validate_export_size(receipt.bundle_json.len()).map_err(IpcError::from)?;
     let default_name = sanitized_diagnostics_file_name(&bundle.generated_at);
+    // Use a single JSON filter matching `default_name` because `rfd::AsyncFileDialog::save_file`
+    // only returns the selected path (not the active filter), and GTK/portal dialogs keep the
+    // `.json` suffix when switching filters. Users typing a `.zip` filename still get a ZIP archive.
     let Some(handle) = rfd::AsyncFileDialog::new()
         .set_title("Export diagnostics bundle")
         .set_file_name(&default_name)
         .add_filter("Diagnostics bundle (JSON)", &["json"])
-        .add_filter("Diagnostics archive (ZIP)", &["zip"])
         .save_file()
         .await
     else {
@@ -1211,6 +1213,19 @@ mod tests {
             std::fs::read_to_string(&json_path).unwrap(),
             receipt.bundle_json
         );
+
+        let zip_path = dir.path().join("selected.zip");
+        let zip_receipt = finalize_ipc_export(&bundle, true, Some(&zip_path)).unwrap();
+        assert_eq!(
+            zip_receipt.output_path.as_deref(),
+            Some(zip_path.to_string_lossy().as_ref())
+        );
+        let zip_bytes = std::fs::read(&zip_path).unwrap();
+        assert!(
+            zip_bytes.starts_with(b"PK\x03\x04"),
+            "expected ZIP local file header for .zip path"
+        );
+        assert_eq!(zip_receipt.size_bytes, zip_bytes.len());
 
         let oversized_err =
             validate_export_size(crate::commands::MAX_EXPORT_BYTES + 1).unwrap_err();
