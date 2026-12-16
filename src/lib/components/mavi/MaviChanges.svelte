@@ -12,7 +12,10 @@
    * shell or editor change was the agent's.
    */
   import { untrack } from "svelte";
+  import { crossfade } from "svelte/transition";
   import { FileCode2, FilePlus2, FileMinus2, ShieldQuestion, Ban, TriangleAlert, LoaderCircle, ExternalLink, GitCompareArrows, Pencil, PanelRightClose } from "@lucide/svelte";
+  import { isMacOS } from "../../platform";
+  import { liquidSelection } from "../../ui/transitions";
   import { changedTurns, collectChanges, describeCode, parsePatch, type ChangeScope, type FileChange } from "../../mavi/changes";
   import { maviClient } from "../../mavi/client";
   import type { MaviHunk, ThreadState } from "../../mavi/types";
@@ -66,6 +69,9 @@
     onConfirmRewind?: (checkpoint: TurnCheckpointSummary, result: TurnCheckpointRestore) => void;
     onConfirmFork?: (checkpoint: TurnCheckpointSummary) => Promise<void> | void;
   } = $props();
+
+  const macos = isMacOS();
+  const [sendSelection, receiveSelection] = crossfade(liquidSelection);
 
   let wholeThread = $derived(scopeTab === "thread");
   let checkpointsActive = $derived(scopeTab === "checkpoints");
@@ -199,7 +205,7 @@
       {/if}
     {/if}
     <span class="ml-auto"></span>
-    <div class="gp-segmented" role="tablist" aria-label="Scope">
+    <div class="gp-segmented" class:gp-liquid-tabs={macos} role="tablist" aria-label="Scope">
       <button
         type="button"
         role="tab"
@@ -208,7 +214,17 @@
         data-active={scopeTab === "turn"}
         data-testid="mavi-changes-tab-turn"
         onclick={() => (scopeTab = "turn")}
-      >Turn</button>
+      >
+        {#if macos && scopeTab === "turn"}
+          <span
+            class="gp-liquid-selection gp-gpu"
+            aria-hidden="true"
+            in:receiveSelection={{ key: "mavi-changes-scope" }}
+            out:sendSelection={{ key: "mavi-changes-scope" }}
+          ></span>
+        {/if}
+        <span>Turn</span>
+      </button>
       <button
         type="button"
         role="tab"
@@ -217,7 +233,17 @@
         data-active={scopeTab === "thread"}
         data-testid="mavi-changes-tab-thread"
         onclick={() => (scopeTab = "thread")}
-      >Thread</button>
+      >
+        {#if macos && scopeTab === "thread"}
+          <span
+            class="gp-liquid-selection gp-gpu"
+            aria-hidden="true"
+            in:receiveSelection={{ key: "mavi-changes-scope" }}
+            out:sendSelection={{ key: "mavi-changes-scope" }}
+          ></span>
+        {/if}
+        <span>Thread</span>
+      </button>
       <button
         type="button"
         role="tab"
@@ -226,7 +252,17 @@
         data-active={scopeTab === "checkpoints"}
         data-testid="mavi-changes-tab-checkpoints"
         onclick={() => (scopeTab = "checkpoints")}
-      >Checkpoints</button>
+      >
+        {#if macos && scopeTab === "checkpoints"}
+          <span
+            class="gp-liquid-selection gp-gpu"
+            aria-hidden="true"
+            in:receiveSelection={{ key: "mavi-changes-scope" }}
+            out:sendSelection={{ key: "mavi-changes-scope" }}
+          ></span>
+        {/if}
+        <span>Checkpoints</span>
+      </button>
     </div>
     <button class="gp-icon-btn" aria-label="Hide changes" title="Hide changes" onclick={onHide}>
       <PanelRightClose size={14} aria-hidden="true" />
