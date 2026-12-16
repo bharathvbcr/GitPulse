@@ -684,18 +684,22 @@ export function withDeferralRetryProbed(raw: Raw, options: DeferralRetryOptions 
  * its allowed commands from its value-import graph, so importing `gpuiBridge.ts`
  * here would credit the popover with commands it never calls.
  */
-let transportInvoke: Raw = tauriInvoke;
+let transport: Raw | null = null;
 
 /** Registers an alternate raw transport wrapper (e.g. `createTransportInvoke`). Pass `null` to restore `tauriInvoke`. */
 export function configureTransportInvoke(wrap: ((fallback: Raw) => Raw) | null): void {
-  transportInvoke = wrap ? wrap(tauriInvoke) : tauriInvoke;
+  transport = wrap ? wrap(tauriInvoke) : null;
+}
+
+function withTransportOverride(fallback: Raw): Raw {
+  return <T>(cmd: string, ...rest: Rest) => (transport ?? fallback)<T>(cmd, ...rest);
 }
 
 // Each answer is noted for UI stall attribution (diagnostics/activity.ts), and
 // a rejection leaves here as an `IpcError` when the backend sent one.
 export const invoke = withDeferralRetry(
   observeSettled(
-    <T>(cmd: string, ...rest: Rest) => transportInvoke<T>(cmd, ...rest),
+    withTransportOverride(tauriInvoke),
     (cmd) => activity.noteCommandSettled(cmd),
     (error) => readIpcError(error) ?? error,
   ),
