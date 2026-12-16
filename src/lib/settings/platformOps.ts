@@ -12,12 +12,36 @@ export interface CustomLauncherProfile {
   ready_pattern: string | null;
 }
 
+export interface DetectedClientSummary {
+  id: string;
+  label: string;
+  kind: "git_client" | "ai_editor" | string;
+  detected: boolean;
+  repo_count: number;
+  profile_count: number;
+  mcp_count: number;
+  source_paths: string[];
+}
+
 export interface ImportedRepoEntry {
   path: string;
   name: string;
   source: string;
   group: string | null;
   exists: boolean;
+  kind?: string | null;
+}
+
+export interface ImportedGitProfile {
+  id: string;
+  name: string;
+  author_name: string | null;
+  author_email: string | null;
+  signing_key: string | null;
+  ssh_key_path: string | null;
+  ssh_key_exists: boolean;
+  use_ssh_agent: boolean | null;
+  source: string;
 }
 
 export interface ImportedMcpEntry {
@@ -29,8 +53,77 @@ export interface ImportedMcpEntry {
 
 export interface WorkspaceImportPreview {
   scanned_sources: string[];
+  detected_clients?: DetectedClientSummary[];
   repositories: ImportedRepoEntry[];
+  git_profiles?: ImportedGitProfile[];
   mcp_servers: ImportedMcpEntry[];
+  warnings: string[];
+}
+
+export type MigrationItemStatus = "new" | "unchanged" | "conflict";
+
+export interface MigrationRepoPlanItem {
+  path: string;
+  name: string;
+  source: string;
+  group: string | null;
+  kind: string | null;
+  exists: boolean;
+  parent_dir: string | null;
+  status: MigrationItemStatus;
+  already_imported: boolean;
+}
+
+export interface MigrationParentFolder {
+  path: string;
+  repo_count: number;
+  trusted: boolean;
+  refused: string | null;
+  identity: string | null;
+}
+
+export interface MigrationProfilePlanItem {
+  profile: ImportedGitProfile;
+  status: MigrationItemStatus;
+  already_imported: boolean;
+}
+
+export interface MigrationMcpPlanItem {
+  mcp: ImportedMcpEntry;
+  conflict_safe_name: string;
+  status: MigrationItemStatus;
+  already_imported: boolean;
+  conflict_reason: string | null;
+}
+
+export interface MigrationPlan {
+  scanned_sources: string[];
+  detected_clients: DetectedClientSummary[];
+  repositories: MigrationRepoPlanItem[];
+  parent_folders: MigrationParentFolder[];
+  git_profiles: MigrationProfilePlanItem[];
+  mcp_servers: MigrationMcpPlanItem[];
+  tier_a_targets: string[];
+  tier_b_targets: string[];
+  warnings: string[];
+}
+
+export interface MigrationApplyRequest {
+  repositories: ImportedRepoEntry[];
+  git_profiles: ImportedGitProfile[];
+  mcp_servers: ImportedMcpEntry[];
+}
+
+export interface MigrationApplyReceipt {
+  applied_repos: string[];
+  skipped_repos: string[];
+  applied_profiles: string[];
+  skipped_profiles: string[];
+  applied_mcps: string[];
+  skipped_mcps: string[];
+  conflicts: string[];
+  tier_a_paths: string[];
+  tier_b_paths: string[];
   warnings: string[];
 }
 
@@ -80,6 +173,22 @@ export function previewWorkspaceImport(
     sourceKind: sourceKind?.trim() ? sourceKind.trim() : null,
     customPath: customPath?.trim() ? customPath.trim() : null,
   });
+}
+
+export function planWorkspaceMigration(
+  sourceKind?: string | null,
+  customPath?: string | null,
+): Promise<MigrationPlan> {
+  return invoke<MigrationPlan>("cmd_workspace_migration_plan", {
+    sourceKind: sourceKind?.trim() ? sourceKind.trim() : null,
+    customPath: customPath?.trim() ? customPath.trim() : null,
+  });
+}
+
+export function applyWorkspaceMigration(
+  request: MigrationApplyRequest,
+): Promise<MigrationApplyReceipt> {
+  return invoke<MigrationApplyReceipt>("cmd_workspace_migration_apply", { request });
 }
 
 export function exportDiagnosticsBundle(

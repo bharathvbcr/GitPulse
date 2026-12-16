@@ -6,8 +6,10 @@ vi.mock("../ipc/invoke", () => ({
 }));
 
 import {
+  applyWorkspaceMigration,
   exportDiagnosticsBundle,
   listCustomLaunchers,
+  planWorkspaceMigration,
   previewWorkspaceImport,
   saveCustomLaunchers,
   validateCustomLauncherProfile,
@@ -69,6 +71,17 @@ describe("settings/platformOps & windowing/popout", () => {
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_workspace_import_preview", {
       sourceKind: "cursor",
       customPath: "/tmp/ws.code-workspace",
+    });
+
+    await planWorkspaceMigration("tower", null);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_workspace_migration_plan", {
+      sourceKind: "tower",
+      customPath: null,
+    });
+
+    await applyWorkspaceMigration({ repositories: [], git_profiles: [], mcp_servers: [] });
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_workspace_migration_apply", {
+      request: { repositories: [], git_profiles: [], mcp_servers: [] },
     });
 
     await exportDiagnosticsBundle("/repo", null);

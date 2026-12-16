@@ -1126,6 +1126,8 @@ pub fn run() {
             ledger::transcript_fts::cmd_transcript_fts_search,
             mcp::inspector::cmd_mcp_inspector_recent,
             workspace::importers::cmd_workspace_import_preview,
+            workspace::migration::cmd_workspace_migration_plan,
+            workspace::migration::cmd_workspace_migration_apply,
             desktop::diagnostics::cmd_export_diagnostics_bundle,
             cmd_isolation_probe_backends,
             cmd_isolation_audit_devcontainer,
