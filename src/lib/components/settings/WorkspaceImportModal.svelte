@@ -14,6 +14,7 @@
     User,
     X,
   } from "@lucide/svelte";
+  import { copyText } from "../../desktop/clipboard";
   import { invoke } from "../../ipc/invoke";
   import Checkbox from "../Checkbox.svelte";
   import type { FolderList, FolderListing, FolderPreview } from "../../repos/trustedFolders";
@@ -204,12 +205,12 @@
 
   async function copyJson(text: string, key: string) {
     mcpError = null;
-    try {
-      await navigator.clipboard.writeText(text);
+    const copied = await copyText(text);
+    if (copied) {
       copiedKey = key;
       mcpStatusNotice = "Copied MCP configuration JSON to clipboard.";
-    } catch (err) {
-      mcpError = formatError(err);
+    } else {
+      mcpError = "Could not copy MCP configuration JSON to clipboard.";
     }
   }
 </script>
