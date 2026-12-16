@@ -141,6 +141,9 @@ const KNOWN_FLAGS: &[&str] = &[
     "wire",
     // `ready`'s ordering: how a blocked task is treated, by gate mode.
     "mode",
+    // `acquire`: worktree binding for the lease.
+    "worktree-path",
+    "worktree-id",
 ];
 
 /// The identity a caller checks to confirm it is talking to this store and not
@@ -159,14 +162,16 @@ const COMPONENT_ID: &str = "dcstore";
 /// A host that hands its profile to whatever `dcstore` is on PATH checks it
 /// first, rather than learning from `schema_unsupported` on every request.
 fn version_object() -> String {
+    let schema_version = dc_store::SCHEMA_VERSION.to_string();
+    let workbench_schema = dc_store::workbench::WORKBENCH_SCHEMA.to_string();
     dc_proc::cli::version_object(
         COMPONENT_ID,
         STORE_IDENTITY,
         env!("CARGO_PKG_VERSION"),
-        &[(
-            "workbench_schema",
-            &dc_store::workbench::WORKBENCH_SCHEMA.to_string(),
-        )],
+        &[
+            ("schema_version", &schema_version),
+            ("workbench_schema", &workbench_schema),
+        ],
     )
 }
 
@@ -241,21 +246,23 @@ fn parse(args: &[String]) -> Result<Parsed, Failure> {
     })
 }
 
+fn is_readonly_command(command: &str) -> bool {
+    matches!(
+        command,
+        "health" | "ready" | "runs" | "run-get" | "handoff-get"
+    )
+}
+
 /// Opens the store the way `command` is permitted to open it.
 ///
-/// health is the one command that must not bring a store into existence.
-/// Every other command is doing work that implies the store — acquiring,
-/// releasing, widening — but health is the question the Go client asks
-/// *before* it will call the store reachable, and `Connection::open` creates
-/// the file when it is absent. A mistyped --db therefore answered
-/// "healthy, zero leases" from a private empty database nobody else was
-/// using, which is exactly the confident zero Available() promises never to
-/// report. A store that is not there is now an answer, not a side effect.
-fn open_for(command: &str, db: &str, for_serve: bool) -> Result<Store, Failure> {
-    match command {
-        "runs" | "run-get" | "handoff-get" if !for_serve => Store::open_readonly(db),
-        "health" | "runs" | "run-get" | "handoff-get" => Store::open_existing(db),
-        _ => Store::open(db),
+/// Read probes (`health`, `ready`, `runs`, `run-get`, `handoff-get`) open via
+/// `Store::open_readonly` so they never create a missing database, never run
+/// `schema::migrate`, and never modify WAL state or file mtime.
+fn open_for(command: &str, db: &str, _for_serve: bool) -> Result<Store, Failure> {
+    if is_readonly_command(command) {
+        Store::open_readonly(db)
+    } else {
+        Store::open(db)
     }
     .map_err(|e| Failure::Fatal(e.to_string()))
 }
@@ -313,11 +320,26 @@ fn dispatch(store: &Store, command: &str, flags: &[(String, String)]) -> Result<
     match command {
         "work" => match store.workbench_request(required("method")?, required("input")?) {
             Ok(reply) => Ok(reply),
-            Err(error) => Ok(object(&[
-                ("ok", &json_bool(false)),
-                ("code", &quote(error.code)),
-                ("error", &quote(&error.message)),
-            ])),
+            Err(error) => {
+                if let Some(cap) = &error.cap {
+                    let limit = cap.limit.to_string();
+                    let current = cap.current.to_string();
+                    Ok(object(&[
+                        ("ok", &json_bool(false)),
+                        ("code", &quote(error.code)),
+                        ("error", &quote(&error.message)),
+                        ("cap", &quote(cap.cap)),
+                        ("limit", &limit),
+                        ("current", &current),
+                    ]))
+                } else {
+                    Ok(object(&[
+                        ("ok", &json_bool(false)),
+                        ("code", &quote(error.code)),
+                        ("error", &quote(&error.message)),
+                    ]))
+                }
+            }
         },
         "acquire" => {
             let ttl = match flag("ttl-seconds") {
@@ -1206,6 +1228,22 @@ fn read_header(reader: &mut impl BufRead) -> Result<Option<String>, String> {
         .map_err(|_| "header is not UTF-8".to_string())
 }
 
+/// Framing protocol prefix and current version for `dcstore serve`.
+const SERVE_PROTOCOL_PREFIX: &str = "dcstore-serve/v";
+const SERVE_PROTOCOL_VERSION: &str = "dcstore-serve/v1";
+
+/// Parses a length header as a bounded count.
+fn parse_bounded_len(header: &str, limit: usize, what: &str) -> Result<usize, String> {
+    let value: usize = header
+        .trim()
+        .parse()
+        .map_err(|_| format!("{what} header {header:?} is not a number"))?;
+    if value > limit {
+        return Err(format!("{what} declares {value}, over the {limit} cap"));
+    }
+    Ok(value)
+}
+
 /// Reads one length header and parses it as a bounded count.
 fn read_bounded_len(
     reader: &mut impl BufRead,
@@ -1215,14 +1253,7 @@ fn read_bounded_len(
     let Some(header) = read_header(reader)? else {
         return Ok(None);
     };
-    let value: usize = header
-        .trim()
-        .parse()
-        .map_err(|_| format!("{what} header {header:?} is not a number"))?;
-    if value > limit {
-        return Err(format!("{what} declares {value}, over the {limit} cap"));
-    }
-    Ok(Some(value))
+    parse_bounded_len(&header, limit, what).map(Some)
 }
 
 /// Reads one framed request: an argument count, then that many
@@ -1233,9 +1264,19 @@ fn read_bounded_len(
 /// in raw, and it may legally contain newlines; a wire that split on them would
 /// silently cut such a request in half and run the front of it as a command.
 fn read_request(reader: &mut impl BufRead) -> Result<Option<Vec<String>>, String> {
-    let Some(count) = read_bounded_len(reader, MAX_SERVE_ARGS, "argument count")? else {
+    let Some(header) = read_header(reader)? else {
         return Ok(None);
     };
+    read_request_with_count_header(reader, &header).map(Some)
+}
+
+/// Reads the body of one framed request whose argument count header has already
+/// been read (used when a pre-handshake client opens directly with `<argc>\n`).
+fn read_request_with_count_header(
+    reader: &mut impl BufRead,
+    count_header: &str,
+) -> Result<Vec<String>, String> {
+    let count = parse_bounded_len(count_header, MAX_SERVE_ARGS, "argument count")?;
     let mut args = Vec::with_capacity(count);
     let mut declared_total = 0usize;
     for index in 0..count {
@@ -1268,7 +1309,7 @@ fn read_request(reader: &mut impl BufRead) -> Result<Option<Vec<String>>, String
         // credential into the caller's logs. Same rule as collect_args.
         args.push(String::from_utf8(buf).map_err(|_| format!("argument {index} is not UTF-8"))?);
     }
-    Ok(Some(args))
+    Ok(args)
 }
 
 /// Writes one framed reply: a status, a byte count, then the document.
@@ -1297,15 +1338,24 @@ fn failure_reply(failure: Failure) -> (&'static str, String) {
     }
 }
 
+struct ServeStore {
+    store: Store,
+    readonly: bool,
+}
+
 /// Answers one served request against the session's store, opening it on first
 /// use.
 ///
 /// The open is lazy, and keyed on the first request's command, so that the
-/// health rule survives being served: a session whose first request is
-/// `health` must not bring the database into existence in order to answer it.
-/// Opening eagerly at startup would have made every served health check report
-/// a healthy empty store for a path nobody meant to type.
-fn serve_one(store: &mut Option<Store>, db: &str, args: &[String]) -> (&'static str, String) {
+/// read-only probe rule survives being served: a session whose requests are
+/// read-only (`health`, `ready`, etc.) opens with `SQLITE_OPEN_READ_ONLY` and
+/// never mutates the file. If a later request in the same session needs write
+/// access, the handle is transparently reopened read-write.
+fn serve_one(
+    session: &mut Option<ServeStore>,
+    db: &str,
+    args: &[String],
+) -> (&'static str, String) {
     let parsed = match parse(args) {
         Ok(parsed) => parsed,
         Err(failure) => return failure_reply(failure),
@@ -1326,13 +1376,27 @@ fn serve_one(store: &mut Option<Store>, db: &str, args: &[String]) -> (&'static 
     if command == "serve" {
         return ("err", fatal_object("serve cannot be nested"));
     }
-    if store.is_none() {
+    let needs_write = !is_readonly_command(&command);
+    let reopen = match session {
+        None => true,
+        Some(existing) => existing.readonly && needs_write,
+    };
+    if reopen {
+        *session = None;
         match open_for(&command, db, true) {
-            Ok(opened) => *store = Some(opened),
+            Ok(opened) => {
+                *session = Some(ServeStore {
+                    store: opened,
+                    readonly: !needs_write,
+                });
+            }
             Err(failure) => return failure_reply(failure),
         }
     }
-    let opened = store.as_ref().expect("the store was opened directly above");
+    let opened = &session
+        .as_ref()
+        .expect("the store was opened directly above")
+        .store;
     match dispatch(opened, &command, &parsed.flags) {
         Ok(json) => ("ok", json),
         Err(failure) => failure_reply(failure),
@@ -1349,7 +1413,61 @@ fn serve(parsed: &Parsed) -> ExitCode {
     let mut reader = BufReader::new(stdin.lock());
     let stdout = std::io::stdout();
     let mut writer = std::io::BufWriter::new(stdout.lock());
-    let mut store: Option<Store> = None;
+    let mut store: Option<ServeStore> = None;
+
+    // Optional additive framing version handshake on session start.
+    // A v1 client opens with `dcstore-serve/v1\n` and receives the same line back.
+    // An incompatible `dcstore-serve/v<N>` header is rejected with a structured
+    // `unsupported_protocol_version` error. A pre-handshake client that opens
+    // directly with `<argc>\n` is answered as its first request without a banner.
+    let first_header = match read_header(&mut reader) {
+        Ok(None) => return ExitCode::SUCCESS,
+        Ok(Some(header)) => header,
+        Err(message) => {
+            let _ = write_reply(
+                &mut writer,
+                "err",
+                &fatal_object(&format!("serve: {message}")),
+            );
+            return ExitCode::from(2);
+        }
+    };
+    let trimmed = first_header.trim();
+    if trimmed.starts_with(SERVE_PROTOCOL_PREFIX) {
+        if trimmed != SERVE_PROTOCOL_VERSION {
+            let body = object(&[
+                ("ok", &json_bool(false)),
+                ("code", &quote("unsupported_protocol_version")),
+                (
+                    "error",
+                    &quote(&format!(
+                        "serve: unsupported framing version {trimmed:?} (supported: {SERVE_PROTOCOL_VERSION})"
+                    )),
+                ),
+            ]);
+            let _ = write_reply(&mut writer, "err", &body);
+            return ExitCode::from(2);
+        }
+        if writeln!(writer, "{SERVE_PROTOCOL_VERSION}").is_err() || writer.flush().is_err() {
+            return ExitCode::from(2);
+        }
+    } else {
+        let request = match read_request_with_count_header(&mut reader, &first_header) {
+            Ok(args) => args,
+            Err(message) => {
+                let _ = write_reply(
+                    &mut writer,
+                    "err",
+                    &fatal_object(&format!("serve: {message}")),
+                );
+                return ExitCode::from(2);
+            }
+        };
+        let (status, body) = serve_one(&mut store, db, &request);
+        if write_reply(&mut writer, status, &body).is_err() {
+            return ExitCode::from(2);
+        }
+    }
 
     loop {
         let request = match read_request(&mut reader) {
@@ -1863,5 +1981,114 @@ mod serve_frame_tests {
             body,
             "{\"ok\":false,\"error\":\"serve: argument count declares 65, over the 64 cap\"}"
         );
+    }
+}
+
+#[cfg(test)]
+mod flag_parity_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    /// Extracts every string literal passed to `flag("...")` or `required("...")`
+    /// in the production portion of `dcstore.rs` (before `#[cfg(test)]`).
+    fn extract_dispatch_flags(source: &str) -> BTreeSet<String> {
+        let prod = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let bytes = prod.as_bytes();
+        let mut found = BTreeSet::new();
+        for needle in ["flag(\"", "required(\""] {
+            let mut offset = 0;
+            while let Some(rel) = prod[offset..].find(needle) {
+                let start = offset + rel;
+                let prev_ok = start == 0
+                    || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+                let lit_start = start + needle.len();
+                if prev_ok && let Some(end_rel) = prod[lit_start..].find('"') {
+                    let name = &prod[lit_start..lit_start + end_rel];
+                    if !name.is_empty()
+                        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    {
+                        found.insert(name.to_string());
+                    }
+                    offset = lit_start + end_rel + 1;
+                    continue;
+                }
+                offset = lit_start;
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn every_flag_read_in_dispatch_is_in_known_flags() {
+        let source = include_str!("dcstore.rs");
+        let used = extract_dispatch_flags(source);
+        assert!(
+            used.len() >= 30,
+            "expected to find dispatch flags in dcstore.rs, only found {used:?}"
+        );
+        let missing: Vec<&String> = used
+            .iter()
+            .filter(|name| !KNOWN_FLAGS.contains(&name.as_str()))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "dcstore.rs reads flags not listed in KNOWN_FLAGS: {missing:?}"
+        );
+    }
+
+    #[test]
+    fn parse_accepts_worktree_flags_and_rejects_unknown() {
+        let args: Vec<String> = [
+            "acquire",
+            "--db",
+            "/tmp/state.sqlite",
+            "--task",
+            "T-1",
+            "--owner",
+            "builder",
+            "--worktree-path",
+            "/tmp/wt-1",
+            "--worktree-id",
+            "wt-1",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let parsed = match parse(&args) {
+            Ok(parsed) => parsed,
+            Err(Failure::Fatal(msg) | Failure::Conflict(msg)) => {
+                panic!("acquire with worktree flags must parse: {msg}")
+            }
+        };
+        assert_eq!(parsed.command.as_deref(), Some("acquire"));
+        assert!(
+            parsed
+                .flags
+                .iter()
+                .any(|(k, v)| k == "worktree-path" && v == "/tmp/wt-1")
+        );
+        assert!(
+            parsed
+                .flags
+                .iter()
+                .any(|(k, v)| k == "worktree-id" && v == "wt-1")
+        );
+
+        let bad_args: Vec<String> = [
+            "acquire",
+            "--db",
+            "/tmp/state.sqlite",
+            "--worktree-bogus",
+            "x",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let err = match parse(&bad_args) {
+            Ok(_) => panic!("unknown flag must be rejected"),
+            Err(Failure::Fatal(msg)) => msg,
+            Err(Failure::Conflict(msg)) => panic!("expected fatal error, got conflict: {msg}"),
+        };
+        assert!(err.contains("unknown flag --worktree-bogus"), "{err}");
     }
 }

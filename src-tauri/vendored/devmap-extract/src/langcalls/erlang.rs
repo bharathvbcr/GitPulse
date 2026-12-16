@@ -96,11 +96,13 @@ pub fn extract_erlang_call(
         assigned_to: None,
         // The mirrored call already carries the receiver; repeating it here would be a second copy of one fact.
         receiver_expr: None,
+        access_mode: None,
     });
     calls.push(ExtractedCall {
         caller_symbol,
         callee_name: site.callee,
         receiver_expr: site.receiver,
+        receiver_chain: None,
         span: node_span(site.span),
     });
 }

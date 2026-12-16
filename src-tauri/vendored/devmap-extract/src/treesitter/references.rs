@@ -7,12 +7,22 @@ pub(super) fn maybe_push_name_reference(
     file_symbol_name: &str,
     references: &mut Vec<ExtractedReference>,
 ) {
-    let mut ref_kind = match node.kind() {
-        // `namespace_identifier` is how tree-sitter-cpp spells the scope of
-        // `Plain::K`: a use of `Plain`, which a struct mentioned no other way
-        // — `MmaTiles::kThreads`, `MmaTiles::BR` — had no reference for at
-        // all. A `namespace ns { … }` head is on the definition's `name`
-        // field, which `is_defining_name` below already refuses.
+    if let Some(table) = kind_table_for(lang) {
+        let flags = table.flags(node.kind_id());
+        if (flags & flag::NAME_REF_ANY) != 0 {
+            maybe_push_name_reference_with_table(
+                node,
+                flags,
+                table,
+                source,
+                lang,
+                file_symbol_name,
+                references,
+            );
+        }
+        return;
+    }
+    let ref_kind = match node.kind() {
         "type_identifier" | "nested_type_identifier" | "namespace_identifier" => {
             ReferenceKind::Type
         }
@@ -20,27 +30,76 @@ pub(super) fn maybe_push_name_reference(
         | "shorthand_property_identifier"
         | "property_identifier"
         | "field_identifier"
-        // tree-sitter-swift spells every value-position identifier
-        // `simple_identifier`, so without this arm Swift recorded no name
-        // references at all — only type positions, which are
-        // `type_identifier`. A Swift type or function used as a *value* was
-        // therefore invisible: `Const.firebaseTimeoutMs`,
-        // `self[SlideUpDismissKey.self]`, `fields.map(csvField)` and
-        // `AXObserverCreate(pid, selectionObserverCallback, …)` all name a
-        // symbol the graph had no edge for, and each of those symbols was
-        // reported dead at 0.9 confidence on real code once Swift visibility
-        // became readable. The existing gates still apply: a declaration site
-        // (`is_defining_name`), a callee position (`is_call_callee`) and a name
-        // shadowed by a local binding are all still refused.
         | "simple_identifier" => ReferenceKind::Name,
         _ => return,
     };
+    maybe_push_name_reference_inner(
+        node,
+        ref_kind,
+        None,
+        source,
+        lang,
+        file_symbol_name,
+        references,
+    );
+}
+
+pub(super) fn maybe_push_name_reference_with_table(
+    node: Node,
+    flags: u32,
+    table: &KindTable,
+    source: &str,
+    lang: &str,
+    file_symbol_name: &str,
+    references: &mut Vec<ExtractedReference>,
+) {
+    let ref_kind = if (flags & flag::NAME_REF_TYPE) != 0 {
+        ReferenceKind::Type
+    } else if (flags & flag::NAME_REF_NAME) != 0 {
+        ReferenceKind::Name
+    } else {
+        return;
+    };
+    maybe_push_name_reference_inner(
+        node,
+        ref_kind,
+        Some(table),
+        source,
+        lang,
+        file_symbol_name,
+        references,
+    );
+}
+
+fn maybe_push_name_reference_inner(
+    node: Node,
+    mut ref_kind: ReferenceKind,
+    table: Option<&KindTable>,
+    source: &str,
+    lang: &str,
+    file_symbol_name: &str,
+    references: &mut Vec<ExtractedReference>,
+) {
     // The package or outer-class segments of a written Java type (`p` and `Outer` of
     // `p.Outer.Inner`, `AAClass` of `AAClass<String>.BBClass`, `Range` of
     // `Range.@Nullable Spans`) are the grammar's `type_identifier`s too, but they
     // qualify the type and are no use of a bare type named by them. Recording them
     // as `TypeQualifier` keeps the written spelling unambiguous.
     if ref_kind == ReferenceKind::Type && lang == "java" && java_type_segment_is_qualifier(node) {
+        ref_kind = ReferenceKind::TypeQualifier;
+    }
+    // Intermediate module segments of a Rust `scoped_identifier` or
+    // `scoped_type_identifier` (`handlers` and `alpha` of
+    // `crate::handlers::alpha::cmd()`, `sync` and `mpsc` of
+    // `std::sync::mpsc::Receiver`) qualify the path and name no value
+    // declaration of their own. Reclassify them as `TypeQualifier` (with
+    // `assigned_to: None`) while preserving bare path heads (`Zzrecv::zzpp()`)
+    // and `UpperCamelCase` intermediate type segments (`Kind` in
+    // `crate::model::Kind::Variant`).
+    if ref_kind == ReferenceKind::Name
+        && lang == "rust"
+        && rust_scoped_path_segment_is_qualifier(node, source)
+    {
         ref_kind = ReferenceKind::TypeQualifier;
     }
     // Python annotations and `isinstance`/`issubclass` type arguments are
@@ -59,11 +118,59 @@ pub(super) fn maybe_push_name_reference(
     {
         return;
     }
-    if is_argument_label(node)
-        || name_field_holds_a_use(node)
-        || is_defining_name(node)
+    if lang == "python"
+        && bounded_parent(node).is_some_and(|parent| {
+            matches!(parent.kind(), "global_statement" | "nonlocal_statement")
+        })
+    {
+        return;
+    }
+    let mut defining = match table {
+        Some(t) => is_defining_name_with_table(node, t),
+        None => is_defining_name_fallback(node, Some(lang)),
+    };
+    if defining
+        && lang == "python"
+        && ref_kind == ReferenceKind::Name
+        && python_is_assignment_target(node)
+    {
+        let scope = enclosing_scope_node(node);
+        if is_callable_node(scope) {
+            let target_name = get_node_text(node, source);
+            if python_scope_declares_outer(scope, source, &target_name) {
+                defining = false;
+            }
+        }
+    }
+    let arg_label = match table {
+        Some(t) => is_argument_label_with_table(node, t),
+        None => is_argument_label(node),
+    };
+    let name_field_use = match table {
+        Some(t) => name_field_holds_a_use_with_table(node, t),
+        None => name_field_holds_a_use(node),
+    };
+    // C# `member_access_expression` (`this.count`, `other.Tag`) puts its member
+    // on the `name` field, so `name_field_holds_a_use` keeps `is_defining_name`
+    // from treating it as a local declaration. Allow reference emission through
+    // only when `member_access_receiver` produces a non-empty receiver; never
+    // emit a bare `Name` reference for a receiver-less member access.
+    let csharp_member_access_with_receiver = name_field_use
+        && lang == "csharp"
+        && bounded_parent(node).is_some_and(|parent| {
+            parent.kind() == "member_access_expression" && field_contains(parent, "name", node)
+        })
+        && member_access_receiver(node, source).is_some();
+    let arg_or_use = arg_label || (name_field_use && !csharp_member_access_with_receiver);
+    if arg_or_use
+        || defining
         || is_inside_import_or_export(node)
         || is_call_callee(node)
+        || (lang == "protobuf"
+            && bounded_parent(node).is_some_and(|parent| {
+                parent.kind() == "message_or_enum_type"
+                    && bounded_parent(parent).is_some_and(|grand| grand.kind() == "rpc")
+            }))
         || rust_macro_member_name(node, lang)
         // Last: a declaration's own name is refused above and never pays for
         // the extra ancestor walk.
@@ -105,6 +212,7 @@ pub(super) fn maybe_push_name_reference(
     if ref_kind == ReferenceKind::Type && name.chars().all(|character| character == '_') {
         return;
     }
+    let receiver_expr = member_access_receiver(node, source);
     // A local destructured from a call's result, `const { goBack } = useNav()`,
     // named as a value (`{ goBack }`, `[goBack]`, `onClick={goBack}`) is the
     // member `useNav().goBack`, not a local whose value is unknown: recorded
@@ -113,7 +221,7 @@ pub(super) fn maybe_push_name_reference(
     if ref_kind == ReferenceKind::Name
         && matches!(lang, "javascript" | "typescript" | "tsx")
         && matches!(node.kind(), "identifier" | "shorthand_property_identifier")
-        && member_access_receiver(node, source).is_none()
+        && receiver_expr.is_none()
     {
         if let Some((member, receiver)) = js_destructured_call_member(node, source) {
             references.push(ExtractedReference {
@@ -128,11 +236,14 @@ pub(super) fn maybe_push_name_reference(
                 ),
                 assigned_to: None,
                 receiver_expr: Some(receiver),
+                access_mode: Some(AccessMode::Read),
             });
             return;
         }
     }
-    if ref_kind == ReferenceKind::Name && name_is_shadowed_by_local(node, source, &name) {
+    if ref_kind == ReferenceKind::Name
+        && name_is_shadowed_by_local(node, source, &name, receiver_expr.as_deref())
+    {
         return;
     }
     // A Go struct literal's key names a field of that struct, not a symbol.
@@ -148,22 +259,188 @@ pub(super) fn maybe_push_name_reference(
         kind: ref_kind,
         span: node_span(node),
         enclosing_symbol: enclosing_emitted_symbol_for(node, source, lang, file_symbol_name),
-        assigned_to: rust_let_bound_from_field_use(node, source)
-            .or_else(|| rust_let_bound_from_type_annotation(node, source))
-            .or_else(|| {
-                (ref_kind == ReferenceKind::Type)
-                    .then(|| {
-                        swift_parameter_bound_from_type(node, source)
-                            .or_else(|| ts_parameter_bound_from_type(node, source))
-                            .or_else(|| go_var_bound_from_type(node, source))
-                            .or_else(|| python_parameter_bound_from_type(node, source))
-                    })
-                    .flatten()
-            }),
+        assigned_to: if ref_kind == ReferenceKind::TypeQualifier {
+            None
+        } else {
+            rust_let_bound_from_field_use(node, source)
+                .or_else(|| rust_let_bound_from_type_annotation(node, source))
+                .or_else(|| {
+                    (lang == "swift" && ref_kind == ReferenceKind::Name && receiver_expr.is_some())
+                        .then(|| crate::langcalls::swift::swift_assignment_binding(node, source))
+                        .flatten()
+                })
+                .or_else(|| {
+                    (ref_kind == ReferenceKind::Type)
+                        .then(|| {
+                            swift_parameter_bound_from_type(node, source)
+                                .or_else(|| ts_parameter_bound_from_type(node, source))
+                                .or_else(|| ts_var_bound_from_type(node, source))
+                                .or_else(|| ts_field_bound_from_type(node, source))
+                                .or_else(|| go_var_bound_from_type(node, source))
+                                .or_else(|| python_parameter_bound_from_type(node, source))
+                        })
+                        .flatten()
+                })
+        },
         // The object half of a member access, so the resolver can tell
         // `cfg.enabled` from a bare local named `enabled`.
-        receiver_expr: member_access_receiver(node, source),
+        receiver_expr,
+        access_mode: classify_access_mode(node, ref_kind, source),
     });
+}
+
+/// Whether `node` sits on the `left` field of a Python `assignment` or
+/// `augmented_assignment` (optionally wrapped in binding/destructuring nodes).
+fn python_is_assignment_target(node: Node) -> bool {
+    let mut current = node;
+    while let Some(parent) = bounded_parent(current) {
+        if matches!(parent.kind(), "assignment" | "augmented_assignment")
+            && field_contains(parent, "left", node)
+        {
+            return true;
+        }
+        if is_binding_wrapper(parent.kind()) {
+            current = parent;
+            continue;
+        }
+        return false;
+    }
+    false
+}
+
+/// Classify whether an assignment node (`assignment`, `assignment_expression`,
+/// or `assignment_statement`) is a plain write (`=`) or a compound read-write
+/// (`+=`, `-=`, `*=`, etc.).
+fn assignment_access_mode(parent: Node, source: &str) -> AccessMode {
+    if let Some(op) = parent.child_by_field_name("operator") {
+        return if get_node_text(op, source).trim() == "=" {
+            AccessMode::Write
+        } else {
+            AccessMode::ReadWrite
+        };
+    }
+    let lhs_id = parent
+        .child_by_field_name("left")
+        .or_else(|| parent.child_by_field_name("target"))
+        .map(|n| n.id());
+    let rhs_id = parent
+        .child_by_field_name("right")
+        .or_else(|| parent.child_by_field_name("result"))
+        .map(|n| n.id());
+    let mut cursor = parent.walk();
+    for child in parent.children(&mut cursor) {
+        if Some(child.id()) == lhs_id || Some(child.id()) == rhs_id {
+            continue;
+        }
+        let text = get_node_text(child, source);
+        let trimmed = text.trim();
+        if trimmed == "=" {
+            return AccessMode::Write;
+        }
+        if trimmed.ends_with('=') && !matches!(trimmed, "==" | "!=" | "<=" | ">=" | ":=") {
+            return AccessMode::ReadWrite;
+        }
+    }
+    AccessMode::Write
+}
+
+/// Classify whether a value-position `ReferenceKind::Name` occurrence is a
+/// read, a write, or a read-write access. Non-value references (types,
+/// heritage, qualifiers) return `None` (unrecorded).
+pub(super) fn classify_access_mode(
+    node: Node,
+    kind: ReferenceKind,
+    source: &str,
+) -> Option<AccessMode> {
+    if kind != ReferenceKind::Name {
+        return None;
+    }
+    let mut expr = lift_member_access_expr(node);
+    for _ in 0..8 {
+        let Some(parent) = bounded_parent(expr) else {
+            break;
+        };
+        if matches!(
+            parent.kind(),
+            "parenthesized_expression"
+                | "directly_assignable_expression"
+                | "expression_list"
+                | "pattern_list"
+        ) {
+            expr = parent;
+            continue;
+        }
+        if matches!(
+            parent.kind(),
+            "augmented_assignment" | "augmented_assignment_expression" | "compound_assignment_expr"
+        ) && field_contains(parent, "left", expr)
+        {
+            return Some(AccessMode::ReadWrite);
+        }
+        if matches!(
+            parent.kind(),
+            "update_expression" | "inc_statement" | "dec_statement"
+        ) {
+            return Some(AccessMode::ReadWrite);
+        }
+        if matches!(
+            parent.kind(),
+            "assignment" | "assignment_expression" | "assignment_statement"
+        ) && (field_contains(parent, "left", expr)
+            || (parent.kind() == "assignment" && field_contains(parent, "target", expr)))
+        {
+            return Some(assignment_access_mode(parent, source));
+        }
+        break;
+    }
+    Some(AccessMode::Read)
+}
+
+/// When `node` is the member identifier of a member-access expression
+/// (`self.count`, `obj.prop`, `cfg.enabled`), return that enclosing
+/// member-access node so assignment-LHS checks apply to the field access itself
+/// rather than an intermediate receiver (`a` in `a.b = 1` stays a read).
+fn lift_member_access_expr(node: Node) -> Node {
+    let Some(parent) = bounded_parent(node) else {
+        return node;
+    };
+    if parent.kind() == "navigation_suffix"
+        && parent
+            .child_by_field_name("suffix")
+            .is_some_and(|suffix| suffix.id() == node.id())
+    {
+        if let Some(nav) =
+            bounded_parent(parent).filter(|nav| nav.kind() == "navigation_expression")
+        {
+            return nav;
+        }
+    }
+    if parent.kind() == "navigation_expression" {
+        let count = parent.named_child_count();
+        if count >= 2
+            && parent
+                .named_child(u32::try_from(count - 1).unwrap_or(u32::MAX))
+                .is_some_and(|member| member.id() == node.id())
+        {
+            return parent;
+        }
+    }
+    let member_field = match parent.kind() {
+        "attribute" => Some("attribute"),
+        "member_expression" => Some("property"),
+        "selector_expression" | "field_expression" | "field_access" => Some("field"),
+        "scoped_identifier" | "member_access_expression" => Some("name"),
+        _ => None,
+    };
+    if let Some(field) = member_field {
+        if parent
+            .child_by_field_name(field)
+            .is_some_and(|member| member.id() == node.id())
+        {
+            return parent;
+        }
+    }
+    node
 }
 
 /// `var t store.Tagged`: the type a Go `var` declaration writes with a package
@@ -220,6 +497,7 @@ fn push_go_qualified_var_type(
         enclosing_symbol: enclosing_symbol.clone(),
         assigned_to: Some(binding.clone()),
         receiver_expr: None,
+        access_mode: None,
     });
     references.push(ExtractedReference {
         name,
@@ -228,6 +506,7 @@ fn push_go_qualified_var_type(
         enclosing_symbol,
         assigned_to: Some(binding),
         receiver_expr: None,
+        access_mode: None,
     });
     true
 }
@@ -380,6 +659,17 @@ pub(super) fn field_contains(parent: Node, field: &str, needle: Node) -> bool {
     parent
         .child_by_field_name(field)
         .is_some_and(|haystack| node_contains(haystack, needle))
+}
+
+/// Like [`field_contains`], but checks every child matching `field`.
+/// Only call on small declaration nodes (e.g. Go `var_spec` / `const_spec`
+/// with `var a, b int`) — never on large container nodes like `module`/`block`.
+fn field_contains_any(parent: Node, field: &str, needle: Node) -> bool {
+    let mut cursor = parent.walk();
+    let found = parent
+        .children_by_field_name(field, &mut cursor)
+        .any(|haystack| node_contains(haystack, needle));
+    found
 }
 
 /// Whether `needle` is `haystack` or one of its descendants.
@@ -574,8 +864,9 @@ pub(super) fn swift_leading_dot_context(node: Node, source: &str) -> Option<Stri
             // An implicit return is the body's last expression.
             "statements"
                 if returned
-                    || parent
-                        .named_child(parent.named_child_count().checked_sub(1)?)
+                    || u32::try_from(parent.named_child_count().checked_sub(1)?)
+                        .ok()
+                        .and_then(|idx| parent.named_child(idx))
                         .is_some_and(|last| last.id() == current.id()) => {}
             "function_body" | "computed_property" | "computed_getter" => {}
             "function_declaration" => {
@@ -683,7 +974,167 @@ pub(super) fn name_field_holds_a_use(node: Node) -> bool {
     })
 }
 
+fn is_argument_label_with_table(node: Node, table: &KindTable) -> bool {
+    bounded_parent(node).is_some_and(|parent| {
+        let pf = table.flags(parent.kind_id());
+        (pf & flag::ARG_LABEL_DIRECT) != 0
+            || ((pf & flag::ARG_LABEL_NAME_FIELD) != 0
+                && parent
+                    .child_by_field_name("name")
+                    .is_some_and(|label| label.id() == node.id()))
+    })
+}
+
+fn name_field_holds_a_use_with_table(node: Node, table: &KindTable) -> bool {
+    bounded_parent(node).is_some_and(|parent| {
+        table.has(parent.kind_id(), flag::NAME_FIELD_USE) && field_contains(parent, "name", node)
+    })
+}
+
 pub(super) fn is_defining_name(node: Node) -> bool {
+    if let Some(table) = kind_table_for_node(node) {
+        return is_defining_name_with_table(node, table);
+    }
+    is_defining_name_fallback(node, None)
+}
+
+pub(super) fn is_defining_name_with_table(node: Node, table: &KindTable) -> bool {
+    let direct_parent = bounded_parent(node);
+    let direct_parent_flags = direct_parent.map_or(0, |p| table.flags(p.kind_id()));
+
+    if let Some(parent) = direct_parent {
+        if (direct_parent_flags & flag::ARG_LABEL_DIRECT) != 0
+            || ((direct_parent_flags & flag::ARG_LABEL_NAME_FIELD) != 0
+                && parent
+                    .child_by_field_name("name")
+                    .is_some_and(|label| label.id() == node.id()))
+            || ((direct_parent_flags & flag::NAME_FIELD_USE) != 0
+                && field_contains(parent, "name", node))
+        {
+            return false;
+        }
+    }
+
+    // C++ `using ext::trimx;` and `namespace a = b::c;` inside a function block
+    // are not local variable declarations; treating their `qualified_identifier`
+    // `name` child as a local binding causes `scope_locals` / `local_bindings`
+    // to shadow the `using` as `LocalBinding`.
+    // Gated to C++, CUDA, and Objective-C++ grammars so non-C++ languages
+    // never climb to the AST root.
+    if table.has_cpp_using_climb {
+        let mut anc = direct_parent;
+        while let Some(parent) = anc {
+            let pf = table.flags(parent.kind_id());
+            if (pf & flag::CPP_USING_OR_ALIAS) != 0 {
+                return false;
+            }
+            if (pf & flag::CPP_CLIMB_STOP) != 0 {
+                break;
+            }
+            anc = bounded_parent(parent);
+        }
+    }
+
+    // A grammar's `name` field is not necessarily a declaration. Java/Lua
+    // invocation nodes use it for the callee; recording that use as a local
+    // binding suppresses the very call it names (RA1).
+    if (direct_parent_flags & flag::INVOCATION) != 0 {
+        return false;
+    }
+    if table.is_c_family {
+        if c_declarator_declaration(node).is_some() || is_objc_declaring_identifier(node) {
+            return true;
+        }
+        if is_bodyless_type_specifier_name(node) {
+            return false;
+        }
+    }
+    if (direct_parent_flags & flag::PROTO_DECL_NAME) != 0 {
+        return true;
+    }
+    if table.has_enum_entry && (direct_parent_flags & flag::ENUM_ENTRY) != 0 {
+        return true;
+    }
+    if table.has_var_decl_or_param
+        && (direct_parent_flags & flag::VAR_DECL_OR_PARAM) != 0
+        && direct_parent.is_some_and(|parent| {
+            parent
+                .named_child(0)
+                .is_some_and(|first| first.id() == node.id())
+        })
+    {
+        return true;
+    }
+    if table.is_r && is_r_binding_target(node) {
+        return true;
+    }
+    if table.has_constructor_signature && (direct_parent_flags & flag::CONSTRUCTOR_SIGNATURE) != 0 {
+        return true;
+    }
+
+    let mut current = node;
+    let mut next_parent = direct_parent;
+    let mut next_flags = direct_parent_flags;
+    loop {
+        let Some(parent) = next_parent else {
+            return false;
+        };
+        if (next_flags & (flag::SCOPED_PATH | flag::GENERIC_TYPE)) != 0 {
+            return false;
+        }
+        if (next_flags & flag::STRUCT_EXPRESSION) != 0 && field_contains(parent, "name", current) {
+            return false;
+        }
+        if table.is_c_family && is_template_wrapper_name(parent, current) {
+            current = parent;
+            next_parent = bounded_parent(current);
+            next_flags = next_parent.map_or(0, |p| table.flags(p.kind_id()));
+            continue;
+        }
+        if (next_flags & flag::ASSIGNMENT_PATTERN) != 0
+            && parent
+                .child_by_field_name("right")
+                .is_some_and(|right| right.id() == current.id())
+        {
+            return false;
+        }
+        if field_contains(parent, "name", node)
+            || field_contains(parent, "alias", node)
+            || field_contains(parent, "parameter", node)
+            || field_contains(parent, "pattern", node)
+        {
+            return true;
+        }
+        if (next_flags & flag::MULTI_NAME_SPEC) != 0 && field_contains_any(parent, "name", node) {
+            return true;
+        }
+        if (next_flags & flag::ASSIGNMENT_LEFT) != 0 && field_contains(parent, "left", node) {
+            return true;
+        }
+        if (next_flags & flag::CLOSURE_PARAMETERS) != 0 {
+            return true;
+        }
+        if (next_flags & flag::PAIR) != 0 {
+            if let Some(key) = parent.child_by_field_name("key") {
+                if key.id() == node.id() {
+                    return true;
+                }
+            }
+        }
+        if (next_flags & flag::BINDING_WRAPPER) != 0 {
+            if field_contains(parent, "type", current) {
+                return false;
+            }
+            current = parent;
+            next_parent = bounded_parent(current);
+            next_flags = next_parent.map_or(0, |p| table.flags(p.kind_id()));
+            continue;
+        }
+        return false;
+    }
+}
+
+pub(super) fn is_defining_name_fallback(node: Node, lang: Option<&str>) -> bool {
     if is_argument_label(node) || name_field_holds_a_use(node) {
         return false;
     }
@@ -720,7 +1171,15 @@ pub(super) fn is_defining_name(node: Node) -> bool {
     }) {
         return false;
     }
-    if c_declarator_declaration(node).is_some() || is_objc_declaring_identifier(node) {
+    if c_declarator_declaration(node).is_some()
+        || is_objc_declaring_identifier(node)
+        || bounded_parent(node).is_some_and(|parent| {
+            matches!(
+                parent.kind(),
+                "message_name" | "enum_name" | "service_name" | "rpc_name"
+            )
+        })
+    {
         return true;
     }
     // `struct render_state *state` names the type in the same `name` field that
@@ -745,11 +1204,13 @@ pub(super) fn is_defining_name(node: Node) -> bool {
         return true;
     }
     // Kotlin names a local (`val clock = …`, `for (item in …)`) in the first
-    // identifier of a `variable_declaration`, and a function parameter in the
-    // first identifier of a `parameter`; neither carries a `name` field, so the
-    // field test below cannot see them and a local was never a local.
+    // identifier of a `variable_declaration`, a Kotlin function parameter in
+    // the first identifier of a `parameter`, and a Python typed parameter
+    // (`count: int`) in the first named child of a `typed_parameter`; none
+    // carries a `name` field, so the field test below cannot see them.
     if bounded_parent(node).is_some_and(|parent| {
-        matches!(parent.kind(), "variable_declaration" | "parameter")
+        (matches!(parent.kind(), "variable_declaration" | "parameter")
+            || (parent.kind() == "typed_parameter" && lang.is_none_or(|l| l == "python")))
             && parent
                 .named_child(0)
                 .is_some_and(|first| first.id() == node.id())
@@ -842,14 +1303,14 @@ pub(super) fn is_defining_name(node: Node) -> bool {
         {
             return true;
         }
-        if matches!(
+        if matches!(parent.kind(), "var_spec" | "const_spec")
+            && field_contains_any(parent, "name", node)
+        {
+            return true;
+        }
+        let is_assignment_left = matches!(
             parent.kind(),
-            "assignment"
-                | "assignment_expression"
-                | "assignment_statement"
-                | "augmented_assignment"
-                | "augmented_assignment_expression"
-                | "short_var_declaration"
+            "short_var_declaration"
                 | "range_clause"
                 | "for_statement"
                 | "for_in_statement"
@@ -858,8 +1319,16 @@ pub(super) fn is_defining_name(node: Node) -> bool {
                 | "for_of_clause"
                 | "var_spec"
                 | "const_spec"
-        ) && field_contains(parent, "left", node)
-        {
+        ) || (lang.is_some_and(assignment_declares_local)
+            && matches!(
+                parent.kind(),
+                "assignment"
+                    | "assignment_expression"
+                    | "assignment_statement"
+                    | "augmented_assignment"
+                    | "augmented_assignment_expression"
+            ));
+        if is_assignment_left && field_contains(parent, "left", node) {
             return true;
         }
         // A Rust closure parameter is a binding site. `closure_parameters`
@@ -882,6 +1351,9 @@ pub(super) fn is_defining_name(node: Node) -> bool {
             }
         }
         if is_binding_wrapper(parent.kind()) {
+            if field_contains(parent, "type", current) {
+                return false;
+            }
             current = parent;
             continue;
         }
@@ -960,4 +1432,48 @@ fn java_type_segment_is_qualifier(node: Node) -> bool {
         }
     }
     false
+}
+
+/// Whether a Rust `identifier` is an intermediate module-path segment inside a
+/// `scoped_identifier` or `scoped_type_identifier` (e.g. `handlers` and `alpha`
+/// in `crate::handlers::alpha::cmd()`, or `sync` and `mpsc` in
+/// `std::sync::mpsc::Receiver`).
+///
+/// Bare path heads (such as `Zzrecv` in `Zzrecv::zzpp()`) sit in the `path`
+/// field rather than `name`, so they return `false` and stay `Name`.
+/// `UpperCamelCase` intermediate type segments (such as `Kind` in
+/// `crate::model::Kind::Variant`) also return `false` so type/enum liveness
+/// references remain resolvable.
+fn rust_scoped_path_segment_is_qualifier(node: Node, source: &str) -> bool {
+    let Some(parent) = bounded_parent(node) else {
+        return false;
+    };
+    if !matches!(
+        parent.kind(),
+        "scoped_identifier" | "scoped_type_identifier"
+    ) {
+        return false;
+    }
+    if !parent
+        .child_by_field_name("name")
+        .is_some_and(|name| name.id() == node.id())
+    {
+        return false;
+    }
+    let Some(grandparent) = bounded_parent(parent) else {
+        return false;
+    };
+    if !matches!(
+        grandparent.kind(),
+        "scoped_identifier" | "scoped_type_identifier"
+    ) || !grandparent
+        .child_by_field_name("path")
+        .is_some_and(|path| path.id() == parent.id())
+    {
+        return false;
+    }
+    !get_node_text(node, source)
+        .chars()
+        .next()
+        .is_some_and(char::is_uppercase)
 }

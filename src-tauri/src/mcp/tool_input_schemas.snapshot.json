@@ -3927,6 +3927,15 @@
         "minItems": 1,
         "type": "array"
       },
+      "ordering_mode": {
+        "description": "Optional landing queue ordering mode: 'fifo' (default) or 'risk_ordered' (DevMap N-by-N risk-ordered compatible batches; falls back safely to FIFO when CSR is unavailable)",
+        "enum": [
+          "fifo",
+          "risk_ordered"
+        ],
+        "maxLength": 32,
+        "type": "string"
+      },
       "remove_worktrees": {
         "description": "Remove clean lane worktrees and delete their branches after landing (default false; respects lockedBranch/archive/ and creates backup refs)",
         "type": "boolean"

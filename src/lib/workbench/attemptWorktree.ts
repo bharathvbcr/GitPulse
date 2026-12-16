@@ -411,12 +411,36 @@ export interface WorktreeMergeBatchOutcome {
   held_reason: HeldReason | null;
 }
 
+export type MergeQueueOrderingMode = "fifo" | "risk_ordered";
+
+export interface MergeQueueCompatibleBatch {
+  batch_index: number;
+  targets: string[];
+  max_risk_score: number;
+  total_risk_score: number;
+}
+
+export interface MergeQueuePlanSummary {
+  status: string;
+  verified: boolean;
+  csr_graph_available: boolean;
+  degraded_reason?: string | null;
+  has_conflicts: boolean | null;
+  targets_requested: number;
+  targets_analyzed: number;
+  truncated: boolean;
+  recommended_order: string[];
+  compatible_batches: MergeQueueCompatibleBatch[];
+}
+
 export interface WorktreeMergeBatchResult {
   target_branch: string;
   before_oid: string | null;
   after_oid: string | null;
   policy: PolicyVerdict;
   outcomes: WorktreeMergeBatchOutcome[];
+  ordering_mode?: MergeQueueOrderingMode;
+  merge_queue_plan?: MergeQueuePlanSummary | null;
 }
 
 export type VerifiedBatchLaneInput = { run: AttemptRef; expectedHead: string; taskId?: string };

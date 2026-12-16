@@ -78,6 +78,12 @@ pub struct MergeConflicts {
     /// worktree cap: `items` and the counts are a floor, not the whole.
     pub truncated: bool,
     pub items: Vec<PairVerdict>,
+    /// Optional DevMap N-by-N merge-queue plan (risk ordering, semantic +
+    /// `git merge-tree` conflict matrix, and zero-conflict compatible batches).
+    /// Fail-closed: when the DevMap store or CSR sidecar is unavailable, reports
+    /// `status = "degraded"`, `verified = false`, `has_conflicts = None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_queue_plan: Option<devmap_query::MergeQueuePlanReport>,
 }
 
 impl MergeConflicts {
@@ -94,6 +100,7 @@ impl MergeConflicts {
             unknown: 0,
             truncated: false,
             items: Vec::new(),
+            merge_queue_plan: None,
         }
     }
 }
@@ -260,7 +267,124 @@ pub fn merge_conflicts_from_lanes(
             )
         };
     }
+    out.merge_queue_plan = compute_merge_queue_plan(repo, &valid_lanes, &out.items, overall);
     out
+}
+
+fn degraded_merge_queue_plan(
+    targets: &[String],
+    reason: impl Into<String>,
+) -> devmap_query::MergeQueuePlanReport {
+    devmap_query::MergeQueuePlanReport {
+        status: "degraded".to_string(),
+        verified: false,
+        csr_graph_available: false,
+        csr_generation: None,
+        base_head_sha: None,
+        degraded_reason: Some(reason.into()),
+        diagnostic_note: None,
+        has_conflicts: None,
+        targets_requested: targets.len(),
+        targets_analyzed: 0,
+        truncated: false,
+        targets: Vec::new(),
+        recommended_order: Vec::new(),
+        conflict_matrix: Vec::new(),
+        compatible_batches: Vec::new(),
+    }
+}
+
+fn compute_merge_queue_plan(
+    repo: &Path,
+    lanes: &[&WorktreeInfo],
+    verdicts: &[PairVerdict],
+    overall: Instant,
+) -> Option<devmap_query::MergeQueuePlanReport> {
+    let base = default_base(repo).base;
+    let base_oid = base.as_ref().map(|(_, oid)| oid.as_str());
+    let base_name = base.as_ref().map(|(name, _)| name.as_str());
+
+    let mut targets: Vec<String> = Vec::new();
+    let mut seen_targets: HashSet<String> = HashSet::new();
+    let mut path_to_target: HashMap<&str, String> = HashMap::new();
+
+    for lane in lanes {
+        let is_base = match (base_name, base_oid) {
+            (Some(name), Some(oid)) => lane.branch.as_deref() == Some(name) || lane.head == oid,
+            _ => lane.is_main,
+        };
+        if is_base {
+            continue;
+        }
+        let candidate = lane
+            .branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .filter(|s| !seen_targets.contains(*s))
+            .map(str::to_string)
+            .unwrap_or_else(|| lane.head.clone());
+        if seen_targets.insert(candidate.clone()) {
+            path_to_target.insert(lane.path.as_str(), candidate.clone());
+            targets.push(candidate);
+        }
+    }
+
+    if targets.len() < 2 {
+        return None;
+    }
+
+    let now = Instant::now();
+    if now >= overall {
+        return Some(degraded_merge_queue_plan(
+            &targets,
+            "wall-clock budget exhausted before DevMap merge-queue planning",
+        ));
+    }
+
+    let store = match crate::codeintel::open_indexed_store(repo) {
+        Ok(store) => store,
+        Err(reason) => {
+            return Some(degraded_merge_queue_plan(
+                &targets,
+                format!("DevMap store unavailable: {reason}"),
+            ));
+        }
+    };
+
+    let mut external_conflicts = Vec::new();
+    for item in verdicts {
+        if let MergeCandidate::Conflict { paths, .. } = &item.verdict {
+            if let (Some(ta), Some(tb)) = (
+                path_to_target.get(item.a_path.as_str()),
+                path_to_target.get(item.b_path.as_str()),
+            ) {
+                external_conflicts.push(devmap_query::ExternalConflictPair {
+                    target_a: ta.clone(),
+                    target_b: tb.clone(),
+                    source: "git_merge_tree".to_string(),
+                    paths: paths.clone(),
+                });
+            }
+        }
+    }
+
+    let remaining_ms = overall.saturating_duration_since(now).as_millis() as u64;
+    let opts = devmap_query::MergeQueuePlanOptions {
+        base_ref: base_oid.map(str::to_string),
+        max_targets: devmap_query::MAX_MERGE_QUEUE_TARGETS,
+        budget_ms: remaining_ms.clamp(1_000, 10_000),
+        external_conflicts,
+        ..devmap_query::MergeQueuePlanOptions::default()
+    };
+
+    match devmap_query::plan_merge_queue(repo, &store, &targets, &opts) {
+        Ok(report) => Some(report),
+        Err(err) => Some(degraded_merge_queue_plan(
+            &targets,
+            format!("DevMap merge-queue planner failed: {err}"),
+        )),
+    }
 }
 
 fn record_verdict(
@@ -579,5 +703,154 @@ mod stream_tests {
             report.conflict, 1,
             "expected conflict pair first: {report:?}"
         );
+        let plan = report
+            .merge_queue_plan
+            .as_ref()
+            .expect("merge_queue_plan should be present for >=2 non-base lanes");
+        assert_eq!(plan.status, "degraded");
+        assert!(!plan.verified);
+        assert_eq!(plan.has_conflicts, None);
+        assert_eq!(plan.targets_requested, 3);
+    }
+
+    #[test]
+    fn merge_conflicts_produces_verified_plan_with_devmap_csr_and_merge_tree_edges() {
+        let main = git_repo();
+        let root = main.path().canonicalize().unwrap();
+        write(&root, "shared.rs", "pub fn shared() -> i32 { 1 }\n");
+        write(&root, "solo.rs", "pub fn solo() -> i32 { 2 }\n");
+        git_in(&root, &["add", "."]);
+        git_in(&root, &["commit", "-q", "-m", "base"]);
+        let base_oid = crate::engine::git_cli::git_text(&root, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // Seed a valid DevMap SQLite store + CSR sidecar at base_oid.
+        let devmap_dir = root.join(".devmap").join("codeintel");
+        std::fs::create_dir_all(&devmap_dir).unwrap();
+        let db_path = devmap_dir.join("devmap.sqlite");
+        let mut store = devmap_store::Store::open(&db_path).unwrap();
+        let gen_id = store.begin_generation(&base_oid, None).unwrap();
+        store
+            .upsert_file(
+                gen_id,
+                &devmap_store::FileRow {
+                    path: "shared.rs".to_string(),
+                    content_hash: "h1".to_string(),
+                    language: "rust".to_string(),
+                    byte_len: 30,
+                    line_count: 1,
+                    mtime_ns: 1,
+                },
+            )
+            .unwrap();
+        store
+            .upsert_file(
+                gen_id,
+                &devmap_store::FileRow {
+                    path: "solo.rs".to_string(),
+                    content_hash: "h2".to_string(),
+                    language: "rust".to_string(),
+                    byte_len: 26,
+                    line_count: 1,
+                    mtime_ns: 1,
+                },
+            )
+            .unwrap();
+        let sym_shared = devmap_store::SymbolRow {
+            symbol_id: "sym_shared".to_string(),
+            qualified_name: "shared::shared".to_string(),
+            name: "shared".to_string(),
+            kind: "function".to_string(),
+            file_path: "shared.rs".to_string(),
+            span_start_byte: 0,
+            span_end_byte: 28,
+            span_start_line: 1,
+            span_end_line: 1,
+            signature: Some("pub fn shared() -> i32".to_string()),
+            doc_summary: None,
+            visibility: Some("pub".to_string()),
+            body_hash: "b1".to_string(),
+        };
+        let sym_solo = devmap_store::SymbolRow {
+            symbol_id: "sym_solo".to_string(),
+            qualified_name: "solo::solo".to_string(),
+            name: "solo".to_string(),
+            kind: "function".to_string(),
+            file_path: "solo.rs".to_string(),
+            span_start_byte: 0,
+            span_end_byte: 24,
+            span_start_line: 1,
+            span_end_line: 1,
+            signature: Some("pub fn solo() -> i32".to_string()),
+            doc_summary: None,
+            visibility: Some("pub".to_string()),
+            body_hash: "b2".to_string(),
+        };
+        store
+            .insert_symbols(gen_id, &[sym_shared.clone(), sym_solo.clone()])
+            .unwrap();
+        store.commit_generation(gen_id).unwrap();
+
+        let mut writer = devmap_store::CsrGraphWriter::new(gen_id as u64);
+        writer.add_symbol(&sym_shared.symbol_id, &sym_shared.file_path);
+        writer.add_symbol(&sym_solo.symbol_id, &sym_solo.file_path);
+        let csr_bytes = writer.build().unwrap();
+        std::fs::write(db_path.with_extension("sqlite.csr"), csr_bytes).unwrap();
+        drop(store);
+
+        let make_lane = |name: &str, file: &str, content: &str| {
+            git_in(&root, &["checkout", "-q", "-b", name, &base_oid]);
+            write(&root, file, content);
+            git_in(&root, &["add", "."]);
+            git_in(&root, &["commit", "-q", "-m", name]);
+            let tip = crate::engine::git_cli::git_text(&root, &["rev-parse", "HEAD"])
+                .unwrap()
+                .trim()
+                .to_string();
+            git_in(&root, &["checkout", "-q", "main"]);
+            WorktreeInfo {
+                path: PathBuf::from(&root)
+                    .join(format!(".lanes/{name}"))
+                    .to_string_lossy()
+                    .into_owned(),
+                name: name.into(),
+                head: tip,
+                branch: Some(name.into()),
+                is_bare: false,
+                is_detached: false,
+                is_main: false,
+                is_locked: false,
+                is_prunable: false,
+                dirty_files: Some(0),
+                diff_stat: None,
+                main_divergence: None,
+                active_routes: Vec::new(),
+                scan_note: None,
+                status_read: worktree::StatusRead::NotRead,
+            }
+        };
+
+        let lane_a = make_lane("lane-a", "shared.rs", "pub fn shared() -> i32 { 10 }\n");
+        let lane_b = make_lane("lane-b", "solo.rs", "pub fn solo() -> i32 { 20 }\n");
+        let lane_c = make_lane("lane-c", "shared.rs", "pub fn shared() -> i32 { 30 }\n");
+        let refs = [&lane_a, &lane_b, &lane_c];
+
+        let report = merge_conflicts_from_lanes(&root, &refs, None, MAX_MERGE_PAIRS, TOTAL_BUDGET);
+        let plan = report
+            .merge_queue_plan
+            .as_ref()
+            .expect("verified merge_queue_plan expected");
+        assert!(plan.verified, "expected verified plan: {plan:?}");
+        assert_eq!(plan.status, "conflicts");
+        assert_eq!(plan.has_conflicts, Some(true));
+        assert_eq!(plan.targets_analyzed, 3);
+        assert_eq!(
+            plan.recommended_order.first().map(String::as_str),
+            Some("lane-b"),
+            "lowest-risk non-conflicting lane-b must be ordered first: {plan:?}"
+        );
+        assert_eq!(plan.compatible_batches.len(), 2);
     }
 }

@@ -67,6 +67,45 @@ static INVOCATION_SEQ: AtomicU64 = AtomicU64::new(1);
 static HOLDER_SEQ: AtomicU64 = AtomicU64::new(1);
 static PACK_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Ordering strategy for batched landing submissions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrderingMode {
+    /// Default FIFO arrival order (all requests coalesced into one batch window).
+    #[default]
+    Fifo,
+    /// Opt-in DevMap N-by-N risk-ordered compatible batch execution. Falls back
+    /// safely to FIFO when the DevMap store or CSR sidecar is unavailable.
+    RiskOrdered,
+}
+
+impl OrderingMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fifo => "fifo",
+            Self::RiskOrdered => "risk_ordered",
+        }
+    }
+
+    pub fn parse_opt(raw: Option<&str>) -> Result<Self, String> {
+        match raw.map(str::trim).filter(|s| !s.is_empty()) {
+            None | Some("fifo") => Ok(Self::Fifo),
+            Some("risk_ordered") => Ok(Self::RiskOrdered),
+            Some(other) => Err(format!(
+                "invalid ordering_mode {other:?}; expected \"fifo\" or \"risk_ordered\""
+            )),
+        }
+    }
+}
+
+/// Result of [`LandQueueRegistry::submit_batch_with_mode`] /
+/// [`LandQueueRegistry::submit_batch_static_with_mode`].
+pub struct PlannedBatchOutcome {
+    pub outcomes: Vec<Result<LandOutcome, LandError>>,
+    pub ordering_mode: OrderingMode,
+    pub plan: Option<devmap_query::MergeQueuePlanReport>,
+}
+
 /// Configuration knobs for [`LandQueueRegistry`].
 #[derive(Debug, Clone)]
 pub struct LandQueueConfig {
@@ -500,6 +539,26 @@ impl LandQueueRegistry {
         requests: Vec<LandRequest>,
     ) -> Vec<Result<LandOutcome, LandError>> {
         submit_batch_inner(RegistryRef::Static(self), requests)
+    }
+
+    /// Submits a batch of [`LandRequest`]s using `mode` (`Fifo` or opt-in `RiskOrdered`).
+    /// Outcomes are always returned in the caller's original input order.
+    pub fn submit_batch_with_mode(
+        self: &Arc<Self>,
+        requests: Vec<LandRequest>,
+        mode: OrderingMode,
+    ) -> PlannedBatchOutcome {
+        submit_batch_with_mode_inner(RegistryRef::Arc(Arc::clone(self)), requests, mode)
+    }
+
+    /// Submits a batch of [`LandRequest`]s using `mode` through a `'static`
+    /// [`LandQueueRegistry`]. Outcomes are always returned in input order.
+    pub fn submit_batch_static_with_mode(
+        &'static self,
+        requests: Vec<LandRequest>,
+        mode: OrderingMode,
+    ) -> PlannedBatchOutcome {
+        submit_batch_with_mode_inner(RegistryRef::Static(self), requests, mode)
     }
 
     pub fn close(&self) {
@@ -3240,6 +3299,216 @@ fn submit_inner_with_spawner(
     }
 }
 
+fn degraded_land_queue_plan(
+    targets: &[String],
+    reason: impl Into<String>,
+) -> devmap_query::MergeQueuePlanReport {
+    devmap_query::MergeQueuePlanReport {
+        status: "degraded".to_string(),
+        verified: false,
+        csr_graph_available: false,
+        csr_generation: None,
+        base_head_sha: None,
+        degraded_reason: Some(reason.into()),
+        diagnostic_note: None,
+        has_conflicts: None,
+        targets_requested: targets.len(),
+        targets_analyzed: 0,
+        truncated: false,
+        targets: Vec::new(),
+        recommended_order: Vec::new(),
+        conflict_matrix: Vec::new(),
+        compatible_batches: Vec::new(),
+    }
+}
+
+fn plan_requests_for_merge_queue(
+    requests: &[LandRequest],
+) -> (
+    devmap_query::MergeQueuePlanReport,
+    HashMap<String, Vec<usize>>,
+) {
+    let repo = &requests[0].repo;
+    let target_branch = &requests[0].target_branch;
+
+    let mut targets: Vec<String> = Vec::new();
+    let mut target_to_indices: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut target_oids: Vec<String> = Vec::new();
+    let mut hot_files: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+
+    for (idx, req) in requests.iter().enumerate() {
+        let label = if !target_to_indices.contains_key(&req.branch) {
+            req.branch.clone()
+        } else {
+            req.source_oid.clone()
+        };
+        if !target_to_indices.contains_key(&label) {
+            targets.push(label.clone());
+            target_oids.push(req.source_oid.clone());
+        }
+        target_to_indices
+            .entry(label.clone())
+            .or_default()
+            .push(idx);
+        if !req.hot_files.is_empty() {
+            hot_files
+                .entry(label)
+                .or_default()
+                .extend(req.hot_files.iter().cloned());
+        }
+    }
+
+    let store = match crate::codeintel::open_indexed_store(repo) {
+        Ok(store) => store,
+        Err(reason) => {
+            return (
+                degraded_land_queue_plan(&targets, format!("DevMap store unavailable: {reason}")),
+                target_to_indices,
+            );
+        }
+    };
+
+    // Collect quarantined git merge-tree conflict pairs across up to 32 targets.
+    let mut external_conflicts = Vec::new();
+    let capped_n = targets.len().min(devmap_query::MAX_MERGE_QUEUE_TARGETS);
+    if capped_n >= 2 && refuse_partial_clone(repo).is_ok() {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        if let Ok(mut stream) = ObjectQuarantine::open_stream(repo, deadline) {
+            for i in 0..capped_n {
+                for j in (i + 1)..capped_n {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    if target_oids[i] == target_oids[j] {
+                        continue;
+                    }
+                    let pair_deadline = (Instant::now() + Duration::from_secs(2)).min(deadline);
+                    if let crate::engine::object_quarantine::MergeCandidate::Conflict {
+                        paths,
+                        ..
+                    } = stream.merge_candidate_until(
+                        &target_oids[i],
+                        &target_oids[j],
+                        pair_deadline,
+                    ) {
+                        external_conflicts.push(devmap_query::ExternalConflictPair {
+                            target_a: targets[i].clone(),
+                            target_b: targets[j].clone(),
+                            source: "git_merge_tree".to_string(),
+                            paths,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let base_ref = format!("refs/heads/{target_branch}");
+    let opts = devmap_query::MergeQueuePlanOptions {
+        base_ref: Some(base_ref),
+        max_targets: devmap_query::MAX_MERGE_QUEUE_TARGETS,
+        budget_ms: 10_000,
+        external_conflicts,
+        hot_files,
+        ..devmap_query::MergeQueuePlanOptions::default()
+    };
+
+    let plan = match devmap_query::plan_merge_queue(repo, &store, &targets, &opts) {
+        Ok(report) => report,
+        Err(err) => degraded_land_queue_plan(
+            &targets,
+            format!("DevMap merge-queue planner failed: {err}"),
+        ),
+    };
+    (plan, target_to_indices)
+}
+
+fn submit_batch_with_mode_inner(
+    registry: RegistryRef,
+    requests: Vec<LandRequest>,
+    mode: OrderingMode,
+) -> PlannedBatchOutcome {
+    if mode == OrderingMode::Fifo || requests.len() <= 1 {
+        let outcomes = submit_batch_inner(registry, requests);
+        return PlannedBatchOutcome {
+            outcomes,
+            ordering_mode: mode,
+            plan: None,
+        };
+    }
+
+    let (plan, target_to_indices) = plan_requests_for_merge_queue(&requests);
+    if !plan.verified || plan.status == "degraded" || plan.compatible_batches.is_empty() {
+        // Fail closed: fall back safely to FIFO ordering.
+        let outcomes = submit_batch_inner(registry, requests);
+        return PlannedBatchOutcome {
+            outcomes,
+            ordering_mode: mode,
+            plan: Some(plan),
+        };
+    }
+
+    let total = requests.len();
+    let mut slots: Vec<Option<LandRequest>> = requests.into_iter().map(Some).collect();
+    let mut final_outcomes: Vec<Option<Result<LandOutcome, LandError>>> = vec![None; total];
+    let mut scheduled: Vec<bool> = vec![false; total];
+
+    let mut batches_to_run: Vec<Vec<usize>> = Vec::new();
+    for batch in &plan.compatible_batches {
+        let mut group = Vec::new();
+        for target in &batch.targets {
+            if let Some(indices) = target_to_indices.get(target) {
+                for &idx in indices {
+                    if !scheduled[idx] {
+                        scheduled[idx] = true;
+                        group.push(idx);
+                    }
+                }
+            }
+        }
+        if !group.is_empty() {
+            batches_to_run.push(group);
+        }
+    }
+
+    // Any remaining unscheduled (e.g. > 32 truncated) requests run last in FIFO order.
+    let trailing: Vec<usize> = (0..total).filter(|&i| !scheduled[i]).collect();
+    if !trailing.is_empty() {
+        batches_to_run.push(trailing);
+    }
+
+    for group in batches_to_run {
+        let mut batch_reqs = Vec::with_capacity(group.len());
+        for &idx in &group {
+            if let Some(req) = slots[idx].take() {
+                batch_reqs.push(req);
+            }
+        }
+        let results = submit_batch_inner(registry.clone(), batch_reqs);
+        for (idx, res) in group.into_iter().zip(results) {
+            final_outcomes[idx] = Some(res);
+        }
+    }
+
+    let outcomes = final_outcomes
+        .into_iter()
+        .map(|opt| {
+            opt.unwrap_or_else(|| {
+                Err(LandError::Failed {
+                    message: "planned batch produced no outcome".into(),
+                })
+            })
+        })
+        .collect();
+
+    PlannedBatchOutcome {
+        outcomes,
+        ordering_mode: mode,
+        plan: Some(plan),
+    }
+}
+
 fn submit_batch_inner(
     registry: RegistryRef,
     mut requests: Vec<LandRequest>,
@@ -4517,5 +4786,160 @@ mod tests {
         std::os::unix::fs::symlink(&real, &link).unwrap();
         let err = open_tickets_db(&link).expect_err("symlinked db must be refused");
         assert!(err.to_string().contains("symlink"), "{err:?}");
+    }
+
+    #[test]
+    fn risk_ordered_degrades_safely_to_fifo_without_devmap_store() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "HEAD"]);
+        let oid_a = make_branch_commit(repo, "feat-a", "a.txt", "a\n", &base);
+        let oid_b = make_branch_commit(repo, "feat-b", "b.txt", "b\n", &base);
+
+        let reg = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
+        let planned = reg.submit_batch_with_mode(
+            vec![
+                LandRequest::new(repo, "feat-a", "main", oid_a),
+                LandRequest::new(repo, "feat-b", "main", oid_b),
+            ],
+            OrderingMode::RiskOrdered,
+        );
+        assert_eq!(planned.ordering_mode, OrderingMode::RiskOrdered);
+        let plan = planned
+            .plan
+            .as_ref()
+            .expect("degraded plan should be returned");
+        assert_eq!(plan.status, "degraded");
+        assert!(!plan.verified);
+        assert_eq!(plan.has_conflicts, None);
+        assert!(planned.outcomes[0].is_ok(), "{:?}", planned.outcomes[0]);
+        assert!(planned.outcomes[1].is_ok(), "{:?}", planned.outcomes[1]);
+    }
+
+    #[test]
+    fn risk_ordered_lands_compatible_batches_in_verified_order() {
+        let dir = init_repo();
+        let repo = dir.path();
+        std::fs::write(repo.join("shared.rs"), "pub fn shared() -> i32 { 1 }\n").unwrap();
+        std::fs::write(repo.join("solo.rs"), "pub fn solo() -> i32 { 2 }\n").unwrap();
+        git(repo, &["add", "shared.rs", "solo.rs"]);
+        git(repo, &["commit", "-q", "-m", "seed rust files"]);
+        let base = git(repo, &["rev-parse", "HEAD"]);
+
+        // Seed DevMap store + CSR sidecar at base.
+        let devmap_dir = repo.join(".devmap").join("codeintel");
+        std::fs::create_dir_all(&devmap_dir).unwrap();
+        let db_path = devmap_dir.join("devmap.sqlite");
+        let mut store = devmap_store::Store::open(&db_path).unwrap();
+        let gen_id = store.begin_generation(&base, None).unwrap();
+        for (path, hash) in [("shared.rs", "h1"), ("solo.rs", "h2")] {
+            store
+                .upsert_file(
+                    gen_id,
+                    &devmap_store::FileRow {
+                        path: path.to_string(),
+                        content_hash: hash.to_string(),
+                        language: "rust".to_string(),
+                        byte_len: 30,
+                        line_count: 1,
+                        mtime_ns: 1,
+                    },
+                )
+                .unwrap();
+        }
+        let sym_shared = devmap_store::SymbolRow {
+            symbol_id: "sym_shared".to_string(),
+            qualified_name: "shared::shared".to_string(),
+            name: "shared".to_string(),
+            kind: "function".to_string(),
+            file_path: "shared.rs".to_string(),
+            span_start_byte: 0,
+            span_end_byte: 28,
+            span_start_line: 1,
+            span_end_line: 1,
+            signature: Some("pub fn shared() -> i32".to_string()),
+            doc_summary: None,
+            visibility: Some("pub".to_string()),
+            body_hash: "b1".to_string(),
+        };
+        let sym_solo = devmap_store::SymbolRow {
+            symbol_id: "sym_solo".to_string(),
+            qualified_name: "solo::solo".to_string(),
+            name: "solo".to_string(),
+            kind: "function".to_string(),
+            file_path: "solo.rs".to_string(),
+            span_start_byte: 0,
+            span_end_byte: 24,
+            span_start_line: 1,
+            span_end_line: 1,
+            signature: Some("pub fn solo() -> i32".to_string()),
+            doc_summary: None,
+            visibility: Some("pub".to_string()),
+            body_hash: "b2".to_string(),
+        };
+        store
+            .insert_symbols(gen_id, &[sym_shared.clone(), sym_solo.clone()])
+            .unwrap();
+        store.commit_generation(gen_id).unwrap();
+
+        let mut writer = devmap_store::CsrGraphWriter::new(gen_id as u64);
+        writer.add_symbol(&sym_shared.symbol_id, &sym_shared.file_path);
+        writer.add_symbol(&sym_solo.symbol_id, &sym_solo.file_path);
+        let csr_bytes = writer.build().unwrap();
+        std::fs::write(db_path.with_extension("sqlite.csr"), csr_bytes).unwrap();
+        drop(store);
+
+        let oid_a = make_branch_commit(
+            repo,
+            "lane-a",
+            "shared.rs",
+            "pub fn shared() -> i32 { 10 }\n",
+            &base,
+        );
+        let oid_b = make_branch_commit(
+            repo,
+            "lane-b",
+            "solo.rs",
+            "pub fn solo() -> i32 { 20 }\n",
+            &base,
+        );
+        let oid_c = make_branch_commit(
+            repo,
+            "lane-c",
+            "shared.rs",
+            "pub fn shared() -> i32 { 30 }\n",
+            &base,
+        );
+
+        let reg = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
+        let planned = reg.submit_batch_with_mode(
+            vec![
+                LandRequest::new(repo, "lane-a", "main", oid_a),
+                LandRequest::new(repo, "lane-b", "main", oid_b),
+                LandRequest::new(repo, "lane-c", "main", oid_c),
+            ],
+            OrderingMode::RiskOrdered,
+        );
+        let plan = planned.plan.as_ref().expect("verified plan expected");
+        assert!(plan.verified, "expected verified plan: {plan:?}");
+        assert_eq!(plan.status, "conflicts");
+        assert_eq!(plan.compatible_batches.len(), 2);
+        assert_eq!(
+            plan.recommended_order.first().map(String::as_str),
+            Some("lane-b")
+        );
+
+        // Outcomes are returned in input order: lane-b (idx 1) and one of lane-a/lane-c land cleanly;
+        // the conflicting sibling is isolated as a Conflict error.
+        assert!(planned.outcomes[1].is_ok(), "lane-b must land cleanly");
+        assert!(
+            planned.outcomes[0].is_ok(),
+            "lane-a in batch 0 must land cleanly"
+        );
+        assert!(
+            matches!(planned.outcomes[2], Err(LandError::Conflict { .. })),
+            "conflicting lane-c in batch 1 must be isolated: {:?}",
+            planned.outcomes[2]
+        );
     }
 }

@@ -215,6 +215,17 @@ pub struct GoCallSite {
     pub recv: GoExpr,
 }
 
+/// A non-call selector expression `recv.name` (field access or method value)
+/// and its receiver.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoMemberSite {
+    /// Byte span of the `field` identifier: the key `ExtractedReference::span` shares.
+    pub start: usize,
+    pub end: usize,
+    pub name: String,
+    pub recv: GoExpr,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GoFacts {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -229,6 +240,8 @@ pub struct GoFacts {
     pub local_types: Vec<GoLocalType>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub call_sites: Vec<GoCallSite>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub member_sites: Vec<GoMemberSite>,
     /// Set when a cap above was hit: the facts are a prefix, and the resolver
     /// must not read a missing binding as "none".
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -246,6 +259,8 @@ mod build {
     const MAX_LOCALS: usize = 20_000;
     /// Most call sites with a structured receiver one file records.
     const MAX_CALL_SITES: usize = 50_000;
+    /// Most non-call selector sites with a structured receiver one file records.
+    const MAX_MEMBER_SITES: usize = 50_000;
     /// Deepest AST recursion the visitor takes.
     const MAX_AST_DEPTH: usize = 256;
 
@@ -327,6 +342,7 @@ mod build {
                 "type_switch_statement" => self.type_switch(node),
                 "receive_statement" => self.receive(node),
                 "call_expression" => self.call_site(node),
+                "selector_expression" => self.member_site(node),
                 _ => {}
             }
             let mut cursor = node.walk();
@@ -943,6 +959,35 @@ mod build {
             self.facts.call_sites.push(GoCallSite {
                 start: node.start_byte(),
                 end: node.end_byte(),
+                name: self.text(field).to_string(),
+                recv,
+            });
+        }
+
+        fn member_site(&mut self, node: Node) {
+            if let Some(parent) = node.parent() {
+                if parent.kind() == "call_expression"
+                    && parent
+                        .child_by_field_name("function")
+                        .is_some_and(|function| function.id() == node.id())
+                {
+                    return;
+                }
+            }
+            let (Some(operand), Some(field)) = (
+                node.child_by_field_name("operand"),
+                node.child_by_field_name("field"),
+            ) else {
+                return;
+            };
+            if self.facts.member_sites.len() >= MAX_MEMBER_SITES {
+                self.facts.truncated = true;
+                return;
+            }
+            let recv = self.expr(operand, 0);
+            self.facts.member_sites.push(GoMemberSite {
+                start: field.start_byte(),
+                end: field.end_byte(),
                 name: self.text(field).to_string(),
                 recv,
             });

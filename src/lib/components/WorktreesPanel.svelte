@@ -171,6 +171,7 @@
   let batchSelected = $state<Set<string>>(new Set());
   let batchRemoveWorktrees = $state(true);
   let batchVerifyInScratch = $state(true);
+  let batchRiskOrdered = $state(false);
   let batchBusy = $state(false);
   let batchConfirm = $state(false);
   let batchResult = $state<WorktreeMergeBatchResult | null>(null);
@@ -898,6 +899,7 @@
         targetBranch: null,
         lanes,
         removeWorktrees: batchRemoveWorktrees,
+        orderingMode: batchRiskOrdered ? "risk_ordered" : "fifo",
       });
       if (tabScope.isCurrent(epoch)) batchResult = res;
       const landedCount = res.outcomes.filter((o) => o.ok).length;
@@ -1183,6 +1185,11 @@
             checked={batchRemoveWorktrees}
             onchange={(next) => (batchRemoveWorktrees = next)}
           />
+          <Checkbox
+            label="Order by merge risk"
+            checked={batchRiskOrdered}
+            onchange={(next) => (batchRiskOrdered = next)}
+          />
         </div>
         {#if batchConfirm}
           <p class="text-warn" role="status">
@@ -1192,6 +1199,16 @@
       {/if}
       {#if batchResult}
         <div class="space-y-0.5 mt-1 pt-1" data-testid="worktrees-land-queue-result">
+          {#if batchResult.merge_queue_plan}
+            <p class="text-micro text-textMuted" data-testid="worktrees-land-queue-plan">
+              {#if batchResult.merge_queue_plan.verified}
+                Risk-ordered: {batchResult.merge_queue_plan.compatible_batches.length} compatible
+                batch{batchResult.merge_queue_plan.compatible_batches.length === 1 ? "" : "es"}.
+              {:else}
+                Risk planner degraded; fell back to arrival order.
+              {/if}
+            </p>
+          {/if}
           {#each batchResult.outcomes as out (out.branch)}
             <div class="flex items-center justify-between gap-1 font-mono">
               <span class="truncate">{out.branch}</span>

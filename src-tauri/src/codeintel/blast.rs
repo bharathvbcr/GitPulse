@@ -126,6 +126,7 @@ fn unattributed_reason_kind(reason: &UnattributedReason) -> &'static str {
         UnattributedReason::BasisMismatch { .. } => "basis_mismatch",
         UnattributedReason::BeyondEndOfFile { .. } => "beyond_end_of_file",
         UnattributedReason::ContentUnavailable { .. } => "content_unavailable",
+        UnattributedReason::FileRenamed { .. } => "file_renamed",
     }
 }
 

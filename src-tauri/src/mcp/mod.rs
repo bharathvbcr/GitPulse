@@ -2261,6 +2261,8 @@ tool_args! {
     }
 }
 
+const MERGE_BATCH_ORDERING_MODES: &[&str] = &["fifo", "risk_ordered"];
+
 tool_args! {
     struct WorktreeMergeBatchArgs {
         repo_path: String = repo_spec(),
@@ -2277,6 +2279,10 @@ tool_args! {
         },
         remove_worktrees: Option<bool> = Spec::flag(
             "Remove clean lane worktrees and delete their branches after landing (default false; respects lockedBranch/archive/ and creates backup refs)",
+        ),
+        ordering_mode: Option<String> = Spec::one_of(
+            "Optional landing queue ordering mode: 'fifo' (default) or 'risk_ordered' (DevMap N-by-N risk-ordered compatible batches; falls back safely to FIFO when CSR is unavailable)",
+            MERGE_BATCH_ORDERING_MODES,
         ),
     }
 }
@@ -7904,6 +7910,8 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
     let remove_worktrees = a.remove_worktrees.unwrap_or(false);
+    let ordering_mode =
+        crate::engine::land_queue::OrderingMode::parse_opt(a.ordering_mode.as_deref())?;
 
     let mut outcomes: Vec<Option<Value>> = vec![None; a.lanes.len()];
     let mut queued_indices: Vec<usize> = Vec::new();
@@ -8007,9 +8015,12 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
         requests.push(req);
     }
 
+    let mut merge_queue_plan: Option<devmap_query::MergeQueuePlanReport> = None;
     if !requests.is_empty() {
-        let queue_outcomes =
-            crate::engine::land_queue::global_land_queue().submit_batch_static(requests);
+        let planned = crate::engine::land_queue::global_land_queue()
+            .submit_batch_static_with_mode(requests, ordering_mode);
+        merge_queue_plan = planned.plan;
+        let queue_outcomes = planned.outcomes;
         for (idx, res) in queued_indices.into_iter().zip(queue_outcomes) {
             let lane = &a.lanes[idx];
             let branch = lane.branch.trim();
@@ -8214,15 +8225,22 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
-    Ok(json!({
+    let mut payload = json!({
         "ok": failed_count == 0,
         "target_branch": target,
         "before_oid": before_oid,
         "after_oid": after_oid,
+        "ordering_mode": ordering_mode.as_str(),
         "landed_count": landed_count,
         "failed_count": failed_count,
         "outcomes": final_outcomes,
-    }))
+    });
+    if let Some(plan) = merge_queue_plan {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("merge_queue_plan".to_string(), json!(plan));
+        }
+    }
+    Ok(payload)
 }
 
 fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {

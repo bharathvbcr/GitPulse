@@ -957,7 +957,245 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// them are removed. The grammar identity in the cache key already moves
 /// with the crate; the number moves too because the repair pass a v108 row
 /// went through no longer exists.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "109";
+///
+/// v110 adds dedicated buildfile declaration scanners (`buildfiles.rs`) for
+/// `Makefile*`/`.mk`/`.mak` targets and `.github/workflows/*.y(a)ml` jobs.
+/// Unchanged workflow YAML files cached at v109 carry zero symbols and would
+/// stay unscanned without bumping the extraction schema version.
+///
+/// v111 excludes Python `import_statement` and `import_from_statement`
+/// identifiers from `collect_non_symbol_locals` while keeping Python
+/// `delete_statement`, `match` `case_pattern`, and import+`global` rebindings
+/// as locals. Function-scoped Python imports no longer emit `LocalBinding`
+/// entries that mask member calls and attribute reads, while every local
+/// rebinding form still abstains. A v110 row carries `LocalBinding` entries
+/// for unshadowed function-scoped Python imports.
+///
+/// v112 preserves full Rust path qualifiers on `impl path::Trait for Type`
+/// heritage references (`receiver_expr`) and emits consistent full-path
+/// `TypeQualifier` records across Rust parameter, field, return, and local
+/// type positions, bumping `RUST_MACRO_FACTS_VERSION` to 3. A v111 row
+/// stripped heritage qualifiers (so `impl std::fmt::Display` arrived as bare
+/// `Display`) and omitted field/return/local `TypeQualifier` records.
+///
+/// v113 populates `Extraction::py_facts` (`pyfacts::collect`) with sorted,
+/// deduplicated Python side-table facts: local alias rebinding / multi-bound
+/// locals, attribute-read `assigned_to` links, pytest fixtures with
+/// `@pytest.mark.parametrize` overrides, and tuple-unpack / return shapes.
+/// A v112 row carries an empty `py_facts`.
+///
+/// v114 adds structured mobile extractor facts for Swift and Kotlin:
+/// `swift_type_aliases` carries structured `(name, owner, target)` records
+/// instead of bare names, Swift property-read references carry `assigned_to`,
+/// Swift closure bindings carry `element_of` for cross-file `[T]` return types,
+/// Kotlin records general `kotlin_lambda_spans`, `kotlin_fn_facts` (type
+/// parameters, `Class<T>` parameters, and function-type parameter types),
+/// `kotlin_call_type_args` (explicit type arguments and `T::class.java`
+/// arguments), `LocalBinding::lambda_param_of`, and expression-body return
+/// types for Kotlin constructor-returning functions.
+///
+/// v115 is the project-scoped C# compilation model: dedicated `langdecl/csharp`
+/// (`record` / `record struct` declarations and exact `enclosing_emitted_symbol`
+/// scope keys for struct/record/interface methods), C# binding extraction for
+/// parameters, typed locals, `foreach`, and `declaration_pattern` (with
+/// `generic_name` and `qualified_name` in `nominal_type_name`), C# method
+/// `returns` extraction, and the additive `Extraction::csharp_project_root`
+/// metadata field for `.csproj`-scoped resolution. A v114 row lacks C# local
+/// parameter/pattern types, method `return_type`, and record scope keys.
+/// (Its branch stamped 110; the merge takes 115.)
+///
+/// v116 adds optional structured receiver chain metadata (`ReceiverChain`) on
+/// `ExtractedCall` so Java `field_access` and C# `member_access_expression`
+/// record nested value/field chains separately from package or namespace
+/// qualifiers, and captures Ruby instance-variable constructor assignments
+/// (`@field = Type.new`) for cross-file field resolution. A v115 row carries no
+/// `receiver_chain` and no Ruby `@ivar` constructor types.
+/// (Its branch stamped 110; the merge takes 116.)
+///
+/// v117 is the PHP extraction repair that rides with Composer PSR-4/PSR-0
+/// manifest discovery: `require`/`include` of `__DIR__ . '/x.php'` and
+/// `dirname(__FILE__) . '/x.php'` emit `./`-relative specifiers, grouped `use`
+/// clauses keep their parent namespace prefix and record aliases, and PHP
+/// `simple_parameter` / promoted `property_promotion_parameter` declarations
+/// (with `qualified_name` / `\`-namespaced types) emit field Type refs. A v116
+/// row carries the leading-slash require specifiers, prefix-less grouped
+/// `use` names and no PHP parameter types. (Its branch did not bump; the merge
+/// takes 117.)
+///
+/// v118 adds the PHP namespace facts the resolver's `PhpNamespaceIndex` reads:
+/// `Extraction::php_uses` (every `use` / `use function` / `use const` directive
+/// with its alias and lexical scope), `Extraction::php_namespace_scopes`
+/// (statement and bracketed `namespace` spans) and `ExtractedSymbol::php_namespace`
+/// (the declaring namespace), plus `dirname(__DIR__) . '/x.php'` requires as
+/// `../`-relative specifiers and a callable-scoped Type ref for a promoted
+/// constructor parameter beside its class-scoped field ref. A v117 row carries
+/// none of the namespace facts, so the index would treat every PHP class as
+/// global. (Its branch did not bump; the merge takes 118.)
+///
+/// v119 enables tree-sitter call extraction for Terraform (`hcl`), Protobuf
+/// (`protobuf`), and PowerShell (`powershell`), linking `tree-sitter-proto` and
+/// `tree-sitter-powershell` under the `parse` feature and extracting `module`
+/// invocations in HCL, `rpc` message references/calls in Protobuf, and command
+/// and method invocations in PowerShell. A v118 row for any of those three
+/// languages lacks those calls (and for `.proto`/`.ps1` came from regex
+/// fallback rather than tree-sitter). (Its branch stamped 110; the merge takes
+/// 119.)
+///
+/// v120 isolates declaration bodies when computing `body_signature`, switches
+/// to delimited structure-preserving AST hashing with compact shingle MinHash
+/// sketches, and extracts compound sub-function `clone_blocks`. A v119 payload
+/// hashed full declaration nodes (leaking symbol names into `exact`) and
+/// carries neither shingle sketches nor sub-function clone blocks. (Its branch
+/// stamped 110; the merge takes 120.)
+///
+/// v121 adds dedicated per-language `SymbolKind::Field` extraction for Rust,
+/// Go, TypeScript/TSX, and Python (independent of `langfields` type-annotation
+/// filtering), retains private module-level `SymbolKind::Variable` bindings in
+/// Rust, Go, and JS/TS/TSX without file-scope local shadowing, and tags
+/// structural field metadata (`RUST_DERIVED_FIELD`, `GO_TAGGED_FIELD`,
+/// `GO_EMBEDDED_FIELD`, `PYTHON_DATACLASS_FIELD`) for liveness exemptions. A
+/// v120 row has no Rust/Go/TS/Python `Field` symbols and omits private module
+/// globals and their `Name` references. (Its branch stamped 110; the merge
+/// takes 121.)
+///
+/// v122 adds durable cross-language seam facts on `Extraction`:
+/// `process_invocations`, `go_binary_hints`, `embedded_assets`, and
+/// `http_client_calls`. A v121 payload carries none of these, so a cached build
+/// would omit cross-language `WiredTo` seam edges. (Its branch stamped 119;
+/// the merge takes 122.)
+///
+/// v123 extends manifest-based `ModulePrivateScope` wiring annotations to
+/// Python (`pyproject.toml` application manifests without library/build-backend
+/// packaging), C/C++ (`CMakeLists.txt` with `add_executable` and no
+/// `add_library`), and C# (`.csproj` with `OutputType` `Exe`/`WinExe` and
+/// `IsPackable != true`), and recognizes `CMakeLists.txt` and `*.csproj` as
+/// config manifests. A v122 row for those manifests lacks `ModulePrivateScope`
+/// wiring annotations. (Its branch stamped 119; the merge takes 123.)
+///
+/// v124 adds optional C++ template metadata (`cpp_template_fn_facts`,
+/// `cpp_call_type_args`) for propagating call-site template type arguments into
+/// factory resolution, and emits `ReferenceKind::Constructor` and `ExtractedCall`
+/// for C++ `compound_literal_expression` (`Service{1}`) and stack direct/brace
+/// initializers (`Service s(1)`, `Service s{1}`). A v123 row carries empty C++
+/// template facts and no RAII/brace constructor edges. (Its branch stamped
+/// 119; the merge takes 124.)
+///
+/// v125 extends `ReceiverChain` with typed `steps` (`Root`, `Field`,
+/// `MethodCall`, `Constructor`) and populates structured receiver chains for
+/// chained field, method, and constructor receivers across Java, C#, Kotlin,
+/// Dart, PHP, and Ruby. A v124 row carries no typed `steps` and no structured
+/// receiver chains for method calls, constructors, Kotlin, Dart, PHP, or Ruby.
+/// (Its branch stamped 119; the merge takes 125.)
+///
+/// v126 extracts Java 8+ `method_reference` expressions (`Type::m`,
+/// `obj::m`, `this::m`, `super::m`, non-array `Type::new`) as calls and
+/// constructor references and keeps `super.m()` / `Interface.super.m()` calls
+/// with a `super` receiver. A v125 Java row has none of those calls. (Its
+/// branch did not bump; the merge takes 126.)
+///
+/// v127 skips framework route extraction for test files (`is_test_path`),
+/// excludes comments, string/raw-string literals, and Rust `#[cfg(test)]` /
+/// `#[test]` items via the syntax tree, and adds deterministic `hyper` route
+/// extraction for Rust handlers. A v126 cached payload retains test-fixture
+/// routes and lacks `hyper` endpoints.
+/// (Its branch stamped 124; the merge takes 127.)
+///
+/// v128 makes bare assignment targets language-aware so explicit-declaration
+/// languages (Go, Rust, TypeScript, etc.) and Python `global`/`nonlocal`
+/// scopes emit write, read-write, and subsequent read references for mutated
+/// module variables instead of treating them as shadowing locals, and fixes
+/// `classify_access_mode` for Swift `target` writes and Go/C-family compound
+/// assignment operators (`+=`, `-=`, etc.). A v127 payload omits those
+/// references and misclassifies Swift writes and Go compound assignments.
+/// (Its branch stamped 124; the merge takes 128.)
+///
+/// v129 adds AST-level `ExtractedSymbol::is_test_scoped` tagging for symbols
+/// inside test files (`WiringKind::TestFile`), Rust `#[cfg(test)]` modules and
+/// items (excluding `#[cfg(not(test))]`), and test-harness entry points
+/// (`is_test_harness_reason`). A v128 payload lacks `is_test_scoped` on inline
+/// test helpers and test-scoped symbols.
+/// (Its branch stamped 124; the merge takes 129.)
+///
+/// v130 normalizes a Rust postfix `try_expression` receiver in
+/// `receiver_identity` to its inner expression plus a `?` marker
+/// (`open_for_read(cli)?.require_plain()` has receiver `open_for_read?`,
+/// multi-step chains `a?.b?`), leaving Swift prefix `try` alone. A v129 Rust
+/// row carries the raw `try_expression` text as the receiver, which the
+/// resolver's call-result and `?` peeling rungs cannot read. (Pull request
+/// #571 did not bump; the wave 7 merge takes 130.)
+///
+/// v131 records the intermediate lowercase module segments of a Rust
+/// `scoped_identifier` / `scoped_type_identifier` path (`handlers` and
+/// `alpha` of `crate::handlers::alpha::cmd()`, `sync` and `mpsc` of
+/// `std::sync::mpsc::Receiver`) as `TypeQualifier` with `assigned_to: None`
+/// instead of `Name`, keeping bare path heads and `UpperCamelCase` type
+/// segments as `Name`. A v130 Rust row still emits those segments as `Name`
+/// rows that land in `module_path` / `external`. (Pull request #572 stamped
+/// 127 on its branch; the wave 7 merge takes 131.)
+///
+/// v132 stops a Rust pattern constructor on a binding wrapper's `type` field
+/// (`Some(x)`, `Ok(v)`, `Err(e)`, `Reverse(n)`, user tuple-struct and
+/// struct patterns) from being a defining name, so it is no longer recorded in
+/// `local_bindings` / `scope_locals`; the pattern's inner bindings still are.
+/// A v131 Rust row records those constructors as locals, which block later
+/// constructor calls in the same function. (Pull request #575 did not bump; the
+/// wave 7 merge takes 132.)
+///
+/// v133 adds `GoFacts::member_sites` (`Vec<GoMemberSite>`) recording non-call
+/// Go `selector_expression` sites (field accesses and method values) with their
+/// structured receiver expression and `field` identifier byte span, capped by
+/// `MAX_MEMBER_SITES`. A v132 Go row lacks `member_sites`, so Go field
+/// references would bypass `GoModel` and fall back to bare-name receiver
+/// matching.
+///
+/// v134 adds `Extraction::svelte_store_payloads` (`SvelteStorePayload` rows):
+/// the unwrapped nominal payload type of a Svelte store binding
+/// (`Readable<T>` / `Writable<T>` annotations, `writable<T>` / `readable<T>` /
+/// typed `derived` initializers), of an interface or alias extending
+/// `Readable<T>` / `Writable<T>`, and of a custom store factory returning
+/// `subscribe`, merged from `<script>` blocks into the parent `.svelte` row.
+/// A v133 JS/TS or Svelte row lacks those payloads (the field defaults to
+/// empty), so `$store.member` reads would stay unresolved. (Pull request #586
+/// did not bump; the wave 11 merge takes 134.)
+///
+/// v135 extends JavaScript and TypeScript extraction to emit `assigned_to`
+/// bindings for `array_type` (`T[]`, `readonly T[]` as `Array`), container
+/// generics (`Array<T>`, `ReadonlyArray<T>`, `Map<K, V>`, `ReadonlyMap<K, V>`,
+/// `Set<T>`, `ReadonlySet<T>`, `Record<K, V>`, `WeakMap<K, V>`, `WeakSet<T>`),
+/// `predefined_type` primitives (`string`, `number`, `boolean`, `bigint`,
+/// `symbol`), class field type annotations and initializers (`this.<field>`),
+/// and JS/TS literal initializers (`[]` as `Array`, string literals as
+/// `string`, regex literals as `RegExp`). A v134 JS/TS payload omits those
+/// bindings, leaving builtin value receivers in `uninferred_receiver`.
+/// (Pull request #587 stamped 134 on its branch; the wave 12 merge takes 135.)
+///
+/// v136 is wave 15's extraction payload, taken once for pull requests #604, #607 and #608:
+/// pull request #604 guards `name_is_shadowed_by_local` in `maybe_push_name_reference_inner`
+/// on `receiver_expr.is_none()` so qualified member reads and writes (such as
+/// `val state by vm.state.collectAsState()` or `self.count = count`) are no
+/// longer dropped when an enclosing-scope local or parameter shares the member
+/// name. A v135 payload omits those qualified `Name` references.
+/// Pull request #608 extends JavaScript, TypeScript, and Svelte extraction to emit
+/// `JS_ELEMENT_SLOT` (`".<js_element>"`) bindings for explicit collection
+/// element types (`T[]`, `readonly T[]`, `Array<T>`, `ReadonlyArray<T>`,
+/// `Set<T>`, `ReadonlySet<T>`, nullable single-type forms, and `new Set<T>()` /
+/// `new Array<T>()`) and populates `LocalBinding.element_of` for `for..of`
+/// loops, standard array/set iteration callbacks (`.map`, `.filter`,
+/// `.forEach`, `.find`, `.some`, `.every`, `.flatMap`, `.sort`), and simple
+/// indexed bindings (`coll[i]`, `coll.at(i)`). A v135 payload omits those
+/// element facts, leaving iterated and indexed receivers in
+/// `uninferred_receiver`.
+/// Pull request #607 makes `name_is_shadowed_by_local` receiver-aware so qualified member
+/// accesses (`obj.field`, `this.count`, `this->count`, `self.count`, `vm.state`)
+/// are not dropped when a same-named local or parameter is in scope, extends
+/// `member_access_receiver` and write classification (`lift_member_access_expr`)
+/// to Java `field_access`, C/C++ `field_expression` (`argument`/`field`), and
+/// C# `member_access_expression` (gated on a non-empty receiver so bare member
+/// `Name` references are never emitted), and tracks Python `typed_parameter`
+/// bindings in `is_defining_name` / `scope_locals`. A v135 payload drops
+/// shadowed member references, omits receiver expressions on Java/C/C++/C#
+/// field accesses, and emits stray bare `Name` refs for Python typed parameters.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "136";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {
@@ -1249,6 +1487,18 @@ pub(crate) fn base_grammar_identity(language: &str) -> String {
                 "sql",
                 tree_sitter_sequel::LANGUAGE.into(),
             ),
+            "protobuf" => (
+                "tree-sitter-proto",
+                env!("DEVMAP_GRAMMAR_PROTO_VERSION"),
+                "protobuf",
+                tree_sitter_proto::LANGUAGE.into(),
+            ),
+            "powershell" => (
+                "tree-sitter-powershell",
+                env!("DEVMAP_GRAMMAR_POWERSHELL_VERSION"),
+                "powershell",
+                tree_sitter_powershell::LANGUAGE.into(),
+            ),
             "kotlin" => (
                 "tree-sitter-kotlin-ng",
                 env!("DEVMAP_GRAMMAR_KOTLIN_VERSION"),
@@ -1261,6 +1511,7 @@ pub(crate) fn base_grammar_identity(language: &str) -> String {
                 "svelte",
                 tree_sitter_svelte_ng::LANGUAGE.into(),
             ),
+            #[cfg(devmap_has_vendored_grammars)]
             "vue" => (
                 "vendored/tree-sitter-vue",
                 "ce8011a",
@@ -1276,6 +1527,7 @@ pub(crate) fn base_grammar_identity(language: &str) -> String {
             // Deliberately unlinked (UNSAFE_GRAMMARS / MSVC VLAs). Fingerprint
             // must not call into a grammar that is not in the binary.
             "cobol" => return "unavailable:cobol".to_string(),
+            #[cfg(devmap_has_vendored_grammars)]
             "liquid" => (
                 "vendored/tree-sitter-liquid",
                 "depth1",
@@ -1338,6 +1590,9 @@ mod tests {
         let mut expected = Vec::new();
         let mut mismatched = Vec::new();
         for language in &languages {
+            if !cfg!(devmap_has_vendored_grammars) && matches!(*language, "vue" | "liquid") {
+                continue;
+            }
             let compiled = grammar_version_for(language);
             if compiled != format!("unavailable:{language}") {
                 expected.push(format!("    ({language:?}, {compiled:?}),"));
@@ -1405,9 +1660,14 @@ mod tests {
             "astro",
             "vue",
             "liquid",
+            "protobuf",
+            "powershell",
         ];
         let mut seen = std::collections::BTreeSet::new();
         for language in linked {
+            if !cfg!(devmap_has_vendored_grammars) && matches!(language, "vue" | "liquid") {
+                continue;
+            }
             let identity = grammar_version_for(language);
             assert!(
                 !identity.starts_with("unavailable:"),

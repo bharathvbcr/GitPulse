@@ -5,7 +5,11 @@
 // across several builders.
 #![recursion_limit = "512"]
 
+pub mod access;
+pub mod access_report;
 pub mod api_routes;
+pub mod arch_check;
+pub mod architecture;
 pub mod artifacts;
 pub mod ast;
 pub mod block_layout;
@@ -13,7 +17,11 @@ pub mod bounded;
 pub mod cancel;
 pub mod cas;
 pub mod code_graph;
+pub use crate::engine::context_pack;
+pub mod contract;
 pub mod cypher;
+pub mod delta;
+pub mod diff_check;
 pub mod digest;
 pub mod doc_drift;
 pub mod engine;
@@ -23,6 +31,7 @@ pub mod export;
 pub mod federate;
 pub mod freshness;
 pub mod guides;
+pub mod honesty;
 pub mod host;
 pub mod hygiene;
 pub mod inventory;
@@ -30,10 +39,15 @@ pub mod lean_tcb;
 pub mod linguist;
 pub mod manifest;
 pub mod map_preview;
+pub mod merge_queue;
 pub mod model;
 pub mod overlay;
 mod page;
+pub mod params;
+pub mod path_norm;
 pub mod query_match;
+pub(crate) mod query_view;
+pub mod recovery;
 pub mod rung;
 pub mod scope;
 pub mod snapshots;
@@ -45,17 +59,35 @@ pub mod semantic;
 pub mod viz;
 pub mod workspace;
 pub mod workspace_answer;
+pub mod workspace_index;
 
 // Embedder facade: a host that depends on `devmap-query` should not need a
 // second path dependency merely to name the Store accepted by
 // `StoreQueryEngine`, or to resolve the canonical store path. These re-export
 // the exact crate instances used here.
+pub use devmap_analyze;
 pub use devmap_extract::paths;
 pub use devmap_store;
 
+pub use access::{
+    access_mode_label, hydrate_access_edges, hydrate_reference_edge, AccessDirection,
+    AccessHydrationReport, AccessQueryOptions, HydratedAccessEdge, DEFAULT_HYDRATION_FILE_BUDGET,
+    UNRECORDED_ACCESS_LABEL,
+};
+pub use arch_check::{
+    arch_check_report, ArchCheckOptions, ArchCheckReport, ArchDiffReport,
+    DEFAULT_BOUNDARIES_CONFIG, DEFAULT_DIFF_EDGE_CAP,
+};
+pub use architecture::{
+    build_architecture_report, merge_architecture_with_delta,
+    merge_architecture_with_resolved_edges, ArchitectureEdge, ArchitectureLayer, ArchitectureQuery,
+    ArchitectureReport, ArchitectureSubsystem, DEFAULT_ARCHITECTURE_BUDGET,
+};
 pub use artifacts::{
-    should_regenerate, write_atomic, writer_identity, ArtifactCurrency, ArtifactFingerprint,
-    ArtifactRecord, ArtifactStamp,
+    artifact_stamp_path, should_regenerate, write_atomic, write_atomic_streaming,
+    write_consumer_artifacts, write_consumer_artifacts_default, writer_identity, ArtifactCurrency,
+    ArtifactFingerprint, ArtifactHooks, ArtifactRecord, ArtifactStamp, ArtifactWriteCancelled,
+    ConsumerArtifactOutcome, ConsumerArtifactRequest, GuideRefreshMode, NoopArtifactHooks,
 };
 pub use ask::*;
 pub use bounded::{
@@ -68,24 +100,47 @@ pub use code_graph::{
     write_verbose_code_graph_atomically, CODE_GRAPH_COMPACT_ENCODING, CODE_GRAPH_EXPORT_MAX_BYTES,
     CODE_GRAPH_SCHEMA_VERSION, CODE_GRAPH_TOP_LEVEL_KEYS, EDGE_KIND_LABELS,
 };
+pub use context_pack::{
+    is_context_pack_enabled, parse_exp_flag, ContextPackOmissions, ContextPackOptions,
+    ContextPackReport, FocalSymbol, NeighborSkeleton, CONTEXT_PACK_DEFAULT_BUDGET,
+    CONTEXT_PACK_DEFAULT_FOCAL_COUNT, CONTEXT_PACK_DEFAULT_HOPS, CONTEXT_PACK_DEFAULT_MAX_NODES,
+    CONTEXT_PACK_DEFAULT_MIN_CONFIDENCE, CONTEXT_PACK_MAX_FOCAL_COUNT, CONTEXT_PACK_MAX_HOPS,
+    CONTEXT_PACK_MAX_NODES, EXP_CONTEXT_PACK_ENV,
+};
+pub use devmap_analyze::SubsystemGranularity;
+pub use diff_check::{
+    diff_check_store, is_diff_check_eligible, DiffCheckDegraded, DiffCheckFinding,
+    DiffCheckFindingKind, DiffCheckOptions, DiffCheckReport,
+};
 pub use doc_drift::{DocDriftFinding, DocDriftReport, DriftKind};
 pub use engine::{
-    budget_take, clone_group_tokens, clone_path_scope, graph_core_for_store,
-    graph_core_for_store_cancellable, is_test_path, link_candidates, parse_clone_kind,
-    resolved_edge_from_stored, traversal_starts, traversed_resolution_edges, workspace_search,
-    InvalidParameter, PathOutsideRepoRoot, QueryEngine, StoreQueryEngine, BYTES_PER_TOKEN,
-    EVIDENCE_TEST_BUDGET_SHARE, EVIDENCE_TEST_DEPTH, MAX_NEIGHBOR_TARGETS, MAX_TOKEN_BUDGET,
-    MAX_TRAVERSAL_DEPTH, PREVIEW_CALLER_MIN_CONFIDENCE,
+    budget_take, clone_group_tokens, clone_path_scope, god_file_tokens, god_node_tokens,
+    graph_core_for_stacked, graph_core_for_stacked_cancellable, graph_core_for_store,
+    graph_core_for_store_cancellable, hotspot_tokens, import_cycle_tokens, is_test_path,
+    link_candidates, oversized_symbol_tokens, parse_clone_granularity, parse_clone_kind,
+    parse_graph_intel_kind, resolved_edge_from_stored, traversal_starts,
+    traversed_resolution_edges, workspace_search, CloneQueryOptions, DeadQueryOptions,
+    DiagnosticsOptions, InvalidParameter, PathOutsideRepoRoot, QueryEngine, StoreQueryEngine,
+    BYTES_PER_TOKEN, EVIDENCE_TEST_BUDGET_SHARE, EVIDENCE_TEST_DEPTH, MAX_NEIGHBOR_TARGETS,
+    MAX_TOKEN_BUDGET, MAX_TRAVERSAL_DEPTH, PREVIEW_CALLER_MIN_CONFIDENCE,
 };
 pub use escape::{html_escape, render_symbol_label};
 pub use evidence::{EvidenceFile, EvidencePack, EvidenceRole, EvidenceUnit};
 pub use federate::{
-    federate_impact, federate_impact_in, federate_impact_with_opts, federate_status,
-    federate_status_with_opts, FederateOptions, FederatedDefinition, FederatedDegradedRepo,
-    FederatedHitKind, FederatedImpactHit, FederatedImpactReport, FederatedRepoSpec,
-    FederatedRepoStatus, FederatedStatusReport, FederatedWorkspaceManifest, Freshness,
-    OpenedWorkspace, RootConfinement, WorkspaceBound, DEFAULT_FEDERATE_LIMIT, MAX_FEDERATE_LIMIT,
+    federate_clones, federate_clones_in, federate_clones_in_with_options,
+    federate_clones_with_options, federate_clones_with_opts, federate_dead, federate_dead_filtered,
+    federate_dead_in, federate_dead_in_filtered, federate_dead_with_opts,
+    federate_dead_with_opts_filtered, federate_impact, federate_impact_in,
+    federate_impact_with_opts, federate_status, federate_status_in, federate_status_with_opts,
+    FederateOptions, FederatedCloneGroup, FederatedCloneMember, FederatedCloneOptions,
+    FederatedCloneReport, FederatedConsumerKind, FederatedDeadConsumer, FederatedDeadFilter,
+    FederatedDeadReport, FederatedDefinition, FederatedDegradedRepo, FederatedExportLiveness,
+    FederatedExportedSymbol, FederatedHitKind, FederatedImpactHit, FederatedImpactReport,
+    FederatedInternalDeadSymbol, FederatedRepoSpec, FederatedRepoStatus, FederatedStatusReport,
+    FederatedWorkspaceManifest, Freshness, OpenedWorkspace, RootConfinement, WorkspaceBound,
+    DEFAULT_FEDERATE_LIMIT, MAX_FEDERATE_LIMIT, MAX_REEXPORT_HOPS,
 };
+pub use honesty::{HonestyCategory, HonestyCaveat, HonestySeverity, HonestySummary};
 pub use lean_tcb::{
     analyze_lean_tcb, audit_lean_tcb_tree, audit_lean_tcb_tree_with_mode, LeanKernelMode,
     LeanTcbDeclaration, LeanTcbFileAudit, LeanTcbFileDeclaration, LeanTcbFileHole, LeanTcbHole,
@@ -95,24 +150,51 @@ pub use lean_tcb::{
 pub use linguist::{palette, swatch, Swatch, LINGUIST_VERSION, NEUTRAL_COLOR};
 pub use manifest::{
     generate_lean_manifest_json, generate_manifest, generate_manifest_with_edges,
-    resolve_manifest_output, write_manifest_atomically,
+    generate_manifest_with_edges_and_packages, resolve_manifest_output, write_manifest_atomically,
 };
 pub use map_preview::{
     build_preview_payload, fingerprint_for, render_map_preview_html, write_map_preview,
     FileAttribution,
+};
+pub use merge_queue::{
+    plan_merge_queue, plan_merge_queue_from_targets, CompatibleBatch, ExternalConflictPair,
+    MergeQueueConflictEdge, MergeQueuePlanOptions, MergeQueuePlanReport, MergeQueueTargetRisk,
+    PrecollectedMergeTarget, DEFAULT_MERGE_QUEUE_BUDGET_MS, DEFAULT_MERGE_QUEUE_DIAGNOSTICS_LIMIT,
+    DEFAULT_MERGE_QUEUE_MAX_TARGETS, MAX_MERGE_QUEUE_TARGETS,
 };
 pub use model::*;
 pub use snapshots::{semantic_snapshot_for_file, semantic_snapshots, SemanticSnapshot};
 pub use stacked::{
     base_generation_dir, bases_root_dir, gc_unused_bases, gc_unused_bases_waiting,
     legacy_base_store_anchor_root, provision_stacked_worktree, publish_base_snapshot,
-    refuse_legacy_base_store_ref, seed_derived_artifacts_and_reuse_caches, BaseKey, BaseManifest,
-    FileRecord, GcBasesReport, StackLease, StackedStatus, StackedStore, StackedSyncReport,
-    SyncTarget, DEFAULT_REBASE_DELTA_BYTES, DEFAULT_REBASE_DIRTY_FILES, STACK_FORMAT_VERSION,
+    query_semantic_conflicts, refuse_legacy_base_store_ref,
+    seed_derived_artifacts_and_reuse_caches, BaseKey, BaseManifest, FileRecord, GcBasesReport,
+    StackLease, StackedStatus, StackedStore, StackedSyncReport, SyncTarget,
+    DEFAULT_REBASE_DELTA_BYTES, DEFAULT_REBASE_DIRTY_FILES, STACK_FORMAT_VERSION,
+};
+pub use workspace_index::{
+    sync_workspace_index, workspace_index_path, WorkspaceSyncReport, WORKSPACE_INDEX_FILENAME,
+    WORKSPACE_INDEX_SCHEMA_VERSION,
 };
 
+pub use access::{
+    classify_edge as classify_edge_access_mode, narrow as narrow_by_access_modes,
+    parse_access_modes, unrecorded_reason as access_unrecorded_reason, AccessAccounting,
+};
 pub use cas::{blake3_hash, CasAstStore, CAS_TOMBSTONE};
-pub use overlay::{OverlayEdge, RoaringBitmap, WorktreeOverlay};
+pub use devmap_resolve::model::AccessMode;
+pub use overlay::{
+    compare_dirty_bitmaps_with_csr, compare_dirty_bitmaps_with_csr_and_deltas,
+    parse_old_side_ranges, resolve_hunk_touched_symbols, ConflictDeltaCallEdge, CsrDigestLookup,
+    OldLineRange, OldSideHunk, OverlayEdge, RoaringBitmap, SemanticConflictsReport,
+    SemanticSymbolLink, SemanticSymbolRef, TargetConflictDelta, WorktreeOverlay,
+    DEFAULT_SEMANTIC_CONFLICTS_LIMIT, MAX_SEMANTIC_CONFLICTS_LIMIT,
+};
+pub use params::{
+    DEFAULT_EXPLORE_LIMIT, DEFAULT_MIN_CONFIDENCE, DEFAULT_TOKEN_BUDGET, DEFAULT_WALK_DEPTH,
+    MAX_EXPLORE_LIMIT, MAX_LISTED_ALTERNATIVES, NEIGHBOR_FAN_OUT_MULTIPLIER, RUNG_LABELS,
+    SYMBOL_KIND_LABELS,
+};
 pub use rung::{
     filter_by_rung, histogram as rung_histogram, LadderHistogram, ResolutionLadderTier, Rung,
     RungHistogram,

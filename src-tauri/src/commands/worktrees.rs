@@ -519,6 +519,10 @@ pub struct WorktreeMergeBatchResult {
     pub after_oid: Option<String>,
     pub policy: crate::harness::PolicyVerdict,
     pub outcomes: Vec<WorktreeMergeBatchOutcome>,
+    #[serde(default)]
+    pub ordering_mode: crate::engine::land_queue::OrderingMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_queue_plan: Option<devmap_query::MergeQueuePlanReport>,
 }
 
 fn land_error_parts(
@@ -597,22 +601,25 @@ pub async fn cmd_worktree_merge_batch(
     target_branch: Option<String>,
     lanes: Vec<WorktreeMergeBatchLane>,
     remove_worktrees: Option<bool>,
+    ordering_mode: Option<String>,
     workbench: State<'_, crate::workbench::WorkbenchState>,
 ) -> Result<WorktreeMergeBatchResult, IpcError> {
     let workbench = workbench.inner().clone();
     off_thread(move || {
-        worktree_merge_batch_guarded(
+        worktree_merge_batch_guarded_with_mode(
             &workbench,
             &repo_path,
             target_branch.as_deref(),
             &lanes,
             remove_worktrees.unwrap_or(false),
+            ordering_mode.as_deref(),
             &|repo, argv| guard(repo, argv),
         )
     })
     .await
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn worktree_merge_batch_guarded(
     workbench: &crate::workbench::WorkbenchState,
     repo_path: &str,
@@ -621,6 +628,28 @@ pub(crate) fn worktree_merge_batch_guarded(
     remove_worktrees: bool,
     judge: WorktreeGate<'_>,
 ) -> Result<WorktreeMergeBatchResult, CommandError> {
+    worktree_merge_batch_guarded_with_mode(
+        workbench,
+        repo_path,
+        target_branch,
+        lanes,
+        remove_worktrees,
+        None,
+        judge,
+    )
+}
+
+pub(crate) fn worktree_merge_batch_guarded_with_mode(
+    workbench: &crate::workbench::WorkbenchState,
+    repo_path: &str,
+    target_branch: Option<&str>,
+    lanes: &[WorktreeMergeBatchLane],
+    remove_worktrees: bool,
+    ordering_mode: Option<&str>,
+    judge: WorktreeGate<'_>,
+) -> Result<WorktreeMergeBatchResult, CommandError> {
+    let mode = crate::engine::land_queue::OrderingMode::parse_opt(ordering_mode)
+        .map_err(CommandError::from)?;
     if lanes.is_empty() {
         return Err("At least one lane is required for batch merge".into());
     }
@@ -752,9 +781,12 @@ pub(crate) fn worktree_merge_batch_guarded(
         requests.push(req);
     }
 
+    let mut merge_queue_plan: Option<devmap_query::MergeQueuePlanReport> = None;
     if !requests.is_empty() {
-        let queue_outcomes =
-            crate::engine::land_queue::global_land_queue().submit_batch_static(requests);
+        let planned = crate::engine::land_queue::global_land_queue()
+            .submit_batch_static_with_mode(requests, mode);
+        merge_queue_plan = planned.plan;
+        let queue_outcomes = planned.outcomes;
         for (idx, res) in queued_indices.into_iter().zip(queue_outcomes) {
             let lane = &lanes[idx];
             outcomes[idx] = Some(match res {
@@ -918,6 +950,8 @@ pub(crate) fn worktree_merge_batch_guarded(
         after_oid,
         policy: fold.finish().unwrap_or_else(no_git_verdict),
         outcomes: final_outcomes,
+        ordering_mode: mode,
+        merge_queue_plan,
     })
 }
 
@@ -2129,5 +2163,74 @@ mod tests {
             .is_ok(),
             "branch lane/reverted must still exist"
         );
+    }
+
+    #[test]
+    fn worktree_merge_batch_guarded_with_risk_ordered_returns_plan_and_falls_back_cleanly() {
+        let dir = tempfile::tempdir().expect("temp repo");
+        let repo = dir.path();
+        crate::test_support::git_in(repo, &["init", "-b", "main", "."]);
+        crate::test_support::git_in(repo, &["config", "user.name", "Tester"]);
+        crate::test_support::git_in(repo, &["config", "user.email", "test@example.com"]);
+        std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+        crate::test_support::git_in(repo, &["add", "base.txt"]);
+        crate::test_support::git_in(repo, &["commit", "-m", "init"]);
+        let base_oid = crate::engine::git_cli::git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        for (branch, file) in [("lane/one", "one.txt"), ("lane/two", "two.txt")] {
+            crate::test_support::git_in(repo, &["checkout", "-q", "-b", branch, &base_oid]);
+            std::fs::write(repo.join(file), format!("{branch}\n")).unwrap();
+            crate::test_support::git_in(repo, &["add", file]);
+            crate::test_support::git_in(repo, &["commit", "-q", "-m", branch]);
+            crate::test_support::git_in(repo, &["checkout", "-q", "main"]);
+        }
+        crate::test_support::trust_repo(repo);
+
+        let workbench = crate::workbench::WorkbenchState::default();
+        let lanes = vec![
+            WorktreeMergeBatchLane {
+                worktree_path: None,
+                branch: "lane/one".to_string(),
+                source_oid: None,
+                squash: Some(true),
+                commit_message: None,
+                hot_files: None,
+                verify_in_scratch: None,
+            },
+            WorktreeMergeBatchLane {
+                worktree_path: None,
+                branch: "lane/two".to_string(),
+                source_oid: None,
+                squash: Some(true),
+                commit_message: None,
+                hot_files: None,
+                verify_in_scratch: None,
+            },
+        ];
+
+        let res = worktree_merge_batch_guarded_with_mode(
+            &workbench,
+            repo.to_str().unwrap(),
+            Some("main"),
+            &lanes,
+            false,
+            Some("risk_ordered"),
+            &|r, argv| crate::harness::guard_command(r, argv),
+        )
+        .expect("risk_ordered batch merge");
+        assert_eq!(
+            res.ordering_mode,
+            crate::engine::land_queue::OrderingMode::RiskOrdered
+        );
+        let plan = res
+            .merge_queue_plan
+            .as_ref()
+            .expect("degraded plan expected without devmap store");
+        assert_eq!(plan.status, "degraded");
+        assert!(!plan.verified);
+        assert!(res.outcomes.iter().all(|o| o.ok));
     }
 }
