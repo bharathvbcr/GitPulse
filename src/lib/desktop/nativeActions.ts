@@ -14,6 +14,29 @@ export interface NativeEvent {
 }
 
 /**
+ * Wire-safe summary of a parsed & trust-checked `waylode://` or `gitpulse://`
+ * deep link emitted on the `gitpulse-deep-link` event. Mirrors
+ * `desktop::deep_link::DeepLinkRouteSummary` in Rust.
+ */
+export interface DeepLinkRouteSummary {
+  kind: string;
+  scheme: string;
+  legacy_scheme: boolean;
+  repo_path?: string | null;
+  file?: string | null;
+  line?: number | null;
+  column?: number | null;
+  task_id?: string | null;
+  session_id?: string | null;
+  pr_owner?: string | null;
+  pr_repo?: string | null;
+  pr_number?: number | null;
+  trusted: boolean;
+  trust_required: boolean;
+  trust_reason?: string | null;
+}
+
+/**
  * The native id for the workspace-wide Fleet dashboard.
  *
  * Exported so `scripts/fleet-surface-contract.test.ts` can assert the Rust and

@@ -7,6 +7,7 @@ import { pageZoom } from "../ui/uiScale";
 import { reduceFileDrop } from "./fileDrop";
 import {
   dispatchNativeMenu,
+  type DeepLinkRouteSummary,
   type NativeMenuHandlers,
   type NativeEvent,
 } from "./nativeActions";
@@ -53,12 +54,7 @@ export async function subscribeNativeShell(handlers: NativeMenuHandlers): Promis
       }),
     );
     listeners.track(
-      await listen<{
-        kind: string;
-        repo_path?: string | null;
-        trusted?: boolean;
-        trust_reason?: string | null;
-      }>("gitpulse-deep-link", (event) => {
+      await listen<DeepLinkRouteSummary>("gitpulse-deep-link", (event) => {
         const payload = event.payload;
         if (payload?.kind === "repo" && payload.repo_path) {
           if (payload.trusted) {
