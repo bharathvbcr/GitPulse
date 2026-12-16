@@ -78,5 +78,10 @@ unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 # tauri-build and its four codegen crates are pinned to the tauri-v2.13.0
-# revision the local Tauri ports were taken from.
-allow-git = ["https://github.com/tauri-apps/tauri"]
+# revision the local Tauri ports were taken from. DevCouncil and MarkDev
+# crates are consumed as locked Git dependencies pinned to exact commits.
+allow-git = [
+  "https://github.com/tauri-apps/tauri",
+  "https://github.com/bharathvbcr/DevCouncil",
+  "https://github.com/bharathvbcr/MarkDev",
+]
