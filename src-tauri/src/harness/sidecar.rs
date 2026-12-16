@@ -78,6 +78,9 @@ pub(crate) fn op_deadline(op: &str) -> Duration {
         "work.enhancements.refine" => REFINE_TIMEOUT,
         "work.assist.complete" => ASSIST_TIMEOUT,
         "work.scan.gaps" => SCAN_START_TIMEOUT,
+        "work.mavi.start" => Duration::from_secs(30),
+        "work.mavi.send" => Duration::from_secs(30),
+        "work.mavi.stop" => Duration::from_secs(20),
         _ => DEFAULT_CALL_TIMEOUT,
     }
 }
@@ -3538,6 +3541,72 @@ pub fn call_typed<T: serde::de::DeserializeOwned>(
     let raw = call(op, Some(params), timeout)?;
     serde_json::from_value(raw)
         .map_err(|e| HarnessError::Protocol(format!("could not decode {} result: {}", op, e)))
+}
+
+/// Starts a supervised Mavi interactive session in the `manvi serve` sidecar.
+pub fn mavi_start(
+    params: &super::protocol::MaviStartParams,
+) -> Result<super::protocol::MaviStartResult, HarnessError> {
+    call_typed(
+        super::protocol::OP_WORK_MAVI_START,
+        params,
+        op_deadline(super::protocol::OP_WORK_MAVI_START),
+    )
+}
+
+/// Sends a user turn to a supervised Mavi session in the `manvi serve` sidecar.
+pub fn mavi_send(
+    params: &super::protocol::MaviSendParams,
+) -> Result<super::protocol::MaviOkResult, HarnessError> {
+    call_typed(
+        super::protocol::OP_WORK_MAVI_SEND,
+        params,
+        op_deadline(super::protocol::OP_WORK_MAVI_SEND),
+    )
+}
+
+/// Polls buffered events and supervisor telemetry from a supervised Mavi session.
+pub fn mavi_poll(
+    params: &super::protocol::MaviPollParams,
+) -> Result<super::protocol::MaviPollResult, HarnessError> {
+    call_typed(
+        super::protocol::OP_WORK_MAVI_POLL,
+        params,
+        op_deadline(super::protocol::OP_WORK_MAVI_POLL),
+    )
+}
+
+/// Answers an inline approval request for a supervised Mavi session.
+pub fn mavi_answer(
+    params: &super::protocol::MaviAnswerParams,
+) -> Result<super::protocol::MaviOkResult, HarnessError> {
+    call_typed(
+        super::protocol::OP_WORK_MAVI_ANSWER,
+        params,
+        op_deadline(super::protocol::OP_WORK_MAVI_ANSWER),
+    )
+}
+
+/// Interrupts an in-flight turn in a supervised Mavi session.
+pub fn mavi_interrupt(
+    params: &super::protocol::MaviControlParams,
+) -> Result<super::protocol::MaviOkResult, HarnessError> {
+    call_typed(
+        super::protocol::OP_WORK_MAVI_INTERRUPT,
+        params,
+        op_deadline(super::protocol::OP_WORK_MAVI_INTERRUPT),
+    )
+}
+
+/// Stops and detaches a supervised Mavi session.
+pub fn mavi_stop(
+    params: &super::protocol::MaviControlParams,
+) -> Result<super::protocol::MaviOkResult, HarnessError> {
+    call_typed(
+        super::protocol::OP_WORK_MAVI_STOP,
+        params,
+        op_deadline(super::protocol::OP_WORK_MAVI_STOP),
+    )
 }
 
 /// True for the faults that mean *this connection* broke, as opposed to a

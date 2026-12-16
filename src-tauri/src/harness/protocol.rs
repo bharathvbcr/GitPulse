@@ -24,6 +24,13 @@ pub const OP_CHAT_FORGET: &str = "chat.forget";
 pub const OP_SERVE_STATUS: &str = "serve.status";
 /// Ends every run a hosted server holds, waiting a bounded time (`wait_ms`).
 pub const OP_SERVE_STOP_ALL: &str = "serve.stop_all";
+pub const OP_WORK_MAVI_START: &str = "work.mavi.start";
+pub const OP_WORK_MAVI_SEND: &str = "work.mavi.send";
+pub const OP_WORK_MAVI_POLL: &str = "work.mavi.poll";
+pub const OP_WORK_MAVI_ANSWER: &str = "work.mavi.answer";
+pub const OP_WORK_MAVI_INTERRUPT: &str = "work.mavi.interrupt";
+pub const OP_WORK_MAVI_STOP: &str = "work.mavi.stop";
+pub const OP_WORK_MAVI_FINGERPRINT: &str = "work.mavi.fingerprint";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Request {
@@ -490,4 +497,176 @@ pub struct ScanResult {
     /// Whether per-model capabilities were asked for at all.
     #[serde(default)]
     pub capabilities: bool,
+}
+
+/// Params for `work.mavi.start`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct MaviStartParams {
+    pub session_id: String,
+    pub provider: String,
+    pub cwd: String,
+    pub mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub acknowledge_bypass: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resume: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_turns: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_budget_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stall_limit: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub budget_group: Option<String>,
+}
+
+/// Result for `work.mavi.start`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct MaviStartResult {
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub process_id: i64,
+    #[serde(default)]
+    pub provider_thread_id: String,
+    #[serde(default)]
+    pub model: String,
+}
+
+/// Params for `work.mavi.send`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct MaviSendParams {
+    pub session_id: String,
+    pub message: String,
+}
+
+/// Params for `work.mavi.poll`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct MaviPollParams {
+    pub session_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wait_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after_seq: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_events: Option<usize>,
+}
+
+/// One provider tool snapshot inside a `MaviEvent`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct MaviTool {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub parent_id: String,
+    #[serde(default)]
+    pub input: String,
+    #[serde(default)]
+    pub output: String,
+}
+
+/// Wire-safe approval request from `work.mavi.poll`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct MaviApprovalRequest {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub thread_id: String,
+    #[serde(default)]
+    pub turn_id: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub payload: String,
+    #[serde(default)]
+    pub digest: String,
+}
+
+/// One buffered event from `work.mavi.poll`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct MaviEvent {
+    #[serde(default)]
+    pub turn_id: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub resolved_id: String,
+    #[serde(default)]
+    pub cancelled_id: String,
+    #[serde(default)]
+    pub tools: Vec<MaviTool>,
+    #[serde(default)]
+    pub request: Option<MaviApprovalRequest>,
+    #[serde(default)]
+    pub cost_usd: f64,
+    #[serde(default)]
+    pub truncated_by_steps: bool,
+}
+
+/// Result for `work.mavi.poll`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct MaviPollResult {
+    #[serde(default)]
+    pub events: Vec<MaviEvent>,
+    #[serde(default)]
+    pub pending: Vec<MaviApprovalRequest>,
+    #[serde(default)]
+    pub ended: bool,
+    #[serde(default)]
+    pub exit_error: String,
+    #[serde(default)]
+    pub next_seq: u64,
+    #[serde(default)]
+    pub has_more: bool,
+    #[serde(default)]
+    pub dropped_events: i64,
+    #[serde(default)]
+    pub stalled: bool,
+    #[serde(default)]
+    pub no_progress_steps: i64,
+    #[serde(default)]
+    pub repeated: bool,
+    #[serde(default)]
+    pub truncated_by_steps: bool,
+    #[serde(default)]
+    pub cost_usd: f64,
+    #[serde(default)]
+    pub budget_exceeded: bool,
+    #[serde(default)]
+    pub resource_tier: String,
+    #[serde(default)]
+    pub resource_directives: Vec<String>,
+    #[serde(default)]
+    pub resource_hint: String,
+}
+
+/// Params for `work.mavi.answer`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct MaviAnswerParams {
+    pub session_id: String,
+    pub request_id: String,
+    pub decision: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub answers: Option<std::collections::HashMap<String, Vec<String>>>,
+}
+
+/// Params for `work.mavi.interrupt` and `work.mavi.stop`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct MaviControlParams {
+    pub session_id: String,
+}
+
+/// Generic `{ "ok": true }` answer for `work.mavi.{send,answer,interrupt,stop}`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct MaviOkResult {
+    #[serde(default)]
+    pub ok: bool,
 }

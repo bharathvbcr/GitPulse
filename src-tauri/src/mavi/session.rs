@@ -70,6 +70,7 @@ pub enum MaviBackend {
     Claude,
     Codex,
     Acp,
+    Manvi,
 }
 
 /// Where the agent runs.
@@ -441,6 +442,42 @@ impl Session {
             ctrl_tx,
         )?;
         super::codex::spawn_acp_driver(config, cwd, model, msg_tx, ctrl_rx)?;
+        Ok(session)
+    }
+
+    /// Starts a Mavi session backed by the `manvi serve` sidecar (`MaviBackend::Manvi`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_manvi(
+        id: String,
+        target: MaviTarget,
+        mode: String,
+        model: Option<String>,
+        cwd: String,
+        acknowledged: bool,
+        emit: Emit,
+        resumed: Option<String>,
+    ) -> Result<Arc<Session>, String> {
+        let (ctrl_tx, ctrl_rx) =
+            tokio::sync::mpsc::unbounded_channel::<super::codex::BackendControl>();
+        let (session, msg_tx) = Self::new_backend_session(
+            id.clone(),
+            MaviBackend::Manvi,
+            target,
+            mode.clone(),
+            model.clone(),
+            emit,
+            resumed.clone(),
+            ctrl_tx,
+        )?;
+        let cfg = super::manvi::ManviLaunchConfig {
+            session_id: id,
+            cwd,
+            mode,
+            model,
+            acknowledged,
+            resume: resumed,
+        };
+        super::manvi::spawn_manvi_driver(cfg, msg_tx, ctrl_rx)?;
         Ok(session)
     }
 

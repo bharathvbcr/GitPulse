@@ -28,6 +28,7 @@
 pub(crate) mod alerts;
 pub mod codex;
 pub mod history;
+pub mod manvi;
 pub mod session;
 pub mod ssh;
 pub mod summary;
@@ -366,7 +367,7 @@ fn start(
 ) -> Result<MaviSummary, CommandError> {
     if request.backend != MaviBackend::Claude && request.host.is_some() {
         return Err(CommandError::plain(
-            "Codex and ACP Mavi threads currently run only in a local worktree.",
+            "Codex, ACP, and Manvi Mavi threads currently run only in a local worktree.",
         ));
     }
     if request.host.is_some() {
@@ -591,6 +592,23 @@ fn start(
             cfg.args = profile.args;
             cfg.env = profile.env;
             Session::spawn_acp(id.clone(), target, mode, model, cfg, cwd, emit)?
+        }
+        MaviBackend::Manvi => {
+            manvi::validate_manvi_mode(&mode, request.acknowledged)?;
+            let MaviTarget::Local { root } = &target else {
+                return Err(CommandError::plain("Manvi requires a local worktree."));
+            };
+            let cwd = root.clone();
+            Session::spawn_manvi(
+                id.clone(),
+                target,
+                mode,
+                model,
+                cwd,
+                request.acknowledged,
+                emit,
+                resume_id,
+            )?
         }
     };
     let summary = session.summary();

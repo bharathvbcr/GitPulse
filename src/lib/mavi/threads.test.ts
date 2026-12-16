@@ -44,9 +44,9 @@ describe("thread records in storage", () => {
         { key: 1, target: { kind: "local", root: "/r" } },
         { key: "no-target" },
         { key: "bad-target", target: { kind: "ftp" } },
-        // A session id the host never issues, a conversation id that is not a
-        // uuid, and missing fields: kept as a record, with those fields cleared.
-        { key: "loose", target: { kind: "ssh", host: "gpu", dir: "~/x" }, sessionId: "s1", conversationId: "nope", title: 7 },
+        // A session id the host never issues, a conversation id with whitespace,
+        // and missing fields: kept as a record, with those fields cleared and legacy backend defaulted.
+        { key: "loose", target: { kind: "ssh", host: "gpu", dir: "~/x" }, sessionId: "s1", conversationId: "bad id", title: 7 },
       ]),
     );
     expect(readThreadRecords(storage)).toEqual([
@@ -55,6 +55,7 @@ describe("thread records in storage", () => {
         sessionId: null,
         title: "Untitled thread",
         target: { kind: "ssh", host: "gpu", dir: "~/x" },
+        backend: "claude",
         mode: "ask",
         model: null,
         conversationId: null,
@@ -77,6 +78,30 @@ describe("thread records in storage", () => {
     // Writing without storage, or into storage that refuses, does not throw.
     writeThreadRecords(null, [record("a")]);
     writeThreadRecords({ getItem: () => null, setItem: () => { throw new Error("full"); } }, [record("a")]);
+  });
+
+  it("round-trips backend, launcherId, and non-UUID conversationId, defaulting legacy records to claude", () => {
+    const storage = new MemoryStorage();
+    const codexRecord = {
+      ...record("codex-1", { conversationId: "codex_123" }),
+      backend: "codex",
+    } as ThreadRecord;
+    const acpRecord = {
+      ...record("acp-1", { conversationId: "acp-session-99", lastActivityAt: 2 }),
+      backend: "acp",
+      launcherId: "my-acp",
+    } as ThreadRecord;
+    writeThreadRecords(storage, [codexRecord, acpRecord]);
+    const loaded = readThreadRecords(storage);
+    expect(loaded.find((r) => r.key === "codex-1")).toMatchObject({
+      backend: "codex",
+      conversationId: "codex_123",
+    });
+    expect(loaded.find((r) => r.key === "acp-1")).toMatchObject({
+      backend: "acp",
+      launcherId: "my-acp",
+      conversationId: "acp-session-99",
+    });
   });
 });
 

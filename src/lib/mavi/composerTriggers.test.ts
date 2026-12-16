@@ -248,6 +248,8 @@ describe("buildAgentModelOptions & filterAgentModels", () => {
     const defaults = options.filter((o) => o.isAgentDefault);
     expect(defaults.map((d) => ({ agent: d.agent, label: d.label, model: d.model }))).toEqual([
       { agent: "claude", label: "Claude Code", model: null },
+      { agent: "codex", label: "Codex", model: null },
+      { agent: "manvi", label: "Manvi", model: null },
       { agent: "agy", label: "Antigravity", model: null },
     ]);
 
@@ -280,5 +282,15 @@ describe("buildAgentModelOptions & filterAgentModels", () => {
     expect(filterAgentModels(options, "antigravity").every((o) => o.agent === "agy")).toBe(true);
     expect(filterAgentModels(options, "opus").map((o) => o.id)).toEqual(["claude:opus"]);
     expect(filterAgentModels(options, "agy-model-12").map((o) => o.model)).toEqual(["agy-model-12"]);
+  });
+
+  it("includes Codex and configured ACP launchers in picker options", () => {
+    const options = buildAgentModelOptions({
+      codex: [{ id: "gpt-5.3-codex", label: "GPT-5.3 Codex" }],
+      acpLaunchers: [{ id: "custom-acp", name: "My ACP Agent", binary: "/usr/local/bin/acp-agent" }],
+    } as never);
+    expect(options.some((o) => o.agent === "codex" && o.isAgentDefault)).toBe(true);
+    expect(options.some((o) => o.id === "codex:gpt-5.3-codex")).toBe(true);
+    expect(options.some((o) => o.agent === "acp" && (o as { launcherId?: string }).launcherId === "custom-acp")).toBe(true);
   });
 });

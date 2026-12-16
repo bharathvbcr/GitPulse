@@ -875,4 +875,33 @@ describe("maviStore panes and shared context", () => {
     } as unknown as Parameters<typeof buildClientTranscript>[0];
     expect(buildClientTranscript(tl)).toBe("User: [shared context from “Other”] Carry on");
   });
+
+  it("forwards backend and launcherId on create and resume for codex and acp threads", async () => {
+    const store = await freshStore();
+    const codexKey = await store.create({
+      target: local,
+      mode: "ask",
+      backend: "codex",
+      firstMessage: "Run codex",
+    } as never);
+    expect(host.started.at(-1)).toMatchObject({ backend: "codex", repoPath: "/repo" });
+    host.entries!(store.record(codexKey)!.sessionId!, [
+      { seq: 1, line: line({ type: "system", subtype: "init", session_id: "codex_123", backend: "codex" }) },
+    ]);
+    host.status!(summary(store.record(codexKey)!.sessionId!, { backend: "codex", phase: "ended", conversation_id: "codex_123" }));
+    await store.resume(codexKey);
+    expect(host.started.at(-1)).toMatchObject({ backend: "codex", resume: "codex_123" });
+
+    const acpKey = await store.create({
+      target: { kind: "local", repoPath: "/repo-acp" },
+      mode: "ask",
+      backend: "acp",
+      launcherId: "custom-acp",
+      firstMessage: "Run acp",
+    } as never);
+    expect(host.started.at(-1)).toMatchObject({ backend: "acp", launcherId: "custom-acp", repoPath: "/repo-acp" });
+    host.status!(summary(store.record(acpKey)!.sessionId!, { backend: "acp", phase: "ended" }));
+    await store.resume(acpKey);
+    expect(host.started.at(-1)).toMatchObject({ backend: "acp", launcherId: "custom-acp" });
+  });
 });

@@ -32,6 +32,7 @@ import {
 } from "./threads";
 import type {
   MaviAttachmentDraft,
+  MaviBackend,
   MaviEntry,
   MaviSummary,
   MaviSummaryEngine,
@@ -190,6 +191,8 @@ export interface NewThreadOptions {
   mode: MaviModeId;
   acknowledged?: boolean;
   model?: string;
+  backend?: MaviBackend;
+  launcherId?: string;
   firstMessage: string;
   attachments?: readonly MaviAttachmentDraft[];
   /** The pane the thread opens in; the focused one when absent. */
@@ -580,6 +583,8 @@ class MaviStore {
         : { host: options.target.host, dir: options.target.dir, mode: options.mode };
     if (options.acknowledged) request.acknowledged = true;
     if (options.model) request.model = options.model;
+    if (options.backend) request.backend = options.backend;
+    if (options.launcherId) request.launcherId = options.launcherId;
     // The key exists before the agent does: the host names the agent's tabs by it.
     const threadKey = newKey();
     request.threadKey = threadKey;
@@ -591,6 +596,8 @@ class MaviStore {
       sessionId: summary.id,
       title: titleFrom(options.firstMessage || fallbackTitleForAttachments(options.attachments)),
       target,
+      backend: options.backend ?? summary.backend ?? "claude",
+      ...(options.launcherId ? { launcherId: options.launcherId } : {}),
       mode: options.mode,
       model: options.model ?? null,
       conversationId: null,
@@ -630,6 +637,8 @@ class MaviStore {
         : { host: record.target.host, dir: record.target.dir, mode: record.mode as MaviModeId };
     if (record.conversationId) base.resume = record.conversationId;
     if (record.model) base.model = record.model;
+    if (record.backend) base.backend = record.backend;
+    if (record.launcherId) base.launcherId = record.launcherId;
     if (acknowledged) base.acknowledged = true;
     base.threadKey = key;
     delete this.errors[key];
@@ -712,6 +721,7 @@ class MaviStore {
         sessionId: summary.id,
         title: options.title?.trim() || "Continued from a terminal",
         target: summary.target,
+        backend: summary.backend ?? "claude",
         mode: options.mode,
         model: null,
         conversationId: options.conversationId.toLowerCase(),

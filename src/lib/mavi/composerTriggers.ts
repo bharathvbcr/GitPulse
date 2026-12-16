@@ -21,10 +21,19 @@ export interface SlashCommandItem {
   readonly requiresStartPage?: boolean;
 }
 
+export type ComposerAgentId = "claude" | "codex" | "acp" | "manvi" | "agy";
+
+export interface AcpLauncherChoice {
+  readonly id: string;
+  readonly name: string;
+  readonly binary?: string;
+}
+
 export interface AgentModelOption {
   readonly id: string;
-  readonly agent: "claude" | "agy";
+  readonly agent: ComposerAgentId;
   readonly agentLabel: string;
+  readonly launcherId?: string | null;
   readonly model: string | null;
   readonly label: string;
   readonly detail: string;
@@ -186,6 +195,8 @@ const FALLBACK_CLAUDE_MODELS: readonly string[] = HANDOFF_MODEL_CHOICES.claude?.
   "sonnet",
   "haiku",
 ];
+
+const FALLBACK_CODEX_MODELS: readonly string[] = HANDOFF_MODEL_CHOICES.codex?.model ?? [];
 
 /**
  * Detects an active `/`, `@`, or `&` trigger token ending at `caret`.
@@ -372,12 +383,15 @@ export function filterRepoFiles(
 }
 
 /**
- * Builds the combined agent and model list for `&` completion from Claude Code
- * aliases/catalog and Antigravity's loaded catalog.
+ * Builds the combined agent and model list for `&` completion from Claude Code,
+ * Codex, configured ACP launchers, and Antigravity's loaded catalog.
  */
 export function buildAgentModelOptions(catalogs: {
   claude?: readonly { id: string; label: string | null }[];
+  codex?: readonly { id: string; label: string | null }[];
+  manvi?: readonly { id: string; label: string | null }[];
   agy?: readonly { id: string; label: string | null }[];
+  acpLaunchers?: readonly AcpLauncherChoice[];
 }): AgentModelOption[] {
   const options: AgentModelOption[] = [
     {
@@ -390,15 +404,51 @@ export function buildAgentModelOptions(catalogs: {
       isAgentDefault: true,
     },
     {
+      id: "codex",
+      agent: "codex",
+      agentLabel: "Codex",
+      model: null,
+      label: "Codex",
+      detail: "Use Codex's default model (local worktree)",
+      isAgentDefault: true,
+    },
+    {
+      id: "manvi",
+      agent: "manvi",
+      agentLabel: "Manvi",
+      model: null,
+      label: "Manvi",
+      detail: "Run supervised local model via manvi serve",
+      isAgentDefault: true,
+    },
+    {
       id: "agy",
       agent: "agy",
       agentLabel: "Antigravity",
       model: null,
       label: "Antigravity",
-      detail: "Use Antigravity's default model",
+      detail: "Open Antigravity in a terminal tab",
       isAgentDefault: true,
     },
   ];
+
+  const seenAcp = new Set<string>();
+  for (const launcher of catalogs.acpLaunchers ?? []) {
+    const id = launcher.id.trim();
+    if (!id || seenAcp.has(id)) continue;
+    seenAcp.add(id);
+    const name = launcher.name.trim() || id;
+    options.push({
+      id: `acp:${id}`,
+      agent: "acp",
+      agentLabel: name,
+      launcherId: id,
+      model: null,
+      label: name,
+      detail: launcher.binary ? `ACP launcher · ${launcher.binary}` : "ACP custom launcher (Native isolation)",
+      isAgentDefault: true,
+    });
+  }
 
   const claudeLabels = new Map<string, string | null>();
   for (const entry of catalogs.claude ?? []) {
@@ -427,6 +477,49 @@ export function buildAgentModelOptions(catalogs: {
       model: entry.id,
       label: cleanLabel ?? entry.id,
       detail: cleanLabel && cleanLabel !== entry.id ? entry.id : "Claude Code model",
+    });
+  }
+
+  const codexLabels = new Map<string, string | null>();
+  for (const entry of catalogs.codex ?? []) {
+    if (!codexLabels.has(entry.id)) codexLabels.set(entry.id, entry.label);
+  }
+  const seenCodex = new Set<string>();
+  const codexEntries: { id: string; label: string | null }[] = [];
+  for (const alias of FALLBACK_CODEX_MODELS) {
+    if (seenCodex.has(alias)) continue;
+    seenCodex.add(alias);
+    codexEntries.push({ id: alias, label: codexLabels.get(alias) ?? null });
+  }
+  for (const entry of catalogs.codex ?? []) {
+    if (seenCodex.has(entry.id)) continue;
+    seenCodex.add(entry.id);
+    codexEntries.push(entry);
+  }
+  for (const entry of codexEntries) {
+    const cleanLabel = entry.label?.trim() || null;
+    options.push({
+      id: `codex:${entry.id}`,
+      agent: "codex",
+      agentLabel: "Codex",
+      model: entry.id,
+      label: cleanLabel ?? entry.id,
+      detail: cleanLabel && cleanLabel !== entry.id ? entry.id : "Codex model",
+    });
+  }
+
+  const seenManvi = new Set<string>();
+  for (const entry of catalogs.manvi ?? []) {
+    if (seenManvi.has(entry.id)) continue;
+    seenManvi.add(entry.id);
+    const cleanLabel = entry.label?.trim() || null;
+    options.push({
+      id: `manvi:${entry.id}`,
+      agent: "manvi",
+      agentLabel: "Manvi",
+      model: entry.id,
+      label: cleanLabel ?? entry.id,
+      detail: cleanLabel && cleanLabel !== entry.id ? entry.id : "Manvi local model",
     });
   }
 
