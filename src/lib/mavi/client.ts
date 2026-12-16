@@ -7,6 +7,7 @@ import { invoke } from "../ipc/invoke";
 import type {
   MaviAttachmentInfo,
   MaviAttachmentInput,
+  MaviBackend,
   MaviConversationCheck,
   MaviEntry,
   MaviEventPayload,
@@ -59,6 +60,8 @@ export interface StartRequest {
   resume?: string;
   /** The page's `ThreadRecord.key`: names the thread that owns terminal tabs its agent starts. */
   threadKey?: string;
+  backend?: MaviBackend;
+  launcherId?: string;
 }
 
 export type Probe = MaviProbe;

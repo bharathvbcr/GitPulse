@@ -75,6 +75,8 @@ pub(crate) fn op_deadline(op: &str) -> Duration {
         "work.runs.managed.prepare" => MANAGED_PREPARE_TIMEOUT,
         "work.runs.managed.stop" => MANAGED_STOP_TIMEOUT,
         "work.runs.managed.continue" => MANAGED_CONTINUE_TIMEOUT,
+        OP_MAVI_START => MANAGED_PREPARE_TIMEOUT,
+        OP_MAVI_STOP => MANAGED_STOP_TIMEOUT,
         "work.enhancements.refine" => REFINE_TIMEOUT,
         "work.assist.complete" => ASSIST_TIMEOUT,
         "work.scan.gaps" => SCAN_START_TIMEOUT,
@@ -3694,6 +3696,58 @@ pub fn reset() {
 /// serves it.
 pub fn serves(hello: &HelloResult, op: &str) -> bool {
     hello.ops.iter().any(|o| o == op)
+}
+
+/// Checks that the running `manvi serve` sidecar advertises `work.mavi.start`
+/// in its `hello.ops` handshake, returning a clear error when running against
+/// an older sidecar build.
+pub fn ensure_mavi_start_supported() -> Result<(), HarnessError> {
+    let (_bin, hello) = handshake()?;
+    if !serves(&hello, OP_MAVI_START) {
+        return Err(HarnessError::Unavailable(
+            "The installed Manvi sidecar does not advertise work.mavi.start. Update Manvi to run Manvi-backed Mavi threads."
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Starts a supervised local Mavi session over `work.mavi.start`.
+pub fn mavi_start(params: &MaviStartParams) -> Result<MaviStartResult, HarnessError> {
+    ensure_mavi_start_supported()?;
+    call_typed(OP_MAVI_START, params, op_deadline(OP_MAVI_START))
+}
+
+/// Sends a user turn into a supervised Mavi session over `work.mavi.send`.
+pub fn mavi_send(params: &MaviSendParams) -> Result<MaviOkResult, HarnessError> {
+    call_typed(OP_MAVI_SEND, params, DEFAULT_CALL_TIMEOUT)
+}
+
+/// Polls buffered events and supervisor telemetry over `work.mavi.poll`.
+pub fn mavi_poll(params: &MaviPollParams) -> Result<MaviPollResult, HarnessError> {
+    call_typed(OP_MAVI_POLL, params, DEFAULT_CALL_TIMEOUT)
+}
+
+/// Answers an inline approval request over `work.mavi.answer`.
+pub fn mavi_answer(params: &MaviAnswerParams) -> Result<MaviOkResult, HarnessError> {
+    call_typed(OP_MAVI_ANSWER, params, DEFAULT_CALL_TIMEOUT)
+}
+
+/// Interrupts the active turn over `work.mavi.interrupt`.
+pub fn mavi_interrupt(params: &MaviControlParams) -> Result<MaviOkResult, HarnessError> {
+    call_typed(OP_MAVI_INTERRUPT, params, DEFAULT_CALL_TIMEOUT)
+}
+
+/// Stops a supervised Mavi session over `work.mavi.stop`.
+pub fn mavi_stop(params: &MaviControlParams) -> Result<MaviOkResult, HarnessError> {
+    call_typed(OP_MAVI_STOP, params, op_deadline(OP_MAVI_STOP))
+}
+
+/// Computes a read-only worktree fingerprint over `work.mavi.fingerprint`.
+pub fn mavi_fingerprint(
+    params: &MaviFingerprintParams,
+) -> Result<MaviFingerprintResult, HarnessError> {
+    call_typed(OP_MAVI_FINGERPRINT, params, DEFAULT_CALL_TIMEOUT)
 }
 
 /// Kills any live sidecar child, for application exit, and for a hook process

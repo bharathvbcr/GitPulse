@@ -70,6 +70,7 @@ pub enum MaviBackend {
     Claude,
     Codex,
     Acp,
+    Manvi,
 }
 
 /// Where the agent runs.
@@ -441,6 +442,73 @@ impl Session {
             ctrl_tx,
         )?;
         super::codex::spawn_acp_driver(config, cwd, model, msg_tx, ctrl_rx)?;
+        Ok(session)
+    }
+
+    /// Starts a Mavi session backed by `manvi serve` (`work.mavi.*`, `MaviBackend::Manvi`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_manvi(
+        id: String,
+        target: MaviTarget,
+        mode: String,
+        acknowledged: bool,
+        model: Option<String>,
+        resumed: Option<String>,
+        emit: Emit,
+    ) -> Result<Arc<Session>, String> {
+        Self::spawn_manvi_with_rpc(
+            id,
+            target,
+            mode,
+            acknowledged,
+            model,
+            resumed,
+            Arc::new(super::manvi::SidecarManviRpc),
+            emit,
+        )
+    }
+
+    /// Testable entry point for `MaviBackend::Manvi` with an injectable `ManviRpc`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_manvi_with_rpc(
+        id: String,
+        target: MaviTarget,
+        mode: String,
+        acknowledged: bool,
+        model: Option<String>,
+        resumed: Option<String>,
+        rpc: Arc<dyn super::manvi::ManviRpc>,
+        emit: Emit,
+    ) -> Result<Arc<Session>, String> {
+        let cwd = match &target {
+            MaviTarget::Local { root } => root.clone(),
+            MaviTarget::Ssh { .. } => {
+                return Err("Manvi Mavi threads require a local worktree.".into());
+            }
+        };
+        let (ctrl_tx, ctrl_rx) =
+            tokio::sync::mpsc::unbounded_channel::<super::codex::BackendControl>();
+        let (session, msg_tx) = Self::new_backend_session(
+            id.clone(),
+            MaviBackend::Manvi,
+            target,
+            mode.clone(),
+            model.clone(),
+            emit,
+            resumed.clone(),
+            ctrl_tx,
+        )?;
+        super::manvi::spawn_manvi_driver(
+            id,
+            cwd,
+            mode,
+            acknowledged,
+            model,
+            resumed,
+            rpc,
+            msg_tx,
+            ctrl_rx,
+        )?;
         Ok(session)
     }
 

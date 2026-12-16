@@ -18,6 +18,7 @@ const record = (key: string, extra: Partial<ThreadRecord> = {}): ThreadRecord =>
   sessionId: "mavi-1",
   title: "Fix it",
   target: { kind: "local", root: "/r" },
+  backend: "claude",
   mode: "ask",
   model: null,
   conversationId: UUID,
@@ -35,6 +36,37 @@ describe("thread records in storage", () => {
     expect(readThreadRecords(storage).map((r) => r.key)).toEqual(["new", "old"]);
   });
 
+  it("persists backend, launcherId, and non-UUID conversationId and defaults legacy records to claude", () => {
+    const storage = new MemoryStorage();
+    writeThreadRecords(storage, [
+      record("codex-thread", {
+        backend: "codex",
+        conversationId: "thread_abc123",
+      } as Partial<ThreadRecord>),
+      record("acp-thread", {
+        backend: "acp",
+        launcherId: "opencode-acp",
+        conversationId: "acp_sess_99",
+      } as Partial<ThreadRecord>),
+    ]);
+    const loaded = readThreadRecords(storage);
+    const codex = loaded.find((r) => r.key === "codex-thread") as ThreadRecord & { backend?: string; launcherId?: string | null };
+    const acp = loaded.find((r) => r.key === "acp-thread") as ThreadRecord & { backend?: string; launcherId?: string | null };
+    expect(codex?.backend).toBe("codex");
+    expect(codex?.conversationId).toBe("thread_abc123");
+    expect(acp?.backend).toBe("acp");
+    expect(acp?.launcherId).toBe("opencode-acp");
+    expect(acp?.conversationId).toBe("acp_sess_99");
+
+    // Legacy record without backend defaults to "claude".
+    storage.setItem(
+      THREADS_STORAGE_KEY,
+      JSON.stringify([{ key: "legacy", target: { kind: "local", root: "/r" }, mode: "ask" }]),
+    );
+    const legacy = readThreadRecords(storage)[0] as ThreadRecord & { backend?: string };
+    expect(legacy?.backend).toBe("claude");
+  });
+
   it("drops unusable records and fields rather than repairing them", () => {
     const storage = new MemoryStorage();
     storage.setItem(
@@ -44,9 +76,9 @@ describe("thread records in storage", () => {
         { key: 1, target: { kind: "local", root: "/r" } },
         { key: "no-target" },
         { key: "bad-target", target: { kind: "ftp" } },
-        // A session id the host never issues, a conversation id that is not a
-        // uuid, and missing fields: kept as a record, with those fields cleared.
-        { key: "loose", target: { kind: "ssh", host: "gpu", dir: "~/x" }, sessionId: "s1", conversationId: "nope", title: 7 },
+        // A session id the host never issues, a conversation id with whitespace,
+        // and missing fields: kept as a record, with those fields cleared.
+        { key: "loose", target: { kind: "ssh", host: "gpu", dir: "~/x" }, sessionId: "s1", conversationId: "bad id\n", title: 7 },
       ]),
     );
     expect(readThreadRecords(storage)).toEqual([
@@ -55,6 +87,7 @@ describe("thread records in storage", () => {
         sessionId: null,
         title: "Untitled thread",
         target: { kind: "ssh", host: "gpu", dir: "~/x" },
+        backend: "claude",
         mode: "ask",
         model: null,
         conversationId: null,

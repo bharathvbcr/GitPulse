@@ -248,6 +248,8 @@ describe("buildAgentModelOptions & filterAgentModels", () => {
     const defaults = options.filter((o) => o.isAgentDefault);
     expect(defaults.map((d) => ({ agent: d.agent, label: d.label, model: d.model }))).toEqual([
       { agent: "claude", label: "Claude Code", model: null },
+      { agent: "codex", label: "Codex", model: null },
+      { agent: "manvi", label: "Manvi", model: null },
       { agent: "agy", label: "Antigravity", model: null },
     ]);
 
@@ -280,5 +282,18 @@ describe("buildAgentModelOptions & filterAgentModels", () => {
     expect(filterAgentModels(options, "antigravity").every((o) => o.agent === "agy")).toBe(true);
     expect(filterAgentModels(options, "opus").map((o) => o.id)).toEqual(["claude:opus"]);
     expect(filterAgentModels(options, "agy-model-12").map((o) => o.model)).toEqual(["agy-model-12"]);
+  });
+
+  it("includes Claude, Codex, Manvi, configured ACP launchers, and Antigravity handoff options", () => {
+    const options = buildAgentModelOptions({
+      codex: [{ id: "gpt-5.4", label: "GPT-5.4" }],
+      manvi: [{ id: "qwen2.5-coder:14b", label: "Qwen 2.5 Coder 14B" }],
+      acpLaunchers: [{ id: "opencode", name: "OpenCode ACP" }],
+    } as Parameters<typeof buildAgentModelOptions>[0]);
+    const agents = options.filter((o) => o.isAgentDefault).map((o) => o.agent);
+    expect(agents).toEqual(expect.arrayContaining(["claude", "codex", "manvi", "acp", "agy"]));
+    expect(options.some((o) => o.agent === "codex" && o.model === "gpt-5.4")).toBe(true);
+    expect(options.some((o) => o.agent === "manvi" && o.model === "qwen2.5-coder:14b")).toBe(true);
+    expect(options.some((o) => o.agent === "acp" && (o as { launcherId?: string }).launcherId === "opencode")).toBe(true);
   });
 });

@@ -28,6 +28,7 @@
 pub(crate) mod alerts;
 pub mod codex;
 pub mod history;
+pub mod manvi;
 pub mod session;
 pub mod ssh;
 pub mod summary;
@@ -164,9 +165,9 @@ pub struct StartRequest {
     /// it becomes the agent's orchestrate owner key.
     #[serde(default)]
     thread_key: Option<String>,
-    /// Backend runtime (`claude` default, `codex`, or `acp`).
+    /// Backend runtime (`claude` default, `codex`, `acp`, or `manvi`).
     #[serde(default)]
-    backend: MaviBackend,
+    pub(crate) backend: MaviBackend,
     /// Custom BYO ACP launcher profile id in `tools.json` when `backend == Acp`.
     #[serde(default)]
     launcher_id: Option<String>,
@@ -366,7 +367,7 @@ fn start(
 ) -> Result<MaviSummary, CommandError> {
     if request.backend != MaviBackend::Claude && request.host.is_some() {
         return Err(CommandError::plain(
-            "Codex and ACP Mavi threads currently run only in a local worktree.",
+            "Codex, Manvi, and ACP Mavi threads currently run only in a local worktree.",
         ));
     }
     if request.host.is_some() {
@@ -592,6 +593,15 @@ fn start(
             cfg.env = profile.env;
             Session::spawn_acp(id.clone(), target, mode, model, cfg, cwd, emit)?
         }
+        MaviBackend::Manvi => Session::spawn_manvi(
+            id.clone(),
+            target,
+            mode,
+            request.acknowledged,
+            model,
+            resume_id,
+            emit,
+        )?,
     };
     let summary = session.summary();
     let mut sessions = state.sessions.lock().unwrap_or_else(|p| p.into_inner());

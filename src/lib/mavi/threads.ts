@@ -9,10 +9,37 @@
  * transcript. A resumed thread says so instead of pretending to remember.
  */
 import { isPermissionMode } from "../terminal/agentDefaults";
-import type { MaviPhase, MaviSummary, MaviTarget, ThreadState, ThreadWorkSummary, TimelineItem } from "./types";
+import type { MaviBackend, MaviPhase, MaviSummary, MaviTarget, ThreadState, ThreadWorkSummary, TimelineItem } from "./types";
 
 export const THREADS_STORAGE_KEY = "gitpulse.mavi.threads.v1";
 export const MAX_THREAD_RECORDS = 60;
+const MAX_CONVERSATION_ID_LEN = 256;
+const MAX_LAUNCHER_ID_LEN = 128;
+
+export function isMaviBackend(value: unknown): value is MaviBackend {
+  return value === "claude" || value === "codex" || value === "acp" || value === "manvi";
+}
+
+/**
+ * Accepts Claude UUIDs as well as Codex, ACP, and Manvi provider thread/session
+ * tokens (non-empty, bounded, no whitespace or control characters).
+ */
+export function isValidConversationId(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  if (value.length === 0 || value.length > MAX_CONVERSATION_ID_LEN) return false;
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x20 || code === 0x7f) return false;
+  }
+  return true;
+}
+
+function parseLauncherId(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > MAX_LAUNCHER_ID_LEN) return undefined;
+  return trimmed;
+}
 
 export interface ThreadRecord {
   /** Stable across resumes; the host's session id changes on each start. */
@@ -20,6 +47,8 @@ export interface ThreadRecord {
   sessionId: string | null;
   title: string;
   readonly target: MaviTarget;
+  backend: MaviBackend;
+  launcherId?: string | null;
   mode: string;
   model: string | null;
   conversationId: string | null;
@@ -81,6 +110,7 @@ export function readThreadRecords(storage: StorageLike | null): ThreadRecord[] {
       const r = item as Record<string, unknown>;
       if (typeof r.key !== "string" || !isTarget(r.target)) continue;
       const workSummary = parseWorkSummary(r.workSummary);
+      const launcherId = parseLauncherId(r.launcherId);
       out.push({
         key: r.key,
         // Kept so a reloaded page reattaches to an agent that is still running;
@@ -89,9 +119,11 @@ export function readThreadRecords(storage: StorageLike | null): ThreadRecord[] {
         sessionId: typeof r.sessionId === "string" && r.sessionId.startsWith("mavi-") ? r.sessionId : null,
         title: typeof r.title === "string" ? r.title.slice(0, 200) : "Untitled thread",
         target: r.target,
+        backend: isMaviBackend(r.backend) ? r.backend : "claude",
+        ...(launcherId ? { launcherId } : {}),
         mode: typeof r.mode === "string" && isPermissionMode(r.mode) ? r.mode : "ask",
         model: typeof r.model === "string" ? r.model : null,
-        conversationId: typeof r.conversationId === "string" && /^[0-9a-f-]{36}$/i.test(r.conversationId) ? r.conversationId : null,
+        conversationId: isValidConversationId(r.conversationId) ? r.conversationId : null,
         createdAt: typeof r.createdAt === "number" ? r.createdAt : 0,
         lastActivityAt: typeof r.lastActivityAt === "number" ? r.lastActivityAt : 0,
         seenAt: typeof r.seenAt === "number" ? r.seenAt : 0,

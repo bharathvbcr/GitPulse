@@ -18,6 +18,7 @@ function record(key: string, title: string): ThreadRecord {
     sessionId: `mavi-${key}`,
     title,
     target: { kind: "local", root: `/repo/${key}` },
+    backend: "claude",
     mode: "ask",
     model: null,
     conversationId: null,

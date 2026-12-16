@@ -21,6 +21,7 @@ const record = (extra: Partial<ThreadRecord> = {}): ThreadRecord => ({
   sessionId: null,
   title: "t",
   target: { kind: "local", root: "/r" },
+  backend: "claude",
   mode: "ask",
   model: null,
   conversationId: UUID,

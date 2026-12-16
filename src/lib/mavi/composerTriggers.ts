@@ -1,6 +1,8 @@
 import { HANDOFF_MODEL_CHOICES } from "../terminal/agentDefaults";
+import type { MaviBackend } from "./types";
 
 export type TriggerKind = "/" | "@" | "&";
+export type MaviPickerAgent = MaviBackend | "agy";
 
 export interface ActiveTrigger {
   readonly kind: TriggerKind;
@@ -23,8 +25,9 @@ export interface SlashCommandItem {
 
 export interface AgentModelOption {
   readonly id: string;
-  readonly agent: "claude" | "agy";
+  readonly agent: MaviPickerAgent;
   readonly agentLabel: string;
+  readonly launcherId?: string;
   readonly model: string | null;
   readonly label: string;
   readonly detail: string;
@@ -372,12 +375,15 @@ export function filterRepoFiles(
 }
 
 /**
- * Builds the combined agent and model list for `&` completion from Claude Code
- * aliases/catalog and Antigravity's loaded catalog.
+ * Builds the combined agent and model list for `&` completion from Claude Code,
+ * Codex, Manvi, configured ACP launchers, and Antigravity's loaded catalog.
  */
 export function buildAgentModelOptions(catalogs: {
   claude?: readonly { id: string; label: string | null }[];
+  codex?: readonly { id: string; label: string | null }[];
+  manvi?: readonly { id: string; label: string | null }[];
   agy?: readonly { id: string; label: string | null }[];
+  acpLaunchers?: readonly { id: string; name: string }[];
 }): AgentModelOption[] {
   const options: AgentModelOption[] = [
     {
@@ -390,12 +396,40 @@ export function buildAgentModelOptions(catalogs: {
       isAgentDefault: true,
     },
     {
+      id: "codex",
+      agent: "codex",
+      agentLabel: "Codex",
+      model: null,
+      label: "Codex",
+      detail: "Use Codex's default model",
+      isAgentDefault: true,
+    },
+    {
+      id: "manvi",
+      agent: "manvi",
+      agentLabel: "Manvi",
+      model: null,
+      label: "Manvi",
+      detail: "Run supervised local or managed models via Manvi",
+      isAgentDefault: true,
+    },
+    ...(catalogs.acpLaunchers ?? []).map((launcher) => ({
+      id: `acp:${launcher.id}`,
+      agent: "acp" as const,
+      agentLabel: launcher.name,
+      launcherId: launcher.id,
+      model: null,
+      label: launcher.name,
+      detail: `ACP launcher (${launcher.id})`,
+      isAgentDefault: true,
+    })),
+    {
       id: "agy",
       agent: "agy",
       agentLabel: "Antigravity",
       model: null,
       label: "Antigravity",
-      detail: "Use Antigravity's default model",
+      detail: "Hand off to Antigravity in the terminal dock",
       isAgentDefault: true,
     },
   ];
@@ -427,6 +461,36 @@ export function buildAgentModelOptions(catalogs: {
       model: entry.id,
       label: cleanLabel ?? entry.id,
       detail: cleanLabel && cleanLabel !== entry.id ? entry.id : "Claude Code model",
+    });
+  }
+
+  const seenCodex = new Set<string>();
+  for (const entry of catalogs.codex ?? []) {
+    if (seenCodex.has(entry.id)) continue;
+    seenCodex.add(entry.id);
+    const cleanLabel = entry.label?.trim() || null;
+    options.push({
+      id: `codex:${entry.id}`,
+      agent: "codex",
+      agentLabel: "Codex",
+      model: entry.id,
+      label: cleanLabel ?? entry.id,
+      detail: cleanLabel && cleanLabel !== entry.id ? entry.id : "Codex model",
+    });
+  }
+
+  const seenManvi = new Set<string>();
+  for (const entry of catalogs.manvi ?? []) {
+    if (seenManvi.has(entry.id)) continue;
+    seenManvi.add(entry.id);
+    const cleanLabel = entry.label?.trim() || null;
+    options.push({
+      id: `manvi:${entry.id}`,
+      agent: "manvi",
+      agentLabel: "Manvi",
+      model: entry.id,
+      label: cleanLabel ?? entry.id,
+      detail: cleanLabel && cleanLabel !== entry.id ? entry.id : "Manvi model",
     });
   }
 

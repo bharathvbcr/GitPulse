@@ -24,6 +24,7 @@ const host = vi.hoisted(() => {
     sent: [] as { id: string; text: string; attachments?: readonly MaviAttachmentInput[] }[],
     sendError: null as Error | null,
     modes: new Map<string, string>(),
+    backends: new Map<string, string>(),
     setModes: [] as { id: string; mode: string; acknowledged: boolean }[],
     setModeError: null as Error | null,
   };
@@ -42,17 +43,18 @@ vi.mock("./client", () => ({
   },
   maviClient: {
     list: vi.fn(async () => host.live),
-    start: vi.fn(async (request: { repoPath?: string; host?: string; dir?: string; mode: string; resume?: string }) => {
+    start: vi.fn(async (request: { repoPath?: string; host?: string; dir?: string; mode: string; backend?: string; resume?: string }) => {
       host.started.push(request);
       host.nextId += 1;
       const id = `s${host.nextId}`;
       host.modes.set(id, request.mode);
+      host.backends.set(id, request.backend ?? "claude");
       const target = request.repoPath ? { kind: "local", root: request.repoPath } : { kind: "ssh", host: request.host, dir: request.dir };
-      return summary(id, { target, mode: request.mode, conversation_id: request.resume ?? null });
+      return summary(id, { target, mode: request.mode, backend: request.backend ?? "claude", conversation_id: request.resume ?? null });
     }),
     events: vi.fn(async (id: string) => ({
       entries: host.replays.get(id)?.entries ?? [],
-      summary: summary(id, { mode: host.modes.get(id) ?? "ask" }),
+      summary: summary(id, { mode: host.modes.get(id) ?? "ask", backend: host.backends.get(id) ?? "claude" }),
     })),
     send: vi.fn(async (id: string, text: string, attachments?: readonly MaviAttachmentInput[]) => {
       if (host.sendError) throw host.sendError;
@@ -874,5 +876,36 @@ describe("maviStore panes and shared context", () => {
       ],
     } as unknown as Parameters<typeof buildClientTranscript>[0];
     expect(buildClientTranscript(tl)).toBe("User: [shared context from “Other”] Carry on");
+  });
+
+  it("forwards backend, launcherId, and model on create and resume", async () => {
+    const store = await freshStore();
+    const key = await store.create({
+      target: local,
+      mode: "ask",
+      backend: "manvi",
+      model: "local-test",
+      firstMessage: "hello manvi",
+    } as Parameters<typeof store.create>[0]);
+    expect(host.started.at(-1)).toMatchObject({
+      repoPath: "/repo",
+      mode: "ask",
+      backend: "manvi",
+      model: "local-test",
+    });
+
+    const rec = store.record(key) as ReturnType<typeof store.record> & { backend?: string };
+    expect(rec?.backend).toBe("manvi");
+
+    // Simulate session ended and resume the thread.
+    host.status?.(summary(rec!.sessionId!, { backend: "manvi", phase: "ended", conversation_id: "manvi_sess_42" }));
+    await store.resume(key);
+    expect(host.started.at(-1)).toMatchObject({
+      repoPath: "/repo",
+      mode: "ask",
+      backend: "manvi",
+      model: "local-test",
+      resume: "manvi_sess_42",
+    });
   });
 });

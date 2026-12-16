@@ -8,6 +8,7 @@ const record = (key: string, extra: Partial<ThreadRecord> = {}): ThreadRecord =>
   sessionId: `s-${key}`,
   title: `Thread ${key}`,
   target: { kind: "local", root: "/code/app" },
+  backend: "claude",
   mode: "ask",
   model: null,
   conversationId: null,

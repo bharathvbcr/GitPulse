@@ -7,6 +7,7 @@ function rec(key: string, lastActivityAt: number): ThreadRecord {
     key,
     title: key,
     target: { kind: "local", root: `/repo/${key}` },
+    backend: "claude",
     mode: "ask",
     model: null,
     sessionId: null,

@@ -70,6 +70,7 @@ const makeRecord = (key: string, extra: Partial<ThreadRecord> = {}): ThreadRecor
   sessionId: "mavi-1",
   title: "Fix auth",
   target: { kind: "local", root: "/repo" },
+  backend: "claude",
   mode: "ask",
   model: null,
   conversationId: null,

@@ -114,6 +114,7 @@ const record = (extra: Partial<ThreadRecord> = {}): ThreadRecord => ({
   sessionId: "mavi-1",
   title: "Fix it",
   target: { kind: "local", root: "/r" },
+  backend: "claude",
   mode: "ask",
   model: null,
   conversationId: UUID,

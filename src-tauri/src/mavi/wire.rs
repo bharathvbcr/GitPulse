@@ -178,7 +178,7 @@ pub(crate) fn classify(line: &str) -> (Signal, Option<Value>) {
         "system" if value.get("subtype").and_then(Value::as_str) == Some("init") => {
             let is_structured_backend = matches!(
                 value.get("backend").and_then(Value::as_str),
-                Some("codex" | "acp")
+                Some("codex" | "acp" | "manvi")
             );
             match value.get("session_id").and_then(Value::as_str) {
                 Some(id) if super::ssh::is_uuid(id) => Signal::Init {
