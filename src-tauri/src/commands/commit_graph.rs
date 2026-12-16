@@ -1,7 +1,9 @@
 //! Commit graph assembly: the payload, mainline anchoring, lane solving, stack hierarchy.
 
 use super::*;
-use crate::engine::git_reader::FirstParentChain;
+use crate::analyzer::compute_first_parent_set;
+use crate::engine::git_reader::{FirstParentChain, HistoryWalkFilter};
+use crate::graph::{bounded_scan_limit, scan_window_truncation_notice};
 use crate::ipc_error::CommandError;
 use crate::stack::StackedBranchNode;
 use std::path::Path;
@@ -216,17 +218,56 @@ pub fn resolve_mainline_hint(
 /// the unfiltered one. Pure (no git access) so fixtures, smoke checks and
 /// unit tests run exactly the code the command runs.
 pub fn assemble_commit_graph(
-    mut raw_commits: Vec<RawCommitNode>,
+    raw_commits: Vec<RawCommitNode>,
     max_commits: usize,
+    filter: &CommitFilter,
+    refs: Vec<RefDecoration>,
+    default_branch: Option<&str>,
+    head_id: Option<String>,
+    notes: GraphNotes,
+) -> CommitGraphPayload {
+    assemble_commit_graph_with_context(
+        raw_commits,
+        None,
+        max_commits,
+        max_commits,
+        filter,
+        refs,
+        default_branch,
+        head_id,
+        notes,
+    )
+}
+
+/// Windowed commit-graph assembly supporting a wider bounded `scan_limit` and
+/// optional parallel commit `bodies` (when `grep:` is active).
+///
+/// 1. Drops the single scan-window `has_more` probe row when `raw_commits.len() > scan_limit`.
+/// 2. Evaluates all non-path predicates in memory (including `since`, `until`,
+///    `grep` over subject + body, `no-merges`, and `first-parent`).
+/// 3. Runs [`simplify_history_reporting`] on the scanned window with the
+///    computed `keep` mask, truncates surviving rows to `max_commits`, and
+///    re-anchors [`MainlineHint`] on the first survivor of the mainline chain.
+/// 4. Sets `has_more = true` and attaches a [`GraphNotes`] notice when the
+///    scan window bound is hit before `max_commits` matches are found.
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_commit_graph_with_context(
+    mut raw_commits: Vec<RawCommitNode>,
+    mut bodies: Option<Vec<String>>,
+    max_commits: usize,
+    scan_limit: usize,
     filter: &CommitFilter,
     refs: Vec<RefDecoration>,
     default_branch: Option<&str>,
     head_id: Option<String>,
     mut notes: GraphNotes,
 ) -> CommitGraphPayload {
-    let has_more = raw_commits.len() > max_commits;
-    if has_more {
-        raw_commits.truncate(max_commits);
+    let hit_scan_bound = raw_commits.len() > scan_limit;
+    if hit_scan_bound {
+        raw_commits.truncate(scan_limit);
+        if let Some(ref mut body_vec) = bodies {
+            body_vec.truncate(scan_limit);
+        }
     }
 
     let mainline = resolve_mainline_hint(&refs, default_branch, head_id.as_deref());
@@ -234,17 +275,48 @@ pub fn assemble_commit_graph(
     // The tip whose ref labels the rail once the filter has moved the
     // anchor down the chain; None when nothing on the chain survived.
     let mut label_tip: Option<String> = None;
-    if !filter.is_empty() {
+    let mut has_more = hit_scan_bound;
+
+    if filter.has_in_memory_predicates() {
+        let scanned_count = raw_commits.len();
+        let first_parent_set = filter.first_parent.then(|| {
+            let mut tips: Vec<&str> = refs.iter().map(|r| r.commit_id.as_str()).collect();
+            if let Some(head) = head_id.as_deref() {
+                tips.push(head);
+            }
+            compute_first_parent_set(&raw_commits, &tips)
+        });
         let keep: Vec<bool> = raw_commits
             .iter()
-            .map(|c| filter.matches_commit(c))
+            .enumerate()
+            .map(|(idx, c)| {
+                let body = bodies
+                    .as_deref()
+                    .and_then(|list| list.get(idx))
+                    .map(String::as_str);
+                filter.matches_commit_with_context(c, body, first_parent_set.as_ref())
+            })
             .collect();
-        if keep.iter().any(|kept| !kept) {
-            let chain = mainline_chain_ids(&raw_commits, &hint);
+        let dropped_any = keep.iter().any(|kept| !kept);
+        let chain = dropped_any.then(|| mainline_chain_ids(&raw_commits, &hint));
+        if dropped_any {
             let simplified = simplify_history_reporting(&raw_commits, &keep);
             // The parent cap protects the solver's width; say when it cut.
             notes.notices.extend(simplified.notice());
             raw_commits = simplified.commits;
+        }
+        let truncated_survivors = raw_commits.len() > max_commits;
+        if truncated_survivors {
+            raw_commits.truncate(max_commits);
+            has_more = true;
+        } else if hit_scan_bound && scan_limit > max_commits && raw_commits.len() < max_commits {
+            notes.notices.push(scan_window_truncation_notice(
+                scanned_count,
+                raw_commits.len(),
+                max_commits,
+            ));
+        }
+        if let Some(chain) = chain {
             let kept: HashSet<&str> = raw_commits.iter().map(|c| c.id.as_str()).collect();
             let survivor = chain.iter().find(|id| kept.contains(id.as_str())).cloned();
             if survivor.is_some() {
@@ -258,6 +330,9 @@ pub fn assemble_commit_graph(
                 fallback_tip: None,
             };
         }
+    } else if raw_commits.len() > max_commits {
+        raw_commits.truncate(max_commits);
+        has_more = true;
     }
 
     let rows = LaneSolver::new(12).solve_with_mainline(&raw_commits, &hint);
@@ -533,13 +608,6 @@ pub(super) fn commit_graph_page(
     known_token: Option<String>,
 ) -> Result<CommitGraphPayload, CommandError> {
     {
-        // One row over the cap: the extra row is the has_more probe and is
-        // dropped before lanes are solved. This arithmetic and the reader's
-        // page_count_limit clamp must stay in lockstep — if the clamp swallows
-        // the extra row, has_more dies at exactly MAX_HISTORY_COMMITS and a
-        // ceiling-scale repository truncates silently (both helpers carry
-        // tests pinning their side of the contract).
-        let fetch_limit = graph_fetch_limit(max_commits);
         // Absent, or from a client built before the field existed: the named
         // set. A MALFORMED value never reaches here — serde refuses the whole
         // argument struct, which is the right answer at an IPC boundary and is
@@ -549,17 +617,31 @@ pub(super) fn commit_graph_page(
         // Two lists, not one: see [`GraphNotes`]. `warnings` is what someone
         // has to fix; `notices` is what this graph is honestly not drawing.
         let mut notes = GraphNotes::default();
-        // Parsing is pure string work, so it happens BEFORE the walk: a `path:`
-        // token has to reach git itself. Narrowing a full walk afterwards left
-        // every survivor naming parents that had been filtered out, and the
-        // lane solver drew the result as disconnected stubs; git's own
-        // path-limited log rewrites those parents to the nearest surviving
-        // ancestors and keeps the history connected.
+        // Parsing and strict validation happen BEFORE the walk: only `path:`
+        // is pushed down to git (`--parents -- <path>`). All non-path
+        // predicates (`since`, `until`, `grep`, `no-merges`, `first-parent`,
+        // `author`, `sha`, `type`, free text) are evaluated in memory over a
+        // bounded scan window so `simplify_history_reporting` keeps the graph
+        // connected in one subprocess per page.
         let filter = query
             .as_deref()
             .map(CommitFilter::parse)
             .unwrap_or_default();
+        filter.validate()?;
         let path_filter = filter.path.clone();
+        let include_body = filter.requires_body();
+        let scan_limit = if filter.has_in_memory_predicates() {
+            bounded_scan_limit(max_commits)
+        } else {
+            max_commits.clamp(1, GitReader::MAX_HISTORY_COMMITS)
+        };
+        // One row over the scan cap: the extra row is the has_more probe and
+        // is dropped before lanes are solved. This arithmetic and the reader's
+        // page_count_limit clamp must stay in lockstep — if the clamp swallows
+        // the extra row, has_more dies at exactly MAX_HISTORY_COMMITS and a
+        // ceiling-scale repository truncates silently (both helpers carry
+        // tests pinning their side of the contract).
+        let fetch_limit = graph_fetch_limit(scan_limit);
         // History is the long pole; HEAD and ref decorations are independent of
         // it, so they run concurrently instead of serializing three walks behind
         // one another on a large repository.
@@ -608,12 +690,15 @@ pub(super) fn commit_graph_page(
             #[cfg(test)]
             let _carried = injected.clone().map(crate::sysload::inject_governor);
             let _cancellable = crate::engine::process::read_cancel::enter(walk_cancel.as_ref());
-            GitReader::read_commit_history_paged(
+            GitReader::read_commit_history_paged_with_bodies(
                 &repo_path,
                 skip.unwrap_or(0),
                 fetch_limit,
                 revision.as_deref(),
-                path_filter.as_deref(),
+                HistoryWalkFilter {
+                    path: path_filter.as_deref(),
+                    include_body,
+                },
                 ref_scope,
             )
         };
@@ -780,7 +865,7 @@ pub(super) fn commit_graph_page(
             Ok(history) => history,
             Err(_) => Err("history walker panicked".into()),
         };
-        let raw_commits = history?;
+        let (raw_commits, bodies) = history?;
         // What the walk returned, before any lane is solved. Computed for the
         // plain view only: a filter's notices come from assembly.
         let window = filter.is_empty().then(|| {
@@ -825,9 +910,11 @@ pub(super) fn commit_graph_page(
                 });
             }
         }
-        let mut payload = assemble_commit_graph(
+        let mut payload = assemble_commit_graph_with_context(
             raw_commits,
+            bodies,
             max_commits,
+            scan_limit,
             &filter,
             refs,
             default_branch.as_deref(),

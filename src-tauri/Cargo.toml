@@ -518,6 +518,11 @@ harness = false
 test = false
 
 [[bench]]
+name = "graph_filter_window"
+harness = false
+test = false
+
+[[bench]]
 name = "graph_hit_path"
 required-features = ["gui"]
 harness = false

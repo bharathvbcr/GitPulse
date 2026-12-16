@@ -19,6 +19,35 @@ use std::collections::HashMap;
 /// the history. First-parent lineage always sits first and always fits.
 pub const MAX_REWRITTEN_PARENTS: usize = 32;
 
+/// Multiplier applied to `max_commits` when non-path in-memory filters are
+/// active, so one `git log` walk scans enough unfiltered history to preserve
+/// connected ancestry via [`simplify_history_reporting`] without hanging on
+/// deep monorepos.
+pub const NON_PATH_SCAN_MULTIPLIER: usize = 4;
+
+/// Hard upper bound on commits scanned in memory per page for non-path
+/// filters, ensuring memory and latency stay bounded on 100k+ commit repos.
+pub const MAX_SCAN_WINDOW: usize = 20_000;
+
+/// Computes the bounded scan window for a page requesting up to `max_commits`
+/// matching rows under an active non-path filter.
+pub fn bounded_scan_limit(max_commits: usize) -> usize {
+    max_commits
+        .max(1)
+        .saturating_mul(NON_PATH_SCAN_MULTIPLIER)
+        .min(MAX_SCAN_WINDOW)
+}
+
+/// Formats the [`GraphNotes`] notice emitted when a non-path filter hits the
+/// bounded scan window before collecting `max_commits` matches.
+pub fn scan_window_truncation_notice(scanned: usize, matched: usize, requested: usize) -> String {
+    format!(
+        "Scanned the latest {scanned} commits and found {matched} matching commit{} \
+         (requested up to {requested}); load more to search older history.",
+        if matched == 1 { "" } else { "s" }
+    )
+}
+
 /// Keeps the commits flagged in `keep` (parallel to `commits`) and rewrites
 /// each survivor's parents to its nearest surviving ancestors.
 ///

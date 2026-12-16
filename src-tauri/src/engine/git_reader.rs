@@ -996,19 +996,47 @@ impl GitReader {
         path: Option<&str>,
         scope: RefScope,
     ) -> Result<Vec<RawCommitNode>, CommandError> {
+        let (commits, _) = Self::read_commit_history_paged_with_bodies(
+            repo_path,
+            skip,
+            max_count,
+            revision,
+            HistoryWalkFilter {
+                path,
+                include_body: false,
+            },
+            scope,
+        )?;
+        Ok(commits)
+    }
+
+    /// Reads one paged history window, restricting Git push-down strictly to
+    /// `walk_filter.path` (`--parents -- <path>`) and optionally streaming
+    /// commit bodies (`%B`) when `walk_filter.include_body` is true (active
+    /// `grep:` filter). Returns `(commits, Some(bodies))` parallel to `commits`
+    /// when `include_body` is true, or `(commits, None)` otherwise.
+    pub fn read_commit_history_paged_with_bodies(
+        repo_path: &str,
+        skip: usize,
+        max_count: usize,
+        revision: Option<&str>,
+        walk_filter: HistoryWalkFilter<'_>,
+        scope: RefScope,
+    ) -> Result<(Vec<RawCommitNode>, Option<Vec<String>>), CommandError> {
         let repo = validate_repo_git_safe(repo_path)?;
         let count = Self::page_count_limit(max_count);
         let skipped = skip.min(Self::MAX_HISTORY_COMMITS);
         // History reads Git objects, not today's filesystem. A historical
         // file may now be a dangling link or live below a replaced directory.
         // Lexical confinement and a literal pathspec bound the object query.
-        let spec = match path {
+        let spec = match walk_filter.path {
             Some(file_path) => {
                 sandbox_join(&repo, file_path)?;
                 Some(literal_pathspec(file_path))
             }
             None => None,
         };
+        let include_body = walk_filter.include_body;
         let chunk = history_chunk_size();
         // Each kept chunk is `chunk` rows plus the first row of the next one.
         // The graph asks for cap + 1 rows (the has_more probe), and a window
@@ -1021,7 +1049,7 @@ impl GitReader {
         // as they were before the first walk started, as a lone walk is.
         let stamp = ref_cache::stamp(&repo, history_namespaces(revision, scope));
         let stash = std::cell::RefCell::new(HashMap::new());
-        let mut commits = if count <= wire {
+        let (mut commits, bodies) = if count <= wire {
             let run = ChunkRun {
                 stamp: stamp.as_ref(),
                 stash: &stash,
@@ -1035,6 +1063,7 @@ impl GitReader {
                 count,
                 revision,
                 spec.as_deref(),
+                include_body,
                 scope,
                 &run,
             )?
@@ -1061,20 +1090,27 @@ impl GitReader {
             let mut start = first;
             let mut taken_to = skipped;
             let mut commits = Vec::with_capacity(count);
+            let mut bodies = include_body.then(|| Vec::with_capacity(count));
             while start.saturating_add(1) < end {
-                let rows = Self::history_chunk(
+                let (rows, row_bodies) = Self::history_chunk(
                     &repo,
                     start,
                     wire,
                     revision,
                     spec.as_deref(),
+                    include_body,
                     scope,
                     &run,
                 )?;
                 let ended = rows.len() < wire;
                 let to = end.min(start + rows.len());
                 if to > taken_to {
-                    commits.extend(rows.into_iter().skip(taken_to - start).take(to - taken_to));
+                    let drop_prefix = taken_to - start;
+                    let take_len = to - taken_to;
+                    commits.extend(rows.into_iter().skip(drop_prefix).take(take_len));
+                    if let (Some(dst), Some(src)) = (bodies.as_mut(), row_bodies) {
+                        dst.extend(src.into_iter().skip(drop_prefix).take(take_len));
+                    }
                     taken_to = to;
                 }
                 if ended {
@@ -1082,24 +1118,26 @@ impl GitReader {
                 }
                 start += chunk;
             }
-            commits
+            (commits, bodies)
         };
         mark_shallow_boundary(&repo, &mut commits)?;
-        Ok(commits)
+        Ok((commits, bodies))
     }
 
     /// One `git log` page: `count` commits after `skip`, parsed. Each distinct
     /// (skip, count) is its own kept answer in [`ref_cache`].
+    #[allow(clippy::too_many_arguments)]
     fn history_chunk(
         repo: &Path,
         skip: usize,
         count: usize,
         revision: Option<&str>,
         spec: Option<&str>,
+        include_body: bool,
         scope: RefScope,
         run: &ChunkRun<'_>,
-    ) -> Result<Vec<RawCommitNode>, CommandError> {
-        let argv = history_log_args(skip, count, revision, spec, scope)?;
+    ) -> Result<(Vec<RawCommitNode>, Option<Vec<String>>), CommandError> {
+        let argv = history_log_args(skip, count, revision, spec, include_body, scope)?;
         let args: Vec<&str> = argv.iter().map(String::as_str).collect();
         // The graph, the history list and the AI context ask for the same
         // page at once after a change; queued identical walks share a child.
@@ -1115,7 +1153,7 @@ impl GitReader {
                 // one walk from here to the window's last chunk answers all.
                 let wire = run.chunk.saturating_add(1);
                 let rows = run.last_start + wire - skip;
-                let long = history_log_args(skip, rows, revision, spec, scope)?;
+                let long = history_log_args(skip, rows, revision, spec, include_body, scope)?;
                 let long: Vec<&str> = long.iter().map(String::as_str).collect();
                 let (text, cut) = git_cli::git_text_capped_shared(repo, &long, history_walk_cap())?;
                 let mut pieces =
@@ -1132,19 +1170,25 @@ impl GitReader {
             git_cli::git_text_shared(repo, &args).map(|text| (text, true))
         })?;
 
-        // Each record is exactly six NUL-delimited fields plus its terminator.
-        // `format:` separates entries with a bare newline AFTER our %x00, so
+        // Each record is NUL-delimited. `format:` separates entries with a
+        // bare newline AFTER our %x00, so strip leading/trailing newlines.
         let mut commits = Vec::new();
+        let mut bodies = include_body.then(Vec::new);
         for record in stdout.split('\x00') {
             let record = record.trim_matches('\n');
             if record.is_empty() {
                 continue;
             }
-            if let Some(node) = parse_history_record(record) {
+            if let Some(ref mut body_vec) = bodies {
+                if let Some((node, body)) = parse_history_record_with_body(record) {
+                    commits.push(node);
+                    body_vec.push(body);
+                }
+            } else if let Some(node) = parse_history_record(record) {
                 commits.push(node);
             }
         }
-        Ok(commits)
+        Ok((commits, bodies))
     }
 
     /// `-n` bound handed to git for one history page: the caller's cap plus
@@ -5617,12 +5661,33 @@ fn history_namespaces(revision: Option<&str>, scope: RefScope) -> &'static [&'st
     }
 }
 
+/// Git-side walk options for [`GitReader::read_commit_history_paged_with_bodies`].
+///
+/// Only `path` is pushed down to `git log` (`--parents -- <path>`). All
+/// non-path predicates (`since`, `until`, `grep`, `no-merges`, `first-parent`,
+/// `author`, `sha`, `type`, free text) are evaluated in memory over a bounded
+/// scan window before `simplify_history_reporting` runs, so Git never drops
+/// intermediate commits and fragments the commit graph.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HistoryWalkFilter<'a> {
+    /// Repo-relative pathspec pushed down to `git log --parents -- <path>`.
+    pub path: Option<&'a str>,
+    /// Include full commit body (`%B`) in the `git log` format string.
+    /// Enabled only when a `grep:` filter is active; all other queries use
+    /// the compact 6-field record format.
+    pub include_body: bool,
+}
+
 /// The `git log` argv for `count` rows after `skip`.
-fn history_log_args(
+///
+/// Pushes down only `spec` (`path:` with `--parents -- <path>`) and never
+/// emits `--since`, `--until`, `--grep`, `--no-merges`, or `--first-parent`.
+pub(crate) fn history_log_args(
     skip: usize,
     count: usize,
     revision: Option<&str>,
     spec: Option<&str>,
+    include_body: bool,
     scope: RefScope,
 ) -> Result<Vec<String>, CommandError> {
     let mut args: Vec<String> = Vec::new();
@@ -5651,7 +5716,15 @@ fn history_log_args(
     // and parsing works from the RIGHT (see [`parse_history_record`]),
     // so such a byte can only truncate the one field it landed in —
     // never shift id, parents or timestamp.
-    args.push("--format=format:%H%x01%P%x01%ct%x01%s%x01%an%x01%ae%x00".to_string());
+    //
+    // Full commit bodies (`%B`) are appended after `%x02` ONLY when
+    // `include_body` is true (active `grep:` query), keeping all other walks
+    // on the compact 6-field wire format.
+    if include_body {
+        args.push("--format=format:%H%x01%P%x01%ct%x01%s%x01%an%x01%ae%x02%B%x00".to_string());
+    } else {
+        args.push("--format=format:%H%x01%P%x01%ct%x01%s%x01%an%x01%ae%x00".to_string());
+    }
     if let Some(rev) = revision {
         validate_ref_name(rev)?;
         args.push(rev.to_string());
@@ -5875,6 +5948,14 @@ fn parse_history_record(record: &str) -> Option<RawCommitNode> {
         author_email,
         summary,
     })
+}
+
+/// Decodes one body-bearing history record (`<compact-header>\x02<body %B>`)
+/// emitted when `grep:` is active.
+fn parse_history_record_with_body(record: &str) -> Option<(RawCommitNode, String)> {
+    let (header, body) = record.split_once('\x02').unwrap_or((record, ""));
+    let node = parse_history_record(header)?;
+    Some((node, body.to_string()))
 }
 
 /// Returns a synthesized git-shaped new-file diff when `file_path` is
@@ -9050,6 +9131,49 @@ mod tests {
         assert_eq!(node.author_name, "Full Name");
         assert_eq!(node.author_email, "n@e.com");
         assert_eq!(node.summary, "feat: half\x01 embedded");
+    }
+
+    #[test]
+    fn parse_history_record_with_body_preserves_multiline_body() {
+        let record =
+            "abc125\x01p1\x011700000002\x01feat: subject\x01Ada\x01ada@example.com\x02feat: subject\n\nDetailed body mentioning graph layout\x02and marker";
+        let (node, body) = parse_history_record_with_body(record).expect("body record");
+        assert_eq!(node.id, "abc125");
+        assert_eq!(node.parent_ids, vec!["p1".to_string()]);
+        assert_eq!(node.summary, "feat: subject");
+        assert!(body.contains("Detailed body mentioning graph layout\x02and marker"));
+    }
+
+    #[test]
+    fn history_log_args_pushes_down_only_path_and_gates_body_format() {
+        let compact = history_log_args(0, 100, None, None, false, RefScope::Named).unwrap();
+        assert!(compact
+            .contains(&"--format=format:%H%x01%P%x01%ct%x01%s%x01%an%x01%ae%x00".to_string()));
+        assert!(!compact.iter().any(|a| a == "--parents"));
+        assert!(!compact.iter().any(|a| a.starts_with("--since")));
+        assert!(!compact.iter().any(|a| a.starts_with("--until")));
+        assert!(!compact.iter().any(|a| a.starts_with("--grep")));
+        assert!(!compact.iter().any(|a| a == "--no-merges"));
+        assert!(!compact.iter().any(|a| a == "--first-parent"));
+
+        let with_path_and_body = history_log_args(
+            0,
+            400,
+            None,
+            Some(":(literal)src/lib.rs"),
+            true,
+            RefScope::Named,
+        )
+        .unwrap();
+        assert!(with_path_and_body.contains(
+            &"--format=format:%H%x01%P%x01%ct%x01%s%x01%an%x01%ae%x02%B%x00".to_string()
+        ));
+        assert!(with_path_and_body.iter().any(|a| a == "--parents"));
+        let dd = with_path_and_body
+            .iter()
+            .position(|a| a == "--")
+            .expect("pathspec separator");
+        assert_eq!(with_path_and_body[dd + 1], ":(literal)src/lib.rs");
     }
 
     /// Regression (probe at the ceiling): the `-n` bound must admit MAX+1 so

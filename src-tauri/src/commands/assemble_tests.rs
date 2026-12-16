@@ -336,6 +336,58 @@ fn the_probe_row_is_cut_before_the_filter_runs() {
     assert_connected(&payload);
 }
 
+#[test]
+fn no_merges_and_first_parent_filters_stay_connected_and_pin_main() {
+    let no_merges = assemble("no-merges");
+    assert_eq!(ids(&no_merges), ["f1", "m1", "m2", "m3"]);
+    assert_connected(&no_merges);
+    assert_eq!(no_merges.mainline_id.as_deref(), Some("m1"));
+    assert_eq!(no_merges.mainline_name.as_deref(), Some("main"));
+
+    let first_parent = assemble("first-parent");
+    assert_eq!(ids(&first_parent), ["m0", "m1", "m2", "m3"]);
+    assert_connected(&first_parent);
+    assert_eq!(first_parent.mainline_id.as_deref(), Some("m0"));
+    assert_eq!(first_parent.mainline_name.as_deref(), Some("main"));
+    assert_eq!(first_parent.rows[0].parent_ids[0], "m1");
+}
+
+#[test]
+fn grep_matches_commit_body_and_bounded_scan_emits_truncation_notice() {
+    let raw = history(); // 5 commits: m0, f1, m1, m2, m3
+    let bodies = vec![
+        "feat: merge feature\n\nMentions rare-needle in body".to_string(),
+        "fix: feature work".to_string(),
+        "chore: main work".to_string(),
+        "fix: shared base\n\nAnother rare-needle mention".to_string(),
+        "feat: root".to_string(),
+    ];
+    // scan_limit = 4 (< raw.len() == 5, so probe row indicates more history exists),
+    // max_commits = 3, only 2 matches inside the 4-commit scan window.
+    let payload = assemble_commit_graph_with_context(
+        raw,
+        Some(bodies),
+        3,
+        4,
+        &CommitFilter::parse("grep:rare-needle"),
+        main_ref(),
+        Some("main"),
+        Some("m0".to_string()),
+        GraphNotes::default(),
+    );
+    assert_eq!(ids(&payload), ["m0", "m2"]);
+    assert!(payload.has_more, "hitting scan bound must set has_more");
+    assert!(
+        payload
+            .notices
+            .iter()
+            .any(|n| n.contains("Scanned the latest 4 commits") && n.contains("2 matching commits")),
+        "expected scan-window truncation notice, got {:?}",
+        payload.notices
+    );
+    assert_connected(&payload);
+}
+
 /// A stale persisted repository path is untrusted input. Before this
 /// guard, asking for its ledger status created
 /// `<missing>/.devcouncil/ledger.sqlite`, turning a broken session restore

@@ -15,5 +15,7 @@ pub use refs::{
     list_ref_decorations, probe_hidden_history, RefDecoration, RefKind, RefListing, REFS_OTHER_CAP,
 };
 pub use simplify::{
-    simplify_history, simplify_history_reporting, Simplified, MAX_REWRITTEN_PARENTS,
+    bounded_scan_limit, scan_window_truncation_notice, simplify_history,
+    simplify_history_reporting, Simplified, MAX_REWRITTEN_PARENTS, MAX_SCAN_WINDOW,
+    NON_PATH_SCAN_MULTIPLIER,
 };
