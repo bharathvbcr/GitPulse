@@ -507,14 +507,15 @@
     }
   }
 
-  function handleFileRowKeydown(
+  function fileRowKeydown(
     file: { path: string; status_code: string },
     isStaged: boolean,
-    event: KeyboardEvent,
   ) {
-    if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
-      openFileContextMenu(file, isStaged, event, event.currentTarget as HTMLElement);
-    }
+    return (event: KeyboardEvent) => {
+      if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
+        openFileContextMenu(file, isStaged, event, event.currentTarget as HTMLElement);
+      }
+    };
   }
 
   /* --- Drag-to-resize (Pointer Events + capture) ---------------------------- */
@@ -857,7 +858,7 @@
                           ondragstart={(e) => startSidebarFileDrag(e, f.path)}
                           ondragend={endSidebarFileDrag}
                           oncontextmenu={(e) => openFileContextMenu(f, true, e, e.currentTarget)}
-                          onkeydown={(e) => handleFileRowKeydown(f, true, e)}
+                          onkeydown={fileRowKeydown(f, true)}
                           class="flex-1 min-w-0 flex items-center gap-1.5 text-left font-mono text-meta {pathClass(f.is_conflicted)}"
                           onclick={() => repoStore.selectFileDiff(f.path, true)}
                           title={f.path}
@@ -949,7 +950,7 @@
                           ondragstart={(e) => startSidebarFileDrag(e, f.path)}
                           ondragend={endSidebarFileDrag}
                           oncontextmenu={(e) => openFileContextMenu(f, false, e, e.currentTarget)}
-                          onkeydown={(e) => handleFileRowKeydown(f, false, e)}
+                          onkeydown={fileRowKeydown(f, false)}
                           class="flex-1 min-w-0 flex items-center gap-1.5 text-left font-mono text-meta {pathClass(f.is_conflicted)}"
                           onclick={() => repoStore.selectFileDiff(f.path, false)}
                           title={f.path}

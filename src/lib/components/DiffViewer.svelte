@@ -1100,16 +1100,13 @@
 
   // --- selection and staging ----------------------------------------------
 
-  let isWorkingTreeFile = $derived(
-    $repoStore.selectedCommitId === null &&
-      $repoStore.statuses.some((s) => s.path === $repoStore.selectedFilePath)
-  );
-  let isStaged = $derived($repoStore.selectedIsStaged);
   let selectedFileStatus = $derived(
-    $repoStore.selectedCommitId === null && $repoStore.selectedFilePath
+    $repoStore.selectedCommitId === null
       ? ($repoStore.statuses.find((s) => s.path === $repoStore.selectedFilePath) ?? null)
       : null,
   );
+  let isWorkingTreeFile = $derived(selectedFileStatus !== null);
+  let isStaged = $derived($repoStore.selectedIsStaged);
   let isSelectedFileUntracked = $derived(
     selectedFileStatus ? isUntrackedStatusCode(selectedFileStatus.status_code) : false,
   );
