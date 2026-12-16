@@ -431,7 +431,7 @@ pub fn evaluate_relay_gate(
         } else if cfg
             .relay_url
             .as_deref()
-            .is_some_and(|u| u.trim() != DEFAULT_CLOUD_RELAY_URL)
+            .is_some_and(|u| !u.trim().is_empty() && !is_default_cloud_relay_url(u))
         {
             return Err(RelayGateError::InvalidEnterpriseBundle(
                 "enterprise BYOC relay_url requires a valid offline org-signed policy bundle"
@@ -441,7 +441,7 @@ pub fn evaluate_relay_gate(
     } else if cfg
         .relay_url
         .as_deref()
-        .is_some_and(|u| !u.trim().is_empty() && u.trim() != DEFAULT_CLOUD_RELAY_URL)
+        .is_some_and(|u| !u.trim().is_empty() && !is_default_cloud_relay_url(u))
         && !cfg.allow_insecure_loopback
     {
         return Err(RelayGateError::InvalidRelayUrl(format!(
@@ -461,6 +461,11 @@ pub fn evaluate_relay_gate(
         org_id,
         workspace_roots: cfg.workspace_roots.clone(),
     })
+}
+
+fn is_default_cloud_relay_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed == DEFAULT_CLOUD_RELAY_URL || trimmed == LEGACY_CLOUD_RELAY_URL
 }
 
 fn validate_relay_url(raw: &str, allow_insecure_loopback: bool) -> Result<(), RelayGateError> {
@@ -670,5 +675,50 @@ pub fn probe_keychain_status(access_group: &str) -> KeychainStatus {
         KeychainStatus::Unavailable {
             reason: "OS Secret Service trust anchor is not provisioned on this platform".into(),
         }
+    }
+}
+
+#[cfg(test)]
+mod legacy_relay_url_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_cloud_relay_url_is_accepted_on_pro_team_and_enterprise_without_bundle() {
+        for tier in [Tier::Pro, Tier::Team, Tier::Enterprise] {
+            let cfg = RemoteControlConfig {
+                remote_control_enabled: true,
+                tier,
+                relay_url: Some(LEGACY_CLOUD_RELAY_URL.to_string()),
+                ..RemoteControlConfig::default()
+            };
+            let effective = evaluate_relay_gate(&cfg, None, 1_700_000_000)
+                .expect("legacy cloud relay URL should not be rejected as BYOC");
+            assert_eq!(effective.relay_url, LEGACY_CLOUD_RELAY_URL);
+        }
+    }
+
+    #[test]
+    fn custom_byoc_relay_url_is_still_rejected_on_pro_and_enterprise_without_bundle() {
+        let pro_cfg = RemoteControlConfig {
+            remote_control_enabled: true,
+            tier: Tier::Pro,
+            relay_url: Some("wss://byoc.example.com".to_string()),
+            ..RemoteControlConfig::default()
+        };
+        assert!(matches!(
+            evaluate_relay_gate(&pro_cfg, None, 1_700_000_000),
+            Err(RelayGateError::InvalidRelayUrl(_))
+        ));
+
+        let ent_cfg = RemoteControlConfig {
+            remote_control_enabled: true,
+            tier: Tier::Enterprise,
+            relay_url: Some("wss://byoc.example.com".to_string()),
+            ..RemoteControlConfig::default()
+        };
+        assert!(matches!(
+            evaluate_relay_gate(&ent_cfg, None, 1_700_000_000),
+            Err(RelayGateError::InvalidEnterpriseBundle(_))
+        ));
     }
 }

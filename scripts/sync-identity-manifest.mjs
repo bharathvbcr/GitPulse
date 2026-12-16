@@ -106,12 +106,14 @@ export function renderTauriConf(currentText, manifest) {
   conf.bundle = conf.bundle ?? {};
   conf.bundle.macOS = conf.bundle.macOS ?? {};
   if (manifest.packaging.macos.hardened_runtime) {
-    if (conf.bundle.macOS.signingIdentity === "-") {
-      delete conf.bundle.macOS.signingIdentity;
-    }
     conf.bundle.macOS.hardenedRuntime = true;
   } else {
     conf.bundle.macOS.hardenedRuntime = false;
+  }
+  // Preserve ad-hoc signing fallback ("-") for certificate-free CI/release builds
+  // when no explicit Developer ID / Apple Development identity is configured.
+  if (conf.bundle.macOS.signingIdentity === undefined) {
+    conf.bundle.macOS.signingIdentity = "-";
   }
 
   conf.bundle.windows = conf.bundle.windows ?? {};

@@ -500,11 +500,16 @@ pub fn repository_arg(argv: &[String]) -> Option<&str> {
 /// `cwd` is the second launch's directory, not ours: `gitpulse .` typed in a
 /// terminal names the repository the terminal is in.
 /// Returns whether `arg` begins with the canonical `waylode://` or legacy
-/// `gitpulse://` deep-link scheme (case-insensitive).
+/// `gitpulse://` deep-link scheme (case-insensitive) without slicing UTF-8
+/// strings at arbitrary byte indices.
 pub fn is_deep_link_uri(arg: &str) -> bool {
-    arg.len() >= 10
-        && (arg[..10].eq_ignore_ascii_case("waylode://")
-            || (arg.len() >= 11 && arg[..11].eq_ignore_ascii_case("gitpulse://")))
+    let bytes = arg.as_bytes();
+    bytes
+        .get(..10)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"waylode://"))
+        || bytes
+            .get(..11)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"gitpulse://"))
 }
 
 /// Extracts a `waylode://` or `gitpulse://` deep-link argument from `argv`, if present.
@@ -1460,12 +1465,14 @@ pub fn queue_and_emit_deep_link<R: Runtime>(app: &AppHandle<R>, raw_url: &str) {
             if let Err(error) = reveal_main(app) {
                 log::warn!(target: "desktop", "Could not reveal main window for deep link: {error}");
             }
-            if app.emit(DEEP_LINK_EVENT, summary).is_ok() {
-                let mut pending = desktop_state
-                    .pending_deep_link
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                *pending = None;
+            // Emit is only a notification: Tauri returns `Ok(())` even when no
+            // frontend listener has subscribed yet. Retain `pending_deep_link`
+            // until the frontend explicitly takes/consumes it.
+            if let Err(emit_err) = app.emit(DEEP_LINK_EVENT, summary) {
+                log::warn!(
+                    target: "desktop",
+                    "deep-link emit failed (kept in pending_deep_link): {emit_err}"
+                );
             }
         }
         Err(error) => {
@@ -1868,11 +1875,26 @@ pub async fn cmd_set_menu_state(app: AppHandle, presentation: MenuState) -> Resu
 
 #[tauri::command(async)]
 pub fn cmd_take_pending_open(state: State<DesktopState>) -> Option<String> {
-    let mut pending = state
-        .pending_open
+    {
+        let mut pending = state
+            .pending_open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(path) = pending.take() {
+            return Some(path);
+        }
+    }
+    let mut pending_dl = state
+        .pending_deep_link
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    pending.take()
+    if pending_dl
+        .as_ref()
+        .is_some_and(|dl| dl.kind == "repo" && dl.trusted && dl.repo_path.is_some())
+    {
+        return pending_dl.take().and_then(|dl| dl.repo_path);
+    }
+    None
 }
 
 /// Records the recent-repository list and rebuilds the native menu from it.
@@ -2368,6 +2390,37 @@ mod tests {
             Some("/tmp/repo".into())
         );
         assert_eq!(state.pending_open.lock().unwrap().take(), None);
+    }
+
+    #[test]
+    fn is_deep_link_uri_handles_multibyte_utf8_paths_without_panicking() {
+        assert!(is_deep_link_uri("waylode://repo?path=/tmp/a"));
+        assert!(is_deep_link_uri("WAYLODE://task/123"));
+        assert!(is_deep_link_uri("gitpulse://repo?path=/tmp/a"));
+        assert!(is_deep_link_uri("GiTpUlSe://pr/o/r/1"));
+        // Multi-byte UTF-8 characters crossing byte offsets 10 and 11 must not panic.
+        assert!(!is_deep_link_uri("/Users/ééééé/repo"));
+        assert!(!is_deep_link_uri("aaaaaaaaaé/repo"));
+        assert!(!is_deep_link_uri("aaaaaaaaaaé/repo"));
+        assert!(!is_deep_link_uri(""));
+        assert!(!is_deep_link_uri("waylode"));
+    }
+
+    #[test]
+    fn queue_and_emit_deep_link_retains_pending_until_consumed() {
+        let app = tauri::test::mock_builder()
+            .manage(DesktopState::default())
+            .build(crate::context())
+            .unwrap();
+        let handle = app.handle();
+        queue_and_emit_deep_link(handle, "waylode://task/TASK-42");
+        let state = app.state::<DesktopState>();
+        let retained = state.pending_deep_link.lock().unwrap().clone();
+        assert!(
+            retained.is_some(),
+            "pending_deep_link must remain stored after emit until taken by frontend"
+        );
+        assert_eq!(retained.unwrap().kind, "task");
     }
 
     #[test]

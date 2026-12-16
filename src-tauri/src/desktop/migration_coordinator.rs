@@ -324,7 +324,7 @@ impl KeychainMigrationStore for OsKeychainMigrationStore {
         service: &str,
         account: &str,
     ) -> Result<Option<Zeroizing<String>>, MigrationError> {
-        crate::github::forge::keychain::load_non_interactive(service, account)
+        crate::github::forge::keychain::load_non_interactive_strict(service, account)
             .map_err(|_| MigrationError::KeychainReadError)
     }
 
@@ -1402,6 +1402,91 @@ mod tests {
         assert_eq!(
             keychain.get("com.gitpulse.desktop.tracker.linear", "linear"),
             None
+        );
+    }
+
+    #[test]
+    fn pty_host_only_legacy_candidate_does_not_block_gitpulse_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let waylode_labs = tmp.path().join("Waylode-Labs");
+        let gitpulse = tmp.path().join("GitPulse");
+        let target = tmp.path().join("Waylode");
+
+        // Waylode-Labs contains only pty-host transcripts (skipped by copy_profile_tree).
+        fs::create_dir_all(waylode_labs.join("pty-host/transcripts")).unwrap();
+        fs::write(
+            waylode_labs.join("pty-host/transcripts/term-1.log"),
+            b"transcript",
+        )
+        .unwrap();
+
+        // Older GitPulse directory holds real profile state.
+        fs::create_dir_all(&gitpulse).unwrap();
+        fs::write(gitpulse.join("tools.json"), br#"{"version":1}"#).unwrap();
+
+        let outcome =
+            crate::tool_config::migrate_profile_from_candidates(&[waylode_labs, gitpulse], &target)
+                .expect("migration succeeds");
+        assert!(matches!(
+            outcome,
+            crate::tool_config::ProfileMigrationOutcome::Copied { files } if files > 0
+        ));
+        assert_eq!(
+            fs::read_to_string(target.join("tools.json")).unwrap(),
+            r#"{"version":1}"#
+        );
+    }
+
+    struct UnavailableKeychainStore;
+
+    impl KeychainMigrationStore for UnavailableKeychainStore {
+        fn read(
+            &self,
+            _service: &str,
+            _account: &str,
+        ) -> Result<Option<Zeroizing<String>>, MigrationError> {
+            Err(MigrationError::KeychainReadError)
+        }
+        fn write(
+            &self,
+            _service: &str,
+            _account: &str,
+            _secret: &str,
+        ) -> Result<(), MigrationError> {
+            Err(MigrationError::KeychainWriteError)
+        }
+        fn delete(&self, _service: &str, _account: &str) -> Result<(), MigrationError> {
+            Err(MigrationError::KeychainWriteError)
+        }
+    }
+
+    #[test]
+    fn unavailable_keychain_backend_leaves_core_keychain_phase_retryable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manifest = IdentityMigrationManifest::embedded().unwrap();
+        let paths = MigrationPaths {
+            journal_path: tmp.path().join(JOURNAL_FILENAME),
+            target_profile_dir: tmp.path().join("Waylode"),
+            legacy_profile_dirs: vec![],
+            webview_root: WebviewMigrationRoot::MacOs {
+                home: tmp.path().join("home"),
+            },
+        };
+
+        let err = MigrationCoordinator::new(
+            manifest,
+            paths.clone(),
+            &UnavailableKeychainStore,
+            &NoopMigrationExtension,
+        )
+        .run()
+        .expect_err("unavailable backend must not mark core_keychain completed");
+        assert_eq!(err, MigrationError::KeychainReadError);
+
+        let journal = MigrationJournal::load_or_default(&paths.journal_path);
+        assert_eq!(
+            journal.status(MigrationPhaseId::CoreKeychain),
+            PhaseStatus::RolledBack
         );
     }
 

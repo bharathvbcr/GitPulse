@@ -3084,6 +3084,47 @@ pub fn migrate_profile_in(
     Ok(ProfileMigrationOutcome::Copied { files })
 }
 
+/// Returns `true` if `dir` has non-`pty-host` profile state that `copy_profile_tree`
+/// will actually migrate (excluding depth-0 `pty-host/`, which `copy_profile_tree`
+/// skips). Prevents a `pty-host`-only legacy directory from blocking fallback to
+/// an older legacy directory that holds `tools.json` / `workbench.sqlite`.
+fn candidate_has_migratable_profile_state(dir: &Path) -> Result<bool, String> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(format!("cannot read {}: {err}", dir.display())),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if is_transient_socket_or_lock(&name) || name_str == ".DS_Store" {
+            continue;
+        }
+        let is_dir = entry.file_type().is_ok_and(|ft| ft.is_dir());
+        let is_file = entry.file_type().is_ok_and(|ft| ft.is_file());
+        if is_dir
+            && matches!(
+                name_str.as_ref(),
+                "bin" | "lease-bin" | "wayloded" | "pty-host"
+            )
+        {
+            continue;
+        }
+        if is_file
+            && (is_install_record_file(&name_str)
+                || matches!(
+                    name_str.as_ref(),
+                    "spawn-budget.v2" | "host-load.v1" | "host-load.v1.json" | "relief.v1.json"
+                ))
+        {
+            continue;
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 /// Migrates from the first ordered legacy directory in `candidates` that exists
 /// and contains profile state into `target_dir`, leaving all legacy directories
 /// intact for non-destructive rollback.
@@ -3098,11 +3139,15 @@ pub fn migrate_profile_from_candidates(
         if candidate == target_dir || !candidate.is_dir() {
             continue;
         }
-        if !target_has_profile_state(candidate)? {
+        if !candidate_has_migratable_profile_state(candidate)? {
             continue;
         }
         let outcome = migrate_profile_in(candidate, target_dir)?;
-        if !matches!(outcome, ProfileMigrationOutcome::NothingToMigrate) {
+        if !matches!(
+            outcome,
+            ProfileMigrationOutcome::NothingToMigrate
+                | ProfileMigrationOutcome::Copied { files: 0 }
+        ) {
             return Ok(outcome);
         }
     }

@@ -120,10 +120,11 @@ describe("sync-identity-manifest", () => {
     expect(plist).toContain("<string>waylode</string>");
     expect(plist).toContain("<string>gitpulse</string>");
 
-    // tauri.conf.json aligns hardenedRuntime, installMode, and updater pubkey.
+    // tauri.conf.json aligns hardenedRuntime, signingIdentity fallback, installMode, and updater pubkey.
     const conf = JSON.parse(readFileSync(path.join(repo, "src-tauri/tauri.conf.json"), "utf8"));
     const manifest = loadIdentityManifest(repo);
     expect(conf.bundle.macOS.hardenedRuntime).toBe(true);
+    expect(conf.bundle.macOS.signingIdentity).toBe("-");
     expect(conf.bundle.windows.nsis.installMode).toBe("both");
     expect(conf.plugins.updater.pubkey).toBe(manifest.packaging.updater.pubkey);
   });
