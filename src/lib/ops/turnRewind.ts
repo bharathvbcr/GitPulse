@@ -7,6 +7,7 @@ import {
   totalOmittedFiles,
   type TurnCheckpointSummary,
 } from "../diff/turnCheckpoints";
+import { ipcErrorKind } from "../ipc/invoke";
 
 export type TurnRewindActionMode = "rewind" | "fork";
 
@@ -94,10 +95,11 @@ export function slugFromCheckpoint(checkpoint: TurnCheckpointSummary): string {
 }
 
 /**
- * Returns true only when `restore_turn_checkpoint` refused because the worktree
- * has uncommitted changes (as opposed to a parked merge/rebase or missing ref),
- * so the UI only offers a forced rewind retry for dirty-worktree refusals.
+ * Returns true only when `cmd_restore_turn_checkpoint` refused with the typed
+ * `dirty_worktree` IPC error kind (as opposed to a parked merge/rebase or
+ * missing ref), so the UI only offers a forced rewind retry for dirty-worktree
+ * refusals without parsing error text.
  */
-export function isDirtyWorktreeRestoreError(message: string): boolean {
-  return /working tree has uncommitted changes|pass force=true/i.test(message);
+export function isDirtyWorktreeRestoreError(error: unknown): boolean {
+  return ipcErrorKind(error) === "dirty_worktree";
 }

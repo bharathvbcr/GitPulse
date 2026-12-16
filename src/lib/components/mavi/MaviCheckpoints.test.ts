@@ -10,6 +10,7 @@ import {
   shortCheckpointStamp,
   slugFromCheckpoint,
 } from "../../ops/turnRewind";
+import { IpcError } from "../../ipc/invoke";
 import { planWorktree } from "../../mavi/worktreeStart";
 import type { Omissions, TurnCheckpointSummary } from "../../diff/turnCheckpoints";
 
@@ -17,7 +18,10 @@ const { invoke } = vi.hoisted(() => ({
   invoke: vi.fn(async () => ({})),
 }));
 
-vi.mock("../../ipc/invoke", () => ({ invoke }));
+vi.mock("../../ipc/invoke", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../ipc/invoke")>();
+  return { ...actual, invoke };
+});
 
 function baseOmissions(overrides: Partial<Omissions> = {}): Omissions {
   return {
@@ -188,17 +192,28 @@ describe("Mavi Checkpoints tab, timeline chips, rewind, and fork", () => {
     expect(filterCheckpointsForSession(entries, "sess-a", true).map((e) => e.id)).toEqual(["t2", "t1"]);
   });
 
-  it("identifies dirty-worktree restore refusals without matching parked-op errors", () => {
+  it("identifies dirty-worktree restore refusals by typed IpcErrorKind without matching text", () => {
     expect(
       isDirtyWorktreeRestoreError(
-        "working tree has uncommitted changes; pass force=true to overwrite them",
+        new IpcError(
+          "dirty_worktree",
+          "working tree has uncommitted changes; pass force=true to overwrite them",
+        ),
       ),
     ).toBe(true);
     expect(
       isDirtyWorktreeRestoreError(
-        "cannot restore checkpoint while a merge is in progress; finish or abort it first",
+        new IpcError(
+          "unclassified",
+          "cannot restore checkpoint while a merge is in progress; finish or abort it first",
+        ),
       ),
     ).toBe(false);
-    expect(isDirtyWorktreeRestoreError("checkpoint ref not found")).toBe(false);
+    expect(
+      isDirtyWorktreeRestoreError(
+        "working tree has uncommitted changes; pass force=true to overwrite them",
+      ),
+    ).toBe(false);
+    expect(isDirtyWorktreeRestoreError(new Error("checkpoint ref not found"))).toBe(false);
   });
 });

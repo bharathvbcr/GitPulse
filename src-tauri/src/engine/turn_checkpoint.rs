@@ -1594,7 +1594,7 @@ pub fn restore_turn_checkpoint(
     worktree_path: &Path,
     checkpoint_ref: &str,
     force: bool,
-) -> Result<TurnCheckpointRestore, String> {
+) -> Result<TurnCheckpointRestore, crate::ipc_error::CommandError> {
     validate_turn_checkpoint_ref(checkpoint_ref)?;
 
     let repo_str = repo
@@ -1619,9 +1619,10 @@ pub fn restore_turn_checkpoint(
     let _ = resolve_exact_turn_ref(&repo_canon, checkpoint_ref)?;
     ensure_no_parked_op(&wt_canon)?;
     if !force && working_tree_has_user_changes(&wt_canon)? {
-        return Err(
-            "working tree has uncommitted changes; pass force=true to overwrite them".into(),
-        );
+        return Err(crate::ipc_error::CommandError::typed(
+            crate::ipc_error::IpcErrorKind::DirtyWorktree,
+            "working tree has uncommitted changes; pass force=true to overwrite them",
+        ));
     }
 
     // `record_op_snapshot_with_limits` acquires `repo_mutation_lock` itself, so
@@ -1648,9 +1649,10 @@ pub fn restore_turn_checkpoint(
 
     ensure_no_parked_op(&wt_canon)?;
     if !force && working_tree_has_user_changes(&wt_canon)? {
-        return Err(
-            "working tree became dirty before restore; pass force=true to overwrite".into(),
-        );
+        return Err(crate::ipc_error::CommandError::typed(
+            crate::ipc_error::IpcErrorKind::DirtyWorktree,
+            "working tree became dirty before restore; pass force=true to overwrite",
+        ));
     }
     let commit = resolve_exact_turn_ref(&repo_canon, checkpoint_ref)?;
     let (tree, _) = commit_tree_and_parent(&repo_canon, &commit)?;
@@ -1666,7 +1668,8 @@ pub fn restore_turn_checkpoint(
     if branch_after != branch_before {
         return Err(format!(
             "HEAD branch attachment changed unexpectedly during restore ({branch_before:?} -> {branch_after:?})"
-        ));
+        )
+        .into());
     }
 
     Ok(TurnCheckpointRestore {

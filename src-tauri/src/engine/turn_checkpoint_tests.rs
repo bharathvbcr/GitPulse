@@ -1334,9 +1334,10 @@ fn restore_turn_checkpoint_with_force_overwrites_dirty_mutations_and_deletions()
     // Mutate and delete uncommitted working tree state.
     std::fs::write(root.join("tracked.txt"), "dirty-edit\n").unwrap();
     let err = restore_turn_checkpoint(root, root, &checkpoint_ref, false).unwrap_err();
+    assert_eq!(err.kind(), crate::ipc_error::IpcErrorKind::DirtyWorktree);
     assert!(
-        err.contains("uncommitted") || err.contains("force"),
-        "{err}"
+        err.message().contains("uncommitted") || err.message().contains("force"),
+        "{err:?}"
     );
     assert!(
         refs_under(root, crate::engine::git_writer::OP_REF_PREFIX).is_empty(),
@@ -1387,7 +1388,10 @@ fn restore_turn_checkpoint_refuses_bad_refs_decoys_and_parked_ops() {
         &prefix_only,
     ] {
         let err = restore_turn_checkpoint(root, root, bad_ref, true).unwrap_err();
-        assert!(!err.is_empty(), "expected refusal for {bad_ref:?}");
+        assert!(
+            !err.message().is_empty(),
+            "expected refusal for {bad_ref:?}"
+        );
     }
 
     // Parked op (merge in progress) must be refused even with force = true.
@@ -1402,9 +1406,13 @@ fn restore_turn_checkpoint_refuses_bad_refs_decoys_and_parked_ops() {
         "expected merge conflict"
     );
     let parked_err = restore_turn_checkpoint(root, root, &valid_ref, true).unwrap_err();
+    assert_eq!(
+        parked_err.kind(),
+        crate::ipc_error::IpcErrorKind::Unclassified
+    );
     assert!(
-        parked_err.contains("in progress") || parked_err.contains("merge"),
-        "{parked_err}"
+        parked_err.message().contains("in progress") || parked_err.message().contains("merge"),
+        "{parked_err:?}"
     );
 }
 

@@ -230,7 +230,7 @@
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       actionError = message;
-      if (plan.mode === "rewind" && !force && isDirtyWorktreeRestoreError(message)) {
+      if (plan.mode === "rewind" && !force && isDirtyWorktreeRestoreError(err)) {
         forceRewindAvailable = true;
       }
     } finally {
