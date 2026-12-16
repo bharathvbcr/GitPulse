@@ -671,13 +671,20 @@
   let lfsPreviewLoading = $state(false);
   let lfsPreviewError = $state<string | null>(null);
   let lfsPulling = $state(false);
+  let lfsGuard: AsyncGuard | null = null;
+
+  $effect(() => () => lfsGuard?.cancel());
 
   $effect(() => {
-    const _path = currentFilePath;
+    const _repo = $currentRepoPath;
+    const _path = singleSection?.path ?? currentFilePath;
     const _oid = activeLfsPointer?.oid ?? null;
+    void _repo;
     void _path;
     void _oid;
     untrack(() => {
+      lfsGuard?.cancel();
+      lfsGuard = null;
       lfsShowRaw = false;
       lfsPreview = null;
       lfsPreviewLoading = false;
@@ -691,19 +698,27 @@
     const filePath = singleSection?.path ?? currentFilePath;
     const ptr = activeLfsPointer;
     if (!repoPath || !filePath || !ptr || lfsPreviewLoading) return;
+    lfsGuard?.cancel();
+    const active = createAsyncGuard();
+    lfsGuard = active;
     lfsPreviewLoading = true;
     lfsPreviewError = null;
     try {
       // Loads SHA-256-verified preview via cmd_lfs_smudge_preview.
-      lfsPreview = await loadLfsPreview(repoPath, filePath, {
+      const result = await loadLfsPreview(repoPath, filePath, {
         oid: ptr.oid,
         size: ptr.size,
         fetchIfMissing,
       });
+      if (!active.isLive()) return;
+      lfsPreview = result;
     } catch (err) {
+      if (!active.isLive()) return;
       lfsPreviewError = formatError(err);
     } finally {
-      lfsPreviewLoading = false;
+      if (active.isLive()) {
+        lfsPreviewLoading = false;
+      }
     }
   }
 
@@ -711,6 +726,9 @@
     const repoPath = $currentRepoPath;
     const filePath = singleSection?.path ?? currentFilePath;
     if (!repoPath || !filePath || lfsPulling) return;
+    lfsGuard?.cancel();
+    const active = createAsyncGuard();
+    lfsGuard = active;
     lfsPulling = true;
     lfsPreviewError = null;
     try {
@@ -719,14 +737,19 @@
         path: filePath,
         remote: null,
       });
+      if (!active.isLive()) return;
       toastStore.info(guarded.output.summary);
+      lfsPulling = false;
       await previewLfsObject(false);
     } catch (err) {
+      if (!active.isLive()) return;
       const msg = formatError(err);
       lfsPreviewError = msg;
       toastStore.error(msg);
     } finally {
-      lfsPulling = false;
+      if (active.isLive()) {
+        lfsPulling = false;
+      }
     }
   }
   // Two independent cuts, one meaning. The backend caps what it reads at its
@@ -829,6 +852,9 @@
   );
   const churn = $derived(churnSummary(outline.additions, outline.deletions));
   const singleSection = $derived(outline.files.length === 1 && !outline.headerless ? outline.files[0] : null);
+  const isSingleLfsPointerDiff = $derived(
+    Boolean(singleSection && lfsPointerDiff && activeLfsPointer),
+  );
   const activeViewedPath = $derived(singleSection?.path ?? currentFilePath);
 
   const splitModel = $derived(buildSplitRows(lines));
@@ -2268,7 +2294,9 @@
       lines.length > 0,
   );
   let showingImage = $derived(
-    isSingleImageCandidate && (!isTextSvgDiff || svgDiffView === "visual"),
+    isSingleImageCandidate &&
+      !(isSingleLfsPointerDiff && lfsShowRaw) &&
+      (!isTextSvgDiff || svgDiffView === "visual"),
   );
 
   /**
@@ -3050,7 +3078,7 @@
               <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={retryDiff}>Try again</button>
             </div>
           </div>
-        {:else if lfsPointerDiff && activeLfsPointer && !lfsShowRaw}
+        {:else if isSingleLfsPointerDiff && lfsPointerDiff && activeLfsPointer && !lfsShowRaw}
           <div class="flex flex-1 flex-col items-center justify-start overflow-y-auto px-6 py-8 font-sans">
             <div class="gp-card w-full max-w-2xl rounded-2xl p-5">
               <div class="flex flex-wrap items-center justify-between gap-2">

@@ -8,6 +8,7 @@ import { invoke } from "../ipc/invoke";
 import type { Guarded } from "../stores/harnessStore";
 
 export const LFS_POINTER_VERSION = "https://git-lfs.github.com/spec/v1";
+export const LFS_LEGACY_POINTER_VERSION = "https://hawser.github.com/spec/v1";
 export const LFS_TRANSFER_PROGRESS_EVENT = "lfs-transfer-progress";
 
 /** Mirrors Rust `LfsObjectInfo`. */
@@ -124,7 +125,12 @@ export function parseLfsPointer(raw: string): ParsedLfsPointer | null {
     if (!value) return null;
 
     if (key === "version") {
-      if (version !== null || value !== LFS_POINTER_VERSION) return null;
+      if (
+        version !== null ||
+        (value !== LFS_POINTER_VERSION && value !== LFS_LEGACY_POINTER_VERSION)
+      ) {
+        return null;
+      }
       version = value;
     } else if (key === "oid") {
       if (oid !== null || !value.startsWith("sha256:")) return null;
@@ -152,7 +158,12 @@ export function parseLfsPointer(raw: string): ParsedLfsPointer | null {
  * file diff represents a Git LFS pointer file.
  */
 export function extractLfsPointerDiff(diffText: string | null | undefined): LfsPointerDiff | null {
-  if (!diffText || !diffText.includes(LFS_POINTER_VERSION)) return null;
+  if (
+    !diffText ||
+    (!diffText.includes(LFS_POINTER_VERSION) && !diffText.includes(LFS_LEGACY_POINTER_VERSION))
+  ) {
+    return null;
+  }
   const oldLines: string[] = [];
   const newLines: string[] = [];
   let inHunk = false;

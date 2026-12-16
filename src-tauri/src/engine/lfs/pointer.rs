@@ -8,6 +8,9 @@ use std::collections::BTreeMap;
 /// Canonical Git LFS v1 pointer version URI.
 pub const LFS_POINTER_VERSION: &str = "https://git-lfs.github.com/spec/v1";
 
+/// Legacy Git LFS v1 pointer version URI (Hawser) accepted on read per the LFS spec.
+pub const LFS_LEGACY_POINTER_VERSION: &str = "https://hawser.github.com/spec/v1";
+
 /// Maximum byte size of a valid Git LFS pointer file per specification.
 pub const MAX_POINTER_BYTES: usize = 1024;
 
@@ -71,7 +74,9 @@ pub fn parse_pointer(text: &str) -> Option<LfsPointer> {
         }
         match key {
             "version" => {
-                if version.is_some() || value != LFS_POINTER_VERSION {
+                if version.is_some()
+                    || (value != LFS_POINTER_VERSION && value != LFS_LEGACY_POINTER_VERSION)
+                {
                     return None;
                 }
                 version = Some(value.to_string());

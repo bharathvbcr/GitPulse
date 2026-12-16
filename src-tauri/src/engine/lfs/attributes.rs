@@ -6,8 +6,10 @@
 use crate::ipc_error::CommandError;
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const LFS_ATTR_SUFFIX: &str = "filter=lfs diff=lfs merge=lfs -text";
+static ATTR_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Validates a user-supplied `.gitattributes` pattern before writing.
 pub fn validate_pattern(pattern: &str) -> Result<String, CommandError> {
@@ -109,7 +111,11 @@ fn format_pattern_token(pattern: &str) -> String {
 /// Atomically writes `.gitattributes` content via a sibling temp file.
 fn atomic_write_gitattributes(repo: &Path, content: &str) -> Result<(), CommandError> {
     let attr_path = repo.join(".gitattributes");
-    let tmp_path = repo.join(format!(".gitattributes.waylode-tmp-{}", std::process::id()));
+    let seq = ATTR_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = repo.join(format!(
+        ".gitattributes.waylode-tmp-{}-{seq}",
+        std::process::id()
+    ));
     fs::write(&tmp_path, content.as_bytes())
         .map_err(|err| format!("Could not write temporary .gitattributes: {err}"))?;
     if let Err(err) = fs::rename(&tmp_path, &attr_path) {

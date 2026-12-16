@@ -58,6 +58,10 @@ pub async fn cmd_lfs_action(
 }
 
 /// Returns an inline preview for a Git LFS pointer object after verifying its SHA-256 digest.
+///
+/// When `fetch_if_missing` is `true` and the object is not yet cached locally, enforces
+/// `harness::guard` (`git lfs fetch --include <path>`) and `repo_mutation_lock` before
+/// reading credentials or mutating `.git/lfs/objects`.
 #[tauri::command(async)]
 pub async fn cmd_lfs_smudge_preview(
     repo_path: String,
@@ -67,12 +71,13 @@ pub async fn cmd_lfs_smudge_preview(
     fetch_if_missing: Option<bool>,
 ) -> Result<LfsPreview, IpcError> {
     off_thread(move || {
-        crate::engine::lfs::smudge_preview(
+        crate::engine::lfs::smudge_preview_with(
             &repo_path,
             &path,
             oid.as_deref(),
             size,
             fetch_if_missing.unwrap_or(false),
+            |argv| guard(&repo_path, argv).map_err(CommandError::from),
         )
     })
     .await

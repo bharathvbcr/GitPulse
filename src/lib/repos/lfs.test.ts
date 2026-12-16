@@ -26,6 +26,18 @@ describe("Git LFS pointer parser and diff detector", () => {
       oid: VALID_OID,
       size: 123456,
     });
+
+    const legacyRaw = [
+      "version https://hawser.github.com/spec/v1",
+      `oid sha256:${VALID_OID}`,
+      "size 512",
+      "",
+    ].join("\n");
+    expect(parseLfsPointer(legacyRaw)).toEqual({
+      version: "https://hawser.github.com/spec/v1",
+      oid: VALID_OID,
+      size: 512,
+    });
   });
 
   it("rejects malformed pointers and non-pointer text", () => {

@@ -17,13 +17,17 @@ mod tests;
 
 use crate::engine::git_cli::{git_text, resolve_git_common_dir, validate_repo};
 use crate::engine::git_writer::repo_mutation_lock;
+use crate::engine::process::{find_external_tool, pin_git_environment};
 use crate::harness::PolicyVerdict;
 use crate::ipc_error::CommandError;
+use crate::procguard::{self, Ownership};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
+use std::process::{Command, Stdio};
 
 const MAX_PREVIEW_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_PREVIEW_TEXT_BYTES: usize = 64 * 1024;
@@ -308,7 +312,8 @@ where
     G: FnMut(&[&str]) -> Result<PolicyVerdict, CommandError>,
 {
     let repo = validate_repo(repo_path)?;
-    let _lock = repo_mutation_lock(&repo);
+    let lock = repo_mutation_lock(&repo);
+    let _lock_guard = lock.lock_asked(None)?;
 
     let argv_owned = action.argv();
     let argv_refs: Vec<&str> = argv_owned.iter().map(String::as_str).collect();
@@ -432,31 +437,42 @@ where
             };
 
             let mut smudged_files = 0usize;
+            let mut skipped_modified = 0usize;
             for obj in matching {
                 if !obj.smudged && storage::has_object(&git_common_dir, &obj.oid) {
-                    storage::smudge_object_to_worktree(
+                    match storage::smudge_object_to_worktree(
                         &repo,
                         &git_common_dir,
                         &obj.path,
                         &obj.oid,
                         obj.size,
-                    )?;
-                    smudged_files += 1;
+                    )? {
+                        storage::SmudgeOutcome::Smudged => smudged_files += 1,
+                        storage::SmudgeOutcome::SkippedModified => skipped_modified += 1,
+                    }
                 }
             }
 
+            let mut summary = format!(
+                "Pulled {} object{} and checked out {} file{}",
+                outcome.transferred_objects,
+                if outcome.transferred_objects == 1 {
+                    ""
+                } else {
+                    "s"
+                },
+                smudged_files,
+                if smudged_files == 1 { "" } else { "s" }
+            );
+            if skipped_modified > 0 {
+                summary.push_str(&format!(
+                    " (skipped {skipped_modified} locally modified file{})",
+                    if skipped_modified == 1 { "" } else { "s" }
+                ));
+            }
+
             LfsActionResult {
-                summary: format!(
-                    "Pulled {} object{} and checked out {} file{}",
-                    outcome.transferred_objects,
-                    if outcome.transferred_objects == 1 {
-                        ""
-                    } else {
-                        "s"
-                    },
-                    smudged_files,
-                    if smudged_files == 1 { "" } else { "s" }
-                ),
+                summary,
                 transferred_objects: outcome.transferred_objects,
                 transferred_bytes: outcome.transferred_bytes,
                 smudged_files,
@@ -567,9 +583,7 @@ where
             }
         }
         LfsAction::Prune => {
-            let tracked = attributes::list_tracked_patterns(&repo)?;
-            let objects = discover_repo_lfs_objects(&repo, &git_common_dir, &tracked)?;
-            let keep: HashSet<String> = objects.into_iter().map(|o| o.oid).collect();
+            let keep = collect_prune_keep_oids(&repo)?;
             let (pruned_objects, freed_bytes) =
                 storage::prune_unreferenced(&git_common_dir, &keep)?;
             LfsActionResult {
@@ -610,10 +624,196 @@ pub fn guess_mime_from_path(path: &str) -> &'static str {
     }
 }
 
-/// Returns an inline preview for an LFS pointer object, verifying SHA-256 on read.
+/// Builds a complete, fail-closed retention set of LFS OIDs for `Prune`.
 ///
-/// Only reads from `.git/lfs/objects` unless `fetch_if_missing` is `true` (in which
-/// case it downloads via the Batch API and verifies SHA-256 before caching).
+/// Unlike [`discover_repo_lfs_objects`] (which is bounded for fast status display),
+/// this scans:
+/// 1. Every tracked working-tree file via uncapped `git ls-files -z` (failing closed
+///    if Git fails), and
+/// 2. Every small blob (`<= MAX_POINTER_BYTES`) in the shared Git object database via
+///    `git cat-file --batch-check --batch-all-objects` + `git cat-file --batch`, which
+///    covers HEAD, index, all local/remote branches, unpushed commits, stashes, and
+///    linked worktrees sharing `<git_common_dir>`.
+///
+/// Any Git enumeration failure returns an error so `Prune` refuses to delete objects
+/// when retention cannot be established completely.
+fn collect_prune_keep_oids(repo: &Path) -> Result<HashSet<String>, CommandError> {
+    let mut keep = HashSet::new();
+
+    // 1. Uncapped tracked working-tree scan (fail closed on Git error).
+    let raw_files = git_text(repo, &["ls-files", "-z"]).map_err(|e| {
+        CommandError::from(format!(
+            "Refusing to prune LFS cache: failed to list tracked files: {}",
+            e.message()
+        ))
+    })?;
+    for rel_path in raw_files.split('\0').filter(|p| !p.is_empty()) {
+        let Ok(abs_path) = storage::safe_repo_file_path(repo, rel_path) else {
+            continue;
+        };
+        if let Ok(meta) = fs::metadata(&abs_path) {
+            if meta.is_file() && meta.len() <= pointer::MAX_POINTER_BYTES as u64 {
+                if let Ok(bytes) = fs::read(&abs_path) {
+                    if let Some(ptr) = pointer::parse_pointer_bytes(&bytes) {
+                        keep.insert(ptr.oid);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Enumerate all small blobs across the entire Git object database (all commits,
+    //    branches, unpushed commits, stashes, and linked worktrees).
+    let obj_list = git_text(
+        repo,
+        &[
+            "cat-file",
+            "--batch-check=%(objecttype) %(objectsize) %(objectname)",
+            "--batch-all-objects",
+        ],
+    )
+    .map_err(|e| {
+        CommandError::from(format!(
+            "Refusing to prune LFS cache: failed to enumerate Git objects: {}",
+            e.message()
+        ))
+    })?;
+
+    let mut small_blobs: Vec<String> = Vec::new();
+    for line in obj_list.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(kind), Some(size_str), Some(sha)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if kind != "blob" {
+            continue;
+        }
+        let Ok(size) = size_str.parse::<u64>() else {
+            continue;
+        };
+        if size > 0 && size <= pointer::MAX_POINTER_BYTES as u64 {
+            small_blobs.push(sha.to_string());
+        }
+    }
+
+    if small_blobs.is_empty() {
+        return Ok(keep);
+    }
+
+    let git_bin = find_external_tool("git").unwrap_or_else(|| "git".to_string());
+    let mut cmd = Command::new(&git_bin);
+    cmd.current_dir(repo);
+    cmd.args(["cat-file", "--batch"]);
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    pin_git_environment(&mut cmd);
+
+    let (mut child, _reg) = procguard::spawn(&mut cmd, "git cat-file --batch", Ownership::Owned)
+        .map_err(|e| {
+            CommandError::from(format!(
+                "Refusing to prune LFS cache: failed to inspect Git blobs: {e}"
+            ))
+        })?;
+
+    let mut stdin = child.stdin.take().ok_or_else(|| {
+        CommandError::from("Refusing to prune LFS cache: missing git cat-file stdin")
+    })?;
+    let stdout = child.stdout.take().ok_or_else(|| {
+        CommandError::from("Refusing to prune LFS cache: missing git cat-file stdout")
+    })?;
+
+    let writer_thread = std::thread::spawn(move || -> std::io::Result<()> {
+        for sha in &small_blobs {
+            stdin.write_all(sha.as_bytes())?;
+            stdin.write_all(b"\n")?;
+        }
+        stdin.flush()
+    });
+
+    let mut reader = BufReader::new(stdout);
+    let mut header = String::new();
+    let mut read_err: Option<CommandError> = None;
+    loop {
+        header.clear();
+        match reader.read_line(&mut header) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(err) => {
+                read_err = Some(CommandError::from(format!(
+                    "Refusing to prune LFS cache: error reading git cat-file output: {err}"
+                )));
+                break;
+            }
+        }
+        let trimmed = header.trim_end_matches(&['\r', '\n'][..]);
+        if trimmed.ends_with(" missing") {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let (_sha, Some(kind), Some(size_str)) = (parts.next(), parts.next(), parts.next()) else {
+            read_err = Some(CommandError::from(
+                "Refusing to prune LFS cache: malformed git cat-file header",
+            ));
+            break;
+        };
+        let Ok(size) = size_str.parse::<usize>() else {
+            read_err = Some(CommandError::from(
+                "Refusing to prune LFS cache: invalid blob size from git cat-file",
+            ));
+            break;
+        };
+        let mut buf = vec![0u8; size];
+        if let Err(err) = reader.read_exact(&mut buf) {
+            read_err = Some(CommandError::from(format!(
+                "Refusing to prune LFS cache: truncated blob from git cat-file: {err}"
+            )));
+            break;
+        }
+        // Consume the trailing '\n' separator emitted by `git cat-file --batch`.
+        let mut nl = [0u8; 1];
+        let _ = reader.read_exact(&mut nl);
+        if kind == "blob" && size <= pointer::MAX_POINTER_BYTES {
+            if let Some(ptr) = pointer::parse_pointer_bytes(&buf) {
+                keep.insert(ptr.oid);
+            }
+        }
+    }
+
+    let write_res = writer_thread.join();
+    let status = child.wait().map_err(|e| {
+        CommandError::from(format!(
+            "Refusing to prune LFS cache: git cat-file failed: {e}"
+        ))
+    })?;
+
+    if let Some(err) = read_err {
+        return Err(err);
+    }
+    match write_res {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            return Err(format!(
+                "Refusing to prune LFS cache: failed writing to git cat-file: {err}"
+            )
+            .into());
+        }
+        Err(_) => {
+            return Err("Refusing to prune LFS cache: git cat-file writer thread panicked".into());
+        }
+    }
+    if !status.success() {
+        return Err("Refusing to prune LFS cache: git cat-file exited with non-zero status".into());
+    }
+
+    Ok(keep)
+}
+
+/// Returns an inline preview for an LFS pointer object from the local cache only.
+///
+/// To allow fetching missing objects on cache miss, use [`smudge_preview_with`] so
+/// `harness::guard` evaluates `git lfs fetch` before any credential access or cache write.
 pub fn smudge_preview(
     repo_path: &str,
     rel_path: &str,
@@ -621,6 +821,36 @@ pub fn smudge_preview(
     explicit_size: Option<u64>,
     fetch_if_missing: bool,
 ) -> Result<LfsPreview, CommandError> {
+    smudge_preview_with(
+        repo_path,
+        rel_path,
+        explicit_oid,
+        explicit_size,
+        fetch_if_missing,
+        |_argv| {
+            Err(CommandError::from(
+                "Fetching missing LFS objects for preview requires a policy gate",
+            ))
+        },
+    )
+}
+
+/// Returns an inline preview for an LFS pointer object, verifying SHA-256 on read.
+///
+/// Only reads from `.git/lfs/objects` unless `fetch_if_missing` is `true`, in which
+/// case it acquires `repo_mutation_lock` and evaluates `gate` (`git lfs fetch --include <path>`)
+/// before accessing credentials or mutating the shared LFS cache.
+pub fn smudge_preview_with<G>(
+    repo_path: &str,
+    rel_path: &str,
+    explicit_oid: Option<&str>,
+    explicit_size: Option<u64>,
+    fetch_if_missing: bool,
+    mut gate: G,
+) -> Result<LfsPreview, CommandError>
+where
+    G: FnMut(&[&str]) -> Result<PolicyVerdict, CommandError>,
+{
     let repo = validate_repo(repo_path)?;
     let abs_path = storage::safe_repo_file_path(&repo, rel_path)?;
     let git_common_dir = resolve_git_common_dir(&repo)?;
@@ -655,6 +885,9 @@ pub fn smudge_preview(
     };
 
     if !storage::has_object(&git_common_dir, &oid) && fetch_if_missing {
+        let lock = repo_mutation_lock(&repo);
+        let _lock_guard = lock.lock_asked(None)?;
+        gate(&["git", "lfs", "fetch", "--include", rel_path])?;
         let endpoint_auth = auth::resolve_endpoint_and_auth(&repo, None, "download")?;
         let spec = batch::BatchObjectSpec {
             oid: oid.clone(),

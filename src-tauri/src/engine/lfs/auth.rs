@@ -43,6 +43,23 @@ impl LfsEndpointAuth {
         &self.headers
     }
 
+    /// Builds a child endpoint URL by appending path segments to the parsed URL path,
+    /// preserving any query parameters on explicit endpoints.
+    pub fn endpoint_url(&self, segments: &[&str]) -> Result<String, CommandError> {
+        let mut parsed = Url::parse(&self.endpoint)
+            .map_err(|_| CommandError::from("Invalid Git LFS endpoint URL"))?;
+        {
+            let mut path_segments = parsed
+                .path_segments_mut()
+                .map_err(|()| CommandError::from("Git LFS endpoint URL cannot be a base"))?;
+            path_segments.pop_if_empty();
+            for seg in segments {
+                path_segments.push(seg);
+            }
+        }
+        Ok(parsed.into())
+    }
+
     /// True when the endpoint is an explicit loopback HTTP endpoint (used by tests and local servers).
     pub fn is_loopback_http(&self) -> bool {
         is_loopback_http_url(&self.endpoint)
@@ -81,12 +98,30 @@ pub fn is_loopback_http_url(raw: &str) -> bool {
 }
 
 /// Builds a `reqwest::Client` using Waylode's audited `rustls` (`ring` + OS roots) configuration.
+///
+/// Refuses cross-origin redirects so scoped credential headers from `auth.headers()` or
+/// Batch action headers can never be forwarded to a different host, scheme, or port.
 pub fn lfs_http_client(allow_loopback_http: bool) -> Result<reqwest::Client, CommandError> {
     let tls = crate::remote::tunnel::relay_tls_client_config()
         .map_err(|e| CommandError::from(format!("Cannot configure TLS for Git LFS: {e}")))?;
+    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("Too many redirects on Git LFS request");
+        }
+        if let Some(origin) = attempt.previous().first() {
+            let same_origin = origin.scheme() == attempt.url().scheme()
+                && origin.host_str() == attempt.url().host_str()
+                && origin.port_or_known_default() == attempt.url().port_or_known_default();
+            if !same_origin {
+                return attempt.error("Refusing cross-origin redirect on Git LFS request");
+            }
+        }
+        attempt.follow()
+    });
     reqwest::Client::builder()
         .use_preconfigured_tls(rustls::ClientConfig::clone(&tls))
         .https_only(!allow_loopback_http)
+        .redirect(redirect_policy)
         .timeout(AUTH_REQUEST_TIMEOUT)
         .connect_timeout(AUTH_CONNECT_TIMEOUT)
         .user_agent(concat!("Waylode/", env!("CARGO_PKG_VERSION")))
@@ -137,6 +172,12 @@ pub fn parse_ssh_remote(raw_url: &str) -> Option<SshRemote> {
         port: None,
         remote_path: path.trim_start_matches('/').to_string(),
     })
+}
+
+/// Quotes a single POSIX shell argument verbatim so apostrophes and special
+/// characters in an SSH repository path survive remote shell evaluation intact.
+pub(crate) fn shell_quote_posix_arg(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 /// Validates SSH host / remote path tokens to prevent argument injection.
@@ -397,7 +438,14 @@ fn ssh_lfs_authenticate(ssh: &SshRemote, operation: &str) -> Result<LfsEndpointA
     }
     cmd.arg("--");
     cmd.arg(&ssh.host);
-    cmd.args(["git-lfs-authenticate", &ssh.remote_path, operation]);
+    // SSH concatenates remote arguments with spaces and evaluates them via the remote
+    // shell, so serialize `remote_path` as one POSIX-quoted literal argument to preserve
+    // paths containing apostrophes verbatim while keeping `operation` strictly allowlisted.
+    let remote_cmd = format!(
+        "git-lfs-authenticate {} {operation}",
+        shell_quote_posix_arg(&ssh.remote_path)
+    );
+    cmd.arg(remote_cmd);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());

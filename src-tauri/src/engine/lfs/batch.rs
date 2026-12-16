@@ -3,11 +3,11 @@
 //! Reference: <https://github.com/git-lfs/git-lfs/blob/main/docs/api/batch.md>
 
 use crate::engine::lfs::auth::{is_loopback_http_url, lfs_http_client, LfsEndpointAuth};
-use crate::engine::lfs::storage::{object_path, StagedObjectWriter};
+use crate::engine::lfs::storage::{has_object, object_path, StagedObjectWriter};
 use crate::engine::lfs::LfsTransferProgress;
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 const LFS_MEDIA_TYPE: &str = "application/vnd.git-lfs+json";
@@ -113,14 +113,12 @@ pub fn batch_download(
         });
     }
 
-    let path_by_oid: HashMap<&str, Option<String>> = specs
-        .iter()
-        .map(|s| (s.oid.as_str(), s.path.clone()))
-        .collect();
+    let requested: HashMap<&str, &BatchObjectSpec> =
+        specs.iter().map(|s| (s.oid.as_str(), s)).collect();
 
     block_on_lfs(async {
         let client = lfs_http_client(auth.is_loopback_http())?;
-        let batch_url = format!("{}/objects/batch", auth.endpoint);
+        let batch_url = auth.endpoint_url(&["objects", "batch"])?;
         let body = BatchRequest {
             operation: "download",
             transfers: vec!["basic"],
@@ -161,12 +159,29 @@ pub fn batch_download(
         let batch: BatchResponse = serde_json::from_slice(&resp_bytes)
             .map_err(|e| CommandError::from(format!("Invalid LFS batch response JSON: {e}")))?;
 
-        let objects_total = batch.objects.len();
+        let objects_total = requested.len();
         let mut transferred_objects = 0usize;
         let mut transferred_bytes = 0u64;
         let mut skipped_objects = 0usize;
+        let mut seen_oids: HashSet<String> = HashSet::with_capacity(requested.len());
+        let mut unresolved: Vec<String> = Vec::new();
+        let mut processed = 0usize;
 
-        for (idx, obj) in batch.objects.into_iter().enumerate() {
+        for obj in batch.objects.into_iter() {
+            let Some(spec) = requested.get(obj.oid.as_str()).copied() else {
+                return Err(format!(
+                    "LFS batch download response contained unexpected object OID {}",
+                    obj.oid
+                )
+                .into());
+            };
+            if !seen_oids.insert(obj.oid.clone()) {
+                return Err(format!(
+                    "LFS batch download response contained duplicate object OID {}",
+                    obj.oid
+                )
+                .into());
+            }
             if let Some(err) = obj.error {
                 return Err(format!(
                     "LFS server error for {} (HTTP {}): {}",
@@ -174,9 +189,31 @@ pub fn batch_download(
                 )
                 .into());
             }
+            if obj.size != spec.size {
+                return Err(format!(
+                    "LFS batch download size mismatch for {}: requested {} bytes, server returned {} bytes",
+                    obj.oid, spec.size, obj.size
+                )
+                .into());
+            }
 
             let Some(action) = obj.actions.and_then(|a| a.download) else {
-                skipped_objects += 1;
+                if has_object(git_common_dir, &obj.oid) {
+                    skipped_objects += 1;
+                    processed += 1;
+                    on_progress(&LfsTransferProgress {
+                        oid: obj.oid,
+                        path: spec.path.clone(),
+                        operation: "download".to_string(),
+                        bytes_transferred: spec.size,
+                        bytes_total: spec.size,
+                        objects_done: processed,
+                        objects_total,
+                        done: processed == objects_total,
+                    });
+                } else {
+                    unresolved.push(obj.oid);
+                }
                 continue;
             };
 
@@ -203,7 +240,7 @@ pub fn batch_download(
                 .into());
             }
 
-            let obj_path = path_by_oid.get(obj.oid.as_str()).cloned().flatten();
+            let obj_path = spec.path.clone();
             let mut writer = StagedObjectWriter::create(git_common_dir)?;
 
             while let Some(chunk) = dl_resp
@@ -217,29 +254,45 @@ pub fn batch_download(
                     path: obj_path.clone(),
                     operation: "download".to_string(),
                     bytes_transferred: writer.bytes_written(),
-                    bytes_total: obj.size,
-                    objects_done: idx,
+                    bytes_total: spec.size,
+                    objects_done: processed,
                     objects_total,
                     done: false,
                 });
             }
 
             let written = writer.bytes_written();
-            writer.verify_and_commit(git_common_dir, &obj.oid, Some(obj.size))?;
+            writer.verify_and_commit(git_common_dir, &obj.oid, Some(spec.size))?;
 
             transferred_objects += 1;
             transferred_bytes = transferred_bytes.saturating_add(written);
+            processed += 1;
 
             on_progress(&LfsTransferProgress {
                 oid: obj.oid,
                 path: obj_path,
                 operation: "download".to_string(),
                 bytes_transferred: written,
-                bytes_total: obj.size,
-                objects_done: idx + 1,
+                bytes_total: spec.size,
+                objects_done: processed,
                 objects_total,
-                done: idx + 1 == objects_total,
+                done: processed == objects_total,
             });
+        }
+
+        for spec in specs {
+            if !seen_oids.contains(&spec.oid) {
+                unresolved.push(spec.oid.clone());
+            }
+        }
+        if !unresolved.is_empty() {
+            return Err(format!(
+                "LFS batch download left {} requested object{} unresolved: {}",
+                unresolved.len(),
+                if unresolved.len() == 1 { "" } else { "s" },
+                unresolved.join(", ")
+            )
+            .into());
         }
 
         Ok(BatchTransferOutcome {
@@ -265,14 +318,12 @@ pub fn batch_upload(
         });
     }
 
-    let path_by_oid: HashMap<&str, Option<String>> = specs
-        .iter()
-        .map(|s| (s.oid.as_str(), s.path.clone()))
-        .collect();
+    let requested: HashMap<&str, &BatchObjectSpec> =
+        specs.iter().map(|s| (s.oid.as_str(), s)).collect();
 
     block_on_lfs(async {
         let client = lfs_http_client(auth.is_loopback_http())?;
-        let batch_url = format!("{}/objects/batch", auth.endpoint);
+        let batch_url = auth.endpoint_url(&["objects", "batch"])?;
         let body = BatchRequest {
             operation: "upload",
             transfers: vec!["basic"],
@@ -313,12 +364,30 @@ pub fn batch_upload(
         let batch: BatchResponse = serde_json::from_slice(&resp_bytes)
             .map_err(|e| CommandError::from(format!("Invalid LFS batch response JSON: {e}")))?;
 
-        let objects_total = batch.objects.len();
+        let objects_total = requested.len();
         let mut transferred_objects = 0usize;
         let mut transferred_bytes = 0u64;
         let mut skipped_objects = 0usize;
+        let mut seen_oids: HashSet<String> = HashSet::with_capacity(requested.len());
+        let mut processed = 0usize;
 
-        for (idx, obj) in batch.objects.into_iter().enumerate() {
+        for obj in batch.objects.into_iter() {
+            // Bind every upload response OID to the client's original request before
+            // reading any bytes from `.git/lfs/objects`.
+            let Some(spec) = requested.get(obj.oid.as_str()).copied() else {
+                return Err(format!(
+                    "LFS batch upload response contained unexpected object OID {}",
+                    obj.oid
+                )
+                .into());
+            };
+            if !seen_oids.insert(obj.oid.clone()) {
+                return Err(format!(
+                    "LFS batch upload response contained duplicate object OID {}",
+                    obj.oid
+                )
+                .into());
+            }
             if let Some(err) = obj.error {
                 return Err(format!(
                     "LFS server error for {} (HTTP {}): {}",
@@ -327,13 +396,23 @@ pub fn batch_upload(
                 .into());
             }
 
-            let Some(actions) = obj.actions else {
-                // Server already has this object.
+            let obj_path = spec.path.clone();
+            let upload_action = obj.actions.as_ref().and_then(|a| a.upload.as_ref());
+            let Some(upload_action) = upload_action else {
+                // Server already has this object; count as processed and emit completion
+                // so the UI progress indicator never stalls on skipped trailing rows.
                 skipped_objects += 1;
-                continue;
-            };
-            let Some(upload_action) = actions.upload else {
-                skipped_objects += 1;
+                processed += 1;
+                on_progress(&LfsTransferProgress {
+                    oid: obj.oid,
+                    path: obj_path,
+                    operation: "upload".to_string(),
+                    bytes_transferred: spec.size,
+                    bytes_total: spec.size,
+                    objects_done: processed,
+                    objects_total,
+                    done: processed == objects_total,
+                });
                 continue;
             };
 
@@ -351,7 +430,6 @@ pub fn batch_upload(
                 ))
             })?;
             let data_len = data.len() as u64;
-            let obj_path = path_by_oid.get(obj.oid.as_str()).cloned().flatten();
 
             on_progress(&LfsTransferProgress {
                 oid: obj.oid.clone(),
@@ -359,7 +437,7 @@ pub fn batch_upload(
                 operation: "upload".to_string(),
                 bytes_transferred: 0,
                 bytes_total: data_len,
-                objects_done: idx,
+                objects_done: processed,
                 objects_total,
                 done: false,
             });
@@ -380,39 +458,46 @@ pub fn batch_upload(
                 .into());
             }
 
-            if let Some(verify_action) = actions.verify {
-                if verify_action.href.starts_with("https://")
-                    || (auth.is_loopback_http() && is_loopback_http_url(&verify_action.href))
+            if let Some(verify_action) = obj.actions.and_then(|a| a.verify) {
+                if !verify_action.href.starts_with("https://")
+                    && !(auth.is_loopback_http() && is_loopback_http_url(&verify_action.href))
                 {
-                    let verify_body = serde_json::to_vec(&BatchRequestObject {
-                        oid: &obj.oid,
-                        size: data_len,
-                    })
-                    .unwrap_or_default();
-                    let mut v_req = client
-                        .post(&verify_action.href)
-                        .header(http::header::ACCEPT, LFS_MEDIA_TYPE)
-                        .header(http::header::CONTENT_TYPE, LFS_MEDIA_TYPE)
-                        .body(verify_body);
-                    for (k, v) in &verify_action.header {
-                        v_req = v_req.header(k.as_str(), v.as_str());
-                    }
-                    let v_resp = v_req.send().await.map_err(|e| {
-                        CommandError::from(format!("LFS verify request failed: {e}"))
-                    })?;
-                    if !v_resp.status().is_success() {
-                        return Err(format!(
-                            "LFS verify for {} returned HTTP {}",
-                            obj.oid,
-                            v_resp.status().as_u16()
-                        )
-                        .into());
-                    }
+                    return Err(format!(
+                        "Refusing insecure LFS verify URL for {} after upload",
+                        obj.oid
+                    )
+                    .into());
+                }
+                let verify_body = serde_json::to_vec(&BatchRequestObject {
+                    oid: &obj.oid,
+                    size: data_len,
+                })
+                .unwrap_or_default();
+                let mut v_req = client
+                    .post(&verify_action.href)
+                    .header(http::header::ACCEPT, LFS_MEDIA_TYPE)
+                    .header(http::header::CONTENT_TYPE, LFS_MEDIA_TYPE)
+                    .body(verify_body);
+                for (k, v) in &verify_action.header {
+                    v_req = v_req.header(k.as_str(), v.as_str());
+                }
+                let v_resp = v_req
+                    .send()
+                    .await
+                    .map_err(|e| CommandError::from(format!("LFS verify request failed: {e}")))?;
+                if !v_resp.status().is_success() {
+                    return Err(format!(
+                        "LFS verify for {} returned HTTP {}",
+                        obj.oid,
+                        v_resp.status().as_u16()
+                    )
+                    .into());
                 }
             }
 
             transferred_objects += 1;
             transferred_bytes = transferred_bytes.saturating_add(data_len);
+            processed += 1;
 
             on_progress(&LfsTransferProgress {
                 oid: obj.oid,
@@ -420,10 +505,25 @@ pub fn batch_upload(
                 operation: "upload".to_string(),
                 bytes_transferred: data_len,
                 bytes_total: data_len,
-                objects_done: idx + 1,
+                objects_done: processed,
                 objects_total,
-                done: idx + 1 == objects_total,
+                done: processed == objects_total,
             });
+        }
+
+        let missing: Vec<String> = specs
+            .iter()
+            .filter(|s| !seen_oids.contains(&s.oid))
+            .map(|s| s.oid.clone())
+            .collect();
+        if !missing.is_empty() {
+            return Err(format!(
+                "LFS batch upload response omitted {} requested object{}: {}",
+                missing.len(),
+                if missing.len() == 1 { "" } else { "s" },
+                missing.join(", ")
+            )
+            .into());
         }
 
         Ok(BatchTransferOutcome {

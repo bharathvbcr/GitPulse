@@ -4,7 +4,7 @@
 //! verified against its expected OID before being moved into `.git/lfs/objects`
 //! or written to the working tree.
 
-use crate::engine::lfs::pointer::is_valid_oid;
+use crate::engine::lfs::pointer::{self, is_valid_oid};
 use crate::ipc_error::CommandError;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -204,14 +204,28 @@ pub fn safe_repo_file_path(repo: &Path, rel_path: &str) -> Result<PathBuf, Comma
     Ok(repo.join(rel))
 }
 
+/// Outcome of attempting to materialize a cached LFS object into the working tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SmudgeOutcome {
+    /// Destination was missing or an unchanged pointer for the expected OID and was materialized.
+    Smudged,
+    /// Destination exists with modified or non-placeholder content and was left untouched.
+    SkippedModified,
+}
+
 /// Verifies the cached object's SHA-256 and writes it atomically into the working tree.
+///
+/// Rechecks the destination immediately before replacement: only overwrites when the
+/// destination is missing or is still an unchanged LFS pointer for `expected_oid`.
+/// Modified working-tree files (or non-regular files) are left untouched and reported
+/// as [`SmudgeOutcome::SkippedModified`].
 pub fn smudge_object_to_worktree(
     repo: &Path,
     git_common_dir: &Path,
     rel_path: &str,
     expected_oid: &str,
     expected_size: u64,
-) -> Result<(), CommandError> {
+) -> Result<SmudgeOutcome, CommandError> {
     let cached = object_path(git_common_dir, expected_oid)?;
     if !cached.is_file() {
         return Err(format!("LFS object {expected_oid} is not in local cache").into());
@@ -225,6 +239,24 @@ pub fn smudge_object_to_worktree(
     }
 
     let dest = safe_repo_file_path(repo, rel_path)?;
+    match fs::symlink_metadata(&dest) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(format!("Could not inspect working-tree file before Pull: {err}").into());
+        }
+        Ok(meta) => {
+            let is_expected_pointer = meta.is_file()
+                && meta.len() <= pointer::MAX_POINTER_BYTES as u64
+                && fs::read(&dest)
+                    .ok()
+                    .and_then(|bytes| pointer::parse_pointer_bytes(&bytes))
+                    .is_some_and(|ptr| ptr.oid == expected_oid);
+            if !is_expected_pointer {
+                return Ok(SmudgeOutcome::SkippedModified);
+            }
+        }
+    }
+
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("Could not create parent directory for smudge: {e}"))?;
@@ -239,7 +271,7 @@ pub fn smudge_object_to_worktree(
         let _ = fs::remove_file(&tmp);
         return Err(format!("Could not move smudged LFS file into working tree: {err}").into());
     }
-    Ok(())
+    Ok(SmudgeOutcome::Smudged)
 }
 
 /// Counts objects and total bytes currently cached under `<git_common_dir>/lfs/objects`.
@@ -282,49 +314,111 @@ pub fn local_cache_stats(git_common_dir: &Path) -> (usize, u64) {
 
 /// Deletes cached objects in `.git/lfs/objects` not present in `keep_oids`.
 /// Returns `(removed_count, freed_bytes)`.
+///
+/// Distinguishes an absent object store (`NotFound`) from I/O errors reading an existing
+/// store, and reports any per-object removal failures instead of returning a silent success.
 pub fn prune_unreferenced(
     git_common_dir: &Path,
     keep_oids: &HashSet<String>,
 ) -> Result<(usize, u64), CommandError> {
     let root = git_common_dir.join("lfs").join("objects");
-    if !root.is_dir() {
-        return Ok((0, 0));
+    match fs::metadata(&root) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0)),
+        Err(err) => {
+            return Err(format!("Could not inspect LFS object store: {err}").into());
+        }
+        Ok(meta) if !meta.is_dir() => {
+            return Err("LFS object store path is not a directory".into());
+        }
+        Ok(_) => {}
     }
+
     let mut removed = 0usize;
     let mut freed = 0u64;
-    let Ok(lvl1) = fs::read_dir(&root) else {
-        return Ok((0, 0));
-    };
-    for e1 in lvl1.flatten() {
+    let mut failures: Vec<String> = Vec::new();
+    let lvl1 = fs::read_dir(&root)
+        .map_err(|e| CommandError::from(format!("Could not read LFS object store: {e}")))?;
+
+    for e1_res in lvl1 {
+        let e1 = match e1_res {
+            Ok(entry) => entry,
+            Err(err) => {
+                failures.push(format!("read_dir error: {err}"));
+                continue;
+            }
+        };
         if !e1.path().is_dir() {
             continue;
         }
-        let Ok(lvl2) = fs::read_dir(e1.path()) else {
-            continue;
+        let lvl2 = match fs::read_dir(e1.path()) {
+            Ok(iter) => iter,
+            Err(err) => {
+                failures.push(format!("could not read {}: {err}", e1.path().display()));
+                continue;
+            }
         };
-        for e2 in lvl2.flatten() {
+        for e2_res in lvl2 {
+            let e2 = match e2_res {
+                Ok(entry) => entry,
+                Err(err) => {
+                    failures.push(format!("read_dir error: {err}"));
+                    continue;
+                }
+            };
             if !e2.path().is_dir() {
                 continue;
             }
-            let Ok(objs) = fs::read_dir(e2.path()) else {
-                continue;
+            let objs = match fs::read_dir(e2.path()) {
+                Ok(iter) => iter,
+                Err(err) => {
+                    failures.push(format!("could not read {}: {err}", e2.path().display()));
+                    continue;
+                }
             };
-            for obj in objs.flatten() {
+            for obj_res in objs {
+                let obj = match obj_res {
+                    Ok(entry) => entry,
+                    Err(err) => {
+                        failures.push(format!("read_dir error: {err}"));
+                        continue;
+                    }
+                };
                 let path = obj.path();
                 let name = obj.file_name();
                 let Some(oid) = name.to_str() else {
                     continue;
                 };
                 if !keep_oids.contains(oid) {
-                    if let Ok(meta) = obj.metadata() {
-                        if meta.is_file() && fs::remove_file(&path).is_ok() {
-                            removed += 1;
-                            freed = freed.saturating_add(meta.len());
+                    match obj.metadata() {
+                        Ok(meta) if meta.is_file() => match fs::remove_file(&path) {
+                            Ok(()) => {
+                                removed += 1;
+                                freed = freed.saturating_add(meta.len());
+                            }
+                            Err(err) => {
+                                failures.push(format!("{oid}: {err}"));
+                            }
+                        },
+                        Ok(_) => {}
+                        Err(err) => {
+                            failures.push(format!("{oid}: {err}"));
                         }
                     }
                 }
             }
         }
     }
+
+    if !failures.is_empty() {
+        return Err(format!(
+            "Pruned {removed} LFS object{} ({freed} bytes), but {} error{} occurred: {}",
+            if removed == 1 { "" } else { "s" },
+            failures.len(),
+            if failures.len() == 1 { "" } else { "s" },
+            failures.join("; ")
+        )
+        .into());
+    }
+
     Ok((removed, freed))
 }

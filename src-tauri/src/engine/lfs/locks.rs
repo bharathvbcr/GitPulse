@@ -61,7 +61,7 @@ struct UnlockRequest {
 pub fn list_locks(auth: &LfsEndpointAuth) -> Result<Vec<LfsLock>, CommandError> {
     block_on_lfs(async {
         let client = lfs_http_client(auth.is_loopback_http())?;
-        let url = format!("{}/locks", auth.endpoint);
+        let url = auth.endpoint_url(&["locks"])?;
         let mut req = client
             .get(&url)
             .header(http::header::ACCEPT, LFS_MEDIA_TYPE);
@@ -94,7 +94,7 @@ pub fn create_lock(auth: &LfsEndpointAuth, path: &str) -> Result<LfsLock, Comman
     }
     block_on_lfs(async {
         let client = lfs_http_client(auth.is_loopback_http())?;
-        let url = format!("{}/locks", auth.endpoint);
+        let url = auth.endpoint_url(&["locks"])?;
         let payload = serde_json::to_vec(&CreateLockRequest { path: trimmed })
             .map_err(|e| CommandError::from(format!("Failed encoding lock request: {e}")))?;
         let mut req = client
@@ -140,7 +140,7 @@ pub fn delete_lock(
     }
     block_on_lfs(async {
         let client = lfs_http_client(auth.is_loopback_http())?;
-        let url = format!("{}/locks/{id}/unlock", auth.endpoint);
+        let url = auth.endpoint_url(&["locks", id, "unlock"])?;
         let payload = serde_json::to_vec(&UnlockRequest { force })
             .map_err(|e| CommandError::from(format!("Failed encoding unlock request: {e}")))?;
         let mut req = client

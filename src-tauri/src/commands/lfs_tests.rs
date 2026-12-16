@@ -9,12 +9,10 @@ use std::fs;
 fn lfs_commands_reject_untrusted_repository() {
     let dir = tempfile::TempDir::new().expect("tempdir");
     // Initialize a real git repo WITHOUT calling repository_trust::approve (so it is untrusted).
-    let init = crate::procguard::LockedSpawn::output_locked(
-        std::process::Command::new("git")
-            .current_dir(dir.path())
-            .args(["init", "-q"]),
-    )
-    .expect("git init");
+    // Use `pinned_git_command()` to isolate process-global Git config without granting trust.
+    let mut init_cmd = crate::test_support::pinned_git_command();
+    init_cmd.current_dir(dir.path()).args(["init", "-q"]);
+    let init = crate::procguard::LockedSpawn::output_locked(&mut init_cmd).expect("git init");
     assert!(init.status.success());
 
     let repo_path = dir.path().to_string_lossy().into_owned();
@@ -105,4 +103,35 @@ fn lfs_action_blocks_when_harness_guard_denies_mutation() {
         "denied prune must not delete objects from .git/lfs/objects"
     );
     let _ = fs::remove_file(lfs::storage::object_path(&git_dir, &fake_oid).unwrap());
+}
+
+#[test]
+fn lfs_smudge_preview_fetch_if_missing_enforces_policy_gate() {
+    let repo = git_repo();
+    git_in(
+        repo.path(),
+        &["commit", "--allow-empty", "-q", "-m", "init"],
+    );
+    let repo_path = repo.path().to_string_lossy().into_owned();
+    let missing_oid = lfs::storage::sha256_bytes(b"not-cached-anywhere");
+
+    let mut judged_argv: Vec<String> = Vec::new();
+    let err = lfs::smudge_preview_with(
+        &repo_path,
+        "assets/banner.png",
+        Some(&missing_oid),
+        Some(19),
+        true,
+        |argv| {
+            judged_argv = argv.iter().map(|s| (*s).to_string()).collect();
+            Err(CommandError::from("blocked by policy rule: deny-lfs-fetch"))
+        },
+    )
+    .expect_err("denied preview fetch must fail before network/credential access");
+
+    assert!(format!("{err:?}").contains("blocked by policy rule"));
+    assert_eq!(
+        judged_argv,
+        vec!["git", "lfs", "fetch", "--include", "assets/banner.png"]
+    );
 }

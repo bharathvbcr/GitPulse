@@ -186,6 +186,15 @@
     stashPaths = [];
     pullStrategy = "config";
     pullRebaseConfig = null;
+    lfsStatus = null;
+    lfsError = null;
+    lfsLoaded = false;
+    lfsTrackPattern = "";
+    lfsLockPath = "";
+    lfsLocks = [];
+    lfsLocksLoaded = false;
+    lfsProgress = null;
+    activeLfsProgressId = null;
     const setting = path ? repoStore.autoFetchSetting(path) : null;
     autoFetchOn = setting?.enabled ?? false;
     autoFetchMinutes = setting?.minutes ?? DEFAULT_AUTO_FETCH_MINUTES;
@@ -199,15 +208,6 @@
       remotesTruncated = false;
       submodulesError = null;
       submodulesTruncated = false;
-      lfsStatus = null;
-      lfsError = null;
-      lfsLoaded = false;
-      lfsTrackPattern = "";
-      lfsLockPath = "";
-      lfsLocks = [];
-      lfsLocksLoaded = false;
-      lfsProgress = null;
-      activeLfsProgressId = null;
       renamingRemote = null;
       editingRemote = null;
       return;
@@ -223,7 +223,7 @@
     void listen<LfsTransferProgressEvent>("lfs-transfer-progress", (event) => {
       if (disposed) return;
       const payload = event.payload;
-      if (activeLfsProgressId && payload.id !== activeLfsProgressId) return;
+      if (!activeLfsProgressId || payload.id !== activeLfsProgressId) return;
       lfsProgress = payload;
       if (payload.done) {
         activeLfsProgressId = null;
@@ -253,6 +253,7 @@
     }
     try {
       const guarded = await runLfsAction(path, action, progressId);
+      if (repoPath !== path) return;
       if (action.kind === "list_locks") {
         lfsLocks = guarded.output.locks;
         lfsLocksLoaded = true;
@@ -268,9 +269,11 @@
       toastStore.info(guarded.output.summary);
       await load();
     } catch (err) {
-      toastStore.error(formatError(err));
+      if (repoPath === path) {
+        toastStore.error(formatError(err));
+      }
     } finally {
-      busy = null;
+      if (busy === key) busy = null;
       if (progressId && activeLfsProgressId === progressId) {
         activeLfsProgressId = null;
       }

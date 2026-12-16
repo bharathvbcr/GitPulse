@@ -385,3 +385,284 @@ fn bench_10_runs_status_and_batch_download_median_and_spread() {
         download_ms[9],
     );
 }
+
+#[test]
+fn legacy_hawser_pointer_version_accepted_on_read_canonical_on_write() {
+    let oid = "c".repeat(64);
+    let legacy = format!("version https://hawser.github.com/spec/v1\noid sha256:{oid}\nsize 42\n");
+    let parsed = pointer::parse_pointer(&legacy).expect("legacy hawser v1 pointer must parse");
+    assert_eq!(parsed.oid, oid);
+    assert_eq!(parsed.size, 42);
+
+    let formatted = pointer::format_pointer(&oid, 42).expect("format canonical");
+    assert!(formatted.starts_with("version https://git-lfs.github.com/spec/v1\n"));
+}
+
+#[test]
+fn endpoint_url_preserves_query_and_ssh_quoting_preserves_apostrophe() {
+    let auth = auth::LfsEndpointAuth::new(
+        "https://lfs.example.com/repo.git/info/lfs/?token=abc".to_string(),
+        HashMap::new(),
+    );
+    assert_eq!(
+        auth.endpoint_url(&["objects", "batch"]).unwrap(),
+        "https://lfs.example.com/repo.git/info/lfs/objects/batch?token=abc"
+    );
+    assert_eq!(
+        auth.endpoint_url(&["locks", "42", "unlock"]).unwrap(),
+        "https://lfs.example.com/repo.git/info/lfs/locks/42/unlock?token=abc"
+    );
+    assert_eq!(
+        auth::shell_quote_posix_arg("team/o'brien/repo.git"),
+        "'team/o'\\''brien/repo.git'"
+    );
+}
+
+#[test]
+fn smudge_does_not_overwrite_locally_modified_file() {
+    let repo = crate::test_support::git_repo();
+    let git_dir = repo.path().join(".git");
+    let original = b"original-lfs-bytes-12345";
+    let oid = storage::sha256_bytes(original);
+    storage::store_verified_bytes(&git_dir, &oid, Some(original.len() as u64), original)
+        .expect("seed cache");
+
+    // 1. Working tree has a locally modified file (different length & not a pointer): must NOT overwrite.
+    let asset = repo.path().join("assets/hero.bin");
+    fs::create_dir_all(asset.parent().unwrap()).unwrap();
+    fs::write(
+        &asset,
+        b"user uncommitted edits that are longer than original",
+    )
+    .unwrap();
+
+    let outcome = storage::smudge_object_to_worktree(
+        repo.path(),
+        &git_dir,
+        "assets/hero.bin",
+        &oid,
+        original.len() as u64,
+    )
+    .expect("smudge check");
+    assert_eq!(outcome, storage::SmudgeOutcome::SkippedModified);
+    assert_eq!(
+        fs::read(&asset).unwrap(),
+        b"user uncommitted edits that are longer than original"
+    );
+
+    // 2. Working tree has an unchanged placeholder pointer for `oid`: MUST smudge.
+    let ptr = pointer::format_pointer(&oid, original.len() as u64).unwrap();
+    fs::write(&asset, ptr.as_bytes()).unwrap();
+    let outcome2 = storage::smudge_object_to_worktree(
+        repo.path(),
+        &git_dir,
+        "assets/hero.bin",
+        &oid,
+        original.len() as u64,
+    )
+    .expect("smudge placeholder");
+    assert_eq!(outcome2, storage::SmudgeOutcome::Smudged);
+    assert_eq!(fs::read(&asset).unwrap(), original);
+}
+
+#[test]
+fn prune_retains_objects_referenced_by_older_unpushed_commits() {
+    let repo = crate::test_support::git_repo();
+    let git_dir = repo.path().join(".git");
+
+    let old_payload = b"old-commit-lfs-blob";
+    let old_oid = storage::sha256_bytes(old_payload);
+    let new_payload = b"new-commit-lfs-blob";
+    let new_oid = storage::sha256_bytes(new_payload);
+    let orphan_payload = b"truly-unreferenced-lfs-blob";
+    let orphan_oid = storage::sha256_bytes(orphan_payload);
+
+    // Commit 1 references `old_oid`.
+    fs::write(
+        repo.path().join("model.bin"),
+        pointer::format_pointer(&old_oid, old_payload.len() as u64).unwrap(),
+    )
+    .unwrap();
+    crate::test_support::git_in(repo.path(), &["add", "model.bin"]);
+    crate::test_support::git_in(repo.path(), &["commit", "-q", "-m", "v1"]);
+
+    // Commit 2 replaces `model.bin` with `new_oid`.
+    fs::write(
+        repo.path().join("model.bin"),
+        pointer::format_pointer(&new_oid, new_payload.len() as u64).unwrap(),
+    )
+    .unwrap();
+    crate::test_support::git_in(repo.path(), &["add", "model.bin"]);
+    crate::test_support::git_in(repo.path(), &["commit", "-q", "-m", "v2"]);
+
+    // Seed all three objects in `.git/lfs/objects`.
+    storage::store_verified_bytes(
+        &git_dir,
+        &old_oid,
+        Some(old_payload.len() as u64),
+        old_payload,
+    )
+    .unwrap();
+    storage::store_verified_bytes(
+        &git_dir,
+        &new_oid,
+        Some(new_payload.len() as u64),
+        new_payload,
+    )
+    .unwrap();
+    storage::store_verified_bytes(
+        &git_dir,
+        &orphan_oid,
+        Some(orphan_payload.len() as u64),
+        orphan_payload,
+    )
+    .unwrap();
+
+    let repo_path = repo.path().to_string_lossy().into_owned();
+    let mut noop = |_p: &LfsTransferProgress| {};
+    let (_verdict, res) = execute_action_with(
+        &repo_path,
+        &LfsAction::Prune,
+        |_argv| {
+            Ok(crate::harness::PolicyVerdict {
+                status: crate::harness::PolicyStatus::Allowed,
+                checked: true,
+                target: "git lfs prune".into(),
+                rule: String::new(),
+                severity: String::new(),
+                reason: String::new(),
+                demoted: String::new(),
+                task_id: String::new(),
+                grant_id: String::new(),
+                granted_by: String::new(),
+                widened: String::new(),
+                degraded: Vec::new(),
+                detail: String::new(),
+                detail_code: String::new(),
+            })
+        },
+        &mut noop,
+    )
+    .expect("prune should succeed");
+
+    assert_eq!(res.pruned_objects, 1);
+    assert!(
+        storage::has_object(&git_dir, &old_oid),
+        "object from older unpushed commit must be retained"
+    );
+    assert!(
+        storage::has_object(&git_dir, &new_oid),
+        "object from current HEAD must be retained"
+    );
+    assert!(
+        !storage::has_object(&git_dir, &orphan_oid),
+        "truly unreferenced object must be pruned"
+    );
+}
+
+#[test]
+fn batch_upload_rejects_unexpected_response_oid_and_emits_done_on_skipped_rows() {
+    let dir = TempDir::new().expect("tempdir");
+    let git_dir = dir.path().join(".git");
+    let requested_bytes = b"requested-upload-object";
+    let requested_oid = storage::sha256_bytes(requested_bytes);
+    let secret_bytes = b"unrelated-cached-object";
+    let secret_oid = storage::sha256_bytes(secret_bytes);
+
+    storage::store_verified_bytes(
+        &git_dir,
+        &requested_oid,
+        Some(requested_bytes.len() as u64),
+        requested_bytes,
+    )
+    .unwrap();
+    storage::store_verified_bytes(
+        &git_dir,
+        &secret_oid,
+        Some(secret_bytes.len() as u64),
+        secret_bytes,
+    )
+    .unwrap();
+
+    // 1. Malicious server responds with `secret_oid` instead of `requested_oid`.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}/info/lfs");
+    let secret_oid_for_srv = secret_oid.clone();
+    let base_for_srv = base_url.clone();
+    let srv = thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = vec![0u8; 8192];
+            let _ = stream.read(&mut buf);
+            let body = serde_json::json!({
+                "transfer": "basic",
+                "objects": [{
+                    "oid": secret_oid_for_srv,
+                    "size": 23,
+                    "actions": {
+                        "upload": { "href": format!("{base_for_srv}/upload"), "header": {} }
+                    }
+                }]
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.git-lfs+json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    let auth_ctx = loopback_auth(base_url);
+    let specs = vec![batch::BatchObjectSpec {
+        oid: requested_oid.clone(),
+        size: requested_bytes.len() as u64,
+        path: Some("a.bin".into()),
+    }];
+    let mut noop = |_p: &LfsTransferProgress| {};
+    let err = batch::batch_upload(&git_dir, &auth_ctx, &specs, &mut noop)
+        .expect_err("unexpected OID in batch upload response must be rejected");
+    assert!(format!("{err:?}").contains("unexpected object OID"));
+    let _ = srv.join();
+
+    // 2. Server already has the requested object (no `actions`): must emit `done: true`.
+    let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    let base_url2 = format!("http://{addr2}/info/lfs");
+    let req_oid_for_srv = requested_oid.clone();
+    let req_len = requested_bytes.len();
+    let srv2 = thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener2.accept() {
+            let mut buf = vec![0u8; 8192];
+            let _ = stream.read(&mut buf);
+            let body = serde_json::json!({
+                "transfer": "basic",
+                "objects": [{
+                    "oid": req_oid_for_srv,
+                    "size": req_len
+                }]
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.git-lfs+json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    let auth_ctx2 = loopback_auth(base_url2);
+    let mut events: Vec<LfsTransferProgress> = Vec::new();
+    let out = batch::batch_upload(&git_dir, &auth_ctx2, &specs, &mut |p| {
+        events.push(p.clone())
+    })
+    .expect("skipped upload should succeed");
+    assert_eq!(out.skipped_objects, 1);
+    assert!(
+        events.last().is_some_and(|e| e.done && e.objects_done == 1),
+        "final skipped upload row must emit done=true completion event"
+    );
+    let _ = srv2.join();
+}
