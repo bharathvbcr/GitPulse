@@ -18,9 +18,9 @@
 //! object id directly (git allows it there), so it addresses the exact commit
 //! and needs no index at all.
 
-use crate::engine::git_cli::{git_text, validate_repo};
+use crate::engine::git_cli::{git_captured, git_text, validate_repo};
 use crate::engine::git_reader::DiffPayload;
-use crate::engine::git_writer::{repo_mutation_lock, validate_oid};
+use crate::engine::git_writer::{repo_mutation_lock, validate_oid, validate_short_ref_name};
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -78,6 +78,9 @@ pub enum StashAction {
     Pop,
     /// Remove the entry without restoring anything. Destructive.
     Drop,
+    /// Create and switch to a new branch from the stash's base commit, apply
+    /// the entry, and remove it from the stack.
+    Branch,
 }
 
 impl StashAction {
@@ -86,8 +89,22 @@ impl StashAction {
             StashAction::Apply => "apply",
             StashAction::Pop => "pop",
             StashAction::Drop => "drop",
+            StashAction::Branch => "branch",
         }
     }
+}
+
+/// Optional flags for [`run_action_with_options`].
+///
+/// Kept separate from [`StashAction`] so the enum stays a simple wire tag while
+/// callers can opt into `--index` restoration or supply a branch name for
+/// [`StashAction::Branch`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StashActionOptions {
+    /// Pass `--index` when applying or popping so staged changes stay staged.
+    pub restore_index: bool,
+    /// Target branch name for [`StashAction::Branch`].
+    pub branch_name: Option<String>,
 }
 
 /// Splits git's stash subject into its branch and the human message.
@@ -386,20 +403,59 @@ pub fn show(repo_path: &str, oid: &str) -> Result<DiffPayload, CommandError> {
 /// line. `apply` is addressed by object id (git accepts one there) and the
 /// index-only verbs by selector, after the selector has been proven to still
 /// hold `oid`.
-pub fn action_argv<'a>(action: StashAction, selector: &'a str, oid: &'a str) -> Vec<&'a str> {
+pub fn action_argv<'a>(
+    action: StashAction,
+    selector: &'a str,
+    oid: &'a str,
+    options: &'a StashActionOptions,
+) -> Vec<&'a str> {
     match action {
-        StashAction::Apply => vec!["git", "stash", "apply", oid],
-        StashAction::Pop => vec!["git", "stash", "pop", selector],
+        StashAction::Apply => {
+            if options.restore_index {
+                vec!["git", "stash", "apply", "--index", oid]
+            } else {
+                vec!["git", "stash", "apply", oid]
+            }
+        }
+        StashAction::Pop => {
+            if options.restore_index {
+                vec!["git", "stash", "pop", "--index", selector]
+            } else {
+                vec!["git", "stash", "pop", selector]
+            }
+        }
         StashAction::Drop => vec!["git", "stash", "drop", selector],
+        StashAction::Branch => {
+            let branch_name = options.branch_name.as_deref().unwrap_or("");
+            vec!["git", "stash", "branch", branch_name, selector]
+        }
     }
 }
 
-/// Applies, pops, or drops the entry at `index`, which the caller asserts
-/// currently holds `expected_oid`.
+/// Validates the branch name supplied to [`StashAction::Branch`].
 ///
-/// `judge` sees the exact argv about to run and is called under the repository
-/// lock, after the index has been re-verified — so the gate cannot approve a
-/// line computed from a stack that has since moved.
+/// Runs both our unqualified ref validator (blocking DWIM decoys and reserved
+/// prefixes) and `git check-ref-format --branch` so invalid names fail before
+/// touching the working tree or stash stack.
+fn validate_branch_name(repo: &Path, raw: Option<&str>) -> Result<String, CommandError> {
+    let name = raw.map(str::trim).unwrap_or("");
+    if name.is_empty() {
+        return Err("Branch name is required.".into());
+    }
+    validate_short_ref_name(name)?;
+    let check = git_captured(repo, &["check-ref-format", "--branch", name])?;
+    if !check.success {
+        return Err(format!("Invalid branch name '{name}'.").into());
+    }
+    Ok(name.to_string())
+}
+
+/// Applies, pops, drops, or branches from the entry at `index`, which the
+/// caller asserts currently holds `expected_oid`.
+///
+/// Uses default [`StashActionOptions`] (`restore_index: false`,
+/// `branch_name: None`). Use [`run_action_with_options`] to pass `--index` or a
+/// branch name.
 pub fn run_action_with<J, V>(
     repo_path: &str,
     action: StashAction,
@@ -410,8 +466,39 @@ pub fn run_action_with<J, V>(
 where
     J: FnOnce(&[&str]) -> Result<V, CommandError>,
 {
+    run_action_with_options(
+        repo_path,
+        action,
+        index,
+        expected_oid,
+        StashActionOptions::default(),
+        judge,
+    )
+}
+
+/// Applies, pops, drops, or branches from the entry at `index`, which the
+/// caller asserts currently holds `expected_oid`, honoring `options`.
+///
+/// `judge` sees the exact argv about to run and is called under the repository
+/// lock, after the index has been re-verified — so the gate cannot approve a
+/// line computed from a stack that has since moved.
+pub fn run_action_with_options<J, V>(
+    repo_path: &str,
+    action: StashAction,
+    index: usize,
+    expected_oid: &str,
+    mut options: StashActionOptions,
+    judge: J,
+) -> Result<(V, String), CommandError>
+where
+    J: FnOnce(&[&str]) -> Result<V, CommandError>,
+{
     let repo = validate_repo(repo_path)?;
     validate_oid(expected_oid)?;
+    if action == StashAction::Branch {
+        let valid_branch = validate_branch_name(&repo, options.branch_name.as_deref())?;
+        options.branch_name = Some(valid_branch);
+    }
     let lock = repo_mutation_lock(&repo);
     let _guard = lock
         .lock()
@@ -443,7 +530,16 @@ where
         )));
     }
 
-    let argv = action_argv(action, &entry.selector, &entry.oid);
+    if action == StashAction::Branch {
+        let branch_name = options.branch_name.as_deref().unwrap_or("");
+        let branch_ref = format!("refs/heads/{branch_name}");
+        let exists = git_captured(&repo, &["rev-parse", "--verify", "--quiet", &branch_ref])?;
+        if exists.success {
+            return Err(format!("Branch '{branch_name}' already exists.").into());
+        }
+    }
+
+    let argv = action_argv(action, &entry.selector, &entry.oid, &options);
     let verdict = judge(&argv)?;
     let output = match action {
         StashAction::Apply => git_text(repo.as_path(), &argv[1..])?,
@@ -452,7 +548,13 @@ where
             verify_dropped_entry(repo.as_path(), action, &entry.oid, &output)?;
             output
         }
-        StashAction::Pop => pop_entry(repo.as_path(), index, entry)?,
+        StashAction::Pop => pop_entry(repo.as_path(), index, entry, options.restore_index)?,
+        StashAction::Branch => branch_entry(
+            repo.as_path(),
+            index,
+            entry,
+            options.branch_name.as_deref().unwrap_or(""),
+        )?,
     };
     Ok((verdict, output))
 }
@@ -466,16 +568,21 @@ where
 ///
 /// 1. The index is re-resolved right before touching anything; a different
 ///    oid there refuses with nothing applied and nothing dropped.
-/// 2. `git stash apply <oid>` applies the confirmed entry itself, by object id,
-///    so it cannot hit the wrong one. A failure (a conflict) drops nothing, as
-///    `pop` itself does not.
+/// 2. `git stash apply [--index] <oid>` applies the confirmed entry itself, by
+///    object id, so it cannot hit the wrong one. A failure (a conflict, or an
+///    index conflict under `--index`) drops nothing, as `pop` itself does not.
 /// 3. Only then the verified drop: the entry git removes must be the confirmed
 ///    one, or it is stored back and the error says the confirmed changes were
 ///    applied.
 ///
-/// The gate judges the line the user confirmed (`git stash pop <selector>`);
+/// The gate judges the line the user confirmed (`git stash pop [--index] <selector>`);
 /// together the two steps are exactly its effect.
-fn pop_entry(repo: &Path, index: usize, entry: &StashEntry) -> Result<String, CommandError> {
+fn pop_entry(
+    repo: &Path,
+    index: usize,
+    entry: &StashEntry,
+    restore_index: bool,
+) -> Result<String, CommandError> {
     let held = git_text(repo, &["rev-parse", "--verify", "--quiet", &entry.selector])
         .map(|text| text.trim().to_string())
         .unwrap_or_default();
@@ -485,7 +592,11 @@ fn pop_entry(repo: &Path, index: usize, entry: &StashEntry) -> Result<String, Co
              {STALE_STACK_HINT}"
         )));
     }
-    let applied = git_text(repo, &["stash", "apply", &entry.oid])?;
+    let applied = if restore_index {
+        git_text(repo, &["stash", "apply", "--index", &entry.oid])?
+    } else {
+        git_text(repo, &["stash", "apply", &entry.oid])?
+    };
     let dropped = git_text(repo, &["stash", "drop", &entry.selector]).map_err(|e| {
         e.wrap(|e| {
             format!(
@@ -497,6 +608,28 @@ fn pop_entry(repo: &Path, index: usize, entry: &StashEntry) -> Result<String, Co
     })?;
     verify_dropped_entry(repo, StashAction::Pop, &entry.oid, &dropped)?;
     Ok(format!("{applied}{dropped}"))
+}
+
+/// `git stash branch <branch_name> <selector>`, re-verifying the selector
+/// immediately before running and verifying the dropped entry afterward.
+fn branch_entry(
+    repo: &Path,
+    index: usize,
+    entry: &StashEntry,
+    branch_name: &str,
+) -> Result<String, CommandError> {
+    let held = git_text(repo, &["rev-parse", "--verify", "--quiet", &entry.selector])
+        .map(|text| text.trim().to_string())
+        .unwrap_or_default();
+    if !held.eq_ignore_ascii_case(&entry.oid) {
+        return Err(stale(format!(
+            "Stash entry {index} changed after it was listed. Nothing was branched or dropped. \
+             {STALE_STACK_HINT}"
+        )));
+    }
+    let output = git_text(repo, &["stash", "branch", branch_name, &entry.selector])?;
+    verify_dropped_entry(repo, StashAction::Branch, &entry.oid, &output)?;
+    Ok(output)
 }
 
 /// The object id git printed for the entry it just removed, from
@@ -555,7 +688,7 @@ fn verify_dropped_entry(
             e.message()
         ),
     };
-    let applied = if action == StashAction::Pop {
+    let applied = if matches!(action, StashAction::Pop | StashAction::Branch) {
         format!(
             " The confirmed entry's changes WERE applied to the working tree, and {expected_oid} \
              is still on the stack."
@@ -1187,6 +1320,333 @@ mod tests {
                 ]
             );
         }
+        fn stash_with_staged_and_unstaged(path: &Path) -> String {
+            std::fs::write(path.join("b.txt"), "base b\n").unwrap();
+            git(path, &["add", "b.txt"]);
+            git(path, &["commit", "-m", "add b"]);
+
+            std::fs::write(path.join("a.txt"), "staged change\n").unwrap();
+            git(path, &["add", "a.txt"]);
+            std::fs::write(path.join("b.txt"), "unstaged change\n").unwrap();
+            git(path, &["stash", "push", "-m", "staged and unstaged"]);
+            git(path, &["rev-parse", "refs/stash"])
+        }
+
+        #[test]
+        fn apply_with_restore_index_preserves_staged_vs_unstaged_and_judges_index_flag() {
+            let dir = repo_with_base();
+            let path = dir.path();
+            let oid = stash_with_staged_and_unstaged(path);
+            let mut judged: Vec<String> = Vec::new();
+            run_action_with_options(
+                path.to_str().unwrap(),
+                StashAction::Apply,
+                0,
+                &oid,
+                StashActionOptions {
+                    restore_index: true,
+                    branch_name: None,
+                },
+                |argv| {
+                    judged = argv.iter().map(|s| (*s).to_string()).collect();
+                    Ok(())
+                },
+            )
+            .expect("apply --index");
+
+            assert_eq!(judged, vec!["git", "stash", "apply", "--index", &oid]);
+            assert!(
+                git(path, &["diff", "--cached", "--name-only"]).contains("a.txt"),
+                "staged file must remain staged"
+            );
+            assert!(
+                !git(path, &["diff", "--cached", "--name-only"]).contains("b.txt"),
+                "unstaged file must not be staged"
+            );
+            assert!(
+                git(path, &["diff", "--name-only"]).contains("b.txt"),
+                "unstaged file must remain unstaged"
+            );
+            assert_eq!(oids(path), vec![oid], "apply keeps entry on stack");
+        }
+
+        #[test]
+        fn pop_with_restore_index_preserves_staged_vs_unstaged_and_judges_index_flag() {
+            let dir = repo_with_base();
+            let path = dir.path();
+            let oid = stash_with_staged_and_unstaged(path);
+            let mut judged: Vec<String> = Vec::new();
+            run_action_with_options(
+                path.to_str().unwrap(),
+                StashAction::Pop,
+                0,
+                &oid,
+                StashActionOptions {
+                    restore_index: true,
+                    branch_name: None,
+                },
+                |argv| {
+                    judged = argv.iter().map(|s| (*s).to_string()).collect();
+                    Ok(())
+                },
+            )
+            .expect("pop --index");
+
+            assert_eq!(judged, vec!["git", "stash", "pop", "--index", "stash@{0}"]);
+            assert!(
+                git(path, &["diff", "--cached", "--name-only"]).contains("a.txt"),
+                "staged file must remain staged"
+            );
+            assert!(
+                !git(path, &["diff", "--cached", "--name-only"]).contains("b.txt"),
+                "unstaged file must not be staged"
+            );
+            assert!(
+                git(path, &["diff", "--name-only"]).contains("b.txt"),
+                "unstaged file must remain unstaged"
+            );
+            assert!(oids(path).is_empty(), "pop removes entry from stack");
+        }
+
+        #[test]
+        fn pop_with_restore_index_keeps_stash_when_index_conflicts() {
+            let dir = repo_with_base();
+            let path = dir.path();
+            let oid = stash_with_staged_and_unstaged(path);
+            // Stage a conflicting change on a.txt so `git stash apply --index` fails.
+            std::fs::write(path.join("a.txt"), "conflicting staged edit\n").unwrap();
+            git(path, &["add", "a.txt"]);
+
+            let result = run_action_with_options(
+                path.to_str().unwrap(),
+                StashAction::Pop,
+                0,
+                &oid,
+                StashActionOptions {
+                    restore_index: true,
+                    branch_name: None,
+                },
+                |_| Ok(()),
+            );
+            assert!(
+                result.is_err(),
+                "index conflict under --index must return an error"
+            );
+            assert_eq!(
+                oids(path),
+                vec![oid],
+                "stash entry must not be dropped when apply --index fails"
+            );
+        }
+
+        #[test]
+        fn branch_creates_branch_applies_changes_and_pops_verified_stash() {
+            let dir = repo_with_base();
+            let path = dir.path();
+            let oid = stash_with_staged_and_unstaged(path);
+            let mut judged: Vec<String> = Vec::new();
+            run_action_with_options(
+                path.to_str().unwrap(),
+                StashAction::Branch,
+                0,
+                &oid,
+                StashActionOptions {
+                    restore_index: false,
+                    branch_name: Some("  feature/from-stash  ".to_string()),
+                },
+                |argv| {
+                    judged = argv.iter().map(|s| (*s).to_string()).collect();
+                    Ok(())
+                },
+            )
+            .expect("stash branch");
+
+            assert_eq!(
+                judged,
+                vec!["git", "stash", "branch", "feature/from-stash", "stash@{0}"]
+            );
+            assert_eq!(
+                git(path, &["branch", "--show-current"]),
+                "feature/from-stash"
+            );
+            assert!(
+                git(path, &["diff", "--cached", "--name-only"]).contains("a.txt"),
+                "staged file is restored on new branch"
+            );
+            assert!(
+                git(path, &["diff", "--name-only"]).contains("b.txt"),
+                "unstaged file is restored on new branch"
+            );
+            assert!(oids(path).is_empty(), "branch removes verified stash entry");
+        }
+
+        #[test]
+        fn branch_rejects_blank_invalid_and_existing_branch_names_without_mutating() {
+            let dir = repo_with_base();
+            let path = dir.path();
+            stash_of(path, "wip", "wip");
+            let oid = git(path, &["rev-parse", "refs/stash"]);
+
+            for bad in [
+                None,
+                Some(""),
+                Some("   "),
+                Some("refs/heads/decoy"),
+                Some("-flag"),
+                Some("bad..name"),
+                Some("has space"),
+                Some("main"),
+            ] {
+                let err = run_action_with_options(
+                    path.to_str().unwrap(),
+                    StashAction::Branch,
+                    0,
+                    &oid,
+                    StashActionOptions {
+                        restore_index: false,
+                        branch_name: bad.map(str::to_string),
+                    },
+                    |_| Ok(()),
+                )
+                .expect_err(&format!("expected rejection for {bad:?}"));
+                assert!(!err.message().is_empty());
+            }
+            assert_eq!(git(path, &["branch", "--show-current"]), "main");
+            assert_eq!(oids(path), vec![oid], "stash stack must remain untouched");
+        }
+
+        #[test]
+        fn branch_rejects_stale_oid_and_raced_stack_with_stale_stash_error() {
+            let dir = repo_with_base();
+            let path = dir.path();
+            stash_of(path, "confirmed", "confirmed work");
+            let confirmed = git(path, &["rev-parse", "refs/stash"]);
+
+            // Wrong OID before lock check.
+            let stale_err = run_action_with_options(
+                path.to_str().unwrap(),
+                StashAction::Branch,
+                0,
+                "0000000000000000000000000000000000000000",
+                StashActionOptions {
+                    restore_index: false,
+                    branch_name: Some("never-created".to_string()),
+                },
+                |_| Ok(()),
+            )
+            .expect_err("stale oid must fail");
+            assert_eq!(stale_err.kind(), crate::ipc_error::IpcErrorKind::StaleStash);
+
+            // Raced push while gate is judging.
+            let raced_err = run_action_with_options(
+                path.to_str().unwrap(),
+                StashAction::Branch,
+                0,
+                &confirmed,
+                StashActionOptions {
+                    restore_index: false,
+                    branch_name: Some("raced-branch".to_string()),
+                },
+                |_| {
+                    stash_of(path, "intruder", "outside work");
+                    Ok(())
+                },
+            )
+            .expect_err("raced stack must fail");
+            assert_eq!(raced_err.kind(), crate::ipc_error::IpcErrorKind::StaleStash);
+            assert_eq!(git(path, &["branch", "--show-current"]), "main");
+            assert_eq!(
+                git(path, &["branch", "--list", "raced-branch"]),
+                "",
+                "raced branch must not be created"
+            );
+            assert_eq!(oids(path).len(), 2, "both stash entries must survive");
+        }
+
+        #[test]
+        fn repeated_run_timings_for_apply_pop_and_branch() {
+            use std::time::Instant;
+            const RUNS: usize = 5;
+
+            fn stats(mut samples_ms: Vec<f64>) -> (f64, f64, f64) {
+                samples_ms.sort_by(|a, b| a.total_cmp(b));
+                let median = samples_ms[samples_ms.len() / 2];
+                let min = samples_ms[0];
+                let max = samples_ms[samples_ms.len() - 1];
+                (median, min, max)
+            }
+
+            let mut apply_ms = Vec::with_capacity(RUNS);
+            let mut pop_ms = Vec::with_capacity(RUNS);
+            let mut branch_ms = Vec::with_capacity(RUNS);
+
+            for i in 0..RUNS {
+                // Apply --index
+                let dir = repo_with_base();
+                let path = dir.path();
+                let oid = stash_with_staged_and_unstaged(path);
+                let t0 = Instant::now();
+                run_action_with_options(
+                    path.to_str().unwrap(),
+                    StashAction::Apply,
+                    0,
+                    &oid,
+                    StashActionOptions {
+                        restore_index: true,
+                        branch_name: None,
+                    },
+                    |_| Ok(()),
+                )
+                .expect("apply --index");
+                apply_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+
+                // Pop --index
+                let dir = repo_with_base();
+                let path = dir.path();
+                let oid = stash_with_staged_and_unstaged(path);
+                let t0 = Instant::now();
+                run_action_with_options(
+                    path.to_str().unwrap(),
+                    StashAction::Pop,
+                    0,
+                    &oid,
+                    StashActionOptions {
+                        restore_index: true,
+                        branch_name: None,
+                    },
+                    |_| Ok(()),
+                )
+                .expect("pop --index");
+                pop_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+
+                // Branch
+                let dir = repo_with_base();
+                let path = dir.path();
+                let oid = stash_with_staged_and_unstaged(path);
+                let t0 = Instant::now();
+                run_action_with_options(
+                    path.to_str().unwrap(),
+                    StashAction::Branch,
+                    0,
+                    &oid,
+                    StashActionOptions {
+                        restore_index: false,
+                        branch_name: Some(format!("bench-branch-{i}")),
+                    },
+                    |_| Ok(()),
+                )
+                .expect("branch");
+                branch_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            }
+
+            let (a_med, a_min, a_max) = stats(apply_ms);
+            let (p_med, p_min, p_max) = stats(pop_ms);
+            let (b_med, b_min, b_max) = stats(branch_ms);
+            eprintln!(
+                "BENCHMARK ({RUNS} runs): apply_index median={a_med:.2}ms spread=[{a_min:.2}..{a_max:.2}]ms | pop_index median={p_med:.2}ms spread=[{p_min:.2}..{p_max:.2}]ms | branch median={b_med:.2}ms spread=[{b_min:.2}..{b_max:.2}]ms"
+            );
+            assert!(a_med > 0.0 && p_med > 0.0 && b_med > 0.0);
+        }
     }
 
     #[test]
@@ -1194,17 +1654,40 @@ mod tests {
         // `git stash drop <oid>` is rejected by git outright, so the verbs that
         // remove an entry must use the selector — which is only safe because
         // the selector is re-verified against the oid first.
+        let default_opts = StashActionOptions::default();
         assert_eq!(
-            action_argv(StashAction::Apply, "stash@{2}", "deadbeef"),
+            action_argv(StashAction::Apply, "stash@{2}", "deadbeef", &default_opts),
             vec!["git", "stash", "apply", "deadbeef"]
         );
         assert_eq!(
-            action_argv(StashAction::Pop, "stash@{2}", "deadbeef"),
+            action_argv(StashAction::Pop, "stash@{2}", "deadbeef", &default_opts),
             vec!["git", "stash", "pop", "stash@{2}"]
         );
         assert_eq!(
-            action_argv(StashAction::Drop, "stash@{2}", "deadbeef"),
+            action_argv(StashAction::Drop, "stash@{2}", "deadbeef", &default_opts),
             vec!["git", "stash", "drop", "stash@{2}"]
+        );
+
+        let index_opts = StashActionOptions {
+            restore_index: true,
+            branch_name: None,
+        };
+        assert_eq!(
+            action_argv(StashAction::Apply, "stash@{2}", "deadbeef", &index_opts),
+            vec!["git", "stash", "apply", "--index", "deadbeef"]
+        );
+        assert_eq!(
+            action_argv(StashAction::Pop, "stash@{2}", "deadbeef", &index_opts),
+            vec!["git", "stash", "pop", "--index", "stash@{2}"]
+        );
+
+        let branch_opts = StashActionOptions {
+            restore_index: false,
+            branch_name: Some("feat/from-stash".to_string()),
+        };
+        assert_eq!(
+            action_argv(StashAction::Branch, "stash@{2}", "deadbeef", &branch_opts),
+            vec!["git", "stash", "branch", "feat/from-stash", "stash@{2}"]
         );
     }
 }

@@ -5179,7 +5179,7 @@ pub fn validate_agent_ref_name(name: &str) -> Result<(), CommandError> {
 
 /// Validates an unqualified branch/tag name where Git will prepend
 /// `refs/heads/` or `refs/tags/`, preventing `refs/heads/refs/...` DWIM decoys.
-fn validate_short_ref_name(name: &str) -> Result<(), CommandError> {
+pub(crate) fn validate_short_ref_name(name: &str) -> Result<(), CommandError> {
     validate_agent_ref_name(name)?;
     if name == "refs"
         || name.starts_with("refs/")

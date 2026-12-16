@@ -42,7 +42,12 @@ import { autoInit } from "../codeintel/autoInit";
 import { liveIndex } from "../codeintel/liveIndex";
 import { familyFromCommonDir } from "../repos/repoFamily";
 import { noteActiveCheckout } from "../repos/stackState";
-import { type StashAction, type StashEntry, type StashSaveOptions } from "../repos/stash";
+import {
+  type StashAction,
+  type StashActionOptions,
+  type StashEntry,
+  type StashSaveOptions,
+} from "../repos/stash";
 import type { MergeMode } from "../branches/mergeSelection";
 import {
   parseGitPreflight,
@@ -162,7 +167,7 @@ export type {
 };
 export type { BranchInfo, TagInfo, ViewTab };
 export type { OperationAction, OperationState, RepoOperation };
-export type { StashAction, StashEntry, RemoteChange, SubmoduleChange };
+export type { StashAction, StashActionOptions, StashEntry, RemoteChange, SubmoduleChange };
 export type { WatchState };
 export type { BulkRunReport, WorkspaceWip };
 export type { RepoFacts };
@@ -913,13 +918,19 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         (path) => invokeFn("cmd_delete_branch", { repoPath: path, branchName, force }),
         { target, facet: "branches", expected: handled ? () => true : undefined },
       ),
-    stashAction: async (action: StashAction, entry: StashEntry) =>
+    stashAction: async (
+      action: StashAction,
+      entry: StashEntry,
+      options?: StashActionOptions,
+    ) =>
       runMutating(`stash-${action}`, entry.selector, (path) =>
         invokeFn("cmd_stash_action", {
           repoPath: path,
           action,
           index: entry.index,
           expectedOid: entry.oid,
+          ...(options?.restoreIndex !== undefined ? { restoreIndex: options.restoreIndex } : {}),
+          ...(options?.branchName !== undefined ? { branchName: options.branchName } : {}),
         }),
       ),
     stashShow: async (oid: string): Promise<DiffPayload> => {

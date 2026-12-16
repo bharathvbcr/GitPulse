@@ -133,4 +133,20 @@ describe("RepoPanel submodules", () => {
     expect(source).toContain('<LazyView load={loadCodeViewer} name="Stash preview"');
     expect(source).not.toContain('import CodeViewer from "./files/CodeViewer.svelte"');
   });
+
+  it("exposes Restore staged state (--index) toggle and per-entry Create branch inline form, and resets both on repo switch", () => {
+    expect(source).toContain('label="Restore staged state (--index)"');
+    expect(source).toContain("checked={restoreIndex}");
+    expect(source).toContain('action === "apply" || action === "pop" ? { restoreIndex } : undefined');
+    expect(source).toContain("toggleBranchFromStash");
+    expect(source).toContain("submitBranchFromStash");
+    expect(source).toContain('repoStore.stashAction("branch", entry, { branchName })');
+    const resetBlock = source.slice(
+      source.indexOf("function resetForRepository"),
+      source.indexOf("if (!path)"),
+    );
+    expect(resetBlock).toContain("restoreIndex = false;");
+    expect(resetBlock).toContain("branchingStashKey = null;");
+    expect(resetBlock).toContain('stashBranchName = "";');
+  });
 });

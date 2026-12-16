@@ -67,9 +67,17 @@ export function parseStashList(value: unknown): StashList {
 }
 
 /** Mirrors the Rust `StashAction` under `rename_all = "lowercase"`. */
-export type StashAction = "apply" | "pop" | "drop";
+export type StashAction = "apply" | "pop" | "drop" | "branch";
 
 export const STASH_ACTIONS: readonly StashAction[] = ["apply", "pop", "drop"];
+
+/** Optional flags forwarded to `cmd_stash_action`. */
+export interface StashActionOptions {
+  /** Pass `--index` on apply/pop to restore staged vs. unstaged state. */
+  restoreIndex?: boolean;
+  /** Target branch name for `"branch"`. */
+  branchName?: string;
+}
 
 /** Button text. Named so each control stands alone out of context. */
 export function stashActionLabel(action: StashAction): string {
@@ -80,6 +88,8 @@ export function stashActionLabel(action: StashAction): string {
       return "Apply & remove";
     case "drop":
       return "Delete";
+    case "branch":
+      return "Create branch";
   }
 }
 
@@ -98,6 +108,8 @@ export function stashActionConsequence(action: StashAction): string {
       return "Restores these changes into your working tree and removes the stash entry.";
     case "drop":
       return "Deletes this stash entry without restoring anything. The changes it holds are not recoverable from Waylode.";
+    case "branch":
+      return "Creates a new branch from this stash's base commit, restores its changes, and removes the stash entry.";
   }
 }
 

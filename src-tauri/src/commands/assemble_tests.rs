@@ -506,6 +506,8 @@ fn a_stale_stash_refusal_is_typed_and_its_text_is_the_engines() {
         StashAction::Drop,
         3,
         "abcdef12".to_string(),
+        None,
+        None,
     ))
     .expect_err("the command refuses");
     assert_eq!(error.kind, crate::ipc_error::IpcErrorKind::StaleStash);

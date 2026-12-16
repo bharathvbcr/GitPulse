@@ -4133,6 +4133,45 @@ describe("repoStore stash actions", () => {
     expect(outcome.error).toContain("Nothing is stashed");
   });
 
+  it("forwards restoreIndex and branchName options to cmd_stash_action", async () => {
+    const calls: Record<string, unknown>[] = [];
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_stash_action: async (_cmd, args) => {
+          calls.push(args ?? {});
+          return { policy: null, output: "ok" } as never;
+        },
+      }),
+    );
+    await store.openRepo("/r/a");
+    await store.stashAction("apply", entry, { restoreIndex: true });
+    await store.stashAction("pop", entry, { restoreIndex: true });
+    await store.stashAction("branch", entry, { branchName: "feat/from-stash" });
+    expect(calls).toEqual([
+      {
+        repoPath: "/r/a",
+        action: "apply",
+        index: 2,
+        expectedOid: "deadbeef",
+        restoreIndex: true,
+      },
+      {
+        repoPath: "/r/a",
+        action: "pop",
+        index: 2,
+        expectedOid: "deadbeef",
+        restoreIndex: true,
+      },
+      {
+        repoPath: "/r/a",
+        action: "branch",
+        index: 2,
+        expectedOid: "deadbeef",
+        branchName: "feat/from-stash",
+      },
+    ]);
+  });
+
   it("surfaces the backend's stale-stack refusal instead of swallowing it", async () => {
     const { store } = makeStore(
       makeInvoke({

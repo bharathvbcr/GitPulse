@@ -94,6 +94,9 @@
   let stashMessage = $state("");
   let includeUntracked = $state(true);
   let keepIndex = $state(false);
+  let restoreIndex = $state(false);
+  let branchingStashKey = $state<string | null>(null);
+  let stashBranchName = $state("");
   /** Stash only the ticked paths instead of the whole working tree. */
   let stashSelectedOnly = $state(false);
   let stashPaths = $state<string[]>([]);
@@ -156,6 +159,9 @@
     stashMessage = "";
     includeUntracked = true;
     keepIndex = false;
+    restoreIndex = false;
+    branchingStashKey = null;
+    stashBranchName = "";
     stashSelectedOnly = false;
     stashPaths = [];
     pullStrategy = "config";
@@ -314,7 +320,39 @@
       armed = { kind: "stash", key, action, entryKey };
       return;
     }
-    void run(key, () => repoStore.stashAction(action, entry));
+    const options =
+      action === "apply" || action === "pop" ? { restoreIndex } : undefined;
+    void run(key, () => repoStore.stashAction(action, entry, options));
+  }
+
+  function toggleBranchFromStash(entry: StashEntry) {
+    const entryKey = stashEntryKey(entry);
+    armed = null;
+    if (branchingStashKey === entryKey) {
+      branchingStashKey = null;
+      stashBranchName = "";
+      return;
+    }
+    branchingStashKey = entryKey;
+    stashBranchName = "";
+  }
+
+  async function submitBranchFromStash(entry: StashEntry) {
+    const branchName = stashBranchName.trim();
+    if (!branchName) {
+      toastStore.error("Enter a branch name.");
+      return;
+    }
+    const entryKey = stashEntryKey(entry);
+    const path = repoPath;
+    await run(`stash-branch-${entryKey}`, async () => {
+      const outcome = await repoStore.stashAction("branch", entry, { branchName });
+      if (outcome.ok && repoPath === path && branchingStashKey === entryKey) {
+        branchingStashKey = null;
+        stashBranchName = "";
+      }
+      return outcome;
+    });
   }
 
   function activateRemote(change: RemoteChange) {
@@ -830,6 +868,14 @@
       {:else if stashEntries.length === 0}
         <EmptyState icon={Archive} title="No stashed changes" compact />
       {:else}
+        <div class="mb-2 flex flex-wrap items-center gap-3 text-meta text-textSecondary">
+          <Checkbox
+            label="Restore staged state (--index)"
+            checked={restoreIndex}
+            disabled={busy !== null}
+            onchange={(next) => (restoreIndex = next)}
+          />
+        </div>
         <ul class="space-y-2">
           {#each stashEntries as entry (stashEntryKey(entry))}
             <li class="rounded-xl border border-edgeSoft px-3 py-2">
@@ -856,6 +902,18 @@
                     <span>{isArmed ? `Confirm: ${stashActionLabel(action)}` : stashActionLabel(action)}</span>
                   </button>
                 {/each}
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-size="sm"
+                  disabled={busy !== null}
+                  aria-expanded={branchingStashKey === stashEntryKey(entry)}
+                  title={stashActionConsequence("branch")}
+                  onclick={() => toggleBranchFromStash(entry)}
+                >
+                  {#if busy === `stash-branch-${stashEntryKey(entry)}`}<Loader2 size={11} class="animate-spin" />{/if}
+                  <span>{stashActionLabel("branch")}</span>
+                </button>
                 {#if armed?.kind === "stash" && armed.entryKey === stashEntryKey(entry)}
                   <button type="button" class="gp-btn" data-size="sm" onclick={() => (armed = null)}>
                     Cancel
@@ -866,6 +924,45 @@
                 <p class="mt-1.5 text-meta leading-relaxed text-danger">
                   {stashActionConsequence(armed.action)}
                 </p>
+              {/if}
+              {#if branchingStashKey === stashEntryKey(entry)}
+                <form
+                  class="mt-2 flex flex-wrap items-center gap-1.5"
+                  onsubmit={(event) => {
+                    event.preventDefault();
+                    void submitBranchFromStash(entry);
+                  }}
+                >
+                  <input
+                    class="gp-field min-w-40 flex-1"
+                    bind:value={stashBranchName}
+                    maxlength={256}
+                    placeholder="New branch name"
+                    aria-label="New branch name"
+                    disabled={busy !== null}
+                  />
+                  <button
+                    type="submit"
+                    class="gp-btn"
+                    data-size="sm"
+                    data-variant="primary"
+                    disabled={busy !== null || !stashBranchName.trim()}
+                  >
+                    Create
+                  </button>
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-size="sm"
+                    disabled={busy !== null}
+                    onclick={() => {
+                      branchingStashKey = null;
+                      stashBranchName = "";
+                    }}
+                  >
+                    Cancel
+                  </button>
+                </form>
               {/if}
               {#if previewKey === stashEntryKey(entry)}
                 <div class="mt-3" aria-label="Stash preview">
