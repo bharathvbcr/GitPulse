@@ -173,18 +173,14 @@ describe("ci:local mirrors the workflows it stands in for", () => {
     expect(skipReason(webkit!, "linux")).toMatch(/needs darwin/);
   });
 
-  it("gates vendored crates on local edits, never on upstream drift alone", () => {
-    // Bare `--check` fails whenever DevCouncil commits, with no change here,
-    // so it is the post-refresh question, not a gate. CI and this runner both
-    // run the edit check, through the same script so they cannot diverge.
+  it("no longer carries vendoring scripts or a vendor-edits gate", () => {
     const scripts = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"))
       .scripts as Record<string, string>;
-    expect(scripts["check:vendor-edits"]).toBe("node scripts/vendor-crates.mjs --check --allow-drift");
-    expect(scripts["vendor:check"]).toBe("node scripts/vendor-crates.mjs --check");
-    expect(workflow("ci.yml")).toContain("bun run check:vendor-edits");
-    const gate = GATES.find((g) => g.id === "vendor-edits");
-    expect(gate && commandLine(gate)).toBe("bun run check:vendor-edits");
-    expect(gate?.local).toBeUndefined();
+    expect(scripts["check:vendor-edits"]).toBeUndefined();
+    expect(scripts["vendor:check"]).toBeUndefined();
+    expect(scripts["vendor"]).toBeUndefined();
+    expect(workflow("ci.yml")).not.toContain("bun run check:vendor-edits");
+    expect(GATES.find((g) => g.id === "vendor-edits")).toBeUndefined();
   });
 
   it("gates the design rules in strict mode, through a package.json script that exists", () => {

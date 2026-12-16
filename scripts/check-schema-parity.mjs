@@ -59,7 +59,7 @@ import { fileURLToPath } from "node:url";
 import { formatUsage, wantsHelp } from "./usage.mjs";
 import { readCliSchema } from "./check-vendor-schema.mjs";
 import { DEFAULT_TIMEOUT_MS, SERVER_BIN, probeServer, resolveOnPath } from "./check-mcp-install.mjs";
-import { failOnGitBound, findSibling } from "./vendor-crates.mjs";
+import { failOnGitBound, findSibling, readLockedCrateRev, resolveLockedCrateFile } from "./locked-crates.mjs";
 
 const LEGACY_SERVER_BIN = "gitpulse-mcp";
 const DEFAULT_LEGACY_APP = "/Applications/GitPulse.app";
@@ -85,7 +85,7 @@ export const SCHEMAS = Object.freeze({
  */
 
 const OWNER_PREFIX = "rust";
-const VENDORED_PREFIX = path.join("src-tauri", "vendored");
+const LOCKED_SERVE_CONTRACT = path.join("packages", "manvi-contracts", "serve.ops.schema.json");
 const ALL_KEYS = /** @type {SchemaKey[]} */ (Object.keys(SCHEMAS));
 
 /**
@@ -365,19 +365,13 @@ export function toolNamesRowAt(devcouncil, rev, run = spawnSync) {
 }
 
 /**
- * The DevCouncil commit GitPulse vendored devmap-query at: devmap-serve is not
- * vendored, and devmap-query is the crate its tools call into.
+ * The DevCouncil commit GitPulse locked devmap-query at in Cargo.lock:
+ * devmap-serve is not linked, and devmap-query is the crate its tools call into.
  *
  * @returns {string | null}
  */
 export function vendoredDevmapRev() {
-  try {
-    const manifest = JSON.parse(readFileSync(path.join(REPO_ROOT, VENDORED_PREFIX, "VENDOR.json"), "utf8"));
-    const commit = manifest?.crates?.find((/** @type {{ name?: string }} */ c) => c?.name === "devmap-query")?.origin?.commit;
-    return typeof commit === "string" && /^[0-9a-f]{40}$/.test(commit) ? commit : null;
-  } catch {
-    return null;
-  }
+  return readLockedCrateRev("devmap-query");
 }
 
 /**
@@ -665,9 +659,16 @@ export async function collect({ app, timeoutMs, env = process.env }) {
   /** @type {Reading[]} */
   const readings = [];
   try {
-    readings.push({ reader: "Waylode vendored crates", keys: ALL_KEYS, schemas: schemasInTree(REPO_ROOT, VENDORED_PREFIX) });
+    readings.push({
+      reader: "Waylode locked crates",
+      keys: ALL_KEYS,
+      schemas: readSchemas((file) => {
+        const [crate, ...rest] = file.split("/");
+        return readFileSync(resolveLockedCrateFile(crate, path.join(...rest)), "utf8");
+      }),
+    });
   } catch (err) {
-    readings.push({ reader: "Waylode vendored crates", keys: ALL_KEYS, error: err instanceof Error ? err.message : String(err) });
+    readings.push({ reader: "Waylode locked crates", keys: ALL_KEYS, error: err instanceof Error ? err.message : String(err) });
   }
   readings.push(protocolManifestReading(devcouncil));
   readings.push(devmapReading());
@@ -717,7 +718,7 @@ export async function collect({ app, timeoutMs, env = process.env }) {
   readings.push(pinReading("Jarvis pin (upstream.lock.json)", devcouncil, head, checkout("Jarvis", env.WAYLODE_JARVIS_ROOT ?? env.GITPULSE_JARVIS_ROOT), "upstream.lock.json", jarvisPin));
 
   const rows = readings.map((reading) => judge(owner, reading));
-  rows.push(contractRow("Waylode copy of Manvi's serve contract", path.join(REPO_ROOT, SERVE_CONTRACT), manvi));
+  rows.push(contractRow("Waylode @bharathvbcr/manvi-contracts serve schema", path.join(REPO_ROOT, LOCKED_SERVE_CONTRACT), manvi));
   rows.push(toolNamesRowAt(devcouncil, vendoredDevmapRev()));
   return { owner, ownerError: null, devcouncil, rows };
 }

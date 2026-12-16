@@ -119,16 +119,8 @@ const VT_MANIFEST = "src-tauri/crates/waylode-vt/Cargo.toml";
  */
 export const GATES = [
   {
-    id: "vendor-edits",
-    name: "Vendored crates unedited",
-    program: "bun",
-    args: ["run", "check:vendor-edits"],
-    covers: ["bun run check:vendor-edits"],
-    why: "upstream drift is reported, not failed: it is a refresh signal, and failing on it would make every upstream commit break this gate",
-  },
-  {
     id: "vendor-schema",
-    name: "Vendored schema vs installed devmap",
+    name: "Locked devmap-store schema vs installed devmap",
     program: "bun",
     args: ["run", "check:vendor-schema"],
     covers: ["bun run check:vendor-schema", "bun run check:vendor-schema -- --allow-missing-cli"],

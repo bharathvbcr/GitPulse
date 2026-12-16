@@ -43,37 +43,49 @@ fn emit_build_id() {
     println!("cargo:rustc-env=WAYLODE_BUILD_ID={}", id.trim());
 }
 
-/// Derives `leak_scan::ENGINE` from the vendored tree, so the label cannot be
-/// a hand copy that drifts when `scripts/vendor-crates.mjs` moves the commit.
+/// Derives `leak_scan::ENGINE` from `Cargo.lock`, so the label cannot be a hand
+/// copy that drifts when the pinned DevCouncil commit moves.
 ///
-/// The version comes from `vendored/dc-redact/Cargo.toml` and the commit from
-/// the dc-redact entry of `vendored/VENDOR.json`. It runs in every build,
-/// headless included, because the headless binaries scan too. A tree this
-/// cannot read fails the build: an engine label that quietly said "unknown"
-/// would be a report naming no rules.
+/// The version and commit come from the `dc-redact` package entry in
+/// `Cargo.lock`. It runs in every build, headless included, because the headless
+/// binaries scan too. A lockfile this cannot read fails the build: an engine
+/// label that quietly said "unknown" would be a report naming no rules.
 fn emit_engine_label() {
-    println!("cargo:rerun-if-changed=vendored/VENDOR.json");
-    println!("cargo:rerun-if-changed=vendored/dc-redact/Cargo.toml");
-    let manifest = std::fs::read_to_string("vendored/dc-redact/Cargo.toml")
-        .unwrap_or_else(|error| panic!("cannot read vendored/dc-redact/Cargo.toml: {error}"));
-    let version = manifest
-        .lines()
-        .find_map(|line| line.strip_prefix("version = \""))
-        .and_then(|rest| rest.strip_suffix('"'))
-        .unwrap_or_else(|| panic!("vendored/dc-redact/Cargo.toml has no `version = \"...\"` line"));
-    let vendor = std::fs::read_to_string("vendored/VENDOR.json")
-        .unwrap_or_else(|error| panic!("cannot read vendored/VENDOR.json: {error}"));
-    let entry = vendor
-        .split_once("\"name\": \"dc-redact\"")
-        .unwrap_or_else(|| panic!("vendored/VENDOR.json has no dc-redact entry"))
-        .1;
-    let commit = entry
-        .split_once("\"commit\": \"")
-        .and_then(|(_, rest)| rest.split_once('"'))
-        .map(|(commit, _)| commit)
-        .unwrap_or_else(|| panic!("vendored/VENDOR.json's dc-redact entry has no commit"));
+    println!("cargo:rerun-if-changed=Cargo.lock");
+    let lock = std::fs::read_to_string("Cargo.lock")
+        .unwrap_or_else(|error| panic!("cannot read Cargo.lock: {error}"));
+    let mut in_dc_redact = false;
+    let mut version: Option<&str> = None;
+    let mut source: Option<&str> = None;
+    for line in lock.lines() {
+        let trimmed = line.trim();
+        if trimmed == "[[package]]" {
+            if in_dc_redact {
+                break;
+            }
+            continue;
+        }
+        if trimmed == "name = \"dc-redact\"" {
+            in_dc_redact = true;
+            continue;
+        }
+        if !in_dc_redact {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("version = \"").and_then(|s| s.strip_suffix('"')) {
+            version = Some(rest);
+        } else if let Some(rest) = trimmed.strip_prefix("source = \"").and_then(|s| s.strip_suffix('"')) {
+            source = Some(rest);
+        }
+    }
+    let version = version.unwrap_or_else(|| panic!("Cargo.lock has no version for dc-redact"));
+    let source = source.unwrap_or_else(|| panic!("Cargo.lock has no source for dc-redact"));
+    let commit = source
+        .rsplit_once('#')
+        .map(|(_, hash)| hash)
+        .unwrap_or_else(|| panic!("Cargo.lock dc-redact source {source:?} has no commit hash"));
     if commit.len() < 8 || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
-        panic!("vendored/VENDOR.json's dc-redact commit {commit:?} is not a commit hash");
+        panic!("Cargo.lock dc-redact commit {commit:?} is not a commit hash");
     }
     println!(
         "cargo:rustc-env=WAYLODE_DC_REDACT_ENGINE=dc-redact {version} (devcouncil@{})",

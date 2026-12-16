@@ -21,7 +21,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { failOnGitBound, findSibling } from "./vendor-crates.mjs";
+import { failOnGitBound, findSibling } from "./locked-crates.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const GO_DIR = path.join(REPO_ROOT, "go");

@@ -12,20 +12,13 @@
  * Exit: 0 match · 1 mismatch or unavailable CLI when required · 2 usage error.
  */
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { resolveLockedCrateFile } from "./locked-crates.mjs";
 import { formatUsage, wantsHelp } from "./usage.mjs";
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const SCHEMA_RS = path.join(
-  REPO,
-  "src-tauri",
-  "vendored",
-  "devmap-store",
-  "src",
-  "schema.rs",
-);
 
 function usage() {
   return formatUsage({
@@ -41,13 +34,11 @@ function usage() {
 }
 
 export function readVendoredSchema() {
-  if (!existsSync(SCHEMA_RS)) {
-    throw new Error(`missing ${SCHEMA_RS}; run bun run vendor`);
-  }
-  const text = readFileSync(SCHEMA_RS, "utf8");
+  const schemaRs = resolveLockedCrateFile("devmap-store", path.join("src", "schema.rs"));
+  const text = readFileSync(schemaRs, "utf8");
   const match = /pub const CURRENT_SCHEMA_VERSION:\s*i32\s*=\s*(\d+)/.exec(text);
   if (!match) {
-    throw new Error(`CURRENT_SCHEMA_VERSION not found in ${SCHEMA_RS}`);
+    throw new Error(`CURRENT_SCHEMA_VERSION not found in ${schemaRs}`);
   }
   return Number(match[1]);
 }
@@ -188,9 +179,9 @@ export function main(argv = process.argv.slice(2)) {
     console.log(`OK: vendored schema ${vendored} matches CLI (${cli.versionLine})`);
   } else {
     console.error(
-      `FAIL: vendored schema ${vendored} != CLI expected ${cli.expected} (${cli.versionLine})`,
+      `FAIL: locked devmap-store schema ${vendored} != CLI expected ${cli.expected} (${cli.versionLine})`,
     );
-    console.error("Re-vendor from DevCouncil: GITPULSE_DEVCOUNCIL_ROOT=… bun run vendor");
+    console.error("Update the DevCouncil pin in src-tauri/Cargo.toml, Cargo.lock, and DEVMAP_REV together.");
   }
   return result.ok ? 0 : 1;
 }

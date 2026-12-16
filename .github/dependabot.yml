@@ -5,9 +5,14 @@ updates:
     schedule:
       interval: weekly
     groups:
+      manvi-contracts:
+        patterns:
+          - "@bharathvbcr/manvi-contracts"
       bun-dependencies:
         patterns:
           - "*"
+        exclude-patterns:
+          - "@bharathvbcr/manvi-contracts"
     ignore:
       # 5.58.1's batching rework (sveltejs/svelte#19030) re-runs expressions in
       # an `{#if x}` branch with `x` already null before tearing the branch
@@ -23,9 +28,20 @@ updates:
     schedule:
       interval: weekly
     groups:
+      devcouncil-crates:
+        patterns:
+          - "dc-*"
+          - "devmap-*"
+      markdev-crates:
+        patterns:
+          - "markdev-*"
       cargo-dependencies:
         patterns:
           - "*"
+        exclude-patterns:
+          - "dc-*"
+          - "devmap-*"
+          - "markdev-*"
 
   - package-ecosystem: github-actions
     directory: /

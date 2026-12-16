@@ -28,6 +28,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { alignRows } from "./columns.mjs";
+import { resolveLockedCrateFile } from "./locked-crates.mjs";
 import { formatUsage, wantsHelp } from "./usage.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -634,17 +635,18 @@ export function unimplementedHostWorkbenchMethods(libPath, declaredMethods) {
   const workbenchRs = path.join(crateSrc, "workbench.rs");
   if (!existsSync(workbenchRs)) return null;
   const sources = [readFileSync(workbenchRs, "utf8")];
-  const dcStoreWorkbench = path.resolve(
-    crateSrc,
-    "..",
-    "vendored",
-    "dc-store",
-    "src",
-    "workbench",
-    "mod.rs",
-  );
-  if (existsSync(dcStoreWorkbench)) {
-    sources.push(readFileSync(dcStoreWorkbench, "utf8"));
+  try {
+    const manifestPath = path.resolve(crateSrc, "..", "Cargo.toml");
+    const dcStoreWorkbench = resolveLockedCrateFile(
+      "dc-store",
+      path.join("src", "workbench", "mod.rs"),
+      existsSync(manifestPath) ? manifestPath : undefined,
+    );
+    if (existsSync(dcStoreWorkbench)) {
+      sources.push(readFileSync(dcStoreWorkbench, "utf8"));
+    }
+  } catch {
+    // Isolated test fixtures without a Cargo.toml beside lib.rs only check workbench.rs.
   }
   const combined = sources.join("\n");
   return [...declaredMethods]

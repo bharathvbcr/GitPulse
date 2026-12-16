@@ -41,6 +41,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { alignRows } from "./columns.mjs";
+import { resolveLockedCrateFile } from "./locked-crates.mjs";
 import { formatUsage, wantsHelp } from "./usage.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -357,10 +358,10 @@ export const CONTRACTS = Object.freeze([
   // states to a bool, or `refusals` being renamed would each turn "could not
   // examine" into "found nothing" with nothing to catch it.
   { label: "codeintel-suspects", rustPath: rust("codeintel", "suspects.rs"), tsPath: ts("codeintel", "types.ts"), structs: ["CodeintelTouchedSymbol", "CodeintelSuspect", "CodeintelSuspectScope", "CodeintelSuspectsPayload"] },
-  // The query envelope's freshness object lives in the vendored query model
+  // The query envelope's freshness object lives in the locked devmap-query crate
   // and is serialized as-is. Listing it here is what stops a field rename
   // from looking like a verified bool on the TypeScript side.
-  { label: "codeintel-freshness", rustPath: path.join(REPO_ROOT, "src-tauri", "vendored", "devmap-query", "src", "model.rs"), tsPath: ts("codeintel", "types.ts"), structs: ["SourceFreshness"] },
+  { label: "codeintel-freshness", rustPath: resolveLockedCrateFile("devmap-query", path.join("src", "model.rs")), tsPath: ts("codeintel", "types.ts"), structs: ["SourceFreshness"] },
   { label: "provenance", rustPath: rust("engine", "provenance.rs"), tsPath: ts("provenance", "types.ts"), structs: ["VerificationNote", "SessionEpisodeNote", "ProvenanceFreshness"] },
   // The durable log's self-report. `degraded` is the field that must not
   // drift: drop it and an incomplete log renders as a complete one.

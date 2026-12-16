@@ -19,11 +19,12 @@ permissions:
 
 env:
   # The DevCouncil commit `devmap` is built from for the tests that drive the CLI:
-  # the one the vendored devmap crates were synced to (store schema 30). A new
-  # re-vendor moves this with it: `bun run check:vendor-schema` below fails the
-  # job when the schema numbers disagree, and scripts/devmap-pin-contract.test.ts
-  # fails when this is not the commit VENDOR.json records for the devmap crates.
-  DEVMAP_REV: 50c59247868fa3ffa0a9958ffefe97ce8e29e918
+  # the one the locked devmap crates in Cargo.lock are pinned to (store schema 42).
+  # Moving this updates the CLI alongside Cargo.lock: `bun run check:vendor-schema`
+  # below fails the job when the schema numbers disagree, and
+  # scripts/devmap-pin-contract.test.ts fails when this is not the commit
+  # Cargo.lock records for the devmap crates.
+  DEVMAP_REV: 770d3f8fb67f4cbed451735f32e5506b08644ee1
   # The Manvi commit the MANVI gate tests run against (see the manvi steps).
   # Its own scripts/module-pins.txt pins the DevCouncil and gusset it builds with.
   MANVI_REV: 1b32e25ad3fdc3a9ceb7100a345b0fa885d6526f
@@ -104,15 +105,6 @@ jobs:
       - name: Coverage Type Contract Check
         if: ${{ !cancelled() }}
         run: bun run check:types
-
-      # The vendored crates must be byte-identical to what VENDOR.json recorded.
-      # No upstream checkout exists here, so this is the local-edit half of the
-      # vendor check; drift from upstream is a refresh signal, never a CI
-      # failure (see the `# Drift` header in scripts/vendor-crates.mjs). The
-      # bytes are pinned LF by .gitattributes, so one leg answers for all three.
-      - name: Vendored Crates Unedited
-        if: ${{ !cancelled() && matrix.os == 'ubuntu-latest' }}
-        run: bun run check:vendor-edits
 
       # No --tag on a CI build: with the flag absent the gate still requires
       # all five version manifests to agree and simply skips the tag

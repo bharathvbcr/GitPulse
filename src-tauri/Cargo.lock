@@ -982,6 +982,7 @@ dependencies = [
 [[package]]
 name = "dc-evidence"
 version = "0.2.5"
+source = "git+https://github.com/bharathvbcr/DevCouncil?rev=770d3f8fb67f4cbed451735f32e5506b08644ee1#770d3f8fb67f4cbed451735f32e5506b08644ee1"
 dependencies = [
  "serde",
  "serde_json",
@@ -991,10 +992,12 @@ dependencies = [
 [[package]]
 name = "dc-glob"
 version = "0.2.5"
+source = "git+https://github.com/bharathvbcr/DevCouncil?rev=770d3f8fb67f4cbed451735f32e5506b08644ee1#770d3f8fb67f4cbed451735f32e5506b08644ee1"
 
 [[package]]
 name = "dc-proc"
 version = "0.2.5"
+source = "git+https://github.com/bharathvbcr/DevCouncil?rev=770d3f8fb67f4cbed451735f32e5506b08644ee1#770d3f8fb67f4cbed451735f32e5506b08644ee1"
 dependencies = [
  "libc",
 ]
@@ -1002,10 +1005,12 @@ dependencies = [
 [[package]]
 name = "dc-redact"
 version = "0.2.5"
+source = "git+https://github.com/bharathvbcr/DevCouncil?rev=770d3f8fb67f4cbed451735f32e5506b08644ee1#770d3f8fb67f4cbed451735f32e5506b08644ee1"
 
 [[package]]
 name = "dc-regress"
 version = "0.2.5"
+source = "git+https://github.com/bharathvbcr/DevCouncil?rev=770d3f8fb67f4cbed451735f32e5506b08644ee1#770d3f8fb67f4cbed451735f32e5506b08644ee1"
 dependencies = [
  "dc-proc",
  "devmap-extract",
@@ -1016,6 +1021,7 @@ dependencies = [
 [[package]]
 name = "dc-regress-store"
 version = "0.2.5"
+source = "git+https://github.com/bharathvbcr/DevCouncil?rev=770d3f8fb67f4cbed451735f32e5506b08644ee1#770d3f8fb67f4cbed451735f32e5506b08644ee1"
 dependencies = [
  "anyhow",
  "dc-regress",
@@ -1026,6 +1032,7 @@ dependencies = [
 [[package]]
 name = "dc-store"
 version = "0.2.5"
+source = "git+https://github.com/bharathvbcr/DevCouncil?rev=770d3f8fb67f4cbed451735f32e5506b08644ee1#770d3f8fb67f4cbed451735f32e5506b08644ee1"
 dependencies = [
  "dc-proc",
  "rusqlite",
@@ -1114,17 +1121,21 @@ dependencies = [
 [[package]]
 name = "devmap-analyze"
 version = "0.2.5"
+source = "git+https://github.com/bharathvbcr/DevCouncil?rev=770d3f8fb67f4cbed451735f32e5506b08644ee1#770d3f8fb67f4cbed451735f32e5506b08644ee1"
 dependencies = [
  "anyhow",
+ "dc-glob",
  "devmap-extract",
  "devmap-resolve",
  "serde",
  "serde_json",
+ "toml",
 ]
 
 [[package]]
 name = "devmap-extract"
 version = "0.2.5"
+source = "git+https://github.com/bharathvbcr/DevCouncil?rev=770d3f8fb67f4cbed451735f32e5506b08644ee1#770d3f8fb67f4cbed451735f32e5506b08644ee1"
 dependencies = [
  "anyhow",
  "cc",
@@ -1144,6 +1155,7 @@ dependencies = [
 [[package]]
 name = "devmap-query"
 version = "0.2.5"
+source = "git+https://github.com/bharathvbcr/DevCouncil?rev=770d3f8fb67f4cbed451735f32e5506b08644ee1#770d3f8fb67f4cbed451735f32e5506b08644ee1"
 dependencies = [
  "anyhow",
  "dc-glob",
@@ -1153,6 +1165,7 @@ dependencies = [
  "devmap-store",
  "libc",
  "regex",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1161,6 +1174,7 @@ dependencies = [
 [[package]]
 name = "devmap-resolve"
 version = "0.2.5"
+source = "git+https://github.com/bharathvbcr/DevCouncil?rev=770d3f8fb67f4cbed451735f32e5506b08644ee1#770d3f8fb67f4cbed451735f32e5506b08644ee1"
 dependencies = [
  "dc-redact",
  "devmap-extract",
@@ -1172,6 +1186,7 @@ dependencies = [
 [[package]]
 name = "devmap-store"
 version = "0.2.5"
+source = "git+https://github.com/bharathvbcr/DevCouncil?rev=770d3f8fb67f4cbed451735f32e5506b08644ee1#770d3f8fb67f4cbed451735f32e5506b08644ee1"
 dependencies = [
  "anyhow",
  "devmap-analyze",
@@ -1182,6 +1197,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "zstd",
 ]
 
@@ -3752,6 +3768,7 @@ checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
 [[package]]
 name = "markdev-highlight"
 version = "0.1.0"
+source = "git+https://github.com/bharathvbcr/MarkDev?rev=793f4208984453ecdffd07e99be8a3477bf97191#793f4208984453ecdffd07e99be8a3477bf97191"
 dependencies = [
  "serde",
  "tree-sitter",
@@ -3767,6 +3784,7 @@ dependencies = [
 [[package]]
 name = "markdev-html"
 version = "0.1.0"
+source = "git+https://github.com/bharathvbcr/MarkDev?rev=793f4208984453ecdffd07e99be8a3477bf97191#793f4208984453ecdffd07e99be8a3477bf97191"
 dependencies = [
  "markdev-md",
  "pulldown-cmark",
@@ -3777,6 +3795,7 @@ dependencies = [
 [[package]]
 name = "markdev-md"
 version = "0.1.0"
+source = "git+https://github.com/bharathvbcr/MarkDev?rev=793f4208984453ecdffd07e99be8a3477bf97191#793f4208984453ecdffd07e99be8a3477bf97191"
 dependencies = [
  "pulldown-cmark",
  "serde",
@@ -3785,6 +3804,7 @@ dependencies = [
 [[package]]
 name = "markdev-vault"
 version = "0.1.0"
+source = "git+https://github.com/bharathvbcr/MarkDev?rev=793f4208984453ecdffd07e99be8a3477bf97191#793f4208984453ecdffd07e99be8a3477bf97191"
 dependencies = [
  "markdev-md",
  "pulldown-cmark",

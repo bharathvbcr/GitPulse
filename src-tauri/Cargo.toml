@@ -142,29 +142,26 @@ log = "0.4"
 # without re-vendoring those crates against the same rusqlite line).
 rusqlite = { version = "0.41.1", features = ["bundled"] }
 
-# Vendored copies, under `vendored/`, so a lone checkout of GitPulse builds.
-# These crates are owned by Manvi and DevCouncil; nothing here edits them.
-# `bun run vendor:check` compares each copy against its upstream when that
-# repository is present, and says so plainly when it is not.
+# Pinned Git dependencies for DevCouncil crates (resolved via Cargo.lock so a
+# lone checkout of GitPulse builds reproducibly without vendored source trees).
 #
 # Credential redaction on the ledger write path. `SECRET_PATTERNS` in dc-redact
 # is the single seam through which every consumer — dc-verify's secret gate
 # included — decides what counts as a credential, and a second table is how a
-# key redacted by one gate leaks out of another — so this is a copy of that
-# table, re-vendored, never a reimplementation. dc-redact has no dependencies;
+# key redacted by one gate leaks out of another. dc-redact has no dependencies;
 # dc-verify, where the table used to live, links tree-sitter 0.25 and cannot
 # resolve beside markdev-highlight's 0.26.
-dc-redact = { path = "vendored/dc-redact" }
+dc-redact = { git = "https://github.com/bharathvbcr/DevCouncil", rev = "770d3f8fb67f4cbed451735f32e5506b08644ee1" }
 # Test-path classification shared with DevCouncil (`dc_glob::test_paths::is_test_path`
 # against `protocols/test-paths/v1.json`), used by commit-brief role tallying.
-dc-glob = { path = "vendored/dc-glob" }
+dc-glob = { git = "https://github.com/bharathvbcr/DevCouncil", rev = "770d3f8fb67f4cbed451735f32e5506b08644ee1" }
 
 # DevCouncil's dc-store owns the storage schemas (`SCHEMA_VERSION`,
 # `WORKBENCH_SCHEMA`); Manvi's `work.*` ops are a client of it, not its owner.
 # Repository execution tasks and leases remain read-only in GitPulse; profile
 # workspaces/items use the separate workbench database and its CRUD API. The UI
 # never takes an execution lease.
-dc-store = { path = "vendored/dc-store" }
+dc-store = { git = "https://github.com/bharathvbcr/DevCouncil", rev = "770d3f8fb67f4cbed451735f32e5506b08644ee1" }
 
 # Code-graph queries, answered in-process against DevCouncil's persisted map.
 #
@@ -177,12 +174,12 @@ dc-store = { path = "vendored/dc-store" }
 # Linked rather than reached through the devmap daemon: the query engine is a
 # library call, and the socket, the daemon lifecycle and its 30-minute idle
 # self-retirement are all things not to have.
-devmap-query = { path = "vendored/devmap-query", default-features = false }
-devmap-store = { path = "vendored/devmap-store", default-features = false }
-devmap-resolve = { path = "vendored/devmap-resolve", default-features = false }
+devmap-query = { git = "https://github.com/bharathvbcr/DevCouncil", rev = "770d3f8fb67f4cbed451735f32e5506b08644ee1", default-features = false }
+devmap-store = { git = "https://github.com/bharathvbcr/DevCouncil", rev = "770d3f8fb67f4cbed451735f32e5506b08644ee1", default-features = false }
+devmap-resolve = { git = "https://github.com/bharathvbcr/DevCouncil", rev = "770d3f8fb67f4cbed451735f32e5506b08644ee1", default-features = false }
 # Path admission only (`is_indexable_source`, fixture dirs, Data liveness).
 # Keep `default-features = false` — this must not pull tree-sitter grammars.
-devmap-extract = { path = "vendored/devmap-extract", default-features = false }
+devmap-extract = { git = "https://github.com/bharathvbcr/DevCouncil", rev = "770d3f8fb67f4cbed451735f32e5506b08644ee1", default-features = false }
 
 # "Which commits could have caused this symptom": git blame joined to the code
 # graph, so only the lines belonging to symbols the symptom actually depends on
@@ -190,25 +187,16 @@ devmap-extract = { path = "vendored/devmap-extract", default-features = false }
 #
 # `dc-regress` is the analysis and takes its graph through a trait, so it knows
 # nothing about SQLite; `dc-regress-store` is the adapter that presents the
-# persisted generation through that trait. The adapter is vendored rather than
-# rewritten here because `devmap suspects` uses the same one — a second copy
-# would have to agree with it, silently, about which direction the dependency
-# cone runs, and that direction was already wrong once.
+# persisted generation through that trait.
 #
 # Neither needs a grammar: both read a map and shell out to git.
-dc-regress = { path = "vendored/dc-regress" }
-dc-regress-store = { path = "vendored/dc-regress-store" }
+dc-regress = { git = "https://github.com/bharathvbcr/DevCouncil", rev = "770d3f8fb67f4cbed451735f32e5506b08644ee1" }
+dc-regress-store = { git = "https://github.com/bharathvbcr/DevCouncil", rev = "770d3f8fb67f4cbed451735f32e5506b08644ee1" }
 
-# MarkDev's module crates — only the modules GitPulse uses, never MarkDev.app's
-# C ABI. The renderer the Markdown viewer and commit bodies embed
-# (`markdev-html`, without MathML typesetting, so math shows as its LaTeX
-# source), the six grammars DiffViewer and CodeViewer dispatch to
-# (`markdev-highlight`), and the docs vault (`markdev-vault`). The parse model
-# (`markdev-md`) is vendored for the renderer and the vault; nothing here
-# calls it directly.
-markdev-html = { path = "vendored/markdev-html", default-features = false }
-markdev-highlight = { path = "vendored/markdev-highlight" }
-markdev-vault = { path = "vendored/markdev-vault" }
+# MarkDev's module crates — pinned via Cargo.lock, never MarkDev.app's C ABI.
+markdev-html = { git = "https://github.com/bharathvbcr/MarkDev", rev = "793f4208984453ecdffd07e99be8a3477bf97191", default-features = false }
+markdev-highlight = { git = "https://github.com/bharathvbcr/MarkDev", rev = "793f4208984453ecdffd07e99be8a3477bf97191" }
+markdev-vault = { git = "https://github.com/bharathvbcr/MarkDev", rev = "793f4208984453ecdffd07e99be8a3477bf97191" }
 # Fallback syntax highlighting for 100+ languages beyond markdev-highlight's six
 # Tree-sitter grammars. Pure-Rust fancy-regex avoids C oniguruma build deps.
 syntect = { version = "5.2", default-features = false, features = ["default-syntaxes", "regex-fancy"] }

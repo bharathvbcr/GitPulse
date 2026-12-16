@@ -1,0 +1,26 @@
+{
+  "name": "@bharathvbcr/manvi-contracts",
+  "version": "0.0.5",
+  "description": "Versioned Manvi JSON-RPC serve contract schemas (serve.ops.schema.json)",
+  "license": "MIT OR Apache-2.0",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/bharathvbcr/Manvi.git",
+    "directory": "contracts"
+  },
+  "exports": {
+    ".": "./index.mjs",
+    "./serve.ops.schema.json": "./serve.ops.schema.json",
+    "./CHECKSUMS": "./CHECKSUMS"
+  },
+  "files": [
+    "index.mjs",
+    "serve.ops.schema.json",
+    "CHECKSUMS"
+  ],
+  "manvi": {
+    "commit": "75563784f4464021a6d66063d96e26987a4f9169",
+    "serve_ops_schema_sha256": "985211c9f91472055f3f65db8b86d125e5fe862865944896b002f164599e46f6"
+  }
+}

@@ -1,6 +1,7 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { readServeOpsSchema, readServeOpsSchemaText } from "@bharathvbcr/manvi-contracts";
 import { describe, expect, it } from "vitest";
 
 /**
@@ -35,7 +36,7 @@ interface ServeContract {
   types: Record<string, Field>;
 }
 
-const contract: ServeContract = JSON.parse(read("contracts", "serve.ops.schema.json"));
+const contract: ServeContract = readServeOpsSchema();
 const policyRs = read("src-tauri", "src", "harness", "policy.rs");
 const protocolRs = read("src-tauri", "src", "harness", "protocol.rs");
 const sidecarRs = read("src-tauri", "src", "harness", "sidecar.rs");
@@ -232,7 +233,34 @@ describe("the serve contract", () => {
     const roots = [process.env.GITPULSE_MANVI_ROOT, path.resolve(REPO, "..", "Manvi"), path.resolve(REPO, "..", "..", "..", "..", "Manvi")];
     const manvi = roots.find((root) => root && existsSync(path.join(root, "contracts", "serve.ops.schema.json")));
     if (!manvi) return; // not checked out: nothing to compare, and the checks below still run
-    expect(read("contracts", "serve.ops.schema.json")).toBe(readFileSync(path.join(manvi, "contracts", "serve.ops.schema.json"), "utf8"));
+    expect(readServeOpsSchemaText()).toBe(readFileSync(path.join(manvi, "contracts", "serve.ops.schema.json"), "utf8"));
+  });
+
+  it("exposes the versioned @bharathvbcr/manvi-contracts PR review and Mavi model fields", () => {
+    expect(declared("PRReviewParams")).toEqual(
+      expect.arrayContaining([
+        "acceptance_criterion_id",
+        "auto_fix",
+        "coverage_path",
+        "criterion_sha256",
+        "required_checks",
+        "run_affected_tests",
+        "sarif_inputs",
+        "subject_hash",
+      ]),
+    );
+    expect(declared("PRReviewResult")).toEqual(
+      expect.arrayContaining([
+        "attestation",
+        "auto_fix",
+        "coverage",
+        "pr_gate",
+        "signing_public_key",
+        "store_review_id",
+        "verification",
+      ]),
+    );
+    expect(declared("MaviStartParams")).toContain("model");
   });
 });
 

@@ -502,7 +502,7 @@ it("gives the tests job headroom for the serial Rust suite and installs pinned d
   const timeout = Number(/timeout-minutes:\s*(\d+)/.exec(preflight)?.[1]);
   expect(timeout).toBeGreaterThanOrEqual(90);
   expect(preflight).toContain("cache-on-failure: true");
-  expect(preflight).toContain("run: bun run check:vendor-edits");
+  expect(preflight).not.toContain("run: bun run check:vendor-edits");
   expect(preflight).toContain("run: bun run test:tz");
   const installDevmap = preflight.indexOf("- name: Install devmap");
   const strictSchema = preflight.indexOf("run: bun run check:vendor-schema\n");

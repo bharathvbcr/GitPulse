@@ -1,5 +1,7 @@
 import { readFileSync } from "node:fs";
+import path from "node:path";
 import { describe, expect, it } from "vitest";
+import { DEVCOUNCIL_CRATES, readLockedCrateRev, resolveLockedCrateFile } from "./locked-crates.mjs";
 
 /**
  * CI builds `devmap` from DevCouncil for the tests that drive the CLI (the
@@ -90,38 +92,35 @@ describe("devmap pin contract", () => {
     expect(coverageOrderProblems(coverage)).toEqual([]);
   });
 
-  it("builds from the commit the vendored devmap-store schema number comes from", () => {
+  it("builds from the commit the locked devmap-store schema number comes from", () => {
     // The pin's schema is not readable here (DevCouncil is a different repository),
-    // so the number the workflow comment states is held against the vendored one.
-    const vendored = /pub const CURRENT_SCHEMA_VERSION:\s*i32\s*=\s*(\d+)/.exec(read("src-tauri/vendored/devmap-store/src/schema.rs"))?.[1];
+    // so the number the workflow comment states is held against the locked one.
+    const schemaRs = readFileSync(resolveLockedCrateFile("devmap-store", path.join("src", "schema.rs")), "utf8");
+    const locked = /pub const CURRENT_SCHEMA_VERSION:\s*i32\s*=\s*(\d+)/.exec(schemaRs)?.[1];
     const stated = /DevCouncil commit `devmap` is built from[\s\S]*?store schema (\d+)/.exec(ci)?.[1];
-    expect(vendored, "vendored schema number not found").toBeDefined();
-    expect(stated, `ci.yml states schema ${stated}, the vendored crates are at ${vendored}`).toBe(vendored);
+    expect(locked, "locked devmap-store schema number not found").toBeDefined();
+    expect(stated, `ci.yml states schema ${stated}, the locked devmap-store crate is at ${locked}`).toBe(locked);
   });
 
-  it("builds devmap from the DevCouncil commit the vendored devmap crates come from", () => {
+  it("builds devmap from the DevCouncil commit the locked devmap crates come from", () => {
     // The schema numbers can stay put while what the CLI writes changes under
     // them: extract 101 moved the store's content_hash to a length-folded
     // identity with devmap-store still at 29. A CLI from another commit then
-    // writes hashes the vendored reader rejects, and every overlay fixture
+    // writes hashes the locked reader rejects, and every overlay fixture
     // reads as changed since its index was built. So every pin names the
-    // vendored commit itself.
-    const vendor = JSON.parse(read("src-tauri/vendored/VENDOR.json")) as {
-      crates: { name: string; origin: { repo: string; commit: string } }[];
-    };
-    const devmapCommits = new Set(
-      vendor.crates.filter((c) => c.origin.repo === "devcouncil" && c.name.startsWith("devmap-")).map((c) => c.origin.commit),
-    );
-    expect(devmapCommits.size, `the vendored devmap crates come from ${[...devmapCommits].join(", ")}`).toBe(1);
-    const [vendored] = devmapCommits;
+    // locked DevCouncil commit itself.
+    const devmapCrates = DEVCOUNCIL_CRATES.filter((name) => name.startsWith("devmap-"));
+    const devmapCommits = new Set(devmapCrates.map((name) => readLockedCrateRev(name)).filter(Boolean));
+    expect(devmapCommits.size, `the locked devmap crates come from ${[...devmapCommits].join(", ")}`).toBe(1);
+    const [lockedRev] = devmapCommits;
     const pins: [string, string | undefined][] = [
       ...[".github/workflows/ci.yml", ".github/workflows/coverage.yml", ".github/workflows/test-parallel.yml", ".github/workflows/release.yml"].map(
-        (path): [string, string | undefined] => [path, devmapPin(read(path))],
+        (p): [string, string | undefined] => [p, devmapPin(read(p))],
       ),
       ["Containerfile.linux-test", /^ARG DEVMAP_REV=(\S+)\s*$/m.exec(read("Containerfile.linux-test"))?.[1]],
     ];
-    for (const [path, pin] of pins) {
-      expect(pin, `${path} builds devmap from ${pin}, the vendored devmap crates come from ${vendored}`).toBe(vendored);
+    for (const [p, pin] of pins) {
+      expect(pin, `${p} builds devmap from ${pin}, the locked devmap crates come from ${lockedRev}`).toBe(lockedRev);
     }
   });
 

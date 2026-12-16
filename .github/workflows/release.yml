@@ -32,7 +32,7 @@ env:
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
   # Keep in lockstep with ci.yml / coverage.yml / test-parallel.yml so preflight
   # tests the exact devmap and manvi commits CI verifies.
-  DEVMAP_REV: 50c59247868fa3ffa0a9958ffefe97ce8e29e918
+  DEVMAP_REV: 770d3f8fb67f4cbed451735f32e5506b08644ee1
   MANVI_REV: 1b32e25ad3fdc3a9ceb7100a345b0fa885d6526f
 
 jobs:
@@ -188,9 +188,6 @@ jobs:
       # before building the pinned external devmap CLI below.
       - name: Vendored Schema Gate
         run: bun run check:vendor-schema -- --allow-missing-cli
-
-      - name: Vendored Crates Unedited
-        run: bun run check:vendor-edits
 
       - name: IPC Command Contract Gate
         run: bun run check:ipc

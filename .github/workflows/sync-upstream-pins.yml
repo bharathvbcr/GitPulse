@@ -1,0 +1,180 @@
+name: Sync Upstream Pins
+
+on:
+  schedule:
+    # Weekly grouped pin refresh (Monday 09:00 UTC) so DevCouncil Rust crates,
+    # DEVMAP_REV, and @bharathvbcr/manvi-contracts advance together in one PR.
+    - cron: "0 9 * * 1"
+  repository_dispatch:
+    types: [devcouncil-release, manvi-release]
+  workflow_dispatch:
+    inputs:
+      devcouncil_rev:
+        description: "DevCouncil 40-char commit SHA (defaults to latest main)"
+        required: false
+        default: ""
+      manvi_rev:
+        description: "Manvi 40-char commit SHA (defaults to latest main)"
+        required: false
+        default: ""
+      manvi_contracts_version:
+        description: "Version string for @bharathvbcr/manvi-contracts (defaults to package.json version)"
+        required: false
+        default: ""
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    name: Refresh DevCouncil & Manvi Pins
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Checkout Waylode
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: package.json
+
+      - name: Resolve Upstream Revisions
+        id: resolve
+        shell: bash
+        env:
+          INPUT_DC_REV: ${{ inputs.devcouncil_rev }}
+          INPUT_MANVI_REV: ${{ inputs.manvi_rev }}
+        run: |
+          set -euo pipefail
+          dc_rev="$INPUT_DC_REV"
+          if [ -z "$dc_rev" ]; then
+            dc_rev="$(git ls-remote https://github.com/bharathvbcr/DevCouncil.git refs/heads/main | awk '{print $1}')"
+          fi
+          manvi_rev="$INPUT_MANVI_REV"
+          if [ -z "$manvi_rev" ]; then
+            manvi_rev="$(git ls-remote https://github.com/bharathvbcr/Manvi.git refs/heads/main | awk '{print $1}')"
+          fi
+          echo "devcouncil_rev=$dc_rev" >> "$GITHUB_OUTPUT"
+          echo "manvi_rev=$manvi_rev" >> "$GITHUB_OUTPUT"
+
+      - name: Update DevCouncil Cargo Pins and DEVMAP_REV
+        shell: bash
+        env:
+          DC_REV: ${{ steps.resolve.outputs.devcouncil_rev }}
+        run: |
+          set -euo pipefail
+          node -e '
+            const fs = require("node:fs");
+            const rev = process.env.DC_REV;
+            if (!/^[0-9a-f]{40}$/.test(rev)) throw new Error("invalid DC_REV: " + rev);
+            const cargoToml = "src-tauri/Cargo.toml";
+            const updatedCargo = fs.readFileSync(cargoToml, "utf8").replace(
+              /(git = "https:\/\/github\.com\/bharathvbcr\/DevCouncil",\s*rev = ")[0-9a-f]{40}(")/g,
+              `$1${rev}$2`,
+            );
+            fs.writeFileSync(cargoToml, updatedCargo, "utf8");
+            for (const file of [
+              ".github/workflows/ci.yml",
+              ".github/workflows/coverage.yml",
+              ".github/workflows/test-parallel.yml",
+              ".github/workflows/release.yml",
+            ]) {
+              const text = fs.readFileSync(file, "utf8").replace(
+                /^(  DEVMAP_REV: )[0-9a-f]{40}$/m,
+                `$1${rev}`,
+              );
+              fs.writeFileSync(file, text, "utf8");
+            }
+            const container = "Containerfile.linux-test";
+            fs.writeFileSync(
+              container,
+              fs.readFileSync(container, "utf8").replace(
+                /^(ARG DEVMAP_REV=)[0-9a-f]{40}$/m,
+                `$1${rev}`,
+              ),
+              "utf8",
+            );
+          '
+          cargo update --manifest-path src-tauri/Cargo.toml \
+            -p dc-evidence -p dc-glob -p dc-proc -p dc-redact \
+            -p dc-regress -p dc-regress-store -p dc-store \
+            -p devmap-analyze -p devmap-extract -p devmap-query \
+            -p devmap-resolve -p devmap-store
+
+      - name: Refresh @bharathvbcr/manvi-contracts Package
+        shell: bash
+        env:
+          MANVI_REV: ${{ steps.resolve.outputs.manvi_rev }}
+          CONTRACTS_VERSION: ${{ inputs.manvi_contracts_version }}
+        run: |
+          set -euo pipefail
+          git clone --quiet --filter=blob:none https://github.com/bharathvbcr/Manvi.git /tmp/manvi-upstream
+          git -C /tmp/manvi-upstream checkout --quiet "$MANVI_REV"
+          ver="$CONTRACTS_VERSION"
+          if [ -z "$ver" ]; then
+            ver="$(node -p 'JSON.parse(require("node:fs").readFileSync("packages/manvi-contracts/package.json","utf8")).version')"
+          fi
+          if [ -f /tmp/manvi-upstream/scripts/pack-contracts-package.mjs ]; then
+            mkdir -p /tmp/manvi-contracts-out
+            node /tmp/manvi-upstream/scripts/pack-contracts-package.mjs \
+              --root /tmp/manvi-upstream \
+              --version "$ver" \
+              --commit "$MANVI_REV" \
+              --out-dir /tmp/manvi-contracts-out
+            rm -rf packages/manvi-contracts
+            mkdir -p packages/manvi-contracts
+            tar -xzf "/tmp/manvi-contracts-out/manvi-contracts-${ver}.tgz" -C packages/manvi-contracts --strip-components=1
+          fi
+          rm -rf /tmp/manvi-upstream /tmp/manvi-contracts-out
+
+      - name: Verify Contracts and Lockfiles
+        shell: bash
+        run: |
+          set -euo pipefail
+          bun install
+          bun run check:ipc
+          bun run check:types
+          bun run check:vendor-schema -- --allow-missing-cli
+          bun run test -- scripts/vendor-contract.test.ts scripts/devmap-pin-contract.test.ts scripts/serve-ops-contract.test.ts
+
+      - name: Open or Update Grouped Pin PR
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DC_REV: ${{ steps.resolve.outputs.devcouncil_rev }}
+          MANVI_REV: ${{ steps.resolve.outputs.manvi_rev }}
+        run: |
+          set -euo pipefail
+          if git diff --quiet; then
+            echo "All upstream pins are already up to date."
+            exit 0
+          fi
+          branch="chore/sync-upstream-pins"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$branch"
+          git add src-tauri/Cargo.toml src-tauri/Cargo.lock .github/workflows Containerfile.linux-test packages/manvi-contracts bun.lock
+          git commit -s -m "chore: sync DevCouncil (${DC_REV:0:12}) and Manvi (${MANVI_REV:0:12}) pins"
+          git remote set-url origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git push --force-with-lease origin "$branch"
+          if ! gh pr view "$branch" >/dev/null 2>&1; then
+            gh pr create \
+              --head "$branch" \
+              --title "chore: sync DevCouncil (${DC_REV:0:12}) and Manvi (${MANVI_REV:0:12}) pins" \
+              --body "Automated grouped update of locked DevCouncil crates, \`DEVMAP_REV\`, and \`@bharathvbcr/manvi-contracts\`."
+          fi

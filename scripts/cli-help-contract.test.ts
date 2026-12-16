@@ -8,7 +8,6 @@ import * as checkMcpInstall from "./check-mcp-install.mjs";
 import * as releaseState from "./release-state.mjs";
 import * as releaseNotes from "./release-notes.mjs";
 import * as testTimezones from "./test-timezones.mjs";
-import * as vendorCrates from "./vendor-crates.mjs";
 
 /**
  * Backlog A2. Every script entry point must answer `--help` with usage and
@@ -25,7 +24,6 @@ const ENTRY_POINTS: Array<[string, { main: (argv: string[]) => number | Promise<
   ["release-notes", releaseNotes],
   ["release-state", releaseState],
   ["test-timezones", testTimezones],
-  ["vendor-crates", vendorCrates],
 ];
 
 async function captureLog(run: () => number | Promise<number>): Promise<{ code: number; text: string }> {

@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { parseRegisteredHandlers, DEFAULT_LIB_RS } from "./check-ipc-contract.mjs";
 import * as checkCoverageTypes from "./check-coverage-types.mjs";
+import { resolveLockedCrateFile } from "./locked-crates.mjs";
 import { REGISTERED_VIEWS } from "../src/lib/views/viewRegistry";
 import { DEFAULT_LIVE_RUNS, MAX_LIVE_RUNS } from "../src/lib/workbench/vocabulary";
 
@@ -485,7 +486,7 @@ describe("cross-boundary caps", () => {
   });
 
   it("keeps the renderer's live-run bounds equal to dc-store's", () => {
-    const runs = read("src-tauri/vendored/dc-store/src/workbench/runs.rs");
+    const runs = readFileSync(resolveLockedCrateFile("dc-store", "src/workbench/runs.rs"), "utf8");
     const defaultMatch = /^pub const DEFAULT_ACTIVE_RUNS: i64 = (\d+);$/m.exec(runs);
     expect(defaultMatch, "DEFAULT_ACTIVE_RUNS must be findable in runs.rs").toBeTruthy();
     const ceilingMatch = /^pub const MAX_ACTIVE_RUNS_CEILING: i64 = (\d+);$/m.exec(runs);
