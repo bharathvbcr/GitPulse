@@ -149,30 +149,28 @@ pub(crate) fn store_non_interactive(
 
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        use crate::procguard::LockedSpawn as _;
-        use std::io::Write as _;
-        use std::process::{Command, Stdio};
         let Some(tool) = crate::engine::process::find_external_tool("secret-tool") else {
             return Err("Secret service tool unavailable".to_string());
         };
-        let mut child = Command::new(&tool)
-            .args([
+        let cmd = build_capture_command(
+            &tool,
+            &[
                 "store", "--label", service, "service", service, "account", account,
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn_locked()
-            .map_err(|_| "Secret service spawn failed".to_string())?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(secret.as_bytes())
-                .map_err(|_| "Secret service write failed".to_string())?;
-        }
-        let status = child
-            .wait()
-            .map_err(|_| "Secret service wait failed".to_string())?;
-        if !status.success() {
+            ],
+            None,
+            &[],
+            None,
+            None,
+        );
+        let out = run_bounded_capped(
+            cmd,
+            "secret-tool",
+            KEYCHAIN_TIMEOUT,
+            Some(secret.as_bytes()),
+            4096,
+        )
+        .map_err(|e| format!("Secret service write failed: {}", e.into_message()))?;
+        if !out.success {
             return Err("Secret service store returned non-zero status".to_string());
         }
         Ok(())
