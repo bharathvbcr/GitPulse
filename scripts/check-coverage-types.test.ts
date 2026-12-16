@@ -528,3 +528,42 @@ describe("check:types on a flattened LedgerStatus", () => {
     }
   }
 });
+
+describe("parseTsInterfaces on exported classes", () => {
+  it("parses class properties and inherited Error.message and detects field drift", () => {
+    const rust = parseRustStructs(
+      "pub struct MyError { pub code: String, pub message: String }",
+      ["MyError"],
+    );
+    const matchingTs = parseTsInterfaces(
+      `export class MyError extends Error {
+        readonly code: string;
+        constructor(code: string, message: string) {
+          super(message);
+          this.code = code;
+        }
+        format(): string { return this.code; }
+      }`,
+      ["MyError"],
+    );
+    expect(matchingTs.violations).toEqual([]);
+    const ok = compareTypes(rust, matchingTs, ["MyError"]);
+    expect(ok.drifts).toEqual([]);
+    expect(ok.typeDrifts).toEqual([]);
+    expect(ok.fieldCount).toBe(2);
+
+    const driftedTs = parseTsInterfaces(
+      `export class MyError extends Error {
+        readonly status: number;
+        constructor(status: number, message: string) {
+          super(message);
+          this.status = status;
+        }
+      }`,
+      ["MyError"],
+    );
+    const bad = compareTypes(rust, driftedTs, ["MyError"]);
+    expect(bad.drifts).toEqual([{ struct: "MyError", rustOnly: ["code"], tsOnly: ["status"] }]);
+  });
+});
+
