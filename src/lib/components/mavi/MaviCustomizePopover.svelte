@@ -19,12 +19,48 @@
     type MaviSendKey,
     type MaviTextSize,
   } from "../../mavi/prefs.svelte";
+  import {
+    getTurnCheckpointSettings,
+    setTurnCheckpointSettings,
+  } from "../../diff/turnCheckpoints";
+  import { isTauri } from "../../platform";
   import Toggle from "../Toggle.svelte";
 
   const uid = $props.id();
 
   let { open = $bindable(false) }: { open?: boolean } = $props();
   let triggerEl: HTMLButtonElement | undefined = $state();
+  let turnCheckpointsEnabled = $state(true);
+  let turnCheckpointsSaving = $state(false);
+
+  $effect(() => {
+    if (!open || !isTauri()) return;
+    let cancelled = false;
+    void getTurnCheckpointSettings()
+      .then((settings) => {
+        if (!cancelled) turnCheckpointsEnabled = settings.enabled;
+      })
+      .catch(() => {
+        /* keep current value */
+      });
+    return () => {
+      cancelled = true;
+    };
+  });
+
+  async function toggleTurnCheckpoints(next: boolean) {
+    turnCheckpointsEnabled = next;
+    if (!isTauri() || turnCheckpointsSaving) return;
+    turnCheckpointsSaving = true;
+    try {
+      const saved = await setTurnCheckpointSettings({ enabled: next });
+      turnCheckpointsEnabled = saved.enabled;
+    } catch {
+      turnCheckpointsEnabled = !next;
+    } finally {
+      turnCheckpointsSaving = false;
+    }
+  }
 
   const dismissal: PopoverOptions = $derived({
     anchor: { kind: "element", element: triggerEl, gap: 6, align: "end" },
@@ -263,6 +299,12 @@
               label="Summarize work on end"
               checked={maviPrefs.summarizeOnEnd}
               onchange={(next) => (maviPrefs.summarizeOnEnd = next)}
+            />
+            <Toggle
+              label="Auto-capture turn checkpoints"
+              checked={turnCheckpointsEnabled}
+              disabled={turnCheckpointsSaving}
+              onchange={(next) => void toggleTurnCheckpoints(next)}
             />
           </div>
         </div>

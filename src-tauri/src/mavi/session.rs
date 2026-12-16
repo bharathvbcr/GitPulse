@@ -1686,9 +1686,76 @@ impl Session {
                     );
                 }
             }
+            if let MaviTarget::Local { ref root } = target {
+                let enabled = crate::tool_config::turn_checkpoint_settings().enabled;
+                let trusted = crate::repository_trust::require(std::path::Path::new(root))
+                    .map(|_| ())
+                    .map_err(|e| e.message().to_string());
+                let result = capture_local_turn_checkpoint(root, &me.id, turn, enabled, trusted);
+                me.note(
+                    "mavi_turn_checkpoint",
+                    turn_checkpoint_payload(turn, &result),
+                );
+            }
             me.core.lock().unwrap_or_else(|p| p.into_inner()).finishing = false;
         });
     }
+}
+
+/// Captures a local turn checkpoint when enabled and the repository is trusted,
+/// returning a structured [`CaptureResult`] with an explicit skip reason otherwise.
+fn capture_local_turn_checkpoint(
+    root: &str,
+    session_id: &str,
+    turn: u32,
+    enabled: bool,
+    trusted: Result<(), String>,
+) -> crate::engine::turn_checkpoint::CaptureResult {
+    use crate::engine::turn_checkpoint::{
+        capture_turn_checkpoint, CaptureConfig, CaptureOutcome, CaptureRequest, CaptureResult,
+        TurnEvent,
+    };
+    if !enabled {
+        return CaptureResult::bare(
+            CaptureOutcome::Skipped,
+            TurnEvent::TurnEnd,
+            Some("turn checkpoints are disabled".into()),
+        );
+    }
+    if let Err(reason) = trusted {
+        return CaptureResult::bare(
+            CaptureOutcome::Skipped,
+            TurnEvent::TurnEnd,
+            Some(format!("repository is not trusted: {reason}")),
+        );
+    }
+    let label = format!("Turn {turn}");
+    let cfg = CaptureConfig::production();
+    capture_turn_checkpoint(
+        root,
+        &CaptureRequest {
+            event: TurnEvent::TurnEnd,
+            session_id: Some(session_id),
+            label: Some(&label),
+        },
+        &cfg,
+    )
+}
+
+fn turn_checkpoint_payload(
+    turn: u32,
+    result: &crate::engine::turn_checkpoint::CaptureResult,
+) -> Value {
+    json!({
+        "turn": turn,
+        "event": result.event.as_str(),
+        "outcome": result.outcome.as_str(),
+        "id": result.id,
+        "ref_name": result.ref_name,
+        "commit": result.commit,
+        "omissions": result.omissions,
+        "reason": result.reason,
+    })
 }
 
 /// What a turn starts from, given the fingerprint read before it: the
@@ -3320,6 +3387,196 @@ done
                 })
         });
         assert!(has_turn_files);
+
+        session.stop();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || { session.summary().phase == MaviPhase::Ended }
+        ));
+    }
+
+    #[test]
+    fn local_turn_checkpoint_captures_for_trusted_default_on_and_skips_with_reason() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "-q"]);
+        crate::test_support::trust_repo(&root);
+        std::fs::write(root.join("README.md"), "hello\n").unwrap();
+        git(&["add", "README.md"]);
+        git(&["commit", "-q", "-m", "initial"]);
+        std::fs::write(root.join("README.md"), "hello turn 1\n").unwrap();
+
+        let root_str = root.to_string_lossy().into_owned();
+        let default_enabled = crate::tool_config::TurnCheckpointSettings::default().enabled;
+        assert!(default_enabled, "turn checkpoints must default to enabled");
+
+        let captured =
+            capture_local_turn_checkpoint(&root_str, "mavi-cp-1", 1, default_enabled, Ok(()));
+        assert_eq!(
+            captured.outcome,
+            crate::engine::turn_checkpoint::CaptureOutcome::Captured,
+            "unexpected capture outcome: {:?}",
+            captured
+        );
+        assert!(captured.id.is_some());
+        assert!(captured
+            .ref_name
+            .as_deref()
+            .is_some_and(|r| r.starts_with("refs/gitpulse/turns/")));
+        assert!(captured.commit.is_some());
+
+        let payload = turn_checkpoint_payload(1, &captured);
+        assert_eq!(payload["turn"], 1);
+        assert_eq!(payload["event"], "turn_end");
+        assert_eq!(payload["outcome"], "captured");
+        assert_eq!(payload["id"].as_str(), captured.id.as_deref());
+        assert_eq!(payload["ref_name"].as_str(), captured.ref_name.as_deref());
+        assert_eq!(payload["commit"].as_str(), captured.commit.as_deref());
+        assert!(payload["omissions"].is_object());
+
+        let disabled = capture_local_turn_checkpoint(&root_str, "mavi-cp-1", 2, false, Ok(()));
+        assert_eq!(
+            disabled.outcome,
+            crate::engine::turn_checkpoint::CaptureOutcome::Skipped
+        );
+        assert_eq!(
+            disabled.reason.as_deref(),
+            Some("turn checkpoints are disabled")
+        );
+
+        let untrusted = capture_local_turn_checkpoint(
+            &root_str,
+            "mavi-cp-1",
+            3,
+            true,
+            Err("not approved".into()),
+        );
+        assert_eq!(
+            untrusted.outcome,
+            crate::engine::turn_checkpoint::CaptureOutcome::Skipped
+        );
+        assert!(untrusted
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("not trusted")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_session_emits_mavi_turn_checkpoint_on_mavi_event() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root_raw = dir.path().join("repo");
+        std::fs::create_dir_all(&root_raw).unwrap();
+        let root = std::fs::canonicalize(&root_raw).unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        };
+        git(&["init", "-q"]);
+        crate::test_support::trust_repo(&root);
+        std::fs::write(root.join("app.rs"), "fn main() {}\n").unwrap();
+        git(&["add", "app.rs"]);
+        git(&["commit", "-q", "-m", "initial"]);
+
+        let script = dir.path().join("fake-codex-cp.sh");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":1,"result":{{"serverInfo":{{"name":"fake-codex"}}}}}}\n'
+      ;;
+    *'"method":"thread/start"'*)
+      printf '{{"jsonrpc":"2.0","id":2,"result":{{"threadId":"thr-cp-1"}}}}\n'
+      ;;
+    *'"method":"turn/start"'*)
+      printf '{{"jsonrpc":"2.0","id":3,"result":{{"turnId":"turn-1"}}}}\n'
+      printf '{{"jsonrpc":"2.0","method":"turn/started","params":{{"turnId":"turn-1"}}}}\n'
+      printf 'fn main() {{ println!("cp"); }}\n' > "{}/app.rs"
+      printf '{{"jsonrpc":"2.0","method":"turn/completed","params":{{"status":"completed"}}}}\n'
+      ;;
+  esac
+done
+"#,
+                root.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&script).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&script, perms).unwrap();
+        }
+        let cfg = CodexLaunchConfig {
+            program: script,
+            args: vec![],
+            cwd: root.clone(),
+            approval_policy: CodexApprovalPolicy::OnRequest,
+            sandbox_mode: CodexSandboxMode::WorkspaceWrite,
+            rpc_timeout: Duration::from_secs(5),
+        };
+        let (emit, seen) = collector();
+        let session = Session::spawn_codex(
+            "mavi-cp-event-test".into(),
+            MaviTarget::Local {
+                root: root.to_string_lossy().into_owned(),
+            },
+            "ask".into(),
+            Some("gpt-5-codex".into()),
+            cfg,
+            emit,
+            None,
+        )
+        .unwrap();
+
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || { session.summary().conversation_id.as_deref() == Some("thr-cp-1") }
+        ));
+        session.send("check turn checkpoint event").unwrap();
+
+        let cp_event = crate::test_support::wait_until(Duration::from_secs(5), || {
+            seen.lock()
+                .unwrap()
+                .iter()
+                .filter(|(n, _)| *n == EVENT)
+                .flat_map(|(_, v)| v["entries"].as_array().cloned().unwrap_or_default())
+                .any(|e| {
+                    e["line"]
+                        .as_str()
+                        .is_some_and(|l| l.contains("mavi_turn_checkpoint"))
+                })
+        });
+        assert!(cp_event, "expected mavi_turn_checkpoint on mavi-event");
 
         session.stop();
         assert!(crate::test_support::wait_until(

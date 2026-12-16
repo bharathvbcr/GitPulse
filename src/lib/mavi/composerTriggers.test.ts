@@ -281,4 +281,19 @@ describe("buildAgentModelOptions & filterAgentModels", () => {
     expect(filterAgentModels(options, "opus").map((o) => o.id)).toEqual(["claude:opus"]);
     expect(filterAgentModels(options, "agy-model-12").map((o) => o.model)).toEqual(["agy-model-12"]);
   });
+
+  it("registers /rewind and /undo as thread-scoped slash actions", () => {
+    const inThread = filterSlashCommands("", { inThread: true, working: false });
+    const rewind = inThread.find((c) => c.command === "/rewind");
+    const undo = inThread.find((c) => c.command === "/undo");
+    expect(rewind).toMatchObject({ id: "rewind", kind: "action", requiresThread: true });
+    expect(undo).toMatchObject({ id: "undo", kind: "action", requiresThread: true });
+
+    const startPage = filterSlashCommands("", { inThread: false, working: false });
+    expect(startPage.some((c) => c.command === "/rewind")).toBe(false);
+    expect(startPage.some((c) => c.command === "/undo")).toBe(false);
+
+    expect(filterSlashCommands("rew", { inThread: true, working: false }).map((c) => c.id)).toContain("rewind");
+    expect(filterSlashCommands("und", { inThread: true, working: false }).map((c) => c.id)).toContain("undo");
+  });
 });

@@ -463,3 +463,69 @@ describe("mavi_mode", () => {
     expect(state.items).toHaveLength(countBefore);
   });
 });
+
+describe("mavi_turn_checkpoint", () => {
+  it("folds captured and skipped turn checkpoints into state.turnCheckpoints", () => {
+    const state = emptyThread();
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "mavi_turn_checkpoint",
+        turn: 1,
+        event: "turn_end",
+        outcome: "captured",
+        id: "turn-001",
+        ref_name: "refs/gitpulse/turns/repo/turn-001",
+        commit: "9d12e4abcdef",
+        omissions: {
+          untracked_found: 2,
+          untracked_admitted: 1,
+          env_files: 1,
+          secret_flagged: 0,
+          unreadable_or_special: 0,
+          too_large: 0,
+          nested_repos: 0,
+          tool_state: 0,
+          wholesale: null,
+          wholesale_detail: null,
+          cap_files: 500,
+          cap_bytes: 50_000_000,
+          found_bytes: 1200,
+        },
+        reason: null,
+      }),
+    );
+
+    expect(state.turnCheckpoints[1]).toMatchObject({
+      turn: 1,
+      event: "turn_end",
+      outcome: "captured",
+      id: "turn-001",
+      refName: "refs/gitpulse/turns/repo/turn-001",
+      commit: "9d12e4abcdef",
+      reason: null,
+    });
+    expect(state.turnCheckpoints[1]?.omissions?.env_files).toBe(1);
+
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "mavi_turn_checkpoint",
+        turn: 2,
+        event: "turn_end",
+        outcome: "skipped",
+        id: null,
+        ref_name: null,
+        commit: null,
+        omissions: null,
+        reason: "turn checkpoints are disabled",
+      }),
+    );
+    expect(state.turnCheckpoints[2]).toMatchObject({
+      turn: 2,
+      outcome: "skipped",
+      id: null,
+      reason: "turn checkpoints are disabled",
+    });
+  });
+});

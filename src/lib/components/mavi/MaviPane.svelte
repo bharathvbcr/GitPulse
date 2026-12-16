@@ -85,6 +85,8 @@
     onToggleChanges,
     onShowFile,
     onShowTurn,
+    onShowCheckpoints,
+    onUndoLastTurn,
     onOpenCustomize,
     onRequestEnd,
     onComposing,
@@ -106,6 +108,8 @@
     onToggleChanges: () => void;
     onShowFile: (path: string) => void;
     onShowTurn: (turn: number) => void;
+    onShowCheckpoints?: (checkpointId?: string | null) => void;
+    onUndoLastTurn?: () => void;
     onOpenCustomize: () => void;
     onRequestEnd: (request: EndRequest) => void;
     /** Told whether the pane shows the new-thread form, so the page's changes column can step aside. */
@@ -262,6 +266,14 @@
         break;
       case "changes":
         onToggleChanges();
+        break;
+      case "rewind":
+        onFocus();
+        onShowCheckpoints?.(null);
+        break;
+      case "undo":
+        onFocus();
+        onUndoLastTurn?.();
         break;
       case "terminal":
         void shellHere();
@@ -762,6 +774,10 @@
           onDismissSummary={() => maviStore.clearSummary(record.key)}
           onAnswer={(requestId, decision, message) => maviStore.answer(record.key, requestId, decision, message)}
           onShowTurn={showTurn}
+          onShowCheckpoint={(_turn, checkpointId) => {
+            onFocus();
+            onShowCheckpoints?.(checkpointId);
+          }}
           onOpenFile={showFile}
           onOpenAttachment={openAttachmentFile}
         />
@@ -801,6 +817,10 @@
             onConfirmHandoff={confirmHandoff}
             onDismissHandoff={() => (pendingHandoff = null)}
             onSlashAction={handleSlashAction}
+            onOpenCheckpoints={() => {
+              onFocus();
+              onShowCheckpoints?.(null);
+            }}
             onPickAgentModel={handlePickAgentModel}
             onSend={(text, attachments) => maviStore.send(record.key, text, attachments)}
             onStop={() => maviStore.interrupt(record.key)}

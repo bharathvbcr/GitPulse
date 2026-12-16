@@ -16,30 +16,60 @@
   import { changedTurns, collectChanges, describeCode, parsePatch, type ChangeScope, type FileChange } from "../../mavi/changes";
   import { maviClient } from "../../mavi/client";
   import type { MaviHunk, ThreadState } from "../../mavi/types";
+  import type {
+    TurnCheckpointDiff,
+    TurnCheckpointRestore,
+    TurnCheckpointSummary,
+  } from "../../diff/turnCheckpoints";
   import MaviHunks from "./MaviHunks.svelte";
+  import TurnRewindTimeline from "../ops/TurnRewindTimeline.svelte";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import { requestReveal } from "../../files/revealRequests";
   import { openInPreferredEditor, reportEditorFailure } from "../../desktop/openInEditor";
+
+  export type MaviChangesTab = "turn" | "thread" | "checkpoints";
 
   let {
     thread,
     root,
     sessionId,
+    remote = false,
     focus = $bindable(null),
     turn = $bindable(null),
+    scopeTab = $bindable<MaviChangesTab>("turn"),
+    focusedCheckpointId = $bindable<string | null>(null),
+    undoTrigger = 0,
+    initialCheckpoints,
     onHide,
+    onInspectDiff,
+    onConfirmRewind,
+    onConfirmFork,
   }: {
     thread: ThreadState;
     root: string | null;
     sessionId: string | null;
+    remote?: boolean;
     /** The file expanded; set from a chip in the timeline. */
     focus?: string | null;
     /** The turn shown; null follows the newest turn that changed anything. */
     turn?: number | null;
+    /** Active tab in the Changes panel. */
+    scopeTab?: MaviChangesTab;
+    /** Checkpoint highlighted in the Checkpoints tab. */
+    focusedCheckpointId?: string | null;
+    /** Incremented by `/undo` to arm the latest checkpoint rewind banner. */
+    undoTrigger?: number;
+    /** Optional preloaded checkpoints for tests. */
+    initialCheckpoints?: readonly TurnCheckpointSummary[];
     onHide: () => void;
+    onInspectDiff?: (checkpoint: TurnCheckpointSummary, diff: TurnCheckpointDiff) => void;
+    onConfirmRewind?: (checkpoint: TurnCheckpointSummary, result: TurnCheckpointRestore) => void;
+    onConfirmFork?: (checkpoint: TurnCheckpointSummary) => Promise<void> | void;
   } = $props();
 
-  let wholeThread = $state(false);
+  let wholeThread = $derived(scopeTab === "thread");
+  let checkpointsActive = $derived(scopeTab === "checkpoints");
+  let checkpointRefreshTrigger = $derived(Object.keys(thread.turnCheckpoints ?? {}).length);
   let turns = $derived(changedTurns(thread));
   let shownTurn = $derived(turn ?? turns[0] ?? thread.turn);
   let scope = $derived<ChangeScope>(wholeThread ? { kind: "thread" } : { kind: "turn", turn: shownTurn });
@@ -162,22 +192,61 @@
 <aside class="mavi-changes flex flex-col min-h-0 h-full" aria-label="Changes">
   <header class="mavi-changes-head flex items-center gap-2">
     <span class="text-xs font-medium text-textPrimary">Changes</span>
-    {#if changes.length}
+    {#if !checkpointsActive && changes.length}
       <span class="gp-chip" data-kind="count" data-tone="neutral">{changes.length}</span>
       {#if totals.added || totals.removed}
         <span class="text-meta tabular-nums">{#if totals.added}<span class="text-ok">+{totals.added}</span>{/if} {#if totals.removed}<span class="text-danger">−{totals.removed}</span>{/if}</span>
       {/if}
     {/if}
     <span class="ml-auto"></span>
-    <div class="gp-segmented" role="group" aria-label="Scope">
-      <button class="gp-seg-btn" data-active={!wholeThread} onclick={() => (wholeThread = false)}>Turn</button>
-      <button class="gp-seg-btn" data-active={wholeThread} onclick={() => (wholeThread = true)}>Thread</button>
+    <div class="gp-segmented" role="tablist" aria-label="Scope">
+      <button
+        type="button"
+        role="tab"
+        class="gp-seg-btn"
+        aria-selected={scopeTab === "turn"}
+        data-active={scopeTab === "turn"}
+        data-testid="mavi-changes-tab-turn"
+        onclick={() => (scopeTab = "turn")}
+      >Turn</button>
+      <button
+        type="button"
+        role="tab"
+        class="gp-seg-btn"
+        aria-selected={scopeTab === "thread"}
+        data-active={scopeTab === "thread"}
+        data-testid="mavi-changes-tab-thread"
+        onclick={() => (scopeTab = "thread")}
+      >Thread</button>
+      <button
+        type="button"
+        role="tab"
+        class="gp-seg-btn"
+        aria-selected={scopeTab === "checkpoints"}
+        data-active={scopeTab === "checkpoints"}
+        data-testid="mavi-changes-tab-checkpoints"
+        onclick={() => (scopeTab = "checkpoints")}
+      >Checkpoints</button>
     </div>
     <button class="gp-icon-btn" aria-label="Hide changes" title="Hide changes" onclick={onHide}>
       <PanelRightClose size={14} aria-hidden="true" />
     </button>
   </header>
 
+  {#if checkpointsActive}
+    <TurnRewindTimeline
+      repoPath={root}
+      {sessionId}
+      {remote}
+      {focusedCheckpointId}
+      refreshTrigger={checkpointRefreshTrigger}
+      {undoTrigger}
+      initialEntries={initialCheckpoints}
+      {onInspectDiff}
+      {onConfirmRewind}
+      {onConfirmFork}
+    />
+  {:else}
   {#if !wholeThread && turns.length > 1}
     <div class="mavi-turns flex gap-1.5 overflow-x-auto" role="group" aria-label="Turn">
       {#each [...turns].reverse() as t (t)}
@@ -310,6 +379,7 @@
       {/each}
     </ul>
   </div>
+  {/if}
 </aside>
 
 <style>

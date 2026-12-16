@@ -32,6 +32,7 @@
     type SlashCommandItem,
     type TriggerKind,
   } from "../../mavi/composerTriggers";
+  import { createDoubleEscGuard } from "../../mavi/composerInput";
   import MaviAttachmentBar from "./MaviAttachmentBar.svelte";
   import MaviModePicker from "./MaviModePicker.svelte";
   import MaviTriggerMenu from "./MaviTriggerMenu.svelte";
@@ -64,6 +65,7 @@
     onUnqueue,
     onReviewApproval,
     onSlashAction,
+    onOpenCheckpoints,
     onPickAgentModel,
     onConfirmHandoff,
     onDismissHandoff,
@@ -97,6 +99,7 @@
     onUnqueue: (index: number) => void;
     onReviewApproval: () => void;
     onSlashAction?: (actionId: string) => void;
+    onOpenCheckpoints?: () => void;
     onPickAgentModel?: (agent: "claude" | "agy", model: string | null) => void;
     onConfirmHandoff?: () => void;
     onDismissHandoff?: () => void;
@@ -121,14 +124,20 @@
   let filesLoading = $state(false);
   let loadedRepoPath = "";
   let modelsRequested = false;
+  const doubleEsc = createDoubleEscGuard();
 
   let textClass = $derived(textSize === "sm" ? "text-xs" : textSize === "lg" ? "text-base" : "text-sm");
   let modChord = $derived(shortcutTextLabel("⌘↵", $hostPlatform.os));
   let hintText = $derived.by(() => {
+    const checkpointHint = !working && !remote ? " · /rewind or Esc Esc for checkpoints" : "";
     if (sendKey === "mod_enter") {
-      return working ? `${modChord} queues · Enter new line · Esc stops` : `${modChord} sends · Enter new line`;
+      return working
+        ? `${modChord} queues · Enter new line · Esc stops`
+        : `${modChord} sends · Enter new line${checkpointHint}`;
     }
-    return working ? "Enter queues · Shift+Enter new line · Esc stops" : "Enter sends · Shift+Enter new line";
+    return working
+      ? "Enter queues · Shift+Enter new line · Esc stops"
+      : `Enter sends · Shift+Enter new line${checkpointHint}`;
   });
   let sendTitle = $derived.by(() => {
     const keyLabel = sendKey === "mod_enter" ? modChord : "Enter";
@@ -487,6 +496,7 @@
     }
 
     if (event.key === "Enter") {
+      doubleEsc.reset();
       if (sendKey === "mod_enter") {
         if ((event.metaKey || event.ctrlKey) && !event.shiftKey && !event.altKey) {
           event.preventDefault();
@@ -497,8 +507,33 @@
         void send();
       }
     } else if (event.key === "Escape" && working && !text && attachments.length === 0) {
+      doubleEsc.reset();
       event.preventDefault();
       void stop();
+    } else if (event.key === "Escape") {
+      const hasOpenDialog =
+        typeof document !== "undefined" && Boolean(document.querySelector('[role="dialog"]'));
+      const triggered = doubleEsc.handleKeydown({
+        key: event.key,
+        metaKey: event.metaKey,
+        ctrlKey: event.ctrlKey,
+        altKey: event.altKey,
+        shiftKey: event.shiftKey,
+        disabled,
+        working,
+        draft: text,
+        attachmentCount: attachments.length,
+        hasActiveTrigger: Boolean(activeTrigger),
+        hasPendingHandoff: Boolean(pendingHandoff),
+        pendingApprovals,
+        hasOpenDialog,
+      });
+      if (triggered) {
+        event.preventDefault();
+        onOpenCheckpoints?.();
+      }
+    } else {
+      doubleEsc.reset();
     }
   }
 

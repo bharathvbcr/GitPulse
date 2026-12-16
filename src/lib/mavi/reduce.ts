@@ -16,6 +16,7 @@
  * - Unknown line types are skipped, never an error.
  */
 import { MAVI_MODES } from "./client";
+import type { Omissions } from "../diff/turnCheckpoints";
 import type {
   AssistantItem,
   BackgroundTask,
@@ -26,6 +27,7 @@ import type {
   ThreadState,
   TimelineItem,
   ToolItem,
+  TurnCheckpointOutcome,
   TurnEndItem,
   TurnSummary,
 } from "./types";
@@ -48,6 +50,7 @@ export function emptyThread(): ThreadState {
     backgroundTasks: [],
     lineAt: null,
     turnFiles: {},
+    turnCheckpoints: {},
     stderr: [],
     ended: null,
     lastSeq: 0,
@@ -591,6 +594,47 @@ function onMavi(state: ThreadState, line: Json): void {
         reason: str(line.reason),
       };
       break;
+    case "mavi_turn_checkpoint": {
+      const turn = num(line.turn) === null ? state.turn : num(line.turn)! + scratchOf(state).turnBase;
+      const rawOutcome = str(line.outcome);
+      const outcome: TurnCheckpointOutcome =
+        rawOutcome === "captured" ||
+        rawOutcome === "unchanged" ||
+        rawOutcome === "coalesced" ||
+        rawOutcome === "skipped" ||
+        rawOutcome === "failed"
+          ? rawOutcome
+          : "failed";
+      const rawOmissions = obj(line.omissions);
+      const omissions: Omissions | null = rawOmissions
+        ? {
+            untracked_found: num(rawOmissions.untracked_found) ?? 0,
+            untracked_admitted: num(rawOmissions.untracked_admitted) ?? 0,
+            env_files: num(rawOmissions.env_files) ?? 0,
+            secret_flagged: num(rawOmissions.secret_flagged) ?? 0,
+            unreadable_or_special: num(rawOmissions.unreadable_or_special) ?? 0,
+            too_large: num(rawOmissions.too_large) ?? 0,
+            nested_repos: num(rawOmissions.nested_repos) ?? 0,
+            tool_state: num(rawOmissions.tool_state) ?? 0,
+            wholesale: str(rawOmissions.wholesale),
+            wholesale_detail: str(rawOmissions.wholesale_detail),
+            cap_files: num(rawOmissions.cap_files) ?? 0,
+            cap_bytes: num(rawOmissions.cap_bytes) ?? 0,
+            found_bytes: num(rawOmissions.found_bytes) ?? 0,
+          }
+        : null;
+      state.turnCheckpoints[turn] = {
+        turn,
+        event: str(line.event) ?? "turn_end",
+        outcome,
+        id: str(line.id),
+        refName: str(line.ref_name),
+        commit: str(line.commit),
+        omissions,
+        reason: str(line.reason),
+      };
+      break;
+    }
     case "mavi_stderr": {
       const text = str(line.text);
       if (text) {

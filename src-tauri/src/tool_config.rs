@@ -1387,13 +1387,24 @@ where
 ///
 /// Off unless turned on: a checkpoint hashes the worktree's files, so it is
 /// the person's choice, never a default. A block this cannot read is read as
-/// off, and says so in the log. No UI sets it yet; write the key by hand:
-/// `{ "turn_checkpoints": { "enabled": true } }`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+/// Whether turn checkpoints are captured automatically for trusted local
+/// repositories. On by default; explicit `{"enabled": false}` opts out, and an
+/// unreadable block fails closed (off).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct TurnCheckpointSettings {
-    #[serde(default)]
+    #[serde(default = "default_turn_checkpoints_enabled")]
     pub enabled: bool,
+}
+
+fn default_turn_checkpoints_enabled() -> bool {
+    true
+}
+
+impl Default for TurnCheckpointSettings {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
 }
 
 impl TurnCheckpointSettings {
@@ -1412,7 +1423,7 @@ where
             target: "tool_config",
             "ignoring unreadable turn_checkpoints block, checkpoints stay off: {error}"
         );
-        TurnCheckpointSettings::default()
+        TurnCheckpointSettings { enabled: false }
     }))
 }
 
@@ -4213,11 +4224,13 @@ pub fn set_host_load_supervisor(mode: SupervisorMode) -> Result<(), String> {
     })
 }
 
-/// The stored turn-checkpoint switch. Any failure to read it is "off": a
-/// checkpoint is work the person opted into, and an unreadable file must not
-/// be what turns it on.
+/// The stored turn-checkpoint switch. Defaults to on when absent, preserves
+/// explicit `{"enabled": false}` opt-out, and fails closed (off) when `tools.json`
+/// is unreadable.
 pub fn turn_checkpoint_settings() -> TurnCheckpointSettings {
-    load().map(|cfg| cfg.turn_checkpoints).unwrap_or_default()
+    load()
+        .map(|cfg| cfg.turn_checkpoints)
+        .unwrap_or(TurnCheckpointSettings { enabled: false })
 }
 
 /// [`turn_checkpoint_settings`] read from `tools.json` in `dir`, for callers
@@ -4225,7 +4238,7 @@ pub fn turn_checkpoint_settings() -> TurnCheckpointSettings {
 pub fn turn_checkpoint_settings_in(dir: &Path) -> TurnCheckpointSettings {
     read_disk(&dir.join("tools.json"))
         .map(|cfg| cfg.turn_checkpoints)
-        .unwrap_or_default()
+        .unwrap_or(TurnCheckpointSettings { enabled: false })
 }
 
 pub fn set_turn_checkpoint_settings(next: TurnCheckpointSettings) -> Result<(), String> {

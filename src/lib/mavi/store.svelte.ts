@@ -192,6 +192,10 @@ export interface NewThreadOptions {
   model?: string;
   firstMessage: string;
   attachments?: readonly MaviAttachmentDraft[];
+  /** Optional explicit thread title (used for forked worktree threads). */
+  title?: string;
+  /** Optional info notice appended to the new thread's timeline. */
+  initialNotice?: string;
   /** The pane the thread opens in; the focused one when absent. */
   paneId?: string;
 }
@@ -589,7 +593,9 @@ class MaviStore {
     const record: ThreadRecord = {
       key: threadKey,
       sessionId: summary.id,
-      title: titleFrom(options.firstMessage || fallbackTitleForAttachments(options.attachments)),
+      title:
+        options.title?.trim() ||
+        titleFrom(options.firstMessage || fallbackTitleForAttachments(options.attachments)),
       target,
       mode: options.mode,
       model: options.model ?? null,
@@ -606,18 +612,36 @@ class MaviStore {
     this.#place(record.key, paneId);
     // Anything the agent printed before the record existed (a startup hook).
     await this.#load(record);
-    try {
-      await this.send(record.key, options.firstMessage, options.attachments);
-    } catch (error) {
-      // The thread exists either way: a retry from the form would start a
-      // second agent (and, with a new worktree, a second worktree). The
-      // message waits in the thread's composer with the reason beside it.
-      if (options.firstMessage) this.drafts[record.key] = options.firstMessage;
-      if (options.attachments?.length) this.draftAttachments[record.key] = [...options.attachments];
-      this.#saveUnsent();
-      this.errors[record.key] = error instanceof Error ? error.message : String(error);
+    if (options.initialNotice) {
+      this.addNotice(record.key, options.initialNotice, "info");
+    }
+    if (options.firstMessage.trim() || options.attachments?.length) {
+      try {
+        await this.send(record.key, options.firstMessage, options.attachments);
+      } catch (error) {
+        // The thread exists either way: a retry from the form would start a
+        // second agent (and, with a new worktree, a second worktree). The
+        // message waits in the thread's composer with the reason beside it.
+        if (options.firstMessage) this.drafts[record.key] = options.firstMessage;
+        if (options.attachments?.length) this.draftAttachments[record.key] = [...options.attachments];
+        this.#saveUnsent();
+        this.errors[record.key] = error instanceof Error ? error.message : String(error);
+      }
     }
     return record.key;
+  }
+
+  /** Appends a local timeline notice (e.g. after a checkpoint rewind or fork). */
+  addNotice(key: string, text: string, tone: "info" | "warn" | "error" = "info"): void {
+    const timeline = this.timelines[key];
+    if (!timeline) return;
+    timeline.items.push({
+      kind: "notice",
+      id: `local-notice:${Date.now()}:${timeline.items.length}`,
+      turn: timeline.turn,
+      tone,
+      text,
+    });
   }
 
   /** Starts a new agent for a record whose agent is not running, resuming its conversation. */

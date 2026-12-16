@@ -67,6 +67,20 @@ export interface TurnCheckpointRestore {
   forced: boolean;
 }
 
+export interface TurnCheckpointSettings {
+  enabled: boolean;
+}
+
+export async function getTurnCheckpointSettings(): Promise<TurnCheckpointSettings> {
+  return invoke<TurnCheckpointSettings>("cmd_turn_checkpoint_settings");
+}
+
+export async function setTurnCheckpointSettings(
+  settings: TurnCheckpointSettings,
+): Promise<TurnCheckpointSettings> {
+  return invoke<TurnCheckpointSettings>("cmd_turn_checkpoint_settings_save", { settings });
+}
+
 export async function listTurnCheckpoints(
   repoPath: string,
   limit = 50,

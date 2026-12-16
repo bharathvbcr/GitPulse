@@ -11,8 +11,10 @@ import {
   filterTurnCheckpoints,
   formatOmissionSummary,
   formatRelativeTurnTime,
+  getTurnCheckpointSettings,
   listTurnCheckpoints,
   restoreTurnCheckpoint,
+  setTurnCheckpointSettings,
   totalOmittedFiles,
   type Omissions,
   type TurnCheckpointSummary,
@@ -79,6 +81,16 @@ describe("turnCheckpoints IPC wrappers", () => {
           force: true,
         },
       ],
+    ]);
+  });
+
+  it("calls get and save turn checkpoint settings commands", async () => {
+    invoke.mockClear();
+    await getTurnCheckpointSettings();
+    await setTurnCheckpointSettings({ enabled: false });
+    expect(invoke.mock.calls).toEqual([
+      ["cmd_turn_checkpoint_settings"],
+      ["cmd_turn_checkpoint_settings_save", { settings: { enabled: false } }],
     ]);
   });
 });

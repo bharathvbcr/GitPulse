@@ -50,6 +50,7 @@
     type ScrollMetrics,
   } from "../../mavi/scrollPin";
   import { LAYERS } from "../../ui/layers";
+  import { shortCheckpointStamp } from "../../ops/turnRewind";
   import type { ThreadState, ThreadWorkSummary, TurnEndItem } from "../../mavi/types";
 
   let {
@@ -67,6 +68,7 @@
     summaryError = null,
     onAnswer,
     onShowTurn,
+    onShowCheckpoint,
     onOpenFile,
     onOpenAttachment,
     onRegenerateSummary,
@@ -86,6 +88,7 @@
     summaryError?: string | null;
     onAnswer: (requestId: string, decision: "allow" | "deny", message?: string) => Promise<void>;
     onShowTurn: (turn: number) => void;
+    onShowCheckpoint?: (turn: number, checkpointId: string | null) => void;
     onOpenFile: (path: string) => void;
     onOpenAttachment?: (relPath: string) => void;
     onRegenerateSummary?: () => void;
@@ -428,6 +431,7 @@
           {@const end = row.item}
           {@const turnTotal = totals.get(end.turn)}
           {@const files = thread.turnFiles[end.turn]}
+          {@const checkpoint = thread.turnCheckpoints?.[end.turn]}
           <div class="mavi-row mavi-turn-end flex flex-wrap items-center gap-2 text-meta text-textMuted">
             {#if end.interrupted}
               <CircleStop size={12} class="text-warn shrink-0" aria-hidden="true" />
@@ -447,6 +451,18 @@
               </button>
             {:else if files && !files.available}
               <span>· changes outside edit tools not tracked</span>
+            {/if}
+            {#if checkpoint && (checkpoint.outcome === "captured" || checkpoint.outcome === "unchanged") && (checkpoint.commit || checkpoint.id)}
+              <button
+                type="button"
+                class="gp-chip font-mono"
+                data-tone="neutral"
+                data-testid="mavi-turn-checkpoint-chip"
+                title="Open checkpoint {checkpoint.refName ?? checkpoint.id ?? ''} in Checkpoints tab"
+                onclick={() => onShowCheckpoint?.(end.turn, checkpoint.id ?? checkpoint.commit)}
+              >
+                cp: {shortCheckpointStamp(checkpoint.commit ?? checkpoint.id)}
+              </button>
             {/if}
             {#if end.summary?.needsAction}
               <div class="mavi-next w-full flex items-start gap-1.5 text-meta">

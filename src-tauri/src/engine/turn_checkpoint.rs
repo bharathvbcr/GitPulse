@@ -285,7 +285,7 @@ pub struct CaptureResult {
 }
 
 impl CaptureResult {
-    fn bare(outcome: CaptureOutcome, event: TurnEvent, reason: Option<String>) -> Self {
+    pub(crate) fn bare(outcome: CaptureOutcome, event: TurnEvent, reason: Option<String>) -> Self {
         CaptureResult {
             outcome,
             event,

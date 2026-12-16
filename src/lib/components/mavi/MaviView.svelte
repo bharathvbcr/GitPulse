@@ -17,8 +17,15 @@
    */
   import { onMount } from "svelte";
   import { toastStore } from "../../stores/toastStore";
+  import { currentRepoPath, repoStore } from "../../stores/repoStore";
+  import { reportFailure } from "../../stores/mutationOutcome";
+  import { worktreeSetupNotices } from "../../branches/types";
   import { MAX_MAVI_PANES, maviStore } from "../../mavi/store.svelte";
+  import type { MaviModeId } from "../../mavi/client";
   import { hasAnyChange } from "../../mavi/changes";
+  import { planWorktree } from "../../mavi/worktreeStart";
+  import { slugFromCheckpoint, turnDisplayLabel } from "../../ops/turnRewind";
+  import type { TurnCheckpointRestore, TurnCheckpointSummary } from "../../diff/turnCheckpoints";
   import {
     MAVI_CHANGES_WIDTH_BOUNDS,
     MAVI_CHAT_WIDTH_CSS,
@@ -31,7 +38,7 @@
   import { LAYERS } from "../../ui/layers";
   import MaviRail from "./MaviRail.svelte";
   import MaviPane, { type EndRequest } from "./MaviPane.svelte";
-  import MaviChanges from "./MaviChanges.svelte";
+  import MaviChanges, { type MaviChangesTab } from "./MaviChanges.svelte";
   import MaviCustomizePopover from "./MaviCustomizePopover.svelte";
   import MaviEndSessionDialog from "./MaviEndSessionDialog.svelte";
 
@@ -59,6 +66,9 @@
   let customizeOpen = $state(false);
   let focusPath = $state<string | null>(null);
   let focusTurn = $state<number | null>(null);
+  let changesTab = $state<MaviChangesTab>("turn");
+  let focusCheckpointId = $state<string | null>(null);
+  let undoTrigger = $state(0);
   let initError = $state<string | null>(null);
   let endDialogOpen = $state(false);
   let endDialogTarget = $state<EndRequest | null>(null);
@@ -257,6 +267,7 @@
     changesFor = key;
     focusPath = null;
     focusTurn = null;
+    focusCheckpointId = null;
   });
 
   function hideChanges() {
@@ -274,13 +285,84 @@
 
   function showFile(path: string) {
     focusPath = path;
+    changesTab = "turn";
     changesOpen = true;
   }
 
   function showTurn(turn: number) {
     focusTurn = turn;
     focusPath = null;
+    changesTab = "turn";
     changesOpen = true;
+  }
+
+  function showCheckpoints(checkpointId: string | null = null) {
+    focusCheckpointId = checkpointId;
+    changesTab = "checkpoints";
+    changesOpen = true;
+  }
+
+  function undoLastTurn() {
+    changesTab = "checkpoints";
+    changesOpen = true;
+    undoTrigger += 1;
+  }
+
+  function handleConfirmRewind(checkpoint: TurnCheckpointSummary, result: TurnCheckpointRestore) {
+    if (!record) return;
+    const notice = `Rewound worktree to ${turnDisplayLabel(checkpoint)} (${checkpoint.ref_name}). Pre-restore snapshot: ${result.op_snapshot_ref}`;
+    maviStore.addNotice(record.key, notice, "info");
+    toastStore.info(`Rewound to ${turnDisplayLabel(checkpoint)}.`);
+  }
+
+  async function handleConfirmFork(checkpoint: TurnCheckpointSummary) {
+    if (!record || !root) {
+      toastStore.warning("Worktree fork is only available for local repository threads.");
+      return;
+    }
+    const plan = planWorktree(root, slugFromCheckpoint(checkpoint));
+    if (!plan) {
+      throw new Error("Couldn't work out where to put a sibling worktree for this repository.");
+    }
+    const normalizedRoot = root.replace(/\/+$/, "");
+    const normalizedCurrent = ($currentRepoPath ?? "").replace(/\/+$/, "");
+    if (normalizedRoot !== normalizedCurrent) {
+      await repoStore.openRepo(root);
+    }
+    const outcome = await repoStore.addWorktree(
+      {
+        targetPath: plan.path,
+        newBranch: plan.branch,
+        startPoint: checkpoint.commit,
+        detach: false,
+        cowCaches: true,
+        runHooks: false,
+        zeroCopyDevmap: false,
+        seedDevmap: true,
+        sparsePaths: null,
+      },
+      repoStore.captureTarget() ?? undefined,
+      true,
+    );
+    if (!outcome.ok) {
+      if (outcome.refused) reportFailure(outcome, "Couldn't fork worktree");
+      throw new Error(outcome.error ?? "Couldn't create the forked worktree.");
+    }
+    for (const notice of worktreeSetupNotices(outcome.output ?? {}, "create")) {
+      toastStore.warning(notice);
+    }
+    const createdPath = outcome.output?.path ?? plan.path;
+    const label = turnDisplayLabel(checkpoint);
+    const mode = (record.mode === "bypass" ? "ask" : record.mode) as MaviModeId;
+    await maviStore.create({
+      target: { kind: "local", repoPath: createdPath },
+      mode,
+      model: record.model ?? undefined,
+      firstMessage: "",
+      title: `${record.title} (${label} fork)`,
+      initialNotice: `Forked sibling worktree from ${label} (${checkpoint.ref_name}) on branch ${plan.branch} at ${createdPath}.`,
+    });
+    toastStore.info(`Opened forked thread in ${plan.branch}.`);
   }
 
   async function confirmEndSession(
@@ -366,6 +448,8 @@
           onToggleChanges={toggleChanges}
           onShowFile={showFile}
           onShowTurn={showTurn}
+          onShowCheckpoints={showCheckpoints}
+          onUndoLastTurn={undoLastTurn}
           onOpenCustomize={() => (customizeOpen = true)}
           onRequestEnd={(target) => {
             endDialogTarget = target;
@@ -413,9 +497,15 @@
           {thread}
           {root}
           sessionId={record.sessionId}
+          remote={record.target.kind === "ssh"}
           bind:focus={focusPath}
           bind:turn={focusTurn}
+          bind:scopeTab={changesTab}
+          bind:focusedCheckpointId={focusCheckpointId}
+          {undoTrigger}
           onHide={hideChanges}
+          onConfirmRewind={handleConfirmRewind}
+          onConfirmFork={handleConfirmFork}
         />
       {/key}
     </div>
