@@ -23,12 +23,10 @@ describe("TurnCheckpointsPanel", () => {
   it("wires restoreTurnCheckpoint with explicit confirmation, omission warning, force option, and refresh", () => {
     expect(source).toContain("restoreTurnCheckpoint");
     expect(source).toContain("formatRestoreNotice");
-    expect(source).toContain("isDirtyWorktreeRestoreError");
     expect(source).toContain("confirmingRestore");
     expect(source).toContain("forceOverwrite");
     expect(source).toContain("Omitted files will not be restored");
     expect(source).toContain("Overwrite uncommitted local changes");
-    expect(source).toContain("Overwrite uncommitted changes and retry");
     expect(source).toContain("await refresh()");
     // Errors must go through describeError rather than raw String(err).
     expect(source).toContain('describeError(err, "history")');

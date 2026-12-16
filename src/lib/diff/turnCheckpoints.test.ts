@@ -12,7 +12,6 @@ import {
   formatOmissionSummary,
   formatRelativeTurnTime,
   formatRestoreNotice,
-  isDirtyWorktreeRestoreError,
   listTurnCheckpoints,
   restoreTurnCheckpoint,
   totalOmittedFiles,
@@ -135,19 +134,6 @@ describe("turnCheckpoints helpers", () => {
     expect(formatRelativeTurnTime(now - 300, now)).toBe("5m ago");
     expect(formatRelativeTurnTime(now - 7_200, now)).toBe("2h ago");
     expect(formatRelativeTurnTime(now - 172_800, now)).toBe("2d ago");
-  });
-
-  it("detects dirty-worktree restore refusal errors", () => {
-    expect(
-      isDirtyWorktreeRestoreError(
-        new Error("working tree has uncommitted changes; pass force=true to overwrite them"),
-      ),
-    ).toBe(true);
-    expect(
-      isDirtyWorktreeRestoreError("working tree became dirty before restore; pass force=true to overwrite"),
-    ).toBe(true);
-    expect(isDirtyWorktreeRestoreError(new Error("checkpoint ref not found"))).toBe(false);
-    expect(isDirtyWorktreeRestoreError(null)).toBe(false);
   });
 
   it("formats clean, forced, and partial-omission restore notices", () => {

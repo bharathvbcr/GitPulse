@@ -160,21 +160,6 @@ export function filterTurnCheckpoints(
   );
 }
 
-export function isDirtyWorktreeRestoreError(err: unknown): boolean {
-  const message =
-    typeof err === "string"
-      ? err
-      : err && typeof err === "object" && "message" in err && typeof err.message === "string"
-        ? err.message
-        : "";
-  const lower = message.toLowerCase();
-  return (
-    lower.includes("uncommitted changes") ||
-    lower.includes("working tree became dirty") ||
-    lower.includes("force=true")
-  );
-}
-
 export interface RestoreNotice {
   summary: string;
   partialWarning: string | null;

@@ -398,12 +398,22 @@ export async function acknowledgeNotification(id: string): Promise<void> {
   if (result.id !== id || result.revision !== current.revision + 1 || result.acknowledged_at === null) return invalid();
 }
 
+/** Wire shape of `WorkbenchError` in `src-tauri/src/workbench.rs`, checked by `scripts/check-coverage-types.mjs`. */
+export interface WorkbenchError {
+  readonly code: string;
+  message: string;
+}
+
 export class WorkbenchError extends Error {
   /** The refusal's code in the one spelling call sites compare against: Manvi's `E_*` serve codes are folded onto their lowercase originals (`errorCodes.ts`). */
-  readonly code: string;
+  readonly code!: string;
   constructor(code: string, message: string) {
     super(message);
-    this.code = canonicalWorkbenchCode(code);
+    Object.defineProperty(this, "code", {
+      value: canonicalWorkbenchCode(code),
+      enumerable: true,
+      configurable: true,
+    });
   }
 }
 function invalid(): never { throw new WorkbenchError("protocol_error", "Task storage returned an invalid response."); }

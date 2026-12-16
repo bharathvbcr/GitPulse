@@ -11,7 +11,6 @@
     formatOmissionSummary,
     formatRelativeTurnTime,
     formatRestoreNotice,
-    isDirtyWorktreeRestoreError,
     listTurnCheckpoints,
     restoreTurnCheckpoint,
     totalOmittedFiles,
@@ -42,7 +41,6 @@
   let forceOverwrite = $state(false);
   let restoring = $state(false);
   let restoreError = $state<string | null>(null);
-  let restoreNeedsForce = $state(false);
   let restoreNotice = $state<RestoreNotice | null>(null);
 
   let listGuard: AsyncGuard | null = null;
@@ -117,12 +115,10 @@
     forceOverwrite = false;
     restoring = false;
     restoreError = null;
-    restoreNeedsForce = false;
   }
 
   function openRestoreConfirm() {
     restoreError = null;
-    restoreNeedsForce = false;
     forceOverwrite = false;
     confirmingRestore = true;
   }
@@ -135,7 +131,6 @@
     restoreGuard = guard;
     restoring = true;
     restoreError = null;
-    restoreNeedsForce = false;
     try {
       const result = await restoreTurnCheckpoint(repoPath, target.ref_name, { force });
       if (!guard.isLive()) return;
@@ -146,9 +141,6 @@
     } catch (err) {
       if (!guard.isLive()) return;
       restoreError = describeError(err, "history");
-      if (!force && isDirtyWorktreeRestoreError(err)) {
-        restoreNeedsForce = true;
-      }
     } finally {
       if (guard.isLive()) restoring = false;
     }
@@ -268,19 +260,8 @@
       {/if}
 
       {#if restoreError}
-        <div class="gp-notice space-y-1.5" data-tone="danger" role="alert">
-          <div>{restoreError}</div>
-          {#if restoreNeedsForce}
-            <button
-              type="button"
-              class="gp-btn"
-              data-size="sm"
-              disabled={restoring}
-              onclick={() => void executeRestore(true)}
-            >
-              Overwrite uncommitted changes and retry
-            </button>
-          {/if}
+        <div class="gp-notice" data-tone="danger" role="alert">
+          {restoreError}
         </div>
       {/if}
 
