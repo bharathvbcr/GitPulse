@@ -655,6 +655,33 @@ function onMavi(state: ThreadState, line: Json): void {
     case "mavi_redacted":
       push(state, { kind: "notice", id: `n${uid(state)}`, turn: state.turn, tone: "info", text: "A line held a credential and was withheld." });
       break;
+    case "mavi_notice": {
+      const text = str(line.text)?.trim();
+      if (text) {
+        const rawTone = str(line.tone);
+        const tone = rawTone === "warn" || rawTone === "error" ? rawTone : "info";
+        push(state, { kind: "notice", id: `n${uid(state)}`, turn: state.turn, tone, text });
+      }
+      break;
+    }
+    case "mavi_manvi_supervisor": {
+      const cost = num(line.cost_usd);
+      if (cost !== null && cost > state.costUsd) {
+        state.costUsd = cost;
+      }
+      const tier = str(line.resource_tier)?.trim();
+      const hint = str(line.resource_hint)?.trim();
+      if (tier && tier !== "clear" && hint) {
+        push(state, {
+          kind: "notice",
+          id: `n${uid(state)}`,
+          turn: state.turn,
+          tone: "warn",
+          text: `Manvi resource pressure (${tier}): ${hint}`,
+        });
+      }
+      break;
+    }
     default:
       break;
   }

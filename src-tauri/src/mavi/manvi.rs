@@ -211,12 +211,17 @@ pub fn translate_manvi_event(
     }
 
     if !ev.text.is_empty() {
+        // Emit a retained assistant text message rather than a bare
+        // `content_block_delta`: the frontend reducer requires a prior
+        // `content_block_start`+index for stream deltas, and `wire.rs` skips
+        // `stream_event` lines on replay. A standard `assistant` message
+        // renders both live and across replay.
         lines.push(
             json!({
-                "type": "stream_event",
-                "event": {
-                    "type": "content_block_delta",
-                    "delta": { "type": "text_delta", "text": ev.text }
+                "type": "assistant",
+                "message": {
+                    "role": "assistant",
+                    "content": [{ "type": "text", "text": ev.text }]
                 }
             })
             .to_string(),
@@ -401,12 +406,14 @@ pub(crate) fn spawn_manvi_driver(
         };
 
         rt.block_on(async move {
+            // Note: `model` is intentionally omitted from `MaviStartParams`
+            // until the vendored `contracts/serve.ops.schema.json` (currently
+            // pinned at Manvi dc28ce68) includes `MaviStartParams.model`.
             let start_params = MaviStartParams {
                 session_id: session_id.clone(),
                 provider: "manvi".to_string(),
                 cwd,
                 mode: validated_mode,
-                model: model.clone(),
                 acknowledge_bypass: acknowledged,
                 resume,
                 ..Default::default()
@@ -719,10 +726,7 @@ mod tests {
                 session_id: params.session_id.clone(),
                 process_id: 4242,
                 provider_thread_id: "manvi-thread-99".to_string(),
-                model: params
-                    .model
-                    .clone()
-                    .unwrap_or_else(|| "qwen2.5-coder:14b".to_string()),
+                model: "qwen2.5-coder:14b".to_string(),
             })
         }
 
@@ -907,7 +911,6 @@ mod tests {
         let st = rpc.state.lock().unwrap();
         assert_eq!(st.starts.len(), 1);
         assert_eq!(st.starts[0].provider, "manvi");
-        assert_eq!(st.starts[0].model.as_deref(), Some("qwen2.5-coder:14b"));
         assert_eq!(st.sends.len(), 1);
         assert_eq!(st.sends[0].message, "check status");
         assert_eq!(st.answers.len(), 1);
@@ -919,7 +922,21 @@ mod tests {
         let events = emitted.lock().unwrap();
         assert!(events.iter().any(|(name, _)| *name == STATUS_EVENT));
         assert!(events.iter().any(|(name, payload)| {
-            *name == EVENT && payload.to_string().contains("Inspecting repository...")
+            *name == EVENT
+                && payload
+                    .get("entries")
+                    .and_then(Value::as_array)
+                    .is_some_and(|entries| {
+                        entries.iter().any(|entry| {
+                            entry
+                                .get("line")
+                                .and_then(Value::as_str)
+                                .is_some_and(|line| {
+                                    line.contains("\"type\":\"assistant\"")
+                                        && line.contains("Inspecting repository...")
+                                })
+                        })
+                    })
         }));
         assert!(events.iter().any(|(name, payload)| {
             *name == EVENT && payload.to_string().contains("mavi_manvi_supervisor")
@@ -930,5 +947,27 @@ mod tests {
         assert!(events.iter().any(|(name, payload)| {
             *name == EVENT && payload.to_string().contains("detected a stall")
         }));
+    }
+
+    #[test]
+    fn spawn_manvi_with_rpc_rejects_unacknowledged_bypass_before_rpc_start() {
+        let emit: crate::mavi::session::Emit = Arc::new(|_, _| {});
+        let rpc = Arc::new(MockManviRpc::new(MaviPollResult::default(), vec![]));
+        let err = Session::spawn_manvi_with_rpc(
+            "mavi-invalid-mode".into(),
+            MaviTarget::Local {
+                root: "/tmp/repo".into(),
+            },
+            "bypass".into(),
+            false,
+            None,
+            None,
+            Arc::clone(&rpc) as Arc<dyn ManviRpc>,
+            emit,
+        )
+        .err()
+        .expect("unacknowledged bypass should be rejected");
+        assert!(err.contains("acknowledgement"));
+        assert!(rpc.state.lock().unwrap().starts.is_empty());
     }
 }

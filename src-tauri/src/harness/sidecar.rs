@@ -85,11 +85,13 @@ pub(crate) fn op_deadline(op: &str) -> Duration {
 }
 /// The ops that start, drive or end a managed run, whose deadlines are the
 /// longest a child that hosts runs can be busy for.
-const MANAGED_OPS: [&str; 4] = [
+const MANAGED_OPS: [&str; 6] = [
     "work.runs.managed.prepare",
     "work.runs.managed.activate",
     "work.runs.managed.stop",
     "work.runs.managed.continue",
+    OP_MAVI_START,
+    OP_MAVI_STOP,
 ];
 /// How long a read of the live connection's bookkeeping waits for the slot. The
 /// slot is held across no round trip, so a longer wait means a spawn is under
@@ -759,26 +761,56 @@ impl Sidecar {
             .unwrap_or(DEFAULT_CALL_TIMEOUT)
     }
 
-    /// Keeps `hosted` true to the wire: a prepare that went out may have
-    /// started a session whatever happens to its answer, and only an answered
-    /// stop (or a refused prepare) says there is none.
+    /// Keeps `hosted` true to the wire: a prepare or Mavi start that went out
+    /// may have started a session whatever happens to its answer, and only a
+    /// confirmed stop/end (or a refused start) says there is none.
     fn note_managed(
         &self,
         op: &str,
         params: Option<&Value>,
         outcome: Option<&Result<Value, HarnessError>>,
     ) {
-        let Some(run) = params.and_then(|p| p.get("id")).and_then(Value::as_str) else {
+        if let Some(run) = params.and_then(|p| p.get("id")).and_then(Value::as_str) {
+            let mut hosted = relock(&self.hosted);
+            match (op, outcome) {
+                ("work.runs.managed.prepare", None) => {
+                    hosted.insert(run.to_string());
+                }
+                ("work.runs.managed.prepare", Some(Err(HarnessError::Refused(_))))
+                | ("work.runs.managed.stop", Some(Ok(_) | Err(HarnessError::Refused(_)))) => {
+                    hosted.remove(run);
+                }
+                _ => {}
+            }
+            return;
+        }
+        let Some(session_id) = params
+            .and_then(|p| p.get("session_id"))
+            .and_then(Value::as_str)
+        else {
             return;
         };
+        let key = format!("mavi:{session_id}");
         let mut hosted = relock(&self.hosted);
         match (op, outcome) {
-            ("work.runs.managed.prepare", None) => {
-                hosted.insert(run.to_string());
+            (OP_MAVI_START, None) => {
+                hosted.insert(key);
             }
-            ("work.runs.managed.prepare", Some(Err(HarnessError::Refused(_))))
-            | ("work.runs.managed.stop", Some(Ok(_) | Err(HarnessError::Refused(_)))) => {
-                hosted.remove(run);
+            (OP_MAVI_START, Some(Err(HarnessError::Refused(_)))) => {
+                hosted.remove(&key);
+            }
+            (OP_MAVI_STOP, Some(Ok(val)))
+                if val.get("ok").and_then(Value::as_bool) == Some(true) =>
+            {
+                hosted.remove(&key);
+            }
+            (OP_MAVI_STOP, Some(Err(HarnessError::Refused(_)))) => {
+                hosted.remove(&key);
+            }
+            (OP_MAVI_POLL, Some(Ok(val)))
+                if val.get("ended").and_then(Value::as_bool) == Some(true) =>
+            {
+                hosted.remove(&key);
             }
             _ => {}
         }

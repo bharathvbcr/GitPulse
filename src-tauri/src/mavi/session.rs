@@ -486,29 +486,33 @@ impl Session {
                 return Err("Manvi Mavi threads require a local worktree.".into());
             }
         };
+        let validated_mode = super::manvi::validate_manvi_mode(&mode, acknowledged)?;
         let (ctrl_tx, ctrl_rx) =
             tokio::sync::mpsc::unbounded_channel::<super::codex::BackendControl>();
         let (session, msg_tx) = Self::new_backend_session(
             id.clone(),
             MaviBackend::Manvi,
             target,
-            mode.clone(),
+            validated_mode.clone(),
             model.clone(),
             emit,
             resumed.clone(),
             ctrl_tx,
         )?;
-        super::manvi::spawn_manvi_driver(
+        if let Err(err) = super::manvi::spawn_manvi_driver(
             id,
             cwd,
-            mode,
+            validated_mode,
             acknowledged,
             model,
             resumed,
             rpc,
-            msg_tx,
+            msg_tx.clone(),
             ctrl_rx,
-        )?;
+        ) {
+            let _ = msg_tx.send(Msg::Exit((err.clone(), false)));
+            return Err(err);
+        }
         Ok(session)
     }
 

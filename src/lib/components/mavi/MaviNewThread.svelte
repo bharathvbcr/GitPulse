@@ -135,7 +135,11 @@
   $effect(() => {
     const pref = maviPrefs.defaultAgent;
     if (!initialAgent && !agentChosen) {
+      const prevAgent = untrack(() => agent);
       agent = pref;
+      if (prevAgent !== pref && !initialModel) {
+        model = seededModelFor(pref);
+      }
       if (pref !== "claude" && untrack(() => where) === "ssh") where = "local";
     }
   });
@@ -1093,6 +1097,7 @@
                     class="gp-field font-mono flex-1 min-w-0"
                     data-size="sm"
                     bind:value={model}
+                    oninput={() => (agentChosen = true)}
                     placeholder="Custom model id…"
                     aria-label="Custom model id"
                     spellcheck="false"

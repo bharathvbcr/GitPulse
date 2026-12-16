@@ -463,3 +463,43 @@ describe("mavi_mode", () => {
     expect(state.items).toHaveLength(countBefore);
   });
 });
+
+describe("mavi_notice and mavi_manvi_supervisor", () => {
+  it("renders mavi_notice warning lines for supervisor branches", () => {
+    const state = emptyThread();
+    const warnings = [
+      "Manvi supervisor paused this session after exceeding its budget ($0.0125).",
+      "Manvi supervisor detected a stall after 3 steps without progress.",
+      "Manvi supervisor detected repeated tool actions without progress.",
+      "Manvi supervisor reached the turn step limit.",
+    ];
+    for (const text of warnings) {
+      applyLine(state, JSON.stringify({ type: "mavi_notice", tone: "warn", text }));
+    }
+    const notices = state.items.filter((i) => i.kind === "notice");
+    expect(notices).toHaveLength(4);
+    expect(notices.map((n) => (n.kind === "notice" ? { tone: n.tone, text: n.text } : null))).toEqual(
+      warnings.map((text) => ({ tone: "warn", text })),
+    );
+  });
+
+  it("updates costUsd and surfaces resource pressure hints from mavi_manvi_supervisor", () => {
+    const state = emptyThread();
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "mavi_manvi_supervisor",
+        cost_usd: 0.042,
+        resource_tier: "elevated",
+        resource_hint: "memory pressure",
+      }),
+    );
+    expect(state.costUsd).toBeCloseTo(0.042);
+    expect(state.items.at(-1)).toMatchObject({
+      kind: "notice",
+      tone: "warn",
+      text: "Manvi resource pressure (elevated): memory pressure",
+    });
+  });
+});
+

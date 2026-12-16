@@ -520,8 +520,6 @@ pub struct MaviStartParams {
     pub provider: String,
     pub cwd: String,
     pub mode: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub acknowledge_bypass: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

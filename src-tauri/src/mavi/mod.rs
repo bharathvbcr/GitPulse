@@ -568,6 +568,11 @@ fn start(
             Session::spawn_codex(id.clone(), target, mode, model, cfg, emit, resume_id)?
         }
         MaviBackend::Acp => {
+            if resume_id.is_some() {
+                return Err(CommandError::plain(
+                    "ACP custom launchers do not support resuming an existing conversation yet. Start a new thread instead.",
+                ));
+            }
             let launcher_id = request
                 .launcher_id
                 .as_deref()
@@ -593,15 +598,22 @@ fn start(
             cfg.env = profile.env;
             Session::spawn_acp(id.clone(), target, mode, model, cfg, cwd, emit)?
         }
-        MaviBackend::Manvi => Session::spawn_manvi(
-            id.clone(),
-            target,
-            mode,
-            request.acknowledged,
-            model,
-            resume_id,
-            emit,
-        )?,
+        MaviBackend::Manvi => {
+            if resume_id.is_some() {
+                return Err(CommandError::plain(
+                    "Manvi threads do not support resuming a previous conversation yet. Start a new thread instead.",
+                ));
+            }
+            Session::spawn_manvi(
+                id.clone(),
+                target,
+                mode,
+                request.acknowledged,
+                model,
+                resume_id,
+                emit,
+            )?
+        }
     };
     let summary = session.summary();
     let mut sessions = state.sessions.lock().unwrap_or_else(|p| p.into_inner());
