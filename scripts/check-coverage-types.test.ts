@@ -469,6 +469,58 @@ describe("wire-shape normalization", () => {
     const wrong = parseTsInterfaces(`export interface V { a: Record<string, number[]>; }`, ["V"]).interfaces.get("V")?.props;
     expect(wrong?.get("a")?.type).not.toBe(rust?.get("a")?.type);
   });
+
+  it("reads an exported Error subclass as its public fields plus inherited message", () => {
+    const rust = parseRustStructs(
+      `pub struct WorkbenchError { pub code: String, pub message: String }`,
+      ["WorkbenchError"],
+    );
+    const ts = parseTsInterfaces(
+      `export class WorkbenchError extends Error {
+         readonly code: string;
+         private internal = 1;
+         constructor(code: string, message: string) {
+           super(message);
+           this.code = code;
+         }
+         describe(): string { return this.code; }
+       }`,
+      ["WorkbenchError"],
+    );
+    expect(ts.violations).toEqual([]);
+    expect(compareTypes(rust, ts, ["WorkbenchError"]).drifts).toEqual([]);
+    expect(compareTypes(rust, ts, ["WorkbenchError"]).typeDrifts).toEqual([]);
+
+    // Parameter properties in constructor are also recognized.
+    const paramProp = parseTsInterfaces(
+      `export class WorkbenchError extends Error {
+         constructor(readonly code: string, message: string) { super(message); }
+       }`,
+      ["WorkbenchError"],
+    );
+    expect(compareTypes(rust, paramProp, ["WorkbenchError"]).drifts).toEqual([]);
+
+    // Renaming or retyping a class field still surfaces as drift.
+    const renamed = parseTsInterfaces(
+      `export class WorkbenchError extends Error {
+         readonly errorCode: string;
+         constructor(code: string, message: string) { super(message); this.errorCode = code; }
+       }`,
+      ["WorkbenchError"],
+    );
+    expect(compareTypes(rust, renamed, ["WorkbenchError"]).drifts).toEqual([
+      { struct: "WorkbenchError", rustOnly: ["code"], tsOnly: ["errorCode"] },
+    ]);
+
+    const retyped = parseTsInterfaces(
+      `export class WorkbenchError extends Error {
+         readonly code: number;
+         constructor(code: number, message: string) { super(message); this.code = code; }
+       }`,
+      ["WorkbenchError"],
+    );
+    expect(compareTypes(rust, retyped, ["WorkbenchError"]).typeDrifts.map((d) => d.field)).toEqual(["code"]);
+  });
 });
 
 // A flattened struct's TS mirror: every mutation of it must be caught.
