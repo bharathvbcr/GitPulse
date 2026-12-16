@@ -3448,9 +3448,10 @@
       userNamed: false,
       syncKey,
     };
-    if (backendTitleSyncTimer === null) {
-      backendTitleSyncTimer = setTimeout(flushBackendTitleSync, BACKEND_TITLE_SYNC_DEBOUNCE_MS);
+    if (backendTitleSyncTimer !== null) {
+      clearTimeout(backendTitleSyncTimer);
     }
+    backendTitleSyncTimer = setTimeout(flushBackendTitleSync, BACKEND_TITLE_SYNC_DEBOUNCE_MS);
   });
 
   /** Keep cross-surface placement metadata (active focus, split slot, urgent attention) synchronized. */

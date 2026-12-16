@@ -135,6 +135,28 @@ fn active_agent_terminals_present(dir: &Path) -> bool {
             return false;
         }
     }
+    let db_path = dir.join(crate::terminal::session_ledger::SESSION_LEDGER_DB_FILE);
+    if db_path.exists() {
+        if let Ok(conn) = rusqlite::Connection::open_with_flags(
+            &db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) {
+            let _ = conn.busy_timeout(std::time::Duration::from_millis(250));
+            if let Ok(found) = conn.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM session_ledger_rows
+                    WHERE kind = 'valid'
+                      AND end_state = 'running'
+                      AND launcher != ''
+                      AND launcher != 'shell'
+                )",
+                [],
+                |row| row.get::<_, bool>(0),
+            ) {
+                return found;
+            }
+        }
+    }
     let ledger_path = dir.join(crate::terminal::session_ledger::SESSION_LEDGER_FILE);
     let Ok(file) = std::fs::File::open(&ledger_path) else {
         return false;

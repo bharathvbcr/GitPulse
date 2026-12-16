@@ -299,19 +299,16 @@ fn s2_03_gone_cwd_clean_exit_bounds_and_corrupt_row() {
         ledger.record_spawn(spawn_spec(&tid, "claude", None, &repo, &repo, None));
         ledger.record_exit(&tid, ExitFacts::reaped(false, Some(0), None));
     }
-    let persisted_lines = fs::read_to_string(&ledger_path)
-        .unwrap()
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .count();
+    let persisted_rows = ledger.stored_row_count();
     assert!(
-        persisted_lines <= MAX_LEDGER_ROWS,
-        "expected <= {MAX_LEDGER_ROWS} lines, got {persisted_lines}"
+        persisted_rows <= MAX_LEDGER_ROWS,
+        "expected <= {MAX_LEDGER_ROWS} rows, got {persisted_rows}"
     );
     drop(ledger);
 
-    // Corrupt line in JSONL surfaces as Unreadable ("unreadable") and can be dismissed.
+    // Corrupt line in legacy JSONL surfaces as Unreadable ("unreadable") and can be dismissed.
     let mut file = fs::OpenOptions::new()
+        .create(true)
         .append(true)
         .open(&ledger_path)
         .unwrap();

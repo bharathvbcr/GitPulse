@@ -18,15 +18,17 @@
 
 use super::lifecycle::{self, KillOrigin, RotatingJsonl};
 use crate::workbench::{conversation, terminal_command};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
+#[cfg(test)]
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// `reason` of a `running` row whose session an older-protocol terminal host holds.
 pub const OLDER_HOST_REASON: &str =
@@ -51,8 +53,10 @@ pub const REOPEN_SURVIVAL_MS: u64 = 20_000;
 /// that its first attempt could not complete.
 pub const MAX_RECONCILE_RETRIES: u32 = 6;
 
-/// Durable JSONL filename inside GitPulse's config directory.
+/// Legacy JSONL filename inside GitPulse's config directory (imported once on startup).
 pub const SESSION_LEDGER_FILE: &str = "terminal-sessions.v1.jsonl";
+/// Durable WAL-mode SQLite filename inside GitPulse's config directory.
+pub const SESSION_LEDGER_DB_FILE: &str = "terminal-sessions.v1.sqlite";
 /// Tauri event emitted whenever the visible recovery offers change.
 pub const SESSION_LEDGER_EVENT: &str = "terminal-session-ledger";
 
@@ -316,18 +320,22 @@ pub struct SpawnHints {
     pub placement: Option<super::session_identity::Placement>,
 }
 
-struct LedgerState {
-    entries: Vec<Entry>,
-    load_error: Option<String>,
+/// Thread-safe, bounded durable store for hosted terminal tab recovery rows,
+/// backed by WAL-mode SQLite (`PRAGMA journal_mode = WAL`, `synchronous = NORMAL`).
+pub struct SessionLedger {
+    /// Path of the durable SQLite database file, or `None` when in-memory.
+    path: Option<PathBuf>,
+    /// Single WAL-mode SQLite writer connection (or `:memory:` for unit tests).
+    writer: Mutex<Connection>,
+    /// Dedicated read-only WAL SQLite connection for file-backed ledgers so
+    /// concurrent reads (`brief`, `is_protected`, `resolve_listing_metadata`)
+    /// never block behind writes. `None` when in-memory or degraded fallback.
+    reader: Option<Mutex<Connection>>,
+    /// Any open or legacy-migration error surfaced as `"corrupt-ledger-file"`.
+    load_error: Mutex<Option<String>>,
     /// Exits for sessions with no row yet, oldest first, at most
     /// [`MAX_EARLY_EXITS`]. In memory only: a restart reconciles instead.
-    early_exits: std::collections::VecDeque<EarlyExit>,
-}
-
-/// Thread-safe, bounded durable store for hosted terminal tab recovery rows.
-pub struct SessionLedger {
-    path: Option<PathBuf>,
-    state: Mutex<LedgerState>,
+    early_exits: Mutex<VecDeque<EarlyExit>>,
     /// Append-only record of every spawn, attach, detach, close request and
     /// exit, beside the ledger. `None` for an in-memory ledger.
     lifecycle: Option<RotatingJsonl>,
@@ -347,6 +355,12 @@ pub struct SessionLedger {
     /// (or may hold) them: terminal id to the reason shown. Rebuilt on every
     /// reconcile, never persisted.
     elsewhere: Mutex<HashMap<String, &'static str>>,
+    /// Counter of batched listing lookups executed.
+    batch_lookups: AtomicU64,
+    /// Counter of indexed single-row title `UPDATE` statements executed.
+    title_updates: AtomicU64,
+    /// Counter of full-file rewrites executed (always 0 on the SQLite backend).
+    full_file_rewrites: AtomicU64,
 }
 
 /// What a close needs to know about a session, from its ledger row.
@@ -357,17 +371,33 @@ pub struct SessionBrief {
     pub protected: bool,
 }
 
+/// Per-session metadata resolved in one batched lookup for [`super::list_sessions`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListingMetadata {
+    pub title: Option<String>,
+    pub protected: bool,
+    pub launcher: Option<String>,
+}
+
+/// Lightweight operation counters exposed for regression tests and benchmarks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LedgerStats {
+    pub batch_lookups: u64,
+    pub title_updates: u64,
+    pub full_file_rewrites: u64,
+}
+
 impl SessionLedger {
     /// Creates an in-memory-only ledger (used by `TerminalSessions::default`
     /// in isolated unit tests so tests never touch `~/.config/gitpulse`).
     pub fn in_memory() -> Self {
+        let conn = open_in_memory_sqlite().expect("in-memory SQLite session ledger");
         Self {
             path: None,
-            state: Mutex::new(LedgerState {
-                entries: Vec::new(),
-                load_error: None,
-                early_exits: std::collections::VecDeque::new(),
-            }),
+            writer: Mutex::new(conn),
+            reader: None,
+            load_error: Mutex::new(None),
+            early_exits: Mutex::new(VecDeque::new()),
             lifecycle: None,
             archive: None,
             repaired_on_open: AtomicUsize::new(0),
@@ -375,50 +405,74 @@ impl SessionLedger {
             reconcile_attempts: AtomicU32::new(0),
             reconcile_gate: Mutex::new(()),
             elsewhere: Mutex::default(),
+            batch_lookups: AtomicU64::new(0),
+            title_updates: AtomicU64::new(0),
+            full_file_rewrites: AtomicU64::new(0),
         }
     }
 
-    /// Opens the ledger at `crate::tool_config::default_config_dir()/terminal-sessions.v1.jsonl`,
+    /// Opens the ledger at `crate::tool_config::default_config_dir()/terminal-sessions.v1.sqlite`
+    /// (importing any legacy `terminal-sessions.v1.jsonl` once on startup),
     /// falling back to in-memory if no home/config directory exists.
     pub fn for_app() -> Self {
         match crate::tool_config::default_config_dir() {
-            Some(dir) => Self::open(dir.join(SESSION_LEDGER_FILE)),
+            Some(dir) => Self::open(dir.join(SESSION_LEDGER_DB_FILE)),
             None => Self::in_memory(),
         }
     }
 
-    /// Opens (or initializes) a durable ledger backed by `path`.
+    /// Opens (or initializes) a durable WAL-mode SQLite ledger backed by `path`.
+    ///
+    /// Callers may pass either the `.sqlite` path or the legacy `.jsonl` path:
+    /// a `.jsonl` path maps to its sibling `.sqlite` database and triggers the
+    /// one-time startup import from the legacy `.jsonl` file when present.
     pub fn open(path: impl Into<PathBuf>) -> Self {
-        let path = path.into();
-        let lifecycle = path
+        let (db_path, legacy_jsonl) = resolve_ledger_paths(path.into());
+        let lifecycle = db_path
             .parent()
             .map(|dir| RotatingJsonl::standard(dir.join(lifecycle::LIFECYCLE_FILE)));
-        let archive = path
+        let archive = db_path
             .parent()
             .map(|dir| RotatingJsonl::standard(dir.join(lifecycle::ARCHIVE_FILE)));
-        let mut trimmed_on_load = false;
-        let (entries, load_error) = match load_entries(&path) {
-            Ok((entries, evicted)) => {
-                archive_evicted(archive.as_ref(), &evicted);
-                trimmed_on_load = !evicted.is_empty();
-                (entries, None)
-            }
+
+        let mut load_error: Option<String> = None;
+        let (mut writer, reader) = match open_sqlite_pair(&db_path) {
+            Ok((w, r)) => (w, Some(Mutex::new(r))),
             Err(error) => {
                 log::warn!(
                     target: "terminal",
-                    "session ledger at {} could not be read: {error}",
-                    path.display()
+                    "session ledger at {} could not be opened: {error}",
+                    db_path.display()
                 );
-                (Vec::new(), Some(error))
+                load_error = Some(error);
+                (
+                    open_in_memory_sqlite().expect("fallback in-memory SQLite session ledger"),
+                    None,
+                )
             }
         };
+
+        if load_error.is_none() {
+            if let Some(legacy_path) = legacy_jsonl.as_deref() {
+                if let Err(error) =
+                    migrate_legacy_jsonl_if_present(&mut writer, legacy_path, archive.as_ref())
+                {
+                    log::warn!(
+                        target: "terminal",
+                        "legacy session ledger at {} could not be migrated: {error}",
+                        legacy_path.display()
+                    );
+                    load_error = Some(error);
+                }
+            }
+        }
+
         let ledger = Self {
-            path: Some(path),
-            state: Mutex::new(LedgerState {
-                entries,
-                load_error,
-                early_exits: std::collections::VecDeque::new(),
-            }),
+            path: Some(db_path),
+            writer: Mutex::new(writer),
+            reader,
+            load_error: Mutex::new(load_error),
+            early_exits: Mutex::new(VecDeque::new()),
             lifecycle,
             archive,
             repaired_on_open: AtomicUsize::new(0),
@@ -426,21 +480,51 @@ impl SessionLedger {
             reconcile_attempts: AtomicU32::new(0),
             reconcile_gate: Mutex::new(()),
             elsewhere: Mutex::default(),
+            batch_lookups: AtomicU64::new(0),
+            title_updates: AtomicU64::new(0),
+            full_file_rewrites: AtomicU64::new(0),
         };
         // Before anything can deliver an exit: rows an older build recorded
         // as clean for sessions whose outcome it never saw become offers.
         let repaired = ledger.repair_unobserved_exits();
         ledger.repaired_on_open.store(repaired, Ordering::Relaxed);
-        if trimmed_on_load {
-            // The evicted rows are archived now; rewriting the file keeps the
-            // next open from archiving them a second time.
-            let guard = ledger
-                .state
+        ledger
+    }
+
+    fn with_reader<T>(&self, f: impl FnOnce(&Connection) -> T) -> T {
+        if let Some(reader) = &self.reader {
+            let guard = reader
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            ledger.persist_locked(&guard.entries);
+            f(&guard)
+        } else {
+            let guard = self
+                .writer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            f(&guard)
         }
-        ledger
+    }
+
+    /// Returns lightweight operation counters for regression tests and benchmarks.
+    pub fn stats(&self) -> LedgerStats {
+        LedgerStats {
+            batch_lookups: self.batch_lookups.load(Ordering::Relaxed),
+            title_updates: self.title_updates.load(Ordering::Relaxed),
+            full_file_rewrites: self.full_file_rewrites.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Returns the total number of rows currently stored in the SQLite ledger.
+    pub fn stored_row_count(&self) -> usize {
+        self.with_reader(|conn| {
+            conn.query_row("SELECT COUNT(*) FROM session_ledger_rows", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .ok()
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(0)
+        })
     }
 
     /// Appends one record to the lifecycle log: `event` plus `fields` (a JSON
@@ -484,24 +568,35 @@ impl SessionLedger {
     /// The launcher, repository and protection of the newest row for
     /// `terminal_id`, or `None` for a session this ledger never recorded.
     pub fn brief(&self, terminal_id: &str) -> Option<SessionBrief> {
-        let guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.entries.iter().rev().find_map(|entry| match entry {
-            Entry::Valid(row) if row.terminal_id.as_deref() == Some(terminal_id) => {
-                Some(SessionBrief {
-                    launcher: row.launcher.clone(),
-                    repo_path: row.repo_path.clone(),
-                    // Only a live, unwithdrawn row protects: terminal ids
-                    // repeat across restarts, and an old row that ended must
-                    // never shield an unrelated session that reuses its id.
-                    protected: row.protected
-                        && !row.withdrawn
-                        && row.end_state == SessionEndState::Running,
-                })
-            }
-            _ => None,
+        self.with_reader(|conn| {
+            conn.query_row(
+                "SELECT launcher, repo_path, protected, withdrawn, end_state
+                 FROM session_ledger_rows
+                 WHERE kind = 'valid' AND terminal_id = ?1
+                 ORDER BY seq DESC
+                 LIMIT 1",
+                params![terminal_id],
+                |row| {
+                    let launcher: String = row.get(0)?;
+                    let repo_path: String = row.get(1)?;
+                    let protected: i64 = row.get(2)?;
+                    let withdrawn: i64 = row.get(3)?;
+                    let end_state: String = row.get(4)?;
+                    Ok(SessionBrief {
+                        launcher,
+                        repo_path,
+                        // Only a live, unwithdrawn row protects: terminal ids
+                        // repeat across restarts, and an old row that ended must
+                        // never shield an unrelated session that reuses its id.
+                        protected: protected != 0 && withdrawn == 0 && end_state == "running",
+                    })
+                },
+            )
+            .optional()
+            .unwrap_or_else(|error| {
+                log::warn!(target: "terminal", "session ledger brief query failed: {error}");
+                None
+            })
         })
     }
 
@@ -511,103 +606,300 @@ impl SessionLedger {
         self.brief(terminal_id).is_some_and(|brief| brief.protected)
     }
 
+    /// Resolves `title`, `protected`, and `launcher` for every `(terminal_id, live_title)`
+    /// pair in a single batched indexed read, then persists any changed unpinned
+    /// live OSC titles in one batched transaction outside the read lock.
+    pub fn resolve_listing_metadata(&self, items: &[(&str, Option<&str>)]) -> Vec<ListingMetadata> {
+        if items.is_empty() {
+            return Vec::new();
+        }
+        self.batch_lookups.fetch_add(1, Ordering::Relaxed);
+
+        let sanitized_live: Vec<Option<String>> = items
+            .iter()
+            .map(|(_, live)| {
+                live.map(crate::alerts::scan::sanitize_osc_title)
+                    .filter(|t| !t.is_empty())
+            })
+            .collect();
+
+        // Deduplicate terminal_ids for the batched IN (...) query.
+        let mut unique_ids: Vec<&str> = Vec::with_capacity(items.len());
+        let mut seen_ids: HashSet<&str> = HashSet::with_capacity(items.len());
+        for (id, _) in items {
+            if seen_ids.insert(*id) {
+                unique_ids.push(*id);
+            }
+        }
+
+        struct CachedMeta {
+            row_id: String,
+            title: Option<String>,
+            title_pinned: bool,
+            protected: bool,
+            launcher: String,
+            end_state: SessionEndState,
+            withdrawn: bool,
+        }
+
+        // Phase 1: single batched read under the reader lock (never blocks on writer).
+        let by_terminal: HashMap<String, CachedMeta> = self.with_reader(|conn| {
+            let mut map: HashMap<String, CachedMeta> = HashMap::with_capacity(unique_ids.len());
+            for chunk in unique_ids.chunks(500) {
+                let placeholders = vec!["?"; chunk.len()].join(", ");
+                let sql = format!(
+                    "SELECT row_id, terminal_id, title, title_pinned, protected, launcher, end_state, withdrawn
+                     FROM session_ledger_rows
+                     WHERE kind = 'valid' AND terminal_id IN ({placeholders})
+                     ORDER BY seq DESC"
+                );
+                let mut stmt = match conn.prepare(&sql) {
+                    Ok(s) => s,
+                    Err(error) => {
+                        log::warn!(target: "terminal", "batched listing prepare failed: {error}");
+                        continue;
+                    }
+                };
+                let rows = match stmt.query_map(rusqlite::params_from_iter(chunk.iter().copied()), |row| {
+                    let row_id: String = row.get(0)?;
+                    let terminal_id: String = row.get(1)?;
+                    let title: Option<String> = row.get(2)?;
+                    let title_pinned: i64 = row.get(3)?;
+                    let protected: i64 = row.get(4)?;
+                    let launcher: String = row.get(5)?;
+                    let end_state: String = row.get(6)?;
+                    let withdrawn: i64 = row.get(7)?;
+                    Ok((
+                        terminal_id,
+                        CachedMeta {
+                            row_id,
+                            title,
+                            title_pinned: title_pinned != 0,
+                            protected: protected != 0,
+                            launcher,
+                            end_state: str_to_end_state(&end_state),
+                            withdrawn: withdrawn != 0,
+                        },
+                    ))
+                }) {
+                    Ok(r) => r,
+                    Err(error) => {
+                        log::warn!(target: "terminal", "batched listing query failed: {error}");
+                        continue;
+                    }
+                };
+                for item in rows.flatten() {
+                    // ORDER BY seq DESC ensures the first entry per terminal_id is the newest row.
+                    map.entry(item.0).or_insert(item.1);
+                }
+            }
+            map
+        });
+
+        // Phase 2: resolve metadata in memory and collect any unpinned OSC title updates.
+        let mut results = Vec::with_capacity(items.len());
+        let mut pending_updates: Vec<(String, String)> = Vec::new();
+        for ((terminal_id, _), live_clean) in items.iter().zip(sanitized_live) {
+            if let Some(meta) = by_terminal.get(*terminal_id) {
+                let protected =
+                    meta.protected && !meta.withdrawn && meta.end_state == SessionEndState::Running;
+                let title = if meta.title_pinned && meta.title.is_some() {
+                    meta.title.clone()
+                } else if let Some(fresh) = live_clean {
+                    if meta.title.as_deref() != Some(fresh.as_str()) {
+                        pending_updates.push((meta.row_id.clone(), fresh.clone()));
+                    }
+                    Some(fresh)
+                } else {
+                    meta.title.clone()
+                };
+                results.push(ListingMetadata {
+                    title,
+                    protected,
+                    launcher: Some(meta.launcher.clone()),
+                });
+            } else {
+                results.push(ListingMetadata {
+                    title: live_clean,
+                    protected: false,
+                    launcher: None,
+                });
+            }
+        }
+
+        // Phase 3: apply unpinned title updates in one batched transaction outside the read lock.
+        if !pending_updates.is_empty() {
+            let mut guard = self
+                .writer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let updated = (|| -> rusqlite::Result<u64> {
+                let tx = guard.transaction()?;
+                let mut count = 0u64;
+                {
+                    let mut stmt = tx.prepare_cached(
+                        "UPDATE session_ledger_rows
+                         SET title = ?1
+                         WHERE row_id = ?2 AND title_pinned = 0",
+                    )?;
+                    for (row_id, title) in &pending_updates {
+                        count += stmt.execute(params![title, row_id])? as u64;
+                    }
+                }
+                tx.commit()?;
+                Ok(count)
+            })();
+            match updated {
+                Ok(n) => {
+                    self.title_updates.fetch_add(n, Ordering::Relaxed);
+                }
+                Err(error) => {
+                    log::warn!(target: "terminal", "batched title update failed: {error}");
+                }
+            }
+        }
+
+        results
+    }
+
     /// Sets or clears the protected flag on the newest row for `terminal_id`.
     /// Returns whether the flag changed (false for an unknown session).
     pub fn set_protected(&self, terminal_id: &str, protected: bool) -> bool {
-        let mut guard = self
-            .state
+        let guard = self
+            .writer
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut changed = false;
-        for entry in guard.entries.iter_mut().rev() {
-            let Entry::Valid(row) = entry else { continue };
-            if row.terminal_id.as_deref() != Some(terminal_id) {
-                continue;
-            }
-            if row.protected != protected {
-                row.protected = protected;
-                changed = true;
-            }
-            break;
+        let row: Option<(String, i64)> = guard
+            .query_row(
+                "SELECT row_id, protected FROM session_ledger_rows
+                 WHERE kind = 'valid' AND terminal_id = ?1
+                 ORDER BY seq DESC
+                 LIMIT 1",
+                params![terminal_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .unwrap_or(None);
+        let Some((row_id, current)) = row else {
+            return false;
+        };
+        if (current != 0) == protected {
+            return false;
         }
-        if changed {
-            self.persist_locked(&guard.entries);
+        match guard.execute(
+            "UPDATE session_ledger_rows SET protected = ?1 WHERE row_id = ?2",
+            params![i64::from(protected), row_id],
+        ) {
+            Ok(n) => n > 0,
+            Err(error) => {
+                log::warn!(target: "terminal", "set_protected failed: {error}");
+                false
+            }
         }
-        changed
     }
 
     /// Notes which route asked for each of `terminal_ids` to be closed, in one
     /// write. Returns how many rows changed.
     pub fn set_closed_by_many(&self, terminal_ids: &[String], origin: KillOrigin) -> usize {
+        if terminal_ids.is_empty() {
+            return 0;
+        }
+        let encoded = encode_kill_origin(origin);
         let mut guard = self
-            .state
+            .writer
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut changed = 0;
-        for id in terminal_ids {
-            let newest = guard
-                .entries
-                .iter_mut()
-                .rev()
-                .find_map(|entry| match entry {
-                    Entry::Valid(row) if row.terminal_id.as_deref() == Some(id.as_str()) => {
-                        Some(row)
+        let res = (|| -> rusqlite::Result<usize> {
+            let tx = guard.transaction()?;
+            let mut changed = 0usize;
+            {
+                let mut select = tx.prepare_cached(
+                    "SELECT row_id, closed_by FROM session_ledger_rows
+                     WHERE kind = 'valid' AND terminal_id = ?1
+                     ORDER BY seq DESC
+                     LIMIT 1",
+                )?;
+                let mut update = tx.prepare_cached(
+                    "UPDATE session_ledger_rows SET closed_by = ?1 WHERE row_id = ?2",
+                )?;
+                for id in terminal_ids {
+                    let found: Option<(String, Option<String>)> = select
+                        .query_row(params![id], |r| Ok((r.get(0)?, r.get(1)?)))
+                        .optional()?;
+                    if let Some((row_id, current)) = found {
+                        if current.as_deref() != Some(encoded.as_str()) {
+                            update.execute(params![encoded, row_id])?;
+                            changed += 1;
+                        }
                     }
-                    _ => None,
-                });
-            if let Some(row) = newest {
-                if row.closed_by != Some(origin) {
-                    row.closed_by = Some(origin);
-                    changed += 1;
                 }
             }
+            tx.commit()?;
+            Ok(changed)
+        })();
+        match res {
+            Ok(n) => n,
+            Err(error) => {
+                log::warn!(target: "terminal", "set_closed_by_many failed: {error}");
+                0
+            }
         }
-        if changed > 0 {
-            self.persist_locked(&guard.entries);
-        }
-        changed
     }
 
     /// Notes which route asked for `terminal_id` to be closed. Returns whether
     /// a row changed; a session with no row has nowhere to carry it.
     pub fn set_closed_by(&self, terminal_id: &str, origin: KillOrigin) -> bool {
-        let mut guard = self
-            .state
+        let encoded = encode_kill_origin(origin);
+        let guard = self
+            .writer
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut changed = false;
-        for entry in guard.entries.iter_mut().rev() {
-            let Entry::Valid(row) = entry else { continue };
-            if row.terminal_id.as_deref() != Some(terminal_id) {
-                continue;
-            }
-            if row.closed_by != Some(origin) {
-                row.closed_by = Some(origin);
-                changed = true;
-            }
-            break;
+        let found: Option<(String, Option<String>)> = guard
+            .query_row(
+                "SELECT row_id, closed_by FROM session_ledger_rows
+                 WHERE kind = 'valid' AND terminal_id = ?1
+                 ORDER BY seq DESC
+                 LIMIT 1",
+                params![terminal_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .unwrap_or(None);
+        let Some((row_id, current)) = found else {
+            return false;
+        };
+        if current.as_deref() == Some(encoded.as_str()) {
+            return false;
         }
-        if changed {
-            self.persist_locked(&guard.entries);
+        match guard.execute(
+            "UPDATE session_ledger_rows SET closed_by = ?1 WHERE row_id = ?2",
+            params![encoded, row_id],
+        ) {
+            Ok(n) => n > 0,
+            Err(error) => {
+                log::warn!(target: "terminal", "set_closed_by failed: {error}");
+                false
+            }
         }
-        changed
     }
 
     /// The newest row recorded for the tab `terminal_id`.
     pub fn row_id_for_terminal(&self, terminal_id: &str) -> Option<String> {
-        let guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.entries.iter().rev().find_map(|entry| match entry {
-            Entry::Valid(row) if row.terminal_id.as_deref() == Some(terminal_id) => {
-                Some(row.row_id.clone())
-            }
-            _ => None,
+        self.with_reader(|conn| {
+            conn.query_row(
+                "SELECT row_id FROM session_ledger_rows
+                 WHERE kind = 'valid' AND terminal_id = ?1
+                 ORDER BY seq DESC
+                 LIMIT 1",
+                params![terminal_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap_or(None)
         })
     }
 
-    /// Path of the durable `.jsonl` file, or `None` when in-memory.
+    /// Path of the durable SQLite database file, or `None` when in-memory.
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
     }
@@ -624,63 +916,83 @@ impl SessionLedger {
             .map(str::trim)
             .filter(|m| !m.is_empty())
             .map(str::to_owned);
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut inherited_title: Option<String> = None;
-        let mut inherited_pinned = false;
-        let mut resumes_row_id: Option<String> = None;
-        if let Some(reopen_id) = spec.reopen_row_id.as_deref() {
-            // The old row (and its siblings) stay offered-in-waiting: the
-            // newest-row rule hides them while this one runs, and they are
-            // withdrawn only once the reopened session proves itself.
-            for entry in &guard.entries {
-                if let Entry::Valid(existing) = entry {
-                    if existing.row_id == reopen_id {
-                        inherited_title = existing.title.clone();
-                        inherited_pinned = existing.title_pinned && inherited_title.is_some();
+        let spawned_launcher = launcher.clone();
+        let spawned_repo = spec.repo_path.clone();
+        let spawned_terminal = Some(spec.terminal_id.clone());
+
+        let evicted = {
+            let mut guard = self
+                .writer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let res = (|| -> rusqlite::Result<Vec<Entry>> {
+                let tx = guard.transaction()?;
+                let mut inherited_title: Option<String> = None;
+                let mut inherited_pinned = false;
+                let mut resumes_row_id: Option<String> = None;
+                if let Some(reopen_id) = spec.reopen_row_id.as_deref() {
+                    if let Some((t, p)) = tx
+                        .query_row(
+                            "SELECT title, title_pinned FROM session_ledger_rows
+                             WHERE kind = 'valid' AND row_id = ?1
+                             LIMIT 1",
+                            params![reopen_id],
+                            |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)?)),
+                        )
+                        .optional()?
+                    {
+                        inherited_title = t;
+                        inherited_pinned = p != 0 && inherited_title.is_some();
                     }
+                    resumes_row_id = Some(reopen_id.to_owned());
+                }
+                let row = StoredRow {
+                    v: LEDGER_SCHEMA_VERSION,
+                    row_id: row_id.clone(),
+                    terminal_id: Some(spec.terminal_id),
+                    launcher,
+                    native_id,
+                    repo_path: spec.repo_path,
+                    start_dir: spec.start_dir.filter(|s| !s.is_empty() && s != "."),
+                    cwd: spec.cwd,
+                    mode,
+                    started_at: now_ms(),
+                    ended_at: None,
+                    end_state: SessionEndState::Running,
+                    signal: None,
+                    exit_code: None,
+                    last_error: None,
+                    title: inherited_title,
+                    title_pinned: inherited_pinned,
+                    withdrawn: false,
+                    closed_by: None,
+                    protected: false,
+                    resume_unconfirmed: resumes_row_id.is_some(),
+                    resumes_row_id,
+                    parent_row_id: spec.parent_row_id,
+                };
+                insert_entry_tx(&tx, &Entry::Valid(Box::new(row)))?;
+                let evicted = enforce_bound_tx(&tx)?;
+                tx.commit()?;
+                Ok(evicted)
+            })();
+            match res {
+                Ok(ev) => ev,
+                Err(error) => {
+                    log::warn!(target: "terminal", "record_spawn failed: {error}");
+                    Vec::new()
                 }
             }
-            resumes_row_id = Some(reopen_id.to_owned());
-        }
-        let row = StoredRow {
-            v: LEDGER_SCHEMA_VERSION,
-            row_id: row_id.clone(),
-            terminal_id: Some(spec.terminal_id),
-            launcher,
-            native_id,
-            repo_path: spec.repo_path,
-            start_dir: spec.start_dir.filter(|s| !s.is_empty() && s != "."),
-            cwd: spec.cwd,
-            mode,
-            started_at: now_ms(),
-            ended_at: None,
-            end_state: SessionEndState::Running,
-            signal: None,
-            exit_code: None,
-            last_error: None,
-            title: inherited_title,
-            title_pinned: inherited_pinned,
-            withdrawn: false,
-            closed_by: None,
-            protected: false,
-            resume_unconfirmed: resumes_row_id.is_some(),
-            resumes_row_id,
-            parent_row_id: spec.parent_row_id,
         };
-        let spawned_launcher = row.launcher.clone();
-        let spawned_repo = row.repo_path.clone();
-        let spawned_terminal = row.terminal_id.clone();
-        guard.entries.push(Entry::Valid(Box::new(row)));
-        let evicted = enforce_bound(&mut guard.entries);
-        self.persist_locked(&guard.entries);
+
         let early = spawned_terminal.as_deref().and_then(|id| {
-            let at = guard.early_exits.iter().position(|e| e.terminal_id == id)?;
-            guard.early_exits.remove(at)
+            let mut early_guard = self
+                .early_exits
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let at = early_guard.iter().position(|e| e.terminal_id == id)?;
+            early_guard.remove(at)
         });
-        drop(guard);
         if let (Some(early), Some(id)) = (early, spawned_terminal.as_deref()) {
             // The session already ended: record it now, as if in order.
             self.record_exit(id, early.facts());
@@ -710,33 +1022,50 @@ impl SessionLedger {
         let normalized = title
             .map(crate::alerts::scan::sanitize_osc_title)
             .filter(|t| !t.is_empty());
-        let mut guard = self
-            .state
+        let guard = self
+            .writer
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut changed = false;
-        let mut offer_changed = false;
-        for entry in guard.entries.iter_mut().rev() {
-            let Entry::Valid(row) = entry else { continue };
-            if row.terminal_id.as_deref() != Some(terminal_id) {
-                continue;
-            }
-            if !user_named && row.title_pinned && row.title.is_some() {
-                return (false, false);
-            }
-            let next_pinned = user_named && normalized.is_some();
-            if row.title != normalized || row.title_pinned != next_pinned {
-                row.title = normalized;
-                row.title_pinned = next_pinned;
-                changed = true;
-                offer_changed = !row.withdrawn && is_offer_end_state(row.end_state);
-            }
-            break;
+        let found: Option<(String, Option<String>, i64, i64, String)> = guard
+            .query_row(
+                "SELECT row_id, title, title_pinned, withdrawn, end_state
+                 FROM session_ledger_rows
+                 WHERE kind = 'valid' AND terminal_id = ?1
+                 ORDER BY seq DESC
+                 LIMIT 1",
+                params![terminal_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()
+            .unwrap_or(None);
+        let Some((row_id, current_title, current_pinned, withdrawn, end_state_str)) = found else {
+            return (false, false);
+        };
+        let was_pinned = current_pinned != 0;
+        if !user_named && was_pinned && current_title.is_some() {
+            return (false, false);
         }
-        if changed {
-            self.persist_locked(&guard.entries);
+        let next_pinned = user_named && normalized.is_some();
+        if current_title == normalized && was_pinned == next_pinned {
+            return (false, false);
         }
-        (changed, offer_changed)
+        let offer_changed = withdrawn == 0 && is_offer_end_state(str_to_end_state(&end_state_str));
+        match guard.execute(
+            "UPDATE session_ledger_rows
+             SET title = ?1, title_pinned = ?2
+             WHERE row_id = ?3",
+            params![normalized, i64::from(next_pinned), row_id],
+        ) {
+            Ok(n) if n > 0 => {
+                self.title_updates.fetch_add(1, Ordering::Relaxed);
+                (true, offer_changed)
+            }
+            Ok(_) => (false, false),
+            Err(error) => {
+                log::warn!(target: "terminal", "set_title failed: {error}");
+                (false, false)
+            }
+        }
     }
 
     /// Resolves the best known session title for `terminal_id` by combining a
@@ -747,37 +1076,10 @@ impl SessionLedger {
         terminal_id: &str,
         live_title: Option<&str>,
     ) -> Option<String> {
-        let live_clean = live_title
-            .map(crate::alerts::scan::sanitize_osc_title)
-            .filter(|t| !t.is_empty());
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut persist = false;
-        let mut resolved: Option<String> = None;
-        for entry in guard.entries.iter_mut().rev() {
-            let Entry::Valid(row) = entry else { continue };
-            if row.terminal_id.as_deref() != Some(terminal_id) {
-                continue;
-            }
-            if row.title_pinned && row.title.is_some() {
-                resolved = row.title.clone();
-            } else if let Some(ref fresh) = live_clean {
-                if row.title.as_deref() != Some(fresh.as_str()) {
-                    row.title = Some(fresh.clone());
-                    persist = true;
-                }
-                resolved = Some(fresh.clone());
-            } else {
-                resolved = row.title.clone();
-            }
-            break;
-        }
-        if persist {
-            self.persist_locked(&guard.entries);
-        }
-        resolved.or(live_clean)
+        self.resolve_listing_metadata(&[(terminal_id, live_title)])
+            .into_iter()
+            .next()
+            .and_then(|meta| meta.title)
     }
 
     /// Associates a validated conversation UUID (from hook `SessionStart` /
@@ -788,73 +1090,108 @@ impl SessionLedger {
         }
         let normalized_id = conversation_id.trim().to_ascii_lowercase();
         let mut guard = self
-            .state
+            .writer
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut changed = false;
-        let mut confirmed: Option<String> = None;
-        for entry in guard.entries.iter_mut().rev() {
-            let Entry::Valid(row) = entry else { continue };
-            if row.terminal_id.as_deref() != Some(terminal_id) {
-                continue;
-            }
-            if row.launcher == "shell" {
-                row.launcher = normalize_launcher(agent);
-            }
-            if row.native_id.as_deref() != Some(normalized_id.as_str()) {
-                row.native_id = Some(normalized_id);
+        let res = (|| -> rusqlite::Result<bool> {
+            let tx = guard.transaction()?;
+            let found: Option<(String, String, Option<String>, i64)> = tx
+                .query_row(
+                    "SELECT row_id, launcher, native_id, resume_unconfirmed
+                     FROM session_ledger_rows
+                     WHERE kind = 'valid' AND terminal_id = ?1
+                     ORDER BY seq DESC
+                     LIMIT 1",
+                    params![terminal_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+            let Some((row_id, launcher, native_id, resume_unconfirmed)) = found else {
+                return Ok(false);
+            };
+            let mut changed = false;
+            let next_launcher = if launcher == "shell" {
+                normalize_launcher(agent)
+            } else {
+                launcher
+            };
+            if native_id.as_deref() != Some(normalized_id.as_str()) {
+                tx.execute(
+                    "UPDATE session_ledger_rows
+                     SET launcher = ?1, native_id = ?2
+                     WHERE row_id = ?3",
+                    params![next_launcher, normalized_id, row_id],
+                )?;
                 changed = true;
             }
             // SessionStart fired: the agent is alive, whether or not the id moved.
-            if row.resume_unconfirmed {
-                confirmed = Some(row.row_id.clone());
+            if resume_unconfirmed != 0 {
+                changed |= confirm_reopen_tx(&tx, &row_id)?;
             }
-            break;
+            if changed {
+                tx.commit()?;
+            }
+            Ok(changed)
+        })();
+        match res {
+            Ok(changed) => changed,
+            Err(error) => {
+                log::warn!(target: "terminal", "bind_native_id failed: {error}");
+                false
+            }
         }
-        if let Some(id) = confirmed {
-            changed |= confirm_reopen(&mut guard.entries, &id);
-        }
-        if changed {
-            self.persist_locked(&guard.entries);
-        }
-        changed
     }
 
     /// Marks a tab closed by explicit user action (`cmd_terminal_kill`) as
     /// cleanly withdrawn so it is never offered for reopen.
     pub fn mark_user_closed(&self, terminal_id: &str) -> bool {
         let mut guard = self
-            .state
+            .writer
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = now_ms();
-        let mut changed = false;
-        let mut confirmed: Option<String> = None;
-        for entry in guard.entries.iter_mut().rev() {
-            let Entry::Valid(row) = entry else { continue };
-            if row.terminal_id.as_deref() != Some(terminal_id) {
-                continue;
-            }
-            if !row.withdrawn || row.end_state != SessionEndState::ExitedClean {
-                row.end_state = SessionEndState::ExitedClean;
-                row.withdrawn = true;
-                if row.ended_at.is_none() {
-                    row.ended_at = Some(now);
-                }
+        let res = (|| -> rusqlite::Result<bool> {
+            let tx = guard.transaction()?;
+            let found: Option<(String, i64, String, Option<i64>, i64)> = tx
+                .query_row(
+                    "SELECT row_id, withdrawn, end_state, ended_at, resume_unconfirmed
+                     FROM session_ledger_rows
+                     WHERE kind = 'valid' AND terminal_id = ?1
+                     ORDER BY seq DESC
+                     LIMIT 1",
+                    params![terminal_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .optional()?;
+            let Some((row_id, withdrawn, end_state, ended_at, resume_unconfirmed)) = found else {
+                return Ok(false);
+            };
+            let mut changed = false;
+            if withdrawn == 0 || end_state != "exited_clean" {
+                let next_ended = ended_at.unwrap_or(now as i64);
+                tx.execute(
+                    "UPDATE session_ledger_rows
+                     SET end_state = 'exited_clean', withdrawn = 1, ended_at = ?1
+                     WHERE row_id = ?2",
+                    params![next_ended, row_id],
+                )?;
                 changed = true;
             }
-            if row.resume_unconfirmed {
-                confirmed = Some(row.row_id.clone());
+            if resume_unconfirmed != 0 {
+                changed |= confirm_reopen_tx(&tx, &row_id)?;
             }
-            break;
+            if changed {
+                tx.commit()?;
+            }
+            Ok(changed)
+        })();
+        match res {
+            Ok(changed) => changed,
+            Err(error) => {
+                log::warn!(target: "terminal", "mark_user_closed failed: {error}");
+                false
+            }
         }
-        if let Some(id) = confirmed {
-            changed |= confirm_reopen(&mut guard.entries, &id);
-        }
-        if changed {
-            self.persist_locked(&guard.entries);
-        }
-        changed
     }
 
     /// Marks a tab GitPulse closed on the person's click to give its memory back
@@ -865,80 +1202,121 @@ impl SessionLedger {
     /// session is meant to come back. Returns whether a row changed.
     pub fn mark_parked(&self, terminal_id: &str) -> bool {
         let mut guard = self
-            .state
+            .writer
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = now_ms();
-        let mut changed = false;
-        let mut confirmed: Option<String> = None;
-        for entry in guard.entries.iter_mut().rev() {
-            let Entry::Valid(row) = entry else { continue };
-            if row.terminal_id.as_deref() != Some(terminal_id) {
-                continue;
+        let res = (|| -> rusqlite::Result<bool> {
+            let tx = guard.transaction()?;
+            let found: Option<(String, String, Option<String>, i64)> = tx
+                .query_row(
+                    "SELECT row_id, launcher, native_id, resume_unconfirmed
+                     FROM session_ledger_rows
+                     WHERE kind = 'valid' AND terminal_id = ?1
+                     ORDER BY seq DESC
+                     LIMIT 1",
+                    params![terminal_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+            let Some((row_id, launcher, native_id, resume_unconfirmed)) = found else {
+                return Ok(false);
+            };
+            let next_native = if launcher == "agy" && native_id.is_none() {
+                Some(terminal_command::AGY_CONTINUE_SENTINEL.to_owned())
+            } else {
+                native_id
+            };
+            tx.execute(
+                "UPDATE session_ledger_rows
+                 SET end_state = 'app_quit', withdrawn = 0, ended_at = ?1, native_id = ?2
+                 WHERE row_id = ?3",
+                params![now as i64, next_native, row_id],
+            )?;
+            if resume_unconfirmed != 0 {
+                let _ = confirm_reopen_tx(&tx, &row_id)?;
             }
-            row.end_state = SessionEndState::AppQuit;
-            row.withdrawn = false;
-            row.ended_at = Some(now);
-            ensure_agy_fallback(row);
-            changed = true;
-            if row.resume_unconfirmed {
-                confirmed = Some(row.row_id.clone());
+            tx.commit()?;
+            Ok(true)
+        })();
+        match res {
+            Ok(changed) => changed,
+            Err(error) => {
+                log::warn!(target: "terminal", "mark_parked failed: {error}");
+                false
             }
-            break;
         }
-        if let Some(id) = confirmed {
-            confirm_reopen(&mut guard.entries, &id);
-        }
-        if changed {
-            self.persist_locked(&guard.entries);
-        }
-        changed
     }
 
     /// Marks every non-withdrawn `Running` row as [`SessionEndState::AppQuit`]
-    /// synchronously and flushes to disk before teardown sends `SIGHUP`.
+    /// synchronously, commits, and runs a WAL checkpoint before teardown sends `SIGHUP`.
     pub fn mark_app_quit(&self) -> usize {
         let mut guard = self
-            .state
+            .writer
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = now_ms();
-        let mut count = 0;
-        // A reopened session still running at quit is alive: it becomes the
-        // one offer for its conversation and the row it reopened goes.
-        let alive: Vec<String> = guard
-            .entries
-            .iter()
-            .filter_map(|entry| match entry {
-                Entry::Valid(row)
-                    if row.resume_unconfirmed
-                        && !row.withdrawn
-                        && row.end_state == SessionEndState::Running =>
-                {
-                    Some(row.row_id.clone())
-                }
-                _ => None,
-            })
-            .collect();
-        let mut settled = false;
-        for id in alive {
-            settled |= confirm_reopen(&mut guard.entries, &id);
-        }
-        settled |= settle_reopens(&mut guard.entries, now);
-        for entry in &mut guard.entries {
-            let Entry::Valid(row) = entry else { continue };
-            if row.withdrawn || row.end_state != SessionEndState::Running {
-                continue;
+        let res = (|| -> rusqlite::Result<usize> {
+            let tx = guard.transaction()?;
+            // A reopened session still running at quit is alive: it becomes the
+            // one offer for its conversation and the row it reopened goes.
+            let alive: Vec<String> = {
+                let mut stmt = tx.prepare(
+                    "SELECT row_id FROM session_ledger_rows
+                     WHERE kind = 'valid'
+                       AND resume_unconfirmed = 1
+                       AND withdrawn = 0
+                       AND end_state = 'running'
+                     ORDER BY seq ASC",
+                )?;
+                let rows = stmt
+                    .query_map([], |r| r.get::<_, String>(0))?
+                    .filter_map(Result::ok)
+                    .collect();
+                rows
+            };
+            for id in alive {
+                let _ = confirm_reopen_tx(&tx, &id)?;
             }
-            row.end_state = SessionEndState::AppQuit;
-            row.ended_at = Some(now);
-            ensure_agy_fallback(row);
-            count += 1;
+            let _ = settle_reopens_tx(&tx, now)?;
+            // Apply agy fallback before flipping end_state to app_quit.
+            tx.execute(
+                "UPDATE session_ledger_rows
+                 SET native_id = ?1
+                 WHERE kind = 'valid'
+                   AND withdrawn = 0
+                   AND end_state = 'running'
+                   AND launcher = 'agy'
+                   AND native_id IS NULL",
+                params![terminal_command::AGY_CONTINUE_SENTINEL],
+            )?;
+            let count = tx.execute(
+                "UPDATE session_ledger_rows
+                 SET end_state = 'app_quit', ended_at = ?1
+                 WHERE kind = 'valid'
+                   AND withdrawn = 0
+                   AND end_state = 'running'",
+                params![now as i64],
+            )?;
+            tx.commit()?;
+            Ok(count)
+        })();
+
+        // Checkpoint the WAL into the main database file so clean quit leaves a
+        // durable, self-contained SQLite file on disk.
+        if self.path.is_some() {
+            if let Err(error) = guard.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())) {
+                log::warn!(target: "terminal", "session ledger WAL checkpoint on quit failed: {error}");
+            }
         }
-        if count > 0 || settled {
-            self.persist_locked(&guard.entries);
+
+        match res {
+            Ok(count) => count,
+            Err(error) => {
+                log::warn!(target: "terminal", "mark_app_quit failed: {error}");
+                0
+            }
         }
-        count
     }
 
     /// Whether the startup reconcile still has to complete.
@@ -969,14 +1347,18 @@ impl SessionLedger {
     #[cfg(test)]
     pub(crate) fn settle_reopens_at(&self, now: u64) -> bool {
         let mut guard = self
-            .state
+            .writer
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let changed = settle_reopens(&mut guard.entries, now);
-        if changed {
-            self.persist_locked(&guard.entries);
-        }
-        changed
+        let res = (|| -> rusqlite::Result<bool> {
+            let tx = guard.transaction()?;
+            let changed = settle_reopens_tx(&tx, now)?;
+            if changed {
+                tx.commit()?;
+            }
+            Ok(changed)
+        })();
+        res.unwrap_or(false)
     }
 
     /// Rewrites every row shaped like an exit nobody observed into
@@ -990,28 +1372,48 @@ impl SessionLedger {
     /// (`finalize_pty_session`). Idempotent: a repaired row is `Lost`.
     pub fn repair_unobserved_exits(&self) -> usize {
         let mut guard = self
-            .state
+            .writer
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut repaired = 0;
-        for entry in &mut guard.entries {
-            let Entry::Valid(row) = entry else { continue };
-            if row.end_state == SessionEndState::ExitedClean
-                && !row.withdrawn
-                && row.exit_code.is_none()
-                && row.signal.is_none()
-            {
-                row.end_state = SessionEndState::Lost;
-                row.last_error = Some(REPAIRED_UNOBSERVED_EXIT.to_owned());
-                row.ended_at.get_or_insert_with(now_ms);
-                ensure_agy_fallback(row);
-                repaired += 1;
+        let now = now_ms();
+        let res = (|| -> rusqlite::Result<usize> {
+            let tx = guard.transaction()?;
+            tx.execute(
+                "UPDATE session_ledger_rows
+                 SET native_id = ?1
+                 WHERE kind = 'valid'
+                   AND end_state = 'exited_clean'
+                   AND withdrawn = 0
+                   AND exit_code IS NULL
+                   AND signal IS NULL
+                   AND launcher = 'agy'
+                   AND native_id IS NULL",
+                params![terminal_command::AGY_CONTINUE_SENTINEL],
+            )?;
+            let repaired = tx.execute(
+                "UPDATE session_ledger_rows
+                 SET end_state = 'lost',
+                     last_error = ?1,
+                     ended_at = COALESCE(ended_at, ?2)
+                 WHERE kind = 'valid'
+                   AND end_state = 'exited_clean'
+                   AND withdrawn = 0
+                   AND exit_code IS NULL
+                   AND signal IS NULL",
+                params![REPAIRED_UNOBSERVED_EXIT, now as i64],
+            )?;
+            if repaired > 0 {
+                tx.commit()?;
+            }
+            Ok(repaired)
+        })();
+        match res {
+            Ok(n) => n,
+            Err(error) => {
+                log::warn!(target: "terminal", "repair_unobserved_exits failed: {error}");
+                0
             }
         }
-        if repaired > 0 {
-            self.persist_locked(&guard.entries);
-        }
-        repaired
     }
 
     /// Records how the session `terminal_id` ended.
@@ -1030,85 +1432,144 @@ impl SessionLedger {
     /// - Otherwise the outcome was observed: GitPulse ended it, withdrawn;
     ///   a signal, `ExitedSignal`; else `ExitedClean`.
     pub fn record_exit(&self, terminal_id: &str, facts: ExitFacts<'_>) -> bool {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = now_ms();
         let signal = facts.signal.map(str::trim).filter(|s| !s.is_empty());
         let error = facts.error.map(str::trim).filter(|e| !e.is_empty());
-        let mut changed = false;
-        // A reopened session that lived long enough is confirmed before the
-        // exit is classified, so only an early exit can fail the reopen.
-        settle_reopens(&mut guard.entries, now);
-        let mut reopen: Option<(String, bool, String)> = None;
         let mut matched = false;
-        for entry in guard.entries.iter_mut().rev() {
-            let Entry::Valid(row) = entry else { continue };
-            if row.terminal_id.as_deref() != Some(terminal_id) {
-                continue;
-            }
-            matched = true;
-            if row.resume_unconfirmed {
-                let detail = if let Some(e) = error {
-                    e.to_owned()
-                } else if let Some(sig) = signal {
-                    format!("was killed by signal {sig}")
-                } else if let Some(code) = facts.exit_code {
-                    format!("exited with code {code}")
-                } else {
-                    "ended without a known outcome".to_owned()
+        let changed = {
+            let mut guard = self
+                .writer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let res = (|| -> rusqlite::Result<(bool, bool)> {
+                let tx = guard.transaction()?;
+                // A reopened session that lived long enough is confirmed before the
+                // exit is classified, so only an early exit can fail the reopen.
+                let settled = settle_reopens_tx(&tx, now)?;
+                let found = load_newest_valid_row_tx(&tx, terminal_id)?;
+                let Some(mut row) = found else {
+                    if settled {
+                        tx.commit()?;
+                    }
+                    return Ok((false, false));
                 };
-                let secs = now.saturating_sub(row.started_at) / 1000;
-                let deliberate = row.closed_by.is_some_and(is_deliberate_close);
-                reopen = Some((
-                    row.row_id.clone(),
-                    deliberate,
-                    format!("Reopen failed: {} {detail} after {secs} s.", row.launcher),
-                ));
-            }
-            if row.end_state == SessionEndState::Lost {
-                if row.last_error.is_none() && !row.withdrawn {
-                    row.last_error = error.map(str::to_owned);
-                    changed = row.last_error.is_some();
+                let mut changed = false;
+                let mut reopen: Option<(String, bool, String)> = None;
+                if row.resume_unconfirmed {
+                    let detail = if let Some(e) = error {
+                        e.to_owned()
+                    } else if let Some(sig) = signal {
+                        format!("was killed by signal {sig}")
+                    } else if let Some(code) = facts.exit_code {
+                        format!("exited with code {code}")
+                    } else {
+                        "ended without a known outcome".to_owned()
+                    };
+                    let secs = now.saturating_sub(row.started_at) / 1000;
+                    let deliberate = row.closed_by.is_some_and(is_deliberate_close);
+                    reopen = Some((
+                        row.row_id.clone(),
+                        deliberate,
+                        format!("Reopen failed: {} {detail} after {secs} s.", row.launcher),
+                    ));
                 }
-                break;
+
+                if row.end_state == SessionEndState::Lost {
+                    if row.last_error.is_none() && !row.withdrawn {
+                        row.last_error = error.map(str::to_owned);
+                        if row.last_error.is_some() {
+                            tx.execute(
+                                "UPDATE session_ledger_rows SET last_error = ?1 WHERE row_id = ?2",
+                                params![row.last_error, row.row_id],
+                            )?;
+                            changed = true;
+                        }
+                    }
+                } else if row.end_state == SessionEndState::AppQuit || row.withdrawn {
+                    if settled {
+                        tx.commit()?;
+                    }
+                    return Ok((true, false));
+                } else {
+                    let deliberate = row.closed_by.is_some_and(is_deliberate_close);
+                    let observed = facts.reaped || signal.is_some();
+                    let unknown = (!observed && !deliberate)
+                        || (facts.ended_by_gitpulse && error.is_some() && !deliberate);
+                    if unknown {
+                        row.end_state = SessionEndState::Lost;
+                        row.last_error = Some(error.unwrap_or(UNOBSERVED_EXIT).to_owned());
+                        ensure_agy_fallback(&mut row);
+                    } else if facts.ended_by_gitpulse || !observed {
+                        row.end_state = SessionEndState::ExitedClean;
+                        row.withdrawn = true;
+                    } else if let Some(sig) = signal {
+                        row.end_state = SessionEndState::ExitedSignal;
+                        row.signal = Some(sig.to_owned());
+                        ensure_agy_fallback(&mut row);
+                    } else {
+                        row.end_state = SessionEndState::ExitedClean;
+                    }
+                    row.ended_at = Some(now);
+                    row.exit_code = facts.exit_code;
+                    tx.execute(
+                        "UPDATE session_ledger_rows
+                         SET end_state = ?1,
+                             withdrawn = ?2,
+                             ended_at = ?3,
+                             exit_code = ?4,
+                             signal = ?5,
+                             last_error = ?6,
+                             native_id = ?7
+                         WHERE row_id = ?8",
+                        params![
+                            end_state_to_str(row.end_state),
+                            i64::from(row.withdrawn),
+                            row.ended_at.map(|v| v as i64),
+                            row.exit_code,
+                            row.signal,
+                            row.last_error,
+                            row.native_id,
+                            row.row_id,
+                        ],
+                    )?;
+                    changed = true;
+                }
+
+                if let Some((id, deliberate, why)) = reopen {
+                    changed |= if deliberate {
+                        confirm_reopen_tx(&tx, &id)?
+                    } else {
+                        fail_reopen_tx(&tx, &id, &why)?
+                    };
+                }
+                if changed || settled {
+                    tx.commit()?;
+                }
+                Ok((true, changed))
+            })();
+            match res {
+                Ok((m, c)) => {
+                    matched = m;
+                    c
+                }
+                Err(error) => {
+                    log::warn!(target: "terminal", "record_exit failed: {error}");
+                    false
+                }
             }
-            if row.end_state == SessionEndState::AppQuit || row.withdrawn {
-                return false;
-            }
-            let deliberate = row.closed_by.is_some_and(is_deliberate_close);
-            let observed = facts.reaped || signal.is_some();
-            let unknown = (!observed && !deliberate)
-                || (facts.ended_by_gitpulse && error.is_some() && !deliberate);
-            if unknown {
-                row.end_state = SessionEndState::Lost;
-                row.last_error = Some(error.unwrap_or(UNOBSERVED_EXIT).to_owned());
-                ensure_agy_fallback(row);
-            } else if facts.ended_by_gitpulse || !observed {
-                row.end_state = SessionEndState::ExitedClean;
-                row.withdrawn = true;
-            } else if let Some(sig) = signal {
-                row.end_state = SessionEndState::ExitedSignal;
-                row.signal = Some(sig.to_owned());
-                ensure_agy_fallback(row);
-            } else {
-                row.end_state = SessionEndState::ExitedClean;
-            }
-            row.ended_at = Some(now);
-            row.exit_code = facts.exit_code;
-            changed = true;
-            break;
-        }
+        };
+
         if !matched {
             // Its row is not written yet: hold the exit for `record_spawn`.
-            guard
+            let mut early_guard = self
                 .early_exits
-                .retain(|early| early.terminal_id != terminal_id);
-            if guard.early_exits.len() >= MAX_EARLY_EXITS {
-                guard.early_exits.pop_front();
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            early_guard.retain(|early| early.terminal_id != terminal_id);
+            if early_guard.len() >= MAX_EARLY_EXITS {
+                early_guard.pop_front();
             }
-            guard.early_exits.push_back(EarlyExit {
+            early_guard.push_back(EarlyExit {
                 terminal_id: terminal_id.to_owned(),
                 ended_by_gitpulse: facts.ended_by_gitpulse,
                 exit_code: facts.exit_code,
@@ -1116,16 +1577,6 @@ impl SessionLedger {
                 error: error.map(str::to_owned),
                 reaped: facts.reaped,
             });
-        }
-        if let Some((id, deliberate, why)) = reopen {
-            changed |= if deliberate {
-                confirm_reopen(&mut guard.entries, &id)
-            } else {
-                fail_reopen(&mut guard.entries, &id, &why)
-            };
-        }
-        if changed {
-            self.persist_locked(&guard.entries);
         }
         changed
     }
@@ -1146,52 +1597,81 @@ impl SessionLedger {
         live_terminal_ids: &HashSet<String>,
         foreign: &ForeignHolds,
     ) -> usize {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = now_ms();
-        let mut count = 0;
-        // A reopen that outlived the window before the crash is confirmed; one
-        // that did not, and is no longer live, fails below and the old offer
-        // stands, so exactly one row offers the conversation either way.
-        if settle_reopens(&mut guard.entries, now) {
-            count += 1;
-        }
         let mut elsewhere: HashMap<String, &'static str> = HashMap::new();
-        for entry in &mut guard.entries {
-            let Entry::Valid(row) = entry else { continue };
-            if row.withdrawn || row.end_state != SessionEndState::Running {
-                continue;
-            }
-            let still_alive = row
-                .terminal_id
-                .as_deref()
-                .is_some_and(|id| live_terminal_ids.contains(id));
-            if still_alive {
-                continue;
-            }
-            if let Some(id) = row.terminal_id.as_deref() {
-                if foreign.held.contains(id) {
-                    elsewhere.insert(id.to_owned(), OLDER_HOST_REASON);
-                    continue;
+        let count = {
+            let mut guard = self
+                .writer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let res = (|| -> rusqlite::Result<usize> {
+                let tx = guard.transaction()?;
+                let mut count = 0usize;
+                // A reopen that outlived the window before the crash is confirmed; one
+                // that did not, and is no longer live, fails below and the old offer
+                // stands, so exactly one row offers the conversation either way.
+                if settle_reopens_tx(&tx, now)? {
+                    count += 1;
                 }
-                if foreign.unverified {
-                    elsewhere.insert(id.to_owned(), UNVERIFIED_HOST_REASON);
-                    continue;
+                let running_rows: Vec<(String, Option<String>, String, Option<String>)> = {
+                    let mut stmt = tx.prepare(
+                        "SELECT row_id, terminal_id, launcher, native_id
+                         FROM session_ledger_rows
+                         WHERE kind = 'valid' AND withdrawn = 0 AND end_state = 'running'
+                         ORDER BY seq ASC",
+                    )?;
+                    let rows = stmt
+                        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                        .filter_map(Result::ok)
+                        .collect();
+                    rows
+                };
+                for (row_id, terminal_id, launcher, native_id) in running_rows {
+                    let still_alive = terminal_id
+                        .as_deref()
+                        .is_some_and(|id| live_terminal_ids.contains(id));
+                    if still_alive {
+                        continue;
+                    }
+                    if let Some(id) = terminal_id.as_deref() {
+                        if foreign.held.contains(id) {
+                            elsewhere.insert(id.to_owned(), OLDER_HOST_REASON);
+                            continue;
+                        }
+                        if foreign.unverified {
+                            elsewhere.insert(id.to_owned(), UNVERIFIED_HOST_REASON);
+                            continue;
+                        }
+                    }
+                    let next_native = if launcher == "agy" && native_id.is_none() {
+                        Some(terminal_command::AGY_CONTINUE_SENTINEL.to_owned())
+                    } else {
+                        native_id
+                    };
+                    tx.execute(
+                        "UPDATE session_ledger_rows
+                         SET end_state = 'lost', ended_at = ?1, native_id = ?2
+                         WHERE row_id = ?3",
+                        params![now as i64, next_native, row_id],
+                    )?;
+                    count += 1;
+                }
+                if settle_reopens_tx(&tx, now)? {
+                    count += 1;
+                }
+                if count > 0 {
+                    tx.commit()?;
+                }
+                Ok(count)
+            })();
+            match res {
+                Ok(n) => n,
+                Err(error) => {
+                    log::warn!(target: "terminal", "reconcile_startup_with failed: {error}");
+                    0
                 }
             }
-            row.end_state = SessionEndState::Lost;
-            row.ended_at = Some(now);
-            ensure_agy_fallback(row);
-            count += 1;
-        }
-        if settle_reopens(&mut guard.entries, now) {
-            count += 1;
-        }
-        if count > 0 {
-            self.persist_locked(&guard.entries);
-        }
+        };
         *self
             .elsewhere
             .lock()
@@ -1207,58 +1687,63 @@ impl SessionLedger {
     /// The only way a non-reopened recovery offer disappears from the UI (`S2-05`).
     pub fn dismiss(&self, row_id: &str) -> bool {
         let mut guard = self
-            .state
+            .writer
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let before = guard.entries.len();
-        let mut changed = false;
-        guard.entries.retain(|entry| match entry {
-            Entry::Corrupt { row_id: id, .. } | Entry::UnsupportedVersion { row_id: id, .. } => {
-                if id == row_id {
-                    changed = true;
-                    false
-                } else {
-                    true
-                }
+        let res = (|| -> rusqlite::Result<bool> {
+            let tx = guard.transaction()?;
+            let deleted = tx.execute(
+                "DELETE FROM session_ledger_rows
+                 WHERE row_id = ?1 AND kind IN ('corrupt', 'unsupported_version')",
+                params![row_id],
+            )?;
+            let updated = tx.execute(
+                "UPDATE session_ledger_rows
+                 SET withdrawn = 1, last_error = NULL
+                 WHERE row_id = ?1 AND kind = 'valid' AND withdrawn = 0",
+                params![row_id],
+            )?;
+            let changed = deleted > 0 || updated > 0;
+            if changed {
+                tx.commit()?;
             }
-            Entry::Valid(_) => true,
-        });
-        if guard.entries.len() != before {
-            changed = true;
-        }
-        for entry in &mut guard.entries {
-            if let Entry::Valid(row) = entry {
-                if row.row_id == row_id && !row.withdrawn {
-                    row.withdrawn = true;
-                    row.last_error = None;
-                    changed = true;
-                }
+            Ok(changed)
+        })();
+        match res {
+            Ok(changed) => changed,
+            Err(error) => {
+                log::warn!(target: "terminal", "dismiss failed: {error}");
+                false
             }
         }
-        if changed {
-            self.persist_locked(&guard.entries);
-        }
-        changed
     }
 
     /// Attaches a per-row error when Reopen fails (e.g., gone `cwd`) without
     /// withdrawing the row so it stays listed (`S2-03`).
     pub fn record_reopen_failure(&self, row_id: &str, error: String) -> Option<SessionLedgerOffer> {
         let mut guard = self
-            .state
+            .writer
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut updated: Option<StoredRow> = None;
-        for entry in &mut guard.entries {
-            let Entry::Valid(row) = entry else { continue };
-            if row.row_id == row_id && !row.withdrawn {
-                row.last_error = Some(error.clone());
-                updated = Some(row.as_ref().clone());
-                break;
+        let row = (|| -> rusqlite::Result<Option<StoredRow>> {
+            let tx = guard.transaction()?;
+            let updated = tx.execute(
+                "UPDATE session_ledger_rows
+                 SET last_error = ?1
+                 WHERE kind = 'valid' AND row_id = ?2 AND withdrawn = 0",
+                params![error, row_id],
+            )?;
+            if updated == 0 {
+                return Ok(None);
             }
-        }
-        let row = updated?;
-        self.persist_locked(&guard.entries);
+            let row = load_entry_by_row_id_tx(&tx, row_id)?;
+            tx.commit()?;
+            match row {
+                Some(Entry::Valid(r)) => Ok(Some(*r)),
+                _ => Ok(None),
+            }
+        })()
+        .unwrap_or(None)?;
         Some(project_valid_row(&row, |prov, sid| {
             conversation::check_session_resumability(prov, Some(sid), Path::new(&row.cwd))
         }))
@@ -1275,49 +1760,56 @@ impl SessionLedger {
         F: FnMut(&str, &str) -> conversation::Transcript,
     {
         let mut guard = self
-            .state
+            .writer
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut found: Option<SessionLedgerOffer> = None;
-        let mut dirty = false;
-        for entry in &mut guard.entries {
-            match entry {
-                Entry::Corrupt {
-                    row_id: id, detail, ..
-                }
-                | Entry::UnsupportedVersion {
-                    row_id: id, detail, ..
-                } if id == row_id => {
-                    found = Some(project_corrupt_row(id, detail));
-                    break;
-                }
-                Entry::Valid(row) if row.row_id == row_id && !row.withdrawn => {
-                    let check = conversation::check_session_resumability_with(
-                        &row.launcher,
-                        row.native_id.as_deref(),
-                        Path::new(&row.cwd),
-                        |prov, sid| probe(prov, sid),
-                    );
-                    if !check.resumable {
-                        if row.last_error != check.reason {
-                            row.last_error = check.reason.clone();
-                            dirty = true;
-                        }
-                    } else if row.last_error.take().is_some() {
+        let entry = {
+            let tx = guard
+                .transaction()
+                .map_err(|e| format!("session ledger transaction failed: {e}"))?;
+            load_entry_by_row_id_tx(&tx, row_id)
+                .map_err(|e| format!("session ledger lookup failed: {e}"))?
+        };
+        let Some(entry) = entry else {
+            return Err(format!("Session ledger row {row_id:?} was not found."));
+        };
+        match entry {
+            Entry::Corrupt {
+                row_id: id, detail, ..
+            }
+            | Entry::UnsupportedVersion {
+                row_id: id, detail, ..
+            } => Ok(SessionReopenCheck {
+                offer: project_corrupt_row(&id, &detail),
+            }),
+            Entry::Valid(mut row) if !row.withdrawn => {
+                let check = conversation::check_session_resumability_with(
+                    &row.launcher,
+                    row.native_id.as_deref(),
+                    Path::new(&row.cwd),
+                    |prov, sid| probe(prov, sid),
+                );
+                let mut dirty = false;
+                if !check.resumable {
+                    if row.last_error != check.reason {
+                        row.last_error = check.reason.clone();
                         dirty = true;
                     }
-                    found = Some(project_valid_row_with_status(row, check));
-                    break;
+                } else if row.last_error.take().is_some() {
+                    dirty = true;
                 }
-                _ => {}
+                if dirty {
+                    let _ = guard.execute(
+                        "UPDATE session_ledger_rows SET last_error = ?1 WHERE row_id = ?2",
+                        params![row.last_error, row.row_id],
+                    );
+                }
+                Ok(SessionReopenCheck {
+                    offer: project_valid_row_with_status(&row, check),
+                })
             }
+            Entry::Valid(_) => Err(format!("Session ledger row {row_id:?} was not found.")),
         }
-        if dirty {
-            self.persist_locked(&guard.entries);
-        }
-        found
-            .map(|offer| SessionReopenCheck { offer })
-            .ok_or_else(|| format!("Session ledger row {row_id:?} was not found."))
     }
 
     /// Verifies right now whether `row_id` can be reopened against real disk
@@ -1335,17 +1827,40 @@ impl SessionLedger {
     where
         F: FnMut(&str, &str) -> conversation::Transcript,
     {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if settle_reopens(&mut guard.entries, now_ms()) {
-            self.persist_locked(&guard.entries);
+        // Fast path: only take the writer lock if any row has an unconfirmed reopen.
+        let has_unconfirmed = self.with_reader(|conn| {
+            conn.query_row(
+                "SELECT 1 FROM session_ledger_rows
+                 WHERE kind = 'valid' AND resume_unconfirmed = 1
+                 LIMIT 1",
+                [],
+                |_| Ok(true),
+            )
+            .optional()
+            .unwrap_or(None)
+            .unwrap_or(false)
+        });
+        if has_unconfirmed {
+            let mut guard = self
+                .writer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Ok(tx) = guard.transaction() {
+                if matches!(settle_reopens_tx(&tx, now_ms()), Ok(true)) {
+                    let _ = tx.commit();
+                }
+            };
         }
+
+        let entries = self.with_reader(load_all_entries_conn);
+        let load_error = self
+            .load_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
         // Rows an unconfirmed reopen is standing in for: hidden while it runs
         // even when they name no conversation (agy's continue sentinel).
-        let reopening: HashSet<&str> = guard
-            .entries
+        let reopening: HashSet<&str> = entries
             .iter()
             .filter_map(|entry| match entry {
                 Entry::Valid(row) if row.resume_unconfirmed && !row.withdrawn => {
@@ -1360,7 +1875,7 @@ impl SessionLedger {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         let mut offers = Vec::new();
-        if let Some(err) = &guard.load_error {
+        if let Some(err) = &load_error {
             offers.push(project_corrupt_row("corrupt-ledger-file", err));
         }
         // Cache repeated (provider, session_id) transcript filesystem probes within one view build.
@@ -1369,8 +1884,7 @@ impl SessionLedger {
         // conversation that is running again offers nothing. A conversation
         // continued in a later tab that then ended cleanly, or was closed,
         // must not be offered again from an older row.
-        let mut taken: HashSet<(String, String)> = guard
-            .entries
+        let mut taken: HashSet<(String, String)> = entries
             .iter()
             .filter_map(|entry| match entry {
                 Entry::Valid(row)
@@ -1381,7 +1895,7 @@ impl SessionLedger {
                 _ => None,
             })
             .collect();
-        for entry in guard.entries.iter().rev() {
+        for entry in entries.iter().rev() {
             match entry {
                 Entry::Corrupt { row_id, detail, .. }
                 | Entry::UnsupportedVersion { row_id, detail, .. } => {
@@ -1470,34 +1984,605 @@ impl SessionLedger {
     /// Raw snapshot helper for tests checking exact persisted `end_state`.
     #[cfg(test)]
     fn raw_states(&self) -> Vec<(String, SessionEndState, bool)> {
-        let guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard
-            .entries
-            .iter()
+        self.with_reader(load_all_entries_conn)
+            .into_iter()
             .map(|entry| match entry {
-                Entry::Valid(r) => (r.row_id.clone(), r.end_state, r.withdrawn),
+                Entry::Valid(r) => (r.row_id, r.end_state, r.withdrawn),
                 Entry::Corrupt { row_id, .. } | Entry::UnsupportedVersion { row_id, .. } => {
-                    (row_id.clone(), SessionEndState::Unreadable, false)
+                    (row_id, SessionEndState::Unreadable, false)
                 }
             })
             .collect()
     }
+}
 
-    fn persist_locked(&self, entries: &[Entry]) {
-        let Some(path) = &self.path else {
-            return;
-        };
-        if let Err(error) = write_entries_atomically(path, entries) {
+const SESSION_LEDGER_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS session_ledger_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS session_ledger_rows (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    row_id TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL CHECK (kind IN ('valid', 'corrupt', 'unsupported_version')),
+    terminal_id TEXT,
+    v INTEGER NOT NULL,
+    launcher TEXT NOT NULL DEFAULT '',
+    native_id TEXT,
+    repo_path TEXT NOT NULL DEFAULT '',
+    start_dir TEXT,
+    cwd TEXT NOT NULL DEFAULT '',
+    mode TEXT,
+    started_at INTEGER NOT NULL DEFAULT 0,
+    ended_at INTEGER,
+    end_state TEXT NOT NULL DEFAULT 'running',
+    signal TEXT,
+    exit_code INTEGER,
+    last_error TEXT,
+    title TEXT,
+    title_pinned INTEGER NOT NULL DEFAULT 0,
+    withdrawn INTEGER NOT NULL DEFAULT 0,
+    closed_by TEXT,
+    protected INTEGER NOT NULL DEFAULT 0,
+    resume_unconfirmed INTEGER NOT NULL DEFAULT 0,
+    resumes_row_id TEXT,
+    parent_row_id TEXT,
+    raw_line TEXT,
+    detail TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_session_ledger_terminal_seq
+    ON session_ledger_rows (terminal_id, seq DESC)
+    WHERE terminal_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_session_ledger_row_id
+    ON session_ledger_rows (row_id);
+";
+
+fn resolve_ledger_paths(path: PathBuf) -> (PathBuf, Option<PathBuf>) {
+    if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+        let db_path = path.with_extension("sqlite");
+        (db_path, Some(path))
+    } else {
+        let legacy = path.parent().map(|dir| dir.join(SESSION_LEDGER_FILE));
+        (path, legacy)
+    }
+}
+
+fn open_in_memory_sqlite() -> rusqlite::Result<Connection> {
+    let conn = Connection::open_in_memory()?;
+    conn.execute_batch(SESSION_LEDGER_SCHEMA)?;
+    Ok(conn)
+}
+
+fn check_regular_non_symlink(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing symlinked session ledger file {}",
+                    path.display()
+                ));
+            }
+            if !meta.is_file() {
+                return Err(format!(
+                    "session ledger path {} is not a regular file",
+                    path.display()
+                ));
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("could not stat {}: {error}", path.display())),
+    }
+}
+
+fn sqlite_sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn open_sqlite_pair(db_path: &Path) -> Result<(Connection, Connection), String> {
+    let Some(parent) = db_path.parent() else {
+        return Err("session ledger path has no parent directory".into());
+    };
+    ensure_private_dir(parent)?;
+    check_regular_non_symlink(db_path)?;
+    check_regular_non_symlink(&sqlite_sidecar_path(db_path, "-wal"))?;
+    check_regular_non_symlink(&sqlite_sidecar_path(db_path, "-shm"))?;
+
+    // Pre-create and enforce 0o600 permissions BEFORE opening any SQLite
+    // connection so we never close a file descriptor after WAL fcntl locks are
+    // acquired. SQLite's -wal and -shm files inherit the database file's mode.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        if fs::symlink_metadata(db_path).is_err() {
+            let file = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(db_path)
+                .map_err(|e| format!("create session ledger {}: {e}", db_path.display()))?;
+            drop(file);
+        }
+        fs::set_permissions(db_path, fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("chmod session ledger {}: {e}", db_path.display()))?;
+    }
+
+    let writer = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_CREATE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| format!("open session ledger {}: {e}", db_path.display()))?;
+    writer
+        .busy_timeout(Duration::from_secs(5))
+        .map_err(|e| format!("busy_timeout: {e}"))?;
+    crate::engine::sqlite_wal::enter_wal(&writer, crate::engine::sqlite_wal::LEDGER_WAL_PATIENCE)
+        .map_err(|e| format!("journal_mode WAL: {e}"))?;
+    writer
+        .pragma_update(None, "synchronous", "NORMAL")
+        .map_err(|e| format!("synchronous NORMAL: {e}"))?;
+    writer
+        .pragma_update(None, "temp_store", "MEMORY")
+        .map_err(|e| format!("temp_store MEMORY: {e}"))?;
+    writer
+        .execute_batch(SESSION_LEDGER_SCHEMA)
+        .map_err(|e| format!("init session ledger schema: {e}"))?;
+
+    let reader = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| format!("open session ledger reader {}: {e}", db_path.display()))?;
+    reader
+        .busy_timeout(Duration::from_secs(5))
+        .map_err(|e| format!("reader busy_timeout: {e}"))?;
+    reader
+        .pragma_update(None, "query_only", true)
+        .map_err(|e| format!("reader query_only: {e}"))?;
+    reader
+        .pragma_update(None, "temp_store", "MEMORY")
+        .map_err(|e| format!("reader temp_store: {e}"))?;
+
+    Ok((writer, reader))
+}
+
+/// Imports a legacy `terminal-sessions.v1.jsonl` file once into SQLite and
+/// archives the legacy file only after a verified commit.
+fn migrate_legacy_jsonl_if_present(
+    writer: &mut Connection,
+    legacy_path: &Path,
+    archive: Option<&RotatingJsonl>,
+) -> Result<(), String> {
+    match fs::symlink_metadata(legacy_path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        _ => {}
+    }
+    let (entries, mut evicted) = load_entries(legacy_path)?;
+    let stamp = format!("{}-{}", now_ms(), TMP_SEQ.fetch_add(1, Ordering::Relaxed));
+    let extra_evicted = (|| -> rusqlite::Result<Vec<Entry>> {
+        let tx = writer.transaction()?;
+        for entry in &entries {
+            insert_entry_tx(&tx, entry)?;
+        }
+        let extra = enforce_bound_tx(&tx)?;
+        tx.execute(
+            "INSERT OR REPLACE INTO session_ledger_meta (key, value)
+             VALUES ('migrated_from_jsonl_stamp', ?1)",
+            params![stamp],
+        )?;
+        tx.commit()?;
+        Ok(extra)
+    })()
+    .map_err(|e| format!("migrate legacy session ledger into SQLite: {e}"))?;
+
+    // Verify the commit actually landed before archiving the legacy file.
+    let verified: Option<String> = writer
+        .query_row(
+            "SELECT value FROM session_ledger_meta WHERE key = 'migrated_from_jsonl_stamp'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("verify legacy migration commit: {e}"))?;
+    if verified.as_deref() != Some(stamp.as_str()) {
+        return Err("legacy session ledger migration commit verification failed".into());
+    }
+
+    evicted.extend(extra_evicted);
+    archive_evicted(archive, &evicted);
+
+    // Archive the legacy JSONL file only after verified commit.
+    if let Some(parent) = legacy_path.parent() {
+        let file_name = legacy_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(SESSION_LEDGER_FILE);
+        let mut archived_path = parent.join(format!("{file_name}.migrated"));
+        if fs::symlink_metadata(&archived_path).is_ok() {
+            archived_path = parent.join(format!("{file_name}.migrated.{stamp}"));
+        }
+        if let Err(error) = fs::rename(legacy_path, &archived_path) {
             log::warn!(
                 target: "terminal",
-                "could not persist session ledger to {}: {error}",
-                path.display()
+                "could not archive migrated legacy ledger {}: {error}",
+                legacy_path.display()
             );
         }
     }
+    Ok(())
+}
+
+fn end_state_to_str(state: SessionEndState) -> &'static str {
+    match state {
+        SessionEndState::Running => "running",
+        SessionEndState::ExitedClean => "exited_clean",
+        SessionEndState::ExitedSignal => "exited_signal",
+        SessionEndState::AppQuit => "app_quit",
+        SessionEndState::Lost => "lost",
+        SessionEndState::Unreadable => "unreadable",
+    }
+}
+
+fn str_to_end_state(raw: &str) -> SessionEndState {
+    match raw {
+        "running" => SessionEndState::Running,
+        "exited_clean" => SessionEndState::ExitedClean,
+        "exited_signal" => SessionEndState::ExitedSignal,
+        "app_quit" => SessionEndState::AppQuit,
+        "lost" => SessionEndState::Lost,
+        "unreadable" => SessionEndState::Unreadable,
+        _ => SessionEndState::Lost,
+    }
+}
+
+fn encode_kill_origin(origin: KillOrigin) -> String {
+    serde_json::to_value(origin)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "unspecified".to_owned())
+}
+
+fn decode_kill_origin(raw: Option<String>) -> Option<KillOrigin> {
+    let s = raw?;
+    serde_json::from_value(serde_json::Value::String(s)).ok()
+}
+
+fn insert_entry_tx(tx: &Transaction<'_>, entry: &Entry) -> rusqlite::Result<()> {
+    match entry {
+        Entry::Valid(row) => {
+            tx.execute(
+                "INSERT OR IGNORE INTO session_ledger_rows (
+                    row_id, kind, terminal_id, v, launcher, native_id, repo_path,
+                    start_dir, cwd, mode, started_at, ended_at, end_state, signal,
+                    exit_code, last_error, title, title_pinned, withdrawn, closed_by,
+                    protected, resume_unconfirmed, resumes_row_id, parent_row_id,
+                    raw_line, detail
+                 ) VALUES (
+                    ?1, 'valid', ?2, ?3, ?4, ?5, ?6,
+                    ?7, ?8, ?9, ?10, ?11, ?12, ?13,
+                    ?14, ?15, ?16, ?17, ?18, ?19,
+                    ?20, ?21, ?22, ?23,
+                    NULL, NULL
+                 )",
+                params![
+                    row.row_id,
+                    row.terminal_id,
+                    i64::from(row.v),
+                    row.launcher,
+                    row.native_id,
+                    row.repo_path,
+                    row.start_dir,
+                    row.cwd,
+                    row.mode,
+                    row.started_at as i64,
+                    row.ended_at.map(|v| v as i64),
+                    end_state_to_str(row.end_state),
+                    row.signal,
+                    row.exit_code,
+                    row.last_error,
+                    row.title,
+                    i64::from(row.title_pinned),
+                    i64::from(row.withdrawn),
+                    row.closed_by.map(encode_kill_origin),
+                    i64::from(row.protected),
+                    i64::from(row.resume_unconfirmed),
+                    row.resumes_row_id,
+                    row.parent_row_id,
+                ],
+            )?;
+        }
+        Entry::Corrupt {
+            row_id,
+            raw_line,
+            detail,
+        } => {
+            tx.execute(
+                "INSERT OR IGNORE INTO session_ledger_rows (
+                    row_id, kind, v, end_state, raw_line, detail
+                 ) VALUES (?1, 'corrupt', 0, 'unreadable', ?2, ?3)",
+                params![row_id, raw_line, detail],
+            )?;
+        }
+        Entry::UnsupportedVersion {
+            row_id,
+            version,
+            raw_line,
+            detail,
+        } => {
+            tx.execute(
+                "INSERT OR IGNORE INTO session_ledger_rows (
+                    row_id, kind, v, end_state, raw_line, detail
+                 ) VALUES (?1, 'unsupported_version', ?2, 'unreadable', ?3, ?4)",
+                params![row_id, i64::from(*version), raw_line, detail],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn entry_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Entry> {
+    let kind: String = row.get(1)?;
+    let row_id: String = row.get(0)?;
+    match kind.as_str() {
+        "corrupt" => Ok(Entry::Corrupt {
+            row_id,
+            raw_line: row.get::<_, Option<String>>(24)?.unwrap_or_default(),
+            detail: row.get::<_, Option<String>>(25)?.unwrap_or_default(),
+        }),
+        "unsupported_version" => Ok(Entry::UnsupportedVersion {
+            row_id,
+            version: u32::try_from(row.get::<_, i64>(3)?).unwrap_or(u32::MAX),
+            raw_line: row.get::<_, Option<String>>(24)?.unwrap_or_default(),
+            detail: row.get::<_, Option<String>>(25)?.unwrap_or_default(),
+        }),
+        _ => {
+            let end_state_str: String = row.get(12)?;
+            let started_at_i64: i64 = row.get(10)?;
+            let ended_at_i64: Option<i64> = row.get(11)?;
+            Ok(Entry::Valid(Box::new(StoredRow {
+                v: u32::try_from(row.get::<_, i64>(3)?).unwrap_or(LEDGER_SCHEMA_VERSION),
+                row_id,
+                terminal_id: row.get(2)?,
+                launcher: row.get(4)?,
+                native_id: row.get(5)?,
+                repo_path: row.get(6)?,
+                start_dir: row.get(7)?,
+                cwd: row.get(8)?,
+                mode: row.get(9)?,
+                started_at: u64::try_from(started_at_i64).unwrap_or(0),
+                ended_at: ended_at_i64.and_then(|v| u64::try_from(v).ok()),
+                end_state: str_to_end_state(&end_state_str),
+                signal: row.get(13)?,
+                exit_code: row.get(14)?,
+                last_error: row.get(15)?,
+                title: row.get(16)?,
+                title_pinned: row.get::<_, i64>(17)? != 0,
+                withdrawn: row.get::<_, i64>(18)? != 0,
+                closed_by: decode_kill_origin(row.get(19)?),
+                protected: row.get::<_, i64>(20)? != 0,
+                resume_unconfirmed: row.get::<_, i64>(21)? != 0,
+                resumes_row_id: row.get(22)?,
+                parent_row_id: row.get(23)?,
+            })))
+        }
+    }
+}
+
+const SELECT_ENTRY_COLUMNS: &str = "
+    row_id, kind, terminal_id, v, launcher, native_id, repo_path,
+    start_dir, cwd, mode, started_at, ended_at, end_state, signal,
+    exit_code, last_error, title, title_pinned, withdrawn, closed_by,
+    protected, resume_unconfirmed, resumes_row_id, parent_row_id,
+    raw_line, detail
+";
+
+fn load_all_entries_conn(conn: &Connection) -> Vec<Entry> {
+    let sql = format!("SELECT {SELECT_ENTRY_COLUMNS} FROM session_ledger_rows ORDER BY seq ASC");
+    let Ok(mut stmt) = conn.prepare(&sql) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([], entry_from_row) else {
+        return Vec::new();
+    };
+    rows.filter_map(Result::ok).collect()
+}
+
+fn load_entry_by_row_id_tx(tx: &Transaction<'_>, row_id: &str) -> rusqlite::Result<Option<Entry>> {
+    let sql =
+        format!("SELECT {SELECT_ENTRY_COLUMNS} FROM session_ledger_rows WHERE row_id = ?1 LIMIT 1");
+    tx.query_row(&sql, params![row_id], entry_from_row)
+        .optional()
+}
+
+fn load_newest_valid_row_tx(
+    tx: &Transaction<'_>,
+    terminal_id: &str,
+) -> rusqlite::Result<Option<StoredRow>> {
+    let sql = format!(
+        "SELECT {SELECT_ENTRY_COLUMNS}
+         FROM session_ledger_rows
+         WHERE kind = 'valid' AND terminal_id = ?1
+         ORDER BY seq DESC
+         LIMIT 1"
+    );
+    let entry = tx
+        .query_row(&sql, params![terminal_id], entry_from_row)
+        .optional()?;
+    Ok(match entry {
+        Some(Entry::Valid(row)) => Some(*row),
+        _ => None,
+    })
+}
+
+fn enforce_bound_tx(tx: &Transaction<'_>) -> rusqlite::Result<Vec<Entry>> {
+    let total: i64 = tx.query_row("SELECT COUNT(*) FROM session_ledger_rows", [], |r| r.get(0))?;
+    let excess = total.saturating_sub(MAX_LEDGER_ROWS as i64);
+    if excess <= 0 {
+        return Ok(Vec::new());
+    }
+    let sql = format!(
+        "SELECT {SELECT_ENTRY_COLUMNS}, seq
+         FROM session_ledger_rows
+         WHERE NOT (kind = 'valid' AND end_state = 'running' AND withdrawn = 0)
+         ORDER BY
+             CASE
+                 WHEN kind = 'valid' AND withdrawn = 1 THEN 1
+                 WHEN kind = 'valid' AND end_state = 'exited_clean' THEN 2
+                 WHEN kind = 'corrupt' THEN 3
+                 WHEN kind = 'valid' AND end_state != 'running' THEN 4
+                 WHEN kind = 'unsupported_version' THEN 5
+                 ELSE 6
+             END ASC,
+             seq ASC
+         LIMIT ?1"
+    );
+    let to_evict: Vec<(i64, Entry)> = {
+        let mut stmt = tx.prepare(&sql)?;
+        let rows = stmt
+            .query_map(params![excess], |row| {
+                let entry = entry_from_row(row)?;
+                let seq: i64 = row.get(26)?;
+                Ok((seq, entry))
+            })?
+            .filter_map(Result::ok)
+            .collect();
+        rows
+    };
+    let mut evicted = Vec::with_capacity(to_evict.len());
+    {
+        let mut delete = tx.prepare_cached("DELETE FROM session_ledger_rows WHERE seq = ?1")?;
+        for (seq, entry) in to_evict {
+            delete.execute(params![seq])?;
+            evicted.push(entry);
+        }
+    }
+    Ok(evicted)
+}
+
+fn confirm_reopen_tx(tx: &Transaction<'_>, new_row_id: &str) -> rusqlite::Result<bool> {
+    let found: Option<(Option<String>, String, Option<String>)> = tx
+        .query_row(
+            "SELECT resumes_row_id, launcher, native_id
+             FROM session_ledger_rows
+             WHERE kind = 'valid' AND row_id = ?1 AND resume_unconfirmed = 1
+             LIMIT 1",
+            params![new_row_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((old_id, launcher, native_id)) = found else {
+        return Ok(false);
+    };
+    tx.execute(
+        "UPDATE session_ledger_rows
+         SET resume_unconfirmed = 0, resumes_row_id = NULL
+         WHERE row_id = ?1",
+        params![new_row_id],
+    )?;
+    let Some(old_id) = old_id else {
+        return Ok(false);
+    };
+    tx.execute(
+        "UPDATE session_ledger_rows
+         SET withdrawn = 1, last_error = NULL
+         WHERE kind = 'valid' AND row_id = ?1 AND row_id != ?2 AND withdrawn = 0",
+        params![old_id, new_row_id],
+    )?;
+    if let Some(native) = native_id
+        .as_deref()
+        .filter(|n| *n != terminal_command::AGY_CONTINUE_SENTINEL)
+    {
+        tx.execute(
+            "UPDATE session_ledger_rows
+             SET withdrawn = 1, last_error = NULL
+             WHERE kind = 'valid'
+               AND launcher = ?1
+               AND native_id = ?2
+               AND end_state != 'running'
+               AND row_id != ?3
+               AND withdrawn = 0",
+            params![launcher, native, new_row_id],
+        )?;
+    }
+    Ok(true)
+}
+
+fn fail_reopen_tx(tx: &Transaction<'_>, new_row_id: &str, why: &str) -> rusqlite::Result<bool> {
+    let old_id: Option<Option<String>> = tx
+        .query_row(
+            "SELECT resumes_row_id
+             FROM session_ledger_rows
+             WHERE kind = 'valid' AND row_id = ?1 AND resume_unconfirmed = 1
+             LIMIT 1",
+            params![new_row_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(old_id) = old_id else {
+        return Ok(false);
+    };
+    tx.execute(
+        "UPDATE session_ledger_rows
+         SET resume_unconfirmed = 0, withdrawn = 1, last_error = ?1
+         WHERE row_id = ?2",
+        params![why, new_row_id],
+    )?;
+    let Some(old_id) = old_id else {
+        return Ok(false);
+    };
+    tx.execute(
+        "UPDATE session_ledger_rows
+         SET last_error = ?1
+         WHERE kind = 'valid' AND row_id = ?2 AND withdrawn = 0",
+        params![why, old_id],
+    )?;
+    Ok(true)
+}
+
+fn settle_reopens_tx(tx: &Transaction<'_>, now: u64) -> rusqlite::Result<bool> {
+    let pending: Vec<(String, bool, bool, u64)> = {
+        let mut stmt = tx.prepare(
+            "SELECT row_id, withdrawn, end_state, started_at
+             FROM session_ledger_rows
+             WHERE kind = 'valid' AND resume_unconfirmed = 1
+             ORDER BY seq ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                let id: String = r.get(0)?;
+                let withdrawn: i64 = r.get(1)?;
+                let end_state: String = r.get(2)?;
+                let started_at: i64 = r.get(3)?;
+                Ok((
+                    id,
+                    withdrawn != 0,
+                    end_state == "running",
+                    u64::try_from(started_at).unwrap_or(0),
+                ))
+            })?
+            .filter_map(Result::ok)
+            .collect();
+        rows
+    };
+    let mut changed = false;
+    for (id, withdrawn, running, started) in pending {
+        if withdrawn || (running && now.saturating_sub(started) >= REOPEN_SURVIVAL_MS) {
+            changed |= confirm_reopen_tx(tx, &id)?;
+        } else if !running {
+            changed |= fail_reopen_tx(
+                tx,
+                &id,
+                "Reopen failed: the resumed session was no longer running when the app checked.",
+            )?;
+        }
+    }
+    Ok(changed)
 }
 
 fn clone_transcript(t: &conversation::Transcript) -> conversation::Transcript {
@@ -1521,96 +2606,9 @@ fn probe_with_dirs(
     }
 }
 
-/// The reopened session `new_row_id` is alive: clear its flag and withdraw
-/// the row it reopened plus every other non-running row for the same
-/// conversation, so nothing offers it a second time. Returns whether it
-/// changed anything.
-fn confirm_reopen(entries: &mut [Entry], new_row_id: &str) -> bool {
-    let mut old_id = None;
-    let mut key = None;
-    for entry in entries.iter_mut() {
-        let Entry::Valid(row) = entry else { continue };
-        if row.row_id == new_row_id && row.resume_unconfirmed {
-            row.resume_unconfirmed = false;
-            old_id = row.resumes_row_id.take();
-            key = conversation_key(row);
-            break;
-        }
-    }
-    let Some(old_id) = old_id else { return false };
-    for entry in entries.iter_mut() {
-        let Entry::Valid(other) = entry else { continue };
-        let sibling = other.end_state != SessionEndState::Running
-            && key.is_some()
-            && conversation_key(other) == key;
-        if !other.withdrawn && (other.row_id == old_id || sibling) && other.row_id != new_row_id {
-            other.withdrawn = true;
-            other.last_error = None;
-        }
-    }
-    true
-}
-
-/// The reopened session `new_row_id` ended before proving itself: withdraw it
-/// (it is not a second offer), keep it marked as a failed reopen so it does
-/// not hide the conversation, and put `why` on the row that is still offered.
-fn fail_reopen(entries: &mut [Entry], new_row_id: &str, why: &str) -> bool {
-    let mut old_id = None;
-    for entry in entries.iter_mut() {
-        let Entry::Valid(row) = entry else { continue };
-        if row.row_id == new_row_id && row.resume_unconfirmed {
-            row.resume_unconfirmed = false;
-            row.withdrawn = true;
-            row.last_error = Some(why.to_owned());
-            old_id = row.resumes_row_id.clone();
-            break;
-        }
-    }
-    let Some(old_id) = old_id else { return false };
-    for entry in entries.iter_mut() {
-        let Entry::Valid(old) = entry else { continue };
-        if old.row_id == old_id && !old.withdrawn {
-            old.last_error = Some(why.to_owned());
-        }
-    }
-    true
-}
-
 /// A row that reopened another and was withdrawn without being confirmed.
 fn is_failed_reopen(row: &StoredRow) -> bool {
     row.resumes_row_id.is_some() && !row.resume_unconfirmed
-}
-
-/// Settles every unconfirmed reopen as of `now`, lazily (there is no timer):
-/// a running one alive for [`REOPEN_SURVIVAL_MS`] is confirmed, one someone
-/// already withdrew is confirmed (a person finished with it), and one that is
-/// no longer running (a reboot's `Lost`, a stray exit) failed.
-fn settle_reopens(entries: &mut [Entry], now: u64) -> bool {
-    let pending: Vec<(String, bool, bool, u64)> = entries
-        .iter()
-        .filter_map(|entry| match entry {
-            Entry::Valid(row) if row.resume_unconfirmed => Some((
-                row.row_id.clone(),
-                row.withdrawn,
-                row.end_state == SessionEndState::Running,
-                row.started_at,
-            )),
-            _ => None,
-        })
-        .collect();
-    let mut changed = false;
-    for (id, withdrawn, running, started) in pending {
-        if withdrawn || (running && now.saturating_sub(started) >= REOPEN_SURVIVAL_MS) {
-            changed |= confirm_reopen(entries, &id);
-        } else if !running {
-            changed |= fail_reopen(
-                entries,
-                &id,
-                "Reopen failed: the resumed session was no longer running when the app checked.",
-            );
-        }
-    }
-    changed
 }
 
 fn is_offer_end_state(state: SessionEndState) -> bool {
@@ -2079,6 +3077,7 @@ fn ensure_private_dir(dir: &Path) -> Result<(), String> {
     crate::fs_entry::ensure_private_dir(dir)
 }
 
+#[cfg(test)]
 fn write_entries_atomically(path: &Path, entries: &[Entry]) -> Result<(), String> {
     let Some(parent) = path.parent() else {
         return Err("session ledger path has no parent directory".into());
@@ -2329,14 +3328,13 @@ mod tests {
             0
         );
 
-        // Exceeding MAX_LEDGER_ROWS evicts finished rows so stored line count stays at MAX_LEDGER_ROWS.
+        // Exceeding MAX_LEDGER_ROWS evicts finished rows so stored row count stays at MAX_LEDGER_ROWS.
         for i in 0..(MAX_LEDGER_ROWS + 15) {
             let id = format!("term-bound-{i}");
             reloaded.record_spawn(spawn_spec(&id, "claude", Some(UUID_1), &repo, None));
             exit_facts(&reloaded, &id, false, Some(0), None, None, true);
         }
-        let line_count = fs::read_to_string(&ledger_path).unwrap().lines().count();
-        assert_eq!(line_count, MAX_LEDGER_ROWS);
+        assert_eq!(reloaded.stored_row_count(), MAX_LEDGER_ROWS);
     }
 
     #[test]
@@ -2467,10 +3465,7 @@ mod tests {
             ledger.record_spawn(spawn_spec(&id, "claude", Some(UUID_1), dir.path(), None));
             exit_facts(&ledger, &id, false, Some(0), None, None, true);
         }
-        assert_eq!(
-            fs::read_to_string(&ledger_path).unwrap().lines().count(),
-            MAX_LEDGER_ROWS
-        );
+        assert_eq!(ledger.stored_row_count(), MAX_LEDGER_ROWS);
         let archived = ledger.archived_lines();
         assert_eq!(archived.len(), extra, "{archived:?}");
         for i in 0..extra {
@@ -2505,8 +3500,16 @@ mod tests {
             reopened.is_protected("term-old"),
             "protection survives a reload"
         );
-        let text = fs::read_to_string(&ledger_path).unwrap();
-        assert!(text.contains("\"closed_by\":\"batch_close\""), "{text}");
+        let db_path = dir.path().join(SESSION_LEDGER_DB_FILE);
+        let conn = Connection::open(&db_path).unwrap();
+        let closed_by: Option<String> = conn
+            .query_row(
+                "SELECT closed_by FROM session_ledger_rows WHERE row_id = 'row-old'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(closed_by.as_deref(), Some("batch_close"));
         assert_eq!(reopened.view().unreadable_count, 0);
     }
 
@@ -3566,5 +4569,296 @@ mod tests {
             serde_json::from_str(line).expect("preserved v2 row must remain valid JSON");
         assert_eq!(reparsed["v"], 2);
         assert_eq!(reparsed["payload"], padding);
+    }
+
+    #[test]
+    fn batched_listing_metadata_resolves_16_sessions_in_one_lookup_with_zero_full_rewrites() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join(SESSION_LEDGER_DB_FILE);
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+
+        let ledger = SessionLedger::open(&db_path);
+        for i in 0..16 {
+            let tid = format!("term-{i:02}");
+            ledger.record_spawn(spawn_spec(&tid, "claude", Some(UUID_1), &repo, None));
+            if i % 4 == 0 {
+                assert_eq!(
+                    ledger.set_title(&tid, Some(&format!("Pinned {i}")), true),
+                    (true, false)
+                );
+            }
+            if i % 3 == 0 {
+                assert!(ledger.set_protected(&tid, true));
+            }
+        }
+
+        let before = ledger.stats();
+        let queries: Vec<(String, Option<String>)> = (0..16)
+            .map(|i| (format!("term-{i:02}"), Some(format!("⠋ Working {i}"))))
+            .collect();
+        let query_refs: Vec<(&str, Option<&str>)> = queries
+            .iter()
+            .map(|(id, title)| (id.as_str(), title.as_deref()))
+            .collect();
+
+        let resolved = ledger.resolve_listing_metadata(&query_refs);
+        let after = ledger.stats();
+
+        assert_eq!(resolved.len(), 16);
+        assert_eq!(
+            after.batch_lookups - before.batch_lookups,
+            1,
+            "16 sessions must resolve in exactly 1 batched lookup"
+        );
+        assert_eq!(
+            after.full_file_rewrites, 0,
+            "SQLite ledger must perform 0 full-file rewrites"
+        );
+
+        for (i, meta) in resolved.iter().enumerate() {
+            assert_eq!(meta.protected, i % 3 == 0);
+            if i % 4 == 0 {
+                assert_eq!(
+                    meta.title.as_deref(),
+                    Some(format!("Pinned {i}")).as_deref()
+                );
+            } else {
+                assert_eq!(
+                    meta.title.as_deref(),
+                    Some(format!("Working {i}")).as_deref()
+                );
+            }
+        }
+
+        // Unpinned titles persisted as single-row updates and survive reload.
+        drop(ledger);
+        let reopened = SessionLedger::open(&db_path);
+        assert_eq!(
+            reopened.resolved_title_for_terminal("term-01", None),
+            Some("Working 1".into())
+        );
+        assert_eq!(
+            reopened.resolved_title_for_terminal("term-00", Some("ignored")),
+            Some("Pinned 0".into())
+        );
+    }
+
+    #[test]
+    fn legacy_jsonl_migration_preserves_valid_pinned_corrupt_and_unsupported_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_path = dir.path().join(SESSION_LEDGER_FILE);
+        let db_path = dir.path().join(SESSION_LEDGER_DB_FILE);
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let repo_str = repo.to_string_lossy().into_owned();
+
+        let valid_row = StoredRow {
+            v: LEDGER_SCHEMA_VERSION,
+            row_id: "row-valid-1".into(),
+            terminal_id: Some("term-valid-1".into()),
+            launcher: "claude".into(),
+            native_id: Some(UUID_1.into()),
+            repo_path: repo_str.clone(),
+            start_dir: Some(repo_str.clone()),
+            cwd: repo_str.clone(),
+            mode: Some("default".into()),
+            started_at: 1_700_000_000_000,
+            ended_at: Some(1_700_000_001_000),
+            end_state: SessionEndState::AppQuit,
+            signal: None,
+            exit_code: None,
+            last_error: None,
+            title: Some("Valid Session".into()),
+            title_pinned: false,
+            withdrawn: false,
+            closed_by: None,
+            protected: false,
+            resume_unconfirmed: false,
+            resumes_row_id: None,
+            parent_row_id: None,
+        };
+        let pinned_row = StoredRow {
+            v: LEDGER_SCHEMA_VERSION,
+            row_id: "row-pinned-1".into(),
+            terminal_id: Some("term-pinned-1".into()),
+            launcher: "agy".into(),
+            native_id: Some(UUID_2.into()),
+            repo_path: repo_str.clone(),
+            start_dir: Some(repo_str.clone()),
+            cwd: repo_str,
+            mode: None,
+            started_at: 1_700_000_002_000,
+            ended_at: None,
+            end_state: SessionEndState::Running,
+            signal: None,
+            exit_code: None,
+            last_error: None,
+            title: Some("Pinned Name".into()),
+            title_pinned: true,
+            withdrawn: false,
+            closed_by: None,
+            protected: true,
+            resume_unconfirmed: false,
+            resumes_row_id: None,
+            parent_row_id: None,
+        };
+        let corrupt_line = "{not valid json at all";
+        let future_line = r#"{"v":2,"row_id":"row-future-9","launcher":"claude","repo_path":"/repo","cwd":"/repo","started_at":1,"end_state":"app_quit","extra":"preserved"}"#;
+
+        let payload = format!(
+            "{}\n{}\n{}\n{}\n",
+            serde_json::to_string(&valid_row).unwrap(),
+            serde_json::to_string(&pinned_row).unwrap(),
+            corrupt_line,
+            future_line
+        );
+        fs::write(&legacy_path, payload).unwrap();
+
+        let ledger = SessionLedger::open(&legacy_path);
+        // Legacy file is archived only after verified SQLite commit.
+        assert!(
+            !legacy_path.exists(),
+            "legacy JSONL file should be archived after verified migration"
+        );
+        assert!(
+            dir.path()
+                .join(format!("{SESSION_LEDGER_FILE}.migrated"))
+                .exists(),
+            "archived legacy JSONL file must exist"
+        );
+        assert!(db_path.exists(), "SQLite database file must be created");
+
+        // All 4 rows imported without dropping corrupt or unsupported-version rows.
+        assert_eq!(ledger.stored_row_count(), 4);
+        let view = ledger.view_with(|_, _| Transcript::Found);
+        assert_eq!(view.unreadable_count, 2, "corrupt + unsupported v2 rows");
+        assert_eq!(view.reopenable_count, 1, "app_quit valid row is reopenable");
+        assert!(view
+            .offers
+            .iter()
+            .any(|o| o.row_id == "row-valid-1" && o.title.as_deref() == Some("Valid Session")));
+        assert!(view
+            .offers
+            .iter()
+            .any(|o| o.end_state == SessionEndState::Unreadable
+                && o.last_error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("newer Waylode"))));
+
+        // Pinned running row preserved title_pinned + protected.
+        assert!(ledger.is_protected("term-pinned-1"));
+        assert_eq!(
+            ledger.resolved_title_for_terminal("term-pinned-1", Some("osc override")),
+            Some("Pinned Name".into())
+        );
+
+        // Reopening SQLite directly yields identical view without duplicating rows.
+        drop(ledger);
+        let reopened = SessionLedger::open(&db_path);
+        assert_eq!(reopened.stored_row_count(), 4);
+        assert_eq!(reopened.view_with(|_, _| Transcript::Found), view);
+    }
+
+    #[test]
+    fn concurrent_brief_protection_spawn_and_title_updates_do_not_starve_or_lose_writes() {
+        use std::sync::Arc;
+        use std::thread;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join(SESSION_LEDGER_DB_FILE);
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+
+        let ledger = Arc::new(SessionLedger::open(&db_path));
+        for i in 0..8 {
+            let tid = format!("term-c-{i}");
+            ledger.record_spawn(spawn_spec(&tid, "claude", Some(UUID_1), &repo, None));
+            if i % 2 == 0 {
+                ledger.set_protected(&tid, true);
+            }
+        }
+
+        let l_titles = Arc::clone(&ledger);
+        let t_titles = thread::spawn(move || {
+            for round in 0..25 {
+                for i in 0..8 {
+                    let tid = format!("term-c-{i}");
+                    l_titles.set_title(&tid, Some(&format!("Frame {round}-{i}")), false);
+                }
+            }
+        });
+
+        let l_readers = Arc::clone(&ledger);
+        let t_readers = thread::spawn(move || {
+            for _ in 0..40 {
+                for i in 0..8 {
+                    let tid = format!("term-c-{i}");
+                    let brief = l_readers.brief(&tid).expect("existing session brief");
+                    assert_eq!(brief.protected, i % 2 == 0);
+                    assert_eq!(l_readers.is_protected(&tid), i % 2 == 0);
+                }
+            }
+        });
+
+        let l_spawner = Arc::clone(&ledger);
+        let repo_spawn = repo.clone();
+        let t_spawner = thread::spawn(move || {
+            for i in 0..8 {
+                let tid = format!("term-new-{i}");
+                l_spawner.record_spawn(spawn_spec(&tid, "claude", Some(UUID_2), &repo_spawn, None));
+            }
+        });
+
+        t_titles.join().unwrap();
+        t_readers.join().unwrap();
+        t_spawner.join().unwrap();
+
+        for i in 0..8 {
+            assert!(
+                ledger.brief(&format!("term-new-{i}")).is_some(),
+                "concurrent spawn {i} must persist"
+            );
+            assert_eq!(
+                ledger.resolved_title_for_terminal(&format!("term-c-{i}"), None),
+                Some(format!("Frame 24-{i}"))
+            );
+        }
+    }
+
+    #[test]
+    fn sqlite_store_enables_wal_normal_synchronous_and_private_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join(SESSION_LEDGER_DB_FILE);
+        let ledger = SessionLedger::open(&db_path);
+        ledger.record_spawn(spawn_spec(
+            "term-wal",
+            "claude",
+            Some(UUID_1),
+            dir.path(),
+            None,
+        ));
+
+        {
+            let conn = ledger.writer.lock().unwrap();
+            let journal_mode: String = conn
+                .pragma_query_value(None, "journal_mode", |r| r.get(0))
+                .unwrap();
+            assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
+            let synchronous: i64 = conn
+                .pragma_query_value(None, "synchronous", |r| r.get(0))
+                .unwrap();
+            assert_eq!(synchronous, 1, "PRAGMA synchronous must be NORMAL (1)");
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::symlink_metadata(&db_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "SQLite DB file must be 0o600");
+        }
+
+        // mark_app_quit checkpoints WAL (TRUNCATE) cleanly.
+        assert_eq!(ledger.mark_app_quit(), 1);
     }
 }

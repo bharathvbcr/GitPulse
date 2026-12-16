@@ -3950,11 +3950,14 @@ pub fn list_sessions(state: &TerminalSessions) -> Result<Vec<TerminalListing>, S
             engine_list_sessions(&state.engine)?
         }
     };
-    for item in &mut listed {
-        item.title = state
-            .session_ledger()
-            .resolved_title_for_terminal(&item.id, item.title.as_deref());
-        item.protected = state.session_ledger().is_protected(&item.id);
+    let queries: Vec<(&str, Option<&str>)> = listed
+        .iter()
+        .map(|item| (item.id.as_str(), item.title.as_deref()))
+        .collect();
+    let ledger_meta = state.session_ledger().resolve_listing_metadata(&queries);
+    for (item, meta) in listed.iter_mut().zip(ledger_meta) {
+        item.title = meta.title;
+        item.protected = meta.protected;
         if let Some((parent, name, _labels)) = state.orchestration().listing_meta(&item.id) {
             if item.parent_session_id.is_none() {
                 item.parent_session_id = parent;
