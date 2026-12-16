@@ -413,6 +413,7 @@
           {thread}
           {root}
           sessionId={record.sessionId}
+          threadKey={record.key}
           bind:focus={focusPath}
           bind:turn={focusTurn}
           onHide={hideChanges}

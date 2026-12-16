@@ -51,6 +51,22 @@ const SLASH_COMMANDS: readonly SlashCommandItem[] = [
     requiresThread: true,
   },
   {
+    id: "rewind",
+    command: "/rewind",
+    label: "Rewind to checkpoint",
+    description: "Inspect or restore a turn checkpoint",
+    kind: "action",
+    requiresThread: true,
+  },
+  {
+    id: "undo",
+    command: "/undo",
+    label: "Undo last turn",
+    description: "Revert the last turn's file edits",
+    kind: "action",
+    requiresThread: true,
+  },
+  {
     id: "terminal",
     command: "/terminal",
     label: "Open terminal",

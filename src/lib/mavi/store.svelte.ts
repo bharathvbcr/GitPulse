@@ -1002,6 +1002,19 @@ class MaviStore {
     this.#persist();
   }
 
+  /** Appends an informational or warning notice to a thread's timeline. */
+  addNotice(key: string, text: string, tone: "info" | "warn" | "error" = "info"): void {
+    const timeline = this.timelines[key];
+    if (!timeline) return;
+    timeline.items.push({
+      kind: "notice",
+      id: `notice:${Date.now()}:${timeline.items.length}`,
+      turn: timeline.turn,
+      tone,
+      text,
+    });
+  }
+
   /** Records that the conversation now lives in a terminal tab, or no longer does. */
   markMoved(key: string, moved: boolean): void {
     const record = this.record(key);

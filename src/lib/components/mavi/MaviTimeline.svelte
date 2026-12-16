@@ -19,6 +19,7 @@
     CircleCheck,
     CircleStop,
     CircleX,
+    History,
     Info,
     LoaderCircle,
     TriangleAlert,
@@ -50,6 +51,13 @@
     type ScrollMetrics,
   } from "../../mavi/scrollPin";
   import { LAYERS } from "../../ui/layers";
+  import {
+    checkpointTone,
+    checkpointWarningText,
+    primaryTurnCheckpoint,
+    restorableTurnCheckpoint,
+    shortCheckpointId,
+  } from "../../mavi/checkpoints";
   import type { ThreadState, ThreadWorkSummary, TurnEndItem } from "../../mavi/types";
 
   let {
@@ -67,6 +75,7 @@
     summaryError = null,
     onAnswer,
     onShowTurn,
+    onRewindTurn,
     onOpenFile,
     onOpenAttachment,
     onRegenerateSummary,
@@ -86,6 +95,7 @@
     summaryError?: string | null;
     onAnswer: (requestId: string, decision: "allow" | "deny", message?: string) => Promise<void>;
     onShowTurn: (turn: number) => void;
+    onRewindTurn?: (turn: number) => void;
     onOpenFile: (path: string) => void;
     onOpenAttachment?: (relPath: string) => void;
     onRegenerateSummary?: () => void;
@@ -428,6 +438,10 @@
           {@const end = row.item}
           {@const turnTotal = totals.get(end.turn)}
           {@const files = thread.turnFiles[end.turn]}
+          {@const turnCps = thread.turnCheckpoints[end.turn]}
+          {@const primaryCp = primaryTurnCheckpoint(turnCps)}
+          {@const restorableCp = restorableTurnCheckpoint(turnCps)}
+          {@const cpWarning = primaryCp ? checkpointWarningText(primaryCp) : null}
           <div class="mavi-row mavi-turn-end flex flex-wrap items-center gap-2 text-meta text-textMuted">
             {#if end.interrupted}
               <CircleStop size={12} class="text-warn shrink-0" aria-hidden="true" />
@@ -447,6 +461,42 @@
               </button>
             {:else if files && !files.available}
               <span>· changes outside edit tools not tracked</span>
+            {/if}
+            {#if primaryCp}
+              {@const tone = checkpointTone(primaryCp)}
+              <button
+                type="button"
+                class="gp-chip font-mono"
+                data-tone={tone}
+                data-testid="mavi-turn-checkpoint-badge"
+                title={cpWarning ?? `Inspect Turn ${end.turn} checkpoint (${primaryCp.refName ?? shortCheckpointId(primaryCp)})`}
+                onclick={() => onShowTurn(end.turn)}
+              >
+                {#if tone === "warn"}
+                  <TriangleAlert size={11} aria-hidden="true" />
+                {/if}
+                {#if primaryCp.outcome === "skipped"}
+                  Checkpoint skipped
+                {:else if primaryCp.outcome === "failed"}
+                  Checkpoint failed
+                {:else}
+                  Checkpoint {shortCheckpointId(primaryCp)}
+                {/if}
+              </button>
+            {/if}
+            {#if root && restorableCp && onRewindTurn}
+              <button
+                type="button"
+                class="gp-btn ml-auto"
+                data-variant="ghost"
+                data-size="sm"
+                data-testid="mavi-turn-rewind-btn"
+                title={`Rewind worktree to Turn ${end.turn} (${restorableCp.refName})`}
+                onclick={() => onRewindTurn(end.turn)}
+              >
+                <History size={12} aria-hidden="true" />
+                <span>Rewind</span>
+              </button>
             {/if}
             {#if end.summary?.needsAction}
               <div class="mavi-next w-full flex items-start gap-1.5 text-meta">

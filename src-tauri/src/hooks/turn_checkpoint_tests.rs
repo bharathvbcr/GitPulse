@@ -49,25 +49,46 @@ fn probe() -> (
 }
 
 #[test]
-fn a_missing_or_disabled_setting_attempts_nothing() {
+fn a_disabled_setting_attempts_nothing() {
     let root = tempfile::TempDir::new().unwrap();
-    for enabled in [None, Some(false)] {
-        let dir = profile(enabled);
-        let (reached, reach) = probe();
-        let outcome = at_boundary_in(
-            Some(dir.path().to_path_buf()),
-            &root.path().to_string_lossy(),
-            &input(root.path()),
-            TurnEvent::TurnStart,
-            Duration::from_millis(200),
-            reach,
-        );
-        assert_eq!(outcome, Outcome::Disabled);
-        assert!(
-            !reached.load(Ordering::SeqCst),
-            "no connection when {enabled:?}"
-        );
-    }
+    let dir = profile(Some(false));
+    let (reached, reach) = probe();
+    let outcome = at_boundary_in(
+        Some(dir.path().to_path_buf()),
+        &root.path().to_string_lossy(),
+        &input(root.path()),
+        TurnEvent::TurnStart,
+        Duration::from_millis(200),
+        reach,
+    );
+    assert_eq!(outcome, Outcome::Disabled);
+    assert!(
+        !reached.load(Ordering::SeqCst),
+        "no connection when disabled"
+    );
+}
+
+#[test]
+fn a_missing_setting_defaults_to_enabled() {
+    let root = tempfile::TempDir::new().unwrap();
+    let dir = profile(None);
+    let (reached, reach) = probe();
+    let outcome = at_boundary_in(
+        Some(dir.path().to_path_buf()),
+        &root.path().to_string_lossy(),
+        &input(root.path()),
+        TurnEvent::TurnStart,
+        Duration::from_millis(200),
+        reach,
+    );
+    assert!(reached.load(Ordering::SeqCst));
+    assert_eq!(
+        outcome,
+        Outcome::Answered {
+            outcome: "captured".into(),
+            reason: None
+        }
+    );
 }
 
 #[test]

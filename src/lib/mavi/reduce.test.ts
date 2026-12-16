@@ -463,3 +463,97 @@ describe("mavi_mode", () => {
     expect(state.items).toHaveLength(countBefore);
   });
 });
+
+describe("mavi_turn_checkpoint", () => {
+  it("folds turn_start and turn_end checkpoints per turn and respects turnBase on continueInNewSession", () => {
+    const state = emptyThread();
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "Turn one", turn: 1 }));
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "mavi_turn_checkpoint",
+        turn: 1,
+        event: "turn_start",
+        outcome: "captured",
+        id: "1700000000001-0001",
+        ref_name: "refs/gitpulse/turns/k1/1700000000001-0001",
+        commit: "a8f3c1000000",
+        omissions: {
+          untracked_found: 2,
+          untracked_admitted: 1,
+          env_files: 1,
+          secret_flagged: 0,
+          unreadable_or_special: 0,
+          too_large: 0,
+          nested_repos: 0,
+          tool_state: 0,
+          wholesale: null,
+          wholesale_detail: null,
+          cap_files: 200,
+          cap_bytes: 10_000_000,
+          found_bytes: 512,
+        },
+        reason: null,
+      }),
+    );
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "mavi_turn_checkpoint",
+        turn: 1,
+        event: "turn_end",
+        outcome: "captured",
+        id: "1700000000002-0002",
+        ref_name: "refs/gitpulse/turns/k1/1700000000002-0002",
+        commit: "b9e4d2000000",
+        omissions: null,
+        reason: null,
+      }),
+    );
+    expect(state.turnCheckpoints[1]?.start).toMatchObject({
+      turn: 1,
+      event: "turn_start",
+      outcome: "captured",
+      id: "1700000000001-0001",
+      refName: "refs/gitpulse/turns/k1/1700000000001-0001",
+      commit: "a8f3c1000000",
+    });
+    expect(state.turnCheckpoints[1]?.start?.omissions?.env_files).toBe(1);
+    expect(state.turnCheckpoints[1]?.end).toMatchObject({
+      turn: 1,
+      event: "turn_end",
+      outcome: "captured",
+      id: "1700000000002-0002",
+      refName: "refs/gitpulse/turns/k1/1700000000002-0002",
+      commit: "b9e4d2000000",
+    });
+
+    // Resume in a new host session: new session's turn 1 maps to turn 2.
+    continueInNewSession(state);
+    applyLine(state, JSON.stringify({ type: "mavi_user", text: "Turn two", turn: 1 }));
+    applyLine(
+      state,
+      JSON.stringify({
+        type: "mavi_turn_checkpoint",
+        turn: 1,
+        event: "turn_end",
+        outcome: "skipped",
+        id: null,
+        ref_name: null,
+        commit: null,
+        omissions: null,
+        reason: "unborn branch",
+      }),
+    );
+    expect(state.turnCheckpoints[2]?.end).toMatchObject({
+      turn: 2,
+      event: "turn_end",
+      outcome: "skipped",
+      id: null,
+      refName: null,
+      reason: "unborn branch",
+    });
+    // Turn 1 checkpoints remain intact.
+    expect(state.turnCheckpoints[1]?.end?.commit).toBe("b9e4d2000000");
+  });
+});

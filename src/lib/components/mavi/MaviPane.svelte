@@ -55,6 +55,13 @@
   import type { MaviAttachmentDraft } from "../../mavi/types";
   import { openApprovals } from "../../mavi/reduce";
   import { collectChanges, hasAnyChange } from "../../mavi/changes";
+  import {
+    buildRestoreConfirmOptions,
+    restorableTurnCheckpoint,
+    selectRewindTurn,
+    selectUndoTarget,
+  } from "../../mavi/checkpoints";
+  import { restoreTurnCheckpoint } from "../../diff/turnCheckpoints";
   import { STATUS_LABEL, statusTone, targetLabel } from "../../mavi/threads";
   import { maviPrefs } from "../../mavi/prefs.svelte";
   import { LAYERS } from "../../ui/layers";
@@ -255,6 +262,76 @@
     onRequestEnd({ key: record.key, title: record.title, working, hasActivity });
   }
 
+  async function executeRestore(
+    turn: number,
+    checkpoint: NonNullable<ReturnType<typeof restorableTurnCheckpoint>>,
+    mode: "undo" | "rewind",
+  ) {
+    if (!record || record.target.kind !== "local") {
+      toastStore.info("Local worktrees only: turn checkpoints and rewind are not available on remote SSH threads.");
+      return;
+    }
+    const confirmed = await askConfirm(buildRestoreConfirmOptions(turn, checkpoint, mode));
+    if (!confirmed) return;
+    try {
+      const restored = await restoreTurnCheckpoint(record.target.root, checkpoint.refName, { force: true });
+      const actionLabel = mode === "undo" ? `Undid Turn ${turn}` : `Restored worktree to Turn ${turn}`;
+      maviStore.addNotice(
+        record.key,
+        `${actionLabel} (${restored.checkpoint_ref}). Pre-restore safety snapshot saved at ${restored.op_snapshot_ref}.`,
+        "info",
+      );
+      toastStore.success(`${actionLabel}. Safety snapshot: ${restored.op_snapshot_ref}`);
+      void repoStore.refresh(record.target.root, "status");
+    } catch (err) {
+      toastStore.error(
+        `Couldn't restore Turn ${turn}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  async function rewindTurn(turn: number) {
+    if (!record || !thread) return;
+    if (record.target.kind !== "local") {
+      toastStore.info("Local worktrees only: turn checkpoints and rewind are not available on remote SSH threads.");
+      return;
+    }
+    const cp = restorableTurnCheckpoint(thread.turnCheckpoints[turn]);
+    if (!cp) {
+      toastStore.info(`Turn ${turn} does not have a restorable checkpoint.`);
+      return;
+    }
+    await executeRestore(turn, cp, "rewind");
+  }
+
+  function handleRewindCommand() {
+    if (!record || !thread) return;
+    if (record.target.kind !== "local") {
+      toastStore.info("Local worktrees only: turn checkpoints and rewind are not available on remote SSH threads.");
+      return;
+    }
+    const targetTurn = selectRewindTurn(thread);
+    if (targetTurn === null) {
+      toastStore.info("No turn checkpoints captured in this thread yet.");
+      return;
+    }
+    onShowTurn(targetTurn);
+  }
+
+  async function handleUndoCommand() {
+    if (!record || !thread) return;
+    if (record.target.kind !== "local") {
+      toastStore.info("Local worktrees only: turn checkpoints and undo are not available on remote SSH threads.");
+      return;
+    }
+    const target = selectUndoTarget(thread);
+    if (!target) {
+      toastStore.info("No restorable turn checkpoint available to undo.");
+      return;
+    }
+    await executeRestore(target.turn, target.checkpoint, "undo");
+  }
+
   function handleSlashAction(actionId: string) {
     switch (actionId) {
       case "new":
@@ -262,6 +339,12 @@
         break;
       case "changes":
         onToggleChanges();
+        break;
+      case "rewind":
+        handleRewindCommand();
+        break;
+      case "undo":
+        void handleUndoCommand();
         break;
       case "terminal":
         void shellHere();
@@ -762,6 +845,7 @@
           onDismissSummary={() => maviStore.clearSummary(record.key)}
           onAnswer={(requestId, decision, message) => maviStore.answer(record.key, requestId, decision, message)}
           onShowTurn={showTurn}
+          onRewindTurn={(t) => void rewindTurn(t)}
           onOpenFile={showFile}
           onOpenAttachment={openAttachmentFile}
         />

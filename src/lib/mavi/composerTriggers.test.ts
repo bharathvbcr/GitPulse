@@ -85,6 +85,8 @@ describe("filterSlashCommands", () => {
     const startPageIds = filterSlashCommands("", { inThread: false, working: false }).map((c) => c.id);
     expect(startPageIds).not.toContain("new");
     expect(startPageIds).not.toContain("changes");
+    expect(startPageIds).not.toContain("rewind");
+    expect(startPageIds).not.toContain("undo");
     expect(startPageIds).not.toContain("terminal");
     expect(startPageIds).not.toContain("handoff");
     expect(startPageIds).not.toContain("stop");
@@ -103,6 +105,8 @@ describe("filterSlashCommands", () => {
     expect(idleThreadIds).toContain("attach");
     expect(idleThreadIds).toContain("new");
     expect(idleThreadIds).toContain("changes");
+    expect(idleThreadIds).toContain("rewind");
+    expect(idleThreadIds).toContain("undo");
     expect(idleThreadIds).toContain("terminal");
     expect(idleThreadIds).toContain("handoff");
     expect(idleThreadIds).toContain("end");

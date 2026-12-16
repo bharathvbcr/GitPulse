@@ -19,12 +19,50 @@
     type MaviSendKey,
     type MaviTextSize,
   } from "../../mavi/prefs.svelte";
+  import {
+    getTurnCheckpointSettings,
+    saveTurnCheckpointSettings,
+  } from "../../diff/turnCheckpoints";
+  import { toastStore } from "../../stores/toastStore";
   import Toggle from "../Toggle.svelte";
 
   const uid = $props.id();
 
   let { open = $bindable(false) }: { open?: boolean } = $props();
   let triggerEl: HTMLButtonElement | undefined = $state();
+  let turnCheckpointsEnabled = $state(true);
+  let turnCheckpointsBusy = $state(false);
+  let turnCheckpointsLoaded = false;
+
+  $effect(() => {
+    if (!open || turnCheckpointsLoaded) return;
+    turnCheckpointsLoaded = true;
+    void getTurnCheckpointSettings()
+      .then((settings) => {
+        turnCheckpointsEnabled = settings.enabled;
+      })
+      .catch(() => {
+        /* keep default when host is unavailable (e.g. unit harness) */
+      });
+  });
+
+  async function toggleTurnCheckpoints(next: boolean) {
+    if (turnCheckpointsBusy) return;
+    const prev = turnCheckpointsEnabled;
+    turnCheckpointsEnabled = next;
+    turnCheckpointsBusy = true;
+    try {
+      const saved = await saveTurnCheckpointSettings({ enabled: next });
+      turnCheckpointsEnabled = saved.enabled;
+    } catch (err) {
+      turnCheckpointsEnabled = prev;
+      toastStore.warning(
+        `Couldn't update turn checkpoints: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    } finally {
+      turnCheckpointsBusy = false;
+    }
+  }
 
   const dismissal: PopoverOptions = $derived({
     anchor: { kind: "element", element: triggerEl, gap: 6, align: "end" },
@@ -263,6 +301,12 @@
               label="Summarize work on end"
               checked={maviPrefs.summarizeOnEnd}
               onchange={(next) => (maviPrefs.summarizeOnEnd = next)}
+            />
+            <Toggle
+              label="Automatic turn checkpoints"
+              checked={turnCheckpointsEnabled}
+              disabled={turnCheckpointsBusy}
+              onchange={(next) => void toggleTurnCheckpoints(next)}
             />
           </div>
         </div>

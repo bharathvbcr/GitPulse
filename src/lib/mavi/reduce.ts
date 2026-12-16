@@ -16,6 +16,7 @@
  * - Unknown line types are skipped, never an error.
  */
 import { MAVI_MODES } from "./client";
+import type { Omissions } from "../diff/turnCheckpoints";
 import type {
   AssistantItem,
   BackgroundTask,
@@ -26,6 +27,9 @@ import type {
   ThreadState,
   TimelineItem,
   ToolItem,
+  TurnCheckpointEventKind,
+  TurnCheckpointOutcome,
+  TurnCheckpointRecord,
   TurnEndItem,
   TurnSummary,
 } from "./types";
@@ -48,6 +52,7 @@ export function emptyThread(): ThreadState {
     backgroundTasks: [],
     lineAt: null,
     turnFiles: {},
+    turnCheckpoints: {},
     stderr: [],
     ended: null,
     lastSeq: 0,
@@ -591,6 +596,52 @@ function onMavi(state: ThreadState, line: Json): void {
         reason: str(line.reason),
       };
       break;
+    case "mavi_turn_checkpoint": {
+      const turn = num(line.turn) === null ? state.turn : num(line.turn)! + scratchOf(state).turnBase;
+      const rawEvent = str(line.event);
+      const event: TurnCheckpointEventKind = rawEvent === "turn_start" ? "turn_start" : "turn_end";
+      const rawOutcome = str(line.outcome);
+      const outcome: TurnCheckpointOutcome =
+        rawOutcome === "captured" ||
+        rawOutcome === "unchanged" ||
+        rawOutcome === "coalesced" ||
+        rawOutcome === "skipped" ||
+        rawOutcome === "failed"
+          ? rawOutcome
+          : "failed";
+      const om = obj(line.omissions);
+      const omissions: Omissions | null = om
+        ? {
+            untracked_found: num(om.untracked_found) ?? 0,
+            untracked_admitted: num(om.untracked_admitted) ?? 0,
+            env_files: num(om.env_files) ?? 0,
+            secret_flagged: num(om.secret_flagged) ?? 0,
+            unreadable_or_special: num(om.unreadable_or_special) ?? 0,
+            too_large: num(om.too_large) ?? 0,
+            nested_repos: num(om.nested_repos) ?? 0,
+            tool_state: num(om.tool_state) ?? 0,
+            wholesale: str(om.wholesale),
+            wholesale_detail: str(om.wholesale_detail),
+            cap_files: num(om.cap_files) ?? 0,
+            cap_bytes: num(om.cap_bytes) ?? 0,
+            found_bytes: num(om.found_bytes) ?? 0,
+          }
+        : null;
+      const record: TurnCheckpointRecord = {
+        turn,
+        event,
+        outcome,
+        id: str(line.id),
+        refName: str(line.ref_name),
+        commit: str(line.commit),
+        omissions,
+        reason: str(line.reason),
+      };
+      const existing = state.turnCheckpoints[turn] ?? {};
+      state.turnCheckpoints[turn] =
+        event === "turn_start" ? { ...existing, start: record } : { ...existing, end: record };
+      break;
+    }
     case "mavi_stderr": {
       const text = str(line.text);
       if (text) {

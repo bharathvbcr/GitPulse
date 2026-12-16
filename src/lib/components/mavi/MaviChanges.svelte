@@ -12,12 +12,25 @@
    * shell or editor change was the agent's.
    */
   import { untrack } from "svelte";
-  import { FileCode2, FilePlus2, FileMinus2, ShieldQuestion, Ban, TriangleAlert, LoaderCircle, ExternalLink, GitCompareArrows, Pencil, PanelRightClose } from "@lucide/svelte";
+  import { FileCode2, FilePlus2, FileMinus2, ShieldQuestion, Ban, TriangleAlert, LoaderCircle, ExternalLink, GitCompareArrows, History, Pencil, PanelRightClose } from "@lucide/svelte";
   import { changedTurns, collectChanges, describeCode, parsePatch, type ChangeScope, type FileChange } from "../../mavi/changes";
+  import {
+    buildRestoreConfirmOptions,
+    checkpointStatusWord,
+    checkpointTone,
+    checkpointWarningText,
+    primaryTurnCheckpoint,
+    restorableTurnCheckpoint,
+    shortCheckpointId,
+  } from "../../mavi/checkpoints";
   import { maviClient } from "../../mavi/client";
+  import { maviStore } from "../../mavi/store.svelte";
+  import { diffTurnCheckpoint, restoreTurnCheckpoint } from "../../diff/turnCheckpoints";
   import type { MaviHunk, ThreadState } from "../../mavi/types";
   import MaviHunks from "./MaviHunks.svelte";
+  import { askConfirm } from "../../stores/modalStore";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
+  import { toastStore } from "../../stores/toastStore";
   import { requestReveal } from "../../files/revealRequests";
   import { openInPreferredEditor, reportEditorFailure } from "../../desktop/openInEditor";
 
@@ -25,18 +38,22 @@
     thread,
     root,
     sessionId,
+    threadKey = null,
     focus = $bindable(null),
     turn = $bindable(null),
     onHide,
+    onRestored,
   }: {
     thread: ThreadState;
     root: string | null;
     sessionId: string | null;
+    threadKey?: string | null;
     /** The file expanded; set from a chip in the timeline. */
     focus?: string | null;
     /** The turn shown; null follows the newest turn that changed anything. */
     turn?: number | null;
     onHide: () => void;
+    onRestored?: (turn: number, opSnapshotRef: string) => void;
   } = $props();
 
   let wholeThread = $state(false);
@@ -49,7 +66,82 @@
     removed: changes.reduce((n, c) => n + c.removed, 0),
   });
   let turnFiles = $derived(wholeThread ? null : thread.turnFiles[shownTurn] ?? null);
+  let turnCheckpointEntry = $derived(wholeThread ? undefined : thread.turnCheckpoints[shownTurn]);
+  let primaryCp = $derived(primaryTurnCheckpoint(turnCheckpointEntry));
+  let restorableCp = $derived(restorableTurnCheckpoint(turnCheckpointEntry));
+  let cpWarning = $derived(primaryCp ? checkpointWarningText(primaryCp) : null);
   let liveTurn = $derived(!wholeThread && shownTurn === thread.turn && !thread.items.some((i) => i.kind === "turn_end" && i.turn === thread.turn));
+
+  let cpDiffOpen = $state(false);
+  let cpDiffLoading = $state(false);
+  let cpDiffError = $state<string | null>(null);
+  let cpDiffData = $state<{
+    hunks: MaviHunk[];
+    binary: boolean;
+    truncated: boolean;
+    redacted: boolean;
+  } | null>(null);
+  let restoring = $state(false);
+
+  $effect(() => {
+    // Reset checkpoint diff preview when switching turns or scope.
+    void shownTurn;
+    void wholeThread;
+    cpDiffOpen = false;
+    cpDiffError = null;
+    cpDiffData = null;
+  });
+
+  async function toggleCheckpointDiff() {
+    if (!root || !primaryCp?.id) return;
+    if (cpDiffOpen) {
+      cpDiffOpen = false;
+      return;
+    }
+    cpDiffOpen = true;
+    cpDiffLoading = true;
+    cpDiffError = null;
+    const startId =
+      turnCheckpointEntry?.start?.id && turnCheckpointEntry.start.id !== primaryCp.id
+        ? turnCheckpointEntry.start.id
+        : null;
+    try {
+      const diff = await diffTurnCheckpoint(root, primaryCp.id, startId);
+      const parsed = parsePatch(diff.patch);
+      cpDiffData = {
+        ...parsed,
+        truncated: diff.truncated,
+        redacted: diff.redacted,
+      };
+    } catch (err) {
+      cpDiffError = err instanceof Error ? err.message : String(err);
+      cpDiffData = null;
+    } finally {
+      cpDiffLoading = false;
+    }
+  }
+
+  async function handleRestoreTurn() {
+    if (!root || !restorableCp || restoring) return;
+    const confirmed = await askConfirm(buildRestoreConfirmOptions(shownTurn, restorableCp, "rewind"));
+    if (!confirmed) return;
+    restoring = true;
+    try {
+      const restored = await restoreTurnCheckpoint(root, restorableCp.refName, { force: true });
+      const notice = `Restored worktree to Turn ${shownTurn} (${restored.checkpoint_ref}). Pre-restore safety snapshot saved at ${restored.op_snapshot_ref}.`;
+      if (threadKey) maviStore.addNotice(threadKey, notice, "info");
+      onRestored?.(shownTurn, restored.op_snapshot_ref);
+      toastStore.success(`Restored Turn ${shownTurn}. Safety snapshot: ${restored.op_snapshot_ref}`);
+      fetched = {};
+      void repoStore.refresh(root, "status");
+    } catch (err) {
+      toastStore.error(
+        `Couldn't restore Turn ${shownTurn}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    } finally {
+      restoring = false;
+    }
+  }
 
   /**
    * Patches of unattributed files, read on demand. Keyed by session, path and
@@ -183,6 +275,86 @@
       {#each [...turns].reverse() as t (t)}
         <button class="gp-chip shrink-0" data-tone={t === shownTurn ? "accent" : "neutral"} onclick={() => (turn = t)}>Turn {t}</button>
       {/each}
+    </div>
+  {/if}
+
+  {#if !wholeThread && primaryCp}
+    {@const tone = checkpointTone(primaryCp)}
+    <div class="mavi-checkpoint-bar flex flex-col gap-2" data-testid="mavi-changes-checkpoint-bar">
+      <div class="flex items-center justify-between gap-2">
+        <span class="font-mono text-micro text-textMuted truncate">
+          {#if primaryCp.outcome === "skipped" || primaryCp.outcome === "failed"}
+            Checkpoint · {checkpointStatusWord(primaryCp)}
+          {:else}
+            Checkpoint {shortCheckpointId(primaryCp)} · {checkpointStatusWord(primaryCp)}
+          {/if}
+        </span>
+        <span
+          class="mavi-cp-dot shrink-0"
+          class:bg-ok={tone === "neutral"}
+          class:bg-warn={tone === "warn"}
+          aria-hidden="true"
+        ></span>
+      </div>
+      {#if cpWarning}
+        <p class="gp-notice text-micro" data-tone="warn" data-testid="mavi-checkpoint-warning">
+          {cpWarning}
+        </p>
+      {/if}
+      {#if root && (primaryCp.id || restorableCp)}
+        <div class="flex items-center gap-1.5">
+          {#if primaryCp.id}
+            <button
+              type="button"
+              class="gp-btn flex-1 justify-center"
+              data-variant="secondary"
+              data-size="sm"
+              data-testid="mavi-checkpoint-diff-btn"
+              aria-expanded={cpDiffOpen}
+              onclick={() => void toggleCheckpointDiff()}
+            >
+              {cpDiffOpen ? "Hide checkpoint diff" : "Checkpoint diff"}
+            </button>
+          {/if}
+          {#if restorableCp}
+            <button
+              type="button"
+              class="gp-btn flex-1 justify-center"
+              data-variant="danger"
+              data-size="sm"
+              data-testid="mavi-checkpoint-restore-btn"
+              disabled={restoring}
+              onclick={() => void handleRestoreTurn()}
+            >
+              <History size={12} aria-hidden="true" />
+              <span>{restoring ? "Restoring…" : "Restore turn"}</span>
+            </button>
+          {/if}
+        </div>
+      {/if}
+      {#if cpDiffOpen}
+        <div class="mavi-cp-diff" data-testid="mavi-checkpoint-diff-preview">
+          {#if cpDiffLoading}
+            <p class="text-meta text-textMuted">Reading checkpoint diff…</p>
+          {:else if cpDiffError}
+            <p class="text-meta text-danger" role="alert">{cpDiffError}</p>
+          {:else if cpDiffData}
+            {#if cpDiffData.binary}
+              <p class="text-meta text-textMuted">Binary changes in this checkpoint.</p>
+            {:else if cpDiffData.hunks.length === 0}
+              <p class="text-meta text-textMuted">No textual differences in this checkpoint.</p>
+            {:else}
+              <MaviHunks hunks={cpDiffData.hunks} maxLines={300} />
+            {/if}
+            {#if cpDiffData.redacted}
+              <p class="text-micro text-warn mt-1">Potential credentials were redacted from this patch.</p>
+            {/if}
+            {#if cpDiffData.truncated}
+              <p class="text-micro text-textMuted mt-1">Checkpoint patch was cut at 256 KiB.</p>
+            {/if}
+          {/if}
+        </div>
+      {/if}
     </div>
   {/if}
 
@@ -324,6 +496,21 @@
   .mavi-turns {
     padding: 6px 12px;
     border-bottom: 1px solid var(--gp-edge-soft);
+  }
+  .mavi-checkpoint-bar {
+    padding: 8px 12px;
+    border-bottom: 1px solid var(--gp-edge-soft);
+    background: rgb(var(--c-surface) / 0.65);
+  }
+  .mavi-cp-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: var(--gp-r-pill);
+  }
+  .mavi-cp-diff {
+    max-height: 18rem;
+    overflow-y: auto;
+    padding-top: 4px;
   }
   .mavi-changes-body {
     padding-bottom: 12px;

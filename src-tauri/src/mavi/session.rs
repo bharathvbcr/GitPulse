@@ -926,6 +926,11 @@ impl Session {
             note["attachments"] = json!(timeline_attachments);
         }
         self.note("mavi_user", note);
+        self.capture_local_turn_checkpoint(
+            turn,
+            crate::engine::turn_checkpoint::TurnEvent::TurnStart,
+            Some(text.trim_end()),
+        );
         let deliver = if self.has_backend_ctrl() {
             self.send_backend(super::codex::BackendControl::SendTurn {
                 text: text.trim_end().to_owned(),
@@ -1656,6 +1661,39 @@ impl Session {
         }
     }
 
+    /// Captures a local worktree turn checkpoint and emits its structured
+    /// `mavi_turn_checkpoint` marker on `mavi-event`. Remote SSH targets are
+    /// skipped because checkpoints are local git refs.
+    fn capture_local_turn_checkpoint(
+        &self,
+        turn: u32,
+        event: crate::engine::turn_checkpoint::TurnEvent,
+        label: Option<&str>,
+    ) {
+        let MaviTarget::Local { root } = &self.target else {
+            return;
+        };
+        let result = crate::engine::turn_checkpoint::capture_and_record_turn_checkpoint(
+            root,
+            event,
+            Some(&self.id),
+            label,
+        );
+        self.note(
+            "mavi_turn_checkpoint",
+            json!({
+                "turn": turn,
+                "event": result.event.as_str(),
+                "outcome": result.outcome.as_str(),
+                "id": result.id,
+                "ref_name": result.ref_name,
+                "commit": result.commit,
+                "omissions": result.omissions,
+                "reason": result.reason,
+            }),
+        );
+    }
+
     /// Fingerprints the worktree again and records what moved during the turn,
     /// off the processor thread (git status can take seconds).
     fn finish_turn(self: &Arc<Self>, baseline: Option<Fingerprint>, turn: u32) {
@@ -1663,6 +1701,17 @@ impl Session {
             let no_repo = self.core.lock().unwrap_or_else(|p| p.into_inner()).no_repo;
             if let Some(files) = unbaselined_turn_files(no_repo, turn) {
                 self.note("mavi_turn_files", files);
+            }
+            if matches!(self.target, MaviTarget::Local { .. }) {
+                let me = Arc::clone(self);
+                let _ = crate::supervisor::spawn_one_of_many("mavi-turn", SUBSYSTEM, move || {
+                    me.capture_local_turn_checkpoint(
+                        turn,
+                        crate::engine::turn_checkpoint::TurnEvent::TurnEnd,
+                        None,
+                    );
+                    me.core.lock().unwrap_or_else(|p| p.into_inner()).finishing = false;
+                });
             }
             return;
         };
@@ -1686,6 +1735,11 @@ impl Session {
                     );
                 }
             }
+            me.capture_local_turn_checkpoint(
+                turn,
+                crate::engine::turn_checkpoint::TurnEvent::TurnEnd,
+                None,
+            );
             me.core.lock().unwrap_or_else(|p| p.into_inner()).finishing = false;
         });
     }
@@ -3320,6 +3374,166 @@ done
                 })
         });
         assert!(has_turn_files);
+
+        let checkpoint_events = || -> Vec<Value> {
+            seen.lock()
+                .unwrap()
+                .iter()
+                .filter(|(n, _)| *n == EVENT)
+                .flat_map(|(_, v)| v["entries"].as_array().cloned().unwrap_or_default())
+                .filter_map(|e| {
+                    e["line"]
+                        .as_str()
+                        .and_then(|l| serde_json::from_str::<Value>(l).ok())
+                })
+                .filter(|l| l["type"] == "mavi_turn_checkpoint")
+                .collect()
+        };
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || {
+                let cps = checkpoint_events();
+                cps.iter().any(|c| c["event"] == "turn_start")
+                    && cps.iter().any(|c| c["event"] == "turn_end")
+            }
+        ));
+        let cps = checkpoint_events();
+        let start_cp = cps.iter().find(|c| c["event"] == "turn_start").unwrap();
+        let end_cp = cps.iter().find(|c| c["event"] == "turn_end").unwrap();
+        assert_eq!(start_cp["turn"], 1);
+        assert_eq!(end_cp["turn"], 1);
+        assert!(
+            start_cp["id"].as_str().is_some_and(|s| !s.is_empty()),
+            "expected non-empty turn_start checkpoint id: {start_cp}"
+        );
+        assert!(
+            start_cp["ref_name"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("refs/gitpulse/turns/")),
+            "expected turn_start ref_name: {start_cp}"
+        );
+        assert!(
+            end_cp["id"].as_str().is_some_and(|s| !s.is_empty()),
+            "expected non-empty turn_end checkpoint id: {end_cp}"
+        );
+        assert!(
+            end_cp["ref_name"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("refs/gitpulse/turns/")),
+            "expected turn_end ref_name: {end_cp}"
+        );
+
+        session.stop();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || { session.summary().phase == MaviPhase::Ended }
+        ));
+    }
+
+    #[test]
+    fn codex_session_emits_skipped_checkpoint_with_reason_on_unborn_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let mut git = Command::new("git");
+        assert!(crate::test_support::pin_git(&mut git)
+            .args(["init", "-q"])
+            .current_dir(&root)
+            .status_locked()
+            .unwrap()
+            .success());
+        crate::test_support::trust_repo(&root);
+
+        let script = root.join("mock-codex-unborn.sh");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{"serverInfo":{"name":"mock-codex"}}}\n'
+      ;;
+    *'"method":"thread/start"'*)
+      printf '{"jsonrpc":"2.0","id":2,"result":{"threadId":"thr-unborn"}}\n'
+      ;;
+    *'"method":"turn/start"'*)
+      printf '{"jsonrpc":"2.0","id":3,"result":{"turnId":"turn-1"}}\n'
+      printf '{"jsonrpc":"2.0","method":"turn/started","params":{"turnId":"turn-1"}}\n'
+      printf '{"jsonrpc":"2.0","method":"turn/completed","params":{"status":"completed","totalCostUsd":0.01}}\n'
+      ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cfg = CodexLaunchConfig {
+            program: script,
+            args: vec![],
+            cwd: root.clone(),
+            approval_policy: CodexApprovalPolicy::OnRequest,
+            sandbox_mode: CodexSandboxMode::WorkspaceWrite,
+            rpc_timeout: Duration::from_secs(5),
+        };
+        let (emit, seen) = collector();
+        let session = Session::spawn_codex(
+            "mavi-codex-unborn".into(),
+            MaviTarget::Local {
+                root: root.to_string_lossy().into_owned(),
+            },
+            "ask".into(),
+            Some("gpt-5-codex".into()),
+            cfg,
+            emit,
+            None,
+        )
+        .unwrap();
+
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || { session.summary().conversation_id.as_deref() == Some("thr-unborn") }
+        ));
+        session.send("Inspect unborn branch").unwrap();
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || {
+                let s = session.summary();
+                s.phase == MaviPhase::Idle && s.turns == 1
+            }
+        ));
+
+        let checkpoint_events = || -> Vec<Value> {
+            seen.lock()
+                .unwrap()
+                .iter()
+                .filter(|(n, _)| *n == EVENT)
+                .flat_map(|(_, v)| v["entries"].as_array().cloned().unwrap_or_default())
+                .filter_map(|e| {
+                    e["line"]
+                        .as_str()
+                        .and_then(|l| serde_json::from_str::<Value>(l).ok())
+                })
+                .filter(|l| l["type"] == "mavi_turn_checkpoint")
+                .collect()
+        };
+        assert!(crate::test_support::wait_until(
+            Duration::from_secs(5),
+            || {
+                let cps = checkpoint_events();
+                cps.iter().any(|c| c["event"] == "turn_start")
+                    && cps.iter().any(|c| c["event"] == "turn_end")
+            }
+        ));
+        for cp in checkpoint_events() {
+            assert_eq!(
+                cp["outcome"], "skipped",
+                "expected skipped on unborn branch: {cp}"
+            );
+            assert!(
+                cp["reason"].as_str().is_some_and(|s| !s.is_empty()),
+                "expected skip reason on unborn branch: {cp}"
+            );
+        }
 
         session.stop();
         assert!(crate::test_support::wait_until(

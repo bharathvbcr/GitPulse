@@ -74,12 +74,9 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-// Only the macOS handler resolves a request's cwd to its repository root.
-#[cfg(target_os = "macos")]
-use crate::engine::git_cli::find_git_root;
 use crate::engine::git_cli::{
-    git_captured, git_captured_with_stdin, git_text_capped, git_with_index, resolve_git_common_dir,
-    validate_repo, validate_repo_git_safe,
+    find_git_root, git_captured, git_captured_with_stdin, git_text_capped, git_with_index,
+    resolve_git_common_dir, validate_repo, validate_repo_git_safe,
 };
 use crate::engine::git_writer::{
     absent_oid_for_len, is_full_oid, repo_mutation_lock, validate_oid, validate_ref_name,
@@ -1682,6 +1679,79 @@ pub fn restore_turn_checkpoint(
     })
 }
 
+/// Captures a turn checkpoint and appends its ledger record when
+/// `turn_checkpoints.enabled` is on. When disabled, returns `Skipped` with no
+/// git process or ledger write.
+pub fn capture_and_record_turn_checkpoint(
+    cwd: &str,
+    event: TurnEvent,
+    session_id: Option<&str>,
+    label: Option<&str>,
+) -> CaptureResult {
+    capture_and_record_turn_checkpoint_with(cwd, event, session_id, label, &|| {
+        crate::tool_config::turn_checkpoint_settings().enabled
+    })
+}
+
+/// [`capture_and_record_turn_checkpoint`] with the enabled predicate passed in.
+pub(crate) fn capture_and_record_turn_checkpoint_with(
+    cwd: &str,
+    event: TurnEvent,
+    session_id: Option<&str>,
+    label: Option<&str>,
+    enabled: &dyn Fn() -> bool,
+) -> CaptureResult {
+    if !enabled() {
+        return CaptureResult::bare(
+            CaptureOutcome::Skipped,
+            event,
+            Some("turn checkpoints are off: turn_checkpoints.enabled is false".into()),
+        );
+    }
+    let root = find_git_root(Path::new(cwd))
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| cwd.to_owned());
+    let cfg = CaptureConfig::production();
+    let result = capture_turn_checkpoint(
+        &root,
+        &CaptureRequest {
+            event,
+            session_id,
+            label,
+        },
+        &cfg,
+    );
+    crate::ledger::record_turn_checkpoint_event(
+        &root,
+        session_id,
+        result.event.as_str(),
+        result.outcome.as_str(),
+        result.reason.as_deref(),
+        result.ref_name.as_deref(),
+        result.head.as_deref(),
+        &serde_json::json!({
+            "untracked_found": result.omissions.untracked_found,
+            "untracked_admitted": result.omissions.untracked_admitted,
+            "untracked_omitted": result.omissions.untracked_omitted(),
+            "env_files": result.omissions.env_files,
+            "secret_flagged": result.omissions.secret_flagged,
+            "unreadable_or_special": result.omissions.unreadable_or_special,
+            "too_large": result.omissions.too_large,
+            "nested_repos": result.omissions.nested_repos,
+            "tool_state": result.omissions.tool_state,
+            "wholesale": result.omissions.wholesale,
+            "wholesale_detail": result.omissions.wholesale_detail,
+            "cap_files": result.omissions.cap_files,
+            "cap_bytes": result.omissions.cap_bytes,
+            "found_bytes": result.omissions.found_bytes,
+            "pruned": result.pruned,
+            "prune_error": result.prune_error,
+        }),
+        cfg.now_ms,
+    );
+    result
+}
+
 // ── the app-side handler ──────────────────────────────────────────────────────
 
 /// Handles [`crate::desktop::instance::Request::RecordTurnCheckpoint`] inside
@@ -1716,54 +1786,12 @@ pub(crate) fn serve_turn_checkpoint_with(
         return Err("not a turn-checkpoint request".into());
     };
     let event = TurnEvent::parse(event).ok_or("unknown turn checkpoint event")?;
-    if !enabled() {
-        return serde_json::to_value(CaptureResult::bare(
-            CaptureOutcome::Skipped,
-            event,
-            Some("turn checkpoints are off: turn_checkpoints.enabled is not set".into()),
-        ))
-        .map_err(|e| e.to_string());
-    }
-    let root = find_git_root(Path::new(cwd))
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|| cwd.clone());
-    let cfg = CaptureConfig::production();
-    let result = capture_turn_checkpoint(
-        &root,
-        &CaptureRequest {
-            event,
-            session_id: session_id.as_deref(),
-            label: label.as_deref(),
-        },
-        &cfg,
-    );
-    crate::ledger::record_turn_checkpoint_event(
-        &root,
+    let result = capture_and_record_turn_checkpoint_with(
+        cwd,
+        event,
         session_id.as_deref(),
-        result.event.as_str(),
-        result.outcome.as_str(),
-        result.reason.as_deref(),
-        result.ref_name.as_deref(),
-        result.head.as_deref(),
-        &serde_json::json!({
-            "untracked_found": result.omissions.untracked_found,
-            "untracked_admitted": result.omissions.untracked_admitted,
-            "untracked_omitted": result.omissions.untracked_omitted(),
-            "env_files": result.omissions.env_files,
-            "secret_flagged": result.omissions.secret_flagged,
-            "unreadable_or_special": result.omissions.unreadable_or_special,
-            "too_large": result.omissions.too_large,
-            "nested_repos": result.omissions.nested_repos,
-            "tool_state": result.omissions.tool_state,
-            "wholesale": result.omissions.wholesale,
-            "wholesale_detail": result.omissions.wholesale_detail,
-            "cap_files": result.omissions.cap_files,
-            "cap_bytes": result.omissions.cap_bytes,
-            "found_bytes": result.omissions.found_bytes,
-            "pruned": result.pruned,
-            "prune_error": result.prune_error,
-        }),
-        cfg.now_ms,
+        label.as_deref(),
+        enabled,
     );
     serde_json::to_value(&result).map_err(|e| e.to_string())
 }

@@ -1381,22 +1381,35 @@ where
     }))
 }
 
-/// Whether the hooks ask the app for a turn checkpoint at each agent turn
+/// Whether Mavi and hooks capture a turn checkpoint at each agent turn
 /// boundary (`turn_checkpoints.enabled` in `tools.json`, under the platform
 /// config directory, or the file `GITPULSE_TOOL_CONFIG` names).
 ///
-/// Off unless turned on: a checkpoint hashes the worktree's files, so it is
-/// the person's choice, never a default. A block this cannot read is read as
-/// off, and says so in the log. No UI sets it yet; write the key by hand:
-/// `{ "turn_checkpoints": { "enabled": true } }`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+/// On by default for trusted local worktrees. Explicit
+/// `{ "turn_checkpoints": { "enabled": false } }` disables automatic capture.
+/// A block this cannot read is read as off, and says so in the log.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct TurnCheckpointSettings {
-    #[serde(default)]
+    #[serde(default = "turn_checkpoint_default_enabled")]
     pub enabled: bool,
 }
 
+fn turn_checkpoint_default_enabled() -> bool {
+    true
+}
+
+impl Default for TurnCheckpointSettings {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
 impl TurnCheckpointSettings {
+    pub fn disabled() -> Self {
+        Self { enabled: false }
+    }
+
     pub fn is_default(&self) -> bool {
         *self == Self::default()
     }
@@ -1412,7 +1425,7 @@ where
             target: "tool_config",
             "ignoring unreadable turn_checkpoints block, checkpoints stay off: {error}"
         );
-        TurnCheckpointSettings::default()
+        TurnCheckpointSettings::disabled()
     }))
 }
 
@@ -4213,11 +4226,12 @@ pub fn set_host_load_supervisor(mode: SupervisorMode) -> Result<(), String> {
     })
 }
 
-/// The stored turn-checkpoint switch. Any failure to read it is "off": a
-/// checkpoint is work the person opted into, and an unreadable file must not
-/// be what turns it on.
+/// The stored turn-checkpoint switch. On by default when absent; any failure to
+/// parse `tools.json` stays off so a broken config never enables capture unexpectedly.
 pub fn turn_checkpoint_settings() -> TurnCheckpointSettings {
-    load().map(|cfg| cfg.turn_checkpoints).unwrap_or_default()
+    load()
+        .map(|cfg| cfg.turn_checkpoints)
+        .unwrap_or_else(|_| TurnCheckpointSettings::disabled())
 }
 
 /// [`turn_checkpoint_settings`] read from `tools.json` in `dir`, for callers
@@ -4225,7 +4239,7 @@ pub fn turn_checkpoint_settings() -> TurnCheckpointSettings {
 pub fn turn_checkpoint_settings_in(dir: &Path) -> TurnCheckpointSettings {
     read_disk(&dir.join("tools.json"))
         .map(|cfg| cfg.turn_checkpoints)
-        .unwrap_or_default()
+        .unwrap_or_else(|_| TurnCheckpointSettings::disabled())
 }
 
 pub fn set_turn_checkpoint_settings(next: TurnCheckpointSettings) -> Result<(), String> {

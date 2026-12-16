@@ -1,5 +1,5 @@
-//! `turn_checkpoints.enabled`: off by default, off when unreadable, and kept
-//! through a save of an unrelated setting.
+//! `turn_checkpoints.enabled`: on by default, off when explicitly disabled or
+//! unreadable, and kept through a save of an unrelated setting.
 
 use super::*;
 
@@ -12,11 +12,11 @@ fn dir_with(text: Option<&str>) -> tempfile::TempDir {
 }
 
 #[test]
-fn it_is_off_by_default_and_when_the_file_is_absent() {
-    assert!(!TurnCheckpointSettings::default().enabled);
-    assert!(!ToolConfig::default().turn_checkpoints.enabled);
-    assert!(!turn_checkpoint_settings_in(dir_with(None).path()).enabled);
-    assert!(!turn_checkpoint_settings_in(dir_with(Some(r#"{"version":1}"#)).path()).enabled);
+fn it_is_on_by_default_and_when_the_file_is_absent() {
+    assert!(TurnCheckpointSettings::default().enabled);
+    assert!(ToolConfig::default().turn_checkpoints.enabled);
+    assert!(turn_checkpoint_settings_in(dir_with(None).path()).enabled);
+    assert!(turn_checkpoint_settings_in(dir_with(Some(r#"{"version":1}"#)).path()).enabled);
 }
 
 #[test]
@@ -46,12 +46,13 @@ fn an_unreadable_block_or_file_is_off_and_costs_no_other_setting() {
 }
 
 #[test]
-fn the_default_is_not_written_and_an_enabled_value_round_trips() {
+fn the_default_is_not_written_and_a_disabled_value_round_trips() {
     let text = serde_json::to_string(&ToolConfig::default()).unwrap();
     assert!(!text.contains("turn_checkpoints"), "{text}");
     let mut cfg = ToolConfig::default();
-    cfg.turn_checkpoints.enabled = true;
+    cfg.turn_checkpoints.enabled = false;
     let text = serde_json::to_string(&cfg).unwrap();
+    assert!(text.contains("turn_checkpoints"), "{text}");
     let back: ToolConfig = serde_json::from_str(&text).unwrap();
-    assert!(back.turn_checkpoints.enabled);
+    assert!(!back.turn_checkpoints.enabled);
 }
