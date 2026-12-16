@@ -1,0 +1,169 @@
+{
+  "schema_version": 1,
+  "benchmark": "stage1-gpui-terminal-local-pty",
+  "build_profile": "debug",
+  "platform": "linux",
+  "arch": "x86_64",
+  "gpui_version": "0.3.0",
+  "ptyd_protocol": 6,
+  "agent_mode": true,
+  "scrollback_rows": 4000,
+  "grid_cols": 80,
+  "grid_rows": 24,
+  "bench_runs": 7,
+  "runs": [
+    {
+      "run_index": 1,
+      "frame_time_p50_ms": 0.6726,
+      "frame_time_p95_ms": 0.789,
+      "dsr_latency_p50_ms": 4.1912,
+      "dsr_latency_p95_ms": 4.6118,
+      "dsr_samples": 15,
+      "osc7700_reply_received": true,
+      "rss_mib": 11.3516,
+      "idle_cpu_pct": 0.0287,
+      "redraw_frames": 120,
+      "redraw_bytes": 350886
+    },
+    {
+      "run_index": 2,
+      "frame_time_p50_ms": 0.6747,
+      "frame_time_p95_ms": 0.8107,
+      "dsr_latency_p50_ms": 4.456,
+      "dsr_latency_p95_ms": 4.5982,
+      "dsr_samples": 15,
+      "osc7700_reply_received": true,
+      "rss_mib": 11.7227,
+      "idle_cpu_pct": 0.0205,
+      "redraw_frames": 120,
+      "redraw_bytes": 350886
+    },
+    {
+      "run_index": 3,
+      "frame_time_p50_ms": 0.646,
+      "frame_time_p95_ms": 0.7437,
+      "dsr_latency_p50_ms": 4.2036,
+      "dsr_latency_p95_ms": 4.4671,
+      "dsr_samples": 15,
+      "osc7700_reply_received": true,
+      "rss_mib": 11.7266,
+      "idle_cpu_pct": 0.019,
+      "redraw_frames": 120,
+      "redraw_bytes": 350886
+    },
+    {
+      "run_index": 4,
+      "frame_time_p50_ms": 0.6385,
+      "frame_time_p95_ms": 0.9283,
+      "dsr_latency_p50_ms": 4.0223,
+      "dsr_latency_p95_ms": 4.9178,
+      "dsr_samples": 15,
+      "osc7700_reply_received": true,
+      "rss_mib": 11.7305,
+      "idle_cpu_pct": 0.0182,
+      "redraw_frames": 120,
+      "redraw_bytes": 350886
+    },
+    {
+      "run_index": 5,
+      "frame_time_p50_ms": 0.6755,
+      "frame_time_p95_ms": 0.8381,
+      "dsr_latency_p50_ms": 4.358,
+      "dsr_latency_p95_ms": 4.7172,
+      "dsr_samples": 15,
+      "osc7700_reply_received": true,
+      "rss_mib": 11.7344,
+      "idle_cpu_pct": 0.016,
+      "redraw_frames": 120,
+      "redraw_bytes": 350886
+    },
+    {
+      "run_index": 6,
+      "frame_time_p50_ms": 0.6879,
+      "frame_time_p95_ms": 0.7845,
+      "dsr_latency_p50_ms": 4.3575,
+      "dsr_latency_p95_ms": 4.6864,
+      "dsr_samples": 15,
+      "osc7700_reply_received": true,
+      "rss_mib": 11.7383,
+      "idle_cpu_pct": 0.019,
+      "redraw_frames": 120,
+      "redraw_bytes": 350886
+    },
+    {
+      "run_index": 7,
+      "frame_time_p50_ms": 0.6849,
+      "frame_time_p95_ms": 0.7796,
+      "dsr_latency_p50_ms": 4.3415,
+      "dsr_latency_p95_ms": 4.529,
+      "dsr_samples": 15,
+      "osc7700_reply_received": true,
+      "rss_mib": 11.7422,
+      "idle_cpu_pct": 0.0192,
+      "redraw_frames": 120,
+      "redraw_bytes": 350886
+    }
+  ],
+  "summary": {
+    "frame_time_p50_ms": {
+      "n": 7,
+      "min": 0.6385,
+      "p25": 0.6593,
+      "median": 0.6747,
+      "p75": 0.6802,
+      "iqr": 0.0209,
+      "p95": 0.687,
+      "max": 0.6879
+    },
+    "frame_time_p95_ms": {
+      "n": 7,
+      "min": 0.7437,
+      "p25": 0.782,
+      "median": 0.789,
+      "p75": 0.8244,
+      "iqr": 0.0424,
+      "p95": 0.9012,
+      "max": 0.9283
+    },
+    "dsr_latency_p50_ms": {
+      "n": 7,
+      "min": 4.0223,
+      "p25": 4.1974,
+      "median": 4.3415,
+      "p75": 4.3577,
+      "iqr": 0.1603,
+      "p95": 4.4266,
+      "max": 4.456
+    },
+    "dsr_latency_p95_ms": {
+      "n": 7,
+      "min": 4.4671,
+      "p25": 4.5636,
+      "median": 4.6118,
+      "p75": 4.7018,
+      "iqr": 0.1382,
+      "p95": 4.8576,
+      "max": 4.9178
+    },
+    "rss_mib": {
+      "n": 7,
+      "min": 11.3516,
+      "p25": 11.7247,
+      "median": 11.7305,
+      "p75": 11.7364,
+      "iqr": 0.0117,
+      "p95": 11.741,
+      "max": 11.7422
+    },
+    "idle_cpu_pct": {
+      "n": 7,
+      "min": 0.016,
+      "p25": 0.0186,
+      "median": 0.019,
+      "p75": 0.0199,
+      "iqr": 0.0013,
+      "p95": 0.0262,
+      "max": 0.0287
+    }
+  }
+}
