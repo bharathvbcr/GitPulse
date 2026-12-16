@@ -140,7 +140,7 @@
     }
   });
   $effect(() => {
-    if (agent === "acp" && !launcherId && acpLaunchers.length > 0) {
+    if (agent === "acp" && !untrack(() => launcherId) && acpLaunchers.length > 0) {
       launcherId = acpLaunchers[0]!.id;
     }
   });
