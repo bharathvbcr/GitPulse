@@ -260,7 +260,12 @@ pub fn assemble_commit_graph(
         }
     }
 
-    let rows = LaneSolver::new(12).solve_with_mainline(&raw_commits, &hint);
+    let priority_tips: Vec<String> = refs
+        .iter()
+        .filter(|r| matches!(r.kind, RefKind::Local | RefKind::Remote))
+        .map(|r| r.commit_id.clone())
+        .collect();
+    let rows = LaneSolver::new(12).solve_with_priority_tips(&raw_commits, &hint, &priority_tips);
     // The solver owns which chain was pinned; the payload only reports it,
     // so the two can never disagree.
     let mainline_id = rows.iter().find(|r| r.is_mainline).map(|r| r.id.clone());

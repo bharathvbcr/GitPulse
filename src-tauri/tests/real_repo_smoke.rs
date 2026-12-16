@@ -134,8 +134,23 @@ fn check_stable_column_invariants(commits: &[RawCommitNode], rows: &[VisualCommi
         }
     }
 
-    // First-parent chains keep lane+color while uncontested.
-    let mut claimed_parent: HashSet<&str> = HashSet::new();
+    // First-parent chains keep lane+color while truly uncontested (only one
+    // in-window first-parent child; merge parents never steal ownership).
+    let mut fp_child_count: HashMap<&str, usize> = HashMap::new();
+    for (i, commit) in commits.iter().enumerate() {
+        let Some(p0) = commit.parent_ids.first() else {
+            continue;
+        };
+        if p0.is_empty() {
+            continue;
+        }
+        let Some(&p_row) = row_of.get(p0.as_str()) else {
+            continue;
+        };
+        if p_row > i {
+            *fp_child_count.entry(p0.as_str()).or_insert(0) += 1;
+        }
+    }
     for (i, commit) in commits.iter().enumerate() {
         let Some(p0) = commit.parent_ids.first() else {
             continue;
@@ -149,7 +164,7 @@ fn check_stable_column_invariants(commits: &[RawCommitNode], rows: &[VisualCommi
         if p_row <= i {
             continue;
         }
-        let contested = !claimed_parent.insert(p0.as_str());
+        let contested = fp_child_count.get(p0.as_str()).copied().unwrap_or(0) > 1;
         // A feature whose first parent is a mainline commit closes INTO the
         // pinned column rather than inheriting it: that is the mainline
         // contract, not a lane move.
@@ -163,9 +178,6 @@ fn check_stable_column_invariants(commits: &[RawCommitNode], rows: &[VisualCommi
                 rows[p_row].color_index, rows[i].color_index,
                 "uncontested first parent {p0} changed color"
             );
-        }
-        for pk in commit.parent_ids.iter().skip(1) {
-            claimed_parent.insert(pk.as_str());
         }
     }
 

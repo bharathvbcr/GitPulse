@@ -30,9 +30,9 @@
 //! Hence the encoded invariant keeps only what holds in every case:
 //!
 //! - `pk != parent_ids[0]`, some earlier row mentions `pk`, → `to_lane !=
-//!   from_lane` (owned by an overlapping segment) — unless BOTH the merge
-//!   row and `pk` lie on the pinned mainline, whose whole chain shares
-//!   column 0 by construction (a mainline merge of its own ancestor);
+//!   from_lane` (owned by an overlapping segment) — unless `pk` lies on the
+//!   merge row's own first-parent chain (e.g. a merge of its own first-parent
+//!   ancestor on the pinned mainline or a prioritized first-parent chain);
 //! - anything else → unconstrained relative to `from_lane`;
 //! - always: `to_lane` is the column the parent row actually occupies.
 //!
@@ -374,13 +374,34 @@ fn check_all_invariants(
             let mentioned_earlier = commits[..i]
                 .iter()
                 .any(|c| c.parent_ids.iter().any(|p| p == pk));
+            let on_own_first_parent_chain = {
+                let mut cur = i;
+                let mut found = false;
+                while let Some(fp) = commits[cur].parent_ids.first() {
+                    if fp.is_empty() {
+                        break;
+                    }
+                    let Some(next) = commits.iter().position(|c| c.id == *fp) else {
+                        break;
+                    };
+                    if next <= cur {
+                        break;
+                    }
+                    if next == i + offset {
+                        found = true;
+                        break;
+                    }
+                    cur = next;
+                }
+                found
+            };
             if dup_of_first {
                 // Unconstrained by design: iteration 0 just placed pk on (or
                 // found pk already occupying) some column, and iteration k
                 // finds that same column again.
             } else if mentioned_earlier
                 && conn.to_lane == conn.from_lane
-                && !(row.is_mainline && rows[i + offset].is_mainline)
+                && !on_own_first_parent_chain
             {
                 fail("pre-existing merged-in parent landed on the merge commit's own lane".into());
             }

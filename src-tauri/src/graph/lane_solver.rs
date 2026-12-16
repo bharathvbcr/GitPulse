@@ -206,8 +206,9 @@ enum ConnSpec {
     /// Empty id, out-of-window parent, or malformed (at-or-above) parent:
     /// a fading stub on the child's own lane, never a line into a real row.
     Dangling,
-    /// Live edge into `segment`'s column, landing on `target_row`.
-    Edge { segment: usize, target_row: usize },
+    /// Live edge landing on `target_row`; its destination segment is resolved
+    /// from `seg_of_row[target_row]` in Pass 3 once every segment exists.
+    Edge { target_row: usize },
 }
 
 /// Rows of the first-parent chain starting at `from`, tip first, strictly
@@ -320,6 +321,23 @@ impl LaneSolver {
         commits: &[RawCommitNode],
         hint: &MainlineHint,
     ) -> Vec<VisualCommitRow> {
+        self.solve_with_priority_tips(commits, hint, &[])
+    }
+
+    /// Solves the visual DAG layout for a topologically sorted list of
+    /// commits, keeping the branch described by `hint` straight on column 0
+    /// and prioritizing named (`priority_tips`) and longer first-parent chains
+    /// over merge spawns and shorter forks when assigning parent ownership.
+    ///
+    /// Without this priority pass, `--topo-order` lets a merge commit's
+    /// second-parent spawn or an earlier side branch claim a shared ancestor
+    /// first, splitting a long-lived named branch across multiple segments.
+    pub fn solve_with_priority_tips(
+        &mut self,
+        commits: &[RawCommitNode],
+        hint: &MainlineHint,
+        priority_tips: &[String],
+    ) -> Vec<VisualCommitRow> {
         let n = commits.len();
         if n == 0 {
             return Vec::new();
@@ -346,6 +364,7 @@ impl LaneSolver {
         // row (or, for the mainline, on the pre-claimed chain itself), so it
         // is always consumed exactly at that first occurrence.
         let mut pending: HashMap<&str, usize> = HashMap::new();
+        let mut is_mainline = vec![false; n];
         {
             let chain = mainline_chain(commits, &row_of, hint);
             let tip = chain[0];
@@ -354,7 +373,62 @@ impl LaneSolver {
             segments.push(mainline);
             debug_assert_eq!(segments.len() - 1, MAINLINE_SEGMENT);
             for &row in &chain {
+                is_mainline[row] = true;
                 pending.insert(commits[row].id.as_str(), MAINLINE_SEGMENT);
+            }
+        }
+
+        // ---- Pre-pass: preferred first-parent owner per non-mainline row. --
+        // Every non-mainline commit with at least one in-window first-parent
+        // child selects a single winning `k == 0` child by:
+        //   1. whether a named tip reaches it along first parents,
+        //   2. longer first-parent chain length (equivalently, more commits
+        //      above the fork point since all children share the same suffix
+        //      down to mainline or root),
+        //   3. earlier tip row in topological order.
+        // Pass 0 mainline reservations override this map (`is_mainline[row]`
+        // always stays `None`) so no feature branch can claim a mainline row.
+        let mut is_priority_tip = vec![false; n];
+        for tip_id in priority_tips {
+            if !tip_id.is_empty() {
+                if let Some(&row) = row_of.get(tip_id.as_str()) {
+                    is_priority_tip[row] = true;
+                }
+            }
+        }
+        let mut preferred_fp_child: Vec<Option<usize>> = vec![None; n];
+        let mut preferred_fp_key: Vec<(bool, usize, Reverse<usize>)> =
+            vec![(false, 0, Reverse(usize::MAX)); n];
+        let mut chain_len = vec![1usize; n];
+        let mut is_named_chain = vec![false; n];
+        let mut tip_row: Vec<usize> = (0..n).collect();
+
+        for i in 0..n {
+            if is_mainline[i] {
+                continue;
+            }
+            if let Some(best_child) = preferred_fp_child[i] {
+                chain_len[i] = chain_len[best_child] + 1;
+                is_named_chain[i] = is_priority_tip[i] || is_named_chain[best_child];
+                tip_row[i] = tip_row[best_child];
+            } else {
+                is_named_chain[i] = is_priority_tip[i];
+            }
+
+            if let Some(parent_id) = commits[i].parent_ids.first() {
+                if !parent_id.is_empty() {
+                    if let Some(&parent_row) = row_of.get(parent_id.as_str()) {
+                        if parent_row > i && !is_mainline[parent_row] {
+                            let key = (is_named_chain[i], chain_len[i], Reverse(tip_row[i]));
+                            if preferred_fp_child[parent_row].is_none()
+                                || key > preferred_fp_key[parent_row]
+                            {
+                                preferred_fp_child[parent_row] = Some(i);
+                                preferred_fp_key[parent_row] = key;
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -402,7 +476,6 @@ impl LaneSolver {
                             // to the owner's row, keeping the column busy
                             // until then.
                             specs.push(ConnSpec::Edge {
-                                segment: owner,
                                 target_row: parent_row,
                             });
                             let seg = &mut segments[seg_id];
@@ -416,22 +489,34 @@ impl LaneSolver {
                             // chain): straight continuation, nothing to
                             // reserve.
                             specs.push(ConnSpec::Edge {
-                                segment: seg_id,
                                 target_row: parent_row,
                             });
                         }
                         None => {
-                            pending.insert(parent_id.as_str(), seg_id);
+                            if preferred_fp_child[parent_row] == Some(i) {
+                                pending.insert(parent_id.as_str(), seg_id);
+                            } else {
+                                // A higher-priority first-parent child will
+                                // own `parent_row`; close this chain into it.
+                                let seg = &mut segments[seg_id];
+                                seg.close_target =
+                                    Some(seg.close_target.map_or(parent_row, |existing: usize| {
+                                        existing.max(parent_row)
+                                    }));
+                            }
                             specs.push(ConnSpec::Edge {
-                                segment: seg_id,
                                 target_row: parent_row,
                             });
                         }
                     }
                     continues_below = true;
-                } else if let Some(&owner) = pending.get(parent_id.as_str()) {
+                } else if pending.contains_key(parent_id.as_str())
+                    || preferred_fp_child[parent_row].is_some()
+                {
+                    // Either another segment already owns `parent_id`, or a
+                    // preferred first-parent child will claim `parent_row`
+                    // later: defer resolving the destination segment to Pass 3.
                     specs.push(ConnSpec::Edge {
-                        segment: owner,
                         target_row: parent_row,
                     });
                 } else if !continues_below && seg_id != MAINLINE_SEGMENT {
@@ -439,7 +524,6 @@ impl LaneSolver {
                     // the segment in place, straight down the same column.
                     pending.insert(parent_id.as_str(), seg_id);
                     specs.push(ConnSpec::Edge {
-                        segment: seg_id,
                         target_row: parent_row,
                     });
                     continues_below = true;
@@ -451,7 +535,6 @@ impl LaneSolver {
                     let spawned = segments.len() - 1;
                     pending.insert(parent_id.as_str(), spawned);
                     specs.push(ConnSpec::Edge {
-                        segment: spawned,
                         target_row: parent_row,
                     });
                 }
@@ -463,30 +546,47 @@ impl LaneSolver {
             "every reservation targets an in-window row and must be consumed"
         );
 
-        // Stub padding: a dangling edge on a segment's LAST commit protrudes
-        // into the row below; keep the column reserved for it.
+        // Stub padding and deferred merge-peel reservations:
+        // - A dangling edge on a segment's LAST commit protrudes into the row
+        //   below; keep the column reserved for it.
+        // - A deferred `k > 0` merge edge at row `i` descends on its target
+        //   segment's column from `i` to `target_row`, so that segment's column
+        //   must be reserved no later than row `i`.
         for (i, specs) in conn_specs.iter().enumerate() {
-            if specs.iter().any(|s| matches!(s, ConnSpec::Dangling)) {
-                let seg = &mut segments[seg_of_row[i]];
-                if seg.last_row == i {
-                    seg.dangling_tail = true;
+            for (k, spec) in specs.iter().enumerate() {
+                match spec {
+                    ConnSpec::Dangling => {
+                        let seg = &mut segments[seg_of_row[i]];
+                        if seg.last_row == i {
+                            seg.dangling_tail = true;
+                        }
+                    }
+                    ConnSpec::Edge { target_row } if k > 0 => {
+                        let target_seg = &mut segments[seg_of_row[*target_row]];
+                        if i < target_seg.alloc_from {
+                            target_seg.alloc_from = i;
+                        }
+                    }
+                    ConnSpec::Edge { .. } => {}
                 }
             }
         }
 
         // ---- Pass 2: interval column allocation + colors. ---------------
-        // Segments were created in nondecreasing `alloc_from` order (the
-        // mainline at row 0, tips at their own row, spawns at their merge
-        // row), so creation order IS the sweep order. Lowest-free-column
-        // greedy over intervals is optimal: width == maximum number of
-        // concurrently reserved columns, the mainline's whole-window
-        // reservation included. The mainline is swept first from row 0, so
-        // it takes column 0 and — reserved to the window's end — keeps it.
+        // Sweep segments in nondecreasing `alloc_from` order (breaking ties by
+        // creation order so `MAINLINE_SEGMENT` at row 0 is always swept first).
+        // Lowest-free-column greedy over intervals is optimal: width == maximum
+        // number of concurrently reserved columns, the mainline's whole-window
+        // reservation included.
+        let mut sweep_order: Vec<usize> = (0..segments.len()).collect();
+        sweep_order.sort_by_key(|&s| (segments[s].alloc_from, s));
+
         let mut width: u32 = 0;
         {
             let mut free: BTreeSet<u32> = BTreeSet::new();
             let mut busy: BinaryHeap<Reverse<(usize, u32)>> = BinaryHeap::new();
-            for seg in segments.iter_mut() {
+            for &s in &sweep_order {
+                let seg = &mut segments[s];
                 let start = seg.alloc_from;
                 while let Some(&Reverse((until, column))) = busy.peek() {
                     if until < start {
@@ -534,7 +634,8 @@ impl LaneSolver {
             // Per column: (alloc_until, color) of its latest occupant so far.
             // Allocation order is start order, so this IS the predecessor.
             let mut column_history: Vec<Option<(usize, u32)>> = vec![None; width as usize];
-            for seg in segments.iter_mut() {
+            for &s in &sweep_order {
+                let seg = &mut segments[s];
                 let start = seg.alloc_from;
                 while let Some(&Reverse((until, color))) = expiry.peek() {
                     if until < start {
@@ -625,26 +726,22 @@ impl LaneSolver {
                         color_index: color,
                         is_dangling: true,
                     },
-                    ConnSpec::Edge {
-                        segment,
-                        target_row,
-                    } => LaneConnection {
-                        from_lane: lane,
-                        to_lane: segments[*segment].column,
-                        to_row_offset: (target_row - i) as u32,
-                        is_merge: k > 0,
-                        // First-parent edges carry their row's color (the
-                        // branch keeps its color while it descends, even
-                        // into a merge point); merged-in edges carry the
-                        // merged branch's color, so the peel reads as that
-                        // branch arriving.
-                        color_index: if k == 0 {
-                            color
-                        } else {
-                            segments[*segment].color
-                        },
-                        is_dangling: false,
-                    },
+                    ConnSpec::Edge { target_row } => {
+                        let target_seg = &segments[seg_of_row[*target_row]];
+                        LaneConnection {
+                            from_lane: lane,
+                            to_lane: target_seg.column,
+                            to_row_offset: (target_row - i) as u32,
+                            is_merge: k > 0,
+                            // First-parent edges carry their row's color (the
+                            // branch keeps its color while it descends, even
+                            // into a merge point); merged-in edges carry the
+                            // merged branch's color, so the peel reads as that
+                            // branch arriving.
+                            color_index: if k == 0 { color } else { target_seg.color },
+                            is_dangling: false,
+                        }
+                    }
                 })
                 .collect();
 
@@ -1393,5 +1490,242 @@ mod tests {
         assert_eq!(lane_of(&rows, "f2"), 1);
         assert_eq!(lane_of(&rows, "f1"), 1);
         assert_eq!(lane_of(&rows, "g1"), 2);
+    }
+
+    /// A merge commit appearing earlier in `--topo-order` must not spawn a
+    /// segment that steals a named branch's first-parent ancestor: the named
+    /// branch stays on one straight lane all the way down to mainline.
+    #[test]
+    fn test_merge_spawn_does_not_steal_named_branch_chain() {
+        // `m2` merges `b1` (a commit along named branch `b3 -> b2 -> b1 -> m0`).
+        // In `--topo-order`, `m2` precedes `b3`, so first-come Pass 1 used to
+        // spawn a segment for `b1` at `m2` and split `b3 -> b2` away from `b1`.
+        let commits = vec![
+            make_commit("m2", vec!["m1", "b1"]),
+            make_commit("m1", vec!["m0"]),
+            make_commit("b3", vec!["b2"]),
+            make_commit("b2", vec!["b1"]),
+            make_commit("b1", vec!["m0"]),
+            make_commit("m0", vec![]),
+        ];
+        let priority = vec!["b3".to_string()];
+        let rows =
+            LaneSolver::new(12).solve_with_priority_tips(&commits, &hint(&["m2"], None), &priority);
+        let b_lane = lane_of(&rows, "b3");
+        assert_ne!(b_lane, MAINLINE_COLUMN);
+        assert_eq!(lane_of(&rows, "b2"), b_lane);
+        assert_eq!(
+            lane_of(&rows, "b1"),
+            b_lane,
+            "merge m2 must not steal b1 away from named branch b3"
+        );
+        // The merge edge from m2 to b1 lands on b_lane.
+        let m2 = rows.iter().find(|r| r.id == "m2").unwrap();
+        assert_eq!(m2.connections[1].to_lane, b_lane);
+    }
+
+    /// At a non-mainline fork, a named branch beats an earlier, longer unnamed
+    /// chain so the named branch stays on one straight lane.
+    #[test]
+    fn test_named_branch_beats_longer_unnamed_fork() {
+        let commits = vec![
+            make_commit("m1", vec!["m0"]),
+            make_commit("u3", vec!["u2"]),
+            make_commit("u2", vec!["u1"]),
+            make_commit("u1", vec!["shared"]),
+            make_commit("named_tip", vec!["shared"]),
+            make_commit("shared", vec!["m0"]),
+            make_commit("m0", vec![]),
+        ];
+        let priority = vec!["named_tip".to_string()];
+        let rows =
+            LaneSolver::new(12).solve_with_priority_tips(&commits, &hint(&["m1"], None), &priority);
+        let named_lane = lane_of(&rows, "named_tip");
+        assert_eq!(
+            lane_of(&rows, "shared"),
+            named_lane,
+            "named branch must own shared ancestor over longer unnamed fork"
+        );
+        assert_ne!(lane_of(&rows, "u1"), named_lane);
+    }
+
+    /// Among unnamed forks, the longer first-parent chain owns the shared
+    /// ancestor even when the shorter fork appears earlier in `--topo-order`.
+    #[test]
+    fn test_longer_unnamed_chain_beats_shorter_earlier_fork() {
+        let commits = vec![
+            make_commit("m1", vec!["m0"]),
+            make_commit("short", vec!["shared"]),
+            make_commit("long3", vec!["long2"]),
+            make_commit("long2", vec!["long1"]),
+            make_commit("long1", vec!["shared"]),
+            make_commit("shared", vec!["m0"]),
+            make_commit("m0", vec![]),
+        ];
+        let rows = LaneSolver::new(12).solve_with_mainline(&commits, &hint(&["m1"], None));
+        let long_lane = lane_of(&rows, "long3");
+        assert_eq!(lane_of(&rows, "long2"), long_lane);
+        assert_eq!(lane_of(&rows, "long1"), long_lane);
+        assert_eq!(
+            lane_of(&rows, "shared"),
+            long_lane,
+            "longer chain must own shared ancestor over earlier shorter fork"
+        );
+        assert_ne!(lane_of(&rows, "short"), long_lane);
+    }
+
+    /// Pass 0 mainline reservations always override `preferred_fp_child`, even
+    /// when a named branch tip sits directly on a mainline ancestor.
+    #[test]
+    fn test_mainline_reservation_overrides_named_priority_tips() {
+        let commits = vec![
+            make_commit("f3", vec!["f2"]),
+            make_commit("f2", vec!["f1"]),
+            make_commit("f1", vec!["m0"]),
+            make_commit("m1", vec!["m0"]),
+            make_commit("m0", vec![]),
+        ];
+        let priority = vec!["f3".to_string()];
+        let rows =
+            LaneSolver::new(12).solve_with_priority_tips(&commits, &hint(&["m1"], None), &priority);
+        assert_eq!(mainline_ids(&rows), vec!["m1", "m0"]);
+        assert_eq!(lane_of(&rows, "m1"), MAINLINE_COLUMN);
+        assert_eq!(lane_of(&rows, "m0"), MAINLINE_COLUMN);
+        assert_ne!(lane_of(&rows, "f3"), MAINLINE_COLUMN);
+        assert_eq!(lane_of(&rows, "f3"), lane_of(&rows, "f2"));
+        assert_eq!(lane_of(&rows, "f2"), lane_of(&rows, "f1"));
+    }
+
+    /// When a deferred merge edge targets a segment whose tip is born below the
+    /// merge row, intermediate unrelated branches must not be allocated onto
+    /// the target segment's column while the merge peel is descending through
+    /// those rows.
+    #[test]
+    fn test_deferred_merge_edge_reserves_target_column_from_merge_row() {
+        let commits = vec![
+            make_commit("m2", vec!["m1", "b1"]), // row 0: deferred merge edge to b1
+            make_commit("side", vec![]),         // row 1: unrelated branch between m2 and b2
+            make_commit("b2", vec!["b1"]),       // row 2: preferred first-parent child of b1
+            make_commit("b1", vec!["m1"]),       // row 3: target of m2's merge edge
+            make_commit("m1", vec![]),           // row 4: mainline
+        ];
+        let priority = vec!["b2".to_string()];
+        let rows =
+            LaneSolver::new(12).solve_with_priority_tips(&commits, &hint(&["m2"], None), &priority);
+        let b_lane = lane_of(&rows, "b2");
+        assert_eq!(lane_of(&rows, "b1"), b_lane);
+        assert_ne!(
+            lane_of(&rows, "side"),
+            b_lane,
+            "unrelated branch between merge row and deferred target tip must not reuse target column"
+        );
+    }
+
+    mod prop_tests {
+        use super::*;
+        use proptest::prelude::*;
+
+        /// Generates a valid topological DAG (parents always have strictly
+        /// greater row index), a mainline hint index, and a list of priority
+        /// tip indices.
+        fn arb_dag() -> impl Strategy<Value = (Vec<RawCommitNode>, usize, Vec<usize>)> {
+            (2usize..=48).prop_flat_map(|n| {
+                let parent_choices = (0..n)
+                    .map(|i| {
+                        if i + 1 >= n {
+                            Just(Vec::<usize>::new()).boxed()
+                        } else {
+                            proptest::collection::vec((i + 1)..n, 0..=3).boxed()
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                let tip_choice = 0..n;
+                let priority_choices = proptest::collection::vec(0..n, 0..=6);
+                (parent_choices, tip_choice, priority_choices).prop_map(
+                    move |(parents_per_row, mainline_tip, priority_rows)| {
+                        let commits = parents_per_row
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, mut parents)| {
+                                // Deduplicate while preserving parent order.
+                                let mut seen = HashSet::new();
+                                parents.retain(|p| seen.insert(*p));
+                                let parent_ids =
+                                    parents.into_iter().map(|p| format!("c{p}")).collect();
+                                RawCommitNode {
+                                    id: format!("c{i}"),
+                                    parent_ids,
+                                    timestamp: (n - i) as i64,
+                                    author_name: "Prop".to_string(),
+                                    author_email: "prop@example.com".to_string(),
+                                    summary: format!("Commit c{i}"),
+                                }
+                            })
+                            .collect();
+                        (commits, mainline_tip, priority_rows)
+                    },
+                )
+            })
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(128))]
+
+            #[test]
+            fn prop_every_edge_drawn_no_cell_collision_trunk_lane_zero_deterministic(
+                (commits, mainline_tip, priority_rows) in arb_dag(),
+                palette_size in 3u32..=16,
+            ) {
+                let hint = MainlineHint {
+                    branch_tips: vec![commits[mainline_tip].id.clone()],
+                    fallback_tip: None,
+                };
+                let priority_tips: Vec<String> = priority_rows
+                    .iter()
+                    .map(|&r| commits[r].id.clone())
+                    .collect();
+
+                let rows = LaneSolver::new(palette_size)
+                    .solve_with_priority_tips(&commits, &hint, &priority_tips);
+                let again = LaneSolver::new(palette_size)
+                    .solve_with_priority_tips(&commits, &hint, &priority_tips);
+
+                // 1. Determinism.
+                prop_assert_eq!(&rows, &again);
+                prop_assert_eq!(rows.len(), commits.len());
+
+                // 2. Every parent edge is drawn and lands on the parent's exact row and lane.
+                let mut occupied_cells: HashSet<(usize, u32)> = HashSet::new();
+                for (i, row) in rows.iter().enumerate() {
+                    // No two nodes share a (row, lane) cell.
+                    prop_assert!(occupied_cells.insert((i, row.lane)));
+                    prop_assert!(row.active_lanes.contains(&row.lane));
+                    prop_assert_eq!(row.connections.len(), commits[i].parent_ids.len());
+                    for (k, conn) in row.connections.iter().enumerate() {
+                        prop_assert!(!conn.is_dangling);
+                        prop_assert_eq!(conn.from_lane, row.lane);
+                        prop_assert_eq!(conn.is_merge, k > 0);
+                        let target = i + conn.to_row_offset as usize;
+                        prop_assert!(target > i && target < rows.len());
+                        prop_assert_eq!(&rows[target].id, &commits[i].parent_ids[k]);
+                        prop_assert_eq!(conn.to_lane, rows[target].lane);
+                    }
+                }
+
+                // 3. Trunk stays on lane 0 in MAINLINE_COLOR; no non-mainline node uses lane 0.
+                let expected_trunk: HashSet<String> =
+                    mainline_chain_ids(&commits, &hint).into_iter().collect();
+                for row in &rows {
+                    let on_trunk = expected_trunk.contains(&row.id);
+                    prop_assert_eq!(row.is_mainline, on_trunk);
+                    if on_trunk {
+                        prop_assert_eq!(row.lane, MAINLINE_COLUMN);
+                        prop_assert_eq!(row.color_index, MAINLINE_COLOR % palette_size);
+                    } else {
+                        prop_assert_ne!(row.lane, MAINLINE_COLUMN);
+                    }
+                }
+            }
+        }
     }
 }
