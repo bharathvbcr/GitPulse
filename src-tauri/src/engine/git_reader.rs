@@ -12,7 +12,16 @@ use crate::engine::ref_cache;
 use crate::engine::remotes;
 use crate::engine::text_shape::{self, LineEnding};
 use crate::graph::lane_solver::RawCommitNode;
-use crate::graph::RefScope;
+use crate::graph::{GraphOrder, RefScope};
+
+/// Parameters controlling which refs, path, and git sort order a history walk uses.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HistoryWalkFilter<'a> {
+    pub revision: Option<&'a str>,
+    pub path: Option<&'a str>,
+    pub scope: RefScope,
+    pub order: GraphOrder,
+}
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -967,7 +976,7 @@ impl GitReader {
         Self::read_commit_history_paged(repo_path, 0, max_count, revision, None, RefScope::Named)
     }
 
-    /// Reads one page of history, oldest-first paging via `--skip`.
+    /// Reads one page of history using [`GraphOrder::default`] (`MainlineFirst`).
     ///
     /// A single walk is capped at [`MAX_HISTORY_COMMITS`] (plus one probe row
     /// for the caller's has_more check — see [`Self::page_count_limit`]);
@@ -996,6 +1005,33 @@ impl GitReader {
         path: Option<&str>,
         scope: RefScope,
     ) -> Result<Vec<RawCommitNode>, CommandError> {
+        Self::read_commit_history_paged_filtered(
+            repo_path,
+            skip,
+            max_count,
+            HistoryWalkFilter {
+                revision,
+                path,
+                scope,
+                order: GraphOrder::default(),
+            },
+        )
+    }
+
+    /// Reads one page of history with explicit [`HistoryWalkFilter`] (revision,
+    /// path filter, ref scope, and [`GraphOrder`]).
+    pub fn read_commit_history_paged_filtered(
+        repo_path: &str,
+        skip: usize,
+        max_count: usize,
+        filter: HistoryWalkFilter<'_>,
+    ) -> Result<Vec<RawCommitNode>, CommandError> {
+        let HistoryWalkFilter {
+            revision,
+            path,
+            scope,
+            order,
+        } = filter;
         let repo = validate_repo_git_safe(repo_path)?;
         let count = Self::page_count_limit(max_count);
         let skipped = skip.min(Self::MAX_HISTORY_COMMITS);
@@ -1036,6 +1072,7 @@ impl GitReader {
                 revision,
                 spec.as_deref(),
                 scope,
+                order,
                 &run,
             )?
         } else {
@@ -1069,6 +1106,7 @@ impl GitReader {
                     revision,
                     spec.as_deref(),
                     scope,
+                    order,
                     &run,
                 )?;
                 let ended = rows.len() < wire;
@@ -1089,7 +1127,8 @@ impl GitReader {
     }
 
     /// One `git log` page: `count` commits after `skip`, parsed. Each distinct
-    /// (skip, count) is its own kept answer in [`ref_cache`].
+    /// `(skip, count, order)` is its own kept answer in [`ref_cache`].
+    #[allow(clippy::too_many_arguments)]
     fn history_chunk(
         repo: &Path,
         skip: usize,
@@ -1097,9 +1136,10 @@ impl GitReader {
         revision: Option<&str>,
         spec: Option<&str>,
         scope: RefScope,
+        order: GraphOrder,
         run: &ChunkRun<'_>,
     ) -> Result<Vec<RawCommitNode>, CommandError> {
-        let argv = history_log_args(skip, count, revision, spec, scope)?;
+        let argv = history_log_args(skip, count, revision, spec, scope, order)?;
         let args: Vec<&str> = argv.iter().map(String::as_str).collect();
         // The graph, the history list and the AI context ask for the same
         // page at once after a change; queued identical walks share a child.
@@ -1115,7 +1155,7 @@ impl GitReader {
                 // one walk from here to the window's last chunk answers all.
                 let wire = run.chunk.saturating_add(1);
                 let rows = run.last_start + wire - skip;
-                let long = history_log_args(skip, rows, revision, spec, scope)?;
+                let long = history_log_args(skip, rows, revision, spec, scope, order)?;
                 let long: Vec<&str> = long.iter().map(String::as_str).collect();
                 let (text, cut) = git_cli::git_text_capped_shared(repo, &long, history_walk_cap())?;
                 let mut pieces =
@@ -5624,6 +5664,7 @@ fn history_log_args(
     revision: Option<&str>,
     spec: Option<&str>,
     scope: RefScope,
+    order: GraphOrder,
 ) -> Result<Vec<String>, CommandError> {
     let mut args: Vec<String> = Vec::new();
     if spec.is_some() {
@@ -5635,7 +5676,7 @@ fn history_log_args(
         "log".to_string(),
         format!("-n{count}"),
         format!("--skip={skip}"),
-        "--topo-order".to_string(),
+        order.git_log_arg().to_string(),
     ]);
     if spec.is_some() {
         // Parent rewriting only. `--parents` prepends parent oids to the

@@ -269,14 +269,56 @@ fn a_filter_that_drops_the_tip_re_anchors_on_the_chain_s_first_survivor() {
     assert!(payload.rows[1].is_root);
 }
 
-/// Nothing on main survives: the newest survivor's own chain is pinned
-/// and the rail is unnamed rather than mislabelled `main`.
+/// Nothing on main survives: the newest survivor's own chain is pinned,
+/// the rail is unnamed rather than mislabelled `main`, and the row-0 fallback
+/// is disclosed in `notices` instead of silently left unexplained.
 #[test]
 fn a_filter_with_no_main_survivor_pins_the_newest_survivor_unnamed() {
     let payload = assemble("sha:f1");
     assert_eq!(ids(&payload), ["f1"]);
     assert_eq!(payload.mainline_id.as_deref(), Some("f1"));
     assert_eq!(payload.mainline_name, None);
+    assert!(
+        payload
+            .notices
+            .iter()
+            .any(|n| n == MAINLINE_FALLBACK_NOTICE),
+        "row-0 fallback must emit a notice: {:?}",
+        payload.notices
+    );
+    assert_connected(&payload);
+}
+
+#[test]
+fn mainline_first_order_elevates_main_ahead_of_unrelated_side_branch() {
+    let raw = vec![
+        commit("s0", &["s1"], "Bob", "feat: side 0"),
+        commit("s1", &["m2"], "Bob", "feat: side 1"),
+        commit("m0", &["m1"], "Ada", "feat: main tip"),
+        commit("m1", &["m2"], "Ada", "chore: main prev"),
+        commit("m2", &[], "Ada", "feat: root"),
+    ];
+    let payload = assemble_commit_graph_ordered(
+        raw,
+        10,
+        &CommitFilter::default(),
+        main_ref(),
+        Some("main"),
+        Some("m0".to_string()),
+        GraphNotes::default(),
+        GraphOrder::MainlineFirst,
+    );
+    assert_eq!(ids(&payload), ["m0", "m1", "s0", "s1", "m2"]);
+    assert_eq!(payload.mainline_id.as_deref(), Some("m0"));
+    assert_eq!(payload.mainline_name.as_deref(), Some("main"));
+    assert!(
+        payload
+            .notices
+            .iter()
+            .all(|n| n != MAINLINE_FALLBACK_NOTICE),
+        "resolved mainline must not emit fallback notice: {:?}",
+        payload.notices
+    );
     assert_connected(&payload);
 }
 

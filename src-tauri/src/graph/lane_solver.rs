@@ -237,12 +237,14 @@ fn first_parent_chain(
 }
 
 /// Resolves the mainline for a non-empty window per [`MainlineHint`]: the
-/// rows of the pinned chain, tip first.
+/// rows of the pinned chain (tip first) and whether the solver had to fall
+/// back to row 0 because neither `branch_tips` nor `fallback_tip` resolved in
+/// the loaded window.
 fn mainline_chain(
     commits: &[RawCommitNode],
     row_of: &HashMap<&str, usize>,
     hint: &MainlineHint,
-) -> Vec<usize> {
+) -> (Vec<usize>, bool) {
     debug_assert!(!commits.is_empty());
     let row_for = |id: &str| -> Option<usize> {
         if id.is_empty() {
@@ -257,7 +259,7 @@ fn mainline_chain(
         .find_map(|id| row_for(id))
         .or_else(|| hint.fallback_tip.as_deref().and_then(row_for));
     let Some(anchor) = anchor else {
-        return first_parent_chain(commits, row_of, 0);
+        return (first_parent_chain(commits, row_of, 0), true);
     };
     // Extend upward through same-branch tips that are ahead of the anchor:
     // a remote-tracking branch not yet pulled continues the same rail. Each
@@ -276,7 +278,18 @@ fn mainline_chain(
             }
         }
     }
-    first_parent_chain(commits, row_of, tip)
+    (first_parent_chain(commits, row_of, tip), false)
+}
+
+/// Output of [`LaneSolver::solve_with_mainline_reporting`]: the solved rows
+/// together with whether the mainline anchor fell back to row 0.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SolvedGraph {
+    pub rows: Vec<VisualCommitRow>,
+    /// True when the window was non-empty and none of `hint.branch_tips` or
+    /// `hint.fallback_tip` appeared in it, so column 0 fell back to the
+    /// newest commit's first-parent chain.
+    pub mainline_fallback: bool,
 }
 
 /// The ids of the chain [`LaneSolver::solve_with_mainline`] pins for
@@ -294,6 +307,7 @@ pub fn mainline_chain_ids(commits: &[RawCommitNode], hint: &MainlineHint) -> Vec
         row_of.entry(commit.id.as_str()).or_insert(i);
     }
     mainline_chain(commits, &row_of, hint)
+        .0
         .into_iter()
         .map(|row| commits[row].id.clone())
         .collect()
@@ -320,9 +334,23 @@ impl LaneSolver {
         commits: &[RawCommitNode],
         hint: &MainlineHint,
     ) -> Vec<VisualCommitRow> {
+        self.solve_with_mainline_reporting(commits, hint).rows
+    }
+
+    /// Solves the visual DAG layout and reports whether mainline resolution
+    /// fell back to row 0 (so callers can disclose the fallback via a notice
+    /// instead of silently leaving the rail unnamed).
+    pub fn solve_with_mainline_reporting(
+        &mut self,
+        commits: &[RawCommitNode],
+        hint: &MainlineHint,
+    ) -> SolvedGraph {
         let n = commits.len();
         if n == 0 {
-            return Vec::new();
+            return SolvedGraph {
+                rows: Vec::new(),
+                mainline_fallback: false,
+            };
         }
         let window_end = n - 1;
 
@@ -346,8 +374,8 @@ impl LaneSolver {
         // row (or, for the mainline, on the pre-claimed chain itself), so it
         // is always consumed exactly at that first occurrence.
         let mut pending: HashMap<&str, usize> = HashMap::new();
-        {
-            let chain = mainline_chain(commits, &row_of, hint);
+        let mainline_fallback = {
+            let (chain, fell_back) = mainline_chain(commits, &row_of, hint);
             let tip = chain[0];
             let mut mainline = Segment::new(0, tip, tip);
             mainline.pinned = true;
@@ -356,7 +384,8 @@ impl LaneSolver {
             for &row in &chain {
                 pending.insert(commits[row].id.as_str(), MAINLINE_SEGMENT);
             }
-        }
+            fell_back
+        };
 
         // ---- Pass 1: build segments and per-row connection specs. -------
         let mut seg_of_row: Vec<usize> = vec![0; n];
@@ -666,7 +695,10 @@ impl LaneSolver {
             });
         }
 
-        visual_rows
+        SolvedGraph {
+            rows: visual_rows,
+            mainline_fallback,
+        }
     }
 }
 

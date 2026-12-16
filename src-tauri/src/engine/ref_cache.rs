@@ -1280,7 +1280,7 @@ mod tests {
         // Named and All differ in their ref patterns, so each is one listing.
         assert_eq!(count("%(objecttype)"), 2, "graph decorations");
         // One walk per scope, however often the graph reloads.
-        assert_eq!(count("--topo-order"), 2, "history walks");
+        assert_eq!(count("--date-order"), 2, "history walks");
         let exact = |args: &[&str]| {
             spawned
                 .iter()

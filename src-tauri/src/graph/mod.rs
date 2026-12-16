@@ -1,12 +1,14 @@
 pub mod lane_solver;
+pub mod order;
 pub mod ref_scope;
 pub mod refs;
 pub mod simplify;
 
 pub use lane_solver::{
-    mainline_chain_ids, LaneConnection, LaneSolver, MainlineHint, RawCommitNode, VisualCommitRow,
-    MAINLINE_COLOR, MAINLINE_COLUMN, UNKNOWN_PARENT,
+    mainline_chain_ids, LaneConnection, LaneSolver, MainlineHint, RawCommitNode, SolvedGraph,
+    VisualCommitRow, MAINLINE_COLOR, MAINLINE_COLUMN, UNKNOWN_PARENT,
 };
+pub use order::{reorder_mainline_first, GraphOrder};
 pub use ref_scope::{
     decoration_patterns, hidden_ref_namespaces, hidden_ref_warning, history_rev_args, is_named_ref,
     HiddenHistory, RefScope,

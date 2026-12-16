@@ -29,13 +29,21 @@ fn page(root: &str, max: usize, known: Option<&str>) -> Result<CommitGraphPayloa
         None,
         None,
         known.map(str::to_string),
+        None,
     )
 }
 
 fn history_walks(root: &std::path::Path) -> usize {
     crate::engine::process::spawn_log::spawns_in(root)
         .iter()
-        .filter(|argv| argv.iter().any(|a| a == "--topo-order"))
+        .filter(|argv| {
+            argv.iter().any(|a| {
+                matches!(
+                    a.as_str(),
+                    "--date-order" | "--topo-order" | "--author-date-order"
+                )
+            })
+        })
         .count()
 }
 
@@ -91,9 +99,27 @@ fn a_graph_token_does_not_answer_for_a_state_or_view_it_was_not_issued_for() {
             None,
             None,
             Some(token.clone()),
+            None,
         )
         .unwrap();
         assert!(!other_query.unchanged, "query");
+        let other_order = commit_graph_page(
+            root.clone(),
+            100,
+            None,
+            None,
+            None,
+            None,
+            Some(token.clone()),
+            Some(GraphOrder::Topo),
+        )
+        .unwrap();
+        assert!(!other_order.unchanged, "graph order");
+        assert_ne!(
+            other_order.graph_token.as_deref(),
+            Some(token.as_str()),
+            "different graph orders must not share a token"
+        );
         let revision = commit_graph_page(
             root.clone(),
             100,
@@ -102,6 +128,7 @@ fn a_graph_token_does_not_answer_for_a_state_or_view_it_was_not_issued_for() {
             None,
             None,
             Some(token.clone()),
+            None,
         )
         .unwrap();
         assert!(
@@ -230,7 +257,7 @@ fn a_stale_token_is_turned_away_before_the_probes_and_does_the_work_of_no_token(
         let holder = graph_token_repo();
         let root = holder.path().to_string_lossy().into_owned();
         let token = page(&root, 100, None).unwrap().graph_token.unwrap();
-        let view = view_key(&root, 100, None, RefScope::Named);
+        let view = view_key(&root, 100, None, RefScope::Named, GraphOrder::MainlineFirst);
         let stamp = graph_stamp(&root, RefScope::Named).expect("a settled stamp");
 
         assert!(token_may_hold(&token, view, stamp), "the state it names");
@@ -580,6 +607,7 @@ fn a_filtered_view_is_never_answered_refs_only() {
                 None,
                 None,
                 known.map(str::to_string),
+                None,
             )
             .unwrap()
         };

@@ -95,6 +95,12 @@ use crate::engine::git_reader::head_is_unborn;
 pub(super) const UNBORN_HEAD_NOTICE: &str =
     "This repository has no commits yet, so the graph has no HEAD marker.";
 
+/// Disclosed in [`GraphNotes::notices`] whenever none of the mainline branch
+/// tips or `HEAD` appeared in the loaded commit window and column 0 fell back
+/// to pinning row 0.
+pub(super) const MAINLINE_FALLBACK_NOTICE: &str =
+    "Mainline branch and HEAD are outside this commit window; column 0 is pinned to the newest loaded commit.";
+
 /// The refs that anchor the straight mainline column, resolved once per
 /// graph load from the decoration list already in hand.
 pub struct ResolvedMainline {
@@ -216,6 +222,37 @@ pub fn resolve_mainline_hint(
 /// the unfiltered one. Pure (no git access) so fixtures, smoke checks and
 /// unit tests run exactly the code the command runs.
 pub fn assemble_commit_graph(
+    raw_commits: Vec<RawCommitNode>,
+    max_commits: usize,
+    filter: &CommitFilter,
+    refs: Vec<RefDecoration>,
+    default_branch: Option<&str>,
+    head_id: Option<String>,
+    notes: GraphNotes,
+) -> CommitGraphPayload {
+    assemble_commit_graph_ordered(
+        raw_commits,
+        max_commits,
+        filter,
+        refs,
+        default_branch,
+        head_id,
+        notes,
+        GraphOrder::Topo,
+    )
+}
+
+/// Turns one page of raw history into the graph payload under `order`.
+///
+/// When `order` is [`GraphOrder::MainlineFirst`], runs
+/// [`reorder_mainline_first`] after mainline resolution (and any filter
+/// simplification) and before [`LaneSolver::solve_with_mainline_reporting`].
+/// Any remaining row-0 fallback (such as explicit [`GraphOrder::Topo`] or a
+/// narrow filter that excludes mainline and HEAD) appends
+/// [`MAINLINE_FALLBACK_NOTICE`] to `notes.notices` instead of silently leaving
+/// `mainline_name` as `None`.
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_commit_graph_ordered(
     mut raw_commits: Vec<RawCommitNode>,
     max_commits: usize,
     filter: &CommitFilter,
@@ -223,6 +260,7 @@ pub fn assemble_commit_graph(
     default_branch: Option<&str>,
     head_id: Option<String>,
     mut notes: GraphNotes,
+    order: GraphOrder,
 ) -> CommitGraphPayload {
     let has_more = raw_commits.len() > max_commits;
     if has_more {
@@ -260,7 +298,15 @@ pub fn assemble_commit_graph(
         }
     }
 
-    let rows = LaneSolver::new(12).solve_with_mainline(&raw_commits, &hint);
+    if order == GraphOrder::MainlineFirst {
+        raw_commits = reorder_mainline_first(raw_commits, &hint);
+    }
+
+    let solved = LaneSolver::new(12).solve_with_mainline_reporting(&raw_commits, &hint);
+    if !solved.rows.is_empty() && solved.mainline_fallback {
+        notes.notices.push(MAINLINE_FALLBACK_NOTICE.into());
+    }
+    let rows = solved.rows;
     // The solver owns which chain was pinned; the payload only reports it,
     // so the two can never disagree.
     let mainline_id = rows.iter().find(|r| r.is_mainline).map(|r| r.id.clone());
@@ -312,6 +358,7 @@ pub async fn cmd_get_commit_graph(
     ref_scope: Option<RefScope>,
     request_id: Option<String>,
     known_token: Option<String>,
+    order: Option<GraphOrder>,
 ) -> Result<CommitGraphPayload, IpcError> {
     // Registered before the body is queued, so a cancel that arrives while
     // the walk waits for a pool thread still finds it. Only the history walk
@@ -329,6 +376,7 @@ pub async fn cmd_get_commit_graph(
             skip,
             ref_scope,
             known_token,
+            order,
         )
     })
     .await
@@ -398,8 +446,15 @@ pub(super) fn view_key(
     max_commits: usize,
     query: Option<&str>,
     ref_scope: RefScope,
+    order: GraphOrder,
 ) -> u64 {
-    hash_of((repo_path, max_commits, query, ref_scope == RefScope::All))
+    hash_of((
+        repo_path,
+        max_commits,
+        query,
+        ref_scope == RefScope::All,
+        order,
+    ))
 }
 
 /// The hash of the ref tips a page starts from, or `None` when the page cannot
@@ -523,6 +578,7 @@ pub(super) fn graph_stamp(repo_path: &str, ref_scope: RefScope) -> Option<u64> {
 
 /// [`cmd_get_commit_graph`] on the calling thread, so a test can pin the
 /// clock the stamps are judged by.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn commit_graph_page(
     repo_path: String,
     max_commits: usize,
@@ -531,6 +587,7 @@ pub(super) fn commit_graph_page(
     skip: Option<usize>,
     ref_scope: Option<RefScope>,
     known_token: Option<String>,
+    order: Option<GraphOrder>,
 ) -> Result<CommitGraphPayload, CommandError> {
     {
         // One row over the cap: the extra row is the has_more probe and is
@@ -546,6 +603,7 @@ pub(super) fn commit_graph_page(
         // why the frontend normalizes the persisted preference before sending
         // it. Widening the graph beyond the refs it can label stays opt-in.
         let ref_scope = ref_scope.unwrap_or_default();
+        let order = order.unwrap_or_default();
         // Two lists, not one: see [`GraphNotes`]. `warnings` is what someone
         // has to fix; `notices` is what this graph is honestly not drawing.
         let mut notes = GraphNotes::default();
@@ -586,7 +644,7 @@ pub(super) fn commit_graph_page(
         } else {
             None
         };
-        let view = view_key(&repo_path, max_commits, query.as_deref(), ref_scope);
+        let view = view_key(&repo_path, max_commits, query.as_deref(), ref_scope, order);
         // The probes run before the walk only for a token that can still hold
         // (same view, same stamp, unexpired): then the likeliest answer is
         // `unchanged` and a walk started beside the probes would be wasted. Any
@@ -608,13 +666,16 @@ pub(super) fn commit_graph_page(
             #[cfg(test)]
             let _carried = injected.clone().map(crate::sysload::inject_governor);
             let _cancellable = crate::engine::process::read_cancel::enter(walk_cancel.as_ref());
-            GitReader::read_commit_history_paged(
+            GitReader::read_commit_history_paged_filtered(
                 &repo_path,
                 skip.unwrap_or(0),
                 fetch_limit,
-                revision.as_deref(),
-                path_filter.as_deref(),
-                ref_scope,
+                crate::engine::git_reader::HistoryWalkFilter {
+                    revision: revision.as_deref(),
+                    path: path_filter.as_deref(),
+                    scope: ref_scope,
+                    order,
+                },
             )
         };
         let (history, head, refs, default_branch, hidden) = std::thread::scope(|scope| {
@@ -825,7 +886,7 @@ pub(super) fn commit_graph_page(
                 });
             }
         }
-        let mut payload = assemble_commit_graph(
+        let mut payload = assemble_commit_graph_ordered(
             raw_commits,
             max_commits,
             &filter,
@@ -833,6 +894,7 @@ pub(super) fn commit_graph_page(
             default_branch.as_deref(),
             head_id,
             notes,
+            order,
         );
         // Vouched for only if no ref, config or history-rewriting file moved
         // while the page was being drawn: the rows were read after the stamp
