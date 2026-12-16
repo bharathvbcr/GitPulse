@@ -292,21 +292,27 @@ export function describeCode(code: string | null): string {
   return "Modified";
 }
 
+function parseHunkHeader(line: string): { oldStart: number; oldLines: number; newStart: number; newLines: number; lines: string[] } | null {
+  const header = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
+  if (!header) return null;
+  return {
+    oldStart: Number(header[1]),
+    oldLines: header[2] === undefined ? 1 : Number(header[2]),
+    newStart: Number(header[3]),
+    newLines: header[4] === undefined ? 1 : Number(header[4]),
+    lines: [],
+  };
+}
+
 /** Hunks of a unified patch for one file (the host's `git diff` output). */
 export function parsePatch(patch: string): { hunks: MaviHunk[]; binary: boolean } {
   const hunks: MaviHunk[] = [];
   let current: { oldStart: number; oldLines: number; newStart: number; newLines: number; lines: string[] } | null = null;
   let binary = false;
   for (const line of patch.split("\n")) {
-    const header = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
-    if (header) {
-      current = {
-        oldStart: Number(header[1]),
-        oldLines: header[2] === undefined ? 1 : Number(header[2]),
-        newStart: Number(header[3]),
-        newLines: header[4] === undefined ? 1 : Number(header[4]),
-        lines: [],
-      };
+    const hunk = parseHunkHeader(line);
+    if (hunk) {
+      current = hunk;
       hunks.push(current);
       continue;
     }
@@ -376,16 +382,10 @@ export function parseMultiFilePatch(patch: string): ParsedPatchFile[] {
       current = null;
       continue;
     }
-    const header = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
-    if (header) {
+    const hunk = parseHunkHeader(line);
+    if (hunk) {
       const f = ensureFile();
-      current = {
-        oldStart: Number(header[1]),
-        oldLines: header[2] === undefined ? 1 : Number(header[2]),
-        newStart: Number(header[3]),
-        newLines: header[4] === undefined ? 1 : Number(header[4]),
-        lines: [],
-      };
+      current = hunk;
       f.hunks.push(current);
       continue;
     }

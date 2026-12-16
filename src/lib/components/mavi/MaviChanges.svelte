@@ -545,7 +545,7 @@
   .mavi-cp-dot {
     width: 6px;
     height: 6px;
-    border-radius: var(--gp-r-pill);
+    border-radius: var(--gp-r-full);
   }
   .mavi-cp-diff {
     max-height: 18rem;
