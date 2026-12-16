@@ -397,7 +397,7 @@
     if (agent === "claude") return "Claude Code";
     if (agent === "codex") return "Codex";
     if (agent === "manvi") return "Manvi";
-    if (agent === "acp") return selectedAcpLauncher?.name ?? "ACP";
+    if (agent === "acp") return selectedAcpLauncher?.label ?? "ACP";
     return "Antigravity";
   });
   let defaultForAgent = $derived(defaultModelFor(agent));
@@ -1017,7 +1017,7 @@
                               launcherId = profile.id;
                             }}
                           >
-                            <span class="min-w-0 flex-1 truncate text-xs text-textPrimary">{profile.name}</span>
+                            <span class="min-w-0 flex-1 truncate text-xs text-textPrimary">{profile.label}</span>
                             {#if launcherId === profile.id}<Check size={12} class="text-accent shrink-0" aria-hidden="true" />{/if}
                           </button>
                         {/each}
@@ -1052,7 +1052,9 @@
                       disabled={activeCatalogLoading}
                       aria-label="Refresh models"
                       title="Refresh model list"
-                      onclick={() => void loadAgentModels(agent, true)}
+                      onclick={() => {
+                        if (agent !== "acp") void loadAgentModels(agent, true);
+                      }}
                     >
                       <RefreshCw size={11} class={activeCatalogLoading ? "animate-spin" : ""} aria-hidden="true" />
                       <span>Refresh</span>

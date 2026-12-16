@@ -25,7 +25,8 @@ export type ComposerAgentId = "claude" | "codex" | "acp" | "manvi" | "agy";
 
 export interface AcpLauncherChoice {
   readonly id: string;
-  readonly name: string;
+  readonly label?: string;
+  readonly name?: string;
   readonly binary?: string;
 }
 
@@ -437,7 +438,7 @@ export function buildAgentModelOptions(catalogs: {
     const id = launcher.id.trim();
     if (!id || seenAcp.has(id)) continue;
     seenAcp.add(id);
-    const name = launcher.name.trim() || id;
+    const name = (launcher.label ?? launcher.name ?? "").trim() || id;
     options.push({
       id: `acp:${id}`,
       agent: "acp",

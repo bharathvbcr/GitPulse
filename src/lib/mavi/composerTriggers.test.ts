@@ -287,10 +287,10 @@ describe("buildAgentModelOptions & filterAgentModels", () => {
   it("includes Codex and configured ACP launchers in picker options", () => {
     const options = buildAgentModelOptions({
       codex: [{ id: "gpt-5.3-codex", label: "GPT-5.3 Codex" }],
-      acpLaunchers: [{ id: "custom-acp", name: "My ACP Agent", binary: "/usr/local/bin/acp-agent" }],
-    } as never);
+      acpLaunchers: [{ id: "custom-acp", label: "My ACP Agent", binary: "/usr/local/bin/acp-agent" }],
+    });
     expect(options.some((o) => o.agent === "codex" && o.isAgentDefault)).toBe(true);
     expect(options.some((o) => o.id === "codex:gpt-5.3-codex")).toBe(true);
-    expect(options.some((o) => o.agent === "acp" && (o as { launcherId?: string }).launcherId === "custom-acp")).toBe(true);
+    expect(options.some((o) => o.agent === "acp" && o.launcherId === "custom-acp" && o.label === "My ACP Agent")).toBe(true);
   });
 });
