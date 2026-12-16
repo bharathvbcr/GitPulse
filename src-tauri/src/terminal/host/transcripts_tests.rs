@@ -96,7 +96,15 @@ fn a_finished_session_is_no_longer_live_and_keeps_its_output() {
 #[test]
 fn a_full_segment_becomes_the_previous_one_and_nothing_is_lost_until_the_second_rotation() {
     let dir = private_tempdir();
-    let store = store(&dir, small());
+    // Account for encrypted segment header (34B) and per-frame AEAD overhead (20B/frame)
+    // so 400 bytes of plaintext rotate once into two segments without rotating a second time.
+    let store = store(
+        &dir,
+        Limits {
+            segment_bytes: 384,
+            ..small()
+        },
+    );
     let expected = stream(400);
     record(&store, "term-1-1", &expected, 90);
     let (got, tail) = tail(store.read("term-1-1", 4096, false, None));
@@ -431,18 +439,22 @@ fn a_directory_over_its_total_drops_the_oldest_finished_session_and_never_a_runn
     let store = store(
         &dir,
         Limits {
-            // A finished session is its 200 bytes and the 31 of its end marker.
-            total_bytes: 700,
+            // Each 200-byte encrypted session takes header (33) + frame (220)
+            // + ended frame (51) = 304 bytes (running: 33 + 220 = 253); 3
+            // sessions fit under 900 bytes while 4 exceed it.
+            segment_bytes: 512,
+            total_bytes: 900,
             ..small()
         },
     );
     let running = store.arm("term-1-9", None).unwrap();
     running.chunk(&stream(200));
+    running.chunk(b"\n");
     for session in ["term-1-1", "term-1-2"] {
         record(&store, session, &stream(200), 200);
     }
     assert!(store.flush(Duration::from_secs(5)));
-    assert_eq!(names(&files(&dir)).len(), 3, "662 bytes fit in 700");
+    assert_eq!(names(&files(&dir)).len(), 3, "three sessions fit in 900");
     // Oldest first, and the running session is the very oldest of all.
     age(
         &files(&dir).join("term-1-9.log"),
@@ -577,8 +589,12 @@ fn a_read_can_mask_secrets_before_they_leave_the_host() {
         format!("pushing with {secret} now\r\n").as_bytes(),
         64,
     );
+    // Write-path redaction masks the secret before encryption, so even a
+    // `redact: false` read never returns the raw token.
     let (raw, plain) = tail(store.read("term-1-1", 4096, false, None));
-    assert!(String::from_utf8(raw).unwrap().contains(secret));
+    let raw_str = String::from_utf8(raw).unwrap();
+    assert!(!raw_str.contains(secret), "{raw_str}");
+    assert!(raw_str.contains("pushing with"));
     assert!(!plain.redacted);
     let (masked, tail) = tail(store.read("term-1-1", 4096, true, None));
     let masked = String::from_utf8(masked).unwrap();
@@ -642,7 +658,11 @@ fn a_recording_failure_is_remembered_by_the_host_that_reads_it_later() {
     }
     let restarted = store(&dir, small());
     let (got, tail) = tail(restarted.read("term-1-1", 4096, false, None));
-    assert_eq!(got.len(), 256, "what was written before the failure");
+    assert!(
+        !got.is_empty() && got.len() <= 256 - SEGMENT_HEADER_LEN - FRAME_OVERHEAD,
+        "what was written before the failure: {} bytes",
+        got.len()
+    );
     let error = tail
         .recording_error
         .expect("the reason survived the host that saw it");
@@ -661,8 +681,12 @@ fn a_session_closed_normally_reads_clean_after_a_restart_and_the_end_marker_is_n
         assert!(store.flush(Duration::from_secs(5)));
         let raw = std::fs::read(files(&dir).join("term-1-1.log")).unwrap();
         assert!(
-            String::from_utf8_lossy(&raw).contains("transcript ends]"),
-            "the file records that it was closed: {raw:?}"
+            raw.starts_with(&SEGMENT_MAGIC),
+            "the file uses the versioned encrypted header: {raw:?}"
+        );
+        assert!(
+            !String::from_utf8_lossy(&raw).contains("transcript ends]"),
+            "the end marker is encrypted at rest, never plaintext on disk: {raw:?}"
         );
     }
     let restarted = store(&dir, small());
@@ -1188,4 +1212,124 @@ fn a_run_id_too_long_to_keep_is_clipped_the_same_way_everywhere() {
     record_for(&store, "term-1-1", Some(&long), b"output");
     let (_, tail) = tail(store.read("term-1-1", 100, false, Some(&long)));
     assert_eq!(tail.run_id.as_deref(), Some(clip_run_id(&long)));
+}
+
+// -- AEAD encryption at rest & streaming write-path redaction -----------------
+
+#[test]
+fn encrypted_segments_contain_no_plaintext_or_tokens_on_disk() {
+    let dir = private_tempdir();
+    let store = store(&dir, small());
+    let marker = "UNIQUE_PLAINTEXT_MARKER_987654321";
+    let token = "ghp_0123456789abcdefghijklmnopqrstuvwxyzA";
+    let payload = format!("start {marker} using {token} done\r\n");
+    record(&store, "term-1-1", payload.as_bytes(), 64);
+    assert!(store.flush(Duration::from_secs(5)));
+
+    let raw = std::fs::read(files(&dir).join("term-1-1.log")).unwrap();
+    assert!(raw.starts_with(&SEGMENT_MAGIC));
+    assert_eq!(raw[8], SEGMENT_FORMAT_VERSION);
+    assert!(
+        !raw.windows(marker.len()).any(|w| w == marker.as_bytes()),
+        "benign plaintext marker must not appear in raw .log bytes"
+    );
+    assert!(
+        !raw.windows(token.len()).any(|w| w == token.as_bytes()),
+        "GitHub token must not appear in raw .log bytes"
+    );
+    assert!(
+        !raw.windows(4).any(|w| w == b"ghp_"),
+        "token prefix must not appear in raw .log bytes"
+    );
+
+    // Authorized read decrypts the benign marker while keeping the token redacted.
+    let (decrypted, _) = tail(store.read("term-1-1", 4096, false, None));
+    let text = String::from_utf8(decrypted).unwrap();
+    assert!(text.contains(marker), "{text:?}");
+    assert!(!text.contains(token), "{text:?}");
+}
+
+#[test]
+fn chunk_boundary_secret_is_redacted_before_encryption() {
+    let dir = private_tempdir();
+    let store = store(
+        &dir,
+        Limits {
+            segment_bytes: 64 * 1024,
+            ..small()
+        },
+    );
+    let secret_head = "ghp_0123456789abc";
+    let secret_tail = "defghijklmnopqrstuvwxyzA";
+    let full_secret = format!("{secret_head}{secret_tail}");
+
+    let tap = store.arm("term-1-1", None).unwrap();
+    tap.chunk(format!("auth header: {secret_head}").as_bytes());
+    assert!(store.flush(Duration::from_secs(5)));
+    tap.chunk(format!("{secret_tail} ok\r\n").as_bytes());
+    drop(tap);
+    assert!(store.flush(Duration::from_secs(5)));
+
+    // Decrypt with `redact: false`: the write-path redactor must have already
+    // masked the split secret before it was encrypted to disk.
+    let (decrypted, tail) = tail(store.read("term-1-1", 4096, false, None));
+    assert!(!tail.redacted);
+    let text = String::from_utf8(decrypted).unwrap();
+    assert!(
+        !text.contains(&full_secret) && !text.contains(secret_head) && !text.contains(secret_tail),
+        "split secret leaked into decrypted transcript: {text:?}"
+    );
+    assert!(text.contains("auth header:"), "{text:?}");
+    assert!(text.contains("ok"), "{text:?}");
+}
+
+#[test]
+fn tampered_encrypted_frame_fails_closed_as_unreadable() {
+    let dir = private_tempdir();
+    let store = store(&dir, small());
+    record(&store, "term-1-1", b"sensitive session output\r\n", 64);
+    assert!(store.flush(Duration::from_secs(5)));
+
+    let path = files(&dir).join("term-1-1.log");
+    let mut raw = std::fs::read(&path).unwrap();
+    assert!(raw.len() > SEGMENT_HEADER_LEN + FRAME_OVERHEAD);
+    // Flip a single bit inside the encrypted frame ciphertext/tag.
+    let idx = raw.len() - 1;
+    raw[idx] ^= 0x01;
+    std::fs::write(&path, &raw).unwrap();
+
+    match store.read("term-1-1", 4096, false, None) {
+        TranscriptRead::Unreadable { reason } => {
+            assert!(
+                reason.contains("authentication failed"),
+                "unexpected failure reason: {reason}"
+            );
+        }
+        other => panic!("tampered frame must fail closed as Unreadable, got {other:?}"),
+    }
+}
+
+#[test]
+fn ephemeral_key_restart_cannot_decrypt_prior_segments() {
+    let dir = private_tempdir();
+    {
+        let key1 = TranscriptKey::ephemeral().unwrap();
+        let store1 = Transcripts::open_with_key(files(&dir), small(), key1).unwrap();
+        record(&store1, "term-1-1", b"ephemeral session data\r\n", 64);
+        assert!(store1.flush(Duration::from_secs(5)));
+        let (got, _) = tail(store1.read("term-1-1", 4096, false, None));
+        assert_eq!(got, b"ephemeral session data\r\n");
+    }
+    // Restart with a fresh ephemeral key: prior segments must fail closed.
+    let key2 = TranscriptKey::ephemeral().unwrap();
+    let store2 = Transcripts::open_with_key(files(&dir), small(), key2).unwrap();
+    match store2.read("term-1-1", 4096, false, None) {
+        TranscriptRead::Unreadable { reason } => {
+            assert!(
+                reason.contains("authentication failed"),
+                "unexpected failure reason: {reason}"
+            );
+        }
+        other => panic!("prior ephemeral segment must fail closed as Unreadable, got {other:?}"),
+    }
 }
