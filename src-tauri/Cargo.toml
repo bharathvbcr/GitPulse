@@ -444,6 +444,7 @@ test = false
 
 [[bench]]
 name = "lane_solver_continuity"
+required-features = ["gui"]
 harness = false
 test = false
 
