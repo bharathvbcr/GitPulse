@@ -867,7 +867,58 @@ function parseInterfaceBody(body, name, unparseable) {
 }
 
 /**
- * Parse `export interface Name { ... }` bodies from the TS source.
+ * Parse one class body into wire-name -> type/presence.
+ *
+ * Extracts public/readonly instance fields and constructor parameter
+ * properties (`constructor(readonly code: string)`), ignoring methods,
+ * private/protected/static members, and the constructor body itself.
+ *
+ * @param {string} body comment-stripped class body
+ * @returns {Map<string, { type: string, optional: boolean }>}
+ */
+function parseClassBody(body) {
+  /** @type {Map<string, { type: string, optional: boolean }>} */
+  const props = new Map();
+  let depth = 0;
+  let current = "";
+  const flush = () => {
+    const segment = current.trim();
+    current = "";
+    if (segment === "") return;
+    if (/^(?:private|protected|static)\b/.test(segment)) return;
+    const ctor = /^constructor\s*\(([^)]*)\)/.exec(segment);
+    if (ctor) {
+      for (const rawParam of splitTopLevel(ctor[1], ",")) {
+        const param = rawParam.trim();
+        const prop = /^(?:(?:public|readonly)\s+)+(\w+)\s*(\?)?:\s*([^=]+)$/.exec(param);
+        if (prop) {
+          props.set(prop[1], { type: normalizeTsType(prop[3]), optional: prop[2] === "?" });
+        }
+      }
+      return;
+    }
+    if (/^(?:(?:public|async|override|get|set)\s+)*\w+\s*(?:<[^>]*>)?\s*\(/.test(segment)) return;
+    const prop = /^(?:(?:public|readonly|declare|override)\s+)*(\w+)\s*(\?)?:\s*([^;=]+)(?:=[\s\S]*)?$/.exec(segment);
+    if (!prop) return;
+    props.set(prop[1], { type: normalizeTsType(prop[3]), optional: prop[2] === "?" });
+  };
+  for (const ch of body) {
+    if (ch === "{" || ch === "(" || ch === "[") depth += 1;
+    if (ch === "}" || ch === ")" || ch === "]") depth -= 1;
+    if ((ch === ";" || ch === "\n") && depth === 0) {
+      flush();
+    } else {
+      current += ch;
+      if (ch === "}" && depth === 0) flush();
+    }
+  }
+  flush();
+  return props;
+}
+
+/**
+ * Parse `export interface Name { ... }` (or `export class Name { ... }`) bodies
+ * from the TS source.
  *
  * @param {string} tsSource raw types.ts contents
  * @returns {{
@@ -887,8 +938,9 @@ export function parseTsInterfaces(tsSource, checked = CHECKED_STRUCTS) {
   const violations = [];
 
   for (const name of checked) {
-    const declRe = new RegExp(`export interface ${name}\\b`);
-    const decl = declRe.exec(stripped);
+    const ifaceDecl = new RegExp(`export interface ${name}\\b`).exec(stripped);
+    const classDecl = ifaceDecl ? null : new RegExp(`export class ${name}\\b`).exec(stripped);
+    const decl = ifaceDecl ?? classDecl;
     if (!decl) {
       violations.push(`ts: interface ${name} not found (renamed, removed, or not exported?)`);
       continue;
@@ -904,13 +956,17 @@ export function parseTsInterfaces(tsSource, checked = CHECKED_STRUCTS) {
     // surface later as a pile of "Rust sends a field TS lacks" violations
     // whose real cause is one unreadable base.
     const heritage = stripped.slice(decl.index, openBrace);
-    const bases = /\bextends\b([^{]*)/.exec(heritage);
+    const bases = /\bextends\b([^{]*?)(?:\bimplements\b|$)/.exec(heritage);
     /** @type {Map<string, { type: string, optional: boolean }>} */
     const inherited = new Map();
     if (bases) {
       for (const raw of bases[1].split(",")) {
         const base = raw.trim();
         if (base === "") continue;
+        if (classDecl && base === "Error") {
+          inherited.set("message", { type: "string", optional: false });
+          continue;
+        }
         const baseDecl = new RegExp(`(?:export\\s+)?interface ${base}\\b`).exec(stripped);
         const baseBrace = baseDecl ? stripped.indexOf("{", baseDecl.index) : -1;
         if (!baseDecl || baseBrace === -1) {
@@ -930,11 +986,14 @@ export function parseTsInterfaces(tsSource, checked = CHECKED_STRUCTS) {
     }
     try {
       const body = balancedBody(stripped, openBrace);
+      const ownProps = classDecl
+        ? parseClassBody(body)
+        : parseInterfaceBody(body, name, unparseable);
       // Own props last: an interface narrowing an inherited one wins, exactly
       // as TypeScript resolves it.
       const props = new Map([
         ...inherited,
-        ...parseInterfaceBody(body, name, unparseable),
+        ...ownProps,
       ]);
       interfaces.set(name, { props, line: lineOf(tsSource, decl.index) });
     } catch (err) {
