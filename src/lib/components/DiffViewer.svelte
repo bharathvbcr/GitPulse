@@ -354,13 +354,18 @@
   } from "../text/lineSearch";
   import { detectLanguageFromPath, tokenClass } from "../files/syntaxHighlight";
   import {
+    getHunkImpact,
     getImpactAtRung,
     getImpactLayeredMany,
-    getNeighbors,
     cancelCodeintelQuery,
     newCodeintelCancelToken,
     symbolsForFile,
   } from "../codeintel/client";
+  import {
+    hunkImpactKey,
+    hunkRangeFromHeader,
+    indexHunkImpacts,
+  } from "../codeintel/hunkImpact";
   import {
     extractIdentifierAt,
     pickIdentifierOnLine,
@@ -379,8 +384,15 @@
   import { hedgedCount } from "../codeintel/blastGlance";
   import { rungParam } from "../codeintel/rungFilter";
   import { boundText, summarizeWalkIncomplete, tooltipWalkIncomplete } from "../codeintel/walkIncomplete";
-  import type { CodeintelRung, CodeintelRungHistogram } from "../codeintel/types";
+  import type {
+    CodeintelHunkImpactItem,
+    CodeintelHunkImpactPayload,
+    CodeintelRung,
+    CodeintelRungHistogram,
+  } from "../codeintel/types";
   import BlastRadiusPanel from "./BlastRadiusPanel.svelte";
+  import HunkImpactStrip from "./HunkImpactStrip.svelte";
+  import HunkImpactDrawer from "./HunkImpactDrawer.svelte";
   import RungFilterControl from "./RungFilterControl.svelte";
   import AgentCommitMenu from "./AgentCommitMenu.svelte";
   import { copyText } from "../desktop/clipboard";
@@ -983,13 +995,47 @@
    * never invent groups from a stale generation.
    */
   let hunkSymbols = $state<Map<string, string>>(new Map());
-  let hunkSymbolCounts = $state<Map<string, { callers: number; callees: number; incomplete: boolean }>>(new Map());
+  let fileHunkImpacts = $state<Map<string, CodeintelHunkImpactItem>>(new Map());
+  let fileHunkImpactPayload = $state<CodeintelHunkImpactPayload | null>(null);
+  let expandedHunkImpactKey = $state<string | null>(null);
   const currentHunkSymbol = $derived.by(() => {
     if (!currentSection || !currentHunk) return "";
     const key = `${currentSection.path}#${currentHunk.index}`;
     return hunkSymbols.get(key) ?? "";
   });
-  const currentHunkCounts = $derived(currentHunkSymbol ? (hunkSymbolCounts.get(currentHunkSymbol) ?? null) : null);
+  const expandedHunkImpact = $derived(
+    expandedHunkImpactKey ? (fileHunkImpacts.get(expandedHunkImpactKey) ?? null) : null,
+  );
+  const enrichedChangeSetBlast = $derived.by((): ComposedBlastRadius | null => {
+    if (!changeSetBlast) return null;
+    if (!fileHunkImpactPayload?.response.available) return changeSetBlast;
+    return {
+      ...changeSetBlast,
+      affected_tests:
+        fileHunkImpactPayload.affected_tests.length > 0
+          ? fileHunkImpactPayload.affected_tests
+          : changeSetBlast.affected_tests,
+      modules:
+        fileHunkImpactPayload.modules.length > 0
+          ? fileHunkImpactPayload.modules
+          : changeSetBlast.modules,
+      unattributed:
+        fileHunkImpactPayload.unattributed.length > 0
+          ? fileHunkImpactPayload.unattributed
+          : changeSetBlast.unattributed,
+    };
+  });
+
+  function toggleHunkImpactDrawer(key: string): void {
+    expandedHunkImpactKey = expandedHunkImpactKey === key ? null : key;
+  }
+
+  function impactForDiffHeader(header: string): CodeintelHunkImpactItem | null {
+    const filePath = singleSection?.path ?? currentSection?.path ?? "";
+    if (!filePath) return null;
+    const range = hunkRangeFromHeader(filePath, header);
+    return fileHunkImpacts.get(hunkImpactKey(range.file_path, range.start_line, range.end_line)) ?? null;
+  }
 
   /**
    * Last (repo, path, commit, hunk headers) the symbol lookup ran for. A plain
@@ -1022,6 +1068,9 @@
     hunkSymbolsGuard = null;
     if (!repo || !section?.path) {
       hunkSymbols = new Map();
+      fileHunkImpacts = new Map();
+      fileHunkImpactPayload = null;
+      expandedHunkImpactKey = null;
       return;
     }
     const path = section.path;
@@ -1035,9 +1084,39 @@
         new_lines: nums.new_lines,
       };
     });
+    const hunkRanges = section.hunks.map((hunk) => hunkRangeFromHeader(path, hunk.header));
     const guard = createAsyncGuard();
-    hunkSymbolsGuard = guard;
+    const cancelToken = newCodeintelCancelToken();
+    hunkSymbolsGuard = {
+      isLive: () => guard.isLive(),
+      cancel: () => {
+        guard.cancel();
+        void cancelCodeintelQuery(cancelToken);
+      },
+    };
+    expandedHunkImpactKey = null;
     void (async () => {
+      // Single batch IPC round trip for all hunks in the open file.
+      if (hunkRanges.length > 0) {
+        void getHunkImpact(repo, hunkRanges, {
+          headSha: commitId ?? undefined,
+          cancelToken,
+        })
+          .then((payload) => {
+            if (!guard.isLive()) return;
+            fileHunkImpactPayload = payload;
+            fileHunkImpacts = indexHunkImpacts(payload);
+          })
+          .catch(() => {
+            if (guard.isLive()) {
+              fileHunkImpactPayload = null;
+              fileHunkImpacts = new Map();
+            }
+          });
+      } else {
+        fileHunkImpactPayload = null;
+        fileHunkImpacts = new Map();
+      }
       try {
         // Work: HEAD. History: the old side first (a comparison's base, else
         // the commit's parent), then the commit itself.
@@ -1050,44 +1129,15 @@
           const page = await symbolsForFile(repo, path, headSha);
           if (!guard.isLive()) return;
           if (!page.available || !page.head_matches) continue;
-          const labels = hunkSymbolLabels(hunks, page.items);
-          hunkSymbols = labels;
-          const uniqueTargets = [...new Set([...labels.values()].filter(Boolean))].slice(0, 12);
-          if (uniqueTargets.length > 0) {
-            void getNeighbors(repo, uniqueTargets)
-              .then((rows) => {
-                if (!guard.isLive()) return;
-                const nextCounts = new Map<string, { callers: number; callees: number; incomplete: boolean }>();
-                for (const row of rows) {
-                  nextCounts.set(row.target, {
-                    callers: row.callers.total,
-                    callees: row.callees.total,
-                    incomplete: Boolean(
-                      row.callers.walk_incomplete ||
-                        row.callers.truncated ||
-                        row.callees.walk_incomplete ||
-                        row.callees.truncated,
-                    ),
-                  });
-                }
-                hunkSymbolCounts = nextCounts;
-              })
-              .catch(() => {
-                if (guard.isLive()) hunkSymbolCounts = new Map();
-              });
-          } else {
-            hunkSymbolCounts = new Map();
-          }
+          hunkSymbols = hunkSymbolLabels(hunks, page.items);
           return;
         }
         if (guard.isLive()) {
           hunkSymbols = new Map();
-          hunkSymbolCounts = new Map();
         }
       } catch {
         if (guard.isLive()) {
           hunkSymbols = new Map();
-          hunkSymbolCounts = new Map();
         }
       }
     })();
@@ -2844,7 +2894,7 @@
            set; seeds the fan-out cap skipped come back as unavailable seeds,
            so the summary reports them rather than quietly shrinking. -->
       <BlastRadiusPanel
-        blast={changeSetBlast}
+        blast={enrichedChangeSetBlast}
         loading={changeSetBlastLoading}
         title={rail.entries.length === 1
           ? "Blast radius · 1 changed file"
@@ -2923,11 +2973,6 @@
             <span class="shrink-0 font-mono opacity-70">{currentHunk.header}</span>
             {#if currentHunkSymbol}
               <span class="min-w-0 truncate font-mono text-accent">{currentHunkSymbol}</span>
-              {#if currentHunkCounts}
-                <span class="gp-chip shrink-0 px-1.5! py-0! text-micro!" data-tone="neutral" data-testid="diff-symbol-pills" title="DevMap callers / callees for {currentHunkSymbol}">
-                  ↓{currentHunkCounts.callers} ↑{currentHunkCounts.callees}{currentHunkCounts.incomplete ? "+" : ""}
-                </span>
-              {/if}
               <!-- The symbol this hunk changes, as a symptom: which commit
                    since the last known good could have broken it. -->
               <button
@@ -2947,6 +2992,15 @@
             {churnSummary(currentSection.additions, currentSection.deletions)}
           </span>
         </div>
+      {/if}
+
+      {#if expandedHunkImpact}
+        <HunkImpactDrawer
+          item={expandedHunkImpact}
+          expanded={true}
+          headerLabel={`${expandedHunkImpact.file_path}:${expandedHunkImpact.start_line}-${expandedHunkImpact.end_line}`}
+          onClose={() => (expandedHunkImpactKey = null)}
+        />
       {/if}
 
       <!-- `aria-busy` on the region, not on the message: a reader that has
@@ -3375,6 +3429,7 @@
 
     {#if line.type === "hdr" && line.content.startsWith("@@")}
       {@const hunkMeta = expandedDiff.hunkMetaByHeaderLine.get(line)}
+      {@const hunkImpact = impactForDiffHeader(line.content)}
       <span class="flex min-w-0 flex-1 items-center gap-2 pr-3 text-meta text-textMuted">
         <span class="truncate font-mono">{line.content}</span>
         {#if canExpandContext && hunkMeta}
@@ -3414,11 +3469,21 @@
             onclick={() => stageHunk(index)}
             disabled={stagingBlocked}
             title={stagingBlockedReason}
-            class="gp-btn ml-auto shrink-0 px-2! font-sans text-micro" data-size="sm"
+            class="gp-btn shrink-0 px-2! font-sans text-micro" data-size="sm"
             data-variant="ghost"
           >
             {isStaged ? "Unstage hunk" : "Stage hunk"}
           </button>
+        {/if}
+        {#if hunkImpact}
+          {@const impactKey = hunkImpactKey(hunkImpact.file_path, hunkImpact.start_line, hunkImpact.end_line)}
+          <span class="ml-auto shrink-0" data-testid="diff-symbol-pills">
+            <HunkImpactStrip
+              item={hunkImpact}
+              expanded={expandedHunkImpactKey === impactKey}
+              onToggle={() => toggleHunkImpactDrawer(impactKey)}
+            />
+          </span>
         {/if}
       </span>
     {:else if line.type === "meta" && line.content.startsWith("diff --git ")}
@@ -3587,6 +3652,7 @@
         {/if}
       {:else if row.line.type === "hdr" && row.line.content.startsWith("@@")}
         {@const hunkMeta = expandedDiff.hunkMetaByHeaderLine.get(row.line)}
+        {@const hunkImpact = impactForDiffHeader(row.line.content)}
         <span class="truncate text-meta text-textMuted">{row.line.content}</span>
         {#if canExpandContext && hunkMeta}
           {#if hunkMeta.canExpandAbove > 0}
@@ -3625,11 +3691,21 @@
             onclick={() => stageHunk(row.index)}
             disabled={stagingBlocked}
             title={stagingBlockedReason}
-            class="gp-btn ml-auto shrink-0 px-2! font-sans text-micro" data-size="sm"
+            class="gp-btn shrink-0 px-2! font-sans text-micro" data-size="sm"
             data-variant="ghost"
           >
             {isStaged ? "Unstage hunk" : "Stage hunk"}
           </button>
+        {/if}
+        {#if hunkImpact}
+          {@const impactKey = hunkImpactKey(hunkImpact.file_path, hunkImpact.start_line, hunkImpact.end_line)}
+          <span class="ml-auto shrink-0" data-testid="diff-symbol-pills">
+            <HunkImpactStrip
+              item={hunkImpact}
+              expanded={expandedHunkImpactKey === impactKey}
+              onToggle={() => toggleHunkImpactDrawer(impactKey)}
+            />
+          </span>
         {/if}
       {:else if row.line.type === "binary"}
         <span class="shrink-0 rounded-sm bg-warn/20 px-1 font-sans text-micro">Binary</span>

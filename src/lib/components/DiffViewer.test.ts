@@ -188,4 +188,11 @@ describe("DiffViewer source contracts", () => {
     expect(source).toContain('event.key === "F12"');
     expect(source).toContain("pendingDiffGdPrefix");
   });
+
+  it("wires per-hunk impact batch IPC, HunkImpactStrip on hunk headers, and HunkImpactDrawer", () => {
+    expect(source).toContain("getHunkImpact");
+    expect(source).toContain("<HunkImpactStrip");
+    expect(source).toContain("<HunkImpactDrawer");
+    expect(source).toContain("enrichedChangeSetBlast");
+  });
 });

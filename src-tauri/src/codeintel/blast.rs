@@ -18,6 +18,57 @@ use super::{open_repo_map_with_stacked, resolve_repo, CodeintelResponse};
 /// Deepest inbound walk this surface permits (matches `suspects::MAX_CONE_DEPTH`).
 pub const MAX_BLAST_DEPTH: u32 = MAX_CONE_DEPTH;
 
+/// Maximum number of hunks evaluated in a single `cmd_codeintel_hunk_impact` IPC call.
+///
+/// Hunks beyond this cap are reported explicitly in `scope.refusals` and
+/// `response.walk_incomplete` rather than dropped silently.
+pub const MAX_HUNK_IMPACT_BATCH: usize = 32;
+
+/// One diff hunk line range requested for hunk-level blast analysis.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CodeintelHunkRange {
+    pub file_path: String,
+    pub start_line: u32,
+    pub end_line: u32,
+}
+
+/// Per-hunk blast impact summary returned by [`hunk_impact_batch_with_cancel`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CodeintelHunkImpactItem {
+    pub file_path: String,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub complete: bool,
+    pub seeds: Vec<CodeintelBlastSeed>,
+    /// Direct inbound callers at hop distance 1.
+    pub direct_callers: u32,
+    /// Total inbound impacted symbols across all walked hops.
+    pub impacted_count: u32,
+    pub impacted: Vec<CodeintelBlastImpactedSymbol>,
+    pub affected_tests: Vec<CodeintelBlastTest>,
+    /// Worst module test signal for this hunk (`changed`, `stale`, `none`, `na`, or `unavailable`).
+    pub test_signal: String,
+    pub modules: Vec<CodeintelBlastModule>,
+    pub unattributed: Vec<CodeintelBlastUnattributed>,
+    pub refusals: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub walk_incomplete: Option<String>,
+}
+
+/// Batch hunk-impact response preserving per-hunk attribution alongside
+/// change-set roll-ups for `BlastRadiusPanel`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CodeintelHunkImpactPayload {
+    pub response: CodeintelResponse<CodeintelHunkImpactItem>,
+    pub complete: bool,
+    pub hunks: Vec<CodeintelHunkImpactItem>,
+    pub impacted: Vec<CodeintelBlastImpactedSymbol>,
+    pub affected_tests: Vec<CodeintelBlastTest>,
+    pub modules: Vec<CodeintelBlastModule>,
+    pub unattributed: Vec<CodeintelBlastUnattributed>,
+    pub scope: Option<CodeintelBlastScope>,
+}
+
 /// One symbol the change landed inside.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CodeintelBlastSeed {
@@ -416,6 +467,483 @@ pub fn blast_since(repo_path: &str, since: &str, depth: Option<u32>) -> Codeinte
     blast_report(repo_path, Some(since), None, depth)
 }
 
+fn short_sha(sha: &str) -> &str {
+    let trimmed = sha.trim();
+    if trimmed.len() > 8 {
+        &trimmed[..8]
+    } else {
+        trimmed
+    }
+}
+
+fn head_matches_indexed(requested: &str, indexed: &str) -> bool {
+    let req = requested.trim();
+    let idx = indexed.trim();
+    if req.is_empty() || idx.is_empty() {
+        return true;
+    }
+    if req.eq_ignore_ascii_case(idx) {
+        return true;
+    }
+    let min_prefix = 7;
+    if req.len() >= min_prefix && idx.len() >= min_prefix {
+        let req_lower = req.to_ascii_lowercase();
+        let idx_lower = idx.to_ascii_lowercase();
+        return idx_lower.starts_with(&req_lower) || req_lower.starts_with(&idx_lower);
+    }
+    false
+}
+
+fn signal_severity(signal: &str) -> u8 {
+    match signal {
+        "stale" => 4,
+        "none" => 3,
+        "changed" => 2,
+        "unavailable" => 1,
+        _ => 0,
+    }
+}
+
+fn pick_hunk_test_signal(modules: &[CodeintelBlastModule]) -> String {
+    if modules.is_empty() {
+        return "unavailable".to_string();
+    }
+    // Prefer changed modules first; fall back to all impacted modules.
+    let changed_iter = modules.iter().filter(|m| m.changed);
+    let best_changed = changed_iter.max_by_key(|m| signal_severity(&m.test_signal));
+    if let Some(m) = best_changed {
+        return m.test_signal.clone();
+    }
+    modules
+        .iter()
+        .max_by_key(|m| signal_severity(&m.test_signal))
+        .map(|m| m.test_signal.clone())
+        .unwrap_or_else(|| "unavailable".to_string())
+}
+
+fn refused_hunk_batch(reason: impl Into<String>) -> CodeintelHunkImpactPayload {
+    CodeintelHunkImpactPayload {
+        response: CodeintelResponse::unavailable(reason),
+        complete: false,
+        hunks: Vec::new(),
+        impacted: Vec::new(),
+        affected_tests: Vec::new(),
+        modules: Vec::new(),
+        unattributed: Vec::new(),
+        scope: None,
+    }
+}
+
+fn payload_to_hunk_item(
+    hunk: &CodeintelHunkRange,
+    payload: CodeintelBlastPayload,
+) -> CodeintelHunkImpactItem {
+    let direct_callers = payload
+        .impacted
+        .iter()
+        .filter(|sym| sym.distance == 1)
+        .count() as u32;
+    let impacted_count = payload.impacted.len() as u32;
+    let test_signal = pick_hunk_test_signal(&payload.modules);
+    let mut refusals = payload
+        .scope
+        .as_ref()
+        .map(|s| s.refusals.clone())
+        .unwrap_or_default();
+    if !payload.response.available {
+        if let Some(reason) = payload.response.reason.as_deref() {
+            if !refusals.iter().any(|r| r == reason) {
+                refusals.push(reason.to_string());
+            }
+        }
+    }
+    let walk_incomplete = payload.response.walk_incomplete.or_else(|| {
+        if !payload.response.available {
+            payload.response.reason.clone()
+        } else {
+            None
+        }
+    });
+    CodeintelHunkImpactItem {
+        file_path: hunk.file_path.clone(),
+        start_line: hunk.start_line,
+        end_line: hunk.end_line,
+        complete: payload.complete && payload.response.available,
+        seeds: payload.seeds,
+        direct_callers,
+        impacted_count,
+        impacted: payload.impacted,
+        affected_tests: payload.affected_tests,
+        test_signal,
+        modules: payload.modules,
+        unattributed: payload.unattributed,
+        refusals,
+        walk_incomplete,
+    }
+}
+
+/// Evaluates a batch of diff hunks against `dc_regress::blast` in a single
+/// repository/graph open, with cooperative cancellation and an explicit batch cap.
+///
+/// When `head_sha` is supplied and differs from `graph.indexed_head()`, each
+/// hunk receives a `basis_mismatch` unattributed entry naming both commits,
+/// plus cached file-level fallback reach where the file is indexed at
+/// `indexed_head`, so reviewers get honest lower bounds instead of stale line joins.
+pub fn hunk_impact_batch_with_cancel(
+    repo_path: &str,
+    hunks: &[CodeintelHunkRange],
+    head_sha: Option<&str>,
+    depth: Option<u32>,
+    cancel: Option<devmap_query::Cancel>,
+) -> CodeintelHunkImpactPayload {
+    if let Some(depth) = depth {
+        if depth == 0 || depth > MAX_BLAST_DEPTH {
+            return refused_hunk_batch(format!(
+                "`depth` must be between 1 and {MAX_BLAST_DEPTH}; got {depth}"
+            ));
+        }
+    }
+
+    if hunks.is_empty() {
+        let response = CodeintelResponse::ok(Vec::new(), 0, 0, false);
+        return CodeintelHunkImpactPayload {
+            response,
+            complete: true,
+            hunks: Vec::new(),
+            impacted: Vec::new(),
+            affected_tests: Vec::new(),
+            modules: Vec::new(),
+            unattributed: Vec::new(),
+            scope: None,
+        };
+    }
+
+    if cancel
+        .as_ref()
+        .is_some_and(devmap_query::Cancel::is_cancelled)
+    {
+        return refused_hunk_batch("query cancelled");
+    }
+
+    let repo = match resolve_repo(repo_path) {
+        Ok(repo) => repo,
+        Err(reason) => return refused_hunk_batch(reason.into_message()),
+    };
+    let (store, stacked) = match open_repo_map_with_stacked(repo_path) {
+        Ok(pair) => pair,
+        Err(reason) => return refused_hunk_batch(reason.into_message()),
+    };
+    let graph =
+        match dc_regress_store::StoreGraph::new_with_stacked(&store, stacked.as_ref(), &repo) {
+            Ok(graph) => graph,
+            Err(error) => {
+                return refused_hunk_batch(format!("Could not read the code graph: {error}"));
+            }
+        };
+
+    let Some(until) = graph.indexed_head().map(str::to_string) else {
+        return refused_hunk_batch(
+            "This map records no commit it was built at, so diff lines cannot be matched \
+             to graph spans. Rebuild the index inside a git checkout.",
+        );
+    };
+
+    let effective_depth = depth.unwrap_or(dc_regress::DEFAULT_BLAST_DEPTH);
+    let requested_head = head_sha.map(str::trim).filter(|s| !s.is_empty());
+    let head_mismatched = requested_head.is_some_and(|req| !head_matches_indexed(req, &until));
+
+    let total_requested = hunks.len();
+    let capped_count = total_requested.min(MAX_HUNK_IMPACT_BATCH);
+    let omitted_hunks = total_requested.saturating_sub(capped_count);
+
+    let mut items: Vec<CodeintelHunkImpactItem> = Vec::with_capacity(capped_count);
+    let mut all_refusals: Vec<String> = Vec::new();
+    let mut all_complete = omitted_hunks == 0 && !head_mismatched;
+
+    if omitted_hunks > 0 {
+        all_refusals.push(format!(
+            "batch capped at {MAX_HUNK_IMPACT_BATCH} hunks; {omitted_hunks} hunk(s) omitted"
+        ));
+    }
+
+    if let (true, Some(req)) = (head_mismatched, requested_head) {
+        all_refusals.push(format!(
+            "basis_mismatch: index is at {} while diff head is {}; using file-level fallback reach",
+            short_sha(&until),
+            short_sha(req)
+        ));
+    }
+
+    // Cache file-level fallback blast payloads when `head_mismatched` is true so
+    // multiple hunks in the same file share a single graph walk.
+    let mut file_fallback_cache: std::collections::HashMap<String, CodeintelBlastPayload> =
+        std::collections::HashMap::new();
+
+    for hunk in &hunks[..capped_count] {
+        if cancel
+            .as_ref()
+            .is_some_and(devmap_query::Cancel::is_cancelled)
+        {
+            all_complete = false;
+            if !all_refusals.iter().any(|r| r == "query cancelled") {
+                all_refusals.push("query cancelled".to_string());
+            }
+            break;
+        }
+
+        let budget = match cancel.clone() {
+            Some(c) => dc_regress::Budget::default().with_cancel(move || c.is_cancelled()),
+            None => dc_regress::Budget::default(),
+        };
+
+        let path = hunk.file_path.trim();
+        if path.is_empty() {
+            let reason = "hunk file_path is empty".to_string();
+            all_complete = false;
+            all_refusals.push(reason.clone());
+            items.push(CodeintelHunkImpactItem {
+                file_path: hunk.file_path.clone(),
+                start_line: hunk.start_line,
+                end_line: hunk.end_line,
+                complete: false,
+                seeds: Vec::new(),
+                direct_callers: 0,
+                impacted_count: 0,
+                impacted: Vec::new(),
+                affected_tests: Vec::new(),
+                test_signal: "unavailable".to_string(),
+                modules: Vec::new(),
+                unattributed: Vec::new(),
+                refusals: vec![reason.clone()],
+                walk_incomplete: Some(reason),
+            });
+            continue;
+        }
+
+        if head_mismatched {
+            let req = requested_head.unwrap_or_default();
+            let fallback = file_fallback_cache
+                .entry(path.to_string())
+                .or_insert_with(|| {
+                    let change = ChangeSet::at(path, 1, WHOLE_FILE_END_LINE);
+                    let report = dc_regress::blast::blast_change_bounded(
+                        std::ffi::OsStr::new("git"),
+                        &repo,
+                        &graph,
+                        &change,
+                        path,
+                        &until,
+                        effective_depth,
+                        &budget,
+                    );
+                    to_payload(report, &until)
+                })
+                .clone();
+
+            let mismatch_reason = format!(
+                "Index built at {} while diff head is {}; exact line spans could not be verified (file-level fallback reach shown where indexed)",
+                short_sha(&until),
+                short_sha(req)
+            );
+            let mut item = payload_to_hunk_item(hunk, fallback);
+            // Exact hunk seeds are not trusted across a head mismatch.
+            item.seeds.clear();
+            item.complete = false;
+            item.unattributed.insert(
+                0,
+                CodeintelBlastUnattributed {
+                    path: path.to_string(),
+                    start_line: hunk.start_line.max(1),
+                    end_line: Some(hunk.end_line.max(hunk.start_line.max(1))),
+                    reason_kind: "basis_mismatch".to_string(),
+                    reason: mismatch_reason.clone(),
+                    nearest_symbol: None,
+                    lines_away: None,
+                },
+            );
+            if !item.refusals.iter().any(|r| r == &mismatch_reason) {
+                item.refusals.push(mismatch_reason.clone());
+            }
+            item.walk_incomplete = Some(match item.walk_incomplete {
+                Some(existing) if !existing.is_empty() => format!("{mismatch_reason}; {existing}"),
+                _ => mismatch_reason,
+            });
+            items.push(item);
+            continue;
+        }
+
+        if hunk.start_line == 0 {
+            let reason = "deletion-only hunk has no post-image lines to attribute".to_string();
+            all_complete = false;
+            items.push(CodeintelHunkImpactItem {
+                file_path: path.to_string(),
+                start_line: hunk.start_line,
+                end_line: hunk.end_line,
+                complete: false,
+                seeds: Vec::new(),
+                direct_callers: 0,
+                impacted_count: 0,
+                impacted: Vec::new(),
+                affected_tests: Vec::new(),
+                test_signal: "unavailable".to_string(),
+                modules: Vec::new(),
+                unattributed: vec![CodeintelBlastUnattributed {
+                    path: path.to_string(),
+                    start_line: 1,
+                    end_line: None,
+                    reason_kind: "no_post_image_lines".to_string(),
+                    reason: reason.clone(),
+                    nearest_symbol: None,
+                    lines_away: None,
+                }],
+                refusals: vec![reason.clone()],
+                walk_incomplete: Some(reason),
+            });
+            continue;
+        }
+
+        let start = hunk.start_line;
+        let end = hunk.end_line.max(start);
+        let label = format!("{path}:{start}-{end}");
+        let change = ChangeSet::at(path, start, end);
+        let report = dc_regress::blast::blast_change_bounded(
+            std::ffi::OsStr::new("git"),
+            &repo,
+            &graph,
+            &change,
+            &label,
+            &until,
+            effective_depth,
+            &budget,
+        );
+        let payload = to_payload(report, &until);
+        let item = payload_to_hunk_item(hunk, payload);
+        if !item.complete {
+            all_complete = false;
+        }
+        for r in &item.refusals {
+            if !all_refusals.iter().any(|existing| existing == r) {
+                all_refusals.push(r.clone());
+            }
+        }
+        items.push(item);
+    }
+
+    // Aggregate deduplicated change-set roll-ups across all evaluated hunks.
+    let mut impacted_map: std::collections::BTreeMap<String, CodeintelBlastImpactedSymbol> =
+        std::collections::BTreeMap::new();
+    let mut tests_map: std::collections::BTreeMap<String, CodeintelBlastTest> =
+        std::collections::BTreeMap::new();
+    let mut modules_map: std::collections::BTreeMap<String, CodeintelBlastModule> =
+        std::collections::BTreeMap::new();
+    let mut unattributed_all: Vec<CodeintelBlastUnattributed> = Vec::new();
+    let mut changed_files_set: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+    let mut seed_names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+
+    for item in &items {
+        changed_files_set.insert(item.file_path.clone());
+        for seed in &item.seeds {
+            seed_names.insert(seed.qualified_name.clone());
+        }
+        for sym in &item.impacted {
+            impacted_map
+                .entry(sym.qualified_name.clone())
+                .and_modify(|existing| {
+                    if sym.distance < existing.distance {
+                        existing.distance = sym.distance;
+                    }
+                })
+                .or_insert_with(|| sym.clone());
+        }
+        for test in &item.affected_tests {
+            tests_map
+                .entry(test.path.clone())
+                .and_modify(|existing| {
+                    if test.distance < existing.distance {
+                        existing.distance = test.distance;
+                    }
+                })
+                .or_insert_with(|| test.clone());
+        }
+        for module in &item.modules {
+            modules_map
+                .entry(module.path.clone())
+                .and_modify(|existing| {
+                    existing.files = existing.files.max(module.files);
+                    existing.symbols = existing.symbols.max(module.symbols);
+                    existing.nearest_distance =
+                        existing.nearest_distance.min(module.nearest_distance);
+                    existing.changed = existing.changed || module.changed;
+                    if signal_severity(&module.test_signal) > signal_severity(&existing.test_signal)
+                    {
+                        existing.test_signal = module.test_signal.clone();
+                    }
+                })
+                .or_insert_with(|| module.clone());
+        }
+        for unattr in &item.unattributed {
+            if !unattributed_all.contains(unattr) {
+                unattributed_all.push(unattr.clone());
+            }
+        }
+    }
+
+    let mut impacted: Vec<CodeintelBlastImpactedSymbol> = impacted_map.into_values().collect();
+    impacted.sort_by(|a, b| {
+        a.distance
+            .cmp(&b.distance)
+            .then_with(|| a.qualified_name.cmp(&b.qualified_name))
+    });
+
+    let mut affected_tests: Vec<CodeintelBlastTest> = tests_map.into_values().collect();
+    affected_tests.sort_by(|a, b| {
+        a.distance
+            .cmp(&b.distance)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+
+    let mut modules: Vec<CodeintelBlastModule> = modules_map.into_values().collect();
+    modules.sort_by(|a, b| {
+        b.changed
+            .cmp(&a.changed)
+            .then_with(|| a.nearest_distance.cmp(&b.nearest_distance))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+
+    if !unattributed_all.is_empty() {
+        all_complete = false;
+    }
+
+    let scope = CodeintelBlastScope {
+        indexed_head: until,
+        change: format!("{} hunk(s)", total_requested),
+        changed_files_count: changed_files_set.len() as u32,
+        seed_count: seed_names.len() as u32,
+        unattributed_count: unattributed_all.len() as u32,
+        refusals: all_refusals.clone(),
+    };
+
+    let shown = items.len() as u32;
+    let total = total_requested as u32;
+    let truncated = omitted_hunks > 0 || items.len() < capped_count;
+    let mut response = CodeintelResponse::ok(items.clone(), total, shown, truncated);
+    if !all_refusals.is_empty() {
+        response.walk_incomplete = Some(all_refusals.join("; "));
+    }
+
+    CodeintelHunkImpactPayload {
+        response,
+        complete: all_complete,
+        hunks: items,
+        impacted,
+        affected_tests,
+        modules,
+        unattributed: unattributed_all,
+        scope: Some(scope),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -696,5 +1224,191 @@ mod tests {
             "tombstoned base_caller should not appear in blast impacted: {:?}",
             tombstoned.impacted
         );
+    }
+
+    #[test]
+    fn hunk_impact_batch_resolves_seeds_tests_and_unattributed_reasons_in_one_call() {
+        let (_sandbox, _anchor, lane, _c1, _c2, _devmap) =
+            super::super::tests::stacked_regress_fixture();
+        let lane_str = lane.to_str().unwrap();
+
+        let hunks = vec![
+            CodeintelHunkRange {
+                file_path: "src/shared.rs".into(),
+                start_line: 1,
+                end_line: 5,
+            },
+            CodeintelHunkRange {
+                file_path: "src/unindexed_ghost.rs".into(),
+                start_line: 1,
+                end_line: 3,
+            },
+            CodeintelHunkRange {
+                file_path: "src/shared.rs".into(),
+                start_line: 999,
+                end_line: 1005,
+            },
+        ];
+
+        let payload = hunk_impact_batch_with_cancel(lane_str, &hunks, None, None, None);
+        assert!(payload.response.available, "{:?}", payload.response.reason);
+        assert_eq!(payload.hunks.len(), 3);
+        assert!(
+            !payload.complete,
+            "unattributed hunks must mark batch incomplete"
+        );
+
+        // Hunk 0: indexed symbol with callers and affected tests.
+        let h0 = &payload.hunks[0];
+        assert!(
+            !h0.seeds.is_empty(),
+            "expected attributed seed for src/shared.rs:1-5"
+        );
+        assert!(
+            h0.impacted_count > 0,
+            "expected inbound impacted symbols for src/shared.rs:1-5"
+        );
+        assert!(
+            h0.affected_tests
+                .iter()
+                .any(|t| t.path == "tests/delta_test.rs"),
+            "expected tests/delta_test.rs in hunk affected_tests: {:?}",
+            h0.affected_tests
+        );
+
+        // Hunk 1: unindexed file reports exact `file_not_indexed` reason.
+        let h1 = &payload.hunks[1];
+        assert!(!h1.complete);
+        assert!(
+            h1.unattributed
+                .iter()
+                .any(|u| u.reason_kind == "file_not_indexed"),
+            "expected file_not_indexed for ghost file: {:?}",
+            h1.unattributed
+        );
+
+        // Hunk 2: lines past EOF report `beyond_end_of_file`.
+        let h2 = &payload.hunks[2];
+        assert!(!h2.complete);
+        assert!(
+            h2.unattributed
+                .iter()
+                .any(|u| u.reason_kind == "beyond_end_of_file"),
+            "expected beyond_end_of_file for line 999: {:?}",
+            h2.unattributed
+        );
+
+        // Batch-level roll-ups include affected tests and unattributed ranges.
+        assert!(!payload.affected_tests.is_empty());
+        assert!(payload.unattributed.len() >= 2);
+        assert!(payload.scope.as_ref().unwrap().unattributed_count >= 2);
+    }
+
+    #[test]
+    fn hunk_impact_batch_detects_basis_mismatch_and_uses_file_fallback() {
+        let (_sandbox, _anchor, lane, _c1, _c2, _devmap) =
+            super::super::tests::stacked_regress_fixture();
+        let lane_str = lane.to_str().unwrap();
+
+        let hunks = vec![CodeintelHunkRange {
+            file_path: "src/shared.rs".into(),
+            start_line: 1,
+            end_line: 4,
+        }];
+
+        let payload = hunk_impact_batch_with_cancel(
+            lane_str,
+            &hunks,
+            Some("deadbeefcafe1234567890"),
+            None,
+            None,
+        );
+        assert!(payload.response.available, "{:?}", payload.response.reason);
+        assert!(!payload.complete);
+        assert_eq!(payload.hunks.len(), 1);
+        let h0 = &payload.hunks[0];
+        assert!(!h0.complete);
+        assert!(
+            h0.seeds.is_empty(),
+            "exact hunk seeds must not be asserted across a head mismatch"
+        );
+        assert!(
+            h0.unattributed
+                .iter()
+                .any(|u| u.reason_kind == "basis_mismatch" && u.reason.contains("deadbeef")),
+            "expected basis_mismatch naming PR head: {:?}",
+            h0.unattributed
+        );
+        // File-level fallback should still surface reach for the indexed file.
+        assert!(
+            h0.impacted_count > 0,
+            "expected file-level fallback reach on indexed file"
+        );
+        assert!(payload
+            .scope
+            .as_ref()
+            .unwrap()
+            .refusals
+            .iter()
+            .any(|r| r.contains("basis_mismatch")));
+    }
+
+    #[test]
+    fn hunk_impact_batch_caps_size_and_reports_omitted_hunks_in_refusals() {
+        let (_sandbox, _anchor, lane, _c1, _c2, _devmap) =
+            super::super::tests::stacked_regress_fixture();
+        let lane_str = lane.to_str().unwrap();
+
+        let hunks: Vec<CodeintelHunkRange> = (0..(MAX_HUNK_IMPACT_BATCH + 4))
+            .map(|i| CodeintelHunkRange {
+                file_path: "src/shared.rs".into(),
+                start_line: 1 + (i as u32 % 3),
+                end_line: 1 + (i as u32 % 3),
+            })
+            .collect();
+
+        let payload = hunk_impact_batch_with_cancel(lane_str, &hunks, None, Some(1), None);
+        assert!(payload.response.available, "{:?}", payload.response.reason);
+        assert_eq!(payload.hunks.len(), MAX_HUNK_IMPACT_BATCH);
+        assert!(!payload.complete);
+        assert!(payload.response.truncated);
+        assert_eq!(payload.response.total, (MAX_HUNK_IMPACT_BATCH + 4) as u32);
+        assert_eq!(payload.response.shown, MAX_HUNK_IMPACT_BATCH as u32);
+        assert!(payload
+            .scope
+            .as_ref()
+            .unwrap()
+            .refusals
+            .iter()
+            .any(|r| r.contains("4 hunk(s) omitted")));
+    }
+
+    #[test]
+    fn hunk_impact_batch_respects_cooperative_cancellation_and_depth_bounds() {
+        let cancel = devmap_query::Cancel::new();
+        cancel.cancel();
+        let hunks = vec![CodeintelHunkRange {
+            file_path: "src/shared.rs".into(),
+            start_line: 1,
+            end_line: 2,
+        }];
+        let cancelled =
+            hunk_impact_batch_with_cancel("/nonexistent-repo", &hunks, None, None, Some(cancel));
+        assert!(!cancelled.response.available);
+        assert!(!cancelled.complete);
+        assert!(cancelled
+            .response
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("cancelled")));
+
+        let bad_depth =
+            hunk_impact_batch_with_cancel("/nonexistent-repo", &hunks, None, Some(0), None);
+        assert!(!bad_depth.response.available);
+        assert!(bad_depth
+            .response
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("depth")));
     }
 }

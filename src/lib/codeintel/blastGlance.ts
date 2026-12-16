@@ -107,6 +107,13 @@ export function blastGlance(blast: ComposedBlastRadius | null | undefined): Blas
     caveats.push(`${n} ${plural(n, "file")} not in the index`);
   }
 
+  const unattributedCount = blast.unattributed?.length ?? 0;
+  if (unattributedCount > 0) {
+    caveats.push(
+      `${unattributedCount} unattributed ${plural(unattributedCount, "range")} outside indexed symbols`,
+    );
+  }
+
   const walkClause = firstClause(blast.walk_incomplete);
   if (blast.walk_incomplete) {
     caveats.push(walkClause ?? "the graph walk reported it did not finish");
@@ -120,6 +127,7 @@ export function blastGlance(blast: ComposedBlastRadius | null | undefined): Blas
     cancelled ||
     refused > 0 ||
     blast.unmatched_targets.length > 0 ||
+    unattributedCount > 0 ||
     Boolean(blast.walk_incomplete) ||
     blast.layers_truncated;
 

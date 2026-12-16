@@ -7,6 +7,9 @@ import {
   parseIntegrationPlan,
   parseSuiteReport,
   parseSuspectsPayload,
+  parseHunkImpactPayload,
+  type CodeintelHunkImpactPayload,
+  type CodeintelHunkRange,
   type CodeintelSuspectsPayload,
   type CodeintelDeadSymbol,
   type CodeintelEdge,
@@ -155,6 +158,32 @@ export async function getImpactLayeredMany(
     tokenBudget,
     ...(cancelToken ? { cancelToken } : {}),
   });
+}
+
+/**
+ * Batch line-accurate per-hunk blast impact, affected tests, module test signal,
+ * and unattributed coverage gaps via `dc_regress::blast`.
+ *
+ * Pass `headSha` when inspecting a pull request or specific commit so the
+ * backend can detect `basis_mismatch` against `indexed_head` and fall back
+ * honestly to file-level reach where indexed.
+ */
+export async function getHunkImpact(
+  repoPath: string,
+  hunks: CodeintelHunkRange[],
+  options?: {
+    headSha?: string;
+    depth?: number;
+    cancelToken?: string;
+  },
+): Promise<CodeintelHunkImpactPayload> {
+  return invoke("cmd_codeintel_hunk_impact", {
+    repoPath,
+    hunks,
+    ...(options?.headSha ? { headSha: options.headSha } : {}),
+    ...(options?.depth !== undefined ? { depth: options.depth } : {}),
+    ...(options?.cancelToken ? { cancelToken: options.cancelToken } : {}),
+  }).then((raw) => parseHunkImpactPayload(raw, "cmd_codeintel_hunk_impact"));
 }
 
 export async function cancelCodeintelQuery(cancelToken: string): Promise<boolean> {

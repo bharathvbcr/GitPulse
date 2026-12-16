@@ -6,6 +6,7 @@ import {
   symbolsForFile,
   getImpactAtRung,
   getImpactLayeredMany,
+  getHunkImpact,
   getDeadSymbols,
   getNeighbors,
   cancelCodeintelQuery,
@@ -320,5 +321,158 @@ describe("codeintel client", () => {
     expect(res.available).toBe(false);
     expect(res.items).toEqual([]);
     expect(res.reason).toBe("index missing");
+  });
+
+  it("queries batch hunk impact with affected tests, module test_signal, and unattributed reasons", async () => {
+    vi.mocked(invoke).mockResolvedValueOnce({
+      response: {
+        source_freshness: sourceFreshness,
+        available: true,
+        reason: null,
+        items: [],
+        total: 2,
+        shown: 2,
+        truncated: false,
+        walk_incomplete: "1 unattributed range",
+      },
+      complete: false,
+      hunks: [
+        {
+          file_path: "src/lib/auth/session.ts",
+          start_line: 42,
+          end_line: 59,
+          complete: true,
+          seeds: [
+            {
+              qualified_name: "src/lib/auth/session.ts::validateSessionToken",
+              file_path: "src/lib/auth/session.ts",
+              start_line: 40,
+              end_line: 65,
+              changed_lines: 6,
+              deletion_only: false,
+            },
+          ],
+          direct_callers: 6,
+          impacted_count: 14,
+          impacted: [
+            {
+              qualified_name: "src/lib/middleware.ts::verifyRequest",
+              file_path: "src/lib/middleware.ts",
+              distance: 1,
+            },
+          ],
+          affected_tests: [{ path: "tests/auth/session.test.ts", distance: 1 }],
+          test_signal: "stale",
+          modules: [
+            {
+              path: "src/lib/auth",
+              files: 1,
+              symbols: 2,
+              nearest_distance: 0,
+              changed: true,
+              test_signal: "stale",
+            },
+          ],
+          unattributed: [],
+          refusals: [],
+        },
+        {
+          file_path: "src/lib/auth/session.ts",
+          start_line: 116,
+          end_line: 124,
+          complete: false,
+          seeds: [],
+          direct_callers: 0,
+          impacted_count: 0,
+          impacted: [],
+          affected_tests: [],
+          test_signal: "unavailable",
+          modules: [],
+          unattributed: [
+            {
+              path: "src/lib/auth/session.ts",
+              start_line: 116,
+              end_line: 124,
+              reason_kind: "outside_every_symbol",
+              reason: "outside every indexed symbol",
+              nearest_symbol: "src/lib/auth/session.ts::parseHeader",
+              lines_away: 4,
+            },
+          ],
+          refusals: [],
+        },
+      ],
+      impacted: [
+        {
+          qualified_name: "src/lib/middleware.ts::verifyRequest",
+          file_path: "src/lib/middleware.ts",
+          distance: 1,
+        },
+      ],
+      affected_tests: [{ path: "tests/auth/session.test.ts", distance: 1 }],
+      modules: [
+        {
+          path: "src/lib/auth",
+          files: 1,
+          symbols: 2,
+          nearest_distance: 0,
+          changed: true,
+          test_signal: "stale",
+        },
+      ],
+      unattributed: [
+        {
+          path: "src/lib/auth/session.ts",
+          start_line: 116,
+          end_line: 124,
+          reason_kind: "outside_every_symbol",
+          reason: "outside every indexed symbol",
+          nearest_symbol: "src/lib/auth/session.ts::parseHeader",
+          lines_away: 4,
+        },
+      ],
+      scope: {
+        indexed_head: "abc12345",
+        change: "2 hunk(s)",
+        changed_files_count: 1,
+        seed_count: 1,
+        unattributed_count: 1,
+        refusals: [],
+      },
+    });
+
+    const payload = await getHunkImpact(
+      "/repo",
+      [
+        { file_path: "src/lib/auth/session.ts", start_line: 42, end_line: 59 },
+        { file_path: "src/lib/auth/session.ts", start_line: 116, end_line: 124 },
+      ],
+      { headSha: "abc12345", cancelToken: "tok-hunk" },
+    );
+
+    expect(invoke).toHaveBeenCalledWith("cmd_codeintel_hunk_impact", {
+      repoPath: "/repo",
+      hunks: [
+        { file_path: "src/lib/auth/session.ts", start_line: 42, end_line: 59 },
+        { file_path: "src/lib/auth/session.ts", start_line: 116, end_line: 124 },
+      ],
+      headSha: "abc12345",
+      cancelToken: "tok-hunk",
+    });
+    expect(payload.complete).toBe(false);
+    expect(payload.hunks).toHaveLength(2);
+    expect(payload.hunks[0].direct_callers).toBe(6);
+    expect(payload.hunks[0].test_signal).toBe("stale");
+    expect(payload.affected_tests[0].path).toBe("tests/auth/session.test.ts");
+    expect(payload.hunks[1].unattributed[0].reason_kind).toBe("outside_every_symbol");
+    expect(payload.hunks[1].unattributed[0].nearest_symbol).toBe("src/lib/auth/session.ts::parseHeader");
+    expect(payload.hunks[1].unattributed[0].lines_away).toBe(4);
+  });
+
+  it("rejects malformed hunk impact payloads at the parser boundary", async () => {
+    vi.mocked(invoke).mockResolvedValueOnce(null);
+    await expect(
+      getHunkImpact("/repo", [{ file_path: "src/a.ts", start_line: 1, end_line: 2 }]),
+    ).rejects.toThrow(/no payload/);
   });
 });

@@ -182,3 +182,65 @@ describe("BlastRadiusPanel missing-code-map notice", () => {
     expect(body).not.toContain("Build index");
   });
 });
+
+describe("BlastRadiusPanel affected tests, module test_signal, and unattributed ranges", () => {
+  it("shows affected tests count and unattributed range count on the summary row and qualifies lower bound", () => {
+    const body = html({
+      total_impacted: 14,
+      affected_tests: [
+        { path: "tests/auth/session.test.ts", distance: 1 },
+        { path: "tests/api/middleware.test.ts", distance: 2 },
+      ],
+      modules: [{ path: "src/lib/auth", files: 2, symbols: 6, nearest_distance: 0, changed: true, test_signal: "stale" }],
+      unattributed: [
+        {
+          path: "src/lib/auth/session.ts",
+          start_line: 116,
+          end_line: 124,
+          reason_kind: "outside_every_symbol",
+          reason: "outside indexed symbols",
+          nearest_symbol: "src/lib/auth/session.ts::parseHeader",
+          lines_away: 4,
+        },
+      ],
+    });
+    expect(body).toContain("Reaches at least 14 symbols");
+    expect(body).toContain("2 affected tests");
+    expect(body).toContain("1 unattributed range");
+  });
+
+  it("renders affected tests list, module test_signal pills, and unattributed coverage-gap summary when expanded", () => {
+    const body = html(
+      {
+        total_impacted: 14,
+        affected_tests: [
+          { path: "tests/auth/session.test.ts", distance: 1 },
+          { path: "tests/e2e/login.spec.ts", distance: 2 },
+        ],
+        modules: [
+          { path: "src/lib/auth", files: 2, symbols: 6, nearest_distance: 0, changed: true, test_signal: "stale" },
+        ],
+        unattributed: [
+          {
+            path: "src/lib/auth/session.ts",
+            start_line: 116,
+            end_line: 124,
+            reason_kind: "outside_every_symbol",
+            reason: "outside indexed symbols",
+            nearest_symbol: "src/lib/auth/session.ts::parseHeader",
+            lines_away: 4,
+          },
+        ],
+      },
+      true,
+    );
+    expect(body).toContain('data-testid="blast-affected-tests"');
+    expect(body).toContain("tests/auth/session.test.ts");
+    expect(body).toContain("(hop 1)");
+    expect(body).toContain('data-testid="blast-module-signals"');
+    expect(body).toContain("src/lib/auth: stale");
+    expect(body).toContain('data-testid="blast-unattributed-summary"');
+    expect(body).toContain("Unattributed: outside indexed symbol");
+    expect(body).toContain("parseHeader");
+  });
+});

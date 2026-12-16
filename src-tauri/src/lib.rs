@@ -997,6 +997,7 @@ pub fn run() {
             cmd_codeintel_neighbors,
             cmd_codeintel_impact_layered_many,
             cmd_codeintel_impact_at_rung,
+            cmd_codeintel_hunk_impact,
             cmd_codeintel_cancel,
             cmd_devmap_build,
             cmd_devmap_refresh,

@@ -1,6 +1,12 @@
 <script lang="ts">
+  import type { Snippet } from "svelte";
   import { ChevronDown, ChevronRight, FileDiff, Filter, MessageSquarePlus, Trash2 } from "@lucide/svelte";
-  import { splitUnifiedPatch, type UnifiedFileStatus } from "../diff/unifiedPatch";
+  import {
+    splitUnifiedPatch,
+    type UnifiedDiffHunk,
+    type UnifiedFileStatus,
+    type UnifiedPatchFile,
+  } from "../diff/unifiedPatch";
   import type { AddReviewCommentInput, ReviewComment, ReviewCommentSide } from "../diff/reviewComments";
 
   interface Props {
@@ -13,6 +19,10 @@
     comments?: readonly ReviewComment[];
     onAddComment?: (input: Omit<AddReviewCommentInput, "scopeKey">) => void;
     onRemoveComment?: (id: string) => void;
+    /** Optional right-aligned badges/controls rendered inside each hunk header row. */
+    hunkExtras?: Snippet<[UnifiedPatchFile, UnifiedDiffHunk, number]>;
+    /** Optional expandable drawer or callout rendered directly below each hunk header row. */
+    hunkDrawer?: Snippet<[UnifiedPatchFile, UnifiedDiffHunk, number]>;
   }
 
   let {
@@ -25,6 +35,8 @@
     comments = [],
     onAddComment,
     onRemoveComment,
+    hunkExtras,
+    hunkDrawer,
   }: Props = $props();
 
   let draftAnchor = $state<{
@@ -259,9 +271,18 @@
                 {#each file.hunks as hunk, hunkIdx (hunkIdx)}
                   {@const priorLines = file.hunks.slice(0, hunkIdx).reduce((acc, h) => acc + h.lines.length, 0)}
                   {#if priorLines < limit}
-                    <div class="bg-accent/5 text-textMuted px-2.5 py-0.5 select-none">
-                      {hunk.header}
+                    <div
+                      class="flex flex-wrap items-center justify-between gap-2 bg-accent/5 px-2.5 py-1 text-textMuted select-none"
+                      data-testid="unified-hunk-header"
+                    >
+                      <span class="min-w-0 truncate">{hunk.header}</span>
+                      {#if hunkExtras}
+                        {@render hunkExtras(file, hunk, hunkIdx)}
+                      {/if}
                     </div>
+                    {#if hunkDrawer}
+                      {@render hunkDrawer(file, hunk, hunkIdx)}
+                    {/if}
                     {#each hunk.lines.slice(0, Math.max(0, limit - priorLines)) as line, lineIdx (lineIdx)}
                       {@const side = line.kind === "del" ? "old" : line.kind === "add" ? "new" : "ctx"}
                       {@const lineNum = side === "old" ? (line.oldLine ?? 0) : (line.newLine ?? line.oldLine ?? 0)}

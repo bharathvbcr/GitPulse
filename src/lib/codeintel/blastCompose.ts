@@ -9,7 +9,12 @@
  * disclaimer into the diff pane.
  */
 
-import type { CodeintelLayeredImpact } from "./types";
+import type {
+  CodeintelBlastModule,
+  CodeintelBlastTest,
+  CodeintelBlastUnattributed,
+  CodeintelLayeredImpact,
+} from "./types";
 import { summarizeWalkIncomplete } from "./walkIncomplete";
 
 /** Kernel / IPC reason when a walk is tripped by cancel or the 30s backstop. */
@@ -46,6 +51,12 @@ export interface ComposedBlastRadius {
    * (no indexed start) — those remaining hops are a partial answer.
    */
   cancelled_seeds: number;
+  /** Reachable test files from `dc_regress::blast`, when available. */
+  affected_tests?: CodeintelBlastTest[];
+  /** Module-level roll-ups carrying `test_signal`, when available. */
+  modules?: CodeintelBlastModule[];
+  /** Line ranges that could not be attributed to indexed symbols. */
+  unattributed?: CodeintelBlastUnattributed[];
 }
 
 function pushWalkIncomplete(

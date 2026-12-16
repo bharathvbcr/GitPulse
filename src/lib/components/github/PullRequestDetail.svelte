@@ -25,6 +25,26 @@
   import type { PrMergeMethod, PrReviewVerdict, PullRequestDetail, PullRequestDiff } from "../../github/types";
   import { shortHash } from "../../format";
   import UnifiedPatchView from "../UnifiedPatchView.svelte";
+  import BlastRadiusPanel from "../BlastRadiusPanel.svelte";
+  import HunkImpactStrip from "../HunkImpactStrip.svelte";
+  import HunkImpactDrawer from "../HunkImpactDrawer.svelte";
+  import {
+    cancelCodeintelQuery,
+    getHunkImpact,
+    newCodeintelCancelToken,
+  } from "../../codeintel/client";
+  import type { ComposedBlastRadius } from "../../codeintel/blastCompose";
+  import {
+    composeHunkImpactPayloads,
+    hunkImpactKey,
+    rangesForUnifiedFile,
+    unifiedHunkRange,
+  } from "../../codeintel/hunkImpact";
+  import type {
+    CodeintelHunkImpactItem,
+    CodeintelHunkImpactPayload,
+  } from "../../codeintel/types";
+  import { splitUnifiedPatch, type UnifiedDiffHunk, type UnifiedPatchFile } from "../../diff/unifiedPatch";
   import {
     dispatchReviewCommentsToAgent,
     reviewCommentsStore,
@@ -179,6 +199,85 @@
   let loadedDiffKey = "";
   let sendingComments = $state(false);
 
+  // Per-file hunk impact & PR-level BlastRadiusPanel state (one IPC call per file).
+  let prHunkImpacts = $state<Map<string, CodeintelHunkImpactItem>>(new Map());
+  let prBlast = $state<ComposedBlastRadius | null>(null);
+  let prBlastLoading = $state(false);
+  let prBlastOpen = $state(false);
+  let expandedPrHunks = $state<Record<string, boolean>>({});
+  let prImpactGuard: AsyncGuard | null = null;
+  let loadedImpactKey = "";
+
+  function togglePrHunk(key: string) {
+    expandedPrHunks = { ...expandedPrHunks, [key]: !expandedPrHunks[key] };
+  }
+
+  function impactForUnifiedHunk(file: UnifiedPatchFile, hunk: UnifiedDiffHunk): CodeintelHunkImpactItem | null {
+    const range = unifiedHunkRange(file.path, hunk);
+    return prHunkImpacts.get(hunkImpactKey(range.file_path, range.start_line, range.end_line)) ?? null;
+  }
+
+  async function loadPrHunkImpact(patchText: string, headOid: string | undefined) {
+    const key = `${repoPath}:${number}:${headOid ?? ""}:${patchText.length}`;
+    if (loadedImpactKey === key) return;
+    prImpactGuard?.cancel();
+    const parsedFiles = splitUnifiedPatch(patchText).filter((f) => !f.binary && f.hunks.length > 0);
+    if (parsedFiles.length === 0) {
+      prHunkImpacts = new Map();
+      prBlast = null;
+      prBlastLoading = false;
+      loadedImpactKey = key;
+      return;
+    }
+
+    const guard = createAsyncGuard();
+    const tokens: string[] = [];
+    prImpactGuard = {
+      isLive: () => guard.isLive(),
+      cancel: () => {
+        guard.cancel();
+        for (const t of tokens) void cancelCodeintelQuery(t);
+      },
+    };
+    prBlastLoading = true;
+    expandedPrHunks = {};
+
+    try {
+      const payloads: CodeintelHunkImpactPayload[] = [];
+      const nextMap = new Map<string, CodeintelHunkImpactItem>();
+      // One batch IPC round trip per open file.
+      for (const file of parsedFiles) {
+        if (!guard.isLive()) return;
+        const ranges = rangesForUnifiedFile(file);
+        if (ranges.length === 0) continue;
+        const cancelToken = newCodeintelCancelToken();
+        tokens.push(cancelToken);
+        const payload = await getHunkImpact(repoPath, ranges, {
+          headSha: headOid,
+          cancelToken,
+        });
+        if (!guard.isLive()) return;
+        payloads.push(payload);
+        for (const item of payload.hunks) {
+          nextMap.set(hunkImpactKey(item.file_path, item.start_line, item.end_line), item);
+        }
+        prHunkImpacts = new Map(nextMap);
+      }
+      if (!guard.isLive()) return;
+      prBlast = composeHunkImpactPayloads(
+        payloads,
+        parsedFiles.map((f) => f.path),
+      );
+      loadedImpactKey = key;
+    } catch {
+      if (guard.isLive()) {
+        prBlast = null;
+      }
+    } finally {
+      if (guard.isLive()) prBlastLoading = false;
+    }
+  }
+
   const reviewScopeKey = $derived(`pr:${repoPath}:${number}:${detail?.head_oid ?? ""}`);
   const prComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
 
@@ -243,14 +342,27 @@
   $effect(() => {
     void `${repoPath}:${number}`;
     diffGuard?.cancel();
+    prImpactGuard?.cancel();
     activeTab = "overview";
     diff = null;
     diffLoading = false;
     diffError = null;
     loadedDiffKey = "";
+    prHunkImpacts = new Map();
+    prBlast = null;
+    prBlastLoading = false;
+    expandedPrHunks = {};
+    loadedImpactKey = "";
     return () => {
       diffGuard?.cancel();
+      prImpactGuard?.cancel();
     };
+  });
+
+  $effect(() => {
+    if (activeTab === "files" && diff?.patch) {
+      void loadPrHunkImpact(diff.patch, detail?.head_oid);
+    }
   });
 
   $effect(() => {
@@ -363,6 +475,14 @@
             </button>
           </div>
         {/if}
+        {#if prBlastLoading || prBlast}
+          <BlastRadiusPanel
+            blast={prBlast}
+            loading={prBlastLoading}
+            title={`Blast radius · PR #${number}`}
+            bind:open={prBlastOpen}
+          />
+        {/if}
         <UnifiedPatchView
           patch={diff.patch}
           truncated={diff.truncated}
@@ -371,7 +491,30 @@
           comments={prComments}
           onAddComment={addPrComment}
           onRemoveComment={removePrComment}
-        />
+        >
+          {#snippet hunkExtras(file, hunk)}
+            {@const impact = impactForUnifiedHunk(file, hunk)}
+            {#if impact}
+              {@const key = hunkImpactKey(impact.file_path, impact.start_line, impact.end_line)}
+              <HunkImpactStrip
+                item={impact}
+                expanded={Boolean(expandedPrHunks[key])}
+                onToggle={() => togglePrHunk(key)}
+              />
+            {/if}
+          {/snippet}
+          {#snippet hunkDrawer(file, hunk)}
+            {@const impact = impactForUnifiedHunk(file, hunk)}
+            {#if impact}
+              {@const key = hunkImpactKey(impact.file_path, impact.start_line, impact.end_line)}
+              <HunkImpactDrawer
+                item={impact}
+                expanded={Boolean(expandedPrHunks[key])}
+                onClose={() => togglePrHunk(key)}
+              />
+            {/if}
+          {/snippet}
+        </UnifiedPatchView>
       {/if}
     {:else}
       {#if detail.body.trim()}

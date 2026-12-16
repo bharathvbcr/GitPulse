@@ -23,7 +23,8 @@
   import { boundedJoin, tooltipWalkIncomplete } from "../codeintel/walkIncomplete";
   import { blastGlance, confidenceLabel } from "../codeintel/blastGlance";
   import { nodeLabel } from "../codeintel/codeMap";
-  import { ChevronDown, ChevronRight, Loader2 } from "@lucide/svelte";
+  import { unattributedBadgeLabel, unattributedCalloutText } from "../codeintel/hunkImpact";
+  import { AlertTriangle, ChevronDown, ChevronRight, FlaskConical, Loader2 } from "@lucide/svelte";
   import { currentRepoPath } from "../stores/repoStore";
   import MissingToolNotice from "./MissingToolNotice.svelte";
 
@@ -53,6 +54,9 @@
   const cancelledSeeds = $derived(
     blast ? blast.unavailable_seeds.filter((s) => isCancelledReason(s.reason)) : [],
   );
+  const affectedTests = $derived(blast?.affected_tests ?? []);
+  const blastModules = $derived(blast?.modules ?? []);
+  const unattributedRanges = $derived(blast?.unattributed ?? []);
 
   const summaryTitle = $derived(
     [glance.headline, ...glance.caveats].join(" · "),
@@ -90,6 +94,16 @@
       ></span>
       <span class="min-w-0 flex-1 truncate text-meta text-textPrimary">
         {glance.headline}
+        {#if blast.available && affectedTests.length > 0}
+          <span class="text-textMuted">
+            &nbsp;· {affectedTests.length} affected {affectedTests.length === 1 ? "test" : "tests"}
+          </span>
+        {/if}
+        {#if blast.available && unattributedRanges.length > 0}
+          <span class="text-warn">
+            &nbsp;· {unattributedRanges.length} unattributed {unattributedRanges.length === 1 ? "range" : "ranges"}
+          </span>
+        {/if}
       </span>
       {#if glance.qualified}
         <span
@@ -171,6 +185,70 @@
           {:else}
             <p class="text-micro text-textMuted">No inbound layers for these seeds.</p>
           {/if}
+        {/if}
+
+        {#if blast.available && affectedTests.length > 0}
+          <div class="flex flex-col gap-1 pt-1.5" data-testid="blast-affected-tests">
+            <div class="flex items-center gap-1.5 text-micro font-medium text-textPrimary">
+              <FlaskConical size={11} class="shrink-0 text-ok" />
+              <span>Affected tests · {affectedTests.length}</span>
+            </div>
+            <ul class="flex flex-col gap-0.5 pl-4 font-mono text-micro">
+              {#each affectedTests.slice(0, 8) as test (test.path)}
+                <li class="flex items-center justify-between gap-2">
+                  <span class="min-w-0 truncate text-accent" title={test.path}>{test.path}</span>
+                  <span class="shrink-0 tabular-nums text-textMuted">(hop {test.distance})</span>
+                </li>
+              {/each}
+              {#if affectedTests.length > 8}
+                <li class="text-textMuted">+{affectedTests.length - 8} more test files</li>
+              {/if}
+            </ul>
+          </div>
+        {/if}
+
+        {#if blast.available && blastModules.length > 0}
+          <div class="flex flex-wrap items-center gap-1.5 pt-1.5" data-testid="blast-module-signals">
+            <span class="text-micro text-textMuted">Module tests:</span>
+            {#each blastModules.slice(0, 6) as mod (mod.path)}
+              <span
+                class="rounded border px-1.5 py-0 font-mono text-micro {mod.test_signal === 'changed'
+                  ? 'border-ok/35 text-ok'
+                  : mod.test_signal === 'stale' || mod.test_signal === 'none'
+                    ? 'border-warn/35 text-warn'
+                    : 'border-edge text-textMuted'}"
+                title={`${mod.path}: ${mod.symbols} symbol(s), test signal: ${mod.test_signal}`}
+              >
+                {mod.path || "."}: {mod.test_signal}
+              </span>
+            {/each}
+          </div>
+        {/if}
+
+        {#if unattributedRanges.length > 0}
+          <div
+            class="flex flex-col gap-1 rounded border border-warn/35 bg-warn/10 px-2 py-1.5 text-micro text-warn"
+            data-testid="blast-unattributed-summary"
+          >
+            <div class="flex items-center gap-1.5 font-medium">
+              <AlertTriangle size={11} class="shrink-0" />
+              <span>
+                {unattributedRanges.length} unattributed {unattributedRanges.length === 1 ? "range" : "ranges"} (lower bound)
+              </span>
+            </div>
+            <ul class="flex flex-col gap-0.5 pl-4">
+              {#each unattributedRanges.slice(0, 5) as entry (`${entry.path}:${entry.start_line}:${entry.reason_kind}`)}
+                <li class="flex flex-wrap items-baseline gap-1.5">
+                  <span class="font-mono">{entry.path}:{entry.start_line}{entry.end_line && entry.end_line > entry.start_line ? `-${entry.end_line}` : ""}</span>
+                  <span class="rounded border border-warn/35 px-1 py-0 text-micro">{unattributedBadgeLabel(entry.reason_kind)}</span>
+                  <span class="text-warn/90">{unattributedCalloutText(entry)}</span>
+                </li>
+              {/each}
+              {#if unattributedRanges.length > 5}
+                <li>+{unattributedRanges.length - 5} more unattributed ranges</li>
+              {/if}
+            </ul>
+          </div>
         {/if}
 
         {#if glance.caveats.length > 0}

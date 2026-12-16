@@ -1257,3 +1257,289 @@ export function parseSuspectsPayload(
     },
   };
 }
+
+/**
+ * Maximum number of hunks evaluated in one `cmd_codeintel_hunk_impact` call.
+ * Mirrors `MAX_HUNK_IMPACT_BATCH` in `src-tauri/src/codeintel/blast.rs`.
+ */
+export const MAX_HUNK_IMPACT_BATCH = 32;
+
+export type HunkTestSignal = "changed" | "stale" | "none" | "na" | "unavailable";
+
+export type UnattributedReasonKind =
+  | "outside_every_symbol"
+  | "file_not_indexed"
+  | "no_post_image_lines"
+  | "basis_mismatch"
+  | "beyond_end_of_file"
+  | "content_unavailable";
+
+/** One diff hunk line range sent to `cmd_codeintel_hunk_impact`. */
+export interface CodeintelHunkRange {
+  file_path: string;
+  start_line: number;
+  end_line: number;
+}
+
+/** One symbol a diff hunk landed inside. */
+export interface CodeintelBlastSeed {
+  qualified_name: string;
+  file_path: string;
+  start_line: number;
+  end_line: number;
+  changed_lines: number;
+  deletion_only: boolean;
+}
+
+/** Changed lines that landed outside any indexed symbol or could not be placed. */
+export interface CodeintelBlastUnattributed {
+  path: string;
+  start_line: number;
+  end_line: number | null;
+  reason_kind: UnattributedReasonKind | string;
+  reason: string;
+  nearest_symbol?: string | null;
+  lines_away?: number | null;
+}
+
+/** One symbol reached by the inbound walk from a hunk's seeds. */
+export interface CodeintelBlastImpactedSymbol {
+  qualified_name: string;
+  file_path: string;
+  distance: number;
+}
+
+/** Directory-level roll-up of impacted files and test coverage signal. */
+export interface CodeintelBlastModule {
+  path: string;
+  files: number;
+  symbols: number;
+  nearest_distance: number;
+  changed: boolean;
+  test_signal: HunkTestSignal | string;
+}
+
+/** Test file reachable from the changed seeds. */
+export interface CodeintelBlastTest {
+  path: string;
+  distance: number;
+}
+
+/** Scope metadata explaining what the blast walk examined and any refusals. */
+export interface CodeintelBlastScope {
+  indexed_head: string;
+  change: string;
+  changed_files_count: number;
+  seed_count: number;
+  unattributed_count: number;
+  refusals: string[];
+}
+
+/** Per-hunk blast impact summary returned by `cmd_codeintel_hunk_impact`. */
+export interface CodeintelHunkImpactItem {
+  file_path: string;
+  start_line: number;
+  end_line: number;
+  complete: boolean;
+  seeds: CodeintelBlastSeed[];
+  direct_callers: number;
+  impacted_count: number;
+  impacted: CodeintelBlastImpactedSymbol[];
+  affected_tests: CodeintelBlastTest[];
+  test_signal: HunkTestSignal | string;
+  modules: CodeintelBlastModule[];
+  unattributed: CodeintelBlastUnattributed[];
+  refusals: string[];
+  walk_incomplete?: string | null;
+}
+
+/** Batch response from `cmd_codeintel_hunk_impact`. */
+export interface CodeintelHunkImpactPayload {
+  response: CodeintelResponse<CodeintelHunkImpactItem>;
+  complete: boolean;
+  hunks: CodeintelHunkImpactItem[];
+  impacted: CodeintelBlastImpactedSymbol[];
+  affected_tests: CodeintelBlastTest[];
+  modules: CodeintelBlastModule[];
+  unattributed: CodeintelBlastUnattributed[];
+  scope: CodeintelBlastScope | null;
+}
+
+function nonNegInt(value: unknown, fallback = 0): number {
+  return typeof value === "number" && Number.isFinite(value) ? Math.max(0, Math.trunc(value)) : fallback;
+}
+
+function parseBlastSeed(raw: unknown, command: string): CodeintelBlastSeed {
+  if (!isRecord(raw) || typeof raw.qualified_name !== "string" || typeof raw.file_path !== "string") {
+    throw new Error(`${command} returned a corrupt blast seed`);
+  }
+  return {
+    qualified_name: raw.qualified_name,
+    file_path: raw.file_path,
+    start_line: nonNegInt(raw.start_line),
+    end_line: nonNegInt(raw.end_line),
+    changed_lines: nonNegInt(raw.changed_lines),
+    deletion_only: Boolean(raw.deletion_only),
+  };
+}
+
+function parseBlastImpactedSymbol(raw: unknown, command: string): CodeintelBlastImpactedSymbol {
+  if (!isRecord(raw) || typeof raw.qualified_name !== "string" || typeof raw.file_path !== "string") {
+    throw new Error(`${command} returned a corrupt impacted symbol`);
+  }
+  return {
+    qualified_name: raw.qualified_name,
+    file_path: raw.file_path,
+    distance: nonNegInt(raw.distance),
+  };
+}
+
+function parseBlastTest(raw: unknown, command: string): CodeintelBlastTest {
+  if (!isRecord(raw) || typeof raw.path !== "string") {
+    throw new Error(`${command} returned a corrupt affected test`);
+  }
+  return {
+    path: raw.path,
+    distance: nonNegInt(raw.distance),
+  };
+}
+
+function parseBlastModule(raw: unknown, command: string): CodeintelBlastModule {
+  if (!isRecord(raw) || typeof raw.path !== "string" || typeof raw.test_signal !== "string") {
+    throw new Error(`${command} returned a corrupt blast module`);
+  }
+  return {
+    path: raw.path,
+    files: nonNegInt(raw.files),
+    symbols: nonNegInt(raw.symbols),
+    nearest_distance: nonNegInt(raw.nearest_distance),
+    changed: Boolean(raw.changed),
+    test_signal: raw.test_signal,
+  };
+}
+
+function parseBlastUnattributed(raw: unknown, command: string): CodeintelBlastUnattributed {
+  if (
+    !isRecord(raw) ||
+    typeof raw.path !== "string" ||
+    typeof raw.reason_kind !== "string" ||
+    typeof raw.reason !== "string"
+  ) {
+    throw new Error(`${command} returned a corrupt unattributed entry`);
+  }
+  const endLine =
+    raw.end_line === null || raw.end_line === undefined ? null : nonNegInt(raw.end_line);
+  return {
+    path: raw.path,
+    start_line: nonNegInt(raw.start_line),
+    end_line: endLine,
+    reason_kind: raw.reason_kind,
+    reason: raw.reason,
+    ...(typeof raw.nearest_symbol === "string" ? { nearest_symbol: raw.nearest_symbol } : {}),
+    ...(typeof raw.lines_away === "number" && Number.isFinite(raw.lines_away)
+      ? { lines_away: Math.max(0, Math.trunc(raw.lines_away)) }
+      : {}),
+  };
+}
+
+function parseHunkImpactItem(raw: unknown, command: string): CodeintelHunkImpactItem {
+  if (!isRecord(raw) || typeof raw.file_path !== "string") {
+    throw new Error(`${command} returned a corrupt hunk impact item`);
+  }
+  const seeds = Array.isArray(raw.seeds) ? raw.seeds.map((s) => parseBlastSeed(s, command)) : [];
+  const impacted = Array.isArray(raw.impacted)
+    ? raw.impacted.map((i) => parseBlastImpactedSymbol(i, command))
+    : [];
+  const affected_tests = Array.isArray(raw.affected_tests)
+    ? raw.affected_tests.map((t) => parseBlastTest(t, command))
+    : [];
+  const modules = Array.isArray(raw.modules)
+    ? raw.modules.map((m) => parseBlastModule(m, command))
+    : [];
+  const unattributed = Array.isArray(raw.unattributed)
+    ? raw.unattributed.map((u) => parseBlastUnattributed(u, command))
+    : [];
+  const refusals = Array.isArray(raw.refusals)
+    ? raw.refusals.filter((r): r is string => typeof r === "string")
+    : [];
+  const walkIncomplete =
+    typeof raw.walk_incomplete === "string" ? foldWalkIncomplete(raw.walk_incomplete) : undefined;
+  return {
+    file_path: raw.file_path,
+    start_line: nonNegInt(raw.start_line),
+    end_line: nonNegInt(raw.end_line),
+    complete: Boolean(raw.complete),
+    seeds,
+    direct_callers: nonNegInt(raw.direct_callers),
+    impacted_count: nonNegInt(raw.impacted_count, impacted.length),
+    impacted,
+    affected_tests,
+    test_signal: typeof raw.test_signal === "string" ? raw.test_signal : "unavailable",
+    modules,
+    unattributed,
+    refusals,
+    ...(walkIncomplete ? { walk_incomplete: walkIncomplete } : {}),
+  };
+}
+
+/**
+ * Unwraps and strictly validates a `cmd_codeintel_hunk_impact` payload.
+ *
+ * Preserves `scope: null` when the batch was refused before establishing an
+ * indexed window, and folds `walk_incomplete` at the boundary.
+ */
+export function parseHunkImpactPayload(
+  value: unknown,
+  command = "cmd_codeintel_hunk_impact",
+): CodeintelHunkImpactPayload {
+  if (!isRecord(value)) {
+    throw new Error(`${command} returned no payload`);
+  }
+  const response = parseCodeintelResponse<CodeintelHunkImpactItem>(value.response, command);
+  if (typeof value.complete !== "boolean") {
+    throw new Error(`${command} omitted complete`);
+  }
+  const hunks = Array.isArray(value.hunks)
+    ? value.hunks.map((h) => parseHunkImpactItem(h, command))
+    : [];
+  const impacted = Array.isArray(value.impacted)
+    ? value.impacted.map((i) => parseBlastImpactedSymbol(i, command))
+    : [];
+  const affected_tests = Array.isArray(value.affected_tests)
+    ? value.affected_tests.map((t) => parseBlastTest(t, command))
+    : [];
+  const modules = Array.isArray(value.modules)
+    ? value.modules.map((m) => parseBlastModule(m, command))
+    : [];
+  const unattributed = Array.isArray(value.unattributed)
+    ? value.unattributed.map((u) => parseBlastUnattributed(u, command))
+    : [];
+
+  let scope: CodeintelBlastScope | null = null;
+  if (value.scope !== undefined && value.scope !== null) {
+    if (!isRecord(value.scope)) {
+      throw new Error(`${command} returned a corrupt scope`);
+    }
+    scope = {
+      indexed_head: typeof value.scope.indexed_head === "string" ? value.scope.indexed_head : "",
+      change: typeof value.scope.change === "string" ? value.scope.change : "",
+      changed_files_count: nonNegInt(value.scope.changed_files_count),
+      seed_count: nonNegInt(value.scope.seed_count),
+      unattributed_count: nonNegInt(value.scope.unattributed_count),
+      refusals: Array.isArray(value.scope.refusals)
+        ? value.scope.refusals.filter((r): r is string => typeof r === "string")
+        : [],
+    };
+  }
+
+  return {
+    response,
+    complete: value.complete,
+    hunks,
+    impacted,
+    affected_tests,
+    modules,
+    unattributed,
+    scope,
+  };
+}

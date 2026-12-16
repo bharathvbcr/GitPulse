@@ -18,9 +18,11 @@ use std::path::{Path, PathBuf};
 /// Default token budget for in-process query operations.
 pub mod blast;
 pub use blast::{
-    blast_report, blast_since, CodeintelBlastFile, CodeintelBlastImpactedSymbol,
-    CodeintelBlastModule, CodeintelBlastOwner, CodeintelBlastPayload, CodeintelBlastScope,
-    CodeintelBlastSeed, CodeintelBlastTest, CodeintelBlastUnattributed, MAX_BLAST_DEPTH,
+    blast_report, blast_since, hunk_impact_batch_with_cancel, CodeintelBlastFile,
+    CodeintelBlastImpactedSymbol, CodeintelBlastModule, CodeintelBlastOwner, CodeintelBlastPayload,
+    CodeintelBlastScope, CodeintelBlastSeed, CodeintelBlastTest, CodeintelBlastUnattributed,
+    CodeintelHunkImpactItem, CodeintelHunkImpactPayload, CodeintelHunkRange, MAX_BLAST_DEPTH,
+    MAX_HUNK_IMPACT_BATCH,
 };
 pub mod suspects;
 pub use suspects::{

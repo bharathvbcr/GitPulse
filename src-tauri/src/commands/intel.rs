@@ -141,6 +141,34 @@ pub async fn cmd_codeintel_impact_at_rung(
     .await
 }
 
+/// Line-accurate per-hunk blast radius, affected tests, module test signal,
+/// and unattributed coverage gaps via `dc_regress::blast` in a single batch call.
+///
+/// Runs off-thread with cooperative cancellation so heavy graph walks never
+/// block the Tauri main thread or outlive a file/tab switch.
+#[tauri::command(async)]
+pub async fn cmd_codeintel_hunk_impact(
+    repo_path: String,
+    hunks: Vec<crate::codeintel::CodeintelHunkRange>,
+    head_sha: Option<String>,
+    depth: Option<u32>,
+    cancel_token: Option<String>,
+) -> Result<crate::codeintel::CodeintelHunkImpactPayload, IpcError> {
+    off_thread(move || {
+        let cancel = crate::codeintel::begin_cancellable_query(cancel_token.as_deref());
+        let result = crate::codeintel::hunk_impact_batch_with_cancel(
+            &repo_path,
+            &hunks,
+            head_sha.as_deref(),
+            depth,
+            Some(cancel),
+        );
+        crate::codeintel::finish_cancellable_query(cancel_token.as_deref());
+        Ok(result)
+    })
+    .await
+}
+
 /// Trip an in-flight codeintel walk (file switch / dismiss). Timeout also
 /// trips the same flag; this is the user-driven half.
 #[tauri::command(async)]
