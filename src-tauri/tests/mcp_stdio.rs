@@ -353,6 +353,13 @@ fn a_timed_out_call_leaves_no_git_child_behind() {
         .status_locked()
         .expect("git init")
         .success());
+    // `list_worktrees` answers ordinary repositories in-process via `gix_pool`
+    // without spawning `git`. A malformed `.git/worktrees/<entry>` directory
+    // lacking a `gitdir` file triggers its intentional fallback to
+    // `git worktree list --porcelain -z`, ensuring this test exercises the
+    // hanging `git` child watchdog.
+    std::fs::create_dir_all(repo.path().join(".git/worktrees/fallback"))
+        .expect("create fallback worktree entry");
     // Persist the grant so the out-of-process `gitpulse-mcp` shares the
     // hermetic trust decision.
     let repo_str = repo.path().to_str().expect("utf-8 path");

@@ -387,6 +387,11 @@ fn a_slow_call_does_not_delay_the_answer_to_a_fast_one() {
         .status_locked()
         .unwrap();
     assert!(init.success());
+    // `list_worktrees` answers ordinary repositories in-process via `gix_pool`
+    // without spawning `git worktree`. A malformed `.git/worktrees/<entry>`
+    // directory lacking a `gitdir` file triggers its intentional fallback to
+    // `git worktree list --porcelain -z`, ensuring the slow `git` wrapper runs.
+    std::fs::create_dir_all(repo.join(".git/worktrees/fallback")).unwrap();
     let wrapper_dir = fixture.path().join("bin");
     std::fs::create_dir_all(&wrapper_dir).unwrap();
     let orig_path = std::env::var_os("PATH").unwrap_or_default();
