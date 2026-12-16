@@ -27,6 +27,10 @@ gui = [
     "dep:rfd",
     "dep:wry",
 ]
+# Opt-in research prototype: deterministic behavioral loop & drift detector
+# in `waylode-hook` (docs/research/002-agent-loop-and-drift-detection.md).
+# Excluded from `default` and release builds until promoted.
+research-loop-drift-guard = []
 
 [lib]
 name = "waylode_lib"

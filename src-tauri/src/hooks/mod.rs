@@ -62,6 +62,8 @@ mod heavy_commands;
 pub mod lease_env;
 #[cfg(unix)]
 pub mod lease_wrapper;
+#[cfg(feature = "research-loop-drift-guard")]
+pub mod loop_drift_guard;
 pub mod permission_bridge;
 
 /// Whether `program args` is a build that takes a build slot: the one reading
@@ -240,6 +242,10 @@ pub fn read_for(
 /// Whether a `notify` for `argument` has anything to read stdin for. See
 /// [`read_for`].
 fn notify_wants_input(argument: Option<&str>) -> bool {
+    #[cfg(feature = "research-loop-drift-guard")]
+    if argument == Some("tool_finished") && loop_drift_guard::is_enabled() {
+        return true;
+    }
     match argument.and_then(crate::alerts::bridge::event) {
         None => false,
         Some(event) => event.role == crate::alerts::bridge::Role::Banner || session_env().is_some(),
@@ -398,6 +404,10 @@ pub struct HookInput {
     /// Raw `tool_input` (or Antigravity `toolCall.args`) JSON value preserved
     /// verbatim for canonical SHA-256 hashing in [`permission_bridge`].
     pub raw_tool_input: Option<Value>,
+    /// Raw `tool_response` (or `toolResponse`) JSON value, compiled only for
+    /// the opt-in `research-loop-drift-guard` prototype.
+    #[cfg(feature = "research-loop-drift-guard")]
+    pub raw_tool_response: Option<Value>,
     /// All workspace paths reported by the host (`workspacePaths`,
     /// `workspace_roots`, or `workspaceRoots`), deduplicated and bounded.
     pub workspace_paths: Vec<String>,
@@ -529,6 +539,11 @@ impl HookInput {
             worktree_path: string_at(Some(value), "worktree_path"),
             discard_changes: value.get("discard_changes").and_then(Value::as_bool) == Some(true),
             raw_tool_input: tool_input.or(tool_args).cloned(),
+            #[cfg(feature = "research-loop-drift-guard")]
+            raw_tool_response: value
+                .get("tool_response")
+                .or_else(|| value.get("toolResponse"))
+                .cloned(),
             workspace_paths: collect_workspace_roots(value),
         }
     }
@@ -5749,7 +5764,7 @@ pub fn dispatch(
     argument: Option<&str>,
     input: &HookInput,
 ) -> Result<HookOutput, HookError> {
-    match subcommand {
+    let result = match subcommand {
         "collision-guard" => Ok(run_collision_guard(input)),
         "command-gate" => Ok(run_command_gate(input)),
         "session-brief" => Ok(run_session_brief(input)),
@@ -5770,7 +5785,22 @@ pub fn dispatch(
             SUBCOMMANDS.join(", ")
         )
         .into()),
-    }
+    };
+    #[cfg(feature = "research-loop-drift-guard")]
+    let result = match result {
+        Ok(output) => Ok(loop_drift_guard::observe_and_attach(
+            subcommand, input, output,
+        )),
+        Err(error) if diagnostic(&error).exit_code == 0 => {
+            if let Some(advisory) = loop_drift_guard::observe_on_silent_error(subcommand, input) {
+                Ok(advisory)
+            } else {
+                Err(error)
+            }
+        }
+        Err(error) => Err(error),
+    };
+    result
 }
 
 /* ── peer-inbox & stop-or-notify ─────────────────────────────────────────── */
