@@ -98,20 +98,11 @@ pub async fn cmd_docs_graph(
     .await
 }
 
-/// Link-preserving markdown rename: `git mv` + staged `rewrite_links_in` edits.
-#[tauri::command(async)]
-pub async fn cmd_docs_rename(
-    repo_path: String,
-    from: String,
-    to: String,
-) -> Result<Guarded<crate::docs::DocRenameOutcome>, IpcError> {
-    off_thread(move || docs_rename_guarded(&repo_path, &from, &to)).await
-}
-
-/// The body of [`cmd_docs_rename`]. Every path the rename will write is judged
-/// with the move, before the move: one blocked path refuses the whole rename,
-/// so a note the task may not touch is never rewritten behind a verdict that
-/// only looked at the `git mv` line.
+/// Guarded link-preserving markdown rename helper kept for backend tests.
+/// Every path the rename will write is judged with the move, before the move:
+/// one blocked path refuses the whole rename, so a note the task may not touch
+/// is never rewritten behind a verdict that only looked at the `git mv` line.
+#[cfg(test)]
 pub(super) fn docs_rename_guarded(
     repo_path: &str,
     from: &str,

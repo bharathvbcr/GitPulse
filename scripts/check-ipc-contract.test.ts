@@ -414,8 +414,10 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // cmd_workspace_import_preview. 416 + 49 = 465.
     // 473 with the crash dialog's eight commands: pending, resolve, preflight,
     // post, comment, bundle, and the two safe-mode ones.
+    // 472 after removing unused cmd_docs_rename Tauri IPC handler (backend
+    // docs::rename_doc remains intact).
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(473);
+    expect(found.size).toBe(472);
     for (const isoCmd of [
       "cmd_isolation_probe_backends",
       "cmd_isolation_audit_devcontainer",
@@ -624,5 +626,88 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     expect(text).toContain("missing workbench methods:");
     expect(text).toContain("orphaned workbench methods:");
     expect(text).toContain("unimplemented workbench methods:");
+    expect(text).toContain("unwired workbench consumer modules:");
+    expect(drift.violations.some((v) => v.startsWith("workbench-unwired:"))).toBe(true);
+  });
+
+  it("fails when a registered command is only called by an exported wrapper with zero production importers", async () => {
+    const dir = await makeTempDir("unreachable-wrapper");
+    const srcDir = path.join(dir, "src-tauri", "src");
+    const frontend = path.join(dir, "src");
+    await mkdir(srcDir, { recursive: true });
+    await mkdir(frontend, { recursive: true });
+    await writeFile(
+      path.join(srcDir, "lib.rs"),
+      "fn main() {\n  tauri::generate_handler![commands::cmd_live, commands::cmd_dead_wrapper];\n}\n",
+    );
+    await writeFile(
+      path.join(srcDir, "commands.rs"),
+      "#[tauri::command]\npub fn cmd_live() {}\n#[tauri::command]\npub fn cmd_dead_wrapper() {}\n",
+    );
+    await writeFile(
+      path.join(frontend, "client.ts"),
+      [
+        'import { invoke } from "@tauri-apps/api/core";',
+        'export async function callLive() { return invoke("cmd_live"); }',
+        'export async function callDeadWrapper() { return invoke("cmd_dead_wrapper"); }',
+      ].join("\n"),
+    );
+    await writeFile(
+      path.join(frontend, "Panel.svelte"),
+      '<script lang="ts">\nimport { callLive } from "./client";\nvoid callLive();\n</script>\n',
+    );
+
+    const libPath = path.join(srcDir, "lib.rs");
+    const failed = runContractCheck({ libPath, srcDirs: [frontend] });
+    expect(failed.ok).toBe(false);
+    expect(failed.unreachable).toHaveLength(1);
+    expect(failed.unreachable[0]?.command).toBe("cmd_dead_wrapper");
+    expect(failed.unreachable[0]?.wrapper).toBe("callDeadWrapper");
+    expect(failed.violations.join(" ")).toContain("cmd_dead_wrapper");
+    expect(formatReport(failed, "lib.rs")).toContain("unreachable commands:");
+
+    // Also fails via CLI exit code 1.
+    const cliFail = await runScript(["--lib", libPath, "--src", frontend]);
+    expect(cliFail.code).toBe(1);
+    expect(cliFail.stdout).toContain("cmd_dead_wrapper");
+    expect(cliFail.stdout).toContain("unreachable commands:");
+
+    // Wiring the exported wrapper into Panel.svelte makes the contract pass.
+    await writeFile(
+      path.join(frontend, "Panel.svelte"),
+      '<script lang="ts">\nimport { callLive, callDeadWrapper } from "./client";\nvoid callLive();\nvoid callDeadWrapper();\n</script>\n',
+    );
+    const passed = runContractCheck({ libPath, srcDirs: [frontend] });
+    expect(passed.ok).toBe(true);
+    expect(passed.unreachable).toEqual([]);
+  });
+
+  it("fails when an exported invoke() wrapper lives in a module with zero production importers", async () => {
+    const dir = await makeTempDir("unimported-module");
+    const srcDir = path.join(dir, "src-tauri", "src");
+    const frontend = path.join(dir, "src");
+    await mkdir(srcDir, { recursive: true });
+    await mkdir(frontend, { recursive: true });
+    await writeFile(
+      path.join(srcDir, "lib.rs"),
+      "fn main() {\n  tauri::generate_handler![commands::cmd_orphan_module];\n}\n",
+    );
+    await writeFile(
+      path.join(srcDir, "commands.rs"),
+      "#[tauri::command]\npub fn cmd_orphan_module() {}\n",
+    );
+    await writeFile(
+      path.join(frontend, "deadClient.ts"),
+      'import { invoke } from "@tauri-apps/api/core";\nexport async function runDead() { return invoke("cmd_orphan_module"); }\n',
+    );
+
+    const result = runContractCheck({
+      libPath: path.join(srcDir, "lib.rs"),
+      srcDirs: [frontend],
+    });
+    expect(result.ok).toBe(false);
+    expect(result.unreachable).toHaveLength(1);
+    expect(result.unreachable[0]?.command).toBe("cmd_orphan_module");
+    expect(result.unreachable[0]?.reason).toContain("0 production importers");
   });
 });

@@ -1,16 +1,21 @@
 <script lang="ts">
-  import { ArrowLeft, Filter, History, RefreshCw, ShieldAlert } from "@lucide/svelte";
+  import { ArrowLeft, Filter, History, RefreshCw, RotateCcw, ShieldAlert, X } from "@lucide/svelte";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { describeError } from "../ui/copy/describeFailure";
   import { shortHash } from "../format";
+  import Checkbox from "./Checkbox.svelte";
   import UnifiedPatchView from "./UnifiedPatchView.svelte";
   import {
     diffTurnCheckpoint,
     filterTurnCheckpoints,
     formatOmissionSummary,
     formatRelativeTurnTime,
+    formatRestoreNotice,
+    isDirtyWorktreeRestoreError,
     listTurnCheckpoints,
+    restoreTurnCheckpoint,
     totalOmittedFiles,
+    type RestoreNotice,
     type TurnCheckpointDiff,
     type TurnCheckpointList,
     type TurnCheckpointSummary,
@@ -33,8 +38,16 @@
   let diffLoading = $state(false);
   let diffError = $state<string | null>(null);
 
+  let confirmingRestore = $state(false);
+  let forceOverwrite = $state(false);
+  let restoring = $state(false);
+  let restoreError = $state<string | null>(null);
+  let restoreNeedsForce = $state(false);
+  let restoreNotice = $state<RestoreNotice | null>(null);
+
   let listGuard: AsyncGuard | null = null;
   let diffGuard: AsyncGuard | null = null;
+  let restoreGuard: AsyncGuard | null = null;
 
   const filtered = $derived(filterTurnCheckpoints(listData?.entries ?? [], query));
 
@@ -98,8 +111,53 @@
     }
   }
 
+  function resetRestorePrompt() {
+    restoreGuard?.cancel();
+    confirmingRestore = false;
+    forceOverwrite = false;
+    restoring = false;
+    restoreError = null;
+    restoreNeedsForce = false;
+  }
+
+  function openRestoreConfirm() {
+    restoreError = null;
+    restoreNeedsForce = false;
+    forceOverwrite = false;
+    confirmingRestore = true;
+  }
+
+  async function executeRestore(force: boolean) {
+    if (!repoPath || !selected || restoring) return;
+    const target = selected;
+    restoreGuard?.cancel();
+    const guard = createAsyncGuard();
+    restoreGuard = guard;
+    restoring = true;
+    restoreError = null;
+    restoreNeedsForce = false;
+    try {
+      const result = await restoreTurnCheckpoint(repoPath, target.ref_name, { force });
+      if (!guard.isLive()) return;
+      restoreNotice = formatRestoreNotice(result, target.omissions);
+      confirmingRestore = false;
+      forceOverwrite = false;
+      await refresh();
+    } catch (err) {
+      if (!guard.isLive()) return;
+      restoreError = describeError(err, "history");
+      if (!force && isDirtyWorktreeRestoreError(err)) {
+        restoreNeedsForce = true;
+      }
+    } finally {
+      if (guard.isLive()) restoring = false;
+    }
+  }
+
   function selectTurn(entry: TurnCheckpointSummary) {
     selected = entry;
+    resetRestorePrompt();
+    restoreNotice = null;
     const hasPrev = previousIdFor(entry.id) !== null;
     againstPrevious = hasPrev;
     diffData = null;
@@ -113,6 +171,7 @@
 
   function backToList() {
     diffGuard?.cancel();
+    resetRestorePrompt();
     selected = null;
     diffData = null;
     diffError = null;
@@ -126,11 +185,13 @@
   $effect(() => {
     void repoPath;
     backToList();
+    restoreNotice = null;
     listData = null;
     void refresh();
     return () => {
       listGuard?.cancel();
       diffGuard?.cancel();
+      restoreGuard?.cancel();
     };
   });
 
@@ -140,7 +201,11 @@
       if (event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
-        backToList();
+        if (confirmingRestore) {
+          resetRestorePrompt();
+        } else {
+          backToList();
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown, true);
@@ -157,16 +222,119 @@
         <ArrowLeft size={11} />
         <span>Turns</span>
       </button>
-      <span class="font-mono text-micro text-textMuted truncate">
-        {#if diffData}
-          {shortHash(diffData.base_commit)} → {shortHash(diffData.commit)}
-        {:else}
-          {shortHash(selected.commit)}
-        {/if}
-      </span>
+      <div class="flex items-center gap-1.5 min-w-0">
+        <span class="font-mono text-micro text-textMuted truncate">
+          {#if diffData}
+            {shortHash(diffData.base_commit)} → {shortHash(diffData.commit)}
+          {:else}
+            {shortHash(selected.commit)}
+          {/if}
+        </span>
+        <button
+          type="button"
+          class="gp-btn text-micro! shrink-0"
+          data-size="sm"
+          disabled={restoring}
+          onclick={openRestoreConfirm}
+        >
+          <RotateCcw size={11} />
+          <span>Restore</span>
+        </button>
+      </div>
     </div>
 
     <div class="flex-1 min-h-0 overflow-y-auto p-2 space-y-2">
+      {#if restoreNotice}
+        <div
+          class="gp-notice space-y-1"
+          data-tone={restoreNotice.partialWarning ? "warn" : "ok"}
+          role="status"
+        >
+          <div class="flex items-start justify-between gap-1.5">
+            <span>{restoreNotice.summary}</span>
+            <button
+              type="button"
+              class="gp-icon-btn shrink-0"
+              aria-label="Dismiss restore notice"
+              onclick={() => { restoreNotice = null; }}
+            >
+              <X size={11} />
+            </button>
+          </div>
+          {#if restoreNotice.partialWarning}
+            <div class="text-micro text-textMuted">{restoreNotice.partialWarning}</div>
+          {/if}
+        </div>
+      {/if}
+
+      {#if restoreError}
+        <div class="gp-notice space-y-1.5" data-tone="danger" role="alert">
+          <div>{restoreError}</div>
+          {#if restoreNeedsForce}
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              disabled={restoring}
+              onclick={() => void executeRestore(true)}
+            >
+              Overwrite uncommitted changes and retry
+            </button>
+          {/if}
+        </div>
+      {/if}
+
+      {#if confirmingRestore}
+        {@const omissionNotes = formatOmissionSummary(selected.omissions)}
+        <div class="gp-notice space-y-2" data-tone="warn" role="region" aria-label="Confirm checkpoint restore">
+          <div class="font-medium text-text">
+            Restore working tree to {shortHash(selected.commit)}?
+          </div>
+          <div class="text-micro text-textMuted">
+            Resets tracked files and index to this turn while keeping HEAD on its branch. An undo snapshot is recorded before changes apply.
+          </div>
+          {#if omissionNotes.length > 0 || totalOmittedFiles(selected.omissions) > 0 || selected.omissions.wholesale}
+            <div class="space-y-0.5 text-micro">
+              <div class="flex items-center gap-1 font-medium text-text">
+                <ShieldAlert size={12} class="text-warn shrink-0" />
+                <span>Omitted files will not be restored</span>
+              </div>
+              {#each omissionNotes as note (note)}
+                <div class="text-textMuted">{note}</div>
+              {/each}
+            </div>
+          {/if}
+          <Checkbox
+            label="Overwrite uncommitted local changes"
+            checked={forceOverwrite}
+            disabled={restoring}
+            onchange={(next) => {
+              forceOverwrite = next;
+            }}
+          />
+          <div class="flex items-center gap-1.5">
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              data-tone="primary"
+              disabled={restoring}
+              onclick={() => void executeRestore(forceOverwrite)}
+            >
+              {restoring ? "Restoring…" : "Confirm restore"}
+            </button>
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              disabled={restoring}
+              onclick={resetRestorePrompt}
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      {/if}
       <div class="space-y-1">
         <div class="font-medium text-text break-words">{selected.label || selected.id}</div>
         <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-micro font-mono text-textMuted">

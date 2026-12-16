@@ -101,6 +101,18 @@ export function ungrantedCommands(capabilitiesPath, registered, invoked) {
  */
 export const ORPHAN_ALLOWLIST = Object.freeze({});
 
+/**
+ * Multiplexed `hostRequest()` consumer modules intentionally kept unwired in
+ * the UI today. Any NEW unwired `hostRequest()` consumer module fails the
+ * check, and any entry that gains a production importer fails as stale.
+ */
+export const HOST_WORKBENCH_UNWIRED_ALLOWLIST = Object.freeze({
+  "src/lib/workbench/githubSync.ts":
+    "Typed hostRequest client for github_sync.* and outbox.* pending UI surface wiring; listed so no new unwired hostRequest module can land silently.",
+  "src/lib/workbench/workQueue.ts":
+    "Typed hostRequest client for queue.* pending UI surface wiring; listed so no new unwired hostRequest module can land silently.",
+});
+
 // "coverage" is deliberately absent: src/lib/coverage holds production invoke
 // sites, while vitest's coverage/ output lives at the repo root, which is
 // never a scan root.
@@ -566,6 +578,253 @@ export function scanHostRequestCallSites(files) {
 }
 
 /**
+ * Build a static relative-import graph across production frontend files.
+ * Tracks `import ... from`, `export ... from`, and dynamic `import("./...")`.
+ *
+ * @param {string[]} files
+ * @returns {{
+ *   contents: Map<string, string>,
+ *   importersOf: Map<string, Set<string>>,
+ *   starReexportersOf: Map<string, Set<string>>,
+ * }}
+ */
+function buildProductionImportGraph(files) {
+  const byResolved = new Map(files.map((file) => [path.resolve(file), file]));
+  /** @type {Map<string, string>} */
+  const contents = new Map();
+  /** @type {Map<string, Set<string>>} */
+  const importersOf = new Map();
+  /** @type {Map<string, Set<string>>} */
+  const starReexportersOf = new Map();
+
+  const staticImportRe = /(?:from|import)\s+(['"])(\.[^'"\n]+)\1/g;
+  const dynamicImportRe = /\bimport\s*\(\s*(['"])(\.[^'"\n]+)\1\s*\)/g;
+  const starReexportRe = /\bexport\s+\*\s+(?:as\s+[A-Za-z_$][\w$]*\s+)?from\s+(['"])(\.[^'"\n]+)\1/g;
+
+  /**
+   * @param {string} importer
+   * @param {string} spec
+   * @returns {string | null}
+   */
+  const resolveRelative = (importer, spec) => {
+    const base = path.resolve(path.dirname(importer), spec);
+    for (const candidate of [
+      base,
+      `${base}.ts`,
+      `${base}.svelte`,
+      path.join(base, "index.ts"),
+    ]) {
+      const resolved = byResolved.get(candidate);
+      if (resolved && path.resolve(resolved) !== path.resolve(importer)) {
+        return repoRelative(resolved);
+      }
+    }
+    return null;
+  };
+
+  for (const importer of files) {
+    const relImporter = repoRelative(importer);
+    const content = readFileSync(importer, "utf8");
+    contents.set(relImporter, content);
+
+    for (const re of [staticImportRe, dynamicImportRe]) {
+      for (const match of content.matchAll(re)) {
+        const targetRel = resolveRelative(importer, match[2]);
+        if (!targetRel) continue;
+        let set = importersOf.get(targetRel);
+        if (!set) {
+          set = new Set();
+          importersOf.set(targetRel, set);
+        }
+        set.add(relImporter);
+      }
+    }
+
+    for (const match of content.matchAll(starReexportRe)) {
+      const targetRel = resolveRelative(importer, match[1]);
+      if (!targetRel) continue;
+      let set = starReexportersOf.get(targetRel);
+      if (!set) {
+        set = new Set();
+        starReexportersOf.set(targetRel, set);
+      }
+      set.add(relImporter);
+    }
+  }
+
+  return { contents, importersOf, starReexportersOf };
+}
+
+/**
+ * Find the enclosing top-level exported wrapper name for an `invoke()` site in
+ * a `.ts` module, or `null` when the call is not inside an exported function or
+ * arrow-function/const wrapper.
+ *
+ * @param {string[]} lines
+ * @param {number} lineNo 1-indexed line number of the invoke call
+ * @returns {string | null}
+ */
+function enclosingExportedWrapperName(lines, lineNo) {
+  for (let i = lineNo - 1; i >= 0; i -= 1) {
+    const line = lines[i];
+    const fnMatch = /^export\s+(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\b/.exec(line);
+    if (fnMatch) return fnMatch[1];
+    const constMatch = /^export\s+(?:const|let|var)\s+([A-Za-z_$][\w$]*)\b/.exec(line);
+    if (constMatch) return constMatch[1];
+    // Hit a top-level closing brace or a non-exported top-level declaration:
+    // the invoke site does not belong to an earlier exported wrapper.
+    if (/^\}/.test(line) && i < lineNo - 1) return null;
+    if (/^(?:async\s+)?function\s+/.test(line)) return null;
+    if (/^(?:const|let|var)\s+/.test(line)) return null;
+  }
+  return null;
+}
+
+/**
+ * Verify that every registered command invoked by production `.ts` wrappers has
+ * at least one statically reachable production caller.
+ *
+ * A call site is reachable if:
+ *   - it lives in a `.svelte` component that is imported (or is a root/single
+ *     entry component) or in a top-level non-exported script call (e.g. `main.ts`
+ *     or single-file test fixtures), OR
+ *   - it lives inside an exported wrapper `NAME` in module `M` where `M` has a
+ *     non-self production importer AND either `NAME` is referenced elsewhere in
+ *     `M` (e.g. default dependency/store wiring) or referenced by a production
+ *     importer of `M` (including `export * from` barrel re-exports).
+ *
+ * @param {string[]} files
+ * @param {Map<string, Array<{ file: string, line: number }>>} invoked
+ * @param {Map<string, { raw: string, line: number }>} registered
+ * @returns {{
+ *   unreachable: Array<{ command: string, file: string, line: number, wrapper: string | null, reason: string }>,
+ * }}
+ */
+export function scanInvokeReachability(files, invoked, registered) {
+  const { contents, importersOf, starReexportersOf } = buildProductionImportGraph(files);
+
+  /**
+   * Collect all production modules that directly import `targetRel` or import
+   * it transitively through `export * from` barrels.
+   *
+   * @param {string} targetRel
+   * @returns {Set<string>}
+   */
+  const transitiveImporters = (targetRel) => {
+    /** @type {Set<string>} */
+    const visited = new Set();
+    /** @type {Set<string>} */
+    const expandedBarrels = new Set([targetRel]);
+    /** @type {string[]} */
+    const queue = [targetRel];
+    while (queue.length > 0) {
+      const current = queue.shift();
+      if (!current) continue;
+      const direct = importersOf.get(current);
+      if (direct) {
+        for (const imp of direct) {
+          visited.add(imp);
+        }
+      }
+      const barrels = starReexportersOf.get(current);
+      if (barrels) {
+        for (const barrel of barrels) {
+          visited.add(barrel);
+          if (!expandedBarrels.has(barrel)) {
+            expandedBarrels.add(barrel);
+            queue.push(barrel);
+          }
+        }
+      }
+    }
+    visited.delete(targetRel);
+    return visited;
+  };
+
+  /** @type {Array<{ command: string, file: string, line: number, wrapper: string | null, reason: string }>} */
+  const unreachable = [];
+
+  for (const command of [...invoked.keys()].sort()) {
+    if (!registered.has(command)) continue;
+    if (Object.hasOwn(ORPHAN_ALLOWLIST, command)) continue;
+    const sites = invoked.get(command) ?? [];
+    if (sites.length === 0) continue;
+
+    let hasReachableSite = false;
+    /** @type {{ command: string, file: string, line: number, wrapper: string | null, reason: string } | null} */
+    let firstFailure = null;
+
+    for (const site of sites) {
+      const content = contents.get(site.file);
+      if (content === undefined) {
+        hasReachableSite = true;
+        break;
+      }
+      if (site.file.endsWith(".svelte")) {
+        hasReachableSite = true;
+        break;
+      }
+      const lines = content.split("\n");
+      const wrapper = enclosingExportedWrapperName(lines, site.line);
+      if (!wrapper) {
+        // Non-exported helper or top-level statement (e.g. main.ts or fixture).
+        hasReachableSite = true;
+        break;
+      }
+
+      const importers = transitiveImporters(site.file);
+      if (importers.size === 0) {
+        firstFailure ??= {
+          command,
+          file: site.file,
+          line: site.line,
+          wrapper,
+          reason: `exported wrapper "${wrapper}" is in a module with 0 production importers`,
+        };
+        continue;
+      }
+
+      const identRe = new RegExp(`\\b${escapeRegex(wrapper)}\\b`, "g");
+      const sameFileMatches = [...content.matchAll(identRe)].length;
+      if (sameFileMatches > 1) {
+        // Referenced internally inside an imported production module (e.g. default
+        // store fetcher or internal helper wired into another export).
+        hasReachableSite = true;
+        break;
+      }
+
+      let importedByCaller = false;
+      for (const imp of importers) {
+        const impContent = contents.get(imp);
+        if (impContent && identRe.test(impContent)) {
+          importedByCaller = true;
+          break;
+        }
+        identRe.lastIndex = 0;
+      }
+      if (importedByCaller) {
+        hasReachableSite = true;
+        break;
+      }
+
+      firstFailure ??= {
+        command,
+        file: site.file,
+        line: site.line,
+        wrapper,
+        reason: `exported wrapper "${wrapper}" has 0 production callers`,
+      };
+    }
+
+    if (!hasReachableSite && firstFailure) {
+      unreachable.push(firstFailure);
+    }
+  }
+
+  return { unreachable };
+}
+
+/**
  * Resolve which production modules calling `hostRequest()` have at least one
  * non-self production importer, so unwired sub-command wrappers are surfaced
  * explicitly rather than hidden behind `cmd_workbench_request`'s single call.
@@ -578,30 +837,7 @@ export function scanHostRequestCallSites(files) {
  * }}
  */
 export function scanHostRequestConsumerReachability(files, invoked) {
-  const byResolved = new Map(files.map((file) => [path.resolve(file), file]));
-  /** @type {Set<string>} */
-  const importedModules = new Set();
-  const importRe = /(?:from|import)\s+(['"])(\.[^'"\n]+)\1/g;
-
-  for (const importer of files) {
-    const content = readFileSync(importer, "utf8");
-    const dir = path.dirname(importer);
-    for (const match of content.matchAll(importRe)) {
-      const spec = match[2];
-      const base = path.resolve(dir, spec);
-      for (const candidate of [
-        base,
-        `${base}.ts`,
-        `${base}.svelte`,
-        path.join(base, "index.ts"),
-      ]) {
-        const resolved = byResolved.get(candidate);
-        if (resolved && path.resolve(resolved) !== path.resolve(importer)) {
-          importedModules.add(repoRelative(resolved));
-        }
-      }
-    }
-  }
+  const { importersOf } = buildProductionImportGraph(files);
 
   /** @type {Array<{ method: string, file: string }>} */
   const unwiredConsumerMethods = [];
@@ -609,7 +845,7 @@ export function scanHostRequestConsumerReachability(files, invoked) {
   const unwiredModules = new Set();
   for (const method of [...invoked.keys()].sort()) {
     const sites = invoked.get(method) ?? [];
-    const hasWiredSite = sites.some((site) => importedModules.has(site.file));
+    const hasWiredSite = sites.some((site) => (importersOf.get(site.file)?.size ?? 0) > 0);
     if (!hasWiredSite && sites.length > 0) {
       unwiredConsumerMethods.push({ method, file: sites[0].file });
       for (const site of sites) unwiredModules.add(site.file);
@@ -699,6 +935,7 @@ export function runContractCheck({ libPath, srcDirs, capabilitiesPath = capabili
     registered,
     invoked,
   );
+  const { unreachable } = scanInvokeReachability(files, invoked, registered);
 
   /** @type {string[]} */
   const violations = [];
@@ -719,6 +956,11 @@ export function runContractCheck({ libPath, srcDirs, capabilitiesPath = capabili
     const site = registered.get(name);
     violations.push(
       `orphan: "${name}" is registered (${repoRelative(libPath)}:${site?.line}) but no frontend caller exists`,
+    );
+  }
+  for (const item of unreachable) {
+    violations.push(
+      `unreachable: "${item.command}" at ${item.file}:${item.line} (${item.reason})`,
     );
   }
   for (const name of staleAllowlist) {
@@ -795,6 +1037,25 @@ export function runContractCheck({ libPath, srcDirs, capabilitiesPath = capabili
     for (const review of hostCalls.manualReviews) {
       violations.push(`workbench-manual-review: ${review.file}:${review.line} ${review.detail}`);
     }
+    const consumerRelSet = new Set(consumerFiles.map((file) => repoRelative(file)));
+    for (const mod of unwiredConsumerModules) {
+      if (!Object.hasOwn(HOST_WORKBENCH_UNWIRED_ALLOWLIST, mod)) {
+        const methods = unwiredConsumerMethods
+          .filter((entry) => entry.file === mod)
+          .map((entry) => entry.method)
+          .join(", ");
+        violations.push(
+          `workbench-unwired: "${mod}" invokes hostRequest() (${methods}) but has 0 production importers`,
+        );
+      }
+    }
+    for (const allowedMod of Object.keys(HOST_WORKBENCH_UNWIRED_ALLOWLIST)) {
+      if (consumerRelSet.has(allowedMod) && !unwiredConsumerModules.includes(allowedMod)) {
+        violations.push(
+          `workbench-allowlist: "${allowedMod}" is listed in HOST_WORKBENCH_UNWIRED_ALLOWLIST but now has production importers`,
+        );
+      }
+    }
 
     hostWorkbench = {
       source: hostRel,
@@ -819,6 +1080,7 @@ export function runContractCheck({ libPath, srcDirs, capabilitiesPath = capabili
     productionFiles: files.length,
     missing,
     orphans,
+    unreachable,
     allowedOrphans,
     staleAllowlist,
     ungranted,
@@ -845,6 +1107,11 @@ export function formatReport(result, libLabel) {
       label: "orphaned handlers",
       value: String(result.orphans.length),
       note: "registered, never invoked, NOT allowlisted",
+    },
+    {
+      label: "unreachable commands",
+      value: String((result.unreachable ?? []).length),
+      note: "invoked only from exported wrappers with 0 production callers",
     },
     { label: "missing commands", value: String(result.missing.length), note: "invoked, never registered" },
     {
@@ -904,6 +1171,10 @@ export function formatReport(result, libLabel) {
   };
   detail("missing commands", result.missing);
   detail("orphaned handlers", result.orphans);
+  detail(
+    "unreachable commands",
+    (result.unreachable ?? []).map((u) => `${u.command} (${u.file}:${u.line} — ${u.reason})`),
+  );
   detail("ungranted commands", result.ungranted ?? []);
   detail("manual-review sites", result.manualReviews.map((r) => `${r.file}:${r.line} ${r.detail}`));
   detail("annotated but never registered", result.unregistered ?? []);
@@ -912,6 +1183,10 @@ export function formatReport(result, libLabel) {
     detail("orphaned workbench methods", hw.orphans);
     detail("unimplemented workbench methods", hw.unimplemented ?? []);
     detail("workbench manual-review sites", hw.manualReviews.map((r) => `${r.file}:${r.line} ${r.detail}`));
+    detail(
+      "unwired workbench consumer modules",
+      hw.unwiredConsumerModules.filter((mod) => !Object.hasOwn(HOST_WORKBENCH_UNWIRED_ALLOWLIST, mod)),
+    );
   }
   // Anything else the check objected to. Without this a failing run printed
   // "FAIL: IPC contract violated." and nothing else — the reason was only ever
@@ -920,7 +1195,7 @@ export function formatReport(result, libLabel) {
     "other violations",
     (result.violations ?? []).filter(
       (v) =>
-        !/^(missing|orphan|unregistered|ungranted|workbench-missing|workbench-orphan|workbench-unimplemented|workbench-manual-review):/.test(
+        !/^(missing|orphan|unreachable|unregistered|ungranted|workbench-missing|workbench-orphan|workbench-unimplemented|workbench-manual-review|workbench-unwired):/.test(
           v,
         ),
     ),

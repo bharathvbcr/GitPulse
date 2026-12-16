@@ -130,11 +130,3 @@ export function docsGraph(
     folder: opts?.folder ?? null,
   });
 }
-
-export function docsRename(
-  repoPath: string,
-  from: string,
-  to: string,
-): Promise<{ policy: unknown; output: DocRenameOutcome }> {
-  return invoke("cmd_docs_rename", { repoPath, from, to });
-}

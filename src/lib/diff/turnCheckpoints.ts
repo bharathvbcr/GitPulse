@@ -160,6 +160,45 @@ export function filterTurnCheckpoints(
   );
 }
 
+export function isDirtyWorktreeRestoreError(err: unknown): boolean {
+  const message =
+    typeof err === "string"
+      ? err
+      : err && typeof err === "object" && "message" in err && typeof err.message === "string"
+        ? err.message
+        : "";
+  const lower = message.toLowerCase();
+  return (
+    lower.includes("uncommitted changes") ||
+    lower.includes("working tree became dirty") ||
+    lower.includes("force=true")
+  );
+}
+
+export interface RestoreNotice {
+  summary: string;
+  partialWarning: string | null;
+}
+
+export function formatRestoreNotice(
+  result: TurnCheckpointRestore,
+  omissions: Omissions,
+): RestoreNotice {
+  const shortCommit = result.commit.slice(0, 7);
+  const branchSuffix = result.branch ? ` on ${result.branch}` : "";
+  const forcedSuffix = result.forced ? " (overwrote local changes)" : "";
+  const summary = `Restored working tree to ${shortCommit}${branchSuffix}${forcedSuffix}. Undo snapshot #${result.op_snapshot_seq} recorded.`;
+
+  const notes = formatOmissionSummary(omissions);
+  const omittedCount = totalOmittedFiles(omissions);
+  const partialWarning =
+    notes.length > 0 || omittedCount > 0 || omissions.wholesale
+      ? `Partial checkpoint: ${notes.join("; ")}. Omitted files were not included in this snapshot.`
+      : null;
+
+  return { summary, partialWarning };
+}
+
 export function formatRelativeTurnTime(
   epochSeconds: number,
   nowSeconds = Math.floor(Date.now() / 1000),

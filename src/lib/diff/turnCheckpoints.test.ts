@@ -11,10 +11,13 @@ import {
   filterTurnCheckpoints,
   formatOmissionSummary,
   formatRelativeTurnTime,
+  formatRestoreNotice,
+  isDirtyWorktreeRestoreError,
   listTurnCheckpoints,
   restoreTurnCheckpoint,
   totalOmittedFiles,
   type Omissions,
+  type TurnCheckpointRestore,
   type TurnCheckpointSummary,
 } from "./turnCheckpoints";
 
@@ -132,5 +135,48 @@ describe("turnCheckpoints helpers", () => {
     expect(formatRelativeTurnTime(now - 300, now)).toBe("5m ago");
     expect(formatRelativeTurnTime(now - 7_200, now)).toBe("2h ago");
     expect(formatRelativeTurnTime(now - 172_800, now)).toBe("2d ago");
+  });
+
+  it("detects dirty-worktree restore refusal errors", () => {
+    expect(
+      isDirtyWorktreeRestoreError(
+        new Error("working tree has uncommitted changes; pass force=true to overwrite them"),
+      ),
+    ).toBe(true);
+    expect(
+      isDirtyWorktreeRestoreError("working tree became dirty before restore; pass force=true to overwrite"),
+    ).toBe(true);
+    expect(isDirtyWorktreeRestoreError(new Error("checkpoint ref not found"))).toBe(false);
+    expect(isDirtyWorktreeRestoreError(null)).toBe(false);
+  });
+
+  it("formats clean, forced, and partial-omission restore notices", () => {
+    const baseResult: TurnCheckpointRestore = {
+      checkpoint_ref: "refs/gitpulse/turns/repo/turn-001",
+      commit: "abcdef1234567890",
+      tree: "123456abcdef",
+      branch: "feat/auth",
+      head_before: "999999",
+      head_after: "999999",
+      op_snapshot_ref: "refs/gitpulse/ops/repo/007",
+      op_snapshot_seq: 7,
+      forced: false,
+    };
+
+    const clean = formatRestoreNotice(baseResult, baseOmissions());
+    expect(clean.summary).toBe(
+      "Restored working tree to abcdef1 on feat/auth. Undo snapshot #7 recorded.",
+    );
+    expect(clean.partialWarning).toBeNull();
+
+    const forcedPartial = formatRestoreNotice(
+      { ...baseResult, branch: null, forced: true },
+      baseOmissions({ env_files: 1, secret_flagged: 2 }),
+    );
+    expect(forcedPartial.summary).toBe(
+      "Restored working tree to abcdef1 (overwrote local changes). Undo snapshot #7 recorded.",
+    );
+    expect(forcedPartial.partialWarning).toContain("1 .env file excluded");
+    expect(forcedPartial.partialWarning).toContain("2 secret-flagged files excluded");
   });
 });

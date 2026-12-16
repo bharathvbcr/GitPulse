@@ -1026,7 +1026,6 @@ pub fn run() {
             cmd_docs_broken_links,
             cmd_docs_backlinks,
             cmd_docs_graph,
-            cmd_docs_rename,
             cmd_move_path,
             cmd_delete_path,
             cmd_mcp_info,
