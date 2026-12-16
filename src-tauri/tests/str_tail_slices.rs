@@ -48,7 +48,7 @@ const ALLOWED: &[(&str, usize, &str)] = &[
 /// read and none is both unguarded and reachable with untrusted input.
 const VENDORED_ALLOWED: &[(&str, usize, &str)] = &[
     ("dc-glob/src/lib.rs", 1, "upstream DevCouncil: slice of a Vec of chunks (`chunks[k - 1][..len - 1]`), not a str"),
-    ("dc-redact/src/lib.rs", 1, "upstream DevCouncil: guarded, `head` ends in a matched ASCII quote char so `len - 1` is a boundary"),
+    ("dc-redact/src/lib.rs", 2, "upstream DevCouncil: both guarded — `[1..v_trimmed.len() - 1]` runs only after `v_trimmed.len() >= 2` and matching ASCII quotes at both ends, and `head[..head.len() - 1]` runs only after `head` ends in a matched ASCII quote char, so every cut is a boundary"),
     ("devmap-extract/src/kotlinsemi.rs", 3, "upstream DevCouncil: all three cut a &[u8], not a str (`last_char` decodes the tail itself); `saturating_sub(4)`, `len - 1` after `last_char` returned Some, and `stem.len() - 1` after `stem.last()` matched"),
     ("devmap-extract/src/frameworks.rs", 2,"upstream DevCouncil: guarded, `[1..len - 1]` after the first char is an ASCII quote and ends_with(open); and a slice of a Vec<(usize, &str)>"),
     ("devmap-extract/src/languages.rs", 2, "upstream DevCouncil: both slice a &[&str] of path segments (`segments`, `directories`) with `saturating_sub(1)`, not a str"),

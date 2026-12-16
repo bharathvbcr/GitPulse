@@ -6,6 +6,11 @@
 //! Detection-only helpers such as `dc_redact::find_secret` and
 //! `dc_redact::contains_secret` remain permitted.
 
+// The hermetic test environment: a per-process home, git config and trust
+// store, rewritten before `main`. See `src/test_support/env.rs`.
+#[path = "../src/test_support/env.rs"]
+mod hermetic_env;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
