@@ -542,6 +542,8 @@ fn main() {
                 cycle += 1;
                 for repo in &config.repos {
                     let report = guarded_cycle(repo, cycle, run_cycle);
+                    #[cfg(feature = "research-loop-drift-guard")]
+                    maybe_run_research_drift_guard_tick(repo);
                     match serde_json::to_string(&report) {
                         Ok(line) => write_output(format!("{line}\n").as_bytes()),
                         // Serialising our own struct cannot fail, but a panic
@@ -563,6 +565,73 @@ fn main() {
     // still being swept would otherwise exit 0 out from under the sweep, and
     // tell the supervisor a terminated run was clean.
     waylode_lib::procguard::exit(0);
+}
+
+#[cfg(feature = "research-loop-drift-guard")]
+fn maybe_run_research_drift_guard_tick(repo: &str) {
+    use std::path::PathBuf;
+    use std::sync::{Mutex, OnceLock};
+    use waylode_lib::research_drift_guard::classifier::HttpLoopbackClassifier;
+    use waylode_lib::research_drift_guard::supervisor::DriftSupervisor;
+    use waylode_lib::research_drift_guard::window::TranscriptWindowTailer;
+    use waylode_lib::research_drift_guard::{
+        is_runtime_enabled, DriftGuardConfig, MailboxSink, CLASSIFIER_URL_ENV,
+    };
+
+    struct DaemonDriftState {
+        tailer: TranscriptWindowTailer,
+        supervisor: DriftSupervisor<HttpLoopbackClassifier>,
+    }
+
+    if !is_runtime_enabled() {
+        return;
+    }
+
+    static STATE: OnceLock<Mutex<Option<DaemonDriftState>>> = OnceLock::new();
+    let lock = STATE.get_or_init(|| {
+        let Ok(transcript_path) = std::env::var("WAYLODE_DRIFT_TRANSCRIPT_PATH") else {
+            return Mutex::new(None);
+        };
+        if transcript_path.trim().is_empty() {
+            return Mutex::new(None);
+        }
+        let endpoint = std::env::var(CLASSIFIER_URL_ENV)
+            .unwrap_or_else(|_| "http://127.0.0.1:11434/api/chat".to_string());
+        let prompt = std::env::var("WAYLODE_DRIFT_PROMPT_SUMMARY").unwrap_or_default();
+        let mut cfg = DriftGuardConfig::default();
+        cfg.repo_root = repo.to_string();
+        let Ok(classifier) = HttpLoopbackClassifier::new(
+            endpoint,
+            cfg.model.clone(),
+            cfg.classifier_timeout,
+            cfg.allow_remote_endpoint,
+        ) else {
+            return Mutex::new(None);
+        };
+        let mailbox = MailboxSink::at_default();
+        let tailer =
+            TranscriptWindowTailer::new(PathBuf::from(transcript_path), cfg.window_size, prompt);
+        let supervisor = DriftSupervisor::new(cfg, classifier, mailbox).with_runtime_enabled(true);
+        Mutex::new(Some(DaemonDriftState { tailer, supervisor }))
+    });
+
+    let mut guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(state) = guard.as_mut() else {
+        return;
+    };
+    if let Ok(updated) = state.tailer.poll_file(false) {
+        for sid in updated {
+            if let Some(win) = state.tailer.window(&sid) {
+                if let Some(rep) = state.supervisor.evaluate_window(win) {
+                    if let Ok(line) = serde_json::to_string(&rep.telemetry) {
+                        log::info!(target: "research_drift_guard", "{line}");
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn write_output(bytes: &[u8]) {

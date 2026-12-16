@@ -27,6 +27,10 @@ gui = [
     "dep:rfd",
     "dep:wry",
 ]
+# Opt-in research prototype: asynchronous local-model Wink drift supervisor
+# over the transcript ledger stream (docs/research/002-agent-loop-and-drift-detection.md).
+# Disabled by default; adds zero new dependencies.
+research-loop-drift-guard = []
 
 [lib]
 name = "waylode_lib"
@@ -67,6 +71,11 @@ path = "src/bin/waylode-hook.rs"
 [[bin]]
 name = "waylode-ptyd"
 path = "src/bin/waylode-ptyd.rs"
+
+[[bin]]
+name = "waylode-drift-supervisor"
+path = "src/bin/waylode-drift-supervisor.rs"
+required-features = ["research-loop-drift-guard"]
 
 [dependencies]
 # `macos-private-api` is what makes the macOS glass appearance possible at all,
@@ -677,4 +686,8 @@ required-features = ["gui"]
 [[test]]
 name = "terminal_session_survival"
 required-features = ["gui"]
+
+[[test]]
+name = "research_drift_guard_integration"
+required-features = ["research-loop-drift-guard"]
 

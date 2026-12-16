@@ -86,6 +86,8 @@ mod private_group_live_tests;
 pub mod procguard;
 pub mod remote;
 pub mod repository_trust;
+#[cfg(feature = "research-loop-drift-guard")]
+pub mod research_drift_guard;
 pub(crate) mod rt;
 pub mod runner;
 pub(crate) mod secitem;
