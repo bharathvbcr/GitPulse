@@ -208,9 +208,7 @@
   let expandedPr = $state<number | null>(null);
   let creatingPr = $state(false);
   const currentBranchInfo = $derived(
-    $repoStore.branches.find((b) => !b.is_remote && b.is_current) ??
-      $repoStore.branches.find((b) => b.is_current) ??
-      null,
+    $repoStore.branches.find((b) => b.is_current) ?? null,
   );
   const currentBranch = $derived(currentBranchInfo?.name ?? null);
   const currentBranchHasUpstream = $derived(
