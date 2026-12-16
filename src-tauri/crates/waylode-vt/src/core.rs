@@ -1,12 +1,16 @@
 //! `VtCore`: the engine, its parser and the counters the attach cut needs.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use alacritty_terminal::event::{Event, EventListener};
-use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::term::{Config, Term};
+use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::index::{Direction, Point, Side};
+use alacritty_terminal::selection::Selection;
+use alacritty_terminal::term::search::{Match, RegexSearch};
+use alacritty_terminal::term::{Config, RenderableContent, Term, TermDamage};
 use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
 
 use crate::wrapper::{Guard, Shadow};
@@ -115,6 +119,53 @@ impl EventListener for Listener {
     }
 }
 
+#[derive(Default)]
+struct EventQueueState {
+    events: Mutex<VecDeque<Event>>,
+}
+
+/// Interactive event listener that queues every [`Event`] emitted by the
+/// terminal engine (`PtyWrite`, `ColorRequest`, `TextAreaSizeRequest`,
+/// `ClipboardLoad`, `ClipboardStore`, `Wakeup`, `Bell`, `Title`, etc.) for
+/// draining by an interactive renderer or PTY loop.
+#[derive(Clone, Default)]
+pub struct EventQueue {
+    state: Arc<EventQueueState>,
+}
+
+impl EventQueue {
+    /// Creates an empty event queue.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Drains and returns all queued events in FIFO order.
+    pub fn drain(&self) -> Vec<Event> {
+        lock(&self.state.events).drain(..).collect()
+    }
+
+    /// Number of currently queued events.
+    pub fn len(&self) -> usize {
+        lock(&self.state.events).len()
+    }
+
+    /// Whether the queue has no pending events.
+    pub fn is_empty(&self) -> bool {
+        lock(&self.state.events).is_empty()
+    }
+
+    /// Discards all queued events.
+    pub fn clear(&self) {
+        lock(&self.state.events).clear();
+    }
+}
+
+impl EventListener for EventQueue {
+    fn send_event(&self, event: Event) {
+        lock(&self.state.events).push_back(event);
+    }
+}
+
 struct Size {
     rows: usize,
     cols: usize,
@@ -135,29 +186,67 @@ impl Dimensions for Size {
 }
 
 /// An engine instance: grid, parser and byte counters.
-pub struct VtCore {
-    term: Term<Listener>,
+///
+/// Defaults to the passive [`Listener`] used by headless callers; interactive
+/// callers parameterize `L` (for example [`EventQueue`]) via
+/// [`VtCore::with_listener`] or [`VtCore::with_config_and_listener`].
+pub struct VtCore<L: EventListener = Listener> {
+    term: Term<L>,
     processor: Processor<StdSyncHandler>,
-    listener: Listener,
+    listener: L,
     switches: Switches,
     shadow: Shadow,
+    force_full_damage: bool,
     fed: u64,
 }
 
-impl VtCore {
-    /// A core with every wrapper correction on.
+impl VtCore<Listener> {
+    /// A core with every wrapper correction on and the passive [`Listener`].
     pub fn new(rows: usize, cols: usize, scrollback: usize) -> Self {
         Self::with_switches(rows, cols, scrollback, Switches::default())
     }
 
-    /// A core with an explicit set of corrections. Rows and columns are clamped
-    /// to [`MIN_ROWS`] and [`MIN_COLUMNS`].
+    /// A core with an explicit set of corrections and the passive [`Listener`].
+    /// Rows and columns are clamped to [`MIN_ROWS`] and [`MIN_COLUMNS`].
     pub fn with_switches(rows: usize, cols: usize, scrollback: usize, switches: Switches) -> Self {
-        let listener = Listener::default();
         let config = Config {
             scrolling_history: scrollback,
             ..Config::default()
         };
+        Self::with_config_and_listener(rows, cols, config, switches, Listener::default())
+    }
+
+    /// The last window title, or `None` before one is set or after a reset.
+    pub fn title(&self) -> Option<String> {
+        self.listener.title()
+    }
+
+    /// Reply-producing requests dropped so far.
+    pub fn dropped_requests(&self) -> u64 {
+        self.listener.dropped_requests()
+    }
+}
+
+impl<L: EventListener + Clone> VtCore<L> {
+    /// A core with every wrapper correction on and an explicit [`EventListener`].
+    /// Rows and columns are clamped to [`MIN_ROWS`] and [`MIN_COLUMNS`].
+    pub fn with_listener(rows: usize, cols: usize, scrollback: usize, listener: L) -> Self {
+        let config = Config {
+            scrolling_history: scrollback,
+            ..Config::default()
+        };
+        Self::with_config_and_listener(rows, cols, config, Switches::default(), listener)
+    }
+
+    /// A core with an explicit [`Config`], wrapper [`Switches`], and [`EventListener`].
+    /// Rows and columns are clamped to [`MIN_ROWS`] and [`MIN_COLUMNS`].
+    pub fn with_config_and_listener(
+        rows: usize,
+        cols: usize,
+        config: Config,
+        switches: Switches,
+        listener: L,
+    ) -> Self {
         let size = Size {
             rows: rows.max(MIN_ROWS),
             cols: cols.max(MIN_COLUMNS),
@@ -168,15 +257,28 @@ impl VtCore {
             listener,
             switches,
             shadow: Shadow::new(size.rows),
+            force_full_damage: false,
             fed: 0,
         }
+    }
+}
+
+impl<L: EventListener> VtCore<L> {
+    /// The attached event listener.
+    pub fn listener(&self) -> &L {
+        &self.listener
     }
 
     /// Parse `bytes`. Bytes inside an open synchronized update are held until
     /// its ESU or `stop_sync`, so they count in [`fed`](Self::fed) but not in
     /// [`applied`](Self::applied).
     pub fn feed(&mut self, bytes: &[u8]) {
-        let mut guard = Guard::new(&mut self.term, self.switches, &mut self.shadow);
+        let mut guard = Guard::new(
+            &mut self.term,
+            self.switches,
+            &mut self.shadow,
+            &mut self.force_full_damage,
+        );
         self.processor.advance(&mut guard, bytes);
         self.fed += bytes.len() as u64;
     }
@@ -222,7 +324,12 @@ impl VtCore {
         if self.sync_deadline().is_none() {
             return;
         }
-        let mut guard = Guard::new(&mut self.term, self.switches, &mut self.shadow);
+        let mut guard = Guard::new(
+            &mut self.term,
+            self.switches,
+            &mut self.shadow,
+            &mut self.force_full_damage,
+        );
         self.processor.stop_sync(&mut guard);
     }
 
@@ -239,7 +346,7 @@ impl VtCore {
     }
 
     /// The engine, for readers.
-    pub fn term(&self) -> &Term<Listener> {
+    pub fn term(&self) -> &Term<L> {
         &self.term
     }
 
@@ -249,19 +356,139 @@ impl VtCore {
         crate::extract::logical_lines(&self.term)
     }
 
-    /// The last window title, or `None` before one is set or after a reset.
-    pub fn title(&self) -> Option<String> {
-        self.listener.title()
-    }
-
-    /// Reply-producing requests dropped so far.
-    pub fn dropped_requests(&self) -> u64 {
-        self.listener.dropped_requests()
-    }
-
     /// The active switches.
     pub fn switches(&self) -> Switches {
         self.switches
+    }
+
+    // --- Scrollback ---
+
+    /// Scrolls the viewport by `scroll` (lines, pages, top, or bottom).
+    pub fn scroll_display(&mut self, scroll: Scroll) {
+        self.term.scroll_display(scroll);
+    }
+
+    /// Scrolls the viewport so `point` is visible.
+    pub fn scroll_to_point(&mut self, point: Point) {
+        self.term.scroll_to_point(point);
+    }
+
+    /// Number of lines scrolled back into history (0 when pinned to the bottom).
+    pub fn display_offset(&self) -> usize {
+        self.term.grid().display_offset()
+    }
+
+    /// Number of lines currently stored in scrollback history.
+    pub fn history_size(&self) -> usize {
+        self.term.history_size()
+    }
+
+    // --- Selection ---
+
+    /// Installs a new active selection.
+    pub fn set_selection(&mut self, selection: Selection) {
+        self.term.selection = Some(selection);
+    }
+
+    /// Updates the endpoint of the active selection, if one is set.
+    pub fn update_selection(&mut self, point: Point, side: Side) {
+        if let Some(selection) = self.term.selection.as_mut() {
+            selection.update(point, side);
+        }
+    }
+
+    /// Clears any active selection.
+    pub fn clear_selection(&mut self) {
+        self.term.selection = None;
+    }
+
+    /// Extracts the active selection as a `String`, if non-empty.
+    pub fn selection_to_string(&self) -> Option<String> {
+        self.term.selection_to_string()
+    }
+
+    /// Extracts the grid text between `start` and `end` (inclusive).
+    pub fn bounds_to_string(&self, start: Point, end: Point) -> String {
+        self.term.bounds_to_string(start, end)
+    }
+
+    // --- Search ---
+
+    /// Finds the next regex match starting from `origin` in `direction`.
+    pub fn search_next(
+        &self,
+        regex: &mut RegexSearch,
+        origin: Point,
+        direction: Direction,
+        side: Side,
+        max_lines: Option<usize>,
+    ) -> Option<Match> {
+        self.term
+            .search_next(regex, origin, direction, side, max_lines)
+    }
+
+    /// Finds the next regex match searching left from `start` to `end`.
+    pub fn regex_search_left(
+        &self,
+        regex: &mut RegexSearch,
+        start: Point,
+        end: Point,
+    ) -> Option<Match> {
+        self.term.regex_search_left(regex, start, end)
+    }
+
+    /// Finds the next regex match searching right from `start` to `end`.
+    pub fn regex_search_right(
+        &self,
+        regex: &mut RegexSearch,
+        start: Point,
+        end: Point,
+    ) -> Option<Match> {
+        self.term.regex_search_right(regex, start, end)
+    }
+
+    /// Expands `point` left to the semantic word boundary.
+    pub fn semantic_search_left(&self, point: Point) -> Point {
+        self.term.semantic_search_left(point)
+    }
+
+    /// Expands `point` right to the semantic word boundary.
+    pub fn semantic_search_right(&self, point: Point) -> Point {
+        self.term.semantic_search_right(point)
+    }
+
+    // --- Rendering & Damage ---
+
+    /// Returns a snapshot of visible cells, cursor, selection, colors, and mode for rendering.
+    pub fn renderable_content(&self) -> RenderableContent<'_> {
+        self.term.renderable_content()
+    }
+
+    /// Returns the damaged region since the last [`reset_damage`](Self::reset_damage).
+    ///
+    /// Returns [`TermDamage::Full`] whenever the wrapper's `ed2_in_place` intercept
+    /// cleared the primary screen directly (bypassing `Term::mark_fully_damaged`),
+    /// until [`reset_damage`](Self::reset_damage) clears the flag.
+    #[must_use]
+    pub fn damage(&mut self) -> TermDamage<'_> {
+        if self.force_full_damage {
+            // Advance internal cursor damage tracking so subsequent partial damage
+            // after `reset_damage()` starts from the current cursor position.
+            let _ = self.term.damage();
+            return TermDamage::Full;
+        }
+        self.term.damage()
+    }
+
+    /// Clears accumulated damage, including any wrapper-forced full-screen damage.
+    pub fn reset_damage(&mut self) {
+        self.force_full_damage = false;
+        self.term.reset_damage();
+    }
+
+    /// Updates the terminal's focus state (reflected in `renderable_content().cursor`).
+    pub fn set_focused(&mut self, focused: bool) {
+        self.term.is_focused = focused;
     }
 }
 
@@ -273,5 +500,6 @@ mod tests {
     fn core_is_send() {
         fn assert_send<T: Send>() {}
         assert_send::<VtCore>();
+        assert_send::<VtCore<EventQueue>>();
     }
 }

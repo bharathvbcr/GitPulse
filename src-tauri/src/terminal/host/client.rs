@@ -14,7 +14,8 @@
 //! released as abandoned.
 
 use super::proto::{
-    self, Envelope, Hello, HostFrame, Request, Retired, SpawnReply, WireEnded, PROTOCOL,
+    self, Envelope, Hello, HostFrame, Request, Retired, SpawnReply, WireEnded, WireNoticeExt,
+    PROTOCOL,
 };
 use crate::terminal::executor::Executor;
 use crate::terminal::sink::OutputSlot;

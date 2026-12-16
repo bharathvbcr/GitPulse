@@ -12,7 +12,8 @@
 //! stopped reading for [`WRITE_DEADLINE`] — the next is welcome.
 
 use super::proto::{
-    self, Envelope, Hello, HostFrame, Request, Retired, WireEnded, WireNotice, PROTOCOL,
+    self, Envelope, Hello, HostFrame, Request, Retired, WireEnded, WireNotice, WireNoticeExt,
+    PROTOCOL,
 };
 use super::receipts::Receipts;
 use super::transcripts::{ArmError, Limits, Transcripts};

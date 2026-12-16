@@ -6904,6 +6904,7 @@ dependencies = [
  "url",
  "vt100",
  "waylode-protocol",
+ "waylode-ptyd-proto",
  "windows-sys 0.61.2",
  "wry",
  "zeroize",
@@ -6926,6 +6927,14 @@ dependencies = [
  "thiserror 2.0.20",
  "x25519-dalek",
  "zeroize",
+]
+
+[[package]]
+name = "waylode-ptyd-proto"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

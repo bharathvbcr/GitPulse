@@ -30,6 +30,6 @@ mod core;
 mod extract;
 mod wrapper;
 
-pub use crate::core::{Listener, Switches, VtCore, MIN_COLUMNS, MIN_ROWS};
+pub use crate::core::{EventQueue, Listener, Switches, VtCore, MIN_COLUMNS, MIN_ROWS};
 pub use crate::extract::logical_lines;
 pub use alacritty_terminal;

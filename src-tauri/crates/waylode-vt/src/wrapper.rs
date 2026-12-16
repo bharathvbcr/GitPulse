@@ -52,14 +52,21 @@ pub(crate) struct Guard<'a, L: EventListener> {
     term: &'a mut Term<L>,
     switches: Switches,
     shadow: &'a mut Shadow,
+    force_full_damage: &'a mut bool,
 }
 
 impl<'a, L: EventListener> Guard<'a, L> {
-    pub(crate) fn new(term: &'a mut Term<L>, switches: Switches, shadow: &'a mut Shadow) -> Self {
+    pub(crate) fn new(
+        term: &'a mut Term<L>,
+        switches: Switches,
+        shadow: &'a mut Shadow,
+        force_full_damage: &'a mut bool,
+    ) -> Self {
         Self {
             term,
             switches,
             shadow,
+            force_full_damage,
         }
     }
 }
@@ -220,6 +227,8 @@ impl<L: EventListener> Handler for Guard<'_, L> {
             && !self.term.mode().contains(TermMode::ALT_SCREEN)
         {
             self.term.grid_mut().reset_region(..);
+            self.term.selection = None;
+            *self.force_full_damage = true;
             return;
         }
         self.clear_row_zero_for_ed1(&mode);
@@ -525,15 +534,19 @@ mod tests {
         }
 
         fn both(&mut self, f: impl Fn(&mut dyn Handler)) {
+            let mut raw_damage = false;
             f(&mut Guard::new(
                 &mut self.raw,
                 reference_switches(),
                 &mut self.raw_shadow,
+                &mut raw_damage,
             ));
+            let mut fixed_damage = false;
             f(&mut Guard::new(
                 &mut self.fixed,
                 Switches::default(),
                 &mut self.shadow,
+                &mut fixed_damage,
             ));
         }
 
