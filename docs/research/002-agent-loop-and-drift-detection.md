@@ -36,7 +36,7 @@ All prototype code is gated behind `#[cfg(feature = "research-loop-drift-guard")
 - **`src-tauri/src/research_drift_guard/classifier.rs`**: Implements `HttpLoopbackClassifier` for OpenAI-compatible (`/v1/chat/completions`) and Ollama (`/api/chat`) endpoints using `std::net::TcpStream` with strict connect/read/write timeouts (default `2000 ms`) and response cap (`64 KiB`). Enforces a loopback-only guardrail (`localhost`, `127.0.0.1`, `::1`) unless `WAYLODE_DRIFT_ALLOW_REMOTE=1` is explicitly set. All I/O, timeout, HTTP, and JSON failures return `ClassifierError::Unavailable` and degrade silently.
 - **`src-tauri/src/research_drift_guard/supervisor.rs`**: Enforces runtime opt-in, rate limiting (`min_events_between_checks`, `min_classify_interval`), per-session cooldown throttling (`nudge_cooldown = 120s`, `nudge_cooldown_events = 8`), and per-session supervisor token cap (`max_supervisor_tokens_per_session = 4,000`). Deposits nudges into `agent_mailbox` using `EnvelopeProvenance::SystemSteward` (`can_wake() == false`, so idle sessions are never woken), and logs structured NDJSON `SupervisorTelemetryEvent` records (`classifier_latency_ms`, `supervisor_prompt_tokens`, `supervisor_completion_tokens`, `trigger_reason`, `delivery_lag_ms`, `cooldown_suppressed`, `degraded_reason`).
 - **`src-tauri/src/research_drift_guard/baselines.rs`**: Implements all four named baseline detectors plus a 3-gram/error-streak deterministic baseline over the exact same `WindowEvent` stream.
-- **`src-tauri/src/bin/waylode-drift-supervisor.rs`**: Standalone research CLI (`required-features = ["research-loop-drift-guard"]`) supporting `watch` and `replay`.
+- **`src-tauri/examples/waylode-drift-supervisor.rs`**: Standalone research CLI example (`required-features = ["research-loop-drift-guard"]`) supporting `watch` and `replay`.
 - **`src-tauri/src/bin/wayloded.rs`**: Adds a feature-gated, runtime-gated `maybe_run_research_drift_guard_tick` hook after catch-up cycles with persistent per-daemon tailer/supervisor state.
 - **Zero changes to `waylode-hook`, desktop UI, or SQLite schema.**
 
@@ -107,10 +107,10 @@ To promote `research-loop-drift-guard` from **`iterate`** to **`adopt`**:
 
 ### Required Live Validation Commands
 1. Start a local loopback model server (e.g., Ollama on `http://127.0.0.1:11434/api/chat` with `qwen2.5-coder:3b` or `llama3.2:3b`).
-2. Build the opt-in research binary:
+2. Build the opt-in research CLI example:
    ```bash
    cargo build --manifest-path src-tauri/Cargo.toml --locked --no-default-features \
-     --features research-loop-drift-guard --bin waylode-drift-supervisor
+     --features research-loop-drift-guard --example waylode-drift-supervisor
    ```
 3. Run paired `manvibench` trials (`n >= 5`) with `WAYLODE_RESEARCH_LOOP_DRIFT_GUARD=1` vs baseline, logging `SupervisorTelemetryEvent` NDJSON and adding `cumulative_supervisor_tokens` into each episode's total token count.
 4. Evaluate with the exact refutation gate:

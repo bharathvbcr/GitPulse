@@ -364,6 +364,10 @@ const NO_TS_MIRROR = new Map<string, string>([
     "RateWaitReason",
     "rides in workbench RateLimitWait, used only by rate_governor.rs and queue_driver.rs helpers (dead code outside tests); no command or event returns it",
   ],
+  [
+    "DriftVerdict",
+    "opt-in research prototype enum (research_drift_guard/classifier.rs, feature `research-loop-drift-guard`) serialized only in local classifier HTTP/NDJSON telemetry and offline replay reports; no Tauri command or event returns it",
+  ],
 ]);
 
 /** serde's rename_all, for the rules this repo uses. */
