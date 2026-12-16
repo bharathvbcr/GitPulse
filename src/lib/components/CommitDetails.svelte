@@ -21,8 +21,9 @@
     Bug,
     GitBranchPlus,
     RotateCcw,
+    Tag,
   } from "@lucide/svelte";
-  import { createBranchAt, resetKeepTo } from "../branches/commitActions";
+  import { createBranchAt, createTagAt, resetKeepTo } from "../branches/commitActions";
   import { historySelectionLabel, labelFor } from "../views/historyList";
   import {
     suspectsQuery,
@@ -496,6 +497,15 @@
           aria-label="Create a branch at this commit"
         >
           <GitBranchPlus size={13} /> Branch
+        </button>
+        <button
+          type="button"
+          class="flex items-center gap-1 rounded px-1 py-0.5 text-textMuted hover:bg-surfaceHover hover:text-textPrimary"
+          onclick={() => void createTagAt(selectedCommit.id, actionLabel)}
+          title="Create a lightweight or annotated tag at this commit"
+          aria-label="Create a tag at this commit"
+        >
+          <Tag size={13} /> Tag
         </button>
         <button
           type="button"

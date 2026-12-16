@@ -2253,6 +2253,62 @@ Unset the local override with `git config --local --unset-all user.name` and \
         ])
     }
 
+    /// Git's argv for deleting a remote branch by its fully-qualified refspec
+    /// so an ambiguous branch/tag name cannot delete the wrong object on the
+    /// remote. Validated like [`Self::push_tag_argv`].
+    pub fn delete_remote_branch_argv(
+        remote: &str,
+        branch: &str,
+    ) -> Result<Vec<String>, CommandError> {
+        validate_agent_ref_name(remote)?;
+        validate_short_ref_name(branch)?;
+        Ok(vec![
+            "git".into(),
+            "push".into(),
+            remote.into(),
+            "--delete".into(),
+            format!("refs/heads/{branch}"),
+        ])
+    }
+
+    /// Git's argv for `branch --set-upstream-to=<upstream> <branch>`.
+    pub fn set_upstream_argv(branch: &str, upstream: &str) -> Result<Vec<String>, CommandError> {
+        validate_short_ref_name(branch)?;
+        validate_short_ref_name(upstream)?;
+        Ok(vec![
+            "git".into(),
+            "branch".into(),
+            format!("--set-upstream-to={upstream}"),
+            branch.into(),
+        ])
+    }
+
+    /// Git's argv for `branch --unset-upstream <branch>`.
+    pub fn unset_upstream_argv(branch: &str) -> Result<Vec<String>, CommandError> {
+        validate_short_ref_name(branch)?;
+        Ok(vec![
+            "git".into(),
+            "branch".into(),
+            "--unset-upstream".into(),
+            branch.into(),
+        ])
+    }
+
+    /// Git's argv for deleting a remote tag by its fully-qualified refspec so
+    /// an ambiguous branch/tag name cannot delete the wrong object on the
+    /// remote. Validated like [`Self::push_tag_argv`].
+    pub fn delete_remote_tag_argv(remote: &str, tag: &str) -> Result<Vec<String>, CommandError> {
+        validate_agent_ref_name(remote)?;
+        validate_short_ref_name(tag)?;
+        Ok(vec![
+            "git".into(),
+            "push".into(),
+            remote.into(),
+            "--delete".into(),
+            format!("refs/tags/{tag}"),
+        ])
+    }
+
     const STACKS_FILE_NAME: &'static str = "stacks.json";
     const STACKS_LOCK_NAME: &'static str = "stacks.lock";
     const STACKS_FILE_CAP: usize = 4 * 1024 * 1024;
@@ -2656,6 +2712,60 @@ Unset the local override with `git config --local --unset-all user.name` and \
         // the branch is gone. The tip itself was resolved before the ref left.
         record_deleted_branch_tip(repo_path, branch_name, &tip, &argv);
         Ok(tip)
+    }
+
+    /// Deletes a branch on a configured remote using a fully-qualified
+    /// `refs/heads/<branch>` refspec. Refuses to delete the repository's
+    /// default branch so an accidental click cannot wipe `main`/`master`.
+    pub fn delete_remote_branch(
+        repo_path: &str,
+        remote: &str,
+        branch: &str,
+    ) -> Result<String, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let _repo_lock = repo_mutation_lock(&repo);
+        let _guard = _repo_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let argv = Self::delete_remote_branch_argv(remote, branch)?;
+        crate::engine::remotes::require_configured(&repo, remote)?;
+        if is_default_branch(&repo, branch).map_err(|error| {
+            error.wrap(|error| {
+                format!(
+                    "refusing to delete remote branch '{remote}/{branch}': could not tell whether it is the default branch: {error}"
+                )
+            })
+        })? {
+            return Err(format!(
+                "refusing to delete remote branch '{remote}/{branch}': it resolves to the repository's default branch"
+            )
+            .into());
+        }
+        git_text_network(&repo, &Self::argv_refs(&argv)[1..])
+    }
+
+    /// Configures the upstream tracking branch for a local branch.
+    pub fn set_upstream(repo_path: &str, branch: &str, upstream: &str) -> Result<(), CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let _repo_lock = repo_mutation_lock(&repo);
+        let _guard = _repo_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let argv = Self::set_upstream_argv(branch, upstream)?;
+        git_text(&repo, &Self::argv_refs(&argv)[1..])?;
+        Ok(())
+    }
+
+    /// Clears the upstream tracking configuration for a local branch.
+    pub fn unset_upstream(repo_path: &str, branch: &str) -> Result<(), CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let _repo_lock = repo_mutation_lock(&repo);
+        let _guard = _repo_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let argv = Self::unset_upstream_argv(branch)?;
+        git_text(&repo, &Self::argv_refs(&argv)[1..])?;
+        Ok(())
     }
 
     pub fn rename_branch(
@@ -4008,6 +4118,23 @@ Unset the local override with `git config --local --unset-all user.name` and \
         let argv = Self::delete_tag_argv(tag_name)?;
         git_text(&repo, &Self::argv_refs(&argv)[1..])?;
         Ok(())
+    }
+
+    /// Deletes a tag on a configured remote using a fully-qualified
+    /// `refs/tags/<tag>` refspec.
+    pub fn delete_remote_tag(
+        repo_path: &str,
+        remote: &str,
+        tag: &str,
+    ) -> Result<String, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let _repo_lock = repo_mutation_lock(&repo);
+        let _guard = _repo_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let argv = Self::delete_remote_tag_argv(remote, tag)?;
+        crate::engine::remotes::require_configured(&repo, remote)?;
+        git_text_network(&repo, &Self::argv_refs(&argv)[1..])
     }
 
     /// Discards working-tree changes at `file_path`: `git restore` reverts
@@ -13156,6 +13283,174 @@ mod move_path_leftovers {
             "{err:?}"
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), future);
+    }
+
+    #[test]
+    fn branch_and_tag_remote_upstream_lifecycle() {
+        let bare = tempfile::tempdir().unwrap();
+        let bare_path = bare.path();
+        crate::test_support::git_in(bare_path, &["init", "--bare", "--initial-branch=main"]);
+
+        let work = tempfile::tempdir().unwrap();
+        let repo = work.path();
+        crate::test_support::git_in(repo, &["init", "-b", "main"]);
+        crate::test_support::git_in(repo, &["config", "user.name", "Ada Lovelace"]);
+        crate::test_support::git_in(repo, &["config", "user.email", "ada@analytical.engine"]);
+        crate::test_support::git_in(repo, &["config", "commit.gpgsign", "false"]);
+        crate::test_support::trust_repo(repo);
+
+        // First (historical) commit and second (HEAD) commit on main.
+        std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+        crate::test_support::git_in(repo, &["add", "a.txt"]);
+        crate::test_support::git_in(repo, &["commit", "-m", "feat: first"]);
+        let first_oid = git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        std::fs::write(repo.join("b.txt"), "two\n").unwrap();
+        crate::test_support::git_in(repo, &["add", "b.txt"]);
+        crate::test_support::git_in(repo, &["commit", "-m", "feat: second"]);
+        let head_oid = git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_ne!(first_oid, head_oid);
+
+        crate::test_support::git_in(
+            repo,
+            &["remote", "add", "origin", bare_path.to_str().unwrap()],
+        );
+        crate::test_support::git_in(repo, &["push", "-u", "origin", "main"]);
+        crate::test_support::git_in(repo, &["checkout", "-b", "feat/lifecycle"]);
+        crate::test_support::git_in(repo, &["push", "origin", "feat/lifecycle"]);
+        crate::test_support::git_in(repo, &["checkout", "main"]);
+
+        let repo_str = repo.to_str().unwrap();
+
+        // 1. Invalid ref rejection assertions.
+        assert!(GitWriter::delete_remote_branch_argv("origin", "refs/heads/feat").is_err());
+        assert!(GitWriter::delete_remote_branch_argv("origin", "refs/gitpulse/ops/1").is_err());
+        assert!(GitWriter::delete_remote_branch_argv("-origin", "feat").is_err());
+        assert!(GitWriter::set_upstream_argv("refs/heads/feat", "origin/feat").is_err());
+        assert!(
+            GitWriter::set_upstream_argv("feat/lifecycle", "refs/remotes/origin/feat").is_err()
+        );
+        assert!(GitWriter::unset_upstream_argv("-flag").is_err());
+        assert!(GitWriter::delete_remote_tag_argv("origin", "refs/tags/v1").is_err());
+        assert!(GitWriter::delete_remote_tag_argv("origin", "refs/gitpulse/ops/1").is_err());
+
+        // 2. Default-branch remote delete rejection.
+        let default_err = GitWriter::delete_remote_branch(repo_str, "origin", "main")
+            .expect_err("deleting remote default branch must be refused");
+        assert!(
+            default_err.message().contains("default branch"),
+            "unexpected error: {}",
+            default_err.message()
+        );
+        // Unconfigured remote rejection.
+        assert!(
+            GitWriter::delete_remote_branch(repo_str, "nonexistent", "feat/lifecycle").is_err()
+        );
+        assert!(GitWriter::delete_remote_tag(repo_str, "nonexistent", "v1.0.0").is_err());
+
+        // 3. set_upstream and unset_upstream.
+        let t_set = std::time::Instant::now();
+        GitWriter::set_upstream(repo_str, "feat/lifecycle", "origin/feat/lifecycle")
+            .expect("set_upstream");
+        let set_ms = t_set.elapsed().as_secs_f64() * 1000.0;
+        let upstream_after_set = git_text(
+            repo,
+            &["rev-parse", "--abbrev-ref", "feat/lifecycle@{upstream}"],
+        )
+        .expect("upstream should be set");
+        assert_eq!(upstream_after_set.trim(), "origin/feat/lifecycle");
+
+        let t_unset = std::time::Instant::now();
+        GitWriter::unset_upstream(repo_str, "feat/lifecycle").expect("unset_upstream");
+        let unset_ms = t_unset.elapsed().as_secs_f64() * 1000.0;
+        assert!(
+            git_text(
+                repo,
+                &["rev-parse", "--abbrev-ref", "feat/lifecycle@{upstream}"]
+            )
+            .is_err(),
+            "upstream should be unset"
+        );
+
+        // 4. Annotated tag on a non-HEAD historical commit.
+        let t_tag = std::time::Instant::now();
+        GitWriter::create_tag(
+            repo_str,
+            "v0.1.0-hist",
+            Some(&first_oid),
+            Some("Historical release v0.1.0"),
+        )
+        .expect("create annotated tag on historical commit");
+        let tag_ms = t_tag.elapsed().as_secs_f64() * 1000.0;
+        let tag_type = git_text(repo, &["cat-file", "-t", "refs/tags/v0.1.0-hist"]).unwrap();
+        assert_eq!(tag_type.trim(), "tag");
+        let tagged_commit = git_text(repo, &["rev-list", "-n", "1", "v0.1.0-hist"]).unwrap();
+        assert_eq!(tagged_commit.trim(), first_oid);
+        let tag_body = git_text(
+            repo,
+            &["tag", "-l", "--format=%(contents:subject)", "v0.1.0-hist"],
+        )
+        .unwrap();
+        assert_eq!(tag_body.trim(), "Historical release v0.1.0");
+
+        // 5. Push standalone tag to bare remote.
+        let t_push_tag = std::time::Instant::now();
+        GitWriter::push_tag(repo_str, "origin", "v0.1.0-hist").expect("push_tag");
+        let push_tag_ms = t_push_tag.elapsed().as_secs_f64() * 1000.0;
+        let remote_tag = git_text(
+            bare_path,
+            &["rev-parse", "--verify", "refs/tags/v0.1.0-hist"],
+        );
+        assert!(remote_tag.is_ok(), "tag should exist on bare remote");
+
+        // 6. Delete remote tag.
+        let t_del_tag = std::time::Instant::now();
+        GitWriter::delete_remote_tag(repo_str, "origin", "v0.1.0-hist").expect("delete_remote_tag");
+        let del_tag_ms = t_del_tag.elapsed().as_secs_f64() * 1000.0;
+        assert!(
+            git_text(
+                bare_path,
+                &["rev-parse", "--verify", "refs/tags/v0.1.0-hist"]
+            )
+            .is_err(),
+            "tag should be deleted on bare remote"
+        );
+
+        // 7. Delete remote non-default branch.
+        let t_del_branch = std::time::Instant::now();
+        GitWriter::delete_remote_branch(repo_str, "origin", "feat/lifecycle")
+            .expect("delete_remote_branch");
+        let del_branch_ms = t_del_branch.elapsed().as_secs_f64() * 1000.0;
+        assert!(
+            git_text(
+                bare_path,
+                &["rev-parse", "--verify", "refs/heads/feat/lifecycle"]
+            )
+            .is_err(),
+            "branch should be deleted on bare remote"
+        );
+        assert!(
+            git_text(
+                repo,
+                &[
+                    "rev-parse",
+                    "--verify",
+                    "refs/remotes/origin/feat/lifecycle"
+                ]
+            )
+            .is_err(),
+            "remote-tracking ref should be pruned locally"
+        );
+
+        eprintln!(
+            "LIFECYCLE_TIMING_MS set_upstream={set_ms:.2} unset_upstream={unset_ms:.2} create_tag={tag_ms:.2} push_tag={push_tag_ms:.2} delete_remote_tag={del_tag_ms:.2} delete_remote_branch={del_branch_ms:.2}"
+        );
     }
 }
 

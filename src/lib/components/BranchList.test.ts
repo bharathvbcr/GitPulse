@@ -270,7 +270,7 @@ describe("BranchList tags", () => {
   // the ahead chip shown only for a compared tag, and the delete prompt
   // answered no (nothing deleted) and yes (exactly that tag deleted).
   it("offers tag creation from the sidebar", () => {
-    expect(source).toContain("repoStore.createTag");
+    expect(source).toContain("createTagAt");
     expect(source).toContain('aria-label="Create tag"');
   });
 });
@@ -668,10 +668,19 @@ describe("BranchList freshness badges", () => {
 });
 
 describe("BranchList mutation contract", () => {
-  const firstPrompt = (body: string) => Math.min(...["await askConfirm(", "await askText("].map((p) => body.indexOf(p)).filter((i) => i >= 0));
+  const firstPrompt = (body: string) =>
+    Math.min(
+      ...["await askConfirm(", "await askText(", "await askSelect(", "await pickRemote("]
+        .map((p) => body.indexOf(p))
+        .filter((i) => i >= 0),
+    );
+
+  it("delegates runCreateTag to the shared createTagAt helper", () => {
+    const body = functionBody(source, "runCreateTag");
+    expect(body).toContain("await createTagAt(at?.commitId, at?.name)");
+  });
 
   it.each([
-    ["runCreateTag", "repoStore.createTag(trimmed, at?.commitId, undefined, target)"],
     ["runDeleteTag", "repoStore.deleteTag(tag.name, target)"],
     ["runRename", "repoStore.renameBranch(branch.name, trimmed, target)"],
     ["runDelete", "repoStore.deleteBranch(branch.name, false, target)"],
@@ -681,6 +690,26 @@ describe("BranchList mutation contract", () => {
     expect(body.indexOf("repoStore.captureTarget()")).toBeLessThan(firstPrompt(body));
     expect(body).toContain(call);
     expect(body).toContain("reportFailure(");
+  });
+
+  it.each([
+    ["runPushTag", "pushTagAction(tag, target)"],
+    ["runDeleteRemoteTag", "deleteRemoteTagAction(tag, target)"],
+    ["runDeleteRemoteBranch", "deleteRemoteBranchAction(branch, target)"],
+    ["runSetUpstream", "setUpstreamAction(branch, remoteBranches, target)"],
+    ["runUnsetUpstream", "unsetUpstreamAction(branch, target)"],
+  ])("%s captures target before delegating to refLifecycleActions", (name, call) => {
+    const body = functionBody(source, name);
+    expect(body).toContain("repoStore.captureTarget()");
+    expect(body).toContain(call);
+  });
+
+  it("exposes remote branch delete, upstream controls, and tag push/remote-delete in context menus", () => {
+    expect(source).toContain("Delete remote branch…");
+    expect(source).toContain("Set upstream…");
+    expect(source).toContain("Unset upstream");
+    expect(source).toContain("Push tag…");
+    expect(source).toContain("Delete remote tag…");
   });
 
   it("force-deletes against the same repository", () => {

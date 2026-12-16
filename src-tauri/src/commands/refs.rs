@@ -79,6 +79,54 @@ pub async fn cmd_delete_branch(
     .await
 }
 
+/// Deletes a branch on a configured remote using a fully-qualified refspec.
+/// Refuses the repository's default branch on the backend.
+#[tauri::command(async)]
+pub async fn cmd_delete_remote_branch(
+    repo_path: String,
+    remote: String,
+    branch_name: String,
+) -> Result<Guarded<String>, IpcError> {
+    off_thread(move || {
+        let argv = GitWriter::delete_remote_branch_argv(&remote, &branch_name)?;
+        let policy = guard(&repo_path, &GitWriter::argv_refs(&argv))?;
+        let output = GitWriter::delete_remote_branch(&repo_path, &remote, &branch_name)?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
+/// Sets the upstream tracking branch for a local branch.
+#[tauri::command(async)]
+pub async fn cmd_set_upstream(
+    repo_path: String,
+    branch_name: String,
+    upstream: String,
+) -> Result<Guarded<()>, IpcError> {
+    off_thread(move || {
+        let argv = GitWriter::set_upstream_argv(&branch_name, &upstream)?;
+        let policy = guard(&repo_path, &GitWriter::argv_refs(&argv))?;
+        GitWriter::set_upstream(&repo_path, &branch_name, &upstream)?;
+        Ok(Guarded { policy, output: () })
+    })
+    .await
+}
+
+/// Unsets the upstream tracking configuration for a local branch.
+#[tauri::command(async)]
+pub async fn cmd_unset_upstream(
+    repo_path: String,
+    branch_name: String,
+) -> Result<Guarded<()>, IpcError> {
+    off_thread(move || {
+        let argv = GitWriter::unset_upstream_argv(&branch_name)?;
+        let policy = guard(&repo_path, &GitWriter::argv_refs(&argv))?;
+        GitWriter::unset_upstream(&repo_path, &branch_name)?;
+        Ok(Guarded { policy, output: () })
+    })
+    .await
+}
+
 #[tauri::command(async)]
 pub async fn cmd_rename_branch(
     repo_path: String,
@@ -216,6 +264,47 @@ pub async fn cmd_delete_tag(repo_path: String, tag_name: String) -> Result<Guard
         let policy = guard(&repo_path, &GitWriter::argv_refs(&argv))?;
         GitWriter::delete_tag(&repo_path, &tag_name)?;
         Ok(Guarded { policy, output: () })
+    })
+    .await
+}
+
+/// Pushes a single tag to a configured remote with secret scanning active.
+/// `allow_secrets` is the person's explicit "Push anyway" retry after a
+/// `secret_scan_blocked` refusal.
+#[tauri::command(async)]
+pub async fn cmd_push_tag(
+    repo_path: String,
+    remote: String,
+    tag_name: String,
+    allow_secrets: Option<bool>,
+) -> Result<Guarded<String>, IpcError> {
+    off_thread(move || {
+        let argv = GitWriter::push_tag_argv(&remote, &tag_name)?;
+        let policy = guard(&repo_path, &GitWriter::argv_refs(&argv))?;
+        let output = GitWriter::push_tag_with_policy(
+            &repo_path,
+            &remote,
+            &tag_name,
+            super::staging::secret_policy(allow_secrets),
+        )?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
+/// Deletes a single tag on a configured remote using a fully-qualified
+/// `refs/tags/<tag>` refspec.
+#[tauri::command(async)]
+pub async fn cmd_delete_remote_tag(
+    repo_path: String,
+    remote: String,
+    tag_name: String,
+) -> Result<Guarded<String>, IpcError> {
+    off_thread(move || {
+        let argv = GitWriter::delete_remote_tag_argv(&remote, &tag_name)?;
+        let policy = guard(&repo_path, &GitWriter::argv_refs(&argv))?;
+        let output = GitWriter::delete_remote_tag(&repo_path, &remote, &tag_name)?;
+        Ok(Guarded { policy, output })
     })
     .await
 }

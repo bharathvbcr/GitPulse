@@ -11,6 +11,7 @@
   import { describeError } from "../ui/copy/describeFailure";
   import { copyText as copyToClipboard } from "../desktop/clipboard";
   import { mergeRef, type MergeMode, type MergeRequest } from "../branches/mergeSelection";
+  import { createTagAt } from "../branches/commitActions";
   import LazyMount from "./LazyMount.svelte";
   import { loadMergeBranchDialog } from "./lazyLoaders";
   import { focusAdjacentToMenuOpener } from "../ui/focusTrap";
@@ -77,6 +78,7 @@
     GitBranch,
     GitCompare,
     GitMerge,
+    Link2,
     MoreHorizontal,
     Pencil,
     Plus,
@@ -85,6 +87,7 @@
     Star,
     Tag,
     Trash2,
+    Unlink,
     Upload,
     X,
   } from "@lucide/svelte";
@@ -674,20 +677,43 @@
 
   async function runCreateTag(at?: { name: string; commitId: string }) {
     closeMenu();
-    // The repository this was asked about, held across the prompt.
+    await createTagAt(at?.commitId, at?.name);
+  }
+
+  async function runPushTag(tag: TagInfo) {
+    closeMenu();
     const target = repoStore.captureTarget();
-    const name = await askText({
-      title: at ? `Create tag at ${at.name}` : "Create tag at HEAD",
-      message: at
-        ? `Tag name pointing at ${at.commitId.slice(0, 7)}:`
-        : "Tag name for the current HEAD:",
-      placeholder: "v1.0.0",
-      confirmLabel: "Create tag",
-    });
-    const trimmed = name?.trim();
-    if (!trimmed) return;
-    const outcome = await repoStore.createTag(trimmed, at?.commitId, undefined, target);
-    reportFailure(outcome, "Couldn't create the tag");
+    const { pushTagAction } = await import("../branches/refLifecycleActions");
+    await pushTagAction(tag, target);
+  }
+
+  async function runDeleteRemoteTag(tag: TagInfo) {
+    closeMenu();
+    const target = repoStore.captureTarget();
+    const { deleteRemoteTagAction } = await import("../branches/refLifecycleActions");
+    await deleteRemoteTagAction(tag, target);
+  }
+
+  async function runDeleteRemoteBranch(branch: BranchInfo) {
+    closeMenu();
+    const target = repoStore.captureTarget();
+    const { deleteRemoteBranchAction } = await import("../branches/refLifecycleActions");
+    await deleteRemoteBranchAction(branch, target);
+  }
+
+  async function runSetUpstream(branch: BranchInfo) {
+    closeMenu();
+    const target = repoStore.captureTarget();
+    const remoteBranches = $repoStore.branches.filter((b) => b.is_remote);
+    const { setUpstreamAction } = await import("../branches/refLifecycleActions");
+    await setUpstreamAction(branch, remoteBranches, target);
+  }
+
+  async function runUnsetUpstream(branch: BranchInfo) {
+    closeMenu();
+    const target = repoStore.captureTarget();
+    const { unsetUpstreamAction } = await import("../branches/refLifecycleActions");
+    await unsetUpstreamAction(branch, target);
   }
 
   async function runDeleteTag(tag: TagInfo) {
@@ -771,7 +797,7 @@
     if (!menu) return "";
     const b = menu.branch ? liveBranch(menu.branch) : null;
     return b
-      ? `${pinnedNames.has(b.name)}|${b.is_current}|${b.is_remote}`
+      ? `${pinnedNames.has(b.name)}|${b.is_current}|${b.is_remote}|${Boolean(b.upstream)}`
       : menu.tag
         ? "tag"
         : "";
@@ -1598,11 +1624,23 @@
         <button role="menuitem" class="gp-menu-item" onclick={() => { const name = b.name; closeMenu(); void repoStore.pull(undefined, name); }}>
           <Download size={12} /> Pull
         </button>
+        <button role="menuitem" class="gp-menu-item" onclick={() => void runSetUpstream(b)}>
+          <Link2 size={12} /> Set upstream…
+        </button>
+        {#if b.upstream}
+          <button role="menuitem" class="gp-menu-item" onclick={() => void runUnsetUpstream(b)}>
+            <Unlink size={12} /> Unset upstream
+          </button>
+        {/if}
         {#if !b.is_current}
           <button role="menuitem" class="gp-menu-item text-danger" onclick={() => void runDelete(b)}>
             <Trash2 size={12} /> Delete…
           </button>
         {/if}
+      {:else}
+        <button role="menuitem" class="gp-menu-item text-danger" onclick={() => void runDeleteRemoteBranch(b)}>
+          <Trash2 size={12} /> Delete remote branch…
+        </button>
       {/if}
       <button role="menuitem" class="gp-menu-item" onclick={() => void copyText(b.name)}>
         <Copy size={12} /> Copy name
@@ -1624,6 +1662,9 @@
       <button role="menuitem" class="gp-menu-item" onclick={() => { const name = t.name; closeMenu(); selectRef(name); }}>
         <Tag size={12} /> Filter history
       </button>
+      <button role="menuitem" class="gp-menu-item" onclick={() => void runPushTag(t)}>
+        <Upload size={12} /> Push tag…
+      </button>
       <button role="menuitem" class="gp-menu-item" onclick={() => void copyText(t.name)}>
         <Copy size={12} /> Copy name
       </button>
@@ -1633,6 +1674,13 @@
         onclick={() => void runDeleteTag(t)}
       >
         <Trash2 size={12} /> Delete…
+      </button>
+      <button
+        role="menuitem"
+        class="gp-menu-item text-danger"
+        onclick={() => void runDeleteRemoteTag(t)}
+      >
+        <Trash2 size={12} /> Delete remote tag…
       </button>
     {/if}
   </div>

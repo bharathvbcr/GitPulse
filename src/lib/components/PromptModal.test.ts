@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import PromptModal from "./PromptModal.svelte";
 import { get } from "svelte/store";
-import { askChoice, askConfirm, askText, cancelPrompt, completePrompt, promptError, promptState, ALTERNATE_ANSWER } from "../stores/modalStore";
+import { askChoice, askConfirm, askSelect, askTag, askText, cancelPrompt, completePrompt, promptError, promptState, ALTERNATE_ANSWER } from "../stores/modalStore";
 
 afterEach(() => {
   cancelPrompt();
@@ -122,5 +122,36 @@ describe("PromptModal", () => {
     const plain = askConfirm({ title: "Delete?" });
     completePrompt(ALTERNATE_ANSWER);
     expect(await plain).toBe(false);
+  });
+
+  it("renders a two-field tag prompt with name input and optional annotation textarea", () => {
+    void askTag({
+      title: "Create Tag Here",
+      message: "New tag pointing at abcdef12",
+      namePlaceholder: "v1.0.0",
+      messagePlaceholder: "Release notes",
+      confirmLabel: "Create tag",
+    });
+    const { body } = render(PromptModal);
+    expect(body).toContain("Create Tag Here");
+    expect(body).toContain("Tag name");
+    expect(body).toContain("Annotation message (optional)");
+    expect(body).toContain("<textarea");
+    expect(body).toContain("Release notes");
+  });
+
+  it("renders a select picker prompt with all configured options", () => {
+    void askSelect({
+      title: "Set upstream",
+      options: [
+        { value: "origin/main", label: "origin/main" },
+        { value: "upstream/main", label: "upstream/main" },
+      ],
+      confirmLabel: "Set upstream",
+    });
+    const { body } = render(PromptModal);
+    expect(body).toContain("<select");
+    expect(body).toContain("origin/main");
+    expect(body).toContain("upstream/main");
   });
 });

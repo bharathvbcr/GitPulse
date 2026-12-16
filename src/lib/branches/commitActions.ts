@@ -15,7 +15,7 @@
 import { get } from "svelte/store";
 import { invoke } from "../ipc/invoke";
 import { repoStore } from "../stores/repoStore";
-import { askConfirm, askText } from "../stores/modalStore";
+import { askConfirm, askTag, askText } from "../stores/modalStore";
 import { toastStore } from "../stores/toastStore";
 import { reportFailure } from "../stores/mutationOutcome";
 import { formatError } from "../ui/formatError";
@@ -43,6 +43,45 @@ export async function createBranchAt(commitId: string, label?: string): Promise<
   const outcome = await repoStore.createBranch(trimmed, commitId, target);
   if (!reportFailure(outcome, "Couldn't create the branch")) return false;
   toastStore.success(`Created branch "${trimmed}" at ${shortHash(commitId)}`);
+  return true;
+}
+
+/**
+ * Creates a lightweight or annotated tag at `commitId` (or HEAD when omitted).
+ * Shared by BranchList, CommitRow, and CommitDetails so every entry point uses
+ * the same two-field dialog and captures the repository target before opening.
+ * Resolves true when the tag was created.
+ */
+export async function createTagAt(commitId?: string, label?: string): Promise<boolean> {
+  const target = repoStore.captureTarget();
+  const title = commitId
+    ? label
+      ? `Create tag at ${label}`
+      : "Create Tag Here"
+    : "Create tag at HEAD";
+  const message = commitId
+    ? `New tag pointing at ${shortHash(commitId, 8)}${label ? ` (${label})` : ""}`
+    : "New tag pointing at the current HEAD";
+  const answer = await askTag({
+    title,
+    message,
+    namePlaceholder: "v1.0.0",
+    messagePlaceholder: "Optional annotation message (creates an annotated tag)",
+    confirmLabel: "Create tag",
+    validate: ({ name }) => (name.trim() ? null : "Enter a tag name."),
+  });
+  if (!answer) return false;
+  const trimmedName = answer.name.trim();
+  if (!trimmedName) return false;
+  const trimmedMessage = answer.message?.trim() || undefined;
+  const outcome = await repoStore.createTag(trimmedName, commitId, trimmedMessage, target);
+  if (!reportFailure(outcome, "Couldn't create the tag")) return false;
+  const kind = trimmedMessage ? "annotated tag" : "tag";
+  toastStore.success(
+    commitId
+      ? `Created ${kind} "${trimmedName}" at ${shortHash(commitId)}`
+      : `Created ${kind} "${trimmedName}"`,
+  );
   return true;
 }
 

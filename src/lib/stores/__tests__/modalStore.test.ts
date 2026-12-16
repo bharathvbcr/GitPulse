@@ -88,4 +88,37 @@ describe("modalStore prompts", () => {
     await pending;
     expect(isPromptOpen()).toBe(false);
   });
+
+  it("askTag resolves tag name and optional message and honors validate", async () => {
+    const { askTag } = await import("../modalStore");
+    const pending = askTag({
+      title: "Create tag",
+      validate: ({ name }) => (name.trim() ? null : "Name required"),
+    });
+    completePrompt({ name: "  " });
+    expect(get(promptError)).toBe("Name required");
+    expect(isPromptOpen()).toBe(true);
+    completePrompt({ name: "v1.0.0", message: "Release v1.0.0" });
+    await expect(pending).resolves.toEqual({ name: "v1.0.0", message: "Release v1.0.0" });
+  });
+
+  it("askSelect resolves selected option value or null on cancel", async () => {
+    const { askSelect } = await import("../modalStore");
+    const pending = askSelect({
+      title: "Choose remote",
+      options: [
+        { value: "origin", label: "origin" },
+        { value: "upstream", label: "upstream" },
+      ],
+    });
+    completePrompt("upstream");
+    await expect(pending).resolves.toBe("upstream");
+
+    const cancelled = askSelect({
+      title: "Choose remote",
+      options: [{ value: "origin", label: "origin" }],
+    });
+    cancelPrompt();
+    await expect(cancelled).resolves.toBeNull();
+  });
 });

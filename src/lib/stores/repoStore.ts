@@ -913,6 +913,45 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         (path) => invokeFn("cmd_delete_branch", { repoPath: path, branchName, force }),
         { target, facet: "branches", expected: handled ? () => true : undefined },
       ),
+    deleteRemoteBranch: async (
+      remote: string,
+      branchName: string,
+      target?: MutationTarget | null,
+    ) =>
+      runMutating(
+        "branch-delete-remote",
+        `${remote}/${branchName}`,
+        (path) =>
+          invokeFn("cmd_delete_remote_branch", {
+            repoPath: path,
+            remote,
+            branchName,
+          }),
+        { target, facet: "branches" },
+      ),
+    setUpstream: async (
+      branchName: string,
+      upstream: string,
+      target?: MutationTarget | null,
+    ) =>
+      runMutating(
+        "branch-set-upstream",
+        `${branchName} → ${upstream}`,
+        (path) =>
+          invokeFn("cmd_set_upstream", {
+            repoPath: path,
+            branchName,
+            upstream,
+          }),
+        { target, facet: "branches" },
+      ),
+    unsetUpstream: async (branchName: string, target?: MutationTarget | null) =>
+      runMutating(
+        "branch-unset-upstream",
+        branchName,
+        (path) => invokeFn("cmd_unset_upstream", { repoPath: path, branchName }),
+        { target, facet: "branches" },
+      ),
     stashAction: async (action: StashAction, entry: StashEntry) =>
       runMutating(`stash-${action}`, entry.selector, (path) =>
         invokeFn("cmd_stash_action", {
@@ -1004,6 +1043,45 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         "tag-delete",
         tagName,
         (path) => invokeFn("cmd_delete_tag", { repoPath: path, tagName }),
+        { target },
+      ),
+    pushTag: async (
+      remote: string,
+      tagName: string,
+      target?: MutationTarget | null,
+    ): Promise<MutationOutcome> => {
+      const session = target === undefined ? activeSession() : undefined;
+      const refused: MutationTarget | null =
+        target !== undefined ? target : session ? { tabId: session.id, path: session.path } : null;
+      const run = (allowSecrets: boolean, at: MutationTarget | null | undefined) =>
+        runMutating(
+          "tag-push",
+          `${remote} ${tagName}`,
+          (path) =>
+            invokeFn("cmd_push_tag", {
+              repoPath: path,
+              remote,
+              tagName,
+              ...(allowSecrets ? { allowSecrets } : {}),
+            }),
+          { target: at, expected: allowSecrets ? undefined : secretScanRefused },
+        );
+      return offerPushPastSecretScan(await run(false, target), () => run(true, refused));
+    },
+    deleteRemoteTag: async (
+      remote: string,
+      tagName: string,
+      target?: MutationTarget | null,
+    ) =>
+      runMutating(
+        "tag-delete-remote",
+        `${remote} ${tagName}`,
+        (path) =>
+          invokeFn("cmd_delete_remote_tag", {
+            repoPath: path,
+            remote,
+            tagName,
+          }),
         { target },
       ),
     createFile: async (filePath: string, target?: MutationTarget | null) =>

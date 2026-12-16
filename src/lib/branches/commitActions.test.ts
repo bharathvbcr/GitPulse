@@ -10,16 +10,25 @@ import type { ResetPreview } from "./types";
 const state = { currentPath: "/r/a" as string | null };
 const order: string[] = [];
 const createBranch = vi.fn(async (..._args: unknown[]) => ({ ok: true, surfaced: false }));
+const createTag = vi.fn(async (..._args: unknown[]) => ({ ok: true, surfaced: false }));
 const resetTo = vi.fn(async (..._args: unknown[]) => ({ ok: true, surfaced: false }));
 const captureTarget = vi.fn(() => {
   order.push("capture");
   return { tabId: "tab-a", path: "/r/a" };
 });
 let textAnswer: string | null = "recovered/work";
+let tagAnswer: { name: string; message?: string } | null = {
+  name: "v1.2.3",
+  message: "Release 1.2.3",
+};
 let confirmAnswer = true;
 const askText = vi.fn(async (_opts: unknown) => {
   order.push("askText");
   return textAnswer;
+});
+const askTag = vi.fn(async (_opts: unknown) => {
+  order.push("askTag");
+  return tagAnswer;
 });
 const askConfirm = vi.fn(async (_opts: unknown) => {
   order.push("askConfirm");
@@ -42,11 +51,13 @@ vi.mock("../stores/repoStore", () => ({
     },
     captureTarget: () => captureTarget(),
     createBranch: (...args: unknown[]) => createBranch(...args),
+    createTag: (...args: unknown[]) => createTag(...args),
     resetTo: (...args: unknown[]) => resetTo(...args),
   },
 }));
 vi.mock("../stores/modalStore", () => ({
   askText: (opts: unknown) => askText(opts),
+  askTag: (opts: unknown) => askTag(opts),
   askConfirm: (opts: unknown) => askConfirm(opts),
 }));
 vi.mock("../ipc/invoke", () => ({ invoke: (cmd: string, args: unknown) => invoke(cmd, args) }));
@@ -57,7 +68,7 @@ vi.mock("../stores/toastStore", () => ({
   },
 }));
 
-const { createBranchAt, resetKeepTo } = await import("./commitActions");
+const { createBranchAt, createTagAt, resetKeepTo } = await import("./commitActions");
 
 const OID = "a".repeat(40);
 const TARGET = "b".repeat(40);
@@ -67,6 +78,7 @@ beforeEach(() => {
   order.length = 0;
   toasts.length = 0;
   textAnswer = "recovered/work";
+  tagAnswer = { name: "v1.2.3", message: "Release 1.2.3" };
   confirmAnswer = true;
   previewError = null;
   preview = {
@@ -78,7 +90,7 @@ beforeEach(() => {
     unreachable_total: 1,
     gaining_total: 0,
   } as unknown as ResetPreview;
-  for (const fn of [createBranch, resetTo, askText, askConfirm, invoke, captureTarget]) fn.mockClear();
+  for (const fn of [createBranch, createTag, resetTo, askText, askTag, askConfirm, invoke, captureTarget]) fn.mockClear();
 });
 
 describe("createBranchAt", () => {
@@ -101,6 +113,46 @@ describe("createBranchAt", () => {
     createBranch.mockResolvedValueOnce({ ok: false, surfaced: false, error: "exists" } as never);
     expect(await createBranchAt(OID)).toBe(false);
     expect(toasts.some((t) => t.startsWith("err:Couldn't create the branch"))).toBe(true);
+  });
+});
+
+describe("createTagAt", () => {
+  it("captures target before prompting and forwards commitId and non-empty message to repoStore.createTag", async () => {
+    expect(await createTagAt(OID, "main")).toBe(true);
+    expect(order.slice(0, 2)).toEqual(["capture", "askTag"]);
+    expect(createTag).toHaveBeenCalledWith(
+      "v1.2.3",
+      OID,
+      "Release 1.2.3",
+      { tabId: "tab-a", path: "/r/a" },
+    );
+    expect(toasts.some((t) => t.includes('Created annotated tag "v1.2.3"'))).toBe(true);
+  });
+
+  it("omits message (passes undefined) for a lightweight tag when message is blank", async () => {
+    tagAnswer = { name: "  v2.0.0  ", message: "   " };
+    expect(await createTagAt(OID)).toBe(true);
+    expect(createTag).toHaveBeenCalledWith(
+      "v2.0.0",
+      OID,
+      undefined,
+      { tabId: "tab-a", path: "/r/a" },
+    );
+    expect(toasts.some((t) => t.includes('Created tag "v2.0.0"'))).toBe(true);
+  });
+
+  it("does nothing when cancelled or tag name is blank", async () => {
+    tagAnswer = null;
+    expect(await createTagAt(OID)).toBe(false);
+    tagAnswer = { name: "   ", message: "ignored" };
+    expect(await createTagAt(OID)).toBe(false);
+    expect(createTag).not.toHaveBeenCalled();
+  });
+
+  it("reports a failure the store did not surface", async () => {
+    createTag.mockResolvedValueOnce({ ok: false, surfaced: false, error: "tag exists" } as never);
+    expect(await createTagAt(OID)).toBe(false);
+    expect(toasts.some((t) => t.startsWith("err:Couldn't create the tag"))).toBe(true);
   });
 });
 

@@ -28,7 +28,7 @@
   import { reportFailure } from "../stores/mutationOutcome";
   import { repoStore } from "../stores/repoStore";
   import { filterStore } from "../stores/filterStore";
-  import { createBranchAt, resetKeepTo } from "../branches/commitActions";
+  import { createBranchAt, createTagAt, resetKeepTo } from "../branches/commitActions";
   import { shortRefLabel } from "../graph/refScope";
   import { portal } from "../dom/portal";
   import { LAYERS } from "../ui/layers";
@@ -163,11 +163,16 @@
     isMenuOpen = false;
   }
 
-  // One owner for both (branches/commitActions.ts), shared with the details
+  // One owner for these (branches/commitActions.ts), shared with the details
   // pane under every Graph list.
   async function createBranchHere() {
     closeMenu();
     await createBranchAt(row.id);
+  }
+
+  async function createTagHere() {
+    closeMenu();
+    await createTagAt(row.id);
   }
 
   async function resetHere() {
@@ -472,6 +477,14 @@
     >
       <Plus size={12} class="text-textMuted" />
       <span>Create branch here…</span>
+    </button>
+    <button
+      role="menuitem"
+      class="gp-menu-item"
+      onclick={createTagHere}
+    >
+      <Tag size={12} class="text-textMuted" />
+      <span>Create tag here…</span>
     </button>
     <button
       role="menuitem"

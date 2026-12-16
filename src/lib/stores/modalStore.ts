@@ -33,11 +33,45 @@ export interface ConfirmPromptOptions extends PromptBaseOptions {
   alternateLabel?: string;
 }
 
-export type PromptOptions = TextPromptOptions | ConfirmPromptOptions;
+export interface TagPromptValue {
+  name: string;
+  message?: string;
+}
+
+export interface TagPromptOptions extends PromptBaseOptions {
+  mode: "tag";
+  namePlaceholder?: string;
+  messagePlaceholder?: string;
+  initialName?: string;
+  initialMessage?: string;
+  validate?: (value: TagPromptValue) => string | null;
+  error?: string;
+}
+
+export interface SelectOption {
+  value: string;
+  label: string;
+  detail?: string;
+}
+
+export interface SelectPromptOptions extends PromptBaseOptions {
+  mode: "select";
+  options: SelectOption[];
+  initialValue?: string;
+  destructive?: boolean;
+}
+
+export type PromptOptions =
+  | TextPromptOptions
+  | ConfirmPromptOptions
+  | TagPromptOptions
+  | SelectPromptOptions;
+
+export type PromptResult = string | boolean | TagPromptValue | null;
 
 interface PendingPrompt {
   options: PromptOptions;
-  resolve: (value: string | boolean | null) => void;
+  resolve: (value: PromptResult) => void;
 }
 
 /** The currently shown prompt, if any. Rendered once by PromptModal.svelte. */
@@ -63,7 +97,7 @@ function takePending(): PendingPrompt | null {
   return current;
 }
 
-function begin(options: PromptOptions): Promise<string | boolean | null> {
+function begin(options: PromptOptions): Promise<PromptResult> {
   // One prompt at a time: a newer request retires the previous one as
   // cancelled so its awaiter never hangs.
   takePending()?.resolve(null);
@@ -75,6 +109,27 @@ function begin(options: PromptOptions): Promise<string | boolean | null> {
 /** Resolves with the trimmed-free raw string, or null on cancel/Escape/backdrop. */
 export function askText(options: Omit<TextPromptOptions, "mode">): Promise<string | null> {
   return begin({ ...options, mode: "text" }).then((value) =>
+    typeof value === "string" ? value : null
+  );
+}
+
+/**
+ * Two-field tag creation dialog: tag name (required) and optional annotation
+ * message. Resolves null on cancel/Escape/backdrop.
+ */
+export function askTag(options: Omit<TagPromptOptions, "mode">): Promise<TagPromptValue | null> {
+  return begin({ ...options, mode: "tag" }).then((value) =>
+    value && typeof value === "object" && typeof value.name === "string" ? value : null
+  );
+}
+
+/**
+ * Picker dialog for choosing one item from a configured list (remotes,
+ * remote-tracking upstreams, etc.). Resolves the chosen option's `value`, or
+ * null on cancel/Escape/backdrop.
+ */
+export function askSelect(options: Omit<SelectPromptOptions, "mode">): Promise<string | null> {
+  return begin({ ...options, mode: "select" }).then((value) =>
     typeof value === "string" ? value : null
   );
 }
@@ -101,16 +156,32 @@ export function askChoice(
 }
 
 /**
- * Completes the open prompt with the user's answer (a string, boolean, or
- * null). A text answer its `validate` refuses does not complete it: the
- * refusal is published on [`promptError`] and the prompt stays open.
+ * Completes the open prompt with the user's answer (a string, boolean, tag
+ * payload, or null). An answer its `validate` refuses does not complete it:
+ * the refusal is published on [`promptError`] and the prompt stays open.
  */
-export function completePrompt(value: string | boolean | null): void {
+export function completePrompt(value: PromptResult): void {
   const current = get(promptState);
   if (current && typeof value === "string" && current.options.mode === "text") {
     // A validator that throws is a refusal too, shown in the prompt: letting it
     // escape would leave the prompt open with the tab guard armed and nothing
     // on screen saying why.
+    let problem: string | null;
+    try {
+      problem = current.options.validate?.(value) ?? null;
+    } catch (err: unknown) {
+      problem = `This answer couldn't be checked: ${describeError(err, "modal")}`;
+    }
+    if (problem !== null) {
+      promptError.set(problem);
+      return;
+    }
+  } else if (
+    current &&
+    value &&
+    typeof value === "object" &&
+    current.options.mode === "tag"
+  ) {
     let problem: string | null;
     try {
       problem = current.options.validate?.(value) ?? null;
