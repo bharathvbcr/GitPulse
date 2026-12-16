@@ -483,8 +483,8 @@ mod tests {
         // Unregistered plain folder fails closed (not a git repo and not open for browsing).
         assert!(render("![in](thumb.png)", Some((folder_str, "SHORTS.md"))).is_err());
 
-        // Opening the folder registers it; relative images inside it embed while escapes are withheld.
-        let _ = crate::engine::folder_browse::list_folder_files(folder_str).unwrap();
+        // Picking the folder registers it; relative images inside it embed while escapes are withheld.
+        let _ = crate::engine::folder_browse::register_picked_folder(&folder).unwrap();
         let rendered = render(
             "![in](thumb.png) ![out](../secret.png) ![abs](/etc/hosts)",
             Some((folder_str, "SHORTS.md")),

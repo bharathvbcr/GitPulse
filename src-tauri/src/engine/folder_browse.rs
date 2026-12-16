@@ -11,10 +11,14 @@
 //! - `list_folder_files` refuses filesystem roots, refuses control/NUL characters, never
 //!   recurses through symlinks, skips `.git` directories, and bounds both file count
 //!   (`MAX_FOLDER_FILES`) and recursion depth (`MAX_FOLDER_DEPTH`).
-//! - Only canonical directories explicitly opened through `list_folder_files` are added
-//!   to the bounded in-memory [`BrowseFolderRegistry`]. `get_folder_file_blob` and
-//!   `markdown::render` fail closed for any folder not in that registry and reuse
-//!   `sandbox_join`, `sandbox_join_canonical`, `sandbox_join_entry`, `read_working_tree_file`,
+//! - Only canonical directories explicitly selected through the native OS picker
+//!   (`register_picked_folder`) or confirmed through native confirmation
+//!   (`authorize_folder_confirmed`) are added to the bounded in-memory
+//!   [`BrowseFolderRegistry`]. `list_folder_files`, `get_folder_file_blob`, and
+//!   `markdown::render` fail closed for any directory not covered by
+//!   `BrowseFolderRegistry` or a live trusted folder
+//!   (`repository_trust::folder::covers_directory`), and reuse `sandbox_join`,
+//!   `sandbox_join_canonical`, `sandbox_join_entry`, `read_working_tree_file`,
 //!   and `build_file_blob` from `git_cli`/`git_reader`.
 
 use crate::engine::budget;
@@ -60,9 +64,11 @@ pub struct FolderFileListing {
     pub truncated: bool,
 }
 
-/// Bounded in-memory LRU of canonical folder roots explicitly opened for read-only
-/// browsing in File Explorer. `get_folder_file_blob` and `markdown::render` require
-/// membership here so the webview cannot read arbitrary unbrowsed paths on disk.
+/// Bounded in-memory LRU of canonical folder roots explicitly authorized via the
+/// native OS folder picker or explicit native confirmation. `list_folder_files`,
+/// `get_folder_file_blob`, and `markdown::render` require membership here (or
+/// coverage by a live trusted folder) so the webview cannot enumerate or read
+/// arbitrary unpicked paths on disk.
 struct BrowseFolderRegistry {
     roots: VecDeque<PathBuf>,
 }
@@ -85,7 +91,7 @@ impl BrowseFolderRegistry {
     }
 
     fn contains(&self, canonical: &Path) -> bool {
-        self.roots.iter().any(|p| p == canonical)
+        self.roots.iter().any(|root| canonical.starts_with(root))
     }
 }
 
@@ -101,17 +107,58 @@ fn register_folder(canonical: &Path) {
     guard.register(canonical.to_path_buf());
 }
 
-/// Verifies `folder_path` resolves to an existing non-root directory that was
-/// explicitly opened via [`list_folder_files`].
-pub(crate) fn require_registered_folder(folder_path: &str) -> Result<PathBuf, CommandError> {
-    let canonical = validate_browsable_folder(folder_path)?;
-    let admitted = {
+fn is_admitted(canonical: &Path) -> bool {
+    let registered = {
         let guard = registry()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.contains(&canonical)
+        guard.contains(canonical)
     };
-    if !admitted {
+    registered || crate::repository_trust::folder::covers_directory(canonical)
+}
+
+/// Validates a canonical non-root directory returned by the native OS folder
+/// picker and registers it in [`BrowseFolderRegistry`].
+pub(crate) fn register_picked_folder(path: &Path) -> Result<PathBuf, CommandError> {
+    let canonical = validate_browsable_path(path)?;
+    register_folder(&canonical);
+    Ok(canonical)
+}
+
+/// Requests explicit native confirmation before registering `folder_path` in
+/// [`BrowseFolderRegistry`]. Returns `Ok(true)` when already authorized or
+/// confirmed by the user, and `Ok(false)` when declined (failing closed).
+#[allow(dead_code)]
+pub(crate) fn authorize_folder_confirmed(
+    folder_path: &str,
+    confirm: &dyn Fn(&str, &str) -> bool,
+) -> Result<bool, CommandError> {
+    let canonical = validate_browsable_folder(folder_path)?;
+    if is_admitted(&canonical) {
+        return Ok(true);
+    }
+    let message = format!(
+        "Allow read-only browsing of the folder at:\n\n{}\n\n\
+         Files inside this folder will be readable by the app for this session.",
+        canonical.display()
+    );
+    if !confirm("Open folder for browsing?", &message) {
+        return Ok(false);
+    }
+    let revalidated = validate_browsable_folder(folder_path)?;
+    if revalidated != canonical {
+        return Err("Folder changed while access was being confirmed. Try again.".into());
+    }
+    register_folder(&canonical);
+    Ok(true)
+}
+
+/// Verifies `folder_path` resolves to an existing non-root directory that is
+/// covered by [`BrowseFolderRegistry`] (picked or natively confirmed) or a live
+/// trusted folder (`repository_trust::folder::covers_directory`).
+pub(crate) fn require_registered_folder(folder_path: &str) -> Result<PathBuf, CommandError> {
+    let canonical = validate_browsable_folder(folder_path)?;
+    if !is_admitted(&canonical) {
         return Err(format!("Folder is not open for browsing: {}", canonical.display()).into());
     }
     Ok(canonical)
@@ -285,11 +332,9 @@ fn nearest_existing_non_root_dir(path: &Path) -> Option<(PathBuf, PathBuf)> {
     }
 }
 
-/// Validates and canonicalizes a folder root suitable for read-only browsing.
-/// Refuses missing paths, non-directories, control/NUL characters, and filesystem roots.
-fn validate_browsable_folder(folder_path: &str) -> Result<PathBuf, CommandError> {
-    let cleaned = strip_quotes_and_file_uri(folder_path)?;
-    let expanded = expand_tilde(&cleaned)?;
+/// Validates and canonicalizes an absolute filesystem path suitable for
+/// read-only browsing. Refuses missing paths, non-directories, and filesystem roots.
+fn validate_browsable_path(expanded: &Path) -> Result<PathBuf, CommandError> {
     if !expanded.is_absolute() {
         return Err("Folder path must be absolute".into());
     }
@@ -307,6 +352,14 @@ fn validate_browsable_folder(folder_path: &str) -> Result<PathBuf, CommandError>
         .into());
     }
     Ok(canonical)
+}
+
+/// Validates and canonicalizes a folder root suitable for read-only browsing.
+/// Refuses missing paths, non-directories, control/NUL characters, and filesystem roots.
+fn validate_browsable_folder(folder_path: &str) -> Result<PathBuf, CommandError> {
+    let cleaned = strip_quotes_and_file_uri(folder_path)?;
+    let expanded = expand_tilde(&cleaned)?;
+    validate_browsable_path(&expanded)
 }
 
 /// Resolves a user-supplied path (absolute, `~/...`, `file://...`, or relative to
@@ -402,10 +455,10 @@ pub fn resolve_path_target(
     })
 }
 
-/// Lists regular files inside `folder_path` up to [`MAX_FOLDER_FILES`] and
-/// [`MAX_FOLDER_DEPTH`], skipping `.git` directories and never following symlinks
-/// during traversal. Registers the canonical folder root in the session registry so
-/// subsequent [`get_folder_file_blob`] and Markdown preview calls are admitted.
+/// Lists regular files inside an authorized `folder_path` up to
+/// [`MAX_FOLDER_FILES`] and [`MAX_FOLDER_DEPTH`], skipping `.git` directories
+/// and never following symlinks during traversal. Fails closed unless the
+/// directory is covered by [`BrowseFolderRegistry`] or a live trusted folder.
 pub fn list_folder_files(folder_path: &str) -> Result<FolderFileListing, CommandError> {
     list_folder_files_with_limits(folder_path, MAX_FOLDER_FILES, MAX_FOLDER_DEPTH)
 }
@@ -415,9 +468,9 @@ fn list_folder_files_with_limits(
     max_files: usize,
     max_depth: usize,
 ) -> Result<FolderFileListing, CommandError> {
-    let canonical = validate_browsable_folder(folder_path)?;
+    let canonical = require_registered_folder(folder_path)?;
 
-    // Verify the root itself is readable before walking or registering.
+    // Verify the root itself is readable before walking.
     let root_entries = std::fs::read_dir(&canonical)
         .map_err(|e| format!("Cannot list folder '{}': {e}", canonical.display()))?;
 
@@ -459,7 +512,6 @@ fn list_folder_files_with_limits(
     }
 
     files.sort();
-    register_folder(&canonical);
 
     Ok(FolderFileListing {
         folder_path: canonical.to_string_lossy().into_owned(),
@@ -533,7 +585,8 @@ fn collect_dir_entries(
     }
 }
 
-/// Reads a single file from a folder previously registered via [`list_folder_files`].
+/// Reads a single file from an authorized folder (covered by
+/// [`BrowseFolderRegistry`] or a live trusted folder).
 /// Enforces the same lexical, symlink-escape, FIFO (`O_NONBLOCK`), and 8 MiB caps
 /// as [`crate::engine::GitReader::get_file_blob`].
 pub fn get_folder_file_blob(
@@ -735,6 +788,7 @@ mod tests {
         fs::write(dir.path().join("SHORTS.md"), "# Shorts\n").unwrap();
         fs::write(dir.path().join("sub/a.txt"), "a\n").unwrap();
         fs::write(dir.path().join("sub/nested/b.txt"), "b\n").unwrap();
+        register_picked_folder(dir.path()).expect("register picked dir");
 
         let listing = list_folder_files(dir.path().to_str().unwrap()).expect("list");
         assert!(!listing.truncated);
@@ -770,7 +824,7 @@ mod tests {
             err.message()
         );
 
-        let _ = list_folder_files(path_str).expect("register via list");
+        let _ = register_picked_folder(dir.path()).expect("register via picker");
         let blob = get_folder_file_blob(path_str, "SHORTS.md", false).expect("read");
         assert_eq!(blob.path, "SHORTS.md");
         assert!(!blob.is_binary);
@@ -779,6 +833,184 @@ mod tests {
 
         let with_digest = get_folder_file_blob(path_str, "SHORTS.md", true).expect("read digest");
         assert!(with_digest.disk_base.is_some());
+    }
+
+    #[test]
+    fn list_folder_files_does_not_self_authorize_unpicked_folder() {
+        let parent = tempfile::tempdir().unwrap();
+        let folder = parent.path().join("picked");
+        let child = folder.join("nested");
+        let sibling = parent.path().join("picked2");
+        fs::create_dir_all(&child).unwrap();
+        fs::create_dir_all(&sibling).unwrap();
+        fs::write(folder.join("secret.md"), "top secret\n").unwrap();
+        fs::write(child.join("child.md"), "child\n").unwrap();
+        fs::write(sibling.join("other.md"), "other\n").unwrap();
+
+        let folder_str = folder.to_str().unwrap();
+        let child_str = child.to_str().unwrap();
+        let sibling_str = sibling.to_str().unwrap();
+
+        // Before picking, listing, reading, and registration checks must all fail closed.
+        assert!(require_registered_folder(folder_str).is_err());
+        assert!(list_folder_files(folder_str).is_err());
+        assert!(get_folder_file_blob(folder_str, "secret.md", false).is_err());
+        // Calling list_folder_files must NOT self-register the directory.
+        assert!(require_registered_folder(folder_str).is_err());
+        assert!(get_folder_file_blob(folder_str, "secret.md", false).is_err());
+
+        // Picking the folder admits both it and its descendants, never a prefix-matching sibling.
+        register_picked_folder(&folder).expect("register picked folder");
+        assert!(require_registered_folder(folder_str).is_ok());
+        assert!(require_registered_folder(child_str).is_ok());
+        let listing = list_folder_files(folder_str).expect("list after pick");
+        assert_eq!(listing.files, vec!["nested/child.md", "secret.md"]);
+        let blob = get_folder_file_blob(folder_str, "secret.md", false).expect("read after pick");
+        assert_eq!(blob.text.as_deref(), Some("top secret\n"));
+        let child_blob =
+            get_folder_file_blob(child_str, "child.md", false).expect("read child after pick");
+        assert_eq!(child_blob.text.as_deref(), Some("child\n"));
+
+        assert!(require_registered_folder(sibling_str).is_err());
+        assert!(list_folder_files(sibling_str).is_err());
+
+        // Filesystem roots are never admitted even via register_picked_folder.
+        #[cfg(unix)]
+        let fs_root = Path::new("/");
+        #[cfg(windows)]
+        let fs_root = Path::new("C:\\");
+        assert!(register_picked_folder(fs_root).is_err());
+    }
+
+    #[test]
+    fn authorize_folder_confirmed_fails_closed_on_denial() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("notes.md"), "# Notes\n").unwrap();
+        let path_str = dir.path().to_str().unwrap();
+
+        // Denying native confirmation returns Ok(false) and does not register the folder.
+        let denied = authorize_folder_confirmed(path_str, &|_, _| false).expect("denied outcome");
+        assert!(!denied);
+        assert!(require_registered_folder(path_str).is_err());
+        assert!(list_folder_files(path_str).is_err());
+        assert!(get_folder_file_blob(path_str, "notes.md", false).is_err());
+
+        // Approving native confirmation registers the folder.
+        let approved =
+            authorize_folder_confirmed(path_str, &|_, _| true).expect("approved outcome");
+        assert!(approved);
+        assert!(require_registered_folder(path_str).is_ok());
+        let listing = list_folder_files(path_str).expect("list after confirm");
+        assert_eq!(listing.files, vec!["notes.md"]);
+        let blob = get_folder_file_blob(path_str, "notes.md", false).expect("read after confirm");
+        assert_eq!(blob.text.as_deref(), Some("# Notes\n"));
+
+        // Filesystem root is rejected before asking for confirmation.
+        #[cfg(unix)]
+        let fs_root = "/";
+        #[cfg(windows)]
+        let fs_root = "C:\\";
+        let asked = std::cell::Cell::new(false);
+        let root_err = authorize_folder_confirmed(fs_root, &|_, _| {
+            asked.set(true);
+            true
+        });
+        assert!(root_err.is_err());
+        assert!(!asked.get(), "filesystem root must fail before prompting");
+    }
+
+    #[test]
+    fn trusted_folder_covers_browsable_descendant_and_fails_closed_on_revocation() {
+        let home = home_dir().expect("hermetic home dir");
+        let unique = format!(
+            "folder-browse-trusted-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let trusted_root = home.join(unique);
+        let descendant = trusted_root.join("project/docs");
+        fs::create_dir_all(&descendant).unwrap();
+        fs::write(descendant.join("guide.md"), "# Guide\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&trusted_root, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::set_permissions(
+                trusted_root.join("project"),
+                fs::Permissions::from_mode(0o700),
+            )
+            .unwrap();
+            fs::set_permissions(&descendant, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        let root_str = trusted_root.to_str().unwrap();
+        let desc_str = descendant.to_str().unwrap();
+        let canon_desc = descendant.canonicalize().unwrap();
+
+        // Untrusted and unpicked: fails closed.
+        assert!(!crate::repository_trust::folder::covers_directory(
+            &canon_desc
+        ));
+        assert!(require_registered_folder(desc_str).is_err());
+        assert!(list_folder_files(desc_str).is_err());
+
+        // Grant trust to `trusted_root` in the hermetic store.
+        let places = crate::repository_trust::folder::Places {
+            home: Some(home.canonicalize().unwrap_or(home)),
+            ..Default::default()
+        };
+        let preview =
+            crate::repository_trust::folder::inspect_with(root_str, &places).expect("inspect");
+        assert_eq!(preview.refused, None, "refused: {:?}", preview.refused);
+        crate::repository_trust::folder::grant_confirmed_with(
+            root_str,
+            &preview.identity,
+            crate::repository_trust::GrantSource::Desktop,
+            &places,
+            &|_, _| true,
+        )
+        .expect("grant trusted folder");
+
+        // Descendant is now admitted for listing and reading.
+        assert!(crate::repository_trust::folder::covers_directory(
+            &canon_desc
+        ));
+        assert!(require_registered_folder(desc_str).is_ok());
+        let listing = list_folder_files(desc_str).expect("list trusted descendant");
+        assert_eq!(listing.files, vec!["guide.md"]);
+        let blob =
+            get_folder_file_blob(desc_str, "guide.md", false).expect("read trusted descendant");
+        assert_eq!(blob.text.as_deref(), Some("# Guide\n"));
+
+        // Widening permissions on Unix causes covers_directory to fail closed.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&trusted_root, fs::Permissions::from_mode(0o777)).unwrap();
+            assert!(!crate::repository_trust::folder::covers_directory(
+                &canon_desc
+            ));
+            assert!(require_registered_folder(desc_str).is_err());
+            assert!(list_folder_files(desc_str).is_err());
+            fs::set_permissions(&trusted_root, fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(crate::repository_trust::folder::covers_directory(
+                &canon_desc
+            ));
+        }
+
+        // Revoking the trusted folder fails closed immediately.
+        crate::repository_trust::folder::revoke(root_str).expect("revoke trusted folder");
+        assert!(!crate::repository_trust::folder::covers_directory(
+            &canon_desc
+        ));
+        assert!(require_registered_folder(desc_str).is_err());
+        assert!(list_folder_files(desc_str).is_err());
+        assert!(get_folder_file_blob(desc_str, "guide.md", false).is_err());
+
+        let _ = fs::remove_dir_all(&trusted_root);
     }
 
     #[cfg(unix)]
@@ -798,11 +1030,17 @@ mod tests {
         )
         .unwrap();
         std::os::unix::fs::symlink(&outside_dir, dir.path().join("dir-leak")).unwrap();
+        register_picked_folder(dir.path()).expect("register picked dir");
 
         let root_str = dir.path().to_str().unwrap();
         let listing = list_folder_files(root_str).expect("list");
         // Neither the escaping file link nor anything inside the escaping dir link is listed.
         assert_eq!(listing.files, vec!["ok.md"]);
+
+        // Symlinked directory inside picked folder pointing outside cannot be opened as a browse root.
+        let link_dir = dir.path().join("dir-leak");
+        assert!(require_registered_folder(link_dir.to_str().unwrap()).is_err());
+        assert!(list_folder_files(link_dir.to_str().unwrap()).is_err());
 
         // Traversal via `..` or absolute path is refused.
         assert!(get_folder_file_blob(root_str, "../secret.txt", false).is_err());

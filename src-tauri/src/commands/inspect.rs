@@ -9,7 +9,10 @@ pub fn cmd_pick_folder() -> Option<String> {
     rfd::FileDialog::new()
         .set_title("Select Git Repository Directory")
         .pick_folder()
-        .map(|p| p.to_string_lossy().to_string())
+        .map(|p| {
+            let _ = crate::engine::folder_browse::register_picked_folder(&p);
+            p.to_string_lossy().to_string()
+        })
 }
 
 /// Long-running commands are `async fn`, but that alone only moves them off

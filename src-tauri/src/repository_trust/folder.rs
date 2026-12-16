@@ -625,6 +625,53 @@ fn admits(_folder: &Path, _current: &Identity) -> bool {
     true
 }
 
+/// Whether a live, user-owned trusted folder covers `canonical` (itself or any
+/// ancestor). Read-only and fail-closed: returns `false` when `HOME` is missing
+/// or invalid, the trust store cannot be resolved or read, the directory
+/// identity no longer matches, or Unix ownership/mode rules fail.
+pub(crate) fn covers_directory(canonical: &Path) -> bool {
+    if home_from_env().is_err() {
+        return false;
+    }
+    let Ok((root, _)) = super::effective_read_root() else {
+        return false;
+    };
+    covers_directory_in(&root, canonical)
+}
+
+pub(crate) fn covers_directory_in(root: &Path, canonical: &Path) -> bool {
+    let Ok(canonical) = canonical.canonicalize() else {
+        return false;
+    };
+    if !canonical.is_absolute() || canonical.parent().is_none() {
+        return false;
+    }
+    for ancestor in canonical.ancestors() {
+        // `/` is never a trusted folder, and the `ancestors` walk ends there.
+        if ancestor.parent().is_none() {
+            break;
+        }
+        let record = match stored::<Record>(&record_path(root, ancestor)) {
+            Ok(Some(record)) => record,
+            Ok(None) | Err(_) => continue,
+        };
+        if record.kind != KIND || record.schema != SCHEMA {
+            continue;
+        }
+        // Bound to the directory at that path *now*: path, inode and birth time.
+        let Ok(now) = directory(ancestor) else {
+            continue;
+        };
+        if record.folder.same_persisted_object(&now)
+            && ownership_refusal_here(&now.path).is_none()
+            && ownership_refusal_here(&canonical).is_none()
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// One trusted folder in the store, as the listing shows it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct FolderListing {
