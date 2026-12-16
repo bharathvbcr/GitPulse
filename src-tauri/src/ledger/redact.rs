@@ -2934,11 +2934,14 @@ mod gate_tests {
         let line = format!("Token {secret}");
         let report = text_with_report(&line);
         assert_eq!(report.text, text(&line));
-        assert!(report.spans >= 1, "expected span count >= 1: {report:?}");
+        assert!(
+            report.spans >= 1,
+            "expected span count >= 1, got {}",
+            report.spans
+        );
         assert!(
             !report.text.contains(secret),
-            "standalone Token credential leaked: {}",
-            report.text
+            "standalone Token credential was not redacted"
         );
 
         // Contextual PEM pass must still run before vendor rules so the full
