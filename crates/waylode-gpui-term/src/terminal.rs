@@ -353,6 +353,10 @@ pub struct TerminalPaneState {
     pub frame_probe: FrameProbe,
     pub cell_width_px: u32,
     pub cell_height_px: u32,
+    /// Optional status banner (e.g. attach output-loss or session-ended notice).
+    pub session_status: Option<String>,
+    /// True once the attached daemon session has ended or disconnected.
+    pub session_ended: bool,
 }
 
 impl TerminalPaneState {
@@ -376,6 +380,8 @@ impl TerminalPaneState {
             frame_probe: FrameProbe::default(),
             cell_width_px: 8,
             cell_height_px: 16,
+            session_status: None,
+            session_ended: false,
         }
     }
 
@@ -453,6 +459,29 @@ impl TerminalPaneState {
         }
 
         replies
+    }
+
+    /// Feeds historical attach-replay bytes into `VtCore` without running the
+    /// live query reply scanner.
+    ///
+    /// Historical replay may still contain terminal queries (such as `CSI 16 t`)
+    /// that were not stripped by `waylode-ptyd`; suppressing replies here ensures
+    /// retained display output can never inject unsolicited input into the
+    /// currently attached PTY.
+    pub fn feed_replay(&mut self, bytes: &[u8]) {
+        let history_before = self.history_size();
+        self.core.feed(bytes);
+        self.scanner = ReplyScanner::default();
+
+        let history_after = self.history_size();
+        if self.display_offset > 0 {
+            if self.is_alt_screen() {
+                self.display_offset = 0;
+            } else {
+                let delta = history_after.saturating_sub(history_before);
+                self.display_offset = self.display_offset.saturating_add(delta).min(history_after);
+            }
+        }
     }
 
     /// Scrolls the viewport by `delta_lines` (positive = scroll up into history,
@@ -641,14 +670,22 @@ impl TerminalPaneState {
 
         'outer: for (logical_idx, (line_str, points)) in logical_lines.iter().enumerate() {
             let orig_chars: Vec<char> = line_str.chars().collect();
-            let hay_chars: Vec<char> = if self.find_bar.case_sensitive {
-                orig_chars.clone()
+            let mut hay_chars: Vec<char> = Vec::with_capacity(orig_chars.len());
+            let mut hay_orig_indices: Vec<usize> = Vec::with_capacity(orig_chars.len());
+            if self.find_bar.case_sensitive {
+                for (orig_idx, &ch) in orig_chars.iter().enumerate() {
+                    hay_chars.push(ch);
+                    hay_orig_indices.push(orig_idx);
+                }
             } else {
-                orig_chars.iter().flat_map(|c| c.to_lowercase()).collect()
-            };
+                for (orig_idx, &ch) in orig_chars.iter().enumerate() {
+                    for folded in ch.to_lowercase() {
+                        hay_chars.push(folded);
+                        hay_orig_indices.push(orig_idx);
+                    }
+                }
+            }
 
-            // Fast path when lowercasing preserved 1:1 char count (standard ASCII/BMP/CJK/emoji).
-            let one_to_one = hay_chars.len() == orig_chars.len();
             if hay_chars.len() < needle_chars.len() {
                 continue;
             }
@@ -659,21 +696,9 @@ impl TerminalPaneState {
                         self.find_bar.truncated = true;
                         break 'outer;
                     }
-                    let start_idx = if one_to_one {
-                        pos
-                    } else {
-                        pos.min(points.len().saturating_sub(1))
-                    };
-                    let end_idx = if one_to_one {
-                        pos + needle_chars.len() - 1
-                    } else {
-                        (pos + needle_chars.len() - 1).min(points.len().saturating_sub(1))
-                    };
-                    let matched_text: String = if one_to_one {
-                        orig_chars[start_idx..=end_idx].iter().collect()
-                    } else {
-                        self.find_bar.query.clone()
-                    };
+                    let start_idx = hay_orig_indices[pos];
+                    let end_idx = hay_orig_indices[pos + needle_chars.len() - 1];
+                    let matched_text: String = orig_chars[start_idx..=end_idx].iter().collect();
                     self.find_bar.matches.push(SearchMatch {
                         start: points[start_idx],
                         end: points[end_idx],
@@ -852,5 +877,37 @@ mod tests {
         let mut pane4 = TerminalPaneState::new(4, 40, false, Some(200));
         pane4.feed("café".as_bytes());
         assert_eq!(pane4.row_widths_up_to_cursor(0).0, 4);
+    }
+
+    #[test]
+    fn case_insensitive_search_maps_expanding_unicode_folds_to_original_cells() {
+        let mut pane = TerminalPaneState::new(4, 20, false, Some(200));
+        // 'İ' (U+0130) expands to "i\u{307}" when lowercased.
+        pane.feed("İab\r\n".as_bytes());
+
+        pane.find_bar.set_case_sensitive(false);
+        pane.find_bar.set_query("a");
+        assert_eq!(pane.run_search(), 1);
+        let m = pane.find_bar.active_match().unwrap();
+        assert_eq!(m.start, GridPoint { line: 0, col: 1 });
+        assert_eq!(m.end, GridPoint { line: 0, col: 1 });
+        assert_eq!(m.matched_text, "a");
+
+        pane.find_bar.set_query("İa");
+        assert_eq!(pane.run_search(), 1);
+        let m2 = pane.find_bar.active_match().unwrap();
+        assert_eq!(m2.start, GridPoint { line: 0, col: 0 });
+        assert_eq!(m2.end, GridPoint { line: 0, col: 1 });
+        assert_eq!(m2.matched_text, "İa");
+    }
+
+    #[test]
+    fn feed_replay_suppresses_query_replies() {
+        let mut pane = TerminalPaneState::new(4, 20, false, Some(200));
+        pane.feed_replay(b"replay \x1b[6n\x1b[16t\x1b[c");
+        assert_eq!(pane.visible_lines()[0], "replay");
+        // Live feed afterward still answers fresh queries normally.
+        let replies = pane.feed(b"\x1b[6n");
+        assert_eq!(replies, vec![b"\x1b[1;8R".to_vec()]);
     }
 }

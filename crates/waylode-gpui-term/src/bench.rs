@@ -88,13 +88,13 @@ pub fn compute_spread(samples: &[f64]) -> SpreadStats {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BenchRunRecord {
     pub run_index: usize,
-    pub frame_time_p50_ms: f64,
-    pub frame_time_p95_ms: f64,
+    pub pty_chunk_process_p50_ms: f64,
+    pub pty_chunk_process_p95_ms: f64,
     pub dsr_latency_p50_ms: f64,
     pub dsr_latency_p95_ms: f64,
     pub dsr_samples: usize,
     pub osc7700_reply_received: bool,
-    pub rss_mib: f64,
+    pub rss_mib: Option<f64>,
     pub idle_cpu_pct: f64,
     pub redraw_frames: usize,
     pub redraw_bytes: usize,
@@ -121,11 +121,11 @@ pub struct BenchReport {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BenchSummary {
-    pub frame_time_p50_ms: SpreadStats,
-    pub frame_time_p95_ms: SpreadStats,
+    pub pty_chunk_process_p50_ms: SpreadStats,
+    pub pty_chunk_process_p95_ms: SpreadStats,
     pub dsr_latency_p50_ms: SpreadStats,
     pub dsr_latency_p95_ms: SpreadStats,
-    pub rss_mib: SpreadStats,
+    pub rss_mib: Option<SpreadStats>,
     pub idle_cpu_pct: SpreadStats,
 }
 
@@ -153,8 +153,9 @@ impl Default for BenchConfig {
     }
 }
 
-/// Samples current resident set size in MiB.
-pub fn sample_rss_mib() -> f64 {
+/// Samples current resident set size in MiB, returning `None` when unavailable
+/// on the current platform or if `/proc/self/statm` cannot be read.
+pub fn sample_rss_mib() -> Option<f64> {
     #[cfg(target_os = "linux")]
     {
         if let Ok(statm) = std::fs::read_to_string("/proc/self/statm") {
@@ -163,14 +164,14 @@ pub fn sample_rss_mib() -> f64 {
             if let Some(resident_pages) = parts.next().and_then(|s| s.parse::<u64>().ok()) {
                 // SAFETY: `sysconf(_SC_PAGESIZE)` is thread-safe and has no side effects.
                 let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
-                return (resident_pages * page_size) as f64 / (1024.0 * 1024.0);
+                return Some((resident_pages * page_size) as f64 / (1024.0 * 1024.0));
             }
         }
-        0.0
+        None
     }
     #[cfg(not(target_os = "linux"))]
     {
-        0.0
+        None
     }
 }
 
@@ -361,7 +362,7 @@ fn run_single_pty_bench(run_index: usize, cfg: &BenchConfig) -> Result<BenchRunR
     let mut pane =
         TerminalPaneState::new(cfg.rows as usize, cfg.cols as usize, cfg.agent_mode, None);
 
-    let mut frame_times_ms = Vec::new();
+    let mut chunk_process_times_ms = Vec::new();
     let mut raw_tail = Vec::<u8>::new();
     let mut buf = [0u8; 16 * 1024];
 
@@ -373,8 +374,9 @@ fn run_single_pty_bench(run_index: usize, cfg: &BenchConfig) -> Result<BenchRunR
                 let t0 = Instant::now();
                 let replies = pane.feed(chunk);
                 let dt_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                pane.frame_probe.record_frame_ms(dt_ms);
-                frame_times_ms.push(dt_ms);
+                // Record PTY-chunk VT processing time separately from frame intervals;
+                // FrameProbe is reserved for actual paint-to-paint frame boundaries.
+                chunk_process_times_ms.push(dt_ms);
 
                 for reply in replies {
                     let _ = writer.write_all(&reply);
@@ -419,19 +421,19 @@ fn run_single_pty_bench(run_index: usize, cfg: &BenchConfig) -> Result<BenchRunR
     // Keep pane alive across the RSS and idle CPU measurement window.
     let _keep_alive = pane.rows();
 
-    frame_times_ms.sort_by(|a, b| a.total_cmp(b));
+    chunk_process_times_ms.sort_by(|a, b| a.total_cmp(b));
     let mut dsr_sorted = child_payload.dsr_samples_ms;
     dsr_sorted.sort_by(|a, b| a.total_cmp(b));
 
     Ok(BenchRunRecord {
         run_index,
-        frame_time_p50_ms: round4(percentile_sorted(&frame_times_ms, 0.50)),
-        frame_time_p95_ms: round4(percentile_sorted(&frame_times_ms, 0.95)),
+        pty_chunk_process_p50_ms: round4(percentile_sorted(&chunk_process_times_ms, 0.50)),
+        pty_chunk_process_p95_ms: round4(percentile_sorted(&chunk_process_times_ms, 0.95)),
         dsr_latency_p50_ms: round4(percentile_sorted(&dsr_sorted, 0.50)),
         dsr_latency_p95_ms: round4(percentile_sorted(&dsr_sorted, 0.95)),
         dsr_samples: dsr_sorted.len(),
         osc7700_reply_received: child_payload.osc7700_ok,
-        rss_mib: round4(rss_mib),
+        rss_mib: rss_mib.map(round4),
         idle_cpu_pct: round4(idle_cpu_pct),
         redraw_frames: cfg.redraw_frames,
         redraw_bytes: child_payload.total_bytes,
@@ -447,12 +449,19 @@ pub fn run_local_pty_bench(cfg: &BenchConfig) -> Result<BenchReport, String> {
         runs.push(rec);
     }
 
+    let rss_samples: Vec<f64> = runs.iter().filter_map(|r| r.rss_mib).collect();
     let summary = BenchSummary {
-        frame_time_p50_ms: compute_spread(
-            &runs.iter().map(|r| r.frame_time_p50_ms).collect::<Vec<_>>(),
+        pty_chunk_process_p50_ms: compute_spread(
+            &runs
+                .iter()
+                .map(|r| r.pty_chunk_process_p50_ms)
+                .collect::<Vec<_>>(),
         ),
-        frame_time_p95_ms: compute_spread(
-            &runs.iter().map(|r| r.frame_time_p95_ms).collect::<Vec<_>>(),
+        pty_chunk_process_p95_ms: compute_spread(
+            &runs
+                .iter()
+                .map(|r| r.pty_chunk_process_p95_ms)
+                .collect::<Vec<_>>(),
         ),
         dsr_latency_p50_ms: compute_spread(
             &runs
@@ -466,7 +475,7 @@ pub fn run_local_pty_bench(cfg: &BenchConfig) -> Result<BenchReport, String> {
                 .map(|r| r.dsr_latency_p95_ms)
                 .collect::<Vec<_>>(),
         ),
-        rss_mib: compute_spread(&runs.iter().map(|r| r.rss_mib).collect::<Vec<_>>()),
+        rss_mib: (!rss_samples.is_empty()).then(|| compute_spread(&rss_samples)),
         idle_cpu_pct: compute_spread(&runs.iter().map(|r| r.idle_cpu_pct).collect::<Vec<_>>()),
     };
 
@@ -520,35 +529,51 @@ pub fn render_markdown_report(report: &BenchReport) -> String {
     md.push_str("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n");
 
     let rows = [
-        ("Frame time p50 (ms)", &report.summary.frame_time_p50_ms),
-        ("Frame time p95 (ms)", &report.summary.frame_time_p95_ms),
+        (
+            "PTY-chunk processing p50 (ms)",
+            Some(&report.summary.pty_chunk_process_p50_ms),
+        ),
+        (
+            "PTY-chunk processing p95 (ms)",
+            Some(&report.summary.pty_chunk_process_p95_ms),
+        ),
         (
             "Input/DSR latency p50 (ms)",
-            &report.summary.dsr_latency_p50_ms,
+            Some(&report.summary.dsr_latency_p50_ms),
         ),
         (
             "Input/DSR latency p95 (ms)",
-            &report.summary.dsr_latency_p95_ms,
+            Some(&report.summary.dsr_latency_p95_ms),
         ),
-        ("Resident memory RSS (MiB)", &report.summary.rss_mib),
-        ("Idle CPU (% of 1 core)", &report.summary.idle_cpu_pct),
+        ("Resident memory RSS (MiB)", report.summary.rss_mib.as_ref()),
+        ("Idle CPU (% of 1 core)", Some(&report.summary.idle_cpu_pct)),
     ];
-    for (label, s) in rows {
-        md.push_str(&format!(
-            "| {label} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} |\n",
-            s.min, s.p25, s.median, s.p75, s.iqr, s.p95, s.max
-        ));
+    for (label, stats) in rows {
+        if let Some(s) = stats {
+            md.push_str(&format!(
+                "| {label} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} | {:.4} |\n",
+                s.min, s.p25, s.median, s.p75, s.iqr, s.p95, s.max
+            ));
+        } else {
+            md.push_str(&format!(
+                "| {label} | n/a | n/a | n/a | n/a | n/a | n/a | n/a |\n"
+            ));
+        }
     }
 
     md.push_str("\n## Per-Run Measurements\n\n");
-    md.push_str("| Run | Frame p50 (ms) | Frame p95 (ms) | DSR p50 (ms) | DSR p95 (ms) | DSR n | OSC 7700 | RSS (MiB) | Idle CPU (%) |\n");
+    md.push_str("| Run | PTY-chunk p50 (ms) | PTY-chunk p95 (ms) | DSR p50 (ms) | DSR p95 (ms) | DSR n | OSC 7700 | RSS (MiB) | Idle CPU (%) |\n");
     md.push_str("| ---: | ---: | ---: | ---: | ---: | ---: | :---: | ---: | ---: |\n");
     for r in &report.runs {
+        let rss_cell = r
+            .rss_mib
+            .map(|v| format!("{v:.2}"))
+            .unwrap_or_else(|| "n/a".to_owned());
         md.push_str(&format!(
-            "| {} | {:.4} | {:.4} | {:.4} | {:.4} | {} | {} | {:.2} | {:.4} |\n",
+            "| {} | {:.4} | {:.4} | {:.4} | {:.4} | {} | {} | {} | {:.4} |\n",
             r.run_index,
-            r.frame_time_p50_ms,
-            r.frame_time_p95_ms,
+            r.pty_chunk_process_p50_ms,
+            r.pty_chunk_process_p95_ms,
             r.dsr_latency_p50_ms,
             r.dsr_latency_p95_ms,
             r.dsr_samples,
@@ -557,7 +582,7 @@ pub fn render_markdown_report(report: &BenchReport) -> String {
             } else {
                 "miss"
             },
-            r.rss_mib,
+            rss_cell,
             r.idle_cpu_pct
         ));
     }

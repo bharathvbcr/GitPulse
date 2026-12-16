@@ -11,6 +11,7 @@
 use std::ops::Range;
 use std::panic::Location;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use gpui::accesskit::{Node as A11yNode, Role as A11yRole};
 use gpui::{
@@ -30,6 +31,39 @@ use crate::terminal::{
 /// (typed input, committed IME text, or terminal query replies).
 pub type PtyWriteCallback = Arc<dyn Fn(&[u8]) + Send + Sync>;
 
+/// Encodes a GPUI keystroke into raw PTY input bytes.
+///
+/// GPUI 0.3.0 leaves `key_char` as `None` for Control-modified keys on macOS
+/// and Linux, so `Ctrl+a..=z` is mapped explicitly to control bytes `0x01..=0x1a`
+/// (e.g., `Ctrl+C` -> `0x03` to interrupt foreground processes).
+pub fn encode_key_to_pty(
+    key: &str,
+    key_char: Option<&str>,
+    control: bool,
+    alt: bool,
+    platform: bool,
+) -> Option<Vec<u8>> {
+    match key {
+        "enter" => Some(b"\r".to_vec()),
+        "backspace" => Some(b"\x7f".to_vec()),
+        "tab" => Some(b"\t".to_vec()),
+        "escape" => Some(b"\x1b".to_vec()),
+        "up" => Some(b"\x1b[A".to_vec()),
+        "down" => Some(b"\x1b[B".to_vec()),
+        "right" => Some(b"\x1b[C".to_vec()),
+        "left" => Some(b"\x1b[D".to_vec()),
+        k if control && !platform && !alt && k.len() == 1 => {
+            let byte = k.as_bytes()[0].to_ascii_lowercase();
+            if byte.is_ascii_lowercase() {
+                Some(vec![byte - b'a' + 1])
+            } else {
+                key_char.map(|s| s.as_bytes().to_vec())
+            }
+        }
+        _ => key_char.map(|s| s.as_bytes().to_vec()),
+    }
+}
+
 /// GPUI view owning a `TerminalPaneState`, focus handle, and PTY write callback.
 pub struct TerminalPaneView {
     state: Arc<Mutex<TerminalPaneState>>,
@@ -37,6 +71,7 @@ pub struct TerminalPaneView {
     pty_write: PtyWriteCallback,
     drag_anchor: Option<GridPoint>,
     last_bounds: Bounds<Pixels>,
+    last_paint_at: Option<Instant>,
 }
 
 impl TerminalPaneView {
@@ -51,6 +86,7 @@ impl TerminalPaneView {
             pty_write,
             drag_anchor: None,
             last_bounds: Bounds::default(),
+            last_paint_at: None,
         }
     }
 
@@ -81,6 +117,21 @@ impl TerminalPaneView {
     ) {
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
+
+        // Explicit Copy action: Cmd+C (macOS) or Ctrl+Shift+C (Linux/Windows).
+        // Keeps automatic select-to-copy opt-in while allowing users to copy selections.
+        if key.eq_ignore_ascii_case("c")
+            && ((mods.platform && !mods.control) || (mods.control && mods.shift && !mods.platform))
+        {
+            let selected = {
+                let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                state.selected_text()
+            };
+            if let Some(text) = selected.filter(|s| !s.is_empty()) {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+            }
+            return;
+        }
 
         // Toggle in-pane Find Bar with Cmd+F (macOS) or Ctrl+Shift+F.
         if key.eq_ignore_ascii_case("f") && (mods.platform || (mods.control && mods.shift)) {
@@ -137,21 +188,13 @@ impl TerminalPaneView {
         }
 
         // Ordinary terminal keystrokes -> PTY.
-        let bytes: Option<Vec<u8>> = match key {
-            "enter" => Some(b"\r".to_vec()),
-            "backspace" => Some(b"\x7f".to_vec()),
-            "tab" => Some(b"\t".to_vec()),
-            "escape" => Some(b"\x1b".to_vec()),
-            "up" => Some(b"\x1b[A".to_vec()),
-            "down" => Some(b"\x1b[B".to_vec()),
-            "right" => Some(b"\x1b[C".to_vec()),
-            "left" => Some(b"\x1b[D".to_vec()),
-            _ => event
-                .keystroke
-                .key_char
-                .as_ref()
-                .map(|s| s.as_bytes().to_vec()),
-        };
+        let bytes = encode_key_to_pty(
+            key,
+            event.keystroke.key_char.as_deref(),
+            mods.control,
+            mods.alt,
+            mods.platform,
+        );
 
         if let Some(payload) = bytes {
             (self.pty_write)(&payload);
@@ -344,7 +387,7 @@ impl EntityInputHandler for TerminalPaneView {
 
 impl Render for TerminalPaneView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (find_open, find_summary, scrolled_back) = {
+        let (find_open, find_summary, scrolled_back, session_status) = {
             let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             let count = state.find_bar.matches.len();
             let active = state.find_bar.active_index.map(|i| i + 1).unwrap_or(0);
@@ -359,7 +402,12 @@ impl Render for TerminalPaneView {
                 "aa"
             };
             let summary = format!("Find [{mode}]: {} ({active}/{cap})", state.find_bar.query);
-            (state.find_bar.open, summary, state.is_scrolled_back())
+            (
+                state.find_bar.open,
+                summary,
+                state.is_scrolled_back(),
+                state.session_status.clone(),
+            )
         };
 
         let view_entity = cx.entity();
@@ -391,6 +439,17 @@ impl Render for TerminalPaneView {
                     .bg(rgb(0x161b22))
                     .text_color(rgb(0xe6edf3))
                     .child(SharedString::from(find_summary)),
+            );
+        }
+
+        if let Some(status) = session_status {
+            root = root.child(
+                div()
+                    .px_3()
+                    .py_1()
+                    .bg(rgb(0x3b1d1d))
+                    .text_color(rgb(0xfca5a5))
+                    .child(SharedString::from(status)),
             );
         }
 
@@ -568,6 +627,17 @@ impl Element for TerminalGridElement {
             );
         }
 
+        // Record live paint-to-paint frame interval into OSC 7700 FrameProbe when active.
+        let now = Instant::now();
+        let prev_paint = self
+            .view
+            .update(cx, |view, _cx| view.last_paint_at.replace(now));
+        if let Some(prev) = prev_paint {
+            let interval_ms = now.saturating_duration_since(prev).as_secs_f64() * 1000.0;
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.frame_probe.record_frame_ms(interval_ms);
+        }
+
         // Keep prepaint.a11y live for accessibility inspection.
         let _ = prepaint.a11y.cursor_row_1based;
     }
@@ -581,5 +651,35 @@ impl Element for TerminalGridElement {
         let snap = state.a11y_snapshot();
         node.set_label(snap.label);
         node.set_value(snap.visible_text);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_key_to_pty_maps_ctrl_c_and_special_keys() {
+        // GPUI leaves key_char as None for Ctrl+C on macOS and Linux.
+        assert_eq!(
+            encode_key_to_pty("c", None, true, false, false),
+            Some(vec![0x03])
+        );
+        assert_eq!(
+            encode_key_to_pty("d", None, true, false, false),
+            Some(vec![0x04])
+        );
+        assert_eq!(
+            encode_key_to_pty("z", None, true, false, false),
+            Some(vec![0x1a])
+        );
+        assert_eq!(
+            encode_key_to_pty("enter", None, false, false, false),
+            Some(b"\r".to_vec())
+        );
+        assert_eq!(
+            encode_key_to_pty("a", Some("a"), false, false, false),
+            Some(b"a".to_vec())
+        );
     }
 }

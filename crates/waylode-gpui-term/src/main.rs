@@ -9,7 +9,7 @@ use gpui::{AppContext, WindowOptions};
 use waylode_gpui_term::bench::{
     run_bench_pty_child, run_local_pty_bench, write_reports, BenchConfig,
 };
-use waylode_gpui_term::ptyd::{HostFrame, PtydClient};
+use waylode_gpui_term::ptyd::{decode, read_frame, HostFrame, PtydClient};
 use waylode_gpui_term::terminal::TerminalPaneState;
 use waylode_gpui_term::view::{PtyWriteCallback, TerminalPaneView};
 
@@ -158,16 +158,52 @@ fn main() {
     {
         match PtydClient::connect(&sock, "waylode-gpui-term-stage1") {
             Ok(mut client) => {
-                let _ = client.attach(&session_id, 24, 80);
+                let mut replay_ack_bytes = 0usize;
+                if let Err(err) =
+                    client.attach_and_wait(&session_id, 24, 80, |frame, payload| match frame {
+                        HostFrame::Output { session } if session == session_id => {
+                            let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
+                            st.feed_replay(&payload);
+                            replay_ack_bytes += payload.len();
+                        }
+                        HostFrame::Loss { loss } if loss.id == session_id => {
+                            let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
+                            st.session_status = Some(format!("Output loss: {}", loss.message));
+                        }
+                        _ => {}
+                    })
+                {
+                    eprintln!("failed to attach to session {session_id}: {err}");
+                    let _ = client.shutdown();
+                    std::process::exit(1);
+                }
+                if replay_ack_bytes > 0 {
+                    let _ = client.ack(&session_id, replay_ack_bytes);
+                }
+
+                let mut reader_stream = match client.try_clone_stream() {
+                    Ok(stream) => stream,
+                    Err(err) => {
+                        eprintln!("failed to clone waylode-ptyd socket stream: {err}");
+                        let _ = client.shutdown();
+                        std::process::exit(1);
+                    }
+                };
+
                 let client = Arc::new(Mutex::new(client));
-                let reader_client = Arc::clone(&client);
+                let writer_client = Arc::clone(&client);
                 let reader_state = Arc::clone(&state);
                 let reader_session = session_id.clone();
 
+                // Dedicated reader thread owns its cloned UnixStream so blocking reads
+                // never hold the writer mutex needed by interactive keyboard callbacks.
                 std::thread::spawn(move || loop {
-                    let next = {
-                        let mut c = reader_client.lock().unwrap_or_else(|p| p.into_inner());
-                        c.read_next()
+                    let next = match read_frame(&mut reader_stream) {
+                        Ok(Some((hdr, payload))) => {
+                            decode::<HostFrame>(&hdr).map(|f| Some((f, payload)))
+                        }
+                        Ok(None) => Ok(None),
+                        Err(err) => Err(err),
                     };
                     match next {
                         Ok(Some((HostFrame::Output { session }, payload)))
@@ -177,18 +213,61 @@ fn main() {
                                 let mut st = reader_state.lock().unwrap_or_else(|p| p.into_inner());
                                 st.feed(&payload)
                             };
-                            let mut c = reader_client.lock().unwrap_or_else(|p| p.into_inner());
+                            let mut c = writer_client.lock().unwrap_or_else(|p| p.into_inner());
                             for reply in replies {
                                 let _ = c.write_pty(&reader_session, &reply);
                             }
                             let _ = c.ack(&reader_session, payload.len());
                         }
+                        Ok(Some((HostFrame::Loss { loss }, _))) if loss.id == reader_session => {
+                            let mut st = reader_state.lock().unwrap_or_else(|p| p.into_inner());
+                            st.session_status = Some(format!("Output loss: {}", loss.message));
+                        }
+                        Ok(Some((HostFrame::End { session }, _))) if session == reader_session => {
+                            let mut st = reader_state.lock().unwrap_or_else(|p| p.into_inner());
+                            st.session_ended = true;
+                            st.session_status = Some("Session ended".to_owned());
+                        }
+                        Ok(Some((HostFrame::Exit { ended }, _)))
+                            if ended.payload.id == reader_session =>
+                        {
+                            let mut st = reader_state.lock().unwrap_or_else(|p| p.into_inner());
+                            st.session_ended = true;
+                            let detail = match ended.payload.exit_code {
+                                Some(code) => format!("Session exited (code {code})"),
+                                None if !ended.payload.signal.is_empty() => {
+                                    format!("Session exited (signal {})", ended.payload.signal)
+                                }
+                                None => "Session exited".to_owned(),
+                            };
+                            st.session_status = Some(detail);
+                        }
                         Ok(Some(_)) => {}
-                        Ok(None) | Err(_) => break,
+                        Ok(None) | Err(_) => {
+                            {
+                                let mut st = reader_state.lock().unwrap_or_else(|p| p.into_inner());
+                                st.session_ended = true;
+                                if st.session_status.is_none() {
+                                    st.session_status =
+                                        Some("Disconnected from waylode-ptyd".to_owned());
+                                }
+                            }
+                            let c = writer_client.lock().unwrap_or_else(|p| p.into_inner());
+                            let _ = c.shutdown();
+                            break;
+                        }
                     }
                 });
 
+                let write_state = Arc::clone(&state);
                 Arc::new(move |bytes: &[u8]| {
+                    if write_state
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .session_ended
+                    {
+                        return;
+                    }
                     let mut c = client.lock().unwrap_or_else(|p| p.into_inner());
                     let _ = c.write_pty(&session_id, bytes);
                 })

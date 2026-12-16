@@ -409,6 +409,49 @@ impl PtydClient {
         )
     }
 
+    /// Attaches to an existing `waylode-ptyd` session and waits for the correlated
+    /// `HostFrame::Reply` confirming or rejecting attachment.
+    ///
+    /// Any frames arriving before the correlated reply (such as historical ring
+    /// replay `Output` or `Loss` notifications) are passed to `on_pre_reply` so
+    /// the caller can feed replay without emitting live PTY query replies.
+    pub fn attach_and_wait<F>(
+        &mut self,
+        session: &str,
+        rows: u16,
+        cols: u16,
+        mut on_pre_reply: F,
+    ) -> io::Result<serde_json::Value>
+    where
+        F: FnMut(HostFrame, Vec<u8>),
+    {
+        let attach_id = self.attach(session, rows, cols)?;
+        loop {
+            let Some((frame, payload)) = self.read_next()? else {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!("waylode-ptyd closed connection while attaching to {session}"),
+                ));
+            };
+            match frame {
+                HostFrame::Reply { id, ok, error } if id == attach_id => {
+                    if let Some(err) = error {
+                        return Err(io::Error::other(format!(
+                            "waylode-ptyd rejected attach for {session}: {err}"
+                        )));
+                    }
+                    return ok.ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("waylode-ptyd returned empty attach reply for {session}"),
+                        )
+                    });
+                }
+                other => on_pre_reply(other, payload),
+            }
+        }
+    }
+
     /// Reads the next `HostFrame` and its raw payload from `waylode-ptyd`.
     pub fn read_next(&mut self) -> io::Result<Option<(HostFrame, Vec<u8>)>> {
         let Some((header, payload)) = read_frame(&mut self.stream)? else {
@@ -421,6 +464,11 @@ impl PtydClient {
     /// Clones the underlying `UnixStream` so a dedicated reader thread can pump output.
     pub fn try_clone_stream(&self) -> io::Result<UnixStream> {
         self.stream.try_clone()
+    }
+
+    /// Shuts down the underlying socket so the daemon releases the app connection slot.
+    pub fn shutdown(&self) -> io::Result<()> {
+        self.stream.shutdown(std::net::Shutdown::Both)
     }
 }
 
@@ -551,6 +599,90 @@ mod tests {
         assert_eq!(payload, b"hello from ptyd\r\n");
 
         client.write_pty("term-1-a", b"\x1b[1;1R").unwrap();
+        server.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn attach_and_wait_collects_pre_reply_replay_and_rejects_errors() {
+        let (client_sock, mut server_sock) = UnixStream::pair().unwrap();
+        let server = std::thread::spawn(move || {
+            let (hdr, _) = read_frame(&mut server_sock).unwrap().unwrap();
+            let hello_env: Envelope = decode(&hdr).unwrap();
+            write_frame(
+                &mut server_sock,
+                &HostFrame::Reply {
+                    id: hello_env.id,
+                    ok: Some(
+                        serde_json::to_value(Hello {
+                            protocol: PROTOCOL,
+                            build: "ptyd-test".into(),
+                            pid: 42,
+                            sessions: 1,
+                        })
+                        .unwrap(),
+                    ),
+                    error: None,
+                },
+                &[],
+            )
+            .unwrap();
+
+            // First attach succeeds after sending a pre-reply replay Output frame.
+            let (hdr, _) = read_frame(&mut server_sock).unwrap().unwrap();
+            let attach_ok: Envelope = decode(&hdr).unwrap();
+            write_frame(
+                &mut server_sock,
+                &HostFrame::Output {
+                    session: "term-ok".into(),
+                },
+                b"replay-bytes",
+            )
+            .unwrap();
+            write_frame(
+                &mut server_sock,
+                &HostFrame::Reply {
+                    id: attach_ok.id,
+                    ok: Some(serde_json::json!({ "id": "term-ok" })),
+                    error: None,
+                },
+                &[],
+            )
+            .unwrap();
+
+            // Second attach is rejected by the host.
+            let (hdr, _) = read_frame(&mut server_sock).unwrap().unwrap();
+            let attach_err: Envelope = decode(&hdr).unwrap();
+            write_frame(
+                &mut server_sock,
+                &HostFrame::Reply {
+                    id: attach_err.id,
+                    ok: None,
+                    error: Some("unknown session".into()),
+                },
+                &[],
+            )
+            .unwrap();
+        });
+
+        let mut client = PtydClient::from_stream(client_sock, "stage1-test".into()).unwrap();
+        let mut replayed = Vec::new();
+        let ok = client
+            .attach_and_wait("term-ok", 24, 80, |frame, payload| {
+                if let HostFrame::Output { session } = frame {
+                    if session == "term-ok" {
+                        replayed.extend_from_slice(&payload);
+                    }
+                }
+            })
+            .unwrap();
+        assert_eq!(ok["id"], "term-ok");
+        assert_eq!(replayed, b"replay-bytes");
+
+        let err = client
+            .attach_and_wait("term-missing", 24, 80, |_, _| {})
+            .unwrap_err();
+        assert!(err.to_string().contains("unknown session"));
         server.join().unwrap();
     }
 }
