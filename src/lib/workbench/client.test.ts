@@ -166,4 +166,33 @@ describe("taskRun external_terminal thread binding", () => {
       }),
     ).toThrow("invalid response");
   });
+
+  it("decodes a mavi run with or without mavi_thread_key and rejects mismatched adapter fields", () => {
+    const prepared = taskRun({
+      ...baseRun,
+      kind: "mavi",
+      state: "prepared",
+      session_id: null,
+    });
+    expect(prepared.kind).toBe("mavi");
+    expect(prepared.mavi_thread_key).toBeUndefined();
+
+    const bound = taskRun({
+      ...baseRun,
+      kind: "mavi",
+      mavi_thread_key: "mavi-thread-42",
+    });
+    expect(bound.kind).toBe("mavi");
+    expect(bound.mavi_thread_key).toBe("mavi-thread-42");
+
+    expect(() =>
+      taskRun({ ...baseRun, kind: "mavi", mavi_thread_key: "   " }),
+    ).toThrow("invalid response");
+    expect(() =>
+      taskRun({ ...baseRun, kind: "external_terminal", mavi_thread_key: "mavi-thread-42" }),
+    ).toThrow("invalid response");
+    expect(() =>
+      taskRun({ ...baseRun, kind: "mavi", provider_state: "running" }),
+    ).toThrow("invalid response");
+  });
 });

@@ -82,9 +82,11 @@ export interface BriefReference extends RecordVersion { name: string }
 export interface TaskBrief extends RecordVersion { format_version: 1; task: Task; repositories: BriefReference[]; workspace: BriefReference | null; markdown: string }
 export const RUN_STATES = ["prepared", "starting", "running", "exited", "failed", "cancelled", "unresolved"] as const;
 export const PROVIDER_STATES = ["ready", "running", "completed", "failed", "interrupted", "unresolved"] as const;
+export type TaskRunKind = RunKind | "mavi";
 export interface TaskRun extends RecordVersion {
-  kind: RunKind;
+  kind: TaskRunKind;
   provider_state?: typeof PROVIDER_STATES[number]; provider_thread_id?: string; provider_turn_id?: string | null;
+  mavi_thread_key?: string;
   effective_configuration?: string; output?: string; output_truncated?: boolean;
   task_id: string; source_revision: number; task_title: string; repository_id: string;
   provider: AgentProvider; permission_mode: PermissionMode; state: typeof RUN_STATES[number];
@@ -141,7 +143,7 @@ export const ATTENTION_TITLES = {
   run_ci_cancelled: "Coding agent branch CI was canceled",
 } as const;
 /** Where a CI result was observed. */
-export const CI_SOURCES = ["github", "ci_local"] as const;
+export const CI_SOURCES = ["github", "gitlab", "bitbucket", "ci_local"] as const;
 /**
  * The facts a CI notice carries (dc-store `signals.record`). `conclusion` is the source's own word, `url` is null
  * when the source gave none, and nothing here is output: the run's log never reaches the inbox.
@@ -594,15 +596,17 @@ export function taskRun(value: unknown): TaskRun {
   const permission = PERMISSION_MODES.find((mode) => mode === raw.permission_mode);
   const provider = raw.provider;
   const kind = raw.kind;
-  if (kind !== "external_terminal" && kind !== "managed") return invalid();
+  if (kind !== "external_terminal" && kind !== "managed" && kind !== "mavi") return invalid();
   const providerState = PROVIDER_STATES.find((value) => value === raw.provider_state);
   if (raw.provider_state !== undefined && (!providerState || kind !== "managed")) return invalid();
   const thread = raw.provider_thread_id === undefined ? undefined : text(raw.provider_thread_id);
   const turn = raw.provider_turn_id === undefined ? undefined : nullableText(raw.provider_turn_id);
   if (providerState && ["ready", "running", "completed"].includes(providerState) && !thread?.trim()) return invalid();
   if (providerState && ["running", "completed"].includes(providerState) && !turn?.trim()) return invalid();
-  if (thread !== undefined && (!thread.trim() || (kind === "external_terminal" && state === "prepared") || (kind === "managed" && !providerState))) return invalid();
+  if (thread !== undefined && (!thread.trim() || (kind === "external_terminal" && state === "prepared") || (kind === "managed" && !providerState) || kind === "mavi")) return invalid();
   if (turn !== undefined && (!providerState || !thread?.trim())) return invalid();
+  const maviThreadKey = raw.mavi_thread_key === undefined ? undefined : text(raw.mavi_thread_key);
+  if (maviThreadKey !== undefined && (kind !== "mavi" || !maviThreadKey.trim())) return invalid();
   const named = asAgentProvider(provider);
   if (!state || !permission || !named) return invalid();
   const source = integer(raw.source_revision);
@@ -611,6 +615,7 @@ export function taskRun(value: unknown): TaskRun {
     ...(providerState ? {provider_state: providerState} : {}),
     ...(thread === undefined ? {} : {provider_thread_id: thread}),
     ...(turn === undefined ? {} : {provider_turn_id: turn}),
+    ...(maviThreadKey === undefined ? {} : {mavi_thread_key: maviThreadKey}),
     ...(raw.effective_configuration === undefined ? {} : {effective_configuration: text(raw.effective_configuration)}),
     ...(raw.output === undefined ? {} : {output: text(raw.output)}),
     ...(raw.output_truncated === undefined ? {} : {output_truncated: boolean(raw.output_truncated)}),

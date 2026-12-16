@@ -343,19 +343,23 @@ fn redact_vendor_tokens<'a>(
     value: Cow<'a, str>,
     mut report: Option<&mut ReportAcc>,
 ) -> Cow<'a, str> {
-    // dc-redact defines a token boundary as whitespace, quote, or comma, but
-    // its public helper returns only the first distinct value for one vendor
-    // on a line. Apply that same owner independently to every such segment so
-    // a short/previously-redacted candidate cannot hide a later credential.
-    // Delimiters are copied byte-for-byte; no credential pattern is duplicated
-    // here.
-    //
-    // A segment holds no whitespace, so it is one line, and for one line
-    // `!contains_secret(line)` means `detections(line)` is empty, which makes
-    // `redact_secrets(line)` return the line unchanged (dc-redact lib.rs:
-    // `contains_secret` and `redact_pass`). Such a segment is copied without
-    // asking `redact_secrets` for a rewrite. Output is built lazily, so a
-    // value with no credential segment is returned as it came.
+    // First apply dc-redact to the intact text so multi-token, context-sensitive
+    // rules (such as standalone `Token <secret>` or `Bearer <secret>` without an
+    // `Authorization:` header, or joined quoted literals) still fire. Because
+    // `redact_contextual` runs before this stage, complete PEM blocks and
+    // labeled headers have already been scrubbed.
+    let value: Cow<'a, str> = if dc_redact::contains_secret(&value) {
+        Cow::Owned(redact_dc_slice(&value, report.as_deref_mut()))
+    } else {
+        value
+    };
+
+    // dc-redact defines a token boundary as whitespace, quote, or comma, and
+    // per-line passes can stop after an earlier match for the same vendor.
+    // Apply dc-redact independently to every whitespace/quote/comma-delimited
+    // segment so an earlier candidate cannot hide a later credential on the
+    // same line. Delimiters are copied byte-for-byte; no credential pattern is
+    // duplicated here.
     let text: &str = &value;
     let mut rewritten = VendorRewrite {
         out: None,
@@ -383,6 +387,20 @@ fn redact_vendor_tokens<'a>(
     }
 }
 
+#[allow(clippy::disallowed_methods)]
+fn redact_dc_slice(slice: &str, report: Option<&mut ReportAcc>) -> String {
+    if let Some(acc) = report {
+        let dc_report = dc_redact::redact_secrets_report(slice);
+        acc.spans += dc_report.spans.max(usize::from(dc_report.text != slice));
+        for kind in dc_report.kinds {
+            acc.record_kind(kind);
+        }
+        dc_report.text
+    } else {
+        dc_redact::redact_secrets(slice)
+    }
+}
+
 /// The output of [`redact_vendor_tokens`] so far: nothing until a segment
 /// actually carries a credential, then everything up to `copied` with that
 /// segment rewritten.
@@ -392,7 +410,6 @@ struct VendorRewrite {
 }
 
 impl VendorRewrite {
-    #[allow(clippy::disallowed_methods)]
     fn segment(&mut self, text: &str, from: usize, to: usize, report: Option<&mut ReportAcc>) {
         let segment = &text[from..to];
         if !dc_redact::contains_secret(segment) {
@@ -402,16 +419,7 @@ impl VendorRewrite {
             .out
             .get_or_insert_with(|| String::with_capacity(text.len()));
         out.push_str(&text[self.copied..from]);
-        if let Some(acc) = report {
-            let dc_report = dc_redact::redact_secrets_report(segment);
-            acc.spans += dc_report.spans.max(usize::from(dc_report.text != segment));
-            for kind in dc_report.kinds {
-                acc.record_kind(kind);
-            }
-            out.push_str(&dc_report.text);
-        } else {
-            out.push_str(&dc_redact::redact_secrets(segment));
-        }
+        out.push_str(&redact_dc_slice(segment, report));
         self.copied = to;
     }
 }
@@ -743,35 +751,47 @@ fn redact_serialized_cli_values_at_depth(
     redact_parsed_json(value, parsed, depth, report)
 }
 
-fn json_array_end(value: &str, start: usize) -> Option<usize> {
+/// Finds all outermost balanced `[...]` spans in `value` in a single O(n) pass.
+///
+/// Unmatched earlier `[` bytes remain on the stack and are ignored, so a
+/// malformed prefix of `[` characters cannot blind the scanner to a later
+/// complete argv array and cannot cause quadratic rescanning.
+fn find_outermost_json_arrays(value: &str) -> Vec<(usize, usize)> {
     let bytes = value.as_bytes();
-    let mut depth = 0usize;
+    let mut stack: Vec<usize> = Vec::new();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
     let mut in_string = false;
     let mut escaped = false;
-    for (offset, byte) in bytes[start..].iter().copied().enumerate() {
+    for (idx, byte) in bytes.iter().copied().enumerate() {
         if in_string {
             if escaped {
                 escaped = false;
             } else if byte == b'\\' {
                 escaped = true;
-            } else if byte == b'"' {
+            } else if byte == b'"' || byte == b'\n' || byte == b'\r' {
+                // Unescaped CR/LF are forbidden in JSON strings; resetting
+                // prevents an unmatched quote on an earlier line from hiding
+                // a complete argv array on a later line.
                 in_string = false;
             }
             continue;
         }
         match byte {
             b'"' => in_string = true,
-            b'[' => depth += 1,
+            b'[' => stack.push(idx),
             b']' => {
-                depth = depth.checked_sub(1)?;
-                if depth == 0 {
-                    return Some(start + offset + 1);
+                if let Some(open) = stack.pop() {
+                    let close = idx + 1;
+                    while spans.last().is_some_and(|&(s, _)| s > open) {
+                        spans.pop();
+                    }
+                    spans.push((open, close));
                 }
             }
             _ => {}
         }
     }
-    None
+    spans
 }
 
 fn redact_embedded_cli_arrays_at_depth<'a>(
@@ -779,21 +799,17 @@ fn redact_embedded_cli_arrays_at_depth<'a>(
     depth: usize,
     mut report: Option<&mut ReportAcc>,
 ) -> Cow<'a, str> {
-    // No bracket, no array: the scan below would copy the value unchanged.
-    if !value.contains('[') {
+    // No bracket pair, no array: the scan below would copy the value unchanged.
+    if !value.contains('[') || !value.contains(']') {
+        return Cow::Borrowed(value);
+    }
+    let spans = find_outermost_json_arrays(value);
+    if spans.is_empty() {
         return Cow::Borrowed(value);
     }
     let mut out = String::with_capacity(value.len());
     let mut cursor = 0usize;
-    while let Some(relative_start) = value[cursor..].find('[') {
-        let start = cursor + relative_start;
-        let Some(end) = json_array_end(value, start) else {
-            // A malformed earlier bracket must not blind the scanner to a
-            // later complete argv. Copy it and resume at the next byte.
-            out.push_str(&value[cursor..=start]);
-            cursor = start + 1;
-            continue;
-        };
+    for (start, end) in spans {
         out.push_str(&value[cursor..start]);
         out.push_str(&redact_serialized_cli_values_at_depth(
             &value[start..end],
@@ -1022,7 +1038,7 @@ pub fn url_for_display(url: &str) -> UrlDisplay {
 #[cfg(test)]
 mod reference {
     use super::{
-        is_secret_field_name, json_array_end, redact_cli_array, redacted_assignment,
+        find_outermost_json_arrays, is_secret_field_name, redact_cli_array, redacted_assignment,
         redacted_authorization, redacted_embedded_assignment, SECRET_FIELD_NAMES,
         SECRET_FIELD_SUFFIXES, SECRET_KEY_ASSIGNMENT_NAMES,
     };
@@ -1215,12 +1231,11 @@ mod reference {
 
     #[allow(clippy::disallowed_methods)]
     fn redact_vendor_tokens(value: &str) -> String {
-        // dc-redact defines a token boundary as whitespace, quote, or comma, but
-        // its public helper returns only the first distinct value for one vendor
-        // on a line. Apply that same owner independently to every such segment so
-        // a short/previously-redacted candidate cannot hide a later credential.
-        // Delimiters are copied byte-for-byte; no credential pattern is duplicated
-        // here.
+        // Match the production two-step vendor pass: whole-text dc-redact first
+        // for multi-token rules (e.g. standalone `Token <secret>`), then per-segment
+        // to catch multiple tokens of the same vendor on one line.
+        let whole = dc_redact::redact_secrets(value);
+        let value = whole.as_str();
         let mut out = String::with_capacity(value.len());
         let mut start = 0;
         for (index, ch) in value.char_indices() {
@@ -1345,17 +1360,13 @@ mod reference {
         serde_json::to_string(&parsed).unwrap_or_else(|_| value.to_string())
     }
     fn redact_embedded_cli_arrays_at_depth(value: &str, depth: usize) -> String {
+        let spans = find_outermost_json_arrays(value);
+        if spans.is_empty() {
+            return value.to_string();
+        }
         let mut out = String::with_capacity(value.len());
         let mut cursor = 0usize;
-        while let Some(relative_start) = value[cursor..].find('[') {
-            let start = cursor + relative_start;
-            let Some(end) = json_array_end(value, start) else {
-                // A malformed earlier bracket must not blind the scanner to a
-                // later complete argv. Copy it and resume at the next byte.
-                out.push_str(&value[cursor..=start]);
-                cursor = start + 1;
-                continue;
-            };
+        for (start, end) in spans {
             out.push_str(&value[cursor..start]);
             out.push_str(&redact_serialized_cli_values_at_depth(
                 &value[start..end],
@@ -2915,6 +2926,55 @@ mod gate_tests {
         assert!(!gl_json_report
             .text
             .contains("dummy_unprefixed_token_987654"));
+    }
+
+    #[test]
+    fn standalone_token_scheme_without_authorization_header_is_redacted() {
+        let secret = concat!("a7Hk29LmQp", "3ZxW8vRt5N");
+        let line = format!("Token {secret}");
+        let report = text_with_report(&line);
+        assert_eq!(report.text, text(&line));
+        assert!(report.spans >= 1, "expected span count >= 1: {report:?}");
+        assert!(
+            !report.text.contains(secret),
+            "standalone Token credential leaked: {}",
+            report.text
+        );
+
+        // Contextual PEM pass must still run before vendor rules so the full
+        // multiline key body is removed rather than only the header prefix.
+        let pem = concat!(
+            "-----BEGIN RSA PRIVATE KEY-----\n",
+            "MIIE_DUMMY_KEY_LINE_1\n",
+            "MIIE_DUMMY_KEY_LINE_2\n",
+            "-----END RSA PRIVATE KEY-----"
+        );
+        let pem_report = text_with_report(pem);
+        assert_eq!(pem_report.text, text(pem));
+        assert!(pem_report.spans >= 1);
+        assert!(!pem_report.text.contains("MIIE_DUMMY_KEY_LINE_1"));
+        assert!(!pem_report.text.contains("MIIE_DUMMY_KEY_LINE_2"));
+    }
+
+    #[test]
+    fn unmatched_brackets_scan_in_linear_time_and_still_redact_trailing_argv() {
+        // 65,536 unmatched '[' bytes with no closing ']' must return quickly unchanged.
+        let brackets_only = "[".repeat(65_536);
+        assert_eq!(text(&brackets_only), brackets_only);
+
+        // 65,536 unmatched '[' bytes followed by a complete argv array must still
+        // redact the credential in the trailing array in linear time.
+        let secret = "dummy_secret_pass_987654";
+        let payload = format!(
+            "{}[\"curl\", \"-u\", \"user:{secret}\"]",
+            "[".repeat(65_536)
+        );
+        let redacted = text(&payload);
+        assert!(
+            !redacted.contains(secret),
+            "trailing argv secret leaked after unmatched brackets"
+        );
+        assert!(redacted.ends_with("[\"curl\",\"-u\",\"user:<redacted>\"]"));
     }
 }
 

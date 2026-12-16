@@ -390,7 +390,7 @@ fn looks_like_secret(line: &str) -> bool {
     if line.is_empty() {
         return false;
     }
-    if crate::ledger::redact::carries_secret(line) {
+    if dc_redact::contains_secret(line) {
         return true;
     }
     // PEM private key header fallback.
@@ -1102,4 +1102,25 @@ pub fn build_snapshot_into(
         manifest,
         commit,
     }))
+}
+
+#[cfg(test)]
+mod secret_detection_tests {
+    use super::looks_like_secret;
+
+    #[test]
+    fn allows_member_access_expressions_while_blocking_credential_literals() {
+        assert!(
+            !looks_like_secret("let token = response.token;"),
+            "member-access source expression must not block snapshot bundle creation"
+        );
+        let literal = format!(
+            "const API_TOKEN = \"{}\";",
+            concat!("a7Hk29LmQp", "3ZxW8vRt5N")
+        );
+        assert!(
+            looks_like_secret(&literal),
+            "actual credential literal must still be detected"
+        );
+    }
 }
