@@ -724,6 +724,8 @@ fn write_tier_file(
     bytes: &[u8],
     is_tier_b: bool,
 ) -> Result<(), CommandError> {
+    #[cfg(not(unix))]
+    let _ = is_tier_b;
     verify_no_symlink_target(config_dir, path)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| {

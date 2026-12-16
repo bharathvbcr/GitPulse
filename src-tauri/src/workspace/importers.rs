@@ -1797,13 +1797,12 @@ fn extract_generic_repo_tree(
                 }
             }
         }
-        Value::String(s) => {
+        Value::String(s)
             if s.starts_with('/')
                 || s.starts_with("file://")
-                || (s.len() > 2 && s.as_bytes()[1] == b':')
-            {
-                acc.push_repo(s, None, source, group);
-            }
+                || (s.len() > 2 && s.as_bytes()[1] == b':') =>
+        {
+            acc.push_repo(s, None, source, group);
         }
         _ => {}
     }
@@ -1946,12 +1945,7 @@ impl<'a> XmlPlistParser<'a> {
                     self.pos += end + 3;
                     continue;
                 }
-            } else if rem.starts_with("<!DOCTYPE") {
-                if let Some(end) = rem.find('>') {
-                    self.pos += end + 1;
-                    continue;
-                }
-            } else if rem.starts_with("<plist") {
+            } else if rem.starts_with("<!DOCTYPE") || rem.starts_with("<plist") {
                 if let Some(end) = rem.find('>') {
                     self.pos += end + 1;
                     continue;

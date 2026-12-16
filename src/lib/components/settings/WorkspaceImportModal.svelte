@@ -13,6 +13,7 @@
     UserRound,
     X,
   } from "@lucide/svelte";
+  import { copyText } from "../../desktop/clipboard";
   import { invoke } from "../../ipc/invoke";
   import {
     applyWorkspaceMigration,
@@ -169,8 +170,12 @@
 
   async function copyMcpJson(text: string, label: string) {
     try {
-      await navigator.clipboard.writeText(text);
-      copyNotice = `Copied ${label} JSON to clipboard.`;
+      const ok = await copyText(text);
+      if (ok) {
+        copyNotice = `Copied ${label} JSON to clipboard.`;
+      } else {
+        error = `Could not copy ${label} JSON to clipboard.`;
+      }
     } catch (err) {
       error = formatError(err);
     }
@@ -250,7 +255,7 @@
 
       <nav
         aria-label="Migration steps"
-        class="grid grid-cols-4 gap-1.5 px-4 py-2 bg-background/20"
+        class="grid grid-cols-4 gap-1.5 px-4 py-2 bg-background/30"
         data-testid="migration-wizard-steps"
       >
         {#each STEPS as s (s.id)}
