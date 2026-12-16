@@ -74,6 +74,27 @@ describe("Git LFS pointer parser and diff detector", () => {
     expect(parsed?.oldPointer?.size).toBe(1024);
     expect(parsed?.newPointer?.oid).toBe(VALID_OID_2);
     expect(parsed?.newPointer?.size).toBe(2048);
+
+    const legacyDiff = [
+      "diff --git a/assets/legacy.bin b/assets/legacy.bin",
+      "@@ -0,0 +1,3 @@",
+      "+version https://hawser.github.com/spec/v1",
+      `+oid sha256:${VALID_OID}`,
+      "+size 512",
+    ].join("\n");
+    const legacyParsed = extractLfsPointerDiff(legacyDiff);
+    expect(legacyParsed?.oldPointer).toBeNull();
+    expect(legacyParsed?.newPointer?.version).toBe("https://hawser.github.com/spec/v1");
+    expect(legacyParsed?.newPointer?.oid).toBe(VALID_OID);
+
+    const spoofedDiff = [
+      "diff --git a/assets/spoof.bin b/assets/spoof.bin",
+      "@@ -0,0 +1,3 @@",
+      "+version https://evil.example/https://git-lfs.github.com/spec/v1",
+      `+oid sha256:${VALID_OID}`,
+      "+size 512",
+    ].join("\n");
+    expect(extractLfsPointerDiff(spoofedDiff)).toBeNull();
   });
 
   it("formats sizes, short OIDs, and status summaries cleanly", () => {

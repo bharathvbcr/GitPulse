@@ -158,10 +158,7 @@ export function parseLfsPointer(raw: string): ParsedLfsPointer | null {
  * file diff represents a Git LFS pointer file.
  */
 export function extractLfsPointerDiff(diffText: string | null | undefined): LfsPointerDiff | null {
-  if (
-    !diffText ||
-    (!diffText.includes(LFS_POINTER_VERSION) && !diffText.includes(LFS_LEGACY_POINTER_VERSION))
-  ) {
+  if (!diffText || !diffText.includes("oid sha256:")) {
     return null;
   }
   const oldLines: string[] = [];
