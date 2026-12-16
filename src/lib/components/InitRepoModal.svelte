@@ -15,6 +15,7 @@
   import { trapFocus } from "../ui/focusTrap";
   import { LAYERS } from "../ui/layers";
   import { reportPanelError } from "../diagnostics/report";
+  import { osDisplayName } from "../ui/platformCopy";
   import { FolderGit2, FolderOpen, Check } from "@lucide/svelte";
 
   const GITIGNORE_TEMPLATES = [
@@ -24,7 +25,7 @@
     { value: "rust", label: "Rust" },
     { value: "python", label: "Python" },
     { value: "go", label: "Go" },
-    { value: "macos", label: "macOS" },
+    { value: "macos", label: osDisplayName("macos") },
   ] as const;
 
   let {
