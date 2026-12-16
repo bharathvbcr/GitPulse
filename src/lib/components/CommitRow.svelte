@@ -28,7 +28,7 @@
   import { reportFailure } from "../stores/mutationOutcome";
   import { repoStore } from "../stores/repoStore";
   import { filterStore } from "../stores/filterStore";
-  import { createBranchAt, resetKeepTo } from "../branches/commitActions";
+  import { createBranchAt, replayCommit, resetKeepTo } from "../branches/commitActions";
   import { shortRefLabel } from "../graph/refScope";
   import { portal } from "../dom/portal";
   import { LAYERS } from "../ui/layers";
@@ -492,7 +492,7 @@
     <button
       role="menuitem"
       class="gp-menu-item"
-      onclick={() => { closeMenu(); void repoStore.cherryPick([row.id]); }}
+      onclick={() => { closeMenu(); void replayCommit("cherry-pick", row); }}
     >
       <GitCommit size={12} class="text-textMuted" />
       <span>Cherry-pick onto current branch</span>
@@ -500,10 +500,26 @@
     <button
       role="menuitem"
       class="gp-menu-item"
-      onclick={() => { closeMenu(); void repoStore.revertCommits([row.id]); }}
+      onclick={() => { closeMenu(); void replayCommit("cherry-pick", row, { noCommit: true }); }}
+    >
+      <GitCommit size={12} class="text-textMuted" />
+      <span>Cherry-pick without committing</span>
+    </button>
+    <button
+      role="menuitem"
+      class="gp-menu-item"
+      onclick={() => { closeMenu(); void replayCommit("revert", row); }}
     >
       <Undo2 size={12} class="text-textMuted" />
       <span>Revert this commit</span>
+    </button>
+    <button
+      role="menuitem"
+      class="gp-menu-item"
+      onclick={() => { closeMenu(); void replayCommit("revert", row, { noCommit: true }); }}
+    >
+      <Undo2 size={12} class="text-textMuted" />
+      <span>Revert without committing</span>
     </button>
     <button
       role="menuitem"

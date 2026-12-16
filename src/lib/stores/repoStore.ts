@@ -927,13 +927,41 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       if (!session) throw new Error("No repository is open.");
       return invokeFn<DiffPayload>("cmd_stash_show", { repoPath: session.path, oid });
     },
-    cherryPick: async (commits: string[], noCommit = false) =>
-      runMutating("cherry-pick", commits.join(", "), (path) =>
-        invokeFn("cmd_cherry_pick", { repoPath: path, commits, noCommit }),
+    cherryPick: async (
+      commits: string[],
+      noCommit = false,
+      mainline?: number,
+      target?: MutationTarget | null,
+    ) =>
+      runMutating(
+        "cherry-pick",
+        commits.join(", "),
+        (path) =>
+          invokeFn("cmd_cherry_pick", {
+            repoPath: path,
+            commits,
+            noCommit,
+            ...(mainline !== undefined ? { mainline } : {}),
+          }),
+        { target },
       ),
-    revertCommits: async (commits: string[], noCommit = false) =>
-      runMutating("revert", commits.join(", "), (path) =>
-        invokeFn("cmd_revert", { repoPath: path, commits, noCommit }),
+    revertCommits: async (
+      commits: string[],
+      noCommit = false,
+      mainline?: number,
+      target?: MutationTarget | null,
+    ) =>
+      runMutating(
+        "revert",
+        commits.join(", "),
+        (path) =>
+          invokeFn("cmd_revert", {
+            repoPath: path,
+            commits,
+            noCommit,
+            ...(mainline !== undefined ? { mainline } : {}),
+          }),
+        { target },
       ),
     resetTo: async (
       mode: ResetMode,

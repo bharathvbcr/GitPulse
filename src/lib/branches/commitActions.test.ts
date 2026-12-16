@@ -11,12 +11,15 @@ const state = { currentPath: "/r/a" as string | null };
 const order: string[] = [];
 const createBranch = vi.fn(async (..._args: unknown[]) => ({ ok: true, surfaced: false }));
 const resetTo = vi.fn(async (..._args: unknown[]) => ({ ok: true, surfaced: false }));
+const cherryPick = vi.fn(async (..._args: unknown[]) => ({ ok: true, surfaced: false }));
+const revertCommits = vi.fn(async (..._args: unknown[]) => ({ ok: true, surfaced: false }));
 const captureTarget = vi.fn(() => {
   order.push("capture");
   return { tabId: "tab-a", path: "/r/a" };
 });
 let textAnswer: string | null = "recovered/work";
 let confirmAnswer = true;
+let choiceAnswer: "confirm" | "alternate" | null = "confirm";
 const askText = vi.fn(async (_opts: unknown) => {
   order.push("askText");
   return textAnswer;
@@ -24,6 +27,10 @@ const askText = vi.fn(async (_opts: unknown) => {
 const askConfirm = vi.fn(async (_opts: unknown) => {
   order.push("askConfirm");
   return confirmAnswer;
+});
+const askChoice = vi.fn(async (_opts: unknown) => {
+  order.push("askChoice");
+  return choiceAnswer;
 });
 let preview: ResetPreview;
 let previewError: Error | null = null;
@@ -43,11 +50,14 @@ vi.mock("../stores/repoStore", () => ({
     captureTarget: () => captureTarget(),
     createBranch: (...args: unknown[]) => createBranch(...args),
     resetTo: (...args: unknown[]) => resetTo(...args),
+    cherryPick: (...args: unknown[]) => cherryPick(...args),
+    revertCommits: (...args: unknown[]) => revertCommits(...args),
   },
 }));
 vi.mock("../stores/modalStore", () => ({
   askText: (opts: unknown) => askText(opts),
   askConfirm: (opts: unknown) => askConfirm(opts),
+  askChoice: (opts: unknown) => askChoice(opts),
 }));
 vi.mock("../ipc/invoke", () => ({ invoke: (cmd: string, args: unknown) => invoke(cmd, args) }));
 vi.mock("../stores/toastStore", () => ({
@@ -57,7 +67,7 @@ vi.mock("../stores/toastStore", () => ({
   },
 }));
 
-const { createBranchAt, resetKeepTo } = await import("./commitActions");
+const { createBranchAt, replayCommit, resetKeepTo } = await import("./commitActions");
 
 const OID = "a".repeat(40);
 const TARGET = "b".repeat(40);
@@ -68,6 +78,7 @@ beforeEach(() => {
   toasts.length = 0;
   textAnswer = "recovered/work";
   confirmAnswer = true;
+  choiceAnswer = "confirm";
   previewError = null;
   preview = {
     head: "c".repeat(40),
@@ -78,7 +89,18 @@ beforeEach(() => {
     unreachable_total: 1,
     gaining_total: 0,
   } as unknown as ResetPreview;
-  for (const fn of [createBranch, resetTo, askText, askConfirm, invoke, captureTarget]) fn.mockClear();
+  for (const fn of [
+    createBranch,
+    resetTo,
+    cherryPick,
+    revertCommits,
+    askText,
+    askConfirm,
+    askChoice,
+    invoke,
+    captureTarget,
+  ])
+    fn.mockClear();
 });
 
 describe("createBranchAt", () => {
@@ -171,5 +193,70 @@ describe("resetKeepTo", () => {
   it("never resets hard", async () => {
     await resetKeepTo(OID);
     expect(resetTo.mock.calls.every((call) => call[0] === "keep")).toBe(true);
+  });
+});
+
+describe("replayCommit", () => {
+  const P1 = "1".repeat(40);
+  const P2 = "2".repeat(40);
+  const P3 = "3".repeat(40);
+
+  it("calls cherryPick and revertCommits directly without prompting for normal commits", async () => {
+    expect(await replayCommit("cherry-pick", { id: OID, parent_ids: [P1] })).toBe(true);
+    expect(cherryPick).toHaveBeenCalledWith([OID], false);
+    expect(await replayCommit("cherry-pick", { id: OID, parent_ids: [P1] }, { noCommit: true })).toBe(true);
+    expect(cherryPick).toHaveBeenCalledWith([OID], true);
+
+    expect(await replayCommit("revert", { id: OID, parent_ids: [P1] })).toBe(true);
+    expect(revertCommits).toHaveBeenCalledWith([OID], false);
+    expect(await replayCommit("revert", { id: OID, parent_ids: [P1] }, { noCommit: true })).toBe(true);
+    expect(revertCommits).toHaveBeenCalledWith([OID], true);
+
+    expect(askChoice).not.toHaveBeenCalled();
+    expect(askText).not.toHaveBeenCalled();
+  });
+
+  it("captures target before prompting via askChoice for 2-parent merges", async () => {
+    choiceAnswer = "confirm";
+    expect(await replayCommit("cherry-pick", { id: OID, parent_ids: [P1, P2] })).toBe(true);
+    expect(order).toEqual(["capture", "askChoice"]);
+    expect(cherryPick).toHaveBeenCalledWith([OID], false, 1, { tabId: "tab-a", path: "/r/a" });
+
+    order.length = 0;
+    choiceAnswer = "alternate";
+    expect(await replayCommit("revert", { id: OID, parent_ids: [P1, P2] }, { noCommit: true })).toBe(true);
+    expect(order).toEqual(["capture", "askChoice"]);
+    expect(revertCommits).toHaveBeenCalledWith([OID], true, 2, { tabId: "tab-a", path: "/r/a" });
+  });
+
+  it("aborts when the merge parent prompt is cancelled", async () => {
+    choiceAnswer = null;
+    expect(await replayCommit("cherry-pick", { id: OID, parent_ids: [P1, P2] })).toBe(false);
+    expect(cherryPick).not.toHaveBeenCalled();
+  });
+
+  it("aborts when the active repository tab switches while the prompt is open", async () => {
+    askChoice.mockImplementationOnce(async () => {
+      order.push("askChoice");
+      state.currentPath = "/r/other";
+      return "confirm";
+    });
+    expect(await replayCommit("cherry-pick", { id: OID, parent_ids: [P1, P2] })).toBe(false);
+    expect(cherryPick).not.toHaveBeenCalled();
+  });
+
+  it("prompts via askText with 1..=N validation for octopus merges", async () => {
+    textAnswer = "3";
+    expect(await replayCommit("cherry-pick", { id: OID, parent_ids: [P1, P2, P3] }, { noCommit: true })).toBe(true);
+    expect(order).toEqual(["capture", "askText"]);
+    expect(cherryPick).toHaveBeenCalledWith([OID], true, 3, { tabId: "tab-a", path: "/r/a" });
+
+    const opts = askText.mock.calls[0]![0] as { validate: (value: string) => string | null };
+    expect(opts.validate("0")).not.toBeNull();
+    expect(opts.validate("4")).not.toBeNull();
+    expect(opts.validate("abc")).not.toBeNull();
+    expect(opts.validate("")).not.toBeNull();
+    expect(opts.validate("1")).toBeNull();
+    expect(opts.validate("3")).toBeNull();
   });
 });

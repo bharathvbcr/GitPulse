@@ -4096,24 +4096,35 @@ Unset the local override with `git config --local --unset-all user.name` and \
     /// line. `--` is not applicable (these take revisions, not paths), so the
     /// leading-dash rejection in `validate_oid_or_revision` is what keeps a
     /// commit-ish from turning into a flag.
-    pub fn replay_argv<'a>(
-        subcommand: &'a str,
-        commits: &'a [String],
+    ///
+    /// `mainline` is 1-based (`-m <parent>`) and required by git when replaying
+    /// a merge commit; `Some(0)` is rejected here before the gate or git sees it.
+    pub fn replay_argv(
+        subcommand: &str,
+        commits: &[String],
         no_commit: bool,
-    ) -> Vec<&'a str> {
-        let mut argv = vec!["git", subcommand];
+        mainline: Option<u32>,
+    ) -> Result<Vec<String>, CommandError> {
+        if mainline == Some(0) {
+            return Err("Mainline parent number must be 1 or greater".into());
+        }
+        let mut argv = vec!["git".to_string(), subcommand.to_string()];
+        if let Some(parent) = mainline {
+            argv.push("-m".to_string());
+            argv.push(parent.to_string());
+        }
         if no_commit {
-            argv.push("--no-commit");
+            argv.push("--no-commit".to_string());
         } else {
             // Both verbs open an editor for the message by default. The editor
             // is pinned to `true` process-wide, but saying `--no-edit` here
             // makes the intent explicit in the line the gate judges.
-            argv.push("--no-edit");
+            argv.push("--no-edit".to_string());
         }
         for commit in commits {
-            argv.push(commit.as_str());
+            argv.push(commit.clone());
         }
-        argv
+        Ok(argv)
     }
 
     /// Validates the commit list shared by cherry-pick and revert.
@@ -4137,6 +4148,32 @@ Unset the local override with `git config --local --unset-all user.name` and \
         Ok(())
     }
 
+    /// Ensures every commit in `commits` is a merge with at least `mainline`
+    /// parents before git mutates any ref.
+    fn validate_replay_mainline_for_commits(
+        repo: &Path,
+        commits: &[String],
+        mainline: u32,
+    ) -> Result<(), CommandError> {
+        for commit in commits {
+            let line = git_text(repo, &["rev-list", "--parents", "-n", "1", commit])?;
+            let parent_count = line.split_whitespace().count().saturating_sub(1);
+            if parent_count < 2 {
+                return Err(format!(
+                    "Mainline parent {mainline} was specified, but commit {commit} is not a merge commit"
+                )
+                .into());
+            }
+            if (mainline as usize) > parent_count {
+                return Err(format!(
+                    "Mainline parent {mainline} is out of range for commit {commit} (has {parent_count} parents)"
+                )
+                .into());
+            }
+        }
+        Ok(())
+    }
+
     /// Replays `commits` onto the current branch.
     ///
     /// A conflict leaves the repository parked mid-cherry-pick, which is a
@@ -4148,8 +4185,9 @@ Unset the local override with `git config --local --unset-all user.name` and \
         repo_path: &str,
         commits: &[String],
         no_commit: bool,
+        mainline: Option<u32>,
     ) -> Result<String, CommandError> {
-        Self::replay(repo_path, "cherry-pick", commits, no_commit)
+        Self::replay(repo_path, "cherry-pick", commits, no_commit, mainline)
     }
 
     /// Records the inverse of `commits` as new commits. Same parked-on-conflict
@@ -4158,8 +4196,9 @@ Unset the local override with `git config --local --unset-all user.name` and \
         repo_path: &str,
         commits: &[String],
         no_commit: bool,
+        mainline: Option<u32>,
     ) -> Result<String, CommandError> {
-        Self::replay(repo_path, "revert", commits, no_commit)
+        Self::replay(repo_path, "revert", commits, no_commit, mainline)
     }
 
     fn replay(
@@ -4167,9 +4206,11 @@ Unset the local override with `git config --local --unset-all user.name` and \
         subcommand: &str,
         commits: &[String],
         no_commit: bool,
+        mainline: Option<u32>,
     ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
         Self::validate_replay_commits(commits)?;
+        let argv = Self::replay_argv(subcommand, commits, no_commit, mainline)?;
         let _repo_lock = repo_mutation_lock(&repo);
         let _guard = _repo_lock
             .lock()
@@ -4180,8 +4221,11 @@ Unset the local override with `git config --local --unset-all user.name` and \
         if !no_commit {
             Self::refuse_fixture_identity(&repo, false)?;
         }
-        let argv = Self::replay_argv(subcommand, commits, no_commit);
-        git_text(&repo, &argv[1..])
+        if let Some(parent) = mainline {
+            Self::validate_replay_mainline_for_commits(&repo, commits, parent)?;
+        }
+        let argv_refs = Self::argv_refs(&argv);
+        git_text(&repo, &argv_refs[1..])
     }
 
     /// Renders the argv for a reset. Shared by the gate and the executor.
@@ -7392,7 +7436,7 @@ mod tests {
         assert_refused(
             dir.path(),
             "cherry-pick",
-            GitWriter::cherry_pick(repo, std::slice::from_ref(&side), false),
+            GitWriter::cherry_pick(repo, std::slice::from_ref(&side), false, None),
         );
         assert_refused(
             dir.path(),
@@ -7401,6 +7445,7 @@ mod tests {
                 repo,
                 &[git_stdout(dir.path(), &["rev-parse", "HEAD"])],
                 false,
+                None,
             ),
         );
         assert_refused(
@@ -7446,7 +7491,7 @@ mod tests {
         let (dir, side) = guarded_checkout_with_a_fixture_identity();
         let repo = dir.path().to_str().unwrap();
         GitWriter::create_tag(repo, "light", None, None).expect("a lightweight tag has no tagger");
-        GitWriter::cherry_pick(repo, std::slice::from_ref(&side), true)
+        GitWriter::cherry_pick(repo, std::slice::from_ref(&side), true, None)
             .expect("--no-commit records nothing");
         git_ok(dir.path(), &["reset", "-q", "--hard"]);
         git_ok(dir.path(), &["switch", "-q", "-c", "behind", "main~1"]);
@@ -7457,6 +7502,183 @@ mod tests {
             git_stdout(dir.path(), &["rev-parse", "HEAD"]),
             git_stdout(dir.path(), &["rev-parse", "main"])
         );
+    }
+
+    /// Creates a temporary repository with a 2-parent merge commit on `main`
+    /// (parent 1 = `main` adding `main.txt`, parent 2 = `feat` adding `feat.txt`)
+    /// plus a separate `base_oid` commit so cherry-pick and revert can both be
+    /// exercised cleanly against `-m 1` and `-m 2`.
+    fn repo_with_two_parent_merge() -> (tempfile::TempDir, String, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git_ok(root, &["init", "-q", "-b", "main"]);
+        git_ok(root, &["config", "commit.gpgsign", "false"]);
+        git_ok(root, &["config", "user.name", "Ada Lovelace"]);
+        git_ok(root, &["config", "user.email", "ada@lovelace.org"]);
+        crate::test_support::trust_repo(root);
+
+        std::fs::write(root.join("base.txt"), "base\n").unwrap();
+        git_ok(root, &["add", "base.txt"]);
+        git_ok(root, &["commit", "-q", "-m", "base"]);
+        let base_oid = git_stdout(root, &["rev-parse", "HEAD"]);
+
+        git_ok(root, &["switch", "-q", "-c", "feat"]);
+        std::fs::write(root.join("feat.txt"), "from feat\n").unwrap();
+        git_ok(root, &["add", "feat.txt"]);
+        git_ok(root, &["commit", "-q", "-m", "feat work"]);
+
+        git_ok(root, &["switch", "-q", "main"]);
+        std::fs::write(root.join("main.txt"), "from main\n").unwrap();
+        git_ok(root, &["add", "main.txt"]);
+        git_ok(root, &["commit", "-q", "-m", "main work"]);
+
+        git_ok(
+            root,
+            &["merge", "-q", "--no-ff", "feat", "-m", "merge feat"],
+        );
+        let merge_oid = git_stdout(root, &["rev-parse", "HEAD"]);
+        (dir, base_oid, merge_oid)
+    }
+
+    #[test]
+    fn replay_argv_emits_mainline_and_rejects_zero() {
+        let commits = vec!["abc1234".to_string()];
+        assert_eq!(
+            GitWriter::replay_argv("cherry-pick", &commits, false, None).unwrap(),
+            vec!["git", "cherry-pick", "--no-edit", "abc1234"]
+        );
+        assert_eq!(
+            GitWriter::replay_argv("cherry-pick", &commits, false, Some(1)).unwrap(),
+            vec!["git", "cherry-pick", "-m", "1", "--no-edit", "abc1234"]
+        );
+        assert_eq!(
+            GitWriter::replay_argv("revert", &commits, true, Some(2)).unwrap(),
+            vec!["git", "revert", "-m", "2", "--no-commit", "abc1234"]
+        );
+        let err = GitWriter::replay_argv("cherry-pick", &commits, false, Some(0))
+            .expect_err("mainline 0 must be rejected");
+        assert!(err.message().contains("1 or greater"), "{err:?}");
+    }
+
+    #[test]
+    fn cherry_pick_and_revert_merge_commit_with_mainline_and_no_commit() {
+        // Cherry-pick with -m 1 (brings feat.txt) and commit.
+        let (dir, base_oid, merge_oid) = repo_with_two_parent_merge();
+        let repo = dir.path().to_str().unwrap();
+        git_ok(dir.path(), &["switch", "-q", "-c", "pick-m1", &base_oid]);
+        GitWriter::cherry_pick(repo, std::slice::from_ref(&merge_oid), false, Some(1))
+            .expect("cherry-pick -m 1 must succeed");
+        assert!(dir.path().join("feat.txt").exists());
+        assert!(!dir.path().join("main.txt").exists());
+        assert_ne!(git_stdout(dir.path(), &["rev-parse", "HEAD"]), base_oid);
+
+        // Cherry-pick with -m 2 and --no-commit (brings main.txt staged, HEAD unchanged).
+        git_ok(dir.path(), &["switch", "-q", "-c", "pick-m2-nc", &base_oid]);
+        GitWriter::cherry_pick(repo, std::slice::from_ref(&merge_oid), true, Some(2))
+            .expect("cherry-pick -m 2 --no-commit must succeed");
+        assert!(dir.path().join("main.txt").exists());
+        assert!(!dir.path().join("feat.txt").exists());
+        assert_eq!(git_stdout(dir.path(), &["rev-parse", "HEAD"]), base_oid);
+        git_ok(dir.path(), &["reset", "-q", "--hard"]);
+
+        // Revert on main with -m 1 (removes feat.txt) and commit.
+        git_ok(dir.path(), &["switch", "-q", "main"]);
+        GitWriter::revert(repo, std::slice::from_ref(&merge_oid), false, Some(1))
+            .expect("revert -m 1 must succeed");
+        assert!(!dir.path().join("feat.txt").exists());
+        assert!(dir.path().join("main.txt").exists());
+
+        // Revert on a fresh branch at merge_oid with -m 2 and --no-commit (removes main.txt, HEAD unchanged).
+        git_ok(
+            dir.path(),
+            &["switch", "-q", "-c", "revert-m2-nc", &merge_oid],
+        );
+        GitWriter::revert(repo, std::slice::from_ref(&merge_oid), true, Some(2))
+            .expect("revert -m 2 --no-commit must succeed");
+        assert!(!dir.path().join("main.txt").exists());
+        assert!(dir.path().join("feat.txt").exists());
+        assert_eq!(git_stdout(dir.path(), &["rev-parse", "HEAD"]), merge_oid);
+    }
+
+    #[test]
+    fn replay_rejects_invalid_and_out_of_range_mainline_without_mutating_refs() {
+        let (dir, base_oid, merge_oid) = repo_with_two_parent_merge();
+        let repo = dir.path().to_str().unwrap();
+        let before = refs_snapshot(dir.path());
+
+        let err_zero =
+            GitWriter::cherry_pick(repo, std::slice::from_ref(&merge_oid), false, Some(0))
+                .expect_err("mainline 0 must fail");
+        assert!(err_zero.message().contains("1 or greater"), "{err_zero:?}");
+
+        let err_oob = GitWriter::revert(repo, std::slice::from_ref(&merge_oid), false, Some(3))
+            .expect_err("mainline 3 on 2-parent merge must fail");
+        assert!(err_oob.message().contains("out of range"), "{err_oob:?}");
+
+        let err_non_merge =
+            GitWriter::cherry_pick(repo, std::slice::from_ref(&base_oid), false, Some(1))
+                .expect_err("mainline on non-merge commit must fail");
+        assert!(
+            err_non_merge.message().contains("not a merge commit"),
+            "{err_non_merge:?}"
+        );
+
+        assert_eq!(
+            refs_snapshot(dir.path()),
+            before,
+            "rejected mainline replay must not mutate any ref"
+        );
+    }
+
+    #[test]
+    fn replay_merge_commit_repeated_latency_check() {
+        let (dir, base_oid, merge_oid) = repo_with_two_parent_merge();
+        let repo = dir.path().to_str().unwrap();
+        let mut pick_ms = Vec::with_capacity(10);
+        let mut revert_ms = Vec::with_capacity(10);
+
+        for i in 0..10 {
+            git_ok(
+                dir.path(),
+                &["switch", "-q", "-C", &format!("bench-pick-{i}"), &base_oid],
+            );
+            let t0 = std::time::Instant::now();
+            GitWriter::cherry_pick(repo, std::slice::from_ref(&merge_oid), false, Some(1))
+                .expect("repeated merge cherry-pick must succeed");
+            pick_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+
+            git_ok(
+                dir.path(),
+                &[
+                    "switch",
+                    "-q",
+                    "-C",
+                    &format!("bench-revert-{i}"),
+                    &merge_oid,
+                ],
+            );
+            let t1 = std::time::Instant::now();
+            GitWriter::revert(repo, std::slice::from_ref(&merge_oid), false, Some(1))
+                .expect("repeated merge revert must succeed");
+            revert_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        pick_ms.sort_by(f64::total_cmp);
+        revert_ms.sort_by(f64::total_cmp);
+        let pick_median = (pick_ms[4] + pick_ms[5]) / 2.0;
+        let pick_spread = pick_ms[9] - pick_ms[0];
+        let revert_median = (revert_ms[4] + revert_ms[5]) / 2.0;
+        let revert_spread = revert_ms[9] - revert_ms[0];
+        eprintln!(
+            "BENCH merge cherry-pick (n=10): median={pick_median:.2}ms min={:.2}ms max={:.2}ms spread={pick_spread:.2}ms",
+            pick_ms[0], pick_ms[9]
+        );
+        eprintln!(
+            "BENCH merge revert      (n=10): median={revert_median:.2}ms min={:.2}ms max={:.2}ms spread={revert_spread:.2}ms",
+            revert_ms[0], revert_ms[9]
+        );
+        assert_eq!(pick_ms.len(), 10);
+        assert_eq!(revert_ms.len(), 10);
     }
 
     #[test]

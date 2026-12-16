@@ -15,7 +15,7 @@
 import { get } from "svelte/store";
 import { invoke } from "../ipc/invoke";
 import { repoStore } from "../stores/repoStore";
-import { askConfirm, askText } from "../stores/modalStore";
+import { askChoice, askConfirm, askText } from "../stores/modalStore";
 import { toastStore } from "../stores/toastStore";
 import { reportFailure } from "../stores/mutationOutcome";
 import { formatError } from "../ui/formatError";
@@ -87,4 +87,109 @@ export async function resetKeepTo(commitId: string, label?: string): Promise<boo
       (preview.leaving_total > 0 ? ` — ${plural(preview.leaving_total, "commit")} left the branch` : ""),
   );
   return true;
+}
+
+export type ReplayAction = "cherry-pick" | "revert";
+
+export interface ReplayCommitTarget {
+  id: string;
+  parent_ids?: string[];
+}
+
+export interface ReplayCommitOptions {
+  noCommit?: boolean;
+}
+
+/**
+ * Replays (`cherry-pick`) or inverts (`revert`) a commit onto the current branch.
+ *
+ * Non-merge commits run immediately in one click. Merge commits require git's
+ * `-m <mainline>` parent number, so the active repository target is captured
+ * before opening a parent selector (`askChoice` for 2-parent merges, `askText`
+ * validated against `1..=parents.length` for octopus merges), and the replay is
+ * aborted if the user cancels or switches repository tabs while the prompt is open.
+ */
+export async function replayCommit(
+  action: ReplayAction,
+  commit: ReplayCommitTarget,
+  options: ReplayCommitOptions = {},
+): Promise<boolean> {
+  if (!commit.id) return false;
+  const noCommit = options.noCommit ?? false;
+  const parents = commit.parent_ids ?? [];
+  const failureVerb = action === "cherry-pick" ? "Couldn't cherry-pick the commit" : "Couldn't revert the commit";
+
+  if (parents.length <= 1) {
+    const outcome =
+      action === "cherry-pick"
+        ? await repoStore.cherryPick([commit.id], noCommit)
+        : await repoStore.revertCommits([commit.id], noCommit);
+    return reportFailure(outcome, failureVerb);
+  }
+
+  const repo = get(repoStore).currentPath;
+  if (!repo) return false;
+  const target = repoStore.captureTarget();
+
+  const title =
+    action === "cherry-pick"
+      ? noCommit
+        ? "Cherry-pick Merge Without Committing"
+        : "Cherry-pick Merge Commit"
+      : noCommit
+        ? "Revert Merge Without Committing"
+        : "Revert Merge Commit";
+
+  let mainline: number;
+  if (parents.length === 2) {
+    const [first, second] = parents;
+    const choice = await askChoice({
+      title,
+      message:
+        `Merge commit ${shortHash(commit.id, 8)} has 2 parents. Choose which parent to treat as the mainline:\n` +
+        `1. ${shortHash(first, 8)} (first parent)\n` +
+        `2. ${shortHash(second, 8)} (second parent)`,
+      confirmLabel: `Parent 1 (${shortHash(first, 7)})`,
+      alternateLabel: `Parent 2 (${shortHash(second, 7)})`,
+    });
+    if (choice === null) return false;
+    mainline = choice === "confirm" ? 1 : 2;
+  } else {
+    const parentLines = parents
+      .map((parentId, index) => `${index + 1}. ${shortHash(parentId, 8)}`)
+      .join("\n");
+    const answer = await askText({
+      title,
+      message:
+        `Merge commit ${shortHash(commit.id, 8)} has ${parents.length} parents. ` +
+        `Enter the mainline parent number (1–${parents.length}):\n${parentLines}`,
+      placeholder: "1",
+      initialValue: "1",
+      confirmLabel: action === "cherry-pick" ? "Cherry-pick" : "Revert",
+      validate: (value) => {
+        const trimmed = value.trim();
+        if (!/^\d+$/.test(trimmed)) {
+          return `Enter a whole number between 1 and ${parents.length}.`;
+        }
+        const parsed = Number.parseInt(trimmed, 10);
+        if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > parents.length) {
+          return `Enter a parent number between 1 and ${parents.length}.`;
+        }
+        return null;
+      },
+    });
+    if (answer === null) return false;
+    const parsed = Number.parseInt(answer.trim(), 10);
+    if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > parents.length) return false;
+    mainline = parsed;
+  }
+
+  // Abort if the user switched repository tabs while the prompt was open.
+  if (repo !== get(repoStore).currentPath) return false;
+
+  const outcome =
+    action === "cherry-pick"
+      ? await repoStore.cherryPick([commit.id], noCommit, mainline, target)
+      : await repoStore.revertCommits([commit.id], noCommit, mainline, target);
+  return reportFailure(outcome, failureVerb);
 }
