@@ -63,7 +63,9 @@
   import SidebarViewSwitch from "./SidebarViewSwitch.svelte";
   import { panelId, tabId } from "../dom/tablist";
   import { formatPathParts } from "../files/formatPath";
-  import { hasUnstagedChanges, statusForSide, summarizeStatuses, uniqueRowKeys } from "../files/fileStatus";
+  import { hasUnstagedChanges, isUntrackedStatusCode, statusForSide, summarizeStatuses, uniqueRowKeys } from "../files/fileStatus";
+  import type { SidebarFileMenuState } from "./SidebarFileContextMenu.svelte";
+  const loadSidebarFileContextMenu = () => import("./SidebarFileContextMenu.svelte");
   import {
     layoutStore,
     loadSections,
@@ -404,6 +406,7 @@
       fileFilter = "";
       stagedScroll = 0;
       unstagedScroll = 0;
+      fileMenu = null;
       if (bodyScroller) bodyScroller.scrollTop = 0;
     },
   );
@@ -462,6 +465,56 @@
 
   function pathClass(conflicted: boolean): string {
     return conflicted ? "text-warn font-semibold" : "text-textPrimary";
+  }
+
+  /* --- Changes row context menu -------------------------------------------- */
+
+  let fileMenu = $state<SidebarFileMenuState | null>(null);
+
+  function openFileContextMenu(
+    file: { path: string; status_code: string },
+    isStaged: boolean,
+    event: MouseEvent | KeyboardEvent,
+    opener: HTMLElement,
+  ) {
+    event.preventDefault();
+    event.stopPropagation();
+    let x: number;
+    let y: number;
+    if ("clientX" in event && (event.clientX !== 0 || event.clientY !== 0)) {
+      x = event.clientX;
+      y = event.clientY;
+    } else {
+      const rect = opener.getBoundingClientRect();
+      x = rect.left + Math.min(rect.width * 0.5, 120);
+      y = rect.bottom + 2;
+    }
+    fileMenu = {
+      path: file.path,
+      isStaged,
+      isUntracked: !isStaged && isUntrackedStatusCode(file.status_code),
+      x,
+      y,
+      opener,
+    };
+  }
+
+  function closeFileContextMenu(restoreFocus = false) {
+    const opener = fileMenu?.opener ?? null;
+    fileMenu = null;
+    if (restoreFocus && opener?.isConnected) {
+      opener.focus();
+    }
+  }
+
+  function handleFileRowKeydown(
+    file: { path: string; status_code: string },
+    isStaged: boolean,
+    event: KeyboardEvent,
+  ) {
+    if (event.key === "ContextMenu" || (event.shiftKey && event.key === "F10")) {
+      openFileContextMenu(file, isStaged, event, event.currentTarget as HTMLElement);
+    }
   }
 
   /* --- Drag-to-resize (Pointer Events + capture) ---------------------------- */
@@ -798,20 +851,24 @@
                     {@const parts = formatPathParts(f.path)}
                     <div class="pb-0.5" style="height: {CHANGE_ROW_HEIGHT}px">
                       <div class="h-full px-2 py-1.5 rounded-full flex items-center gap-1.5 hover:bg-surfaceHover group transition-colors">
-                        <LanguageLogo filePath={f.path} size={13} class="shrink-0" />
                         <button
                           type="button"
                           draggable="true"
                           ondragstart={(e) => startSidebarFileDrag(e, f.path)}
                           ondragend={endSidebarFileDrag}
-                          class="flex-1 min-w-0 truncate text-left font-mono text-meta {pathClass(f.is_conflicted)}"
+                          oncontextmenu={(e) => openFileContextMenu(f, true, e, e.currentTarget)}
+                          onkeydown={(e) => handleFileRowKeydown(f, true, e)}
+                          class="flex-1 min-w-0 flex items-center gap-1.5 text-left font-mono text-meta {pathClass(f.is_conflicted)}"
                           onclick={() => repoStore.selectFileDiff(f.path, true)}
                           title={f.path}
                         >
-                          {#if parts.dir}
-                            <span class="text-faint text-micro">{parts.dir}</span>
-                          {/if}
-                          <span class="text-textPrimary font-medium">{parts.name}</span>
+                          <LanguageLogo filePath={f.path} size={13} class="shrink-0" />
+                          <span class="min-w-0 truncate">
+                            {#if parts.dir}
+                              <span class="text-faint text-micro">{parts.dir}</span>
+                            {/if}
+                            <span class="text-textPrimary font-medium">{parts.name}</span>
+                          </span>
                         </button>
                         <button
                           type="button"
@@ -886,20 +943,24 @@
                     {@const parts = formatPathParts(f.path)}
                     <div class="pb-0.5" style="height: {CHANGE_ROW_HEIGHT}px">
                       <div class="h-full px-2 py-1.5 rounded-full flex items-center gap-1.5 hover:bg-surfaceHover group transition-colors">
-                        <LanguageLogo filePath={f.path} size={13} class="shrink-0" />
                         <button
                           type="button"
                           draggable="true"
                           ondragstart={(e) => startSidebarFileDrag(e, f.path)}
                           ondragend={endSidebarFileDrag}
-                          class="flex-1 min-w-0 truncate text-left font-mono text-meta {pathClass(f.is_conflicted)}"
+                          oncontextmenu={(e) => openFileContextMenu(f, false, e, e.currentTarget)}
+                          onkeydown={(e) => handleFileRowKeydown(f, false, e)}
+                          class="flex-1 min-w-0 flex items-center gap-1.5 text-left font-mono text-meta {pathClass(f.is_conflicted)}"
                           onclick={() => repoStore.selectFileDiff(f.path, false)}
                           title={f.path}
                         >
-                          {#if parts.dir}
-                            <span class="text-faint text-micro">{parts.dir}</span>
-                          {/if}
-                          <span class="text-textPrimary font-medium">{parts.name}</span>
+                          <LanguageLogo filePath={f.path} size={13} class="shrink-0" />
+                          <span class="min-w-0 truncate">
+                            {#if parts.dir}
+                              <span class="text-faint text-micro">{parts.dir}</span>
+                            {/if}
+                            <span class="text-textPrimary font-medium">{parts.name}</span>
+                          </span>
                         </button>
                         <button
                           type="button"
@@ -1145,4 +1206,14 @@
       {@render rail()}
     {/if}
   </aside>
+{/if}
+
+{#if fileMenu}
+  {#await loadSidebarFileContextMenu() then mod}
+    <mod.default
+      menu={fileMenu}
+      repoPath={$currentRepoPath}
+      onClose={closeFileContextMenu}
+    />
+  {/await}
 {/if}

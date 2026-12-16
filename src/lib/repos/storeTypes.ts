@@ -58,6 +58,21 @@ export interface CheckoutOutcome {
   detached: boolean;
 }
 
+/** Mirrors Rust `DiscardChangesResult` (engine/discard_undo.rs). */
+export interface DiscardChangesResult {
+  undo_token: string | null;
+  undo_skipped_reason: string | null;
+  was_untracked: boolean;
+}
+
+/** Mirrors Rust `AddToGitignoreResult` (engine/discard_undo.rs). */
+export interface AddToGitignoreResult {
+  pattern: string;
+  added: boolean;
+  already_present: boolean;
+  created_file: boolean;
+}
+
 /** Mirrors the Rust `ResetMode` under `rename_all = "lowercase"`. */
 export type ResetMode = "soft" | "mixed" | "keep" | "hard";
 export type IndexAction = "stage" | "unstage";

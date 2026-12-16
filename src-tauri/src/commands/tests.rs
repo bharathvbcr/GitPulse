@@ -188,6 +188,126 @@ fn discard_is_never_shed_under_memory_pressure() {
     );
 }
 
+#[test]
+fn discard_and_undo_restores_tracked_untracked_and_deleted_files() {
+    let dir = repo_with_tracked_and_untracked();
+    let root = dir.path().to_string_lossy().to_string();
+
+    // 1. Tracked modification -> discard -> undo restores edited content.
+    std::fs::write(dir.path().join("README.md"), "# local draft\n").unwrap();
+    let eligible = tauri::async_runtime::block_on(cmd_check_discard_undo(
+        root.clone(),
+        "README.md".to_string(),
+    ))
+    .expect("eligibility check succeeds");
+    assert!(eligible);
+
+    let discarded =
+        tauri::async_runtime::block_on(cmd_discard_changes(root.clone(), "README.md".to_string()))
+            .expect("tracked discard succeeds");
+    assert!(!discarded.output.was_untracked);
+    let token = discarded
+        .output
+        .undo_token
+        .expect("undo token issued for tracked file");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("README.md")).unwrap(),
+        "# t\n"
+    );
+
+    let restored =
+        tauri::async_runtime::block_on(cmd_undo_discard_changes(root.clone(), token.clone()))
+            .expect("undo tracked discard succeeds");
+    assert_eq!(restored.output, "README.md");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("README.md")).unwrap(),
+        "# local draft\n"
+    );
+    // Token is single-use.
+    assert!(tauri::async_runtime::block_on(cmd_undo_discard_changes(root.clone(), token)).is_err());
+
+    // 2. Untracked file -> discard deletes it -> undo recreates it.
+    let untracked =
+        tauri::async_runtime::block_on(cmd_discard_changes(root.clone(), "fresh.txt".to_string()))
+            .expect("untracked discard succeeds");
+    assert!(untracked.output.was_untracked);
+    assert!(!dir.path().join("fresh.txt").exists());
+    let untracked_token = untracked
+        .output
+        .undo_token
+        .expect("undo token issued for untracked file");
+    tauri::async_runtime::block_on(cmd_undo_discard_changes(root.clone(), untracked_token))
+        .expect("undo untracked discard succeeds");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("fresh.txt")).unwrap(),
+        "new\n"
+    );
+
+    // 3. Deleted tracked file -> discard restores it -> undo deletes it again.
+    std::fs::remove_file(dir.path().join("README.md")).unwrap();
+    let deleted_discard =
+        tauri::async_runtime::block_on(cmd_discard_changes(root.clone(), "README.md".to_string()))
+            .expect("deleted tracked discard succeeds");
+    assert!(dir.path().join("README.md").exists());
+    let deleted_token = deleted_discard
+        .output
+        .undo_token
+        .expect("undo token issued for deleted tracked file");
+    tauri::async_runtime::block_on(cmd_undo_discard_changes(root.clone(), deleted_token))
+        .expect("undo deleted tracked discard succeeds");
+    assert!(!dir.path().join("README.md").exists());
+}
+
+#[test]
+fn add_to_gitignore_creates_appends_deduplicates_and_rejects_unsafe_patterns() {
+    let dir = repo_with_tracked_and_untracked();
+    let root = dir.path().to_string_lossy().to_string();
+
+    // Creates .gitignore with trailing newline.
+    let first =
+        tauri::async_runtime::block_on(cmd_add_to_gitignore(root.clone(), "fresh.txt".to_string()))
+            .expect("creating .gitignore succeeds");
+    assert!(first.output.created_file);
+    assert!(first.output.added);
+    assert!(!first.output.already_present);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(".gitignore")).unwrap(),
+        "fresh.txt\n"
+    );
+
+    // Deduplicates existing rule.
+    let dup =
+        tauri::async_runtime::block_on(cmd_add_to_gitignore(root.clone(), "fresh.txt".to_string()))
+            .expect("duplicate check succeeds");
+    assert!(!dup.output.added);
+    assert!(dup.output.already_present);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(".gitignore")).unwrap(),
+        "fresh.txt\n"
+    );
+
+    // Appends cleanly even when existing .gitignore lacks a trailing newline.
+    std::fs::write(dir.path().join(".gitignore"), "fresh.txt").unwrap();
+    let second =
+        tauri::async_runtime::block_on(cmd_add_to_gitignore(root.clone(), "*.log".to_string()))
+            .expect("appending .gitignore succeeds");
+    assert!(!second.output.created_file);
+    assert!(second.output.added);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(".gitignore")).unwrap(),
+        "fresh.txt\n*.log\n"
+    );
+
+    // Rejects traversal, newline injection, and .git/ targets.
+    for bad in ["../escape", "foo\nbar", ".git/", "/.git/config", ""] {
+        assert!(
+            tauri::async_runtime::block_on(cmd_add_to_gitignore(root.clone(), bad.to_string()))
+                .is_err(),
+            "expected unsafe pattern {bad:?} to be rejected"
+        );
+    }
+}
+
 /// The frontend retries a read the gate deferred, on its kind. This is the real
 /// command, under real injected pressure, so it also proves the producer's text
 /// reaches the seam unwrapped for the read the app makes most.

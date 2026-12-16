@@ -283,8 +283,11 @@
     PictureInPicture2,
     Send,
     Trash2,
+    Undo2,
     WrapText,
   } from "@lucide/svelte";
+  import { isUntrackedStatusCode } from "../files/fileStatus";
+  import { confirmAndDiscardFile } from "../files/workingTreeActions";
   import { openPopoutWindow } from "../windowing/popout";
   import LazyMount from "./LazyMount.svelte";
   import FindField from "./FindField.svelte";
@@ -1102,6 +1105,14 @@
       $repoStore.statuses.some((s) => s.path === $repoStore.selectedFilePath)
   );
   let isStaged = $derived($repoStore.selectedIsStaged);
+  let selectedFileStatus = $derived(
+    $repoStore.selectedCommitId === null && $repoStore.selectedFilePath
+      ? ($repoStore.statuses.find((s) => s.path === $repoStore.selectedFilePath) ?? null)
+      : null,
+  );
+  let isSelectedFileUntracked = $derived(
+    selectedFileStatus ? isUntrackedStatusCode(selectedFileStatus.status_code) : false,
+  );
 
   const viewedScopeKey = $derived(
     `${$currentRepoPath ?? ""}\u0000${currentCommitId ?? ""}\u0000${compareBase ?? ""}\u0000${isStaged ? "1" : "0"}`,
@@ -2045,6 +2056,15 @@
     reportFailure(outcome, isStaged ? "Couldn't unstage the file" : "Couldn't stage the file");
   }
 
+  async function discardSelectedFile() {
+    const path = $repoStore.selectedFilePath;
+    if (!path || isStaged) return;
+    await confirmAndDiscardFile(path, {
+      isUntracked: isSelectedFileUntracked,
+      repoPath: $currentRepoPath,
+    });
+  }
+
   async function stageHunk(hunkIndex: number) {
     if (stagingBlocked || !$repoStore.selectedFilePath) return;
     const patch = buildFilePatchForHunk(lines, $repoStore.selectedFilePath, hunkIndex);
@@ -2485,6 +2505,26 @@
       {/if}
 
       {#if isWorkingTreeFile}
+        {#if !isStaged}
+          <button
+            type="button"
+            onclick={() => void discardSelectedFile()}
+            class="gp-btn text-danger"
+            data-size="sm"
+            data-testid="diff-discard-file-btn"
+            title={isSelectedFileUntracked
+              ? "Delete this untracked file from the working tree"
+              : "Discard all uncommitted changes to this file"}
+          >
+            {#if isSelectedFileUntracked}
+              <Trash2 size={13} />
+              <span>Delete file</span>
+            {:else}
+              <Undo2 size={13} />
+              <span>Discard file</span>
+            {/if}
+          </button>
+        {/if}
         <button
           onclick={() => void toggleSelectedFileStaged()}
           class="gp-btn"

@@ -4019,6 +4019,20 @@ Unset the local override with `git config --local --unset-all user.name` and \
     /// the discard completed). A clean failure after a successful restore is
     /// also an error: the tree is half-discarded, and the caller must know.
     pub fn discard_changes(repo_path: &str, file_path: &str) -> Result<(), CommandError> {
+        Self::discard_changes_with_undo(repo_path, file_path).map(|_| ())
+    }
+
+    /// Discards working-tree changes at `file_path` while capturing a bounded
+    /// pre-discard undo snapshot when the file fits under the size limit.
+    pub fn discard_changes_with_undo(
+        repo_path: &str,
+        file_path: &str,
+    ) -> Result<crate::engine::discard_undo::DiscardChangesResult, CommandError> {
+        use crate::engine::discard_undo::{
+            capture_snapshot, global_registry, CaptureOutcome, DiscardChangesResult,
+            DiscardSnapshot,
+        };
+
         let repo = validate_repo(repo_path)?;
         let _repo_lock = repo_mutation_lock(&repo);
         let _guard = _repo_lock
@@ -4028,6 +4042,10 @@ Unset the local override with `git config --local --unset-all user.name` and \
         // Existence before the fact is what separates "untracked file that
         // clean will remove" from a pathspec that never matched anything.
         let existed_before = std::fs::symlink_metadata(&dest).is_ok();
+        let was_untracked = !crate::engine::git_reader::GitReader::is_tracked(repo_path, file_path)
+            .unwrap_or(false);
+        let capture = capture_snapshot(&dest, was_untracked)?;
+
         // Same :(literal) convention as stage/unstage: glob metacharacters in
         // a user path (notably "*") must match exactly themselves, never
         // expand across the working tree.
@@ -4035,19 +4053,180 @@ Unset the local override with `git config --local --unset-all user.name` and \
         let restore_result = git_text(&repo, &["restore", "--", &spec]);
         let clean_result = git_text(&repo, &["clean", "-f", "--", &spec]);
         match (restore_result, clean_result) {
-            (Ok(_), Ok(_)) => Ok(()),
-            (Ok(_), Err(e)) => Err(e.wrap(|e| {
-                format!(
-                    "restored '{}' but cleaning untracked files failed: {}",
-                    file_path, e
-                )
-            })),
+            (Ok(_), Ok(_)) => {}
+            (Ok(_), Err(e)) => {
+                return Err(e.wrap(|e| {
+                    format!(
+                        "restored '{}' but cleaning untracked files failed: {}",
+                        file_path, e
+                    )
+                }));
+            }
             (Err(_restore_err), Ok(_)) if existed_before && !dest.exists() => {
                 // Purely untracked path: restore could not match it (expected),
                 // and clean removed it, so the requested end state was reached.
-                Ok(())
             }
-            (Err(restore_err), _) => Err(restore_err),
+            (Err(restore_err), _) => return Err(restore_err),
+        }
+
+        let (undo_token, undo_skipped_reason) = match capture {
+            CaptureOutcome::Captured(content) => {
+                let mut reg = global_registry()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let token = reg.insert(DiscardSnapshot {
+                    repo_path: repo,
+                    file_path: file_path.to_string(),
+                    was_untracked,
+                    content,
+                });
+                (Some(token), None)
+            }
+            CaptureOutcome::Skipped(reason) => (None, Some(reason)),
+        };
+
+        Ok(DiscardChangesResult {
+            undo_token,
+            undo_skipped_reason,
+            was_untracked,
+        })
+    }
+
+    /// Lightweight metadata check for whether a pre-discard undo snapshot can
+    /// be captured for `file_path` without exceeding the size cap.
+    pub fn check_discard_undo_eligible(
+        repo_path: &str,
+        file_path: &str,
+    ) -> Result<bool, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let dest = sandbox_join(&repo, file_path)?;
+        crate::engine::discard_undo::check_undo_eligible(&dest)
+    }
+
+    /// Looks up a stored discard snapshot for policy gating before restoring.
+    pub fn peek_discard_undo(
+        repo_path: &str,
+        undo_token: &str,
+    ) -> Result<crate::engine::discard_undo::DiscardSnapshot, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let reg = crate::engine::discard_undo::global_registry()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reg.peek(&repo, undo_token)
+            .ok_or_else(|| CommandError::from("Undo snapshot expired or is no longer available."))
+    }
+
+    /// Restores the file state saved in `undo_token`, consuming the snapshot.
+    pub fn undo_discard_changes(repo_path: &str, undo_token: &str) -> Result<String, CommandError> {
+        use crate::engine::discard_undo::{global_registry, SnapshotContent};
+
+        let repo = validate_repo(repo_path)?;
+        let _repo_lock = repo_mutation_lock(&repo);
+        let _guard = _repo_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let snapshot = {
+            let mut reg = global_registry()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            reg.take(&repo, undo_token).ok_or_else(|| {
+                CommandError::from("Undo snapshot expired or is no longer available.")
+            })?
+        };
+
+        let dest = crate::engine::git_cli::sandbox_join_write_entry(&repo, &snapshot.file_path)?;
+        match snapshot.content {
+            SnapshotContent::Deleted => {
+                if std::fs::symlink_metadata(&dest).is_ok() {
+                    std::fs::remove_file(&dest).map_err(|err| {
+                        format!("Cannot re-remove '{}': {err}", snapshot.file_path)
+                    })?;
+                }
+            }
+            SnapshotContent::File { bytes, mode } => {
+                if let Some(parent) = dest.parent() {
+                    std::fs::create_dir_all(parent).map_err(|err| {
+                        format!(
+                            "Cannot recreate parent directory for '{}': {err}",
+                            snapshot.file_path
+                        )
+                    })?;
+                }
+                std::fs::write(&dest, &bytes)
+                    .map_err(|err| format!("Cannot restore '{}': {err}", snapshot.file_path))?;
+                #[cfg(unix)]
+                if let Some(raw_mode) = mode {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ =
+                        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(raw_mode));
+                }
+                #[cfg(not(unix))]
+                let _ = mode;
+            }
+        }
+        Ok(snapshot.file_path)
+    }
+
+    /// Appends a validated, deduplicated rule to the repository's root
+    /// `.gitignore`, creating the file with a trailing newline if absent.
+    pub fn add_to_gitignore(
+        repo_path: &str,
+        pattern: &str,
+    ) -> Result<crate::engine::discard_undo::AddToGitignoreResult, CommandError> {
+        use crate::engine::discard_undo::{validate_gitignore_pattern, AddToGitignoreResult};
+
+        let rule = validate_gitignore_pattern(pattern)?;
+        let repo = validate_repo(repo_path)?;
+        let _repo_lock = repo_mutation_lock(&repo);
+        let _guard = _repo_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dest = crate::engine::git_cli::sandbox_join_write_entry(&repo, ".gitignore")?;
+
+        match std::fs::symlink_metadata(&dest) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err("Cannot update '.gitignore': path is not a regular file.".into());
+                }
+                let existing = std::fs::read_to_string(&dest)
+                    .map_err(|err| format!("Cannot read '.gitignore': {err}"))?;
+                if existing
+                    .lines()
+                    .any(|line| line.trim_end_matches('\r') == rule)
+                {
+                    return Ok(AddToGitignoreResult {
+                        pattern: rule,
+                        added: false,
+                        already_present: true,
+                        created_file: false,
+                    });
+                }
+                let mut updated = existing;
+                if !updated.is_empty() && !updated.ends_with('\n') {
+                    updated.push('\n');
+                }
+                updated.push_str(&rule);
+                updated.push('\n');
+                std::fs::write(&dest, updated)
+                    .map_err(|err| format!("Cannot write '.gitignore': {err}"))?;
+                Ok(AddToGitignoreResult {
+                    pattern: rule,
+                    added: true,
+                    already_present: false,
+                    created_file: false,
+                })
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::write(&dest, format!("{rule}\n"))
+                    .map_err(|err| format!("Cannot create '.gitignore': {err}"))?;
+                Ok(AddToGitignoreResult {
+                    pattern: rule,
+                    added: true,
+                    already_present: false,
+                    created_file: true,
+                })
+            }
+            Err(err) => Err(format!("Cannot inspect '.gitignore': {err}").into()),
         }
     }
 

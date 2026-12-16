@@ -8,6 +8,7 @@ pub mod content_search;
 pub mod cow_clone;
 pub mod dcgrep;
 pub mod deadbranch;
+pub mod discard_undo;
 pub mod folder_browse;
 pub mod git_cli;
 pub mod git_reader;

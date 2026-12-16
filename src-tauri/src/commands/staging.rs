@@ -188,12 +188,63 @@ pub async fn cmd_quick_commit(
 pub async fn cmd_discard_changes(
     repo_path: String,
     file_path: String,
-) -> Result<Guarded<()>, IpcError> {
+) -> Result<Guarded<crate::engine::discard_undo::DiscardChangesResult>, IpcError> {
     off_thread(move || {
         let op = discard_file_op(&repo_path, &file_path);
         let policy = guard_file(&repo_path, &file_path, op)?;
-        GitWriter::discard_changes(&repo_path, &file_path)?;
-        Ok(Guarded { policy, output: () })
+        let output = GitWriter::discard_changes_with_undo(&repo_path, &file_path)?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
+/// Checks whether a pre-discard undo snapshot will be available for `file_path`
+/// (i.e. regular file within the undo size cap, or a deleted tracked file).
+#[tauri::command(async)]
+pub async fn cmd_check_discard_undo(
+    repo_path: String,
+    file_path: String,
+) -> Result<bool, IpcError> {
+    off_thread(move || GitWriter::check_discard_undo_eligible(&repo_path, &file_path)).await
+}
+
+/// Restores a previously discarded file from its in-memory undo snapshot,
+/// gated through `guard_file` with the exact operation the restore performs.
+#[tauri::command(async)]
+pub async fn cmd_undo_discard_changes(
+    repo_path: String,
+    undo_token: String,
+) -> Result<Guarded<String>, IpcError> {
+    off_thread(move || {
+        let snapshot = GitWriter::peek_discard_undo(&repo_path, &undo_token)?;
+        let file_path = snapshot.file_path.clone();
+        let op = snapshot.restore_file_op();
+        let policy = guard_file(&repo_path, &file_path, op)?;
+        let output = GitWriter::undo_discard_changes(&repo_path, &undo_token)?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
+/// Validates and appends a deduplicated rule to the repository's root
+/// `.gitignore`, after `guard_file` authorizes the write.
+#[tauri::command(async)]
+pub async fn cmd_add_to_gitignore(
+    repo_path: String,
+    pattern: String,
+) -> Result<Guarded<crate::engine::discard_undo::AddToGitignoreResult>, IpcError> {
+    off_thread(move || {
+        let validated = crate::engine::discard_undo::validate_gitignore_pattern(&pattern)?;
+        let repo = crate::engine::git_cli::validate_repo(&repo_path)?;
+        let dest = crate::engine::git_cli::sandbox_join(&repo, ".gitignore")?;
+        let op = if std::fs::symlink_metadata(&dest).is_ok() {
+            "modify"
+        } else {
+            "create"
+        };
+        let policy = guard_file(&repo_path, ".gitignore", op)?;
+        let output = GitWriter::add_to_gitignore(&repo_path, &validated)?;
+        Ok(Guarded { policy, output })
     })
     .await
 }

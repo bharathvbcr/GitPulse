@@ -5735,3 +5735,75 @@ describe("a push the secret scan refused", () => {
     expect(offer).toContain('{ label: "Push anyway", onClick: async () => (await again()).ok }');
   });
 });
+
+describe("repoStore discardChanges, undoDiscardChanges, and addToGitignore", () => {
+  it("clears the open unstaged diff when that file is discarded", async () => {
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_get_status: async () =>
+          [
+            {
+              path: "src/app.ts",
+              status_code: " M",
+              is_staged: false,
+              is_conflicted: false,
+              additions: 2,
+              deletions: 1,
+            },
+          ] as never,
+        cmd_get_file_diff: async () => ({ text: "@@ -1 +1 @@\n-old\n+new\n", truncated: false }) as never,
+        cmd_discard_changes: async () =>
+          ({
+            policy: { status: "allow" },
+            output: { undo_token: "discard-undo-1", undo_skipped_reason: null, was_untracked: false },
+          }) as never,
+      }),
+    );
+    await store.openRepo("/r/a");
+    await store.selectFileDiff("src/app.ts", false);
+    expect(get(store).selectedFilePath).toBe("src/app.ts");
+    expect(get(store).selectedDiff).toContain("+new");
+
+    const target = store.captureTarget();
+    const outcome = await store.discardChanges("src/app.ts", target);
+    expect(outcome.ok).toBe(true);
+    expect(outcome.output?.undo_token).toBe("discard-undo-1");
+    expect(get(store).selectedFilePath).toBeNull();
+    expect(get(store).selectedDiff).toBeNull();
+  });
+
+  it("wires undoDiscardChanges and addToGitignore through runMutating with target", async () => {
+    const calls: Array<{ cmd: string; args: Record<string, unknown> }> = [];
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_undo_discard_changes: async (cmd, args) => {
+          calls.push({ cmd, args: args ?? {} });
+          return { policy: { status: "allow" }, output: "src/app.ts" } as never;
+        },
+        cmd_add_to_gitignore: async (cmd, args) => {
+          calls.push({ cmd, args: args ?? {} });
+          return {
+            policy: { status: "allow" },
+            output: { pattern: "*.log", added: true, already_present: false, created_file: false },
+          } as never;
+        },
+      }),
+    );
+    await store.openRepo("/r/a");
+    const target = store.captureTarget();
+
+    const undoOutcome = await store.undoDiscardChanges("discard-undo-7", target);
+    expect(undoOutcome.ok).toBe(true);
+    expect(undoOutcome.output).toBe("src/app.ts");
+
+    const ignoreOutcome = await store.addToGitignore("*.log", target);
+    expect(ignoreOutcome.ok).toBe(true);
+    expect(ignoreOutcome.output?.added).toBe(true);
+
+    expect(calls).toEqual([
+      { cmd: "cmd_undo_discard_changes", args: { repoPath: "/r/a", undoToken: "discard-undo-7" } },
+      { cmd: "cmd_add_to_gitignore", args: { repoPath: "/r/a", pattern: "*.log" } },
+    ]);
+  });
+});
+

@@ -128,6 +128,8 @@ import {
   WORKTREE_ONLY,
 } from "../repos/mutationRunner";
 import type {
+  AddToGitignoreResult,
+  DiscardChangesResult,
   MutationOutcome,
   MutationTarget,
   ResetMode,
@@ -146,6 +148,8 @@ import type {
 import { createProjectionCache, emptyProjected, project } from "../repos/projection";
 
 export type {
+  AddToGitignoreResult,
+  DiscardChangesResult,
   MutationOutcome,
   MutationTarget,
   ResetMode,
@@ -854,11 +858,46 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     },
     stageAll: () => runStageBatch("stage"),
     unstageAll: () => runStageBatch("unstage"),
-    discardChanges: async (filePath: string, target?: MutationTarget | null) =>
-      runMutating(
+    discardChanges: async (filePath: string, target?: MutationTarget | null) => {
+      const outcome = await runMutating<DiscardChangesResult>(
         "discard",
         filePath,
         (path) => invokeFn("cmd_discard_changes", { repoPath: path, filePath }),
+        { target, ...WORKTREE_ONLY },
+      );
+      if (outcome.ok) {
+        const session =
+          target === undefined ? activeSession() : (target && resolveTarget(target)) || undefined;
+        if (
+          session &&
+          session.selectedCommitId === null &&
+          !session.selectedIsStaged &&
+          session.selectedFilePath === filePath
+        ) {
+          applyToSession(session.id, session.generation, {
+            selectedFilePath: null,
+            selectedDiff: null,
+            selectedDiffTruncated: false,
+            selectedDiffTruncationReason: null,
+            selectedDiffError: null,
+            selectedDiffPending: false,
+          });
+        }
+      }
+      return outcome;
+    },
+    undoDiscardChanges: async (undoToken: string, target?: MutationTarget | null) =>
+      runMutating<string>(
+        "undo-discard",
+        "restore discarded file",
+        (path) => invokeFn("cmd_undo_discard_changes", { repoPath: path, undoToken }),
+        { target, ...WORKTREE_ONLY },
+      ),
+    addToGitignore: async (pattern: string, target?: MutationTarget | null) =>
+      runMutating<AddToGitignoreResult>(
+        "gitignore",
+        pattern,
+        (path) => invokeFn("cmd_add_to_gitignore", { repoPath: path, pattern }),
         { target, ...WORKTREE_ONLY },
       ),
     // `allowSecrets` is the person's "Commit anyway" after the secret scan
