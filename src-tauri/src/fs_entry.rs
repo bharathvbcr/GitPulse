@@ -981,6 +981,24 @@ mod private_dir_tests {
     }
 
     #[test]
+    fn refuses_directory_owned_by_another_user_without_exposing_uid() {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let err = ensure_private_dir(std::path::Path::new("/"))
+            .expect_err("root-owned directory must be refused for non-root users");
+        assert!(
+            err.contains("not owned by this user"),
+            "unexpected error message: {err}"
+        );
+        assert!(
+            !err.contains("uid"),
+            "error message must not expose numeric uids to callers/logs: {err}"
+        );
+    }
+
+    #[test]
     fn precreates_a_private_file_tightens_an_existing_one_and_refuses_a_link() {
         let root = tempfile::tempdir().unwrap();
         let fresh = root.path().join("fresh.sqlite");
@@ -1315,11 +1333,7 @@ pub(crate) fn ensure_private_dir(dir: &Path) -> Result<(), String> {
         // SAFETY: geteuid has no preconditions and cannot fail.
         let me = unsafe { libc::geteuid() };
         if meta.uid() != me {
-            return Err(format!(
-                "{} is owned by uid {}, not this user (uid {me})",
-                dir.display(),
-                meta.uid()
-            ));
+            return Err(format!("{} is not owned by this user", dir.display()));
         }
         if meta.mode() & 0o777 != 0o700 {
             handle
